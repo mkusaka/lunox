@@ -23,7 +23,11 @@ spec fn plan(w:u32, regs:Seq<Value>, constants:Seq<Value>) -> Result<Plan> {
             _ => constants[b],
         };
         let event = (c-6) as usize;
-        if (w & (1u32 << 15)) == 0 { Ok((event,x,y)) } else { Ok((event,y,x)) }
+        if tag(w) == 46 || (w & (1u32 << 15)) == 0 {
+            Ok((event,x,y))
+        } else {
+            Ok((event,y,x))
+        }
     }
 }
 
@@ -39,7 +43,17 @@ fn prepare(r:&Frame, helper:Instruction) -> (out:Result<Plan>)
         48 => r.constant(helper.b())?,
         _ => r.read(helper.b())?,
     };
-    if helper.k() { Ok((event,y,x)) } else { Ok((event,x,y)) }
+    if helper.0 & 127 != 46 && helper.k() { Ok((event,y,x)) } else { Ok((event,x,y)) }
+}
+
+// The two-register helper always uses A then B, for either K bit.
+proof fn register_order(w:u32,regs:Seq<Value>,constants:Seq<Value>)
+    requires
+        tag(w)==46, 6 <= c_of(w) <= 17,
+        a_of(w)<regs.len(), b_of(w)<regs.len(),
+    ensures
+        plan(w,regs,constants)==Ok(((c_of(w)-6) as usize,regs[a_of(w)],regs[b_of(w)])),
+{
 }
 
 // ADDI can encode subtraction, and SHRI can encode a left shift. In

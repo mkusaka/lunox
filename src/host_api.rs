@@ -18,6 +18,8 @@ pub(super) struct Peer {
     catalog: usize,
     natives: Vec<&'static str>,
     transfer: Values,
+    // Keep the raised object distinct from a message handler's result.
+    allocation_error: std::rc::Weak<Vec<u8>>,
     external: Vec<(Handle, std::rc::Weak<Vec<u8>>)>,
     pub(super) swept: bool,
     pub(super) disposed: Vec<i64>,
@@ -168,6 +170,7 @@ impl Lua {
             catalog: saved,
             natives,
             transfer: vec![],
+            allocation_error: std::rc::Weak::new(),
             external: vec![],
             swept: false,
             disposed: vec![],
@@ -183,9 +186,18 @@ impl Lua {
             vm.set(vm.registry, Key::bytes(k.as_bytes().to_vec()), Nil);
         }
         vm.host_session(&mut s)?;
-        let output = vm.close();
+        let exit = vm.take_exit_request();
+        if let Some(request) = exit
+            && !request.close
+        {
+            return send(109, request.status, &[]);
+        }
+        let (output, final_exit) = vm.close_with_exit();
         if !output.is_empty() {
             send(101, 0, &output)?
+        }
+        if let Some(request) = final_exit.or(exit) {
+            return send(110, request.status, &[]);
         }
         send(0, 0, &[])
     }
@@ -207,12 +219,41 @@ impl Lua {
         let catalog = self.peer.as_ref().ok_or("no host")?.catalog;
         self.open_from_catalog(catalog, &key)
     }
+    fn host_error_status(&mut self, error: &Value, exhausted: bool) -> i64 {
+        let oom = std::mem::take(&mut self.peer.as_mut().unwrap().allocation_error);
+        if exhausted {
+            5
+        } else if matches!(error, Bytes(s) if oom.as_ptr() == Rc::as_ptr(s)) {
+            4
+        } else {
+            2
+        }
+    }
     fn host_finish(
         &mut self,
         s: &mut ApiStack,
         results: i64,
         closing: Vec<usize>,
     ) -> Result<Values> {
+        // Lua 5.5.1 lua_error treats its interned memory message specially.
+        // External strings are never interned, even for the same bytes.
+        if results < 0
+            && let Bytes(message) = s.get(-1)
+            && message.as_slice() == b"not enough memory"
+            && !self
+                .peer
+                .as_ref()
+                .unwrap()
+                .external
+                .iter()
+                .any(|(_, s)| s.as_ptr() == Rc::as_ptr(&message))
+        {
+            self.peer.as_mut().unwrap().allocation_error = Rc::downgrade(&message);
+            // Lua skips the message handler on a memory error.
+            if let Some(handler) = &mut self.close_handler {
+                handler.transformed = true;
+            }
+        }
         let outcome = if results < 0 {
             self.raise(s.get(-1))
         } else {
@@ -309,8 +350,10 @@ impl Lua {
             return Ok((1, values));
         }
         if values.is_empty() || values.remove(0) != Bool(true) {
-            s.values.push(at(&values, 0));
-            return Ok((if exhausted { 5 } else { 2 }, vec![]));
+            let error = at(&values, 0);
+            let status = self.host_error_status(&error, exhausted);
+            s.values.push(error);
+            return Ok((status, vec![]));
         }
         if results >= 0 {
             values.resize(count(results)?, Nil)
@@ -457,6 +500,11 @@ impl Lua {
             if !output.is_empty() {
                 send(101, 0, &output)?
             }
+            // Unwind nested callback sessions to the root before closing.
+            // Only the C caller can terminate the embedding process.
+            if self.exit_request.is_some() {
+                return Ok(vec![]);
+            }
             match result {
                 Ok((n, p)) => send(0, n, &p)?,
                 Err(e) => send(-1, 0, e.as_bytes())?,
@@ -470,7 +518,11 @@ impl Lua {
                     return Ok(values);
                 }
                 send(
-                    if status == 5 { 106 } else { 105 },
+                    match status {
+                        5 => 106,
+                        4 => 111,
+                        _ => 105,
+                    },
                     handle,
                     &(id as i64).to_le_bytes(),
                 )?;
@@ -798,8 +850,9 @@ impl Lua {
                         s.values.resize(index + len, Nil)
                     }
                 } else {
-                    n = if f == "xpcall" && exhausted { 5 } else { 2 };
-                    s.values.push(r.next().unwrap_or(Nil))
+                    let error = r.next().unwrap_or(Nil);
+                    n = self.host_error_status(&error, f == "xpcall" && exhausted);
+                    s.values.push(error)
                 }
             }
             "get" | "rawget" | "set" | "rawset" => {

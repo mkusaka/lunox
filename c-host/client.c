@@ -211,7 +211,7 @@ static void invoke(lua_State *L, int64_t handle, int resuming) {
                 result=k.resume(L,resuming,k.ctx);
             } else result=owner(L)->callbacks[handle-1](L);
             break;
-        case 1: cancel_continuations(L,checkpoint); break;
+        case 1: case 4: cancel_continuations(L,checkpoint); break;
         case 2: result=L->continuation ? -3 : -2; break;
         case 3: result=-4; break;
     }
@@ -244,10 +244,14 @@ static int64_t request(lua_State *L, const char *op, int64_t a, int64_t b,
         if (!transfer(L->fd,words,sizeof(words),0)) abort();
         int64_t status = words[0], value = words[1], n = words[2];
         if (n < 0 || (uint64_t)n > LUNOX_PAYLOAD_LIMIT) abort();
-        if (status == 100 || (status>=104 && status<=107)) {
+        if ((status == 109 || status == 110) && !n) {
+            if (status == 110) release(owner(L));
+            exit((int)value);
+        }
+        if (status == 100 || (status>=104 && status<=107) || status == 111) {
             int64_t tid;
             if(n!=8 || !transfer(L->fd,&tid,8,0) || tid<0) abort();
-            int code=status==104 ? LUA_YIELD : status==105 ? LUA_ERRRUN : status==106 ? LUA_ERRERR : status==107 ? -1 : 0;
+            int code=status==104 ? LUA_YIELD : status==105 ? LUA_ERRRUN : status==106 ? LUA_ERRERR : status==107 ? -1 : status==111 ? LUA_ERRMEM : 0;
             invoke(thread_state(L,tid),value,code); continue;
         }
         L->length = n;
@@ -572,7 +576,9 @@ int lua_pcallk(lua_State *L,int nargs,int results,int err,lua_KContext ctx,lua_K
     return call_client(L,nargs,results,err,ctx,k,"pcallk");
 }
 void lua_callk(lua_State *L,int nargs,int results,lua_KContext ctx,lua_KFunction k) {
-    if(call_client(L,nargs,results,0,ctx,k,"callk")) lua_error(L);
+    int status = call_client(L,nargs,results,0,ctx,k,"callk");
+    if (status == LUA_ERRMEM && L->handler) longjmp(*L->handler, 4);
+    if (status) lua_error(L);
 }
 lua_CFunction lua_atpanic(lua_State *L,lua_CFunction fn) {
     lua_CFunction old=owner(L)->panic; owner(L)->panic=fn; return old;
@@ -702,9 +708,10 @@ int lua_load(lua_State *L,lua_Reader read_fn,void *ud,const char *name,const cha
     volatile size_t size=0;
     int status;
     L->handler=&scope;
-    if (setjmp(scope)) {
-        status=LUA_ERRRUN;
-    } else {
+    switch (setjmp(scope)) {
+    case 4: status=LUA_ERRMEM; break;
+    default: status=LUA_ERRRUN; break;
+    case 0:
         for (;;) {
             size_t len=0;
             const char *chunk=read_fn(L,ud,&len);

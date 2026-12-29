@@ -113,8 +113,10 @@ The opcode check compiles a large constant table, arithmetic with
 metamethod fallback and a named variadic function with both compilers.
 It inspects instruction tags and runs all four compiler/VM combinations.
 Compiler output need not be identical. For example, Lunox uses registers
-where Lua can use immediate or constant operands. Inline helper words
-are not independent debug hook events. The differential corpus under
+where Lua can use immediate or constant operands. A successful primitive
+skips its arithmetic helper. If conversion fails, the helper can trigger
+a separate count or line hook. A hook can change the operands before
+metamethod lookup, including when both values become integers. The differential corpus under
 `tests/lua` also checks weak references across suspension, error objects
 held until close, resurrection, and yielding close handlers.
 

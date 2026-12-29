@@ -330,8 +330,13 @@ fn check_op(p: &Proto, pc: usize) -> Result<usize> {
             let helper = if name.ends_with('I') {
                 require(p, next, "MMBINI")?
             } else if name.ends_with('K') {
-                if !matches!(constant(c)?, Constant::Int(_) | Constant::Float(_)) {
-                    return Err("expected numeric constant".into());
+                // Lua's op_bitwiseK reads the integer payload directly.
+                // Even an integral float has the wrong representation.
+                match constant(c)? {
+                    Constant::Int(_) => {}
+                    Constant::Float(_) if !matches!(name, "BANDK" | "BORK" | "BXORK") => {}
+                    Constant::Float(_) => return Err("expected integer constant".into()),
+                    _ => return Err("expected numeric constant".into()),
                 }
                 let helper = require(p, next, "MMBINK")?;
                 constant(helper.b())?;
@@ -602,6 +607,28 @@ mod tests {
         ] {
             p.code[1] = word;
             assert!(validate(&p).is_err());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn bitwise_constants_require_integer_storage() -> Result<()> {
+        for (opcode, event) in [("BANDK", 13), ("BORK", 14), ("BXORK", 15), ("ADDK", 6)] {
+            let mut p = prototype(vec![
+                op(opcode, 0, 1, 0)?,
+                op("MMBINK", 1, 0, event)?,
+                op("RETURN1", 0, 0, 0)?,
+            ]);
+            p.constants.push(Constant::Int(3));
+            validate(&p)?;
+            for n in [3.0, 1.5] {
+                p.constants[0] = Constant::Float(n);
+                if opcode == "ADDK" {
+                    validate(&p)?;
+                } else {
+                    assert!(validate(&p).unwrap_err().contains("integer constant"));
+                }
+            }
         }
         Ok(())
     }

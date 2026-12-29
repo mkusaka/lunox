@@ -23,6 +23,7 @@ struct Layout {
 }
 
 struct State {
+    next:usize,
     cells:Vec<Value>,
     log:Vec<Entry>,
 }
@@ -203,6 +204,7 @@ spec fn stores(l:&Layout, cells:Seq<Value>, log:Seq<Entry>, action:Action) -> Se
 fn step(l:&Layout, s:&mut State, word:u32)
     requires supported(word), valid(l,old(s).cells@,decode_spec(word)),
     ensures
+        final(s).next == old(s).next,
         final(s).cells@ == writes(l,old(s).cells@,old(s).log@,decode_spec(word)),
         final(s).log@ == stores(l,old(s).cells@,old(s).log@,decode_spec(word)),
 {
@@ -310,3 +312,6 @@ mod variadic;
 
 #[path = "capture.rs"]
 mod capture;
+
+#[path = "constructor.rs"]
+mod constructor;

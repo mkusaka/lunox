@@ -139,10 +139,18 @@ static void builtin_functions(lua_State *L) {
     lua_settop(L, 0);
 }
 
-int main(void) {
+int main(int argc, char **argv) {
     lua_State *L = luaL_newstate();
     assert(L);
     luaL_openlibs(L);
+    if (argc == 2) {
+        assert(!strcmp(argv[1], "exit") || !strcmp(argv[1], "exit-close"));
+        lua_pushboolean(L, !strcmp(argv[1], "exit-close"));
+        lua_setglobal(L, "close_state");
+        (void)luaL_dostring(L, "alive=setmetatable({}, {__gc=function() print('closed') end}) "
+                         "os.exit(7, close_state)");
+        return 1;
+    }
     raw_operations(L);
     replacement_globals(L);
     signed_nan(L);

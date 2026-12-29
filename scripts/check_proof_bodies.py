@@ -11,6 +11,8 @@ from textwrap import dedent, indent
 
 ROOT = Path(__file__).resolve().parents[1]
 KERNELS = [
+    ("bytevm", "fragments/constructor", "list_key"),
+    ("bytevm", "concat", "concat_pair"),
     ("vm", "selection", "select_offset"),
     ("table_growth", "identity", "slot_key"),
     ("table_growth", "identity", "array_offset"),
@@ -110,6 +112,8 @@ def check_register_fragment():
     if (len(order) != 1 or re.findall(r'"([^"]+)"', order[0]) != events
             or helpers[0].count(".checked_sub(6)") != 1):
         raise ValueError("arithmetic fallback event order changed")
+    if names[19] != "Newtable" or names[78] != "Setlist":
+        raise ValueError("constructor wire numbers changed")
     for tag, name in tags:
         if names[int(tag)] != name:
             raise ValueError(f"wrong wire tag for {name}")
@@ -117,7 +121,7 @@ def check_register_fragment():
     for text in (ops, model):
         if text.count("    !matches!(v, Nil | Bool(false))\n") != 1:
             raise ValueError("register proof truth test mismatch")
-    for field in ("a", "b", "c", "bx", "ax", "sbx", "sj", "sc", "sb", "k"):
+    for field in ("a", "b", "c", "vb", "vc", "bx", "ax", "sbx", "sj", "sc", "sb", "k"):
         rust = re.findall(rf"^    pub const fn {field}\(self\) -> (\w+) \{{\n(.*?)^    \}}$", opcode, re.M | re.S)
         proof = re.findall(rf"^    fn {field}\(self\) -> \(\w+:(\w+)\)\n.*?^    \{{\n(.*?)^    \}}$", model, re.M | re.S)
         if len(rust) != 1 or rust != proof:

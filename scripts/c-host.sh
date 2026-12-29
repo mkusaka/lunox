@@ -17,6 +17,16 @@ for name in compare extra threads; do
     timeout 30 "$out/candidate" >"$out/$name.actual"
     diff -u "$out/$name.expected" "$out/$name.actual"
     cat "$out/$name.actual"
+    if [[ $name == extra ]]; then
+        for mode in exit exit-close; do
+            for exe in reference candidate; do
+                status=0
+                timeout 10 "$out/$exe" "$mode" >"$out/$mode.$exe" || status=$?
+                test "$status" = 7
+            done
+            diff -u "$out/$mode.reference" "$out/$mode.candidate"
+        done
+    fi
 done
 
 # Expand the same Lua headers used by both binaries. Mark API declarations

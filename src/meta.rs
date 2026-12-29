@@ -19,6 +19,24 @@ impl Operation {
     }
 }
 
+// A numeric metatable can handle a failed bitwise conversion, but it
+// must never intercept a successful primitive numeric instruction.
+fn integer_operand(v: &Value) -> bool {
+    match v {
+        Value::Int(_) => true,
+        Value::Float(n) => crate::stdlib::exact_int(*n).is_some(),
+        _ => false,
+    }
+}
+
+pub(super) fn numeric_primitive(op: &str, a: &Value, b: &Value) -> bool {
+    if matches!(op, "&" | "|" | "~" | "<<" | ">>") {
+        integer_operand(a) && integer_operand(b)
+    } else {
+        matches!(a, Value::Int(_) | Value::Float(_)) && matches!(b, Value::Int(_) | Value::Float(_))
+    }
+}
+
 fn index_error(v: &Value) -> String {
     let kind = match v {
         Value::Nil => "nil",
@@ -240,8 +258,9 @@ impl Lua {
     pub(super) fn prepare_unary(&self, op: &str, value: Value) -> Result<Operation> {
         if matches!(
             (op, &value),
-            ("#", Value::Bytes(_)) | ("-" | "~", Value::Int(_) | Value::Float(_))
-        ) {
+            ("#", Value::Bytes(_)) | ("-", Value::Int(_) | Value::Float(_))
+        ) || (op == "~" && integer_operand(&value))
+        {
             return unary(op, value).map(Operation::Ready);
         }
         let event = match op {
@@ -288,7 +307,7 @@ impl Lua {
         })
     }
 
-    pub(super) fn prepare_binary(&self, op: &str, mut a: Value, mut b: Value) -> Result<Operation> {
+    pub(super) fn prepare_binary(&self, op: &str, a: Value, b: Value) -> Result<Operation> {
         let number = |v: &Value| matches!(v, Value::Int(_) | Value::Float(_));
         let stringlike = |v: &Value| number(v) || matches!(v, Value::Bytes(_));
         if op == ".." && stringlike(&a) && stringlike(&b) {
@@ -303,7 +322,7 @@ impl Lua {
             out.extend_from_slice(&right);
             return Ok(Operation::Ready(Value::bytes(out)));
         }
-        if (number(&a) && number(&b))
+        if numeric_primitive(op, &a, &b)
             || (matches!(op, "<" | "<=" | ">" | ">=")
                 && matches!((&a, &b), (Value::Bytes(_), Value::Bytes(_))))
             || (!matches!((&a, &b), (Value::Bytes(_), _) | (_, Value::Bytes(_)))
@@ -312,6 +331,19 @@ impl Lua {
         {
             return binary(op, a, b).map(Operation::Ready);
         }
+        self.prepare_binary_fallback(op, a, b)
+    }
+
+    // A count hook can mutate either operand between an arithmetic
+    // instruction and its helper. Lua retries only metamethod lookup.
+    pub(super) fn prepare_binary_fallback(
+        &self,
+        op: &str,
+        mut a: Value,
+        mut b: Value,
+    ) -> Result<Operation> {
+        let number = |v: &Value| matches!(v, Value::Int(_) | Value::Float(_));
+        let stringlike = |v: &Value| number(v) || matches!(v, Value::Bytes(_));
         if matches!(op, ">" | ">=") {
             std::mem::swap(&mut a, &mut b);
         }
@@ -348,6 +380,14 @@ impl Lua {
             .metamethod(&a, event)
             .or_else(|| self.metamethod(&b, event))
         else {
+            if numeric_primitive(op, &a, &b) {
+                let message = if matches!(op, "&" | "|" | "~" | "<<" | ">>") {
+                    "number has no integer representation"
+                } else {
+                    "attempt to perform arithmetic on a number value"
+                };
+                return Err(self.operand_message(message.into(), &b));
+            }
             if matches!(op, ">" | ">=") {
                 std::mem::swap(&mut a, &mut b);
             }

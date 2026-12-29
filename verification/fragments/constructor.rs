@@ -1,0 +1,181 @@
+//! Successful fresh table allocation and fixed-count raw list writes.
+//! IDs are supplied in increasing order. The write log gives an
+//! extensional table view, independent of array/hash storage.
+use super::{Address,Entry,Layout,State,raw,last_write};
+use crate::{Instruction,Value,tag,a_of,delta};
+use vstd::prelude::*;
+
+verus! {
+pub(super) open spec fn supported(w:u32) -> bool {
+    tag(w) == 19 || tag(w) == 78
+}
+
+pub(super) open spec fn extended(w:u32) -> bool {
+    tag(w) == 19 || w & (1u32 << 15) != 0
+}
+
+pub(super) open spec fn high(w:u32,code:Seq<u32>,pc:int) -> int {
+    if extended(w) { delta(code[pc+1])+16777215 } else { 0 }
+}
+
+spec fn count(w:u32) -> int { ((w >> 16) & 63u32) as int }
+spec fn offset(w:u32,hi:int) -> int { ((w >> 22) & 1023u32) as int + hi*1024 }
+
+spec fn unused(log:Seq<Entry>,id:usize) -> bool {
+    forall |i:int| 0 <= i < log.len() ==> #[trigger] log[i].at.table < id
+}
+
+spec fn prior(values:Seq<Value>,id:usize) -> bool {
+    forall |i:int| 0 <= i < values.len() && #[trigger] values[i] is Table
+        ==> values[i]->Table_0 < id
+}
+
+spec fn fresh(l:&Layout,cells:Seq<Value>,log:Seq<Entry>,id:usize) -> bool {
+    &&& id < usize::MAX
+    &&& prior(cells,id) && prior(l.constants@,id) && prior(l.args@,id)
+    &&& unused(log,id)
+    &&& forall |i:int| 0 <= i < log.len() && #[trigger] log[i].value is Table
+            ==> log[i].value->Table_0 < id
+    &&& forall |i:int| 0 <= i < log.len() ==> !(#[trigger] log[i].at.key is Table)
+}
+
+// Derive emptiness from address separation, without assuming the raw
+// lookup result or adding artificial initialization writes.
+proof fn empty(log:Seq<Entry>,id:usize,key:Value)
+    requires unused(log,id),
+    ensures raw(log,Address{table:id,key}) == Value::Nil,
+    decreases log.len(),
+{
+    if log.len() != 0 {
+        assert(log[log.len()-1].at.table < id);
+        assert forall |i:int| 0 <= i < log.drop_last().len()
+            implies #[trigger] log.drop_last()[i].at.table < id by {
+            assert(log.drop_last()[i] == log[i]);
+        }
+        empty(log.drop_last(),id,key);
+    }
+}
+
+    fn list_key(base: i64, i: usize) -> (out: i64)
+        requires 0 <= base <= u32::MAX, i < 63,
+        ensures out == base + i + 1,
+    {
+        // START RUST
+        base + i as i64 + 1
+        // END RUST
+    }
+
+spec fn stores(log:Seq<Entry>,cells:Seq<Value>,a:int,base:int,n:nat) -> Seq<Entry>
+    decreases n,
+{
+    if n == 0 { log }
+    else {
+        let at = Address{table:cells[a]->Table_0,key:Value::Int((base+n) as i64)};
+        stores(log,cells,a,base,(n-1) as nat).push(Entry{at,value:cells[a+n]})
+    }
+}
+
+spec fn observed(log:Seq<Entry>,cells:Seq<Value>,a:int,base:int,n:nat,addr:Address) -> Value {
+    if addr.table == cells[a]->Table_0 && addr.key is Int
+        && base < addr.key->Int_0 <= base+n {
+        cells[a+(addr.key->Int_0-base)]
+    } else {
+        raw(log,addr)
+    }
+}
+
+// Every key in the interval gets the corresponding source value.
+// All other keys, including every key in every other table, keep
+// their previous value. A nil source deletes any old binding.
+proof fn readback(log:Seq<Entry>,cells:Seq<Value>,a:int,base:int,n:nat,addr:Address)
+    requires
+        0 <= a <= a+n < cells.len(), cells[a] is Table,
+        0 <= base <= u32::MAX, n <= 63,
+    ensures raw(stores(log,cells,a,base,n),addr) == observed(log,cells,a,base,n,addr),
+    decreases n,
+{
+    if n != 0 {
+        let at = Address{table:cells[a]->Table_0,key:Value::Int((base+n) as i64)};
+        let entry = Entry{at,value:cells[a+n]};
+        readback(log,cells,a,base,(n-1) as nat,addr);
+        last_write(stores(log,cells,a,base,(n-1) as nat),entry,addr);
+    }
+}
+
+fn bulk(log:&mut Vec<Entry>,cells:&Vec<Value>,a:usize,base:i64,n:usize)
+    requires
+        a+n < cells.len(), cells@[a as int] is Table,
+        0 <= base <= u32::MAX, n <= 63, old(log).len()+n <= usize::MAX,
+    ensures
+        final(log)@ == stores(old(log)@,cells@,a as int,base as int,n as nat),
+        forall |addr:Address| #[trigger] raw(final(log)@,addr)
+            == observed(old(log)@,cells@,a as int,base as int,n as nat,addr),
+{
+    let Value::Table(id) = cells[a] else { return; };
+    let mut i = 0;
+    while i < n
+        invariant
+            i <= n <= 63, a+n < cells.len(), 0 <= base <= u32::MAX,
+            cells@[a as int] == Value::Table(id),
+            log@ == stores(old(log)@,cells@,a as int,base as int,i as nat),
+        decreases n-i,
+    {
+        let at = Address{table:id,key:Value::Int(list_key(base,i))};
+        log.push(Entry{at,value:cells[a+1+i]});
+        i += 1;
+    }
+    assert forall |addr:Address| #[trigger] raw(log@,addr)
+        == observed(old(log)@,cells@,a as int,base as int,n as nat,addr) by {
+        readback(old(log)@,cells@,a as int,base as int,n as nat,addr);
+    }
+}
+
+pub(super) closed spec fn admitted(l:&Layout,cells:Seq<Value>,log:Seq<Entry>,id:usize,w:u32,hi:int) -> bool {
+    let a = a_of(w);
+    let n = count(w);
+    &&& l.regs.len() <= cells.len()
+    &&& 0 <= hi <= 4194303 && (w & (1u32 << 15) != 0) == (hi != 0)
+    &&& if tag(w) == 19 {
+        a < l.regs.len() && n <= 32 && fresh(l,cells,log,id)
+    } else {
+        tag(w) == 78 && 0 < n && a+n < l.regs.len() && cells[a] is Table
+            && log.len()+n <= usize::MAX
+    }
+}
+
+pub(super) closed spec fn effect(cells:Seq<Value>,log:Seq<Entry>,id:usize,w:u32,hi:int)
+    -> (Seq<Value>,Seq<Entry>,usize)
+{
+    if tag(w) == 19 {
+        (cells.update(a_of(w),Value::Table(id)),log,(id+1) as usize)
+    } else {
+        (cells,stores(log,cells,a_of(w),offset(w,hi),count(w) as nat),id)
+    }
+}
+
+pub(super) fn apply(l:&Layout,s:&mut State,w:u32,hi:usize)
+    requires admitted(l,old(s).cells@,old(s).log@,old(s).next,w,hi as int),
+    ensures
+        final(s).cells.len() == old(s).cells.len(),
+        (final(s).cells@,final(s).log@,final(s).next)
+            == effect(old(s).cells@,old(s).log@,old(s).next,w,hi as int),
+        tag(w) == 19 ==> (forall |key:Value|
+            #[trigger] raw(final(s).log@,Address{table:old(s).next,key}) == Value::Nil),
+{
+    let ins = Instruction(w);
+    let a = ins.a();
+    if w & 127 == 19 {
+        let id = s.next;
+        s.next += 1;
+        s.cells.set(a,Value::Table(id));
+        assert forall |key:Value| #[trigger] raw(s.log@,Address{table:id,key}) == Value::Nil by {
+            empty(s.log@,id,key);
+        }
+    } else {
+        assert(((w >> 22) & 1023u32) <= 1023u32) by(bit_vector);
+        assert(((w >> 16) & 63u32) <= 63u32) by(bit_vector);
+        let base = ins.vc() as i64 + (hi as i64)*1024;
+        bulk(&mut s.log,&s.cells,a,base,ins.vb());
+    }
+}
+}

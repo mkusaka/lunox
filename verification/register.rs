@@ -27,6 +27,18 @@ spec fn delta(w:u32) -> int { (((w >> 7) & 33554431u32) as int) - 16777215 }
 spec fn tag(w:u32) -> u32 { w & 127u32 }
 
 impl Instruction {
+    fn vb(self) -> (n:usize)
+        ensures n == ((self.0 >> 16) & 63u32) as int,
+    {
+        ((self.0 >> 16) & 63) as usize
+    }
+
+    fn vc(self) -> (n:usize)
+        ensures n == ((self.0 >> 22) & 1023u32) as int,
+    {
+        ((self.0 >> 22) & 1023) as usize
+    }
+
     fn k(self) -> (flag:bool)
         ensures flag == (self.0 & (1u32 << 15) != 0),
     {
@@ -839,7 +851,7 @@ fn execute(r:&mut Frame, fuel:usize) -> (out:Result<()>)
 
 spec fn fixed_return(w:u32,n:int) -> bool {
     match tag(w) {
-        70 => b_of(w)>0 && a_of(w)+b_of(w)-1 <= n,
+        70 => c_of(w)==0 && b_of(w)>0 && a_of(w)+b_of(w)-1 <= n,
         71 => true,
         72 => a_of(w)<n,
         _ => false,

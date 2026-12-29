@@ -85,6 +85,24 @@ static int conversion_without_allocator(lua_State *L) {
     return 0;
 }
 
+static int throwing_format(lua_State *L) {
+    void *ud = NULL;
+    lua_getallocf(L, &ud);
+    char large[2 * LUAL_BUFFERSIZE];
+    memset(large, 'x', sizeof(large) - 1);
+    large[sizeof(large) - 1] = 0;
+    ((Ledger *)ud)->reject = 1;
+    lua_pushfstring(L, "%s", large);
+    return 1;
+}
+
+static int same_error_text(lua_State *L) {
+    static const char msg[] = "not enough memory";
+    if (lua_toboolean(L, 1)) lua_pushexternalstring(L, msg, sizeof(msg)-1, NULL, NULL);
+    else lua_pushstring(L, msg);
+    return lua_error(L);
+}
+
 static int fail_external(lua_State *L) {
     void *ud = NULL;
     lua_getallocf(L, &ud);
@@ -266,6 +284,21 @@ static void alloc_test(void) {
     int converted = lua_pcall(L, 0, 0, 0);
     state.reject = 0;
     assert(converted == LUA_OK);
+    lua_pushcfunction(L, throwing_format);
+    int exhausted = lua_pcall(L, 0, 0, 0);
+    state.reject = 0;
+    assert(exhausted == LUA_ERRMEM);
+    assert(!strcmp(lua_tostring(L, -1), "not enough memory"));
+    lua_pop(L, 1);
+    /* lua_error treats the interned memory message specially, even
+     * without allocator denial. External strings retain their identity. */
+    lua_pushcfunction(L, same_error_text);
+    assert(lua_pcall(L, 0, 0, 0) == LUA_ERRMEM);
+    lua_pop(L, 1);
+    lua_pushcfunction(L, same_error_text);
+    lua_pushboolean(L, 1);
+    assert(lua_pcall(L, 1, 0, 0) == LUA_ERRRUN);
+    lua_pop(L, 1);
     int step = 0;
     lua_pushinteger(L, 27);
     assert(lua_load(L, fail_reader, &step, "=reader", "t") == LUA_ERRRUN);

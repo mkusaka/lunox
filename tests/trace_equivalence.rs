@@ -196,3 +196,88 @@ fn aliased_raw_bindings_agree_with_source_and_require_short_fields() -> Result<(
     }
     Ok(())
 }
+
+#[test]
+fn numeric_metatables_only_handle_failed_conversions() -> Result<(), String> {
+    let src = br#"
+        debug.setmetatable(0, {
+            __band=function(a,b) return a*100+b end,
+            __bnot=function() return 55 end,
+            __idiv=function() return -1 end
+        })
+        local x,y,z = 1.5,3,8.0
+        return x&y, y&x, ~x, z&y, ~z, z//y
+    "#;
+    let expected = [
+        Value::Float(153.0),
+        Value::Float(301.5),
+        Int(55),
+        Int(0),
+        Int(-9),
+        Value::Float(2.0),
+    ];
+    assert_eq!(Lua::new().run(src)?, expected);
+    let p = lunox::codegen::compile_chunk(src, b"=conversion")?;
+    run(&p, |regs| assert_eq!(regs, expected))
+}
+
+#[test]
+fn register_helper_ignores_unused_flip_bit() -> Result<(), String> {
+    let p = Proto {
+        max_stack: 3,
+        constants: vec![Constant::Int(8), Constant::Int(2)],
+        code: vec![
+            abc("LOADK", 0, 0, 0, false),
+            abc("LOADK", 1, 0, 0, true),
+            abc("IDIV", 2, 0, 1, false),
+            abc("MMBIN", 0, 1, 12, true),
+            abc("RETURN1", 2, 0, 0, false),
+        ],
+        ..Proto::default()
+    };
+    validate::validate(&p)?;
+    let mut lua = Lua::new();
+    lua.run(b"debug.setmetatable(0,{})")?;
+    assert_eq!(lua.run_bytecode(&chunk::dump(&p, false)?)?, [Int(4)]);
+    Ok(())
+}
+
+#[test]
+fn band_helper_preserves_operand_order_after_count_hook_edits() -> Result<(), String> {
+    // Force a register pair. The unused k bit must not swap operands.
+    // An inexact number makes BAND fall through to the helper.
+    let band = Proto {
+        num_params: 2,
+        max_stack: 3,
+        code: vec![
+            abc("BAND", 2, 0, 1, false),
+            abc("MMBIN", 0, 1, 13, true),
+            abc("RETURN1", 2, 0, 0, false),
+        ],
+        ..Proto::default()
+    };
+    validate::validate(&band)?;
+    let source = br#"
+        local f = assert(load((...), '=band', 'b'))
+        debug.setmetatable(0, {__band=function(a,b) return a*100+b end})
+        local left, right = f(1.5,3), f(3,1.5)
+        local count = 0
+        debug.sethook(function()
+            if debug.getinfo(2,'f').func == f then
+                count = count + 1
+                -- MMBIN must invoke __band even after both operands
+                -- have become integers. Retrying BAND would give 2.
+                if count == 2 then assert(debug.setlocal(2,1,6)) end
+            end
+        end, '', 1)
+        local changed = f(1.5,3)
+        debug.sethook()
+        return left, right, changed
+    "#;
+    let results = Lua::new().run_script(source, &[chunk::dump(&band, false)?])?;
+    assert_eq!(
+        results,
+        [Value::Float(153.0), Value::Float(301.5), Int(603)]
+    );
+    Ok(())
+}

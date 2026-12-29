@@ -405,6 +405,17 @@ impl Frame {
     }
 }
 
+// Reduce the rightmost remaining pair. Its left slot becomes the
+// right operand on the next visit, including after a yielding __concat.
+fn concat_pair(start: usize, end: usize) -> (usize, usize, bool) {
+    (end - 2, end - 1, end > start + 2)
+}
+
+// SETLIST always writes from the first slot after its encoded base.
+fn list_key(base: i64, i: usize) -> i64 {
+    base + i as i64 + 1
+}
+
 fn primitive_integer(op: Opcode, x: i64, y: i64) -> Option<i64> {
     match op {
         Opcode::Add | Opcode::Addi | Opcode::Addk => Some(x.wrapping_add(y)),
@@ -532,10 +543,10 @@ impl Lua {
             Opcode::Mmbink => r.constant(helper.b())?,
             _ => r.read(helper.b())?,
         };
-        if helper.k() {
-            self.prepare_binary(event, y, x)
+        if helper.k() && helper.opcode()? != Opcode::Mmbin {
+            self.prepare_binary_fallback(event, y, x)
         } else {
-            self.prepare_binary(event, x, y)
+            self.prepare_binary_fallback(event, x, y)
         }
     }
 
@@ -592,16 +603,17 @@ impl Lua {
                 }
             }
             if let Some((start, end)) = r.concat.take() {
-                if end > start + 2 {
-                    r.concat = Some((start, end - 1));
+                let (left, right, more) = concat_pair(start, end);
+                if more {
+                    r.concat = Some((start, right));
                 }
-                let operation = self.prepare_binary("..", r.read(end - 2)?, r.read(end - 1)?)?;
+                let operation = self.prepare_binary("..", r.read(left)?, r.read(right)?)?;
                 // Temporary strings must advance incremental GC even if
                 // this loop creates no tables or closures.
                 if let Operation::Ready(Value::Bytes(data)) = &operation {
                     self.collector.charge(data.len().saturating_add(24));
                 }
-                if let Some(step) = r.evaluate(operation, Destination::Register(end - 2))? {
+                if let Some(step) = r.evaluate(operation, Destination::Register(left))? {
                     return Ok(step);
                 }
                 continue;
@@ -755,7 +767,7 @@ impl Lua {
                         self.tables[id].ensure_array_size(size)?;
                     }
                     for (i, v) in values.into_iter().enumerate() {
-                        self.checked_set(id, Key::Int(base + i as i64 + 1), v)?;
+                        self.checked_set(id, Key::Int(list_key(base, i)), v)?;
                     }
                 }
                 Opcode::Unm | Opcode::Bnot | Opcode::Not | Opcode::Len => {
@@ -1042,9 +1054,8 @@ impl Lua {
                     // Lua skips MMBIN only if the primitive opcode succeeded.
                     // A count hook can change the operands before the helper,
                     // so read them from its register fields again afterwards.
-                    let numeric = |v: &Value| matches!(v, Value::Int(_) | Value::Float(_));
-                    let helper_hook =
-                        self.debug_state.hook_enabled && (!numeric(&lhs) || !numeric(&rhs));
+                    let primitive = super::meta::numeric_primitive(op, &lhs, &rhs);
+                    let helper_hook = self.debug_state.hook_enabled && !primitive;
                     if helper_hook {
                         if let Some(locals) = self.debug_state.locals.last_mut() {
                             locals.registers(&f, r.pc - 1, &r.regs, &varargs, r.regs.len());
@@ -1054,9 +1065,10 @@ impl Lua {
                             return Ok(r.pause_hook(Pause::Arithmetic(helper, a)));
                         }
                     }
-                    let value = if helper_hook
-                        || self.raw_metatable(&lhs).is_some()
-                        || self.raw_metatable(&rhs).is_some()
+                    let value = if !primitive
+                        && (helper_hook
+                            || self.raw_metatable(&lhs).is_some()
+                            || self.raw_metatable(&rhs).is_some())
                     {
                         self.arithmetic_helper(r, helper)?
                     } else if name == Opcode::Shli {

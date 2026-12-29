@@ -2,7 +2,7 @@
 //! cell vector is the register window. Upvalues may name any cell.
 use crate::{Frame, Value};
 use crate::bindings as bind;
-use super::variadic;
+use super::{constructor,variadic};
 use super::{Action, Entry, Layout, State};
 use vstd::prelude::*;
 
@@ -46,12 +46,15 @@ proof fn close_projection(l:&Layout, cells:Seq<Value>, base:int)
 {
 }
 
-spec fn valid(l:&Layout, cells:Seq<Value>, pc:int, code:Seq<u32>) -> bool {
+spec fn valid(l:&Layout, cells:Seq<Value>, log:Seq<Entry>, id:usize, pc:int, code:Seq<u32>) -> bool {
     let w = code[pc];
     &&& 0 <= pc < code.len()
     &&& l.regs.len() <= cells.len()
     &&& (crate::tag(w) == 54 ==> detached(l,crate::a_of(w)))
-    &&& if variadic::supported(w) {
+    &&& if constructor::supported(w) {
+        &&& (constructor::extended(w) ==> pc+1 < code.len() && crate::tag(code[pc+1]) == 84)
+        &&& constructor::admitted(l,cells,log,id,w,constructor::high(w,code,pc))
+    } else if variadic::supported(w) {
         variadic::valid(l,cells,w,pc,code)
     } else if bind::supported(w) {
         bind::valid(l,cells,bind::decode_spec(w))
@@ -60,20 +63,23 @@ spec fn valid(l:&Layout, cells:Seq<Value>, pc:int, code:Seq<u32>) -> bool {
     }
 }
 
-type Snapshot = (Seq<Value>,Seq<Entry>,int);
+type Snapshot = (Seq<Value>,Seq<Entry>,usize,int);
 
-spec fn transition(l:&Layout, cells:Seq<Value>, log:Seq<Entry>, pc:int, code:Seq<u32>) -> Snapshot {
+spec fn transition(l:&Layout, cells:Seq<Value>, log:Seq<Entry>, id:usize, pc:int, code:Seq<u32>) -> Snapshot {
     let w = code[pc];
-    if variadic::supported(w) {
-        (variadic::writes(l,cells,w),log,pc+1)
+    if constructor::supported(w) {
+        let (result,entries,next) = constructor::effect(cells,log,id,w,constructor::high(w,code,pc));
+        (result,entries,next,if constructor::extended(w) {pc+2} else {pc+1})
+    } else if variadic::supported(w) {
+        (variadic::writes(l,cells,w),log,id,pc+1)
     } else if bind::supported(w) {
         let a = bind::decode_spec(w);
-        (bind::writes(l,cells,log,a),bind::stores(l,cells,log,a),pc+1)
+        (bind::writes(l,cells,log,a),bind::stores(l,cells,log,a),id,pc+1)
     } else {
         let n = l.regs.len() as int;
         let regs = cells.take(n);
         (crate::update(w,regs,l.constants@,code,pc) + cells.skip(n),
-         log, crate::next_pc(w,pc,regs,l.constants@,code))
+         log,id, crate::next_pc(w,pc,regs,l.constants@,code))
     }
 }
 
@@ -120,18 +126,23 @@ fn mirror(dst:&mut Vec<Value>, src:&Vec<Value>, n:usize)
 fn step(l:&Layout, r:&mut Frame, s:&mut State) -> (out:crate::Result<()>)
     requires
         coherent(l,old(r),old(s)),
-        valid(l,old(s).cells@,old(r).pc as int,old(r).code@),
+        valid(l,old(s).cells@,old(s).log@,old(s).next,old(r).pc as int,old(r).code@),
     ensures
         out.is_ok(),
         coherent(l,final(r),final(s)),
         final(r).code@ == old(r).code@,
-        transition(l,old(s).cells@,old(s).log@,old(r).pc as int,old(r).code@)
-          == (final(s).cells@,final(s).log@,final(r).pc as int),
+        transition(l,old(s).cells@,old(s).log@,old(s).next,old(r).pc as int,old(r).code@)
+          == (final(s).cells@,final(s).log@,final(s).next,final(r).pc as int),
 {
     let word = r.code[r.pc];
     let tag = word & 127;
     let n = l.regs.len();
-    if tag == 80 || tag == 81 || tag == 83 {
+    if tag == 19 || tag == 78 {
+        let ins = r.fetch()?;
+        let hi = if tag == 19 || ins.k() { r.extra()? } else { 0 };
+        constructor::apply(l,s,word,hi);
+        mirror(&mut r.regs,&s.cells,n);
+    } else if tag == 80 || tag == 81 || tag == 83 {
         variadic::step(l,&mut s.cells,word,r.pc,&r.code);
         r.fetch()?;
         mirror(&mut r.regs,&s.cells,n);
@@ -153,38 +164,38 @@ fn step(l:&Layout, r:&mut Frame, s:&mut State) -> (out:crate::Result<()>)
     Ok(())
 }
 
-spec fn trace(l:&Layout, cells:Seq<Value>, log:Seq<Entry>, pc:int, code:Seq<u32>, fuel:nat)
+spec fn trace(l:&Layout, cells:Seq<Value>, log:Seq<Entry>, id:usize, pc:int, code:Seq<u32>, fuel:nat)
     -> Option<Snapshot>
     decreases fuel,
 {
     if fuel == 0 {
-        Some((cells,log,pc))
-    } else if !valid(l,cells,pc,code) {
+        Some((cells,log,id,pc))
+    } else if !valid(l,cells,log,id,pc,code) {
         None
     } else {
-        let (next,stores,target) = transition(l,cells,log,pc,code);
-        trace(l,next,stores,target,code,(fuel-1) as nat)
+        let (next,stores,fresh,target) = transition(l,cells,log,id,pc,code);
+        trace(l,next,stores,fresh,target,code,(fuel-1) as nat)
     }
 }
 
 fn execute(l:&Layout, r:&mut Frame, s:&mut State, fuel:usize) -> (out:crate::Result<()>)
     requires
         coherent(l,old(r),old(s)),
-        trace(l,old(s).cells@,old(s).log@,old(r).pc as int,old(r).code@,fuel as nat).is_some(),
+        trace(l,old(s).cells@,old(s).log@,old(s).next,old(r).pc as int,old(r).code@,fuel as nat).is_some(),
     ensures
         out.is_ok(),
         coherent(l,final(r),final(s)),
         final(r).code@ == old(r).code@,
-        trace(l,old(s).cells@,old(s).log@,old(r).pc as int,old(r).code@,fuel as nat)
-          == Some((final(s).cells@,final(s).log@,final(r).pc as int)),
+        trace(l,old(s).cells@,old(s).log@,old(s).next,old(r).pc as int,old(r).code@,fuel as nat)
+          == Some((final(s).cells@,final(s).log@,final(s).next,final(r).pc as int)),
 {
     let mut left = fuel;
-    let ghost expected = trace(l,s.cells@,s.log@,r.pc as int,r.code@,fuel as nat);
+    let ghost expected = trace(l,s.cells@,s.log@,s.next,r.pc as int,r.code@,fuel as nat);
     while left != 0
         invariant
             coherent(l,r,s), r.code@ == old(r).code@,
             expected.is_some(),
-            trace(l,s.cells@,s.log@,r.pc as int,r.code@,left as nat) == expected,
+            trace(l,s.cells@,s.log@,s.next,r.pc as int,r.code@,left as nat) == expected,
         decreases left,
     {
         step(l,r,s)?;

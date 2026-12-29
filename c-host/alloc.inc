@@ -44,6 +44,7 @@ static _Noreturn void client_oom(lua_State *L) {
     /* Avoid allocating another client buffer while reporting an error. */
     const char msg[] = "not enough memory";
     request(L, "push", 4, 0, msg, sizeof(msg)-1);
+    if (L->handler) longjmp(*L->handler, 4);
     lua_error(L);
     abort();
 }

@@ -83,10 +83,12 @@ The simulation admits 53 primary opcode tags under these conditions.
 
 The trace requires valid indices and in-bounds branch targets. Comparisons
 and tests consume a paired JMP or skip it, with both successors in bounds.
-Arithmetic and bit operations consume a following MMBIN, MMBINI or MMBINK
-word without invoking a metamethod. The model represents other values
-by opaque identities when only copying or testing truth. It models
-right-shift counts by wrapping subtraction from zero.
+Binary arithmetic and bit operations consume a following MMBIN, MMBINI
+or MMBINK word. For the admitted integer inputs, the runtime uses the
+primary operation and skips helper execution even with a numeric
+metatable. The proof assumes this dispatch decision. The model uses
+opaque identities for values it only copies or tests for truth.
+It models right-shift counts by wrapping subtraction from zero.
 
 LOADF stores the decoded signed immediate with a distinct float tag.
 The model does not verify conversion to IEEE 754 or numeric operations
@@ -104,7 +106,7 @@ the destination interval.
 
 The source checker compares the complete `branch_target`, `primitive_integer`,
 `integer_remaining`, `integer_next` and `shift` bodies. It also checks
-wire numbers, ten operand method bodies,
+wire numbers, twelve operand method bodies,
 the truth expression and eight dispatch arm groups in [bytevm.rs](../src/bytevm.rs)
 starting at Move, Loadi, Loadk, Loadkx, Loadfalse, Jmp, Test and Tforloop.
 These checks cover the selected text. The model supplies its own frame
@@ -119,14 +121,18 @@ hook, collection or suspended call agrees with Lua.
 [fallback.rs](fragments/fallback.rs) checks the operand plan for MMBIN,
 MMBINI and MMBINK separately from the primary opcode simulation. Given
 the frame at helper execution, it checks the event index, register,
-constant or signed-immediate selection, operand reversal and rejection of
-invalid events or out-of-bounds reads. It also checks restoration of the
-original signed operand when ADDI encodes subtraction or SHRI encodes
-left shift, assuming the pairing and negation conditions checked in
+constant or signed-immediate selection and rejection of invalid events
+or out-of-bounds reads. MMBIN always reads register A then register B,
+regardless of K. MMBINI and MMBINK reverse operands when K is set.
+The proof also checks restoration of the original signed operand when
+ADDI encodes subtraction or SHRI encodes left shift, assuming the
+pairing and negation conditions checked in
 [validate.rs](../src/validate.rs). The source checker compares the event
 list order and offset with [bytevm.rs](../src/bytevm.rs). The model
-stops at the operands to `prepare_binary`. It does not prove helper
-selection, hook execution, dynamic metamethod lookup or calls.
+stops at the operands to [`prepare_binary_fallback`](../src/meta.rs).
+After a hook changes operands, the helper retries metamethod lookup
+without reattempting primitive arithmetic. The proof does not cover
+helper selection, hook execution, dynamic metamethod lookup or calls.
 
 ## Fixed calls and returns
 
@@ -137,7 +143,11 @@ passes exactly B − 1 arguments and requests C − 1 results. Applying this
 model requires an already resolved callee with exactly B − 1 fixed
 parameters, an independent, preallocated frame and no pending close
 actions. The theorem checks slot bounds. It has no prototype metadata
-from which to infer arity.
+from which to infer arity. Its callee is nonvariadic. A fixed RETURN
+requires B greater than zero and C equal to zero, even for zero results.
+The validator instead requires C equal to the fixed parameter count
+plus one for hidden-argument functions, outside this theorem. RETURN0
+and RETURN1 do not use C.
 
 The executable model copies arguments, initializes the remaining locals
 to nil and executes the callee from PC zero. On return, each caller slot
@@ -195,12 +205,39 @@ The proof assumes a validated variadic frame, immutable hidden arguments
 whose count fits in a signed 64-bit integer, and consistent text tokens.
 It excludes float-key conversion, open result lists and packed tables.
 
+## Table constructors
+
+[constructor.rs](fragments/constructor.rs) extends the raw table model.
+NEWTABLE consumes EXTRAARG, writes the next table identity into A and
+advances the identity counter. At allocation, all table identities
+present in cells, constants, hidden arguments and the log must be below
+that counter. Induction over the log proves every lookup on the fresh
+table yields nil. Existing log entries are preserved. These identities
+are abstract and increase monotonically. The runtime allocator can
+reuse a free slot. Relating successive occupants of that slot to distinct
+model identities remains outside the proof.
+
+SETLIST requires a nonzero six-bit count, a table in A and sufficient
+source registers. The ten-bit low offset combines with EXTRAARG when
+K is set. The proof checks that a loop of writes at successive integer
+keys agrees with the reference log. A separate readback lemma checks
+every address. The destination interval reads A+1 onward, including nil
+for deleted entries. Other keys and other tables retain their values.
+The source checker compares `vb`, `vc` and the complete `list_key`
+helper with Rust.
+
+This model assumes valid extension words, successful reservations,
+representable sizes and no observable callbacks. It omits the allocator,
+hash and array sizing, capacity changes, failure paths, GC, weak tables
+and open SETLIST inputs.
+
 ## Mixed register and binding traces
 
-[interleave.rs](fragments/interleave.rs) composes three executable
+[interleave.rs](fragments/interleave.rs) composes four executable
 step functions in the same Verus unit. Any finite trace can interleave
-53 register tags, 11 binding tags and three hidden argument tags,
-provided each executed step meets its fragment's preconditions. A single program counter follows
+53 register tags, 11 binding tags, three hidden argument tags and two
+constructor tags, provided each executed step meets its fragment's
+preconditions. A single program counter follows
 the actual branch and skip decisions of the model. The register window
 must occupy distinct consecutive cells starting at zero. Upvalues can
 alias those cells or one another, including in the remaining cells.
@@ -217,7 +254,8 @@ observers of cell identity and aliases hidden in other closures.
 
 The proof checks that synchronizing the window preserves all cells
 outside it and restores agreement after each step. Execution yields
-exactly the cells, table write log and program counter specified by the
+exactly the cells, table write log, next table identity and program
+counter specified by the
 recursive transition on this common store. This is a simulation between
 models. The runtime does not copy the register window this way. The
 proof leaves the representation of shared runtime cells open. Fixed
@@ -225,24 +263,22 @@ calls and returns remain a separate theorem over the 53-tag fragment.
 
 ## Tags outside the mixed trace
 
-Of the 85 [wire tags](../src/opcode.rs), 67 can start a mixed-model
-step under the restrictions above. The remaining 18 include 14 primary
+Of the 85 [wire tags](../src/opcode.rs), 69 can start a mixed-model
+step under the restrictions above. The remaining 16 include 12 primary
 operations and four suffix words. The count describes the model. Only
 the selected runtime bodies and dispatch arms listed above are compared
 directly with [bytevm.rs](../src/bytevm.rs).
 
 | Wire numbers | Tags | Boundary |
 | --- | --- | --- |
-| 19 | NEWTABLE | Allocation of a fresh table and reservation of array and hash storage |
 | 26, 27, 38, 39 | POWK, DIVK, POW, DIV | Floating-point conversion, exponentiation and division |
 | 46–48 | MMBIN, MMBINI, MMBINK | Arithmetic suffixes consumed on success. Operand reconstruction is checked separately, dynamic dispatch remains open |
-| 53 | CONCAT | Right-to-left reduction, string allocation and resumable metamethod calls |
+| 53 | CONCAT | Byte-string reduction is checked separately. String allocation and resumable metamethod calls remain open |
 | 68, 70–72 | CALL, RETURN, RETURN0, RETURN1 | Separate fixed-call theorem over a restricted callee. Mixed traces have no call stack or open result lists |
 | 69 | TAILCALL | Frame replacement and native tail-call continuations |
 | 76 | TFORCALL | Iterator invocation and placement of its results before TFORLOOP |
-| 78 | SETLIST | Bulk table writes, including open lists and array growth |
 | 79 | CLOSURE | Capture addresses are checked separately. Function creation and registration remain open |
-| 84 | EXTRAARG | Suffix consumed by LOADKX. NEWTABLE and extended SETLIST are outside the trace |
+| 84 | EXTRAARG | Suffix consumed by LOADKX, NEWTABLE and extended SETLIST |
 
 ## Arithmetic and runtime models
 
@@ -614,3 +650,14 @@ cycles, non-table fallbacks, large scans and budgeted execution.
 `tests/unpack_proxy.rs` exercises those dispatch choices and reentrant
 callbacks. The seeded differential tests compare overlapping layers,
 false values and both extremes of the signed index range.
+
+## Byte-string concatenation
+
+[concat.rs](concat.rs) verifies the right-to-left register reduction for
+CONCAT on two or more byte strings. For any valid starting window the
+result in each destination slot equals the concatenation of the original
+suffix beginning there. Other slots are unchanged. The checker compares
+the runtime `concat_pair` body used to choose the operands, destination
+and continuation. The proof uses vectors for strings and assumes successful
+allocation. The actual reference-counted representation, conversion of
+numbers, hooks, collection, yielding and `__concat` are outside this model.

@@ -18,7 +18,7 @@ bash scripts/reference.sh
 ohm rustc --locked --profile c-host --lib --features c-host --crate-type staticlib -- -C link-dead-code=yes -C symbol-mangling-version=v0
 export LUNOX_ARCHIVE=target/c-host/liblunox.a
 bash scripts/build-host.sh
-cc -Itarget/reference/lua-5.5.1/src c-host/extra.c -Ltarget/c-host -llua -o target/example-host
+cc -fuse-ld=mold -Itarget/reference/lua-5.5.1/src c-host/extra.c -Ltarget/c-host -llua -o target/example-host
 LD_LIBRARY_PATH=target/c-host target/example-host
 ```
 
@@ -58,7 +58,8 @@ archive and Lunox with matching assertions and output.
 * [extra.c](../c-host/extra.c) checks library entry points, userdata and
   auxiliary APIs. Native function pointers can cross independent states.
   Calling one directly preserves the result count and topmost results.
-  Temporary slots below the results may differ.
+  Temporary slots below the results may differ. Separate invocations check
+  the process status and finalizer output for both forms of `os.exit`.
 * [threads.c](../c-host/threads.c) transfers values across stacks, yields
   from Lua and C, resumes nested calls and checks protected errors.
 
@@ -75,9 +76,13 @@ of child processes. UBSan instruments the C facade and consumers.
   affects the entire process. There is no isolation or operation timeout.
   Serialize access to a state. Use independent states for parallel work.
   Do not reuse an open state after fork.
-* Open libraries explicitly. OS and temporary file capabilities are
-  enabled for the adapter. Warning sinks must be non-reentrant. Yielding
-  from debug hooks and asynchronous hook installation are untested.
+* Open libraries explicitly. The OS library offers UTC calendar functions
+  and the adapter uses [virtual temporary files](virtual-files.md). Opening
+  the OS library exposes `os.exit`, which **terminates the embedding process**
+  even under `lua_pcall`. A truthy second argument requests state closure
+  first. The Rust embedding API handles exit requests separately.
+* Warning sinks must be non-reentrant. Yielding from debug hooks and
+  asynchronous hook installation are untested.
 * The custom Lua allocator covers C storage. Rust uses its own allocator
   and hash seed. The client owns userdata payloads and external strings.
   Handles and copied bytes cross the channel. Returned strings retain
@@ -87,9 +92,13 @@ of child processes. UBSan instruments the C facade and consumers.
   compaction. Ordinary string copies, dumps and thread handles can remain
   until close. The C allocator does not bound total process memory.
 * Respect stack preconditions and the one-million-slot ceiling. Unprotected
-  errors invoke the panic function and abort if it returns. Transport or
-  host allocation failure can abort the process. Protected calls handle
-  guest errors only.
+  errors invoke the panic function and abort if it returns. A protected
+  callback can return `LUA_ERRMEM` after the client allocator refuses
+  a request. Transport failure and process-wide exhaustion can still
+  abort the process. The adapter distinguishes the interned memory-error
+  message passed to `lua_error` from an external string with the same bytes.
+  See [formatting under allocation failure](porting.md#formatting-under-allocation-failure)
+  for the pinned behavior of `lua_pushvfstring`.
 * Symbol and binary compatibility do not establish identical diagnostics,
   GC counts, exact stack frames, allocation behavior or finalization time.
   Validate the application with the intended host. The synchronous calls
