@@ -5,17 +5,39 @@ impl Lua {
     /// Evaluate a script using the current Lua arg table after startup
     /// commands. Unlike argv, these values need not be byte strings.
     pub fn run_command_script(&mut self, data: &[u8], label: &[u8]) -> Result<Values> {
-        let Value::Table(id) = self.get(0, bytes("arg")) else {
-            return Err("'arg' is not a table".into());
+        let mark = self.roots.mark();
+        let args = self.command_args();
+        self.roots.restore(mark);
+        let args = match args {
+            Ok(values) => values,
+            Err(err) => {
+                let message = self.command_error(err);
+                self.collect_after_chunk(&[]);
+                return Err(message);
+            }
         };
-        let args = (1..=self.len(id))
-            .map(|n| self.get(id, Value::Int(n)))
-            .collect();
         if data.starts_with(b"\x1bLua") {
             self.run_bytecode_values(data, args)
         } else {
             self.run_source_values(data, args, label)
         }
+    }
+
+    fn command_args(&mut self) -> Result<Values> {
+        // Lua resolves the global and its length through metamethods,
+        // then reads each argument with raw integer indexing.
+        let Value::Table(id) = self.lookup(Value::Table(0), bytes("arg"))? else {
+            return Err("'arg' is not a table".into());
+        };
+        self.roots.value(&Value::Table(id));
+        let length = self.unary_op("#", Value::Table(id))?;
+        let n = crate::stdlib::integer(&length).map_err(|_| "object length is not an integer")?;
+        // The script and call bookkeeping also need space on Lua's stack.
+        const MAX_STACK: i64 = 1_000_000;
+        if !(0..=MAX_STACK - 3).contains(&n) {
+            return Err("stack overflow (too many arguments to script)".into());
+        }
+        Ok((1..=n).map(|i| self.get(id, Value::Int(i))).collect())
     }
 
     /// Resolve _PROMPT or _PROMPT2 each time, including __tostring.
@@ -111,5 +133,104 @@ impl Lua {
             }
         }
         format!("(error object is a {kind} value)")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn command_nil_errors_and_protected_calls() -> Result<()> {
+        let mut lua = Lua::new();
+        lua.enable_command_diagnostics();
+        assert_eq!(
+            lua.run(b"error(nil)").unwrap_err(),
+            "(error object is a nil value)"
+        );
+        assert_eq!(
+            lua.run(br#"error("<no error object>",0)"#).unwrap_err(),
+            "<no error object>"
+        );
+        lua.run(
+            br#"
+            local closed
+            local function fail()
+                local v <close> = setmetatable({}, {__close=function(_,e) closed=e end})
+                error(nil)
+            end
+            local function check()
+                local ok, msg = pcall(fail)
+                assert(not ok and msg == "<no error object>" and closed == msg)
+                ok, msg = xpcall(fail, type)
+                assert(not ok and msg == "nil" and closed == msg)
+                ok, msg = xpcall(fail, function() end)
+                assert(not ok and msg == "<no error object>" and closed == msg)
+                local outer, inner, value = xpcall(pcall, type, error, nil)
+                assert(outer and not inner and value == "<no error object>")
+            end
+            check()
+            assert(coroutine.resume(coroutine.create(check)))
+            local ok, msg = coroutine.resume(coroutine.create(fail))
+            assert(not ok and msg == "<no error object>")
+        "#,
+        )?;
+        Ok(())
+    }
+
+    #[test]
+    fn script_args_use_length_but_ignore_index_for_elements() -> Result<()> {
+        let mut lua = Lua::new();
+        lua.run(
+            br#"
+            arg = setmetatable({11, 22}, {
+                __len = function(t)
+                    arg = nil
+                    collectgarbage()
+                    t[2] = 33
+                    return "3"
+                end,
+                __index = function() return 44 end
+            })
+        "#,
+        )?;
+        assert_eq!(
+            lua.run_command_script(b"return ...", b"=args")?,
+            [Value::Int(11), Value::Int(33), Value::Nil]
+        );
+        lua.run(
+            br#"
+            setmetatable(_G, {__index=function(_, name)
+                if name == "arg" then
+                    return setmetatable({5, 6}, {__len=function() return 1 end})
+                end
+            end})
+        "#,
+        )?;
+        let proto = crate::codegen::compile_chunk(b"return ...", b"=args")?;
+        let chunk = crate::chunk::dump(&proto, true)?;
+        assert_eq!(lua.run_command_script(&chunk, b"=args")?, [Value::Int(5)]);
+        Ok(())
+    }
+
+    #[test]
+    fn invalid_lengths_reject_before_script_execution_and_recover() -> Result<()> {
+        let mut lua = Lua::new();
+        lua.run(b"arg=setmetatable({}, {__len=function() return size end})")?;
+        for value in ["1000000", "math.maxinteger", "-1", "1.5", "false"] {
+            lua.run(format!("size={value}").as_bytes())?;
+            let err = lua.run_command_script(b"ran=true", b"=args").unwrap_err();
+            assert!(err.contains(if matches!(value, "1.5" | "false") {
+                "object length is not an integer"
+            } else {
+                "too many arguments to script"
+            }));
+        }
+        lua.run(b"size=0")?;
+        assert_eq!(
+            lua.run_command_script(b"return ran, ...", b"=args")?,
+            [Value::Nil]
+        );
+        Ok(())
     }
 }

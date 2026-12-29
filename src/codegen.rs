@@ -469,6 +469,12 @@ impl Generator<'_> {
 
     fn assign(&mut self, targets: &[Expr], values: &[Expr]) -> Result<()> {
         let mut next = self.top;
+        if let ([Expr::Var(name)], [expr]) = (targets, values)
+            && let Some(dest) = self.local(name)
+            && self.local_math(expr, dest)?
+        {
+            return Ok(());
+        }
         let mut places = Vec::with_capacity(targets.len());
         for expr in targets {
             let place = self.place(expr, &mut next)?;
@@ -1096,6 +1102,9 @@ impl Generator<'_> {
                 self.emit("CONCAT", dest, parts.len(), 0)
             }
             Expr::Binary(op, left, right, span) => {
+                if self.local_math(expr, dest)? {
+                    return Ok(());
+                }
                 if let Some((line, _)) = span {
                     self.flush_lines();
                     self.line = *line;
@@ -1130,11 +1139,8 @@ impl Generator<'_> {
         }
     }
 
-    fn binary(&mut self, op: &str, reg: usize) -> Result<()> {
-        if op == ".." {
-            return self.emit("CONCAT", reg, 2, 0);
-        }
-        let (opcode, event) = match op {
+    fn arithmetic(op: &str) -> Option<(&'static str, usize)> {
+        Some(match op {
             "+" => ("ADD", 6),
             "-" => ("SUB", 7),
             "*" => ("MUL", 8),
@@ -1147,21 +1153,62 @@ impl Generator<'_> {
             "~" => ("BXOR", 15),
             "<<" => ("SHL", 16),
             ">>" => ("SHR", 17),
-            _ => {
-                let (name, left, right) = match op {
-                    "==" | "~=" => ("EQ", reg, reg + 1),
-                    "<" => ("LT", reg, reg + 1),
-                    "<=" => ("LE", reg, reg + 1),
-                    ">" => ("LT", reg + 1, reg),
-                    ">=" => ("LE", reg + 1, reg),
-                    _ => return Err("unknown binary operator".into()),
+            _ => return None,
+        })
+    }
+
+    // Read lexical registers directly when neither operand has observable
+    // evaluation. A single store may alias either operand. The slow path
+    // still receives the original operands and metamethod event.
+    fn local_math(&mut self, expr: &Expr, dest: usize) -> Result<bool> {
+        let Expr::Binary(op, left, right, None) = expr else {
+            return Ok(false);
+        };
+        let Some((opcode, event)) = Self::arithmetic(op) else {
+            return Ok(false);
+        };
+        let Expr::Var(x) = left.as_ref() else {
+            return Ok(false);
+        };
+        let Some(lhs) = self.local(x) else {
+            return Ok(false);
+        };
+        match right.as_ref() {
+            Expr::Var(y) => {
+                let Some(rhs) = self.local(y) else {
+                    return Ok(false);
                 };
-                self.emit_k(name, left, right, 0, op != "~=")?;
-                let yes = self.reserve_jump()?;
-                self.emit("LFALSESKIP", reg, 0, 0)?;
-                self.patch(yes)?;
-                return self.emit("LOADTRUE", reg, 0, 0);
+                self.emit(opcode, dest, lhs, rhs)?;
+                self.emit("MMBIN", lhs, rhs, event)?;
             }
+            Expr::Int(n) if *op == "+" && (-127..=128).contains(n) => {
+                let encoded = (n + 127) as usize;
+                self.emit("ADDI", dest, lhs, encoded)?;
+                self.emit("MMBINI", lhs, encoded, event)?;
+            }
+            _ => return Ok(false),
+        }
+        Ok(true)
+    }
+
+    fn binary(&mut self, op: &str, reg: usize) -> Result<()> {
+        if op == ".." {
+            return self.emit("CONCAT", reg, 2, 0);
+        }
+        let Some((opcode, event)) = Self::arithmetic(op) else {
+            let (name, left, right) = match op {
+                "==" | "~=" => ("EQ", reg, reg + 1),
+                "<" => ("LT", reg, reg + 1),
+                "<=" => ("LE", reg, reg + 1),
+                ">" => ("LT", reg + 1, reg),
+                ">=" => ("LE", reg + 1, reg),
+                _ => return Err("unknown binary operator".into()),
+            };
+            self.emit_k(name, left, right, 0, op != "~=")?;
+            let yes = self.reserve_jump()?;
+            self.emit("LFALSESKIP", reg, 0, 0)?;
+            self.patch(yes)?;
+            return self.emit("LOADTRUE", reg, 0, 0);
         };
         self.emit(opcode, reg, reg, reg + 1)?;
         self.emit("MMBIN", reg, reg + 1, event)

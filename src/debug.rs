@@ -39,7 +39,7 @@ pub(super) struct DebugState {
     positions: Vec<Position>,
     pub(super) locals: Vec<super::locals::Locals>,
     names: Vec<Option<(String, &'static str)>>,
-    pub(super) failed: Option<Vec<(i64, String)>>,
+    pub(super) failed: Option<Vec<Vec<u8>>>,
 }
 
 // Defer line-table decoding to inspection. Most calls never ask for it.
@@ -527,18 +527,8 @@ impl Lua {
                 self.transfer_hook("return", &mut v)?;
                 Ok(v)
             });
-        if result.is_err()
-            && let Some(trace) = &mut self.debug_state.failed
-        {
-            let line = self.debug_state.positions.last().map_or(-1, Position::line);
-            if line >= 0 {
-                let frame = match name.map(|(n, _)| n) {
-                    Some("close") => "in metamethod 'close'".to_owned(),
-                    Some(name) => format!("in function '{name}'"),
-                    None => "in function <?>".to_owned(),
-                };
-                trace.push((line, frame));
-            }
+        if result.is_err() && self.debug_state.failed.is_some() {
+            self.record_failed_call();
         }
         self.debug_state.pop();
         result

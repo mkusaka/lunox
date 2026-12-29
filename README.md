@@ -1,8 +1,9 @@
 # Lunox
 
-A work in progress toward a safe Rust implementation of Lua 5.5.1.
-The interpreter is experimental. Do not run untrusted scripts or rely on
-complete Lua compatibility, sandboxing, or formal verification yet.
+A safe Rust interpreter for trusted, portable Lua 5.5.1 programs.
+The [release guide](docs/release.md) describes the candidate profile,
+per-revision checks and limits. Use trusted source and bytecode only.
+The interpreter does not provide a sandbox.
 
 ## Local development
 
@@ -75,7 +76,7 @@ abstract models. Neither establishes correctness of the complete interpreter.
 The separate `lunoxc` binary emits Lua 5.5 bytecode for supported source
 constructs. The register VM accepts compatible binary chunks. See the
 [porting map](docs/porting.md) and [verification notes](verification/README.md)
-for limitations and open obligations. Neither path is production-ready.
+for limitations and open obligations. Qualify both paths on the deployment revision.
 
 For trusted scripts, the CLI option `--allow-files` enables unrestricted
 file reads through `loadfile`, `dofile` and the Lua module searcher.
@@ -95,10 +96,10 @@ Call `Lua::close` to run outstanding finalizers and retrieve trailing output.
 Dropping the VM does not run Lua callbacks.
 
 Use `-l alias=module` or `-l module` to require modules in command-line
-order. Warnings are silent until `-W` or `warn("@on")`. The CLI ignores
+order. Lua `warn` messages are silent until `-W` or `warn("@on")`. The CLI ignores
 Lua startup environment variables by default. With `--allow-env`, it
 reads LUA_INIT, LUA_PATH and LUA_CPATH, preferring the corresponding
-_5_5 variants. Only use this option with a trusted environment. A startup
+`_5_5` variants. Only use this option with a trusted environment. A startup
 file also requires `--allow-files`. The `-E` switch disables these variables
 regardless of option order. With
 `--allow-files`, the debug console can read host stdin. An embedding can

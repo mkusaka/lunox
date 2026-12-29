@@ -24,6 +24,7 @@ impl Lua {
         {
             let detail = match &self.pending_error {
                 Some(Value::Bytes(text)) => text.as_slice(),
+                Some(Value::Nil) => b"<no error object>",
                 Some(_) => b"error object is not a string",
                 None => error.as_bytes(),
             };

@@ -68,6 +68,24 @@ fn describe(message: String, env: &Env, expr: &Expr) -> String {
 }
 
 impl Lua {
+    // Lua passes the original object (even nil) into the message handler.
+    // Only the final error returned from protection substitutes a missing value.
+    pub(super) fn protected_error(value: Value) -> Value {
+        if value == Value::Nil {
+            super::bytes("<no error object>")
+        } else {
+            value
+        }
+    }
+
+    pub(super) fn take_protected_error(&mut self, message: &str) -> Value {
+        Self::protected_error(
+            self.pending_error
+                .take()
+                .unwrap_or_else(|| super::bytes(message)),
+        )
+    }
+
     // Errors in a message handler invoke the same handler again. Model
     // Lua's 200 native frames and final overflow report iteratively.
     pub(super) fn apply_handler(&mut self, handler: Value, message: &str) -> Value {
@@ -89,7 +107,7 @@ impl Lua {
             }
             match self.call(handler.clone(), vec![error]) {
                 Ok(results) => {
-                    result = super::at(&results, 0);
+                    result = Self::protected_error(super::at(&results, 0));
                     break;
                 }
                 Err(msg) => {

@@ -141,6 +141,24 @@ impl Lua {
             Ok(Stop::Yield(_)) => Err("attempt to yield across a non-yieldable boundary".into()),
             Err(message) => Err(message),
         };
+        // The first heap activation already occupies the caller's debug
+        // slot. Retain the other Lua positions for the outer xpcall handler.
+        if self.debug_state.failed.is_some() {
+            for pair in stack.windows(2).rev() {
+                if let [parent, Activation::Lua(frame)] = pair {
+                    let caller = match parent {
+                        Activation::Lua(parent) => parent.last_instruction(),
+                        _ => None,
+                    };
+                    self.debug_state.record_failed_frame(frame, caller);
+                }
+            }
+            if let Some(Activation::Lua(first)) = stack.first()
+                && let Some((f, pc)) = first.last_instruction()
+            {
+                self.debug_state.byte_line(f, pc);
+            }
+        }
         stack
             .into_iter()
             .rev()
@@ -296,7 +314,26 @@ impl Lua {
                         }
                         stack.push(Activation::Lua(Box::new(frame)));
                     } else {
+                        // load catches its reader's errors before they reach
+                        // the resumable dispatcher. Expose the nearest protected
+                        // frame only for the duration of a reader call.
+                        let reader = matches!(target, Value::Native("load"))
+                            && matches!(args.first(), Some(Value::Function(_) | Value::Native(_)));
+                        let saved = if reader {
+                            stack.iter().rev().find_map(|activation| {
+                                let Activation::Protected(handler) = activation else {
+                                    return None;
+                                };
+                                let active = handler.clone().map(|f| self.active_handler(f));
+                                Some(std::mem::replace(&mut self.close_handler, active))
+                            })
+                        } else {
+                            None
+                        };
                         let result = self.call_named(target.clone(), args, name.take());
+                        if let Some(previous) = saved {
+                            self.close_handler = previous;
+                        }
                         if result.is_err() && self.threads.yield_depth == Some(self.depth + 1) {
                             // Unhandled coroutine errors retain the failing native
                             // frame until coroutine.close releases the stack.
@@ -410,7 +447,7 @@ impl Lua {
                         self.pending_error = None;
                         continue;
                     };
-                    let error = self.pending_error.take().unwrap_or_else(|| bytes(&message));
+                    let error = self.take_protected_error(&message);
                     self.roots.value(&error);
                     stack.push(Activation::Closing(error.clone(), message));
                     action = ByteExit::TailCall(method, vec![value, error]);
@@ -423,7 +460,7 @@ impl Lua {
                         .ok_or("missing coroutine error")?;
                 }
             }
-            let error = self.pending_error.take().unwrap_or_else(|| bytes(&message));
+            let error = self.take_protected_error(&message);
             // The protected region has ended, but pcall's return hook is
             // still observable. An error there belongs to the outer caller.
             stack[index] = Activation::Forward;
@@ -474,7 +511,7 @@ impl Lua {
             Ok(Stop::Yield(values)) => (State::Suspended(stack), Ok(values)),
             Ok(Stop::Return(values)) => (State::Dead, Ok(values)),
             Err(msg) => {
-                let error = self.pending_error.take().unwrap_or_else(|| bytes(&msg));
+                let error = self.take_protected_error(&msg);
                 (State::Failed(stack, error.clone()), Err(error))
             }
         };
@@ -539,9 +576,7 @@ impl Lua {
         self.roots.restore(mark);
         self.threads.switch(caller, &mut self.debug_state);
         self.threads.states.insert(id, State::Dead);
-        Ok(outcome
-            .err()
-            .map(|msg| self.pending_error.take().unwrap_or_else(|| bytes(&msg))))
+        Ok(outcome.err().map(|msg| self.take_protected_error(&msg)))
     }
 
     pub(super) fn resume_wrapped(&mut self, id: usize, args: Values) -> Result<Values> {

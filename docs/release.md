@@ -5,6 +5,32 @@ Lua 5.5.1 programs. Native extensions require a separate implementation
 decision. This project does not provide a drop-in C ABI. See
 [the source map](porting.md) for the language and library work in M1–M6.
 
+## Candidate profile
+
+Use trusted programs in a single-threaded VM. Validate the host with
+representative inputs before rollout. The reference comparison uses
+little-endian Lua 5.5.1 with 64-bit integers and binary64 floats on Linux.
+macOS and Windows CI check Rust behavior. They do not repeat the Linux
+reference, process-limit or performance runs.
+
+- Use the default capability policy unless scripts require specific host
+  resources. Review [file access](virtual-files.md), startup variables
+  and [embedding limits](embedding.md) before enabling them.
+- Require both portable suites, the differential corpus and Rust integration
+  checks. Record the separate `--complete` audit with each review. Its
+  [exclusions and substitute tests](porting.md#complementary-rust-checks)
+  cannot support a claim of full native Lua equivalence.
+- Check diagnostic wording, stack depth, debug events, time, locale, GC
+  pauses and memory headroom against the application. Retain the last
+  working binary and source programs. Roll back together if outputs,
+  resource use or callback behavior regress. Recompile cached chunks
+  when changing the interpreter or target architecture.
+- Review raw measurements against deployment requirements. The report
+  checks job outcomes and evidence presence only. It enforces no latency,
+  memory, coverage or throughput threshold. Mutation testing targets
+  `src/ops.rs` and `src/opcode.rs`. See the
+  [proof scopes](../verification/README.md) for model assumptions.
+
 ## Running the checks
 
 Use Ohm for local builds and tests. CI uses upstream Cargo with the
@@ -32,6 +58,8 @@ Check the SHA of [Extended checks](../.github/workflows/verification.yml)
 and dispatch it manually on the candidate revision if needed.
 Changes under `src/` trigger it on push. The workflow uses the benchmark
 default of 11 samples. The manual command above uses 21 for a longer run.
+Use `python3 scripts/bench.py --samples 21 --registers` to compare
+execution through dump and reload, including compilation and startup.
 
 ## Interpreting the results
 
@@ -75,8 +103,9 @@ describe a single hosted run and are not release thresholds.
 ## Assemble a candidate report
 
 Download the job lists from the two completed runs on the candidate
-revision. Keep the original JSON files for independent review. Only
-job identifiers and links enter the generated report.
+revision. Keep the original JSON files for independent review. The report
+retains public job URLs and copies manual evidence text verbatim.
+Use public-safe references and descriptions in the review.
 
 ```sh
 gh api "repos/mkusaka/lunox/actions/runs/$CI_RUN/jobs" >ci.json

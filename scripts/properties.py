@@ -48,33 +48,70 @@ assert(b==s and pos==#t+1)
 print(#s,string.byte(b,1,-1))"""
 
 
+def generate_hex(rng, index):
+    # Include exact ties, tails on either side, and very long significands.
+    # Exercise both the source lexer and tonumber without decimal formatting.
+    if index % 5 == 0:
+        heads = ("1.00000000000008", "1.00000000000018", "1.fffffffffffff8",
+                 "1.00000000000000", "1.fffffffffffff7")
+        tails = ("", "1", "000000000000000000000001", "7fff", "f")
+        powers = (-2147483649, -1076, -1075, -1074, -1023, -1022, 0, 53, 63,
+                  1023, 1024, 2147483648, 9999999999999999999999)
+        n = index // 5
+        mantissa = heads[n % len(heads)] + tails[n // len(heads) % len(tails)]
+        exponent = powers[n // (len(heads) * len(tails)) % len(powers)]
+    else:
+        digits = ''.join(rng.choice("0123456789abcdef") for _ in range(rng.randint(1, 109)))
+        pos = rng.randrange(len(digits) + 1)
+        mantissa = digits[:pos] + '.' + digits[pos:]
+        # Offset the point position so most cases lie near rounding boundaries.
+        power = rng.choice([-1075, -1074, -1023, -1022, 0, 52, 53, 62, 63, 1023,
+                            1024, rng.randint(-1100, 1100)])
+        exponent = power - 4 * pos + rng.randint(-3, 5)
+    literal = f"0x{mantissa}p{exponent:+d}"
+    return f'io.write(string.pack(">dd", {literal}, tonumber("{literal}")))'
+
+
+def check_family(cwd, tools, family, cases, size):
+    for offset in range(0, len(cases), size):
+        batch = cases[offset:offset + size]
+        source = '\n'.join('do\n' + case + '\nend' for case in batch).encode()
+        try:
+            compare(cwd, tools, source)
+        except ValueError as error:
+            for i, case in enumerate(batch):
+                try:
+                    compare(cwd, tools, case.encode())
+                except ValueError as detail:
+                    raise SystemExit(
+                        f'{family} seed={tools.seed} index={offset+i}: {detail}\n{case}'
+                    ) from None
+            raise SystemExit(
+                f'{family} seed={tools.seed} offset={offset}: batch mismatch: {error}'
+            ) from None
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--seed', type=int, default=551)
     parser.add_argument('--count', type=int, default=500)
+    parser.add_argument('--hex-count', type=int, default=2500)
     parser.add_argument('--bin-dir', type=Path, default=ROOT / 'target/release')
     tools = parser.parse_args()
-    if tools.count < 1:
-        parser.error('count must be positive')
+    if tools.count < 1 or tools.hex_count < 1:
+        parser.error('counts must be positive')
     tools.lua = ROOT / 'target/reference/lua-5.5.1/src/lua'
     tools.lunox = tools.bin_dir.resolve() / 'lunox'
     tools.lunoxc = tools.bin_dir.resolve() / 'lunoxc'
     rng = random.Random(tools.seed)
     cases = [generate(rng, i) for i in range(tools.count)]
+    # Independent streams preserve both families when either count changes.
+    hex_rng = random.Random(tools.seed)
+    hex_cases = [generate_hex(hex_rng, i) for i in range(tools.hex_count)]
     with tempfile.TemporaryDirectory() as cwd:
-        for offset in range(0, len(cases), 25):
-            batch = cases[offset:offset+25]
-            source = '\n'.join('do\n' + case + '\nend' for case in batch).encode()
-            try:
-                compare(cwd, tools, source)
-            except ValueError as error:
-                for i, case in enumerate(batch):
-                    try:
-                        compare(cwd, tools, case.encode())
-                    except ValueError as detail:
-                        raise SystemExit(f'seed={tools.seed} index={offset+i}: {detail}\n{case}') from None
-                raise SystemExit(f'seed={tools.seed} offset={offset}: batch mismatch: {error}') from None
-    print(f'Passed {tools.count} generated cases, seed={tools.seed}')
+        check_family(cwd, tools, 'general', cases, 25)
+        check_family(cwd, tools, 'hex', hex_cases, 100)
+    print(f'Passed {tools.count} general and {tools.hex_count} hex cases, seed={tools.seed}')
 
 
 if __name__ == '__main__':

@@ -1,8 +1,8 @@
 """Join downloaded GitHub job records with a revision-specific human review.
 
 Read only local files. The result is an index of evidence, not a signature or
-a substitute for inspecting the jobs, code and assumptions. No test output,
-runner metadata or local filenames are copied into the report.
+a substitute for inspecting the jobs, code and assumptions. Manual evidence
+strings are copied into the report, so only include public-safe text.
 """
 import argparse
 import json
@@ -19,7 +19,7 @@ MANUAL = {"language", "stdlib", "official-suite", "resource-limits",
           "assumptions-reviewed", "documentation", "licenses", "upstream-policy"}
 
 
-def records(sha, payload, workflow, names):
+def records(sha, payload, workflow, names, seen_jobs):
     if not isinstance(payload, dict) or not isinstance(payload.get("jobs"), list):
         raise ValueError("missing jobs")
     jobs = payload["jobs"]
@@ -42,17 +42,25 @@ def records(sha, payload, workflow, names):
         url = f"https://github.com/mkusaka/lunox/actions/runs/{run}/job/{job_id}"
         if job.get("html_url") != url:
             raise ValueError("wrong repository or job URL")
+        if job_id in seen_jobs:
+            raise ValueError("duplicate job ID")
+        seen_jobs.add(job_id)
         attempts.add((run, attempt))
         result[name] = (job.get("status") == "completed" and job.get("conclusion") == "success", url)
     if len(attempts) != 1:
         raise ValueError("mixed workflow attempts")
-    return result
+    return attempts.pop()[0], result
 
 
 def assemble(sha, ci, extended, review):
     if not isinstance(sha, str) or not re.fullmatch("[0-9a-f]{40}", sha):
         raise ValueError("expected a full commit SHA")
-    jobs = records(sha, ci, "CI", CI) | records(sha, extended, "Extended checks", EXTENDED)
+    seen_jobs = set()
+    ci_run, jobs = records(sha, ci, "CI", CI, seen_jobs)
+    extended_run, extra = records(sha, extended, "Extended checks", EXTENDED, seen_jobs)
+    if ci_run == extended_run:
+        raise ValueError("duplicate workflow run ID")
+    jobs.update(extra)
     if not isinstance(review, dict) or review.get("revision") != sha:
         raise ValueError("review revision mismatch")
     decisions = review.get("checks")

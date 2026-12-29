@@ -90,6 +90,10 @@ pub(super) struct Frame {
 }
 
 impl Frame {
+    pub(super) fn last_instruction(&self) -> Option<(Rc<ByteFn>, usize)> {
+        Some((self.function.clone(), self.pc.checked_sub(1)?))
+    }
+
     pub(super) fn new(function: Rc<ByteFn>, args: Values) -> Result<Self> {
         let fixed = usize::from(function.proto.num_params);
         let size = usize::from(function.proto.max_stack);

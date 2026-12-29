@@ -79,3 +79,19 @@ fn leaf_calls_observe_adjustment_errors_hooks_and_metamethods() -> Result<(), St
     assert_eq!(Lua::new().run(source)?, [Value::Int(42), Value::Int(-3)]);
     Ok(())
 }
+
+#[test]
+fn lowering_keeps_original_registers_for_metamethod_fallback() -> Result<(), String> {
+    use lunox::{codegen, opcode::Instruction, validate};
+    let proto = codegen::compile_chunk(b"local a,b=1,2; b=a+b; a=a+128; return a,b", b"=local")?;
+    validate::validate(&proto)?;
+    let instructions: Vec<_> = proto.code.iter().copied().map(Instruction).collect();
+    let paired = |name| instructions.windows(2).find(|w| w[0].name() == Ok(name));
+    let sum = paired("ADD").ok_or("missing register addition")?;
+    assert_eq!((sum[0].a(), sum[0].b(), sum[0].c()), (1, 0, 1));
+    assert_eq!(sum[1], Instruction::abc("MMBIN", 0, 1, 6, false)?);
+    let imm = paired("ADDI").ok_or("missing immediate addition")?;
+    assert_eq!((imm[0].a(), imm[0].b(), imm[0].sc()), (0, 0, 128));
+    assert_eq!(imm[1], Instruction::abc("MMBINI", 0, 255, 6, false)?);
+    Ok(())
+}

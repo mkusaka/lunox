@@ -88,8 +88,11 @@ the output with `Lua::take_output()` makes space for later writes.
 * Named handles have independent snapshots. Concurrent writes, renames and
   removes do not provide host file descriptor semantics. Read-only handles can
   refresh the snapshot on seek or on another read at the end of a file.
-  Buffering is opt-in for named files. Garbage collection alone does not
-  flush pending changes.
+  Explicit `io.open` handles start unbuffered. For an uncapped virtual
+  workspace, `io.output(path)` batches writes in an 8 KiB buffer.
+  File finalization attempts to flush pending changes. Use explicit
+  flush or close to observe errors. Collecting a write pipe never submits
+  a pending command to the host.
 * Embedded VMs capture both standard streams in the output buffer unless
   `Lua::set_stderr` supplies a separate writer. The CLI uses process stderr
   for `io.stderr` and warnings. An external writer has its own resource limits.

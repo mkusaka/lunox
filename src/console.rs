@@ -53,7 +53,7 @@ impl Lua {
                 f => self
                     .call(f, vec![])
                     .err()
-                    .map(|e| self.pending_error.take().unwrap_or_else(|| bytes(&e))),
+                    .map(|e| self.take_protected_error(&e)),
             };
             self.roots.restore(mark);
             if let Some(error) = message {

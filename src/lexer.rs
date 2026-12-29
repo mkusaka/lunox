@@ -360,51 +360,85 @@ impl Scanner<'_> {
     }
 }
 
+fn binary_exponent(text: &str) -> Option<i64> {
+    let digits = text.strip_prefix(['-', '+']).unwrap_or(text);
+    if digits.is_empty() {
+        return None;
+    }
+    // An exponent can exceed the host integer range and still describe
+    // a valid literal. Continue validating digits after saturation.
+    let mut n = 0_i64;
+    for b in digits.bytes() {
+        if !b.is_ascii_digit() {
+            return None;
+        }
+        n = n.saturating_mul(10).saturating_add(i64::from(b - b'0'));
+    }
+    Some(if text.starts_with('-') { -n } else { n })
+}
+
 fn hex_number(raw: &str) -> Option<Token> {
-    let (mantissa, exponent) = match raw.split_once(['p', 'P']) {
-        Some((m, e)) => (m, Some(e.parse::<i32>().ok()?)),
-        None => (raw, None),
+    if raw.is_empty() {
+        return None;
+    }
+    if !raw.contains(['.', 'p', 'P']) {
+        let n = raw.bytes().try_fold(0_i64, |n, b| {
+            Some(n.wrapping_mul(16).wrapping_add(i64::from(digit(b)?)))
+        })?;
+        return Some(Token::Int(n));
+    }
+    let (mantissa, mut scale) = match raw.split_once(['p', 'P']) {
+        Some((m, e)) => (m, binary_exponent(e)?),
+        None => (raw, 0),
     };
-    let mut int = 0_i64;
-    let mut float = 0.0;
-    let mut scale = exponent.unwrap_or(0);
     let mut point = false;
     let mut seen = false;
-    let mut significant = 0;
+    let mut significand = 0_u64;
+    let mut sticky = false;
     for byte in mantissa.bytes() {
         if byte == b'.' && !point {
             point = true;
             continue;
         }
-        let n = digit(byte)?;
+        let n = u64::from(digit(byte)?);
         seen = true;
-        int = int.wrapping_mul(16).wrapping_add(i64::from(n));
         if point {
             scale = scale.saturating_sub(4);
         }
-        if significant < 16 {
-            float = float * 16.0 + f64::from(n);
-            if n != 0 || significant != 0 {
-                significant += 1;
-            }
+        // Keep the first 61..64 significant bits. The discarded tail
+        // distinguishes an exact halfway case from a value just above it.
+        if significand >> 60 == 0 {
+            significand = (significand << 4) | n;
         } else {
+            sticky |= n != 0;
             scale = scale.saturating_add(4);
         }
     }
-    if !seen {
-        return None;
+    seen.then(|| Token::Float(hex_float(significand, scale, sticky)))
+}
+
+// Round exactly once, including when the result is subnormal. Adding the
+// retained leading bit to the exponent field handles a carry into the next
+// binade, the smallest normal value, or infinity.
+fn hex_float(significand: u64, scale: i64, sticky: bool) -> f64 {
+    if significand == 0 {
+        return 0.0;
     }
-    if !point && exponent.is_none() {
-        return Some(Token::Int(int));
+    let zeros = significand.leading_zeros();
+    let bits = significand << zeros;
+    let exponent = scale.saturating_add(i64::from(63 - zeros));
+    if exponent < -1075 {
+        return 0.0;
     }
-    if float == 0.0 {
-        return Some(Token::Float(0.0));
+    if exponent > 1023 {
+        return f64::INFINITY;
     }
-    if scale < -1022 {
-        float *= 2.0_f64.powi(-1022);
-        scale += 1022;
-    }
-    Some(Token::Float(float * 2.0_f64.powi(scale.clamp(-1022, 1024))))
+    let discard = 11 + (-1022 - exponent).max(0) as u32;
+    let keep = bits.checked_shr(discard).unwrap_or(0);
+    let half = 1_u64 << (discard - 1);
+    let round_up = bits & half != 0 && (sticky || bits & (half - 1) != 0 || keep & 1 != 0);
+    let biased = (exponent + 1022).max(0) as u64;
+    f64::from_bits((biased << 52) + keep + u64::from(round_up))
 }
 
 #[cfg(test)]
@@ -445,6 +479,33 @@ mod tests {
             lex(b"0xffffffffffffffff .5 1e-2 0x1.8p+2"),
             Ok(vec![Int(-1), Float(0.5), Float(0.01), Float(6.0), Eof])
         );
+    }
+
+    #[test]
+    fn hex_float_rounding_and_exponent_boundaries() {
+        for (literal, expected) in [
+            ("0x1.00000000000008p0", 1.0),
+            ("0x1.0000000000000800001p0", 1.0 + f64::EPSILON),
+            ("0x1.00000000000018p0", 1.0 + 2.0 * f64::EPSILON),
+            ("0x1p-1075", 0.0),
+            ("0x1.0000000000000001p-1075", f64::from_bits(1)),
+            ("0x3p-1075", f64::from_bits(2)),
+            ("0x0.fffffffffffff8p-1022", f64::MIN_POSITIVE),
+            ("0x1.fffffffffffff7ffp1023", f64::MAX),
+            ("0x1.fffffffffffff8p1023", f64::INFINITY),
+            ("0x1p+999999999999999999999999", f64::INFINITY),
+            ("0x1p-999999999999999999999999", 0.0),
+            ("0x0p2147483648", 0.0),
+        ] {
+            assert_eq!(
+                lex(literal.as_bytes()),
+                Ok(vec![Float(expected), Eof]),
+                "{literal}"
+            );
+        }
+        for literal in ["0x.p0", "0x1p+", "0x1p-2f", "0x1p999999999999999999999999x"] {
+            assert!(lex(literal.as_bytes()).is_err(), "{literal}");
+        }
     }
 
     #[test]

@@ -11,7 +11,7 @@ class Report(unittest.TestCase):
             rows = [dict(name=name, head_sha=self.sha, head_branch="main", workflow_name=workflow,
                          id=i, run_id=run, run_attempt=1, status="completed", conclusion="success",
                          html_url=f"https://github.com/mkusaka/lunox/actions/runs/{run}/job/{i}")
-                    for i, name in enumerate(sorted(names), 1)]
+                    for i, name in enumerate(sorted(names), run * 100)]
             return {"total_count": len(rows), "jobs": rows}
 
         self.ci = jobs(q.CI, "CI", 101)
@@ -37,6 +37,24 @@ class Report(unittest.TestCase):
             self.review["checks"][key] = decision
         self.review["checks"]["proofs"] = {"passed": True, "evidence": "override"}
         self.assertRaises(ValueError, self.failures)
+
+    def test_duplicate_job_coordinates(self):
+        # Different labels cannot point to the same evidence, even when
+        # each individual URL matches the supplied job and run numbers.
+        for source in (self.ext, self.ci):
+            job = self.ext["jobs"][1]
+            job["id"] = source["jobs"][0]["id"]
+            job["html_url"] = job["html_url"].rsplit("/", 1)[0] + f"/{job['id']}"
+            with self.assertRaisesRegex(ValueError, "duplicate job ID"):
+                self.failures()
+
+    def test_distinct_runs_required(self):
+        run = self.ci["jobs"][0]["run_id"]
+        for job in self.ext["jobs"]:
+            job["run_id"] = run
+            job["html_url"] = f"https://github.com/mkusaka/lunox/actions/runs/{run}/job/{job['id']}"
+        with self.assertRaisesRegex(ValueError, "duplicate workflow run ID"):
+            self.failures()
 
     def test_mixed_or_incomplete(self):
         for key, value in [("head_branch", "other"), ("run_attempt", 2), ("head_sha", "a"*40),

@@ -81,6 +81,12 @@ CASES = [
     Case("incomplete-bom", ("-",), b"\xef\xbb", status=1, diagnostic=b"near '<\\239>'"),
     Case("syntax-error", ("-e", "print(+1)"), status=1, diagnostic=b"near '+'"),
     Case("table-error", ("-e", "error{}"), status=1, diagnostic=b"error object is a table value"),
+    Case("nil-error", ("-e", "error(nil)"), status=1, diagnostic=b"(error object is a nil value)"),
+    Case("nil-protected", ("-e", "print(pcall(error,nil));print(xpcall(error,type,nil));"
+                           "print(xpcall(error,function() end,nil))")),
+    Case("nil-debug", ("-e", "debug.debug()"), b"error(nil)\ncont\n", files=True),
+    Case("nil-gc", ("-W", "-e", "do local x=setmetatable({}, {__gc=function() error(nil) end}) "
+                    "end;collectgarbage()")),
     Case("file-error", ("fail.lua",), status=1, diagnostic=b"fail.lua:1: file failure"),
     Case("eval-error", ("-e", "error('stop')", "-eprint(1)"), status=1,
          diagnostic=b"(command line):1: stop"),

@@ -197,6 +197,16 @@ fn integer(value: Value) -> Result<i64> {
     }
 }
 
+// The innermost ordinary xpcall owns its handler until every protected
+// scope has closed. Resumable frames use their own activation stack.
+struct CloseHandler {
+    function: Value,
+    thread: usize,
+    depth: usize,
+    finalizing: bool,
+    transformed: bool,
+}
+
 pub struct Lua {
     modules: [usize; 3],
     registry: usize,
@@ -234,6 +244,7 @@ pub struct Lua {
     roots: gc::Roots,
     finalizers: gc::Finalizers,
     pending_error: Option<Value>,
+    close_handler: Option<CloseHandler>,
     command_diagnostics: bool,
 }
 
@@ -283,6 +294,7 @@ impl Lua {
             roots: Default::default(),
             finalizers: Default::default(),
             pending_error: None,
+            close_handler: None,
             command_diagnostics: false,
         };
         lua.init();
@@ -1245,10 +1257,45 @@ impl Lua {
         self.unwind(closers, outcome)
     }
 
+    fn active_handler(&self, function: Value) -> CloseHandler {
+        CloseHandler {
+            function,
+            thread: self.threads.current,
+            depth: self.native_depth,
+            finalizing: self.finalizing(),
+            transformed: false,
+        }
+    }
+
+    fn prepare_close_error(&mut self, message: &str) -> bool {
+        let finalizing = self.finalizing();
+        let Some(handler) = &mut self.close_handler else {
+            return false;
+        };
+        if handler.thread != self.threads.current
+            || handler.depth != self.native_depth
+            || handler.finalizing != finalizing
+            || self.exit_request.is_some()
+            || self.threads.closing_self()
+        {
+            return false;
+        }
+        // A successful closer keeps the transformed value. A failed closer
+        // starts a new error and may itself have scopes to unwind.
+        if !std::mem::take(&mut handler.transformed) {
+            let function = handler.function.clone();
+            self.pending_error = Some(self.apply_handler(function, message));
+        }
+        true
+    }
+
     fn unwind<T>(&mut self, closers: Values, mut outcome: Result<T>) -> Result<T> {
         let mark = self.roots.mark();
         self.roots.values(&closers);
         for value in closers.into_iter().rev() {
+            let transformed = outcome
+                .as_ref()
+                .is_err_and(|message| self.prepare_close_error(message));
             // A close method may itself run pcall. Keep the original error
             // out of the VM's pending slot until this invocation finishes.
             let pending = self.pending_error.take();
@@ -1256,7 +1303,9 @@ impl Lua {
                 Some(method) => {
                     let mut args = vec![value];
                     if let Err(msg) = &outcome {
-                        args.push(pending.clone().unwrap_or_else(|| bytes(msg)));
+                        args.push(Self::protected_error(
+                            pending.clone().unwrap_or_else(|| bytes(msg)),
+                        ));
                     }
                     let suspended = if outcome.is_err() {
                         self.debug_state.suspend_failed()
@@ -1272,7 +1321,12 @@ impl Lua {
                 None => Err("attempt to call a nil value (metamethod 'close')".into()),
             };
             match result {
-                Ok(_) => self.pending_error = pending,
+                Ok(_) => {
+                    self.pending_error = pending;
+                    if transformed && let Some(handler) = &mut self.close_handler {
+                        handler.transformed = true;
+                    }
+                }
                 Err(msg) => outcome = Err(msg),
             }
         }
@@ -1599,14 +1653,27 @@ impl Lua {
     }
 
     fn raise(&mut self, value: Value) -> Result<Values> {
-        let value = if value == Value::Nil {
-            bytes("<no error object>")
+        let message = if value == Value::Nil {
+            "<no error object>".to_owned()
         } else {
-            value
+            String::from_utf8_lossy(&render(&value)).into_owned()
         };
-        let message = String::from_utf8_lossy(&render(&value)).into_owned();
         self.pending_error = Some(value);
         Err(message)
+    }
+
+    // lua_load catches reader errors after the enclosing message handler
+    // has run. Discard the caught frames before a later failure in that scope.
+    fn reader_error(&mut self, message: String, trace_len: usize) -> Result<Values> {
+        if self.threads.closing_self() || self.exit_request.is_some() {
+            return Err(message);
+        }
+        self.prepare_close_error(&message);
+        let error = self.take_protected_error(&message);
+        if let Some(trace) = &mut self.debug_state.failed {
+            trace.truncate(trace_len);
+        }
+        Ok(vec![Value::Nil, error])
     }
 
     fn load_value(&mut self, args: &[Value]) -> Result<Values> {
@@ -1618,14 +1685,12 @@ impl Lua {
                 &buffer
             }
             Some(reader @ (Value::Function(_) | Value::Native(_))) => {
+                let trace_len = self.debug_state.failed.as_ref().map_or(0, Vec::len);
                 loop {
                     self.tick()?;
                     let values = match self.call(reader.clone(), Vec::new()) {
                         Ok(values) => values,
-                        Err(message) => {
-                            self.pending_error = None;
-                            return Ok(vec![Value::Nil, bytes(&message)]);
-                        }
+                        Err(message) => return self.reader_error(message, trace_len),
                     };
                     let number;
                     let next = match values.first() {
@@ -1637,10 +1702,10 @@ impl Lua {
                             number.as_slice()
                         }
                         _ => {
-                            return Ok(vec![
-                                Value::Nil,
-                                bytes("reader function must return a string"),
-                            ]);
+                            return self.reader_error(
+                                "reader function must return a string".into(),
+                                trace_len,
+                            );
                         }
                     };
                     if !self.input_fits(buffer.len().saturating_add(next.len())) {
@@ -1835,7 +1900,11 @@ impl Lua {
                 let previous_trace = self.debug_state.failed.take();
                 self.debug_state.failed = handler.as_ref().map(|_| Vec::new());
                 self.native_depth += 1;
+                let active = handler.map(|function| self.active_handler(function));
+                // An inner pcall must mask an outer xpcall as well.
+                let previous = std::mem::replace(&mut self.close_handler, active);
                 let outcome = self.call(first, arguments.collect());
+                let handler = std::mem::replace(&mut self.close_handler, previous);
                 self.native_depth -= 1;
                 let mut out = match outcome {
                     Err(msg) if self.threads.closing_self() || self.exit_request.is_some() => {
@@ -1843,10 +1912,10 @@ impl Lua {
                         return Err(msg);
                     }
                     Err(msg) => {
-                        let handled = if let Some(f) = handler {
-                            self.apply_handler(f, &msg)
+                        let handled = if let Some(h) = handler.filter(|h| !h.transformed) {
+                            self.apply_handler(h.function, &msg)
                         } else {
-                            self.pending_error.take().unwrap_or_else(|| bytes(&msg))
+                            self.take_protected_error(&msg)
                         };
                         self.debug_state.failed = previous_trace;
                         return Ok(vec![Value::Bool(false), handled]);
@@ -2084,4 +2153,13 @@ mod tests {
         );
         Ok(())
     }
+}
+
+#[test]
+fn load_preserves_reader_errors() -> Result<()> {
+    let source = include_bytes!("../tests/lua/load-errors.lua");
+    Lua::new().run(source)?;
+    let proto = crate::codegen::compile_chunk(source, b"=load-errors")?;
+    Lua::new().run_bytecode(&crate::chunk::dump(&proto, false)?)?;
+    Ok(())
 }

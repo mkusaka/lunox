@@ -1,6 +1,6 @@
 # Lua 5.5.1 port status
 
-Lunox is experimental. Use trusted inputs only. This map tracks responsibilities
+Use trusted inputs only. This map tracks responsibilities
 in the [upstream sources](https://github.com/lua/lua/tree/v5.5.1) and the Rust
 implementation. A mapped file does not imply behavioral equivalence. The table below lists evidence and remaining differences for M1–M6.
 
@@ -28,19 +28,19 @@ values, tables, metamethods and library functions. Test each path separately.
 | `liolib.c`, `loslib.c`, `loadlib.c` | `reader.rs`, `writer.rs`, `files.rs`, `io.rs`, `os.rs`, `package.rs` | Explicit host capabilities, portable calendar and Lua searchers |
 | `lua.c`, `luac.c` | `main.rs`, `bin/lunoxc.rs` | Interpreter, interactive input, single-chunk compiler and listing |
 
-## Open work
+## Compatibility evidence and residual differences
 
-| ID | Gap | Evidence needed to close |
+| ID | Implementation and limitations | Checks for each candidate |
 | --- | --- | --- |
-| M1-01 | Literal sharing, file userdata and threads need broader embedding tests. Numeric object IDs are local to one VM. | Identity, GC lifetime and cross-VM isolation tests for each value type. |
-| M1-02 | Array growth and hash iteration differ from Lua. String formatting and numerical edge cases need comparison. | Compare table borders, integer/float keys, conversions and boundary arithmetic. Do not require a specific `next` order. |
-| M2-01 | Labels, `goto` and close handling need full conformance checks. The parser limits nesting and expression chains. | Positive and negative grammar cases, scope-exit tests and upstream limit comparisons. |
-| M2-02 | Line records and upvalue names need full verification. Register and constant limits need conformance checks. | Run emitted chunks in Lua and Lunox, inspect debug lines and upvalues with upstream `luac`. |
-| M3-01 | Opcode names and decoding do not establish full execution coverage. To-be-closed slots, closing iterators and tail-call trampolines need deep interoperability tests. | Per-opcode execution tests covering normal and error paths, plus deep tail recursion and close ordering. |
+| M1-01 | `tests/identity.rs` covers file userdata, closures, threads and byte strings, including weak roots across collection. Numeric IDs are local to one VM. | Identity, GC lifetime and cross-VM isolation tests for each value type. |
+| M1-02 | Array growth and hash iteration differ from Lua. `tests/lua/numeric-edges.lua` exercises mixed comparisons. The property runner also compares binary64 encodings for hexadecimal input. | Compare table borders, integer/float keys, conversions and boundary arithmetic. Do not require a specific `next` order. |
+| M2-01 | The official goto and locals tests cover labels, jumps and scope exits. `tests/lua/xpcall-close.lua` checks handler ordering. The parser limits nesting and expression chains. | Positive and negative grammar cases, scope-exit tests and upstream limit comparisons. |
+| M2-02 | Prototype tests exercise debug records and stripped chunks. Compiler register requirements and instruction counts can differ. | Run emitted chunks in Lua and Lunox, inspect debug lines and upvalues with upstream `luac`. |
+| M3-01 | Opcode probes and the differential corpus exercise dispatch, closing and tail calls. They cannot establish equivalence for all instruction sequences. | Per-opcode execution tests covering normal and error paths, plus deep tail recursion and close ordering. |
 | M3-02 | The validator checks register ranges, open result lists, paired instructions, loop back edges and variadic frame layouts. It does not track register initialization across all paths. | Check instruction boundaries, register ranges, control flow and nested function metadata before execution. |
 | M4-01 | Marking remains atomic. Minor cycles conservatively rescan tenured objects. Exported objects stay pinned until the host clears all exports or destroys the VM. Memory counts are approximate. | Run upstream GC tests with collection during calls and verify reachability across suspended frames. |
-| M4-02 | Coroutines use resumable register frames. Yielding across native calls and instruction-level debug hooks remain incomplete. | Compare yield, resume, protected-call errors and traceback behavior across both execution paths. |
-| M5-01 | Library surface and CLI flags are incomplete. Native C module loading and a drop-in C ABI are outside the safe Rust core. | Inventory base, package, I/O, OS, debug and coroutine APIs. Test script arguments, diagnostics and CLI exit codes. Track C-specific cases separately. |
+| M4-02 | Coroutines use resumable register frames. Non-yieldable host boundaries reject suspension. Hook counts can differ with the generated instruction sequence. See `scripts/hooks.py` for comparable traces. | Compare yield, resume, protected-call errors and traceback behavior across both execution paths. |
+| M5-01 | `scripts/cli_cases.py` exercises standalone options, startup variables, errors and interactive behavior. Diagnostic wording, locales and signals remain platform dependent. Native C module loading and a drop-in C ABI are outside the safe Rust core. | Inventory base, package, I/O, OS, debug and coroutine APIs. Test script arguments, diagnostics and CLI exit codes. Track C-specific cases separately. |
 | M6-01 | The curated differential corpus and binary round trips cover selected cases. No complete upstream pass is claimed. | Record results for every basic, complete and internal upstream test. Identify required C helpers, Rust equivalents and justified exclusions. |
 
 ## Reproduction and triage
@@ -52,6 +52,9 @@ ohm build --locked --release
 ohm build --locked --release --example roundtrip
 bash scripts/reference.sh
 python3 scripts/compat.py
+python3 scripts/properties.py
+python3 scripts/cli_cases.py
+python3 scripts/hooks.py
 python3 scripts/bytecode.py
 python3 scripts/generated.py
 python3 scripts/api_surface.py
@@ -93,6 +96,11 @@ timestamps. On the Linux reference host, libc rendered the positive year
 2147485547 as a negative year with some strftime directives despite
 returning the positive year in the date table. This platform-dependent
 overflow is not treated as portable Lua behavior.
+
+The seeded property runner adds 2,500 hexadecimal inputs to 500 general
+programs by default. It compares exact packed floating-point bytes after
+lexical conversion and after calling `tonumber`. Change `--seed`,
+`--count` and `--hex-count` to extend the run.
 
 The opcode check compiles a large constant table, arithmetic with
 metamethod fallback and a named variadic function with both compilers.
@@ -136,7 +144,9 @@ driver's source or dump/load mode but has no earlier test state.
 Run `python3 scripts/test_full_suite.py` for runner regressions.
 
 Use `--nonportable` to probe platform-specific branches of `strings.lua`,
-`attrib.lua`, `gc.lua` and `math.lua`. The `--complete` audit includes
+`attrib.lua`, `gc.lua` and `math.lua`. An additional labelled probe uses
+a temporary copy of `files.lua` with its subprocess block disabled,
+without changing the original suite. The `--complete` audit includes
 the portable run, these probes and the three internal-only files. This
 audit returns a failure while any required capability is unavailable.
 It cannot certify a complete upstream pass on standard builds.
@@ -152,3 +162,17 @@ The driver uses `tracegc.lua` and `bwcoercion.lua` as helpers.
 The separate `heavy.lua` deliberately allocates until exhaustion and
 is outside this run. A timeout, missing marker or failure shared by both
 engines never counts as a successful comparison.
+
+
+## Complementary Rust checks
+
+| Upstream dependency | What can be checked through the Rust API |
+| --- | --- |
+| C stack and API hooks | `tests/embedding.rs` and `tests/identity.rs` cover host values, state isolation, callbacks, cleanup and object lifetime. |
+| Internal constant and code inspection | `tests/prototype_invariants.rs` inspects prototypes, typed constants, result counts, closures, debug records and validated control flow in both dump modes. |
+| Native library fixtures | `tests/module_tree.rs` covers a nested module tree using explicit in-memory callbacks, environments, error propagation and caching. `tests/package.rs` checks search behavior when dynamic loading is unavailable. |
+| Process control | `tests/commands.rs` checks exit and signal statuses using host-provided results. `scripts/cli_cases.py` drives real interpreter processes directly. |
+| Allocator control | `tests/limits.rs` compares the same allocation under two Linux address-space limits, checks deadline enforcement and confirms ordinary status propagation. |
+
+These checks exercise corresponding Rust behavior. They do not execute
+the C test module or imply binary compatibility with the Lua C API.

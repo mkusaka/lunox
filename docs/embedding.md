@@ -1,6 +1,6 @@
 # Embedding Lunox in Rust
 
-Use Lunox with trusted scripts. The interpreter is experimental. Its budgets
+Use Lunox with trusted scripts. Its budgets
 limit specific operations and cannot enforce a process-wide memory limit,
 a timeout, or complete isolation.
 

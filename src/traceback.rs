@@ -1,6 +1,5 @@
-//! Render snapshots of suspended threads and active calls. Decode line tables
-//! only for frames that survive traceback truncation.
-use super::{DebugState, Lua, Position, Result, Value, at, integer, render, short_source};
+//! Render suspended and active threads, preserving failed frames across unwind.
+use super::{DebugState, Lua, Position, Result, Value, at, error_source, integer, render};
 
 impl Lua {
     pub(super) fn traceback(&self, args: &[Value]) -> Result<Value> {
@@ -29,25 +28,59 @@ impl Lua {
         let Some(debug) = debug else {
             return Ok(Value::bytes(text));
         };
-        if let Some(failed) = &debug.failed {
-            for (line, description) in failed {
-                text.extend_from_slice(format!("\n\t?:{line}: {description}").as_bytes());
-            }
-        }
-        let count = debug.stack.len().saturating_sub(level);
+        // Failed positions unwind before the handler runs. Apply Lua's
+        // head/tail truncation to the combined trace, including heap frames.
+        let failed = debug.failed.as_deref().unwrap_or_default();
+        let host = usize::from(self.threads.current == 0 && std::ptr::eq(debug, &self.debug_state));
+        let start = if failed.is_empty() {
+            0
+        } else {
+            debug
+                .stack
+                .iter()
+                .rposition(|f| matches!(f, Value::Native("xpcall")))
+                .map_or(0, |i| i + 1)
+        };
+        let end = start + failed.len();
+        let count = (host + failed.len() + debug.stack.len()).saturating_sub(level);
         for n in 0..count {
-            if count > 21 && n >= 10 && n < count - 11 {
+            // Lua consumes one frame when emitting the skip marker itself.
+            if count > 22 && n >= 10 && n < count - 11 {
                 if n == 10 {
                     text.extend_from_slice(
-                        format!("\n\t...\t(skipping {} levels)", count - 21).as_bytes(),
+                        format!("\n\t...\t(skipping {} levels)", count - 22).as_bytes(),
                     );
                 }
                 continue;
             }
             text.extend_from_slice(b"\n\t");
-            self.describe_frame(debug, count - 1 - n, &mut text);
+            let index = count - 1 - n;
+            if index < host {
+                text.extend_from_slice(b"[C]: in ?");
+            } else {
+                let i = index - host;
+                if (start..end).contains(&i) {
+                    text.extend_from_slice(&failed[end - i - 1]);
+                } else {
+                    self.describe_frame(
+                        debug,
+                        if i < start { i } else { i - failed.len() },
+                        &mut text,
+                    );
+                }
+            }
         }
         Ok(Value::bytes(text))
+    }
+
+    pub(in crate::vm) fn record_failed_call(&mut self) {
+        if let Some(index) = self.debug_state.stack.len().checked_sub(1) {
+            let mut frame = Vec::new();
+            self.describe_frame(&self.debug_state, index, &mut frame);
+            if let Some(trace) = &mut self.debug_state.failed {
+                trace.push(frame);
+            }
+        }
     }
 
     fn describe_frame(&self, debug: &DebugState, index: usize, out: &mut Vec<u8>) {
@@ -74,8 +107,14 @@ impl Lua {
                 }
                 Value::Nil => (debug.root_source.as_deref().map(Vec::as_slice), 0),
                 Value::Native(native) => {
-                    let label = native.rsplit('.').next().unwrap_or(native);
-                    out.extend_from_slice(format!("[C]: in function '{label}'").as_bytes());
+                    if let Some((label, kind)) = name {
+                        out.extend_from_slice(format!("[C]: in {kind} '").as_bytes());
+                        out.extend_from_slice(label);
+                        out.push(b'\'');
+                    } else {
+                        let label = native.rsplit('.').next().unwrap_or(native);
+                        out.extend_from_slice(format!("[C]: in function '{label}'").as_bytes());
+                    }
                     return;
                 }
                 _ => {
@@ -84,23 +123,58 @@ impl Lua {
                 }
             },
         };
-        let source = short_source(source.unwrap_or(b"=?"));
+        describe_lua(source, first, position, name, out);
+    }
+}
+
+impl DebugState {
+    pub(in crate::vm) fn record_failed_frame(
+        &mut self,
+        frame: &super::super::bytevm::Frame,
+        caller: Option<(std::rc::Rc<super::super::bytevm::ByteFn>, usize)>,
+    ) {
+        if let Some(trace) = &mut self.failed
+            && let Some((f, pc)) = frame.last_instruction()
+        {
+            let mut line = Vec::new();
+            let name = caller
+                .as_ref()
+                .and_then(|(parent, pc)| super::super::symbols::call_site(&parent.proto, *pc));
+            describe_lua(
+                f.proto.source.as_deref(),
+                f.proto.line_defined,
+                &Position::Byte(f.clone(), pc),
+                name,
+                &mut line,
+            );
+            trace.push(line);
+        }
+    }
+}
+
+fn describe_lua(
+    source: Option<&[u8]>,
+    first: u32,
+    position: &Position,
+    name: Option<(&[u8], &'static str)>,
+    out: &mut Vec<u8>,
+) {
+    let source = error_source(source.unwrap_or(b"=?"));
+    out.extend_from_slice(&source);
+    let line = position.line();
+    if line > 0 {
+        out.extend_from_slice(format!(":{line}").as_bytes());
+    }
+    if let Some((name, kind)) = name {
+        out.extend_from_slice(format!(": in {kind} '").as_bytes());
+        out.extend_from_slice(name);
+        out.push(b'\'');
+    } else if first == 0 {
+        out.extend_from_slice(b": in main chunk");
+    } else {
+        out.extend_from_slice(b": in function <");
         out.extend_from_slice(&source);
-        let line = position.line();
-        if line > 0 {
-            out.extend_from_slice(format!(":{line}").as_bytes());
-        }
-        if let Some((name, kind)) = name {
-            out.extend_from_slice(format!(": in {kind} '").as_bytes());
-            out.extend_from_slice(name);
-            out.push(b'\'');
-        } else if first == 0 {
-            out.extend_from_slice(b": in main chunk");
-        } else {
-            out.extend_from_slice(b": in function <");
-            out.extend_from_slice(&source);
-            out.extend_from_slice(format!(":{first}>").as_bytes());
-        }
+        out.extend_from_slice(format!(":{first}>").as_bytes());
     }
 }
 
@@ -128,5 +202,37 @@ fn inspect_suspended_and_failed_coroutines() -> Result<()> {
         assert(debug.traceback(thread)=='stack traceback:')
     "#,
     )?;
+    Ok(())
+}
+
+#[test]
+fn traceback_spans_recursive_source_and_heap_frames() -> Result<()> {
+    let source = br#"
+        local function recurse(n)
+            if n == 0 then error('bottom') end
+            recurse(n - 1)
+        end
+        local ok, message = xpcall(recurse, debug.traceback, 100)
+        assert(not ok and message:find("bottom"))
+        assert(message:find("[C]: in global 'error'", 1, true), message)
+        assert(message:find("probe:3: in upvalue 'recurse'", 1, true), message)
+        local _, occurrences = message:gsub("probe:4:", "")
+        assert(occurrences == 16, message)
+        assert(message:find("skipping 83 levels", 1, true), message)
+        assert(message:find("in function <probe:2>", 1, true), message)
+        assert(message:find("[C]: in global 'xpcall'", 1, true), message)
+        assert(message:find("probe:6: in main chunk", 1, true), message)
+        assert(message:sub(-9) == "[C]: in ?", message)
+        local function inspect()
+            local all = debug.traceback("handler", 0)
+            assert(all:find("traceback") and all:find("recurse"))
+            return "caught"
+        end
+        local _, result = xpcall(recurse, inspect, 3)
+        assert(result == "caught", result)
+    "#;
+    Lua::new().run_script_named(source, &[], b"=probe")?;
+    let proto = crate::codegen::compile_chunk(source, b"=probe")?;
+    Lua::new().run_bytecode(&crate::chunk::dump(&proto, false)?)?;
     Ok(())
 }
