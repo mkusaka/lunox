@@ -1,0 +1,477 @@
+//! Binary chunk codec for Lua 5.5 with little-endian 32-bit instructions,
+//! 64-bit integers and binary64 floats. Decoding checks the container layout,
+//! not the semantics of arbitrary instructions. Do not treat it as a verifier.
+use std::collections::HashMap;
+
+type Result<T> = std::result::Result<T, String>;
+
+const MAX_DEPTH: usize = 100;
+const MAX_BYTES: usize = 64 * 1024 * 1024;
+const MAX_ENTRIES: usize = 2_000_000;
+
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Proto {
+    pub line_defined: u32,
+    pub last_line_defined: u32,
+    pub num_params: u8,
+    pub flags: u8,
+    pub max_stack: u8,
+    pub code: Vec<u32>,
+    pub constants: Vec<Constant>,
+    pub upvalues: Vec<Upvalue>,
+    pub protos: Vec<Proto>,
+    pub source: Option<Vec<u8>>,
+    pub debug: DebugInfo,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum Constant {
+    Nil,
+    Bool(bool),
+    Int(i64),
+    Float(f64),
+    Bytes(Vec<u8>),
+}
+
+#[derive(Debug, Copy, Clone, PartialEq, Eq, Default)]
+pub struct Upvalue {
+    pub in_stack: bool,
+    pub index: u8,
+    pub kind: u8,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DebugInfo {
+    pub line_deltas: Vec<i8>,
+    pub absolute_lines: Vec<(u32, u32)>,
+    pub locals: Vec<Local>,
+    pub upvalue_names: Vec<Option<Vec<u8>>>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Local {
+    pub name: Option<Vec<u8>>,
+    pub start_pc: u32,
+    pub end_pc: u32,
+}
+
+fn header() -> Vec<u8> {
+    let mut bytes = b"\x1bLua\x55\0\x19\x93\r\n\x1a\n".to_vec();
+    for value in [
+        &(-0x5678_i32).to_le_bytes()[..],
+        &0x12345678_u32.to_le_bytes(),
+        &(-0x5678_i64).to_le_bytes(),
+        &(-370.5_f64).to_le_bytes(),
+    ] {
+        bytes.push(value.len() as u8);
+        bytes.extend_from_slice(value);
+    }
+    bytes
+}
+
+fn validate(p: &Proto) -> Result<()> {
+    if p.max_stack < p.num_params || p.upvalues.len() > 255 {
+        return Err("invalid function descriptor".into());
+    }
+    if p.code.iter().any(|op| (op & 127) as usize >= crate::opcode::NAMES.len()) {
+        return Err("invalid Lua 5.5 opcode".into());
+    }
+    if !p.debug.line_deltas.is_empty() && p.debug.line_deltas.len() != p.code.len() {
+        return Err("wrong number of line deltas".into());
+    }
+    if !p.debug.upvalue_names.is_empty() && p.debug.upvalue_names.len() != p.upvalues.len() {
+        return Err("wrong number of upvalue names".into());
+    }
+    if p.debug.locals.iter().any(|l| l.end_pc < l.start_pc || l.end_pc as usize > p.code.len())
+        || p.debug.absolute_lines.iter().any(|&(pc, _)| pc as usize >= p.code.len())
+    {
+        return Err("invalid debug program counter".into());
+    }
+    Ok(())
+}
+
+struct Reader<'a> {
+    data: &'a [u8],
+    pos: usize,
+    strings: Vec<&'a [u8]>,
+    remaining_bytes: usize,
+    remaining_entries: usize,
+}
+
+impl<'a> Reader<'a> {
+    fn take(&mut self, n: usize) -> Result<&'a [u8]> {
+        let bytes = self.data[self.pos..].get(..n).ok_or("truncated chunk")?;
+        self.pos += n;
+        Ok(bytes)
+    }
+
+    fn fixed<const N: usize>(&mut self) -> Result<[u8; N]> {
+        self.take(N)?.try_into().map_err(|_| "truncated value".into())
+    }
+
+    fn byte(&mut self) -> Result<u8> {
+        Ok(self.fixed::<1>()?[0])
+    }
+
+    fn align(&mut self) -> Result<()> {
+        self.take((4 - self.pos % 4) % 4)?;
+        Ok(())
+    }
+
+    fn var(&mut self) -> Result<u64> {
+        let mut value = 0_u64;
+        for _ in 0..10 {
+            let b = self.byte()?;
+            value = value.checked_mul(128).ok_or("varint overflow")? | u64::from(b & 127);
+            if b < 128 {
+                return Ok(value);
+            }
+        }
+        Err("overlong varint".into())
+    }
+
+    fn int(&mut self) -> Result<u32> {
+        let n = i32::try_from(self.var()?).map_err(|_| "integer out of range")?;
+        Ok(n as u32)
+    }
+
+    fn count(&mut self) -> Result<usize> {
+        let count = self.int()? as usize;
+        self.remaining_entries = self.remaining_entries.checked_sub(count).ok_or("too many entries")?;
+        if count > self.data.len() - self.pos {
+            return Err("truncated vector".into());
+        }
+        Ok(count)
+    }
+
+    fn string(&mut self) -> Result<Option<Vec<u8>>> {
+        let len = usize::try_from(self.var()?).map_err(|_| "string size overflow")?;
+        let bytes = if len == 0 {
+            let id = usize::try_from(self.var()?).map_err(|_| "invalid string index")?;
+            if id == 0 {
+                return Ok(None);
+            }
+            *self.strings.get(id - 1).ok_or("unknown string index")?
+        } else {
+            let raw = self.take(len)?;
+            let bytes = raw.strip_suffix(&[0]).ok_or("missing string terminator")?;
+            self.strings.push(bytes);
+            bytes
+        };
+        self.remaining_bytes = self.remaining_bytes.checked_sub(bytes.len()).ok_or("string budget exceeded")?;
+        Ok(Some(bytes.to_vec()))
+    }
+
+    fn constant(&mut self) -> Result<Constant> {
+        Ok(match self.byte()? {
+            0 => Constant::Nil,
+            1 => Constant::Bool(false),
+            17 => Constant::Bool(true),
+            3 => {
+                let bits = self.var()?;
+                Constant::Int(((bits >> 1) as i64) ^ -((bits & 1) as i64))
+            }
+            19 => Constant::Float(f64::from_le_bytes(self.fixed()?)),
+            4 | 20 => Constant::Bytes(self.string()?.ok_or("null string constant")?),
+            _ => return Err("invalid constant tag".into()),
+        })
+    }
+
+    fn proto(&mut self, depth: usize) -> Result<Proto> {
+        if depth > MAX_DEPTH {
+            return Err("function nesting limit".into());
+        }
+        let mut p = Proto {
+            line_defined: self.int()?,
+            last_line_defined: self.int()?,
+            num_params: self.byte()?,
+            flags: self.byte()? & !4,
+            max_stack: self.byte()?,
+            ..Proto::default()
+        };
+        let n = self.count()?;
+        self.align()?;
+        for _ in 0..n {
+            p.code.push(u32::from_le_bytes(self.fixed()?));
+        }
+        for _ in 0..self.count()? {
+            p.constants.push(self.constant()?);
+        }
+        let nu = self.count()?;
+        if nu > 255 {
+            return Err("too many upvalues".into());
+        }
+        for _ in 0..nu {
+            let [location, index, kind] = self.fixed()?;
+            if location > 1 {
+                return Err("invalid upvalue location".into());
+            }
+            p.upvalues.push(Upvalue { in_stack: location == 1, index, kind });
+        }
+        for _ in 0..self.count()? {
+            p.protos.push(self.proto(depth + 1)?);
+        }
+        p.source = self.string()?;
+        let n = self.count()?;
+        p.debug.line_deltas = self.take(n)?.iter().map(|&v| v as i8).collect();
+        let n = self.count()?;
+        if n > 0 {
+            self.align()?;
+            for _ in 0..n {
+                let pc = u32::from_le_bytes(self.fixed()?);
+                let line = u32::from_le_bytes(self.fixed()?);
+                p.debug.absolute_lines.push((pc, line));
+            }
+        }
+        for _ in 0..self.count()? {
+            p.debug.locals.push(Local {
+                name: self.string()?,
+                start_pc: self.int()?,
+                end_pc: self.int()?,
+            });
+        }
+        for _ in 0..self.count()? {
+            p.debug.upvalue_names.push(self.string()?);
+        }
+        validate(&p)?;
+        Ok(p)
+    }
+}
+
+/// Decode exactly one standard Lua 5.5 chunk. Trailing data is rejected.
+pub fn load(data: &[u8]) -> Result<Proto> {
+    if data.len() > MAX_BYTES {
+        return Err("chunk too large".into());
+    }
+    let expected = header();
+    if !data.starts_with(&expected) {
+        return Err("unsupported Lua chunk header".into());
+    }
+    let mut reader = Reader {
+        data,
+        pos: expected.len(),
+        strings: Vec::new(),
+        remaining_bytes: MAX_BYTES,
+        remaining_entries: MAX_ENTRIES,
+    };
+    let n = reader.byte()?;
+    let proto = reader.proto(0)?;
+    if usize::from(n) != proto.upvalues.len() || reader.pos != data.len() {
+        return Err("inconsistent chunk".into());
+    }
+    Ok(proto)
+}
+
+struct Writer<'a> {
+    data: Vec<u8>,
+    strings: HashMap<&'a [u8], u64>,
+    strip: bool,
+    remaining_entries: usize,
+    remaining_bytes: usize,
+}
+
+impl<'a> Writer<'a> {
+    fn var(&mut self, value: u64) {
+        let groups = (64 - value.leading_zeros()).max(1).div_ceil(7);
+        for shift in (0..groups).rev() {
+            let byte = ((value >> (7 * shift)) & 127) as u8;
+            self.data.push(if shift == 0 { byte } else { byte | 128 });
+        }
+    }
+
+    fn int(&mut self, n: u32) -> Result<()> {
+        if n > i32::MAX as u32 {
+            return Err("integer out of range".into());
+        }
+        self.var(n.into());
+        Ok(())
+    }
+
+    fn count(&mut self, n: usize) -> Result<()> {
+        self.remaining_entries = self.remaining_entries.checked_sub(n).ok_or("too many entries")?;
+        self.var(n as u64);
+        Ok(())
+    }
+
+    fn align(&mut self) {
+        self.data.resize(self.data.len().next_multiple_of(4), 0);
+    }
+
+    fn string(&mut self, value: Option<&'a [u8]>) -> Result<()> {
+        let Some(s) = value else {
+            self.data.extend_from_slice(&[0, 0]);
+            return Ok(());
+        };
+        self.remaining_bytes = self.remaining_bytes.checked_sub(s.len()).ok_or("string budget exceeded")?;
+        if let Some(&id) = self.strings.get(s) {
+            self.data.push(0);
+            self.var(id);
+        } else {
+            self.var(s.len() as u64 + 1);
+            self.data.extend_from_slice(s);
+            self.data.push(0);
+            self.strings.insert(s, self.strings.len() as u64 + 1);
+        }
+        Ok(())
+    }
+
+    fn constant(&mut self, constant: &'a Constant) -> Result<()> {
+        match constant {
+            Constant::Nil => self.data.push(0),
+            Constant::Bool(flag) => self.data.push(if *flag { 17 } else { 1 }),
+            Constant::Int(value) => {
+                self.data.push(3);
+                self.var(((value << 1) ^ (value >> 63)) as u64);
+            }
+            Constant::Float(value) => {
+                self.data.push(19);
+                self.data.extend_from_slice(&value.to_le_bytes());
+            }
+            Constant::Bytes(s) => {
+                self.data.push(if s.len() <= 40 { 4 } else { 20 });
+                self.string(Some(s))?;
+            }
+        }
+        Ok(())
+    }
+
+    fn proto(&mut self, p: &'a Proto, depth: usize) -> Result<()> {
+        if depth > MAX_DEPTH {
+            return Err("function nesting limit".into());
+        }
+        validate(p)?;
+        self.int(p.line_defined)?;
+        self.int(p.last_line_defined)?;
+        self.data.extend_from_slice(&[p.num_params, p.flags & !4, p.max_stack]);
+        self.count(p.code.len())?;
+        self.align();
+        for word in &p.code {
+            self.data.extend_from_slice(&word.to_le_bytes());
+        }
+        self.count(p.constants.len())?;
+        for constant in &p.constants {
+            self.constant(constant)?;
+        }
+        self.count(p.upvalues.len())?;
+        for up in &p.upvalues {
+            self.data.extend_from_slice(&[u8::from(up.in_stack), up.index, up.kind]);
+        }
+        self.count(p.protos.len())?;
+        for child in &p.protos {
+            self.proto(child, depth + 1)?;
+        }
+        if self.strip {
+            self.data.extend_from_slice(&[0; 6]);
+            return Ok(());
+        }
+        self.string(p.source.as_deref())?;
+        let d = &p.debug;
+        self.count(d.line_deltas.len())?;
+        self.data.extend(d.line_deltas.iter().map(|v| *v as u8));
+        self.count(d.absolute_lines.len())?;
+        if !d.absolute_lines.is_empty() {
+            self.align();
+            for &(pc, line) in &d.absolute_lines {
+                self.data.extend_from_slice(&pc.to_le_bytes());
+                self.data.extend_from_slice(&line.to_le_bytes());
+            }
+        }
+        self.count(d.locals.len())?;
+        for local in &d.locals {
+            self.string(local.name.as_deref())?;
+            self.int(local.start_pc)?;
+            self.int(local.end_pc)?;
+        }
+        self.count(d.upvalue_names.len())?;
+        for name in &d.upvalue_names {
+            self.string(name.as_deref())?;
+        }
+        Ok(())
+    }
+}
+
+/// Encode a prototype, optionally omitting source names and all debug records.
+pub fn dump(proto: &Proto, strip: bool) -> Result<Vec<u8>> {
+    let mut writer = Writer {
+        data: header(),
+        strings: HashMap::new(),
+        strip,
+        remaining_entries: MAX_ENTRIES,
+        remaining_bytes: MAX_BYTES,
+    };
+    writer.data.push(u8::try_from(proto.upvalues.len()).map_err(|_| "too many upvalues")?);
+    writer.proto(proto, 0)?;
+    if writer.data.len() > MAX_BYTES {
+        return Err("chunk too large".into());
+    }
+    Ok(writer.data)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn fixture() -> Proto {
+        Proto {
+            max_stack: 2,
+            code: vec![71],
+            source: Some(b"@sample.lua".to_vec()),
+            constants: vec![
+                Constant::Int(i64::MIN),
+                Constant::Int(i64::MAX),
+                Constant::Int(-1),
+                Constant::Int(0),
+                Constant::Float(-0.125),
+                Constant::Bytes(b"@sample.lua".to_vec()),
+                Constant::Bytes(vec![0; 200]),
+                Constant::Bytes(Vec::new()),
+                Constant::Nil,
+                Constant::Bool(false),
+                Constant::Bool(true),
+            ],
+            upvalues: vec![Upvalue { in_stack: true, index: 0, kind: 0 }],
+            debug: DebugInfo {
+                line_deltas: vec![i8::MIN],
+                absolute_lines: vec![(0, 1234)],
+                locals: vec![Local { name: Some(b"a".to_vec()), start_pc: 0, end_pc: 1 }],
+                upvalue_names: vec![Some(b"_ENV".to_vec())],
+            },
+            ..Proto::default()
+        }
+    }
+
+    #[test]
+    fn nested_prototypes_and_reused_strings() -> Result<()> {
+        let mut p = fixture();
+        p.protos.push(fixture());
+        let bytes = dump(&p, false)?;
+        assert_eq!(load(&bytes)?, p);
+        assert_eq!(dump(&load(&bytes)?, false)?, bytes);
+        Ok(())
+    }
+
+    #[test]
+    fn strip_is_recursive() -> Result<()> {
+        let mut p = fixture();
+        p.protos.push(fixture());
+        let stripped = load(&dump(&p, true)?)?;
+        for child in [&stripped, &stripped.protos[0]] {
+            assert!(child.source.is_none());
+            assert_eq!(child.debug, DebugInfo::default());
+            assert_eq!(child.constants, p.constants);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn incomplete_chunks_and_unknown_opcodes_are_rejected() -> Result<()> {
+        let mut p = fixture();
+        let bytes = dump(&p, false)?;
+        for i in 0..bytes.len() {
+            assert!(load(&bytes[..i]).is_err());
+        }
+        p.code[0] = 127;
+        assert!(dump(&p, false).is_err());
+        Ok(())
+    }
+}
