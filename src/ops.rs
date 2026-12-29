@@ -30,6 +30,7 @@ pub fn render(v: &Value) -> Vec<u8> {
         Float(x) => float_text(*x).into_bytes(),
         Bytes(bytes) => bytes.clone(),
         Table(id) => format!("table: {id:#x}").into_bytes(),
+        Thread(id) => format!("thread: {id:#x}").into_bytes(),
         Function(id) => format!("function: {id:#x}").into_bytes(),
         Native(name) => format!("function: {name}").into_bytes(),
     }

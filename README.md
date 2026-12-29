@@ -44,7 +44,7 @@ in a VM-owned heap. Collection between chunks does not bound memory during
 a chunk. An evaluation budget does not bound native callbacks, allocations
 or all parsing work. Use only trusted inputs.
 
-The standard library is incomplete. Coroutines, full close semantics,
+The standard library is incomplete. Full coroutine and close semantics,
 native C modules, incremental and generational collection, and full debug
 support remain open. The initial arithmetic and instruction Kani harnesses
 are proof obligations, not a correctness claim.
@@ -58,3 +58,8 @@ For trusted scripts, the CLI option `--allow-files` enables unrestricted
 file reads through `loadfile`, `dofile` and the Lua module searcher.
 Embedded callers can install a reader with `Lua::set_file_loader`.
 Without a reader, modules can still be provided through `package.preload`.
+
+The portable CLI clock measures monotonic elapsed time. Calendar operations
+use UTC and the C locale. File handles are read-only snapshots represented
+by Lua tables. Standard output uses the VM output buffer. Debug support
+includes call/return hooks, table metatables and partial function inspection.

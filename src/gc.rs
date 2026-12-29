@@ -6,6 +6,7 @@ use std::collections::{BTreeMap, BTreeSet};
 pub(super) enum Object {
     Table(usize),
     Function(usize),
+    Thread(usize),
 }
 
 impl Object {
@@ -13,6 +14,7 @@ impl Object {
         match value {
             Value::Table(id) => Some(Self::Table(*id)),
             Value::Function(id) => Some(Self::Function(*id)),
+            Value::Thread(id) => Some(Self::Thread(*id)),
             _ => None,
         }
     }
@@ -21,6 +23,7 @@ impl Object {
         match key {
             Key::Table(id) => Some(Self::Table(*id)),
             Key::Function(id) => Some(Self::Function(*id)),
+            Key::Thread(id) => Some(Self::Thread(*id)),
             _ => None,
         }
     }
@@ -36,6 +39,20 @@ impl Lua {
             _ => return Err("collectgarbage expects a string".into()),
         };
         match action {
+            // Lower bound on VM-owned storage excluding allocator overhead,
+            // callbacks and shared code.
+            b"count" => {
+                let mut bytes = self.tables.capacity() * std::mem::size_of::<super::Table>()
+                    + self.functions.capacity() * std::mem::size_of::<Option<super::Rc<super::Closure>>>();
+                for table in &self.tables {
+                    bytes += table.len() * std::mem::size_of::<(Key, Value)>();
+                    for (key, value) in table {
+                        if let Key::Bytes(s) = key { bytes += s.capacity(); }
+                        if let Value::Bytes(s) = value { bytes += s.capacity(); }
+                    }
+                }
+                return Ok(Value::Float(bytes as f64 / 1024.0));
+            }
             b"stop" => self.gc_paused = true,
             b"restart" => self.gc_paused = false,
             b"collect" => self.gc_requested = true,
@@ -56,6 +73,9 @@ impl Lua {
         self.gc_requested = false;
         let mut queue: Vec<_> = self.exported.iter().copied().collect();
         queue.push(Object::Table(0));
+        queue.push(Object::Thread(0));
+        queue.push(Object::Table(self.stdout_id));
+        queue.extend(self.debug_state.hook.as_ref().and_then(Object::from_value));
         queue.extend(self.modules.map(Object::Table));
         let mut marked = BTreeSet::new();
         let mut weak_tables = Vec::new();
@@ -107,7 +127,13 @@ impl Lua {
                         }
                     }
                 }
+                Object::Thread(id) => {
+                    self.threads.trace(id, |v| queue.extend(Object::from_value(v)));
+                }
                 Object::Function(id) => {
+                    if let Some(thread) = self.threads.wrapper(id) {
+                        queue.push(Object::Thread(thread));
+                    }
                     if let Some(f) = self.byte_functions.get(&id) {
                         for slot in &f.upvalues {
                             queue.extend(Object::from_value(&slot.borrow()));
@@ -135,14 +161,17 @@ impl Lua {
             if !marked.contains(&Object::Table(id)) {
                 table.clear();
                 self.metatables.remove(&id);
+                self.readers.remove(id);
                 self.free_tables.push(id);
             }
         }
+        self.threads.retain(|id| marked.contains(&Object::Thread(id)));
         self.free_functions.clear();
         for (id, closure) in self.functions.iter_mut().enumerate() {
             if !marked.contains(&Object::Function(id)) {
                 *closure = None;
                 self.callbacks.remove(&id);
+                self.threads.forget_wrapper(id);
                 self.byte_functions.remove(&id);
                 self.free_functions.push(id);
             }

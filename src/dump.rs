@@ -1,5 +1,5 @@
 //! Lua's string.dump serializes executable prototypes, never live upvalues.
-use super::{Expr, Lua, Result, Stmt, Value};
+use super::{Closure, Expr, Lua, Result, Stmt, Value, bytevm::ByteFn};
 
 impl Lua {
     pub(super) fn dump_function(&self, function: Value, strip: bool) -> Result<Value> {
@@ -15,10 +15,16 @@ impl Lua {
             .and_then(Option::as_ref)
             .ok_or("unable to dump given function")?;
 
+        closure.compile_frame()?.dump(strip).map(Value::Bytes)
+    }
+}
+
+impl Closure {
+    pub(super) fn compile_frame(&self) -> Result<ByteFn> {
         // Recreate the lexical names in a synthetic parent so that codegen
         // distinguishes captured locals from globals. The parent is discarded.
         // _ENV is already the generator's first upvalue.
-        let mut names: Vec<_> = closure
+        let mut names: Vec<_> = self
             .locals
             .keys()
             .filter(|name| name.as_str() != "_ENV")
@@ -27,19 +33,26 @@ impl Lua {
         names.sort_unstable();
         let mut parent = Vec::with_capacity(2);
         if !names.is_empty() {
-            parent.push(Stmt::Local(names, vec![]));
+            parent.push(Stmt::Local(names.clone(), vec![]));
         }
         parent.push(Stmt::Return(vec![Expr::Function(
-            closure.params.clone(),
-            closure.variadic.clone(),
-            closure.body.clone(),
+            self.params.clone(),
+            self.variadic.clone(),
+            self.body.clone(),
         )]));
         let proto = crate::codegen::generate(&parent)?
             .protos
             .pop()
             .ok_or("missing function prototype")?;
         crate::validate::validate(&proto)?;
-        crate::chunk::dump(&proto, strip).map(Value::Bytes)
+        let mut upvalues = vec![
+            self.locals
+                .get("_ENV")
+                .ok_or("missing environment")?
+                .clone(),
+        ];
+        upvalues.extend(names.iter().map(|name| self.locals[name].clone()));
+        Ok(ByteFn { proto, upvalues })
     }
 }
 

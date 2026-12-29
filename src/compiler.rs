@@ -39,6 +39,7 @@ pub enum Expr {
     Index(Box<Expr>, Box<Expr>),
     Unary(&'static str, Box<Expr>),
     Binary(&'static str, Box<Expr>, Box<Expr>),
+    Concat(Vec<Expr>),
     /// None represents fixed arity, Some("") anonymous varargs, otherwise
     /// the name of the read-only binding to the mutable vararg table.
     Function(Vec<String>, Option<String>, Block),
@@ -631,7 +632,28 @@ impl Parser {
             }
             self.enter()?;
             self.take();
-            lhs = Expr::Binary(op, Box::new(lhs), Box::new(self.expr(right)?));
+            if op == ".." {
+                // A concat chain is one Lua CONCAT instruction. Parse each
+                // operand at higher precedence without recursing per link.
+                let next = self.expr(left)?;
+                if self.eat("..") {
+                    let mut parts = vec![lhs, next];
+                    loop {
+                        if parts.len() >= 199 {
+                            return Err(self.error("too many concatenation operands"));
+                        }
+                        parts.push(self.expr(left)?);
+                        if !self.eat("..") {
+                            break;
+                        }
+                    }
+                    lhs = Expr::Concat(parts);
+                } else {
+                    lhs = Expr::Binary(op, Box::new(lhs), Box::new(next));
+                }
+            } else {
+                lhs = Expr::Binary(op, Box::new(lhs), Box::new(self.expr(right)?));
+            }
         }
         self.nesting = saved;
         Ok(lhs)
@@ -745,6 +767,10 @@ mod tests {
                 let [Stmt::Return(values)] = chunk.as_slice() else {
                     return Err(source);
                 };
+                if first == ".." && second == ".." {
+                    assert!(matches!(values.as_slice(), [Expr::Concat(parts)] if parts.len() == 3));
+                    continue;
+                }
                 let [Expr::Binary(op, left, right)] = values.as_slice() else {
                     return Err(source);
                 };

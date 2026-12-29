@@ -34,7 +34,7 @@ impl CloseStack {
 }
 
 pub(super) struct ByteFn {
-    proto: Proto,
+    pub(super) proto: Proto,
     pub(super) upvalues: Vec<Slot>,
 }
 
@@ -55,17 +55,65 @@ fn slot(v: Value) -> Slot {
     Rc::new(RefCell::new(v))
 }
 
-struct Frame<'a> {
-    code: &'a [u32],
-    constants: &'a [Constant],
+pub(super) enum Step {
+    Call(Value, Values),
+    End(ByteExit),
+}
+
+/// A frame owns every value needed to continue after a CALL, including
+/// open results, captured registers and pending scope-exit handlers.
+pub(super) struct Frame {
+    function: Rc<ByteFn>,
+    varargs: Rc<[Value]>,
+    waiting: Option<(usize, usize)>,
+    closers: CloseStack,
     regs: Vec<Slot>,
     pc: usize,
     top: Option<usize>,
 }
 
-impl Frame<'_> {
+impl Frame {
+    pub(super) fn new(function: Rc<ByteFn>, args: Values) -> Result<Self> {
+        let fixed = usize::from(function.proto.num_params);
+        let size = usize::from(function.proto.max_stack);
+        if fixed > size {
+            return Err("function arguments exceed frame".into());
+        }
+        let mut args = args.into_iter();
+        let regs = (0..size).map(|i| {
+            slot(if i < fixed { args.next().unwrap_or(Value::Nil) } else { Value::Nil })
+        }).collect();
+        Ok(Self {
+            function,
+            varargs: args.collect(),
+            waiting: None,
+            closers: CloseStack::default(),
+            regs,
+            pc: 0,
+            top: None,
+        })
+    }
+
+    pub(super) fn trace(&self, visit: &mut impl FnMut(&Value)) {
+        for cell in self.regs.iter().chain(&self.function.upvalues) {
+            visit(&cell.borrow());
+        }
+        for value in self.varargs.iter().chain(&self.closers.values) {
+            visit(value);
+        }
+    }
+
+    pub(super) fn accept(&mut self, results: Values) -> Result<()> {
+        let (start, count) = self.waiting.take().ok_or("no suspended call")?;
+        self.store_results(start, count, &results)
+    }
+
+    pub(super) fn close<T>(self, vm: &mut Lua, outcome: Result<T>) -> Result<T> {
+        vm.unwind(self.closers.values, outcome)
+    }
+
     fn fetch(&mut self) -> Result<Instruction> {
-        let word = self.code.get(self.pc).ok_or("missing instruction")?;
+        let word = self.function.proto.code.get(self.pc).ok_or("missing instruction")?;
         self.pc += 1;
         Ok(Instruction(*word))
     }
@@ -80,7 +128,7 @@ impl Frame<'_> {
 
     fn jump(&mut self, offset: i64) -> Result<()> {
         self.pc = self.pc.checked_add_signed(offset as isize)
-            .filter(|&pc| pc < self.code.len()).ok_or("invalid jump target")?;
+            .filter(|&pc| pc < self.function.proto.code.len()).ok_or("invalid jump target")?;
         Ok(())
     }
 
@@ -98,7 +146,7 @@ impl Frame<'_> {
     }
 
     fn constant(&self, n: usize) -> Result<Value> {
-        Ok(match self.constants.get(n).ok_or("invalid constant index")? {
+        Ok(match self.function.proto.constants.get(n).ok_or("invalid constant index")? {
             Constant::Nil => Value::Nil,
             Constant::Bool(b) => Value::Bool(*b),
             Constant::Int(i) => Value::Int(*i),
@@ -171,7 +219,7 @@ impl Lua {
         let proto = load(data)?;
         crate::validate::validate(&proto)?;
         let args = args.iter().cloned().map(Value::Bytes).collect();
-        let result = self.run_proto(&ByteFn::loaded(proto, Value::Table(0)), args)
+        let result = self.run_proto(Rc::new(ByteFn::loaded(proto, Value::Table(0))), args)
             .and_then(|exit| match exit {
                 ByteExit::Return(values) => Ok(values),
                 ByteExit::TailCall(target, args) => self.call(target, args),
@@ -180,32 +228,26 @@ impl Lua {
         result
     }
 
-    pub(super) fn run_proto(&mut self, f: &ByteFn, args: Values) -> Result<ByteExit> {
-        let mut closers = CloseStack::default();
-        let mut result = self.run_frame(f, args, &mut closers);
-        if closers.values.is_empty() {
-            return result;
-        }
-        if let Ok(ByteExit::TailCall(target, args)) = result {
-            result = self.call(target, args).map(ByteExit::Return);
-        }
-        self.unwind(closers.values, result)
+    pub(super) fn run_proto(&mut self, f: Rc<ByteFn>, args: Values) -> Result<ByteExit> {
+        let mut frame = Frame::new(f, args)?;
+        let result = self.run_frame(&mut frame);
+        frame.close(self, result)
     }
 
-    fn run_frame(&mut self, f: &ByteFn, args: Values, closers: &mut CloseStack) -> Result<ByteExit> {
+    fn run_frame(&mut self, frame: &mut Frame) -> Result<ByteExit> {
+        loop {
+            match self.step_frame(frame)? {
+                Step::Call(callee, args) => frame.accept(self.call(callee, args)?)?,
+                Step::End(exit) => return Ok(exit),
+            }
+        }
+    }
+
+    pub(super) fn step_frame(&mut self, r: &mut Frame) -> Result<Step> {
+        let f = r.function.clone();
         let p = &f.proto;
         let fixed = usize::from(p.num_params);
-        let mut r = Frame {
-            code: &p.code,
-            constants: &p.constants,
-            regs: (0..usize::from(p.max_stack)).map(|_| slot(Value::Nil)).collect(),
-            pc: 0,
-            top: None,
-        };
-        for i in 0..fixed {
-            r.write(i, at(&args, i))?;
-        }
-        let varargs = args.get(fixed..).unwrap_or_default();
+        let varargs = r.varargs.clone();
         let up = |i: usize| f.upvalues.get(i).ok_or("invalid upvalue");
         loop {
             self.tick()?;
@@ -304,19 +346,22 @@ impl Lua {
                     let callee = r.read(a)?;
                     let argv = r.range(a + 1, end)?;
                     if name == "TAILCALL" {
+                        if !r.closers.values.is_empty() {
+                            return Err("tail call with a pending close".into());
+                        }
                         // Drop this frame before the shared dispatcher enters
                         // its successor. Captured registers retain their slots.
-                        return Ok(ByteExit::TailCall(callee, argv));
+                        return Ok(Step::End(ByteExit::TailCall(callee, argv)));
                     }
-                    let vals = self.call(callee, argv)?;
-                    r.store_results(a, c, &vals)?;
+                    r.waiting = Some((a, c));
+                    return Ok(Step::Call(callee, argv));
                 }
                 "RETURN" => {
                     let end = r.end(a, b)?;
-                    return r.range(a, end).map(ByteExit::Return);
+                    return Ok(Step::End(ByteExit::Return(r.range(a, end)?)));
                 }
-                "RETURN0" => return Ok(ByteExit::Return(Vec::new())),
-                "RETURN1" => return Ok(ByteExit::Return(vec![r.read(a)?])),
+                "RETURN0" => return Ok(Step::End(ByteExit::Return(Vec::new()))),
+                "RETURN1" => return Ok(Step::End(ByteExit::Return(vec![r.read(a)?]))),
                 "VARARGPREP" => {
                     const PF_VATAB: u8 = 2;
                     if p.flags & PF_VATAB != 0 {
@@ -333,7 +378,7 @@ impl Lua {
                     };
                     r.write(a, val)?;
                 }
-                "VARARG" if !ins.k() => r.store_results(a, c, varargs)?,
+                "VARARG" if !ins.k() => r.store_results(a, c, &varargs)?,
                 "VARARG" => {
                     let id = table_id(r.read(b)?)?;
                     let vals = self.expand_varargs(id, c.checked_sub(1))?;
@@ -351,13 +396,13 @@ impl Lua {
                     self.byte_functions.insert(id, Rc::new(ByteFn { proto, upvalues }));
                     r.write(a, Value::Function(id))?;
                 }
-                "TBC" => closers.add(self, a, r.read(a)?)?,
+                "TBC" => r.closers.add(self, a, r.read(a)?)?,
                 "CLOSE" => {
                     for cell in r.regs.get_mut(a..).ok_or("invalid close register")? {
                         let v = cell.borrow().clone();
                         *cell = slot(v);
                     }
-                    self.unwind(closers.take_from(a), Ok(()))?;
+                    self.unwind(r.closers.take_from(a), Ok(()))?;
                 }
                 "ERRNNIL" if r.read(a)? != Value::Nil => return Err("global already defined".into()),
                 "ERRNNIL" => {}
@@ -390,14 +435,14 @@ impl Lua {
                 }
                 "TFORPREP" => {
                     let close = r.read(a+3)?;
-                    closers.add(self, a+2, close.clone())?;
+                    r.closers.add(self, a+2, close.clone())?;
                     r.write(a+3, r.read(a+2)?)?;
                     r.write(a+2, close)?;
                     r.jump(ins.bx() as i64)?;
                 }
                 "TFORCALL" => {
-                    let vals = self.call(r.read(a)?, vec![r.read(a+1)?, r.read(a+3)?])?;
-                    r.store_results(a+3, c+1, &vals)?;
+                    r.waiting = Some((a+3, c+1));
+                    return Ok(Step::Call(r.read(a)?, vec![r.read(a+1)?, r.read(a+3)?]));
                 }
                 "TFORLOOP" if r.read(a + 3)? != Value::Nil => r.jump(-(ins.bx() as i64))?,
                 "TFORLOOP" => {}

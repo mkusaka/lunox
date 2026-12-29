@@ -40,8 +40,8 @@ pub(super) fn script(mut data: Vec<u8>) -> Vec<u8> {
 }
 
 impl Lua {
-    /// Install loadfile, dofile, package.searchpath, and the Lua module
-    /// searcher using only the supplied reader. A missing
+    /// Install loadfile, dofile, read-only io operations, package.searchpath,
+    /// and the Lua module searcher using only the supplied reader. A missing
     /// filename means stdin. The reader is responsible for access and size
     /// limits. Return an error to deny a request without a filesystem fallback.
     pub fn set_file_loader<F>(&mut self, reader: F)
@@ -50,6 +50,7 @@ impl Lua {
     {
         self.file_loader = Some(Box::new(reader));
         self.install_file_searcher();
+        self.install_readers();
         for name in ["loadfile", "dofile"] {
             self.set(0, Key::Bytes(name.as_bytes().to_vec()), Value::Native(name));
         }

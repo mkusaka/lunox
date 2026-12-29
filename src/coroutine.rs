@@ -1,0 +1,461 @@
+//! Cooperative suspension of register frames. No replay or host threads.
+use super::bytevm::{ByteExit, Frame, Step};
+use super::{HashMap, Lua, Rc, Result, Value, Values, at, bytes};
+
+enum Activation {
+    Lua(Frame),
+    Protected(Option<Value>),
+}
+
+type Stack = Vec<Activation>;
+
+enum State {
+    New(Value),
+    Active,
+    Suspended(Stack),
+    Failed(Stack, Value),
+    Dead,
+}
+
+#[derive(Default)]
+pub(super) struct Threads {
+    current: usize,
+    next: usize,
+    states: HashMap<usize, State>,
+    wrappers: HashMap<usize, usize>,
+}
+
+impl Threads {
+    pub(super) fn trace(&self, id: usize, mut visit: impl FnMut(&Value)) {
+        let stack = match self.states.get(&id) {
+            Some(State::New(f)) => return visit(f),
+            Some(State::Failed(stack, e)) => {
+                visit(e);
+                stack
+            }
+            Some(State::Suspended(stack)) => stack,
+            _ => return,
+        };
+        for activation in stack {
+            match activation {
+                Activation::Lua(f) => f.trace(&mut visit),
+                Activation::Protected(Some(handler)) => visit(handler),
+                Activation::Protected(None) => {}
+            }
+        }
+    }
+
+    pub(super) fn retain(&mut self, mut live: impl FnMut(usize) -> bool) {
+        self.states.retain(|id, _| live(*id));
+    }
+
+    pub(super) fn wrapper(&self, id: usize) -> Option<usize> {
+        self.wrappers.get(&id).copied()
+    }
+
+    pub(super) fn forget_wrapper(&mut self, id: usize) {
+        self.wrappers.remove(&id);
+    }
+
+    fn status(&self, id: usize) -> &'static str {
+        if id == self.current {
+            return "running";
+        }
+        if id == 0 {
+            return "normal";
+        }
+        match self.states.get(&id) {
+            Some(State::New(_) | State::Suspended(_)) => "suspended",
+            Some(State::Active) => "normal",
+            _ => "dead",
+        }
+    }
+}
+
+enum Stop {
+    Yield(Values),
+    Return(Values),
+}
+
+impl Lua {
+    fn run_stack(&mut self, stack: &mut Stack, mut action: ByteExit) -> Result<Stop> {
+        loop {
+            if stack.len() > 4096 {
+                return Err("coroutine stack overflow".into());
+            }
+            match action {
+                ByteExit::TailCall(Value::Native("coroutine.yield"), args) => {
+                    return Ok(Stop::Yield(args));
+                }
+                ByteExit::TailCall(Value::Native(name @ ("pcall" | "xpcall")), args) => {
+                    let mut args = args.into_iter();
+                    let target = args.next().ok_or("function expected")?;
+                    let handler = if name == "xpcall" {
+                        match args.next() {
+                            Some(h @ (Value::Native(_) | Value::Function(_))) => Some(h),
+                            _ => return Err("xpcall expects a message handler".into()),
+                        }
+                    } else {
+                        None
+                    };
+                    stack.push(Activation::Protected(handler));
+                    action = ByteExit::TailCall(target, args.collect());
+                    continue;
+                }
+                ByteExit::TailCall(target, args) => {
+                    let f = if let Value::Function(id) = target {
+                        if let Some(f) = self.byte_functions.get(&id) {
+                            Some(f.clone())
+                        } else if let Some(Some(f)) = self.functions.get(id) {
+                            Some(Rc::new(f.compile_frame()?))
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    };
+                    if let Some(f) = f {
+                        stack.push(Activation::Lua(Frame::new(f, args)?));
+                    } else {
+                        action = ByteExit::Return(self.call(target, args)?);
+                        continue;
+                    }
+                }
+                ByteExit::Return(mut values) => match stack.last_mut() {
+                    Some(Activation::Lua(frame)) => frame.accept(values)?,
+                    Some(Activation::Protected(_)) => {
+                        stack.pop();
+                        values.insert(0, Value::Bool(true));
+                        action = ByteExit::Return(values);
+                        continue;
+                    }
+                    None => return Ok(Stop::Return(values)),
+                },
+            }
+            let Some(Activation::Lua(frame)) = stack.last_mut() else {
+                return Err("missing coroutine frame".into());
+            };
+            action = match self.step_frame(frame)? {
+                Step::Call(target, args) => ByteExit::TailCall(target, args),
+                Step::End(exit) => {
+                    let Some(Activation::Lua(frame)) = stack.pop() else {
+                        return Err("missing coroutine frame".into());
+                    };
+                    frame.close(self, Ok(exit))?
+                }
+            };
+        }
+    }
+
+    fn run_protected_stack(&mut self, stack: &mut Stack, mut action: ByteExit) -> Result<Stop> {
+        loop {
+            let mut message = match self.run_stack(stack, action) {
+                Ok(stop) => return Ok(stop),
+                Err(msg) => msg,
+            };
+            let Some(index) = stack
+                .iter()
+                .rposition(|a| matches!(a, Activation::Protected(_)))
+            else {
+                return Err(message);
+            };
+            for activation in stack.drain(index + 1..).rev() {
+                if let Activation::Lua(frame) = activation {
+                    message = frame
+                        .close::<()>(self, Err(message))
+                        .err()
+                        .ok_or("missing coroutine error")?;
+                }
+            }
+            let error = self.pending_error.take().unwrap_or_else(|| bytes(&message));
+            let handled = if let Some(Activation::Protected(Some(handler))) = stack.pop() {
+                match self.call(handler, vec![error]) {
+                    Ok(values) => at(&values, 0),
+                    Err(_) => {
+                        self.pending_error = None;
+                        bytes("error in error handling")
+                    }
+                }
+            } else {
+                error
+            };
+            action = ByteExit::Return(vec![Value::Bool(false), handled]);
+        }
+    }
+
+    fn resume_thread(&mut self, id: usize, args: Values) -> std::result::Result<Values, Value> {
+        if id == 0 || matches!(self.threads.states.get(&id), Some(State::Active)) {
+            return Err(bytes("cannot resume non-suspended coroutine"));
+        }
+        if self.threads.status(id) != "suspended" {
+            return Err(bytes("cannot resume dead coroutine"));
+        }
+        let (mut stack, action) = match self.threads.states.insert(id, State::Active) {
+            Some(State::New(target)) => (Vec::new(), ByteExit::TailCall(target, args)),
+            Some(State::Suspended(stack)) => (stack, ByteExit::Return(args)),
+            _ => return Err(bytes("invalid coroutine state")),
+        };
+        let caller = std::mem::replace(&mut self.threads.current, id);
+        let outcome = self.run_protected_stack(&mut stack, action);
+        self.threads.current = caller;
+        let (state, result) = match outcome {
+            Ok(Stop::Yield(values)) => (State::Suspended(stack), Ok(values)),
+            Ok(Stop::Return(values)) => (State::Dead, Ok(values)),
+            Err(msg) => {
+                let error = self.pending_error.take().unwrap_or_else(|| bytes(&msg));
+                (State::Failed(stack, error.clone()), Err(error))
+            }
+        };
+        self.threads.states.insert(id, state);
+        result
+    }
+
+    fn close_thread(&mut self, id: usize) -> Result<Option<Value>> {
+        if id == 0 {
+            return Err("cannot close main thread".into());
+        }
+        if matches!(self.threads.states.get(&id), Some(State::Active)) {
+            return Err(format!(
+                "cannot close a {} coroutine",
+                self.threads.status(id)
+            ));
+        }
+        let (stack, mut outcome) = match self.threads.states.insert(id, State::Active) {
+            Some(State::Suspended(stack)) => (stack, Ok(())),
+            Some(State::Failed(stack, error)) => {
+                self.pending_error = Some(error);
+                (stack, Err("coroutine failed".to_owned()))
+            }
+            _ => (Vec::new(), Ok(())),
+        };
+        let caller = std::mem::replace(&mut self.threads.current, id);
+        for activation in stack.into_iter().rev() {
+            if let Activation::Lua(frame) = activation {
+                outcome = frame.close(self, outcome);
+            }
+        }
+        self.threads.current = caller;
+        self.threads.states.insert(id, State::Dead);
+        Ok(outcome
+            .err()
+            .map(|msg| self.pending_error.take().unwrap_or_else(|| bytes(&msg))))
+    }
+
+    pub(super) fn resume_wrapped(&mut self, id: usize, args: Values) -> Result<Values> {
+        match self.resume_thread(id, args) {
+            Ok(values) => Ok(values),
+            Err(error) => {
+                let error = if matches!(self.threads.states.get(&id), Some(State::Failed(..))) {
+                    self.close_thread(id)?.unwrap_or(error)
+                } else {
+                    error
+                };
+                self.raise(error)
+            }
+        }
+    }
+
+    pub(super) fn coroutine(&mut self, name: &str, mut args: Values) -> Result<Values> {
+        let current = self.threads.current;
+        match name {
+            "coroutine.running" => {
+                return Ok(vec![Value::Thread(current), Value::Bool(current == 0)]);
+            }
+            "coroutine.isyieldable" if args.is_empty() => {
+                return Ok(vec![Value::Bool(current != 0)]);
+            }
+            "coroutine.yield" => {
+                return Err(if current == 0 {
+                    "attempt to yield from outside a coroutine"
+                } else {
+                    "attempt to yield across a native call"
+                }
+                .into());
+            }
+            "coroutine.create" | "coroutine.wrap" => {
+                let Some(target @ (Value::Function(_) | Value::Native(_))) =
+                    args.into_iter().next()
+                else {
+                    return Err("function expected".into());
+                };
+                self.threads.next = self.threads.next.checked_add(1).ok_or("too many threads")?;
+                let id = self.threads.next;
+                let result = if name == "coroutine.wrap" {
+                    let f = self.guest_function(None)?;
+                    self.threads.wrappers.insert(f, id);
+                    Value::Function(f)
+                } else {
+                    Value::Thread(id)
+                };
+                self.threads.states.insert(id, State::New(target));
+                return Ok(vec![result]);
+            }
+            _ => {}
+        }
+        let Some(&Value::Thread(id)) = args.first() else {
+            return Err("thread expected".into());
+        };
+        match name {
+            "coroutine.status" => Ok(vec![bytes(self.threads.status(id))]),
+            "coroutine.isyieldable" => Ok(vec![Value::Bool(id != 0)]),
+            "coroutine.resume" => {
+                args.remove(0);
+                match self.resume_thread(id, args) {
+                    Ok(mut values) => {
+                        values.insert(0, Value::Bool(true));
+                        Ok(values)
+                    }
+                    Err(error) => Ok(vec![Value::Bool(false), error]),
+                }
+            }
+            "coroutine.close" => match self.close_thread(id)? {
+                Some(error) => Ok(vec![Value::Bool(false), error]),
+                None => Ok(vec![Value::Bool(true)]),
+            },
+            _ => Err("unknown coroutine operation".into()),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn nested_yields_preserve_state_across_chunks() -> Result<()> {
+        let mut vm = Lua::new();
+        vm.run(
+            br#"
+            local n=0
+            local function pause(i)
+                n=n+1
+                local x,y=coroutine.yield(i,n)
+                return x+y
+            end
+            co=coroutine.create(function(limit)
+                local state={sum=0}
+                for i=1,limit do state.sum=state.sum+pause(i) end
+                return state.sum,n
+            end)
+            assert(type(co)=='thread')
+            assert(coroutine.status(co)=='suspended')
+            local ok,x,y=coroutine.resume(co,2)
+            assert(ok and x==1 and y==1)
+            collectgarbage()
+        "#,
+        )?;
+        vm.run(
+            br#"
+            local ok,x,y=coroutine.resume(co,5,10)
+            assert(ok and x==2 and y==2)
+        "#,
+        )?;
+        vm.run(
+            br#"
+            local ok,total,n=coroutine.resume(co,3,4)
+            assert(ok and total==22 and n==2)
+            assert(coroutine.status(co)=='dead')
+            assert(not coroutine.resume(co))
+        "#,
+        )?;
+        Ok(())
+    }
+
+    #[test]
+    fn wrapped_tail_yield_and_protected_yield_preserve_multireturn() -> Result<()> {
+        let mut vm = Lua::new();
+        vm.run(
+            br#"
+            f=coroutine.wrap(function()
+                local ok,err=pcall(function()
+                    local a=coroutine.yield('ready')
+                    error(a)
+                end)
+                assert(not ok and err==42)
+                return coroutine.yield(1,nil,3)
+            end)
+            assert(f()=='ready')
+        "#,
+        )?;
+        vm.run(
+            br#"
+            local x,y,z=f(42)
+            assert(x==1 and y==nil and z==3)
+            assert(f(7)==7)
+            assert(not pcall(f))
+        "#,
+        )?;
+        Ok(())
+    }
+
+    #[test]
+    fn thread_status_and_nested_resumption() -> Result<()> {
+        let mut vm = Lua::new();
+        vm.run(
+            br#"
+            local main,ismain=coroutine.running()
+            assert(ismain and not coroutine.isyieldable())
+            assert(not pcall(coroutine.yield))
+            local co=coroutine.create(function()
+                local self,ismain=coroutine.running()
+                assert(not ismain and coroutine.isyieldable())
+                assert(coroutine.status(self)=='running')
+                assert(coroutine.status(main)=='normal')
+                local inner=coroutine.create(function()
+                    assert(coroutine.status(self)=='normal')
+                    assert(not coroutine.resume(self))
+                    return 5
+                end)
+                local ok,v=coroutine.resume(inner)
+                assert(ok and v==5)
+            end)
+            assert(coroutine.resume(co))
+        "#,
+        )?;
+        Ok(())
+    }
+
+    #[test]
+    fn close_unwinds_suspended_or_failed_coroutines_once() -> Result<()> {
+        let mut vm = Lua::new();
+        vm.run(
+            br#"
+            local log={}
+            local err={}
+            local function body(fail)
+                local x <close> = setmetatable({}, {__close=function(t,e)
+                    log[#log+1]=e or 'ok'
+                end})
+                if fail then error(err) end
+                coroutine.yield(7)
+            end
+            local a,b=coroutine.create(body),coroutine.create(body)
+            assert(coroutine.resume(a,false))
+            local ok,e=coroutine.resume(b,true)
+            assert(not ok and e==err and #log==0)
+            assert(coroutine.close(a))
+            assert(log[1]=='ok')
+            local closed,reason=coroutine.close(b)
+            assert(not closed and reason==err and log[2]==err)
+            assert(coroutine.close(b) and #log==2)
+        "#,
+        )?;
+        Ok(())
+    }
+
+    #[test]
+    fn thread_identity_weak_tables_and_gc() -> Result<()> {
+        let mut vm = Lua::new();
+        vm.run(
+            br#"
+            threads=setmetatable({}, {__mode='k'})
+            local t=coroutine.create(function() coroutine.yield() end)
+            threads[t]=t
+            assert(coroutine.resume(t))
+        "#,
+        )?;
+        assert!(vm.threads.states.is_empty());
+        vm.run(b"assert(next(threads)==nil)")?;
+        Ok(())
+    }
+}

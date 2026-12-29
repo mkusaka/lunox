@@ -111,6 +111,7 @@ fn run() -> Result<(), String> {
         println!("{VERSION}");
     }
     let mut lua = Lua::new();
+    lua.enable_os();
     if files { lua.enable_cli_files(); }
     lua.set_args(&args, if index < args.len() { index } else { 0 });
     let implicit_stdin = commands.is_empty() && !version && !interactive;

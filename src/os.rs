@@ -1,0 +1,399 @@
+//! Opt-in clock and calendar functions. The portable local timezone is UTC.
+//! The C locale is fixed and no process or environment access is provided.
+use super::{Key, Lua, Result, Value, Values, at, bytes, render};
+use crate::stdlib::integer;
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
+
+const DAY: i64 = 86400;
+const MONTHS: [&str; 12] = [
+    "January",
+    "February",
+    "March",
+    "April",
+    "May",
+    "June",
+    "July",
+    "August",
+    "September",
+    "October",
+    "November",
+    "December",
+];
+const WEEKDAYS: [&str; 7] = [
+    "Sunday",
+    "Monday",
+    "Tuesday",
+    "Wednesday",
+    "Thursday",
+    "Friday",
+    "Saturday",
+];
+const RANGE: &str = "time result cannot be represented in this installation";
+
+fn now() -> Result<i64> {
+    let secs = match SystemTime::now().duration_since(UNIX_EPOCH) {
+        Ok(t) => i128::from(t.as_secs()),
+        Err(e) => {
+            -i128::from(e.duration().as_secs()) - i128::from(e.duration().subsec_nanos() != 0)
+        }
+    };
+    i64::try_from(secs).map_err(|_| RANGE.into())
+}
+
+// Days from 1970-01-01 to January 1 in the proleptic Gregorian calendar.
+fn january(year: i64) -> i64 {
+    let y = year - 1;
+    365 * y + y.div_euclid(4) - y.div_euclid(100) + y.div_euclid(400) - 719162
+}
+
+fn month_lengths(year: i64) -> [i64; 12] {
+    [
+        31,
+        28 + i64::from(january(year + 1) - january(year) == 366),
+        31,
+        30,
+        31,
+        30,
+        31,
+        31,
+        30,
+        31,
+        30,
+        31,
+    ]
+}
+
+struct Date {
+    year: i64,
+    month: i64,
+    day: i64,
+    hour: i64,
+    min: i64,
+    sec: i64,
+    yday: i64,
+    weekday: i64,
+}
+
+impl Date {
+    fn from_time(time: i64) -> Result<Self> {
+        let days = time.div_euclid(DAY);
+        // Gregorian years repeat every 146097 days. The estimate differs
+        // by at most one year, including for dates before the epoch.
+        let mut year = 1970 + (days * 400).div_euclid(146097);
+        if days < january(year) {
+            year -= 1;
+        } else if days >= january(year + 1) {
+            year += 1;
+        }
+        i32::try_from(year - 1900).map_err(|_| RANGE)?;
+        let yday = days - january(year) + 1;
+        let mut day = yday;
+        let mut month = 1;
+        for length in month_lengths(year) {
+            if day <= length {
+                break;
+            }
+            day -= length;
+            month += 1;
+        }
+        let seconds = time.rem_euclid(DAY);
+        Ok(Self {
+            year,
+            month,
+            day,
+            hour: seconds / 3600,
+            min: seconds / 60 % 60,
+            sec: seconds % 60,
+            yday,
+            weekday: (days + 4).rem_euclid(7),
+        })
+    }
+
+    fn write_table(&self, vm: &mut Lua, id: usize) -> Result<()> {
+        for (name, n) in [
+            ("year", self.year),
+            ("month", self.month),
+            ("day", self.day),
+            ("hour", self.hour),
+            ("min", self.min),
+            ("sec", self.sec),
+            ("wday", self.weekday + 1),
+            ("yday", self.yday),
+        ] {
+            vm.assign(id, Key::Bytes(name.as_bytes().to_vec()), Value::Int(n))?;
+        }
+        vm.assign(id, Key::Bytes(b"isdst".to_vec()), Value::Bool(false))
+    }
+
+    fn format(&self, mut format: &[u8], utc: bool) -> Result<Vec<u8>> {
+        let Self {
+            year: y,
+            month: m,
+            day: d,
+            hour: h,
+            min,
+            sec: s,
+            yday: j,
+            weekday: w,
+        } = *self;
+        let weekday = WEEKDAYS[w as usize];
+        let month = MONTHS[m as usize - 1];
+        let hour = (h + 11) % 12 + 1;
+        let period = if h < 12 { "AM" } else { "PM" };
+        let monday = (w + 6) % 7;
+        // The Thursday of the ISO week determines its year and week number.
+        let thursday = january(y) + j - 1 + 3 - monday;
+        let iso = if thursday < january(y) {
+            y - 1
+        } else if thursday >= january(y + 1) {
+            y + 1
+        } else {
+            y
+        };
+        let mut out = Vec::new();
+        while let Some((&byte, tail)) = format.split_first() {
+            format = tail;
+            if byte != b'%' {
+                out.push(byte);
+                continue;
+            }
+            let (&first, tail) = format.split_first().ok_or("unfinished date format")?;
+            let mut code = first;
+            format = tail;
+            if matches!(code, b'E' | b'O') {
+                let valid: &[u8] = if code == b'E' {
+                    b"cCxXyY"
+                } else {
+                    b"deHImMSuUVwWy"
+                };
+                let (&next, tail) = format.split_first().ok_or("unfinished date format")?;
+                if !valid.contains(&next) {
+                    return Err("invalid date format".into());
+                }
+                format = tail;
+                code = next;
+            }
+            let field = match code {
+                b'%' => "%".into(),
+                b'a' => weekday[..3].into(),
+                b'A' => weekday.into(),
+                b'b' | b'h' => month[..3].into(),
+                b'B' => month.into(),
+                b'c' => format!(
+                    "{} {} {d:2} {h:02}:{min:02}:{s:02} {y}",
+                    &weekday[..3],
+                    &month[..3]
+                ),
+                b'C' => y.div_euclid(100).to_string(),
+                b'd' => format!("{d:02}"),
+                b'e' => format!("{d:2}"),
+                b'D' | b'x' => format!("{m:02}/{d:02}/{:02}", y.rem_euclid(100)),
+                b'F' => format!("{y}-{m:02}-{d:02}"),
+                b'g' => format!("{:02}", iso.rem_euclid(100)),
+                b'G' => iso.to_string(),
+                b'H' => format!("{h:02}"),
+                b'I' => format!("{hour:02}"),
+                b'j' => format!("{j:03}"),
+                b'm' => format!("{m:02}"),
+                b'M' => format!("{min:02}"),
+                b'n' => "\n".into(),
+                b't' => "\t".into(),
+                b'p' => period.into(),
+                b'r' => format!("{hour:02}:{min:02}:{s:02} {period}"),
+                b'R' => format!("{h:02}:{min:02}"),
+                b'S' => format!("{s:02}"),
+                b'T' | b'X' => format!("{h:02}:{min:02}:{s:02}"),
+                b'u' => (monday + 1).to_string(),
+                b'w' => w.to_string(),
+                b'U' => format!("{:02}", (j + 6 - w) / 7),
+                b'V' => format!("{:02}", (thursday - january(iso)) / 7 + 1),
+                b'W' => format!("{:02}", (j + 6 - monday) / 7),
+                b'y' => format!("{:02}", y.rem_euclid(100)),
+                b'Y' => y.to_string(),
+                b'z' => "+0000".into(),
+                b'Z' => if utc { "GMT" } else { "UTC" }.into(),
+                _ => return Err("invalid conversion specifier in date format".into()),
+            };
+            out.extend_from_slice(field.as_bytes());
+        }
+        Ok(out)
+    }
+}
+
+impl Lua {
+    /// Install the UTC-only time library. os.clock measures monotonic elapsed
+    /// seconds since installation, not process CPU time. No shell, environment,
+    /// locale mutation, or filesystem operations are enabled.
+    pub fn enable_os(&mut self) {
+        let id = self.alloc();
+        self.clock_origin = Some(Instant::now());
+        for table in [0, self.modules[2]] {
+            self.set(table, Key::Bytes(b"os".to_vec()), Value::Table(id));
+        }
+        for name in [
+            "os.clock",
+            "os.date",
+            "os.time",
+            "os.difftime",
+            "os.setlocale",
+        ] {
+            self.set(
+                id,
+                Key::Bytes(name.as_bytes()[3..].to_vec()),
+                Value::Native(name),
+            );
+        }
+    }
+
+    fn time_from_table(&mut self, id: usize) -> Result<i64> {
+        let mut field = |key: &str, default: Option<i64>, delta: i64| -> Result<i64> {
+            let value = self.lookup(Value::Table(id), bytes(key))?;
+            if value == Value::Nil {
+                return default.ok_or_else(|| format!("field '{key}' missing in date table"));
+            }
+            let n = integer(&value).map_err(|_| format!("field '{key}' is not an integer"))?;
+            let bound = i32::try_from(n.saturating_sub(delta))
+                .map_err(|_| format!("field '{key}' is out-of-bound"))?;
+            Ok(i64::from(bound) + delta)
+        };
+        let year = field("year", None, 1900)?;
+        let month = field("month", None, 1)? - 1;
+        let day = field("day", None, 0)?;
+        let hour = field("hour", Some(12), 0)?;
+        let min = field("min", Some(0), 0)?;
+        let sec = field("sec", Some(0), 0)?;
+        let dst = self.lookup(Value::Table(id), bytes("isdst"))?;
+        let year = year + month.div_euclid(12);
+        let days = january(year)
+            + month_lengths(year)[..month.rem_euclid(12) as usize]
+                .iter()
+                .sum::<i64>()
+            + day
+            - 1;
+        let time = days * DAY + (hour - i64::from(super::truth(&dst))) * 3600 + min * 60 + sec;
+        Date::from_time(time)?.write_table(self, id)?;
+        if time == -1 {
+            return Err(RANGE.into());
+        }
+        Ok(time)
+    }
+
+    pub(super) fn os_library(&mut self, name: &str, args: &[Value]) -> Result<Values> {
+        let start = self.clock_origin.ok_or("time library disabled")?;
+        let value = match name {
+            "os.clock" => Value::Float(start.elapsed().as_secs_f64()),
+            "os.time" => match at(args, 0) {
+                Value::Nil => Value::Int(now()?),
+                Value::Table(id) => Value::Int(self.time_from_table(id)?),
+                _ => return Err("table expected".into()),
+            },
+            "os.difftime" => {
+                let end = integer(&at(args, 0))?;
+                let begin = integer(&at(args, 1))?;
+                Value::Float((i128::from(end) - i128::from(begin)) as f64)
+            }
+            "os.date" => {
+                let fmt = match at(args, 0) {
+                    Value::Nil => b"%c".to_vec(),
+                    Value::Bytes(s) => s,
+                    n @ (Value::Int(_) | Value::Float(_)) => render(&n),
+                    _ => return Err("date format must be a string".into()),
+                };
+                let timestamp = match at(args, 1) {
+                    Value::Nil => now()?,
+                    t => integer(&t)?,
+                };
+                let date = Date::from_time(timestamp)?;
+                let utc = fmt.starts_with(b"!");
+                let format = &fmt[usize::from(utc)..];
+                if format == b"*t" {
+                    let id = self.guest_table()?;
+                    date.write_table(self, id)?;
+                    Value::Table(id)
+                } else {
+                    Value::Bytes(date.format(format, utc)?)
+                }
+            }
+            "os.setlocale" => {
+                match args.get(1) {
+                    None | Some(Value::Nil) => (),
+                    Some(Value::Bytes(cat))
+                        if matches!(
+                            cat.as_slice(),
+                            b"all" | b"collate" | b"ctype" | b"monetary" | b"numeric" | b"time"
+                        ) => {}
+                    _ => return Err("invalid locale category".into()),
+                }
+                match args.first() {
+                    None | Some(Value::Nil) => bytes("C"),
+                    Some(Value::Bytes(s)) if matches!(s.as_slice(), b"C" | b"POSIX" | b"") => {
+                        bytes("C")
+                    }
+                    Some(Value::Bytes(_) | Value::Int(_) | Value::Float(_)) => Value::Nil,
+                    _ => return Err("locale must be a string".into()),
+                }
+            }
+            _ => return Err("unsupported os function".into()),
+        };
+        Ok(vec![value])
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_time_functions_are_installed() -> Result<()> {
+        let mut vm = Lua::new();
+        vm.run(b"assert(os == nil)")?;
+        vm.enable_os();
+        vm.run(
+            br#"
+            assert(os == require("os"))
+            assert(os.execute == nil and os.getenv == nil and os.exit == nil)
+            assert(os.clock() >= 0 and type(os.time()) == "number")
+            assert(os.setlocale("C","time") == "C" and os.setlocale(nil) == "C")
+            assert(os.setlocale("missing") == nil and not pcall(os.setlocale, "C", "bogus"))
+        "#,
+        )?;
+        Ok(())
+    }
+
+    #[test]
+    fn utc_calendar_and_normalization() -> Result<()> {
+        let mut vm = Lua::new();
+        vm.enable_os();
+        vm.run(
+            br#"
+            local d = {year=1969, month=13, day=1}
+            assert(os.time(d)==43200 and d.year==1970 and d.month==1 and d.hour==12)
+            assert(d.wday==5 and d.yday==1 and d.isdst==false)
+            assert(os.date("!%c %Z %z",0)=="Thu Jan  1 00:00:00 1970 GMT +0000")
+            assert(os.date("!%F %T",-1)=="1969-12-31 23:59:59")
+            local leap = os.time{year=2000,month=3,day=0,hour=0}
+            assert(os.date("!%F %j %a %r",leap)=="2000-02-29 060 Tue 12:00:00 AM")
+            assert(os.time(os.date("!*t",leap))==leap)
+            assert(os.date("!%G-W%V-%u",1609459200)=="2020-W53-5")
+            assert(os.difftime(1,-2)==3 and not pcall(os.difftime,1.5,0))
+            assert(not pcall(os.date,"!%s",0))
+            assert(not pcall(os.time,{}))
+            assert(not pcall(os.date,"!*t",math.maxinteger))
+        "#,
+        )?;
+        Ok(())
+    }
+
+    #[test]
+    fn gregorian_cycle_roundtrips() -> Result<()> {
+        for day in -73048..=73048 {
+            let d = Date::from_time(day * DAY)?;
+            let before = month_lengths(d.year)[..d.month as usize - 1]
+                .iter()
+                .sum::<i64>();
+            assert_eq!(january(d.year) + before + d.day - 1, day);
+            assert!((1..=month_lengths(d.year)[d.month as usize - 1]).contains(&d.day));
+        }
+        Ok(())
+    }
+}

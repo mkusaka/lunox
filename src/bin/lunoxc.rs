@@ -65,6 +65,7 @@ fn run() -> Result<(), String> {
             codegen::compile_chunk(data, &name)?
         }
     };
+    lunox::validate::validate(&proto)?;
     if list {
         for (pc, &word) in proto.code.iter().enumerate() {
             let op = Instruction(word);

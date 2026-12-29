@@ -133,7 +133,7 @@ impl Lua {
                 Value::Table(id),
             );
         }
-        for name in ["_G", "package", "math", "table", "string", "utf8"] {
+        for name in ["_G", "io", "debug", "coroutine", "package", "math", "table", "string", "utf8"] {
             self.set(
                 loaded,
                 Key::Bytes(name.as_bytes().to_vec()),

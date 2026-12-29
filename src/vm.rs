@@ -15,6 +15,7 @@ pub enum Value {
     Bytes(Vec<u8>),
     Table(usize),
     Function(usize),
+    Thread(usize),
     Native(&'static str),
 }
 
@@ -26,6 +27,7 @@ enum Key {
     Bytes(Vec<u8>),
     Table(usize),
     Function(usize),
+    Thread(usize),
     Native(&'static str),
 }
 
@@ -41,6 +43,7 @@ impl Key {
             Value::Bytes(x) => Self::Bytes(x),
             Value::Table(x) => Self::Table(x),
             Value::Function(x) => Self::Function(x),
+            Value::Thread(x) => Self::Thread(x),
             Value::Native(x) => Self::Native(x),
         })
     }
@@ -53,6 +56,7 @@ impl Key {
             Self::Bytes(x) => Value::Bytes(x.clone()),
             Self::Table(x) => Value::Table(*x),
             Self::Function(x) => Value::Function(*x),
+            Self::Thread(x) => Value::Thread(*x),
             Self::Native(x) => Value::Native(x),
         }
     }
@@ -166,6 +170,11 @@ pub struct Lua {
     output: Vec<u8>,
     depth: usize,
     budget: Option<u64>,
+    clock_origin: Option<std::time::Instant>,
+    stdout_id: usize,
+    threads: coroutine::Threads,
+    readers: reader::Readers,
+    debug_state: debug::DebugState,
     file_loader: Option<files::FileLoader>,
     output_limit: Option<usize>,
     table_budget: Option<usize>,
@@ -197,6 +206,11 @@ impl Lua {
             output: Vec::new(),
             depth: 0,
             budget: None,
+            clock_origin: None,
+            stdout_id: 0,
+            threads: Default::default(),
+            readers: Default::default(),
+            debug_state: Default::default(),
             file_loader: None,
             output_limit: None,
             table_budget: None,
@@ -206,6 +220,7 @@ impl Lua {
             pending_error: None,
         };
         lua.init();
+        lua.open_io();
         lua.open_package();
         lua
     }
@@ -215,7 +230,11 @@ impl Lua {
         self.tables[0].insert(Key::Bytes(b"_VERSION".to_vec()), bytes("Lua 5.5"));
         for &name in [
             "math.random", "math.randomseed",
+            "debug.getmetatable", "debug.setmetatable", "debug.getinfo", "debug.traceback",
+            "debug.gethook", "debug.sethook", "debug.getupvalue", "debug.setupvalue",
             "string.gmatch", "string.dump",
+            "coroutine.create", "coroutine.wrap", "coroutine.running", "coroutine.isyieldable",
+            "coroutine.resume", "coroutine.yield", "coroutine.close", "coroutine.status",
             "print", "tostring", "assert", "error", "pcall", "xpcall", "load", "collectgarbage", "select", "next", "pairs",
             "ipairs", "getmetatable", "setmetatable", "rawequal", "rawlen", "rawget", "rawset", "table.insert", "table.remove", "table.concat",
             "table.unpack", "table.pack", "table.move", "table.sort", "table.create",
@@ -533,6 +552,19 @@ impl Lua {
                 let value = self.one(env, e)?;
                 self.unary_op(op, value)?
             }
+            Expr::Concat(parts) => {
+                // Evaluate left to right before invoking any __concat
+                // handlers, then combine the values right to left.
+                let mut values = Vec::with_capacity(parts.len());
+                for part in parts {
+                    values.push(self.one(env, part)?);
+                }
+                let mut result = values.pop().ok_or("empty concat")?;
+                while let Some(left) = values.pop() {
+                    result = self.binary_op("..", left, result)?;
+                }
+                result
+            }
             Expr::Binary(op, a, b) => {
                 let left = self.one(env, a)?;
                 match *op {
@@ -602,7 +634,7 @@ impl Lua {
     }
 
     fn call(&mut self, f: Value, args: Values) -> Result<Values> {
-        self.guarded(|vm| vm.dispatch(f, args))
+        self.guarded(|vm| vm.debug_call(f, args))
     }
 
     fn dispatch(&mut self, mut f: Value, mut args: Values) -> Result<Values> {
@@ -623,8 +655,11 @@ impl Lua {
                     continue;
                 }
             };
+            if let Some(thread) = self.threads.wrapper(id) {
+                return self.resume_wrapped(thread, args);
+            }
             if let Some(proto) = self.byte_functions.get(&id).cloned() {
-                match self.run_proto(&proto, args)? {
+                match self.run_proto(proto, args)? {
                     bytevm::ByteExit::Return(values) => return Ok(values),
                     bytevm::ByteExit::TailCall(target, values) => {
                         redirects = 0;
@@ -636,7 +671,7 @@ impl Lua {
             }
             if let Some(callback) = self.callbacks.get(&id) {
                 let values = callback(&args)?;
-                if values.iter().any(|v| matches!(v, Value::Table(_) | Value::Function(_) | Value::Native(_))) {
+                if values.iter().any(|v| matches!(v, Value::Table(_) | Value::Function(_) | Value::Thread(_) | Value::Native(_))) {
                     return Err("host callback returned a non-scalar value".into());
                 }
                 return Ok(values);
@@ -1122,10 +1157,15 @@ impl Lua {
             "loadfile" | "dofile" => return self.load_file(name, args),
             "package.searchpath" => return self.search_path(args),
             "package.lua_searcher" => return self.file_searcher(first),
+            name if name.starts_with("os.") => return self.os_library(name, &args),
+            name if name.starts_with("reader.") => return self.read_io(name, &args),
+            name if name.starts_with("debug.") => return self.debug_library(name, &args),
+            name if name.starts_with("io.") => return self.io_library(name, &args),
             "require" => return self.require_module(first),
             "package.preloader" => return Ok(self.preload_searcher(first)),
             "string.gsub" if matches!(args.get(2), Some(Value::Table(_) | Value::Function(_) | Value::Native(_))) => return self.gsub(args),
             "string.gmatch" => return self.gmatch(args),
+            name if name.starts_with("coroutine.") => return self.coroutine(name, args),
             "string.dump" => self.dump_function(first, args.get(1).is_some_and(truth))?,
             "math.random" => return self.random.random(&args),
             "math.randomseed" => return self.random.randomseed(&args),
@@ -1135,6 +1175,8 @@ impl Lua {
     }
 }
 
+#[path = "coroutine.rs"]
+mod coroutine;
 #[path = "dump.rs"]
 mod dump;
 #[path = "bytevm.rs"]
@@ -1144,6 +1186,14 @@ mod bytevm;
 mod gmatch;
 #[path = "files.rs"]
 mod files;
+#[path = "os.rs"]
+mod os;
+#[path = "reader.rs"]
+mod reader;
+#[path = "debug.rs"]
+mod debug;
+#[path = "io.rs"]
+mod io;
 #[path = "package.rs"]
 mod package;
 #[path = "meta.rs"]

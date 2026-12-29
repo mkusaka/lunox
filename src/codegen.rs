@@ -675,6 +675,20 @@ impl Generator<'_> {
         Ok(())
     }
 
+    // Lua 5.5 uses a 6-bit vB and a 10-bit vC for table sizes and
+    // SETLIST offsets. NEWTABLE always consumes the following EXTRAARG.
+    fn table_instruction(&mut self, op: &str, dest: usize, count: usize, offset: usize) -> Result<()> {
+        let offset = u32::try_from(offset).map_err(|_| "table too large")?;
+        let extra = offset >> 10;
+        let word = Instruction::abc(op, byte(dest)?, byte(count)?, 0, extra != 0)?;
+        self.proto.code.push(word.0 | ((offset & 1023) << 22));
+        if extra != 0 || op == "NEWTABLE" {
+            let word = Instruction::abc("EXTRAARG", 0, 0, 0, false)?;
+            self.proto.code.push(word.0 | (extra << 7));
+        }
+        Ok(())
+    }
+
     fn expr(&mut self, expr: &Expr, dest: usize) -> Result<()> {
         self.register(dest)?;
         match expr {
@@ -691,25 +705,41 @@ impl Generator<'_> {
             Expr::Vararg => self.varargs(dest, 2),
             Expr::Paren(inner) => self.expr(inner, dest),
             Expr::Table(fields) => {
-                self.emit("NEWTABLE", dest, 0, 0)?;
-                self.emit("EXTRAARG", 0, 0, 0)?;
-                let mut next = 1;
+                let array = fields.iter().filter(|(key, _)| key.is_none()).count();
+                let hash = fields.len() - array;
+                let hash_bits = if hash == 0 { 0 } else { hash.next_power_of_two().ilog2() as usize + 1 };
+                let open = matches!(fields.last(), Some((None, Expr::Call(..) | Expr::Method(..) | Expr::Vararg)));
+                self.table_instruction("NEWTABLE", dest, hash_bits, array - usize::from(open))?;
+                // Match maxtostore in Lua's lparser.c. Keep list values in
+                // order across record fields and release registers per batch.
+                let batch = match 255 - (dest + 1) {
+                    free @ 160.. => free / 5,
+                    80.. => 10,
+                    _ => 1,
+                };
+                let mut stored = 0;
+                let mut pending = 0;
                 for (i, (key, value)) in fields.iter().enumerate() {
+                    let next = dest + 1 + pending;
                     if let Some(key) = key {
-                        self.expr(key, dest + 1)?;
-                        self.expr(value, dest + 2)?;
-                        self.emit("SETTABLE", dest, dest + 1, dest + 2)?;
+                        self.expr(key, next)?;
+                        self.expr(value, next + 1)?;
+                        self.emit("SETTABLE", dest, next, next + 1)?;
+                    } else if i + 1 == fields.len() && self.multiple(value, next, 0)? {
+                        self.table_instruction("SETLIST", dest, 0, stored)?;
+                        pending = 0;
                     } else {
-                        if i + 1 == fields.len() && self.multiple(value, dest + 1, 0)? {
-                            let offset = next - 1;
-                            let word = Instruction::abc("SETLIST", byte(dest)?, 0, 0, false)?;
-                            self.proto.code.push(word.0 | ((offset as u32) << 22));
-                            continue;
+                        self.expr(value, next)?;
+                        pending += 1;
+                        if pending == batch {
+                            self.table_instruction("SETLIST", dest, pending, stored)?;
+                            stored += pending;
+                            pending = 0;
                         }
-                        self.expr(value, dest + 1)?;
-                        self.emit("SETI", dest, next, dest + 1)?;
-                        next += 1;
                     }
+                }
+                if pending != 0 {
+                    self.table_instruction("SETLIST", dest, pending, stored)?;
                 }
                 Ok(())
             }
@@ -728,6 +758,15 @@ impl Generator<'_> {
                     _ => return Err("unknown unary operator".into()),
                 };
                 self.emit(name, dest, dest, 0)
+            }
+            Expr::Concat(parts) => {
+                if parts.len() < 2 {
+                    return Err("invalid concatenation".into());
+                }
+                for (i, part) in parts.iter().enumerate() {
+                    self.expr(part, dest + i)?;
+                }
+                self.emit("CONCAT", dest, parts.len(), 0)
             }
             Expr::Binary(op, left, right) => {
                 self.expr(left, dest)?;
@@ -848,6 +887,32 @@ mod tests {
             let expected = crate::Lua::new().run(source.as_bytes())?;
             assert_eq!(actual, expected, "{source}");
         }
+        Ok(())
+    }
+
+    #[test]
+    fn wide_table_constructor_uses_extended_offsets() -> Result<()> {
+        let fields = (1..=1100).map(|n| n.to_string()).collect::<Vec<_>>().join(",");
+        let source = format!("local function f() return 9,10 end local t={{{fields},z=3,f()}} print(#t,t[256],t[1025],t[1100],t.z,t[1102])");
+        let proto = generate(&compile(source.as_bytes())?)?;
+        crate::validate::validate(&proto)?;
+        let mut vm = crate::Lua::new();
+        vm.run_bytecode(&crate::chunk::dump(&proto, true)?)?;
+        assert_eq!(vm.take_output(), b"1102\t256\t1025\t1100\t3\t10\n");
+        Ok(())
+    }
+
+    #[test]
+    fn long_concat_uses_one_instruction() -> Result<()> {
+        let chain = vec!["x"; 100].join("..");
+        let source = format!("local x='a'; print(#({chain}))");
+        let proto = generate(&compile(source.as_bytes())?)?;
+        let ops = proto.code.iter().map(|&word| Instruction(word));
+        assert_eq!(ops.filter(|op| op.name() == Ok("CONCAT") && op.b() == 100).count(), 1);
+        let mut vm = crate::Lua::new();
+        vm.run(source.as_bytes())?;
+        vm.run_bytecode(&crate::chunk::dump(&proto, true)?)?;
+        assert_eq!(vm.take_output(), b"100\n100\n");
         Ok(())
     }
 
