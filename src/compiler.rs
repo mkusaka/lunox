@@ -142,7 +142,7 @@ impl Parser {
         Ok(())
     }
 
-    fn at_end(&mut self) -> bool {
+    fn at_end(&self) -> bool {
         matches!(
             self.peek(),
             Token::Eof | Token::Sym("end" | "else" | "elseif" | "until")

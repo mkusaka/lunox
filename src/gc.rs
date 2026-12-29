@@ -123,4 +123,86 @@ mod tests {
         assert_eq!(lua.run(b"return get()[1]")?, vec![Value::Int(42)]);
         Ok(())
     }
+
+    #[test]
+    fn all_three_node_graphs_match_transitive_closure() {
+        // Every directed graph (including cycles and self-loops), crossed
+        // with every subset of roots. The oracle uses bit-set propagation
+        // instead of the collector's work queue.
+        for edges in 0..512u16 {
+            for roots in 0..8u16 {
+                let mut vm = Lua::new();
+                let nodes = [vm.alloc(), vm.alloc(), vm.alloc()];
+                for (i, &source) in nodes.iter().enumerate() {
+                    if roots & (1 << i) != 0 {
+                        vm.set(0, Key::Int(i as i64), Value::Table(source));
+                    }
+                    for (j, &dest) in nodes.iter().enumerate() {
+                        if edges & (1 << (3 * i + j)) != 0 {
+                            vm.set(source, Key::Int(j as i64), Value::Table(dest));
+                        }
+                    }
+                }
+
+                let mut reachable = roots;
+                for _ in 0..3 {
+                    for i in 0..3 {
+                        if reachable & (1 << i) != 0 {
+                            reachable |= (edges >> (3 * i)) & 7;
+                        }
+                    }
+                }
+
+                vm.collect_after_chunk(&[]);
+                for (i, id) in nodes.iter().enumerate() {
+                    assert_eq!(
+                        vm.free_tables.contains(id),
+                        reachable & (1 << i) == 0,
+                        "edges={edges} roots={roots} node={i}"
+                    );
+                }
+                let reusable = vm.free_tables.clone();
+                vm.collect_after_chunk(&[]);
+                assert_eq!(vm.free_tables, reusable);
+                let reclaimed: BTreeSet<_> = reusable.iter().map(|_| vm.alloc()).collect();
+                assert_eq!(reclaimed, reusable.into_iter().collect::<BTreeSet<_>>());
+            }
+        }
+    }
+
+    #[test]
+    fn errors_and_reuse_do_not_leak_metatables_or_closures() -> super::super::Result<()> {
+        let mut vm = Lua::new();
+        let initial = vm.tables.len();
+        for _ in 0..64 {
+            vm.set_budget(Some(200));
+            vm.set_allocation_budget(Some(2), Some(1));
+            assert!(vm.run(b"local t = setmetatable({}, {__call=function() end}); error(t)").is_err());
+            assert_eq!(vm.tables.len(), initial + 2);
+            assert_eq!(vm.free_tables.len(), 2);
+            assert_eq!(vm.free_functions.len(), 1);
+            assert!(vm.metatables.is_empty());
+            assert!(vm.pending_error.is_none());
+            vm.set_allocation_budget(Some(1), Some(0));
+            vm.run(b"local t = {}; assert(getmetatable(t) == nil and next(t) == nil)")?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn exported_handles_keep_identity_across_repeated_collections() -> super::super::Result<()> {
+        let mut vm = Lua::new();
+        let exports = vm.run(b"local t = {123}; return t, function() return t end")?;
+        let [Value::Table(t), Value::Function(f)] = exports.as_slice() else {
+            return Err("missing exported objects".into());
+        };
+        for _ in 0..64 {
+            vm.run(b"local t = {}; t.self = t; t.fn = function() return t end")?;
+            assert!(!vm.free_tables.contains(t));
+            assert!(!vm.free_functions.contains(f));
+            assert_eq!(vm.get(*t, Value::Int(1)), Value::Int(123));
+            assert_eq!(vm.call(Value::Function(*f), Vec::new())?, [Value::Table(*t)]);
+        }
+        Ok(())
+    }
 }

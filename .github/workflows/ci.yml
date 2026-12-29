@@ -1,8 +1,8 @@
 name: CI
 on: [push, pull_request, workflow_dispatch]
 concurrency:
-  group: ci-${{ github.ref }}
-  cancel-in-progress: true
+  group: build-${{ github.ref }}
+  cancel-in-progress: false
 permissions:
   contents: read
 jobs:
@@ -31,14 +31,21 @@ jobs:
       - uses: taiki-e/install-action@72c3ce8c13229c05980c8b8d810f42bc12148908 # v2.91.12
         with:
           tool: nextest
-      - run: cargo nextest run --locked --workspace --all-features
-      - run: cargo test --locked --workspace --doc
-      - run: cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
-      - run: cargo build --locked --release
-      - run: bash scripts/reference.sh
-      - run: python3 scripts/compat.py
-      - run: cargo build --locked --release --example roundtrip
-      - run: python3 scripts/bytecode.py
+      - run: cargo nextest run --no-fail-fast --locked --workspace --all-features
+      - if: ${{ !cancelled() }}
+        run: cargo test --locked --workspace --doc
+      - if: ${{ !cancelled() }}
+        run: cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
+      - if: ${{ !cancelled() }}
+        run: cargo build --locked --release
+      - if: ${{ !cancelled() }}
+        run: bash scripts/reference.sh
+      - if: ${{ !cancelled() }}
+        run: python3 scripts/compat.py
+      - if: ${{ !cancelled() }}
+        run: cargo build --locked --release --example roundtrip
+      - if: ${{ !cancelled() }}
+        run: python3 scripts/bytecode.py
   portable:
     strategy:
       fail-fast: false

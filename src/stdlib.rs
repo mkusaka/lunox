@@ -90,7 +90,11 @@ fn rounded(n: f64) -> Value {
 
 pub(crate) fn less(a: &Value, b: &Value) -> Result<bool, String> {
     fn compare(i: i64, f: f64) -> Option<Ordering> {
-        if let Some(n) = exact_int(f) {
+        // i64::MAX rounds up to 2^63 as a float, so casting i first would
+        // incorrectly compare these unequal values as equal.
+        if f >= -(i64::MIN as f64) {
+            Some(Ordering::Less)
+        } else if let Some(n) = exact_int(f) {
             Some(i.cmp(&n))
         } else {
             (i as f64).partial_cmp(&f)
@@ -449,6 +453,18 @@ pub fn call(name: &str, args: Vec<Value>) -> Result<Vec<Value>, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mixed_comparison_at_integer_limits() -> Result<(), String> {
+        let upper = Float(2.0_f64.powi(63));
+        let largest = Int(i64::MAX);
+        assert!(less(&largest, &upper)?);
+        assert!(!less(&upper, &largest)?);
+        assert!(!less(&Int(i64::MIN), &Float(i64::MIN as f64))?);
+        assert!(!less(&largest, &Float(f64::NAN))?);
+        assert!(!less(&Float(f64::NAN), &largest)?);
+        Ok(())
+    }
 
     #[test]
     fn numeric_base_and_extremes() {

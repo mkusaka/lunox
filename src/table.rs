@@ -124,7 +124,10 @@ impl Lua {
                     return Err("array too large to sort".into());
                 }
                 let mut values: Values = (1..=len)
-                    .map(|i| self.lookup(Value::Table(id), Value::Int(i)))
+                    .map(|i| {
+                        self.tick()?;
+                        self.lookup(Value::Table(id), Value::Int(i))
+                    })
                     .collect::<Result<_>>()?;
                 for i in (0..values.len() / 2).rev() {
                     self.sift(&mut values, i, &cmp)?;
@@ -177,7 +180,10 @@ impl Lua {
                     return Err("too many results to unpack".into());
                 }
                 (start..=end)
-                    .map(|i| self.lookup(Value::Table(id), Value::Int(i)))
+                    .map(|i| {
+                        self.tick()?;
+                        self.lookup(Value::Table(id), Value::Int(i))
+                    })
                     .collect()
             }
             "table.concat" => {

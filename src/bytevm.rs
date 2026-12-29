@@ -51,7 +51,7 @@ impl Frame<'_> {
     }
 
     fn reg(&self, n: usize) -> Result<&Slot> {
-        self.regs.get(n).ok_or("invalid register".into())
+        self.regs.get(n).ok_or_else(|| "invalid register".into())
     }
 
     fn read(&self, n: usize) -> Result<Value> {
@@ -80,7 +80,7 @@ impl Frame<'_> {
 
     fn end(&mut self, start: usize, count: usize) -> Result<usize> {
         if count == 0 {
-            self.top.take().ok_or("missing open result list".into())
+            self.top.take().ok_or_else(|| "missing open result list".into())
         } else {
             Ok(start + count - 1)
         }
@@ -305,9 +305,8 @@ impl Lua {
                         *cell = slot(v);
                     }
                 }
-                "ERRNNIL" => {
-                    if r.read(a)? != Value::Nil { return Err("global already defined".into()); }
-                }
+                "ERRNNIL" if r.read(a)? != Value::Nil => return Err("global already defined".into()),
+                "ERRNNIL" => {}
                 "FORPREP" | "FORLOOP" => {
                     let (x, limit, step) = if name == "FORPREP" {
                         (r.read(a)?, r.read(a+1)?, r.read(a+2)?)
@@ -345,9 +344,8 @@ impl Lua {
                     let vals = self.call(r.read(a)?, vec![r.read(a+1)?, r.read(a+3)?])?;
                     r.store_results(a+3, c+1, &vals)?;
                 }
-                "TFORLOOP" => {
-                    if r.read(a+3)? != Value::Nil { r.jump(-(ins.bx() as i64))?; }
-                }
+                "TFORLOOP" if r.read(a + 3)? != Value::Nil => r.jump(-(ins.bx() as i64))?,
+                "TFORLOOP" => {}
                 _ => {
                     let op = arithmetic(name).ok_or_else(|| format!("unsupported opcode {name}"))?;
                     let lhs = r.read(b)?;

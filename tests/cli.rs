@@ -88,3 +88,35 @@ fn executes_a_file_after_option_terminator() -> io::Result<()> {
     assert_eq!(output.stdout, b"-v\n");
     Ok(())
 }
+
+#[test]
+fn compiler_stdout_runs_like_source_with_captured_values() -> io::Result<()> {
+    let source = br#"
+        local function count(start)
+            return function(delta)
+                start = start + delta
+                return start
+            end
+        end
+        local counter = count(10)
+        print(counter(32), counter(-2))
+    "#;
+    let mut compiler = Command::new(env!("CARGO_BIN_EXE_lunoxc"))
+        .args(["-s", "-o", "-", "-"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    if let Some(mut pipe) = compiler.stdin.take() {
+        pipe.write_all(source)?;
+    }
+    let result = compiler.wait_with_output()?;
+    assert!(result.status.success());
+    assert!(result.stdout.starts_with(b"\x1bLua\x55"));
+    let direct = invoke(&["-"], source)?;
+    let via_vm = invoke(&["-"], &result.stdout)?;
+    assert!(direct.status.success() && via_vm.status.success());
+    assert_eq!(direct.stdout, b"42\t40\n");
+    assert_eq!(via_vm.stdout, direct.stdout);
+    Ok(())
+}

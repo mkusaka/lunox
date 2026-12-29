@@ -13,6 +13,7 @@ import sys
 
 ROOT = Path(__file__).resolve().parent.parent
 CASES = {
+    "lazy-position": "print(string.match('axbxc','()a.-x()'))",
     "version": "print(_VERSION)",
     "booleans": "print(not 0, not nil, false or 0, true and 'x')",
     "short-circuit": "print(false and error('bad'), true or error('bad'))",

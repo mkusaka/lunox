@@ -256,7 +256,7 @@ impl Scanner<'_> {
         let hex = source.starts_with(b"0x") || source.starts_with(b"0X");
         let exp = if hex { b'p' } else { b'e' };
         while let Some(b) = self.peek() {
-            if b.to_ascii_lowercase() == exp {
+            if b.eq_ignore_ascii_case(&exp) {
                 self.pop();
                 if !self.take(b'+') {
                     self.take(b'-');

@@ -402,7 +402,7 @@ mod tests {
     #[test]
     fn greedy_lazy_and_backreferences() -> Result<()> {
         assert_eq!(search(b"abcabc", b"^(%a+)%1$", 0, false, false)?, vec![Bytes(b"abc".to_vec())]);
-        assert_eq!(search(b"axbxc", b"()a.-x()", 0, false, false)?, vec![Int(1), Int(4)]);
+        assert_eq!(search(b"axbxc", b"()a.-x()", 0, false, false)?, vec![Int(1), Int(3)]);
         assert_eq!(search(b"abc", b"^a?ab[c-z]$", 0, true, false)?, vec![Int(1), Int(3)]);
         Ok(())
     }

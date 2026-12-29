@@ -401,7 +401,7 @@ impl Lua {
                     self.lookup(globals, bytes(name))?
                 }
             },
-            Expr::Vararg => return env.varargs.clone().ok_or("unexpected '...'".into()),
+            Expr::Vararg => return env.varargs.clone().ok_or_else(|| "unexpected '...'".into()),
             Expr::Paren(e) => self.one(env, e)?,
             Expr::Unary(op, e) => {
                 let value = self.one(env, e)?;
@@ -648,7 +648,8 @@ impl Lua {
         };
         let env = args.get(3).cloned().unwrap_or(Value::Table(0));
         let binary_chunk = data.first() == Some(&0x1b);
-        if !mode.contains(&if binary_chunk { b'b' } else { b't' }) {
+        let requested = if binary_chunk { b'b' } else { b't' };
+        if !mode.contains(&requested) {
             return Ok(vec![Value::Nil, bytes("chunk type not allowed by load mode")]);
         }
         let id = if binary_chunk {

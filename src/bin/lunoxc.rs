@@ -6,7 +6,7 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 fn run() -> Result<(), String> {
-    let mut args = std::env::args_os().skip(1);
+    let mut args = std::env::args_os().skip(1).peekable();
     let mut output = PathBuf::from("luac.out");
     let mut input = None;
     let mut parse_only = false;
@@ -22,12 +22,12 @@ fn run() -> Result<(), String> {
             Some("--") => literal = true,
             Some("-v") => {
                 println!("Lunox compiler {} (Lua 5.5)", env!("CARGO_PKG_VERSION"));
-                if args.len() == 0 && input.is_none() {
+                if args.peek().is_none() && input.is_none() {
                     return Ok(());
                 }
             }
             Some("-h" | "--help") => {
-                println!("Usage: lunoxc [-lpsv] [-o FILE] [--] SCRIPT");
+                println!("Usage: lunoxc [-l] [-p] [-s] [-v] [-o FILE] [--] SCRIPT");
                 return Ok(());
             }
             Some(s) if s.starts_with('-') && s != "-" => return Err("invalid option".into()),

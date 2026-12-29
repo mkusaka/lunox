@@ -30,7 +30,7 @@ fn digits(input: &mut &[u8]) -> usize {
 impl<'a> Spec<'a> {
     fn parse(input: &mut &'a [u8]) -> Result<Self, String> {
         let len = input.iter().take_while(|b| b"-+#0 ".contains(b)).count();
-        let (flags, rest) = (*input).split_at(len);
+        let (flags, rest) = input.split_at(len);
         *input = rest;
         let width = digits(input);
         let precision = if let Some(rest) = input.strip_prefix(b".") {
@@ -122,7 +122,7 @@ impl<'a> Spec<'a> {
         let absolute = n.abs();
         let alt = self.flags.contains(&b'#');
         let mut body = if !n.is_finite() {
-            if n.is_nan() { "nan" } else { "inf" }.to_owned()
+            String::from(if n.is_nan() { "nan" } else { "inf" })
         } else if matches!(self.kind, b'a' | b'A') {
             prefix.push_str("0x");
             hex_float(absolute, self.precision, alt)
@@ -170,7 +170,7 @@ pub(crate) fn decimal(n: f64, kind: u8, precision: usize, alt: bool) -> String {
             return exp;
         };
         let power = power.parse::<i32>().unwrap_or(0);
-        if general && power >= -4 && power <= places as i32 {
+        if general && (-4..=places as i32).contains(&power) {
             let count = (places as i32 - power) as usize;
             format!("{n:.count$}")
         } else {

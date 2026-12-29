@@ -34,10 +34,11 @@ fn execute(lua: &mut Lua, text: &[u8], args: Option<&[Vec<u8>]>, echo: bool) -> 
 }
 
 fn repl(lua: &mut Lua) -> io::Result<()> {
+    let interactive = io::stdin().is_terminal();
     let mut input = io::stdin().lock();
     let mut chunk = Vec::new();
     loop {
-        if input.is_terminal() {
+        if interactive {
             let mut stdout = io::stdout().lock();
             stdout.write_all(if chunk.is_empty() { b"> " } else { b">> " })?;
             stdout.flush()?;
