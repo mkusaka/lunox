@@ -39,6 +39,12 @@ impl Lua {
                 .stack
                 .iter()
                 .rposition(|f| matches!(f, Value::Native("xpcall")))
+                .or_else(|| {
+                    debug
+                        .stack
+                        .iter()
+                        .rposition(|f| matches!(f, Value::Native("load")))
+                })
                 .map_or(0, |i| i + 1)
         };
         let end = start + failed.len();

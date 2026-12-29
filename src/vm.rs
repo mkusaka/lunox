@@ -9,6 +9,7 @@ use std::rc::Rc;
 // Lua 5.5 LUAI_MAXCCALLS. Protected calls and handler retries consume
 // native frames even when the register VM stores them on the heap.
 const NATIVE_LIMIT: usize = 200;
+const BASE_NATIVE_DEPTH: usize = 2;
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Value {
@@ -276,7 +277,7 @@ impl Lua {
             console: None,
             depth: 0,
             // Account for the interpreter entry and the initial chunk.
-            native_depth: 2,
+            native_depth: BASE_NATIVE_DEPTH,
             budget: None,
             clock_origin: None,
             stdout_id: 0,
@@ -1662,11 +1663,49 @@ impl Lua {
         Err(message)
     }
 
+    // The standalone interpreter uses a message handler on the main
+    // thread. An explicit pcall/xpcall or coroutine has its own boundary.
+    fn command_reader(&self) -> bool {
+        self.command_diagnostics
+            && self.threads.current == 0
+            && self.native_depth == BASE_NATIVE_DEPTH
+            && !self.finalizing()
+    }
+
+    fn command_reader_error(&mut self, message: String) -> Result<Value> {
+        let detail = match self.pending_error.take() {
+            Some(v @ (Value::Bytes(_) | Value::Int(_) | Value::Float(_))) => v,
+            Some(value) => {
+                if let Some(method) = self.metamethod(&value, "__tostring") {
+                    let values = self.call(method, vec![value.clone()])?;
+                    if let Some(text @ Value::Bytes(_)) = values.first() {
+                        return Ok(text.clone());
+                    }
+                }
+                bytes(&format!(
+                    "(error object is a {} value)",
+                    crate::stdlib::type_name(&value)
+                ))
+            }
+            None => {
+                let mut label = self.error_location(1).unwrap_or_default();
+                label.extend_from_slice(message.as_bytes());
+                Value::bytes(label)
+            }
+        };
+        // No Lua handler frame was pushed; level zero is the load call.
+        let trace = self.debug_library("debug.traceback", &[detail, Value::Int(0)])?;
+        Ok(at(&trace, 0))
+    }
+
     // lua_load catches reader errors after the enclosing message handler
     // has run. Discard the caught frames before a later failure in that scope.
     fn reader_error(&mut self, message: String, trace_len: usize) -> Result<Values> {
         if self.threads.closing_self() || self.exit_request.is_some() {
             return Err(message);
+        }
+        if self.command_reader() {
+            return Ok(vec![Value::Nil, self.command_reader_error(message)?]);
         }
         self.prepare_close_error(&message);
         let error = self.take_protected_error(&message);
@@ -1862,6 +1901,15 @@ impl Lua {
                     return self.raise(Value::bytes(prefix));
                 }
                 return self.raise(first);
+            }
+            "load"
+                if self.command_reader()
+                    && matches!(first, Value::Function(_) | Value::Native(_)) =>
+            {
+                let previous = self.debug_state.failed.replace(Vec::new());
+                let outcome = self.load_value(&args);
+                self.debug_state.failed = previous;
+                return outcome;
             }
             "load" => return self.load_value(&args),
             "collectgarbage" => self.control_gc(&args)?,
@@ -2161,5 +2209,34 @@ fn load_preserves_reader_errors() -> Result<()> {
     Lua::new().run(source)?;
     let proto = crate::codegen::compile_chunk(source, b"=load-errors")?;
     Lua::new().run_bytecode(&crate::chunk::dump(&proto, false)?)?;
+    Ok(())
+}
+
+#[test]
+fn reader_errors_use_only_the_active_message_handler() -> Result<()> {
+    let mut lua = Lua::new();
+    lua.run(
+        br#"
+        original={}
+        function reader() error(original,0) end
+        local f, e = load(reader)
+        assert(f == nil and e == original)
+    "#,
+    )?;
+    lua.enable_command_diagnostics();
+    lua.run(
+        br#"
+        local f,e = load(reader)
+        assert(f == nil and type(e) == "string")
+        assert(e:find("(error object is a table value)",1,true))
+        assert(e:find("stack traceback:",1,true) and e:find("'load'",1,true))
+        local ok, result, value = pcall(load, reader)
+        assert(ok and result == nil and value == original)
+        assert(coroutine.wrap(function() return select(2,load(reader)) end)() == original)
+        setmetatable(original,{__tostring=function() return "custom" end})
+        local _,custom = load(reader)
+        assert(custom == "custom")
+    "#,
+    )?;
     Ok(())
 }
