@@ -144,6 +144,7 @@ impl Lua {
 
     fn run_stack(&mut self, stack: &mut Stack, mut action: ByteExit) -> Result<Stop> {
         let mut redirects = 0;
+        let mut tail = false;
         loop {
             if stack.len() > 4096 {
                 return Err("coroutine stack overflow".into());
@@ -160,7 +161,7 @@ impl Lua {
                         stack.push(Activation::Pairs);
                         action = ByteExit::TailCall(method, vec![value.clone()]);
                     } else {
-                        action = ByteExit::Return(vec![Value::Native("next"), value.clone(), Value::Nil]);
+                        action = ByteExit::Return(vec![Value::Native("next"), value.clone(), Value::Nil, Value::Nil]);
                     }
                     continue;
                 }
@@ -229,8 +230,9 @@ impl Lua {
                             self.debug_state.push(target);
                             if let Some(locals) = self.debug_state.locals.last_mut() {
                                 locals.redirects = redirects;
+                                locals.tail_call = tail;
                             }
-                            self.hook("call")?;
+                            self.hook(if tail {"tail call"} else {"call"})?;
                         }
                         stack.push(Activation::Lua(Box::new(frame)));
                     } else {
@@ -265,6 +267,7 @@ impl Lua {
                 },
             }
             redirects = 0;
+            tail = false;
             let Some(Activation::Lua(frame)) = stack.last_mut() else {
                 return Err("missing coroutine frame".into());
             };
@@ -274,6 +277,7 @@ impl Lua {
                     let Some(Activation::Lua(frame)) = stack.pop() else {
                         return Err("missing coroutine frame".into());
                     };
+                    tail = matches!(exit, ByteExit::TailCall(Value::Function(_), _));
                     if self.threads.yield_depth == Some(self.depth + 1) {
                         if matches!(exit, ByteExit::Return(_)) {
                             self.hook("return")?;
@@ -302,6 +306,11 @@ impl Lua {
             else {
                 return Err(message);
             };
+            // Keep the register frames for pending closers, but remove
+            // failed activations from the debugger before entering __close.
+            if self.threads.yield_depth == Some(self.depth + 1) {
+                drop(self.debug_state.suspend_failed());
+            }
             while stack.len() > index + 1 {
                 if let Some(Activation::Lua(frame)) = stack.last_mut()
                     && let Some(value) = frame.next_closer()
@@ -318,9 +327,6 @@ impl Lua {
                     continue 'resume;
                 }
                 if let Some(Activation::Lua(frame)) = stack.pop() {
-                    if self.threads.yield_depth == Some(self.depth + 1) {
-                        self.debug_state.pop();
-                    }
                     message = frame
                         .close::<()>(self, Err(message))
                         .err()

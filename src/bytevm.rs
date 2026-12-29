@@ -1,5 +1,5 @@
 //! Checked register execution for Lua 5.5 binary chunks.
-use super::{Key, Lua, Rc, RefCell, Result, Slot, Value, Values, at, binary, table_id, truth};
+use super::{Key, Lua, Rc, RefCell, Result, Slot, Value, Values, at, table_id, truth};
 use crate::chunk::{Constant, Proto, load};
 use crate::opcode::Instruction;
 use super::meta::Operation;
@@ -36,6 +36,7 @@ impl CloseStack {
     }
 }
 
+#[derive(Clone)]
 pub(super) struct ByteFn {
     pub(super) proto: Proto,
     pub(super) upvalues: Vec<Slot>,
@@ -522,31 +523,23 @@ impl Lua {
                 }
                 "ERRNNIL" if r.read(a)? != Value::Nil => return Err("global already defined".into()),
                 "ERRNNIL" => {}
-                "FORPREP" | "FORLOOP" => {
-                    let (x, limit, step) = if name == "FORPREP" {
-                        crate::ops::numeric_for(r.read(a)?, r.read(a+1)?, r.read(a+2)?)?
+                "FORPREP" => {
+                    if let Some(control)=crate::numeric_loop::Control::prepare(r.read(a)?, r.read(a+1)?, r.read(a+2)?)? {
+                        r.write(a,control.counter)?;
+                        r.write(a+1,control.step)?;
+                        r.write(a+2,control.index)?;
                     } else {
-                        let step = r.read(a+1)?;
-                        let x = match (r.read(a+2)?, &step) {
-                            (Value::Int(n), Value::Int(delta)) => {
-                                let Some(next) = n.checked_add(*delta) else { continue };
-                                Value::Int(next)
-                            }
-                            (n, delta) => binary("+", n, delta.clone())?,
-                        };
-                        (x, r.read(a)?, step)
-                    };
-                    if truth(&binary("==", step.clone(), Value::Int(0))?) {
-                        return Err("'for' step is zero".into());
-                    }
-                    let dir = if truth(&binary(">", step.clone(), Value::Int(0))?) { "<=" } else { ">=" };
-                    if truth(&binary(dir, x.clone(), limit.clone())?) {
-                        r.write(a, limit)?;
-                        r.write(a+1, step)?;
-                        r.write(a+2, x)?;
-                        if name == "FORLOOP" { r.jump(-(ins.bx() as i64))?; }
-                    } else if name == "FORPREP" {
                         r.jump(ins.bx() as i64 + 1)?;
+                    }
+                }
+                "FORLOOP" => {
+                    let mut control=crate::numeric_loop::Control {
+                        counter:r.read(a)?,step:r.read(a+1)?,index:r.read(a+2)?,
+                    };
+                    if control.advance()? {
+                        r.write(a,control.counter)?;
+                        r.write(a+2,control.index)?;
+                        r.jump(-(ins.bx() as i64))?;
                     }
                 }
                 "TFORPREP" => {

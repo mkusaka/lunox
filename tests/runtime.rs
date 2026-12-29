@@ -595,3 +595,23 @@ fn yield_through_file_and_pairs_continuations() -> Result<(), String> {
     "#)?;
     Ok(())
 }
+
+#[test]
+fn protected_coroutine_unwinding_detaches_failed_debug_frames() -> Result<(),String> {
+    Lua::new().run(br#"
+        local seen
+        local function fail()
+            local guard <close> = setmetatable({}, {__close=function(_,e)
+                assert(e==43)
+                seen=debug.getinfo(2).what
+            end})
+            error(43)
+        end
+        coroutine.wrap(function()
+            local ok,err=pcall(fail)
+            assert(not ok and err==43 and seen=='C')
+            assert(select('#',pairs({}))==4)
+        end)()
+    "#)?;
+    Ok(())
+}

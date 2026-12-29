@@ -100,6 +100,8 @@ enum Varargs {
 
 #[derive(Clone, Default)]
 struct Env {
+    // Only compare statement identities. Resolve line numbers lazily on errors.
+    statement: usize,
     bindings: locals::Bindings,
     // Compare slot identity with the declaring closure to distinguish
     // captures from same-named locals introduced in the current frame.
@@ -116,6 +118,7 @@ impl Env {
     }
 }
 
+#[derive(Clone)]
 struct Closure {
     lines: crate::compiler::FunctionLines,
     indexed_only: bool,
@@ -190,6 +193,7 @@ pub struct Lua {
     primitive_metatables: [Option<usize>; 7],
     functions: Vec<Option<Rc<Closure>>>,
     callbacks: HashMap<usize, Callback>,
+    callback_slots: HashMap<usize, Vec<Slot>>,
     random: crate::random::Random,
     byte_functions: HashMap<usize, Rc<bytevm::ByteFn>>,
     exported: std::collections::BTreeSet<gc::Object>,
@@ -231,6 +235,7 @@ impl Lua {
             primitive_metatables: [None; 7],
             functions: Vec::new(),
             callbacks: HashMap::new(),
+            callback_slots: HashMap::new(),
             random: crate::random::Random::default(),
             byte_functions: HashMap::new(),
             exported: Default::default(),
@@ -269,7 +274,7 @@ impl Lua {
         for &name in [
             "math.random", "math.randomseed",
             "debug.getlocal", "debug.setlocal", "debug.getmetatable", "debug.setmetatable", "debug.getinfo", "debug.traceback",
-            "debug.getregistry", "debug.gethook", "debug.sethook", "debug.getupvalue", "debug.setupvalue", "debug.upvalueid",
+            "debug.getregistry", "debug.gethook", "debug.sethook", "debug.getupvalue", "debug.setupvalue", "debug.upvalueid", "debug.getuservalue", "debug.setuservalue", "debug.upvaluejoin",
             "string.gmatch", "string.dump",
             "coroutine.create", "coroutine.wrap", "coroutine.running", "coroutine.isyieldable",
             "coroutine.resume", "coroutine.yield", "coroutine.close", "coroutine.status",
@@ -532,7 +537,7 @@ impl Lua {
                 Target::Field(base, key) => {
                     let key = Key::new(key.read()).ok_or("invalid table key")?;
                     self.assign_op(base.read(), key, value).map_err(|err| match &targets[i] {
-                        Expr::Index(base, _) => context(err, env, base),
+                        Expr::Index(base, _) => self.context(err, env, base),
                         _ => err,
                     })?.finish(self)?;
                 }
@@ -599,7 +604,7 @@ impl Lua {
 
     fn guarded<T>(&mut self, f: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
         if self.depth >= 64 {
-            return Err("stack overflow".into());
+            return Err("C stack overflow".into());
         }
         self.depth += 1;
         let result = f(self);
@@ -629,7 +634,7 @@ impl Lua {
             Expr::Paren(e) => self.one(env, e)?,
             Expr::Unary(op, e) => {
                 let value = self.one(env, e)?;
-                self.prepare_unary(op, value).map_err(|err| context(err,env,e))?.finish(self)?
+                self.prepare_unary(op, value).map_err(|err| self.context(err,env,e))?.finish(self)?
             }
             Expr::Concat(parts) => {
                 // Evaluate left to right before invoking any __concat
@@ -664,7 +669,7 @@ impl Lua {
                             _ => a,
                         };
                         let operation = self.prepare_binary(op, left, right)
-                            .map_err(|err| context(err, env, operand))?;
+                            .map_err(|err| self.context(err, env, operand))?;
                         let result = self.finish_binary(op, operation)?;
                         if let Some((_,end))=lines {
                             self.roots.value(&result);
@@ -709,7 +714,7 @@ impl Lua {
             Expr::Index(base, key) => {
                 let v = self.one(env, base)?;
                 let k = self.one(env, key)?;
-                self.lookup_op(v, k).map_err(|err| context(err,env,base))?.finish(self)?
+                self.lookup_op(v, k).map_err(|err| self.context(err,env,base))?.finish(self)?
             }
             Expr::Function(params, variadic, body, lines) => {
                 let closure = Some(Rc::new(Closure {
@@ -742,18 +747,18 @@ impl Lua {
                 let call = (self.one(env, f)?, self.list(env, args)?);
                 if let Some(l) = self.debug_state.locals.last_mut() { l.source(env); }
                 self.debug_state.source_line(*line);
-                self.check_callable(&call.0).map_err(|err| context(err,env,f))?;
+                self.check_callable(&call.0).map_err(|err| self.context(err,env,f))?;
                 Ok(call)
             }
             Expr::Method(base, name, args, line) => {
                 let recv = self.one(env, base)?;
-                let f = self.lookup_op(recv.clone(), bytes(name)).map_err(|err| context(err,env,base))?.finish(self)?;
+                let f = self.lookup_op(recv.clone(), bytes(name)).map_err(|err| self.context(err,env,base))?.finish(self)?;
                 self.roots.value(&f);
                 let mut argv = vec![recv];
                 argv.extend(self.list(env, args)?);
                 if let Some(l) = self.debug_state.locals.last_mut() { l.source(env); }
                 self.debug_state.source_line(*line);
-                self.check_callable(&f).map_err(|err| context(err,env,expr))?;
+                self.check_callable(&f).map_err(|err| self.context(err,env,expr))?;
                 Ok((f, argv))
             }
             _ => Err("call expression expected".into()),
@@ -776,6 +781,7 @@ impl Lua {
 
     fn dispatch(&mut self, mut f: Value, mut args: Values) -> Result<Values> {
         let mut redirects = 0;
+        let mut tail = false;
         let mark = self.roots.mark();
         loop {
             self.roots.restore(mark);
@@ -802,6 +808,17 @@ impl Lua {
                     continue;
                 }
             };
+            if std::mem::take(&mut tail) && (self.byte_functions.contains_key(&id)
+                || self.functions.get(id).is_some_and(Option::is_some))
+            {
+                self.debug_state.pop();
+                self.debug_state.push(f.clone());
+                if let Some(locals) = self.debug_state.locals.last_mut() {
+                    locals.redirects = redirects;
+                    locals.tail_call = true;
+                }
+                self.hook("tail call")?;
+            }
             if let Some(thread) = self.threads.wrapper(id) {
                 return self.resume_wrapped(thread, args);
             }
@@ -816,6 +833,7 @@ impl Lua {
                     bytevm::ByteExit::TailCall(target @ Value::Native(_), values) => return self.call(target, values),
                     bytevm::ByteExit::TailCall(target, values) => {
                         redirects = 0;
+                        tail = true;
                         f = target;
                         args = values;
                         continue;
@@ -831,6 +849,7 @@ impl Lua {
             }
             let closure = self.functions[id].clone().ok_or("invalid closure")?;
             let mut env = Env {
+                statement: 0,
                 bindings: Default::default(),
                 captured: Some(closure.clone()),
                 locals: closure.locals.clone(),
@@ -865,6 +884,7 @@ impl Lua {
                     // Re-enter dispatch without growing the Rust call stack.
                     // Captured bindings outlive this frame through their slots.
                     redirects = 0;
+                    tail = true;
                     f = target;
                     args = values;
                 }
@@ -1020,6 +1040,7 @@ impl Lua {
             if !matches!(stmt, Stmt::Label(_) | Stmt::Do(_) | Stmt::Repeat(..)) {
                 self.statement_hook(env,stmt,false)?;
             }
+            env.statement = std::ptr::from_ref(stmt).addr();
             match self.statement(env, stmt, closers)? {
                 Flow::Continue => pc += 1,
                 Flow::Goto(label) => {
@@ -1147,34 +1168,42 @@ impl Lua {
                 }
             },
             Stmt::For(name, init, limit, step, body) => {
-                let (mut x, limit, step) = crate::ops::numeric_for(
+                let control = crate::numeric_loop::Control::prepare(
                     self.one(env, init)?, self.one(env, limit)?, self.one(env, step)?,
                 )?;
-                // The limit and step are separate register loads.
                 self.count_hook()?;
                 self.count_hook()?;
-                let direction = if truth(&binary(">", step.clone(), Value::Int(0))?) { "<=" } else { ">=" };
-                let mut first_iteration=true;
+                let Some(mut control)=control else {return Ok(Flow::Continue)};
+                let mut scope=env.clone();
+                let base=env.bindings.len();
+                for _ in 0..2 {
+                    Rc::make_mut(&mut scope.bindings).push((Rc::from("(for state)"), Rc::new(RefCell::new(Value::Nil))));
+                }
+                scope.bind(name,Value::Nil);
+                let mark=self.roots.mark();
                 loop {
-                    let active=truth(&binary(direction, x.clone(), limit.clone())?);
-                    if !first_iteration { self.statement_hook(env,stmt,active)?; }
-                    if !active {break;}
-                    first_iteration=false;
+                    self.roots.restore(mark);
                     self.tick()?;
-                    let mut scope = env.clone();
-                    scope.bind(name, x.clone());
+                    scope.bindings[base].1.replace(control.counter.clone());
+                    scope.bindings[base+1].1.replace(control.step.clone());
+                    scope.bindings[base+2].1.replace(control.index.clone());
                     match self.block(&mut scope, body)? {
                         Flow::Continue => {}
                         Flow::Break => break,
                         flow => return Ok(flow),
                     }
-                    x = match (&x, &step) {
-                        (Value::Int(a), Value::Int(b)) => match a.checked_add(*b) {
-                            Some(n) => Value::Int(n),
-                            None => break,
-                        },
-                        _ => binary("+", x, step.clone())?,
-                    };
+                    self.roots.restore(mark);
+                    let active=control.advance()?;
+                    self.statement_hook(env,stmt,active)?;
+                    if !active {break;}
+                    // The index has two owners in the common case (lookup
+                    // map and debug slot). Keep escaped captures distinct.
+                    if scope.bindings.len()!=base+3 || Rc::strong_count(&scope.bindings[base+2].1)>2 {
+                        let mut fresh=env.clone();
+                        Rc::make_mut(&mut fresh.bindings).extend_from_slice(&scope.bindings[base..base+2]);
+                        fresh.bind(name,Value::Nil);
+                        scope=fresh;
+                    }
                 }
             }
             Stmt::ForIn(names, exprs, body) => {
@@ -1257,7 +1286,7 @@ impl Lua {
             let (body, lines) = match crate::compiler::parse_named(data, Some(label.clone())) {
                 Ok(body) => body,
                 Err(msg) => {
-                    let source = debug::short_source(&label);
+                    let source = debug::error_source(&label);
                     let location = msg.strip_prefix("chunk:").or_else(||msg.strip_prefix("line ")).unwrap_or(&msg);
                     let message = format!("{}:{location}", String::from_utf8_lossy(&source));
                     return Ok(vec![Value::Nil, bytes(&message)]);
@@ -1470,7 +1499,7 @@ mod package;
 mod meta;
 #[path = "diagnostics.rs"]
 mod diagnostics;
-use diagnostics::{context, symbol};
+use diagnostics::symbol;
 
 #[path = "gc.rs"]
 mod gc;

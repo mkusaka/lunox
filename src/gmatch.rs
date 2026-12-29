@@ -49,6 +49,13 @@ impl Lua {
             usize::try_from(init.saturating_sub(1).max(0)).unwrap_or(usize::MAX)
         };
         let id = self.guest_function(None)?;
+        // As in Lua, keep both strings alive through the iterator closure.
+        let source = std::rc::Rc::new(source);
+        let pattern = std::rc::Rc::new(pattern);
+        self.callback_slots.insert(id, vec![
+            super::Slot::new(Value::Bytes(source.clone()).into()),
+            super::Slot::new(Value::Bytes(pattern.clone()).into()),
+        ]);
         let iterator = crate::pattern::gmatch(source, pattern, start);
         self.callbacks.insert(id, Box::new(iterator));
         Ok(vec![Value::Function(id)])

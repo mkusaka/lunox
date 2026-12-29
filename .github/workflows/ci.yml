@@ -49,7 +49,7 @@ jobs:
       - if: ${{ !cancelled() }}
         run: python3 scripts/generated.py
       - if: ${{ !cancelled() }}
-        run: python3 scripts/upstream.py --individual math pm strings utf8 tpack literals bitwise sort
+        run: python3 scripts/upstream.py --individual math pm strings utf8 tpack literals bitwise sort vararg events gc gengc goto constructs nextvar locals attrib
   portable:
     strategy:
       fail-fast: false

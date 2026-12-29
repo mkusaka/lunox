@@ -9,6 +9,7 @@ pub(super) type Extra = Rc<RefCell<Values>>;
 #[derive(Default)]
 pub(super) struct Locals {
     pub(super) redirects: u8,
+    pub(super) tail_call: bool,
     bindings: Bindings,
     extra: Option<Extra>,
 }

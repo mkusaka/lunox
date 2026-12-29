@@ -371,8 +371,8 @@ pub fn search(s: &[u8], p: &[u8], start: usize, find: bool, plain: bool) -> Resu
 /// Return a Lua iterator with a private cursor. A match may start exactly
 /// where its predecessor ended, but may not end at that same position.
 pub(crate) fn gmatch(
-    source: impl AsRef<[u8]>,
-    pattern: impl AsRef<[u8]>,
+    source: impl AsRef<Vec<u8>>,
+    pattern: impl AsRef<Vec<u8>>,
     start: usize,
 ) -> impl Fn(&[Value]) -> Result<Vec<Value>> {
     use std::cell::Cell;

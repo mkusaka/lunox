@@ -15,7 +15,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        suite: [verus, kani, mutation, coverage, fuzz, upstream]
+        suite: [verus, kani, operators, opcodes, coverage, fuzz, upstream, soak]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -35,10 +35,16 @@ jobs:
           cargo install --locked kani-verifier
           cargo kani setup
           cargo kani --lib
-      - if: matrix.suite == 'mutation'
+      - if: matrix.suite == 'operators' || matrix.suite == 'opcodes'
+        run: cargo install --locked cargo-mutants
+      - if: matrix.suite == 'operators'
+        run: cargo mutants --file src/ops.rs --timeout 60
+      - if: matrix.suite == 'opcodes'
+        run: cargo mutants --file src/opcode.rs --timeout 60
+      - if: matrix.suite == 'soak'
         run: |
-          cargo install --locked cargo-mutants
-          cargo mutants --file src/ops.rs --file src/opcode.rs --timeout 60
+          cargo build --release --locked --example soak
+          /usr/bin/time -v target/release/examples/soak 100000
       - if: matrix.suite == 'coverage'
         run: |
           rustup component add llvm-tools-preview

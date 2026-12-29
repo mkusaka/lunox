@@ -21,3 +21,4 @@ mod vararg;
 
 mod writer;
 pub use writer::FileChange;
+mod numeric_loop;

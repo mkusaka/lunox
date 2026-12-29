@@ -393,6 +393,11 @@ impl Lua {
                         if let Some(thread) = self.threads.wrapper(id) {
                             queue.push(Object::Thread(thread));
                         }
+                        if let Some(slots) = self.callback_slots.get(&id) {
+                            for slot in slots {
+                                queue.extend(Object::from_value(&slot.borrow()));
+                            }
+                        }
                         if let Some(f) = self.byte_functions.get(&id) {
                             for slot in &f.upvalues {
                                 queue.extend(Object::from_value(&slot.borrow()));
@@ -482,6 +487,7 @@ impl Lua {
                 Object::Function(id) => {
                     self.functions[id] = None;
                     self.callbacks.remove(&id);
+                    self.callback_slots.remove(&id);
                     self.threads.forget_wrapper(id);
                     self.byte_functions.remove(&id);
                     self.free_functions.push(id);

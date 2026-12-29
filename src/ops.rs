@@ -49,7 +49,7 @@ pub(crate) fn numeric_for(initial: Value, limit: Value, step: Value) -> Result<(
             Int(_) | Float(_) => "number",
             Bytes(_) => "string",
             Table(_) => "table",
-            Userdata(_) => "userdata",
+            Userdata(_) => "FILE*",
             Function(_) | Native(_) => "function",
             Thread(_) => "thread",
             UpvalueId(_) => "userdata",

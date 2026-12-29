@@ -29,7 +29,7 @@ pub(super) fn symbol<'a>(env: &Env, expr: &'a Expr) -> Option<(&'a str, &'static
     }
 }
 
-pub(super) fn context(message: String, env: &Env, expr: &Expr) -> String {
+fn describe(message: String, env: &Env, expr: &Expr) -> String {
     let Some((name, kind)) = symbol(env, expr) else {
         return message;
     };
@@ -43,6 +43,15 @@ pub(super) fn context(message: String, env: &Env, expr: &Expr) -> String {
 }
 
 impl Lua {
+    pub(super) fn context(&self, message: String, env: &Env, expr: &Expr) -> String {
+        let message = describe(message, env, expr);
+        if let Some(prefix) = super::debug::statement_location(env).or_else(|| self.error_location(0)) {
+            format!("{}{message}", String::from_utf8_lossy(&prefix))
+        } else {
+            message
+        }
+    }
+
     pub(super) fn check_callable(&self, value: &Value) -> Result<(), String> {
         if matches!(value, Value::Function(_) | Value::Native(_))
             || self.metamethod(value, "__call").is_some()
