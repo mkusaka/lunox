@@ -20,6 +20,10 @@ def invoke(command, cwd, timeout=120):
     if result.returncode == 0:
         return "pass"
     message = result.stderr.decode(errors="replace").strip().splitlines()
+    if message and command[0] == LUA:
+        # Lua writes a traceback after the diagnostic. Strip the binary
+        # path before truncation so even a long checkout path stays private.
+        return message[0].replace(str(LUA), "lua")[:160]
     return message[-1][:160] if message else f"exit {result.returncode}"
 
 
@@ -63,7 +67,8 @@ def main():
             for name in args.individual:
                 if not name.isalnum() or not (working / (name + ".lua")).is_file():
                     parser.error("expected a suite test name without extension")
-                status = invoke([RELEASE / "lunox", "--allow-files", "-e", prelude,
+                capability = "--temp-files" if name == "files" else "--allow-files"
+                status = invoke([RELEASE / "lunox", capability, "-e", prelude,
                                  name + ".lua"], working)
                 print(name, status.replace(temp, "<tmp>"), flush=True)
                 passed += status == "pass"
@@ -100,7 +105,7 @@ def main():
             action = "Compiled and loaded" if args.compile_inventory else "Parsed"
             print(f"{action} {passed}/{len(paths)} suite files")
             return int(passed != len(paths))
-        status = invoke([RELEASE / "lunox", "--allow-files", "-e", "_U=true", "all.lua"], working)
+        status = invoke([RELEASE / "lunox", "--allow-files", "--temp-files", "-e", "_U=true", "all.lua"], working, timeout=600)
         print("Lua basic suite:", status.replace(temp, "<tmp>"))
         return int(status != "pass")
 

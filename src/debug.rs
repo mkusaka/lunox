@@ -1164,3 +1164,24 @@ fn hooks_see_fixed_parameters_and_returned_values() -> Result<()> {
     vm.run_bytecode(&crate::chunk::dump(&p, false)?)?;
     Ok(())
 }
+
+#[test]
+fn register_hooks_count_paired_branches_as_one_instruction() -> Result<()> {
+    let input = br#"
+        local function choose(x)
+            assert(debug.getlocal(1,-1)==nil)
+            if x then return 1 else return 2 end
+        end
+        local function tally(x)
+            local n=0
+            debug.sethook(function() n=n+1 end,"",1)
+            choose(x,17)
+            debug.sethook()
+            return n
+        end
+        assert(tally(false)==tally(true))
+    "#;
+    let p = crate::codegen::compile_chunk(input, b"=paired")?;
+    Lua::new().run_bytecode(&crate::chunk::dump(&p, false)?)?;
+    Ok(())
+}

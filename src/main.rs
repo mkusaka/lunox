@@ -11,7 +11,8 @@ const USAGE: &str = "Usage: lunox [options] [script [args...]]
   -l [name=]module  require a module and set a global
   -e code   execute a chunk before the script
   --allow-files  permit unrestricted file reads for trusted scripts
-  --temp-files   use a temporary in-memory filesystem for script I/O
+  --temp-files   write only to a temporary in-memory filesystem
+                 combine with --allow-files to read host files too
   -i        enter interactive mode after executing the script
   -v        print the version
   --        stop option processing
@@ -148,14 +149,11 @@ fn run() -> Result<(), String> {
             .and_then(|_| err.write_all(message))
             .and_then(|_| err.write_all(b"\n"));
     });
-    if files && temp_files {
-        return Err("--allow-files and --temp-files cannot be combined".into());
-    }
-    if temp_files {
-        lua.enable_temp_files();
-    }
-    if files {
-        lua.enable_cli_files();
+    match (files, temp_files) {
+        (true, true) => lua.enable_cli_overlay(),
+        (true, false) => lua.enable_cli_files(),
+        (false, true) => lua.enable_temp_files(),
+        (false, false) => {}
     }
     lua.set_args(&args, if index < args.len() { index } else { 0 });
     let status = (|| -> Result<(), String> {

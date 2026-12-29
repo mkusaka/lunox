@@ -392,6 +392,13 @@ impl Lua {
             self.gc_checkpoint();
             if let Some((level, results)) = r.closing.take() {
                 if let Some(value) = r.closers.pop_from(level) {
+                    // A close method can inspect the locals live at CLOSE
+                    // or RETURN, which need not match the preceding CALL.
+                    let pc = r.pc - 1;
+                    if let Some(locals) = self.debug_state.locals.last_mut() {
+                        locals.registers(&f, pc, &r.regs, &varargs, r.regs.len());
+                    }
+                    self.debug_state.byte_line(f.clone(), pc);
                     let handler = self
                         .metamethod(&value, "__close")
                         .ok_or("attempt to call a nil value (metamethod 'close')")?;
@@ -1014,5 +1021,27 @@ fn concatenation_drives_weak_table_collection() -> Result<()> {
     "#;
     let proto = crate::codegen::compile_chunk(src, b"=weak")?;
     Lua::new().run_bytecode(&crate::chunk::dump(&proto, true)?)?;
+    Ok(())
+}
+
+#[test]
+fn close_handler_sees_repeat_locals() -> Result<()> {
+    let src = br#"
+        local names = {}
+        local function test(done)
+            repeat
+                local first
+                local last <close> = setmetatable({}, {__close=function()
+                    names[#names+1] = debug.getlocal(2,2)
+                    names[#names+1] = debug.getlocal(2,3)
+                    done = true
+                end})
+            until done
+        end
+        test(false)
+        assert(table.concat(names, ',')=='first,last,first,last')
+    "#;
+    let proto = crate::codegen::compile_chunk(src, b"=repeat")?;
+    Lua::new().run_bytecode(&crate::chunk::dump(&proto, false)?)?;
     Ok(())
 }

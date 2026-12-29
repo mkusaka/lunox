@@ -64,7 +64,8 @@ use UTC and the C locale. The file loader provides read-only snapshots with opaq
 userdata handles. Use `Value::bytes(vec)` to construct a byte string. Standard output uses the VM output buffer. Debug support
 includes call/return hooks, table metatables and partial function inspection.
 
-Use `--temp-files` for a per-VM writable in-memory workspace. The
+Use `--temp-files` for a per-VM writable in-memory workspace. Combine it
+with `--allow-files` to read host files while keeping script writes in memory. The
 [virtual file guide](docs/virtual-files.md) describes filename limits,
 callbacks and the distinction between CLI and embedding permissions.
 Call `Lua::close` to run outstanding finalizers and retrieve trailing output.

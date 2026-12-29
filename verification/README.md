@@ -33,3 +33,10 @@ premises exclude empty loops and assume a rounded limit. A separate Kani
 harness checks the full-width distance and signed counter decrement. Neither
 covers floating conversion, debug writes or preservation by the compiler.
 The signed division Kani harness covers pairs of i8 widened to i64.
+
+Run `verus --crate-type lib verification/mark.rs` for the abstract marking
+model. Rounds propagate strong edges from marked objects and ephemeron
+values only when both table and key are live. The proofs establish
+monotonicity, root preservation, containment in every closed superset of
+the roots and leastness at convergence. They assume convergence. Concrete
+worklist refinement, resurrections and finalizer ordering remain open.

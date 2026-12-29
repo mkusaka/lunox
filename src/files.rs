@@ -61,6 +61,20 @@ impl Lua {
         self.set_file_loader(cli_read);
     }
 
+    /// Permit CLI reads while keeping all mutations in a private workspace.
+    /// Only enable this for trusted scripts. Never opens a host file for writing.
+    pub fn enable_cli_overlay(&mut self) {
+        self.install_workspace(cli_read, |name| {
+            // Exclusive creation must not reuse a host entry, including
+            // dangling symlinks. os.tmpname generates ASCII names.
+            #[cfg(unix)]
+            let path = <std::ffi::OsStr as std::os::unix::ffi::OsStrExt>::from_bytes(name);
+            #[cfg(not(unix))]
+            let Ok(path) = std::str::from_utf8(name) else {return true;};
+            !matches!(std::fs::symlink_metadata(path), Err(e) if e.kind()==std::io::ErrorKind::NotFound)
+        });
+    }
+
     pub(super) fn dofile_chunk(&mut self, mut args: Values) -> Result<Value> {
         args.truncate(1);
         let loaded = self.load_file("loadfile", args)?;

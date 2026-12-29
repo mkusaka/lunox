@@ -1,15 +1,30 @@
 # Virtual files
 
 Lunox does not open host files for Lua code by default. The CLI reads the
-script selected on its command line. Two mutually exclusive switches control
+script selected on its command line. Two switches control
 subsequent file access from that script.
 
 * `--allow-files` gives a trusted script unrestricted reads with the caller's
-  permissions. No writer is installed.
-* `--temp-files` creates a fresh in-memory workspace. The workspace disappears
+  permissions. Used alone, it installs no writer.
+* `--temp-files` alone creates a fresh in-memory workspace. The workspace disappears
   when the VM is dropped. No reads or writes fall back to the host filesystem.
   Virtual stdin is empty. The virtual environment exposes an empty `PATH`
   because this environment has no executable commands. Other names return nil.
+* `--allow-files --temp-files` lets trusted scripts read host files and stdin.
+  All file mutations stay in memory. The virtual environment remains isolated.
+  Neither switch enables shell commands.
+
+## Read-only host overlay
+
+With both switches, virtual files take precedence over host files for a flat
+name or its `./name` read alias. A write creates a private shadow. Opening
+for update or append initially copies the readable host contents. Removing
+the shadow reveals the original host file. Removing or renaming a host-only
+file fails. Renaming a virtual file over a host name shadows that name.
+Temporary names skip collisions with existing host and virtual entries.
+These rules never modify, move or delete a host file. Host reads retain
+the caller's full permissions, so use this combination only for trusted code.
+
 
 For example, run a script with `lunox --temp-files script.lua` to use the
 following operations without creating a host file.
@@ -32,7 +47,8 @@ Callers should enforce their own memory and runtime limits.
 
 ## Embedding
 
-Use `Lua::enable_temp_files()` for an isolated workspace. For a custom backend
+Use `Lua::enable_temp_files()` for an isolated workspace or
+`Lua::enable_cli_overlay()` for the read-only host overlay. For a custom backend
 install `Lua::set_file_loader` first, then `Lua::set_file_writer`. Installing a
 new loader disables the previous writer and closes its named handles.
 `Lua::set_virtual_environment` takes a complete map or sequence of byte-string

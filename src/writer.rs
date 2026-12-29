@@ -81,18 +81,46 @@ impl Lua {
     /// Flat filenames only, at most 4096 files and 64 MiB of stored bytes.
     /// The virtual standard input is empty and no commands are available.
     pub fn enable_temp_files(&mut self) {
+        self.install_workspace(
+            |name| {
+                if name.is_none() {
+                    Ok(Vec::new())
+                } else {
+                    Err("no such file".into())
+                }
+            },
+            |_| false,
+        );
+    }
+
+    pub(crate) fn install_workspace(
+        &mut self,
+        fallback: impl Fn(Option<&[u8]>) -> Result<Vec<u8>, String> + 'static,
+        reserved: impl Fn(&[u8]) -> bool + 'static,
+    ) {
         let data = Rc::new(RefCell::new(TempFiles::default()));
         let files = data.clone();
-        self.set_file_loader(move |name| match name {
-            None => Ok(Vec::new()),
-            Some(name) => files
-                .borrow()
-                .data
-                .get(name)
-                .cloned()
-                .ok_or_else(|| "no such file".into()),
+        self.set_file_loader(move |name| {
+            if let Some(path) = name {
+                if matches!(path, b"/dev/null" | b"/dev/full") {
+                    return Err("write-only virtual stream".into());
+                }
+                // Lua's default package.path uses "./?.lua".
+                let key = path.strip_prefix(b"./").unwrap_or(path);
+                if let Some(bytes) = files.borrow().data.get(key) {
+                    return Ok(bytes.clone());
+                }
+            }
+            fallback(name)
         });
-        self.set_file_writer(move |change| data.borrow_mut().change(change));
+        self.set_file_writer(move |change| {
+            if let FileChange::Create(path) = change
+                && reserved(path)
+            {
+                return Err("file already exists".into());
+            }
+            data.borrow_mut().change(change)
+        });
         self.enable_virtual_sinks();
         self.set_virtual_environment([(b"PATH".to_vec(), Vec::new())]);
     }

@@ -215,11 +215,6 @@ fn temp_files_do_not_read_or_modify_the_host() -> io::Result<()> {
     assert_eq!(output.stdout, b"42\n");
     assert_eq!(contents, b"host");
     assert!(!leaked);
-    assert!(
-        !invoke(&["--allow-files", "--temp-files", "-e", "return"], b"")?
-            .status
-            .success()
-    );
     Ok(())
 }
 
@@ -268,5 +263,57 @@ fn cli_requires_and_warnings_follow_argument_order() -> io::Result<()> {
     let out = invoke(&["-lstring"], b"print(string.upper('ok'))")?;
     assert_eq!(out.stdout, b"OK\n");
     assert!(!invoke(&["-l"], b"")?.status.success());
+    Ok(())
+}
+
+#[test]
+fn virtual_overlay_shadows_host_entries_without_changing_them() -> io::Result<()> {
+    let dir = std::env::temp_dir().join(format!("lunox-overlay-{}", std::process::id()));
+    std::fs::create_dir(&dir)?;
+    let original = b"return 7";
+    let collision = "lunox-0000000000000001.tmp";
+    std::fs::write(dir.join("sample.lua"), original)?;
+    std::fs::write(dir.join(collision), b"keep")?;
+    let result = Command::new(env!("CARGO_BIN_EXE_lunox"))
+        .current_dir(&dir)
+        .args([
+            "--allow-files",
+            "--temp-files",
+            "-e",
+            r#"
+            assert(dofile("sample.lua")==7)
+            assert(not io.open("/dev/null","r"))
+            assert(not os.remove("sample.lua") and not os.rename("sample.lua","other"))
+            assert(io.open("sample.lua","a")):write("+1"):close()
+            assert(dofile("sample.lua")==8)
+            assert(require("sample")==8)
+            assert(os.rename("sample.lua","other"))
+            assert(dofile("sample.lua")==7 and dofile("other")==8)
+            assert(io.open("sample.lua","w")):write("return 2"):close()
+            assert(dofile("sample.lua")==2)
+            assert(os.remove("sample.lua"))
+            assert(dofile("sample.lua")==7)
+            assert(not io.open("../other","w"))
+            local path = os.tmpname()
+            assert(path ~= "lunox-0000000000000001.tmp")
+            assert(io.open(path):read("a")=="")
+            print("ok")
+        "#,
+        ])
+        .output();
+    let contents = std::fs::read(dir.join("sample.lua"))?;
+    let reserved = std::fs::read(dir.join(collision))?;
+    let count = std::fs::read_dir(&dir)?.count();
+    std::fs::remove_dir_all(dir)?;
+    let output = result?;
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(output.stdout, b"ok\n");
+    assert_eq!(contents, original);
+    assert_eq!(reserved, b"keep");
+    assert_eq!(count, 2);
     Ok(())
 }

@@ -585,14 +585,20 @@ impl Lua {
             .as_ref()
             .ok_or("file writing disabled")?;
         if name == "reader.tmpname" {
-            self.readers.sequence = self
-                .readers
-                .sequence
-                .checked_add(1)
-                .ok_or("no temporary names available")?;
-            let path = format!("lunox-{:016x}.tmp", self.readers.sequence).into_bytes();
-            writer(FileChange::Create(&path))?;
-            return Ok(vec![Value::bytes(path)]);
+            for _ in 0..=4096 {
+                self.readers.sequence = self
+                    .readers
+                    .sequence
+                    .checked_add(1)
+                    .ok_or("no temporary names available")?;
+                let path = format!("lunox-{:016x}.tmp", self.readers.sequence).into_bytes();
+                match writer(FileChange::Create(&path)) {
+                    Ok(()) => return Ok(vec![Value::bytes(path)]),
+                    Err(e) if self.readers.virtual_sinks && e == "file already exists" => continue,
+                    Err(e) => return Err(e),
+                }
+            }
+            return Err("no temporary names available".into());
         }
         if name == "reader.tmpfile" {
             let (file, handle) = self.add_reader(Vec::new())?;
