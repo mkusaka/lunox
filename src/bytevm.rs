@@ -177,7 +177,7 @@ impl Frame {
             Constant::Bool(b) => Value::Bool(*b),
             Constant::Int(i) => Value::Int(*i),
             Constant::Float(f) => Value::Float(*f),
-            Constant::Bytes(s) => Value::bytes(s.clone()),
+            Constant::Bytes(s) => Value::Bytes(s.clone()),
         })
     }
 
@@ -280,6 +280,8 @@ impl Lua {
         let up = |i: usize| f.upvalues.get(i).ok_or("invalid upvalue");
         loop {
             self.tick()?;
+            self.gc_checkpoint();
+            self.line_hook(&f, r.pc)?;
             let ins = r.fetch()?;
             let name = ins.name()?;
             let (a, b, c) = (ins.a(), ins.b(), ins.c());
@@ -322,7 +324,7 @@ impl Lua {
                         _ => r.constant(b)?,
                     };
                     let val = if ins.k() { r.constant(c)? } else { r.read(c)? };
-                    self.assign(table_id(base)?, Key::new(key).ok_or("invalid table key")?, val)?;
+                    self.assign_value(base, Key::new(key).ok_or("invalid table key")?, val)?;
                 }
                 "NEWTABLE" => {
                     r.extra()?;
@@ -445,7 +447,7 @@ impl Lua {
                 "ERRNNIL" => {}
                 "FORPREP" | "FORLOOP" => {
                     let (x, limit, step) = if name == "FORPREP" {
-                        (r.read(a)?, r.read(a+1)?, r.read(a+2)?)
+                        crate::ops::numeric_for(r.read(a)?, r.read(a+1)?, r.read(a+2)?)?
                     } else {
                         let step = r.read(a+1)?;
                         let x = match (r.read(a+2)?, &step) {
@@ -458,7 +460,7 @@ impl Lua {
                         (x, r.read(a)?, step)
                     };
                     if truth(&binary("==", step.clone(), Value::Int(0))?) {
-                        return Err("for step is zero".into());
+                        return Err("'for' step is zero".into());
                     }
                     let dir = if truth(&binary(">", step.clone(), Value::Int(0))?) { "<=" } else { ">=" };
                     if truth(&binary(dir, x.clone(), limit.clone())?) {
@@ -494,7 +496,7 @@ impl Lua {
                     if !matches!(helper.name()?, "MMBIN" | "MMBINI" | "MMBINK") {
                         return Err("arithmetic opcode missing metamethod instruction".into());
                     }
-                    let value = if matches!(lhs, Value::Table(_)) || matches!(rhs, Value::Table(_)) {
+                    let value = if self.raw_metatable(&lhs).is_some() || self.raw_metatable(&rhs).is_some() {
                         // The compiler can flip operands or replace subtraction
                         // with addition of the negated immediate. The helper
                         // carries the original operation and operand order.
@@ -541,7 +543,7 @@ mod tests {
         let mut p = Proto {
             max_stack: 3,
             upvalues: vec![Upvalue::default()],
-            constants: vec![Constant::Bytes(b"outer".to_vec()), Constant::Bytes(b"inner".to_vec())],
+            constants: vec![Constant::Bytes(b"outer".to_vec().into()), Constant::Bytes(b"inner".to_vec().into())],
             code: vec![
                 abc("GETTABUP", 0, 0, 0)?,
                 abc("TBC", 0, 0, 0)?,
@@ -565,7 +567,7 @@ mod tests {
         let p = Proto {
             max_stack: 3,
             upvalues: vec![Upvalue::default()],
-            constants: vec![Constant::Bytes(b"print".to_vec()), Constant::Int(40)],
+            constants: vec![Constant::Bytes(b"print".to_vec().into()), Constant::Int(40)],
             code: vec![
                 abc("GETTABUP", 0, 0, 0)?,
                 abc("LOADK", 1, 0, 0)? | (1 << 15),
@@ -593,7 +595,7 @@ mod tests {
         let p = Proto {
             max_stack: 2,
             upvalues: vec![Upvalue::default()],
-            constants: vec![Constant::Bytes(b"saved".to_vec())],
+            constants: vec![Constant::Bytes(b"saved".to_vec().into())],
             protos: vec![nested],
             code: vec![
                 abc("LOADTRUE", 0, 0, 0)?,
@@ -653,7 +655,7 @@ mod tests {
         dump(&Proto {
             flags: 1,
             max_stack: 2,
-            constants: vec![Constant::Bytes(b"step".to_vec())],
+            constants: vec![Constant::Bytes(b"step".to_vec().into())],
             upvalues: vec![Upvalue::default()],
             code: vec![
                 abc("VARARGPREP", 0, 0, 0)?,

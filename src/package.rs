@@ -53,11 +53,10 @@ impl Lua {
         if let Value::Table(searchers) = self.get(package, bytes("searchers"))
             && self.get(searchers, Value::Int(2)) == Value::Nil
         {
-            self.set(
-                searchers,
-                Key::Int(2),
-                Value::Native("package.lua_searcher"),
-            );
+            self.set(searchers, Key::Int(2), Value::Native("package.lua_searcher"));
+            if self.get(searchers, Value::Int(3)) == Value::Nil {
+                self.set(searchers, Key::Int(3), Value::Native("package.native_searcher"));
+            }
         }
     }
 
@@ -91,6 +90,22 @@ impl Lua {
             Search::Found(filename, _) => vec![Value::bytes(filename)],
             Search::Missing(reason) => vec![Value::Nil, reason],
         })
+    }
+
+    // Report missing C-module paths, but never link native code.
+    pub(super) fn native_searcher(&mut self, name: Value) -> Result<Values> {
+        let name = string_arg(Some(name), None)?;
+        let Value::Bytes(path) = self.get(self.modules[0], bytes("cpath")) else {
+            return Err("package.cpath must be a string".into());
+        };
+        if path.is_empty() {
+            return Ok(Vec::new());
+        }
+        let dir = std::path::MAIN_SEPARATOR_STR.as_bytes();
+        match self.find_module(&name, &path, b".", dir)? {
+            Search::Missing(reason) => Ok(vec![reason]),
+            Search::Found(_, _) => Err("native modules are unsupported".into()),
+        }
     }
 
     pub(super) fn file_searcher(&mut self, name: Value) -> Result<Values> {
@@ -140,14 +155,18 @@ impl Lua {
                 self.get(0, bytes(name)),
             );
         }
+        let config = format!("{}\n;\n?\n!\n-\n", std::path::MAIN_SEPARATOR);
+        self.set(package, Key::bytes(b"config".to_vec()), bytes(&config));
+        self.set(package, Key::bytes(b"cpath".to_vec()), bytes(""));
+        self.set(package, Key::bytes(b"path".to_vec()), bytes("./?.lua;./?/init.lua"));
         self.set(searchers, Key::Int(1), Value::Native("package.preloader"));
         self.modules = [package, preload, loaded];
     }
 
     pub(super) fn preload_searcher(&self, name: Value) -> Values {
-        let loader = self.get(self.modules[1], name);
+        let loader = self.get(self.modules[1], name.clone());
         if loader == Value::Nil {
-            vec![bytes("no field package.preload")]
+            vec![bytes(&format!("no field package.preload['{}']", String::from_utf8_lossy(&super::render(&name))))]
         } else {
             vec![loader, bytes(":preload:")]
         }
@@ -167,7 +186,7 @@ impl Lua {
         };
         self.roots.value(&Value::Table(searchers));
         let mut reasons = vec![format!(
-            "module '{}' not found",
+            "module '{}' not found:",
             String::from_utf8_lossy(text)
         )];
         for index in 1.. {

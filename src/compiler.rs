@@ -2,6 +2,7 @@
 use crate::lexer::{Token, lex_with_lines};
 
 use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
 
 pub type Block = Vec<Stmt>;
 
@@ -31,7 +32,7 @@ pub enum Expr {
     Bool(bool),
     Int(i64),
     Float(f64),
-    Bytes(Vec<u8>),
+    Bytes(Rc<Vec<u8>>),
     Var(String),
     Vararg,
     Paren(Box<Expr>),
@@ -86,6 +87,7 @@ pub(crate) fn parse(source: &[u8], debug: bool) -> Parsed<(Block, Lines)> {
         loops: 0,
         vararg: true,
         labels: HashSet::new(),
+        literals: HashSet::new(),
         pending: Vec::new(),
         bindings: vec![Binding::Local("_ENV".into(), false)],
     };
@@ -122,6 +124,7 @@ struct Parser {
     vararg: bool,
     bindings: Vec<Binding>,
     labels: HashSet<String>,
+    literals: HashSet<Rc<Vec<u8>>>,
     pending: Vec<(String, usize)>,
 }
 
@@ -143,6 +146,17 @@ fn binding_power(op: &str) -> Option<(u8, u8)> {
 }
 
 impl Parser {
+    // A chunk and its nested prototypes share the lexical string table.
+    // Separately compiled chunks and runtime concatenations stay independent.
+    fn literal(&mut self, bytes: Vec<u8>) -> Expr {
+        if let Some(existing) = self.literals.get(&bytes) {
+            return Expr::Bytes(existing.clone());
+        }
+        let value = Rc::new(bytes);
+        self.literals.insert(value.clone());
+        Expr::Bytes(value)
+    }
+
     fn peek(&self) -> &Token {
         self.tokens.front().unwrap_or(&Token::Eof)
     }
@@ -162,10 +176,12 @@ impl Parser {
     }
 
     fn error(&self, message: &str) -> String {
+        let line = self.token_lines.get(self.position)
+            .or_else(|| self.token_lines.last()).copied().unwrap_or(1);
         if self.tokens.is_empty() || (message.starts_with("expected") && self.peek() == &Token::Eof) {
-            format!("{message} near <eof>")
+            format!("chunk:{line}: {message} near <eof>")
         } else {
-            format!("{message} near token {}", self.position + 1)
+            format!("chunk:{line}: {message} near token {}", self.position + 1)
         }
     }
 
@@ -267,7 +283,11 @@ impl Parser {
             for (name, depth) in self.pending.split_off(first_jump) {
                 if let Some(&(index, target)) = labels.get(&name) {
                     if target > depth && last.is_some_and(|end| index < end) {
-                        return Err(self.error(&format!("<goto {name}> jumps into a new scope")));
+                        let local = match &self.bindings[depth] {
+                            Binding::Local(n, _) | Binding::Global(n, _) => n.as_str(),
+                            Binding::Wildcard(_) => "*",
+                        };
+                        return Err(self.error(&format!("<goto {name}> jumps into the scope of '{local}'")));
                     }
                 } else {
                     self.pending.push((name, base));
@@ -301,7 +321,7 @@ impl Parser {
         match attr.as_str() {
             "const" => Ok(Attribute::Const),
             "close" => Ok(Attribute::Close),
-            _ => Err(self.error(&format!("unsupported attribute '{attr}'"))),
+            _ => Err(self.error(&format!("unknown attribute '{attr}'"))),
         }
     }
 
@@ -330,9 +350,19 @@ impl Parser {
         Ok((true, wildcard.unwrap_or(false)))
     }
 
+    fn check_environment(&self, name: &str) -> Parsed<()> {
+        if self.resolve("_ENV")?.0 {
+            return Err(self.error(&format!("_ENV is global when accessing variable '{name}'")));
+        }
+        Ok(())
+    }
+
     fn variable(&mut self, assignment: bool, function: bool) -> Parsed<Expr> {
         let name = self.name()?;
         let (global, readonly) = self.resolve(&name)?;
+        if global {
+            self.check_environment(&name)?;
+        }
         let direct = if function {
             self.peek() == &Token::Sym("(")
         } else {
@@ -345,7 +375,7 @@ impl Parser {
         if global && self.bindings.iter().any(|b| matches!(b, Binding::Local(n, _) if n == &name)) {
             return Ok(Expr::Index(
                 Box::new(Expr::Var("_ENV".into())),
-                Box::new(Expr::Bytes(name.into_bytes())),
+                Box::new(self.literal(name.into_bytes())),
             ));
         }
         Ok(Expr::Var(name))
@@ -354,10 +384,8 @@ impl Parser {
     fn global(&mut self) -> Parsed<Stmt> {
         if self.eat("function") {
             let name = self.name()?;
-            if name == "_ENV" {
-                return Err(self.error("_ENV cannot be global"));
-            }
             self.bindings.push(Binding::Global(name.clone(), false));
+            self.check_environment(&name)?;
             return Ok(Stmt::Global(vec![name], vec![self.function(false)?]));
         }
         let default = self.global_attribute(Attribute::Mutable)?;
@@ -369,9 +397,6 @@ impl Parser {
         let mut bindings = Vec::new();
         loop {
             let name = self.name()?;
-            if name == "_ENV" {
-                return Err(self.error("_ENV cannot be global"));
-            }
             let constant = self.global_attribute(default)? == Attribute::Const;
             bindings.push(Binding::Global(name.clone(), constant));
             names.push(name);
@@ -381,6 +406,7 @@ impl Parser {
         }
         // A declaration's initializer is in the outer lexical scope.
         let stmt = if self.eat("=") {
+            self.check_environment(&names[0])?;
             Stmt::Global(names, self.exprs()?)
         } else {
             Stmt::Do(Vec::new())
@@ -470,7 +496,12 @@ impl Parser {
             let body = self.for_body(&names)?;
             return Ok(Stmt::ForIn(names, values, body));
         }
-        if self.eat("global") {
+        // In standard Lua 5.5 "global" is contextual. Only declarations
+        // reserve it. The C test build can instead reserve it everywhere.
+        if matches!(self.peek(), Token::Name(name) if name == "global")
+            && matches!(self.tokens.get(1), Some(Token::Name(_) | Token::Sym("<" | "*" | "function")))
+        {
+            self.take();
             return self.global();
         }
         if self.eat("local") {
@@ -609,7 +640,7 @@ impl Parser {
             _ => match self.take() {
                 Token::Int(i) => Expr::Int(i),
                 Token::Float(f) => Expr::Float(f),
-                Token::Bytes(s) => Expr::Bytes(s),
+                Token::Bytes(s) => self.literal(s),
                 Token::Sym("nil") => Expr::Nil,
                 Token::Sym("true") => Expr::Bool(true),
                 Token::Sym("false") => Expr::Bool(false),
@@ -659,7 +690,8 @@ impl Parser {
     }
 
     fn field(&mut self, base: Expr) -> Parsed<Expr> {
-        let key = Expr::Bytes(self.name()?.into_bytes());
+        let name = self.name()?;
+        let key = self.literal(name.into_bytes());
         Ok(Expr::Index(Box::new(base), Box::new(key)))
     }
 
@@ -708,7 +740,7 @@ impl Parser {
                 Ok(args)
             }
             Token::Sym("{") => Ok(vec![self.table()?]),
-            Token::Bytes(s) => Ok(vec![Expr::Bytes(s)]),
+            Token::Bytes(s) => Ok(vec![self.literal(s)]),
             _ => Err(self.error("expected function arguments")),
         }
     }
@@ -724,7 +756,8 @@ impl Parser {
             } else if matches!(self.peek(), Token::Name(_))
                 && self.tokens.get(1) == Some(&Token::Sym("="))
             {
-                let key = Expr::Bytes(self.name()?.into_bytes());
+                let name = self.name()?;
+                let key = self.literal(name.into_bytes());
                 self.expect("=")?;
                 Some(key)
             } else {
@@ -843,6 +876,7 @@ mod tests {
     #[test]
     fn global_scope_and_readonly_declarations() {
         for source in [
+            "global _ENV, a; a=10",
             "global a; a = b",
             "global a <const> = 1; a = 2",
             "global <const> *; function f() end",
@@ -852,6 +886,9 @@ mod tests {
             assert!(compile(source.as_bytes()).is_err(), "{source}");
         }
         for source in [
+            "global = 1; return global",
+            "local global = {global=3}; return global.global",
+            "global _ENV; local _ENV={}; global a; return a",
             "global print; global x = 2; print(x)",
             "global function f(n) if n>0 then return f(n-1) end end",
             "global <const> *; global x; x = y",

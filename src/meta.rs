@@ -1,20 +1,55 @@
 //! Table metatables. Metamethod lookup itself must always use raw access.
-use super::{Key, Lua, Result, Value, at, binary, bytes, render, table_id, truth, unary};
+use super::{Key, Lua, Result, Value, at, binary, bytes, render, truth, unary};
+
+// A Lua state has one metatable per primitive type. Numbers and
+// functions each share one slot across both internal representations.
+fn primitive(v: &Value) -> usize {
+    match v {
+        Value::Nil => 0,
+        Value::Bool(_) => 1,
+        Value::Int(_) | Value::Float(_) => 2,
+        Value::Bytes(_) => 3,
+        Value::Native(_) | Value::Function(_) => 4,
+        Value::Thread(_) => 5,
+        Value::UpvalueId(_) => 6,
+        Value::Table(_) | Value::Userdata(_) => unreachable!("tables have individual metatables"),
+    }
+}
 
 impl Lua {
+    pub(super) fn init_string_metatable(&mut self) {
+        let mt = self.alloc();
+        self.set(mt, Key::bytes(b"__index".to_vec()), self.get(0, bytes("string")));
+        self.set_raw_metatable(&bytes(""), Some(mt));
+    }
+
+    pub(super) fn raw_metatable(&self, v: &Value) -> Option<usize> {
+        match v {
+            Value::Table(id) | Value::Userdata(id) => self.metatables.get(id).copied(),
+            _ => self.primitive_metatables[primitive(v)],
+        }
+    }
+
+    pub(super) fn set_raw_metatable(&mut self, v: &Value, mt: Option<usize>) {
+        match v {
+            Value::Table(id) | Value::Userdata(id) => match mt {
+                Some(mt) => self.install_metatable(*id, mt),
+                None => { self.metatables.remove(id); }
+            }
+            _ => self.primitive_metatables[primitive(v)] = mt,
+        }
+    }
+
     pub(super) fn metamethod(&self, v: &Value, field: &str) -> Option<Value> {
-        let Value::Table(id) = v else { return None };
-        let mt = *self.metatables.get(id)?;
+        let mt = self.raw_metatable(v)?;
         self.tables[mt].get(&Key::bytes(field.as_bytes().to_vec())).cloned()
     }
 
     pub(super) fn metatable_of(&self, value: &Value) -> Value {
-        if let Value::Table(id) = value
-            && let Some(&mt) = self.metatables.get(id)
-        {
-            return self.metamethod(value, "__metatable").unwrap_or(Value::Table(mt));
+        match self.raw_metatable(value) {
+            Some(mt) => self.metamethod(value, "__metatable").unwrap_or(Value::Table(mt)),
+            None => Value::Nil,
         }
-        Value::Nil
     }
 
     pub(super) fn stringify(&mut self, v: &Value) -> Result<Vec<u8>> {
@@ -23,7 +58,7 @@ impl Lua {
                 Some(Value::Bytes(s)) => Ok(std::rc::Rc::unwrap_or_clone(s)),
                 _ => Err("'__tostring' must return a string".into()),
             }
-        } else if let (Value::Table(id), Some(Value::Bytes(name))) = (v, self.metamethod(v, "__name")) {
+        } else if let (Value::Table(id) | Value::Userdata(id), Some(Value::Bytes(name))) = (v, self.metamethod(v, "__name")) {
             let mut name = std::rc::Rc::unwrap_or_clone(name);
             name.extend_from_slice(format!(": {id:#x}").as_bytes());
             Ok(name)
@@ -34,16 +69,13 @@ impl Lua {
 
     pub(super) fn lookup(&mut self, mut base: Value, key: Value) -> Result<Value> {
         for _ in 0..2000 {
-            if matches!(base, Value::Bytes(_)) {
-                base = self.get(0, bytes("string"));
-            }
-            let id = table_id(base.clone())?;
-            let raw = self.get(id, key.clone());
-            if raw != Value::Nil {
-                return Ok(raw);
+            if let Value::Table(id) = base {
+                let raw = self.get(id, key.clone());
+                if raw != Value::Nil { return Ok(raw); }
             }
             match self.metamethod(&base, "__index") {
-                None => return Ok(Value::Nil),
+                None if matches!(base, Value::Table(_)) => return Ok(Value::Nil),
+                None => return Err("attempt to index a non-table value".into()),
                 Some(f @ (Value::Function(_) | Value::Native(_))) => {
                     return Ok(at(&self.call(f, vec![base, key])?, 0));
                 }
@@ -53,29 +85,36 @@ impl Lua {
         Err("'__index' chain too long".into())
     }
 
-    pub(super) fn assign(&mut self, mut id: usize, key: Key, value: Value) -> Result<()> {
+    pub(super) fn assign(&mut self, id: usize, key: Key, value: Value) -> Result<()> {
+        self.assign_value(Value::Table(id), key, value)
+    }
+
+    pub(super) fn assign_value(&mut self, mut base: Value, key: Key, value: Value) -> Result<()> {
         for _ in 0..2000 {
-            let method = if self.tables[id].contains_key(&key) {
-                None
-            } else {
-                self.metamethod(&Value::Table(id), "__newindex")
-            };
-            match method {
+            if let Value::Table(id) = base && self.tables[id].contains_key(&key) {
+                self.set(id,key,value);
+                return Ok(());
+            }
+            match self.metamethod(&base, "__newindex") {
                 None => {
+                    let Value::Table(id) = base else { return Err("attempt to index a non-table value".into()) };
                     self.set(id, key, value);
                     return Ok(());
                 }
                 Some(f @ (Value::Function(_) | Value::Native(_))) => {
-                    self.call(f, vec![Value::Table(id), key.value(), value])?;
+                    self.call(f, vec![base, key.value(), value])?;
                     return Ok(());
                 }
-                Some(other) => id = table_id(other)?,
+                Some(other) => base = other,
             }
         }
         Err("'__newindex' chain too long".into())
     }
 
     pub(super) fn unary_op(&mut self, op: &str, value: Value) -> Result<Value> {
+        if matches!((op, &value), ("#", Value::Bytes(_)) | ("-" | "~", Value::Int(_) | Value::Float(_))) {
+            return unary(op, value);
+        }
         let event = match op {
             "#" => "__len",
             "-" => "__unm",
@@ -92,7 +131,13 @@ impl Lua {
     }
 
     pub(super) fn binary_op(&mut self, op: &str, mut a: Value, mut b: Value) -> Result<Value> {
-        if !matches!(a, Value::Table(_)) && !matches!(b, Value::Table(_)) {
+        let number = |v: &Value| matches!(v, Value::Int(_) | Value::Float(_));
+        let stringlike = |v: &Value| number(v) || matches!(v, Value::Bytes(_));
+        if (number(&a) && number(&b))
+            || (op == ".." && stringlike(&a) && stringlike(&b))
+            || (matches!(op, "<" | "<=" | ">" | ">=") && matches!((&a,&b), (Value::Bytes(_), Value::Bytes(_))))
+            || (self.raw_metatable(&a).is_none() && self.raw_metatable(&b).is_none())
+        {
             return binary(op, a, b);
         }
         if matches!(op, ">" | ">=") {
@@ -121,6 +166,7 @@ impl Lua {
             _ => return binary(op, a, b),
         };
         let Some(f) = self.metamethod(&a, event).or_else(|| self.metamethod(&b, event)) else {
+            if matches!(op, ">" | ">=") { std::mem::swap(&mut a, &mut b); }
             return binary(op, a, b);
         };
         let result = at(&self.call(f, vec![a, b])?, 0);
@@ -167,6 +213,29 @@ mod tests {
             assert(getmetatable(t)==false)
             assert(not pcall(setmetatable,t,{}))
             assert(not pcall(function() return t.x end))
+        "#)?;
+        Ok(())
+    }
+
+    #[test]
+    fn shared_primitive_metatables_survive_collection() -> Result<()> {
+        let mut vm = Lua::new();
+        vm.run(br#"
+            debug.setmetatable(1, {__index=function(n,k) return n+k end})
+            debug.setmetatable(false, {__newindex={}})
+            debug.setmetatable(nil, {__add=function(a,b) return (a or 0)+(b or 0) end})
+            collectgarbage()
+        "#)?;
+        vm.run(br#"
+            assert((1.5)[2]==3.5 and getmetatable(1)==getmetatable(1.5))
+            local v=true
+            v.k=42
+            assert(getmetatable(false).__newindex.k==42)
+            assert(nil+1==1 and 1+nil==1)
+            debug.setmetatable(1.5,nil)
+            assert(getmetatable(1)==nil)
+            getmetatable("").__band=function() return 77 end
+            assert(("x" & 9)==77)
         "#)?;
         Ok(())
     }

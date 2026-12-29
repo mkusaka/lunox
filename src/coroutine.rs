@@ -20,13 +20,34 @@ enum State {
 #[derive(Default)]
 pub(super) struct Threads {
     current: usize,
+    debug: HashMap<usize, super::debug::DebugState>,
+    self_close: Option<usize>,
+    yield_depth: Option<usize>,
     next: usize,
     states: HashMap<usize, State>,
     wrappers: HashMap<usize, usize>,
 }
 
 impl Threads {
+    pub(super) fn closing_self(&self) -> bool {
+        self.self_close == Some(self.current)
+    }
+
+    pub(super) fn debug_for<'a>(&'a mut self, id: usize, current: &'a mut super::debug::DebugState) -> &'a mut super::debug::DebugState {
+        if id == self.current { current } else { self.debug.entry(id).or_default() }
+    }
+
+    fn switch(&mut self, id: usize, state: &mut super::debug::DebugState) -> usize {
+        let previous = std::mem::replace(&mut self.current, id);
+        let next = self.debug.remove(&id).unwrap_or_default();
+        self.debug.insert(previous, std::mem::replace(state, next));
+        previous
+    }
+
     pub(super) fn trace(&self, id: usize, mut visit: impl FnMut(&Value)) {
+        if let Some(debug) = self.debug.get(&id) {
+            for value in debug.stack.iter().chain(debug.hook.iter()) { visit(value); }
+        }
         let stack = match self.states.get(&id) {
             Some(State::New(f)) => return visit(f),
             Some(State::Failed(stack, e)) => {
@@ -47,6 +68,7 @@ impl Threads {
 
     pub(super) fn retain(&mut self, mut live: impl FnMut(usize) -> bool) {
         self.states.retain(|id, _| live(*id));
+        self.debug.retain(|id, _| live(*id));
     }
 
     pub(super) fn wrapper(&self, id: usize) -> Option<usize> {
@@ -112,6 +134,11 @@ impl Lua {
             }
             match action {
                 ByteExit::TailCall(Value::Native("coroutine.yield"), args) => {
+                    if self.threads.yield_depth == Some(self.depth + 1) {
+                        self.roots.values(&args);
+                        self.debug_state.push(Value::Native("coroutine.yield"));
+                        self.hook("call")?;
+                    }
                     return Ok(Stop::Yield(args));
                 }
                 ByteExit::TailCall(Value::Native(name @ ("pcall" | "xpcall")), args) => {
@@ -126,6 +153,9 @@ impl Lua {
                         None
                     };
                     if let Some(f) = &handler { self.roots.value(f); }
+                    if self.threads.yield_depth == Some(self.depth + 1) {
+                        self.debug_state.push(Value::Native(name));
+                    }
                     stack.push(Activation::Protected(handler));
                     action = ByteExit::TailCall(target, args.collect());
                     continue;
@@ -145,6 +175,11 @@ impl Lua {
                     if let Some(f) = f {
                         let mut frame = Frame::new(f, args)?;
                         if let Value::Function(id) = target { frame.owner = Some(id); }
+                        if self.threads.yield_depth == Some(self.depth + 1) {
+                            frame.activate(self);
+                            self.debug_state.push(target);
+                            self.hook("call")?;
+                        }
                         stack.push(Activation::Lua(frame));
                     } else {
                         action = ByteExit::Return(self.call(target, args)?);
@@ -155,6 +190,7 @@ impl Lua {
                     Some(Activation::Lua(frame)) => frame.accept(values)?,
                     Some(Activation::Protected(_)) => {
                         stack.pop();
+                        if self.threads.yield_depth == Some(self.depth + 1) { self.debug_state.pop(); }
                         values.insert(0, Value::Bool(true));
                         action = ByteExit::Return(values);
                         continue;
@@ -171,6 +207,10 @@ impl Lua {
                     let Some(Activation::Lua(frame)) = stack.pop() else {
                         return Err("missing coroutine frame".into());
                     };
+                    if self.threads.yield_depth == Some(self.depth + 1) {
+                        if matches!(exit, ByteExit::Return(_)) { self.hook("return")?; }
+                        self.debug_state.pop();
+                    }
                     frame.close(self, Ok(exit))?
                 }
             };
@@ -183,6 +223,8 @@ impl Lua {
                 Ok(stop) => return Ok(stop),
                 Err(msg) => msg,
             };
+            // Closing the running thread bypasses pcall recovery points.
+            if self.threads.closing_self() { return Err(message); }
             let Some(index) = stack
                 .iter()
                 .rposition(|a| matches!(a, Activation::Protected(_)))
@@ -191,6 +233,7 @@ impl Lua {
             };
             for activation in stack.drain(index + 1..).rev() {
                 if let Activation::Lua(frame) = activation {
+                    if self.threads.yield_depth == Some(self.depth + 1) { self.debug_state.pop(); }
                     message = frame
                         .close::<()>(self, Err(message))
                         .err()
@@ -198,6 +241,7 @@ impl Lua {
                 }
             }
             let error = self.pending_error.take().unwrap_or_else(|| bytes(&message));
+            if self.threads.yield_depth == Some(self.depth + 1) { self.debug_state.pop(); }
             let handled = if let Some(Activation::Protected(Some(handler))) = stack.pop() {
                 match self.call(handler, vec![error]) {
                     Ok(values) => at(&values, 0),
@@ -225,13 +269,24 @@ impl Lua {
             Some(State::Suspended(stack)) => (stack, ByteExit::Return(args)),
             _ => return Err(bytes("invalid coroutine state")),
         };
-        let caller = std::mem::replace(&mut self.threads.current, id);
+        let caller = self.threads.switch(id, &mut self.debug_state);
         let mark = self.roots.mark();
         self.roots.value(&Value::Thread(id));
         self.activate_stack(&mut stack);
-        let outcome = self.run_protected_stack(&mut stack, action);
+        let depth = self.threads.yield_depth.replace(self.depth + 1);
+        let start = if matches!(action, ByteExit::Return(_)) {
+            let result = self.hook("return");
+            self.debug_state.pop();
+            result
+        } else { Ok(()) };
+        let mut outcome = start.and_then(|()| self.run_protected_stack(&mut stack, action));
+        if self.threads.closing_self() {
+            self.threads.yield_depth = None;
+            outcome = self.finish_close(std::mem::take(&mut stack), Ok(())).map(|()| Stop::Return(Vec::new()));
+        }
+        self.threads.yield_depth = depth;
         self.roots.restore(mark);
-        self.threads.current = caller;
+        self.threads.switch(caller, &mut self.debug_state);
         let (state, result) = match outcome {
             Ok(Stop::Yield(values)) => (State::Suspended(stack), Ok(values)),
             Ok(Stop::Return(values)) => (State::Dead, Ok(values)),
@@ -244,17 +299,35 @@ impl Lua {
         result
     }
 
-    fn close_thread(&mut self, id: usize) -> Result<Option<Value>> {
-        if id == 0 {
-            return Err("cannot close main thread".into());
+    fn finish_close(&mut self, stack: Stack, mut outcome: Result<()>) -> Result<()> {
+        self.threads.self_close = None;
+        for activation in stack.into_iter().rev() {
+            if let Activation::Lua(frame) = activation {
+                outcome = frame.close(self, outcome);
+                if self.threads.closing_self() {
+                    self.threads.self_close = None;
+                    self.pending_error = None;
+                    outcome = Ok(());
+                }
+            }
         }
+        outcome
+    }
+
+    fn close_thread(&mut self, id: usize) -> Result<Option<Value>> {
+        if id == self.threads.current {
+            if id == 0 { return Err("cannot close main thread".into()); }
+            self.threads.self_close = Some(id);
+            return Err("coroutine closed itself".into());
+        }
+        if id == 0 { return Err("cannot close a normal coroutine".into()); }
         if matches!(self.threads.states.get(&id), Some(State::Active)) {
             return Err(format!(
                 "cannot close a {} coroutine",
                 self.threads.status(id)
             ));
         }
-        let (mut stack, mut outcome) = match self.threads.states.insert(id, State::Active) {
+        let (mut stack, outcome) = match self.threads.states.insert(id, State::Active) {
             Some(State::Suspended(stack)) => (stack, Ok(())),
             Some(State::Failed(stack, error)) => {
                 self.pending_error = Some(error);
@@ -262,17 +335,15 @@ impl Lua {
             }
             _ => (Vec::new(), Ok(())),
         };
-        let caller = std::mem::replace(&mut self.threads.current, id);
+        let caller = self.threads.switch(id, &mut self.debug_state);
         let mark = self.roots.mark();
         self.roots.value(&Value::Thread(id));
         self.activate_stack(&mut stack);
-        for activation in stack.into_iter().rev() {
-            if let Activation::Lua(frame) = activation {
-                outcome = frame.close(self, outcome);
-            }
-        }
+        let depth = self.threads.yield_depth.take();
+        let outcome = self.finish_close(stack, outcome);
+        self.threads.yield_depth = depth;
         self.roots.restore(mark);
-        self.threads.current = caller;
+        self.threads.switch(caller, &mut self.debug_state);
         self.threads.states.insert(id, State::Dead);
         Ok(outcome
             .err()
@@ -299,8 +370,8 @@ impl Lua {
             "coroutine.running" => {
                 return Ok(vec![Value::Thread(current), Value::Bool(current == 0)]);
             }
-            "coroutine.isyieldable" if args.is_empty() => {
-                return Ok(vec![Value::Bool(current != 0)]);
+            "coroutine.isyieldable" | "coroutine.close" if args.is_empty() => {
+                args.push(Value::Thread(current));
             }
             "coroutine.yield" => {
                 return Err(if current == 0 {
@@ -335,7 +406,7 @@ impl Lua {
         };
         match name {
             "coroutine.status" => Ok(vec![bytes(self.threads.status(id))]),
-            "coroutine.isyieldable" => Ok(vec![Value::Bool(id != 0)]),
+            "coroutine.isyieldable" => Ok(vec![Value::Bool(id != 0 && (id != current || self.threads.yield_depth == Some(self.depth)))]),
             "coroutine.resume" => {
                 args.remove(0);
                 match self.resume_thread(id, args) {

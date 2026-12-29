@@ -1,6 +1,27 @@
 //! Call/return hooks and inspection of active Lua functions.
-use super::{Key, Lua, Result, Slot, Value, Values, at, bytes, render, table_id};
+use super::{Key, Lua, Result, Slot, Value, Values, at, bytes, render};
 use crate::stdlib::integer;
+
+#[derive(Default)]
+pub(super) struct UpvalueIds {
+    entries: Vec<(std::rc::Weak<std::cell::RefCell<Value>>, u64)>,
+    next: u64,
+}
+
+impl UpvalueIds {
+    // Never return a host address. Weak handles do not keep captured values
+    // alive and expired identities are not recycled.
+    fn get(&mut self, slot: &Slot) -> Result<Value> {
+        let key = std::rc::Rc::downgrade(slot);
+        self.entries.retain(|(s, _)| s.strong_count() > 0);
+        if let Some((_, id)) = self.entries.iter().find(|(s, _)| s.ptr_eq(&key)) {
+            return Ok(Value::UpvalueId(*id));
+        }
+        self.next = self.next.checked_add(1).ok_or("upvalue identity limit")?;
+        self.entries.push((key, self.next));
+        Ok(Value::UpvalueId(self.next))
+    }
+}
 
 #[derive(Default)]
 pub(super) struct DebugState {
@@ -9,6 +30,7 @@ pub(super) struct DebugState {
     busy: bool,
     pub(super) stack: Values,
     positions: Vec<Position>,
+    names: Vec<Option<String>>,
 }
 
 // Defer line-table decoding to inspection. Most calls never ask for it.
@@ -48,11 +70,13 @@ impl DebugState {
     pub(super) fn push(&mut self, f: Value) {
         self.stack.push(f);
         self.positions.push(Position::Line(-1));
+        self.names.push(None);
     }
 
     pub(super) fn pop(&mut self) {
         self.stack.pop();
         self.positions.pop();
+        self.names.pop();
     }
 
     pub(super) fn source_line(&mut self, line: u32) {
@@ -69,21 +93,37 @@ impl DebugState {
 }
 
 impl Lua {
-    fn hook(&mut self, event: &str) -> Result<()> {
+    pub(super) fn hook(&mut self, event: &str) -> Result<()> {
         if self.debug_state.busy || !self.debug_state.mask.contains(&event.as_bytes()[0]) {
             return Ok(());
         }
         if let Some(f) = self.debug_state.hook.clone() {
             self.debug_state.busy = true;
-            let result = self.call(f, vec![bytes(event), Value::Nil]);
+            let line = if event=="line" {
+                self.debug_state.positions.last().map(|p| Value::Int(p.line())).unwrap_or(Value::Nil)
+            } else { Value::Nil };
+            let result = self.call(f, vec![bytes(event), line]);
             self.debug_state.busy = false;
             result?;
         }
         Ok(())
     }
 
-    pub(super) fn debug_call(&mut self, f: Value, args: Values) -> Result<Values> {
+    pub(super) fn line_hook(&mut self, f: &std::rc::Rc<super::bytevm::ByteFn>, pc: usize) -> Result<()> {
+        if self.debug_state.busy || !self.debug_state.mask.contains(&b'l') { return Ok(()); }
+        let previous = self.debug_state.positions.last().map_or(-1, Position::line);
+        let back = matches!(self.debug_state.positions.last(), Some(Position::Byte(_, last)) if pc <= *last);
+        self.debug_state.byte_line(f.clone(), pc);
+        let next = self.debug_state.positions.last().map_or(-1, Position::line);
+        if back || previous != next || pc == 0 { self.hook("line")?; }
+        Ok(())
+    }
+
+    pub(super) fn debug_call(&mut self, f: Value, args: Values, name: Option<&str>) -> Result<Values> {
         self.debug_state.push(f.clone());
+        if let Some(slot) = self.debug_state.names.last_mut() {
+            *slot = name.map(str::to_owned);
+        }
         let result = self.hook("call").and_then(|()| self.dispatch(f, args)).and_then(|v| {
             self.roots.values(&v);
             self.hook("return")?;
@@ -100,14 +140,14 @@ impl Lua {
             return Some((Value::bytes(name), f.upvalues.get(index)?.clone()));
         }
         let f = self.functions.get(id)?.as_ref()?;
-        let mut keys: Vec<_> = f.locals.keys().collect();
-        keys.sort_unstable_by_key(|s| (s.as_str() != "_ENV", *s));
-        let name = *keys.get(index)?;
-        Some((bytes(name), f.locals.get(name)?.clone()))
+        let frame = f.compile_frame().ok()?;
+        let name = frame.proto.debug.upvalue_names.get(index)?.as_ref()?;
+        Some((Value::bytes(name.clone()), frame.upvalues.get(index)?.clone()))
     }
 
     fn info(&mut self, target: Value, options: Value) -> Result<Value> {
         let mut currentline = -1;
+        let mut name = Value::Nil;
         let f = match target {
             Value::Native(_) | Value::Function(_) => target,
             v => {
@@ -115,6 +155,11 @@ impl Lua {
                 let Some(f) = self.debug_state.stack.iter().rev().nth(level as usize) else {
                     return Ok(Value::Nil);
                 };
+                if let Some(Some(caller)) = self.debug_state.names.iter().rev().nth(level as usize) {
+                    name = bytes(caller);
+                } else if let Value::Native(native) = f {
+                    name = bytes(native.rsplit('.').next().unwrap_or(native));
+                }
                 currentline = self.debug_state.positions.iter().rev().nth(level as usize)
                     .map_or(-1, Position::line);
                 f.clone()
@@ -149,7 +194,7 @@ impl Lua {
             } else if let Some(func) = self.functions[index].as_ref() {
                 what = "Lua";
                 source = bytes("=?");
-                nups = func.locals.len();
+                nups = func.compile_frame()?.upvalues.len();
                 params = func.params.len();
                 vararg = func.variadic.is_some();
             }
@@ -160,6 +205,7 @@ impl Lua {
             (b'f', "func", f), (b'u', "nups", Value::Int(nups as i64)),
             (b'u', "nparams", Value::Int(params as i64)), (b'u', "isvararg", Value::Bool(vararg)),
             (b'l', "currentline", Value::Int(currentline)),
+            (b'n', "name", name),
         ] {
             if opts.contains(&flag) {
                 self.set(id, Key::bytes(key.as_bytes().to_vec()), value);
@@ -171,20 +217,23 @@ impl Lua {
     pub(super) fn debug_library(&mut self, name: &str, args: &[Value]) -> Result<Values> {
         let first = at(args, 0);
         let result = match name {
-            "debug.getmetatable" => match first {
-                Value::Table(id) => self.metatables.get(&id).copied().map(Value::Table).unwrap_or(Value::Nil),
-                _ => Value::Nil,
-            },
+            "debug.getmetatable" => self.raw_metatable(&first).map(Value::Table).unwrap_or(Value::Nil),
             "debug.setmetatable" => {
-                let id = table_id(first.clone())?;
-                match args.get(1) {
-                    Some(Value::Nil) => { self.metatables.remove(&id); }
-                    Some(Value::Table(mt)) => { self.install_metatable(id, *mt); }
+                let mt = match args.get(1) {
+                    Some(Value::Nil) => None,
+                    Some(Value::Table(mt)) => Some(*mt),
                     _ => return Err("table or nil expected".into()),
-                }
+                };
+                self.set_raw_metatable(&first, mt);
                 first
             }
             "debug.getinfo" => self.info(first, at(args, 1))?,
+            "debug.upvalueid" => {
+                let Value::Function(id) = first else { return Err("function expected".into()) };
+                let index = integer(&at(args, 1))?.wrapping_sub(1) as usize;
+                let (_, slot) = self.upvalue_at(id, index).ok_or("invalid upvalue index")?;
+                self.upvalue_ids.get(&slot)?
+            }
             "debug.getupvalue" | "debug.setupvalue" => {
                 let Value::Function(id) = first else {
                     if matches!(first, Value::Native(_)) { return Ok(vec![]); }
@@ -196,26 +245,30 @@ impl Lua {
                 slot.replace(args.get(2).ok_or("missing upvalue")?.clone());
                 key
             }
-            "debug.sethook" => {
-                match first {
-                    Value::Nil => { self.debug_state.hook = None; self.debug_state.mask.clear(); }
-                    Value::Native(_) | Value::Function(_) => {
+            "debug.sethook" | "debug.gethook" => {
+                let (state, args) = match args {
+                    [Value::Thread(thread), rest @ ..] => (self.threads.debug_for(*thread, &mut self.debug_state), rest),
+                    _ => (&mut self.debug_state, args),
+                };
+                if name == "debug.gethook" {
+                    if let Some(f) = state.hook.clone() {
+                        return Ok(vec![f, Value::bytes(state.mask.clone()), Value::Int(0)]);
+                    }
+                    return Ok(vec![Value::Nil]);
+                }
+                match at(args, 0) {
+                    Value::Nil => { state.hook = None; state.mask.clear(); }
+                    f @ (Value::Native(_) | Value::Function(_)) => {
                         let Value::Bytes(mask) = at(args, 1) else { return Err("mask expected".into()); };
-                        if mask.contains(&b'l') || args.get(2).is_some_and(|n| *n != Value::Int(0)) {
-                            return Err("line and count hooks are unsupported".into());
+                        if args.get(2).is_some_and(|n| *n != Value::Int(0)) {
+                            return Err("count hooks are unsupported".into());
                         }
-                        self.debug_state.mask = b"cr".iter().copied().filter(|c| mask.contains(c)).collect();
-                        self.debug_state.hook = Some(first);
+                        state.mask = b"crl".iter().copied().filter(|c| mask.contains(c)).collect();
+                        state.hook = Some(f);
                     }
                     _ => return Err("function expected".into()),
                 }
                 return Ok(vec![]);
-            }
-            "debug.gethook" => {
-                if let Some(f) = self.debug_state.hook.clone() {
-                    return Ok(vec![f, Value::bytes(self.debug_state.mask.clone()), Value::Int(0)]);
-                }
-                Value::Nil
             }
             "debug.traceback" => {
                 let mut text = match first {

@@ -16,3 +16,5 @@ pub mod opcode;
 pub mod chunk;
 pub mod validate;
 pub mod codegen;
+
+mod vararg;

@@ -45,13 +45,15 @@ impl Closure {
             .pop()
             .ok_or("missing function prototype")?;
         crate::validate::validate(&proto)?;
-        let mut upvalues = vec![
-            self.locals
-                .get("_ENV")
-                .ok_or("missing environment")?
-                .clone(),
-        ];
-        upvalues.extend(names.iter().map(|name| self.locals[name].clone()));
+        let mut upvalues = Vec::with_capacity(proto.upvalues.len());
+        for capture in &proto.upvalues {
+            let name = if capture.in_stack {
+                names.get(usize::from(capture.index)).ok_or("missing captured local")?.as_str()
+            } else {
+                "_ENV"
+            };
+            upvalues.push(self.locals.get(name).ok_or("missing captured binding")?.clone());
+        }
         Ok(ByteFn { proto, upvalues })
     }
 }

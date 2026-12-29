@@ -30,12 +30,28 @@ def main():
                       help="Compile each source and load the binary with Lua without executing it.")
     mode.add_argument("--inventory", action="store_true",
                         help="Run syntax checks only. Do not infer semantic compatibility.")
+    mode.add_argument("--individual", nargs="+", metavar="TEST",
+                      help="Run named portable tests in fresh VMs. This does not replace all.lua.")
     args = parser.parse_args()
     if not (SUITE / "all.lua").exists():
         parser.error("first run bash scripts/reference.sh")
     with tempfile.TemporaryDirectory() as temp:
         working = Path(temp) / "tests"
         shutil.copytree(SUITE, working)
+        if args.individual:
+            if len(set(args.individual)) != len(args.individual):
+                parser.error("duplicate test")
+            prelude = "_U=true;_soft=true;_port=true;_nomsg=true;function Message() end"
+            passed = 0
+            for name in args.individual:
+                if not name.isalnum() or not (working / (name + ".lua")).is_file():
+                    parser.error("expected a suite test name without extension")
+                status = invoke([RELEASE / "lunox", "--allow-files", "-e", prelude,
+                                 name + ".lua"], working)
+                print(name, status.replace(temp, "<tmp>"), flush=True)
+                passed += status == "pass"
+            print(f"Executed {passed}/{len(args.individual)} selected scripts")
+            return int(passed != len(args.individual))
         if args.inventory or args.compile_inventory:
             if args.compile_inventory and not LUA.exists():
                 parser.error("first build the reference Lua executable")

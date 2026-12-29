@@ -2,8 +2,8 @@
 use crate::compiler::{Block, Expr, Stmt, compile};
 use crate::ops::{binary, render, truth, unary};
 use std::cell::RefCell;
-use std::collections::{BTreeMap, HashMap};
-use std::ops::Bound::{Excluded, Unbounded};
+use std::collections::HashMap;
+
 use std::rc::Rc;
 
 #[derive(Debug, Clone, PartialEq)]
@@ -14,21 +14,25 @@ pub enum Value {
     Float(f64),
     Bytes(Rc<Vec<u8>>),
     Table(usize),
+    Userdata(usize),
     Function(usize),
     Thread(usize),
     Native(&'static str),
+    UpvalueId(u64),
 }
 
-#[derive(Clone, Eq, PartialEq, Ord, PartialOrd)]
+#[derive(Clone, Eq, PartialEq, Ord, PartialOrd, Hash)]
 enum Key {
     Bool(bool),
     Int(i64),
     Float(u64),
     Bytes(Rc<Vec<u8>>),
     Table(usize),
+    Userdata(usize),
     Function(usize),
     Thread(usize),
     Native(&'static str),
+    UpvalueId(u64),
 }
 
 impl Value {
@@ -53,9 +57,11 @@ impl Key {
             Value::Int(x) => Self::Int(x),
             Value::Bytes(x) => Self::Bytes(x),
             Value::Table(x) => Self::Table(x),
+            Value::Userdata(x) => Self::Userdata(x),
             Value::Function(x) => Self::Function(x),
             Value::Thread(x) => Self::Thread(x),
             Value::Native(x) => Self::Native(x),
+            Value::UpvalueId(x) => Self::UpvalueId(x),
         })
     }
 
@@ -66,16 +72,20 @@ impl Key {
             Self::Float(x) => Value::Float(f64::from_bits(*x)),
             Self::Bytes(x) => Value::Bytes(x.clone()),
             Self::Table(x) => Value::Table(*x),
+            Self::Userdata(x) => Value::Userdata(*x),
             Self::Function(x) => Value::Function(*x),
             Self::Thread(x) => Value::Thread(*x),
             Self::Native(x) => Value::Native(x),
+            Self::UpvalueId(x) => Value::UpvalueId(*x),
         }
     }
 }
 
 type Result<T> = std::result::Result<T, String>;
 type Values = Vec<Value>;
-type Table = BTreeMap<Key, Value>;
+#[path = "storage.rs"]
+mod storage;
+use storage::Table;
 // A closure captures bindings at declaration, sharing the cells of those
 // bindings. Objects only contain numeric references into the owning VM.
 type Slot = Rc<RefCell<Value>>;
@@ -104,6 +114,7 @@ impl Env {
 }
 
 struct Closure {
+    indexed_only: bool,
     params: Vec<String>,
     variadic: Option<String>,
     body: Block,
@@ -171,6 +182,7 @@ pub struct Lua {
     modules: [usize; 3],
     tables: Vec<Table>,
     metatables: HashMap<usize, usize>,
+    primitive_metatables: [Option<usize>; 7],
     functions: Vec<Option<Rc<Closure>>>,
     callbacks: HashMap<usize, Callback>,
     random: crate::random::Random,
@@ -186,11 +198,13 @@ pub struct Lua {
     threads: coroutine::Threads,
     readers: reader::Readers,
     debug_state: debug::DebugState,
+    upvalue_ids: debug::UpvalueIds,
     file_loader: Option<files::FileLoader>,
     output_limit: Option<usize>,
     table_budget: Option<usize>,
     function_budget: Option<usize>,
     gc_paused: bool,
+    collector: gc::Collector,
     roots: gc::Roots,
     finalizers: gc::Finalizers,
     pending_error: Option<Value>,
@@ -208,6 +222,7 @@ impl Lua {
             modules: [0; 3],
             tables: vec![Table::new()],
             metatables: HashMap::new(),
+            primitive_metatables: [None; 7],
             functions: Vec::new(),
             callbacks: HashMap::new(),
             random: crate::random::Random::default(),
@@ -223,16 +238,19 @@ impl Lua {
             threads: Default::default(),
             readers: Default::default(),
             debug_state: Default::default(),
+            upvalue_ids: Default::default(),
             file_loader: None,
             output_limit: None,
             table_budget: None,
             function_budget: None,
             gc_paused: false,
+            collector: Default::default(),
             roots: Default::default(),
             finalizers: Default::default(),
             pending_error: None,
         };
         lua.init();
+        lua.init_string_metatable();
         lua.open_io();
         lua.open_package();
         lua
@@ -244,7 +262,7 @@ impl Lua {
         for &name in [
             "math.random", "math.randomseed",
             "debug.getmetatable", "debug.setmetatable", "debug.getinfo", "debug.traceback",
-            "debug.gethook", "debug.sethook", "debug.getupvalue", "debug.setupvalue",
+            "debug.gethook", "debug.sethook", "debug.getupvalue", "debug.setupvalue", "debug.upvalueid",
             "string.gmatch", "string.dump",
             "coroutine.create", "coroutine.wrap", "coroutine.running", "coroutine.isyieldable",
             "coroutine.resume", "coroutine.yield", "coroutine.close", "coroutine.status",
@@ -365,6 +383,7 @@ impl Lua {
         if let Some(count) = &mut self.table_budget {
             *count = count.checked_sub(1).ok_or("table allocation budget exceeded")?;
         }
+        self.collector.charge(64);
         Ok(self.alloc())
     }
 
@@ -372,6 +391,7 @@ impl Lua {
         if let Some(count) = &mut self.function_budget {
             *count = count.checked_sub(1).ok_or("function allocation budget exceeded")?;
         }
+        self.collector.charge(64);
         Ok(self.alloc_function(closure))
     }
 
@@ -411,6 +431,11 @@ impl Lua {
     fn len(&self, id: usize) -> i64 {
         let mut lo = 0;
         let mut hi = self.tables[id].len() as i64 + 1;
+        // A sparse table can have a value at live_count + 1. Walk down
+        // to a guaranteed hole before searching for a border.
+        while self.tables[id].contains_key(&Key::Int(hi)) {
+            hi -= 1;
+        }
         while hi - lo > 1 {
             let mid = lo + (hi - lo) / 2;
             if self.tables[id].contains_key(&Key::Int(mid)) {
@@ -484,9 +509,8 @@ impl Lua {
             match place {
                 Target::Local(slot) => { slot.replace(value); }
                 Target::Field(base, key) => {
-                    let id = table_id(base.read())?;
                     let key = Key::new(key.read()).ok_or("invalid table key")?;
-                    self.assign(id, key, value)?;
+                    self.assign_value(base.read(), key, value)?;
                 }
             }
         }
@@ -509,7 +533,7 @@ impl Lua {
     fn expand_varargs(&self, id: usize, wanted: Option<usize>) -> Result<Values> {
         let n = match self.get(id, bytes("n")) {
             Value::Int(n) if (0..=i64::from(i32::MAX / 2)).contains(&n) => n as usize,
-            _ => return Err("invalid vararg table length".into()),
+            _ => return Err("vararg table has no proper 'n'".into()),
         };
         let count = wanted.map_or(n, |limit| n.min(limit));
         if count > 1_000_000 {
@@ -538,6 +562,12 @@ impl Lua {
         self.tick()?;
         let mark = self.roots.mark();
         let result = self.guarded(|vm| vm.eval_inner(env, expr));
+        if let Ok(values) = &result
+            && matches!(expr, Expr::Concat(_) | Expr::Binary("..", ..) | Expr::Call(..) | Expr::Method(..))
+            && let Some(Value::Bytes(data)) = values.first()
+        {
+            self.collector.charge(data.len().saturating_add(24));
+        }
         self.roots.restore(mark);
         if let Ok(values) = &result { self.roots.values(values); }
         result
@@ -559,7 +589,7 @@ impl Lua {
             Expr::Bool(x) => Value::Bool(*x),
             Expr::Int(x) => Value::Int(*x),
             Expr::Float(x) => Value::Float(*x),
-            Expr::Bytes(s) => Value::bytes(s.clone()),
+            Expr::Bytes(s) => Value::Bytes(s.clone()),
             Expr::Var(name) => match env.locals.get(name) {
                 Some(cell) => cell.borrow().clone(),
                 None => {
@@ -645,6 +675,17 @@ impl Lua {
                 }
                 Value::Table(id)
             }
+            Expr::Index(base, key) if let Expr::Var(name) = base.as_ref()
+                && let Some(f) = &env.captured
+                && f.indexed_only && f.variadic.as_ref() == Some(name)
+                && let Varargs::Hidden(values) = &env.varargs => {
+                match Key::new(self.one(env, key)?) {
+                    Some(Key::Int(i)) if i > 0 => usize::try_from(i-1).ok()
+                        .map_or(Value::Nil, |n| at(values, n)),
+                    Some(Key::Bytes(b)) if b.as_slice() == b"n" => Value::Int(values.len() as i64),
+                    _ => Value::Nil,
+                }
+            }
             Expr::Index(base, key) => {
                 let v = self.one(env, base)?;
                 let k = self.one(env, key)?;
@@ -652,6 +693,7 @@ impl Lua {
             }
             Expr::Function(params, variadic, body) => {
                 let closure = Some(Rc::new(Closure {
+                    indexed_only: variadic.as_deref().is_some_and(|n| crate::vararg::indexed_only(n, body)),
                     params: params.clone(),
                     variadic: variadic.clone(),
                     body: body.clone(),
@@ -661,7 +703,19 @@ impl Lua {
             }
             Expr::Call(..) | Expr::Method(..) => {
                 let (f, args) = self.prepare_call(env, expr)?;
-                return self.call(f, args);
+                let name = match expr {
+                    Expr::Call(target, _, _) => match target.as_ref() {
+                        Expr::Var(name) => Some(name.as_str()),
+                        Expr::Index(_, key) => match key.as_ref() {
+                            Expr::Bytes(key) => str::from_utf8(key).ok(),
+                            _ => None,
+                        },
+                        _ => None,
+                    },
+                    Expr::Method(_, name, _, _) => Some(name.as_str()),
+                    _ => None,
+                };
+                return self.call_named(f, args, name);
             }
         };
         Ok(vec![v])
@@ -690,10 +744,14 @@ impl Lua {
     }
 
     fn call(&mut self, f: Value, args: Values) -> Result<Values> {
+        self.call_named(f, args, None)
+    }
+
+    fn call_named(&mut self, f: Value, args: Values, name: Option<&str>) -> Result<Values> {
         let mark = self.roots.mark();
         self.roots.value(&f);
         self.roots.values(&args);
-        let result = self.guarded(|vm| vm.debug_call(f, args));
+        let result = self.guarded(|vm| vm.debug_call(f, args, name));
         self.roots.restore(mark);
         if let Ok(values) = &result { self.roots.values(values); }
         result
@@ -743,7 +801,7 @@ impl Lua {
             }
             if let Some(callback) = self.callbacks.get(&id) {
                 let values = callback(&args)?;
-                if values.iter().any(|v| matches!(v, Value::Table(_) | Value::Function(_) | Value::Thread(_) | Value::Native(_))) {
+                if values.iter().any(|v| matches!(v, Value::Userdata(_) | Value::Table(_) | Value::Function(_) | Value::Thread(_) | Value::Native(_) | Value::UpvalueId(_))) {
                     return Err("host callback returned a non-scalar value".into());
                 }
                 return Ok(values);
@@ -759,7 +817,7 @@ impl Lua {
                 env.bind(param, actuals.next().unwrap_or(Value::Nil));
             }
             if let Some(name) = &closure.variadic {
-                if name.is_empty() {
+                if name.is_empty() || closure.indexed_only {
                     env.varargs = Varargs::Hidden(actuals.collect());
                 } else {
                     let packed = self.table_lib("table.pack", actuals.collect())?;
@@ -906,6 +964,7 @@ impl Lua {
             for (_, _, _, previous) in &bindings {
                 if let Some(slot) = previous { self.roots.slot(slot); }
             }
+            self.gc_checkpoint();
             match self.statement(env, stmt, closers)? {
                 Flow::Continue => pc += 1,
                 Flow::Goto(label) => {
@@ -1024,12 +1083,9 @@ impl Lua {
                 }
             },
             Stmt::For(name, init, limit, step, body) => {
-                let mut x = self.one(env, init)?;
-                let limit = self.one(env, limit)?;
-                let step = self.one(env, step)?;
-                if truth(&binary("==", step.clone(), Value::Int(0))?) {
-                    return Err("for step is zero".into());
-                }
+                let (mut x, limit, step) = crate::ops::numeric_for(
+                    self.one(env, init)?, self.one(env, limit)?, self.one(env, step)?,
+                )?;
                 let direction = if truth(&binary(">", step.clone(), Value::Int(0))?) { "<=" } else { ">=" };
                 while truth(&binary(direction, x.clone(), limit.clone())?) {
                     self.tick()?;
@@ -1130,6 +1186,7 @@ impl Lua {
             let mut scope = Env::default();
             scope.bind("_ENV", env);
             self.guest_function(Some(Rc::new(Closure {
+                indexed_only: false,
                 params: Vec::new(),
                 variadic: Some(String::new()),
                 body,
@@ -1173,7 +1230,7 @@ impl Lua {
             }
             "error" => return self.raise(first),
             "load" => return self.load_value(&args),
-            "collectgarbage" => self.control_gc(first)?,
+            "collectgarbage" => self.control_gc(&args)?,
             "assert" => {
                 if truth(&first) { return Ok(args); }
                 return self.raise(args.get(1).cloned().unwrap_or_else(|| bytes("assertion failed!")));
@@ -1189,6 +1246,7 @@ impl Lua {
                     None
                 };
                 let mut out = match self.call(first, arguments.collect()) {
+                    Err(msg) if self.threads.closing_self() => return Err(msg),
                     Err(msg) => {
                         let error = self.pending_error.take().unwrap_or_else(|| bytes(&msg));
                         let handled = if let Some(f) = handler {
@@ -1219,13 +1277,13 @@ impl Lua {
                 if start < 1 { return Err("index out of range".into()); }
                 return Ok(args.split_off(start as usize));
             }
+            "pairs" | "ipairs" if args.is_empty() => return Err(format!("bad argument #1 to '{name}' (value expected)")),
             "pairs" => {
                 if let Some(method) = self.metamethod(&first, "__pairs") {
                     return self.call(method, vec![first]);
                 }
                 return Ok(vec![Value::Native("next"), first, Value::Nil]);
             }
-            "ipairs" if args.is_empty() => return Err("ipairs expects a value".into()),
             "ipairs" => return Ok(vec![Value::Native("ipairsaux"), first, Value::Int(0)]),
             "ipairsaux" => {
                 let index = Value::Int(integer(at(&args, 1))?.wrapping_add(1));
@@ -1236,12 +1294,11 @@ impl Lua {
             "next" => {
                 let tab = &self.tables[table_id(first)?];
                 let key = at(&args, 1);
-                let pair = if key == Value::Nil {
-                    tab.first_key_value()
+                let pair = tab.next(if key == Value::Nil {
+                    None
                 } else {
-                    let k = Key::new(key).ok_or("invalid key to next")?;
-                    tab.range((Excluded(k), Unbounded)).next()
-                };
+                    Some(Key::new(key).ok_or("invalid key to next")?)
+                })?;
                 if let Some((k, v)) = pair {
                     return Ok(vec![k.value(), v.clone()]);
                 }
@@ -1258,6 +1315,7 @@ impl Lua {
             "loadfile" | "dofile" => return self.load_file(name, args),
             "package.searchpath" => return self.search_path(args),
             "package.lua_searcher" => return self.file_searcher(first),
+            "package.native_searcher" => return self.native_searcher(first),
             name if name.starts_with("os.") => return self.os_library(name, &args),
             name if name.starts_with("reader.") => return self.read_io(name, &args),
             name if name.starts_with("debug.") => return self.debug_library(name, &args),

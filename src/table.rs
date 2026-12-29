@@ -93,13 +93,16 @@ impl Lua {
 
     pub(super) fn table_lib(&mut self, name: &str, args: Values) -> Result<Values> {
         if name == "table.create" {
-            // The tree-backed representation needs no capacity reservation.
-            for hint in [integer(at(&args, 0))?, optional_index(&args, 1, 0)?] {
+            let array = integer(at(&args, 0))?;
+            let hash = optional_index(&args, 1, 0)?;
+            for hint in [array, hash] {
                 if !(0..=i64::from(i32::MAX)).contains(&hint) {
                     return Err("table capacity out of range".into());
                 }
             }
-            return Ok(vec![Value::Table(self.guest_table()?)]);
+            let id = self.guest_table()?;
+            self.tables[id].reserve(array as usize, hash as usize)?;
+            return Ok(vec![Value::Table(id)]);
         }
         if name == "table.pack" {
             let id = self.guest_table()?;
@@ -109,11 +112,32 @@ impl Lua {
             }
             return Ok(vec![Value::Table(id)]);
         }
+        if name == "table.unpack" {
+            let source = at(&args, 0);
+            let start = optional_index(&args, 1, 1)?;
+            let end = match at(&args, 2) {
+                Value::Nil => integer(self.unary_op("#", source.clone())?)
+                    .map_err(|_| "object length is not an integer")?,
+                value => integer(value)?,
+            };
+            if start <= end && start.abs_diff(end) >= 1_000_000 {
+                return Err("too many results to unpack".into());
+            }
+            return (start..=end)
+                .map(|i| {
+                    self.tick()?;
+                    let value = self.lookup(source.clone(), Value::Int(i))?;
+                    self.roots.value(&value);
+                    Ok(value)
+                })
+                .collect();
+        }
         let id = table_id(at(&args, 0))?;
         if name == "table.move" {
             return self.move_sequence(id, &args);
         }
-        let len = integer(self.unary_op("#", Value::Table(id))?)?;
+        let len = integer(self.unary_op("#", Value::Table(id))?)
+            .map_err(|_| "object length is not an integer")?;
         match name {
             "table.sort" => {
                 if len < 2 {
@@ -124,7 +148,7 @@ impl Lua {
                     return Err("table.sort expects a comparator function".into());
                 }
                 if len > 1_000_000 {
-                    return Err("array too large to sort".into());
+                    return Err("array too big to sort".into());
                 }
                 let mut values: Values = (1..=len)
                     .map(|i| {
@@ -141,15 +165,27 @@ impl Lua {
                     values.swap(0, i);
                     self.sift(&mut values[..i], 0, &cmp)?;
                 }
+                // A heap sort terminates even when the predicate violates
+                // strict ordering. Reject a result with a reversed pair.
+                if cmp != Value::Nil {
+                    for pair in values.windows(2) {
+                        if self.less(&cmp, &pair[1], &pair[0])? {
+                            return Err("invalid order function for sorting".into());
+                        }
+                    }
+                }
                 for (i, value) in values.into_iter().enumerate() {
                     self.assign(id, Key::Int(i as i64 + 1), value)?;
                 }
                 Ok(Vec::new())
             }
             "table.insert" => {
-                let end = len.checked_add(1).ok_or("array too large")?;
+                let end = len.wrapping_add(1);
                 let (pos, value) = match args.as_slice() {
-                    [_, value] => (end, value),
+                    [_, value] => {
+                        self.assign(id, Key::Int(end), value.clone())?;
+                        return Ok(Vec::new());
+                    }
                     [_, index, value] => (integer(index.clone())?, value),
                     _ => return Err("wrong number of arguments to 'insert'".into()),
                 };
@@ -178,21 +214,6 @@ impl Lua {
                 }
                 self.assign(id, Key::Int(len.max(pos)), Value::Nil)?;
                 Ok(vec![value])
-            }
-            "table.unpack" => {
-                let start = optional_index(&args, 1, 1)?;
-                let end = optional_index(&args, 2, len)?;
-                if start <= end && start.abs_diff(end) >= 1_000_000 {
-                    return Err("too many results to unpack".into());
-                }
-                (start..=end)
-                    .map(|i| {
-                        self.tick()?;
-                        let value = self.lookup(Value::Table(id), Value::Int(i))?;
-                        self.roots.value(&value);
-                        Ok(value)
-                    })
-                    .collect()
             }
             "table.concat" => {
                 let separator = match at(&args, 1) {
@@ -266,5 +287,20 @@ mod tests {
             Lua::new().run(source),
             Ok(vec![Value::Int(1), Value::Nil, Value::Int(2), Value::Nil])
         );
+    }
+
+    #[test]
+    fn sequence_limits_and_metamethods() -> Result<()> {
+        Lua::new().run(br#"
+            local t=setmetatable({}, {__len=function() return math.maxinteger end})
+            table.insert(t, 123)
+            assert(t[math.mininteger]==123)
+            local ok, message=pcall(table.sort, {3,1,2,4}, function() return true end)
+            assert(not ok and message:find("invalid order function"))
+            debug.setmetatable(0, {__len=function() return 3 end, __index=function(a,i) return i*a end})
+            local a,b,c=table.unpack(2)
+            assert(a==2 and b==4 and c==6)
+        "#)?;
+        Ok(())
     }
 }

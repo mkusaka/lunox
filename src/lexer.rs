@@ -10,7 +10,7 @@ pub enum Token {
 }
 
 const KEYWORDS: &[&str] = &[
-    "and", "break", "do", "else", "elseif", "end", "false", "for", "function", "global", "goto",
+    "and", "break", "do", "else", "elseif", "end", "false", "for", "function", "goto",
     "if", "in", "local", "nil", "not", "or", "repeat", "return", "then", "true", "until", "while",
 ];
 
@@ -373,7 +373,7 @@ mod tests {
     fn identifiers_comments_and_longest_symbols() {
         assert_eq!(
             lex(b"--[=[foo\n]=]global g_1 = ... // 2 -- end"),
-            Ok(vec![Sym("global"), Name("g_1".into()), Sym("="), Sym("..."), Sym("//"), Int(2), Eof])
+            Ok(vec![Name("global".into()), Name("g_1".into()), Sym("="), Sym("..."), Sym("//"), Int(2), Eof])
         );
     }
 

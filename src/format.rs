@@ -156,8 +156,9 @@ impl<'a> Spec<'a> {
                     }
                     Value::Bytes(data) if data.len() > 40 => HASHER.hash_one((tag, std::rc::Rc::as_ptr(data))),
                     Value::Bytes(data) => HASHER.hash_one((tag, data)),
-                    Value::Table(i) | Value::Thread(i) | Value::Function(i) => HASHER.hash_one((tag, i)),
+                    Value::Userdata(i) | Value::Table(i) | Value::Thread(i) | Value::Function(i) => HASHER.hash_one((tag, i)),
                     Value::Native(name) => HASHER.hash_one((tag, name)),
+                    Value::UpvalueId(id) => HASHER.hash_one((tag, id)),
                 };
                 self.padded("", format!("{id:#x}").as_bytes(), false)
             }

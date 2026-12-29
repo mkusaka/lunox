@@ -47,6 +47,7 @@ struct Label {
 }
 
 struct Generator<'a> {
+    indexed_vararg: Option<String>,
     lines: Option<&'a Lines>,
     line: u32,
     previous_line: u32,
@@ -57,6 +58,7 @@ struct Generator<'a> {
     exits: Vec<usize>,
     inside_closing_scope: bool,
     captured: Vec<String>,
+    outer: std::collections::HashSet<String>,
 }
 
 impl Generator<'_> {
@@ -80,11 +82,9 @@ impl Generator<'_> {
     }
 
     fn finish_debug(&mut self) {
-        if self.lines.is_some() {
-            self.flush_lines();
-            self.proto.debug.upvalue_names = self.captured.iter()
-                .map(|name| Some(name.as_bytes().to_vec())).collect();
-        }
+        self.flush_lines();
+        self.proto.debug.upvalue_names = self.captured.iter()
+            .map(|name| Some(name.as_bytes().to_vec())).collect();
     }
 
     fn emit(&mut self, op: &str, a: usize, b: usize, c: usize) -> Result<()> {
@@ -111,8 +111,16 @@ impl Generator<'_> {
         self.locals.iter().rev().find(|(s, _)| s == name).map(|v| v.1)
     }
 
-    fn upvalue(&self, name: &str) -> Option<usize> {
-        self.captured.iter().rposition(|n| n == name)
+    // Upvalue indices follow first use, including references from children.
+    fn upvalue(&mut self, name: &str) -> Option<usize> {
+        if let Some(i) = self.captured.iter().position(|n| n == name) {
+            return Some(i);
+        }
+        if !self.outer.contains(name) {
+            return None;
+        }
+        self.captured.push(name.to_owned());
+        Some(self.captured.len() - 1)
     }
 
     fn return_adjustment(&self) -> usize {
@@ -128,7 +136,9 @@ impl Generator<'_> {
     }
 
     fn closure(&mut self, params: &[String], variadic: Option<&str>, body: &Block, dest: usize) -> Result<()> {
+        let indexed = variadic.filter(|n| crate::vararg::indexed_only(n, body));
         let mut child = Generator {
+            indexed_vararg: indexed.map(str::to_owned),
             lines: self.lines,
             line: self.line,
             previous_line: self.line,
@@ -141,6 +151,7 @@ impl Generator<'_> {
                 flags: match variadic {
                     None => 0,
                     Some("") => PF_VAHID,
+                    Some(_) if indexed.is_some() => PF_VAHID,
                     Some(_) => PF_VATAB,
                 },
                 max_stack: byte(params.len().max(2))?,
@@ -151,22 +162,13 @@ impl Generator<'_> {
             exits: Vec::new(),
             inside_closing_scope: false,
             captured: Vec::new(),
+            outer: self.outer.iter().chain(&self.captured)
+                .chain(self.locals.iter().map(|(name, _)| name)).cloned().collect(),
         };
-        // Keep _ENV first, followed by lexically visible parent bindings.
-        // Shadowing chooses the innermost entry during lookup.
-        for (i, name) in self.captured.iter().enumerate() {
-            child.captured.push(name.clone());
-            child.proto.upvalues.push(Upvalue { in_stack: false, index: byte(i)?, kind: 0 });
-        }
-        for (name, reg) in &self.locals {
-            child.captured.push(name.clone());
-            child.proto.upvalues.push(Upvalue { in_stack: true, index: byte(*reg)?, kind: 0 });
-        }
-        byte(child.captured.len())?;
         if let Some(name) = variadic {
             child.register(params.len())?;
             child.emit("VARARGPREP", 0, 0, 0)?;
-            if !name.is_empty() {
+            if !name.is_empty() && indexed.is_none() {
                 child.locals.push((name.to_owned(), child.top));
                 child.top += 1;
             }
@@ -174,6 +176,15 @@ impl Generator<'_> {
         child.scope(body)?;
         child.line = child.proto.last_line_defined;
         child.return_values(0, 1)?;
+        byte(child.captured.len())?;
+        for name in &child.captured {
+            let (in_stack, index) = if let Some(reg) = self.local(name) {
+                (true, reg)
+            } else {
+                (false, self.upvalue(name).ok_or("unresolved parent upvalue")?)
+            };
+            child.proto.upvalues.push(Upvalue { in_stack, index: byte(index)?, kind: 0 });
+        }
         child.finish_debug();
         let index = self.proto.protos.len();
         self.proto.protos.push(child.proto);
@@ -376,7 +387,7 @@ impl Generator<'_> {
     // Resolve the lexical _ENV for each global access. Direct field opcodes
     // require a short string constant whose index fits in the C or B operand.
     fn global(&mut self, name: &str, next: &mut usize) -> Result<(Place, usize)> {
-        let k = self.constant(Constant::Bytes(name.as_bytes().to_vec()));
+        let k = self.constant(Constant::Bytes(name.as_bytes().to_vec().into()));
         let field = name.len() <= 40 && u8::try_from(k).is_ok();
         let table = if let Some(reg) = self.local("_ENV") {
             if field {
@@ -650,7 +661,7 @@ impl Generator<'_> {
             }
             Expr::Method(obj, key, args, _) => {
                 self.expr(obj, base + 1)?;
-                let k = self.constant(Constant::Bytes(key.as_bytes().to_vec()));
+                let k = self.constant(Constant::Bytes(key.as_bytes().to_vec().into()));
                 if key.len() <= 40 && u8::try_from(k).is_ok() {
                     self.emit("GETFIELD", base, base + 1, k)?;
                 } else {
@@ -757,6 +768,10 @@ impl Generator<'_> {
                 }
                 Ok(())
             }
+            Expr::Index(table, key) if matches!(table.as_ref(), Expr::Var(v) if Some(v) == self.indexed_vararg.as_ref()) => {
+                self.expr(key, dest)?;
+                self.emit("GETVARG", dest, usize::from(self.proto.num_params), dest)
+            }
             Expr::Index(table, key) => {
                 self.expr(table, dest)?;
                 self.expr(key, dest + 1)?;
@@ -850,6 +865,7 @@ pub fn compile_chunk(source: &[u8], name: &[u8]) -> Result<Proto> {
 
 fn lower(block: &Block, lines: Option<&Lines>, source: Option<Vec<u8>>) -> Result<Proto> {
     let mut generator = Generator {
+        indexed_vararg: None,
         lines,
         line: u32::from(lines.is_some()),
         previous_line: 0,
@@ -866,6 +882,7 @@ fn lower(block: &Block, lines: Option<&Lines>, source: Option<Vec<u8>>) -> Resul
         exits: Vec::new(),
         inside_closing_scope: false,
         captured: vec!["_ENV".to_owned()],
+        outer: Default::default(),
     };
     generator.emit("VARARGPREP", 0, 0, 0)?;
     generator.scope(block)?;
@@ -1083,4 +1100,22 @@ mod tests {
         assert!(generate(&block).is_err());
         Ok(())
     }
+}
+
+#[test]
+fn long_literal_identity_spans_nested_functions() -> Result<()> {
+    let source = br#"
+        local a = "01234567890123456789012345678901234567890123456789"
+        local function b() return "01234567890123456789012345678901234567890123456789" end
+        local function id(s) return string.format("%p",s) end
+        local c = "0123456789" .. "0123456789012345678901234567890123456789"
+        assert(a==c and id(a)==id(b()) and id(a)~=id(c))
+    "#;
+    let mut vm = crate::Lua::new();
+    vm.run(source)?;
+    let proto = compile_chunk(source, b"=literal")?;
+    for strip in [false, true] {
+        vm.run_bytecode(&crate::chunk::dump(&proto, strip)?)?;
+    }
+    Ok(())
 }

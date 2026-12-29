@@ -1,5 +1,5 @@
 //! Read-only snapshots supplied by the explicitly installed FileLoader.
-//! Lua handles are tables. The bytes and cursor stay private to this VM.
+//! Lua handles are opaque userdata. The bytes and cursor stay private to this VM.
 use super::{Key, Lua, Rc, RefCell, Result, Value, Values, bytes, render};
 use crate::stdlib::{integer, numeric};
 use std::collections::HashMap;
@@ -23,8 +23,8 @@ impl Readers {
 
     pub(super) fn file_type(&self, value: &Value) -> Value {
         match value {
-            Value::Table(id) if self.stdin_id == Some(*id) => bytes("file"),
-            Value::Table(id) if self.handles.contains_key(id) => {
+            Value::Userdata(id) if self.stdin_id == Some(*id) => bytes("file"),
+            Value::Userdata(id) if self.handles.contains_key(id) => {
                 bytes(if self.handles[id].borrow().is_some() {
                     "file"
                 } else {
@@ -180,19 +180,24 @@ impl Lua {
         if let Value::Table(io) = self.get(0, bytes("io")) {
             let stdin = self.alloc();
             self.readers.stdin_id = Some(stdin);
-            self.set(io, Key::bytes(b"stdin".to_vec()), Value::Table(stdin));
+            let methods = self.alloc();
+            let mt = self.alloc();
+            self.set(mt, Key::bytes(b"__index".to_vec()), Value::Table(methods));
+            self.set(mt, Key::bytes(b"__name".to_vec()), bytes("FILE*"));
+            self.install_metatable(stdin, mt);
+            self.set(io, Key::bytes(b"stdin".to_vec()), Value::Userdata(stdin));
             self.set(
-                stdin,
+                methods,
                 Key::bytes(b"read".to_vec()),
                 Value::Native("reader.read"),
             );
             self.set(
-                stdin,
+                methods,
                 Key::bytes(b"lines".to_vec()),
                 Value::Native("reader.lines"),
             );
             self.set(
-                stdin,
+                methods,
                 Key::bytes(b"close".to_vec()),
                 Value::Native("reader.close"),
             );
@@ -210,13 +215,16 @@ impl Lua {
     fn add_reader(&mut self, data: Vec<u8>) -> Result<(Value, Handle)> {
         let id = self.guest_table()?;
         let mt = self.guest_table()?;
+        let methods = self.guest_table()?;
+        self.set(mt, Key::bytes(b"__index".to_vec()), Value::Table(methods));
+        self.set(mt, Key::bytes(b"__name".to_vec()), bytes("FILE*"));
         for (key, name) in [
             ("read", "reader.read"),
             ("lines", "reader.lines"),
             ("seek", "reader.seek"),
             ("close", "reader.close"),
         ] {
-            self.set(id, Key::bytes(key.as_bytes().to_vec()), Value::Native(name));
+            self.set(methods, Key::bytes(key.as_bytes().to_vec()), Value::Native(name));
         }
         self.set(
             mt,
@@ -227,7 +235,7 @@ impl Lua {
         self.metatables.insert(id, mt);
         let handle = Cursor::handle(data);
         self.readers.handles.insert(id, handle.clone());
-        Ok((Value::Table(id), handle))
+        Ok((Value::Userdata(id), handle))
     }
 
     fn read_lines(
@@ -269,7 +277,7 @@ impl Lua {
     pub(super) fn read_io(&mut self, name: &str, args: &[Value]) -> Result<Values> {
         let reader = self.file_loader.as_ref().ok_or("file loading disabled")?;
         if matches!(name, "reader.read" | "reader.lines" | "reader.close")
-            && matches!(args.first(), Some(Value::Table(id)) if self.readers.stdin_id == Some(*id))
+            && matches!(args.first(), Some(Value::Userdata(id)) if self.readers.stdin_id == Some(*id))
         {
             return match name {
                 "reader.read" => self.read_io("reader.stdin", &args[1..]),
@@ -317,7 +325,7 @@ impl Lua {
             }
             return self.read_lines(handle, &args[1..], Some(file));
         }
-        let Some(Value::Table(id)) = args.first() else {
+        let Some(Value::Userdata(id)) = args.first() else {
             return Err("file expected".into());
         };
         let handle = self.readers.handles.get(id).ok_or("file expected")?.clone();

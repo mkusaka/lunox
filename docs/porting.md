@@ -14,28 +14,30 @@ values, tables, metamethods and library functions. Test each path separately.
 
 | Lua 5.5.1 | Lunox under `src/` | Current approach |
 | --- | --- | --- |
-| `lobject.c`, `lstate.c`, `ltable.c`, `lstring.c` | `vm.rs`, `ops.rs` | Rust enum values, byte strings, ordered maps and VM-local IDs |
+| `lobject.c`, `lstate.c`, `ltable.c`, `lstring.c` | `vm.rs`, `ops.rs` | Rust enum values, byte strings, dense arrays and sparse hash indexes and VM-local IDs |
 | `llex.c`, `lctype.c`, `lparser.c` | `lexer.rs`, `compiler.rs` | Byte lexer, lexical binding checks and expression tree |
 | `lcode.c`, `lopcodes.h` | `codegen.rs`, `opcode.rs` | Register allocation, jump patching, opcode fields |
 | `ldump.c`, `lundump.c`, `lzio.c` | `chunk.rs` | Buffered binary codec for little-endian instructions, i64 and f64 |
 | `lvm.c`, `ldo.c`, `lfunc.c`, `ltm.c` | `bytevm.rs`, `vm.rs`, `ops.rs`, `meta.rs` | Register execution, calls, shared closure bindings and table metatables |
-| `lgc.c`, `lmem.c` | `gc.rs`, `vm.rs` | Reachability tracing at chunk boundaries and slot reuse |
+| `lgc.c`, `lmem.c` | `gc.rs`, `vm.rs` | Root tracing, incremental sweep, tenuring and table finalizers |
 | `lapi.c`, `lauxlib.c`, `linit.c`, `lbaselib.c` | `lib.rs`, `vm.rs`, `stdlib.rs` | Rust embedding, library registration and base functions |
 | `ltablib.c`, `lmathlib.c`, `lutf8lib.c` | `table.rs`, `stdlib.rs`, `random.rs` | Sequence operations, numbers, random generator and UTF-8 |
 | `lstrlib.c` | `stdlib.rs`, `format.rs`, `pack.rs`, `pattern.rs` | Byte-string operations, formatting, packing and patterns |
+| `lcorolib.c`, `ldblib.c` | `coroutine.rs`, `debug.rs` | Suspended register frames, hooks and function inspection |
+| `liolib.c`, `loslib.c`, `loadlib.c` | `reader.rs`, `io.rs`, `os.rs`, `package.rs` | Explicit host capabilities, portable calendar and Lua searchers |
 | `lua.c`, `luac.c` | `main.rs`, `bin/lunoxc.rs` | Interpreter, interactive input, single-chunk compiler and listing |
 
 ## Open work
 
 | ID | Gap | Evidence needed to close |
 | --- | --- | --- |
-| M1-01 | String interning, full userdata and thread interoperability checks are missing. Numeric object IDs are local to one VM. | Identity, GC lifetime and cross-VM isolation tests for each value type. |
-| M1-02 | Ordered maps differ from Lua's array/hash layout. String formatting and numerical edge cases need comparison. | Compare table borders, integer/float keys, conversions and boundary arithmetic. Do not require a specific `next` order. |
+| M1-01 | Literal sharing, file userdata and threads need broader embedding tests. Numeric object IDs are local to one VM. | Identity, GC lifetime and cross-VM isolation tests for each value type. |
+| M1-02 | Array growth and hash iteration differ from Lua. String formatting and numerical edge cases need comparison. | Compare table borders, integer/float keys, conversions and boundary arithmetic. Do not require a specific `next` order. |
 | M2-01 | Labels, `goto` and close handling need full conformance checks. The parser limits nesting and expression chains. | Positive and negative grammar cases, scope-exit tests and upstream limit comparisons. |
 | M2-02 | Line records and upvalue names need full verification. Register and constant limits need conformance checks. | Run emitted chunks in Lua and Lunox, inspect debug lines and upvalues with upstream `luac`. |
 | M3-01 | Opcode names and decoding do not establish full execution coverage. To-be-closed slots, closing iterators and tail-call trampolines need deep interoperability tests. | Per-opcode execution tests covering normal and error paths, plus deep tail recursion and close ordering. |
 | M3-02 | The codec checks structure, with register checks at execution time. A structural prepass checks operands and branch targets. Control-flow dataflow verification remains open. | Check instruction boundaries, register ranges, control flow and nested function metadata before execution. |
-| M4-01 | Collection is deferred until a chunk exits. Exported objects remain pinned. Weak entries and ephemerons are handled at chunk boundaries. Incremental and generational GC and finalization remain open. | Run upstream GC tests with collection during calls and verify reachability across suspended frames. |
+| M4-01 | Marking remains atomic. Minor cycles conservatively rescan tenured objects. Exported objects remain pinned and memory counts are approximate. | Run upstream GC tests with collection during calls and verify reachability across suspended frames. |
 | M4-02 | Coroutines use resumable register frames. Yielding across native calls and instruction-level debug hooks remain incomplete. | Compare yield, resume, protected-call errors and traceback behavior across both execution paths. |
 | M5-01 | Library surface and CLI flags are incomplete. Native C module loading and a drop-in C ABI are outside the safe Rust core. | Inventory base, package, I/O, OS, debug and coroutine APIs. Test script arguments, diagnostics and CLI exit codes. Track C-specific cases separately. |
 | M6-01 | The curated differential corpus and binary round trips cover selected cases. No complete upstream pass is claimed. | Record results for every basic, complete and internal upstream test. Identify required C helpers, Rust equivalents and justified exclusions. |
@@ -48,10 +50,16 @@ Build release binaries and the `roundtrip` example, then run:
 bash scripts/reference.sh
 python3 scripts/compat.py
 python3 scripts/bytecode.py
+python3 scripts/generated.py
+python3 scripts/upstream.py --inventory
+python3 scripts/upstream.py --compile-inventory
+python3 scripts/upstream.py --individual math pm strings utf8 tpack literals bitwise sort
+python3 scripts/upstream.py
 ```
 
-The setup script verifies the source and test archive checksums. The two Python
-scripts exercise curated examples. Downloading the suite does not execute it.
+The setup script verifies the source and test archive checksums. The compatibility and bytecode scripts use curated examples. Inventory
+commands measure parsing and bytecode loading. Individual tests start fresh
+VMs under portable settings. The last command runs the basic suite in order.
 See the [official test instructions](https://www.lua.org/tests/) for the
 separate upstream runs.
 

@@ -477,8 +477,10 @@ pub fn call(name: &str, args: Vec<Value>) -> Result<Vec<Value>, String> {
             Int(_) | Float(_) => "number",
             Bytes(_) => "string",
             Table(_) => "table",
+            Userdata(_) => "userdata",
             Thread(_) => "thread",
             Function(_) | Native(_) => "function",
+            UpvalueId(_) => "userdata",
         })
     } else if let Some(base) = args.get(1).filter(|v| !matches!(v, Nil)) {
         let radix = integer(base)?;

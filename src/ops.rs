@@ -29,11 +29,43 @@ pub fn render(v: &Value) -> Vec<u8> {
         Int(i) => i.to_string().into_bytes(),
         Float(x) => float_text(*x).into_bytes(),
         Bytes(bytes) => bytes.as_ref().clone(),
+        Userdata(id) => format!("userdata: {id:#x}").into_bytes(),
         Table(id) => format!("table: {id:#x}").into_bytes(),
         Thread(id) => format!("thread: {id:#x}").into_bytes(),
         Function(id) => format!("function: {id:#x}").into_bytes(),
         Native(name) => format!("function: {name}").into_bytes(),
+        UpvalueId(id) => format!("userdata: {id:#x}").into_bytes(),
     }
+}
+
+// Integer iteration depends on the original types of the initial value
+// and step. A numeric string in either position forces float iteration.
+// Mixed comparison with the limit avoids rounding i64::MAX up to 2^63.
+pub(crate) fn numeric_for(initial: Value, limit: Value, step: Value) -> Result<(Value, Value, Value), String> {
+    let invalid = |which: &str, value: &Value| {
+        let kind = match value {
+            Nil => "nil",
+            Bool(_) => "boolean",
+            Int(_) | Float(_) => "number",
+            Bytes(_) => "string",
+            Table(_) => "table",
+            Userdata(_) => "userdata",
+            Function(_) | Native(_) => "function",
+            Thread(_) => "thread",
+            UpvalueId(_) => "userdata",
+        };
+        format!("bad 'for' {which} (number expected, got {kind})")
+    };
+    if matches!((&initial, &step), (Int(_), Int(_))) {
+        if step == Int(0) { return Err("'for' step is zero".into()); }
+        let bound = numeric(&limit).ok_or_else(|| invalid("limit", &limit))?;
+        return Ok((initial, bound, step));
+    }
+    let bound = as_float(&limit).map_err(|_| invalid("limit", &limit))?;
+    let delta = as_float(&step).map_err(|_| invalid("step", &step))?;
+    let start = as_float(&initial).map_err(|_| invalid("initial value", &initial))?;
+    if delta == 0.0 { return Err("'for' step is zero".into()); }
+    Ok((Float(start), Float(bound), Float(delta)))
 }
 
 pub fn unary(op: &str, a: Value) -> Result<Value, String> {
@@ -164,6 +196,14 @@ mod tests {
         let small = 2.0_f64.powi(-900);
         assert_eq!(binary("%", Float(-small), Float(4.0 * small)), Ok(Float(3.0 * small)));
         assert_eq!(binary("%", Float(small), Float(-4.0 * small)), Ok(Float(-3.0 * small)));
+    }
+
+    #[test]
+    fn numeric_loop_modes_follow_initial_and_step_types() {
+        let text = || Value::bytes(b"1".to_vec());
+        assert_eq!(numeric_for(text(), Int(2), Int(1)), Ok((Float(1.0), Float(2.0), Float(1.0))));
+        assert_eq!(numeric_for(Int(1), text(), Int(1)), Ok((Int(1), Int(1), Int(1))));
+        assert!(numeric_for(Int(1), Int(2), Float(-0.0)).is_err());
     }
 
     #[test]

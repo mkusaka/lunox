@@ -1,4 +1,4 @@
-//! Stop-the-world tracing from lexical slots, registers and live temporaries.
+//! Atomic graph tracing and incremental sweep from live VM roots.
 use super::{Env, Key, Lua, Slot, Value, Varargs};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -12,7 +12,7 @@ pub(super) enum Object {
 impl Object {
     fn from_value(value: &Value) -> Option<Self> {
         match value {
-            Value::Table(id) => Some(Self::Table(*id)),
+            Value::Table(id) | Value::Userdata(id) => Some(Self::Table(*id)),
             Value::Function(id) => Some(Self::Function(*id)),
             Value::Thread(id) => Some(Self::Thread(*id)),
             _ => None,
@@ -21,7 +21,7 @@ impl Object {
 
     fn from_key(key: &Key) -> Option<Self> {
         match key {
-            Key::Table(id) => Some(Self::Table(*id)),
+            Key::Table(id) | Key::Userdata(id) => Some(Self::Table(*id)),
             Key::Function(id) => Some(Self::Function(*id)),
             Key::Thread(id) => Some(Self::Thread(*id)),
             _ => None,
@@ -77,6 +77,95 @@ impl Roots {
     }
 }
 
+// Lua 5.5 stores GC ratios as a five-bit significand scaled by a power
+// of two, with subnormal values below 16. Keep the decoded percentages.
+fn parameter(value: u32) -> usize {
+    let scaled = (value.min(396_800) * 128).div_ceil(100);
+    let shift = scaled.checked_ilog2().unwrap_or_default().saturating_sub(4);
+    (((scaled >> shift) << shift) * 100 / 128) as usize
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Mode {
+    Generational,
+    Incremental,
+}
+
+pub(super) struct Collector {
+    mode: Mode,
+    // A minor cycle scans tenured objects as roots. This handles references
+    // from old tables and closed-over slots to new objects without barriers.
+    old: BTreeSet<Object>,
+    base: usize,
+    major: bool,
+    minors: usize,
+    work: Vec<Object>,
+    debt: usize,
+    pause: usize,
+    stepmul: usize,
+    stepsize: usize,
+    minormul: usize,
+    majorminor: usize,
+    minormajor: usize,
+}
+
+impl Default for Collector {
+    fn default() -> Self {
+        Self {
+            mode: Mode::Generational,
+            old: BTreeSet::new(),
+            base: 0,
+            major: true,
+            minors: 0,
+            work: Vec::new(),
+            debt: 0,
+            pause: 250,
+            stepmul: 200,
+            stepsize: 9600,
+            minormul: 20,
+            majorminor: 50,
+            minormajor: 68,
+        }
+    }
+}
+
+impl Collector {
+    pub(super) fn charge(&mut self, bytes: usize) {
+        self.debt = self.debt.saturating_add(bytes);
+    }
+
+    fn threshold(&self) -> usize {
+        if !self.work.is_empty() { return self.stepsize.max(1); }
+        let ratio = if self.mode == Mode::Generational {
+            self.minormul
+        } else {
+            self.pause.saturating_sub(100)
+        };
+        self.base.saturating_mul(64).saturating_mul(ratio).div_ceil(100).max(1024)
+    }
+
+    fn param(&mut self, args: &[Value]) -> super::Result<Value> {
+        let Some(Value::Bytes(key)) = args.get(1) else { return Err("GC parameter expected".into()) };
+        let setting = match key.as_slice() {
+            b"minormul" => &mut self.minormul,
+            b"majorminor" => &mut self.majorminor,
+            b"minormajor" => &mut self.minormajor,
+            b"pause" => &mut self.pause,
+            b"stepmul" => &mut self.stepmul,
+            b"stepsize" => &mut self.stepsize,
+            _ => return Err("invalid GC parameter".into()),
+        };
+        let previous = *setting;
+        if let Some(v) = args.get(2)
+            && *v != Value::Nil
+            && let Ok(n) = u32::try_from(crate::stdlib::integer(v)? as i32)
+        {
+            *setting = parameter(n);
+        }
+        Ok(Value::Int(previous as i64))
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Finalizers {
     order: Vec<usize>,
@@ -123,9 +212,9 @@ impl Lua {
         self.take_output()
     }
 
-    pub(super) fn control_gc(&mut self, option: Value) -> super::Result<Value> {
+    pub(super) fn control_gc(&mut self, args: &[Value]) -> super::Result<Value> {
         if self.finalizers.busy { return Ok(Value::Nil); }
-        let action: &[u8] = match &option {
+        let action: &[u8] = match args.first().unwrap_or(&Value::Nil) {
             Value::Nil => b"collect",
             Value::Bytes(b) => b,
             _ => return Err("collectgarbage expects a string".into()),
@@ -134,11 +223,11 @@ impl Lua {
             // Lower bound on VM-owned storage excluding allocator overhead,
             // callbacks and shared code.
             b"count" => {
-                let mut bytes = self.tables.capacity() * std::mem::size_of::<super::Table>()
-                    + self.functions.capacity() * std::mem::size_of::<Option<super::Rc<super::Closure>>>();
+                let mut bytes = (self.tables.len() - self.free_tables.len()) * std::mem::size_of::<super::Table>()
+                    + (self.functions.len() - self.free_functions.len()) * std::mem::size_of::<Option<super::Rc<super::Closure>>>();
                 for table in &self.tables {
-                    bytes += table.len() * std::mem::size_of::<(Key, Value)>();
-                    for (key, value) in table {
+                    bytes += table.storage_bytes();
+                    for (key, value) in table.entries() {
                         if let Key::Bytes(s) = key { bytes += s.capacity(); }
                         if let Value::Bytes(s) = value { bytes += s.capacity(); }
                     }
@@ -148,10 +237,27 @@ impl Lua {
             b"stop" => self.gc_paused = true,
             b"restart" => self.gc_paused = false,
             b"collect" => self.collect_live(),
-            // One step currently runs a complete mark-and-sweep cycle.
             b"step" => {
-                self.collect_live();
-                return Ok(Value::Bool(true));
+                let size = match args.get(1) {
+                    None | Some(Value::Nil) => 0,
+                    Some(n) => crate::stdlib::integer(n)?,
+                };
+                return Ok(Value::Bool(self.gc_step(size)));
+            }
+            b"param" => return self.collector.param(args),
+            b"generational" | b"incremental" => {
+                let previous = self.collector.mode;
+                let mode = if action == b"generational" { Mode::Generational } else { Mode::Incremental };
+                if previous != mode {
+                    self.sweep(usize::MAX);
+                    self.collector.old.clear();
+                    self.collector.major = true;
+                    self.collector.mode = mode;
+                }
+                return Ok(super::bytes(match previous {
+                    Mode::Generational => "generational",
+                    Mode::Incremental => "incremental",
+                }));
             }
             b"isrunning" => return Ok(Value::Bool(!self.gc_paused)),
             _ => return Err("unsupported collectgarbage option".into()),
@@ -170,7 +276,32 @@ impl Lua {
         }
     }
 
+    // Called only with the lexical environment or all registers rooted.
+    pub(super) fn gc_checkpoint(&mut self) {
+        if !self.gc_paused && !self.finalizers.busy && self.collector.debt >= self.collector.threshold() {
+            self.gc_step(0);
+        }
+    }
+
     fn collect_live(&mut self) {
+        self.sweep(usize::MAX);
+        self.collector.debt = 0;
+        self.mark_live(true);
+        self.sweep(usize::MAX);
+    }
+
+    fn gc_step(&mut self, size: i64) -> bool {
+        self.collector.debt = 0;
+        if self.collector.work.is_empty() {
+            self.mark_live(false);
+        }
+        let units = if size > 0 {size as usize} else {self.collector.stepsize / 64};
+        let work = units.saturating_mul(self.collector.stepmul).div_ceil(100);
+        self.sweep(work.max(1));
+        self.collector.work.is_empty()
+    }
+
+    fn mark_live(&mut self, full: bool) {
         let mut queue: Vec<_> = self.exported.iter().copied().collect();
         queue.extend(self.roots.objects.iter().copied());
         for slot in &self.roots.slots {
@@ -179,10 +310,13 @@ impl Lua {
         queue.extend(self.pending_error.as_ref().and_then(Object::from_value));
         queue.extend(self.debug_state.stack.iter().filter_map(Object::from_value));
         queue.push(Object::Table(0));
+        queue.extend(self.primitive_metatables.iter().flatten().copied().map(Object::Table));
         queue.push(Object::Thread(0));
         queue.push(Object::Table(self.stdout_id));
         queue.extend(self.debug_state.hook.as_ref().and_then(Object::from_value));
         queue.extend(self.modules.map(Object::Table));
+        let minor = !full && self.collector.mode == Mode::Generational && !self.collector.major;
+        if minor { queue.extend(self.collector.old.iter().copied()); }
         let mut marked = BTreeSet::new();
         let mut weak_tables = Vec::new();
         let mode_key = Key::bytes(b"__mode".to_vec());
@@ -219,7 +353,7 @@ impl Lua {
                         if weak_keys || weak_values {
                             weak_tables.push((id, weak_values));
                         }
-                        for (key, value) in &self.tables[id] {
+                        for (key, value) in self.tables[id].entries() {
                             let key = Object::from_key(key);
                             if !weak_keys {
                                 queue.extend(key);
@@ -256,6 +390,24 @@ impl Lua {
                 }
             }
             if !finalizing.is_empty() { break; }
+            // Tenure only ordinary live objects, never temporary resurrection roots.
+            if minor {
+                self.collector.minors += 1;
+                let growth = marked.len().saturating_sub(self.collector.base);
+                self.collector.major = self.collector.minors >= 8 ||
+                    growth.saturating_mul(100) > self.collector.base.saturating_mul(self.collector.minormajor);
+            } else {
+                let growth = self.collector.old.len().saturating_sub(self.collector.base);
+                let freed = self.collector.old.len().saturating_sub(marked.len());
+                self.collector.major = full || freed.saturating_mul(100) < growth.saturating_mul(self.collector.majorminor);
+                self.collector.base = marked.len();
+                self.collector.minors = 0;
+            }
+            if !full && self.collector.mode == Mode::Generational {
+                self.collector.old.clone_from(&marked);
+            } else {
+                self.collector.old.clear();
+            }
             // Queue all unreachable finalizable objects together. A strong
             // link from one pending object to another cannot postpone it.
             self.finalizers.order.retain(|&id| {
@@ -287,27 +439,39 @@ impl Lua {
                     && Object::from_value(value).is_none_or(|v| marked.contains(&v))
             });
         }
-        self.free_tables.clear();
-        for (id, table) in self.tables.iter_mut().enumerate() {
-            if !marked.contains(&Object::Table(id)) {
-                table.clear();
-                self.metatables.remove(&id);
-                self.readers.remove(id);
-                self.free_tables.push(id);
-            }
-        }
+        // Free slots are already reusable. Unreachable objects discovered now
+        // remain unavailable until their sweep step removes all side metadata.
+        marked.extend(self.free_tables.iter().copied().map(Object::Table));
+        marked.extend(self.free_functions.iter().copied().map(Object::Function));
         self.threads.retain(|id| marked.contains(&Object::Thread(id)));
-        self.free_functions.clear();
-        for (id, closure) in self.functions.iter_mut().enumerate() {
-            if !marked.contains(&Object::Function(id)) {
-                *closure = None;
-                self.callbacks.remove(&id);
-                self.threads.forget_wrapper(id);
-                self.byte_functions.remove(&id);
-                self.free_functions.push(id);
+        self.collector.work.extend((0..self.tables.len()).map(Object::Table)
+            .chain((0..self.functions.len()).map(Object::Function))
+            .filter(|obj| !marked.contains(obj)));
+        self.finalize(finalizing);
+    }
+
+    fn sweep(&mut self, mut remaining: usize) {
+        while remaining != 0 {
+            let Some(obj) = self.collector.work.pop() else { break; };
+            remaining -= 1;
+            match obj {
+                Object::Table(id) => {
+                    remaining = remaining.saturating_sub(self.tables[id].len());
+                    self.tables[id].clear();
+                    self.metatables.remove(&id);
+                    self.readers.remove(id);
+                    self.free_tables.push(id);
+                }
+                Object::Function(id) => {
+                    self.functions[id] = None;
+                    self.callbacks.remove(&id);
+                    self.threads.forget_wrapper(id);
+                    self.byte_functions.remove(&id);
+                    self.free_functions.push(id);
+                }
+                Object::Thread(_) => {} // detached atomically during marking
             }
         }
-        self.finalize(finalizing);
     }
 }
 
@@ -380,6 +544,7 @@ mod tests {
     fn errors_and_reuse_do_not_leak_metatables_or_closures() -> super::super::Result<()> {
         let mut vm = Lua::new();
         let initial = vm.tables.len();
+        let initial_mts = vm.metatables.clone();
         for _ in 0..64 {
             vm.set_budget(Some(200));
             vm.set_allocation_budget(Some(2), Some(1));
@@ -387,7 +552,7 @@ mod tests {
             assert_eq!(vm.tables.len(), initial + 2);
             assert_eq!(vm.free_tables.len(), 2);
             assert_eq!(vm.free_functions.len(), 1);
-            assert!(vm.metatables.is_empty());
+            assert_eq!(vm.metatables, initial_mts);
             assert!(vm.pending_error.is_none());
             vm.set_allocation_budget(Some(1), Some(0));
             vm.run(b"local t = {}; assert(getmetatable(t) == nil and next(t) == nil)")?;
@@ -484,7 +649,7 @@ mod tests {
             collectgarbage()
             assert(refs[1]==live and refs[2]==nil)
             live=nil
-            assert(collectgarbage('step'))
+            while not collectgarbage('step') do end
             assert(refs[1]==nil and not collectgarbage('isrunning'))
             collectgarbage('restart')
         "#)?;
@@ -660,6 +825,92 @@ mod tests {
             assert(coroutine.resume(thread))
             collectgarbage()
             assert(weak[1]==nil)
+        "#)?;
+        Ok(())
+    }
+
+    #[test]
+    fn mode_changes_and_parameter_quantization_match_lua() -> super::super::Result<()> {
+        let mut vm=Lua::new();
+        vm.run(br#"
+            assert(collectgarbage('incremental')=='generational')
+            assert(collectgarbage('incremental')=='incremental')
+            assert(collectgarbage('generational')=='incremental')
+            assert(collectgarbage('generational')=='generational')
+            local params={minormul=20,majorminor=50,minormajor=68,pause=250,stepmul=200,stepsize=9600}
+            for k,v in pairs(params) do
+                assert(collectgarbage('param',k,70)==v)
+                assert(collectgarbage('param',k,30000)==68)
+                assert(collectgarbage('param',k,0x7fffffff)==28800)
+                assert(collectgarbage('param',k,-1)==396800)
+                assert(collectgarbage('param',k,0x100000064)==396800)
+                assert(collectgarbage('param',k)==100)
+            end
+            assert(not pcall(collectgarbage,'param','no-such-parameter'))
+            assert(not pcall(collectgarbage,'step',1.5))
+        "#)?;
+        Ok(())
+    }
+
+    #[test]
+    fn incremental_steps_reclaim_objects_in_bounded_batches() -> super::super::Result<()> {
+        let mut vm=Lua::new();
+        vm.set_budget(Some(20_000));
+        vm.run(br#"
+            collectgarbage('incremental')
+            collectgarbage('stop')
+            collectgarbage('param','stepmul',100)
+            local function measure(size)
+                collectgarbage()
+                for i=1,80 do local t={} end
+                local before=collectgarbage('count')
+                local steps=0
+                repeat steps=steps+1 until collectgarbage('step',size)
+                assert(collectgarbage('count')<before)
+                assert(not collectgarbage('isrunning'))
+                return steps
+            end
+            local slow,fast=measure(2),measure(10)
+            assert(slow>fast and fast>1)
+        "#)?;
+        Ok(())
+    }
+
+    #[test]
+    fn minor_collection_retains_old_generation_and_traces_new_children() -> super::super::Result<()> {
+        let mut vm=Lua::new();
+        vm.run(br#"
+            collectgarbage('stop')
+            local old={}
+            local weak=setmetatable({old=old},{__mode='v'})
+            collectgarbage()
+            assert(collectgarbage('step',10000))
+            old.child={n=17}
+            weak.child=old.child
+            weak.dead={}
+            old=nil
+            assert(collectgarbage('step',10000))
+            assert(weak.dead==nil and weak.old.child==weak.child and weak.child.n==17)
+            collectgarbage()
+            assert(weak.child==nil and weak.old==nil)
+        "#)?;
+        Ok(())
+    }
+
+    #[test]
+    fn allocation_debt_triggers_finalization_before_chunk_end() -> super::super::Result<()> {
+        let mut vm=Lua::new();
+        vm.set_budget(Some(20_000));
+        vm.run(br#"
+            local n=0
+            local mt={__gc=function() n=n+1 end}
+            do local a=setmetatable({},mt) end
+            local keep={42}
+            for i=1,512 do
+                local garbage={}
+                if n>0 then break end
+            end
+            assert(n==1 and keep[1]==42)
         "#)?;
         Ok(())
     }

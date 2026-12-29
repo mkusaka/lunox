@@ -18,3 +18,10 @@ adjustment lemma. It assumes a valid truncating quotient/remainder pair and
 models unbounded integers. The wrapping machine operation needs separate
 checking. The Kani harnesses are compiled with the production crate, while
 these two Verus models are standalone and not a refinement proof.
+
+Run `verus --crate-type lib verification/border.rs` for the table length
+search model. It proves that the returned integer is zero or present, and
+its successor is absent, even with holes. The caller provides a witness
+that at least one key in 1..=upper is missing. The runtime uses one more
+than the number of live keys for this bound. The model does not prove
+storage bookkeeping or the refinement from hash lookups to a boolean slice.

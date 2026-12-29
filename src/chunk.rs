@@ -2,6 +2,7 @@
 //! 64-bit integers and binary64 floats. Decoding checks the container layout,
 //! not the semantics of arbitrary instructions. Do not treat it as a verifier.
 use std::collections::HashMap;
+use std::rc::Rc;
 
 type Result<T> = std::result::Result<T, String>;
 
@@ -30,7 +31,7 @@ pub enum Constant {
     Bool(bool),
     Int(i64),
     Float(f64),
-    Bytes(Vec<u8>),
+    Bytes(Rc<Vec<u8>>),
 }
 
 #[derive(Debug, Copy, Clone, PartialEq, Eq, Default)]
@@ -93,7 +94,7 @@ fn validate(p: &Proto) -> Result<()> {
 struct Reader<'a> {
     data: &'a [u8],
     pos: usize,
-    strings: Vec<&'a [u8]>,
+    strings: Vec<Rc<Vec<u8>>>,
     remaining_bytes: usize,
     remaining_entries: usize,
 }
@@ -145,21 +146,28 @@ impl<'a> Reader<'a> {
     }
 
     fn string(&mut self) -> Result<Option<Vec<u8>>> {
+        Ok(self.shared_string()?.map(|s| s.as_ref().clone()))
+    }
+
+    // Preserve the identity of Lua 5.5 binary string backreferences, even
+    // when the first occurrence is in another prototype or a debug record.
+    fn shared_string(&mut self) -> Result<Option<Rc<Vec<u8>>>> {
         let len = usize::try_from(self.var()?).map_err(|_| "string size overflow")?;
         let bytes = if len == 0 {
             let id = usize::try_from(self.var()?).map_err(|_| "invalid string index")?;
             if id == 0 {
                 return Ok(None);
             }
-            *self.strings.get(id - 1).ok_or("unknown string index")?
+            self.strings.get(id - 1).ok_or("unknown string index")?.clone()
         } else {
             let raw = self.take(len)?;
             let bytes = raw.strip_suffix(&[0]).ok_or("missing string terminator")?;
-            self.strings.push(bytes);
+            let bytes = Rc::new(bytes.to_vec());
+            self.strings.push(bytes.clone());
             bytes
         };
         self.remaining_bytes = self.remaining_bytes.checked_sub(bytes.len()).ok_or("string budget exceeded")?;
-        Ok(Some(bytes.to_vec()))
+        Ok(Some(bytes))
     }
 
     fn constant(&mut self) -> Result<Constant> {
@@ -172,7 +180,7 @@ impl<'a> Reader<'a> {
                 Constant::Int(((bits >> 1) as i64) ^ -((bits & 1) as i64))
             }
             19 => Constant::Float(f64::from_le_bytes(self.fixed()?)),
-            4 | 20 => Constant::Bytes(self.string()?.ok_or("null string constant")?),
+            4 | 20 => Constant::Bytes(self.shared_string()?.ok_or("null string constant")?),
             _ => return Err("invalid constant tag".into()),
         })
     }
@@ -422,9 +430,9 @@ mod tests {
                 Constant::Int(-1),
                 Constant::Int(0),
                 Constant::Float(-0.125),
-                Constant::Bytes(b"@sample.lua".to_vec()),
-                Constant::Bytes(vec![0; 200]),
-                Constant::Bytes(Vec::new()),
+                Constant::Bytes(b"@sample.lua".to_vec().into()),
+                Constant::Bytes(vec![0; 200].into()),
+                Constant::Bytes(Vec::new().into()),
                 Constant::Nil,
                 Constant::Bool(false),
                 Constant::Bool(true),
