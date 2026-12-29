@@ -3,6 +3,11 @@ use super::{Key, Lua, Rc, RefCell, Result, Slot, Value, Values, at, binary, tabl
 use crate::chunk::{Constant, Proto, load};
 use crate::opcode::Instruction;
 
+pub(super) enum ByteExit {
+    Return(Values),
+    TailCall(Value, Values),
+}
+
 pub(super) struct ByteFn {
     proto: Proto,
     pub(super) upvalues: Vec<Slot>,
@@ -135,13 +140,18 @@ impl Lua {
 
     pub fn run_bytecode_with_args(&mut self, data: &[u8], args: &[Vec<u8>]) -> Result<Values> {
         let proto = load(data)?;
+        crate::validate::validate(&proto)?;
         let args = args.iter().cloned().map(Value::Bytes).collect();
-        let result = self.run_proto(&ByteFn::loaded(proto, Value::Table(0)), args);
+        let result = self.run_proto(&ByteFn::loaded(proto, Value::Table(0)), args)
+            .and_then(|exit| match exit {
+                ByteExit::Return(values) => Ok(values),
+                ByteExit::TailCall(target, args) => self.call(target, args),
+            });
         self.collect_after_chunk(result.as_deref().unwrap_or_default());
         result
     }
 
-    pub(super) fn run_proto(&mut self, f: &ByteFn, args: Values) -> Result<Values> {
+    pub(super) fn run_proto(&mut self, f: &ByteFn, args: Values) -> Result<ByteExit> {
         let p = &f.proto;
         let fixed = usize::from(p.num_params);
         let mut r = Frame {
@@ -250,16 +260,22 @@ impl Lua {
                 }
                 "CALL" | "TAILCALL" => {
                     let end = r.end(a+1, b)?;
-                    let vals = self.call(r.read(a)?, r.range(a+1, end)?)?;
-                    if name == "TAILCALL" { return Ok(vals); }
+                    let callee = r.read(a)?;
+                    let argv = r.range(a + 1, end)?;
+                    if name == "TAILCALL" {
+                        // Drop this frame before the shared dispatcher enters
+                        // its successor. Captured registers retain their slots.
+                        return Ok(ByteExit::TailCall(callee, argv));
+                    }
+                    let vals = self.call(callee, argv)?;
                     r.store_results(a, c, &vals)?;
                 }
                 "RETURN" => {
                     let end = r.end(a, b)?;
-                    return r.range(a, end);
+                    return r.range(a, end).map(ByteExit::Return);
                 }
-                "RETURN0" => return Ok(Vec::new()),
-                "RETURN1" => return Ok(vec![r.read(a)?]),
+                "RETURN0" => return Ok(ByteExit::Return(Vec::new())),
+                "RETURN1" => return Ok(ByteExit::Return(vec![r.read(a)?])),
                 "VARARGPREP" => {
                     const PF_VATAB: u8 = 2;
                     if p.flags & PF_VATAB != 0 {
@@ -470,6 +486,59 @@ mod tests {
         };
         vm.set_budget(Some(10));
         assert_eq!(vm.run_bytecode(&dump(&p, true)?), Err("execution budget exceeded".into()));
+        Ok(())
+    }
+
+    // A binary chunk equivalent to "return step(...)". Use a hand-built
+    // instruction stream so the test does not rely on compiler optimizations.
+    fn relay_chunk() -> Result<Vec<u8>> {
+        dump(&Proto {
+            flags: 1,
+            max_stack: 2,
+            constants: vec![Constant::Bytes(b"step".to_vec())],
+            upvalues: vec![Upvalue::default()],
+            code: vec![
+                abc("VARARGPREP", 0, 0, 0)?,
+                abc("GETTABUP", 0, 0, 0)?,
+                abc("VARARG", 1, 0, 0)?,
+                abc("TAILCALL", 0, 0, 1)?,
+            ],
+            ..Proto::default()
+        }, true)
+    }
+
+    #[test]
+    fn binary_and_source_tail_calls_share_a_trampoline() -> Result<()> {
+        let mut vm = Lua::new();
+        vm.set_budget(Some(100_000));
+        let data = relay_chunk()?;
+        vm.set_function("chunk", move |_| Ok(vec![Value::Bytes(data.clone())]));
+        let result = vm.run(br#"
+            relay = assert(load(chunk(), nil, "b"))
+            function step(n, ...)
+                if n == 0 then return ... end
+                return relay(n - 1, ...)
+            end
+            return relay(2000, 99, nil, 7)
+        "#)?;
+        assert_eq!(result, [Value::Int(99), Value::Nil, Value::Int(7)]);
+        Ok(())
+    }
+
+    #[test]
+    fn binary_tail_calls_charge_every_frame_and_recover() -> Result<()> {
+        let mut vm = Lua::new();
+        let chunk = relay_chunk()?;
+        let data = chunk.clone();
+        vm.set_function("chunk", move |_| Ok(vec![Value::Bytes(data.clone())]));
+        vm.run(b"step = assert(load(chunk(), nil, 'b'))")?;
+        vm.set_budget(Some(10_000));
+        assert_eq!(vm.run_bytecode(&chunk), Err("execution budget exceeded".into()));
+        vm.set_budget(Some(100));
+        vm.set_function("step", |args| Ok(args.to_vec()));
+        let args = [b"a".to_vec(), b"b".to_vec()];
+        let result = vm.run_bytecode_with_args(&chunk, &args)?;
+        assert_eq!(result, args.map(Value::Bytes));
         Ok(())
     }
 }

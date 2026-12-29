@@ -80,3 +80,26 @@ fn pattern_backtracking_captures_and_empty_matches() -> Result<(), String> {
         assert(not pcall(string.match, "x", "%1"))
     "#)
 }
+
+#[test]
+fn utf8_iterator_positions_and_validation() -> Result<(), String> {
+    check(r#"
+        local s = utf8.char(65, 233, 65536, 0)
+        local seen = ""
+        for pos,code in utf8.codes(s) do
+            seen = seen .. pos .. ":" .. code .. ";"
+        end
+        assert(seen == "1:65;2:233;4:65536;8:0;")
+        assert(string.match(s, utf8.charpattern, 2) == utf8.char(233))
+        assert(not pcall(utf8.codes, "\128"))
+        local bad,bytes,start = utf8.codes("a\128")
+        assert(not pcall(bad, bytes, start))
+        local extended = utf8.char(0x110000)
+        local strict = utf8.codes(extended)
+        assert(not pcall(strict, extended, 0))
+        local lax = utf8.codes(extended, true)
+        local index,code = lax(extended, 0)
+        assert(index == 1 and code == 0x110000)
+        assert(select('#', lax(extended, index)) == 0)
+    "#)
+}

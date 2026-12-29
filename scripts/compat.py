@@ -13,6 +13,7 @@ import sys
 
 ROOT = Path(__file__).resolve().parent.parent
 CASES = {
+    "preload": "package.preload.demo=function(n,d) return n..d end print(require('demo'));print(require('demo'))",
     "seeded-random": "math.randomseed(42,7); print(math.random(100), math.random(-100,100), math.random(0))",
     "lazy-position": "print(string.match('axbxc','()a.-x()'))",
     "version": "print(_VERSION)",

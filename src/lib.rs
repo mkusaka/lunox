@@ -14,4 +14,5 @@ pub use ops::render;
 pub use vm::{Lua, Value};
 pub mod opcode;
 pub mod chunk;
+pub mod validate;
 pub mod codegen;

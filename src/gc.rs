@@ -1,6 +1,6 @@
 //! Tracing at the point where no evaluator frames remain on the stack.
 use super::{Key, Lua, Value};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Clone, Copy, Eq, PartialEq, Ord, PartialOrd)]
 pub(super) enum Object {
@@ -56,19 +56,55 @@ impl Lua {
         self.gc_requested = false;
         let mut queue: Vec<_> = self.exported.iter().copied().collect();
         queue.push(Object::Table(0));
+        queue.extend(self.modules.map(Object::Table));
         let mut marked = BTreeSet::new();
+        let mut weak_tables = Vec::new();
+        let mode_key = Key::Bytes(b"__mode".to_vec());
+        // A weak-key table's reference to its value becomes strong only
+        // when the key is marked through some other path. Waiting on the
+        // key lets chains converge without repeatedly scanning the heap.
+        let mut pending: BTreeMap<Object, Vec<Object>> = BTreeMap::new();
         while let Some(obj) = queue.pop() {
             if !marked.insert(obj) {
                 continue;
             }
+            if let Some(values) = pending.remove(&obj) {
+                queue.extend(values);
+            }
             match obj {
                 Object::Table(id) => {
+                    let mut weak_keys = false;
+                    let mut weak_values = false;
                     if let Some(&mt) = self.metatables.get(&id) {
                         queue.push(Object::Table(mt));
+                        if let Some(Value::Bytes(mode)) = self.tables[mt].get(&mode_key) {
+                            for &byte in mode {
+                                match byte {
+                                    b'k' => weak_keys = true,
+                                    b'v' => weak_values = true,
+                                    0 => break,
+                                    _ => {}
+                                }
+                            }
+                        }
+                    }
+                    if weak_keys || weak_values {
+                        weak_tables.push(id);
                     }
                     for (key, value) in &self.tables[id] {
-                        queue.extend(Object::from_key(key));
-                        queue.extend(Object::from_value(value));
+                        let key = Object::from_key(key);
+                        if !weak_keys {
+                            queue.extend(key);
+                        }
+                        if weak_values {
+                            continue;
+                        }
+                        let Some(target) = Object::from_value(value) else { continue };
+                        if let Some(k) = key.filter(|k| weak_keys && !marked.contains(k)) {
+                            pending.entry(k).or_default().push(target);
+                        } else {
+                            queue.push(target);
+                        }
                     }
                 }
                 Object::Function(id) => {
@@ -84,6 +120,15 @@ impl Lua {
                     }
                 }
             }
+        }
+        // Clear dead references before indices can be reused. Strong edges
+        // are already marked. Strings and other scalar keys/values are
+        // represented inline and are never dropped merely for being weak.
+        for id in weak_tables {
+            self.tables[id].retain(|key, value| {
+                Object::from_key(key).is_none_or(|k| marked.contains(&k))
+                    && Object::from_value(value).is_none_or(|v| marked.contains(&v))
+            });
         }
         self.free_tables.clear();
         for (id, table) in self.tables.iter_mut().enumerate() {
@@ -203,6 +248,66 @@ mod tests {
             assert_eq!(vm.get(*t, Value::Int(1)), Value::Int(123));
             assert_eq!(vm.call(Value::Function(*f), Vec::new())?, [Value::Table(*t)]);
         }
+        Ok(())
+    }
+
+    #[test]
+    fn weak_values_clear_dead_objects_before_slot_reuse() -> super::super::Result<()> {
+        let mut vm = Lua::new();
+        vm.run(br#"
+            keep = {}
+            weak = setmetatable({
+                dead={}, live=keep, word='string', number=7, func=function() end
+            }, {__mode='v'})
+        "#)?;
+        vm.run(br#"
+            local recycled = {}
+            assert(weak.live == keep and weak.dead == nil and weak.func == nil)
+            assert(weak.word == 'string' and weak.number == 7)
+            keep=nil
+        "#)?;
+        vm.run(b"assert(weak.live==nil)")?;
+        Ok(())
+    }
+
+    #[test]
+    fn ephemerons_reach_a_fixpoint_without_retaining_dead_cycles() -> super::super::Result<()> {
+        let mut vm = Lua::new();
+        vm.run(br#"
+            root = {}
+            weak = setmetatable({}, {__mode='k'})
+            local a, b, dead = {}, {}, {}
+            weak[root] = a
+            weak[a] = b
+            weak[b] = {answer=42}
+            weak[dead] = {back=dead}
+            weak.word = {answer=33}
+        "#)?;
+        vm.run(br#"
+            assert(weak[weak[weak[root]]].answer==42)
+            assert(weak.word.answer==33)
+            local n=0
+            for k, v in pairs(weak) do n=n+1 end
+            assert(n==4)
+            root=nil
+        "#)?;
+        vm.run(b"assert(next(weak)=='word' and next(weak,'word')==nil)")?;
+        Ok(())
+    }
+
+    #[test]
+    fn fully_weak_entries_require_both_ends_to_survive() -> super::super::Result<()> {
+        let mut vm = Lua::new();
+        vm.run(br#"
+            k, v = {}, {}
+            weak = setmetatable({}, {__mode='kv'})
+            weak[k] = v
+            weak[{}] = v
+            weak.temp = {}
+            weak[function() end] = 7
+        "#)?;
+        vm.run(b"assert(weak[k]==v and next(weak)==k and next(weak,k)==nil); v=nil")?;
+        vm.run(b"assert(next(weak)==nil)")?;
         Ok(())
     }
 }

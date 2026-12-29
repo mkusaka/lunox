@@ -12,7 +12,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        suite: [kani, mutation, coverage]
+        suite: [kani, mutation, coverage, fuzz, upstream]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -32,3 +32,20 @@ jobs:
           rustup component add llvm-tools-preview
           cargo install --locked cargo-llvm-cov
           cargo llvm-cov --workspace --summary-only
+      - if: matrix.suite == 'fuzz' || matrix.suite == 'upstream'
+        run: bash scripts/reference.sh
+      - if: matrix.suite == 'fuzz'
+        run: |
+          rustup toolchain install nightly --profile minimal
+          cargo install --locked cargo-fuzz
+          mkdir -p fuzz/corpus/chunk
+          (cd fuzz && ../target/reference/lua-5.5.1/src/lua -E seed.lua)
+          cargo +nightly fuzz run source -- -max_len=65536 -runs=10000
+          cargo +nightly fuzz run chunk -- -max_len=65536 -runs=10000
+      - if: matrix.suite == 'upstream'
+        run: |
+          cargo build --locked --release
+          python3 scripts/bench.py
+          python3 scripts/upstream.py --inventory
+      - if: ${{ !cancelled() && matrix.suite == 'upstream' }}
+        run: python3 scripts/upstream.py

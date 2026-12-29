@@ -331,3 +331,81 @@ fn sequence_proxies_support_sort_and_ipairs() -> Result<(), String> {
     assert_eq!(values, [Int(1234), Int(0), Bool(false), Bool(false)]);
     Ok(())
 }
+
+#[test]
+fn tail_recursion_reuses_the_frame_and_preserves_all_results() -> Result<(), String> {
+    let source = br#"
+        local function sum(n, acc, ...)
+            if n==0 then return acc, ... end
+            return sum(n-1, acc+n, ...)
+        end
+        return sum(10000, 0, nil, 7)
+    "#;
+    let mut lua = Lua::new();
+    lua.set_budget(Some(300_000));
+    assert_eq!(lua.run(source)?, [Int(50_005_000), Nil, Int(7)]);
+    Ok(())
+}
+
+#[test]
+fn mutual_tail_calls_through_methods_reach_host_callbacks() -> Result<(), String> {
+    let mut lua = Lua::new();
+    lua.set_function("finish", |args| Ok(args.to_vec()));
+    let source = br#"
+        local t={x=42}
+        function t:a(n)
+            if n==0 then return finish(self.x, 'a') end
+            return self:b(n-1)
+        end
+        function t:b(n)
+            if n==0 then return finish(self.x, 'b') end
+            return self:a(n-1)
+        end
+        return t:a(1001)
+    "#;
+    assert_eq!(lua.run(source)?, [Int(42), Bytes(b"b".to_vec())]);
+    Ok(())
+}
+
+#[test]
+fn tail_calls_respect_limits_error_boundaries_and_parentheses() -> Result<(), String> {
+    let mut lua = Lua::new();
+    lua.set_budget(Some(5000));
+    assert_eq!(
+        lua.run(b"local function spin() return spin() end return spin()"),
+        Err("execution budget exceeded".into())
+    );
+    lua.set_budget(None);
+    let source = br#"
+        local function fail(n)
+            if n==0 then return error('stopped') end
+            return fail(n-1)
+        end
+        local function pass() return 1,2 end
+        local function single() return (pass()) end
+        return select('#',single()),pcall(fail,1000)
+    "#;
+    assert_eq!(lua.run(source)?, [Int(1), Bool(false), Bytes(b"stopped".to_vec())]);
+    Ok(())
+}
+
+#[test]
+fn indexed_assignments_follow_register_lifetimes() -> Result<(), String> {
+    // Locals can be read at store time, while captured keys are copied
+    // when the assignment target is evaluated.
+    for (source, expected) in [
+        ("local t={}; local i=1; local function update() i=2 return 7 end; t[i],t.x=update(),3; print(t[1],t[2],t.x)", "nil\t7\t3\n"),
+        ("local t={}; local i=1; local function update() i=2 return 7 end; local function test() t[i],t.x=update(),3 end test(); print(t[1],t[2],t.x)", "7\tnil\t3\n"),
+        ("local t={}; local i=1; t[i],i=11,2; print(t[1],t[2],i)", "11\tnil\t2\n"),
+        ("local t={}; local i=1; i,t[i]=2,11; print(t[1],t[2],i)", "11\tnil\t2\n"),
+        ("local a={}; local t=a; t.x,t=1,{}; print(a.x,t.x)", "1\tnil\n"),
+        ("local t={}; t[1],t[1]=20,30; print(t[1])", "20\n"),
+        ("local t={} local seq='' local function k(s) seq=seq..s return s end local function rhs() seq=seq..'R' return 3,4 end t[k('a')],t[k('b')]=rhs() print(seq,t.a,t.b)", "abR\t3\t4\n"),
+        ("local t={1,2}; t[1],t[2]=t[2],t[1]; print(t[1],t[2])", "2\t1\n"),
+    ] {
+        let mut lua = Lua::new();
+        lua.run(source.as_bytes())?;
+        assert_eq!(lua.take_output(), expected.as_bytes(), "{source}");
+    }
+    Ok(())
+}

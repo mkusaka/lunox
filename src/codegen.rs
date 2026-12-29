@@ -31,11 +31,21 @@ fn jump(from: usize, to: usize) -> Result<u32> {
     Ok(opcode.0 | ((delta as u32) << 7))
 }
 
+#[derive(Clone, Copy)]
+enum Place {
+    Local(usize),
+    Upvalue(usize),
+    Index(usize, usize),
+    Field(usize, usize),
+    Upfield(usize, usize),
+}
+
 struct Generator {
     proto: Proto,
     top: usize,
     locals: Vec<(String, usize)>,
     exits: Vec<usize>,
+    inside_closing_scope: bool,
     captured: Vec<String>,
 }
 
@@ -68,9 +78,16 @@ impl Generator {
         self.captured.iter().rposition(|n| n == name)
     }
 
+    fn return_adjustment(&self) -> usize {
+        if self.proto.flags == PF_VAHID {
+            usize::from(self.proto.num_params) + 1
+        } else {
+            0
+        }
+    }
+
     fn return_values(&mut self, base: usize, count: usize) -> Result<()> {
-        let adjust = if self.proto.flags == PF_VAHID { usize::from(self.proto.num_params) + 1 } else { 0 };
-        self.emit_k("RETURN", base, count, adjust, true)
+        self.emit_k("RETURN", base, count, self.return_adjustment(), true)
     }
 
     fn closure(&mut self, params: &[String], variadic: Option<&str>, body: &Block, dest: usize) -> Result<()> {
@@ -88,6 +105,7 @@ impl Generator {
             top: params.len(),
             locals: params.iter().cloned().enumerate().map(|(i, n)| (n, i)).collect(),
             exits: Vec::new(),
+            inside_closing_scope: false,
             captured: Vec::new(),
         };
         // Keep _ENV first, followed by lexically visible parent bindings.
@@ -144,56 +162,193 @@ impl Generator {
         Ok(())
     }
 
+    // A bare local stays in its own register until a later assignment
+    // conflicts with it. Other operands are evaluated once, left to right.
+    fn operand(&mut self, expr: &Expr, next: &mut usize) -> Result<usize> {
+        if let Expr::Var(name) = expr
+            && let Some(reg) = self.local(name)
+        {
+            return Ok(reg);
+        }
+        let reg = *next;
+        self.expr(expr, reg)?;
+        *next += 1;
+        Ok(reg)
+    }
+
+    fn place(&mut self, expr: &Expr, next: &mut usize) -> Result<Place> {
+        match expr {
+            Expr::Var(name) => {
+                if let Some(reg) = self.local(name) {
+                    Ok(Place::Local(reg))
+                } else if let Some(id) = self.upvalue(name) {
+                    Ok(Place::Upvalue(id))
+                } else {
+                    Ok(self.global(name, next)?.0)
+                }
+            }
+            Expr::Index(table, key) => {
+                if let Expr::Bytes(bytes) = key.as_ref()
+                    && bytes.len() <= 40
+                {
+                    let k = self.constant(Constant::Bytes(bytes.clone()));
+                    if u8::try_from(k).is_ok() {
+                        if let Expr::Var(name) = table.as_ref()
+                            && self.local(name).is_none()
+                            && let Some(id) = self.upvalue(name)
+                        {
+                            return Ok(Place::Upfield(id, k));
+                        }
+                        return Ok(Place::Field(self.operand(table, next)?, k));
+                    }
+                }
+                let reg = self.operand(table, next)?;
+                Ok(Place::Index(reg, self.operand(key, next)?))
+            }
+            _ => Err("expected an assignment target".into()),
+        }
+    }
+
+    // Match lparser.c's check_conflict. Stores happen in reverse order, so
+    // t[i], i = x, y must save i before evaluating the right-hand side.
+    fn protect(&mut self, places: &mut [Place], target: Place, next: &mut usize) -> Result<()> {
+        let (opcode, src) = match target {
+            Place::Local(reg) => ("MOVE", reg),
+            Place::Upvalue(id) => ("GETUPVAL", id),
+            _ => return Ok(()),
+        };
+        let mut save = false;
+        for earlier in places {
+            match (target, *earlier) {
+                (Place::Local(r), Place::Index(table, key)) if r == table || r == key => {
+                    *earlier = Place::Index(
+                        if r == table { *next } else { table },
+                        if r == key { *next } else { key },
+                    );
+                }
+                (Place::Local(r), Place::Field(table, key)) if r == table => {
+                    *earlier = Place::Field(*next, key);
+                }
+                (Place::Upvalue(i), Place::Upfield(table, key)) if i == table => {
+                    *earlier = Place::Field(*next, key);
+                }
+                _ => continue,
+            }
+            save = true;
+        }
+        if save {
+            self.register(*next)?;
+            self.emit(opcode, *next, src, 0)?;
+            *next += 1;
+        }
+        Ok(())
+    }
+
+    fn assign(&mut self, targets: &[Expr], values: &[Expr]) -> Result<()> {
+        let mut next = self.top;
+        let mut places = Vec::with_capacity(targets.len());
+        for expr in targets {
+            let place = self.place(expr, &mut next)?;
+            self.protect(&mut places, place, &mut next)?;
+            places.push(place);
+        }
+        // Keep every table/key temporary below the entire RHS result list.
+        self.adjust(values, next, places.len())?;
+        for (i, place) in places.into_iter().enumerate().rev() {
+            let value = next + i;
+            self.store(place, value)?;
+        }
+        Ok(())
+    }
+
+    fn store(&mut self, place: Place, value: usize) -> Result<()> {
+        match place {
+            Place::Local(reg) => self.emit("MOVE", reg, value, 0),
+            Place::Upvalue(id) => self.emit("SETUPVAL", value, id, 0),
+            Place::Index(t, k) => self.emit("SETTABLE", t, k, value),
+            Place::Field(t, k) => self.emit("SETFIELD", t, k, value),
+            Place::Upfield(t, k) => self.emit("SETTABUP", t, k, value),
+        }
+    }
+
+    fn read(&mut self, dest: usize, place: Place) -> Result<()> {
+        match place {
+            Place::Local(reg) => self.emit("MOVE", dest, reg, 0),
+            Place::Upvalue(id) => self.emit("GETUPVAL", dest, id, 0),
+            Place::Index(t, k) => self.emit("GETTABLE", dest, t, k),
+            Place::Field(t, k) => self.emit("GETFIELD", dest, t, k),
+            Place::Upfield(t, k) => self.emit("GETTABUP", dest, t, k),
+        }
+    }
+
+    // Resolve the lexical _ENV for each global access. Direct field opcodes
+    // require a short string constant whose index fits in the C or B operand.
+    fn global(&mut self, name: &str, next: &mut usize) -> Result<(Place, usize)> {
+        let k = self.constant(Constant::Bytes(name.as_bytes().to_vec()));
+        let field = name.len() <= 40 && u8::try_from(k).is_ok();
+        let table = if let Some(reg) = self.local("_ENV") {
+            if field {
+                return Ok((Place::Field(reg, k), k));
+            }
+            reg
+        } else {
+            let id = self.upvalue("_ENV").ok_or("missing environment")?;
+            if field {
+                return Ok((Place::Upfield(id, k), k));
+            }
+            let reg = *next;
+            self.register(reg)?;
+            self.emit("GETUPVAL", reg, id, 0)?;
+            *next += 1;
+            reg
+        };
+        let key = *next;
+        self.register(key)?;
+        self.proto.code.push(bx("LOADK", key, k)?);
+        *next += 1;
+        Ok((Place::Index(table, key), k))
+    }
+
     fn statement(&mut self, stmt: &Stmt) -> Result<()> {
         let base = self.top;
         match stmt {
             Stmt::Global(names, exprs) => {
-                self.adjust(exprs, base, names.len())?;
-                let temp = base + names.len();
+                let mut next = base;
+                let mut globals = Vec::with_capacity(names.len());
+                for name in names {
+                    globals.push(self.global(name, &mut next)?);
+                }
+                self.adjust(exprs, next, names.len())?;
+                let temp = next + names.len();
                 self.register(temp)?;
-                for (i, name) in names.iter().enumerate().rev() {
-                    let key = self.global_key(name)?;
-                    self.emit("GETTABUP", temp, 0, key)?;
+                for (i, (place, key)) in globals.into_iter().enumerate().rev() {
+                    self.read(temp, place)?;
                     self.proto.code.push(bx("ERRNNIL", temp, key + 1)?);
-                    self.emit("SETTABUP", 0, key, base + i)?;
+                    self.store(place, next + i)?;
                 }
             }
             Stmt::Local(names, exprs) => {
                 self.adjust(exprs, base, names.len())?;
                 for name in names {
-                    if name == "_ENV" {
-                        return Err("local _ENV is not supported by bytecode generation".into());
-                    }
                     self.locals.push((name.clone(), self.top));
                     self.top += 1;
                 }
             }
-            Stmt::Assign(targets, values) => {
-                if let [Expr::Index(t, k)] = targets.as_slice() {
-                    self.expr(t, base)?;
-                    self.expr(k, base + 1)?;
-                    self.adjust(values, base + 2, 1)?;
-                    return self.emit("SETTABLE", base, base + 1, base + 2);
-                }
-                self.adjust(values, base, targets.len())?;
-                for (i, target) in targets.iter().enumerate().rev() {
-                    let Expr::Var(name) = target else {
-                        return Err("unsupported multiple indexed assignment".into());
-                    };
-                    if let Some(r) = self.local(name) {
-                        self.emit("MOVE", r, base + i, 0)?;
-                    } else if let Some(index) = self.upvalue(name) {
-                        self.emit("SETUPVAL", base + i, index, 0)?;
-                    } else {
-                        let key = self.global_key(name)?;
-                        self.emit("SETTABUP", 0, key, base + i)?;
-                    }
-                }
-            }
+            Stmt::Assign(targets, values) => self.assign(targets, values)?,
             Stmt::Return(exprs) => {
                 self.register(base)?;
-                let b = self.list(exprs, base)?;
-                self.return_values(base, b)?;
+                // Only a bare, single call can transfer its frame. An iterator
+                // may still have a pending close operation, even in nested blocks.
+                if !self.inside_closing_scope
+                    && let [call @ (Expr::Call(..) | Expr::Method(..))] = exprs.as_slice()
+                {
+                    let argc = self.call_operands(call, base)?;
+                    self.emit_k("TAILCALL", base, argc, self.return_adjustment(), true)?;
+                    self.return_values(base, 0)?;
+                } else {
+                    let b = self.list(exprs, base)?;
+                    self.return_values(base, b)?;
+                }
             }
             Stmt::Call(expr) => self.call(expr, base, 1)?,
             Stmt::Do(body) => self.scope(body)?,
@@ -278,7 +433,10 @@ impl Generator {
                     self.locals.push((name.clone(), base + 3 + i));
                 }
                 let prep = self.reserve_jump()?;
+                let previous = self.inside_closing_scope;
+                self.inside_closing_scope = true;
                 self.scope(body)?;
+                self.inside_closing_scope = previous;
                 if !self.proto.protos.is_empty() {
                     self.emit("CLOSE", base + 3, 0, 0)?;
                 }
@@ -346,6 +504,11 @@ impl Generator {
     }
 
     fn call(&mut self, expr: &Expr, base: usize, count: usize) -> Result<()> {
+        let b = self.call_operands(expr, base)?;
+        self.emit("CALL", base, b, count)
+    }
+
+    fn call_operands(&mut self, expr: &Expr, base: usize) -> Result<usize> {
         let (args, offset) = match expr {
             Expr::Call(func, args) => {
                 self.expr(func, base)?;
@@ -353,15 +516,19 @@ impl Generator {
             }
             Expr::Method(obj, key, args) => {
                 self.expr(obj, base + 1)?;
-                let k = self.global_key(key)?;
-                self.emit("GETFIELD", base, base + 1, k)?;
+                let k = self.constant(Constant::Bytes(key.as_bytes().to_vec()));
+                if key.len() <= 40 && u8::try_from(k).is_ok() {
+                    self.emit("GETFIELD", base, base + 1, k)?;
+                } else {
+                    self.proto.code.push(bx("LOADK", base, k)?);
+                    self.emit("GETTABLE", base, base + 1, base)?;
+                }
                 (args, 2)
             }
             _ => return Err("function call expected".into()),
         };
         let n = self.list(args, base + offset)?;
-        let b = if n == 0 { 0 } else { n + offset - 1 };
-        self.emit("CALL", base, b, count)
+        Ok(if n == 0 { 0 } else { n + offset - 1 })
     }
 
     fn register(&mut self, dest: usize) -> Result<()> {
@@ -382,13 +549,6 @@ impl Generator {
         i
     }
 
-    fn global_key(&mut self, name: &str) -> Result<usize> {
-        if name.len() > 40 {
-            return Err("long global name requires a register lookup".into());
-        }
-        Ok(self.constant(Constant::Bytes(name.as_bytes().to_vec())))
-    }
-
     fn load(&mut self, dest: usize, value: Constant) -> Result<()> {
         let index = self.constant(value);
         self.proto.code.push(bx("LOADK", dest, index)?);
@@ -403,15 +563,10 @@ impl Generator {
             Expr::Int(i) => self.load(dest, Constant::Int(*i)),
             Expr::Float(f) => self.load(dest, Constant::Float(*f)),
             Expr::Bytes(s) => self.load(dest, Constant::Bytes(s.clone())),
-            Expr::Var(name) => {
-                if let Some(reg) = self.local(name) {
-                    self.emit("MOVE", dest, reg, 0)
-                } else if let Some(index) = self.upvalue(name) {
-                    self.emit("GETUPVAL", dest, index, 0)
-                } else {
-                    let key = self.global_key(name)?;
-                    self.emit("GETTABUP", dest, 0, key)
-                }
+            Expr::Var(_) => {
+                let mut next = dest;
+                let place = self.place(expr, &mut next)?;
+                self.read(dest, place)
             }
             Expr::Vararg => self.varargs(dest, 2),
             Expr::Paren(inner) => self.expr(inner, dest),
@@ -520,6 +675,7 @@ pub fn generate(block: &Block) -> Result<Proto> {
         top: 0,
         locals: Vec::new(),
         exits: Vec::new(),
+        inside_closing_scope: false,
         captured: vec!["_ENV".to_owned()],
     };
     generator.emit("VARARGPREP", 0, 0, 0)?;
@@ -553,6 +709,69 @@ mod tests {
             let actual = crate::Lua::new().run_bytecode(&chunk)?;
             let expected = crate::Lua::new().run(source.as_bytes())?;
             assert_eq!(actual, expected, "{source}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn lexical_environment_matches_lua_5_5_1() -> Result<()> {
+        for (source, expected) in [
+            ("local p=print; local _ENV={x=3}; x=x+4; p(x)", "7\n"),
+            ("local p=print; local _ENV={x=1}; local function f() x=x+1; return x end; _ENV={x=20}; p(f(),x)", "21\t21\n"),
+            ("local function f(_ENV) x=x+1; return x end print(f({x=7}))", "8\n"),
+            ("local p=print; local a,b={},{}; local _ENV=a; x,_ENV=1,b; p(a.x,b.x)", "1\tnil\n"),
+            ("local p=print; local _ENV={}; global a,b=2,3; p(a,b)", "2\t3\n"),
+            ("local p=print; local _ENV={}; do local _ENV={x=3} p(x) end p(x)", "3\nnil\n"),
+            ("this_is_a_long_global_identifier_that_needs_a_register=42; print(this_is_a_long_global_identifier_that_needs_a_register)", "42\n"),
+        ] {
+            let proto = generate(&compile(source.as_bytes())?)?;
+            let chunk = crate::chunk::dump(&proto, true)?;
+            let mut vm = crate::Lua::new();
+            vm.run_bytecode(&chunk)?;
+            assert_eq!(vm.take_output(), expected.as_bytes(), "{source}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn indexed_store_order_matches_lua_5_5_1() -> Result<()> {
+        // Expected output collected by executing these chunks with Lua 5.5.1.
+        for (source, expected) in [
+            ("local t={1,2}; t[1],t[2]=t[2],t[1]; print(t[1],t[2])", "2\t1\n"),
+            ("local a={}; local t=a; t.x,t=1,{}; print(a.x,t.x)", "1\tnil\n"),
+            ("local t={}; local i=1; t[i],i=11,2; print(t[1],t[2],i)", "11\tnil\t2\n"),
+            ("local t={}; local i=1; i,t[i]=2,11; print(t[1],t[2],i)", "11\tnil\t2\n"),
+            ("local t={}; t[1],t[1]=20,30; print(t[1])", "20\n"),
+            ("local t={} local seq='' local function k(s) seq=seq..s return s end local function rhs() seq=seq..'R' return 3,4 end t[k('a')],t[k('b')]=rhs() print(seq,t.a,t.b)", "abR\t3\t4\n"),
+            ("local t={}; local i=1; local function update() i=2 return 7 end; t[i],t.x=update(),3; print(t[1],t[2],t.x)", "nil\t7\t3\n"),
+            ("local t={}; local i=1; local function update() i=2 return 7 end; local function test() t[i],t.x=update(),3 end test(); print(t[1],t[2],t.x)", "7\tnil\t3\n"),
+        ] {
+            let proto = generate(&compile(source.as_bytes())?)?;
+            let chunk = crate::chunk::dump(&proto, true)?;
+            let mut vm = crate::Lua::new();
+            vm.run_bytecode(&chunk)?;
+            assert_eq!(vm.take_output(), expected.as_bytes(), "{source}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn tailcall_only_for_unadjusted_final_calls() -> Result<()> {
+        for (source, expected) in [
+            ("return f(...)", true),
+            ("return t:m(1)", true),
+            ("return (f())", false),
+            ("return 1,f()", false),
+            ("for k in pairs(t) do return f(k) end", false),
+        ] {
+            let proto = generate(&compile(source.as_bytes())?)?;
+            let tail = proto.code.iter().copied().map(Instruction)
+                .find(|i| i.name() == Ok("TAILCALL"));
+            assert_eq!(tail.is_some(), expected, "{source}");
+            if let Some(op) = tail {
+                assert_eq!(op.c(), 1);
+                assert!(op.k());
+            }
         }
         Ok(())
     }

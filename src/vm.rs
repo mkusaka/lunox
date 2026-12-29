@@ -75,6 +75,9 @@ enum Varargs {
 
 #[derive(Clone, Default)]
 struct Env {
+    // Compare slot identity with the declaring closure to distinguish
+    // captures from same-named locals introduced in the current frame.
+    captured: Option<Rc<Closure>>,
     locals: HashMap<String, Slot>,
     varargs: Varargs,
 }
@@ -92,15 +95,38 @@ struct Closure {
     locals: HashMap<String, Slot>,
 }
 
+enum Operand {
+    Live(Slot),
+    Saved(Value),
+}
+
+impl Operand {
+    fn protect(&mut self, written: &Slot) {
+        if let Self::Live(slot) = self
+            && Rc::ptr_eq(slot, written)
+        {
+            *self = Self::Saved(written.borrow().clone());
+        }
+    }
+
+    fn read(self) -> Value {
+        match self {
+            Self::Live(slot) => slot.borrow().clone(),
+            Self::Saved(value) => value,
+        }
+    }
+}
+
 enum Target {
     Local(Slot),
-    Field(usize, Key),
+    Field(Operand, Operand),
 }
 
 enum Flow {
     Continue,
     Break,
     Return(Values),
+    TailCall(Value, Values),
 }
 
 fn at(values: &[Value], i: usize) -> Value {
@@ -126,6 +152,7 @@ fn integer(value: Value) -> Result<i64> {
 }
 
 pub struct Lua {
+    modules: [usize; 3],
     tables: Vec<Table>,
     metatables: HashMap<usize, usize>,
     functions: Vec<Option<Rc<Closure>>>,
@@ -155,6 +182,7 @@ impl Default for Lua {
 impl Lua {
     pub fn new() -> Self {
         let mut lua = Self {
+            modules: [0; 3],
             tables: vec![Table::new()],
             metatables: HashMap::new(),
             functions: Vec::new(),
@@ -175,6 +203,7 @@ impl Lua {
             pending_error: None,
         };
         lua.init();
+        lua.open_package();
         lua
     }
 
@@ -201,6 +230,10 @@ impl Lua {
                 (0, name)
             };
             self.tables[id].insert(Key::Bytes(field.as_bytes().to_vec()), Value::Native(name));
+        }
+        if let Value::Table(utf8) = self.get(0, bytes("utf8")) {
+            let pattern = b"[\0-\x7f\xc2-\xfd][\x80-\xbf]*";
+            self.set(utf8, Key::Bytes(b"charpattern".to_vec()), Value::Bytes(pattern.to_vec()));
         }
         if let Value::Table(math) = self.get(0, bytes("math")) {
             for (field, value) in [
@@ -350,22 +383,74 @@ impl Lua {
         lo
     }
 
+    // Like the register compiler, keep bare local operands live until
+    // the store. Upvalues are copied to temporaries, except for a base
+    // accessed with a short constant field name (SETTABUP).
+    fn operand(&mut self, env: &Env, expr: &Expr, upfield: bool) -> Result<Operand> {
+        if let Expr::Var(name) = expr
+            && let Some(slot) = env.locals.get(name)
+        {
+            let captured = env.captured.as_ref()
+                .and_then(|closure| closure.locals.get(name))
+                .is_some_and(|outer| Rc::ptr_eq(outer, slot));
+            if upfield || !captured {
+                self.tick()?;
+                return Ok(Operand::Live(slot.clone()));
+            }
+        }
+        Ok(Operand::Saved(self.one(env, expr)?))
+    }
+
     fn target(&mut self, env: &Env, expr: &Expr) -> Result<Target> {
         match expr {
             Expr::Var(name) => {
                 if let Some(slot) = env.locals.get(name) {
                     return Ok(Target::Local(slot.clone()));
                 }
-                let id = table_id(env.locals["_ENV"].borrow().clone())?;
-                Ok(Target::Field(id, Key::Bytes(name.as_bytes().to_vec())))
+                Ok(Target::Field(
+                    Operand::Live(env.locals["_ENV"].clone()),
+                    Operand::Saved(bytes(name)),
+                ))
             }
             Expr::Index(base, key) => {
-                let id = table_id(self.one(env, base)?)?;
-                let key = Key::new(self.one(env, key)?).ok_or("invalid table key")?;
-                Ok(Target::Field(id, key))
+                let short = matches!(key.as_ref(), Expr::Bytes(s) if s.len() <= 40);
+                let table = self.operand(env, base, short)?;
+                let index = self.operand(env, key, false)?;
+                Ok(Target::Field(table, index))
             }
             _ => Err("assignment target expected".into()),
         }
+    }
+
+    fn assignment(&mut self, env: &Env, targets: &[Expr], exprs: &[Expr]) -> Result<()> {
+        let mut places = Vec::with_capacity(targets.len());
+        for expr in targets {
+            let place = self.target(env, expr)?;
+            // Stores run right to left. For t[i], i = f(), g(), capture
+            // the original i before evaluating either right-hand expression.
+            if let Target::Local(written) = &place {
+                for earlier in &mut places {
+                    if let Target::Field(base, key) = earlier {
+                        base.protect(written);
+                        key.protect(written);
+                    }
+                }
+            }
+            places.push(place);
+        }
+        let values = self.list(env, exprs)?;
+        for (i, place) in places.into_iter().enumerate().rev() {
+            let value = at(&values, i);
+            match place {
+                Target::Local(slot) => { slot.replace(value); }
+                Target::Field(base, key) => {
+                    let id = table_id(base.read())?;
+                    let key = Key::new(key.read()).ok_or("invalid table key")?;
+                    self.assign(id, key, value)?;
+                }
+            }
+        }
+        Ok(())
     }
 
     fn list(&mut self, env: &Env, exprs: &[Expr]) -> Result<Values> {
@@ -488,70 +573,110 @@ impl Lua {
                 }));
                 Value::Function(self.guest_function(closure)?)
             }
-            Expr::Call(f, args) => {
-                let f = self.one(env, f)?;
-                let args = self.list(env, args)?;
+            Expr::Call(..) | Expr::Method(..) => {
+                let (f, args) = self.prepare_call(env, expr)?;
                 return self.call(f, args);
-            }
-            Expr::Method(base, name, args) => {
-                let recv = self.one(env, base)?;
-                let f = self.lookup(recv.clone(), bytes(name))?;
-                let mut argv = vec![recv];
-                argv.extend(self.list(env, args)?);
-                return self.call(f, argv);
             }
         };
         Ok(vec![v])
     }
 
+    // Evaluate the receiver and arguments in the caller's lexical scope
+    // before discarding the frame. Only the last argument expands results.
+    fn prepare_call(&mut self, env: &Env, expr: &Expr) -> Result<(Value, Values)> {
+        match expr {
+            Expr::Call(f, args) => Ok((self.one(env, f)?, self.list(env, args)?)),
+            Expr::Method(base, name, args) => {
+                let recv = self.one(env, base)?;
+                let f = self.lookup(recv.clone(), bytes(name))?;
+                let mut argv = vec![recv];
+                argv.extend(self.list(env, args)?);
+                Ok((f, argv))
+            }
+            _ => Err("call expression expected".into()),
+        }
+    }
+
     fn call(&mut self, f: Value, args: Values) -> Result<Values> {
-        self.guarded(|vm| match f {
-            Value::Native(name) => vm.native(name, args),
-            Value::Function(id) => {
-                if let Some(f) = vm.byte_functions.get(&id).cloned() {
-                    return vm.run_proto(&f, args);
-                }
-                if let Some(callback) = vm.callbacks.get(&id) {
-                    let values = callback(&args)?;
-                    if values.iter().any(|v| matches!(v, Value::Table(_) | Value::Function(_) | Value::Native(_))) {
-                        return Err("host callback returned a non-scalar value".into());
+        self.guarded(|vm| vm.dispatch(f, args))
+    }
+
+    fn dispatch(&mut self, mut f: Value, mut args: Values) -> Result<Values> {
+        let mut redirects = 0;
+        loop {
+            let id = match f {
+                Value::Native(name) => return self.native(name, args),
+                Value::Function(id) => id,
+                _ => {
+                    if redirects >= 64 {
+                        return Err("'__call' chain too long".into());
                     }
-                    return Ok(values);
+                    let target = self.metamethod(&f, "__call")
+                        .ok_or("attempt to call a non-function value")?;
+                    redirects += 1;
+                    args.insert(0, f);
+                    f = target;
+                    continue;
                 }
-                let closure = vm.functions[id].clone().ok_or("invalid closure")?;
-                let mut env = Env {
-                    locals: closure.locals.clone(),
-                    varargs: Varargs::None,
-                };
-                let mut actuals = args.into_iter();
-                for param in &closure.params {
-                    env.bind(param, actuals.next().unwrap_or(Value::Nil));
-                }
-                if let Some(name) = &closure.variadic {
-                    if name.is_empty() {
-                        env.varargs = Varargs::Hidden(actuals.collect());
-                    } else {
-                        let packed = vm.table_lib("table.pack", actuals.collect())?;
-                        let id = table_id(at(&packed, 0))?;
-                        env.bind(name, Value::Table(id));
-                        env.varargs = Varargs::Named(id);
+            };
+            if let Some(proto) = self.byte_functions.get(&id).cloned() {
+                match self.run_proto(&proto, args)? {
+                    bytevm::ByteExit::Return(values) => return Ok(values),
+                    bytevm::ByteExit::TailCall(target, values) => {
+                        redirects = 0;
+                        f = target;
+                        args = values;
+                        continue;
                     }
                 }
-                vm.execute(&mut env, &closure.body)
             }
-            _ => {
-                let fmeta = vm.metamethod(&f, "__call").ok_or("attempt to call a non-function value")?;
-                let mut argv = vec![f];
-                argv.extend(args);
-                vm.call(fmeta, argv)
+            if let Some(callback) = self.callbacks.get(&id) {
+                let values = callback(&args)?;
+                if values.iter().any(|v| matches!(v, Value::Table(_) | Value::Function(_) | Value::Native(_))) {
+                    return Err("host callback returned a non-scalar value".into());
+                }
+                return Ok(values);
             }
-        })
+            let closure = self.functions[id].clone().ok_or("invalid closure")?;
+            let mut env = Env {
+                captured: Some(closure.clone()),
+                locals: closure.locals.clone(),
+                varargs: Varargs::None,
+            };
+            let mut actuals = args.into_iter();
+            for param in &closure.params {
+                env.bind(param, actuals.next().unwrap_or(Value::Nil));
+            }
+            if let Some(name) = &closure.variadic {
+                if name.is_empty() {
+                    env.varargs = Varargs::Hidden(actuals.collect());
+                } else {
+                    let packed = self.table_lib("table.pack", actuals.collect())?;
+                    let id = table_id(at(&packed, 0))?;
+                    env.bind(name, Value::Table(id));
+                    env.varargs = Varargs::Named(id);
+                }
+            }
+            match self.block(&mut env, &closure.body)? {
+                Flow::Continue => return Ok(Vec::new()),
+                Flow::Break => return Err("break outside loop".into()),
+                Flow::Return(values) => return Ok(values),
+                Flow::TailCall(target, values) => {
+                    // Re-enter dispatch without growing the Rust call stack.
+                    // Captured bindings outlive this frame through their slots.
+                    redirects = 0;
+                    f = target;
+                    args = values;
+                }
+            }
+        }
     }
 
     fn execute(&mut self, env: &mut Env, block: &Block) -> Result<Values> {
         match self.block(env, block)? {
             Flow::Continue => Ok(vec![]),
             Flow::Return(values) => Ok(values),
+            Flow::TailCall(target, args) => self.call(target, args),
             Flow::Break => Err("break outside loop".into()),
         }
     }
@@ -561,7 +686,14 @@ impl Lua {
             self.tick()?;
             match stmt {
                 Stmt::Break => return Ok(Flow::Break),
-                Stmt::Return(exprs) => return Ok(Flow::Return(self.list(env, exprs)?)),
+                Stmt::Return(exprs) => {
+                    if let [call @ (Expr::Call(..) | Expr::Method(..))] = exprs.as_slice() {
+                        self.tick()?;
+                        let (target, args) = self.prepare_call(env, call)?;
+                        return Ok(Flow::TailCall(target, args));
+                    }
+                    return Ok(Flow::Return(self.list(env, exprs)?));
+                }
                 Stmt::Call(expr) => { self.eval(env, expr)?; }
                 Stmt::Global(names, exprs) => {
                     let values = self.list(env, exprs)?;
@@ -585,17 +717,7 @@ impl Lua {
                     let value = self.one(env, expr)?;
                     env.locals[name].replace(value);
                 }
-                Stmt::Assign(targets, exprs) => {
-                    let targets = targets.iter().map(|e| self.target(env, e)).collect::<Result<Vec<_>>>()?;
-                    let values = self.list(env, exprs)?;
-                    for (i, target) in targets.into_iter().enumerate().rev() {
-                        let value = at(&values, i);
-                        match target {
-                            Target::Local(slot) => { slot.replace(value); }
-                            Target::Field(id, key) => self.assign(id, key, value)?,
-                        }
-                    }
-                }
+                Stmt::Assign(targets, exprs) => self.assignment(env, targets, exprs)?,
                 Stmt::Do(body) => {
                     let flow = self.block(&mut env.clone(), body)?;
                     if !matches!(flow, Flow::Continue) { return Ok(flow); }
@@ -701,7 +823,7 @@ impl Lua {
             return Ok(vec![Value::Nil, bytes("chunk type not allowed by load mode")]);
         }
         let id = if binary_chunk {
-            let proto = match crate::chunk::load(data) {
+            let proto = match crate::chunk::load(data).and_then(|p| { crate::validate::validate(&p)?; Ok(p) }) {
                 Ok(p) => p,
                 Err(msg) => return Ok(vec![Value::Nil, bytes(&msg)]),
             };
@@ -847,6 +969,8 @@ impl Lua {
                 Value::Table(id)
             }
             _ if name.starts_with("table.") => return self.table_lib(name, args),
+            "require" => return self.require_module(first),
+            "package.preloader" => return Ok(self.preload_searcher(first)),
             "math.random" => return self.random.random(&args),
             "math.randomseed" => return self.random.randomseed(&args),
             _ => return crate::stdlib::call(name, args),
@@ -858,6 +982,8 @@ impl Lua {
 #[path = "bytevm.rs"]
 mod bytevm;
 
+#[path = "package.rs"]
+mod package;
 #[path = "meta.rs"]
 mod meta;
 
@@ -909,3 +1035,4 @@ mod tests {
         Ok(())
     }
 }
+
