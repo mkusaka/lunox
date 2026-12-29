@@ -1587,30 +1587,38 @@ impl Lua {
                     _ => Rc::new(b"=(load)".to_vec()),
                 },
             };
-            let (body, lines) = match crate::compiler::parse_named(data, Some(label.clone())) {
-                Ok(body) => body,
-                Err(msg)
-                    if self.depth < 10 && msg.contains(": syntax nesting limit overflow near ") =>
-                {
-                    let proto = match crate::compiler::compile_deep(data, label) {
-                        Ok(proto) => proto,
-                        Err(message) => return Ok(vec![Value::Nil, bytes(&message)]),
-                    };
-                    let id = self.guest_function(None)?;
-                    self.byte_functions
-                        .insert(id, Rc::new(bytevm::ByteFn::loaded(proto, env)));
-                    return Ok(vec![Value::Function(id)]);
-                }
-                Err(msg) => {
-                    let source = debug::error_source(&label);
-                    let location = msg
-                        .strip_prefix("chunk:")
-                        .or_else(|| msg.strip_prefix("line "))
-                        .unwrap_or(&msg);
-                    let message = format!("{}:{location}", String::from_utf8_lossy(&source));
-                    return Ok(vec![Value::Nil, bytes(&message)]);
-                }
-            };
+            let (body, lines) =
+                match crate::compiler::parse_bounded(data, Some(label.clone()), self.depth < 10) {
+                    Ok((body, lines, false)) => (body, lines),
+                    Ok((body, lines, true)) => {
+                        let proto = crate::codegen::lower(
+                            &body,
+                            Some(&lines.statements),
+                            Some((*label).clone()),
+                        )
+                        .and_then(|p| {
+                            crate::validate::validate(&p)?;
+                            Ok(p)
+                        });
+                        let proto = match proto {
+                            Ok(proto) => proto,
+                            Err(message) => return Ok(vec![Value::Nil, bytes(&message)]),
+                        };
+                        let id = self.guest_function(None)?;
+                        self.byte_functions
+                            .insert(id, Rc::new(bytevm::ByteFn::loaded(proto, env)));
+                        return Ok(vec![Value::Function(id)]);
+                    }
+                    Err(msg) => {
+                        let source = debug::error_source(&label);
+                        let location = msg
+                            .strip_prefix("chunk:")
+                            .or_else(|| msg.strip_prefix("line "))
+                            .unwrap_or(&msg);
+                        let message = format!("{}:{location}", String::from_utf8_lossy(&source));
+                        return Ok(vec![Value::Nil, bytes(&message)]);
+                    }
+                };
             let mut scope = Env::default();
             scope.bind("_ENV", env);
             self.guest_function(Some(Rc::new(Closure {

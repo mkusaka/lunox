@@ -710,3 +710,19 @@ fn main_function_identity_and_native_closure_slots() -> Result<(), String> {
     Lua::new().run_bytecode(&lunox::chunk::dump(&p, false)?)?;
     Ok(())
 }
+
+#[test]
+fn binary_close_error_names_the_offending_local() -> Result<(), String> {
+    let p = lunox::codegen::compile_chunk(
+        br#"
+        local function f()
+            local guard <close> = {}
+        end
+        local ok,msg=pcall(f)
+        assert(not ok and msg:find("variable 'guard' got a non-closable value",1,true),msg)
+    "#,
+        b"@badclose.lua",
+    )?;
+    Lua::new().run_bytecode(&lunox::chunk::dump(&p, false)?)?;
+    Ok(())
+}

@@ -296,7 +296,7 @@ impl Generator<'_> {
         self.reserve_jump()
     }
 
-    fn statements(&mut self, body: &Block, repeat: bool) -> Result<()> {
+    fn open_labels(&mut self, body: &Block, repeat: bool) -> Result<()> {
         // Labels at the end of a block are outside its locals, except
         // before 'until', where the condition can still use those locals.
         let mut labels = std::collections::HashMap::new();
@@ -329,6 +329,11 @@ impl Generator<'_> {
             }
         }
         self.labels.push(labels);
+        Ok(())
+    }
+
+    fn statements(&mut self, body: &Block, repeat: bool) -> Result<()> {
+        self.open_labels(body, repeat)?;
         let outer_line = self.line;
         for stmt in body {
             if let Some(lines) = self.lines {
@@ -941,6 +946,69 @@ impl Generator<'_> {
         Ok(())
     }
 
+    fn constructor(&mut self, fields: &[(Option<Expr>, Expr)], dest: usize) -> Result<()> {
+        let array = fields.iter().filter(|(key, _)| key.is_none()).count();
+        let hash = fields.len() - array;
+        let hash_bits = if hash == 0 {
+            0
+        } else {
+            hash.next_power_of_two().ilog2() as usize + 1
+        };
+        let open = matches!(
+            fields.last(),
+            Some((None, Expr::Call(..) | Expr::Method(..) | Expr::Vararg))
+        );
+        self.table_instruction("NEWTABLE", dest, hash_bits, array - usize::from(open))?;
+        // Match maxtostore in Lua's lparser.c. Keep list values in
+        // order across record fields and release registers per batch.
+        let batch = match 255 - (dest + 1) {
+            free @ 160.. => free / 5,
+            80.. => 10,
+            _ => 1,
+        };
+        let mut stored = 0;
+        let mut pending = 0;
+        for (i, (key, value)) in fields.iter().enumerate() {
+            let next = dest + 1 + pending;
+            if let Some(key) = key {
+                self.expr(key, next)?;
+                self.expr(value, next + 1)?;
+                self.emit("SETTABLE", dest, next, next + 1)?;
+            } else if i + 1 == fields.len() && self.multiple(value, next, 0)? {
+                self.table_instruction("SETLIST", dest, 0, stored)?;
+                pending = 0;
+            } else {
+                self.expr(value, next)?;
+                pending += 1;
+                if pending == batch {
+                    self.table_instruction("SETLIST", dest, pending, stored)?;
+                    stored += pending;
+                    pending = 0;
+                }
+            }
+        }
+        if pending != 0 {
+            self.table_instruction("SETLIST", dest, pending, stored)?;
+        }
+        Ok(())
+    }
+
+    fn chain(&mut self, first: &Expr, steps: &[(&'static str, Expr)], dest: usize) -> Result<()> {
+        self.expr(first, dest)?;
+        for (op, rhs) in steps {
+            if matches!(*op, "and" | "or") {
+                self.emit_k("TEST", dest, 0, 0, *op == "or")?;
+                let skip = self.reserve_jump()?;
+                self.expr(rhs, dest)?;
+                self.patch(skip)?;
+            } else {
+                self.expr(rhs, dest + 1)?;
+                self.binary(op, dest)?;
+            }
+        }
+        Ok(())
+    }
+
     fn expr(&mut self, expr: &Expr, dest: usize) -> Result<()> {
         self.register(dest)?;
         match expr {
@@ -956,52 +1024,7 @@ impl Generator<'_> {
             }
             Expr::Vararg => self.varargs(dest, 2),
             Expr::Paren(inner) => self.expr(inner, dest),
-            Expr::Table(fields) => {
-                let array = fields.iter().filter(|(key, _)| key.is_none()).count();
-                let hash = fields.len() - array;
-                let hash_bits = if hash == 0 {
-                    0
-                } else {
-                    hash.next_power_of_two().ilog2() as usize + 1
-                };
-                let open = matches!(
-                    fields.last(),
-                    Some((None, Expr::Call(..) | Expr::Method(..) | Expr::Vararg))
-                );
-                self.table_instruction("NEWTABLE", dest, hash_bits, array - usize::from(open))?;
-                // Match maxtostore in Lua's lparser.c. Keep list values in
-                // order across record fields and release registers per batch.
-                let batch = match 255 - (dest + 1) {
-                    free @ 160.. => free / 5,
-                    80.. => 10,
-                    _ => 1,
-                };
-                let mut stored = 0;
-                let mut pending = 0;
-                for (i, (key, value)) in fields.iter().enumerate() {
-                    let next = dest + 1 + pending;
-                    if let Some(key) = key {
-                        self.expr(key, next)?;
-                        self.expr(value, next + 1)?;
-                        self.emit("SETTABLE", dest, next, next + 1)?;
-                    } else if i + 1 == fields.len() && self.multiple(value, next, 0)? {
-                        self.table_instruction("SETLIST", dest, 0, stored)?;
-                        pending = 0;
-                    } else {
-                        self.expr(value, next)?;
-                        pending += 1;
-                        if pending == batch {
-                            self.table_instruction("SETLIST", dest, pending, stored)?;
-                            stored += pending;
-                            pending = 0;
-                        }
-                    }
-                }
-                if pending != 0 {
-                    self.table_instruction("SETLIST", dest, pending, stored)?;
-                }
-                Ok(())
-            }
+            Expr::Table(fields) => self.constructor(fields, dest),
             Expr::Index(table, key) if matches!(table.as_ref(), Expr::Var(v) if Some(v) == self.indexed_vararg.as_ref()) =>
             {
                 self.expr(key, dest)?;
@@ -1023,21 +1046,7 @@ impl Generator<'_> {
                 };
                 self.emit(name, dest, dest, 0)
             }
-            Expr::Chain(first, steps) => {
-                self.expr(first, dest)?;
-                for (op, rhs) in steps {
-                    if matches!(*op, "and" | "or") {
-                        self.emit_k("TEST", dest, 0, 0, *op == "or")?;
-                        let skip = self.reserve_jump()?;
-                        self.expr(rhs, dest)?;
-                        self.patch(skip)?;
-                    } else {
-                        self.expr(rhs, dest + 1)?;
-                        self.binary(op, dest)?;
-                    }
-                }
-                Ok(())
-            }
+            Expr::Chain(first, steps) => self.chain(first, steps, dest),
             Expr::Concat(parts) => {
                 if parts.len() < 2 {
                     return Err("invalid concatenation".into());

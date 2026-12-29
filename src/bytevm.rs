@@ -16,11 +16,11 @@ struct CloseStack {
 }
 
 impl CloseStack {
-    fn add(&mut self, vm: &Lua, reg: usize, value: Value) -> Result<()> {
+    fn add(&mut self, vm: &Lua, reg: usize, value: Value, name: &str) -> Result<()> {
         if self.registers.last().is_some_and(|&last| last >= reg) {
             return Err("out of order to-be-closed register".into());
         }
-        vm.register_close(&mut self.values, "(bytecode local)", value)?;
+        vm.register_close(&mut self.values, name, value)?;
         if self.values.len() > self.registers.len() {
             self.registers.push(reg);
         }
@@ -84,7 +84,7 @@ pub(super) struct Frame {
     // must retain the original result list across all handler calls.
     closing: Option<(usize, Option<Values>)>,
     mark: Option<super::gc::Mark>,
-    regs: Vec<Slot>,
+    regs: Rc<Vec<Slot>>,
     pc: usize,
     top: Option<usize>,
 }
@@ -120,7 +120,7 @@ impl Frame {
             closers: CloseStack::default(),
             closing: None,
             mark: None,
-            regs,
+            regs: Rc::new(regs),
             pc: 0,
             top: None,
         })
@@ -304,7 +304,7 @@ impl Frame {
             let end = start + vals.len();
             self.top = Some(end);
             if end > self.regs.len() {
-                self.regs.resize_with(end, || slot(Value::Nil));
+                Rc::make_mut(&mut self.regs).resize_with(end, || slot(Value::Nil));
             }
             vals.len()
         } else {
@@ -412,6 +412,11 @@ impl Lua {
                     r.concat = Some((start, end - 1));
                 }
                 let operation = self.prepare_binary("..", r.read(end - 2)?, r.read(end - 1)?)?;
+                // Temporary strings must advance incremental GC even if
+                // this loop creates no tables or closures.
+                if let Operation::Ready(Value::Bytes(data)) = &operation {
+                    self.collector.charge(data.len().saturating_add(24));
+                }
                 if let Some(step) = r.evaluate(operation, Destination::Register(end - 2))? {
                     return Ok(step);
                 }
@@ -420,7 +425,7 @@ impl Lua {
             if self.debug_state.hook_enabled
                 && let Some(l) = self.debug_state.locals.last_mut()
             {
-                l.registers(p, r.pc, &r.regs, &varargs, r.regs.len());
+                l.registers(&f, r.pc, &r.regs, &varargs, r.regs.len());
             }
             self.line_hook(&f, r.pc)?;
             let ins = r.fetch()?;
@@ -575,7 +580,7 @@ impl Lua {
                 }
                 "CALL" | "TAILCALL" => {
                     if let Some(l) = self.debug_state.locals.last_mut() {
-                        l.registers(p, r.pc - 1, &r.regs, &varargs, a);
+                        l.registers(&f, r.pc - 1, &r.regs, &varargs, a);
                     }
                     self.debug_state.byte_line(f.clone(), r.pc - 1);
                     let end = r.end(a + 1, b)?;
@@ -659,9 +664,24 @@ impl Lua {
                         .insert(id, Rc::new(ByteFn { proto, upvalues }));
                     r.write(a, Value::Function(id))?;
                 }
-                "TBC" => r.closers.add(self, a, r.read(a)?)?,
+                "TBC" => {
+                    let pc = (r.pc - 1) as u32;
+                    let name = p
+                        .debug
+                        .locals
+                        .iter()
+                        .filter(|v| (v.start_pc..v.end_pc).contains(&pc))
+                        .nth(a)
+                        .and_then(|v| v.name.as_deref())
+                        .unwrap_or(b"?");
+                    r.closers
+                        .add(self, a, r.read(a)?, &String::from_utf8_lossy(name))?;
+                }
                 "CLOSE" => {
-                    for cell in r.regs.get_mut(a..).ok_or("invalid close register")? {
+                    for cell in Rc::make_mut(&mut r.regs)
+                        .get_mut(a..)
+                        .ok_or("invalid close register")?
+                    {
                         let v = cell.borrow().clone();
                         *cell = slot(v);
                     }
@@ -699,14 +719,14 @@ impl Lua {
                 }
                 "TFORPREP" => {
                     let close = r.read(a + 3)?;
-                    r.closers.add(self, a + 2, close.clone())?;
+                    r.closers.add(self, a + 2, close.clone(), "(for state)")?;
                     r.write(a + 3, r.read(a + 2)?)?;
                     r.write(a + 2, close)?;
                     r.jump(ins.bx() as i64)?;
                 }
                 "TFORCALL" => {
                     if let Some(l) = self.debug_state.locals.last_mut() {
-                        l.registers(p, r.pc - 1, &r.regs, &varargs, a);
+                        l.registers(&f, r.pc - 1, &r.regs, &varargs, a);
                     }
                     self.debug_state.byte_line(f.clone(), r.pc - 1);
                     r.waiting = Some(Destination::Results(a + 3, c + 1));
@@ -979,4 +999,20 @@ mod tests {
         assert_eq!(result, args.map(Value::bytes));
         Ok(())
     }
+}
+
+#[test]
+fn concatenation_drives_weak_table_collection() -> Result<()> {
+    let src = br#"
+        local weak = setmetatable({{}}, {__mode='v'})
+        local n = 0
+        while weak[1] and n < 30000 do
+            local s = n..n..n..n
+            n = n+1
+        end
+        assert(not weak[1])
+    "#;
+    let proto = crate::codegen::compile_chunk(src, b"=weak")?;
+    Lua::new().run_bytecode(&crate::chunk::dump(&proto, true)?)?;
+    Ok(())
 }

@@ -49,11 +49,16 @@ Use an explicit close, a to-be-closed local, or flush when buffering is enabled.
 
 * Named handles have independent snapshots. Concurrent writes, renames and
   removes do not provide host file descriptor semantics. Read-only handles can
-  refresh the snapshot on seek. Buffering is opt-in and garbage collection
-  alone does not flush pending changes.
+  refresh the snapshot on seek or on another read at the end of a file.
+  Buffering is opt-in for named files. Garbage collection alone does not
+  flush pending changes.
 * Standard output and standard error share the captured output buffer.
   File operation error codes are portable approximations. These virtual
-  files do not provide device nodes, subprocesses or pipes.
-* The in-memory workspace cannot reproduce tests depending on operating
-  system devices or real paths. Portable test switches alone do not remove
-  every such case in the upstream file suite.
+  files do not provide host device access, subprocesses or pipes.
+* The temporary workspace reserves two write-only stream names. `/dev/null`
+  discards bytes, while `/dev/full` reports insufficient space on flush.
+  Both streams are implemented in memory. No host paths are resolved.
+  They accept write and append modes only. Custom callbacks retain full
+  control of their own namespace.
+* `io.tmpfile()` creates an unnamed, private read/write buffer whose contents
+  are discarded on close. It consumes no named slot in the temporary store.

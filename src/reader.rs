@@ -16,6 +16,7 @@ pub(super) struct Readers {
     input: Option<usize>,
     pub(super) output: Option<usize>,
     writer: Option<Writer>,
+    virtual_sinks: bool,
     environment: HashMap<Vec<u8>, Vec<u8>>,
     sequence: u64,
 }
@@ -81,7 +82,15 @@ fn formats(args: &[Value]) -> Result<Vec<Format>> {
         .collect()
 }
 
+// Reserved output streams exist only in the opt-in memory workspace.
+#[derive(Clone, Copy, PartialEq)]
+enum Sink {
+    Discard,
+    Full,
+}
+
 struct Cursor {
+    sink: Option<Sink>,
     data: Vec<u8>,
     position: usize,
     readable: bool,
@@ -98,6 +107,7 @@ impl Cursor {
         Rc::new(RefCell::new(Some(Self {
             data,
             position: 0,
+            sink: None,
             readable: true,
             writable: false,
             append: false,
@@ -117,6 +127,10 @@ impl Cursor {
     }
 
     fn flush(&mut self, writer: Option<&Writer>) -> Result<()> {
+        if self.sink == Some(Sink::Full) && self.pending > 0 {
+            self.pending = 0;
+            return Err("no space left on device".into());
+        }
         if self.pending > 0 {
             self.commit(writer, &self.data)?;
             self.pending = 0;
@@ -296,6 +310,7 @@ impl Lua {
                 }
             }
         }
+        self.readers.virtual_sinks = false;
         self.readers.writer = Some(Box::new(writer));
         for (key, native) in [
             ("remove", "reader.remove"),
@@ -313,7 +328,12 @@ impl Lua {
         }
     }
 
+    pub(crate) fn enable_virtual_sinks(&mut self) {
+        self.readers.virtual_sinks = true;
+    }
+
     pub(super) fn install_readers(&mut self) {
+        self.readers.virtual_sinks = false;
         self.readers.stdin = None;
         self.readers.writer = None;
         self.readers.input = None;
@@ -443,6 +463,23 @@ impl Lua {
         let mode = mode.strip_suffix(b"b").unwrap_or(mode);
         if !matches!(mode, b"r" | b"w" | b"a" | b"r+" | b"w+" | b"a+") {
             return Err("invalid mode".into());
+        }
+        if self.readers.virtual_sinks
+            && matches!(mode, b"w" | b"a")
+            && matches!(path.as_slice(), b"/dev/null" | b"/dev/full")
+        {
+            let (file, handle) = self.add_reader(Vec::new())?;
+            let mut state = handle.borrow_mut();
+            let cursor = state.as_mut().ok_or("closed file")?;
+            cursor.sink = Some(if path == b"/dev/null" {
+                Sink::Discard
+            } else {
+                Sink::Full
+            });
+            cursor.readable = false;
+            cursor.writable = true;
+            cursor.buffer_size = 8192;
+            return Ok(vec![file]);
         }
         let writable = mode != b"r";
         let read = self.file_loader.as_ref().ok_or("file loading disabled")?;
@@ -696,7 +733,24 @@ impl Lua {
             "reader.close" | "reader.flush" | "reader.setvbuf" | "reader.seek"
         ) && let Err(err) = cursor.flush(writer)
         {
+            if cursor.sink == Some(Sink::Full) {
+                if name == "reader.close" {
+                    *file = None;
+                }
+                return Ok(failure(&err, 28));
+            }
             return Ok(failure(&err, 13));
+        }
+        // Another handle may have flushed bytes after this reader reached EOF.
+        if !cursor.writable
+            && self.readers.writer.is_some()
+            && (name == "reader.seek"
+                || (name == "reader.read" && cursor.position >= cursor.data.len()))
+            && let Some(path) = &cursor.path
+            && let Some(read) = self.file_loader.as_ref()
+            && let Ok(latest) = read(Some(path))
+        {
+            cursor.data = latest;
         }
         match name {
             "reader.close" => {
@@ -705,18 +759,23 @@ impl Lua {
             }
             "reader.read" if !cursor.readable => Ok(failure("file not open for reading", 9)),
             "reader.read" => Ok(cursor.read(&formats(args)?)),
-            "reader.seek" => {
-                if !cursor.writable
-                    && self.readers.writer.is_some()
-                    && let Some(path) = &cursor.path
-                    && let Some(read) = self.file_loader.as_ref()
-                    && let Ok(latest) = read(Some(path))
-                {
-                    cursor.data = latest;
-                }
-                cursor.seek(args)
-            }
+            "reader.seek" => cursor.seek(args),
             "reader.write" if !cursor.writable => Ok(failure("file not open for writing", 9)),
+            "reader.write" if cursor.sink.is_some() => {
+                for arg in args {
+                    let part = filename(Some(arg))?;
+                    cursor.pending = cursor.pending.saturating_add(part.len());
+                    if (cursor.pending >= cursor.buffer_size
+                        || (cursor.line_buffered && part.contains(&b'\n')))
+                        && let Err(msg) = cursor.flush(writer)
+                    {
+                        let mut values = failure(&msg, 28);
+                        values.push(Value::Int(0));
+                        return Ok(values);
+                    }
+                }
+                Ok(vec![Value::Userdata(*id)])
+            }
             "reader.write" => {
                 let start = if cursor.append {
                     cursor.data.len()

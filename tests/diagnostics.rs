@@ -79,3 +79,26 @@ fn source_limits_and_original_token_spelling() -> Result<(), String> {
     )?;
     Ok(())
 }
+
+#[test]
+fn deep_load_uses_register_execution_and_limits_nesting() -> Result<(), String> {
+    let mut vm = Lua::new();
+    for (prefix, open, middle, close) in [
+        ("return ", "(", "4", ")"),
+        ("local function f(n) return n end return ", "f(", "4", ")"),
+        ("", "do ", "", " end"),
+        ("", "function f() ", "", " end"),
+        ("return ", "{", "4", "}"),
+    ] {
+        for n in [100, 500] {
+            let source = format!("{prefix}{}{middle}{}", open.repeat(n), close.repeat(n));
+            let code = if n == 100 {
+                format!("local f=assert(load([==[{source}]==])); f()")
+            } else {
+                format!("assert(not load([==[{source}]==]))")
+            };
+            vm.run(code.as_bytes())?;
+        }
+    }
+    Ok(())
+}

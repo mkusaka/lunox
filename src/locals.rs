@@ -6,6 +6,13 @@ use crate::stdlib::integer;
 pub(super) type Bindings = Rc<Vec<(Rc<str>, Slot)>>;
 pub(super) type Extra = Rc<RefCell<Values>>;
 
+struct RegisterView {
+    function: Rc<super::bytevm::ByteFn>,
+    pc: usize,
+    regs: Rc<Vec<Slot>>,
+    limit: usize,
+}
+
 #[derive(Default)]
 pub(super) struct Locals {
     pub(super) redirects: u8,
@@ -13,10 +20,12 @@ pub(super) struct Locals {
     pub(super) transfer: (usize, usize),
     pub(super) bindings: Bindings,
     extra: Option<Extra>,
+    view: Option<RegisterView>,
 }
 
 impl Locals {
     pub(super) fn source(&mut self, env: &Env) {
+        self.view = None;
         self.bindings = env.bindings.clone();
         self.extra = match &env.varargs {
             Varargs::Hidden(args) => Some(args.clone()),
@@ -24,14 +33,36 @@ impl Locals {
         };
     }
 
+    // Store a shared view of the slots. The common CALL path neither
+    // scans the local table nor allocates strings for the debugger.
     pub(super) fn registers(
         &mut self,
-        proto: &crate::chunk::Proto,
+        function: &Rc<super::bytevm::ByteFn>,
         pc: usize,
-        regs: &[Slot],
+        regs: &Rc<Vec<Slot>>,
         extra: &Extra,
         limit: usize,
     ) {
+        self.extra = (function.proto.flags & 1 != 0).then(|| extra.clone());
+        self.view = Some(RegisterView {
+            function: function.clone(),
+            pc,
+            regs: regs.clone(),
+            limit,
+        });
+    }
+
+    pub(super) fn materialize(&mut self) {
+        let Some(RegisterView {
+            function,
+            pc,
+            regs,
+            limit,
+        }) = self.view.take()
+        else {
+            return;
+        };
+        let proto = &function.proto;
         let bindings = Rc::make_mut(&mut self.bindings);
         bindings.clear();
         let active = proto
@@ -39,7 +70,7 @@ impl Locals {
             .locals
             .iter()
             .filter(|v| (v.start_pc..v.end_pc).contains(&(pc as u32)));
-        for (local, slot) in active.zip(regs) {
+        for (local, slot) in active.zip(regs.iter()) {
             let label = local.name.as_deref().unwrap_or(b"(temporary)");
             bindings.push((
                 Rc::from(String::from_utf8_lossy(label).as_ref()),
@@ -55,7 +86,6 @@ impl Locals {
                     .map(|slot| (label.clone(), slot.clone())),
             );
         }
-        self.extra = (proto.flags & 1 != 0).then(|| extra.clone());
     }
 }
 
@@ -110,10 +140,11 @@ impl Lua {
         };
         let frame = state
             .locals
-            .iter()
+            .iter_mut()
             .rev()
             .nth(level)
             .ok_or("level out of range")?;
+        frame.materialize();
         if n < 0 {
             let Some(extra) = &frame.extra else {
                 return Ok(vec![Value::Nil]);

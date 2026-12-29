@@ -409,6 +409,7 @@ impl Lua {
         } else {
             values.len()
         };
+        frame.materialize();
         let slots = Rc::make_mut(&mut frame.bindings);
         let base = slots.len();
         frame.transfer = (base + 1, count);

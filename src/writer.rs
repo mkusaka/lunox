@@ -93,6 +93,7 @@ impl Lua {
                 .ok_or_else(|| "no such file".into()),
         });
         self.set_file_writer(move |change| data.borrow_mut().change(change));
+        self.enable_virtual_sinks();
         self.set_virtual_environment([(b"PATH".to_vec(), Vec::new())]);
     }
 }
@@ -108,6 +109,32 @@ pub(crate) fn failure(message: &str, code: i64) -> Vec<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn virtual_outputs_and_unnamed_file() -> Result<(), String> {
+        let mut vm = Lua::new();
+        vm.enable_temp_files();
+        vm.run(
+            br#"
+            local tmp=assert(io.tmpfile())
+            assert(tmp:write("a\0b"):seek("set")==0)
+            assert(tmp:read("a")=="a\0b")
+            assert(tmp:close())
+            assert(not io.open("/dev/null"))
+            assert(not io.open("/dev/full","r+"))
+            local discard=assert(io.open("/dev/null","wb"))
+            assert(discard:write("hello"):flush() and discard:close())
+            local full=assert(io.open("/dev/full","w"))
+            local ok,msg,code=full:write("hello"):flush()
+            assert(not ok and msg and code==28)
+            assert(full:setvbuf("no"))
+            local ok,msg,code,count=full:write("next")
+            assert(not ok and msg and code==28 and count==0)
+            assert(full:close())
+        "#,
+        )?;
+        Ok(())
+    }
 
     #[test]
     fn temp_files_are_local_to_one_vm() -> Result<(), String> {
@@ -192,6 +219,7 @@ mod tests {
             reader:seek("set")
             assert(reader:read("a") == "left")
             writer:write("\n")
+            assert(reader:read("a") == "right\n")
             reader:seek("set")
             assert(reader:read("a") == "leftright\n")
             writer:write("last"):close()

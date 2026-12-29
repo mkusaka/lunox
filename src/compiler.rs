@@ -94,28 +94,22 @@ pub(crate) fn parse_named(
     source: &[u8],
     name: Option<Rc<Vec<u8>>>,
 ) -> Parsed<(Block, FunctionLines)> {
-    parse_bounded(source, name, 48)
+    parse_bounded(source, name, false).map(|(body, lines, _)| (body, lines))
 }
 
-// A load from a shallow Lua frame can parse deeper source. Lower that
-// source immediately so the tree interpreter never recurses through it.
-pub(crate) fn compile_deep(source: &[u8], name: Rc<Vec<u8>>) -> Parsed<crate::chunk::Proto> {
-    let (body, lines) = parse_bounded(source, Some(name.clone()), 104)?;
-    let proto = crate::codegen::lower(&body, Some(&lines.statements), Some((*name).clone()))?;
-    crate::validate::validate(&proto)?;
-    Ok(proto)
-}
-
-fn parse_bounded(
+// A shallow load can use a larger parser budget. Report whether it was
+// needed so the VM can use register execution instead of walking the tree.
+pub(crate) fn parse_bounded(
     source: &[u8],
     name: Option<Rc<Vec<u8>>>,
-    limit: usize,
-) -> Parsed<(Block, FunctionLines)> {
+    allow_deep: bool,
+) -> Parsed<(Block, FunctionLines, bool)> {
     let mut token_lines = Vec::new();
     let tokens = lex_with_lines(source, |line| token_lines.push(line as u32))?;
     let mut parser = Parser {
         input: source,
-        limit,
+        limit: if allow_deep { 104 } else { 48 },
+        deep: false,
         scopes: vec![FunctionScope {
             base: 1,
             first: 0,
@@ -152,6 +146,7 @@ fn parse_bounded(
             statements: Rc::new(parser.lines),
             ..Default::default()
         },
+        parser.deep,
     ))
 }
 
@@ -177,6 +172,7 @@ struct FunctionScope {
 
 struct Parser<'a> {
     limit: usize,
+    deep: bool,
     scopes: Vec<FunctionScope>,
     input: &'a [u8],
     source: Option<Rc<Vec<u8>>>,
@@ -331,6 +327,7 @@ impl Parser<'_> {
             return Err(self.error("syntax nesting limit overflow"));
         }
         self.nesting += 1;
+        self.deep |= self.nesting > 48;
         Ok(())
     }
 
