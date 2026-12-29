@@ -7,6 +7,7 @@ use std::process::ExitCode;
 const VERSION: &str = concat!("Lunox ", env!("CARGO_PKG_VERSION"), " (Lua 5.5)");
 const USAGE: &str = "Usage: lunox [options] [script [args...]]
   -e code   execute a chunk before the script
+  --allow-files  enable loadfile and dofile for trusted scripts
   -i        enter interactive mode after executing the script
   -v        print the version
   --        stop option processing
@@ -68,15 +69,6 @@ fn repl(lua: &mut Lua) -> io::Result<()> {
     }
 }
 
-fn script_body(input: &[u8]) -> &[u8] {
-    let input = input.strip_prefix(b"\xef\xbb\xbf").unwrap_or(input);
-    if input.starts_with(b"#") {
-        &input[input.iter().position(|&b| b == b'\n').unwrap_or(input.len())..]
-    } else {
-        input
-    }
-}
-
 fn run() -> Result<(), String> {
     let argv: Vec<OsString> = std::env::args_os().collect();
     let args: Vec<Vec<u8>> = argv.iter().map(|s| s.as_encoded_bytes().to_vec()).collect();
@@ -85,6 +77,7 @@ fn run() -> Result<(), String> {
     let mut interactive = false;
     let mut version = false;
     let mut literal = false;
+    let mut files = false;
     while let Some(option) = args.get(index) {
         match option.as_slice() {
             b"--" => {
@@ -93,6 +86,7 @@ fn run() -> Result<(), String> {
                 break;
             }
             b"-" => break,
+            b"--allow-files" => files = true,
             b"-i" => interactive = true,
             b"-v" => version = true,
             b"-h" | b"--help" => {
@@ -117,6 +111,7 @@ fn run() -> Result<(), String> {
         println!("{VERSION}");
     }
     let mut lua = Lua::new();
+    if files { lua.enable_cli_files(); }
     lua.set_args(&args, if index < args.len() { index } else { 0 });
     let implicit_stdin = commands.is_empty() && !version && !interactive;
     for code in commands {
@@ -135,7 +130,7 @@ fn run() -> Result<(), String> {
             io::stdin().read_to_end(&mut bytes).map_err(|e| e.to_string())?;
             &args[..0]
         };
-        execute(&mut lua, script_body(&bytes), Some(script_args), false)?;
+        execute(&mut lua, lunox::compiler::script_body(&bytes), Some(script_args), false)?;
     }
     if interactive {
         repl(&mut lua).map_err(|e| e.to_string())?;

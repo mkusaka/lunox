@@ -186,3 +186,18 @@ mod proofs {
         }
     }
 }
+
+#[cfg(kani)]
+#[kani::proof]
+fn signed_division_small_domain() {
+    let a = i64::from(kani::any::<i8>());
+    let b = i64::from(kani::any::<i8>());
+    if b == 0 {
+        assert!(div_rem(a, b).is_err());
+    } else {
+        let (q, r) = div_rem(a, b).unwrap();
+        assert_eq!(q * b + r, a);
+        assert!(r.abs() < b.abs());
+        assert!(r == 0 || r.signum() == b.signum());
+    }
+}

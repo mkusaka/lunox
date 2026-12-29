@@ -1,5 +1,118 @@
-//! In-memory Lua module searchers. There is no implicit host filesystem access.
+//! Lua module searchers. There is no implicit host filesystem access.
 use super::{Key, Lua, Result, Value, Values, at, bytes, truth};
+
+enum Search {
+    Found(Vec<u8>, Vec<u8>),
+    Missing(Value),
+}
+
+fn replace(mut input: &[u8], pattern: &[u8], replacement: &[u8]) -> Result<Vec<u8>> {
+    if pattern.is_empty() {
+        return Ok(input.to_vec());
+    }
+    let mut output = Vec::new();
+    while let Some(pos) = input
+        .windows(pattern.len())
+        .position(|window| window == pattern)
+    {
+        output
+            .try_reserve(pos.saturating_add(replacement.len()))
+            .map_err(|_| "path too long")?;
+        output.extend_from_slice(&input[..pos]);
+        output.extend_from_slice(replacement);
+        input = &input[pos + pattern.len()..];
+    }
+    output.extend_from_slice(input);
+    Ok(output)
+}
+
+fn string_arg(value: Option<Value>, default: Option<&[u8]>) -> Result<Vec<u8>> {
+    match value {
+        Some(Value::Bytes(data)) => Ok(data),
+        Some(n @ (Value::Int(_) | Value::Float(_))) => Ok(super::render(&n)),
+        None | Some(Value::Nil) if default.is_some() => Ok(default.unwrap_or_default().to_vec()),
+        _ => Err("string expected".into()),
+    }
+}
+
+impl Lua {
+    pub(super) fn install_file_searcher(&mut self) {
+        let package = self.modules[0];
+        self.set(
+            package,
+            Key::Bytes(b"searchpath".to_vec()),
+            Value::Native("package.searchpath"),
+        );
+        if self.get(package, bytes("path")) == Value::Nil {
+            self.set(
+                package,
+                Key::Bytes(b"path".to_vec()),
+                bytes("./?.lua;./?/init.lua"),
+            );
+        }
+        if let Value::Table(searchers) = self.get(package, bytes("searchers"))
+            && self.get(searchers, Value::Int(2)) == Value::Nil
+        {
+            self.set(
+                searchers,
+                Key::Int(2),
+                Value::Native("package.lua_searcher"),
+            );
+        }
+    }
+
+    fn find_module(&mut self, name: &[u8], path: &[u8], sep: &[u8], dir: &[u8]) -> Result<Search> {
+        let transformed = replace(name, sep, dir)?;
+        let mut message = Vec::new();
+        for template in path.split(|&b| b == b';') {
+            self.tick()?;
+            let candidate = replace(template, b"?", &transformed)?;
+            let reader = self.file_loader.as_ref().ok_or("file loading disabled")?;
+            if let Ok(data) = reader(Some(&candidate)) {
+                return Ok(Search::Found(candidate, data));
+            }
+            if !message.is_empty() {
+                message.extend_from_slice(b"\n\t");
+            }
+            message.extend_from_slice(b"no file '");
+            message.extend_from_slice(&candidate);
+            message.push(b'\'');
+        }
+        Ok(Search::Missing(Value::Bytes(message)))
+    }
+
+    pub(super) fn search_path(&mut self, args: Values) -> Result<Values> {
+        let mut args = args.into_iter();
+        let name = string_arg(args.next(), None)?;
+        let path = string_arg(args.next(), None)?;
+        let sep = string_arg(args.next(), Some(b"."))?;
+        let dir = string_arg(args.next(), Some(std::path::MAIN_SEPARATOR_STR.as_bytes()))?;
+        Ok(match self.find_module(&name, &path, &sep, &dir)? {
+            Search::Found(filename, _) => vec![Value::Bytes(filename)],
+            Search::Missing(reason) => vec![Value::Nil, reason],
+        })
+    }
+
+    pub(super) fn file_searcher(&mut self, name: Value) -> Result<Values> {
+        let name = string_arg(Some(name), None)?;
+        let Value::Bytes(path) = self.get(self.modules[0], bytes("path")) else {
+            return Err("package.path must be a string".into());
+        };
+        let dir = std::path::MAIN_SEPARATOR_STR.as_bytes();
+        match self.find_module(&name, &path, b".", dir)? {
+            Search::Missing(reason) => Ok(vec![reason]),
+            Search::Found(filename, data) => {
+                let label = Value::Bytes(filename);
+                let loaded =
+                    self.load_value(&[Value::Bytes(super::files::script(data)), label.clone()])?;
+                match at(&loaded, 0) {
+                    Value::Nil => self.raise(at(&loaded, 1)),
+                    loader => Ok(vec![loader, label]),
+                }
+            }
+        }
+    }
+}
 
 impl Lua {
     pub(super) fn open_package(&mut self) {
@@ -9,11 +122,23 @@ impl Lua {
         let searchers = self.alloc();
         self.set(0, Key::Bytes(b"package".to_vec()), Value::Table(package));
         self.set(0, Key::Bytes(b"require".to_vec()), Value::Native("require"));
-        for (name, id) in [("preload", preload), ("loaded", loaded), ("searchers", searchers)] {
-            self.set(package, Key::Bytes(name.as_bytes().to_vec()), Value::Table(id));
+        for (name, id) in [
+            ("preload", preload),
+            ("loaded", loaded),
+            ("searchers", searchers),
+        ] {
+            self.set(
+                package,
+                Key::Bytes(name.as_bytes().to_vec()),
+                Value::Table(id),
+            );
         }
         for name in ["_G", "package", "math", "table", "string", "utf8"] {
-            self.set(loaded, Key::Bytes(name.as_bytes().to_vec()), self.get(0, bytes(name)));
+            self.set(
+                loaded,
+                Key::Bytes(name.as_bytes().to_vec()),
+                self.get(0, bytes(name)),
+            );
         }
         self.set(searchers, Key::Int(1), Value::Native("package.preloader"));
         self.modules = [package, preload, loaded];
@@ -40,7 +165,10 @@ impl Lua {
         let Value::Table(searchers) = self.get(package, bytes("searchers")) else {
             return Err("package.searchers must be a table".into());
         };
-        let mut reasons = vec![format!("module '{}' not found", String::from_utf8_lossy(text))];
+        let mut reasons = vec![format!(
+            "module '{}' not found",
+            String::from_utf8_lossy(text)
+        )];
         for index in 1.. {
             self.tick()?;
             let searcher = self.get(searchers, Value::Int(index));
@@ -77,28 +205,85 @@ mod tests {
     #[test]
     fn only_first_require_returns_loader_data() -> Result<()> {
         let mut vm = Lua::new();
-        vm.run(br#"
+        vm.run(
+            br#"
             package.preload.example = function(name, origin)
                 return { name = name, origin = origin }
             end
             local m, origin = require("example")
             assert(m.name == "example" and m.origin == origin and origin == ":preload:")
-            assert(select("#", require("example")) == 1)
+            assert(select('#', require("example")) == 1)
             assert(require("math") == math)
-        "#)?;
+        "#,
+        )?;
         vm.run(b"assert(require('example') == package.loaded.example)")?;
         Ok(())
     }
 
     #[test]
     fn custom_searcher_and_missing_modules() -> Result<()> {
-        Lua::new().run(br#"
+        Lua::new().run(
+            br#"
             assert(not pcall(require, "missing"))
             package.searchers[2] = function(name)
                 return function(key, value) package.loaded[key] = value end, 42
             end
             assert(require("answer") == 42)
-        "#)?;
+        "#,
+        )?;
+        Ok(())
+    }
+
+    #[test]
+    fn only_opted_in_loaders_can_search() -> Result<()> {
+        let mut vm = Lua::new();
+        vm.run(b"assert(package.searchpath == nil and package.searchers[2] == nil)")?;
+        vm.set_file_loader(|path| match path {
+            Some(b"dir/a/b.lua") => Ok(b"return 1".to_vec()),
+            Some(b"a.b.lua") => Ok(b"return 2".to_vec()),
+            _ => Err("denied".into()),
+        });
+        vm.run(
+            br#"
+            local search = package.searchpath
+            assert(search("a::b", "?.lua;dir/?.lua", "::", "/") == "dir/a/b.lua")
+            assert(search("a.b", "?.lua", "") == "a.b.lua")
+            local path, message = search("x", "?.lua;?/init.lua")
+            assert(path == nil and message == "no file 'x.lua'\n\tno file 'x/init.lua'")
+            assert(not pcall(require, "missing"))
+        "#,
+        )?;
+        Ok(())
+    }
+
+    #[test]
+    fn require_uses_first_file_and_caches_result() -> Result<()> {
+        let mut vm = Lua::new();
+        let reads = std::rc::Rc::new(std::cell::Cell::new(0));
+        let count = reads.clone();
+        vm.set_file_loader(move |path| {
+            count.set(count.get() + 1);
+            match path {
+                Some(b"lib/example.lua") => {
+                    Ok(b"#!/lua\nlocal name, path = ...; return name .. path".to_vec())
+                }
+                Some(b"lib/broken.lua") => Ok(b"local =".to_vec()),
+                Some(b"broken.lua") => Ok(b"return 9".to_vec()),
+                _ => Err("not found".into()),
+            }
+        });
+        vm.run(
+            br#"
+            package.path = "lib/?.lua;?.lua"
+            local value, path = require("example")
+            assert(path == "lib/example.lua" and value == "example" .. path)
+            assert(select('#', require("example")) == 1)
+            assert(not pcall(require, "broken"))
+            package.preload.test = function() return 42 end
+            assert(require("test") == 42)
+        "#,
+        )?;
+        assert_eq!(reads.get(), 2);
         Ok(())
     }
 }

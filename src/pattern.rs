@@ -367,7 +367,71 @@ pub fn search(s: &[u8], p: &[u8], start: usize, find: bool, plain: bool) -> Resu
     Ok(vec![Nil])
 }
 
+/// Return a Lua iterator with a private cursor. A match may start exactly
+/// where its predecessor ended, but may not end at that same position.
+pub(crate) fn gmatch(
+    source: Vec<u8>,
+    pattern: Vec<u8>,
+    start: usize,
+) -> impl Fn(&[Value]) -> Result<Vec<Value>> {
+    use std::cell::Cell;
+
+    let cursor = Cell::new(Some(start));
+    let last_end = Cell::new(None);
+    move |_: &[Value]| {
+        let Some(from) = cursor.get() else {
+            return Ok(Vec::new());
+        };
+        // A leading '^' is literal in gmatch. Each invocation receives a
+        // fresh work budget; the VM also accounts for the iterator call.
+        let mut matcher = Matcher { source: &source, pattern: &pattern, work: MAX_WORK };
+        for pos in from..=source.len() {
+            if let Some(hit) = matcher.attempt(pos)?
+                && last_end.get() != Some(hit.end)
+            {
+                let values = hit.results(&source, false)?;
+                cursor.set(Some(hit.end));
+                last_end.set(Some(hit.end));
+                return Ok(values);
+            }
+        }
+        cursor.set(None);
+        Ok(Vec::new())
+    }
+}
+
 pub fn gsub(s: &[u8], p: &[u8], replacement: &[u8], limit: usize) -> Result<Vec<Value>> {
+    substitute(s, p, limit, replacement.len(), |hit, output| {
+        hit.replace(output, s, replacement)
+    })
+}
+
+/// Callbacks receive captures or, if there are none, the entire match.
+/// Returned byte strings are literal and never undergo '%' expansion.
+pub(crate) fn gsub_with(
+    s: &[u8],
+    p: &[u8],
+    limit: usize,
+    mut replace: impl FnMut(Vec<Value>) -> Result<Value>,
+) -> Result<Vec<Value>> {
+    substitute(s, p, limit, 0, |hit, output| {
+        let result = replace(hit.results(s, false)?)?;
+        match result {
+            Nil | Value::Bool(false) => extend(output, &s[hit.start..hit.end]),
+            Bytes(bytes) => extend(output, &bytes),
+            Int(_) | Value::Float(_) => extend(output, &crate::ops::render(&result)),
+            _ => Err("invalid replacement value".into()),
+        }
+    })
+}
+
+fn substitute(
+    s: &[u8],
+    p: &[u8],
+    limit: usize,
+    template_cost: usize,
+    mut write_match: impl FnMut(&Hit, &mut Vec<u8>) -> Result<()>,
+) -> Result<Vec<Value>> {
     let anchored = p.starts_with(b"^");
     let mut matcher = Matcher { source: s, pattern: &p[usize::from(anchored)..], work: MAX_WORK };
     let mut output = Vec::new();
@@ -376,8 +440,8 @@ pub fn gsub(s: &[u8], p: &[u8], replacement: &[u8], limit: usize) -> Result<Vec<
     let mut count = 0;
     while count < limit {
         if let Some(hit) = matcher.attempt(pos)?.filter(|hit| Some(hit.end) != previous) {
-            matcher.spend(replacement.len())?;
-            hit.replace(&mut output, s, replacement)?;
+            matcher.spend(template_cost)?;
+            write_match(&hit, &mut output)?;
             count += 1;
             pos = hit.end;
             previous = Some(pos);

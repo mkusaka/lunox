@@ -1,7 +1,7 @@
 //! Lower supported syntax to stripped, register-based Lua 5.5 instructions.
 //! Each expression owns its destination register and all higher temporaries.
 use crate::chunk::{Constant, Proto, Upvalue};
-use crate::compiler::{Block, Expr, Stmt};
+use crate::compiler::{Block, Expr, Lines, Stmt};
 use crate::opcode::Instruction;
 
 // The two mutually exclusive vararg storage kinds in Lua 5.5's lobject.h.
@@ -40,7 +40,17 @@ enum Place {
     Upfield(usize, usize),
 }
 
-struct Generator {
+struct Label {
+    level: usize,
+    pc: usize,
+    jumps: Vec<usize>,
+}
+
+struct Generator<'a> {
+    lines: Option<&'a Lines>,
+    line: u32,
+    previous_line: u32,
+    labels: Vec<std::collections::HashMap<String, Label>>,
     proto: Proto,
     top: usize,
     locals: Vec<(String, usize)>,
@@ -49,7 +59,34 @@ struct Generator {
     captured: Vec<String>,
 }
 
-impl Generator {
+impl Generator<'_> {
+    // Record instruction ranges lazily, including opcodes written directly
+    // into the code vector. Lua reserves -128 for an absolute line record.
+    fn flush_lines(&mut self) {
+        if self.lines.is_none() {
+            return;
+        }
+        let debug = &mut self.proto.debug;
+        for pc in debug.line_deltas.len()..self.proto.code.len() {
+            let delta = i64::from(self.line) - i64::from(self.previous_line);
+            if !(-127..=127).contains(&delta) || (pc > 0 && pc % 128 == 0) {
+                debug.absolute_lines.push((pc as u32, self.line));
+                debug.line_deltas.push(i8::MIN);
+            } else {
+                debug.line_deltas.push(delta as i8);
+            }
+            self.previous_line = self.line;
+        }
+    }
+
+    fn finish_debug(&mut self) {
+        if self.lines.is_some() {
+            self.flush_lines();
+            self.proto.debug.upvalue_names = self.captured.iter()
+                .map(|name| Some(name.as_bytes().to_vec())).collect();
+        }
+    }
+
     fn emit(&mut self, op: &str, a: usize, b: usize, c: usize) -> Result<()> {
         self.emit_k(op, a, b, c, false)
     }
@@ -92,7 +129,14 @@ impl Generator {
 
     fn closure(&mut self, params: &[String], variadic: Option<&str>, body: &Block, dest: usize) -> Result<()> {
         let mut child = Generator {
+            lines: self.lines,
+            line: self.line,
+            previous_line: self.line,
+            labels: Vec::new(),
             proto: Proto {
+                source: self.proto.source.clone(),
+                line_defined: self.line,
+                last_line_defined: self.line,
                 num_params: byte(params.len())?,
                 flags: match variadic {
                     None => 0,
@@ -128,7 +172,9 @@ impl Generator {
             }
         }
         child.scope(body)?;
+        child.line = child.proto.last_line_defined;
         child.return_values(0, 1)?;
+        child.finish_debug();
         let index = self.proto.protos.len();
         self.proto.protos.push(child.proto);
         self.proto.code.push(bx("CLOSURE", dest, index)?);
@@ -141,14 +187,60 @@ impl Generator {
         self.reserve_jump()
     }
 
-    fn scope(&mut self, body: &Block) -> Result<()> {
-        let start = (self.locals.len(), self.top);
+    fn statements(&mut self, body: &Block, repeat: bool) -> Result<()> {
+        // Labels at the end of a block are outside its locals, except
+        // before 'until', where the condition can still use those locals.
+        let mut labels = std::collections::HashMap::new();
+        let mut level = self.top;
+        let last = if repeat {
+            Some(body.len())
+        } else {
+            body.iter().rposition(|s| !matches!(s, Stmt::Label(_)))
+        };
+        for (index, stmt) in body.iter().enumerate() {
+            match stmt {
+                Stmt::Local(names, _) | Stmt::CloseLocal(names, _, _) => level += names.len(),
+                Stmt::LocalFunction(_, _) => level += 1,
+                Stmt::Label(name) => {
+                    let level = if last.is_some_and(|end| index < end) { level } else { self.top };
+                    let label = Label { level, pc: 0, jumps: Vec::new() };
+                    if labels.insert(name.clone(), label).is_some() {
+                        return Err("duplicate label".into());
+                    }
+                }
+                _ => {}
+            }
+        }
+        self.labels.push(labels);
+        let outer_line = self.line;
         for stmt in body {
+            if let Some(lines) = self.lines {
+                self.flush_lines();
+                self.line = lines[&std::ptr::from_ref(stmt)];
+                if self.proto.line_defined != 0 {
+                    self.proto.last_line_defined = self.proto.last_line_defined.max(self.line);
+                }
+            }
             self.statement(stmt)?;
         }
-        if self.top > start.1 && !self.proto.protos.is_empty() {
+        self.flush_lines();
+        self.line = outer_line;
+        for label in self.labels.pop().ok_or("missing label scope")?.into_values() {
+            for pc in label.jumps {
+                self.proto.code[pc] = jump(pc, label.pc)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn scope(&mut self, body: &Block) -> Result<()> {
+        let start = (self.locals.len(), self.top);
+        let previous = self.inside_closing_scope;
+        self.statements(body, false)?;
+        if self.top > start.1 && (self.inside_closing_scope || !self.proto.protos.is_empty()) {
             self.emit("CLOSE", start.1, 0, 0)?;
         }
+        self.inside_closing_scope = previous;
         self.locals.truncate(start.0);
         self.top = start.1;
         Ok(())
@@ -327,11 +419,18 @@ impl Generator {
                     self.store(place, next + i)?;
                 }
             }
-            Stmt::Local(names, exprs) => {
+            Stmt::Local(names, exprs) | Stmt::CloseLocal(names, exprs, _) => {
                 self.adjust(exprs, base, names.len())?;
                 for name in names {
                     self.locals.push((name.clone(), self.top));
                     self.top += 1;
+                }
+                if let Stmt::CloseLocal(_, _, index) = stmt {
+                    if *index >= names.len() {
+                        return Err("invalid to-be-closed local index".into());
+                    }
+                    self.inside_closing_scope = true;
+                    self.emit("TBC", base + index, 0, 0)?;
                 }
             }
             Stmt::Assign(targets, values) => self.assign(targets, values)?,
@@ -365,6 +464,22 @@ impl Generator {
                     self.patch(end)?;
                 }
             }
+            Stmt::Label(name) => {
+                let label = self.labels.last_mut().and_then(|m| m.get_mut(name)).ok_or("missing label")?;
+                label.pc = self.proto.code.len();
+            }
+            Stmt::Goto(name) => {
+                let scope = self.labels.iter().rposition(|m| m.contains_key(name)).ok_or("unresolved goto")?;
+                let level = self.labels[scope][name].level;
+                if level > self.top {
+                    return Err("goto enters a local scope".into());
+                }
+                if level < self.top {
+                    self.emit("CLOSE", level, 0, 0)?;
+                }
+                let pc = self.reserve_jump()?;
+                self.labels[scope].get_mut(name).ok_or("missing label")?.jumps.push(pc);
+            }
             Stmt::Break => {
                 let pc = self.reserve_jump()?;
                 self.exits.push(pc);
@@ -376,8 +491,8 @@ impl Generator {
                 self.scope(body)?;
                 self.proto.code.push(jump(self.proto.code.len(), start)?);
                 self.patch(skip)?;
-                self.finish_loop(outer)?;
-                if usize::from(self.proto.max_stack) > base && !self.proto.protos.is_empty() {
+                if self.exits.len() > outer {
+                    self.finish_loop(outer)?;
                     self.emit("CLOSE", base, 0, 0)?;
                 }
             }
@@ -385,21 +500,26 @@ impl Generator {
                 let outer = self.exits.len();
                 let start = self.proto.code.len();
                 let locals = self.locals.len();
-                for stmt in body {
-                    self.statement(stmt)?;
-                }
+                let previous = self.inside_closing_scope;
+                self.statements(body, true)?;
                 self.expr(condition, self.top)?;
-                if !self.proto.protos.is_empty() {
+                // Test while the locals are live. A close handler may call
+                // back into Lua or mutate an upvalue used in the condition.
+                self.emit_k("TEST", self.top, 0, 0, true)?;
+                let done = self.reserve_jump()?;
+                let cleanup = self.inside_closing_scope || !self.proto.protos.is_empty();
+                if cleanup {
                     self.emit("CLOSE", base, 0, 0)?;
                 }
-                self.emit("TEST", self.top, 0, 0)?;
                 self.proto.code.push(jump(self.proto.code.len(), start)?);
+                self.patch(done)?;
+                if cleanup || self.exits.len() > outer {
+                    self.finish_loop(outer)?;
+                    self.emit("CLOSE", base, 0, 0)?;
+                }
                 self.locals.truncate(locals);
                 self.top = base;
-                self.finish_loop(outer)?;
-                if usize::from(self.proto.max_stack) > base && !self.proto.protos.is_empty() {
-                    self.emit("CLOSE", base, 0, 0)?;
-                }
+                self.inside_closing_scope = previous;
             }
             Stmt::For(name, first, last, step, body) => {
                 let outer = self.exits.len();
@@ -418,8 +538,8 @@ impl Generator {
                 self.proto.code.push(bx("FORLOOP", base, count)?);
                 self.top = base;
                 self.locals.pop();
-                self.finish_loop(outer)?;
-                if usize::from(self.proto.max_stack) > base && !self.proto.protos.is_empty() {
+                if self.exits.len() > outer {
+                    self.finish_loop(outer)?;
                     self.emit("CLOSE", base, 0, 0)?;
                 }
             }
@@ -665,8 +785,24 @@ impl Generator {
 
 /// Emit the main prototype with an external _ENV upvalue and hidden varargs.
 pub fn generate(block: &Block) -> Result<Proto> {
+    lower(block, None, None)
+}
+
+/// Compile source with statement-level line records and lexical upvalue names.
+/// The caller supplies the Lua chunk name, including its '@' or '=' prefix.
+pub fn compile_chunk(source: &[u8], name: &[u8]) -> Result<Proto> {
+    let (block, lines) = crate::compiler::parse(source, true)?;
+    lower(&block, Some(&lines), Some(name.to_vec()))
+}
+
+fn lower(block: &Block, lines: Option<&Lines>, source: Option<Vec<u8>>) -> Result<Proto> {
     let mut generator = Generator {
+        lines,
+        line: u32::from(lines.is_some()),
+        previous_line: 0,
+        labels: Vec::new(),
         proto: Proto {
+            source,
             flags: PF_VAHID,
             max_stack: 2,
             upvalues: vec![Upvalue { in_stack: true, index: 0, kind: 0 }],
@@ -683,7 +819,9 @@ pub fn generate(block: &Block) -> Result<Proto> {
     if !generator.exits.is_empty() {
         return Err("break outside loop".into());
     }
+    generator.line = generator.previous_line;
     generator.return_values(0, 1)?;
+    generator.finish_debug();
     Ok(generator.proto)
 }
 
@@ -709,6 +847,24 @@ mod tests {
             let actual = crate::Lua::new().run_bytecode(&chunk)?;
             let expected = crate::Lua::new().run(source.as_bytes())?;
             assert_eq!(actual, expected, "{source}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn jumps_match_lua_5_5_1() -> Result<()> {
+        for (source, expected) in [
+            ("local i=0 ::again:: i=i+1 if i<4 then goto again end print(i)", "4\n"),
+            ("do goto done local x=9 ::done:: end print(1)", "1\n"),
+            ("local f={} local i=0 ::l:: i=i+1 local x=i f[i]=function() return x end if i<3 then goto l end print(f[1](),f[3]())", "1\t3\n"),
+            ("for i=1,3 do if i==2 then goto done end print(i) end ::done:: print(4)", "1\n4\n"),
+        ] {
+            let proto = generate(&compile(source.as_bytes())?)?;
+            let chunk = crate::chunk::dump(&proto, true)?;
+            let mut vm = crate::Lua::new();
+            vm.set_budget(Some(10_000));
+            vm.run_bytecode(&chunk)?;
+            assert_eq!(vm.take_output(), expected.as_bytes(), "{source}");
         }
         Ok(())
     }
@@ -809,6 +965,36 @@ mod tests {
         let chunk = crate::chunk::dump(&proto, true)?;
         let expected = vec![crate::Value::Int(4), crate::Value::Int(6)];
         assert_eq!(crate::Lua::new().run_bytecode(&chunk)?, expected);
+        Ok(())
+    }
+
+    #[test]
+    fn never_omit_a_pending_close() -> Result<()> {
+        let block = compile(b"local x, y <close> = 1, nil; return f()")?;
+        let proto = generate(&block)?;
+        let mut marked = false;
+        for word in proto.code {
+            let op = Instruction(word);
+            match op.name()? {
+                "TBC" => {
+                    assert_eq!(op.a(), 1);
+                    marked = true;
+                }
+                "TAILCALL" => return Err("tail call bypasses a pending close".into()),
+                "RETURN" => assert!(op.k()),
+                _ => {}
+            }
+        }
+        assert!(marked);
+        for source in [
+            "while true do local x <close> = false; break end",
+            "repeat local x <close> = nil until true",
+            "for i=1,3 do local x <close> = nil end",
+            "do local x <close> = nil end",
+        ] {
+            let proto = generate(&compile(source.as_bytes())?)?;
+            assert!(proto.code.iter().any(|&word| Instruction(word).name() == Ok("CLOSE")));
+        }
         Ok(())
     }
 

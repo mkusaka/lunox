@@ -123,6 +123,7 @@ enum Target {
 }
 
 enum Flow {
+    Goto(String),
     Continue,
     Break,
     Return(Values),
@@ -165,6 +166,7 @@ pub struct Lua {
     output: Vec<u8>,
     depth: usize,
     budget: Option<u64>,
+    file_loader: Option<files::FileLoader>,
     output_limit: Option<usize>,
     table_budget: Option<usize>,
     function_budget: Option<usize>,
@@ -195,6 +197,7 @@ impl Lua {
             output: Vec::new(),
             depth: 0,
             budget: None,
+            file_loader: None,
             output_limit: None,
             table_budget: None,
             function_budget: None,
@@ -212,6 +215,7 @@ impl Lua {
         self.tables[0].insert(Key::Bytes(b"_VERSION".to_vec()), bytes("Lua 5.5"));
         for &name in [
             "math.random", "math.randomseed",
+            "string.gmatch", "string.dump",
             "print", "tostring", "assert", "error", "pcall", "xpcall", "load", "collectgarbage", "select", "next", "pairs",
             "ipairs", "getmetatable", "setmetatable", "rawequal", "rawlen", "rawget", "rawset", "table.insert", "table.remove", "table.concat",
             "table.unpack", "table.pack", "table.move", "table.sort", "table.create",
@@ -660,6 +664,7 @@ impl Lua {
             match self.block(&mut env, &closure.body)? {
                 Flow::Continue => return Ok(Vec::new()),
                 Flow::Break => return Err("break outside loop".into()),
+                Flow::Goto(label) => return Err(format!("no visible label '{label}'")),
                 Flow::Return(values) => return Ok(values),
                 Flow::TailCall(target, values) => {
                     // Re-enter dispatch without growing the Rust call stack.
@@ -678,124 +683,243 @@ impl Lua {
             Flow::Return(values) => Ok(values),
             Flow::TailCall(target, args) => self.call(target, args),
             Flow::Break => Err("break outside loop".into()),
+            Flow::Goto(label) => Err(format!("no visible label '{label}'")),
         }
     }
 
+    fn register_close(&self, closers: &mut Values, name: &str, value: Value) -> Result<()> {
+        if truth(&value) {
+            if self.metamethod(&value, "__close").is_none() {
+                return Err(format!("variable '{name}' got a non-closable value"));
+            }
+            closers.push(value);
+        }
+        Ok(())
+    }
+
+    fn close_scope(&mut self, closers: Values, mut outcome: Result<Flow>) -> Result<Flow> {
+        if closers.is_empty() {
+            return outcome;
+        }
+        // A call in a return expression must finish before any surrounding
+        // variables are closed. Preserve all results while unwinding.
+        if let Ok(Flow::TailCall(f, args)) = outcome {
+            outcome = self.call(f, args).map(Flow::Return);
+        }
+        self.unwind(closers, outcome)
+    }
+
+    fn unwind<T>(&mut self, closers: Values, mut outcome: Result<T>) -> Result<T> {
+        for value in closers.into_iter().rev() {
+            // A close method may itself run pcall. Keep the original error
+            // out of the VM's pending slot until this invocation finishes.
+            let pending = self.pending_error.take();
+            let error = match &outcome {
+                Ok(_) => Value::Nil,
+                Err(msg) => pending.clone().unwrap_or_else(|| bytes(msg)),
+            };
+            let result = match self.metamethod(&value, "__close") {
+                Some(method) => self.call(method, vec![value, error]),
+                None => Err("missing __close metamethod".into()),
+            };
+            match result {
+                Ok(_) => self.pending_error = pending,
+                Err(msg) => outcome = Err(msg),
+            }
+        }
+        outcome
+    }
+
     fn block(&mut self, env: &mut Env, block: &Block) -> Result<Flow> {
-        for stmt in block {
+        let mut closers = Vec::new();
+        let result = self.statements(env, block, &mut closers);
+        self.close_scope(closers, result)
+    }
+
+    fn for_in(&mut self, env: &Env, names: &[String], iter: &[Value], body: &Block) -> Result<Flow> {
+        let mut control = at(iter, 2);
+        loop {
+            self.tick()?;
+            let vals = self.call(at(iter, 0), vec![at(iter, 1), control])?;
+            control = at(&vals, 0);
+            if control == Value::Nil { return Ok(Flow::Continue); }
+            let mut scope = env.clone();
+            for (i, name) in names.iter().enumerate() {
+                scope.bind(name, at(&vals, i));
+            }
+            match self.block(&mut scope, body)? {
+                Flow::Continue => {}
+                Flow::Break => return Ok(Flow::Continue),
+                flow => return Ok(flow),
+            }
+        }
+    }
+
+    fn statements(&mut self, env: &mut Env, block: &Block, closers: &mut Values) -> Result<Flow> {
+        // Save slot identities, not the values in the slots. A backward jump
+        // forgets locals declared after the label but retains earlier writes.
+        let mut bindings = Vec::new();
+        let mut seen_label = false;
+        let mut pc = 0;
+        while let Some(stmt) = block.get(pc) {
             self.tick()?;
             match stmt {
-                Stmt::Break => return Ok(Flow::Break),
-                Stmt::Return(exprs) => {
-                    if let [call @ (Expr::Call(..) | Expr::Method(..))] = exprs.as_slice() {
-                        self.tick()?;
-                        let (target, args) = self.prepare_call(env, call)?;
-                        return Ok(Flow::TailCall(target, args));
-                    }
-                    return Ok(Flow::Return(self.list(env, exprs)?));
-                }
-                Stmt::Call(expr) => { self.eval(env, expr)?; }
-                Stmt::Global(names, exprs) => {
-                    let values = self.list(env, exprs)?;
-                    for (i, name) in names.iter().enumerate().rev() {
-                        let globals = env.locals["_ENV"].borrow().clone();
-                        let key = bytes(name);
-                        if self.lookup(globals.clone(), key)? != Value::Nil {
-                            return Err(format!("global '{name}' already defined"));
-                        }
-                        self.assign(table_id(globals)?, Key::Bytes(name.as_bytes().to_vec()), at(&values, i))?;
+                Stmt::Label(_) => seen_label = true,
+                _ if seen_label => {
+                    let names = match stmt {
+                        Stmt::Local(names, _) | Stmt::CloseLocal(names, _, _) => names.as_slice(),
+                        Stmt::LocalFunction(name, _) => std::slice::from_ref(name),
+                        _ => &[],
+                    };
+                    for name in names {
+                        bindings.push((pc, closers.len(), name, env.locals.get(name).cloned()));
                     }
                 }
-                Stmt::Local(names, exprs) => {
-                    let values = self.list(env, exprs)?;
-                    for (i, name) in names.iter().enumerate() {
-                        env.bind(name, at(&values, i));
-                    }
-                }
-                Stmt::LocalFunction(name, expr) => {
-                    env.bind(name, Value::Nil);
-                    let value = self.one(env, expr)?;
-                    env.locals[name].replace(value);
-                }
-                Stmt::Assign(targets, exprs) => self.assignment(env, targets, exprs)?,
-                Stmt::Do(body) => {
-                    let flow = self.block(&mut env.clone(), body)?;
-                    if !matches!(flow, Flow::Continue) { return Ok(flow); }
-                }
-                Stmt::If(branches, fallback) => {
-                    let mut selected = fallback;
-                    for (condition, body) in branches {
-                        if truth(&self.one(env, condition)?) {
-                            selected = body;
-                            break;
+                _ => {}
+            }
+            match self.statement(env, stmt, closers)? {
+                Flow::Continue => pc += 1,
+                Flow::Goto(label) => {
+                    let Some(target) = block.iter().position(|s| matches!(s, Stmt::Label(name) if name == &label)) else {
+                        return Ok(Flow::Goto(label));
+                    };
+                    if target < pc {
+                        let index = bindings.partition_point(|entry| entry.0 < target);
+                        if let Some(&(_, depth, _, _)) = bindings.get(index) {
+                            self.unwind(closers.split_off(depth), Ok(()))?;
+                            for (_, _, name, old) in bindings.drain(index..).rev() {
+                                if let Some(slot) = old {
+                                    env.locals.insert(name.clone(), slot);
+                                } else {
+                                    env.locals.remove(name);
+                                }
+                            }
                         }
                     }
-                    let flow = self.block(&mut env.clone(), selected)?;
-                    if !matches!(flow, Flow::Continue) { return Ok(flow); }
+                    pc = target;
                 }
-                Stmt::While(condition, body) => {
-                    while truth(&self.one(env, condition)?) {
-                        match self.block(&mut env.clone(), body)? {
-                            Flow::Continue => {}
-                            Flow::Break => break,
-                            flow => return Ok(flow),
-                        }
+                flow => return Ok(flow),
+            }
+        }
+        Ok(Flow::Continue)
+    }
+
+    fn statement(&mut self, env: &mut Env, stmt: &Stmt, closers: &mut Values) -> Result<Flow> {
+        match stmt {
+            Stmt::Label(_) => {}
+            Stmt::Goto(label) => return Ok(Flow::Goto(label.clone())),
+            Stmt::Break => return Ok(Flow::Break),
+            Stmt::Return(exprs) => {
+                if let [call @ (Expr::Call(..) | Expr::Method(..))] = exprs.as_slice() {
+                    self.tick()?;
+                    let (target, args) = self.prepare_call(env, call)?;
+                    return Ok(Flow::TailCall(target, args));
+                }
+                return Ok(Flow::Return(self.list(env, exprs)?));
+            }
+            Stmt::Call(expr) => { self.eval(env, expr)?; }
+            Stmt::Global(names, exprs) => {
+                let values = self.list(env, exprs)?;
+                for (i, name) in names.iter().enumerate().rev() {
+                    let globals = env.locals["_ENV"].borrow().clone();
+                    let key = bytes(name);
+                    if self.lookup(globals.clone(), key)? != Value::Nil {
+                        return Err(format!("global '{name}' already defined"));
+                    }
+                    self.assign(table_id(globals)?, Key::Bytes(name.as_bytes().to_vec()), at(&values, i))?;
+                }
+            }
+            Stmt::Local(names, exprs) | Stmt::CloseLocal(names, exprs, _) => {
+                let values = self.list(env, exprs)?;
+                if let Stmt::CloseLocal(_, _, index) = stmt {
+                    let name = names.get(*index).ok_or("invalid close variable index")?;
+                    self.register_close(closers, name, at(&values, *index))?;
+                }
+                for (i, name) in names.iter().enumerate() {
+                    env.bind(name, at(&values, i));
+                }
+            }
+            Stmt::LocalFunction(name, expr) => {
+                env.bind(name, Value::Nil);
+                let value = self.one(env, expr)?;
+                env.locals[name].replace(value);
+            }
+            Stmt::Assign(targets, exprs) => self.assignment(env, targets, exprs)?,
+            Stmt::Do(body) => {
+                let flow = self.block(&mut env.clone(), body)?;
+                if !matches!(flow, Flow::Continue) { return Ok(flow); }
+            }
+            Stmt::If(branches, fallback) => {
+                let mut selected = fallback;
+                for (condition, body) in branches {
+                    if truth(&self.one(env, condition)?) {
+                        selected = body;
+                        break;
                     }
                 }
-                Stmt::Repeat(body, condition) => loop {
+                let flow = self.block(&mut env.clone(), selected)?;
+                if !matches!(flow, Flow::Continue) { return Ok(flow); }
+            }
+            Stmt::While(condition, body) => {
+                while truth(&self.one(env, condition)?) {
+                    match self.block(&mut env.clone(), body)? {
+                        Flow::Continue => {}
+                        Flow::Break => break,
+                        flow => return Ok(flow),
+                    }
+                }
+            }
+            Stmt::Repeat(body, condition) => loop {
+                let mut scope = env.clone();
+                // The condition belongs to the iteration's lexical scope.
+                let mut pending = Vec::new();
+                let result = self.statements(&mut scope, body, &mut pending)
+                    .and_then(|flow| {
+                        if matches!(flow, Flow::Continue) && truth(&self.one(&scope, condition)?) {
+                            Ok(Flow::Break)
+                        } else {
+                            Ok(flow)
+                        }
+                    });
+                match self.close_scope(pending, result)? {
+                    Flow::Continue => {}
+                    Flow::Break => break,
+                    flow => return Ok(flow),
+                }
+            },
+            Stmt::For(name, init, limit, step, body) => {
+                let mut x = self.one(env, init)?;
+                let limit = self.one(env, limit)?;
+                let step = self.one(env, step)?;
+                if truth(&binary("==", step.clone(), Value::Int(0))?) {
+                    return Err("for step is zero".into());
+                }
+                let direction = if truth(&binary(">", step.clone(), Value::Int(0))?) { "<=" } else { ">=" };
+                while truth(&binary(direction, x.clone(), limit.clone())?) {
+                    self.tick()?;
                     let mut scope = env.clone();
+                    scope.bind(name, x.clone());
                     match self.block(&mut scope, body)? {
                         Flow::Continue => {}
                         Flow::Break => break,
                         flow => return Ok(flow),
                     }
-                    if truth(&self.one(&scope, condition)?) { break; }
-                },
-                Stmt::For(name, init, limit, step, body) => {
-                    let mut x = self.one(env, init)?;
-                    let limit = self.one(env, limit)?;
-                    let step = self.one(env, step)?;
-                    if truth(&binary("==", step.clone(), Value::Int(0))?) {
-                        return Err("for step is zero".into());
-                    }
-                    let direction = if truth(&binary(">", step.clone(), Value::Int(0))?) { "<=" } else { ">=" };
-                    while truth(&binary(direction, x.clone(), limit.clone())?) {
-                        self.tick()?;
-                        let mut scope = env.clone();
-                        scope.bind(name, x.clone());
-                        match self.block(&mut scope, body)? {
-                            Flow::Continue => {}
-                            Flow::Break => break,
-                            flow => return Ok(flow),
-                        }
-                        x = match (&x, &step) {
-                            (Value::Int(a), Value::Int(b)) => match a.checked_add(*b) {
-                                Some(n) => Value::Int(n),
-                                None => break,
-                            },
-                            _ => binary("+", x, step.clone())?,
-                        };
-                    }
+                    x = match (&x, &step) {
+                        (Value::Int(a), Value::Int(b)) => match a.checked_add(*b) {
+                            Some(n) => Value::Int(n),
+                            None => break,
+                        },
+                        _ => binary("+", x, step.clone())?,
+                    };
                 }
-                Stmt::ForIn(names, exprs, body) => {
-                    let iter = self.list(env, exprs)?;
-                    let mut control = at(&iter, 2);
-                    loop {
-                        self.tick()?;
-                        let vals = self.call(at(&iter, 0), vec![at(&iter, 1), control])?;
-                        control = at(&vals, 0);
-                        if control == Value::Nil { break; }
-                        let mut scope = env.clone();
-                        for (i, name) in names.iter().enumerate() {
-                            scope.bind(name, at(&vals, i));
-                        }
-                        match self.block(&mut scope, body)? {
-                            Flow::Continue => {}
-                            Flow::Break => break,
-                            flow => return Ok(flow),
-                        }
-                    }
-                }
+            }
+            Stmt::ForIn(names, exprs, body) => {
+                let iter = self.list(env, exprs)?;
+                let mut pending = Vec::new();
+                self.register_close(&mut pending, "(for state)", at(&iter, 3))?;
+                let result = self.for_in(env, names, &iter, body);
+                let flow = self.close_scope(pending, result)?;
+                if !matches!(flow, Flow::Continue) { return Ok(flow); }
             }
         }
         Ok(Flow::Continue)
@@ -808,8 +932,34 @@ impl Lua {
     }
 
     fn load_value(&mut self, args: &[Value]) -> Result<Values> {
-        let Some(Value::Bytes(data)) = args.first() else {
-            return Err("load expects a string; reader functions are unsupported".into());
+        let mut buffer = Vec::new();
+        let data = match args.first() {
+            Some(Value::Bytes(data)) => data,
+            Some(n @ (Value::Int(_) | Value::Float(_))) => {
+                buffer = render(n);
+                &buffer
+            }
+            Some(reader @ (Value::Function(_) | Value::Native(_))) => {
+                loop {
+                    self.tick()?;
+                    let values = match self.call(reader.clone(), Vec::new()) {
+                        Ok(values) => values,
+                        Err(message) => {
+                            self.pending_error = None;
+                            return Ok(vec![Value::Nil, bytes(&message)]);
+                        }
+                    };
+                    match values.first() {
+                        None | Some(Value::Nil) => break,
+                        Some(Value::Bytes(chunk)) if chunk.is_empty() => break,
+                        Some(Value::Bytes(chunk)) => buffer.extend_from_slice(chunk),
+                        Some(n @ (Value::Int(_) | Value::Float(_))) => buffer.extend(render(n)),
+                        _ => return Ok(vec![Value::Nil, bytes("reader function must return a string")]),
+                    }
+                }
+                &buffer
+            }
+            _ => return Err("load expects a string or reader function".into()),
         };
         let mode: &[u8] = match args.get(2) {
             None | Some(Value::Nil) => b"bt",
@@ -969,8 +1119,14 @@ impl Lua {
                 Value::Table(id)
             }
             _ if name.starts_with("table.") => return self.table_lib(name, args),
+            "loadfile" | "dofile" => return self.load_file(name, args),
+            "package.searchpath" => return self.search_path(args),
+            "package.lua_searcher" => return self.file_searcher(first),
             "require" => return self.require_module(first),
             "package.preloader" => return Ok(self.preload_searcher(first)),
+            "string.gsub" if matches!(args.get(2), Some(Value::Table(_) | Value::Function(_) | Value::Native(_))) => return self.gsub(args),
+            "string.gmatch" => return self.gmatch(args),
+            "string.dump" => self.dump_function(first, args.get(1).is_some_and(truth))?,
             "math.random" => return self.random.random(&args),
             "math.randomseed" => return self.random.randomseed(&args),
             _ => return crate::stdlib::call(name, args),
@@ -979,9 +1135,15 @@ impl Lua {
     }
 }
 
+#[path = "dump.rs"]
+mod dump;
 #[path = "bytevm.rs"]
 mod bytevm;
 
+#[path = "gmatch.rs"]
+mod gmatch;
+#[path = "files.rs"]
+mod files;
 #[path = "package.rs"]
 mod package;
 #[path = "meta.rs"]

@@ -43,16 +43,27 @@ fn run() -> Result<(), String> {
     if input == std::path::Path::new("-") {
         io::stdin().read_to_end(&mut data).map_err(|e| e.to_string())?;
     } else {
-        data = std::fs::read(input).map_err(|e| e.to_string())?;
+        data = std::fs::read(&input).map_err(|e| e.to_string())?;
     }
+    let data = compiler::script_body(&data);
     let proto = if data.starts_with(b"\x1bLua") {
-        chunk::load(&data)?
+        chunk::load(data)?
     } else {
-        let block = compiler::compile(&data)?;
         if parse_only && !list {
+            compiler::compile(data)?;
             return Ok(());
         }
-        codegen::generate(&block)?
+        if strip {
+            codegen::generate(&compiler::compile(data)?)?
+        } else {
+            let mut name = b"=stdin".to_vec();
+            if input != std::path::Path::new("-") {
+                // Never embed the build machine's directory hierarchy.
+                name = vec![b'@'];
+                name.extend_from_slice(input.file_name().unwrap_or_default().as_encoded_bytes());
+            }
+            codegen::compile_chunk(data, &name)?
+        }
     };
     if list {
         for (pc, &word) in proto.code.iter().enumerate() {

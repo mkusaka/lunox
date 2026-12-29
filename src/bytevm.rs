@@ -8,12 +8,41 @@ pub(super) enum ByteExit {
     TailCall(Value, Values),
 }
 
+#[derive(Default)]
+struct CloseStack {
+    registers: Vec<usize>,
+    values: Values,
+}
+
+impl CloseStack {
+    fn add(&mut self, vm: &Lua, reg: usize, value: Value) -> Result<()> {
+        if self.registers.last().is_some_and(|&last| last >= reg) {
+            return Err("out of order to-be-closed register".into());
+        }
+        vm.register_close(&mut self.values, "(bytecode local)", value)?;
+        if self.values.len() > self.registers.len() {
+            self.registers.push(reg);
+        }
+        Ok(())
+    }
+
+    fn take_from(&mut self, reg: usize) -> Values {
+        let index = self.registers.partition_point(|&i| i < reg);
+        self.registers.truncate(index);
+        self.values.split_off(index)
+    }
+}
+
 pub(super) struct ByteFn {
     proto: Proto,
     pub(super) upvalues: Vec<Slot>,
 }
 
 impl ByteFn {
+    pub(super) fn dump(&self, strip: bool) -> Result<Vec<u8>> {
+        crate::chunk::dump(&self.proto, strip)
+    }
+
     pub(super) fn loaded(proto: Proto, env: Value) -> Self {
         let upvalues = (0..proto.upvalues.len()).map(|i| {
             slot(if i == 0 { env.clone() } else { Value::Nil })
@@ -152,6 +181,18 @@ impl Lua {
     }
 
     pub(super) fn run_proto(&mut self, f: &ByteFn, args: Values) -> Result<ByteExit> {
+        let mut closers = CloseStack::default();
+        let mut result = self.run_frame(f, args, &mut closers);
+        if closers.values.is_empty() {
+            return result;
+        }
+        if let Ok(ByteExit::TailCall(target, args)) = result {
+            result = self.call(target, args).map(ByteExit::Return);
+        }
+        self.unwind(closers.values, result)
+    }
+
+    fn run_frame(&mut self, f: &ByteFn, args: Values, closers: &mut CloseStack) -> Result<ByteExit> {
         let p = &f.proto;
         let fixed = usize::from(p.num_params);
         let mut r = Frame {
@@ -310,11 +351,13 @@ impl Lua {
                     self.byte_functions.insert(id, Rc::new(ByteFn { proto, upvalues }));
                     r.write(a, Value::Function(id))?;
                 }
+                "TBC" => closers.add(self, a, r.read(a)?)?,
                 "CLOSE" => {
                     for cell in r.regs.get_mut(a..).ok_or("invalid close register")? {
                         let v = cell.borrow().clone();
                         *cell = slot(v);
                     }
+                    self.unwind(closers.take_from(a), Ok(()))?;
                 }
                 "ERRNNIL" if r.read(a)? != Value::Nil => return Err("global already defined".into()),
                 "ERRNNIL" => {}
@@ -346,9 +389,10 @@ impl Lua {
                     }
                 }
                 "TFORPREP" => {
-                    if truth(&r.read(a+3)?) { return Err("closing iterator unsupported".into()); }
+                    let close = r.read(a+3)?;
+                    closers.add(self, a+2, close.clone())?;
                     r.write(a+3, r.read(a+2)?)?;
-                    r.write(a+2, Value::Nil)?;
+                    r.write(a+2, close)?;
                     r.jump(ins.bx() as i64)?;
                 }
                 "TFORCALL" => {
@@ -400,6 +444,37 @@ mod tests {
 
     fn abc(op: &str, a: u8, b: u8, c: u8) -> Result<u32> {
         Ok(Instruction::abc(op, a, b, c, false)?.0)
+    }
+
+    #[test]
+    fn close_registers_unwind_once_on_explicit_close_return_and_error() -> Result<()> {
+        let mut vm = Lua::new();
+        vm.run(br#"
+            log=''
+            local mt={__close=function(self,e) log=log..self.tag..(e and '!' or '.') end}
+            outer=setmetatable({tag='a'},mt)
+            inner=setmetatable({tag='b'},mt)
+        "#)?;
+        let mut p = Proto {
+            max_stack: 3,
+            upvalues: vec![Upvalue::default()],
+            constants: vec![Constant::Bytes(b"outer".to_vec()), Constant::Bytes(b"inner".to_vec())],
+            code: vec![
+                abc("GETTABUP", 0, 0, 0)?,
+                abc("TBC", 0, 0, 0)?,
+                abc("GETTABUP", 1, 0, 1)?,
+                abc("TBC", 1, 0, 0)?,
+                abc("CLOSE", 1, 0, 0)?,
+                Instruction::abc("RETURN", 0, 1, 0, true)?.0,
+            ],
+            ..Proto::default()
+        };
+        vm.run_bytecode(&dump(&p, true)?)?;
+        assert_eq!(vm.run(b"return log")?, [Value::Bytes(b"b.a.".to_vec())]);
+        p.code.insert(5, abc("CALL", 2, 1, 1)?);
+        assert!(vm.run_bytecode(&dump(&p, true)?).is_err());
+        assert_eq!(vm.run(b"return log")?, [Value::Bytes(b"b.a.b.a!".to_vec())]);
+        Ok(())
     }
 
     #[test]

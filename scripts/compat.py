@@ -13,6 +13,14 @@ import sys
 
 ROOT = Path(__file__).resolve().parent.parent
 CASES = {
+    "reader": "local a={'ret','urn ',8,', x'} local i=0 local f=assert(load(function() i=i+1 return a[i] end,'reader','t',{x=9})) print(f())",
+    "reader-error": "local f,e=load(function() error({}) end) print(f,type(e))",
+    "reader-type": "local f,e=load(function() return {} end) print(f,type(e))",
+    "labels": "local i=1 ::loop:: i=i+1 if i < 5 then goto loop end print(i)",
+    "close": "do local x <close> = setmetatable({}, {__close=function(_,e) print('closed',e) end}) end",
+    "gmatch": "for n,w in string.gmatch('ab cd','()(%w+)') do print(n,w) end",
+    "gsub-fn": "print(string.gsub('ab cd','%a+',string.upper))",
+    "gsub-table": "print(string.gsub('ab cd','%a+',{ab=12}))",
     "preload": "package.preload.demo=function(n,d) return n..d end print(require('demo'));print(require('demo'))",
     "seeded-random": "math.randomseed(42,7); print(math.random(100), math.random(-100,100), math.random(0))",
     "lazy-position": "print(string.match('axbxc','()a.-x()'))",

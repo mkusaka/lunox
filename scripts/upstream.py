@@ -41,7 +41,7 @@ def main():
                 passed += status == "pass"
             print(f"Parsed {passed}/{len(paths)} suite files")
             return int(passed != len(paths))
-        status = invoke([RELEASE / "lunox", "-e", "_U=true", "all.lua"], working)
+        status = invoke([RELEASE / "lunox", "--allow-files", "-e", "_U=true", "all.lua"], working)
         print("Lua basic suite:", status.replace(temp, "<tmp>"))
         return int(status != "pass")
 

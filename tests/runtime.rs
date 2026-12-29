@@ -409,3 +409,138 @@ fn indexed_assignments_follow_register_lifetimes() -> Result<(), String> {
     }
     Ok(())
 }
+
+#[test]
+fn close_locals_unwind_after_return_values_in_reverse_order() -> Result<(), String> {
+    let mut lua = Lua::new();
+    let out = lua.run(
+        br#"
+        local log = ''
+        local function resource(tag)
+            return setmetatable({tag=tag}, {__close=function(self,err)
+                assert(err==nil)
+                log=log..self.tag
+            end})
+        end
+        local function result() log=log..'r'; return 1,nil,3 end
+        local function f()
+            local a <close> = resource('a')
+            do
+                local unused, b <close> = 0,resource('b')
+                return result()
+            end
+        end
+        local x,y,z=f()
+        return log,x,y,z
+        "#,
+    )?;
+    assert_eq!(out, [Bytes(b"rba".to_vec()), Int(1), Nil, Int(3)]);
+    Ok(())
+}
+
+#[test]
+fn close_locals_propagate_error_objects_and_continue_after_close_errors() -> Result<(), String> {
+    let mut lua = Lua::new();
+    let out = lua.run(
+        br#"
+        local original, replacement = {}, {}
+        local seen = false
+        local function f()
+            local outer <close> = setmetatable({}, {__close=function(t,e)
+                seen = e == replacement
+                pcall(error,'inner')
+            end})
+            local inner <close> = setmetatable({}, {__close=function(t,e)
+                assert(e==original)
+                error(replacement)
+            end})
+            error(original)
+        end
+        local ok, err = pcall(f)
+        return ok, seen, err == replacement
+        "#,
+    )?;
+    assert_eq!(out, [Bool(false), Bool(true), Bool(true)]);
+    Ok(())
+}
+
+#[test]
+fn close_locals_cover_break_repeat_and_iterator_state() -> Result<(), String> {
+    let mut lua = Lua::new();
+    lua.set_budget(Some(1000));
+    let out = lua.run(
+        br#"
+        local n=0
+        local function open()
+            return setmetatable({}, {__close=function() n=n+1 end})
+        end
+        while true do local a <close> = open(); break end
+        assert(n==1)
+        repeat
+            local b <close> = open()
+        until b and n==1
+        assert(n==2)
+        for k,v in next, {one=1}, nil, open() do
+            local c <close> = open()
+            break
+        end
+        return n
+        "#,
+    )?;
+    assert_eq!(out, [Int(4)]);
+    Ok(())
+}
+
+#[test]
+fn close_locals_accept_nil_and_false_but_reject_other_nonclosables() -> Result<(), String> {
+    let mut lua = Lua::new();
+    lua.run(b"local x <close> = nil; local y <close> = false")?;
+    assert!(lua.run(b"local bad <close> = 1").is_err());
+    assert!(lua.run(b"local bad <close> = {}").is_err());
+    assert!(lua.run(b"local bad <close> = false; bad = nil").is_err());
+    Ok(())
+}
+
+#[test]
+fn backward_goto_rebinds_locals_and_unwinds_close_handlers() -> Result<(), String> {
+    let mut lua = Lua::new();
+    lua.set_budget(Some(2000));
+    let out = lua.run(br#"
+        local n, log, slots = 0, '', {}
+        local x='base'
+        ::again::
+        n=n+1
+        assert(x=='base')
+        local x=n
+        local a <close> = setmetatable({}, {__close=function() log=log..x end})
+        slots[n]=function() return x end
+        if n<3 then goto again end
+        return log,slots[1](),slots[2](),slots[3]()
+    "#)?;
+    assert_eq!(out, [Bytes(b"12".to_vec()), Int(1), Int(2), Int(3)]);
+    Ok(())
+}
+
+#[test]
+fn goto_can_reach_skipped_labels_and_exit_nested_scopes() -> Result<(), String> {
+    let mut lua = Lua::new();
+    lua.set_budget(Some(2000));
+    let out = lua.run(br#"
+        local n=0
+        goto start
+        ::skipped::
+        n=n+10
+        goto done
+        ::start::
+        while true do
+            local a <close> = setmetatable({}, {__close=function() n=n+1 end})
+            goto skipped
+        end
+        ::done::
+        return n
+    "#)?;
+    assert_eq!(out, [Int(11)]);
+    lua.set_budget(Some(100));
+    assert!(lua.run(b"::loop:: goto loop").is_err());
+    Ok(())
+}

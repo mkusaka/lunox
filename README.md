@@ -44,7 +44,7 @@ in a VM-owned heap. Collection between chunks does not bound memory during
 a chunk. An evaluation budget does not bound native callbacks, allocations
 or all parsing work. Use only trusted inputs.
 
-The standard library is incomplete. Coroutines, to-be-closed variables,
+The standard library is incomplete. Coroutines, full close semantics,
 native C modules, incremental and generational collection, and full debug
 support remain open. The initial arithmetic and instruction Kani harnesses
 are proof obligations, not a correctness claim.
@@ -53,3 +53,8 @@ The separate `lunoxc` binary emits Lua 5.5 bytecode for supported source
 constructs. The register VM accepts compatible binary chunks. See the
 [porting map](docs/porting.md) and [verification notes](verification/README.md)
 for limitations and open obligations. Neither path is production-ready.
+
+For trusted scripts, the CLI option `--allow-files` enables unrestricted
+file reads through `loadfile`, `dofile` and the Lua module searcher.
+Embedded callers can install a reader with `Lua::set_file_loader`.
+Without a reader, modules can still be provided through `package.preload`.

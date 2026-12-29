@@ -20,15 +20,21 @@ const SYMBOLS: &[&str] = &[
 ];
 
 pub fn lex(source: &[u8]) -> Result<Vec<Token>, String> {
+    lex_with_lines(source, |_| {})
+}
+
+pub(crate) fn lex_with_lines(source: &[u8], mut record: impl FnMut(usize)) -> Result<Vec<Token>, String> {
     let mut scanner = Scanner {
         rest: source,
         line: 1,
+        token_line: 1,
     };
     let mut tokens = Vec::new();
     loop {
         let token = scanner
             .next_token()
             .map_err(|message| format!("line {}: {message}", scanner.line))?;
+        record(scanner.token_line);
         if token == Token::Eof {
             tokens.push(token);
             return Ok(tokens);
@@ -40,6 +46,7 @@ pub fn lex(source: &[u8]) -> Result<Vec<Token>, String> {
 struct Scanner<'a> {
     rest: &'a [u8],
     line: usize,
+    token_line: usize,
 }
 
 fn space(byte: u8) -> bool {
@@ -103,6 +110,7 @@ impl Scanner<'_> {
                 }
             }
         }
+        self.token_line = self.line;
         let Some(first) = self.peek() else {
             return Ok(Token::Eof);
         };

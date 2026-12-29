@@ -120,3 +120,46 @@ fn compiler_stdout_runs_like_source_with_captured_values() -> io::Result<()> {
     assert_eq!(via_vm.stdout, direct.stdout);
     Ok(())
 }
+
+fn compile_stdin(source: &[u8], strip: bool) -> io::Result<Output> {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_lunoxc"));
+    if strip {
+        cmd.arg("-s");
+    }
+    let mut child = cmd
+        .args(["-o", "-", "-"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    child.stdin.take().unwrap().write_all(source)?;
+    child.wait_with_output()
+}
+
+#[test]
+fn compiler_preserves_source_lines_and_strips_debug_records() -> Result<(), Box<dyn std::error::Error>> {
+    let mut source = b"\xef\xbb\xbf#!/usr/bin/env lunox\nlocal x=5\nlocal function f()\nreturn x\nend\n".to_vec();
+    source.extend_from_slice(&[b'\n'; 160]);
+    source.extend_from_slice(b"print(f())");
+    let result = compile_stdin(&source, false)?;
+    assert!(result.status.success());
+    let proto = lunox::chunk::load(&result.stdout)?;
+    assert_eq!(proto.source.as_deref(), Some(b"=stdin".as_slice()));
+    assert_eq!(proto.debug.line_deltas.len(), proto.code.len());
+    assert!(proto.debug.absolute_lines.iter().any(|&(_, line)| line == 166));
+    let child = &proto.protos[0];
+    assert_eq!(child.source, proto.source);
+    assert_eq!(child.line_defined, 3);
+    assert!(child.debug.upvalue_names.contains(&Some(b"x".to_vec())));
+    let mut binary = b"#!lunox\n".to_vec();
+    binary.extend_from_slice(&result.stdout);
+    assert_eq!(invoke(&["-"], &binary)?.stdout, b"5\n");
+    let stripped = compile_stdin(&binary, true)?;
+    assert!(stripped.status.success());
+    let stripped = lunox::chunk::load(&stripped.stdout)?;
+    for p in [&stripped, &stripped.protos[0]] {
+        assert!(p.source.is_none());
+        assert_eq!(p.debug, lunox::chunk::DebugInfo::default());
+    }
+    Ok(())
+}

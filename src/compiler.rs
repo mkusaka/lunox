@@ -1,17 +1,22 @@
 //! Lua source parser. Expressions use the binding powers from Lua's lparser.c.
-use crate::lexer::{Token, lex};
+use crate::lexer::{Token, lex_with_lines};
+
+use std::collections::{HashMap, HashSet};
 
 pub type Block = Vec<Stmt>;
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Stmt {
     Local(Vec<String>, Vec<Expr>),
+    CloseLocal(Vec<String>, Vec<Expr>, usize),
     Global(Vec<String>, Vec<Expr>),
     LocalFunction(String, Expr),
     Assign(Vec<Expr>, Vec<Expr>),
     Call(Expr),
     Return(Vec<Expr>),
     Break,
+    Label(String),
+    Goto(String),
     Do(Block),
     If(Vec<(Expr, Block)>, Block),
     While(Expr, Block),
@@ -45,19 +50,59 @@ type Parsed<T> = Result<T, String>;
 
 /// Parse a text chunk, including its top-level vararg scope.
 pub fn compile(source: &[u8]) -> Result<Block, String> {
+    parse(source, false).map(|(block, _)| block)
+}
+
+/// File loaders preserve the interpreter line for source diagnostics, but
+/// a binary chunk must start with its signature.
+pub fn script_body(input: &[u8]) -> &[u8] {
+    let input = input.strip_prefix(b"\xef\xbb\xbf").unwrap_or(input);
+    if !input.starts_with(b"#") {
+        return input;
+    }
+    let Some(line) = input.iter().position(|&b| b == b'\n') else {
+        return &[];
+    };
+    let binary = input.get(line + 1) == Some(&0x1b);
+    &input[line + usize::from(binary)..]
+}
+
+// Keys identify statements in finalized Vec buffers, never dereferenced.
+// Only used by compile_chunk while the original AST is immutable and alive.
+pub(crate) type Lines = HashMap<*const Stmt, u32>;
+
+pub(crate) fn parse(source: &[u8], debug: bool) -> Parsed<(Block, Lines)> {
+    let mut token_lines = Vec::new();
+    let tokens = lex_with_lines(source, |line| {
+        if debug {
+            token_lines.push(line as u32);
+        }
+    })?;
     let mut parser = Parser {
-        tokens: lex(source)?.into(),
+        tokens: tokens.into(),
+        token_lines,
+        lines: Lines::new(),
         position: 0,
         nesting: 0,
         loops: 0,
         vararg: true,
+        labels: HashSet::new(),
+        pending: Vec::new(),
         bindings: vec![Binding::Local("_ENV".into(), false)],
     };
     let block = parser.block()?;
     if parser.peek() != &Token::Eof {
         return Err(parser.error("unexpected block terminator"));
     }
-    Ok(block)
+    parser.check_jumps()?;
+    Ok((block, parser.lines))
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Attribute {
+    Mutable,
+    Const,
+    Close,
 }
 
 // The boolean in each variant records the read-only attribute.
@@ -68,12 +113,16 @@ enum Binding {
 }
 
 struct Parser {
+    token_lines: Vec<u32>,
+    lines: Lines,
     tokens: std::collections::VecDeque<Token>,
     position: usize,
     nesting: usize,
     loops: usize,
     vararg: bool,
     bindings: Vec<Binding>,
+    labels: HashSet<String>,
+    pending: Vec<(String, usize)>,
 }
 
 fn binding_power(op: &str) -> Option<(u8, u8)> {
@@ -158,11 +207,41 @@ impl Parser {
         Ok(body)
     }
 
+    fn check_jumps(&self) -> Parsed<()> {
+        if let Some((name, _)) = self.pending.first() {
+            return Err(self.error(&format!("no visible label '{name}' for <goto>")));
+        }
+        Ok(())
+    }
+
     fn statements(&mut self) -> Parsed<Block> {
+        let base = self.bindings.len();
+        let first_jump = self.pending.len();
+        let mut labels = HashMap::new();
         self.enter()?;
         let mut body = Vec::new();
+        let mut lines = Vec::new();
         while !self.at_end() {
             if self.eat(";") {
+                continue;
+            }
+            if let Some(&line) = self.token_lines.get(self.position) {
+                lines.push(line);
+            }
+            if self.eat("::") {
+                let name = self.name()?;
+                self.expect("::")?;
+                if !self.labels.insert(name.clone()) {
+                    return Err(self.error(&format!("label '{name}' already defined")));
+                }
+                labels.insert(name.clone(), (body.len(), self.bindings.len()));
+                body.push(Stmt::Label(name));
+                continue;
+            }
+            if self.eat("goto") {
+                let name = self.name()?;
+                self.pending.push((name.clone(), self.bindings.len()));
+                body.push(Stmt::Goto(name));
                 continue;
             }
             if self.eat("return") {
@@ -177,6 +256,30 @@ impl Parser {
             }
             body.push(self.statement()?);
         }
+        // Resolve in the innermost block first. A jump leaving this block
+        // cannot use its locals to enter a new scope in the outer block.
+        if self.pending.len() > first_jump {
+            let last = if self.peek() == &Token::Sym("until") {
+                Some(body.len())
+            } else {
+                body.iter().rposition(|s| !matches!(s, Stmt::Label(_)))
+            };
+            for (name, depth) in self.pending.split_off(first_jump) {
+                if let Some(&(index, target)) = labels.get(&name) {
+                    if target > depth && last.is_some_and(|end| index < end) {
+                        return Err(self.error(&format!("<goto {name}> jumps into a new scope")));
+                    }
+                } else {
+                    self.pending.push((name, base));
+                }
+            }
+        }
+        for name in labels.keys() {
+            self.labels.remove(name);
+        }
+        for (stmt, line) in body.iter().zip(lines) {
+            self.lines.insert(std::ptr::from_ref(stmt), line);
+        }
         self.nesting -= 1;
         Ok(body)
     }
@@ -189,15 +292,23 @@ impl Parser {
         Ok(body)
     }
 
-    fn attribute(&mut self, default: bool) -> Parsed<bool> {
+    fn attribute(&mut self, default: Attribute) -> Parsed<Attribute> {
         if !self.eat("<") {
             return Ok(default);
         }
         let attr = self.name()?;
         self.expect(">")?;
         match attr.as_str() {
-            "const" => Ok(true),
+            "const" => Ok(Attribute::Const),
+            "close" => Ok(Attribute::Close),
             _ => Err(self.error(&format!("unsupported attribute '{attr}'"))),
+        }
+    }
+
+    fn global_attribute(&mut self, default: Attribute) -> Parsed<Attribute> {
+        match self.attribute(default)? {
+            Attribute::Close => Err(self.error("global variable cannot be to-be-closed")),
+            attr => Ok(attr),
         }
     }
 
@@ -249,9 +360,9 @@ impl Parser {
             self.bindings.push(Binding::Global(name.clone(), false));
             return Ok(Stmt::Global(vec![name], vec![self.function(false)?]));
         }
-        let default = self.attribute(false)?;
+        let default = self.global_attribute(Attribute::Mutable)?;
         if self.eat("*") {
-            self.bindings.push(Binding::Wildcard(default));
+            self.bindings.push(Binding::Wildcard(default == Attribute::Const));
             return Ok(Stmt::Do(Vec::new()));
         }
         let mut names = Vec::new();
@@ -261,7 +372,7 @@ impl Parser {
             if name == "_ENV" {
                 return Err(self.error("_ENV cannot be global"));
             }
-            let constant = self.attribute(default)?;
+            let constant = self.global_attribute(default)? == Attribute::Const;
             bindings.push(Binding::Global(name.clone(), constant));
             names.push(name);
             if !self.eat(",") {
@@ -283,7 +394,11 @@ impl Parser {
         for (i, name) in names.iter().enumerate() {
             self.bindings.push(Binding::Local(name.clone(), i == 0));
         }
+        let first_jump = self.pending.len();
         let body = self.loop_body("end")?;
+        for (_, depth) in &mut self.pending[first_jump..] {
+            *depth = saved;
+        }
         self.bindings.truncate(saved);
         Ok(body)
     }
@@ -364,13 +479,17 @@ impl Parser {
                 self.bindings.push(Binding::Local(name.clone(), false));
                 return Ok(Stmt::LocalFunction(name, self.function(false)?));
             }
-            let default = self.attribute(false)?;
+            let default = self.attribute(Attribute::Mutable)?;
+            let mut close = None;
             let mut names = Vec::new();
             let mut bindings = Vec::new();
             loop {
                 let name = self.name()?;
-                let constant = self.attribute(default)?;
-                bindings.push(Binding::Local(name.clone(), constant));
+                let attr = self.attribute(default)?;
+                if attr == Attribute::Close && close.replace(names.len()).is_some() {
+                    return Err(self.error("multiple to-be-closed variables in a local list"));
+                }
+                bindings.push(Binding::Local(name.clone(), attr != Attribute::Mutable));
                 names.push(name);
                 if !self.eat(",") {
                     break;
@@ -382,7 +501,10 @@ impl Parser {
                 Vec::new()
             };
             self.bindings.extend(bindings);
-            return Ok(Stmt::Local(names, values));
+            return Ok(match close {
+                Some(index) => Stmt::CloseLocal(names, values, index),
+                None => Stmt::Local(names, values),
+            });
         }
         if self.eat("function") {
             let mut target = self.variable(true, true)?;
@@ -459,7 +581,12 @@ impl Parser {
         let old = (self.loops, self.vararg);
         self.loops = 0;
         self.vararg = vararg.is_some();
+        let labels = std::mem::take(&mut self.labels);
+        let pending = std::mem::take(&mut self.pending);
         let body = self.block()?;
+        self.check_jumps()?;
+        self.labels = labels;
+        self.pending = pending;
         self.bindings.truncate(saved);
         (self.loops, self.vararg) = old;
         self.expect("end")?;
@@ -643,6 +770,32 @@ mod tests {
     }
 
     #[test]
+    fn label_visibility_and_scope() {
+        for source in [
+            "goto a local x ::a:: ::b:: ;",
+            "do goto done end ::done:: return",
+            "do ::a:: end ::a::",
+            "::a:: local function f() ::a:: end",
+            "::a:: local x=1 goto a",
+        ] {
+            assert!(compile(source.as_bytes()).is_ok(), "{source}");
+        }
+        for source in [
+            "goto missing",
+            "goto a do ::a:: end",
+            "::a:: local function f() goto a end",
+            "::a:: do ::a:: end",
+            "goto a local x ::a:: return x",
+            "do local x goto a end local y ::a:: return y",
+            "goto a global x ::a:: return",
+            "for i=1,2 do goto l end local x ::l:: return x",
+            "repeat goto a local x ::a:: until true",
+        ] {
+            assert!(compile(source.as_bytes()).is_err(), "{source}");
+        }
+    }
+
+    #[test]
     fn nested_control_flow_and_calls() {
         let source = br#"
             local t = { [2] = true; name = 'x', 5, }
@@ -692,6 +845,24 @@ mod tests {
         ] {
             assert!(compile(source.as_bytes()).is_err(), "{source}");
         }
+    }
+
+    #[test]
+    fn close_attributes_are_scoped_and_unique() -> Parsed<()> {
+        let block = compile(b"local a, b <close>, c = 1, nil, 3")?;
+        assert!(matches!(block.as_slice(), [Stmt::CloseLocal(_, _, 1)]));
+        assert!(compile(b"local <close> a, b <const> = false, 3").is_ok());
+        for source in [
+            "local a <close>, b <close>",
+            "local <close> a, b",
+            "local a <close> = nil; a = false",
+            "local a <close> = nil; local function f() a=nil end",
+            "global <close> *",
+            "global a <close>",
+        ] {
+            assert!(compile(source.as_bytes()).is_err(), "{source}");
+        }
+        Ok(())
     }
 
     #[test]
