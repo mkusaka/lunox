@@ -1,6 +1,8 @@
 """Regression tests for the non-soft Lua suite runner."""
 import subprocess
 import unittest
+from unittest.mock import patch
+from types import SimpleNamespace
 
 import full_suite as runner
 
@@ -49,6 +51,16 @@ class FullSuite(unittest.TestCase):
         for result in blocked.values():
             self.assertTrue(result.status.startswith("blocked"))
             self.assertEqual(runner.exit_status([True, result.passed]), 1)
+
+    def test_examples_resolve_fixtures_from_the_repository_root(self):
+        opts = SimpleNamespace(lunox=runner.RELEASE / "lunox", timeout=60)
+        process = subprocess.CompletedProcess([], 0, b"live files.lua passed\n", b"")
+        with patch.object(runner.Path, "is_file", return_value=True), \
+             patch.object(subprocess, "run", return_value=process) as run:
+            result = runner.example(opts, "live_files", [], b"live files.lua passed")
+        self.assertTrue(result.passed)
+        cwd = run.call_args.kwargs["cwd"]
+        self.assertEqual(cwd / "target/reference/lua-5.5.1-tests", runner.SUITE)
 
     def test_platform_probe_refuses_unknown_layouts(self):
         with self.assertRaises(ValueError):

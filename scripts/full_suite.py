@@ -17,7 +17,7 @@ import shutil
 import subprocess
 import tempfile
 
-from upstream import LUA, RELEASE, SUITE
+from upstream import LUA, RELEASE, ROOT, SUITE
 
 # Execution order and load modes in Lua 5.5.1 all.lua.
 ORDER = ("main gc db calls strings literals tpack attrib gengc locals constructs code "
@@ -193,7 +193,7 @@ def example(opts, name, inputs, marker):
         return Result(f"unavailable (build example {name})", b"")
     try:
         job = subprocess.run([binary, *(SUITE / p for p in inputs)],
-                             cwd=SUITE.parents[1], timeout=opts.timeout,
+                             cwd=ROOT, timeout=opts.timeout,
                              stdin=subprocess.DEVNULL, capture_output=True)
     except subprocess.TimeoutExpired:
         return Result("timeout", b"")
