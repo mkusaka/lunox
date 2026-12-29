@@ -1,6 +1,6 @@
 //! End-to-end regression tests using only the public embedding API.
 use lunox::{Lua, Value};
-use Value::{Bool, Bytes, Int, Nil};
+use Value::{Bool, Int, Nil};
 
 #[test]
 fn shared_upvalues_and_shadowing_survive_separate_chunks() -> Result<(), String> {
@@ -42,7 +42,7 @@ fn metatable_chains_use_raw_access_and_preserve_identity() -> Result<(), String>
     )?;
     assert_eq!(
         lua.run(b"return a.key, rawget(a,'key'), a==b, rawequal(a,b), getmetatable(a)")?,
-        [Int(23), Nil, Bool(true), Bool(false), Bytes(b"sealed".to_vec())]
+        [Int(23), Nil, Bool(true), Bool(false), Value::bytes(b"sealed".to_vec())]
     );
     assert_eq!(lua.run(b"return (pcall(setmetatable, a, {}))")?, [Bool(false)]);
     Ok(())
@@ -75,7 +75,7 @@ fn callback_errors_unwind_to_protected_call_and_vm_remains_usable() -> Result<()
             return pcall(table.sort, {2, 3, 1}, compare)
             "#,
         )?,
-        [Bool(false), Bytes(b"comparator failed".to_vec())]
+        [Bool(false), Value::bytes(b"comparator failed".to_vec())]
     );
     assert_eq!(
         lua.run(b"local a={2,3,1}; table.sort(a); return table.unpack(a)")?,
@@ -105,10 +105,10 @@ fn script_parameters_preserve_binary_arguments() -> Result<(), String> {
     assert_eq!(
         lua.run_script(b"return arg[-1], arg[0], arg[1], ...", &argv[2..])?,
         [
-            Bytes(argv[0].clone()),
-            Bytes(argv[1].clone()),
-            Bytes(argv[2].clone()),
-            Bytes(argv[2].clone()),
+            Value::bytes(argv[0].clone()),
+            Value::bytes(argv[1].clone()),
+            Value::bytes(argv[2].clone()),
+            Value::bytes(argv[2].clone()),
         ]
     );
     Ok(())
@@ -126,7 +126,7 @@ fn host_callbacks_preserve_aliases_and_propagate_errors() -> Result<(), String> 
     assert_eq!(lua.run(b"return old(21), twice(21)")?, [Int(42), Int(0)]);
     assert_eq!(
         lua.run(b"return pcall(old, 'bad')")?,
-        [Bool(false), Bytes(b"expected one integer".to_vec())]
+        [Bool(false), Value::bytes(b"expected one integer".to_vec())]
     );
     lua.set_function("invalid", |_| Ok(vec![Value::Table(usize::MAX)]));
     assert_eq!(lua.run(b"return (pcall(invalid))")?, [Bool(false)]);
@@ -217,7 +217,7 @@ fn binary_load_receives_custom_environment() -> Result<(), String> {
     let block = lunox::compiler::compile(b"return x")?;
     let data = lunox::chunk::dump(&lunox::codegen::generate(&block)?, true)?;
     let mut lua = Lua::new();
-    lua.set_function("getchunk", move |_| Ok(vec![Bytes(data.clone())]));
+    lua.set_function("getchunk", move |_| Ok(vec![Value::bytes(data.clone())]));
     let result = lua.run(
         br#"
         assert(load(getchunk(),nil,'t') == nil)
@@ -363,7 +363,7 @@ fn mutual_tail_calls_through_methods_reach_host_callbacks() -> Result<(), String
         end
         return t:a(1001)
     "#;
-    assert_eq!(lua.run(source)?, [Int(42), Bytes(b"b".to_vec())]);
+    assert_eq!(lua.run(source)?, [Int(42), Value::bytes(b"b".to_vec())]);
     Ok(())
 }
 
@@ -385,7 +385,7 @@ fn tail_calls_respect_limits_error_boundaries_and_parentheses() -> Result<(), St
         local function single() return (pass()) end
         return select('#',single()),pcall(fail,1000)
     "#;
-    assert_eq!(lua.run(source)?, [Int(1), Bool(false), Bytes(b"stopped".to_vec())]);
+    assert_eq!(lua.run(source)?, [Int(1), Bool(false), Value::bytes(b"stopped".to_vec())]);
     Ok(())
 }
 
@@ -434,7 +434,7 @@ fn close_locals_unwind_after_return_values_in_reverse_order() -> Result<(), Stri
         return log,x,y,z
         "#,
     )?;
-    assert_eq!(out, [Bytes(b"rba".to_vec()), Int(1), Nil, Int(3)]);
+    assert_eq!(out, [Value::bytes(b"rba".to_vec()), Int(1), Nil, Int(3)]);
     Ok(())
 }
 
@@ -517,7 +517,7 @@ fn backward_goto_rebinds_locals_and_unwinds_close_handlers() -> Result<(), Strin
         if n<3 then goto again end
         return log,slots[1](),slots[2](),slots[3]()
     "#)?;
-    assert_eq!(out, [Bytes(b"12".to_vec()), Int(1), Int(2), Int(3)]);
+    assert_eq!(out, [Value::bytes(b"12".to_vec()), Int(1), Int(2), Int(3)]);
     Ok(())
 }
 
@@ -542,5 +542,38 @@ fn goto_can_reach_skipped_labels_and_exit_nested_scopes() -> Result<(), String> 
     assert_eq!(out, [Int(11)]);
     lua.set_budget(Some(100));
     assert!(lua.run(b"::loop:: goto loop").is_err());
+    Ok(())
+}
+
+#[test]
+fn deep_non_tail_calls_preserve_capture_and_unwind() -> Result<(), String> {
+    Lua::new().run(br#"
+        local calls, closed = 0, 0
+        local mt = {__close=function() closed=closed+1 end}
+        local function recurse(n, fail)
+            calls = calls+1
+            local v <close> = setmetatable({}, mt)
+            if n==0 then
+                if fail then error('stop') end
+                return 0
+            end
+            return recurse(n-1, fail)+1
+        end
+        assert(recurse(300,false)==300)
+        assert(calls==301 and closed==301)
+        assert(not pcall(recurse,300,true))
+        assert(calls==602 and closed==602)
+    "#)?;
+    Ok(())
+}
+
+#[test]
+fn failed_integer_conversion_reports_the_field() -> Result<(), String> {
+    Lua::new().run(br#"
+        for _,s in ipairs{'math.huge << 1', '1 << math.huge'} do
+            local ok,msg = pcall(assert(load('return '..s)))
+            assert(not ok and msg:find("field 'huge'", 1, true))
+        end
+    "#)?;
     Ok(())
 }

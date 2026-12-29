@@ -19,7 +19,7 @@ pub const BUILTINS: &[&str] = &[
 ];
 
 fn text(s: &str) -> Value {
-    Bytes(s.as_bytes().to_vec())
+    Value::bytes(s.as_bytes().to_vec())
 }
 
 fn numeric_string(bytes: &[u8], base: Option<u32>) -> Option<Value> {
@@ -256,7 +256,7 @@ fn codes(name: &str, args: Vec<Value>) -> Result<Vec<Value>, String> {
     let mut args = args.into_iter();
     let s = match args.next() {
         Some(Bytes(s)) => s,
-        Some(n @ (Int(_) | Float(_))) => crate::ops::render(&n),
+        Some(n @ (Int(_) | Float(_))) => crate::ops::render(&n).into(),
         _ => return Err("string expected".into()),
     };
     let control = args.next();
@@ -351,7 +351,7 @@ fn string(name: &str, args: &[Value]) -> Result<Vec<Value>, String> {
                 utf_char(n, &mut bytes)?;
             }
         }
-        return Ok(vec![Bytes(bytes)]);
+        return Ok(vec![Value::bytes(bytes)]);
     }
     let Some(Bytes(s)) = args.first() else {
         return Err("string expected".into());
@@ -373,7 +373,7 @@ fn string(name: &str, args: &[Value]) -> Result<Vec<Value>, String> {
                     }
                     _ => return Err("string or number replacement expected".into()),
                 };
-                return crate::pattern::gsub(s, pattern, replacement, count);
+                return crate::pattern::gsub_shared(s.clone(), pattern, replacement, count);
             }
             let start = relative(opt_int(args.get(2), 1)?, len).max(1) - 1;
             let plain = !matches!(args.get(3), None | Some(Nil | Bool(false)));
@@ -382,11 +382,11 @@ fn string(name: &str, args: &[Value]) -> Result<Vec<Value>, String> {
         "string.pack" => pack::pack(s, &args[1..])?,
         "string.unpack" => return pack::unpack(s, &args[1..]),
         "string.packsize" => pack::packsize(s)?,
-        "string.format" => Bytes(format::apply(s, &args[1..])?),
+        "string.format" => Value::bytes(format::apply(s, &args[1..])?),
         "string.len" => Int(len),
-        "string.lower" => Bytes(s.to_ascii_lowercase()),
-        "string.upper" => Bytes(s.to_ascii_uppercase()),
-        "string.reverse" => Bytes(s.iter().rev().copied().collect()),
+        "string.lower" => Value::bytes(s.to_ascii_lowercase()),
+        "string.upper" => Value::bytes(s.to_ascii_uppercase()),
+        "string.reverse" => Value::bytes(s.iter().rev().copied().collect()),
         "string.rep" => {
             let count = integer(args.get(1).ok_or("count expected")?)?.max(0) as usize;
             let sep: &[u8] = match args.get(2) {
@@ -409,7 +409,7 @@ fn string(name: &str, args: &[Value]) -> Result<Vec<Value>, String> {
                     out.extend_from_slice(s);
                 }
             }
-            Bytes(out)
+            Value::bytes(out)
         }
         "string.sub" | "string.byte" => {
             if name == "string.sub" && matches!(args.get(1), None | Some(Nil)) {
@@ -422,7 +422,7 @@ fn string(name: &str, args: &[Value]) -> Result<Vec<Value>, String> {
             if name == "string.byte" {
                 return Ok(slice.iter().map(|&b| Int(b.into())).collect());
             }
-            Bytes(slice.to_vec())
+            Value::bytes(slice.to_vec())
         }
         "utf8.offset" => return offset(s, args),
         "utf8.len" | "utf8.codepoint" => {
@@ -534,7 +534,7 @@ mod tests {
     fn byte_offsets_and_invalid_sequences() -> Result<(), String> {
         let bounds = call("utf8.offset", vec![text("Aあ"), Int(-1)])?;
         assert!(matches!(bounds.as_slice(), [Int(2), Int(4)]));
-        let err = call("utf8.len", vec![Bytes(vec![12, 255])])?;
+        let err = call("utf8.len", vec![Value::bytes(vec![12, 255])])?;
         assert!(matches!(err.as_slice(), [Nil, Int(2)]));
         Ok(())
     }

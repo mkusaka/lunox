@@ -1,5 +1,5 @@
-//! Tracing at the point where no evaluator frames remain on the stack.
-use super::{Key, Lua, Value};
+//! Stop-the-world tracing from lexical slots, registers and live temporaries.
+use super::{Env, Key, Lua, Slot, Value, Varargs};
 use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Clone, Copy, Eq, PartialEq, Ord, PartialOrd)]
@@ -29,10 +29,102 @@ impl Object {
     }
 }
 
+/// An active lexical binding can be mutated by a nested call. Trace the slot
+/// itself at collection time, while expression temporaries keep their values.
+#[derive(Default)]
+pub(super) struct Roots {
+    slots: Vec<Slot>,
+    objects: Vec<Object>,
+}
+
+#[derive(Clone, Copy, Default)]
+pub(super) struct Mark {
+    slots: usize,
+    objects: usize,
+}
+
+impl Roots {
+    pub(super) fn mark(&self) -> Mark {
+        Mark { slots: self.slots.len(), objects: self.objects.len() }
+    }
+
+    pub(super) fn restore(&mut self, mark: Mark) {
+        self.slots.truncate(mark.slots);
+        self.objects.truncate(mark.objects);
+    }
+
+    pub(super) fn slot(&mut self, slot: &Slot) {
+        self.slots.push(slot.clone());
+    }
+
+    pub(super) fn value(&mut self, value: &Value) {
+        if let Some(object) = Object::from_value(value) {
+            self.objects.push(object);
+        }
+    }
+
+    pub(super) fn values(&mut self, values: &[Value]) {
+        self.objects.extend(values.iter().filter_map(Object::from_value));
+    }
+
+    pub(super) fn env(&mut self, env: &Env) {
+        self.slots.extend(env.locals.values().cloned());
+        match &env.varargs {
+            Varargs::Named(id) => self.objects.push(Object::Table(*id)),
+            Varargs::Hidden(args) => self.values(args),
+            Varargs::None => {}
+        }
+    }
+}
+
+#[derive(Default)]
+pub(super) struct Finalizers {
+    order: Vec<usize>,
+    registered: BTreeSet<usize>,
+    busy: bool,
+}
+
 impl Lua {
-    // No active stack is traced, so explicit collection is deferred until
-    // the current top-level chunk returns or unwinds.
+    pub(super) fn install_metatable(&mut self, id: usize, mt: usize) {
+        self.metatables.insert(id, mt);
+        // Adding __gc to a metatable later does not mark earlier instances.
+        if self.tables[mt].contains_key(&Key::bytes(b"__gc".to_vec()))
+            && self.finalizers.registered.insert(id)
+        {
+            self.finalizers.order.push(id);
+        }
+    }
+
+    fn finalize(&mut self, pending: Vec<usize>) {
+        if pending.is_empty() { return; }
+        let original = self.pending_error.take();
+        self.finalizers.busy = true;
+        let mark = self.roots.mark();
+        for id in pending.into_iter().rev() {
+            self.finalizers.registered.remove(&id);
+            let object = Value::Table(id);
+            if let Some(handler) = self.metamethod(&object, "__gc") {
+                // A failed finalizer does not abort the next one or replace
+                // an exception already in flight.
+                let _ = self.call(handler, vec![object]);
+                self.pending_error = None;
+                self.roots.restore(mark);
+            }
+        }
+        self.finalizers.busy = false;
+        self.pending_error = original;
+    }
+
+    /// Run pending table finalizers, including those for reachable objects,
+    /// and return buffered output. Dropping a VM never executes guest code.
+    pub fn close(mut self) -> Vec<u8> {
+        let pending = std::mem::take(&mut self.finalizers.order);
+        self.finalize(pending);
+        self.take_output()
+    }
+
     pub(super) fn control_gc(&mut self, option: Value) -> super::Result<Value> {
+        if self.finalizers.busy { return Ok(Value::Nil); }
         let action: &[u8] = match &option {
             Value::Nil => b"collect",
             Value::Bytes(b) => b,
@@ -55,7 +147,12 @@ impl Lua {
             }
             b"stop" => self.gc_paused = true,
             b"restart" => self.gc_paused = false,
-            b"collect" => self.gc_requested = true,
+            b"collect" => self.collect_live(),
+            // One step currently runs a complete mark-and-sweep cycle.
+            b"step" => {
+                self.collect_live();
+                return Ok(Value::Bool(true));
+            }
             b"isrunning" => return Ok(Value::Bool(!self.gc_paused)),
             _ => return Err("unsupported collectgarbage option".into()),
         }
@@ -67,11 +164,20 @@ impl Lua {
     pub(super) fn collect_after_chunk(&mut self, returned: &[Value]) {
         self.pending_error = None;
         self.exported.extend(returned.iter().filter_map(Object::from_value));
-        if self.gc_paused && !self.gc_requested {
-            return;
+        self.roots.restore(Mark::default());
+        if !self.gc_paused {
+            self.collect_live();
         }
-        self.gc_requested = false;
+    }
+
+    fn collect_live(&mut self) {
         let mut queue: Vec<_> = self.exported.iter().copied().collect();
+        queue.extend(self.roots.objects.iter().copied());
+        for slot in &self.roots.slots {
+            queue.extend(Object::from_value(&slot.borrow()));
+        }
+        queue.extend(self.pending_error.as_ref().and_then(Object::from_value));
+        queue.extend(self.debug_state.stack.iter().filter_map(Object::from_value));
         queue.push(Object::Table(0));
         queue.push(Object::Thread(0));
         queue.push(Object::Table(self.stdout_id));
@@ -79,78 +185,103 @@ impl Lua {
         queue.extend(self.modules.map(Object::Table));
         let mut marked = BTreeSet::new();
         let mut weak_tables = Vec::new();
-        let mode_key = Key::Bytes(b"__mode".to_vec());
+        let mode_key = Key::bytes(b"__mode".to_vec());
         // A weak-key table's reference to its value becomes strong only
         // when the key is marked through some other path. Waiting on the
         // key lets chains converge without repeatedly scanning the heap.
         let mut pending: BTreeMap<Object, Vec<Object>> = BTreeMap::new();
-        while let Some(obj) = queue.pop() {
-            if !marked.insert(obj) {
-                continue;
-            }
-            if let Some(values) = pending.remove(&obj) {
-                queue.extend(values);
-            }
-            match obj {
-                Object::Table(id) => {
-                    let mut weak_keys = false;
-                    let mut weak_values = false;
-                    if let Some(&mt) = self.metatables.get(&id) {
-                        queue.push(Object::Table(mt));
-                        if let Some(Value::Bytes(mode)) = self.tables[mt].get(&mode_key) {
-                            for &byte in mode {
-                                match byte {
-                                    b'k' => weak_keys = true,
-                                    b'v' => weak_values = true,
-                                    0 => break,
-                                    _ => {}
+        let mut finalizing = Vec::new();
+        loop {
+            while let Some(obj) = queue.pop() {
+                if !marked.insert(obj) {
+                    continue;
+                }
+                if let Some(values) = pending.remove(&obj) {
+                    queue.extend(values);
+                }
+                match obj {
+                    Object::Table(id) => {
+                        let mut weak_keys = false;
+                        let mut weak_values = false;
+                        if let Some(&mt) = self.metatables.get(&id) {
+                            queue.push(Object::Table(mt));
+                            if let Some(Value::Bytes(mode)) = self.tables[mt].get(&mode_key) {
+                                for &byte in mode.iter() {
+                                    match byte {
+                                        b'k' => weak_keys = true,
+                                        b'v' => weak_values = true,
+                                        0 => break,
+                                        _ => {}
+                                    }
                                 }
                             }
                         }
-                    }
-                    if weak_keys || weak_values {
-                        weak_tables.push(id);
-                    }
-                    for (key, value) in &self.tables[id] {
-                        let key = Object::from_key(key);
-                        if !weak_keys {
-                            queue.extend(key);
+                        if weak_keys || weak_values {
+                            weak_tables.push((id, weak_values));
                         }
-                        if weak_values {
-                            continue;
-                        }
-                        let Some(target) = Object::from_value(value) else { continue };
-                        if let Some(k) = key.filter(|k| weak_keys && !marked.contains(k)) {
-                            pending.entry(k).or_default().push(target);
-                        } else {
-                            queue.push(target);
-                        }
-                    }
-                }
-                Object::Thread(id) => {
-                    self.threads.trace(id, |v| queue.extend(Object::from_value(v)));
-                }
-                Object::Function(id) => {
-                    if let Some(thread) = self.threads.wrapper(id) {
-                        queue.push(Object::Thread(thread));
-                    }
-                    if let Some(f) = self.byte_functions.get(&id) {
-                        for slot in &f.upvalues {
-                            queue.extend(Object::from_value(&slot.borrow()));
+                        for (key, value) in &self.tables[id] {
+                            let key = Object::from_key(key);
+                            if !weak_keys {
+                                queue.extend(key);
+                            }
+                            if weak_values {
+                                continue;
+                            }
+                            let Some(target) = Object::from_value(value) else { continue };
+                            if let Some(k) = key.filter(|k| weak_keys && !marked.contains(k)) {
+                                pending.entry(k).or_default().push(target);
+                            } else {
+                                queue.push(target);
+                            }
                         }
                     }
-                    if let Some(closure) = &self.functions[id] {
-                        for slot in closure.locals.values() {
-                            queue.extend(Object::from_value(&slot.borrow()));
+                    Object::Thread(id) => {
+                        self.threads.trace(id, |v| queue.extend(Object::from_value(v)));
+                    }
+                    Object::Function(id) => {
+                        if let Some(thread) = self.threads.wrapper(id) {
+                            queue.push(Object::Thread(thread));
+                        }
+                        if let Some(f) = self.byte_functions.get(&id) {
+                            for slot in &f.upvalues {
+                                queue.extend(Object::from_value(&slot.borrow()));
+                            }
+                        }
+                        if let Some(closure) = &self.functions[id] {
+                            for slot in closure.locals.values() {
+                                queue.extend(Object::from_value(&slot.borrow()));
+                            }
                         }
                     }
                 }
             }
+            if !finalizing.is_empty() { break; }
+            // Queue all unreachable finalizable objects together. A strong
+            // link from one pending object to another cannot postpone it.
+            self.finalizers.order.retain(|&id| {
+                if marked.contains(&Object::Table(id)) {
+                    true
+                } else {
+                    finalizing.push(id);
+                    false
+                }
+            });
+            if finalizing.is_empty() { break; }
+            // Lua clears weak values before resurrection. Weak keys survive
+            // until the next cycle so the finalizer can consult side data.
+            for &(id, weak_values) in &weak_tables {
+                if weak_values {
+                    self.tables[id].retain(|_, v| {
+                        Object::from_value(v).is_none_or(|o| marked.contains(&o))
+                    });
+                }
+            }
+            queue.extend(finalizing.iter().copied().map(Object::Table));
         }
         // Clear dead references before indices can be reused. Strong edges
         // are already marked. Strings and other scalar keys/values are
         // represented inline and are never dropped merely for being weak.
-        for id in weak_tables {
+        for (id, _) in weak_tables {
             self.tables[id].retain(|key, value| {
                 Object::from_key(key).is_none_or(|k| marked.contains(&k))
                     && Object::from_value(value).is_none_or(|v| marked.contains(&v))
@@ -176,6 +307,7 @@ impl Lua {
                 self.free_functions.push(id);
             }
         }
+        self.finalize(finalizing);
     }
 }
 
@@ -337,6 +469,198 @@ mod tests {
         "#)?;
         vm.run(b"assert(weak[k]==v and next(weak)==k and next(weak,k)==nil); v=nil")?;
         vm.run(b"assert(next(weak)==nil)")?;
+        Ok(())
+    }
+
+    #[test]
+    fn explicit_collection_rescans_locals_and_clears_weak_values_immediately() -> super::super::Result<()> {
+        let mut vm = Lua::new();
+        vm.run(br#"
+            collectgarbage('stop')
+            local refs=setmetatable({}, {__mode='v'})
+            local live={n=42}
+            refs[1]=live
+            refs[2]={}
+            collectgarbage()
+            assert(refs[1]==live and refs[2]==nil)
+            live=nil
+            assert(collectgarbage('step'))
+            assert(refs[1]==nil and not collectgarbage('isrunning'))
+            collectgarbage('restart')
+        "#)?;
+        Ok(())
+    }
+
+    #[test]
+    fn active_operands_and_close_results_survive_reentrant_collections() -> super::super::Result<()> {
+        let mut vm = Lua::new();
+        vm.run(br#"
+            local function pressure()
+                collectgarbage()
+                local a,b,c,d={},{},{},{}
+                return 3
+            end
+            local function pick(x,...) return x end
+            local t = {x=pick({7},pressure()),z=pressure()}
+            assert(t.x[1]==7 and t.z==3)
+            local obj={method=function(self,arg) return arg+1 end}
+            local function erase()
+                obj.method=nil
+                return pressure()
+            end
+            assert(obj:method(erase())==4)
+            local function closed()
+                local a <close> = setmetatable({}, {__close=pressure})
+                return {n=42}
+            end
+            assert(closed().n==42)
+            local token={n=5}
+            local function swap()
+                token={n=6}
+                pressure()
+            end
+            swap()
+            assert(token.n==6)
+        "#)?;
+        Ok(())
+    }
+
+    #[test]
+    fn active_and_suspended_register_frames_keep_their_slots() -> super::super::Result<()> {
+        let mut vm = Lua::new();
+        vm.run(br#"
+            local f=assert(load(string.dump(function()
+                local a={x=17}
+                collectgarbage()
+                local b={x=8}
+                return a.x+b.x
+            end)))
+            assert(f()==25)
+            local function helper(n)
+                collectgarbage()
+                coroutine.yield(n)
+                collectgarbage()
+                local garbage={}
+                return n+1
+            end
+            local co=coroutine.create(function()
+                local live={n=10}
+                local x=helper(7)
+                return live.n+x
+            end)
+            assert(coroutine.resume(co))
+            collectgarbage()
+            local ok,v=coroutine.resume(co)
+            assert(ok and v==18)
+        "#)?;
+        Ok(())
+    }
+
+    #[test]
+    fn collection_reclaims_unreachable_objects_inside_a_long_chunk() -> super::super::Result<()> {
+        let mut vm = Lua::new();
+        let base = vm.tables.len();
+        vm.run(br#"
+            for i=1,100 do
+                do
+                    local t={}
+                    t[1]=t
+                    t.f=function() return t end
+                end
+                collectgarbage()
+            end
+        "#)?;
+        assert!(vm.tables.len() <= base + 1);
+        assert!(vm.functions.len() <= 1);
+        Ok(())
+    }
+
+    #[test]
+    fn finalizers_run_in_reverse_order_and_can_resurrect_objects() -> super::super::Result<()> {
+        let mut vm = Lua::new();
+        vm.run(br#"
+            log=''
+            local mt={__gc=function(t)
+                log=log..t.id
+                if t.id=='a' then saved=t end
+            end}
+            do
+                local a=setmetatable({id='a',child={42}},mt)
+                local b=debug.setmetatable({id='b'},mt)
+                a.b=b
+                b.a=a
+            end
+            collectgarbage()
+            assert(log=='ba' and saved.child[1]==42)
+            collectgarbage()
+            assert(saved.b.a==saved)
+            saved=nil
+            collectgarbage()
+            assert(log=='ba')
+        "#)?;
+        Ok(())
+    }
+
+    #[test]
+    fn pending_finalizers_keep_weak_keys_but_not_weak_values() -> super::super::Result<()> {
+        let mut vm=Lua::new();
+        vm.run(br#"
+            local keys=setmetatable({}, {__mode='k'})
+            local vals=setmetatable({}, {__mode='v'})
+            local observed=false
+            local mt={__gc=function(t)
+                observed=keys[t].n==42 and vals[1]==nil and collectgarbage()==nil
+            end}
+            do
+                local t=setmetatable({},mt)
+                keys[t]={n=42}
+                vals[1]=t
+            end
+            collectgarbage()
+            assert(observed and next(keys)~=nil)
+            collectgarbage()
+            assert(next(keys)==nil)
+        "#)?;
+        Ok(())
+    }
+
+    #[test]
+    fn registration_requires_gc_field_and_shutdown_runs_remaining_handlers_once() -> super::super::Result<()> {
+        let mut vm=Lua::new();
+        vm.run(br#"
+            local mt={}
+            stale=setmetatable({id='stale'},mt)
+            mt.__gc=function(t)
+                print(t.id)
+                if t.id=='b' then error('ignored') end
+                if t.id=='once' then revived=t end
+            end
+            first=setmetatable({id='a'},mt)
+            setmetatable(first,mt)
+            last=setmetatable({id='b'},mt)
+            do local t=setmetatable({id='once'},mt) end
+            collectgarbage()
+        "#)?;
+        assert_eq!(vm.close(), b"once\nb\na\n");
+        Ok(())
+    }
+
+    #[test]
+    fn suspended_frame_keeps_its_function_alive() -> super::super::Result<()> {
+        let mut vm=Lua::new();
+        vm.run(br#"
+            local weak=setmetatable({}, {__mode='v'})
+            local function f() coroutine.yield() end
+            weak[1]=f
+            local thread=coroutine.create(f)
+            f=nil
+            assert(coroutine.resume(thread))
+            collectgarbage()
+            assert(weak[1]~=nil)
+            assert(coroutine.resume(thread))
+            collectgarbage()
+            assert(weak[1]==nil)
+        "#)?;
         Ok(())
     }
 }

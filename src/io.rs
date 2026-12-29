@@ -6,8 +6,8 @@ impl Lua {
         let module = self.alloc();
         let stdout = self.alloc();
         self.stdout_id = stdout;
-        self.set(0, Key::Bytes(b"io".to_vec()), Value::Table(module));
-        self.set(module, Key::Bytes(b"stdout".to_vec()), Value::Table(stdout));
+        self.set(0, Key::bytes(b"io".to_vec()), Value::Table(module));
+        self.set(module, Key::bytes(b"stdout".to_vec()), Value::Table(stdout));
         for (id, key, name) in [
             (module, "write", "io.write"),
             (module, "output", "io.output"),
@@ -16,7 +16,7 @@ impl Lua {
             (stdout, "write", "io.file.write"),
             (stdout, "flush", "io.file.flush"),
         ] {
-            self.set(id, Key::Bytes(key.as_bytes().to_vec()), Value::Native(name));
+            self.set(id, Key::bytes(key.as_bytes().to_vec()), Value::Native(name));
         }
     }
 

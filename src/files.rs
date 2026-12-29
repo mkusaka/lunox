@@ -52,7 +52,7 @@ impl Lua {
         self.install_file_searcher();
         self.install_readers();
         for name in ["loadfile", "dofile"] {
-            self.set(0, Key::Bytes(name.as_bytes().to_vec()), Value::Native(name));
+            self.set(0, Key::bytes(name.as_bytes().to_vec()), Value::Native(name));
         }
     }
 
@@ -66,7 +66,7 @@ impl Lua {
         let run = name == "dofile";
         let mut args = args.into_iter();
         let filename = match args.next() {
-            Some(Value::Bytes(path)) => Some(path),
+            Some(Value::Bytes(path)) => Some(std::rc::Rc::unwrap_or_clone(path)),
             Some(n @ (Value::Int(_) | Value::Float(_))) => Some(render(&n)),
             Some(Value::Nil) | None => None,
             _ => return Err("filename must be a string".into()),
@@ -77,7 +77,7 @@ impl Lua {
             match args.next() {
                 None | Some(Value::Nil) => Value::Nil,
                 Some(Value::Bytes(m)) if !m.contains(&b'B') => Value::Bytes(m),
-                Some(n @ (Value::Int(_) | Value::Float(_))) => Value::Bytes(render(&n)),
+                Some(n @ (Value::Int(_) | Value::Float(_))) => Value::bytes(render(&n)),
                 _ => return Err("invalid load mode".into()),
             }
         };
@@ -86,8 +86,8 @@ impl Lua {
             Err(message) if run => return Err(message),
             Err(message) => return Ok(vec![Value::Nil, bytes(&message)]),
         };
-        let label = filename.map_or_else(|| bytes("stdin"), Value::Bytes);
-        let mut inputs = vec![Value::Bytes(script(data)), label, mode];
+        let label = filename.map_or_else(|| bytes("stdin"), Value::bytes);
+        let mut inputs = vec![Value::bytes(script(data)), label, mode];
         if !run {
             inputs.extend(args.take(1));
             return self.load_value(&inputs);

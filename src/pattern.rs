@@ -1,5 +1,6 @@
 //! Lua byte patterns. Backtracking uses a bounded explicit stack, never Rust recursion.
 use crate::vm::Value::{self, Bytes, Int, Nil};
+use std::rc::Rc;
 
 type Result<T> = std::result::Result<T, String>;
 const MAX_WORK: usize = 8_000_000;
@@ -172,7 +173,7 @@ impl Matcher<'_> {
                     }
                 }
                 b'%' if p.get(i + 1) == Some(&b'b') => {
-                    let pair = p.get(i + 2..i + 4).ok_or("missing arguments to %b")?;
+                    let pair = p.get(i + 2..i + 4).ok_or("malformed pattern (missing arguments to %b)")?;
                     if let Some(next) = self.balanced(at, pair[0], pair[1])? {
                         at = next;
                         i += 4;
@@ -196,7 +197,7 @@ impl Matcher<'_> {
                 b'%' if p.get(i + 1).is_some_and(u8::is_ascii_digit) => {
                     let number = usize::from(p[i + 1] - b'0');
                     let Some(Capture::Span(a, z)) = number.checked_sub(1).and_then(|n| captures.get(n)) else {
-                        return Err("invalid capture index".into());
+                        return Err(format!("invalid capture index %{number}"));
                     };
                     self.spend(z - a)?;
                     if s[at..].starts_with(&s[*a..*z]) {
@@ -208,7 +209,7 @@ impl Matcher<'_> {
                 _ => {
                     let end = match b {
                         b'[' => set_end(p, i)?,
-                        b'%' if i + 1 == p.len() => return Err("pattern ends with '%'".into()),
+                        b'%' if i + 1 == p.len() => return Err("malformed pattern (ends with '%')".into()),
                         b'%' => i + 2,
                         _ => i + 1,
                     };
@@ -291,7 +292,7 @@ impl Hit {
         if index == 0 || (index == 1 && self.captures.is_empty()) {
             return Ok(Capture::Span(self.start, self.end));
         }
-        self.captures.get(index - 1).copied().ok_or_else(|| "invalid capture index".into())
+        self.captures.get(index - 1).copied().ok_or_else(|| format!("invalid capture index %{index}"))
     }
 
     fn results(&self, s: &[u8], find: bool) -> Result<Vec<Value>> {
@@ -306,7 +307,7 @@ impl Hit {
                 Capture::Position(at) => Int(at as i64 + 1),
                 Capture::Span(a, b) => {
                     remaining = remaining.checked_sub(b - a).ok_or("pattern result too large")?;
-                    Bytes(s[a..b].to_vec())
+                    Value::bytes(s[a..b].to_vec())
                 }
                 Capture::Open(_) => return Err("unfinished capture".into()),
             });
@@ -370,8 +371,8 @@ pub fn search(s: &[u8], p: &[u8], start: usize, find: bool, plain: bool) -> Resu
 /// Return a Lua iterator with a private cursor. A match may start exactly
 /// where its predecessor ended, but may not end at that same position.
 pub(crate) fn gmatch(
-    source: Vec<u8>,
-    pattern: Vec<u8>,
+    source: impl AsRef<[u8]>,
+    pattern: impl AsRef<[u8]>,
     start: usize,
 ) -> impl Fn(&[Value]) -> Result<Vec<Value>> {
     use std::cell::Cell;
@@ -379,17 +380,19 @@ pub(crate) fn gmatch(
     let cursor = Cell::new(Some(start));
     let last_end = Cell::new(None);
     move |_: &[Value]| {
+        let source = source.as_ref();
+        let pattern = pattern.as_ref();
         let Some(from) = cursor.get() else {
             return Ok(Vec::new());
         };
         // A leading '^' is literal in gmatch. Each invocation receives a
         // fresh work budget; the VM also accounts for the iterator call.
-        let mut matcher = Matcher { source: &source, pattern: &pattern, work: MAX_WORK };
+        let mut matcher = Matcher { source, pattern, work: MAX_WORK };
         for pos in from..=source.len() {
             if let Some(hit) = matcher.attempt(pos)?
                 && last_end.get() != Some(hit.end)
             {
-                let values = hit.results(&source, false)?;
+                let values = hit.results(source, false)?;
                 cursor.set(Some(hit.end));
                 last_end.set(Some(hit.end));
                 return Ok(values);
@@ -400,37 +403,47 @@ pub(crate) fn gmatch(
     }
 }
 
-pub fn gsub(s: &[u8], p: &[u8], replacement: &[u8], limit: usize) -> Result<Vec<Value>> {
-    substitute(s, p, limit, replacement.len(), |hit, output| {
-        hit.replace(output, s, replacement)
+#[cfg(test)]
+fn gsub(s: &[u8], p: &[u8], replacement: &[u8], limit: usize) -> Result<Vec<Value>> {
+    gsub_shared(Rc::new(s.to_vec()), p, replacement, limit)
+}
+
+pub(crate) fn gsub_shared(s: Rc<Vec<u8>>, p: &[u8], replacement: &[u8], limit: usize) -> Result<Vec<Value>> {
+    substitute(&s, p, limit, replacement.len(), |hit, output| {
+        hit.replace(output, &s, replacement)?;
+        Ok(true)
     })
 }
 
 /// Callbacks receive captures or, if there are none, the entire match.
 /// Returned byte strings are literal and never undergo '%' expansion.
-pub(crate) fn gsub_with(
-    s: &[u8],
+pub(crate) fn gsub_shared_with(
+    s: Rc<Vec<u8>>,
     p: &[u8],
     limit: usize,
     mut replace: impl FnMut(Vec<Value>) -> Result<Value>,
 ) -> Result<Vec<Value>> {
-    substitute(s, p, limit, 0, |hit, output| {
-        let result = replace(hit.results(s, false)?)?;
+    substitute(&s, p, limit, 0, |hit, output| {
+        let result = replace(hit.results(&s, false)?)?;
         match result {
-            Nil | Value::Bool(false) => extend(output, &s[hit.start..hit.end]),
+            Nil | Value::Bool(false) => { extend(output, &s[hit.start..hit.end])?; return Ok(false); }
             Bytes(bytes) => extend(output, &bytes),
             Int(_) | Value::Float(_) => extend(output, &crate::ops::render(&result)),
-            _ => Err("invalid replacement value".into()),
-        }
+            Value::Table(_) => Err("invalid replacement value (a table)".into()),
+            Value::Bool(true) => Err("invalid replacement value (a boolean)".into()),
+            Value::Thread(_) => Err("invalid replacement value (a thread)".into()),
+            _ => Err("invalid replacement value (a function)".into()),
+        }?;
+        Ok(true)
     })
 }
 
 fn substitute(
-    s: &[u8],
+    s: &Rc<Vec<u8>>,
     p: &[u8],
     limit: usize,
     template_cost: usize,
-    mut write_match: impl FnMut(&Hit, &mut Vec<u8>) -> Result<()>,
+    mut write_match: impl FnMut(&Hit, &mut Vec<u8>) -> Result<bool>,
 ) -> Result<Vec<Value>> {
     let anchored = p.starts_with(b"^");
     let mut matcher = Matcher { source: s, pattern: &p[usize::from(anchored)..], work: MAX_WORK };
@@ -438,10 +451,11 @@ fn substitute(
     let mut pos = 0;
     let mut previous = None;
     let mut count = 0;
+    let mut changed = false;
     while count < limit {
         if let Some(hit) = matcher.attempt(pos)?.filter(|hit| Some(hit.end) != previous) {
             matcher.spend(template_cost)?;
-            write_match(&hit, &mut output)?;
+            changed |= write_match(&hit, &mut output)?;
             count += 1;
             pos = hit.end;
             previous = Some(pos);
@@ -455,8 +469,13 @@ fn substitute(
             break;
         }
     }
-    extend(&mut output, &s[pos..])?;
-    Ok(vec![Bytes(output), Int(count as i64)])
+    let value = if changed {
+        extend(&mut output, &s[pos..])?;
+        Value::bytes(output)
+    } else {
+        Bytes(s.clone())
+    };
+    Ok(vec![value, Int(count as i64)])
 }
 
 #[cfg(test)]
@@ -465,7 +484,7 @@ mod tests {
 
     #[test]
     fn greedy_lazy_and_backreferences() -> Result<()> {
-        assert_eq!(search(b"abcabc", b"^(%a+)%1$", 0, false, false)?, vec![Bytes(b"abc".to_vec())]);
+        assert_eq!(search(b"abcabc", b"^(%a+)%1$", 0, false, false)?, vec![Value::bytes(b"abc".to_vec())]);
         assert_eq!(search(b"axbxc", b"()a.-x()", 0, false, false)?, vec![Int(1), Int(3)]);
         assert_eq!(search(b"abc", b"^a?ab[c-z]$", 0, true, false)?, vec![Int(1), Int(3)]);
         Ok(())
@@ -481,8 +500,8 @@ mod tests {
 
     #[test]
     fn replacements_progress_after_empty_match() -> Result<()> {
-        assert_eq!(gsub(b"ab", b"", b"-", 5)?, vec![Bytes(b"-a-b-".to_vec()), Int(3)]);
-        assert_eq!(gsub(b"3:4", b"(%d)", b"[%1]", 1)?, vec![Bytes(b"[3]:4".to_vec()), Int(1)]);
+        assert_eq!(gsub(b"ab", b"", b"-", 5)?, vec![Value::bytes(b"-a-b-".to_vec()), Int(3)]);
+        assert_eq!(gsub(b"3:4", b"(%d)", b"[%1]", 1)?, vec![Value::bytes(b"[3]:4".to_vec()), Int(1)]);
         assert!(gsub(b"", b"[", b"foo", 5).is_err());
         Ok(())
     }

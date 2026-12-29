@@ -43,8 +43,9 @@ pub enum Expr {
     /// None represents fixed arity, Some("") anonymous varargs, otherwise
     /// the name of the read-only binding to the mutable vararg table.
     Function(Vec<String>, Option<String>, Block),
-    Call(Box<Expr>, Vec<Expr>),
-    Method(Box<Expr>, String, Vec<Expr>),
+    /// Last operand is the line of the argument list, as in Lua's funcargs.
+    Call(Box<Expr>, Vec<Expr>, u32),
+    Method(Box<Expr>, String, Vec<Expr>, u32),
 }
 
 type Parsed<T> = Result<T, String>;
@@ -74,14 +75,11 @@ pub(crate) type Lines = HashMap<*const Stmt, u32>;
 
 pub(crate) fn parse(source: &[u8], debug: bool) -> Parsed<(Block, Lines)> {
     let mut token_lines = Vec::new();
-    let tokens = lex_with_lines(source, |line| {
-        if debug {
-            token_lines.push(line as u32);
-        }
-    })?;
+    let tokens = lex_with_lines(source, |line| token_lines.push(line as u32))?;
     let mut parser = Parser {
         tokens: tokens.into(),
         token_lines,
+        debug,
         lines: Lines::new(),
         position: 0,
         nesting: 0,
@@ -115,6 +113,7 @@ enum Binding {
 
 struct Parser {
     token_lines: Vec<u32>,
+    debug: bool,
     lines: Lines,
     tokens: std::collections::VecDeque<Token>,
     position: usize,
@@ -226,8 +225,8 @@ impl Parser {
             if self.eat(";") {
                 continue;
             }
-            if let Some(&line) = self.token_lines.get(self.position) {
-                lines.push(line);
+            if self.debug {
+                lines.push(self.token_lines[self.position]);
             }
             if self.eat("::") {
                 let name = self.name()?;
@@ -684,10 +683,13 @@ impl Parser {
                 base = Expr::Index(Box::new(base), Box::new(index));
             } else if self.eat(":") {
                 self.enter()?;
-                base = Expr::Method(Box::new(base), self.name()?, self.arguments()?);
+                let name = self.name()?;
+                let line = self.token_lines[self.position];
+                base = Expr::Method(Box::new(base), name, self.arguments()?, line);
             } else if matches!(self.peek(), Token::Sym("(" | "{") | Token::Bytes(_)) {
                 self.enter()?;
-                base = Expr::Call(Box::new(base), self.arguments()?);
+                let line = self.token_lines[self.position];
+                base = Expr::Call(Box::new(base), self.arguments()?, line);
             } else {
                 self.nesting = saved;
                 return Ok(base);

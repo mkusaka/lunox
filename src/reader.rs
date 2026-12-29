@@ -10,15 +10,20 @@ type Handle = Rc<RefCell<Option<Cursor>>>;
 pub(super) struct Readers {
     handles: HashMap<usize, Handle>,
     stdin: Option<Handle>,
+    stdin_id: Option<usize>,
 }
 
 impl Readers {
     pub(super) fn remove(&mut self, id: usize) {
         self.handles.remove(&id);
+        if self.stdin_id == Some(id) {
+            self.stdin_id = None;
+        }
     }
 
     pub(super) fn file_type(&self, value: &Value) -> Value {
         match value {
+            Value::Table(id) if self.stdin_id == Some(*id) => bytes("file"),
             Value::Table(id) if self.handles.contains_key(id) => {
                 bytes(if self.handles[id].borrow().is_some() {
                     "file"
@@ -74,19 +79,19 @@ impl Cursor {
             let value = match *format {
                 Format::All => {
                     self.position += rest.len();
-                    Value::Bytes(rest.to_vec())
+                    Value::bytes(rest.to_vec())
                 }
                 _ if rest.is_empty() => Value::Nil,
                 Format::Count(count) => {
                     let n = count.min(rest.len());
                     self.position += n;
-                    Value::Bytes(rest[..n].to_vec())
+                    Value::bytes(rest[..n].to_vec())
                 }
                 Format::Line(include_newline) => {
                     let n = rest.iter().position(|&b| b == b'\n').unwrap_or(rest.len());
                     let newline = n < rest.len();
                     self.position += n + usize::from(newline);
-                    Value::Bytes(rest[..n + usize::from(include_newline && newline)].to_vec())
+                    Value::bytes(rest[..n + usize::from(include_newline && newline)].to_vec())
                 }
                 Format::Number => self.number(),
             };
@@ -129,7 +134,7 @@ impl Cursor {
             self.consume(sign);
             while self.consume(|b| b.is_ascii_digit()) {}
         }
-        numeric(&Value::Bytes(self.data[start..self.position].to_vec())).unwrap_or(Value::Nil)
+        numeric(&Value::bytes(self.data[start..self.position].to_vec())).unwrap_or(Value::Nil)
     }
 
     fn seek(&mut self, args: &[Value]) -> Result<Values> {
@@ -163,7 +168,7 @@ impl Cursor {
 
 fn filename(arg: Option<&Value>) -> Result<Vec<u8>> {
     match arg {
-        Some(Value::Bytes(s)) => Ok(s.clone()),
+        Some(Value::Bytes(s)) => Ok(s.to_vec()),
         Some(n @ (Value::Int(_) | Value::Float(_))) => Ok(render(n)),
         _ => Err("filename expected".into()),
     }
@@ -173,13 +178,31 @@ impl Lua {
     pub(super) fn install_readers(&mut self) {
         self.readers.stdin = None;
         if let Value::Table(io) = self.get(0, bytes("io")) {
+            let stdin = self.alloc();
+            self.readers.stdin_id = Some(stdin);
+            self.set(io, Key::bytes(b"stdin".to_vec()), Value::Table(stdin));
+            self.set(
+                stdin,
+                Key::bytes(b"read".to_vec()),
+                Value::Native("reader.read"),
+            );
+            self.set(
+                stdin,
+                Key::bytes(b"lines".to_vec()),
+                Value::Native("reader.lines"),
+            );
+            self.set(
+                stdin,
+                Key::bytes(b"close".to_vec()),
+                Value::Native("reader.close"),
+            );
             for (key, name) in [
                 ("open", "reader.open"),
                 ("read", "reader.stdin"),
                 ("close", "reader.close"),
                 ("lines", "reader.io_lines"),
             ] {
-                self.set(io, Key::Bytes(key.as_bytes().to_vec()), Value::Native(name));
+                self.set(io, Key::bytes(key.as_bytes().to_vec()), Value::Native(name));
             }
         }
     }
@@ -193,14 +216,14 @@ impl Lua {
             ("seek", "reader.seek"),
             ("close", "reader.close"),
         ] {
-            self.set(id, Key::Bytes(key.as_bytes().to_vec()), Value::Native(name));
+            self.set(id, Key::bytes(key.as_bytes().to_vec()), Value::Native(name));
         }
         self.set(
             mt,
-            Key::Bytes(b"__close".to_vec()),
+            Key::bytes(b"__close".to_vec()),
             Value::Native("reader.finish"),
         );
-        self.set(mt, Key::Bytes(b"__metatable".to_vec()), bytes("file"));
+        self.set(mt, Key::bytes(b"__metatable".to_vec()), bytes("file"));
         self.metatables.insert(id, mt);
         let handle = Cursor::handle(data);
         self.readers.handles.insert(id, handle.clone());
@@ -245,6 +268,19 @@ impl Lua {
 
     pub(super) fn read_io(&mut self, name: &str, args: &[Value]) -> Result<Values> {
         let reader = self.file_loader.as_ref().ok_or("file loading disabled")?;
+        if matches!(name, "reader.read" | "reader.lines" | "reader.close")
+            && matches!(args.first(), Some(Value::Table(id)) if self.readers.stdin_id == Some(*id))
+        {
+            return match name {
+                "reader.read" => self.read_io("reader.stdin", &args[1..]),
+                "reader.lines" => {
+                    let mut request = args.to_vec();
+                    request[0] = Value::Nil;
+                    self.read_io("reader.io_lines", &request)
+                }
+                _ => Ok(vec![Value::Nil, bytes("cannot close standard file")]),
+            };
+        }
         if name == "reader.stdin"
             || (name == "reader.io_lines" && matches!(args.first(), None | Some(Value::Nil)))
         {
@@ -377,7 +413,7 @@ mod tests {
             local f,reason = io.open("missing")
             assert(f==nil and reason=="denied")
             assert(not pcall(io.lines,"missing"))
-            assert(io.read()=="x")
+            assert(io.type(io.stdin)=="file" and io.stdin:read()=="x")
             for line in io.lines() do assert(line=="y") break end
             assert(io.read("l")=="z")
             remaining = assert(io.open("sample")):lines()

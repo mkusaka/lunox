@@ -19,7 +19,20 @@ fn check_proto(p: &Proto, depth: usize) -> Result<()> {
         return Err("invalid prototype descriptor".into());
     }
     let mut pc = 0;
+    let mut open = None;
     while pc < p.code.len() {
+        let word = Instruction(p.code[pc]);
+        if let Some(start) = input_top(word)?
+            && !open.is_some_and(|base| base >= start)
+        {
+            return Err(format!("instruction {pc}: missing open results"));
+        }
+        open = match word.name()? {
+            "CALL" | "VARARG" if word.c() == 0 => Some(word.a()),
+            // Upstream emits a fallback RETURN after a tail call.
+            "TAILCALL" => Some(word.a()),
+            _ => None,
+        };
         let consumed = check_op(p, pc).map_err(|err| format!("instruction {pc}: {err}"))?;
         pc += consumed;
     }
@@ -47,9 +60,25 @@ fn require(p: &Proto, pc: usize, kind: &str) -> Result<Instruction> {
     Ok(instruction)
 }
 
+// In Lua's register convention a variable-length list is passed straight
+// to the next instruction. Its length may be zero. Even in that case the
+// consumer must have a valid range, including any preceding fixed values.
+fn input_top(word: Instruction) -> Result<Option<usize>> {
+    Ok(match word.name()? {
+        "RETURN" if word.b() == 0 => Some(word.a()),
+        "CALL" | "TAILCALL" if word.b() == 0 => Some(word.a() + 1),
+        "SETLIST" if word.vb() == 0 => Some(word.a() + 1),
+        _ => None,
+    })
+}
+
 fn target(p: &Proto, next: usize, offset: i64) -> Result<()> {
     let pc = next.checked_add_signed(offset as isize).ok_or("invalid branch target")?;
-    match at(p, pc)?.name()? {
+    let dest = at(p, pc)?;
+    if input_top(dest)?.is_some() {
+        return Err("branch skips open result producer".into());
+    }
+    match dest.name()? {
         "EXTRAARG" | "MMBIN" | "MMBINK" | "MMBINI" => Err("branch into instruction pair".into()),
         _ => Ok(()),
     }
@@ -298,6 +327,20 @@ mod tests {
             let syntax = crate::compiler::compile(source.as_bytes())?;
             validate(&crate::codegen::generate(&syntax)?)?;
         }
+        Ok(())
+    }
+
+    #[test]
+    fn check_open_result_flow() -> Result<()> {
+        let open = op("VARARG", 1, 0, 0)?;
+        let call = op("CALL", 0, 0, 0)?;
+        let ret = op("RETURN", 0, 0, 0)?;
+        validate(&prototype(vec![open, call, ret]))?;
+        assert!(validate(&prototype(vec![ret])).is_err());
+        assert!(validate(&prototype(vec![open, op("MOVE", 0, 1, 0)?, ret])).is_err());
+        assert!(validate(&prototype(vec![op("VARARG", 0, 0, 0)?, call, ret])).is_err());
+        let skip = op("JMP", 0, 0, 0)? | (16_777_216 << 7);
+        assert!(validate(&prototype(vec![skip, open, ret])).is_err());
         Ok(())
     }
 

@@ -28,7 +28,7 @@ fn replace(mut input: &[u8], pattern: &[u8], replacement: &[u8]) -> Result<Vec<u
 
 fn string_arg(value: Option<Value>, default: Option<&[u8]>) -> Result<Vec<u8>> {
     match value {
-        Some(Value::Bytes(data)) => Ok(data),
+        Some(Value::Bytes(data)) => Ok(std::rc::Rc::unwrap_or_clone(data)),
         Some(n @ (Value::Int(_) | Value::Float(_))) => Ok(super::render(&n)),
         None | Some(Value::Nil) if default.is_some() => Ok(default.unwrap_or_default().to_vec()),
         _ => Err("string expected".into()),
@@ -40,13 +40,13 @@ impl Lua {
         let package = self.modules[0];
         self.set(
             package,
-            Key::Bytes(b"searchpath".to_vec()),
+            Key::bytes(b"searchpath".to_vec()),
             Value::Native("package.searchpath"),
         );
         if self.get(package, bytes("path")) == Value::Nil {
             self.set(
                 package,
-                Key::Bytes(b"path".to_vec()),
+                Key::bytes(b"path".to_vec()),
                 bytes("./?.lua;./?/init.lua"),
             );
         }
@@ -78,7 +78,7 @@ impl Lua {
             message.extend_from_slice(&candidate);
             message.push(b'\'');
         }
-        Ok(Search::Missing(Value::Bytes(message)))
+        Ok(Search::Missing(Value::bytes(message)))
     }
 
     pub(super) fn search_path(&mut self, args: Values) -> Result<Values> {
@@ -88,7 +88,7 @@ impl Lua {
         let sep = string_arg(args.next(), Some(b"."))?;
         let dir = string_arg(args.next(), Some(std::path::MAIN_SEPARATOR_STR.as_bytes()))?;
         Ok(match self.find_module(&name, &path, &sep, &dir)? {
-            Search::Found(filename, _) => vec![Value::Bytes(filename)],
+            Search::Found(filename, _) => vec![Value::bytes(filename)],
             Search::Missing(reason) => vec![Value::Nil, reason],
         })
     }
@@ -102,9 +102,9 @@ impl Lua {
         match self.find_module(&name, &path, b".", dir)? {
             Search::Missing(reason) => Ok(vec![reason]),
             Search::Found(filename, data) => {
-                let label = Value::Bytes(filename);
+                let label = Value::bytes(filename);
                 let loaded =
-                    self.load_value(&[Value::Bytes(super::files::script(data)), label.clone()])?;
+                    self.load_value(&[Value::bytes(super::files::script(data)), label.clone()])?;
                 match at(&loaded, 0) {
                     Value::Nil => self.raise(at(&loaded, 1)),
                     loader => Ok(vec![loader, label]),
@@ -120,8 +120,8 @@ impl Lua {
         let preload = self.alloc();
         let loaded = self.alloc();
         let searchers = self.alloc();
-        self.set(0, Key::Bytes(b"package".to_vec()), Value::Table(package));
-        self.set(0, Key::Bytes(b"require".to_vec()), Value::Native("require"));
+        self.set(0, Key::bytes(b"package".to_vec()), Value::Table(package));
+        self.set(0, Key::bytes(b"require".to_vec()), Value::Native("require"));
         for (name, id) in [
             ("preload", preload),
             ("loaded", loaded),
@@ -129,14 +129,14 @@ impl Lua {
         ] {
             self.set(
                 package,
-                Key::Bytes(name.as_bytes().to_vec()),
+                Key::bytes(name.as_bytes().to_vec()),
                 Value::Table(id),
             );
         }
         for name in ["_G", "io", "debug", "coroutine", "package", "math", "table", "string", "utf8"] {
             self.set(
                 loaded,
-                Key::Bytes(name.as_bytes().to_vec()),
+                Key::bytes(name.as_bytes().to_vec()),
                 self.get(0, bytes(name)),
             );
         }
@@ -165,6 +165,7 @@ impl Lua {
         let Value::Table(searchers) = self.get(package, bytes("searchers")) else {
             return Err("package.searchers must be a table".into());
         };
+        self.roots.value(&Value::Table(searchers));
         let mut reasons = vec![format!(
             "module '{}' not found",
             String::from_utf8_lossy(text)

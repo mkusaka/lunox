@@ -28,7 +28,7 @@ pub fn render(v: &Value) -> Vec<u8> {
         Bool(b) => b.to_string().into_bytes(),
         Int(i) => i.to_string().into_bytes(),
         Float(x) => float_text(*x).into_bytes(),
-        Bytes(bytes) => bytes.clone(),
+        Bytes(bytes) => bytes.as_ref().clone(),
         Table(id) => format!("table: {id:#x}").into_bytes(),
         Thread(id) => format!("thread: {id:#x}").into_bytes(),
         Function(id) => format!("function: {id:#x}").into_bytes(),
@@ -88,7 +88,7 @@ pub fn binary(op: &str, a: Value, b: Value) -> Result<Value, String> {
             }
             let mut buf = render(&a);
             buf.extend(render(&b));
-            return Ok(Bytes(buf));
+            return Ok(Value::bytes(buf));
         }
         "&" | "|" | "~" | "<<" | ">>" => {
             let (x, y) = (integer(&a)?, integer(&b)?);
@@ -123,7 +123,7 @@ pub fn binary(op: &str, a: Value, b: Value) -> Result<Value, String> {
         "//" => (x / y).floor(),
         "%" => {
             let r = x % y;
-            if r * y < 0.0 { r + y } else { r }
+            if (r < 0.0 && y > 0.0) || (r > 0.0 && y < 0.0) { r + y } else { r }
         }
         "^" => x.powf(y),
         _ => return Err(format!("unsupported operator {op}")),
@@ -157,6 +157,13 @@ mod tests {
         }
         assert_eq!(div_rem(i64::MIN, -1), Ok((i64::MIN, 0)));
         assert!(div_rem(1, 0).is_err());
+    }
+
+    #[test]
+    fn modulo_sign_survives_tiny_operands() {
+        let small = 2.0_f64.powi(-900);
+        assert_eq!(binary("%", Float(-small), Float(4.0 * small)), Ok(Float(3.0 * small)));
+        assert_eq!(binary("%", Float(small), Float(-4.0 * small)), Ok(Float(-3.0 * small)));
     }
 
     #[test]

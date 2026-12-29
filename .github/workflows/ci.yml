@@ -46,6 +46,8 @@ jobs:
         run: cargo build --locked --release --example roundtrip
       - if: ${{ !cancelled() }}
         run: python3 scripts/bytecode.py
+      - if: ${{ !cancelled() }}
+        run: python3 scripts/generated.py
   portable:
     strategy:
       fail-fast: false

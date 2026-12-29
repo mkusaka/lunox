@@ -10,7 +10,7 @@ fn optional_index(args: &[Value], index: usize, default: i64) -> Result<i64> {
 
 fn as_string(value: Value) -> Result<Vec<u8>> {
     match value {
-        Value::Bytes(bytes) => Ok(bytes),
+        Value::Bytes(bytes) => Ok(std::rc::Rc::unwrap_or_clone(bytes)),
         Value::Int(_) | Value::Float(_) => Ok(render(&value)),
         _ => Err("expected a string or number".into()),
     }
@@ -103,7 +103,7 @@ impl Lua {
         }
         if name == "table.pack" {
             let id = self.guest_table()?;
-            self.set(id, Key::Bytes(b"n".to_vec()), Value::Int(args.len() as i64));
+            self.set(id, Key::bytes(b"n".to_vec()), Value::Int(args.len() as i64));
             for (index, value) in args.into_iter().enumerate() {
                 self.set(id, Key::Int(index as i64 + 1), value);
             }
@@ -129,7 +129,9 @@ impl Lua {
                 let mut values: Values = (1..=len)
                     .map(|i| {
                         self.tick()?;
-                        self.lookup(Value::Table(id), Value::Int(i))
+                        let value = self.lookup(Value::Table(id), Value::Int(i))?;
+                        self.roots.value(&value);
+                        Ok(value)
                     })
                     .collect::<Result<_>>()?;
                 for i in (0..values.len() / 2).rev() {
@@ -168,6 +170,7 @@ impl Lua {
                     return Err("position out of bounds".into());
                 }
                 let value = self.lookup(Value::Table(id), Value::Int(pos))?;
+                self.roots.value(&value);
                 for i in pos..len {
                     self.tick()?;
                     let v = self.lookup(Value::Table(id), Value::Int(i + 1))?;
@@ -185,7 +188,9 @@ impl Lua {
                 (start..=end)
                     .map(|i| {
                         self.tick()?;
-                        self.lookup(Value::Table(id), Value::Int(i))
+                        let value = self.lookup(Value::Table(id), Value::Int(i))?;
+                        self.roots.value(&value);
+                        Ok(value)
                     })
                     .collect()
             }
@@ -199,13 +204,14 @@ impl Lua {
                 let mut result = Vec::new();
                 for i in start..=end {
                     self.tick()?;
-                    let field = as_string(self.lookup(Value::Table(id), Value::Int(i))?)?;
+                    let field = as_string(self.lookup(Value::Table(id), Value::Int(i))?)
+                        .map_err(|_| format!("invalid value at index {i} in table for 'concat'"))?;
                     if i != start {
                         result.extend_from_slice(&separator);
                     }
                     result.extend(field);
                 }
-                Ok(vec![Value::Bytes(result)])
+                Ok(vec![Value::bytes(result)])
             }
             _ => Err(format!("unknown table function {name}")),
         }
@@ -225,7 +231,7 @@ mod tests {
             })
             return table.concat(t, ",")
         "#;
-        assert_eq!(Lua::new().run(source), Ok(vec![Value::Bytes(b"1,2,3".to_vec())]));
+        assert_eq!(Lua::new().run(source), Ok(vec![Value::bytes(b"1,2,3".to_vec())]));
     }
 
     #[test]
@@ -236,7 +242,7 @@ mod tests {
             table.sort(t, function(a, b) return a > b end)
             return table.concat(t)
         "#;
-        assert_eq!(Lua::new().run(source), Ok(vec![Value::Bytes(b"4321".to_vec())]));
+        assert_eq!(Lua::new().run(source), Ok(vec![Value::bytes(b"4321".to_vec())]));
     }
 
     #[test]
@@ -249,7 +255,7 @@ mod tests {
         "#;
         assert_eq!(
             Lua::new().run(source),
-            Ok(vec![Value::Int(1), Value::Bytes(b"1,2,3".to_vec())])
+            Ok(vec![Value::Int(1), Value::bytes(b"1,2,3".to_vec())])
         );
     }
 

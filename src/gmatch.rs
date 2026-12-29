@@ -3,7 +3,7 @@ use super::{Lua, Result, Value, Values};
 
 fn string_arg(arg: Option<Value>) -> Result<Vec<u8>> {
     match arg {
-        Some(Value::Bytes(s)) => Ok(s),
+        Some(Value::Bytes(s)) => Ok(std::rc::Rc::unwrap_or_clone(s)),
         Some(n @ (Value::Int(_) | Value::Float(_))) => Ok(crate::ops::render(&n)),
         _ => Err("string expected".into()),
     }
@@ -12,7 +12,10 @@ fn string_arg(arg: Option<Value>) -> Result<Vec<u8>> {
 impl Lua {
     pub(super) fn gsub(&mut self, args: Values) -> Result<Values> {
         let mut args = args.into_iter();
-        let source = string_arg(args.next())?;
+        let source = match args.next() {
+            Some(Value::Bytes(s)) => s,
+            v => std::rc::Rc::new(string_arg(v)?),
+        };
         let pattern = string_arg(args.next())?;
         let replacement = args.next().ok_or("missing replacement value")?;
         let limit = match args.next() {
@@ -20,7 +23,7 @@ impl Lua {
             Some(value) => usize::try_from(crate::stdlib::integer(&value)?.max(0))
                 .unwrap_or(usize::MAX),
         };
-        crate::pattern::gsub_with(&source, &pattern, limit, |captures| {
+        crate::pattern::gsub_shared_with(source, &pattern, limit, |captures| {
             self.tick()?;
             if matches!(replacement, Value::Table(_)) {
                 let key = captures.into_iter().next().ok_or("missing match")?;

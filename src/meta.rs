@@ -5,7 +5,7 @@ impl Lua {
     pub(super) fn metamethod(&self, v: &Value, field: &str) -> Option<Value> {
         let Value::Table(id) = v else { return None };
         let mt = *self.metatables.get(id)?;
-        self.tables[mt].get(&Key::Bytes(field.as_bytes().to_vec())).cloned()
+        self.tables[mt].get(&Key::bytes(field.as_bytes().to_vec())).cloned()
     }
 
     pub(super) fn metatable_of(&self, value: &Value) -> Value {
@@ -20,9 +20,13 @@ impl Lua {
     pub(super) fn stringify(&mut self, v: &Value) -> Result<Vec<u8>> {
         if let Some(method) = self.metamethod(v, "__tostring") {
             match self.call(method, vec![v.clone()])?.into_iter().next() {
-                Some(Value::Bytes(s)) => Ok(s),
+                Some(Value::Bytes(s)) => Ok(std::rc::Rc::unwrap_or_clone(s)),
                 _ => Err("'__tostring' must return a string".into()),
             }
+        } else if let (Value::Table(id), Some(Value::Bytes(name))) = (v, self.metamethod(v, "__name")) {
+            let mut name = std::rc::Rc::unwrap_or_clone(name);
+            name.extend_from_slice(format!(": {id:#x}").as_bytes());
+            Ok(name)
         } else {
             Ok(render(v))
         }

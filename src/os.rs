@@ -120,9 +120,9 @@ impl Date {
             ("wday", self.weekday + 1),
             ("yday", self.yday),
         ] {
-            vm.assign(id, Key::Bytes(name.as_bytes().to_vec()), Value::Int(n))?;
+            vm.assign(id, Key::bytes(name.as_bytes().to_vec()), Value::Int(n))?;
         }
-        vm.assign(id, Key::Bytes(b"isdst".to_vec()), Value::Bool(false))
+        vm.assign(id, Key::bytes(b"isdst".to_vec()), Value::Bool(false))
     }
 
     fn format(&self, mut format: &[u8], utc: bool) -> Result<Vec<u8>> {
@@ -228,7 +228,7 @@ impl Lua {
         let id = self.alloc();
         self.clock_origin = Some(Instant::now());
         for table in [0, self.modules[2]] {
-            self.set(table, Key::Bytes(b"os".to_vec()), Value::Table(id));
+            self.set(table, Key::bytes(b"os".to_vec()), Value::Table(id));
         }
         for name in [
             "os.clock",
@@ -239,7 +239,7 @@ impl Lua {
         ] {
             self.set(
                 id,
-                Key::Bytes(name.as_bytes()[3..].to_vec()),
+                Key::bytes(name.as_bytes()[3..].to_vec()),
                 Value::Native(name),
             );
         }
@@ -295,7 +295,7 @@ impl Lua {
             "os.date" => {
                 let fmt = match at(args, 0) {
                     Value::Nil => b"%c".to_vec(),
-                    Value::Bytes(s) => s,
+                    Value::Bytes(s) => std::rc::Rc::unwrap_or_clone(s),
                     n @ (Value::Int(_) | Value::Float(_)) => render(&n),
                     _ => return Err("date format must be a string".into()),
                 };
@@ -311,7 +311,7 @@ impl Lua {
                     date.write_table(self, id)?;
                     Value::Table(id)
                 } else {
-                    Value::Bytes(date.format(format, utc)?)
+                    Value::bytes(date.format(format, utc)?)
                 }
             }
             "os.setlocale" => {

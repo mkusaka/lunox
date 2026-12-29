@@ -64,9 +64,11 @@ pub(super) enum Step {
 /// open results, captured registers and pending scope-exit handlers.
 pub(super) struct Frame {
     function: Rc<ByteFn>,
+    pub(super) owner: Option<usize>,
     varargs: Rc<[Value]>,
     waiting: Option<(usize, usize)>,
     closers: CloseStack,
+    mark: Option<super::gc::Mark>,
     regs: Vec<Slot>,
     pc: usize,
     top: Option<usize>,
@@ -85,16 +87,38 @@ impl Frame {
         }).collect();
         Ok(Self {
             function,
+            owner: None,
             varargs: args.collect(),
             waiting: None,
             closers: CloseStack::default(),
+            mark: None,
             regs,
             pc: 0,
             top: None,
         })
     }
 
+    // The mark lives only for a single activation. A coroutine that resumes
+    // in a new dynamic context must push a fresh set of roots.
+    pub(super) fn activate(&mut self, vm: &mut Lua) {
+        self.mark = Some(vm.roots.mark());
+        if let Some(id) = self.owner { vm.roots.value(&Value::Function(id)); }
+        for cell in self.regs.iter().chain(&self.function.upvalues) {
+            vm.roots.slot(cell);
+        }
+        vm.roots.values(&self.varargs);
+        vm.roots.values(&self.closers.values);
+    }
+
+    fn refresh(&mut self, vm: &mut Lua) {
+        if let Some(mark) = self.mark.take() {
+            vm.roots.restore(mark);
+        }
+        self.activate(vm);
+    }
+
     pub(super) fn trace(&self, visit: &mut impl FnMut(&Value)) {
+        if let Some(id) = self.owner { visit(&Value::Function(id)); }
         for cell in self.regs.iter().chain(&self.function.upvalues) {
             visit(&cell.borrow());
         }
@@ -109,7 +133,9 @@ impl Frame {
     }
 
     pub(super) fn close<T>(self, vm: &mut Lua, outcome: Result<T>) -> Result<T> {
-        vm.unwind(self.closers.values, outcome)
+        let result = vm.unwind(self.closers.values, outcome);
+        if let Some(mark) = self.mark { vm.roots.restore(mark); }
+        result
     }
 
     fn fetch(&mut self) -> Result<Instruction> {
@@ -151,7 +177,7 @@ impl Frame {
             Constant::Bool(b) => Value::Bool(*b),
             Constant::Int(i) => Value::Int(*i),
             Constant::Float(f) => Value::Float(*f),
-            Constant::Bytes(s) => Value::Bytes(s.clone()),
+            Constant::Bytes(s) => Value::bytes(s.clone()),
         })
     }
 
@@ -218,12 +244,14 @@ impl Lua {
     pub fn run_bytecode_with_args(&mut self, data: &[u8], args: &[Vec<u8>]) -> Result<Values> {
         let proto = load(data)?;
         crate::validate::validate(&proto)?;
-        let args = args.iter().cloned().map(Value::Bytes).collect();
+        let args = args.iter().cloned().map(Value::bytes).collect();
+        self.debug_state.push(Value::Nil);
         let result = self.run_proto(Rc::new(ByteFn::loaded(proto, Value::Table(0))), args)
             .and_then(|exit| match exit {
                 ByteExit::Return(values) => Ok(values),
                 ByteExit::TailCall(target, args) => self.call(target, args),
             });
+        self.debug_state.pop();
         self.collect_after_chunk(result.as_deref().unwrap_or_default());
         result
     }
@@ -244,6 +272,7 @@ impl Lua {
     }
 
     pub(super) fn step_frame(&mut self, r: &mut Frame) -> Result<Step> {
+        r.refresh(self);
         let f = r.function.clone();
         let p = &f.proto;
         let fixed = usize::from(p.num_params);
@@ -342,6 +371,7 @@ impl Lua {
                     if truth(&self.binary_op(op, r.read(a)?, rhs)?) != ins.k() { r.jump(1)?; }
                 }
                 "CALL" | "TAILCALL" => {
+                    self.debug_state.byte_line(f.clone(), r.pc - 1);
                     let end = r.end(a+1, b)?;
                     let callee = r.read(a)?;
                     let argv = r.range(a + 1, end)?;
@@ -358,7 +388,9 @@ impl Lua {
                 }
                 "RETURN" => {
                     let end = r.end(a, b)?;
-                    return Ok(Step::End(ByteExit::Return(r.range(a, end)?)));
+                    let values = r.range(a, end)?;
+                    if !r.closers.values.is_empty() { self.roots.values(&values); }
+                    return Ok(Step::End(ByteExit::Return(values)));
                 }
                 "RETURN0" => return Ok(Step::End(ByteExit::Return(Vec::new()))),
                 "RETURN1" => return Ok(Step::End(ByteExit::Return(vec![r.read(a)?]))),
@@ -373,16 +405,20 @@ impl Lua {
                     let val = match Key::new(r.read(c)?) {
                         Some(Key::Int(n)) if n >= 1 => usize::try_from(n-1).ok()
                             .and_then(|index| varargs.get(index)).cloned().unwrap_or(Value::Nil),
-                        Some(Key::Bytes(s)) if s == b"n" => Value::Int(varargs.len() as i64),
+                        Some(Key::Bytes(s)) if s.as_slice() == b"n" => Value::Int(varargs.len() as i64),
                         _ => Value::Nil,
                     };
                     r.write(a, val)?;
                 }
-                "VARARG" if !ins.k() => r.store_results(a, c, &varargs)?,
+                "VARARG" if !ins.k() => {
+                    r.store_results(a, c, &varargs)?;
+                    if c == 0 { r.refresh(self); }
+                }
                 "VARARG" => {
                     let id = table_id(r.read(b)?)?;
                     let vals = self.expand_varargs(id, c.checked_sub(1))?;
                     r.store_results(a, c, &vals)?;
+                    if c == 0 { r.refresh(self); }
                 }
                 "CLOSURE" => {
                     let proto = p.protos.get(ins.bx()).ok_or("invalid prototype")?.clone();
@@ -403,6 +439,7 @@ impl Lua {
                         *cell = slot(v);
                     }
                     self.unwind(r.closers.take_from(a), Ok(()))?;
+                    r.refresh(self);
                 }
                 "ERRNNIL" if r.read(a)? != Value::Nil => return Err("global already defined".into()),
                 "ERRNNIL" => {}
@@ -441,6 +478,7 @@ impl Lua {
                     r.jump(ins.bx() as i64)?;
                 }
                 "TFORCALL" => {
+                    self.debug_state.byte_line(f.clone(), r.pc - 1);
                     r.waiting = Some((a+3, c+1));
                     return Ok(Step::Call(r.read(a)?, vec![r.read(a+1)?, r.read(a+3)?]));
                 }
@@ -515,10 +553,10 @@ mod tests {
             ..Proto::default()
         };
         vm.run_bytecode(&dump(&p, true)?)?;
-        assert_eq!(vm.run(b"return log")?, [Value::Bytes(b"b.a.".to_vec())]);
+        assert_eq!(vm.run(b"return log")?, [Value::bytes(b"b.a.".to_vec())]);
         p.code.insert(5, abc("CALL", 2, 1, 1)?);
         assert!(vm.run_bytecode(&dump(&p, true)?).is_err());
-        assert_eq!(vm.run(b"return log")?, [Value::Bytes(b"b.a.b.a!".to_vec())]);
+        assert_eq!(vm.run(b"return log")?, [Value::bytes(b"b.a.b.a!".to_vec())]);
         Ok(())
     }
 
@@ -588,7 +626,7 @@ mod tests {
             ..Proto::default()
         };
         let vals = Lua::default().run_bytecode_with_args(&dump(&p, true)?, &[vec![1], vec![2]])?;
-        assert_eq!(vals, [Value::Bool(true), Value::Bytes(vec![2])]);
+        assert_eq!(vals, [Value::Bool(true), Value::bytes(vec![2])]);
         Ok(())
     }
 
@@ -632,7 +670,7 @@ mod tests {
         let mut vm = Lua::new();
         vm.set_budget(Some(100_000));
         let data = relay_chunk()?;
-        vm.set_function("chunk", move |_| Ok(vec![Value::Bytes(data.clone())]));
+        vm.set_function("chunk", move |_| Ok(vec![Value::bytes(data.clone())]));
         let result = vm.run(br#"
             relay = assert(load(chunk(), nil, "b"))
             function step(n, ...)
@@ -650,7 +688,7 @@ mod tests {
         let mut vm = Lua::new();
         let chunk = relay_chunk()?;
         let data = chunk.clone();
-        vm.set_function("chunk", move |_| Ok(vec![Value::Bytes(data.clone())]));
+        vm.set_function("chunk", move |_| Ok(vec![Value::bytes(data.clone())]));
         vm.run(b"step = assert(load(chunk(), nil, 'b'))")?;
         vm.set_budget(Some(10_000));
         assert_eq!(vm.run_bytecode(&chunk), Err("execution budget exceeded".into()));
@@ -658,7 +696,7 @@ mod tests {
         vm.set_function("step", |args| Ok(args.to_vec()));
         let args = [b"a".to_vec(), b"b".to_vec()];
         let result = vm.run_bytecode_with_args(&chunk, &args)?;
-        assert_eq!(result, args.map(Value::Bytes));
+        assert_eq!(result, args.map(Value::bytes));
         Ok(())
     }
 }

@@ -55,7 +55,7 @@ fn byte_strings_survive_reversal_and_splitting() -> Result<(), String> {
                  string.reverse(string.reverse(s)), string.sub(s,1,i)..string.sub(s,i+1)"
             );
             let actual = lua.run_script(src.as_bytes(), std::slice::from_ref(&data))?;
-            let expected = Value::Bytes(data.clone());
+            let expected = Value::bytes(data.clone());
             assert_eq!(actual, vec![Value::Int(len as i64), expected.clone(), expected]);
         }
     }
@@ -70,7 +70,7 @@ fn unicode_scalar_encoding_agrees_with_rust() -> Result<(), String> {
         let src = format!(
             "local x = utf8.char({n}); return x, '\\u{{{n:x}}}', utf8.len(x), utf8.codepoint(x)"
         );
-        let expected = Value::Bytes(c.to_string().into_bytes());
+        let expected = Value::bytes(c.to_string().into_bytes());
         assert_eq!(
             lua.run(src.as_bytes())?,
             vec![expected.clone(), expected, Value::Int(1), Value::Int(n.into())]

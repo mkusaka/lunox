@@ -114,29 +114,37 @@ fn run() -> Result<(), String> {
     lua.enable_os();
     if files { lua.enable_cli_files(); }
     lua.set_args(&args, if index < args.len() { index } else { 0 });
-    let implicit_stdin = commands.is_empty() && !version && !interactive;
-    for code in commands {
-        execute(&mut lua, code, None, false)?;
-    }
-    if index < args.len() || implicit_stdin {
-        let mut bytes = Vec::new();
-        let script_args = if let Some(path) = argv.get(index) {
-            if !literal && path.as_os_str() == std::ffi::OsStr::new("-") {
-                io::stdin().read_to_end(&mut bytes).map_err(|e| e.to_string())?;
+    let status = (|| -> Result<(), String> {
+        let implicit_stdin = commands.is_empty() && !version && !interactive;
+        for code in commands {
+            execute(&mut lua, code, None, false)?;
+        }
+        if index < args.len() || implicit_stdin {
+            let mut bytes = Vec::new();
+            let script_args = if let Some(path) = argv.get(index) {
+                if !literal && path.as_os_str() == std::ffi::OsStr::new("-") {
+                    io::stdin().read_to_end(&mut bytes).map_err(|e| e.to_string())?;
+                } else {
+                    bytes = std::fs::read(path).map_err(|e| format!("cannot read script: {e}"))?;
+                }
+                &args[index + 1..]
             } else {
-                bytes = std::fs::read(path).map_err(|e| format!("cannot read script: {e}"))?;
-            }
-            &args[index + 1..]
-        } else {
-            io::stdin().read_to_end(&mut bytes).map_err(|e| e.to_string())?;
-            &args[..0]
-        };
-        execute(&mut lua, lunox::compiler::script_body(&bytes), Some(script_args), false)?;
-    }
-    if interactive {
-        repl(&mut lua).map_err(|e| e.to_string())?;
-    }
-    Ok(())
+                io::stdin().read_to_end(&mut bytes).map_err(|e| e.to_string())?;
+                &args[..0]
+            };
+            execute(&mut lua, lunox::compiler::script_body(&bytes), Some(script_args), false)?;
+        }
+        if interactive {
+            repl(&mut lua).map_err(|e| e.to_string())?;
+        }
+        Ok(())
+    })();
+    // Run finalizers on both success and script errors, preserving the first
+    // error if the final output stream also fails.
+    let trailing = lua.close();
+    let mut stdout = io::stdout().lock();
+    let flush = stdout.write_all(&trailing).and_then(|()| stdout.flush());
+    status.and(flush.map_err(|e| e.to_string()))
 }
 
 fn main() -> ExitCode {

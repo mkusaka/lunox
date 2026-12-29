@@ -12,7 +12,7 @@ pub enum Value {
     Bool(bool),
     Int(i64),
     Float(f64),
-    Bytes(Vec<u8>),
+    Bytes(Rc<Vec<u8>>),
     Table(usize),
     Function(usize),
     Thread(usize),
@@ -24,14 +24,25 @@ enum Key {
     Bool(bool),
     Int(i64),
     Float(u64),
-    Bytes(Vec<u8>),
+    Bytes(Rc<Vec<u8>>),
     Table(usize),
     Function(usize),
     Thread(usize),
     Native(&'static str),
 }
 
+impl Value {
+    /// Construct an immutable Lua byte string. Clones share its storage.
+    pub fn bytes(data: Vec<u8>) -> Self {
+        Self::Bytes(Rc::new(data))
+    }
+}
+
 impl Key {
+    fn bytes(data: Vec<u8>) -> Self {
+        Self::Bytes(Rc::new(data))
+    }
+
     fn new(v: Value) -> Option<Self> {
         Some(match v {
             Value::Nil => return None,
@@ -139,7 +150,7 @@ fn at(values: &[Value], i: usize) -> Value {
 }
 
 fn bytes(s: &str) -> Value {
-    Value::Bytes(s.as_bytes().to_vec())
+    Value::bytes(s.as_bytes().to_vec())
 }
 
 fn table_id(value: Value) -> Result<usize> {
@@ -180,7 +191,8 @@ pub struct Lua {
     table_budget: Option<usize>,
     function_budget: Option<usize>,
     gc_paused: bool,
-    gc_requested: bool,
+    roots: gc::Roots,
+    finalizers: gc::Finalizers,
     pending_error: Option<Value>,
 }
 
@@ -216,7 +228,8 @@ impl Lua {
             table_budget: None,
             function_budget: None,
             gc_paused: false,
-            gc_requested: false,
+            roots: Default::default(),
+            finalizers: Default::default(),
             pending_error: None,
         };
         lua.init();
@@ -226,8 +239,8 @@ impl Lua {
     }
 
     fn init(&mut self) {
-        self.tables[0].insert(Key::Bytes(b"_G".to_vec()), Value::Table(0));
-        self.tables[0].insert(Key::Bytes(b"_VERSION".to_vec()), bytes("Lua 5.5"));
+        self.tables[0].insert(Key::bytes(b"_G".to_vec()), Value::Table(0));
+        self.tables[0].insert(Key::bytes(b"_VERSION".to_vec()), bytes("Lua 5.5"));
         for &name in [
             "math.random", "math.randomseed",
             "debug.getmetatable", "debug.setmetatable", "debug.getinfo", "debug.traceback",
@@ -240,7 +253,7 @@ impl Lua {
             "table.unpack", "table.pack", "table.move", "table.sort", "table.create",
         ].iter().chain(crate::stdlib::BUILTINS) {
             let (id, field) = if let Some((module, field)) = name.split_once('.') {
-                let key = Key::Bytes(module.as_bytes().to_vec());
+                let key = Key::bytes(module.as_bytes().to_vec());
                 let id = if let Some(Value::Table(id)) = self.tables[0].get(&key) {
                     *id
                 } else {
@@ -252,11 +265,11 @@ impl Lua {
             } else {
                 (0, name)
             };
-            self.tables[id].insert(Key::Bytes(field.as_bytes().to_vec()), Value::Native(name));
+            self.tables[id].insert(Key::bytes(field.as_bytes().to_vec()), Value::Native(name));
         }
         if let Value::Table(utf8) = self.get(0, bytes("utf8")) {
             let pattern = b"[\0-\x7f\xc2-\xfd][\x80-\xbf]*";
-            self.set(utf8, Key::Bytes(b"charpattern".to_vec()), Value::Bytes(pattern.to_vec()));
+            self.set(utf8, Key::bytes(b"charpattern".to_vec()), Value::bytes(pattern.to_vec()));
         }
         if let Value::Table(math) = self.get(0, bytes("math")) {
             for (field, value) in [
@@ -265,7 +278,7 @@ impl Lua {
                 ("maxinteger", Value::Int(i64::MAX)),
                 ("mininteger", Value::Int(i64::MIN)),
             ] {
-                self.set(math, Key::Bytes(field.as_bytes().to_vec()), value);
+                self.set(math, Key::bytes(field.as_bytes().to_vec()), value);
             }
         }
     }
@@ -282,7 +295,7 @@ impl Lua {
     {
         let id = self.alloc_function(None);
         self.callbacks.insert(id, Box::new(callback));
-        self.set(0, Key::Bytes(name.as_bytes().to_vec()), Value::Function(id));
+        self.set(0, Key::bytes(name.as_bytes().to_vec()), Value::Function(id));
     }
 
     fn alloc_function(&mut self, closure: Option<Rc<Closure>>) -> usize {
@@ -299,9 +312,9 @@ impl Lua {
     pub fn set_args(&mut self, args: &[Vec<u8>], script_index: usize) {
         let id = self.alloc();
         for (index, arg) in args.iter().enumerate() {
-            self.set(id, Key::Int((index as i64).wrapping_sub(script_index as i64)), Value::Bytes(arg.clone()));
+            self.set(id, Key::Int((index as i64).wrapping_sub(script_index as i64)), Value::bytes(arg.clone()));
         }
-        self.set(0, Key::Bytes(b"arg".to_vec()), Value::Table(id));
+        self.set(0, Key::bytes(b"arg".to_vec()), Value::Table(id));
     }
 
     pub fn run(&mut self, source: &[u8]) -> Result<Values> {
@@ -310,9 +323,12 @@ impl Lua {
 
     /// Run a chunk with the supplied byte strings as its varargs.
     pub fn run_script(&mut self, source: &[u8], args: &[Vec<u8>]) -> Result<Values> {
-        let mut env = Env { varargs: Varargs::Hidden(args.iter().cloned().map(Value::Bytes).collect()), ..Env::default() };
+        let mut env = Env { varargs: Varargs::Hidden(args.iter().cloned().map(Value::bytes).collect()), ..Env::default() };
         env.bind("_ENV", Value::Table(0));
-        let result = self.execute(&mut env, &compile(source)?);
+        let block = compile(source)?;
+        self.debug_state.push(Value::Nil);
+        let result = self.execute(&mut env, &block);
+        self.debug_state.pop();
         self.collect_after_chunk(result.as_deref().unwrap_or_default());
         result
     }
@@ -452,6 +468,7 @@ impl Lua {
             // Stores run right to left. For t[i], i = f(), g(), capture
             // the original i before evaluating either right-hand expression.
             if let Target::Local(written) = &place {
+                self.roots.value(&written.borrow());
                 for earlier in &mut places {
                     if let Target::Field(base, key) = earlier {
                         base.protect(written);
@@ -507,7 +524,11 @@ impl Lua {
             return match &env.varargs {
                 Varargs::None => Err("unexpected '...'".into()),
                 Varargs::Hidden(values) => Ok(at(values, 0)),
-                Varargs::Named(id) => Ok(at(&self.expand_varargs(*id, Some(1))?, 0)),
+                Varargs::Named(id) => {
+                    let value = at(&self.expand_varargs(*id, Some(1))?, 0);
+                    self.roots.value(&value);
+                    Ok(value)
+                }
             };
         }
         Ok(self.eval(env, expr)?.into_iter().next().unwrap_or(Value::Nil))
@@ -515,7 +536,11 @@ impl Lua {
 
     fn eval(&mut self, env: &Env, expr: &Expr) -> Result<Values> {
         self.tick()?;
-        self.guarded(|vm| vm.eval_inner(env, expr))
+        let mark = self.roots.mark();
+        let result = self.guarded(|vm| vm.eval_inner(env, expr));
+        self.roots.restore(mark);
+        if let Ok(values) = &result { self.roots.values(values); }
+        result
     }
 
     fn guarded<T>(&mut self, f: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
@@ -534,7 +559,7 @@ impl Lua {
             Expr::Bool(x) => Value::Bool(*x),
             Expr::Int(x) => Value::Int(*x),
             Expr::Float(x) => Value::Float(*x),
-            Expr::Bytes(s) => Value::Bytes(s.clone()),
+            Expr::Bytes(s) => Value::bytes(s.clone()),
             Expr::Var(name) => match env.locals.get(name) {
                 Some(cell) => cell.borrow().clone(),
                 None => {
@@ -573,12 +598,37 @@ impl Lua {
                     "and" | "or" => self.one(env, b)?,
                     _ => {
                         let right = self.one(env, b)?;
-                        self.binary_op(op, left, right)?
+                        let field = if matches!(*op, "&" | "|" | "~" | "<<" | ">>") {
+                            let operand = if matches!(left, Value::Float(x) if crate::stdlib::exact_int(x).is_none()) {
+                                a
+                            } else {
+                                b
+                            };
+                            match operand.as_ref() {
+                                Expr::Index(_, key) => match key.as_ref() {
+                                    Expr::Bytes(field) => Some(field),
+                                    _ => None,
+                                },
+                                _ => None,
+                            }
+                        } else {
+                            None
+                        };
+                        self.binary_op(op, left, right).map_err(|err| {
+                            if err == "number has no integer representation"
+                                && let Some(name) = field
+                            {
+                                return format!("number (field '{}') has no integer representation",
+                                    String::from_utf8_lossy(name));
+                            }
+                            err
+                        })?
                     }
                 }
             }
             Expr::Table(fields) => {
                 let id = self.guest_table()?;
+                self.roots.value(&Value::Table(id));
                 let mut seq = 1;
                 for (i, (key, e)) in fields.iter().enumerate() {
                     if let Some(k) = key {
@@ -621,12 +671,18 @@ impl Lua {
     // before discarding the frame. Only the last argument expands results.
     fn prepare_call(&mut self, env: &Env, expr: &Expr) -> Result<(Value, Values)> {
         match expr {
-            Expr::Call(f, args) => Ok((self.one(env, f)?, self.list(env, args)?)),
-            Expr::Method(base, name, args) => {
+            Expr::Call(f, args, line) => {
+                let call = (self.one(env, f)?, self.list(env, args)?);
+                self.debug_state.source_line(*line);
+                Ok(call)
+            }
+            Expr::Method(base, name, args, line) => {
                 let recv = self.one(env, base)?;
                 let f = self.lookup(recv.clone(), bytes(name))?;
+                self.roots.value(&f);
                 let mut argv = vec![recv];
                 argv.extend(self.list(env, args)?);
+                self.debug_state.source_line(*line);
                 Ok((f, argv))
             }
             _ => Err("call expression expected".into()),
@@ -634,12 +690,22 @@ impl Lua {
     }
 
     fn call(&mut self, f: Value, args: Values) -> Result<Values> {
-        self.guarded(|vm| vm.debug_call(f, args))
+        let mark = self.roots.mark();
+        self.roots.value(&f);
+        self.roots.values(&args);
+        let result = self.guarded(|vm| vm.debug_call(f, args));
+        self.roots.restore(mark);
+        if let Ok(values) = &result { self.roots.values(values); }
+        result
     }
 
     fn dispatch(&mut self, mut f: Value, mut args: Values) -> Result<Values> {
         let mut redirects = 0;
+        let mark = self.roots.mark();
         loop {
+            self.roots.restore(mark);
+            self.roots.value(&f);
+            self.roots.values(&args);
             let id = match f {
                 Value::Native(name) => return self.native(name, args),
                 Value::Function(id) => id,
@@ -658,9 +724,15 @@ impl Lua {
             if let Some(thread) = self.threads.wrapper(id) {
                 return self.resume_wrapped(thread, args);
             }
+            if self.depth >= 20 && (self.byte_functions.contains_key(&id)
+                || self.functions.get(id).is_some_and(Option::is_some))
+            {
+                return self.run_deep_call(f, args);
+            }
             if let Some(proto) = self.byte_functions.get(&id).cloned() {
                 match self.run_proto(proto, args)? {
                     bytevm::ByteExit::Return(values) => return Ok(values),
+                    bytevm::ByteExit::TailCall(target @ Value::Native(_), values) => return self.call(target, values),
                     bytevm::ByteExit::TailCall(target, values) => {
                         redirects = 0;
                         f = target;
@@ -701,6 +773,7 @@ impl Lua {
                 Flow::Break => return Err("break outside loop".into()),
                 Flow::Goto(label) => return Err(format!("no visible label '{label}'")),
                 Flow::Return(values) => return Ok(values),
+                Flow::TailCall(target @ Value::Native(_), values) => return self.call(target, values),
                 Flow::TailCall(target, values) => {
                     // Re-enter dispatch without growing the Rust call stack.
                     // Captured bindings outlive this frame through their slots.
@@ -736,15 +809,19 @@ impl Lua {
         if closers.is_empty() {
             return outcome;
         }
+        self.roots.values(&closers);
         // A call in a return expression must finish before any surrounding
         // variables are closed. Preserve all results while unwinding.
         if let Ok(Flow::TailCall(f, args)) = outcome {
             outcome = self.call(f, args).map(Flow::Return);
         }
+        if let Ok(Flow::Return(values)) = &outcome { self.roots.values(values); }
         self.unwind(closers, outcome)
     }
 
     fn unwind<T>(&mut self, closers: Values, mut outcome: Result<T>) -> Result<T> {
+        let mark = self.roots.mark();
+        self.roots.values(&closers);
         for value in closers.into_iter().rev() {
             // A close method may itself run pcall. Keep the original error
             // out of the VM's pending slot until this invocation finishes.
@@ -762,6 +839,7 @@ impl Lua {
                 Err(msg) => outcome = Err(msg),
             }
         }
+        self.roots.restore(mark);
         outcome
     }
 
@@ -773,7 +851,9 @@ impl Lua {
 
     fn for_in(&mut self, env: &Env, names: &[String], iter: &[Value], body: &Block) -> Result<Flow> {
         let mut control = at(iter, 2);
+        let mark = self.roots.mark();
         loop {
+            self.roots.restore(mark);
             self.tick()?;
             let vals = self.call(at(iter, 0), vec![at(iter, 1), control])?;
             control = at(&vals, 0);
@@ -791,12 +871,23 @@ impl Lua {
     }
 
     fn statements(&mut self, env: &mut Env, block: &Block, closers: &mut Values) -> Result<Flow> {
+        let mark = self.roots.mark();
+        let result = self.statement_loop(env, block, closers);
+        self.roots.restore(mark);
+        result
+    }
+
+    fn statement_loop(&mut self, env: &mut Env, block: &Block, closers: &mut Values) -> Result<Flow> {
         // Save slot identities, not the values in the slots. A backward jump
         // forgets locals declared after the label but retains earlier writes.
         let mut bindings = Vec::new();
         let mut seen_label = false;
         let mut pc = 0;
+        let mark = self.roots.mark();
         while let Some(stmt) = block.get(pc) {
+            self.roots.restore(mark);
+            self.roots.env(env);
+            self.roots.values(closers);
             self.tick()?;
             match stmt {
                 Stmt::Label(_) => seen_label = true,
@@ -811,6 +902,9 @@ impl Lua {
                     }
                 }
                 _ => {}
+            }
+            for (_, _, _, previous) in &bindings {
+                if let Some(slot) = previous { self.roots.slot(slot); }
             }
             match self.statement(env, stmt, closers)? {
                 Flow::Continue => pc += 1,
@@ -861,7 +955,7 @@ impl Lua {
                     if self.lookup(globals.clone(), key)? != Value::Nil {
                         return Err(format!("global '{name}' already defined"));
                     }
-                    self.assign(table_id(globals)?, Key::Bytes(name.as_bytes().to_vec()), at(&values, i))?;
+                    self.assign(table_id(globals)?, Key::bytes(name.as_bytes().to_vec()), at(&values, i))?;
                 }
             }
             Stmt::Local(names, exprs) | Stmt::CloseLocal(names, exprs, _) => {
@@ -896,7 +990,9 @@ impl Lua {
                 if !matches!(flow, Flow::Continue) { return Ok(flow); }
             }
             Stmt::While(condition, body) => {
+                let mark = self.roots.mark();
                 while truth(&self.one(env, condition)?) {
+                    self.roots.restore(mark);
                     match self.block(&mut env.clone(), body)? {
                         Flow::Continue => {}
                         Flow::Break => break,
@@ -905,18 +1001,23 @@ impl Lua {
                 }
             }
             Stmt::Repeat(body, condition) => loop {
+                let mark = self.roots.mark();
                 let mut scope = env.clone();
                 // The condition belongs to the iteration's lexical scope.
                 let mut pending = Vec::new();
                 let result = self.statements(&mut scope, body, &mut pending)
                     .and_then(|flow| {
+                        self.roots.env(&scope);
+                        self.roots.values(&pending);
                         if matches!(flow, Flow::Continue) && truth(&self.one(&scope, condition)?) {
                             Ok(Flow::Break)
                         } else {
                             Ok(flow)
                         }
                     });
-                match self.close_scope(pending, result)? {
+                let flow = self.close_scope(pending, result)?;
+                self.roots.restore(mark);
+                match flow {
                     Flow::Continue => {}
                     Flow::Break => break,
                     flow => return Ok(flow),
@@ -969,7 +1070,7 @@ impl Lua {
     fn load_value(&mut self, args: &[Value]) -> Result<Values> {
         let mut buffer = Vec::new();
         let data = match args.first() {
-            Some(Value::Bytes(data)) => data,
+            Some(Value::Bytes(data)) => data.as_slice(),
             Some(n @ (Value::Int(_) | Value::Float(_))) => {
                 buffer = render(n);
                 &buffer
@@ -1050,7 +1151,7 @@ impl Lua {
                 self.append_output(b"\n")?;
                 return Ok(vec![]);
             }
-            "tostring" => Value::Bytes(self.stringify(&first)?),
+            "tostring" => Value::bytes(self.stringify(&first)?),
             "rawequal" => binary("==", first, at(&args, 1))?,
             "rawlen" => match first {
                 Value::Table(id) => Value::Int(self.len(id)),
@@ -1064,7 +1165,7 @@ impl Lua {
                     return Err("cannot change a protected metatable".into());
                 }
                 match args.get(1) {
-                    Some(Value::Table(mt)) => { self.metatables.insert(id, *mt); }
+                    Some(Value::Table(mt)) => { self.install_metatable(id, *mt); }
                     Some(Value::Nil) => { self.metatables.remove(&id); }
                     _ => return Err("nil or table expected".into()),
                 }
@@ -1163,6 +1264,7 @@ impl Lua {
             name if name.starts_with("io.") => return self.io_library(name, &args),
             "require" => return self.require_module(first),
             "package.preloader" => return Ok(self.preload_searcher(first)),
+            "string.format" => return self.string_format(&args),
             "string.gsub" if matches!(args.get(2), Some(Value::Table(_) | Value::Function(_) | Value::Native(_))) => return self.gsub(args),
             "string.gmatch" => return self.gmatch(args),
             name if name.starts_with("coroutine.") => return self.coroutine(name, args),
@@ -1182,6 +1284,8 @@ mod dump;
 #[path = "bytevm.rs"]
 mod bytevm;
 
+#[path = "vm_format.rs"]
+mod vm_format;
 #[path = "gmatch.rs"]
 mod gmatch;
 #[path = "files.rs"]

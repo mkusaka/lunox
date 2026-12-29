@@ -7,7 +7,7 @@ impl Lua {
             return Err("Lua function expected".into());
         };
         if let Some(function) = self.byte_functions.get(&id) {
-            return function.dump(strip).map(Value::Bytes);
+            return function.dump(strip).map(Value::bytes);
         }
         let closure = self
             .functions
@@ -15,7 +15,7 @@ impl Lua {
             .and_then(Option::as_ref)
             .ok_or("unable to dump given function")?;
 
-        closure.compile_frame()?.dump(strip).map(Value::Bytes)
+        closure.compile_frame()?.dump(strip).map(Value::bytes)
     }
 }
 

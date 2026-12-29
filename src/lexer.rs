@@ -26,6 +26,7 @@ pub fn lex(source: &[u8]) -> Result<Vec<Token>, String> {
 pub(crate) fn lex_with_lines(source: &[u8], mut record: impl FnMut(usize)) -> Result<Vec<Token>, String> {
     let mut scanner = Scanner {
         rest: source,
+        token: source,
         line: 1,
         token_line: 1,
     };
@@ -33,7 +34,7 @@ pub(crate) fn lex_with_lines(source: &[u8], mut record: impl FnMut(usize)) -> Re
     loop {
         let token = scanner
             .next_token()
-            .map_err(|message| format!("line {}: {message}", scanner.line))?;
+            .map_err(|message| scanner.diagnostic(message))?;
         record(scanner.token_line);
         if token == Token::Eof {
             tokens.push(token);
@@ -45,6 +46,7 @@ pub(crate) fn lex_with_lines(source: &[u8], mut record: impl FnMut(usize)) -> Re
 
 struct Scanner<'a> {
     rest: &'a [u8],
+    token: &'a [u8],
     line: usize,
     token_line: usize,
 }
@@ -58,6 +60,17 @@ fn digit(byte: u8) -> Option<u32> {
 }
 
 impl Scanner<'_> {
+    fn diagnostic(&self, message: &str) -> String {
+        let len = self.token.len() - self.rest.len();
+        let text = &self.token[..len];
+        let near = match message {
+            "unfinished long string" | "unfinished long comment" | "unfinished escape" => "<eof>".into(),
+            "unfinished string" if self.rest.is_empty() => "<eof>".into(),
+            _ => format!("'{}'", String::from_utf8_lossy(text)),
+        };
+        format!("line {}: {message} near {near}", self.line)
+    }
+
     fn peek(&self) -> Option<u8> {
         self.rest.first().copied()
     }
@@ -100,6 +113,7 @@ impl Scanner<'_> {
     fn next_token(&mut self) -> Result<Token, &'static str> {
         loop {
             self.skip_space();
+            self.token = self.rest;
             if !self.rest.starts_with(b"--") {
                 break;
             }
@@ -144,6 +158,7 @@ impl Scanner<'_> {
                 return Ok(Token::Sym(symbol));
             }
         }
+        self.pop();
         Err("unexpected character")
     }
 
@@ -156,6 +171,7 @@ impl Scanner<'_> {
             return if equals == 0 || comment {
                 Ok(None)
             } else {
+                self.rest = &rest[equals..];
                 Err("invalid long string delimiter")
             };
         }
@@ -188,9 +204,11 @@ impl Scanner<'_> {
     fn quoted(&mut self, quote: u8) -> Result<Vec<u8>, &'static str> {
         let mut bytes = Vec::new();
         loop {
+            if matches!(self.peek(), Some(b'\n' | b'\r')) {
+                return Err("unfinished string");
+            }
             match self.pop().ok_or("unfinished string")? {
                 b if b == quote => return Ok(bytes),
-                b'\n' | b'\r' => return Err("unfinished string"),
                 b'\\' if self.newline() => bytes.push(b'\n'),
                 b'\\' => match self.pop().ok_or("unfinished escape")? {
                     b'a' => bytes.push(7),
@@ -203,8 +221,8 @@ impl Scanner<'_> {
                     b @ (b'\\' | b'\'' | b'"') => bytes.push(b),
                     b'z' => self.skip_space(),
                     b'x' => {
-                        let hi = self.pop().and_then(digit).ok_or("hex digit expected")?;
-                        let lo = self.pop().and_then(digit).ok_or("hex digit expected")?;
+                        let hi = self.pop().and_then(digit).ok_or("hexadecimal digit expected")?;
+                        let lo = self.pop().and_then(digit).ok_or("hexadecimal digit expected")?;
                         bytes.push((hi * 16 + lo) as u8);
                     }
                     b'u' => self.unicode(&mut bytes)?,
@@ -216,9 +234,14 @@ impl Scanner<'_> {
                                 self.pop();
                             }
                         }
-                        bytes.push(u8::try_from(n).map_err(|_| "decimal escape too large")?);
+                        let Ok(value) = u8::try_from(n) else {
+                            // Lua's esccheck saves the lookahead after the digits.
+                            self.pop();
+                            return Err("decimal escape too large");
+                        };
+                        bytes.push(value);
                     }
-                    _ => return Err("invalid escape"),
+                    _ => return Err("invalid escape sequence"),
                 },
                 b => bytes.push(b),
             }
@@ -227,18 +250,18 @@ impl Scanner<'_> {
 
     // Lua accepts the original UTF-8 range up to 31 bits, including surrogates.
     fn unicode(&mut self, bytes: &mut Vec<u8>) -> Result<(), &'static str> {
-        if !self.take(b'{') {
+        if self.pop() != Some(b'{') {
             return Err("missing '{'");
         }
-        let mut code = self.pop().and_then(digit).ok_or("hex digit expected")?;
+        let mut code = self.pop().and_then(digit).ok_or("hexadecimal digit expected")?;
         while let Some(n) = self.peek().and_then(digit) {
+            self.pop();
             if code > 0x07ff_ffff {
                 return Err("UTF-8 value too large");
             }
-            self.pop();
             code = (code << 4) | n;
         }
-        if !self.take(b'}') {
+        if self.pop() != Some(b'}') {
             return Err("missing '}'");
         }
         if code < 128 {
@@ -263,17 +286,25 @@ impl Scanner<'_> {
         let source = self.rest;
         let hex = source.starts_with(b"0x") || source.starts_with(b"0X");
         let exp = if hex { b'p' } else { b'e' };
+        if hex {
+            self.rest = &source[2..];
+        }
         while let Some(b) = self.peek() {
             if b.eq_ignore_ascii_case(&exp) {
                 self.pop();
                 if !self.take(b'+') {
                     self.take(b'-');
                 }
-            } else if b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.') {
+            } else if b.is_ascii_hexdigit() || b == b'.' {
                 self.pop();
             } else {
                 break;
             }
+        }
+        // Lua consumes the first adjacent identifier byte so malformed
+        // numbers report the same prefix without swallowing a whole name.
+        if self.peek().is_some_and(|b| b.is_ascii_alphabetic() || b == b'_') {
+            self.pop();
         }
         let raw = str::from_utf8(&source[..source.len() - self.rest.len()])
             .map_err(|_| "malformed number")?;
@@ -367,5 +398,24 @@ mod tests {
         for src in ["1..2", "0x", "2abc", "1e+", "'\\256'", "'\\u{80000000}'", "--[=[", "[==x"] {
             assert!(lex(src.as_bytes()).is_err(), "{src}");
         }
+    }
+}
+
+#[test]
+fn diagnostic_includes_offending_escape_but_not_following_bytes() {
+    for (source, suffix) in [
+        (r#""abc\u{100000000}""#, r#"near '"abc\u{100000000'"#),
+        (r#""abc\u11r""#, r#"near '"abc\u1'"#),
+        (r#""abc\x""#, r#"near '"abc\x"'"#),
+        (r#""abc\x"#, r#"near '"abc\x'"#),
+        (r#""xyz\300""#, r#"near '"xyz\300"'"#),
+        ("'abc", "near <eof>"),
+        ("'alo \\z  \n\n", "near <eof>"),
+        ("[==[abc", "near <eof>"),
+        ("[==x", "near '[=='"),
+        ("1print()", "malformed number near '1p'"),
+    ] {
+        let err = lex(source.as_bytes()).unwrap_err();
+        assert!(err.ends_with(suffix), "{source}: {err}");
     }
 }

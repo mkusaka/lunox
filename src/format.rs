@@ -29,6 +29,9 @@ fn digits(input: &mut &[u8]) -> usize {
 
 impl<'a> Spec<'a> {
     fn parse(input: &mut &'a [u8]) -> Result<Self, String> {
+        if input.iter().take_while(|b| b"-+#0 .123456789".contains(b)).take(21).count() > 20 {
+            return Err("format too long".into());
+        }
         let len = input.iter().take_while(|b| b"-+#0 ".contains(b)).count();
         let (flags, rest) = input.split_at(len);
         *input = rest;
@@ -39,20 +42,21 @@ impl<'a> Spec<'a> {
         } else {
             None
         };
-        let (&kind, rest) = input.split_first().ok_or("unfinished format")?;
+        let (&kind, rest) = input.split_first().ok_or("invalid conversion specification")?;
         *input = rest;
         let allowed: &[u8] = match kind {
             b'd' | b'i' => b"-+0 ",
             b'u' => b"-0",
             b'o' | b'x' | b'X' => b"-#0",
             b'a' | b'A' | b'f' | b'e' | b'E' | b'g' | b'G' => b"-+#0 ",
-            b'c' if precision.is_none() => b"-",
+            b'c' | b'p' if precision.is_none() => b"-",
             b's' => b"-",
-            b'q' if precision.is_none() && width == 0 => b"",
-            _ => return Err("invalid or unsupported format".into()),
+            b'q' if precision.is_none() && width == 0 && flags.is_empty() => b"",
+            b'q' => return Err("specifier '%q' cannot have modifiers".into()),
+            _ => return Err("invalid conversion specification".into()),
         };
         if !flags.iter().all(|b| allowed.contains(b)) {
-            return Err("invalid format flags".into());
+            return Err("invalid conversion specification".into());
         }
         Ok(Self { flags, width, precision, kind })
     }
@@ -136,11 +140,29 @@ impl<'a> Spec<'a> {
         self.padded(&prefix, body.as_bytes(), n.is_finite())
     }
 
-    fn value(&self, value: &Value) -> Result<Vec<u8>, String> {
+    fn value(&self, value: &Value, stringify: &mut impl FnMut(&Value) -> Result<Vec<u8>, String>) -> Result<Vec<u8>, String> {
         Ok(match self.kind {
             b'q' => return quoted(value),
+            b'p' => {
+                // Hash opaque identities with a per-process random key. No host
+                // address is exposed. Lua interns strings of at most 40 bytes.
+                use std::hash::{BuildHasher, RandomState};
+                use std::sync::LazyLock;
+                static HASHER: LazyLock<RandomState> = LazyLock::new(RandomState::new);
+                let tag = std::mem::discriminant(value);
+                let id = match value {
+                    Value::Nil | Value::Bool(_) | Value::Int(_) | Value::Float(_) => {
+                        return Ok(self.padded("", b"(null)", false));
+                    }
+                    Value::Bytes(data) if data.len() > 40 => HASHER.hash_one((tag, std::rc::Rc::as_ptr(data))),
+                    Value::Bytes(data) => HASHER.hash_one((tag, data)),
+                    Value::Table(i) | Value::Thread(i) | Value::Function(i) => HASHER.hash_one((tag, i)),
+                    Value::Native(name) => HASHER.hash_one((tag, name)),
+                };
+                self.padded("", format!("{id:#x}").as_bytes(), false)
+            }
             b's' => {
-                let mut s = render(value);
+                let mut s = stringify(value)?;
                 if (self.width != 0 || self.precision.is_some() || !self.flags.is_empty())
                     && s.contains(&0)
                 {
@@ -255,7 +277,11 @@ fn quoted(value: &Value) -> Result<Vec<u8>, String> {
     }
 }
 
-pub(super) fn apply(mut template: &[u8], args: &[Value]) -> Result<Vec<u8>, String> {
+pub(super) fn apply(template: &[u8], args: &[Value]) -> Result<Vec<u8>, String> {
+    apply_with(template, args, |value| Ok(render(value)))
+}
+
+pub(crate) fn apply_with(mut template: &[u8], args: &[Value], mut stringify: impl FnMut(&Value) -> Result<Vec<u8>, String>) -> Result<Vec<u8>, String> {
     let mut out = Vec::new();
     let mut values = args.iter();
     while let Some((&b, rest)) = template.split_first() {
@@ -267,8 +293,8 @@ pub(super) fn apply(mut template: &[u8], args: &[Value]) -> Result<Vec<u8>, Stri
             out.push(b'%');
         } else {
             let spec = Spec::parse(&mut template)?;
-            let arg = values.next().ok_or("missing format argument")?;
-            let value = spec.value(arg)?;
+            let arg = values.next().ok_or("no value for format argument")?;
+            let value = spec.value(arg, &mut stringify)?;
             if value.len() > OUTPUT_LIMIT - out.len() {
                 return Err("formatted string too large".into());
             }
@@ -284,7 +310,7 @@ pub(super) fn apply(mut template: &[u8], args: &[Value]) -> Result<Vec<u8>, Stri
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::vm::Value::{Bytes, Float, Int};
+    use crate::vm::Value::{Float, Int};
 
     #[test]
     fn signed_width_and_precision() -> Result<(), String> {
@@ -295,9 +321,9 @@ mod tests {
 
     #[test]
     fn strings_are_byte_sequences() -> Result<(), String> {
-        assert_eq!(apply(b"%-4.2s%%", &[Bytes(vec![255, 1, 2])])?, [255, 1, 32, 32, 37]);
-        assert_eq!(apply(b"%q", &[Bytes(vec![0, b'2', b'"'])])?, b"\"\\0002\\\"\"");
-        assert!(apply(b"%3s", &[Bytes(vec![0])]).is_err());
+        assert_eq!(apply(b"%-4.2s%%", &[Value::bytes(vec![255, 1, 2])])?, [255, 1, 32, 32, 37]);
+        assert_eq!(apply(b"%q", &[Value::bytes(vec![0, b'2', b'"'])])?, b"\"\\0002\\\"\"");
+        assert!(apply(b"%3s", &[Value::bytes(vec![0])]).is_err());
         Ok(())
     }
 

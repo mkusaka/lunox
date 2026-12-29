@@ -78,6 +78,33 @@ enum Stop {
 }
 
 impl Lua {
+    // Deep non-tail recursion uses the same heap frames as a coroutine.
+    // This entry point cannot suspend across a host or AST boundary.
+    pub(super) fn run_deep_call(&mut self, target: Value, args: Values) -> Result<Values> {
+        let mut stack = Vec::new();
+        let result = match self.run_protected_stack(&mut stack, ByteExit::TailCall(target, args)) {
+            Ok(Stop::Return(values)) => return Ok(values),
+            Ok(Stop::Yield(_)) => Err("attempt to yield across a non-yieldable boundary".into()),
+            Err(message) => Err(message),
+        };
+        stack.into_iter().rev().fold(result, |outcome, activation| {
+            match activation {
+                Activation::Lua(frame) => frame.close(self, outcome),
+                Activation::Protected(_) => outcome,
+            }
+        })
+    }
+
+    fn activate_stack(&mut self, stack: &mut Stack) {
+        for activation in stack {
+            match activation {
+                Activation::Lua(frame) => frame.activate(self),
+                Activation::Protected(Some(handler)) => self.roots.value(handler),
+                Activation::Protected(None) => {}
+            }
+        }
+    }
+
     fn run_stack(&mut self, stack: &mut Stack, mut action: ByteExit) -> Result<Stop> {
         loop {
             if stack.len() > 4096 {
@@ -98,6 +125,7 @@ impl Lua {
                     } else {
                         None
                     };
+                    if let Some(f) = &handler { self.roots.value(f); }
                     stack.push(Activation::Protected(handler));
                     action = ByteExit::TailCall(target, args.collect());
                     continue;
@@ -115,7 +143,9 @@ impl Lua {
                         None
                     };
                     if let Some(f) = f {
-                        stack.push(Activation::Lua(Frame::new(f, args)?));
+                        let mut frame = Frame::new(f, args)?;
+                        if let Value::Function(id) = target { frame.owner = Some(id); }
+                        stack.push(Activation::Lua(frame));
                     } else {
                         action = ByteExit::Return(self.call(target, args)?);
                         continue;
@@ -196,7 +226,11 @@ impl Lua {
             _ => return Err(bytes("invalid coroutine state")),
         };
         let caller = std::mem::replace(&mut self.threads.current, id);
+        let mark = self.roots.mark();
+        self.roots.value(&Value::Thread(id));
+        self.activate_stack(&mut stack);
         let outcome = self.run_protected_stack(&mut stack, action);
+        self.roots.restore(mark);
         self.threads.current = caller;
         let (state, result) = match outcome {
             Ok(Stop::Yield(values)) => (State::Suspended(stack), Ok(values)),
@@ -220,7 +254,7 @@ impl Lua {
                 self.threads.status(id)
             ));
         }
-        let (stack, mut outcome) = match self.threads.states.insert(id, State::Active) {
+        let (mut stack, mut outcome) = match self.threads.states.insert(id, State::Active) {
             Some(State::Suspended(stack)) => (stack, Ok(())),
             Some(State::Failed(stack, error)) => {
                 self.pending_error = Some(error);
@@ -229,11 +263,15 @@ impl Lua {
             _ => (Vec::new(), Ok(())),
         };
         let caller = std::mem::replace(&mut self.threads.current, id);
+        let mark = self.roots.mark();
+        self.roots.value(&Value::Thread(id));
+        self.activate_stack(&mut stack);
         for activation in stack.into_iter().rev() {
             if let Activation::Lua(frame) = activation {
                 outcome = frame.close(self, outcome);
             }
         }
+        self.roots.restore(mark);
         self.threads.current = caller;
         self.threads.states.insert(id, State::Dead);
         Ok(outcome

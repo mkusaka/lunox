@@ -442,7 +442,7 @@ impl Generator<'_> {
                     && let [call @ (Expr::Call(..) | Expr::Method(..))] = exprs.as_slice()
                 {
                     let argc = self.call_operands(call, base)?;
-                    self.emit_k("TAILCALL", base, argc, self.return_adjustment(), true)?;
+                    self.emit_call(call, base, argc, self.return_adjustment(), true)?;
                     self.return_values(base, 0)?;
                 } else {
                     let b = self.list(exprs, base)?;
@@ -625,16 +625,30 @@ impl Generator<'_> {
 
     fn call(&mut self, expr: &Expr, base: usize, count: usize) -> Result<()> {
         let b = self.call_operands(expr, base)?;
-        self.emit("CALL", base, b, count)
+        self.emit_call(expr, base, b, count, false)
+    }
+
+    fn emit_call(&mut self, expr: &Expr, base: usize, argc: usize, count: usize, tail: bool) -> Result<()> {
+        let line = match expr {
+            Expr::Call(_, _, line) | Expr::Method(_, _, _, line) => *line,
+            _ => return Err("function call expected".into()),
+        };
+        let previous = self.line;
+        self.flush_lines();
+        self.line = line;
+        self.emit_k(if tail { "TAILCALL" } else { "CALL" }, base, argc, count, tail)?;
+        self.flush_lines();
+        self.line = previous;
+        Ok(())
     }
 
     fn call_operands(&mut self, expr: &Expr, base: usize) -> Result<usize> {
         let (args, offset) = match expr {
-            Expr::Call(func, args) => {
+            Expr::Call(func, args, _) => {
                 self.expr(func, base)?;
                 (args, 1)
             }
-            Expr::Method(obj, key, args) => {
+            Expr::Method(obj, key, args, _) => {
                 self.expr(obj, base + 1)?;
                 let k = self.constant(Constant::Bytes(key.as_bytes().to_vec()));
                 if key.len() <= 40 && u8::try_from(k).is_ok() {
