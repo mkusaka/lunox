@@ -66,7 +66,19 @@ fn register(p: &Proto, pc: usize, mut reg: usize) -> Option<(&[u8], &'static str
                 }
             }
             "GETUPVAL" => Some((p.debug.upvalue_names.get(ins.b())?.as_deref()?, "upvalue")),
-            "GETTABUP" => Some((field(p, ins.c())?, "global")),
+            "GETTABUP" => {
+                let name = p
+                    .debug
+                    .upvalue_names
+                    .get(ins.b())
+                    .and_then(Option::as_deref);
+                let kind = if name.is_some_and(|n| n != b"_ENV") {
+                    "field"
+                } else {
+                    "global"
+                };
+                Some((field(p, ins.c())?, kind))
+            }
             "SELF" => Some((field(p, ins.c())?, "method")),
             "GETFIELD" => Some((field(p, ins.c())?, "field")),
             "GETTABLE" => {

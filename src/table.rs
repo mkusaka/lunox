@@ -106,6 +106,11 @@ impl Lua {
         }
         if name == "table.pack" {
             let id = self.guest_table()?;
+            if self.test_limits_active() {
+                self.test_alloc(args.len() * size_of::<(Key, Value)>())?;
+                self.test_alloc(size_of::<(Key, Value)>())?;
+                self.tables[id].reserve(args.len(), 1)?;
+            }
             self.set(id, Key::bytes(b"n".to_vec()), Value::Int(args.len() as i64));
             for (index, value) in args.into_iter().enumerate() {
                 self.set(id, Key::Int(index as i64 + 1), value);
@@ -230,6 +235,12 @@ impl Lua {
                     self.tick()?;
                     let field = as_string(self.lookup(Value::Table(id), Value::Int(i))?)
                         .map_err(|_| format!("invalid value at index {i} in table for 'concat'"))?;
+                    if self.test_heap.is_some() {
+                        let need = field.len() + if i != start { separator.len() } else { 0 };
+                        if result.capacity() - result.len() < need {
+                            self.test_alloc(need)?;
+                        }
+                    }
                     if i != start {
                         result.extend_from_slice(&separator);
                     }

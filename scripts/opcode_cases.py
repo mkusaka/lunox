@@ -31,7 +31,7 @@ def cases():
     """
 
 
-def check_code(chunk, case, reference):
+def check_code(chunk, case):
     # Inspect only the main prototype in the pinned 64-bit Lua 5.5 format.
     # Its first line follows the 40-byte header and one upvalue count byte.
     if not chunk.startswith(b"\x1bLua\x55"):
@@ -54,15 +54,17 @@ def check_code(chunk, case, reference):
     count = varint()
     start = (pos + 3) & ~3
     ops = bytes(b & 127 for b in chunk[start:start + 4 * count:4])
-    # Numeric wire IDs from lopcodes.h. Lunox currently lowers constant
-    # additions through registers, so MMBINI and MMBINK require reference code.
+    # Numeric wire IDs from lopcodes.h. The fallback must immediately follow
+    # the corresponding register, immediate, or constant arithmetic opcode.
     required = {
         "wide": {"LOADKX EXTRAARG": (4, 84)},
         "varargs": {"VARARGPREP": (83,)},
-        "addition": {"MMBIN": (46,)},
+        "addition": {
+            "ADD MMBIN": (34, 46),
+            "ADDI MMBINI": (21, 47),
+            "ADDK MMBINK": (22, 48),
+        },
     }[case]
-    if case == "addition" and reference:
-        required.update(MMBINI=(47,), MMBINK=(48,))
     for name, pattern in required.items():
         if bytes(pattern) not in ops:
             raise ValueError(f"missing {name}")
@@ -90,7 +92,7 @@ def main():
                     result = invoke(cwd, exe, source, *flags, timeout=60)
                     if result.returncode or result.stderr:
                         raise ValueError("compilation failed")
-                    check_code(result.stdout, case, compiler == "Lua")
+                    check_code(result.stdout, case)
                     for name, vm in (("Lua", tools.lua), ("Lunox", tools.lunox)):
                         stage = f"{case} / {compiler} compiler / {name} VM"
                         run = invoke(cwd, vm, result.stdout, timeout=60)

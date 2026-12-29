@@ -1,8 +1,7 @@
 # Release qualification
 
 The intended initial target is Rust embedding and CLI execution of trusted
-Lua 5.5.1 programs. Native extensions require a separate implementation
-decision. This project does not provide a drop-in C ABI. See
+Lua 5.5.1 programs. An explicit subprocess host provides native module calls. This project does not provide a drop-in C ABI. See
 [the source map](porting.md) for the language and library work in M1–M6.
 
 ## Candidate profile
@@ -17,7 +16,7 @@ reference, process-limit or performance runs.
   resources. Review [file access](virtual-files.md), startup variables
   and [embedding limits](embedding.md) before enabling them.
 - Require both portable suites, the differential corpus and Rust integration
-  checks. Record the separate `--complete` audit with each review. Its
+  checks. Require all eleven checks in `--complete --native-dir target/reference/native` on Linux. Its
   [exclusions and substitute tests](porting.md#complementary-rust-checks)
   cannot support a claim of full native Lua equivalence.
 - Check diagnostic wording, stack depth, debug events, time, locale, GC
@@ -72,8 +71,7 @@ execution through dump and reload, including compilation and startup.
   and final marker guard against silent early exit. See the
   [coverage notes](porting.md) for the separate complete audit.
   The full-size constructor tests explicitly run outside reduced mode.
-  Lua's native test module, platform-specific commands and full suite remain
-  separate obligations. A failed expectation in both interpreters should be
+  The native audit adds real C test modules and Rust diagnostics. A failed expectation in both interpreters should be
   recorded with the source and options before treating it as an upstream defect.
 - Logical budgets cover VM operations, selected guest allocations and
   buffered output. They do not impose process memory or wall-clock bounds.

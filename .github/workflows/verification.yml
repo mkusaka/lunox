@@ -78,7 +78,7 @@ jobs:
           cargo +nightly fuzz run chunk -- -max_len=65536 -runs=10000
       - if: matrix.suite == 'upstream'
         run: |
-          cargo build --locked --release
+          cargo build --locked --release --bins --example live_files --example inspect_code --example internal
           python3 scripts/bench.py
           python3 scripts/bench.py --registers
           python3 scripts/upstream.py --inventory
@@ -88,9 +88,9 @@ jobs:
           cargo run --locked --example upstream_files
           cargo run --locked --example live_files
           bash scripts/native-reference.sh
-          python3 scripts/native_cases.py --internal api memerr
+          python3 scripts/native_cases.py --internal api code memerr --portable
           python3 scripts/standalone.py --native-dir target/reference/native
       - if: ${{ !cancelled() && matrix.suite == 'upstream' }}
         run: python3 scripts/upstream.py
       - if: ${{ !cancelled() && matrix.suite == 'upstream' }}
-        run: python3 scripts/full_suite.py
+        run: python3 scripts/full_suite.py --complete --native-dir target/reference/native

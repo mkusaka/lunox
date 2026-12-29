@@ -100,6 +100,8 @@ mod interactive;
 mod storage;
 #[path = "string_call.rs"]
 mod string_call;
+#[path = "test_memory.rs"]
+mod test_memory;
 use storage::Table;
 // A closure captures bindings at declaration, sharing the cells of those
 // bindings. Objects only contain numeric references into the owning VM.
@@ -218,6 +220,8 @@ pub struct Lua {
     primitive_metatables: [Option<usize>; 7],
     functions: Vec<Option<Rc<Closure>>>,
     callbacks: HashMap<usize, Callback>,
+    api_ids: Option<Box<test_api::Identities>>,
+    api_closures: HashMap<usize, bool>,
     callback_slots: HashMap<usize, Vec<Slot>>,
     random: crate::random::Random,
     byte_functions: HashMap<usize, Rc<bytevm::ByteFn>>,
@@ -245,6 +249,7 @@ pub struct Lua {
     table_budget: Option<usize>,
     function_budget: Option<usize>,
     gc_paused: bool,
+    test_heap: Option<Box<test_memory::TestMemory>>,
     collector: gc::Collector,
     roots: gc::Roots,
     finalizers: gc::Finalizers,
@@ -269,6 +274,8 @@ impl Lua {
             primitive_metatables: [None; 7],
             functions: Vec::new(),
             callbacks: HashMap::new(),
+            api_ids: None,
+            api_closures: HashMap::new(),
             callback_slots: HashMap::new(),
             random: crate::random::Random::default(),
             byte_functions: HashMap::new(),
@@ -297,6 +304,7 @@ impl Lua {
             table_budget: None,
             function_budget: None,
             gc_paused: false,
+            test_heap: None,
             collector: Default::default(),
             roots: Default::default(),
             finalizers: Default::default(),
@@ -543,6 +551,7 @@ impl Lua {
     }
 
     fn guest_table(&mut self) -> Result<usize> {
+        self.test_table_alloc(size_of::<Table>())?;
         if let Some(count) = &mut self.table_budget {
             *count = count
                 .checked_sub(1)
@@ -553,6 +562,7 @@ impl Lua {
     }
 
     fn guest_function(&mut self, closure: Option<Rc<Closure>>) -> Result<usize> {
+        self.test_alloc(size_of::<Closure>())?;
         if let Some(count) = &mut self.function_budget {
             *count = count
                 .checked_sub(1)
@@ -621,11 +631,17 @@ impl Lua {
         lo
     }
 
-    // Like the register compiler, keep bare local operands live until
-    // the store. Upvalues are copied to temporaries, except for a base
-    // accessed with a short constant field name (SETTABUP).
+    // Locals stay in a register until the operation reads them. A direct
+    // table upvalue can also stay live until its key is evaluated. Parentheses
+    // force an upvalue into a temporary, but do not copy a local.
     fn operand(&mut self, env: &Env, expr: &Expr, upfield: bool) -> Result<Operand> {
-        if let Expr::Var(name) = expr
+        let mut inner = expr;
+        let mut parens = 0;
+        while let Expr::Paren(value) = inner {
+            inner = value;
+            parens += 1;
+        }
+        if let Expr::Var(name) = inner
             && let Some(slot) = env.locals.get(name)
         {
             let captured = env
@@ -633,8 +649,13 @@ impl Lua {
                 .as_ref()
                 .and_then(|closure| closure.locals.get(name))
                 .is_some_and(|outer| Rc::ptr_eq(outer, slot));
-            if upfield || !captured {
-                self.tick()?;
+            if (upfield && parens == 0) || !captured {
+                for _ in 0..=parens {
+                    self.tick()?;
+                }
+                if self.depth + parens >= 64 {
+                    return Err("C stack overflow".into());
+                }
                 return Ok(Operand::Live(slot.clone()));
             }
         }
@@ -654,8 +675,23 @@ impl Lua {
             }
             Expr::Index(base, key) => {
                 let short = matches!(key.as_ref(), Expr::Bytes(s) if s.len() <= 40);
-                let table = self.operand(env, base, short)?;
+                let mut table = self.operand(env, base, true)?;
                 let index = self.operand(env, key, false)?;
+                // Without SETTABUP, a captured table is loaded after the key
+                // and before the RHS. A local table remains live for the store.
+                if !short
+                    && let Expr::Var(name) = base.as_ref()
+                    && let Operand::Live(slot) = &table
+                    && env
+                        .captured
+                        .as_ref()
+                        .and_then(|f| f.locals.get(name))
+                        .is_some_and(|outer| Rc::ptr_eq(outer, slot))
+                {
+                    let value = slot.borrow().clone();
+                    self.roots.value(&value);
+                    table = Operand::Saved(value);
+                }
                 Ok(Target::Field(table, index))
             }
             _ => Err("assignment target expected".into()),
@@ -794,7 +830,15 @@ impl Lua {
     fn eval(&mut self, env: &Env, expr: &Expr) -> Result<Values> {
         self.tick()?;
         let mark = self.roots.mark();
-        let result = self.guarded(|vm| vm.eval_inner(env, expr));
+        let mut result = self.guarded(|vm| vm.eval_inner(env, expr));
+        if self.test_heap.is_some()
+            && matches!(expr, Expr::Concat(_) | Expr::Binary("..", ..))
+            && let Ok(values) = &result
+            && let Some(Value::Bytes(data)) = values.first()
+            && let Err(error) = self.test_alloc(data.len() + size_of::<Vec<u8>>())
+        {
+            result = Err(error);
+        }
         if let Ok(values) = &result
             && matches!(
                 expr,
@@ -882,42 +926,62 @@ impl Lua {
                 if let Some((op, _)) = lines {
                     self.expression_hook(*op)?;
                 }
-                let left = self.one(env, a)?;
                 match *op {
-                    "and" if !truth(&left) => left,
-                    "or" if truth(&left) => left,
-                    "and" | "or" => self.one(env, b)?,
+                    "and" | "or" => {
+                        let left = self.one(env, a)?;
+                        if truth(&left) == (*op == "or") {
+                            left
+                        } else {
+                            self.one(env, b)?
+                        }
+                    }
                     _ => {
+                        // CONCAT first copies both operands into adjacent slots.
+                        // Arithmetic and comparisons can read a local in place.
+                        let left = if *op == ".."
+                            || matches!(
+                                b.as_ref(),
+                                Expr::Nil
+                                    | Expr::Bool(_)
+                                    | Expr::Int(_)
+                                    | Expr::Float(_)
+                                    | Expr::Bytes(_)
+                            ) && !self.debug_state.hook_enabled
+                        {
+                            Operand::Saved(self.one(env, a)?)
+                        } else {
+                            self.operand(env, a, false)?
+                        };
                         if let Some((_, end)) = lines {
                             self.expression_hook(*end)?;
                         }
                         // Computed left operands occupy a temporary register
                         // while the call on the right inspects its caller.
-                        let (left, right) =
-                            if matches!(b.as_ref(), Expr::Call(..) | Expr::Method(..))
-                                && matches!(
-                                    a.as_ref(),
-                                    Expr::Binary(..)
-                                        | Expr::Unary(..)
-                                        | Expr::Call(..)
-                                        | Expr::Method(..)
-                                        | Expr::Index(..)
-                                        | Expr::Paren(..)
-                                )
-                            {
-                                let mut scope = env.clone();
-                                let temp = Rc::new(RefCell::new(left));
-                                self.roots.slot(&temp);
-                                Rc::make_mut(&mut scope.bindings)
-                                    .push((Rc::from("(temporary)"), temp.clone()));
-                                let right = self.one(&scope, b)?;
-                                (temp.replace(Value::Nil), right)
-                            } else {
-                                (left, self.one(env, b)?)
-                            };
+                        let (left, right) = if matches!(left, Operand::Saved(_))
+                            && matches!(b.as_ref(), Expr::Call(..) | Expr::Method(..))
+                            && matches!(
+                                a.as_ref(),
+                                Expr::Binary(..)
+                                    | Expr::Unary(..)
+                                    | Expr::Call(..)
+                                    | Expr::Method(..)
+                                    | Expr::Index(..)
+                                    | Expr::Paren(..)
+                            ) {
+                            let mut scope = env.clone();
+                            let temp = Rc::new(RefCell::new(left.read()));
+                            self.roots.slot(&temp);
+                            Rc::make_mut(&mut scope.bindings)
+                                .push((Rc::from("(temporary)"), temp.clone()));
+                            let right = self.one(&scope, b)?;
+                            (Operand::Saved(temp.replace(Value::Nil)), right)
+                        } else {
+                            (left, self.one(env, b)?)
+                        };
                         if let Some((op, _)) = lines {
                             self.expression_hook(*op)?;
                         }
+                        let left = left.read();
                         let operand = match &left {
                             Value::Int(_) => b,
                             Value::Float(x)
@@ -945,12 +1009,20 @@ impl Lua {
             Expr::Table(fields) => {
                 let id = self.guest_table()?;
                 self.roots.value(&Value::Table(id));
+                if self.test_limits_active() {
+                    let array = fields.iter().filter(|(key, _)| key.is_none()).count();
+                    let hash = fields.len() - array;
+                    self.test_alloc(array * size_of::<(Key, Value)>())?;
+                    self.test_alloc(hash * size_of::<(Key, Value)>())?;
+                    self.tables[id].reserve(array, hash)?;
+                }
                 let mut seq = 1;
                 for (i, (key, e)) in fields.iter().enumerate() {
                     if let Some(k) = key {
-                        let k = Key::new(self.one(env, k)?).ok_or("invalid table key")?;
+                        let key = self.operand(env, k, false)?;
                         let v = self.one(env, e)?;
-                        self.set(id, k, v);
+                        let k = Key::new(key.read()).ok_or("invalid table key")?;
+                        self.checked_set(id, k, v)?;
                     } else {
                         let vals = if i + 1 == fields.len() {
                             self.eval(env, e)?
@@ -958,7 +1030,7 @@ impl Lua {
                             vec![self.one(env, e)?]
                         };
                         for v in vals {
-                            self.set(id, Key::Int(seq), v);
+                            self.checked_set(id, Key::Int(seq), v)?;
                             seq += 1;
                         }
                     }
@@ -983,9 +1055,9 @@ impl Lua {
                 }
             }
             Expr::Index(base, key) => {
-                let v = self.one(env, base)?;
+                let table = self.operand(env, base, true)?;
                 let k = self.one(env, key)?;
-                self.lookup_op(v, k)
+                self.lookup_op(table.read(), k)
                     .map_err(|err| self.context(err, env, base))?
                     .finish(self)?
             }
@@ -1156,6 +1228,9 @@ impl Lua {
                         continue;
                     }
                 }
+            }
+            if let Some(&fixed) = self.api_closures.get(&id) {
+                return self.invoke_api(id, fixed, args);
             }
             if let Some(callback) = self.callbacks.get(&id) {
                 let values = callback(&args)?;
@@ -1633,6 +1708,7 @@ impl Lua {
                     && !self.debug_state.hook_enabled
                     && !self.collector.due()
                     && self.depth < 16
+                    && !self.test_limits_active()
                     && integer_body::execute(self, env, name, body, &control)?
                 {
                     return Ok(Flow::Continue);
@@ -1831,6 +1907,7 @@ impl Lua {
                 )),
             ]);
         }
+        self.test_alloc(data.len())?;
         let id = if binary_chunk {
             let proto = match crate::chunk::load(data).and_then(|p| {
                 crate::validate::validate(&p)?;
@@ -1901,6 +1978,7 @@ impl Lua {
         let first = at(&args, 0);
         let v = match name {
             "T.listcode" | "T.listk" | "T.limits" => self.inspect_prototype(name, first)?,
+            name if name.starts_with("T.") => return self.test_api(name, args),
             "command message handler" => self.command_message(first)?,
             "warn" => return self.warn(&args),
             "print" => {
@@ -2169,6 +2247,14 @@ mod coroutine;
 mod dump;
 #[path = "inspection.rs"]
 mod inspection;
+#[path = "test_api.rs"]
+mod test_api;
+#[path = "test_hooks.rs"]
+mod test_hooks;
+#[path = "test_stack.rs"]
+mod test_stack;
+#[path = "test_stats.rs"]
+mod test_stats;
 
 #[path = "files.rs"]
 mod files;

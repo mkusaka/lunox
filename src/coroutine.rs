@@ -14,6 +14,20 @@ enum Activation {
 
 type Stack = Vec<Activation>;
 
+/// Diagnostics keep an empty allocation for subsequent deep calls. Never
+/// retain an activation (and thus never extend a guest object's lifetime).
+#[derive(Default)]
+pub(super) struct TestFrames {
+    spare: Stack,
+    active: (usize, usize),
+}
+
+impl TestFrames {
+    pub(super) fn usage(&self) -> (usize, usize) {
+        (self.active.0, self.active.1 + self.spare.capacity())
+    }
+}
+
 pub(super) const STACK_OVERFLOW: &str = "coroutine stack overflow";
 
 enum State {
@@ -37,6 +51,10 @@ pub(super) struct Threads {
 }
 
 impl Threads {
+    pub(super) fn test_count(&self) -> usize {
+        self.states.len() + 1
+    }
+
     pub(super) fn closing_self(&self) -> bool {
         self.self_close == Some(self.current)
     }
@@ -135,9 +153,22 @@ impl Lua {
     // Deep non-tail recursion uses the same heap frames as a coroutine.
     // This entry point cannot suspend across a host or AST boundary.
     pub(super) fn run_deep_call(&mut self, target: Value, args: Values) -> Result<Values> {
-        let mut stack = Vec::new();
+        let mut stack = self
+            .test_heap
+            .as_mut()
+            .map(|m| std::mem::take(&mut m.frames.spare))
+            .unwrap_or_default();
         let result = match self.run_protected_stack(&mut stack, ByteExit::TailCall(target, args)) {
-            Ok(Stop::Return(values)) => return Ok(values),
+            Ok(Stop::Return(values)) => {
+                if let Some(memory) = &mut self.test_heap
+                    && stack.capacity() > memory.frames.spare.capacity()
+                {
+                    debug_assert!(stack.is_empty());
+                    stack.clear();
+                    memory.frames.spare = stack;
+                }
+                return Ok(values);
+            }
             Ok(Stop::Yield(_)) => Err("attempt to yield across a non-yieldable boundary".into()),
             Err(message) => Err(message),
         };
@@ -330,7 +361,24 @@ impl Lua {
                         } else {
                             None
                         };
+                        // Coroutine frames already have debug slots. The first
+                        // non-yieldable activation also occupies a caller slot.
+                        let previous_usage = if let Some(memory) = &mut self.test_heap
+                            && self.threads.yield_depth != Some(self.depth + 1)
+                        {
+                            let (depth, capacity) = memory.frames.active;
+                            memory.frames.active = (
+                                depth + stack.len().saturating_sub(1),
+                                capacity + stack.capacity(),
+                            );
+                            Some((depth, capacity))
+                        } else {
+                            None
+                        };
                         let result = self.call_named(target.clone(), args, name.take());
+                        if let Some(usage) = previous_usage {
+                            self.test_heap_mut().frames.active = usage;
+                        }
                         if let Some(previous) = saved {
                             self.close_handler = previous;
                         }
@@ -623,6 +671,7 @@ impl Lua {
                 else {
                     return Err("function expected".into());
                 };
+                self.test_alloc(size_of::<State>())?;
                 self.threads.next = self.threads.next.checked_add(1).ok_or("too many threads")?;
                 let id = self.threads.next;
                 let result = if name == "coroutine.wrap" {

@@ -26,6 +26,7 @@ values, tables, metamethods and library functions. Test each path separately.
 | `lstrlib.c` | `stdlib.rs`, `format.rs`, `pack.rs`, `pattern.rs` | Byte-string operations, formatting, packing and patterns |
 | `lcorolib.c`, `ldblib.c` | `coroutine.rs`, `debug.rs` | Suspended register frames, hooks and function inspection |
 | `liolib.c`, `loslib.c`, `loadlib.c` | `reader.rs`, `writer.rs`, `files.rs`, `io.rs`, `os.rs`, `package.rs` | Explicit host capabilities, portable calendar and Lua searchers |
+| `ltests.c` | `inspection.rs`, `test_api.rs`, `test_stack.rs`, `test_hooks.rs`, `test_stats.rs`, `test_memory.rs` | Trusted diagnostic library for internal programs, closures, fault injection, userdata, hooks and state isolation |
 | `lua.c`, `luac.c` | `main.rs`, `bin/lunoxc.rs` | Interpreter, interactive input, single-chunk compiler and listing |
 
 ## Compatibility evidence and residual differences
@@ -159,7 +160,7 @@ It cannot certify a complete upstream pass on standard builds.
 
 | Scope | Remaining prerequisite |
 | --- | --- |
-| `api.lua`, `code.lua`, `memerr.lua` | Upstream's internal `T` test module. These files return early without it. Additional `T`-guarded assertions in other files are also skipped. |
+| `api.lua`, `code.lua`, `memerr.lua` | The Unix audit enables the C reference test module and the corresponding Rust diagnostics in separate processes. Other files in the standard portable run still skip `T`-guarded sections. |
 | `attrib.lua` platform branch | Writable nested module paths such as `libs/P1` and native test libraries including `lib2-v2`. The standard reference build omits those libraries. The opt-in native build supplies these libraries and enables nested virtual paths. |
 | `main.lua` and parts of `files.lua` | Shell, subprocess and signal tests. The default runner disables these operations. The Unix host checks below exercise child processes and real signals. |
 | Locale-specific assertions | Host locale data such as Brazilian Portuguese. The runner starts in the C locale. |
@@ -206,8 +207,8 @@ the long-running interrupt test. The executable defaults are unchanged.
 
 ```sh
 bash scripts/native-reference.sh
-ohm build --release --locked --bins --example live_files --example inspect_code
-python3 scripts/native_cases.py --internal api memerr
+ohm build --release --locked --bins --example live_files --example inspect_code --example internal
+python3 scripts/native_cases.py --internal api code memerr --portable
 python3 scripts/standalone.py --native-dir target/reference/native
 python3 scripts/full_suite.py --complete --native-dir target/reference/native
 ```
@@ -215,12 +216,33 @@ python3 scripts/full_suite.py --complete --native-dir target/reference/native
 The native tests cover symbol lookup across shared objects, module name
 suffixes, C function arguments, binary strings and loader error recovery.
 The C debug host uses the release line interval for compatibility with
-externally produced bytecode. The C host runs its own internal tests and
-runs `api.lua` and `memerr.lua` compiled by Lunox. These are compiler
-interoperability checks, **not** a Rust implementation of the entire C
-test API. The complete audit still fails when either engine lacks a
-required capability. For `code.lua`, `inspect_code` examines actual Lunox
-prototypes and fails on a different instruction sequence or constant pool.
+externally produced bytecode. The C host loads all 34 files compiled by Lunox and
+checks stripped and unstripped redumps. Its portable runs on source and
+Lunox bytecode exercise the real C test module. They measure compiler
+interoperability. The eleven checks in the complete audit count the
+portable comparison, five platform probes, three internal programs and two
+host integrations separately.
+
+### Rust test library
+
+Only trusted test hosts should call `Lua::enable_test_api()`. The default
+CLI and library leave `T` unset. The `internal` example runs pristine
+`api.lua` and `memerr.lua` on the Rust VM. Stack commands use the same
+call, metamethod, close, error and collection paths as ordinary programs.
+`inspect_code` runs `code.lua` against the generated prototypes.
+The API covers the commands used by these programs. Other upstream files
+can request additional debug commands. The interpreter does not export
+C symbols or give guest programs raw pointers.
+
+The diagnostic allocator accounts for guest storage and selected growth
+operations. Its failure injection cannot reproduce every Rust allocation,
+allocator overhead or operating-system failure. Counts may differ from C.
+The fixed-buffer load mode accepts binary input through the validated
+decoder. It uses owned prototypes. The guest heap counter excludes code
+storage, so a small measured change cannot establish zero-copy loading.
+The string census uses a retained scratch index and stack measurements
+refer to real Rust frame buffers. GC marking is atomic, so the diagnostic
+mark boundary represents completed tracing before sweeping.
 
 The nonblocking file example checks actual OS pipe capacity and partial
 writes. Only fixed test child modes are available. No arbitrary Lua

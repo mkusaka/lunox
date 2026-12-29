@@ -14,6 +14,48 @@ fn byte(n: usize) -> Result<u8> {
     n.try_into().map_err(|_| "bytecode operand overflow".into())
 }
 
+// A register index has eight bits but 255 is reserved. The high-water
+// mark counts slots, so a frame may have size 255 and use register 254.
+fn frame_size(current: u8, dest: usize) -> Option<u8> {
+    let end = u8::try_from(dest).ok()?.checked_add(1)?;
+    Some(current.max(end))
+}
+
+// Unlike registers, constant operands can use every eight-bit value.
+fn short_constant(index: usize) -> bool {
+    u8::try_from(index).is_ok()
+}
+
+// Check both operands before emitting either word. LOADK has a 17-bit Bx.
+// In the extended form only the following EXTRAARG carries the index.
+fn constant_words(dest: usize, index: usize) -> Option<(Instruction, Option<Instruction>)> {
+    use crate::opcode::Opcode;
+    if dest >= 255 || index >= (1 << 25) {
+        return None;
+    }
+    let a = (dest as u32) << 7;
+    let k = index as u32;
+    if index < (1 << 17) {
+        Some((Instruction(Opcode::Loadk as u32 | a | (k << 15)), None))
+    } else {
+        let load = Instruction(Opcode::Loadkx as u32 | a);
+        let extra = Instruction(Opcode::Extraarg as u32 | (k << 7));
+        Some((load, Some(extra)))
+    }
+}
+
+// The arithmetic opcode may negate an immediate (SUB via ADDI, SHL via
+// SHRI), but MMBINI must still carry the original signed operand.
+fn immediate_pair(value: i64, negate: bool) -> Option<(usize, usize)> {
+    let original = u8::try_from(value.checked_add(127)?).ok()?;
+    let fast = if negate {
+        254u8.checked_sub(original)?
+    } else {
+        original
+    };
+    Some((fast.into(), original.into()))
+}
+
 fn bx(op: &str, dest: usize, index: usize) -> Result<u32> {
     if index > 131_071 {
         return Err("bytecode index out of range".into());
@@ -36,6 +78,7 @@ enum Place {
     Local(usize),
     Upvalue(usize),
     Index(usize, usize),
+    Integer(usize, usize),
     Field(usize, usize),
     Upfield(usize, usize),
 }
@@ -285,6 +328,9 @@ impl Generator<'_> {
                 .cloned()
                 .collect(),
         };
+        // Fixed parameters are visible at PC zero to debug.getlocal(f,n).
+        // The vararg table is bound only once VARARGPREP has executed.
+        child.begin_locals();
         if let Some(name) = variadic {
             child.register(params.len())?;
             child.emit("VARARGPREP", 0, 0, 0)?;
@@ -324,9 +370,85 @@ impl Generator<'_> {
         Ok(())
     }
 
+    fn comparison(
+        &mut self,
+        op: &str,
+        left: &Expr,
+        right: &Expr,
+        jump_on_true: bool,
+        scratch: usize,
+    ) -> Result<bool> {
+        if !matches!(op, "==" | "~=" | "<" | ">" | "<=" | ">=") {
+            return Ok(false);
+        }
+        let (reg, literal, swap) = match (left, right) {
+            (Expr::Var(x), lit) if self.local(x).is_some() => (self.local(x), lit, false),
+            (lit, Expr::Var(y)) if self.local(y).is_some() => (self.local(y), lit, true),
+            _ => return Ok(false),
+        };
+        let a = reg.ok_or("missing comparison local")?;
+        let negate = (op == "~=") ^ jump_on_true;
+        let op = match (op, swap) {
+            ("<", true) => ">",
+            (">", true) => "<",
+            ("<=", true) => ">=",
+            (">=", true) => "<=",
+            _ => op,
+        };
+        let constant = match literal {
+            Expr::Bytes(s) => Constant::Bytes(s.clone()),
+            Expr::Nil => Constant::Nil,
+            Expr::Bool(b) => Constant::Bool(*b),
+            _ => match Self::folded_number(literal) {
+                Some(k) => k,
+                None => return Ok(false),
+            },
+        };
+        let immediate = match constant {
+            Constant::Int(i) if (-127..=128).contains(&i) => Some((i, 0)),
+            Constant::Float(n) if (-127.0..=128.0).contains(&n) && n.fract() == 0.0 => {
+                Some((n as i64, 1))
+            }
+            _ => None,
+        };
+        if let Some((n, float)) = immediate {
+            let opcode = match op {
+                "<" => "LTI",
+                ">" => "GTI",
+                "<=" => "LEI",
+                ">=" => "GEI",
+                _ => "EQI",
+            };
+            self.emit_k(opcode, a, (n + 127) as usize, float, negate)?;
+        } else if matches!(op, "==" | "~=")
+            && let index = self.constant(constant)
+            && short_constant(index)
+        {
+            self.emit_k("EQK", a, index, 0, negate)?;
+        } else {
+            let b = scratch;
+            self.expr(literal, b)?;
+            let (opcode, x, y) = match op {
+                "<" => ("LT", a, b),
+                ">" => ("LT", b, a),
+                "<=" => ("LE", a, b),
+                ">=" => ("LE", b, a),
+                _ => ("EQ", a, b),
+            };
+            self.emit_k(opcode, x, y, 0, negate)?;
+        }
+        Ok(true)
+    }
+
     fn condition(&mut self, expr: &Expr) -> Result<usize> {
-        self.expr(expr, self.top)?;
-        self.emit("TEST", self.top, 0, 0)?;
+        if let Expr::Binary(op, lhs, rhs, None) = expr
+            && self.comparison(op, lhs, rhs, false, self.top)?
+        {
+            return self.reserve_jump();
+        }
+        let mut next = self.top;
+        let reg = self.operand(expr, &mut next)?;
+        self.emit("TEST", reg, 0, 0)?;
         self.reserve_jump()
     }
 
@@ -366,9 +488,33 @@ impl Generator<'_> {
         Ok(())
     }
 
+    // Fuse only adjacent, straight-line nil declarations and assignments.
+    // Labels, conditionals and block boundaries always start a fresh run.
+    // Never remove an already flushed instruction or change a branch target.
+    fn merge_nil(&mut self, pc: usize) -> Result<()> {
+        let prev = Instruction(self.proto.code[pc - 1]);
+        let curr = Instruction(self.proto.code[pc]);
+        if prev.a() + prev.b() + 1 < curr.a() || curr.a() + curr.b() + 1 < prev.a() {
+            return Ok(());
+        }
+        let first = prev.a().min(curr.a());
+        let last = (prev.a() + prev.b()).max(curr.a() + curr.b());
+        self.proto.code[pc - 1] =
+            Instruction::abc("LOADNIL", byte(first)?, byte(last - first)?, 0, false)?.0;
+        self.proto.code.pop();
+        for local in self.proto.debug.locals.iter_mut().rev() {
+            if local.start_pc as usize <= pc {
+                break;
+            }
+            local.start_pc = pc as u32;
+        }
+        Ok(())
+    }
+
     fn statements(&mut self, body: &Block, repeat: bool) -> Result<()> {
         self.open_labels(body, repeat)?;
         let outer_line = self.line;
+        let mut previous_nil = false;
         for stmt in body {
             if let Some(lines) = self.lines {
                 self.flush_lines();
@@ -379,7 +525,15 @@ impl Generator<'_> {
                     self.proto.last_line_defined = self.proto.last_line_defined.max(self.line);
                 }
             }
+            let pc = self.proto.code.len();
             self.statement(stmt)?;
+            let current_nil = matches!(stmt, Stmt::Assign(..) | Stmt::Local(..))
+                && self.proto.code.len() == pc + 1
+                && Instruction(self.proto.code[pc]).name()? == "LOADNIL";
+            if previous_nil && current_nil {
+                self.merge_nil(pc)?;
+            }
+            previous_nil = current_nil;
         }
         self.flush_lines();
         self.line = outer_line;
@@ -422,7 +576,7 @@ impl Generator<'_> {
     // A bare local stays in its own register until a later assignment
     // conflicts with it. Other operands are evaluated once, left to right.
     fn operand(&mut self, expr: &Expr, next: &mut usize) -> Result<usize> {
-        if let Expr::Var(name) = expr
+        if let Expr::Var(name) = Self::unparen(expr)
             && let Some(reg) = self.local(name)
         {
             return Ok(reg);
@@ -449,7 +603,7 @@ impl Generator<'_> {
                     && bytes.len() <= crate::chunk::MAX_SHORT_STRING
                 {
                     let k = self.constant(Constant::Bytes(bytes.clone()));
-                    if u8::try_from(k).is_ok() {
+                    if short_constant(k) {
                         if let Expr::Var(name) = table.as_ref()
                             && self.local(name).is_none()
                             && let Some(id) = self.upvalue(name)
@@ -458,6 +612,22 @@ impl Generator<'_> {
                         }
                         return Ok(Place::Field(self.operand(table, next)?, k));
                     }
+                }
+                if let Expr::Int(i) = key.as_ref()
+                    && let Ok(index) = u8::try_from(*i)
+                {
+                    return Ok(Place::Integer(self.operand(table, next)?, index.into()));
+                }
+                if let Expr::Var(name) = table.as_ref()
+                    && self.local(name).is_none()
+                    && let Some(id) = self.upvalue(name)
+                {
+                    let key = self.operand(key, next)?;
+                    let reg = *next;
+                    self.register(reg)?;
+                    self.emit("GETUPVAL", reg, id, 0)?;
+                    *next += 1;
+                    return Ok(Place::Index(reg, key));
                 }
                 let reg = self.operand(table, next)?;
                 Ok(Place::Index(reg, self.operand(key, next)?))
@@ -482,6 +652,9 @@ impl Generator<'_> {
                         if r == table { *next } else { table },
                         if r == key { *next } else { key },
                     );
+                }
+                (Place::Local(r), Place::Integer(table, key)) if r == table => {
+                    *earlier = Place::Integer(*next, key);
                 }
                 (Place::Local(r), Place::Field(table, key)) if r == table => {
                     *earlier = Place::Field(*next, key);
@@ -514,6 +687,9 @@ impl Generator<'_> {
             ) {
                 return self.expr(expr, dest);
             }
+            if let Some(n) = Self::folded_number(expr) {
+                return self.load(dest, n);
+            }
             if self.local_math(expr, dest)? {
                 return Ok(());
             }
@@ -524,9 +700,24 @@ impl Generator<'_> {
             self.protect(&mut places, place, &mut next)?;
             places.push(place);
         }
+        // The final local RHS is read before the first store, even when
+        // another LHS aliases that register. Earlier values need snapshots.
+        if values.len() == places.len()
+            && let Some((Expr::Var(name), earlier)) = values.split_last()
+            && let Some(reg) = self.local(name)
+        {
+            let place = places.pop().ok_or("missing assignment target")?;
+            self.adjust(earlier, next, earlier.len())?;
+            self.store(place, reg)?;
+            for (i, place) in places.into_iter().enumerate().rev() {
+                self.store(place, next + i)?;
+            }
+            return Ok(());
+        }
         if let ([place], [expr]) = (places.as_slice(), values) {
             let table = match *place {
                 Place::Index(t, key) => Some(("SETTABLE", t, key)),
+                Place::Integer(t, key) => Some(("SETI", t, key)),
                 Place::Field(t, key) => Some(("SETFIELD", t, key)),
                 Place::Upfield(t, key) => Some(("SETTABUP", t, key)),
                 _ => None,
@@ -546,7 +737,9 @@ impl Generator<'_> {
 
     fn store(&mut self, place: Place, value: usize) -> Result<()> {
         match place {
+            Place::Local(reg) if reg == value => Ok(()),
             Place::Local(reg) => self.emit("MOVE", reg, value, 0),
+            Place::Integer(t, k) => self.emit("SETI", t, k, value),
             Place::Upvalue(id) => self.emit("SETUPVAL", value, id, 0),
             Place::Index(t, k) => self.emit("SETTABLE", t, k, value),
             Place::Field(t, k) => self.emit("SETFIELD", t, k, value),
@@ -558,6 +751,7 @@ impl Generator<'_> {
         match place {
             Place::Local(reg) => self.emit("MOVE", dest, reg, 0),
             Place::Upvalue(id) => self.emit("GETUPVAL", dest, id, 0),
+            Place::Integer(t, k) => self.emit("GETI", dest, t, k),
             Place::Index(t, k) => self.emit("GETTABLE", dest, t, k),
             Place::Field(t, k) => self.emit("GETFIELD", dest, t, k),
             Place::Upfield(t, k) => self.emit("GETTABUP", dest, t, k),
@@ -568,7 +762,7 @@ impl Generator<'_> {
     // require a short string constant whose index fits in the C or B operand.
     fn global(&mut self, name: &str, next: &mut usize) -> Result<(Place, usize)> {
         let k = self.constant(Constant::Bytes(name.as_bytes().to_vec().into()));
-        let field = name.len() <= crate::chunk::MAX_SHORT_STRING && u8::try_from(k).is_ok();
+        let field = name.len() <= crate::chunk::MAX_SHORT_STRING && short_constant(k);
         let table = if let Some(reg) = self.local("_ENV") {
             if field {
                 return Ok((Place::Field(reg, k), k));
@@ -609,6 +803,9 @@ impl Generator<'_> {
             Stmt::Goto(name) => self.jump_to(name),
             Stmt::Break => {
                 let pc = self.reserve_jump()?;
+                // lparser.c reserves an unreachable CLOSE after each jump.
+                // A forward edge can later require closing captured locals.
+                self.emit("CLOSE", 0, 1, 0)?;
                 self.exits.push(pc);
                 Ok(())
             }
@@ -674,6 +871,12 @@ impl Generator<'_> {
     }
 
     fn return_statement(&mut self, exprs: &[Expr]) -> Result<()> {
+        if let [Expr::Var(name)] = exprs
+            && let Some(reg) = self.local(name)
+            && !self.inside_closing_scope
+        {
+            return self.return_values(reg, 2);
+        }
         let base = self.top;
         self.register(base)?;
         // Only a bare, single call can transfer its frame. An iterator
@@ -693,10 +896,12 @@ impl Generator<'_> {
 
     fn conditional(&mut self, branches: &[(Expr, Block)], fallback: &Block) -> Result<()> {
         let mut ends = Vec::new();
-        for (condition, body) in branches {
+        for (index, (condition, body)) in branches.iter().enumerate() {
             let skip = self.condition(condition)?;
             self.scope(body)?;
-            ends.push(self.reserve_jump()?);
+            if index + 1 < branches.len() || !fallback.is_empty() {
+                ends.push(self.reserve_jump()?);
+            }
             self.patch(skip)?;
         }
         self.scope(fallback)?;
@@ -730,6 +935,9 @@ impl Generator<'_> {
             self.emit("CLOSE", level, 0, 0)?;
         }
         let pc = self.reserve_jump()?;
+        if level == self.top {
+            self.emit("CLOSE", 0, 1, 0)?;
+        }
         self.labels[scope]
             .get_mut(name)
             .ok_or("missing label")?
@@ -738,17 +946,45 @@ impl Generator<'_> {
         Ok(())
     }
 
+    fn literal_truth(expr: &Expr) -> Option<bool> {
+        match expr {
+            Expr::Nil => Some(false),
+            Expr::Bool(b) => Some(*b),
+            Expr::Int(_) | Expr::Float(_) | Expr::Bytes(_) => Some(true),
+            Expr::Paren(inner) => Self::literal_truth(inner),
+            Expr::Unary("not", inner) => Some(!Self::literal_truth(inner)?),
+            _ => None,
+        }
+    }
+
     fn while_loop(&mut self, condition: &Expr, body: &Block) -> Result<()> {
         let base = self.top;
         let outer = self.exits.len();
         let start = self.proto.code.len();
-        let skip = self.condition(condition)?;
+        let skip = if Self::literal_truth(condition) == Some(true) {
+            None
+        } else {
+            Some(self.condition(condition)?)
+        };
+        let first_child = self.proto.protos.len();
+        let body_start = self.proto.code.len();
         self.scope(body)?;
         self.proto.code.push(jump(self.proto.code.len(), start)?);
-        self.patch(skip)?;
+        if let Some(skip) = skip {
+            self.patch(skip)?;
+        }
         if self.exits.len() > outer {
             self.finish_loop(outer)?;
-            self.emit("CLOSE", base, 0, 0)?;
+            if self.proto.protos.len() > first_child
+                || self.proto.code[body_start..].iter().any(|word| {
+                    matches!(
+                        Instruction(*word).opcode(),
+                        Ok(crate::opcode::Opcode::Tbc | crate::opcode::Opcode::Tforprep)
+                    )
+                })
+            {
+                self.emit("CLOSE", base, 0, 0)?;
+            }
         }
         Ok(())
     }
@@ -760,17 +996,19 @@ impl Generator<'_> {
         let locals = self.locals.len();
         let previous = self.inside_closing_scope;
         self.statements(body, true)?;
-        self.expr(condition, self.top)?;
-        // Test while the locals are live. A close handler may call
-        // back into Lua or mutate an upvalue used in the condition.
-        self.emit_k("TEST", self.top, 0, 0, true)?;
-        let done = self.reserve_jump()?;
         let cleanup = self.inside_closing_scope || !self.proto.protos.is_empty();
-        if cleanup {
-            self.emit("CLOSE", base, 0, 0)?;
+        if Self::literal_truth(condition) != Some(true) {
+            self.expr(condition, self.top)?;
+            // Test while the locals are live. A close handler may call
+            // back into Lua or mutate an upvalue used in the condition.
+            self.emit_k("TEST", self.top, 0, 0, true)?;
+            let done = self.reserve_jump()?;
+            if cleanup {
+                self.emit("CLOSE", base, 0, 0)?;
+            }
+            self.proto.code.push(jump(self.proto.code.len(), start)?);
+            self.patch(done)?;
         }
-        self.proto.code.push(jump(self.proto.code.len(), start)?);
-        self.patch(done)?;
         if cleanup || self.exits.len() > outer {
             self.finish_loop(outer)?;
             self.emit("CLOSE", base, 0, 0)?;
@@ -937,7 +1175,7 @@ impl Generator<'_> {
             Expr::Method(obj, key, args, _) => {
                 self.expr(obj, base + 1)?;
                 let k = self.constant(Constant::Bytes(key.as_bytes().to_vec().into()));
-                if key.len() <= crate::chunk::MAX_SHORT_STRING && u8::try_from(k).is_ok() {
+                if key.len() <= crate::chunk::MAX_SHORT_STRING && short_constant(k) {
                     self.emit("GETFIELD", base, base + 1, k)?;
                 } else {
                     self.load_index(base, k)?;
@@ -952,7 +1190,8 @@ impl Generator<'_> {
     }
 
     fn register(&mut self, dest: usize) -> Result<()> {
-        self.proto.max_stack = self.proto.max_stack.max(byte(dest + 1)?);
+        self.proto.max_stack =
+            frame_size(self.proto.max_stack, dest).ok_or("bytecode operand overflow")?;
         Ok(())
     }
 
@@ -990,15 +1229,14 @@ impl Generator<'_> {
     }
 
     fn load_index(&mut self, dest: usize, index: usize) -> Result<()> {
-        if index <= 131_071 {
-            self.proto.code.push(bx("LOADK", dest, index)?);
+        let (load, extra) = constant_words(dest, index).ok_or(if dest >= 255 {
+            "bytecode operand overflow"
         } else {
-            if index > 33_554_431 {
-                return Err("too many constants".into());
-            }
-            self.emit("LOADKX", dest, 0, 0)?;
-            let extra = Instruction::abc("EXTRAARG", 0, 0, 0, false)?;
-            self.proto.code.push(extra.0 | ((index as u32) << 7));
+            "too many constants"
+        })?;
+        self.proto.code.push(load.0);
+        if let Some(extra) = extra {
+            self.proto.code.push(extra.0);
         }
         Ok(())
     }
@@ -1030,7 +1268,7 @@ impl Generator<'_> {
             Expr::Int(i) => Some(("GETI", "SETI", usize::from(u8::try_from(*i).ok()?))),
             Expr::Bytes(s) if s.len() <= crate::chunk::MAX_SHORT_STRING => {
                 let index = self.constant(Constant::Bytes(s.clone()));
-                (index <= 255).then_some(("GETFIELD", "SETFIELD", index))
+                (short_constant(index)).then_some(("GETFIELD", "SETFIELD", index))
             }
             _ => None,
         }
@@ -1062,7 +1300,7 @@ impl Generator<'_> {
         };
         if let Some(literal) = literal {
             let k = self.constant(literal);
-            if u8::try_from(k).is_ok() {
+            if short_constant(k) {
                 return self.emit_k(op, table, key, k, true);
             }
         }
@@ -1098,8 +1336,9 @@ impl Generator<'_> {
                 if let Some((_, store, index)) = self.key_operand(key) {
                     self.store_field(store, dest, index, value, next)?;
                 } else {
-                    self.expr(key, next)?;
-                    self.store_field("SETTABLE", dest, next, value, next + 1)?;
+                    let mut next = next;
+                    let index = self.operand(key, &mut next)?;
+                    self.store_field("SETTABLE", dest, index, value, next)?;
                 }
             } else if i + 1 == fields.len() && self.multiple(value, next, 0)? {
                 self.table_instruction("SETLIST", dest, 0, stored)?;
@@ -1130,15 +1369,51 @@ impl Generator<'_> {
                 self.patch(skip)?;
             } else {
                 self.expr(rhs, dest + 1)?;
-                self.binary(op, dest)?;
+                self.binary(op, dest, dest, dest + 1)?;
             }
         }
         Ok(())
     }
 
+    fn unparen(mut expr: &Expr) -> &Expr {
+        while let Expr::Paren(inner) = expr {
+            expr = inner;
+        }
+        expr
+    }
+
+    // Both operands produce booleans under NOT, so De Morgan preserves
+    // the selected value as well as short-circuiting and evaluation order.
+    fn logical_not(&mut self, expr: &Expr, dest: usize) -> Result<()> {
+        if let Some(b) = Self::literal_truth(expr) {
+            return self.emit(if b { "LOADFALSE" } else { "LOADTRUE" }, dest, 0, 0);
+        }
+        match Self::unparen(expr) {
+            Expr::Binary(op @ ("and" | "or"), left, right, None) => {
+                self.logical_not(left, dest)?;
+                self.emit_k("TEST", dest, 0, 0, *op == "and")?;
+                let skip = self.reserve_jump()?;
+                self.logical_not(right, dest)?;
+                self.patch(skip)
+            }
+            Expr::Unary("not", inner)
+                if matches!(
+                    Self::unparen(inner),
+                    Expr::Binary("==" | "~=" | "<" | "<=" | ">" | ">=", ..)
+                ) =>
+            {
+                self.expr(inner, dest)
+            }
+            _ => {
+                self.expr(expr, dest)?;
+                self.emit("NOT", dest, dest, 0)
+            }
+        }
+    }
+
     fn expr(&mut self, expr: &Expr, dest: usize) -> Result<()> {
         self.register(dest)?;
-        if matches!(expr, Expr::Unary(..) | Expr::Binary(..))
+        if matches!(expr, Expr::Unary(..) | Expr::Binary(..) | Expr::Chain(..))
             && let Some(n) = Self::folded_number(expr)
         {
             return self.load(dest, n);
@@ -1162,21 +1437,17 @@ impl Generator<'_> {
                 self.expr(key, dest)?;
                 self.emit("GETVARG", dest, usize::from(self.proto.num_params), dest)
             }
-            Expr::Index(table, key) => {
-                self.expr(table, dest)?;
-                if let Some((load, _, index)) = self.key_operand(key) {
-                    self.emit(load, dest, dest, index)
-                } else {
-                    self.expr(key, dest + 1)?;
-                    self.emit("GETTABLE", dest, dest, dest + 1)
-                }
+            Expr::Index(..) => {
+                let mut next = dest;
+                let place = self.place(expr, &mut next)?;
+                self.read(dest, place)
             }
+            Expr::Unary("not", value) => self.logical_not(value, dest),
             Expr::Unary(op, value) => {
                 self.expr(value, dest)?;
                 let name = match *op {
                     "-" => "UNM",
                     "~" => "BNOT",
-                    "not" => "NOT",
                     "#" => "LEN",
                     _ => return Err("unknown unary operator".into()),
                 };
@@ -1193,14 +1464,39 @@ impl Generator<'_> {
                 self.emit("CONCAT", dest, parts.len(), 0)
             }
             Expr::Binary(op, left, right, span) => {
+                if span.is_none() && self.comparison(op, left, right, true, dest)? {
+                    let yes = self.reserve_jump()?;
+                    self.emit("LFALSESKIP", dest, 0, 0)?;
+                    self.patch(yes)?;
+                    return self.emit("LOADTRUE", dest, 0, 0);
+                }
                 if self.local_math(expr, dest)? {
                     return Ok(());
+                }
+                if span.is_none()
+                    && let Some((opcode, event)) = Self::arithmetic(op)
+                {
+                    if self.constant_math(op, event, left, right, dest)? {
+                        return Ok(());
+                    }
+                    let mut next = dest;
+                    let lhs = self.operand(left, &mut next)?;
+                    let rhs = self.operand(right, &mut next)?;
+                    self.emit(opcode, dest, lhs, rhs)?;
+                    return self.emit("MMBIN", lhs, rhs, event);
                 }
                 if let Some((line, _)) = span {
                     self.flush_lines();
                     self.line = *line;
                 }
-                self.expr(left, dest)?;
+                let mut next = dest;
+                let lhs = if matches!(*op, "and" | "or" | "..") {
+                    self.expr(left, dest)?;
+                    next += 1;
+                    dest
+                } else {
+                    self.operand(left, &mut next)?
+                };
                 if matches!(*op, "and" | "or") {
                     self.emit_k("TEST", dest, 0, 0, *op == "or")?;
                     let skip = self.reserve_jump()?;
@@ -1211,12 +1507,12 @@ impl Generator<'_> {
                     self.flush_lines();
                     self.line = *line;
                 }
-                self.expr(right, dest + 1)?;
+                self.expr(right, next)?;
                 if let Some((line, _)) = span {
                     self.flush_lines();
                     self.line = *line;
                 }
-                self.binary(op, dest)?;
+                self.binary(op, dest, lhs, next)?;
                 if let Some((_, line)) = span {
                     self.flush_lines();
                     self.line = *line;
@@ -1228,6 +1524,68 @@ impl Generator<'_> {
                 self.closure(params, vararg.as_deref(), body, info, dest)
             }
         }
+    }
+
+    // Use an immediate or short constant index only when the fallback
+    // can encode the original event, sign and operand order exactly.
+    fn constant_math(
+        &mut self,
+        op: &str,
+        event: usize,
+        left: &Expr,
+        right: &Expr,
+        dest: usize,
+    ) -> Result<bool> {
+        let (operand, value, flip) = if let Some(n) = Self::folded_number(right) {
+            (left, n, false)
+        } else if matches!(op, "+" | "*" | "&" | "|" | "~" | "<<")
+            && let Some(n) = Self::folded_number(left)
+        {
+            (right, n, true)
+        } else {
+            return Ok(false);
+        };
+        if let Constant::Int(i) = value {
+            let fast = match (op, flip) {
+                ("+", _) => Some(("ADDI", false)),
+                ("-", false) => Some(("ADDI", true)),
+                ("<<", true) => Some(("SHLI", false)),
+                ("<<", false) => Some(("SHRI", true)),
+                (">>", false) => Some(("SHRI", false)),
+                _ => None,
+            };
+            if let Some((opcode, negate)) = fast
+                && let Some((imm, original)) = immediate_pair(i, negate)
+            {
+                let mut next = dest;
+                let reg = self.operand(operand, &mut next)?;
+                self.emit(opcode, dest, reg, imm)?;
+                self.emit_k("MMBINI", reg, original, event, flip)?;
+                return Ok(true);
+            }
+        }
+        let opcode = match op {
+            "+" => "ADDK",
+            "-" => "SUBK",
+            "*" => "MULK",
+            "%" => "MODK",
+            "^" => "POWK",
+            "/" => "DIVK",
+            "//" => "IDIVK",
+            "&" if matches!(value, Constant::Int(_)) => "BANDK",
+            "|" if matches!(value, Constant::Int(_)) => "BORK",
+            "~" if matches!(value, Constant::Int(_)) => "BXORK",
+            _ => return Ok(false),
+        };
+        let index = self.constant(value);
+        if !short_constant(index) {
+            return Ok(false);
+        }
+        let mut next = dest;
+        let reg = self.operand(operand, &mut next)?;
+        self.emit(opcode, dest, reg, index)?;
+        self.emit_k("MMBINK", reg, index, event, flip)?;
+        Ok(true)
     }
 
     fn arithmetic(op: &str) -> Option<(&'static str, usize)> {
@@ -1272,8 +1630,10 @@ impl Generator<'_> {
                 self.emit(opcode, dest, lhs, rhs)?;
                 self.emit("MMBIN", lhs, rhs, event)?;
             }
-            Expr::Int(n) if *op == "+" && (-127..=128).contains(n) => {
-                let encoded = (n + 127) as usize;
+            Expr::Int(n) if *op == "+" => {
+                let Some((encoded, _)) = immediate_pair(*n, false) else {
+                    return Ok(false);
+                };
                 self.emit("ADDI", dest, lhs, encoded)?;
                 self.emit("MMBINI", lhs, encoded, event)?;
             }
@@ -1282,17 +1642,17 @@ impl Generator<'_> {
         Ok(true)
     }
 
-    fn binary(&mut self, op: &str, reg: usize) -> Result<()> {
+    fn binary(&mut self, op: &str, reg: usize, lhs: usize, rhs: usize) -> Result<()> {
         if op == ".." {
             return self.emit("CONCAT", reg, 2, 0);
         }
         let Some((opcode, event)) = Self::arithmetic(op) else {
             let (name, left, right) = match op {
-                "==" | "~=" => ("EQ", reg, reg + 1),
-                "<" => ("LT", reg, reg + 1),
-                "<=" => ("LE", reg, reg + 1),
-                ">" => ("LT", reg + 1, reg),
-                ">=" => ("LE", reg + 1, reg),
+                "==" | "~=" => ("EQ", lhs, rhs),
+                "<" => ("LT", lhs, rhs),
+                "<=" => ("LE", lhs, rhs),
+                ">" => ("LT", rhs, lhs),
+                ">=" => ("LE", rhs, lhs),
                 _ => return Err("unknown binary operator".into()),
             };
             self.emit_k(name, left, right, 0, op != "~=")?;
@@ -1301,8 +1661,8 @@ impl Generator<'_> {
             self.patch(yes)?;
             return self.emit("LOADTRUE", reg, 0, 0);
         };
-        self.emit(opcode, reg, reg, reg + 1)?;
-        self.emit("MMBIN", reg, reg + 1, event)
+        self.emit(opcode, reg, lhs, rhs)?;
+        self.emit("MMBIN", lhs, rhs, event)
     }
 }
 
@@ -1360,10 +1720,183 @@ pub(crate) fn lower(
     Ok(generator.proto)
 }
 
+#[cfg(kani)]
+#[path = "codegen_proofs.rs"]
+mod verification;
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::compiler::compile;
+
+    #[test]
+    fn constant_and_register_boundaries_differ() -> Result<()> {
+        assert!(short_constant(255) && !short_constant(256));
+        assert_eq!(frame_size(10, 4), Some(10));
+        assert_eq!(frame_size(10, 254), Some(255));
+        for dest in [255, 256, usize::MAX] {
+            assert_eq!(frame_size(255, dest), None);
+            assert!(constant_words(dest, 0).is_none());
+        }
+        for i in [0, 255, 256, 131_071, 131_072, 33_554_431] {
+            let (load, extra) = constant_words(254, i).ok_or("missing literal")?;
+            assert_eq!(load.a(), 254);
+            if i <= 131_071 {
+                assert_eq!((load.name()?, load.bx(), extra), ("LOADK", i, None));
+            } else {
+                let extra = extra.ok_or("missing extension")?;
+                assert_eq!((load.name()?, load.bx()), ("LOADKX", 0));
+                assert_eq!((extra.name()?, extra.ax()), ("EXTRAARG", i));
+            }
+        }
+        assert!(constant_words(0, 33_554_432).is_none());
+        assert!(constant_words(0, usize::MAX).is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn immediate_and_fallback_fields_preserve_sign() {
+        for n in (-129..=130).chain([i64::MIN, i64::MAX]) {
+            for negate in [true, false] {
+                let encoded = immediate_pair(n, negate);
+                let fast = if negate {
+                    -i128::from(n)
+                } else {
+                    i128::from(n)
+                };
+                assert_eq!(
+                    encoded.is_some(),
+                    (-127..=128).contains(&n) && (-127..=128).contains(&fast)
+                );
+                if let Some((c, b)) = encoded {
+                    assert_eq!(c as i128 - 127, fast);
+                    assert_eq!(b as i64 - 127, n);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn fixed_arguments_are_visible_before_vararg_prep() -> Result<()> {
+        let p = compile_chunk(
+            b"local function f(a,b,...) local d,e end; return f",
+            b"=debug-params",
+        )?;
+        let f = &p.protos[0];
+        assert_eq!(Instruction(f.code[0]).name()?, "VARARGPREP");
+        let visible: Vec<_> = f
+            .debug
+            .locals
+            .iter()
+            .filter(|v| v.start_pc == 0 && v.end_pc > 0)
+            .filter_map(|v| v.name.as_deref())
+            .collect();
+        assert_eq!(visible, [b"a".as_slice(), b"b".as_slice()]);
+        assert_eq!(f.debug.locals[2].start_pc, 1);
+        Ok(())
+    }
+
+    #[test]
+    fn locals_are_read_at_the_operation_but_upvalues_are_copied() -> Result<()> {
+        // A bare local shares the cell changed by the call. Concatenation
+        // uses consecutive temporary registers, preserving the old value.
+        let src = br#"
+            local n=1
+            local function change() n=10; return 2 end
+            assert(n+change()==12)
+            n=1; assert((n)+change()==12)
+            n=1; assert(n..
+                change()=="12")
+            n=1; assert(not (n<change()))
+            n=1; assert(n +
+                change()==12)
+            local function captured()
+                n=1; assert(n+change()==3)
+                n=1; assert(n<change())
+            end
+            captured()
+            n=1; local t={[n]=change()}
+            assert(t[10]==2 and t[1]==nil)
+            local a={key=4}
+            local function key() a={key=9}; return 'key' end
+            assert(a[key()]==9)
+            local function indexed()
+                a={key=4}; assert(a[key()]==9)
+                a={key=4}; assert((a)[key()]==4)
+                a={key=4}; a[key()]=7; assert(a.key==7)
+            end
+            indexed()
+        "#;
+        crate::Lua::new().run(src)?;
+        let p = compile_chunk(src, b"=order")?;
+        crate::validate::validate(&p)?;
+        for strip in [false, true] {
+            crate::Lua::new().run_bytecode(&crate::chunk::dump(&p, strip)?)?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn optimized_expressions_preserve_live_values_and_side_effects() -> Result<()> {
+        for src in [
+            // Comparisons that need a temporary register must not overwrite
+            // the function or earlier arguments of the enclosing call.
+            r#"local function f(a,b,c,d) assert(a=="first" and b and c and not d) end
+               local x=17; f("first", x < 23.1, 2000 >= x, x > 300)"#,
+            // A goto must not skip a nil store coalesced across its label.
+            "local x,y=7,8; goto join; x=nil; ::join:: y=nil; assert(x==7 and y==nil)",
+            "local a,b=1,2; a,b=b,a; assert(a==2 and b==1); local t={[1]=9}; t[b],b=a,b+1; assert(t[1]==2 and b==2)",
+            r#"local k <const> = "field"
+               local function f() local k <const> = k; return function(t) return t[k] end end
+               assert(f()({field=4})==4)"#,
+            r#"local n=0; local function tick() n=n+1 return n end
+               assert(not (nil and tick())); assert(not (false or false))
+               assert(not not (tick() < 3)); assert(n==1)"#,
+            r#"local n=0; while true do
+                 local x <close> = setmetatable({}, {__close=function() n=n+1 end})
+                 if n==0 then break end
+               end
+               assert(n==1)"#,
+        ] {
+            let p = compile_chunk(src.as_bytes(), b"=optimized")?;
+            crate::validate::validate(&p)?;
+            crate::Lua::new().run(src.as_bytes())?;
+            for strip in [false, true] {
+                let mut vm = crate::Lua::new();
+                vm.set_budget(Some(2_000));
+                vm.run_bytecode(&crate::chunk::dump(&p, strip)?)?;
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn optimized_math_retains_exact_metamethod_operands() -> Result<()> {
+        let src = br#"
+            local t
+            local function right(a,b) assert(a==t); return b end
+            local function left(a,b) assert(b==t); return a end
+            t=setmetatable({}, {__sub=right, __shl=right, __add=left, __mul=left, __band=left})
+            assert(t-127==127 and t<<(-127)==-127)
+            assert(128+t==128 and -4096*t==-4096 and (15&t)==15)
+            assert(math.type(128.0+t)=="float")
+        "#;
+        let p = compile_chunk(src, b"=fallback")?;
+        crate::validate::validate(&p)?;
+        for name in ["ADDI", "SHRI", "MULK", "BANDK", "MMBINI", "MMBINK"] {
+            assert!(
+                p.code
+                    .iter()
+                    .any(|&word| Instruction(word).name() == Ok(name)),
+                "{name}"
+            );
+        }
+        crate::Lua::new().run(src)?;
+        for strip in [false, true] {
+            crate::Lua::new().run_bytecode(&crate::chunk::dump(&p, strip)?)?;
+        }
+        Ok(())
+    }
 
     #[test]
     fn only_closed_fixed_frames_use_short_returns() -> Result<()> {

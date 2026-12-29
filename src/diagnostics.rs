@@ -134,6 +134,9 @@ impl Lua {
         expr: &Expr,
         line: Option<u32>,
     ) -> String {
+        if self.test_heap.is_some() && message == "not enough memory" {
+            return message;
+        }
         let message = describe(message, env, expr);
         if let Some(prefix) =
             super::debug::statement_location(env, line).or_else(|| self.error_location(0))

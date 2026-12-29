@@ -221,13 +221,20 @@ impl Lua {
         if pending.is_empty() {
             return;
         }
+        if self.finalizers.busy || (self.test_heap.is_some() && self.reserve_finalizer().is_err()) {
+            self.finalizers.order.extend(pending);
+            return;
+        }
         let original = self.pending_error.take();
         self.finalizers.busy = true;
         let mut exit = None;
         let mark = self.roots.mark();
         for id in pending.into_iter().rev() {
             self.finalizers.registered.remove(&id);
-            let object = if id == self.stdout_id || self.readers.is_userdata(id) {
+            let object = if id == self.stdout_id
+                || self.readers.is_userdata(id)
+                || self.test_userdata_len(id).is_some()
+            {
                 Value::Userdata(id)
             } else {
                 Value::Table(id)
@@ -290,6 +297,11 @@ impl Lua {
                     * std::mem::size_of::<super::Table>()
                     + (self.functions.len() - self.free_functions.len())
                         * std::mem::size_of::<Option<super::Rc<super::Closure>>>();
+                if self.test_heap.is_some() {
+                    bytes += (0..self.tables.len())
+                        .filter_map(|id| self.test_userdata_len(id))
+                        .sum::<usize>();
+                }
                 for table in &self.tables {
                     bytes += table.storage_bytes();
                     for (key, value) in table.entries() {
@@ -367,6 +379,13 @@ impl Lua {
         if !self.gc_paused && !self.finalizers.busy && self.collector.due() {
             self.gc_step(0);
         }
+    }
+
+    // Emergency allocation retries must not run arbitrary guest code.
+    pub(super) fn emergency_collection(&mut self) {
+        self.finalizers.busy = true;
+        self.collect_live();
+        self.finalizers.busy = false;
     }
 
     fn collect_live(&mut self) {
@@ -583,6 +602,9 @@ impl Lua {
                     remaining = remaining.saturating_sub(self.tables[id].len());
                     self.tables[id].clear();
                     self.metatables.remove(&id);
+                    if let Some(test) = &mut self.test_heap {
+                        test.forget(id);
+                    }
                     self.readers.remove(id);
                     self.free_tables.push(id);
                 }
@@ -590,6 +612,7 @@ impl Lua {
                     self.functions[id] = None;
                     self.callbacks.remove(&id);
                     self.callback_slots.remove(&id);
+                    self.api_closures.remove(&id);
                     self.threads.forget_wrapper(id);
                     self.byte_functions.remove(&id);
                     self.free_functions.push(id);
@@ -597,6 +620,56 @@ impl Lua {
                 Object::Thread(_) => {} // detached atomically during marking
             }
         }
+    }
+}
+
+impl Lua {
+    pub(super) fn test_gc(&mut self, name: &str, arg: Value) -> super::Result<super::Values> {
+        match name {
+            "T.checkmemory" => {
+                let tables: BTreeSet<_> = self.free_tables.iter().copied().collect();
+                let functions: BTreeSet<_> = self.free_functions.iter().copied().collect();
+                if tables.len() != self.free_tables.len()
+                    || functions.len() != self.free_functions.len()
+                    || tables.iter().any(|&t| {
+                        t >= self.tables.len()
+                            || self.tables[t].len() != 0
+                            || self.metatables.contains_key(&t)
+                    })
+                    || functions.iter().any(|&f| {
+                        f >= self.functions.len()
+                            || self.functions[f].is_some()
+                            || self.callback_slots.contains_key(&f)
+                            || self.byte_functions.contains_key(&f)
+                    })
+                {
+                    return Err("inconsistent free list".into());
+                }
+                for (&t, &mt) in &self.metatables {
+                    if t >= self.tables.len() || mt >= self.tables.len() || tables.contains(&mt) {
+                        return Err("invalid metatable reference".into());
+                    }
+                }
+            }
+            "T.gcstate" if arg == super::bytes("enteratomic") => {
+                if self.finalizing() {
+                    return Err("collection already in progress".into());
+                }
+                self.sweep(usize::MAX);
+                self.mark_live(true);
+            }
+            "T.gcstate" if arg == super::bytes("pause") => self.collect_live(),
+            "T.gccolor" => {
+                let color = match Object::from_value(&arg) {
+                    None => "no collectable",
+                    Some(obj) if self.collector.work.contains(&obj) => "white",
+                    Some(_) => "black",
+                };
+                return Ok(vec![super::bytes(color)]);
+            }
+            _ => return Err("unsupported collector state".into()),
+        }
+        Ok(vec![])
     }
 }
 

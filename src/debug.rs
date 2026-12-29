@@ -298,8 +298,11 @@ impl Lua {
         ) {
             let previous = self.debug_state.positions.last().map_or(-1, Position::line);
             self.debug_state.source_line(line);
+            // A count hook can replace the mask. A newly enabled line
+            // hook starts on the next instruction, as for register code.
+            let line_enabled = self.debug_state.mask.contains(&b'l');
             self.count_hook()?;
-            if self.debug_state.mask.contains(&b'l') && (back || previous != i64::from(line)) {
+            if line_enabled && (back || previous != i64::from(line)) {
                 // A declaration's initializers run before its names are visible.
                 if let super::Stmt::Local(names, _) = stmt
                     && let Some(locals) = self.debug_state.locals.last_mut()
@@ -497,6 +500,12 @@ impl Lua {
         mut args: Values,
         name: Option<(&str, &'static str)>,
     ) -> Result<Values> {
+        if self.test_heap.is_some()
+            && matches!(f, Value::Function(_))
+            && self.debug_state.stack.len() == self.debug_state.stack.capacity()
+        {
+            self.test_alloc(self.debug_state.stack.capacity().max(4) * size_of::<Value>())?;
+        }
         self.debug_state.push(f.clone());
         self.debug_state.set_call_name(name);
         let result = self
@@ -768,11 +777,25 @@ impl Lua {
         let first = at(args, 0);
         let result = match name {
             "debug.getlocal" | "debug.setlocal" => return self.debug_local(name=="debug.setlocal",args),
-            "debug.getuservalue" => Value::Nil,
+            "debug.getuservalue" => {
+                if let Value::Userdata(id)=first && let Some(slots)=self.test_user_slots(id){
+                    let index=args.get(1).map(integer).transpose()?.unwrap_or(1);
+                    if index>0 && index as usize<=slots{
+                        return Ok(vec![self.get(id,Value::Int(index)), Value::Bool(true)]);
+                    }
+                }
+                Value::Nil
+            }
             "debug.setuservalue" => match first {
-                Value::Userdata(_) => Value::Nil,
+                Value::Userdata(id) => {
+                    let index=args.get(2).map(integer).transpose()?.unwrap_or(1);
+                    if index>0 && self.test_user_slots(id).is_some_and(|n|index as usize<=n){
+                        self.set(id,Key::Int(index),at(args,1));
+                        first
+                    } else {Value::Nil}
+                },
                 Value::UpvalueId(_) => return Err("bad argument #1 to 'setuservalue' (full userdata expected, got light userdata)".into()),
-                _ => return Err("full userdata expected".into()),
+                _ => return Err(self.bad_argument("debug.setuservalue",1,"full userdata",&first)),
             },
             "debug.getmetatable" => self.raw_metatable(&first).map(Value::Table).unwrap_or(Value::Nil),
             "debug.setmetatable" => {

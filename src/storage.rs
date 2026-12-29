@@ -61,6 +61,31 @@ impl Table {
         (entry.1 != Value::Nil).then_some(&entry.1)
     }
 
+    pub(super) fn growth_bytes(&self, key: &Key) -> usize {
+        if let Some(i) = Self::offset(key)
+            && i <= self.array.len()
+        {
+            if i < self.array.capacity() {
+                return 0;
+            }
+            return self.array.capacity().max(4) * size_of::<Entry>();
+        }
+        if self.index.contains_key(key) {
+            return 0;
+        }
+        let index = if self.index.len() == self.index.capacity() {
+            self.index.capacity().max(3) * size_of::<(Key, usize)>()
+        } else {
+            0
+        };
+        let entries = if self.sparse.len() == self.sparse.capacity() {
+            self.sparse.capacity().max(4) * size_of::<Entry>()
+        } else {
+            0
+        };
+        index + entries
+    }
+
     pub(super) fn insert(&mut self, key: Key, value: Value) {
         if value == Value::Nil {
             self.remove(&key);

@@ -61,8 +61,8 @@ it with budgeted execution. Kani checks the operations against widened
 integer arithmetic followed by conversion to signed 64-bit values.
 
 Run Verus separately on `verification/frame.rs` and `verification/control.rs`.
-They check arithmetic for register spans, captures, forward and backward
-branches, including the instruction pointer immediately after fetching.
+They check arithmetic for register spans, fixed CALL and TFORCALL ranges,
+and forward and backward branches from the post-fetch instruction pointer.
 The validator applies the corresponding Rust predicates. This does not
 prove reachability or register initialization across the control-flow graph.
 
@@ -76,3 +76,41 @@ In `src/integer_body.rs`, the batch harnesses check iteration conservation
 across the full unsigned residual range, a one-step store and a bounded
 nine-term sum. They do not establish the soundness of resolving every
 candidate AST or the effects of asynchronous process signals.
+
+## Compiler operands and frame sizes
+
+The four Kani harnesses in `src/codegen_proofs.rs` call production helpers
+from `src/compiler.rs` and `src/codegen.rs`. They are included by
+`cargo kani --lib --no-default-features`. Each obligation quantifies over
+the full Rust input types on the selected target.
+
+- Constant indices through 255 fit an inline operand. For a valid register
+  (0 through 254), a constant load uses LOADK through index 131071, then
+  LOADKX followed by EXTRAARG through index 33554431. The check decodes
+  the emitted words, including opcode numbers and destination, and checks
+  rejection outside both bounds.
+- One register reservation must preserve the previous frame size or extend
+  it exactly to the requested register plus one, with no wrapped size.
+- The direct call bound compares hidden slots, function and argument slots,
+  and live locals with 255 using a widened sum. If the number of bindings
+  bounds the number of live locals, a successful check with that upper
+  bound permits skipping the exact count.
+- A signed immediate and its original metamethod operand must both fit the
+  biased byte representation. The check includes negation, for which 128
+  is a valid input operand but −128 cannot be encoded.
+
+These checks assume a supplied constant index. They do not prove interning,
+pool membership, the classification of locals, register lifetimes across
+instructions, or equivalence of the chosen arithmetic and metamethod
+operations. The Rust boundary tests run separately from the verifier.
+
+## Diagnostic stack
+
+Two Kani harnesses in `src/test_stack.rs` call the implementation used
+by the opt-in API interpreter. They cover signed 64-bit indices and
+rotation counts with 0–68,000 live slots and 0–255 upvalues. The first
+checks resolved stack and registry-relative addresses against their
+original indices. The second checks that the rotation of a nonempty
+suffix normalizes to an in-range shift congruent to the requested count,
+and that an empty suffix or excessive count is rejected. They leave token
+parsing, slot lifetimes, calls and GC to independent runtime checks.

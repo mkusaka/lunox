@@ -219,7 +219,7 @@ impl Lua {
                     let Value::Table(id) = base else {
                         return Err(index_error(&base));
                     };
-                    self.set(id, key, value);
+                    self.checked_set(id, key, value)?;
                     return Ok(Operation::Ready(Value::Nil));
                 }
                 Some(f @ (Value::Function(_) | Value::Native(_))) => {
@@ -307,7 +307,14 @@ impl Lua {
             std::mem::swap(&mut a, &mut b);
         }
         let event = match op {
-            "==" | "~=" if a == b || !matches!((&a, &b), (Value::Table(_), Value::Table(_))) => {
+            "==" | "~="
+                if a == b
+                    || !matches!(
+                        (&a, &b),
+                        (Value::Table(_), Value::Table(_))
+                            | (Value::Userdata(_), Value::Userdata(_))
+                    ) =>
+            {
                 return binary(op, a, b).map(Operation::Ready);
             }
             "==" | "~=" => "__eq",

@@ -167,6 +167,8 @@ def compare(opts, name, portable):
     for engine, binary in [("Lua", opts.lua), ("Lunox", opts.lunox)]:
         if opts.native_dir and name == "code" and engine == "Lunox":
             result = example(opts, "inspect_code", ["code.lua"], b"OK")
+        elif opts.native_dir and name in {"api", "memerr"} and engine == "Lunox":
+            result = example(opts, "internal", [name + ".lua"], b"OK" if name == "api" else b"Ok")
         else:
             result = run(binary, engine == "Lua", name, portable, opts.timeout, opts.native_dir)
         label = "files.lua (isolated platform checks, command block excluded)" if name == "files-platform" else f"{name}.lua"

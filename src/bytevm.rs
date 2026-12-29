@@ -417,6 +417,18 @@ impl Lua {
     }
 
     pub(super) fn step_frame(&mut self, r: &mut Frame) -> Result<Step> {
+        self.step_frame_inner(r).map_err(|err| {
+            if self.pending_error.is_none() && err.starts_with("attempt to ") && r.pc > 0 {
+                self.debug_state.byte_line(r.function.clone(), r.pc - 1);
+                if let Some(prefix) = self.error_location(0) {
+                    return format!("{}{err}", String::from_utf8_lossy(&prefix));
+                }
+            }
+            err
+        })
+    }
+
+    fn step_frame_inner(&mut self, r: &mut Frame) -> Result<Step> {
         r.refresh(self);
         let f = r.function.clone();
         let p = &f.proto;
@@ -458,6 +470,7 @@ impl Lua {
                 // Temporary strings must advance incremental GC even if
                 // this loop creates no tables or closures.
                 if let Operation::Ready(Value::Bytes(data)) = &operation {
+                    self.test_alloc(data.len() + size_of::<Vec<u8>>())?;
                     self.collector.charge(data.len().saturating_add(24));
                 }
                 if let Some(step) = r.evaluate(operation, Destination::Register(end - 2))? {
@@ -582,7 +595,7 @@ impl Lua {
                         a + 1 + ins.vb()
                     };
                     for (i, v) in r.range(a + 1, end)?.into_iter().enumerate() {
-                        self.set(id, Key::Int(base + i as i64 + 1), v);
+                        self.checked_set(id, Key::Int(base + i as i64 + 1), v)?;
                     }
                 }
                 Opcode::Unm | Opcode::Bnot | Opcode::Not | Opcode::Len => {

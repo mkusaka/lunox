@@ -158,7 +158,7 @@ enum Attribute {
     Close,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 enum LocalKind {
     Mutable,
     ReadOnly,
@@ -166,6 +166,9 @@ enum LocalKind {
     Foldable,
     Int(i64),
     Float(u64),
+    Bool(bool),
+    Nil,
+    Text(Rc<Vec<u8>>),
 }
 
 impl Expr {
@@ -181,21 +184,38 @@ impl Expr {
             Self::Unary(op @ ("-" | "~"), value) => {
                 crate::ops::unary(op, value.numeric_constant()?).ok()?
             }
-            Self::Binary(
-                op @ ("+" | "-" | "*" | "/" | "//" | "%" | "^" | "&" | "|" | "~" | "<<" | ">>"),
-                left,
-                right,
-                _,
-            ) => {
-                let lhs = left.numeric_constant()?;
-                let rhs = right.numeric_constant()?;
-                if matches!(*op, "/" | "//" | "%") && matches!(rhs, Int(0) | Float(0.0)) {
-                    return None;
+            Self::Binary(op, left, right, _) => {
+                return Self::fold_step(op, left.numeric_constant()?, right);
+            }
+            Self::Chain(first, steps) => {
+                let mut value = first.numeric_constant()?;
+                for (op, right) in steps {
+                    value = Self::fold_step(op, value, right)?;
                 }
-                crate::ops::binary(op, lhs, rhs).ok()?
+                return Some(value);
             }
             _ => return None,
         };
+        Self::fold_result(result)
+    }
+
+    fn fold_step(op: &str, lhs: crate::Value, right: &Expr) -> Option<crate::Value> {
+        use crate::Value::{Float, Int};
+        if !matches!(
+            op,
+            "+" | "-" | "*" | "/" | "//" | "%" | "^" | "&" | "|" | "~" | "<<" | ">>"
+        ) {
+            return None;
+        }
+        let rhs = right.numeric_constant()?;
+        if matches!(op, "/" | "//" | "%") && matches!(rhs, Int(0) | Float(0.0)) {
+            return None;
+        }
+        Self::fold_result(crate::ops::binary(op, lhs, rhs).ok()?)
+    }
+
+    fn fold_result(result: crate::Value) -> Option<crate::Value> {
+        use crate::Value::{Float, Int};
         match result {
             Int(_) => Some(result),
             Float(n) if n != 0.0 && !n.is_nan() => Some(result),
@@ -208,6 +228,15 @@ enum Binding {
     Local(String, LocalKind),
     Global(String, bool),
     Wildcard(bool),
+}
+
+// This is a necessary frame bound for a direct call. Nested expressions
+// may require more temporary registers during lowering.
+pub(crate) fn call_fits(hidden: usize, slots: usize, locals: usize) -> bool {
+    255usize
+        .checked_sub(hidden)
+        .and_then(|free| free.checked_sub(slots))
+        .is_some_and(|remaining| locals <= remaining)
 }
 
 struct FunctionScope {
@@ -565,7 +594,7 @@ impl Parser<'_> {
         for binding in self.bindings.iter().rev() {
             match binding {
                 Binding::Local(n, kind) if n == name => {
-                    return Ok((false, *kind));
+                    return Ok((false, kind.clone()));
                 }
                 Binding::Global(n, ro) if n == name => return Ok(global(*ro)),
                 Binding::Global(..) => strict = true,
@@ -601,6 +630,9 @@ impl Parser<'_> {
             return Err(self.error(&format!("attempt to assign to const variable '{name}'")));
         }
         match kind {
+            LocalKind::Nil => return Ok(Expr::Nil),
+            LocalKind::Bool(b) => return Ok(Expr::Bool(b)),
+            LocalKind::Text(s) => return Ok(Expr::Bytes(s)),
             LocalKind::Int(i) => return Ok(Expr::Int(i)),
             LocalKind::Float(bits) => return Ok(Expr::Float(f64::from_bits(bits))),
             _ => self.check_capture(if global { "_ENV" } else { &name })?,
@@ -841,34 +873,33 @@ impl Parser<'_> {
                 break;
             }
         }
-        let values = if self.eat("=") {
+        let mut values = if self.eat("=") {
             self.exprs()?
         } else {
             Vec::new()
         };
-        let paired = bindings.len() == values.len();
-        if let Some(Binding::Local(_, kind @ LocalKind::Foldable)) = bindings.last_mut()
-            && (!paired
-                || matches!(
-                    values.last(),
-                    Some(
-                        Expr::Table(_)
-                            | Expr::Function(..)
-                            | Expr::Index(..)
-                            | Expr::Call(..)
-                            | Expr::Method(..)
-                            | Expr::Vararg
-                    )
-                ))
-        {
-            *kind = LocalKind::ReadOnly;
-        }
-        if let Some(Binding::Local(_, kind @ LocalKind::Foldable)) = bindings.last_mut() {
-            *kind = match values.last().and_then(Expr::numeric_constant) {
-                Some(crate::Value::Int(i)) => LocalKind::Int(i),
-                Some(crate::Value::Float(f)) => LocalKind::Float(f.to_bits()),
-                _ => LocalKind::Foldable,
+        // Only the final declaration can be a compile-time constant. Leave
+        // _ENV materialized because global references implicitly capture it.
+        if let Some(Binding::Local(name, kind @ LocalKind::Foldable)) = bindings.last_mut() {
+            *kind = if names.len() != values.len() || name == "_ENV" {
+                LocalKind::ReadOnly
+            } else {
+                match values.last() {
+                    Some(Expr::Nil) => LocalKind::Nil,
+                    Some(Expr::Bool(b)) => LocalKind::Bool(*b),
+                    Some(Expr::Bytes(s)) => LocalKind::Text(s.clone()),
+                    Some(expr) => match expr.numeric_constant() {
+                        Some(crate::Value::Int(i)) => LocalKind::Int(i),
+                        Some(crate::Value::Float(n)) => LocalKind::Float(n.to_bits()),
+                        _ => LocalKind::ReadOnly,
+                    },
+                    _ => LocalKind::ReadOnly,
+                }
             };
+            if *kind != LocalKind::ReadOnly {
+                names.pop();
+                values.pop();
+            }
         }
         self.bindings.extend(bindings);
         Ok(match close {
@@ -1132,8 +1163,7 @@ impl Parser<'_> {
     fn check_call_registers(&self, slots: usize) -> Parsed<()> {
         let scope = &self.scopes[self.scopes.len() - 1];
         let live = &self.bindings[scope.base..];
-        let required = scope.hidden_registers + slots;
-        if required + live.len() > 255 {
+        if !call_fits(scope.hidden_registers, slots, live.len()) {
             let locals = live
                 .iter()
                 .filter(|binding| {
@@ -1143,7 +1173,7 @@ impl Parser<'_> {
                     )
                 })
                 .count();
-            if required + locals > 255 {
+            if !call_fits(scope.hidden_registers, slots, locals) {
                 return Err(self.error("too many registers"));
             }
         }
