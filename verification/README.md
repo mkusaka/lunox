@@ -140,10 +140,12 @@ at a polling boundary preserves the result when execution resumes unchanged.
 The model assumes resolved addresses and values and no intermediate observers.
 It does not establish metatable guards or concrete storage correctness.
 
-In `src/integer_body.rs`, the batch harnesses check iteration conservation
-across the full unsigned residual range, a one-step store and a bounded
-nine-term sum. They do not establish the soundness of resolving every
-candidate AST or the effects of asynchronous process signals.
+Three further Kani harnesses in `src/integer_body.rs` check iteration
+conservation across the full unsigned residual range, one step of
+`run_batch` and a nine-term sum. The one-step check compares the result
+with `Source::eval` and verifies the next operand and termination. It
+does not execute the destination write. The checks leave AST selection
+and the effects of asynchronous process signals open.
 
 ## Compiler operands and frame sizes
 
@@ -196,10 +198,18 @@ upvalue sharing and GC reachability to separate tests and proofs.
 
 ## Table capacity arithmetic
 
-Three Kani harnesses in `src/table_growth.rs` exercise the scalar helpers
-used by `src/storage.rs`. They compare target-width calculations with
-`u128` arithmetic over all input words for the selected target width.
-Each target needs its own verifier run.
+Four Kani harnesses in `src/table_growth.rs` exercise the scalar helpers
+used by `src/storage.rs`. Each target needs its own verifier run.
+
+The `implicit_table_keys_round_trip` harness checks `slot_key` and
+`array_offset` in both directions. Slot indices are restricted to
+`i < isize::MAX`, which includes every allocated array slot. Keys range
+over all signed 64-bit integers. Nonpositive keys and keys that do not
+fit in `usize` have no array offset. The harness does not model sparse
+lookup, allocation, migration or GC.
+
+The other three checks compare capacity calculations with `u128`
+arithmetic over all input words for the selected target width.
 
 - The initial reservation accepts at most 16,777,216 slots in total
   after rounding the nonzero hash hint up to a power of two. A zero
@@ -233,12 +243,29 @@ compares the enum variants and method signature and body with
 `src/register_loop.rs`. Dispatch, alias checks, hook scheduling and
 preservation of side effects remain outside this proof.
 
-The [register batch check](../src/register_loop.rs) covers a full 1,024-visit
-batch for arbitrary signed 64-bit initial value, start and step. It compares
-index accumulation and last-index projection with widened arithmetic modulo
-2^64. A separate executable test covers every partial length on selected
-inputs. Loop recognition and the legality of skipping intermediate writes
-are outside this proof.
+The [Kani register batch harness](../src/register_loop.rs) compares
+`AddIndex` and `Index(0)` with widened arithmetic modulo 2^64 for a full
+1,024-visit batch. The initial value, start and step range over all signed
+64-bit integers. A separate Rust test exercises those same two updates
+at every length on selected inputs. Neither the Kani check nor the Verus
+kernel proves loop recognition, writes to captured variables, table stores,
+cancellation of paired string reversals or the handoff to ordinary dispatch
+for the final iterations.
+
+## Open register results
+
+The fixed frame proofs leave variable-length results open. The
+[frame tests](../src/bytevm.rs) exercise range bounds, expansion of the
+scalar tail into register slots and tracing after a collectable value
+enters the tail. The [register tests](../tests/register_loop.rs) compare
+budgeted and unbudgeted execution of stripped and unstripped chunks.
+Cases include open calls, varargs, constructors and debug hook access.
+
+The source and register evaluators can use `select_tail` for a native
+`select` count or a suffix available in the borrowed tail. Tests cover
+positive and negative positions, a count, an empty suffix and a rebound
+callee. The Kani and Verus checks do not prove tail storage, hook
+visibility, GC reachability or equivalence of this shortcut to a call.
 
 ## Next checks against the runtime
 
@@ -268,9 +295,16 @@ remains open, including side effects, error objects, yielded calls and
 multiple return values. Host callbacks and system libraries are outside
 these models. There is no Loom model for a shared threaded VM.
 
-The Kani harness `implicit_table_keys_round_trip` uses the same
-`slot_key` and `array_offset` functions as dense table migration,
-iteration and lookup. It checks both directions for allocated vector
-indices and every signed Lua integer key, including rejection of
-nonpositive and unrepresentable keys. It does not model allocation,
-migration or GC. The mixed table tests check those operations separately.
+## Sparse unpack
+
+`verification/unpack.rs` checks the offset calculation shared with
+`src/table.rs`. Its separate finite-chain model relates filling holes in
+source-first order to ordinary lookup, treating only absence as nil.
+The Kani harness in `src/unpack_proofs.rs` also checks both index-to-slot
+directions for all admitted signed intervals, including ranges spanning
+zero. These proofs assume a stable sequence of tables. The runtime
+resolves the chain after evaluating length and retains per-key lookup for
+cycles, non-table fallbacks, large scans and budgeted execution.
+`tests/unpack_proxy.rs` exercises those dispatch choices and reentrant
+callbacks. The seeded differential tests compare overlapping layers,
+false values and both extremes of the signed index range.

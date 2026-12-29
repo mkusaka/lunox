@@ -81,9 +81,13 @@ case retains copy-on-write semantics. Repeated transforms can reuse
 a completed major mark only while the traced graph remains unchanged.
 Weak tables, possible guest finalizers, callbacks, additional threads and
 instrumentation keep the ordinary collector path. Dense tables now store
-one value per array slot, reconstructing integer keys during iteration. The unpack pair reads identical sparse intervals four times,
+one value per array slot, reconstructing integer keys during iteration.
+
+The unpack pair reads identical sparse intervals four times,
 directly and through an `__index` proxy. Both check holes, cardinality and
-the last entry. Each timed output must match direct C Lua execution.
+the last entry. After evaluating length, sparse reads can scan up to
+eight tables in order. Raw values in nearer tables win. Cycles, functions
+and chains beyond the scan budget use ordinary lookup. Each timed output must match direct C Lua execution.
 Compare individual rows between builds on the same host. Small workloads
 can be dominated by startup, and contention can distort wall time.
 

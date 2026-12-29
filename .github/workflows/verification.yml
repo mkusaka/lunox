@@ -41,6 +41,7 @@ jobs:
           ./verus-x86-linux/verus --crate-type lib verification/store.rs
           ./verus-x86-linux/verus --crate-type lib verification/batch.rs
           ./verus-x86-linux/verus --crate-type lib verification/bitmap.rs
+          ./verus-x86-linux/verus --crate-type lib verification/unpack.rs
       - if: matrix.suite == 'kani'
         run: |
           cargo install --locked kani-verifier

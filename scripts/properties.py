@@ -72,6 +72,28 @@ def generate_hex(rng, index):
     return f'io.write(string.pack(">dd", {literal}, tonumber("{literal}")))'
 
 
+def generate_unpack(rng, index):
+    # Use relative slots so both signed endpoints are exact Lua integers.
+    count = rng.choice([1, 63, 128, 257, 1025])
+    start = rng.choice(["math.mininteger", f"math.maxinteger-{count - 1}",
+                        str(rng.randint(-count, 0))])
+    lines = [f"local first={start}", "local t={}"]
+    for level in range(index % 7 + 1):
+        if level:
+            lines.append("t=setmetatable({}, {__index=t})")
+        # Later layers shadow lower layers. Nil reveals an older binding.
+        for offset in [0, count - 1, rng.randrange(count), rng.randrange(count)]:
+            value = rng.choice(["nil", "false", "'s'", str(rng.randint(-99, 99))])
+            lines.append(f"t[first+{offset}]={value}")
+    lines.extend([
+        f"local r=table.pack(table.unpack(t,first,first+{count - 1}))",
+        f"assert(r.n=={count})",
+        "for j=1,r.n do local v=r[j] if v~=nil then print(j,v) end end",
+        "print('end',r.n)",
+    ])
+    return '\n'.join(lines)
+
+
 def check_family(cwd, tools, family, cases, size):
     for offset in range(0, len(cases), size):
         batch = cases[offset:offset + size]
@@ -108,9 +130,13 @@ def main():
     # Independent streams preserve both families when either count changes.
     hex_rng = random.Random(tools.seed)
     hex_cases = [generate_hex(hex_rng, i) for i in range(tools.hex_count)]
+    unpack_rng = random.Random(tools.seed)
+    unpack_cases = [generate_unpack(unpack_rng, i) for i in range(140)]
     with tempfile.TemporaryDirectory() as cwd:
         check_family(cwd, tools, 'general', cases, 25)
         check_family(cwd, tools, 'hex', hex_cases, 100)
+        check_family(cwd, tools, 'unpack', unpack_cases, 10)
+    print(f'Passed {len(unpack_cases)} unpack cases, seed={tools.seed}')
     print(f'Passed {tools.count} general and {tools.hex_count} hex cases, seed={tools.seed}')
 
 

@@ -810,6 +810,22 @@ impl Lua {
                     self.debug_state.byte_line(f.clone(), r.pc - 1);
                     let end = r.end(a + 1, b)?;
                     let callee = r.read(a)?;
+                    // An open scalar spill lies above every fixed register.
+                    // A pure select needs only its count or a borrowed suffix;
+                    // leave the registers and remaining spill visible to hooks.
+                    if name == Opcode::Call
+                        && b == 0
+                        && matches!(callee, Value::Native("select"))
+                        && a + 1 < r.regs.len()
+                        && end > r.regs.len()
+                        && let Some(tail) = r.spill.get(..end - r.regs.len())
+                        && let Some(values) = self.select_tail(&r.read(a + 1)?, end - a - 2, tail)
+                    {
+                        r.spill.truncate(end - r.regs.len());
+                        r.store_results(a, c, &values)?;
+                        r.refresh(self);
+                        continue;
+                    }
                     let argv = r.range(a + 1, end)?;
                     // CALL sets the stack top. Dead temporaries above it must
                     // not retain weak keys through a collection in the callee.

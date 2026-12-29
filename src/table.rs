@@ -1,6 +1,15 @@
 //! Sequence operations on Lua tables.
 use super::{Key, Lua, Result, Value, Values, at, integer, render, table_id, truth};
 
+#[cfg(kani)]
+#[path = "unpack_proofs.rs"]
+mod unpack_proofs;
+
+// Both endpoints were checked against the result limit before the scan.
+fn unpack_offset(start: i64, index: i64) -> usize {
+    start.abs_diff(index) as usize
+}
+
 fn optional_index(args: &[Value], index: usize, default: i64) -> Result<i64> {
     match at(args, index) {
         Value::Nil => Ok(default),
@@ -17,6 +26,31 @@ pub(super) fn as_string(value: &Value) -> Result<std::borrow::Cow<'_, [u8]>> {
 }
 
 impl Lua {
+    // Resolve only after __len has run. A callable or non-table fallback
+    // needs per-key lookup, as does a cycle (raw hits can still succeed).
+    fn sparse_unpack_chain<'a>(
+        &self,
+        mut id: usize,
+        count: usize,
+        chain: &'a mut [usize],
+    ) -> Option<&'a [usize]> {
+        // Bound total scanning work, including holes and deleted keys.
+        let mut remaining = count.checked_mul(size_of::<(Key, Value)>())?;
+        for depth in 0..chain.len() {
+            if chain[..depth].contains(&id) {
+                return None;
+            }
+            remaining = remaining.checked_sub(self.tables[id].storage_bytes())?;
+            chain[depth] = id;
+            match self.metamethod(&Value::Table(id), "__index") {
+                None => return Some(&chain[..=depth]),
+                Some(Value::Table(next)) => id = next,
+                Some(_) => return None,
+            }
+        }
+        None
+    }
+
     fn less(&mut self, cmp: &Value, a: &Value, b: &Value) -> Result<bool> {
         self.tick()?;
         if *cmp == Value::Nil {
@@ -165,27 +199,32 @@ impl Lua {
                 return Ok(Vec::new());
             }
             let count = start.abs_diff(end) as usize + 1;
+            let mut chain = [0; 8];
             if let Value::Table(id) = source
-                && !self.metatables.contains_key(&id)
                 && self.budget.is_none()
-                // range scans the backing storage, including deleted slots.
-                // Bound that work by the number of requested results.
-                && self.tables[id].storage_bytes() <= count * size_of::<(Key, Value)>()
+                && let Some(tables) = self.sparse_unpack_chain(id, count, &mut chain)
             {
                 let mut values = Vec::new();
                 values
                     .try_reserve_exact(count)
                     .map_err(|_| "not enough memory")?;
-                // Plain table reads cannot invoke guest code. Preserve the
+                // No guest code can run between the raw reads. Preserve
                 // interrupt polls and populate holes without hash lookups.
                 for _ in 0..count {
                     self.tick()?;
                     values.push(Value::Nil);
                 }
-                for (key, value) in self.tables[id].range(Key::Int(start)..=Key::Int(end)) {
-                    if let Key::Int(index) = key {
-                        self.roots.value(value);
-                        values[start.abs_diff(index) as usize] = value.clone();
+                // Visit the source first. Only nil falls through to the
+                // next table; false and zero are ordinary overrides.
+                for &table in tables {
+                    for (key, value) in self.tables[table].range(Key::Int(start)..=Key::Int(end)) {
+                        if let Key::Int(index) = key {
+                            let slot = &mut values[unpack_offset(start, index)];
+                            if matches!(slot, Value::Nil) {
+                                self.roots.value(value);
+                                *slot = value.clone();
+                            }
+                        }
                     }
                 }
                 return Ok(values);

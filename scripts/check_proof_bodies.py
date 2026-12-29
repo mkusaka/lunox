@@ -11,6 +11,7 @@ from textwrap import dedent, indent
 
 ROOT = Path(__file__).resolve().parents[1]
 KERNELS = [
+    ("table", "unpack", "unpack_offset"),
     ("ops", "floor", "floor_pair"),
     ("gc_edges", "bitmap", "entry_edges"),
     ("gc_edges", "bitmap", "slot"),

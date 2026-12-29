@@ -57,6 +57,7 @@ CASES = {
     "scope": "local a <const> = 2; do local a=3; print(a) end print(a)",
     "assign": "local a,b=1,2; a,b=b,a; print(a,b)",
     "method": "local t={x=42}; function t:f(y) return self.x+y end print(t:f(1))",
+    "select-indices": "print(pcall(select)); for _,x in ipairs{0,-4,1.25,'1.25',{},false,'#prefix','#'..string.char(0),'2','-1',2.0} do print(pcall(select,x,5,nil,9)) end",
     "varargs": "local function f(...) return select('#', ...), ... end print(f(1,nil,3))",
     "adjustment": "local function f() return 1,2 end print((f()),f(),f())",
     "table-key": "local t={[1]='a'}; t[1.0]='b'; print(t[1],t[1.0])",

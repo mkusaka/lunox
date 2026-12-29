@@ -151,6 +151,7 @@ fn open_results_cross_calls_varargs_and_table_constructors() -> Result<(), Strin
         assert(list.n==2002 and list[1]==50 and list[2]==10 and list[2002]==42)
         local u=setmetatable({},{__mode="v"})
         local function capture(...)
+            data[2000]=nil
             collectgarbage()
             return select(2002,...).tag
         end
@@ -166,20 +167,79 @@ fn open_results_cross_calls_varargs_and_table_constructors() -> Result<(), Strin
 fn open_results_remain_mutable_in_hooks() -> Result<(), String> {
     compare(
         r#"
-        local data={[500]=9}
-        local function inspect(...) return select(500,...) end
+        local data={[500]=9123456}
+        local function inspect(...)
+            local n=select(-1,...)
+            return n
+        end
         local touched=false
         debug.sethook(function()
-            local name,v=debug.getlocal(2,500)
-            if name and not touched then
-                assert(debug.setlocal(2,500,v))
-                touched=true
+            if touched or debug.getinfo(2,'f').func~=inspect then return end
+            -- Compilers can use different numbers of temporary registers.
+            for i=500,515 do
+                local name,v=debug.getlocal(2,i)
+                if v==9123456 then
+                    assert(debug.setlocal(2,i,42)==name)
+                    touched=i
+                    break
+                end
             end
         end,"",1)
         local last=inspect(table.unpack(data,1,500))
         debug.sethook()
-        assert(touched and last==9)
+        assert(touched and last==42 and data[500]==9123456)
         return last
     "#,
     )
+}
+
+#[test]
+fn select_open_suffix_and_rebound_callee() -> Result<(), String> {
+    let src = r#"
+        local function inspect(...)
+          local pick=select
+          local a,b,c=pick(-3,...)
+          assert(pick('#',...)==4096 and a==17 and b==nil and c==91)
+          assert(pick(4096,...)==91 and pick(4097,...)==nil)
+          pick=function(_,...) return select('#',...)+7 end
+          assert(pick(-1,...)==4103)
+          return a,c
+        end
+        return inspect(table.unpack({[4094]=17,[4096]=91},1,4096))
+    "#;
+    assert_eq!(
+        Lua::new().run(src.as_bytes())?,
+        [Value::Int(17), Value::Int(91)]
+    );
+    compare(src)
+}
+
+#[test]
+fn selector_can_install_a_hook_before_select_dispatch() -> Result<(), String> {
+    let src = r#"
+        local touched=false
+        local function choose()
+            debug.sethook(function(event)
+                if event=='call' and debug.getinfo(2,'f').func==select then
+                    local name,n=debug.getlocal(2,501)
+                    if n==19 then
+                        assert(debug.setlocal(2,501,42)==name)
+                        touched=true
+                    end
+                end
+            end,'c')
+            return -1
+        end
+        local function inspect(...)
+            local last=select(choose(),...)
+            debug.sethook()
+            return last
+        end
+        local data={[500]=19}
+        local last=inspect(table.unpack(data,1,500))
+        assert(touched and last==42 and data[500]==19)
+        return last
+    "#;
+    assert_eq!(Lua::new().run(src.as_bytes())?, [Value::Int(42)]);
+    compare(src)
 }

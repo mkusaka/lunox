@@ -793,6 +793,26 @@ impl Lua {
         Ok(())
     }
 
+    // Select can read directly from an open list. Only a suffix entirely
+    // available in the borrowed tail is eligible. Invalid indices and
+    // conversions must run the ordinary native error path.
+    fn select_tail(&self, index: &Value, len: usize, tail: &[Value]) -> Option<Values> {
+        if self.debug_state.hook_enabled
+            || self.budget.is_some()
+            || self.test_heap.is_some()
+            || self.depth >= 16
+        {
+            return None;
+        }
+        let count = match index {
+            Value::Bytes(s) if s.starts_with(b"#") => return Some(vec![Value::Int(len as i64)]),
+            Value::Int(i) if *i < 0 => usize::try_from(i.unsigned_abs()).ok()?,
+            Value::Int(i) if *i > 0 => len.saturating_sub(usize::try_from(*i - 1).ok()?),
+            _ => return None,
+        };
+        Some(tail.get(tail.len().checked_sub(count)?..)?.to_vec())
+    }
+
     fn list(&mut self, env: &Env, exprs: &[Expr]) -> Result<Values> {
         if let [only] = exprs {
             return self.eval(env, only);
@@ -1118,6 +1138,37 @@ impl Lua {
                 {
                     self.debug_state.source_line(*line);
                     return Ok(values);
+                }
+                if let Expr::Call(target, args, line) = expr
+                    && let [index, Expr::Vararg] = args.as_slice()
+                    && let Varargs::Hidden(extra) = &env.varargs
+                {
+                    // Evaluate both expressions once, before borrowing the
+                    // varargs. Either expression may change the debug hooks.
+                    let f = self.one(env, target)?;
+                    let index = self.one(env, index)?;
+                    if matches!(f, Value::Native("select"))
+                        && let Some(values) = {
+                            let v = extra.borrow();
+                            self.select_tail(&index, v.len(), &v)
+                        }
+                    {
+                        self.tick()?; // the vararg expression
+                        if let Some(l) = self.debug_state.locals.last_mut() {
+                            l.source(env)
+                        }
+                        self.debug_state.source_line(*line);
+                        return Ok(values);
+                    }
+                    let mut argv = vec![index];
+                    argv.extend(self.eval(env, &Expr::Vararg)?);
+                    if let Some(l) = self.debug_state.locals.last_mut() {
+                        l.source(env)
+                    }
+                    self.debug_state.source_line(*line);
+                    self.check_callable(&f)
+                        .map_err(|err| self.context_at(err, env, target, Some(*line)))?;
+                    return self.call_named(f, argv, symbol(env, target));
                 }
                 let (f, args) = self.prepare_call(env, expr)?;
                 let name = match expr {
@@ -2179,13 +2230,22 @@ impl Lua {
             }
             "select" => {
                 let n = args.len() as i64;
-                if first == bytes("#") {
+                if matches!(&first, Value::Bytes(s) if s.first()==Some(&b'#')) {
                     return Ok(vec![Value::Int(n - 1)]);
                 }
-                let i = integer(first)?;
+                if args.is_empty() {
+                    return Err(self.argument_error(name, 1, "number expected, got no value"));
+                }
+                let i = crate::stdlib::integer(&first).map_err(|err| {
+                    if err == "integer expected" {
+                        self.bad_argument(name, 1, "number", &first)
+                    } else {
+                        self.argument_error(name, 1, &err)
+                    }
+                })?;
                 let start = if i < 0 { n + i } else { i.min(n) };
                 if start < 1 {
-                    return Err("index out of range".into());
+                    return Err(self.argument_error(name, 1, "index out of range"));
                 }
                 return Ok(args.split_off(start as usize));
             }

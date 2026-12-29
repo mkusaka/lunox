@@ -583,8 +583,8 @@ impl Lua {
                 self.dispatch(f, args)
             })
             .and_then(|mut v| {
-                self.roots.values(&v);
-                if !self.debug_state.native_yield {
+                if !self.debug_state.native_yield && self.debug_state.hook_enabled {
+                    self.roots.values(&v);
                     self.transfer_hook("return", &mut v)?;
                 }
                 Ok(v)
