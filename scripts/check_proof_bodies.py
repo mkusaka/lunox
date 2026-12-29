@@ -11,9 +11,15 @@ from textwrap import dedent, indent
 
 ROOT = Path(__file__).resolve().parents[1]
 KERNELS = [
+    ("numeric_loop", "register", "integer_remaining"),
+    ("numeric_loop", "register", "integer_next"),
+    ("bytevm", "register", "result_end"),
+    ("bytevm", "register", "split_range"),
     ("validate", "register", "branch_target"),
     ("bytevm", "register", "primitive_integer"),
     ("ops", "register", "shift"),
+    ("string_call", "string_batch", "transform_batch"),
+    ("string_call", "string_batch", "transform_needed"),
     ("table", "unpack", "unpack_offset"),
     ("ops", "floor", "floor_pair"),
     ("gc_edges", "bitmap", "entry_edges"),
@@ -83,6 +89,12 @@ def check_register_fragment():
     expected = [name.strip() for name in variants[0].split(",") if name.strip()]
     if sorted(name for _, name in tags) != sorted(expected * 2):
         raise ValueError("register proof wire tag coverage mismatch")
+    bindings = ["Getupval", "Setupval", "Gettabup", "Gettable", "Geti",
+                "Getfield", "Settabup", "Settable", "Seti", "Setfield"]
+    if names[9:19] != bindings or names[20] != "SelfOp":
+        raise ValueError("binding model wire numbers changed")
+    if names[68:73] != ["Call", "Tailcall", "Return", "Return0", "Return1"]:
+        raise ValueError("call model wire numbers changed")
     for tag, name in tags:
         if names[int(tag)] != name:
             raise ValueError(f"wrong wire tag for {name}")

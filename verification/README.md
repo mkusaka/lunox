@@ -2,8 +2,9 @@
 
 [Verification CI](../.github/workflows/verification.yml) runs
 `cargo kani --lib --no-default-features` on the selected Rust target,
-omitting the optional process-wide signal handler. Each Verus file is a
-standalone verification unit. Before running Verus, use
+omitting the optional process-wide signal handler. Each top-level Rust file in this
+directory is a Verus unit. The register unit includes both modules in
+`fragments/`. Before running Verus, use
 `python3 scripts/check_proof_bodies.py` to compare the executable kernels
 with the runtime after stripping common leading indentation. This checks
 the named Rust signatures and complete bodies against the marked portions
@@ -16,6 +17,20 @@ Adding a harness or passing a Rust test alone provides no verifier result.
 
 ## Instructions and validation
 
+During reference setup, [check_wire.py](../scripts/check_wire.py) generates
+C11 static assertions from the Rust opcode list. These check all 85 names
+and numbers, field offsets and widths, signed biases and word size against
+the pinned Lua headers. Kani checks the Rust accessors for arbitrary words.
+Neither comparison verifies the behavior of the C handlers.
+
+The dense-write harnesses in [storage.rs](../src/storage.rs) and
+[integer_body.rs](../src/integer_body.rs) cover arbitrary initial indexes
+and counts. The first assumes a representable vector with length at most
+capacity and verifies slot bounds, run endpoints and the fallback condition.
+The second checks modular index advance and that no scalar poll boundary is
+skipped. Allocation, table mutation and actual signal delivery are tested
+separately.
+
 | Kani source | Inputs and assertions | Outside the check |
 | --- | --- | --- |
 | [opcode_proofs.rs](../src/opcode_proofs.rs) | All 32-bit words. Reconstruct fields, check signed biases, accept tags 0–84 and preserve the tag in the decoded enum | Opcode implementation and mapping of each tag to its Lua name |
@@ -25,6 +40,17 @@ Adding a harness or passing a Rust test alone provides no verifier result.
 The [instruction model](instruction.rs) covers partitioning a word and
 reconstructing register field A. A separate proof connects decoded
 operands to register transitions for the fragment below.
+
+## C ownership notifications
+
+Two Kani harnesses in [host_lifetime.rs](../src/host_lifetime.rs) check
+the signed wire encoding over every i64, and zero or one release across
+two successive sweeps with arbitrary owner counts. The assertions cover
+the actual handle constructor, encoder and retention predicate. They
+assume valid ownership counts. C allocation, Rust reference counting,
+callback behavior and the channel are outside these proofs. The C tests
+exercise equal external strings, resurrection, paused coroutines and
+nested close of an independent state.
 
 ## Register transition simulation
 
@@ -39,15 +65,16 @@ trace as the loop invariant. Backward branches are allowed. The count
 measures dispatched instructions, so a consumed helper word or skipped
 instruction does not count as another dispatch.
 
-The simulation admits 38 primary opcode tags under these conditions.
+The simulation admits 44 primary opcode tags under these conditions.
 
 | Family | Admitted transitions |
 | --- | --- |
-| Transfers | MOVE, LOADI, LOADK, LOADKX followed by EXTRAARG, LOADFALSE, LOADTRUE and LFALSESKIP |
-| Integer arithmetic | ADD, SUB, MUL, their constant forms and ADDI, with signed 64-bit wrapping |
-| Bit operations | BAND, BOR, BXOR, their constant forms, SHL, SHR, SHLI and SHRI on integers |
-| Control | JMP, TEST, TESTSET and the nil check and backward jump of TFORLOOP |
+| Transfers | MOVE, LOADI, LOADK, LOADKX followed by EXTRAARG, LOADFALSE, LOADTRUE, LFALSESKIP and inclusive LOADNIL ranges |
+| Integer arithmetic | ADD, SUB, MUL, their constant forms ADDI and UNM, with signed 64-bit wrapping |
+| Bit operations | BAND, BOR, BXOR, their constant forms, SHL, SHR, SHLI and SHRI and BNOT on integers |
+| Control | JMP, NOT, TEST, TESTSET and the nil check and backward jump of TFORLOOP |
 | Integer comparisons | EQ, LT, LE, EQK, EQI, LTI, LEI, GTI and GEI with integer operands and no floating immediate |
+| Numeric loops | FORPREP and FORLOOP with integer inputs, nonzero step and batching disabled |
 | Assertions | ERRNNIL when the register is nil |
 
 The trace requires valid indices and in-bounds branch targets. Comparisons
@@ -57,8 +84,16 @@ word without invoking a metamethod. The model represents other values
 by opaque identities when only copying or testing truth. It models
 right-shift counts by wrapping subtraction from zero.
 
-The source checker compares the complete `branch_target`, `primitive_integer`
-and `shift` bodies. It also checks wire numbers, ten operand method bodies,
+The numeric loop transitions use the same integer kernels as
+[loops.rs](loops.rs). They require both the jump target and control
+registers to be in bounds. The count is stored as signed bits, then read
+as unsigned on the back edge. A separate lemma checks this round trip
+for every `u64`. The LOADNIL lemma checks every cell inside and outside
+the destination interval.
+
+The source checker compares the complete `branch_target`, `primitive_integer`,
+`integer_remaining`, `integer_next` and `shift` bodies. It also checks
+wire numbers, ten operand method bodies,
 the truth expression and eight dispatch arm groups in [bytevm.rs](../src/bytevm.rs)
 starting at Move, Loadi, Loadk, Loadkx, Loadfalse, Jmp, Test and Tforloop.
 These checks cover the selected text. The model supplies its own frame
@@ -67,6 +102,69 @@ and comparison dispatch to integer inputs. It does not prove that the
 validator establishes the trace preconditions, that shared runtime cells
 refine the vector representation, or that every opcode dispatch, error,
 hook, collection or suspended call agrees with Lua.
+
+## Fixed calls and returns
+
+The `invoke_fixed` theorem in [register.rs](register.rs) composes one
+CALL, a finite trace in the 44-tag fragment and one fixed RETURN, RETURN0
+or RETURN1. Both CALL counts must be nonzero. A CALL with fields B and C
+passes exactly B − 1 arguments and requests C − 1 results. Applying this
+model requires an already resolved callee with exactly B − 1 fixed
+parameters, an independent, preallocated frame and no pending close
+actions. The theorem checks slot bounds. It has no prototype metadata
+from which to infer arity.
+
+The executable model copies arguments, initializes the remaining locals
+to nil and executes the callee from PC zero. On return, each caller slot
+is checked against the requested result list and the pre-call frame.
+Extra results are discarded, missing results are padded with nil, and dead
+slots above the arguments stay cleared unless overwritten by results.
+The caller resumes at the next instruction. Since the callee cannot
+observe caller slots, the model combines clearing and result placement
+into one pass. The source checker compares `result_end` and `split_range`
+with the runtime. The proof excludes dynamic function resolution,
+nested calls, upvalue sharing, yields, hooks, GC and open result lists.
+
+## Shared cells and raw table access
+
+[bindings.rs](fragments/bindings.rs) checks a straight-line fragment with
+GETUPVAL, SETUPVAL, GETTABUP, GETTABLE, GETI, GETFIELD, SELF, SETTABUP,
+SETTABLE, SETI and SETFIELD. Multiple register and upvalue addresses can
+refer to the same mutable cell. The decoder selects registers, upvalues,
+constants and byte immediates from instruction words. The simulation
+relates a loop over the words to recursive state updates on sequences.
+
+The raw table model accepts integer and interned text keys. A reverse
+scan of a write log implements latest-write lookup, including deletion
+by assigning nil. A store followed by a load through different bindings
+for the same table and key returns the stored value. SELF saves the base
+before writing the result, with both inputs read before either write.
+The proof assumes valid addresses, successful allocations, stable table
+identities and ordinary strong tables without metatables. It leaves the
+actual hash and array storage, key conversion, collector and hooks open.
+For validated bytecode, the key constants in GETTABUP, GETFIELD, SELF,
+SETFIELD and SETTABUP must be byte strings of at most 40 bytes, as
+required by [validate.rs](../src/validate.rs). The model identifies
+strings by tokens and does not check their lengths.
+
+## Mixed register and binding traces
+
+[interleave.rs](fragments/interleave.rs) composes the two executable
+step functions in the same Verus unit. Any finite trace can interleave
+the 44 register tags and 11 binding tags, provided each executed step
+meets its fragment's preconditions. A single program counter follows
+the actual branch and skip decisions of the model. The register window
+must occupy distinct consecutive cells starting at zero. Upvalues can
+alias those cells or one another, including in the remaining cells.
+Both fragments use the same constants.
+
+The proof checks that synchronizing the window preserves all cells
+outside it and restores agreement after each step. Execution yields
+exactly the cells, table write log and program counter specified by the
+recursive transition on this common store. This is a simulation between
+models. The runtime does not copy the register window this way. The
+proof leaves the representation of shared runtime cells open. Fixed
+calls and returns remain a separate theorem over the 44-tag fragment.
 
 ## Arithmetic and runtime models
 
@@ -188,6 +286,32 @@ conservation across the full unsigned residual range, one step of
 with `Source::eval` and verifies the next operand and termination. It
 does not execute the destination write. The checks leave AST selection
 and the effects of asynchronous process signals open.
+
+## String transform batches
+
+Run `verus --crate-type lib verification/string_batch.rs`. The checker
+compares two executable helpers with [string_call.rs](../src/string_call.rs).
+
+- `transform_batch` takes a signed bit pattern for the number of remaining
+  visits after the current one. For every cap from 1 through 1,024 the
+  batch is nonempty and consumes the cap or leaves no further visits.
+  The sum of its length and its unsigned residual equals the original
+  residual plus one, even for a loop of 2^64 visits. The last index agrees
+  with the arithmetic progression modulo 2^64. The caller still performs
+  the final control advance.
+- `transform_needed` selects at most one transformation per nonempty
+  batch. The sequence model proves equivalence to repeated byte reversal
+  or repeated ASCII upper or lower conversion. Reversing twice restores
+  every byte. Applying either case conversion twice has the same effect
+  as applying it once.
+
+The debt model checks that one saturating charge for the batch equals
+charging after each visit. Given a positive cost, debt below a fixed
+threshold and a cap no greater than the first threshold-crossing visit,
+every proper prefix remains below the threshold. This assumes the
+collector supplies that cap. The proof does not cover binding resolution,
+copy-on-write storage, standard library byte routines, the timing of
+interrupts or revalidation after a finalizer.
 
 ## Compiler operands and frame sizes
 

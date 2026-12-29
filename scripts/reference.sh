@@ -23,6 +23,7 @@ fetch ftp/lua-5.5.1.tar.gz \
 fetch tests/lua-5.5.1-tests.tar.gz \
     da07b543872dc0bb2ff12aabd0c248578d78df3eb6b67efdc537a46d455c7f31
 
+python3 ../../scripts/check_wire.py "$scratch/lua-5.5.1/src"
 make -C "$scratch/lua-5.5.1" -j2 generic
 "$scratch/lua-5.5.1/src/lua" -v
 test -f "$scratch/lua-5.5.1-tests/all.lua"

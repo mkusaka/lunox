@@ -367,6 +367,9 @@ fn run() -> Result<ExitCode, String> {
                     .read_to_end(&mut bytes)
                     .map_err(|e| e.to_string())?;
             };
+            if !interactive {
+                lua.mark_final_script();
+            }
             execute(
                 &mut lua,
                 lunox::compiler::script_body(&bytes),

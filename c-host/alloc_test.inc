@@ -2,8 +2,11 @@
 #include <stdint.h>
 #include <stdlib.h>
 
-typedef union { max_align_t align; size_t size; } Allocation;
-typedef struct { size_t live; int reject; } Ledger;
+typedef union {
+    max_align_t align;
+    struct { size_t size; int userdata; };
+} Allocation;
+typedef struct { size_t live; int reject; size_t userdata; } Ledger;
 
 static void *tracked_alloc(void *ud, void *ptr, size_t old, size_t size) {
     Ledger *ledger = ud;
@@ -13,6 +16,7 @@ static void *tracked_alloc(void *ud, void *ptr, size_t old, size_t size) {
         if (block) {
             assert(ledger->live);
             --ledger->live;
+            if (block->userdata) --ledger->userdata;
             free(block);
         }
         return NULL;
@@ -21,7 +25,11 @@ static void *tracked_alloc(void *ud, void *ptr, size_t old, size_t size) {
     int fresh = !ptr;
     Allocation *p = realloc(block, sizeof(Allocation)+size);
     if (!p) return NULL;
-    if (fresh) ++ledger->live;
+    if (fresh) {
+        ++ledger->live;
+        p->userdata = old == LUA_TUSERDATA;
+        if (p->userdata) ++ledger->userdata;
+    }
     p->size = size;
     return p+1;
 }
@@ -81,8 +89,121 @@ static void suspend_thread(lua_State *L, lua_State *t) {
     assert(lua_resume(t, L, 0, &count) == LUA_YIELD && count == 0);
 }
 
+static int revived;
+static int revive_userdata(lua_State *L) {
+    ++revived;
+    lua_pushvalue(L, 1);
+    lua_rawsetp(L, LUA_REGISTRYINDEX, &revived);
+    return 0;
+}
+
+static void allocation_lifetimes(lua_State *L, Ledger *state) {
+    Ledger strings = {0};
+    char *a = tracked_alloc(&strings, NULL, 0, 4);
+    char *b = tracked_alloc(&strings, NULL, 0, 4);
+    assert(a && b);
+    memcpy(a, "a\0b", 4);
+    memcpy(b, a, 4);
+    lua_pushexternalstring(L, a, 3, tracked_alloc, &strings);
+    lua_pushexternalstring(L, b, 3, tracked_alloc, &strings);
+    assert(lua_rawequal(L, 1, 2));
+    assert(lua_tostring(L, 1) == a && lua_tostring(L, 2) == b);
+    const char *plain = lua_pushlstring(L, a, 3);
+    assert(plain != a && plain != b);
+    lua_pop(L, 2);
+    lua_gc(L, LUA_GCCOLLECT);
+    assert(strings.live == 1 && lua_tostring(L, 1) == a);
+    size_t baseline = state->userdata;
+    unsigned *object = lua_newuserdatauv(L, sizeof(*object), 1);
+    *object = 1234;
+    lua_pushvalue(L, 1);
+    assert(lua_setiuservalue(L, 2, 1));
+    lua_newtable(L);
+    lua_pushcfunction(L, revive_userdata);
+    lua_setfield(L, -2, "__gc");
+    lua_setmetatable(L, 2);
+    lua_settop(L, 0);
+    lua_gc(L, LUA_GCCOLLECT);
+    lua_gc(L, LUA_GCCOLLECT);
+    assert(revived == 1 && state->userdata == baseline+1 && strings.live == 1);
+    lua_rawgetp(L, LUA_REGISTRYINDEX, &revived);
+    assert(lua_touserdata(L, 1) == object && *object == 1234);
+    assert(lua_getiuservalue(L, 1, 1) == LUA_TSTRING && lua_tostring(L, 2) == a);
+    lua_settop(L, 0);
+    lua_pushnil(L);
+    lua_rawsetp(L, LUA_REGISTRYINDEX, &revived);
+    lua_gc(L, LUA_GCCOLLECT);
+    assert(revived == 1 && state->userdata == baseline && !strings.live);
+    for (int i=0; i<4; ++i) {
+        lua_newuserdatauv(L, 32, 0);
+        lua_pop(L, 1);
+        lua_gc(L, LUA_GCCOLLECT);
+        assert(state->userdata == baseline);
+    }
+}
+
+static int resume_slots(lua_State *L, int status, lua_KContext ctx) {
+    (void)ctx;
+    assert(status == LUA_YIELD && lua_gettop(L) == 2);
+    assert(*(unsigned *)lua_touserdata(L, 1) == 59);
+    assert(!strcmp(lua_tostring(L, 2), "pinned"));
+    return 2;
+}
+
+static int yield_slots(lua_State *L) {
+    return lua_yieldk(L, 0, 0, resume_slots);
+}
+
+static void thread_lifetimes(lua_State *L, Ledger *state) {
+    Ledger strings = {0};
+    size_t baseline = state->userdata;
+    for (int cancel=0; cancel<=1; ++cancel) {
+        lua_State *t = lua_newthread(L);
+        lua_pushcfunction(t, yield_slots);
+        unsigned *object = lua_newuserdatauv(t, sizeof(*object), 0);
+        *object = 59;
+        char *text = tracked_alloc(&strings, NULL, 0, 7);
+        assert(text);
+        memcpy(text, "pinned", 7);
+        lua_pushexternalstring(t, text, 6, tracked_alloc, &strings);
+        lua_gc(L, LUA_GCCOLLECT);
+        lua_gc(t, LUA_GCCOLLECT);
+        assert(strings.live && state->userdata == baseline+1);
+        assert(lua_touserdata(t, 2) == object && lua_tostring(t, 3) == text);
+        int count = -1;
+        assert(lua_resume(t, L, 2, &count) == LUA_YIELD && !count);
+        for (int i=0; i<3; ++i) lua_gc(L, LUA_GCCOLLECT);
+        assert(strings.live && state->userdata == baseline+1);
+        if (!cancel) {
+            assert(lua_resume(t, L, 0, &count) == LUA_OK && count == 2);
+            lua_xmove(t, L, 2);
+            lua_gc(L, LUA_GCCOLLECT);
+            assert(lua_touserdata(L, -2) == object && lua_tostring(L, -1) == text);
+            lua_pop(L, 2);
+        }
+        assert(lua_closethread(t, L) == LUA_OK);
+        lua_gc(L, LUA_GCCOLLECT);
+        assert(!strings.live && state->userdata == baseline);
+        lua_pop(L, 1);
+    }
+}
+
+typedef struct { lua_State *closing, *other; Ledger *ledger; } CloseProbe;
+
+static void *close_other_state(void *ud, void *ptr, size_t old, size_t size) {
+    CloseProbe *probe = ud;
+    assert(ptr && old == 5 && !size && probe->other);
+    void *context = NULL;
+    assert(lua_getallocf(probe->closing, &context) == tracked_alloc);
+    assert(context == probe->ledger);
+    lua_close(probe->other);
+    probe->other = NULL;
+    free(ptr);
+    return NULL;
+}
+
 static void alloc_test(void) {
-    Ledger state = {0,1}, strings = {0,0};
+    Ledger state = {.reject=1}, strings = {0};
     unsigned seed = luaL_makeseed(NULL);
     assert(!lua_newstate(tracked_alloc, &state, seed));
     assert(!state.live);
@@ -97,6 +218,8 @@ static void alloc_test(void) {
     void *raw = luaL_alloc(NULL, NULL, 0, 24);
     assert(raw && !luaL_alloc(NULL, raw, 24, 0));
 
+    allocation_lifetimes(L, &state);
+    thread_lifetimes(L, &state);
     int step = 0;
     lua_pushinteger(L, 27);
     assert(lua_load(L, fail_reader, &step, "=reader", "t") == LUA_ERRRUN);
@@ -165,6 +288,14 @@ static void alloc_test(void) {
     assert(lua_tointeger(keep, -1) == 19);
     /* This final continuation must be discarded by closing the state. */
     suspend_thread(L, cancel);
+    /* A disposal callback may use another independently owned state. */
+    CloseProbe probe = {L, lua_newstate(tracked_alloc, &state, seed), &state};
+    assert(probe.other);
+    lua_newuserdatauv(probe.other, 37, 0);
+    char *payload = malloc(5);
+    assert(payload);
+    memcpy(payload, "last", 5);
+    lua_pushexternalstring(L, payload, 4, close_other_state, &probe);
     lua_close(cancel);
-    assert(!state.live && !strings.live);
+    assert(!probe.other && !state.live && !strings.live);
 }

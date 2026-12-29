@@ -1,0 +1,41 @@
+"""Compile the wire assumptions of the Rust proofs against the pinned C headers."""
+from pathlib import Path
+import re
+import subprocess
+import sys
+
+ROOT = Path(__file__).resolve().parents[1]
+LAYOUT = {"OP": (0, 7), "A": (7, 8), "B": (16, 8), "C": (24, 8),
+          "vB": (16, 6), "vC": (22, 10), "Bx": (15, 17),
+          "Ax": (7, 25), "sJ": (7, 25)}
+
+
+def check(src):
+    rust = (ROOT / "src/opcode.rs").read_text(encoding="utf8")
+    block, = re.findall(r"^opcodes! \{\n(.*?)^\}", rust, re.S | re.M)
+    values = {"NUM_OPCODES": 85, "POS_k": 15, "OFFSET_sC": 127,
+              "OFFSET_sBx": 65535, "OFFSET_sJ": 16777215, "sizeof(Instruction)": 4}
+    for field, (start, size) in LAYOUT.items():
+        values["POS_" + field] = start
+        values["SIZE_" + field] = size
+    lines = block.splitlines()
+    if len(lines) != values["NUM_OPCODES"]:
+        raise ValueError("unexpected Rust opcode count")
+    for index, line in enumerate(lines):
+        match = re.fullmatch(r'\s*(\w+) => "([A-Z0-9]+)",', line)
+        if not match:
+            raise ValueError(line)
+        variant, name = match.groups()
+        if name != ("SELF" if variant == "SelfOp" else variant.upper()) or "OP_" + name in values:
+            raise ValueError(line)
+        values["OP_" + name] = index
+    unit = '#include "lopcodes.h"\n' + "".join(
+        f'_Static_assert({field} == {value}, "{field}");\n'
+        for field, value in values.items())
+    subprocess.run(["cc", "-std=c11", "-I", src, "-x", "c", "-fsyntax-only", "-"],
+                   input=unit, text=True, check=True)
+    print(f"Lua instruction layout and {len(lines)} opcode names match the C headers")
+
+
+if __name__ == "__main__":
+    check(sys.argv[1])

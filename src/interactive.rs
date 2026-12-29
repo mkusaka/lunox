@@ -2,6 +2,14 @@
 use super::{Lua, Result, Value, Values, bytes};
 
 impl Lua {
+    /// The CLI will close this VM immediately after the next script.
+    /// The final full collection can be deferred when no guest finalizers
+    /// can observe it. Collections within the script are unaffected.
+    #[doc(hidden)]
+    pub fn mark_final_script(&mut self) {
+        self.final_script = true;
+    }
+
     /// Evaluate a script using the current Lua arg table after startup
     /// commands. Unlike argv, these values need not be byte strings.
     pub fn run_command_script(&mut self, data: &[u8], label: &[u8]) -> Result<Values> {
@@ -257,6 +265,24 @@ mod tests {
             lua.run_command_script(b"return ran, ...", b"=args")?,
             [Value::Nil]
         );
+        Ok(())
+    }
+
+    #[test]
+    fn last_script_collects_guest_finalizers_before_close() -> Result<()> {
+        let mut lua = Lua::new();
+        lua.set_args(&[], 0);
+        lua.mark_final_script();
+        lua.run_command_script(
+            br#"
+        local mt={__gc=function(t) print(t.name) end}
+        do local a=setmetatable({name='unreachable'},mt) end
+        root=setmetatable({name='rooted'},mt)
+        "#,
+            b"=test",
+        )?;
+        assert_eq!(lua.take_output(), b"unreachable\n");
+        assert_eq!(lua.close(), b"rooted\n");
         Ok(())
     }
 }

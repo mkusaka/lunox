@@ -48,24 +48,50 @@ static _Noreturn void client_oom(lua_State *L) {
     abort();
 }
 
-/* IPC carries values, not object lifetimes. Keep every external owner
- * until close, even when an equal string is normalized by the worker. */
+/* A handle names one external owner, even when another string contains
+ * the same bytes. The VM reports its last reference after sweeping. */
 typedef struct External {
     struct External *next;
+    int64_t handle;
     const char *data;
     size_t len;
     lua_Alloc dispose;
     void *ud;
 } External;
 
+static External **external_slot(lua_State *L, int64_t handle) {
+    External **slot = &owner(L)->external[handle % 256];
+    while (*slot && (*slot)->handle != handle) slot = &(*slot)->next;
+    if (!*slot) abort();
+    return slot;
+}
+
+static void dispose_external(lua_State *L, External **slot) {
+    External *e = *slot;
+    *slot = e->next;
+    if (e->dispose) e->dispose(e->ud, (void *)e->data, e->len+1, 0);
+    client_resize(L, e, sizeof(*e), 0);
+}
+
 static void release_external(lua_State *L) {
     for (size_t i=0; i<256; i++) {
-        while (L->external[i]) {
-            External *e = L->external[i];
-            L->external[i] = e->next;
-            if (e->dispose) e->dispose(e->ud, (void *)e->data, e->len+1, 0);
-            client_resize(L, e, sizeof(*e), 0);
-        }
+        while (L->external[i]) dispose_external(L, &L->external[i]);
+    }
+}
+
+/* Positive handles refer to userdata. A free slot has no pointer and
+ * its size field becomes the one-based index of the next free slot. */
+static void dispose_handle(lua_State *L, int64_t handle) {
+    L = owner(L);
+    if (handle < 0 && handle != INT64_MIN) {
+        dispose_external(L, external_slot(L, -handle));
+    } else {
+        if (!handle || (uint64_t)handle > L->nobjects) abort();
+        HostObject *obj = &L->objects[handle-1];
+        if (!obj->data) abort();
+        client_resize(L, obj->data, obj->size, 0);
+        *obj = (HostObject){NULL, L->free_object};
+        L->free_object = (size_t)handle;
     }
 }
 
@@ -78,15 +104,17 @@ static unsigned string_bucket(lua_State *L, const char *s, size_t len) {
 const char *lua_pushexternalstring(lua_State *L, const char *s, size_t len,
                                    lua_Alloc dispose, void *ud) {
     if (!s || len == SIZE_MAX) abort();
-    External *e = len <= LUNOX_PAYLOAD_LIMIT ? client_resize(L, NULL, 0, sizeof(*e)) : NULL;
+    External *e = len <= LUNOX_PAYLOAD_LIMIT && owner(L)->next_external < INT64_MAX
+        ? client_resize(L, NULL, 0, sizeof(*e)) : NULL;
     if (!e) {
         if (dispose) dispose(ud, (void *)s, len+1, 0);
         client_oom(L);
     }
-    External **head = &owner(L)->external[string_bucket(L,s,len)];
-    *e = (External){*head, s, len, dispose, ud};
+    int64_t handle = ++owner(L)->next_external;
+    External **head = &owner(L)->external[handle % 256];
+    *e = (External){*head, handle, s, len, dispose, ud};
     *head = e;
-    request(L, "push", 4, 0, s, len);
+    request(L, "external", handle, 0, s, len);
     return s;
 }
 

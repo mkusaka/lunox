@@ -7,6 +7,17 @@ fn all_instruction_bits_accounted_for() {
         word as usize,
         (word as usize & 127) | i.a() << 7 | usize::from(i.k()) << 15 | i.b() << 16 | i.c() << 24
     );
+    // Reconstruction alone could miss overlapping fields. Compare each
+    // accessor to the unsigned quotient and residue of the C layout.
+    let raw = word as usize;
+    assert_eq!(i.a(), raw / 128 % 256);
+    assert_eq!(i.k(), raw / 32768 % 2 == 1);
+    assert_eq!(i.b(), raw / 65536 % 256);
+    assert_eq!(i.c(), raw / 16777216);
+    assert_eq!(i.vb(), raw / 65536 % 64);
+    assert_eq!(i.vc(), raw / 4194304);
+    assert_eq!(i.ax(), raw / 128);
+    assert_eq!(i.bx(), raw / 32768);
     assert_eq!(i.bx(), (i.vc() << 7) | (i.vb() << 1) | usize::from(i.k()));
 }
 

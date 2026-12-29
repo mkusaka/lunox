@@ -1,5 +1,6 @@
 //! A state-local stack protocol. Only the C client ever sees
 //! pointers. Handles referring to C code are opaque positive integers.
+use super::host_lifetime::{Handle, Kind};
 use super::{
     Callback, Key, Lua, Result, Value, Values, at, bytes, render, table_id, test_stack::ApiStack,
     truth,
@@ -17,8 +18,11 @@ pub(super) struct Peer {
     catalog: usize,
     natives: Vec<&'static str>,
     transfer: Values,
+    external: Vec<(Handle, std::rc::Weak<Vec<u8>>)>,
+    pub(super) swept: bool,
+    pub(super) disposed: Vec<i64>,
     closing: std::collections::HashMap<usize, Vec<usize>>,
-    pub(super) objects: std::collections::HashMap<usize, (i64, usize, usize)>,
+    pub(super) objects: std::collections::HashMap<usize, (Handle, usize, usize)>,
 }
 #[path = "host_control.rs"]
 mod host_control;
@@ -139,7 +143,7 @@ impl Lua {
         // Assign the same one-based native IDs in every state before the
         // client can change any library tables. Include functions returned
         // by iterators or installed lazily, absent from the initial tables.
-        let mut natives = vec!["C.open", "ipairsaux", "utf8.codes.strict", "utf8.codes.lax"];
+        let mut natives = vec!["ipairsaux", "utf8.codes.strict", "utf8.codes.lax"];
         for table in &vm.tables {
             for (_, value) in table.entries() {
                 if let Native(name) = value {
@@ -154,6 +158,9 @@ impl Lua {
             catalog: saved,
             natives,
             transfer: vec![],
+            external: vec![],
+            swept: false,
+            disposed: vec![],
             closing: Default::default(),
             objects: Default::default(),
         }));
@@ -424,6 +431,18 @@ impl Lua {
                 self.peer.as_mut().unwrap().closing.insert(id, markers);
             }
             self.roots.restore(mark);
+            // Deliver reclamation only at a request boundary. Finalizers
+            // can reenter the client and resurrect userdata before sweep.
+            if let Some(peer) = &mut self.peer
+                && std::mem::take(&mut peer.swept)
+            {
+                peer.external.retain(|(handle, bytes)| {
+                    handle.retain_external(bytes.strong_count(), |wire| peer.disposed.push(wire))
+                });
+                for handle in peer.disposed.drain(..) {
+                    send(108, handle, &[])?;
+                }
+            }
             let output = self.take_output();
             if !output.is_empty() {
                 send(101, 0, &output)?
@@ -479,8 +498,6 @@ impl Lua {
                             self.set(loaded, key.clone(), v.clone());
                         }
                         self.set(0, key, v)
-                    } else if b & (1 << i) != 0 {
-                        self.set(preloaded, key, Native("C.open"))
                     }
                 }
             }
@@ -491,7 +508,7 @@ impl Lua {
                     return Err("invalid userdata slot count".into());
                 }
                 let size = usize::try_from(a).map_err(|_| "invalid userdata size")?;
-                let handle = integer(&s.pop()?)?;
+                let handle = Handle::new(integer(&s.pop()?)?).ok_or("invalid userdata handle")?;
                 let id = self.guest_table()?;
                 self.peer
                     .as_mut()
@@ -504,7 +521,7 @@ impl Lua {
                 if let Userdata(id) = x
                     && let Some(obj) = self.peer.as_ref().and_then(|p| p.objects.get(&id))
                 {
-                    n = obj.0
+                    n = obj.0.wire(Kind::Userdata)
                 }
             }
             "getuv" => {
@@ -623,8 +640,27 @@ impl Lua {
                     payload.push(1)
                 }
             }
+            "external" => {
+                let handle = Handle::new(a).ok_or("invalid external handle")?;
+                let value = Rc::new(data);
+                self.peer
+                    .as_mut()
+                    .ok_or("no host")?
+                    .external
+                    .push((handle, Rc::downgrade(&value)));
+                s.values.push(Bytes(value));
+            }
             "tostring" => {
-                if matches!(x, Bytes(_) | Int(_) | Float(_)) {
+                // Equal byte strings can have distinct external owners.
+                if let Bytes(value) = &x
+                    && let Some(peer) = &self.peer
+                    && let Some((handle, _)) = peer
+                        .external
+                        .iter()
+                        .find(|(_, weak)| weak.upgrade().is_some_and(|v| Rc::ptr_eq(&v, value)))
+                {
+                    n = handle.wire(Kind::External);
+                } else if matches!(x, Bytes(_) | Int(_) | Float(_)) {
                     payload = render(&x);
                     n = 1;
                     if !matches!(x, Bytes(_)) {

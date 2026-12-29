@@ -424,3 +424,36 @@ fn weak_keys_and_library_bindings_are_rechecked_after_transform_gc() -> Result<(
     )?;
     Ok(())
 }
+
+#[test]
+fn string_batches_match_scalar_loops_across_checkpoints() -> Result<(), String> {
+    for operation in ["reverse", "lower", "upper"] {
+        for bounds in [
+            "1,1024",
+            "1025,1,-1",
+            "math.maxinteger-2046,math.maxinteger",
+            "math.mininteger+2047,math.mininteger,-1",
+            "0.25,10,0.5",
+        ] {
+            compare(&format!(
+                r#"
+                local s="aB\\0c\\255"
+                local alias=s
+                local t={{[s]=s}}
+                for i={bounds} do s=string.{operation}(s) end
+                return s,alias,t[alias]
+            "#
+            ))?;
+        }
+    }
+    compare(
+        r#"
+        collectgarbage("stop")
+        local s="aB"
+        for i=1,3073 do s=string.reverse(s) end
+        collectgarbage("restart")
+        return s
+    "#,
+    )?;
+    Ok(())
+}

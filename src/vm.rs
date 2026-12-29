@@ -115,6 +115,9 @@ enum Callback {
 #[cfg(feature = "c-host")]
 #[path = "host_api.rs"]
 mod host_api;
+#[cfg(any(feature = "c-host", kani, test))]
+#[path = "host_lifetime.rs"]
+mod host_lifetime;
 #[derive(Clone, Default)]
 enum Varargs {
     #[default]
@@ -279,6 +282,7 @@ pub struct Lua {
     peer: Option<Box<host_api::Peer>>,
     close_handler: Option<CloseHandler>,
     command_diagnostics: bool,
+    final_script: bool,
 }
 
 impl Default for Lua {
@@ -292,7 +296,11 @@ impl Lua {
         let mut lua = Self {
             modules: [0; 3],
             registry: 0,
-            tables: vec![Table::new()],
+            tables: {
+                let mut tables = Vec::with_capacity(32);
+                tables.push(Table::new());
+                tables
+            },
             metatables: HashMap::new(),
             primitive_metatables: [None; 7],
             functions: Vec::new(),
@@ -338,6 +346,7 @@ impl Lua {
             peer: None,
             close_handler: None,
             command_diagnostics: false,
+            final_script: false,
         };
         lua.init();
         lua.init_string_metatable();
@@ -348,6 +357,9 @@ impl Lua {
     }
 
     fn init(&mut self) {
+        // Hints only. Preserve insertion order and let new libraries grow.
+        self.tables[0].reserve(0, 40).expect("small global table");
+        let mut recent = None;
         self.tables[0].insert(Key::bytes(b"_G".to_vec()), Value::Table(0));
         self.tables[0].insert(Key::bytes(b"_VERSION".to_vec()), bytes("Lua 5.5"));
         for &name in [
@@ -411,12 +423,28 @@ impl Lua {
         .chain(crate::stdlib::BUILTINS)
         {
             let (id, field) = if let Some((module, field)) = name.split_once('.') {
-                let key = Key::bytes(module.as_bytes().to_vec());
-                let id = if let Some(Value::Table(id)) = self.tables[0].get(&key) {
-                    *id
+                // Most consecutive entries belong to the same library.
+                // No guest code can rebind it while the VM is being built.
+                let id = if let Some((_, id)) = recent.filter(|(last, _)| *last == module) {
+                    id
                 } else {
-                    let id = self.alloc();
-                    self.tables[0].insert(key, Value::Table(id));
+                    let key = Key::bytes(module.as_bytes().to_vec());
+                    let id = if let Some(Value::Table(id)) = self.tables[0].get(&key) {
+                        *id
+                    } else {
+                        let id = self.alloc();
+                        let hint = match module {
+                            "math" => 32,
+                            "string" | "debug" => 16,
+                            _ => 8,
+                        };
+                        self.tables[id]
+                            .reserve(0, hint)
+                            .expect("small library table");
+                        self.tables[0].insert(key, Value::Table(id));
+                        id
+                    };
+                    recent = Some((module, id));
                     id
                 };
                 (id, field)
@@ -2099,8 +2127,6 @@ impl Lua {
     fn native(&mut self, name: &str, mut args: Values) -> Result<Values> {
         let first = at(&args, 0);
         let v = match name {
-            #[cfg(feature = "c-host")]
-            "C.open" => self.peer_library(first)?,
             "T.listcode" | "T.listk" | "T.limits" => self.inspect_prototype(name, first)?,
             name if name.starts_with("T.") => return self.test_api(name, args),
             "command message handler" => self.command_message(first)?,

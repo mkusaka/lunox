@@ -43,6 +43,7 @@ struct lua_State {
     void *alloc_ud;
     unsigned seed;
     struct External **external;
+    int64_t next_external;
     int fd;
     pthread_t vm_thread;
     lua_CFunction panic;
@@ -63,7 +64,7 @@ struct lua_State {
     Buffer **strings;
     Buffer *scratch;
     HostObject *objects;
-    size_t nobjects;
+    size_t nobjects, free_object;
     size_t length;
     const char *data;
 };
@@ -259,6 +260,10 @@ static int64_t request(lua_State *L, const char *op, int64_t a, int64_t b,
             if (n!=8 || !transfer(L->fd,&L->resume_count,8,0)) abort();
             return value;
         }
+        if (status == 108 && !n) {
+            dispose_handle(L,value);
+            continue;
+        }
         if (status == 103 && !n) {
             lua_warning(L,"",(int)value);
             continue;
@@ -308,7 +313,26 @@ static int64_t request(lua_State *L, const char *op, int64_t a, int64_t b,
 
 void lua_close(lua_State *L) { L=thread_state(L,0); R("finish",0,0); release(L); }
 void luaL_openselectedlibs(lua_State *L,int load,int preload) {
-    R("open",load,preload);
+    R("open",load,0);
+    // Preload the actual C entry points. The function identity and the
+    // selected library must survive a rename in package.preload.
+    static const luaL_Reg libraries[] = {
+        {"_G",luaopen_base}, {LUA_LOADLIBNAME,luaopen_package},
+        {LUA_COLIBNAME,luaopen_coroutine}, {LUA_DBLIBNAME,luaopen_debug},
+        {LUA_IOLIBNAME,luaopen_io}, {LUA_MATHLIBNAME,luaopen_math},
+        {LUA_OSLIBNAME,luaopen_os}, {LUA_STRLIBNAME,luaopen_string},
+        {LUA_TABLIBNAME,luaopen_table}, {LUA_UTF8LIBNAME,luaopen_utf8}
+    };
+    if (preload & ~load) {
+        lua_getfield(L,LUA_REGISTRYINDEX,LUA_PRELOAD_TABLE);
+        for (size_t i=0;i<sizeof(libraries)/sizeof(*libraries);++i) {
+            if ((preload & ~load) & (1u<<i)) {
+                lua_pushcfunction(L,libraries[i].func);
+                lua_setfield(L,-2,libraries[i].name);
+            }
+        }
+        lua_pop(L,1);
+    }
 }
 lua_Number lua_version(lua_State *L) { (void)L; return LUA_VERSION_NUM; }
 void luaL_checkversion_(lua_State *L,lua_Number v,size_t size) {
@@ -350,13 +374,15 @@ lua_Number lua_tonumberx(lua_State *L,int i,int *ok) {
     double n; memcpy(&n,&bits,8); return n;
 }
 const char *lua_tolstring(lua_State *L,int i,size_t *len) {
-    int ok=R("tostring",i,0);
-    if(len) *len=L->length;
-    if (!ok) return NULL;
-    unsigned bucket=string_bucket(L,L->data,L->length);
-    for (External *e=owner(L)->external[bucket];e;e=e->next)
-        if (e->len==L->length && !memcmp(e->data,L->data,e->len)) return e->data;
-    return L->data;
+    int64_t result=R("tostring",i,0);
+    if (result<0) {
+        if (result==INT64_MIN) abort();
+        External *e=*external_slot(L,-result);
+        if (len) *len=e->len;
+        return e->data;
+    }
+    if (len) *len=L->length;
+    return result ? L->data : NULL;
 }
 lua_Unsigned lua_rawlen(lua_State *L,int i) { return R("rawlen",i,0); }
 void lua_pushnil(lua_State *L) { R("push",0,0); }
@@ -710,12 +736,19 @@ void *lua_newuserdatauv(lua_State *L,size_t size,int slots) {
     void *p=client_resize(L,NULL,LUA_TUSERDATA,bytes);
     if(!p) client_oom(L);
     memset(p,0,bytes);
-    size_t old=owner(L)->nobjects*sizeof(HostObject);
-    HostObject *objects=client_resize(L,owner(L)->objects,old,old+sizeof(HostObject));
-    if(!objects) { client_resize(L,p,bytes,0);client_oom(L); }
-    owner(L)->objects=objects;
-    owner(L)->objects[owner(L)->nobjects++]=(HostObject){p,bytes};
-    lua_pushinteger(L,(lua_Integer)owner(L)->nobjects);
+    lua_State *main=owner(L);
+    size_t id=main->free_object;
+    if (id) {
+        main->free_object=main->objects[id-1].size;
+    } else {
+        size_t old=main->nobjects*sizeof(HostObject);
+        HostObject *objects=client_resize(L,main->objects,old,old+sizeof(HostObject));
+        if(!objects) { client_resize(L,p,bytes,0);client_oom(L); }
+        main->objects=objects;
+        id=++main->nobjects;
+    }
+    main->objects[id-1]=(HostObject){p,bytes};
+    lua_pushinteger(L,(lua_Integer)id);
     R("ud",size,slots);
     return p;
 }

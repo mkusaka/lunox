@@ -17,6 +17,11 @@ ohm test
 ./target/debug/lunox -e 'local function square(x) return x*x end print(square(7))'
 ```
 
+For a standalone x86-64 GNU/Linux executable, `ohm linux-cli` builds
+a static PIE with mold. See the [release guide](docs/release.md) for
+the two linking profiles and benchmark controls. The
+[C adapter](docs/c-host.md) uses its own optimized profile.
+
 The library accepts bytes as input and returns Lua values. Output produced
 by print is buffered until the host drains it.
 

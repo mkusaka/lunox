@@ -89,6 +89,18 @@ jobs:
           python3 scripts/bench.py --samples 21 --registers
           python3 scripts/bench.py --samples 21 --paths --cpu
           python3 scripts/bench.py --samples 21 --paths --cpu --registers
+          # Keep the ordinary release results above, then exercise the
+          # standalone static PIE throughout the Linux acceptance suite.
+          cargo linux-cli
+          file target/release/lunox | grep -E 'static-pie|static PIE'
+          src=target/reference/lua-5.5.1/src
+          cc -fuse-ld=mold -static-pie "$src/lua.o" "$src/liblua.a" -lm -ldl -o "$src/lua-static"
+          echo 'Standalone CLI vs standard Lua'
+          python3 scripts/bench.py --samples 21 --cpu
+          python3 scripts/bench.py --samples 21 --cpu --registers
+          echo 'Both executables statically linked'
+          python3 scripts/bench.py --samples 21 --cpu --lua "$src/lua-static"
+          python3 scripts/bench.py --samples 21 --cpu --lua "$src/lua-static" --registers
           python3 scripts/upstream.py --inventory
           python3 scripts/upstream.py --compile-inventory
           python3 scripts/upstream.py --large

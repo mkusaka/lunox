@@ -195,6 +195,14 @@ impl Collector {
         self.debt >= self.threshold()
     }
 
+    // Include the allocation that triggers the next checkpoint.
+    pub(super) fn charges_until_due(&self, bytes: usize) -> usize {
+        self.threshold()
+            .saturating_sub(self.debt)
+            .div_ceil(bytes)
+            .max(1)
+    }
+
     pub(super) fn charge(&mut self, bytes: usize) {
         self.debt = self.debt.saturating_add(bytes);
     }
@@ -435,7 +443,21 @@ impl Lua {
         self.exported
             .extend(returned.iter().filter_map(Object::from_value));
         self.roots.restore(Mark::default());
+        // Closing drops the entire arena. Only skip the redundant trace
+        // if every pending finalizer is the standard stream no-op. Guest
+        // code can replace __gc even on a standard stream via debug.
+        let closing = std::mem::take(&mut self.final_script);
         if !self.gc_paused && self.exit_request.is_none() {
+            if closing
+                && self.finalizers.order.iter().all(|&id| {
+                    let object = Value::Userdata(id);
+                    (id == self.stdout_id || self.readers.stderr_id == Some(id))
+                        && self.has_file_metatable(&object)
+                        && self.metamethod(&object, "__gc") == Some(Value::Native("reader.finish"))
+                })
+            {
+                return;
+            }
             self.collect_live();
         }
     }
@@ -745,8 +767,11 @@ impl Lua {
                         test.forget(id);
                     }
                     #[cfg(feature = "c-host")]
-                    if let Some(peer) = &mut self.peer {
-                        peer.objects.remove(&id);
+                    if let Some(peer) = &mut self.peer
+                        && let Some((handle, _, _)) = peer.objects.remove(&id)
+                    {
+                        peer.disposed
+                            .push(handle.wire(super::host_lifetime::Kind::Userdata));
                     }
                     self.readers.remove(id);
                     self.free_tables.push(id);
@@ -762,6 +787,10 @@ impl Lua {
                 }
                 Object::Thread(_) => {} // detached atomically during marking
             }
+        }
+        #[cfg(feature = "c-host")]
+        if let Some(peer) = &mut self.peer {
+            peer.swept = true;
         }
     }
 }

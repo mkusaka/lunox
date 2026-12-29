@@ -71,6 +71,38 @@ fn binding_nested_calls_and_counter_aliases() -> Result<(), String> {
 }
 
 #[test]
+fn identity_stores_cross_dense_boundaries_in_both_engines() -> Result<(), String> {
+    for range in [
+        "1,9",
+        "1,1024",
+        "1,1025",
+        "1,1026",
+        "-3,2051",
+        "math.maxinteger-10,math.maxinteger",
+    ] {
+        let source = format!(
+            r#"
+            local t={{}}
+            for i={range} do t[i]=i end
+            local n,s=0,0
+            for k,v in pairs(t) do
+                assert(k==v)
+                n=n+1
+                s=s+v
+            end
+            return n,s,t[1],t[1024],t[1025],t[2051]
+        "#
+        );
+        let mut plain = Lua::new();
+        plain.set_budget(Some(2_000_000));
+        let expected = plain.run(source.as_bytes())?;
+        assert_eq!(Lua::new().run(source.as_bytes())?, expected, "{source}");
+        compare(&source)?;
+    }
+    Ok(())
+}
+
+#[test]
 fn stores_preserve_metamethods_and_raw_hits() -> Result<(), String> {
     compare(
         r#"

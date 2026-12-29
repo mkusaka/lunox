@@ -1,0 +1,302 @@
+//! Shared register/upvalue bindings and raw table operations. A cell
+//! index represents slot identity. The append log models successful
+//! updates to tables with no metatable, weak keys or weak values.
+use vstd::prelude::*;
+
+verus! {
+use super::Value;
+
+#[derive(Clone, Copy, Structural, PartialEq, Eq)]
+struct Address { table:usize, key:Value }
+
+#[derive(Clone, Copy)]
+struct Entry { at:Address, value:Value }
+
+struct Layout {
+    regs:Vec<usize>,
+    up:Vec<usize>,
+    constants:Vec<Value>,
+}
+
+struct State {
+    cells:Vec<Value>,
+    log:Vec<Entry>,
+}
+
+#[derive(Clone, Copy)]
+enum Source { Reg(usize), Up(usize), Constant(usize), Immediate(u8) }
+
+#[derive(Clone, Copy)]
+enum Action {
+    Copy(usize,usize,bool),
+    Load(usize,Source,Source,bool),
+    Store(Source,Source,Source),
+}
+
+spec fn decode_spec(word:u32) -> Action {
+    let a = ((word >> 7) & 255u32) as usize;
+    let b = ((word >> 16) & 255u32) as usize;
+    let c = ((word >> 24) & 255u32) as usize;
+    let val = if word & 32768u32 == 0 { Source::Reg(c) } else { Source::Constant(c) };
+    match word & 127u32 {
+        9 => Action::Copy(a,b,false),
+        10 => Action::Copy(a,b,true),
+        11 => Action::Load(a,Source::Up(b),Source::Constant(c),false),
+        12 => Action::Load(a,Source::Reg(b),Source::Reg(c),false),
+        13 => Action::Load(a,Source::Reg(b),Source::Immediate(c as u8),false),
+        14 => Action::Load(a,Source::Reg(b),Source::Constant(c),false),
+        15 => Action::Store(Source::Up(a),Source::Constant(b),val),
+        16 => Action::Store(Source::Reg(a),Source::Reg(b),val),
+        17 => Action::Store(Source::Reg(a),Source::Immediate(b as u8),val),
+        18 => Action::Store(Source::Reg(a),Source::Constant(b),val),
+        _ => Action::Load(a,Source::Reg(b),Source::Constant(c),true),
+    }
+}
+
+spec fn supported(w:u32) -> bool { 9 <= (w & 127u32) <= 18 || (w & 127u32)==20 }
+
+fn decode(word:u32) -> (out:Action)
+    requires supported(word),
+    ensures out == decode_spec(word),
+{
+    let a = ((word >> 7) & 255) as usize;
+    let b = ((word >> 16) & 255) as usize;
+    let c = ((word >> 24) & 255) as usize;
+    let tag = word & 127;
+    match tag {
+        9 | 10 => Action::Copy(a,b,tag==10),
+        15 | 16 | 17 | 18 => {
+            let base = if tag==15 { Source::Up(a) } else { Source::Reg(a) };
+            let key = match tag {
+                16 => Source::Reg(b),
+                17 => Source::Immediate(b as u8),
+                _ => Source::Constant(b),
+            };
+            let value = if word & 32768 != 0 { Source::Constant(c) } else { Source::Reg(c) };
+            Action::Store(base,key,value)
+        }
+        _ => {
+            let base = if tag==11 { Source::Up(b) } else { Source::Reg(b) };
+            let key = match tag {
+                12 => Source::Reg(c),
+                13 => Source::Immediate(c as u8),
+                _ => Source::Constant(c),
+            };
+            Action::Load(a,base,key,tag==20)
+        }
+    }
+}
+
+spec fn readable(l:&Layout, cells:Seq<Value>, src:Source) -> bool {
+    match src {
+        Source::Reg(i) => i<l.regs.len() && l.regs@[i as int]<cells.len(),
+        Source::Up(i) => i<l.up.len() && l.up@[i as int]<cells.len(),
+        Source::Constant(i) => i<l.constants.len(),
+        Source::Immediate(_) => true,
+    }
+}
+
+spec fn read(l:&Layout, cells:Seq<Value>, src:Source) -> Value {
+    match src {
+        Source::Reg(i) => cells[l.regs@[i as int] as int],
+        Source::Up(i) => cells[l.up@[i as int] as int],
+        Source::Constant(i) => l.constants@[i as int],
+        Source::Immediate(i) => Value::Int(i as i64),
+    }
+}
+
+fn resolve(l:&Layout, cells:&Vec<Value>, src:Source) -> (v:Value)
+    requires readable(l,cells@,src),
+    ensures v == read(l,cells@,src),
+{
+    match src {
+        Source::Reg(i) => cells[l.regs[i]],
+        Source::Up(i) => cells[l.up[i]],
+        Source::Constant(i) => l.constants[i],
+        Source::Immediate(i) => Value::Int(i as i64),
+    }
+}
+
+// A nil write shadows every earlier binding, including a non-nil one.
+spec fn raw(log:Seq<Entry>, addr:Address) -> Value
+    decreases log.len()
+{
+    if log.len()==0 { Value::Nil }
+    else if log.last().at==addr { log.last().value }
+    else { raw(log.drop_last(),addr) }
+}
+
+fn lookup(log:&Vec<Entry>, addr:Address) -> (v:Value)
+    ensures v==raw(log@,addr),
+{
+    let mut n=log.len();
+    assert(log@.take(n as int) =~= log@);
+    while n > 0
+        invariant n<=log.len(), raw(log@.take(n as int),addr)==raw(log@,addr),
+        decreases n,
+    {
+        let ghost prefix = log@.take(n as int);
+        n-=1;
+        let e=log[n];
+        assert(prefix.last()==e);
+        if e.at==addr { return e.value; }
+        assert(prefix.drop_last() =~= log@.take(n as int));
+    }
+    Value::Nil
+}
+
+proof fn last_write(log:Seq<Entry>, entry:Entry, addr:Address)
+    ensures raw(log.push(entry),addr) ==
+        if addr==entry.at {entry.value} else {raw(log,addr)},
+{
+    assert(log.push(entry).drop_last() =~= log);
+}
+
+spec fn supported_key(v:Value) -> bool { v is Int || v is Text }
+
+spec fn valid(l:&Layout, cells:Seq<Value>, action:Action) -> bool {
+    match action {
+        Action::Copy(a,b,_) => readable(l,cells,Source::Reg(a)) && readable(l,cells,Source::Up(b)),
+        Action::Load(a,base,key,copy) =>
+            readable(l,cells,base) && read(l,cells,base) is Table
+            && readable(l,cells,key) && supported_key(read(l,cells,key))
+            && readable(l,cells,Source::Reg(a))
+            && (!copy || (a < usize::MAX && readable(l,cells,Source::Reg((a+1) as usize)))),
+        Action::Store(base,key,value) =>
+            readable(l,cells,base) && read(l,cells,base) is Table
+            && readable(l,cells,key) && supported_key(read(l,cells,key))
+            && readable(l,cells,value),
+    }
+}
+
+spec fn writes(l:&Layout, cells:Seq<Value>, log:Seq<Entry>, action:Action) -> Seq<Value> {
+    match action {
+        Action::Copy(a,b,to_up) => {
+            let i=l.regs@[a as int] as int;
+            let j=l.up@[b as int] as int;
+            if to_up { cells.update(j,cells[i]) } else { cells.update(i,cells[j]) }
+        },
+        Action::Load(a,base,key,copy) => {
+            let table=read(l,cells,base);
+            let addr=Address{table:table->Table_0,key:read(l,cells,key)};
+            let before=if copy { cells.update(l.regs@[a+1] as int,table) } else { cells };
+            before.update(l.regs@[a as int] as int,raw(log,addr))
+        },
+        Action::Store(_,_,_) => cells,
+    }
+}
+
+spec fn stores(l:&Layout, cells:Seq<Value>, log:Seq<Entry>, action:Action) -> Seq<Entry> {
+    match action {
+        Action::Store(base,key,value) => {
+            let addr=Address{table:read(l,cells,base)->Table_0,key:read(l,cells,key)};
+            log.push(Entry{at:addr,value:read(l,cells,value)})
+        },
+        _ => log,
+    }
+}
+
+fn step(l:&Layout, s:&mut State, word:u32)
+    requires supported(word), valid(l,old(s).cells@,decode_spec(word)),
+    ensures
+        final(s).cells@ == writes(l,old(s).cells@,old(s).log@,decode_spec(word)),
+        final(s).log@ == stores(l,old(s).cells@,old(s).log@,decode_spec(word)),
+{
+    match decode(word) {
+        Action::Copy(a,b,to_up) => {
+            let (dst,src) = if to_up { (l.up[b],l.regs[a]) } else { (l.regs[a],l.up[b]) };
+            let v=s.cells[src];
+            s.cells.set(dst,v);
+        }
+        Action::Load(a,base,key,copy) => {
+            let table=resolve(l,&s.cells,base);
+            let k=resolve(l,&s.cells,key);
+            if let Value::Table(t)=table {
+                if copy { s.cells.set(l.regs[a+1],table); }
+                let v=lookup(&s.log,Address{table:t,key:k});
+                s.cells.set(l.regs[a],v);
+            }
+        }
+        Action::Store(base,key,value) => {
+            let table=resolve(l,&s.cells,base);
+            let k=resolve(l,&s.cells,key);
+            let v=resolve(l,&s.cells,value);
+            if let Value::Table(t)=table {
+                s.log.push(Entry{at:Address{table:t,key:k},value:v});
+            }
+        }
+    }
+}
+
+// The next instruction may read the same cell through another binding.
+proof fn effect_of_copy(l:&Layout,cells:Seq<Value>,log:Seq<Entry>,
+                         a:usize,b:usize,to_up:bool,i:int)
+    requires valid(l,cells,Action::Copy(a,b,to_up)), 0 <= i < cells.len(),
+    ensures ({
+        let reg = l.regs@[a as int] as int;
+        let up = l.up@[b as int] as int;
+        let dst = if to_up {up} else {reg};
+        let src = if to_up {reg} else {up};
+        writes(l,cells,log,Action::Copy(a,b,to_up))[i]
+           == if i==dst {cells[src]} else {cells[i]}
+    }),
+{}
+
+// A read following a store can use a different source for the same
+// table and key. Deleting the binding makes this lookup return nil.
+proof fn store_then_read(l:&Layout,cells:Seq<Value>,log:Seq<Entry>,
+                         base:Source,key:Source,value:Source,
+                         dst:usize,other_base:Source,other_key:Source)
+    requires
+        valid(l,cells,Action::Store(base,key,value)),
+        valid(l,cells,Action::Load(dst,other_base,other_key,false)),
+        read(l,cells,base)==read(l,cells,other_base),
+        read(l,cells,key)==read(l,cells,other_key),
+    ensures ({
+        let next=stores(l,cells,log,Action::Store(base,key,value));
+        let result=writes(l,cells,next,Action::Load(dst,other_base,other_key,false));
+        result[l.regs@[dst as int] as int] == read(l,cells,value)
+    }),
+{
+    let addr=Address{table:read(l,cells,base)->Table_0,key:read(l,cells,key)};
+    last_write(log,Entry{at:addr,value:read(l,cells,value)},addr);
+}
+
+spec fn trace(l:&Layout,cells:Seq<Value>,log:Seq<Entry>,code:Seq<u32>)
+    -> Option<(Seq<Value>,Seq<Entry>)>
+    decreases code.len()
+{
+    if code.len()==0 { Some((cells,log)) }
+    else {
+        let op=decode_spec(code[0]);
+        if supported(code[0]) && valid(l,cells,op) {
+            trace(l,writes(l,cells,log,op),stores(l,cells,log,op),code.drop_first())
+        } else { None }
+    }
+}
+
+fn execute(l:&Layout,s:&mut State,code:&Vec<u32>)
+    requires trace(l,old(s).cells@,old(s).log@,code@).is_some(),
+    ensures trace(l,old(s).cells@,old(s).log@,code@)
+        == Some((final(s).cells@,final(s).log@)),
+{
+    let mut pc = 0usize;
+    let ghost expected = trace(l,s.cells@,s.log@,code@);
+    assert(code@.skip(0) =~= code@);
+    while pc < code.len()
+        invariant
+            pc <= code.len(), expected.is_some(),
+            trace(l,s.cells@,s.log@,code@.skip(pc as int)) == expected,
+        decreases code.len()-pc,
+    {
+        let ghost rest = code@.skip(pc as int);
+        assert(rest[0]==code@[pc as int]);
+        assert(rest.drop_first() =~= code@.skip(pc+1));
+        step(l,s,code[pc]);
+        pc+=1;
+    }
+}
+}
+
+#[path = "interleave.rs"]
+mod interleave;

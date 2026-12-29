@@ -4,6 +4,20 @@ use super::{Env, Expr, Key, Lua, Stmt, Value, Values, bytes};
 use crate::numeric_loop::Control;
 use std::rc::Rc;
 
+// The loop counter excludes the current visit. Advance to the last
+// visit in the batch and let Control::advance perform the final step.
+// The collector supplies a positive cap and the interrupt limit is 1024.
+fn transform_batch(left: i64, x: i64, delta: i64, cap: usize) -> (i64, i64, usize) {
+    let extra = (left as u64).min(cap as u64 - 1);
+    let remaining = (left as u64 - extra) as i64;
+    let last = x.wrapping_add(delta.wrapping_mul(extra as i64));
+    (remaining, last, 1 + extra as usize)
+}
+
+fn transform_needed(reverse: bool, steps: usize) -> bool {
+    !reverse || steps % 2 == 1
+}
+
 impl Lua {
     pub(super) fn simple_string_call(
         &self,
@@ -113,7 +127,8 @@ impl<'a> Transform<'a> {
         if !matches!(*slot.borrow(), Value::Bytes(_)) {
             return Ok(false);
         }
-        let transform: fn(&mut [u8]) = match vm.string_native(env, self.target) {
+        let native = vm.string_native(env, self.target);
+        let transform: fn(&mut [u8]) = match native {
             Some("string.reverse") => <[u8]>::reverse,
             Some("string.lower") => <[u8]>::make_ascii_lowercase,
             Some("string.upper") => <[u8]>::make_ascii_uppercase,
@@ -134,8 +149,25 @@ impl<'a> Transform<'a> {
             }
             loop {
                 vm.tick()?;
-                transform(bytes);
-                vm.collector.charge(bytes.len().saturating_add(24));
+                let cost = bytes.len().saturating_add(24);
+                // ASCII case conversion is idempotent and reversal is its own
+                // inverse. Never cross a GC checkpoint or delay interrupt
+                // polling for more than one ordinary integer-loop batch.
+                let mut steps = 1;
+                if let (Value::Int(left), Value::Int(x), Value::Int(delta)) =
+                    (&mut control.counter, &mut control.index, &control.step)
+                {
+                    let cap = if vm.gc_paused {
+                        1024
+                    } else {
+                        vm.collector.charges_until_due(cost).min(1024)
+                    };
+                    (*left, *x, steps) = transform_batch(*left, *x, *delta, cap);
+                }
+                if transform_needed(native == Some("string.reverse"), steps) {
+                    transform(bytes);
+                }
+                vm.collector.charge(cost.saturating_mul(steps));
                 if !control.advance()? {
                     return Ok(true);
                 }

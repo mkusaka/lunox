@@ -82,6 +82,9 @@ a completed major mark only while the traced graph remains unchanged.
 Weak tables, possible guest finalizers, callbacks, additional threads and
 instrumentation keep the ordinary collector path. Dense tables now store
 one value per array slot, reconstructing integer keys during iteration.
+Contiguous identity writes use the spare array capacity before returning
+to the scalar growth path. Repeated string transformations use reversal
+parity or ASCII idempotence up to the next collector checkpoint.
 
 The unpack pair reads identical sparse intervals four times,
 directly and through an `__index` proxy. Both check holes, cardinality and
@@ -90,6 +93,27 @@ eight tables in order. Raw values in nearer tables win. Cycles, functions
 and chains beyond the scan budget use ordinary lookup. Each timed output must match direct C Lua execution.
 Compare individual rows between builds on the same host. Small workloads
 can be dominated by startup, and contention can distort wall time.
+
+### Standalone Linux CLI
+
+On x86-64 GNU/Linux with static libc development files, run
+`ohm linux-cli` after the ordinary release build. This replaces the
+release executable with a static PIE. The CI equivalent is `cargo linux-cli`.
+This profile reduces loader work for short commands and increases binary
+size. Rebuild for libc updates. It does not apply to the Rust library or
+the shared C adapter. Run the same two standard benchmarks again.
+
+For a second control, link the exact same reference objects with
+`cc -fuse-ld=mold -static-pie lua.o liblua.a -lm -ldl -o lua-static`
+inside the reference source directory. From the project root add
+`--lua target/reference/lua-5.5.1/src/lua-static` to both commands.
+Keep the ordinary and static comparisons separate.
+
+A non-interactive CLI closes the VM immediately after the last script.
+It omits the redundant post-script trace only when all remaining
+finalizers are the built-in no-ops for stdout or stderr. Guest finalizers,
+replacement stream handlers and interactive sessions retain collection.
+The VM still runs its normal close path.
 
 ## Interpreting the results
 

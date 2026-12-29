@@ -98,7 +98,16 @@ static void objects(lua_State *L) {
 static void selected(void) {
     lua_State *L=luaL_newstate();
     assert(L);
-    luaL_openselectedlibs(L,LUA_GLIBK|LUA_LOADLIBK,LUA_MATHLIBK);
+    luaL_openselectedlibs(L,LUA_GLIBK|LUA_LOADLIBK,LUA_MATHLIBK|LUA_TABLIBK);
+    lua_getfield(L,LUA_REGISTRYINDEX,LUA_PRELOAD_TABLE);
+    lua_getfield(L,-1,"math");
+    lua_getfield(L,-2,"table");
+    assert(lua_tocfunction(L,-2)==luaopen_math);
+    assert(lua_tocfunction(L,-1)==luaopen_table);
+    assert(!lua_rawequal(L,-2,-1));
+    lua_pop(L,3);
+    assert(!luaL_dostring(L,"package.preload.alias=package.preload.table;"
+                            "assert(require('alias').concat({'a','b'})=='ab')"));
     assert(luaL_dostring(L,"assert(not string and not math); assert(require('math').abs(-2)==2)")==0);
     luaL_requiref(L,"string",luaopen_string,1);
     assert(lua_istable(L,-1));lua_pop(L,1);

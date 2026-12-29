@@ -296,6 +296,26 @@ pub(super) fn execute(
     else {
         return Ok(false);
     };
+    // A single unit-stride identity store can fill dense capacity in
+    // runs. Match the generic loop's interrupt poll whenever the residual
+    // count reaches a multiple of 1024, including before the last write.
+    if let [
+        Store {
+            dest: Dest::Indexed(id),
+            source: Source::Read(Input::Index),
+            update: None,
+        },
+    ] = stores.as_slice()
+        && *step == 1
+    {
+        while let Some((n, next, tail)) = identity_batch(x, remaining) {
+            vm.tables[*id].store_identity_run(x, n)?;
+            (x, remaining) = (next, tail);
+            vm.tick()?;
+        }
+        vm.tables[*id].store_integer(x, x)?;
+        return Ok(true);
+    }
     // One projection has no intermediate observers. Even when the input
     // aliases the destination, repeated copies of that slot are idempotent.
     // Publish the last write of each batch before checking for interrupts.
@@ -418,6 +438,31 @@ pub(super) fn leaf(closure: &super::Closure, args: &[Value]) -> Option<Value> {
     };
     // Arithmetic errors require the ordinary path for source context.
     super::binary(op, operand(left)?, operand(right)?).ok()
+}
+
+#[inline]
+fn identity_batch(index: i64, remaining: u64) -> Option<(usize, i64, u64)> {
+    let n = remaining.checked_sub(1)? % 1024 + 1;
+    Some((n as usize, index.wrapping_add(n as i64), remaining - n))
+}
+
+#[cfg(kani)]
+#[kani::proof]
+fn identity_batch_preserves_every_interrupt_poll() {
+    let index = kani::any::<i64>();
+    let remaining = kani::any::<u64>();
+    let batch = identity_batch(index, remaining);
+    assert_eq!(batch.is_none(), remaining == 0);
+    if let Some((n, next, tail)) = batch {
+        assert!(n > 0 && n <= 1024);
+        assert_eq!(remaining - n as u64, tail);
+        assert!(tail.is_multiple_of(1024));
+        assert_eq!(next, (i128::from(index) + n as i128) as i64);
+        let prefix = kani::any::<u64>();
+        if prefix > 0 && prefix < n as u64 {
+            assert!(!(remaining - prefix).is_multiple_of(1024));
+        }
+    }
 }
 
 // FORPREP encodes the number of iterations *after* the current one.

@@ -7,13 +7,14 @@ verus! {
 type Result<T> = core::result::Result<T, ()>;
 
 #[derive(Clone,Copy,PartialEq,Eq,Structural)]
-enum Value { Nil, Bool(bool), Int(i64), Opaque(u64) }
+enum Value { Nil, Bool(bool), Int(i64), Opaque(u64), Text(u64), Table(usize) }
 
 #[derive(Clone,Copy,PartialEq,Eq,Structural)]
 enum Opcode { Move, Loadi, Loadk, Loadkx, Loadfalse, Lfalseskip, Loadtrue, Jmp, Test, Testset, Tforloop, Errnnil,
               Addi, Addk, Subk, Mulk, Add, Sub, Mul,
               Bandk, Bork, Bxork, Shli, Shri, Band, Bor, Bxor, Shl, Shr,
-              Eq, Lt, Le, Eqk, Eqi, Lti, Lei, Gti, Gei }
+              Eq, Lt, Le, Eqk, Eqi, Lti, Lei, Gti, Gei,
+              Loadnil, Unm, Bnot, Not, Forloop, Forprep }
 
 #[derive(Clone,Copy)]
 struct Instruction(u32);
@@ -121,6 +122,12 @@ impl Instruction {
             63 => Ok(Opcode::Lei),
             64 => Ok(Opcode::Gti),
             65 => Ok(Opcode::Gei),
+            8 => Ok(Opcode::Loadnil),
+            49 => Ok(Opcode::Unm),
+            50 => Ok(Opcode::Bnot),
+            51 => Ok(Opcode::Not),
+            73 => Ok(Opcode::Forloop),
+            74 => Ok(Opcode::Forprep),
             56 => Ok(Opcode::Jmp),
             66 => Ok(Opcode::Test),
             67 => Ok(Opcode::Testset),
@@ -163,6 +170,12 @@ impl Instruction {
             63 => Ok(Opcode::Lei),
             64 => Ok(Opcode::Gti),
             65 => Ok(Opcode::Gei),
+            8 => Ok(Opcode::Loadnil),
+            49 => Ok(Opcode::Unm),
+            50 => Ok(Opcode::Bnot),
+            51 => Ok(Opcode::Not),
+            73 => Ok(Opcode::Forloop),
+            74 => Ok(Opcode::Forprep),
             56 => Ok(Opcode::Jmp),
             66 => Ok(Opcode::Test),
             67 => Ok(Opcode::Testset),
@@ -381,6 +394,108 @@ spec fn arithmetic_value(w:u32, regs:Seq<Value>, constants:Seq<Value>) -> Value 
     })
 }
 
+// Iterated writes to the inclusive LOADNIL range.
+spec fn cleared(regs:Seq<Value>, base:int, n:nat) -> Seq<Value>
+    decreases n
+{
+    if n == 0 { regs }
+    else { cleared(regs,base,(n-1) as nat).update(base+n-1,Nil) }
+}
+
+proof fn cleared_cell(regs:Seq<Value>, base:int, n:nat, i:int)
+    requires 0 <= base, base+n <= regs.len(), 0 <= i < regs.len(),
+    ensures
+        cleared(regs,base,n).len() == regs.len(),
+        cleared(regs,base,n)[i] == if base <= i < base+n { Nil } else { regs[i] },
+    decreases n,
+{
+    if n > 0 {
+        cleared_cell(regs,base,(n-1) as nat,i);
+    }
+}
+
+fn clear(r:&mut Frame, a:usize, b:usize) -> (result:Result<()>)
+    requires a+b < old(r).regs.len(),
+    ensures
+        result.is_ok(), final(r).code@ == old(r).code@,
+        final(r).constants@ == old(r).constants@, final(r).pc == old(r).pc,
+        final(r).regs@ == cleared(old(r).regs@,a as int,(b+1) as nat),
+{
+    let mut n=0usize;
+    while n <= b
+        invariant
+            n <= b + 1, a+b < r.regs.len(),
+            r.code@ == old(r).code@, r.pc == old(r).pc,
+            r.constants@ == old(r).constants@, r.regs.len() == old(r).regs.len(),
+            r.regs@ == cleared(old(r).regs@,a as int,n as nat),
+        decreases b+1-n,
+    {
+        r.write(a+n,Nil)?;
+        n += 1;
+    }
+    Ok(())
+}
+
+spec fn countdown(x:i64, limit:i64, d:i64) -> Option<u64> {
+    if (d > 0 && x > limit) || (d < 0 && x < limit) { None }
+    else { Some((x.abs_diff(limit) as int / d.abs_diff(0) as int) as u64) }
+}
+
+    fn integer_remaining(start: i64, end: i64, delta: i64) -> (result: Option<u64>)
+        requires delta != 0,
+        ensures result == countdown(start,end,delta),
+    {
+        // START RUST
+        if (delta > 0 && start > end) || (delta < 0 && start < end) {
+            return None;
+        }
+        Some(start.abs_diff(end) / delta.abs_diff(0))
+        // END RUST
+    }
+
+    fn integer_next(count: u64, x: i64, delta: i64) -> (result: Option<(u64, i64)>)
+        ensures result == if count == 0 { None } else {
+            Some(((count-1) as u64,x.wrapping_add(delta)))
+        },
+    {
+        // START RUST
+        if count == 0 {
+            return None;
+        }
+        Some((count - 1, x.wrapping_add(delta)))
+        // END RUST
+    }
+
+// The residual counter in a register is a bit pattern, even when the
+// register viewed as an i64 is negative.
+proof fn counter_roundtrip(count:u64)
+    ensures (count as i64) as u64 == count,
+{
+    assert((count as i64) as u64 == count) by(bit_vector);
+}
+
+spec fn prepared(regs:Seq<Value>, a:int) -> Option<u64> {
+    countdown(regs[a]->Int_0,regs[a+1]->Int_0,regs[a+2]->Int_0)
+}
+
+spec fn prepare_regs(regs:Seq<Value>, a:int) -> Seq<Value> {
+    match prepared(regs,a) {
+        None => regs,
+        Some(n) => regs.update(a,Value::Int(n as i64))
+                       .update(a+1,regs[a+2]).update(a+2,regs[a]),
+    }
+}
+
+spec fn advance_regs(regs:Seq<Value>, a:int) -> Seq<Value> {
+    let n=regs[a]->Int_0 as u64;
+    if n==0 { regs }
+    else {
+        let x=regs[a+2]->Int_0;
+        regs.update(a,Value::Int(((n-1) as u64) as i64))
+            .update(a+2,Value::Int(x.wrapping_add(regs[a+1]->Int_0)))
+    }
+}
+
 spec fn valid(w:u32, regs:Seq<Value>, constants:Seq<Value>, pc:int, code:Seq<u32>) -> bool {
     let k=constants.len();
     let len = regs.len();
@@ -394,6 +509,18 @@ spec fn valid(w:u32, regs:Seq<Value>, constants:Seq<Value>, pc:int, code:Seq<u32
             4 => 0 <= pc + 1 < code.len() && tag(code[pc+1])==84
                     && delta(code[pc+1])+16777215 < k,
             6 => pc + 2 < code.len(),
+            8 => a_of(w) + b_of(w) < len,
+            49 | 50 => b_of(w) < len && regs[b_of(w)] is Int,
+            51 => b_of(w) < len,
+            73 | 74 => {
+                let a = a_of(w);
+                a+2 < len && regs[a] is Int && regs[a+1] is Int && regs[a+2] is Int
+                && if tag(w)==73 {
+                    regs[a+1]->Int_0 != 0 && 0 <= pc+1-bx_of(w) < code.len()
+                } else {
+                    regs[a+2]->Int_0 != 0 && 0 <= pc+2+bx_of(w) < code.len()
+                }
+            },
             21 | 22 | 23 | 24 | 29 | 30 | 31 | 32 | 33 | 34 | 35 | 36 | 41 | 42 | 43 | 44 | 45 =>
                 0 <= pc+1 < code.len() && 46 <= tag(code[pc+1]) <= 48
                 && b_of(w) < len && regs[b_of(w)] is Int
@@ -423,6 +550,9 @@ spec fn valid(w:u32, regs:Seq<Value>, constants:Seq<Value>, pc:int, code:Seq<u32
 spec fn update(w:u32, regs:Seq<Value>, constants:Seq<Value>, code:Seq<u32>, pc:int) -> Seq<Value> {
     let v = match tag(w) {
         0 | 67 => regs[b_of(w)],
+        49 => Value::Int(0i64.wrapping_sub(regs[b_of(w)]->Int_0)),
+        50 => Value::Int(!regs[b_of(w)]->Int_0),
+        51 => Bool(!live(regs[b_of(w)])),
         21 | 22 | 23 | 24 | 29 | 30 | 31 | 32 | 33 | 34 | 35 | 36 | 41 | 42 | 43 | 44 | 45 => arithmetic_value(w,regs,constants),
         1 => Value::Int((bx_of(w)-65535) as i64),
         3 => constants[bx_of(w)],
@@ -431,6 +561,9 @@ spec fn update(w:u32, regs:Seq<Value>, constants:Seq<Value>, code:Seq<u32>, pc:i
     };
     match tag(w) {
         56 | 57 | 58 | 59 | 60 | 61 | 62 | 63 | 64 | 65 | 66 | 77 | 82 => regs,
+        8 => cleared(regs,a_of(w),(b_of(w)+1) as nat),
+        73 => advance_regs(regs,a_of(w)),
+        74 => prepare_regs(regs,a_of(w)),
         67 if !taken(w,regs) => regs,
         _ => regs.update(a_of(w),v),
     }
@@ -445,6 +578,8 @@ spec fn next_pc(w:u32, pc:int, regs:Seq<Value>, constants:Seq<Value>, code:Seq<u
                 pc+2+delta(code[pc+1])
             } else { pc+2 },
         66 | 67 => if taken(w,regs) { pc+2+delta(code[pc+1]) } else { pc+2 },
+        73 if regs[a_of(w)]->Int_0 as u64 != 0 => pc+1-bx_of(w),
+        74 if prepared(regs,a_of(w)).is_none() => pc+2+bx_of(w),
         77 if regs[a_of(w)+3] != Nil => pc+1-bx_of(w),
         _ => pc+1,
     }
@@ -469,6 +604,35 @@ fn step(r:&mut Frame) -> (out:Result<()>)
     assert(tag(ins.0) == 6 ==> r.pc + 1 < r.code.len());
     match name {
         Opcode::Jmp => r.jump(ins.sj())?,
+        Opcode::Loadnil => clear(r,a,b)?,
+        Opcode::Not => r.write(a,Bool(!truth(&r.read(b)?)))?,
+        Opcode::Unm | Opcode::Bnot => {
+            let Value::Int(x) = r.read(b)? else { return Err(()); };
+            let y = if name==Opcode::Unm { 0i64.wrapping_sub(x) } else { !x };
+            r.write(a,Value::Int(y))?;
+        }
+        Opcode::Forprep => {
+            let Value::Int(x) = r.read(a)? else { return Err(()); };
+            let Value::Int(bound) = r.read(a+1)? else { return Err(()); };
+            let Value::Int(d) = r.read(a+2)? else { return Err(()); };
+            if let Some(n) = integer_remaining(x,bound,d) {
+                r.write(a,Value::Int(n as i64))?;
+                r.write(a+1,Value::Int(d))?;
+                r.write(a+2,Value::Int(x))?;
+            } else {
+                r.jump(ins.bx() as i64 + 1)?;
+            }
+        }
+        Opcode::Forloop => {
+            let Value::Int(n) = r.read(a)? else { return Err(()); };
+            let Value::Int(d) = r.read(a+1)? else { return Err(()); };
+            let Value::Int(x) = r.read(a+2)? else { return Err(()); };
+            if let Some((remaining,next)) = integer_next(n as u64,x,d) {
+                r.write(a,Value::Int(remaining as i64))?;
+                r.write(a+2,Value::Int(next))?;
+                r.jump(-(ins.bx() as i64))?;
+            }
+        }
         Opcode::Eq | Opcode::Lt | Opcode::Le | Opcode::Eqk | Opcode::Eqi
         | Opcode::Lti | Opcode::Lei | Opcode::Gti | Opcode::Gei => {
             let rhs = match name {
@@ -586,4 +750,178 @@ fn execute(r:&mut Frame, fuel:usize) -> (out:Result<()>)
     }
     Ok(())
 }
+
+// Fixed-result composition. The callee is already resolved and receives
+// exactly its fixed parameters. It shares no mutable state with the caller.
+    fn result_end(top: &mut Option<usize>, start: usize, count: usize) -> (out: Option<usize>)
+        ensures
+            count == 0 ==> out == *old(top) && final(top).is_none(),
+            count != 0 ==> *final(top) == *old(top) && match out {
+                Some(end) => end == start + count - 1,
+                None => start + count - 1 > usize::MAX,
+            },
+    {
+        // START RUST
+        if count == 0 {
+            top.take()
+        } else {
+            start.checked_add(count - 1)
+        }
+        // END RUST
+    }
+
+    fn split_range(end: usize, registers: usize) -> (out: (usize, usize))
+        ensures
+            out.0 <= registers, out.0 + out.1 == end,
+            end <= registers ==> out.1 == 0,
+            end > registers ==> out.0 == registers,
+    {
+        // START RUST
+        (end.min(registers), end.saturating_sub(registers))
+        // END RUST
+    }
+
+spec fn fixed_return(w:u32,n:int) -> bool {
+    match tag(w) {
+        70 => b_of(w)>0 && a_of(w)+b_of(w)-1 <= n,
+        71 => true,
+        72 => a_of(w)<n,
+        _ => false,
+    }
 }
+
+spec fn result_at(regs:Seq<Value>, w:u32, i:int) -> Value {
+    if (tag(w)==70 && i < b_of(w)-1) || (tag(w)==72 && i==0) {
+        regs[a_of(w)+i]
+    } else { Nil }
+}
+
+spec fn placed(caller:Seq<Value>, call:u32, body:Seq<Value>, ret:u32, i:int) -> Value {
+    let a=a_of(call);
+    if a<=i<a+c_of(call)-1 { result_at(body,ret,i-a) }
+    else if i>=a+b_of(call) { Nil }
+    else { caller[i] }
+}
+
+fn return_to(caller:&mut Frame, call:Instruction, body:&Frame, ret:Instruction)
+    -> (out:Result<()>)
+    requires
+        tag(call.0)==68, b_of(call.0)>0, c_of(call.0)>0,
+        a_of(call.0)+b_of(call.0)<=old(caller).regs.len(),
+        a_of(call.0)+c_of(call.0)-1<=old(caller).regs.len(),
+        fixed_return(ret.0,body.regs.len() as int),
+    ensures
+        out.is_ok(),
+        final(caller).pc==old(caller).pc,
+        final(caller).constants@==old(caller).constants@,
+        final(caller).code@==old(caller).code@,
+        final(caller).regs.len()==old(caller).regs.len(),
+        forall |i:int| 0<=i<old(caller).regs.len() ==>
+            #[trigger] final(caller).regs@[i] ==
+            placed(old(caller).regs@,call.0,body.regs@,ret.0,i),
+{
+    let a=call.a();
+    let mut top=None;
+    let Some(end)=result_end(&mut top,a+1,call.b()) else { return Err(()); };
+    let (fixed,spill)=split_range(end,caller.regs.len());
+    let limit=a+(call.c()-1);
+    let mut i=0usize;
+    while i<caller.regs.len()
+        invariant
+            fixed_return(ret.0,body.regs.len() as int),
+            a==a_of(call.0),fixed==a+b_of(call.0),limit==a+c_of(call.0)-1,
+            caller.pc==old(caller).pc,
+            caller.constants@==old(caller).constants@,
+            caller.code@==old(caller).code@,
+            caller.regs.len()==old(caller).regs.len(),
+            i<=caller.regs.len(),
+            forall |j:int| 0<=j<i ==> #[trigger] caller.regs@[j] ==
+                placed(old(caller).regs@,call.0,body.regs@,ret.0,j),
+            forall |j:int| i<=j<caller.regs.len() ==>
+                #[trigger] caller.regs@[j] == old(caller).regs@[j],
+        decreases caller.regs.len()-i,
+    {
+        if i>=a && i<limit {
+            let offset=i-a;
+            let v=match ret.0 & 127 {
+                70 if offset+1 < ret.b() => body.read(ret.a()+offset)?,
+                72 if offset==0 => body.read(ret.a())?,
+                _ => Nil,
+            };
+            caller.write(i,v)?;
+        } else if i>=fixed {
+            caller.write(i,Nil)?;
+        }
+        i+=1;
+    }
+    Ok(())
+}
+
+spec fn arguments(caller:Seq<Value>, call:u32, size:nat) -> Seq<Value> {
+    Seq::new(size, |i:int|
+        if i < b_of(call)-1 { caller[a_of(call)+1+i] } else { Nil })
+}
+
+spec fn after_body(caller:Seq<Value>, call:u32, body:&Frame, fuel:nat) -> Option<(Seq<Value>,int)> {
+    trace(body.code@,body.constants@,arguments(caller,call,body.regs@.len()),0,fuel)
+}
+
+fn invoke_fixed(caller:&mut Frame, body:&mut Frame, fuel:usize) -> (out:Result<()>)
+    requires
+        old(caller).pc < old(caller).code.len(),
+        ({
+            let call=old(caller).code@[old(caller).pc as int];
+            let input=old(caller).regs@;
+            let run=after_body(input,call,old(body),fuel as nat);
+            tag(call)==68 && b_of(call)>0 && c_of(call)>0
+            && a_of(call)+b_of(call)<=input.len()
+            && a_of(call)+c_of(call)-1<=input.len()
+            && b_of(call)-1<=old(body).regs.len() && old(body).pc==0
+            && run.is_some() && 0<=run.unwrap().1<old(body).code.len()
+            && fixed_return(old(body).code@[run.unwrap().1],run.unwrap().0.len() as int)
+        }),
+    ensures
+        out.is_ok(),
+        final(caller).pc==old(caller).pc+1,
+        final(caller).code@==old(caller).code@,
+        final(caller).constants@==old(caller).constants@,
+        final(caller).regs.len()==old(caller).regs.len(),
+        ({
+            let call=old(caller).code@[old(caller).pc as int];
+            let input=old(caller).regs@;
+            let run=after_body(input,call,old(body),fuel as nat).unwrap();
+            let ret=old(body).code@[run.1];
+            forall |i:int| 0<=i<input.len() ==> #[trigger] final(caller).regs@[i]
+                == placed(input,call,run.0,ret,i)
+        }),
+{
+    let call=caller.fetch()?;
+    let a=call.a();
+    let count=call.b()-1;
+    let mut i=0usize;
+    while i<body.regs.len()
+        invariant
+            a==a_of(call.0), count+1==b_of(call.0),
+            a+count+1<=caller.regs.len(),
+            i<=body.regs.len(),
+            body.pc==old(body).pc,
+            body.code@==old(body).code@,
+            body.constants@==old(body).constants@,
+            body.regs.len()==old(body).regs.len(),
+            forall |j:int| 0<=j<i ==> #[trigger] body.regs@[j]
+                == arguments(caller.regs@,call.0,body.regs@.len())[j],
+        decreases body.regs.len()-i,
+    {
+        let v=if i<count { caller.read(a+1+i)? } else { Nil };
+        body.write(i,v)?;
+        i+=1;
+    }
+    assert(body.regs@ =~= arguments(caller.regs@,call.0,body.regs@.len()));
+    execute(body,fuel)?;
+    let ret=body.fetch()?;
+    return_to(caller,call,body,ret)
+}
+}
+
+#[path = "fragments/bindings.rs"]
+mod bindings;

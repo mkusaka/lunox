@@ -15,14 +15,16 @@ the reference script. Run these commands from the repository root.
 
 ```sh
 bash scripts/reference.sh
-ohm rustc --locked --lib --features c-host --crate-type staticlib -- -C link-dead-code=yes -C symbol-mangling-version=v0
+ohm rustc --locked --profile c-host --lib --features c-host --crate-type staticlib -- -C link-dead-code=yes -C symbol-mangling-version=v0
+export LUNOX_ARCHIVE=target/c-host/liblunox.a
 bash scripts/build-host.sh
 cc -Itarget/reference/lua-5.5.1/src c-host/extra.c -Ltarget/c-host -llua -o target/example-host
 LD_LIBRARY_PATH=target/c-host target/example-host
 ```
 
-For an optimized build, add `--release` before `--lib` and set
-`LUNOX_ARCHIVE=target/release/liblunox.a` when invoking the build script.
+Use the optimized `c-host` profile for embedding. ThinLTO in the regular
+release profile removes the entry before the C linker can reference it.
+For a debug build omit `--profile c-host` and unset `LUNOX_ARCHIVE`.
 The script finds the unique v0 entry symbol in the same build, links the
 Rust archive privately and exports only the C facade. The link flags
 retain the entry without an unsafe Rust export attribute. The Lua
@@ -54,7 +56,9 @@ archive and Lunox with matching assertions and output.
   callback upvalues, error objects, binary chunks, reader and writer
   callbacks, debug events, close methods, buffers and allocator lifetimes.
 * [extra.c](../c-host/extra.c) checks library entry points, userdata and
-  auxiliary APIs.
+  auxiliary APIs. Native function pointers can cross independent states.
+  Calling one directly preserves the result count and topmost results.
+  Temporary slots below the results may differ.
 * [threads.c](../c-host/threads.c) transfers values across stacks, yields
   from Lua and C, resumes nested calls and checks protected errors.
 
@@ -77,9 +81,11 @@ of child processes. UBSan instruments the C facade and consumers.
 * The custom Lua allocator covers C storage. Rust uses its own allocator
   and hash seed. The client owns userdata payloads and external strings.
   Handles and copied bytes cross the channel. Returned strings retain
-  stable storage until close. Distinct strings, dumps, userdata and thread
-  handles can grow client memory even after Lua collection. External
-  string release can be delayed until close.
+  stable storage while live. After sweep the next response frees discarded
+  userdata and external strings without remaining VM references. Finalizers
+  may resurrect objects. Deleted table keys may keep bytes alive until
+  compaction. Ordinary string copies, dumps and thread handles can remain
+  until close. The C allocator does not bound total process memory.
 * Respect stack preconditions and the one-million-slot ceiling. Unprotected
   errors invoke the panic function and abort if it returns. Transport or
   host allocation failure can abort the process. Protected calls handle

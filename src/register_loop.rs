@@ -292,6 +292,9 @@ pub(super) fn accelerate(vm: &mut Lua, r: &Frame, a: usize, len: usize) -> Resul
                     slot.replace(Int(value.wrapping_add(n.wrapping_mul(*delta))));
                 }
             }
+            Plan::Store(id, Update::Index(0)) if step == 1 => {
+                vm.tables[*id].store_identity_run(x, n as usize)?;
+            }
             Plan::Store(id, source) => {
                 for offset in 0..n {
                     let index = x.wrapping_add(offset.wrapping_mul(step));

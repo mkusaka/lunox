@@ -51,7 +51,8 @@ jobs:
         run: bash scripts/reference.sh
       - if: ${{ !cancelled() }}
         run: |
-          cargo rustc --locked --lib --features c-host --crate-type staticlib -- -C link-dead-code=yes -C symbol-mangling-version=v0
+          export LUNOX_ARCHIVE=target/c-host/liblunox.a
+          cargo rustc --locked --profile c-host --lib --features c-host --crate-type staticlib -- -C link-dead-code=yes -C symbol-mangling-version=v0
           bash scripts/c-host.sh
           LUNOX_UBSAN=1 bash scripts/c-host.sh
       - if: ${{ !cancelled() }}

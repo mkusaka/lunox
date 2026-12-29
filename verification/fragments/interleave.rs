@@ -1,0 +1,150 @@
+//! A common store for both verified interpreters. The prefix of the
+//! cell vector is the register window. Upvalues may name any cell.
+use crate::{Frame, Value};
+use crate::bindings as bind;
+use super::{Action, Entry, Layout, State};
+use vstd::prelude::*;
+
+verus! {
+spec fn coherent(l:&Layout, r:&Frame, s:&State) -> bool {
+    &&& l.constants@ == r.constants@
+    &&& l.regs.len() <= s.cells.len()
+    &&& r.regs@ == s.cells@.take(l.regs.len() as int)
+    &&& forall |i:int| 0 <= i < l.regs.len() ==> #[trigger] l.regs@[i] == i
+}
+
+spec fn valid(l:&Layout, cells:Seq<Value>, pc:int, code:Seq<u32>) -> bool {
+    let w = code[pc];
+    &&& 0 <= pc < code.len()
+    &&& l.regs.len() <= cells.len()
+    &&& if bind::supported(w) {
+        bind::valid(l,cells,bind::decode_spec(w))
+    } else {
+        crate::valid(w,cells.take(l.regs.len() as int),l.constants@,pc,code)
+    }
+}
+
+type Snapshot = (Seq<Value>,Seq<Entry>,int);
+
+spec fn transition(l:&Layout, cells:Seq<Value>, log:Seq<Entry>, pc:int, code:Seq<u32>) -> Snapshot {
+    let w = code[pc];
+    if bind::supported(w) {
+        let a = bind::decode_spec(w);
+        (bind::writes(l,cells,log,a),bind::stores(l,cells,log,a),pc+1)
+    } else {
+        let n = l.regs.len() as int;
+        let regs = cells.take(n);
+        (crate::update(w,regs,l.constants@,code,pc) + cells.skip(n),
+         log, crate::next_pc(w,pc,regs,l.constants@,code))
+    }
+}
+
+proof fn binding_size(l:&Layout, cells:Seq<Value>, log:Seq<Entry>, a:Action)
+    requires bind::valid(l,cells,a),
+    ensures bind::writes(l,cells,log,a).len() == cells.len(),
+{
+    match a {
+        Action::Copy(_,_,_) => {},
+        Action::Load(_,_,_,_) => {},
+        Action::Store(_,_,_) => {},
+    }
+}
+
+proof fn register_size(w:u32, regs:Seq<Value>, k:Seq<Value>, code:Seq<u32>, pc:int)
+    requires crate::valid(w,regs,k,pc,code),
+    ensures crate::update(w,regs,k,code,pc).len() == regs.len(),
+{
+    if crate::tag(w) == 8 {
+        crate::cleared_cell(regs,crate::a_of(w),(crate::b_of(w)+1) as nat,0);
+    }
+}
+
+fn mirror(dst:&mut Vec<Value>, src:&Vec<Value>, n:usize)
+    requires n <= old(dst).len(), n <= src.len(),
+    ensures
+        final(dst).len() == old(dst).len(),
+        final(dst)@ == src@.take(n as int) + old(dst)@.skip(n as int),
+{
+    let mut i = 0;
+    while i < n
+        invariant
+            i <= n, n <= dst.len(), n <= src.len(), dst.len() == old(dst).len(),
+            forall |j:int| 0 <= j < i ==> #[trigger] dst@[j] == src@[j],
+            forall |j:int| i <= j < dst.len() ==> #[trigger] dst@[j] == old(dst)@[j],
+        decreases n-i,
+    {
+        dst.set(i,src[i]);
+        i += 1;
+    }
+    assert(dst@ =~= src@.take(n as int) + old(dst)@.skip(n as int));
+}
+
+fn step(l:&Layout, r:&mut Frame, s:&mut State) -> (out:crate::Result<()>)
+    requires
+        coherent(l,old(r),old(s)),
+        valid(l,old(s).cells@,old(r).pc as int,old(r).code@),
+    ensures
+        out.is_ok(),
+        coherent(l,final(r),final(s)),
+        final(r).code@ == old(r).code@,
+        transition(l,old(s).cells@,old(s).log@,old(r).pc as int,old(r).code@)
+          == (final(s).cells@,final(s).log@,final(r).pc as int),
+{
+    let word = r.code[r.pc];
+    let tag = word & 127;
+    let n = l.regs.len();
+    if (9 <= tag && tag <= 18) || tag == 20 {
+        proof { binding_size(l,s.cells@,s.log@,bind::decode_spec(word)); }
+        bind::step(l,s,word);
+        r.fetch()?;
+        mirror(&mut r.regs,&s.cells,n);
+    } else {
+        proof { register_size(word,r.regs@,r.constants@,r.code@,r.pc as int); }
+        crate::step(r)?;
+        mirror(&mut s.cells,&r.regs,n);
+        assert(s.cells@ =~= r.regs@ + old(s).cells@.skip(n as int));
+    }
+    assert(r.regs@ =~= s.cells@.take(n as int));
+    Ok(())
+}
+
+spec fn trace(l:&Layout, cells:Seq<Value>, log:Seq<Entry>, pc:int, code:Seq<u32>, fuel:nat)
+    -> Option<Snapshot>
+    decreases fuel,
+{
+    if fuel == 0 {
+        Some((cells,log,pc))
+    } else if !valid(l,cells,pc,code) {
+        None
+    } else {
+        let (next,stores,target) = transition(l,cells,log,pc,code);
+        trace(l,next,stores,target,code,(fuel-1) as nat)
+    }
+}
+
+fn execute(l:&Layout, r:&mut Frame, s:&mut State, fuel:usize) -> (out:crate::Result<()>)
+    requires
+        coherent(l,old(r),old(s)),
+        trace(l,old(s).cells@,old(s).log@,old(r).pc as int,old(r).code@,fuel as nat).is_some(),
+    ensures
+        out.is_ok(),
+        coherent(l,final(r),final(s)),
+        final(r).code@ == old(r).code@,
+        trace(l,old(s).cells@,old(s).log@,old(r).pc as int,old(r).code@,fuel as nat)
+          == Some((final(s).cells@,final(s).log@,final(r).pc as int)),
+{
+    let mut left = fuel;
+    let ghost expected = trace(l,s.cells@,s.log@,r.pc as int,r.code@,fuel as nat);
+    while left != 0
+        invariant
+            coherent(l,r,s), r.code@ == old(r).code@,
+            expected.is_some(),
+            trace(l,s.cells@,s.log@,r.pc as int,r.code@,left as nat) == expected,
+        decreases left,
+    {
+        step(l,r,s)?;
+        left -= 1;
+    }
+    Ok(())
+}
+}

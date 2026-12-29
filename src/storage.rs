@@ -18,6 +18,45 @@ pub(super) struct Table {
     live: usize,
 }
 
+// len and capacity come from the same Vec<Value>. Its allocation fits
+// in isize::MAX bytes, so the one-past key for a dense run fits in i64.
+#[inline]
+fn dense_run(index: i64, count: usize, len: usize, capacity: usize) -> Option<(usize, i64)> {
+    let n = count.min(capacity - len);
+    if n > 0 && growth::array_offset(index) == Some(len) {
+        Some((n, index + n as i64))
+    } else {
+        None
+    }
+}
+
+#[cfg(kani)]
+#[kani::proof]
+fn dense_run_stops_at_capacity_or_count() {
+    let index = kani::any::<i64>();
+    let count = kani::any::<usize>();
+    let len = kani::any::<usize>();
+    let capacity = kani::any::<usize>();
+    kani::assume(len <= capacity && capacity <= isize::MAX as usize / size_of::<Value>());
+    let run = dense_run(index, count, len, capacity);
+    let first = len as i128 + 1;
+    assert_eq!(
+        run.is_some(),
+        i128::from(index) == first && count > 0 && len < capacity
+    );
+    if let Some((n, end)) = run {
+        assert!(n > 0 && n <= count && len + n <= capacity);
+        assert!(n == count || len + n == capacity);
+        assert_eq!(i128::from(end), first + n as i128);
+        let offset = kani::any::<usize>();
+        if offset < n {
+            let key = index + offset as i64;
+            assert!(key < end);
+            assert_eq!(growth::array_offset(key), Some(len + offset));
+        }
+    }
+}
+
 impl Table {
     pub(super) fn new() -> Self {
         Self::default()
@@ -264,6 +303,29 @@ impl Table {
         Ok(())
     }
 
+    // For t[i] = i with unit stride, write directly into spare dense
+    // slots. Use the ordinary insertion at every allocation boundary and
+    // for replacements, sparse entries and nonpositive indices. This keeps
+    // both the capacity seen by the guest and the partial writes on failure.
+    pub(super) fn store_identity_run(&mut self, mut index: i64, mut count: usize) -> Result<()> {
+        while count != 0 {
+            if self.sparse.is_empty()
+                && let Some((n, end)) =
+                    dense_run(index, count, self.array.len(), self.array.capacity())
+            {
+                self.array.extend((index..end).map(Value::Int));
+                self.live += n;
+                index = end;
+                count -= n;
+            } else {
+                self.store_integer(index, index)?;
+                index = index.wrapping_add(1);
+                count -= 1;
+            }
+        }
+        Ok(())
+    }
+
     pub(super) fn insert(&mut self, key: Key, value: Value) {
         if value == Value::Nil {
             self.remove(&key);
@@ -421,6 +483,30 @@ mod tests {
             assert_eq!(t.get(&key), Some(value));
         }
         assert_eq!(t.next(Some(Key::Int(2)))?.unwrap().0.value(), Value::Int(4));
+        Ok(())
+    }
+
+    #[test]
+    fn identity_runs_match_scalar_growth_and_iteration() -> Result<()> {
+        let mut scalar = Table::new();
+        let mut batched = Table::new();
+        for (start, count) in [
+            (1_i64, 1024),
+            (1025, 5),
+            (1035, 1),
+            (1028, 2050),
+            (-3, 12),
+            (i64::MAX - 1, 4),
+        ] {
+            for offset in 0..count {
+                let key = start.wrapping_add(offset as i64);
+                scalar.store_integer(key, key)?;
+            }
+            batched.store_identity_run(start, count)?;
+            assert_eq!(scalar.len(), batched.len());
+            assert_eq!(scalar.storage_bytes(), batched.storage_bytes());
+            assert!(scalar.entries().eq(batched.entries()));
+        }
         Ok(())
     }
 

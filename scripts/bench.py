@@ -81,6 +81,7 @@ def main():
     parser.add_argument("--cpu", action="store_true",
                         help="also report child process CPU time on POSIX systems")
     parser.add_argument("--lunox", type=Path, default=Path("target/release/lunox"))
+    parser.add_argument("--lua", type=Path, default=Path("target/reference/lua-5.5.1/src/lua"))
     args = parser.parse_args()
     if args.cpu:
         try:
@@ -89,7 +90,7 @@ def main():
             parser.error("--cpu requires POSIX resource accounting")
     if args.samples < 3:
         parser.error("need at least three samples")
-    binaries = [Path("target/reference/lua-5.5.1/src/lua"), args.lunox]
+    binaries = [args.lua, args.lunox]
     ratios = []
     suffix = ",reference_cpu_ms,lunox_cpu_ms" if args.cpu else ""
     print("case,reference_ms,lunox_ms,speedup" + suffix)
