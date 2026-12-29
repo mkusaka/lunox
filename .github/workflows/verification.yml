@@ -3,7 +3,7 @@ on:
   workflow_dispatch:
   push:
     branches: [main]
-    paths: ['.github/workflows/verification.yml', 'verification/**', 'fuzz/**', 'src/**', 'tests/**', 'examples/**', 'scripts/**', 'Cargo.*', '.config/nextest.toml']
+    paths: ['.github/workflows/verification.yml', 'verification/**', 'fuzz/**', 'src/**', 'tests/**', 'examples/**', 'scripts/**', 'c-host/**', 'Cargo.*', '.config/nextest.toml']
   schedule:
     - cron: '43 3 * * 1'
 concurrency:

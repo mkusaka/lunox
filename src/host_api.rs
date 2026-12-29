@@ -12,6 +12,17 @@ use std::{
     rc::Rc,
 };
 
+use super::test_memory::LIBRARIES;
+pub(super) struct Peer {
+    catalog: usize,
+    transfer: Values,
+    closing: std::collections::HashMap<usize, Vec<usize>>,
+    pub(super) objects: std::collections::HashMap<usize, (i64, usize, usize)>,
+}
+#[path = "host_control.rs"]
+mod host_control;
+#[path = "host_debug.rs"]
+mod host_debug;
 const MAX: usize = 1_000_000;
 const BYTES: usize = 16 << 20;
 
@@ -75,7 +86,16 @@ impl Lua {
         s.registry = Table(vm.registry);
         // luaL_newstate starts with empty globals. Keep library objects rooted
         // independently until the caller explicitly opens them.
+        vm.enable_os();
+        vm.enable_temp_files();
         let saved = vm.alloc();
+        vm.peer = Some(Box::new(Peer {
+            catalog: saved,
+            transfer: vec![],
+            closing: Default::default(),
+            objects: Default::default(),
+        }));
+        vm.tables[vm.modules[2]] = super::Table::new();
         vm.tables.swap(0, saved);
         vm.roots.value(&Table(saved));
         for k in ["_LOADED", "_PRELOAD", "_IO_output"] {
@@ -83,7 +103,7 @@ impl Lua {
             vm.roots.value(&value);
             vm.set(vm.registry, Key::bytes(k.as_bytes().to_vec()), Nil);
         }
-        vm.host_session(&mut s, Some(saved))?;
+        vm.host_session(&mut s)?;
         let output = vm.close();
         if !output.is_empty() {
             send(101, 0, &output)?
@@ -98,50 +118,250 @@ impl Lua {
         s.values = args;
         s.registry = Table(self.registry);
         s.upvalues = self.callback_slots[&id].clone();
-        send(100, handle, &[])?;
-        self.host_session(&mut s, None)
+        send(100, handle, &(self.threads.current as i64).to_le_bytes())?;
+        self.host_session(&mut s)
     }
-    fn host_session(&mut self, s: &mut ApiStack, mut libraries: Option<usize>) -> Result<Values> {
+    pub(super) fn peer_library(&mut self, name: Value) -> Result<Value> {
+        let Bytes(key) = name else {
+            return Err("library name expected".into());
+        };
+        let catalog = self.peer.as_ref().ok_or("no host")?.catalog;
+        self.open_from_catalog(catalog, &key)
+    }
+    fn host_finish(
+        &mut self,
+        s: &mut ApiStack,
+        results: i64,
+        closing: Vec<usize>,
+    ) -> Result<Values> {
+        let outcome = if results < 0 {
+            self.raise(s.get(-1))
+        } else {
+            let start = s
+                .values
+                .len()
+                .checked_sub(count(results)?)
+                .ok_or("invalid result count")?;
+            if closing.is_empty() {
+                return Ok(s.values.split_off(start));
+            }
+            Ok(s.values[start..].to_vec())
+        };
+        if closing.is_empty() {
+            return outcome;
+        }
+        // Preserve the return list even if a closer calls the collector.
+        let mark = self.roots.mark();
+        self.roots.values(&s.values);
+        let values = closing
+            .into_iter()
+            .map(|slot| (slot as i64, s.get(slot as i64)))
+            .collect();
+        let result = self.finish_api(s, values, outcome);
+        self.roots.restore(mark);
+        // lua_close runs all remaining close methods and discards errors.
+        if result.is_err() && self.debug_state.stack.is_empty() {
+            self.pending_error = None;
+            return Ok(vec![]);
+        }
+        result
+    }
+    pub(super) fn host_continue(
+        &mut self,
+        s: &mut ApiStack,
+        closing: Vec<usize>,
+        handle: i64,
+        dispatch: i64,
+        args: Values,
+    ) -> Result<Values> {
+        if s.values.len().saturating_add(args.len()) > MAX {
+            s.values.push(bytes("stack overflow"));
+            return self.host_finish(s, -1, closing);
+        }
+        s.values.extend(args);
+        send(
+            dispatch,
+            handle,
+            &(self.threads.current as i64).to_le_bytes(),
+        )?;
+        self.host_run(s, closing)
+    }
+    // A yielding call unwinds the original C invocation. A protected error
+    // in a yieldable function also resumes through k, even without a yield.
+    fn host_callk(
+        &mut self,
+        s: &mut ApiStack,
+        closing: &mut Vec<usize>,
+        protected: bool,
+        nargs: i64,
+        results: i64,
+        handle: i64,
+    ) -> Result<(i64, Values)> {
+        if handle <= 0 {
+            return Err("invalid continuation".into());
+        }
+        let handler = s.pop()?;
+        let base = s
+            .values
+            .len()
+            .checked_sub(count(nargs)? + 1)
+            .ok_or("missing function")?;
+        if results != -1 && base + count(results)? > MAX {
+            return Err("stack overflow".into());
+        }
+        let mut args = s.values.split_off(base);
+        let wrapper = if handler == Nil {
+            "pcall"
+        } else {
+            args.insert(1, handler);
+            "xpcall"
+        };
+        let previous = std::mem::take(&mut self.handler_exhausted);
+        let result = self.host_nested_call(Native(wrapper), args);
+        let exhausted = std::mem::replace(&mut self.handler_exhausted, previous);
+        let (paused, mut values) = result?;
+        if paused {
+            let slots = std::mem::replace(s, ApiStack::new(&[], vec![])?);
+            let frame = super::test_api::ApiContinuation::peer_call(
+                slots,
+                std::mem::take(closing),
+                handle,
+                results,
+                protected,
+            );
+            self.threads.api_request = Some((None, Box::new(frame)));
+            self.debug_state.native_yield = true;
+            return Ok((1, values));
+        }
+        if values.is_empty() || values.remove(0) != Bool(true) {
+            s.values.push(at(&values, 0));
+            return Ok((if exhausted { 5 } else { 2 }, vec![]));
+        }
+        if results >= 0 {
+            values.resize(count(results)?, Nil)
+        }
+        s.values.extend(values);
+        Ok((0, vec![]))
+    }
+    fn host_session(&mut self, s: &mut ApiStack) -> Result<Values> {
+        self.host_run(s, vec![])
+    }
+    // A marker belongs to the slot, even when lua_copy replaces its value.
+    fn host_run(&mut self, s: &mut ApiStack, mut closing: Vec<usize>) -> Result<Values> {
+        let mut other = ApiStack::new(&[], vec![])?;
         loop {
-            let (op, a, b, data) = receive().map_err(|e| e.to_string())?;
-            match op.as_str() {
-                "finish" => {
-                    if a < 0 {
-                        return self.raise(s.pop()?);
-                    }
-                    let i = s
+            let (mut op, mut a, mut b, mut data) = receive().map_err(|e| e.to_string())?;
+            let mut id = 0;
+            if op == "context" {
+                id = usize::try_from(a).map_err(|_| "bad thread")?;
+                (op, a, b, data) = receive().map_err(|e| e.to_string())?;
+            }
+            if op == "finish" {
+                if matches!(a, -2 | -3) {
+                    let handle = if a == -3 {
+                        let handle = i64::from_le_bytes(
+                            data.try_into().map_err(|_| "invalid continuation")?,
+                        );
+                        if handle <= 0 {
+                            return Err("invalid continuation".into());
+                        }
+                        Some(handle)
+                    } else {
+                        None
+                    };
+                    let start = s
                         .values
                         .len()
-                        .checked_sub(count(a)?)
-                        .ok_or("invalid result count")?;
-                    return Ok(s.values.split_off(i));
-                }
-                "open" => {
-                    if let Some(saved) = libraries.take() {
-                        let entries = self.tables[saved]
-                            .entries()
-                            .map(|(k, v)| (k.clone(), v.clone()))
-                            .collect::<Vec<_>>();
-                        for (k, v) in entries {
-                            self.set(0, k, v)
-                        }
-                        for (k, v) in [
-                            ("_LOADED", Table(self.modules[2])),
-                            ("_PRELOAD", Table(self.modules[1])),
-                            ("_IO_output", Userdata(self.stdout_id)),
-                        ] {
-                            self.set(self.registry, Key::bytes(k.as_bytes().to_vec()), v)
-                        }
+                        .checked_sub(count(b)?)
+                        .ok_or("invalid yield count")?;
+                    if closing.last().is_some_and(|&slot| slot > start) {
+                        return Err("yield across a closing slot".into());
                     }
+                    let values = s.values.split_off(start);
+                    let values = self.test_yield(values, &s.values)?;
+                    if !self.debug_state.busy {
+                        let slots = std::mem::replace(s, ApiStack::new(&[], vec![])?);
+                        let continuation =
+                            super::test_api::ApiContinuation::peer(slots, closing, handle);
+                        self.threads.api_request = Some((None, Box::new(continuation)));
+                    }
+                    return Ok(values);
                 }
-                _ => (),
+                return self.host_finish(s, a, closing);
             }
             let mark = self.roots.mark();
             self.roots.values(&s.values);
             for cell in &s.upvalues {
                 self.roots.slot(cell)
             }
-            let result = self.host_step(s, &op, a, b, data);
+
+            let current = id == self.threads.current;
+            let mut markers = vec![];
+            let (stack, close) = if current {
+                (&mut *s, &mut closing)
+            } else {
+                other.registry = Table(self.registry);
+                other.values = std::mem::take(self.host_slots(id));
+                self.roots.values(&other.values);
+                if let Some(v) = self.peer.as_mut().unwrap().closing.remove(&id) {
+                    markers = v
+                }
+                (&mut other, &mut markers)
+            };
+            let mut paused = None;
+            let result = match op.as_str() {
+                "pcallk" | "callk"
+                    if current
+                        && self.threads.yield_depth == Some(self.depth)
+                        && !self.debug_state.busy =>
+                {
+                    let handle =
+                        i64::from_le_bytes(data.try_into().map_err(|_| "invalid continuation")?);
+                    let protected = op == "pcallk";
+                    self.host_callk(stack, close, protected, a, b, handle).map(
+                        |(status, values)| {
+                            if status == 1 || (protected && status != 0) {
+                                paused = Some((status, handle, values));
+                                (1, vec![])
+                            } else {
+                                (status, vec![])
+                            }
+                        },
+                    )
+                }
+                "pcallk" | "callk" => self.host_step(stack, "pcall", a, b, data, close),
+                "resume" => self.host_resume(id, &mut stack.values, count(a)?),
+                "reset" => self.host_reset(id, &mut stack.values).map(|v| (v, vec![])),
+                "status" => Ok((self.host_status(id), vec![])),
+                "pushthread" => {
+                    stack.values.push(Thread(id));
+                    Ok((i64::from(id == 0), vec![]))
+                }
+                "traceback" if !current => self
+                    .traceback(&[
+                        Thread(id),
+                        if b == 0 { Nil } else { Value::bytes(data) },
+                        Int(a),
+                    ])
+                    .map(|v| {
+                        stack.values.push(v);
+                        (0, vec![])
+                    }),
+                "dbyield" if !current => {
+                    let r = self.coroutine("coroutine.isyieldable", vec![Thread(id)])?;
+                    Ok((i64::from(truth(&at(&r, 0))), vec![]))
+                }
+                _ => self.host_step(stack, &op, a, b, data, close),
+            };
+            if let Err(e) = &result {
+                stack
+                    .values
+                    .push(self.pending_error.take().unwrap_or_else(|| bytes(e)))
+            }
+            if !current {
+                *self.host_slots(id) = std::mem::take(&mut other.values);
+                self.peer.as_mut().unwrap().closing.insert(id, markers);
+            }
             self.roots.restore(mark);
             let output = self.take_output();
             if !output.is_empty() {
@@ -149,11 +369,21 @@ impl Lua {
             }
             match result {
                 Ok((n, p)) => send(0, n, &p)?,
-                Err(e) => {
-                    s.values
-                        .push(self.pending_error.take().unwrap_or_else(|| bytes(&e)));
-                    send(-1, 0, e.as_bytes())?
+                Err(e) => send(-1, 0, e.as_bytes())?,
+            }
+            if let Some((status, handle, values)) = paused {
+                let (op, code, _, _) = receive().map_err(|e| e.to_string())?;
+                if op != "finish" || code != -4 {
+                    return Err("missing continuation boundary".into());
                 }
+                if status == 1 {
+                    return Ok(values);
+                }
+                send(
+                    if status == 5 { 106 } else { 105 },
+                    handle,
+                    &(id as i64).to_le_bytes(),
+                )?;
             }
         }
     }
@@ -164,15 +394,147 @@ impl Lua {
         a: i64,
         b: i64,
         data: Vec<u8>,
+        closing: &mut Vec<usize>,
     ) -> Result<(i64, Vec<u8>)> {
         let x = s.get(a);
         let mut n = 0;
         let mut payload = vec![];
         match op {
-            "open" => {}
+            "open" => {
+                let [_, preloaded, loaded] = self.modules;
+                for (k, v) in [
+                    ("_LOADED", Table(loaded)),
+                    ("_PRELOAD", Table(preloaded)),
+                    ("_IO_output", Userdata(self.stdout_id)),
+                ] {
+                    self.set(self.registry, Key::bytes(k.as_bytes().to_vec()), v)
+                }
+                for (i, &name) in LIBRARIES.iter().enumerate() {
+                    let key = Key::bytes(name.to_vec());
+                    if a & (1 << i) != 0 {
+                        let mut v = self.get(loaded, Value::bytes(name.to_vec()));
+                        if !truth(&v) {
+                            v = self.peer_library(Value::bytes(name.to_vec()))?;
+                            self.set(loaded, key.clone(), v.clone());
+                        }
+                        self.set(0, key, v)
+                    } else if b & (1 << i) != 0 {
+                        self.set(preloaded, key, Native("C.open"))
+                    }
+                }
+            }
+            "library" => s.values.push(self.peer_library(Value::bytes(data))?),
+            "ud" => {
+                let slots = count(b)?;
+                if slots > 65535 {
+                    return Err("invalid userdata slot count".into());
+                }
+                let size = usize::try_from(a).map_err(|_| "invalid userdata size")?;
+                let handle = integer(&s.pop()?)?;
+                let id = self.guest_table()?;
+                self.peer
+                    .as_mut()
+                    .ok_or("no host")?
+                    .objects
+                    .insert(id, (handle, size, slots));
+                s.values.push(Userdata(id));
+            }
+            "udid" => {
+                if let Userdata(id) = x
+                    && let Some(obj) = self.peer.as_ref().and_then(|p| p.objects.get(&id))
+                {
+                    n = obj.0
+                }
+            }
+            "getuv" => {
+                let r = self.debug_library("debug.getuservalue", &[x, Int(b)])?;
+                n = if r.len() > 1 { kind(&r[0]) } else { -1 };
+                s.values.push(at(&r, 0))
+            }
+            "setuv" => {
+                n = i64::from(
+                    at(
+                        &self.debug_library("debug.setuservalue", &[x, s.pop()?, Int(b)])?,
+                        0,
+                    ) != Nil,
+                )
+            }
+            "numstr" => {
+                if matches!(x, Int(_) | Float(_)) {
+                    payload = render(&x);
+                    n = payload.len() as i64 + 1
+                }
+            }
+            "strnum" => {
+                let len = data.len();
+                if let Some(v) = crate::stdlib::numeric(&Value::bytes(data)) {
+                    s.values.push(v);
+                    n = len as i64 + 1
+                }
+            }
+            "where" => s.values.push(Value::bytes(
+                self.error_location(a as usize).unwrap_or_default(),
+            )),
+            "traceback" => s
+                .values
+                .push(self.traceback(&[if b == 0 { Nil } else { Value::bytes(data) }, Int(a)])?),
+            "newthread" | "tothread" => {
+                let value = if op == "newthread" {
+                    self.api_thread(s, "newthread")?;
+                    s.get(-1)
+                } else {
+                    x
+                };
+                n = if let Thread(id) = value {
+                    self.exported.insert(super::gc::Object::Thread(id));
+                    id as i64
+                } else {
+                    -1
+                }
+            }
+            "xout" => {
+                let i = s
+                    .values
+                    .len()
+                    .checked_sub(count(a)?)
+                    .ok_or("stack underflow")?;
+                self.peer.as_mut().unwrap().transfer = s.values.split_off(i)
+            }
+            "xin" => s.values.append(&mut self.peer.as_mut().unwrap().transfer),
             "top" => n = s.top(),
+            "toclose" | "closeslot" => {
+                let slot = count(if a < 0 { s.top() + 1 + a } else { a })?;
+                if slot == 0 || slot > s.values.len() {
+                    return Err("invalid closing slot".into());
+                }
+                if op == "toclose" {
+                    if closing.last().is_some_and(|&last| last >= slot) {
+                        return Err("invalid closing order".into());
+                    }
+                    let mut registered = vec![];
+                    self.register_close(&mut registered, "(C temporary)", x)?;
+                    if !registered.is_empty() {
+                        closing.push(slot)
+                    }
+                } else {
+                    if closing.last() != Some(&slot) {
+                        return Err("invalid closing slot".into());
+                    }
+                    closing.pop();
+                    self.unwind(vec![x], Ok(()))?;
+                    s.put(a, Nil)?
+                }
+            }
             "resize" => {
                 let size = count(if a < 0 { s.top() + 1 + a } else { a })?;
+                if closing.last().is_some_and(|&last| last > size) {
+                    let start = closing.partition_point(|&slot| slot <= size);
+                    let values = closing
+                        .drain(start..)
+                        .map(|slot| s.get(slot as i64))
+                        .collect();
+                    self.unwind(values, Ok(()))?;
+                }
                 s.values.resize(size, Nil)
             }
             "copy" => s.put(b, x)?,
@@ -290,7 +652,7 @@ impl Lua {
                     "xpcall"
                 };
                 let outer = std::mem::take(&mut self.handler_exhausted);
-                let result = self.call(Native(f), args);
+                let result = self.native(f, args);
                 let exhausted = std::mem::replace(&mut self.handler_exhausted, outer);
                 let mut r = result?.into_iter();
                 if r.next() == Some(Bool(true)) {
@@ -343,6 +705,7 @@ impl Lua {
                 n = match x {
                     Bytes(v) => v.len() as i64,
                     Table(i) => self.len(i),
+                    Userdata(i) => self.test_userdata_len(i).unwrap_or(0) as i64,
                     _ => 0,
                 }
             }
@@ -404,33 +767,12 @@ impl Lua {
                 }
                 s.values.push(v)
             }
-            "gc" if self.finalizing() => n = -1,
-            "gc" => {
-                let what = *[
-                    "stop",
-                    "restart",
-                    "collect",
-                    "count",
-                    "count",
-                    "step",
-                    "isrunning",
-                ]
-                .get(a as usize)
-                .ok_or("unsupported GC option")?;
-                let r = self.call(Native("collectgarbage"), vec![bytes(what), Int(b)])?;
-                n = match at(&r, 0) {
-                    Bool(v) => v as i64,
-                    Float(v) if a == 4 => (v.fract() * 1024.) as i64,
-                    Float(v) => v as i64,
-                    Int(v) => v,
-                    _ => 0,
-                };
-            }
+            "gc" | "gcparam" | "setwarn" => n = self.host_control(op, a, b, data)?,
             "dump" => match self.dump_function(s.get(-1), a != 0) {
                 Ok(Bytes(v)) => payload = (*v).clone(),
                 _ => n = 1,
             },
-            _ => return Err("unknown host operation".into()),
+            _ => return host_debug::step(self, s, op, a, b, data),
         }
         Ok((n, payload))
     }

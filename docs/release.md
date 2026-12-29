@@ -1,7 +1,7 @@
 # Release qualification
 
 The intended initial target is Rust embedding and CLI execution of trusted
-Lua 5.5.1 programs. An explicit subprocess host provides native module calls. The optional [C adapter](c-host.md) supports a tested subset of the ABI. See
+Lua 5.5.1 programs. An explicit subprocess host provides native module calls. The optional [C adapter](c-host.md) checks all public symbols and selected behaviors against Lua 5.5.1. See
 [the source map](porting.md) for the language and library work in M1–M6.
 
 ## Candidate profile

@@ -702,6 +702,10 @@ impl Lua {
                     if let Some(test) = &mut self.test_heap {
                         test.forget(id);
                     }
+                    #[cfg(feature = "c-host")]
+                    if let Some(peer) = &mut self.peer {
+                        peer.objects.remove(&id);
+                    }
                     self.readers.remove(id);
                     self.free_tables.push(id);
                 }

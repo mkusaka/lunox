@@ -7,6 +7,8 @@ pub(super) struct Warnings {
     enabled: bool,
     store: bool,
     handler: Option<Handler>,
+    #[cfg(feature = "c-host")]
+    pub(super) parts: Option<fn(&[u8], bool)>,
 }
 
 impl Lua {
@@ -20,6 +22,20 @@ impl Lua {
     }
 
     pub(super) fn warn_finalizer(&mut self, error: &str) {
+        #[cfg(feature = "c-host")]
+        if let Some(sink) = self.warnings.parts {
+            let detail = match &self.pending_error {
+                Some(Value::Bytes(text)) => text.as_slice(),
+                Some(_) => b"error object is not a string",
+                None => error.as_bytes(),
+            };
+            sink(b"error in ", true);
+            sink(b"__gc", true);
+            sink(b" (", true);
+            sink(detail.split(|&b| b == 0).next().unwrap_or_default(), true);
+            sink(b")", false);
+            return;
+        }
         if self.warnings.store || (self.warnings.enabled && self.warnings.handler.is_some()) {
             let detail = match &self.pending_error {
                 Some(Value::Bytes(text)) => text.as_slice(),
@@ -51,6 +67,24 @@ impl Lua {
     pub(super) fn warn(&mut self, args: &[Value]) -> Result<Values> {
         if args.is_empty() {
             return Err("bad argument #1 to 'warn' (string expected, got no value)".into());
+        }
+        #[cfg(feature = "c-host")]
+        if let Some(sink) = self.warnings.parts {
+            // Validate all arguments before emitting even the first part.
+            for (i, v) in args.iter().enumerate() {
+                if !matches!(v, Value::Bytes(_) | Value::Int(_) | Value::Float(_)) {
+                    return Err(self.bad_argument("warn", i + 1, "string", v));
+                }
+            }
+            for (i, v) in args.iter().enumerate() {
+                let more = i + 1 < args.len();
+                if let Value::Bytes(s) = v {
+                    sink(s.split(|&b| b == 0).next().unwrap_or_default(), more);
+                } else {
+                    sink(&render(v), more);
+                }
+            }
+            return Ok(vec![]);
         }
         let mut message = Vec::new();
         for (i, v) in args.iter().enumerate() {

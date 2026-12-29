@@ -55,6 +55,10 @@ pub(super) struct Threads {
     // Host API slots are separate from the private register frames. xmove
     // and resume transfer only the explicitly exposed suffix.
     test_slots: HashMap<usize, Values>,
+    // Reentrant lua_callk runs until return, error, or its first yield.
+    // At a yield, splice the suspended callee above the C continuation.
+    #[cfg(feature = "c-host")]
+    peer_callee: Stack,
     pub(super) api_request: Option<(Option<Value>, Box<super::test_api::ApiContinuation>)>,
 }
 
@@ -289,6 +293,12 @@ impl Lua {
             .ok_or("missing API continuation")?;
         continuation.trace(|v| self.roots.value(v));
         stack.push(Activation::Api(continuation));
+        #[cfg(feature = "c-host")]
+        if !self.threads.peer_callee.is_empty() {
+            let mut callee = std::mem::take(&mut self.threads.peer_callee);
+            self.activate_stack(&mut callee);
+            stack.append(&mut callee);
+        }
         Ok(match callee {
             Some(f) => Ok(ByteExit::TailCall(f, args)),
             None => Err(Stop::Yield(args)),
@@ -1408,4 +1418,78 @@ fn protected_overflow_restores_the_full_caller_stack() -> Result<()> {
         "#,
     )?;
     Ok(())
+}
+
+#[cfg(feature = "c-host")]
+impl Lua {
+    pub(super) fn host_nested_call(
+        &mut self,
+        target: Value,
+        args: Values,
+    ) -> Result<(bool, Values)> {
+        let mut frames = vec![];
+        let original = self.debug_state.stack.len();
+        let depth = self.threads.yield_depth.replace(self.depth + 1);
+        let result = self.run_protected_stack(&mut frames, ByteExit::TailCall(target, args));
+        self.threads.yield_depth = depth;
+        match result {
+            Ok(Stop::Yield(values)) => {
+                self.threads.peer_callee = frames;
+                Ok((true, values))
+            }
+            Ok(Stop::Return(values)) => Ok((false, values)),
+            Err(e) => {
+                while self.debug_state.stack.len() > original {
+                    self.debug_state.pop()
+                }
+                Err(e)
+            }
+        }
+    }
+    pub(super) fn host_slots(&mut self, id: usize) -> &mut Values {
+        self.threads.test_slots.entry(id).or_default()
+    }
+    pub(super) fn host_status(&self, id: usize) -> i64 {
+        match self.threads.states.get(&id) {
+            Some(State::Suspended(_)) => 1,
+            Some(State::Failed(..)) => 2,
+            _ => 0,
+        }
+    }
+    pub(super) fn host_resume(
+        &mut self,
+        id: usize,
+        slots: &mut Values,
+        nargs: usize,
+    ) -> Result<(i64, Vec<u8>)> {
+        let i = slots.len().checked_sub(nargs).ok_or("stack underflow")?;
+        let args = slots.split_off(i);
+        let main = id == 0 && self.depth == 0;
+        if (main || id != self.threads.current)
+            && matches!(
+                self.threads.states.get(&id),
+                None | Some(State::New(Value::Nil) | State::Dead)
+            )
+            && let Some(body) = slots.pop()
+        {
+            self.threads.states.insert(id, State::New(body));
+        }
+        let (status, values) = match self.resume_target(id, args, main) {
+            Ok(out) => (self.host_status(id), out),
+            Err(err) => (2, vec![err]),
+        };
+        let n = values.len() as i64;
+        slots.extend(values);
+        Ok((status, n.to_le_bytes().to_vec()))
+    }
+    pub(super) fn host_reset(&mut self, id: usize, slots: &mut Values) -> Result<i64> {
+        let err = self.close_thread(id)?;
+        slots.clear();
+        if let Some(e) = err {
+            slots.push(e);
+            Ok(2)
+        } else {
+            Ok(0)
+        }
+    }
 }

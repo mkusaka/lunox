@@ -109,6 +109,8 @@ fn continuation_priorities_and_stack_boundaries() {
 }
 
 pub(super) struct ApiContinuation {
+    #[cfg(feature = "c-host")]
+    peer: Option<i64>,
     slots: ApiStack,
     close: Vec<(i64, Value)>,
     // Preserve the original return values across every implicit closer.
@@ -121,6 +123,41 @@ pub(super) struct ApiContinuation {
 }
 
 impl ApiContinuation {
+    #[cfg(feature = "c-host")]
+    pub(super) fn peer(slots: ApiStack, closing: Vec<usize>, peer: Option<i64>) -> Self {
+        let close = closing
+            .into_iter()
+            .map(|i| (i as i64, slots.get(i as i64)))
+            .collect();
+        Self {
+            slots,
+            close,
+            peer,
+            returning: None,
+            context: None,
+            protected: false,
+            count: -1,
+            suspended: false,
+            direct: true,
+        }
+    }
+
+    #[cfg(feature = "c-host")]
+    pub(super) fn peer_call(
+        slots: ApiStack,
+        closing: Vec<usize>,
+        handle: i64,
+        count: i64,
+        protected: bool,
+    ) -> Self {
+        Self {
+            direct: false,
+            protected,
+            count,
+            ..Self::peer(slots, closing, Some(handle))
+        }
+    }
+
     pub(super) fn trace(&self, mut visit: impl FnMut(&Value)) {
         self.slots.values.iter().for_each(&mut visit);
         for slot in &self.slots.upvalues {
@@ -145,6 +182,28 @@ impl ApiContinuation {
     }
 
     pub(super) fn resume(mut self, lua: &mut Lua, mut values: Values) -> Result<Values> {
+        #[cfg(feature = "c-host")]
+        if let Some(handle) = self.peer {
+            let mut dispatch = 104;
+            if !self.direct {
+                let failed = values.is_empty() || values.remove(0) != Bool(true);
+                if failed {
+                    if !self.protected {
+                        let error = lua.raise(at(&values, 0));
+                        return self.finish(lua, error);
+                    }
+                    dispatch = if std::mem::take(&mut lua.handler_exhausted) {
+                        106
+                    } else {
+                        105
+                    };
+                } else if self.count >= 0 {
+                    values.resize(self.count as usize, Nil)
+                }
+            }
+            let closing = self.close.into_iter().map(|(i, _)| i as usize).collect();
+            return lua.host_continue(&mut self.slots, closing, handle, dispatch, values);
+        }
         if let Some(returning) = self.returning.take() {
             // A closer's own return list is discarded, even after a yield.
             return lua.finish_api(&mut self.slots, self.close, Ok(returning));
@@ -410,7 +469,7 @@ impl Lua {
         self.roots.restore(mark);
         result
     }
-    fn finish_api(
+    pub(super) fn finish_api(
         &mut self,
         s: &mut ApiStack,
         mut close: Vec<(i64, Value)>,
@@ -426,6 +485,8 @@ impl Lua {
             if let Some(method) = self.metamethod(&value, "__close") {
                 let slots = std::mem::replace(s, ApiStack::new(b"", vec![])?);
                 let next = ApiContinuation {
+                    #[cfg(feature = "c-host")]
+                    peer: None,
                     slots,
                     close,
                     returning: Some(result?),
@@ -601,6 +662,8 @@ impl Lua {
                     self.threads.api_request = Some((
                         target,
                         Box::new(ApiContinuation {
+                            #[cfg(feature = "c-host")]
+                            peer: None,
                             slots,
                             close: std::mem::take(close),
                             returning: None,

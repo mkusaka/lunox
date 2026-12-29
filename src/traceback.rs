@@ -2,7 +2,7 @@
 use super::{DebugState, Lua, Position, Result, Value, at, error_source, integer, render};
 
 impl Lua {
-    pub(super) fn traceback(&self, args: &[Value]) -> Result<Value> {
+    pub(in crate::vm) fn traceback(&self, args: &[Value]) -> Result<Value> {
         let (debug, args, default) = match args {
             [Value::Thread(id), tail @ ..] if *id != self.threads.current => {
                 (self.threads.saved_debug(*id), tail, 0)
@@ -32,6 +32,8 @@ impl Lua {
         // head/tail truncation to the combined trace, including heap frames.
         let failed = debug.failed.as_deref().unwrap_or_default();
         let host = usize::from(self.threads.current == 0 && std::ptr::eq(debug, &self.debug_state));
+        #[cfg(feature = "c-host")]
+        let host = if self.peer.is_some() { 0 } else { host };
         let start = if failed.is_empty() {
             0
         } else {
@@ -107,6 +109,17 @@ impl Lua {
             _ => match caller {
                 Value::Function(id) => {
                     let Some(Some(f)) = self.functions.get(*id) else {
+                        #[cfg(feature = "c-host")]
+                        if matches!(
+                            self.callbacks.get(id),
+                            Some(super::super::Callback::Peer(_))
+                        ) && let Some((label, kind)) = name
+                        {
+                            out.extend_from_slice(format!("[C]: in {kind} '").as_bytes());
+                            out.extend_from_slice(label);
+                            out.push(39);
+                            return;
+                        }
                         out.extend_from_slice(b"[C]: in ?");
                         return;
                     };

@@ -1,0 +1,254 @@
+/* The Lua format language is not a printf format. Keep unsupported
+ * conversions literal, and convert numbers with the VM's own rules. */
+static void aux_utf8(luaL_Buffer *buffer, unsigned long code) {
+    char encoded[6];
+    size_t pos = sizeof(encoded);
+    if (code <= 0x7f) {
+        luaL_addchar(buffer, (char)code);
+        return;
+    }
+    if (code > 0x7fffffffUL) {
+        luaL_error(buffer->L, "invalid UTF-8 code point");
+        return;
+    }
+    unsigned mask = 0x3f;
+    do {
+        encoded[--pos] = (char)(0x80 | (code & 0x3f));
+        code >>= 6;
+        mask >>= 1;
+    } while (code > mask);
+    encoded[--pos] = (char)((0xffu ^ (2 * mask + 1)) | code);
+    luaL_addlstring(buffer, encoded + pos, sizeof(encoded) - pos);
+}
+
+const char *lua_pushvfstring(lua_State *L, const char *fmt, va_list args) {
+    luaL_Buffer buffer;
+    luaL_buffinit(L, &buffer);
+    const char *p;
+    while ((p = strchr(fmt, '%')) && p[1]) {
+        luaL_addlstring(&buffer, fmt, (size_t)(p - fmt));
+        switch (p[1]) {
+        case '%': luaL_addchar(&buffer, '%'); break;
+        case 'c': {
+            int ch = va_arg(args, int);
+            luaL_addchar(&buffer, (char)ch);
+            break;
+        }
+        case 's': {
+            const char *s = va_arg(args, const char *);
+            luaL_addstring(&buffer, s ? s : "(null)");
+            break;
+        }
+        case 'd':
+            lua_pushinteger(L, va_arg(args, int));
+            luaL_addvalue(&buffer);
+            break;
+        case 'I':
+            lua_pushinteger(L, va_arg(args, lua_Integer));
+            luaL_addvalue(&buffer);
+            break;
+        case 'f':
+            lua_pushnumber(L, va_arg(args, lua_Number));
+            luaL_addvalue(&buffer);
+            break;
+        case 'U':
+            aux_utf8(&buffer, va_arg(args, unsigned long));
+            break;
+        case 'p': {
+            char addr[64];
+            int n = snprintf(addr, sizeof(addr), "%p", va_arg(args, void *));
+            if (n < 0 || (size_t)n >= sizeof(addr)) {
+                luaL_error(L, "cannot format pointer");
+                return NULL;
+            }
+            luaL_addlstring(&buffer, addr, (size_t)n);
+            break;
+        }
+        default: luaL_addlstring(&buffer, p, 2); break;
+        }
+        fmt = p + 2;
+    }
+    luaL_addstring(&buffer, fmt);
+    luaL_pushresult(&buffer);
+    return lua_tostring(L, -1);
+}
+
+const char *lua_pushfstring(lua_State *L, const char *fmt, ...) {
+    va_list args;
+    va_start(args, fmt);
+    const char *result = lua_pushvfstring(L, fmt, args);
+    va_end(args);
+    return result;
+}
+
+void luaL_where(lua_State *L, int level) {
+    R("where", level, 0);
+}
+
+void luaL_traceback(lua_State *L, lua_State *from, const char *msg, int level) {
+    request(from, "traceback", level, msg != NULL, msg, msg ? strlen(msg) : 0);
+    if (L != from) {
+        size_t length;
+        const char *s = lua_tolstring(from, -1, &length);
+        lua_pop(from, 1);
+        /* The client retains string bytes for the lifetime of the state. */
+        lua_pushlstring(L, s, length);
+    }
+}
+
+int luaL_error(lua_State *L, const char *fmt, ...) {
+    luaL_where(L, 1);
+    va_list args;
+    va_start(args, fmt);
+    lua_pushvfstring(L, fmt, args);
+    va_end(args);
+    lua_concat(L, 2);
+    return lua_error(L);
+}
+
+/* A protected call may have no name at its call site. Look in loaded
+ * modules and their fields, including globals exposed through _G. */
+static const char *aux_global_name(lua_State *L, lua_Debug *frame) {
+    int top = lua_gettop(L);
+    const char *name = NULL;
+    if (lua_getinfo(L, "f", frame) && lua_isfunction(L, -1) &&
+        lua_getfield(L, LUA_REGISTRYINDEX, LUA_LOADED_TABLE) == LUA_TTABLE) {
+        lua_pushnil(L);
+        while (lua_next(L, -2)) {
+            if (lua_type(L, -2) == LUA_TSTRING) {
+                if (lua_rawequal(L, top + 1, -1)) {
+                    name = lua_tostring(L, -2);
+                    break;
+                }
+                if (lua_istable(L, -1)) {
+                    lua_pushnil(L);
+                    while (lua_next(L, -2)) {
+                        if (lua_type(L, -2) == LUA_TSTRING && lua_rawequal(L, top + 1, -1)) {
+                            const char *module = lua_tostring(L, -4);
+                            const char *field = lua_tostring(L, -2);
+                            name = !strcmp(module, LUA_GNAME) ? field
+                                 : lua_pushfstring(L, "%s.%s", module, field);
+                            break;
+                        }
+                        lua_pop(L, 1);
+                    }
+                    if (name) break;
+                }
+            }
+            lua_pop(L, 1);
+        }
+    }
+    lua_settop(L, top);
+    return name ? name : "?";
+}
+
+int luaL_argerror(lua_State *L, int arg, const char *reason) {
+    lua_Debug frame;
+    if (!lua_getstack(L, 0, &frame) || !lua_getinfo(L, "nt", &frame))
+        return luaL_error(L, "bad argument #%d (%s)", arg, reason);
+    const char *name = frame.name ? frame.name : aux_global_name(L, &frame);
+    if (arg <= frame.extraargs)
+        return luaL_error(L, "bad extra argument #%d to '%s' (%s)", arg, name, reason);
+    arg -= frame.extraargs;
+    if (frame.namewhat && !strcmp(frame.namewhat, "method") && --arg == 0)
+        return luaL_error(L, "calling '%s' on bad self (%s)", name, reason);
+    return luaL_error(L, "bad argument #%d to '%s' (%s)", arg, name, reason);
+}
+
+int luaL_typeerror(lua_State *L, int arg, const char *expected) {
+    int type = lua_type(L, arg);
+    const char *actual = type == LUA_TLIGHTUSERDATA ? "light userdata" : lua_typename(L, type);
+    if (type != LUA_TNONE && luaL_getmetafield(L, arg, "__name") == LUA_TSTRING)
+        actual = lua_tostring(L, -1);
+    return luaL_argerror(L, arg, lua_pushfstring(L, "%s expected, got %s", expected, actual));
+}
+
+int luaL_fileresult(lua_State *L, int ok, const char *name) {
+    int error = errno;
+    if (ok) {
+        lua_pushboolean(L, 1);
+        return 1;
+    }
+    luaL_pushfail(L);
+    const char *msg = error ? strerror(error) : "(no extra info)";
+    if (name) lua_pushfstring(L, "%s: %s", name, msg);
+    else lua_pushstring(L, msg);
+    lua_pushinteger(L, error);
+    return 3;
+}
+
+int luaL_execresult(lua_State *L, int status) {
+    if (status && errno) return luaL_fileresult(L, 0, NULL);
+    int signaled = WIFSIGNALED(status);
+    int code = signaled ? WTERMSIG(status) : WIFEXITED(status) ? WEXITSTATUS(status) : status;
+    if (!signaled && !code) lua_pushboolean(L, 1);
+    else luaL_pushfail(L);
+    lua_pushstring(L, signaled ? "signal" : "exit");
+    lua_pushinteger(L, code);
+    return 3;
+}
+
+typedef struct {
+    FILE *file;
+    size_t prefix;
+    int error;
+    char bytes[BUFSIZ];
+} AuxFile;
+
+static const char *aux_read(lua_State *L, void *ud, size_t *size) {
+    (void)L;
+    AuxFile *input = ud;
+    if (input->prefix) {
+        *size = input->prefix;
+        input->prefix = 0;
+    } else {
+        if (feof(input->file) || ferror(input->file)) return NULL;
+        *size = fread(input->bytes, 1, sizeof(input->bytes), input->file);
+        if (ferror(input->file)) input->error = errno;
+    }
+    return input->bytes;
+}
+
+static int aux_file_error(lua_State *L, const char *action, const char *name, int error) {
+    if (error) lua_pushfstring(L, "cannot %s %s: %s", action, name, strerror(error));
+    else lua_pushfstring(L, "cannot %s %s", action, name);
+    lua_remove(L, -2);
+    return LUA_ERRFILE;
+}
+
+int luaL_loadfilex(lua_State *L, const char *filename, const char *mode) {
+    const char *chunk = filename ? lua_pushfstring(L, "@%s", filename)
+                                 : lua_pushliteral(L, "=stdin");
+    AuxFile input = {.file = filename ? fopen(filename, "rb") : stdin};
+    if (!input.file) return aux_file_error(L, "open", filename, errno);
+    int first = getc(input.file);
+    if (first == 0xef && getc(input.file) == 0xbb && getc(input.file) == 0xbf)
+        first = getc(input.file);
+    if (first == '#') {
+        while (first != EOF && first != '\n') first = getc(input.file);
+        if (first != EOF) first = getc(input.file);
+        if (first != LUA_SIGNATURE[0]) input.bytes[input.prefix++] = '\n';
+    }
+    if (first != EOF) input.bytes[input.prefix++] = (char)first;
+    if (ferror(input.file)) input.error = errno;
+    int status = lua_load(L, aux_read, &input, chunk, mode);
+    int failed = ferror(input.file);
+    if (filename) fclose(input.file);
+    if (failed) {
+        lua_pop(L, 1);
+        return aux_file_error(L, "read", chunk + 1, input.error);
+    }
+    lua_remove(L, -2);
+    return status;
+}
+
+unsigned lua_numbertocstring(lua_State *L, int i, char *buffer) {
+    if (!R("numstr", i, 0) || L->length >= LUA_N2SBUFFSZ) return 0;
+    memcpy(buffer, L->data, L->length);
+    buffer[L->length] = '\0';
+    return (unsigned)L->length + 1;
+}
+
+size_t lua_stringtonumber(lua_State *L, const char *s) {
+    return (size_t)request(L, "strnum", 0, 0, s, strlen(s));
+}

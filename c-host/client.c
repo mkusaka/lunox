@@ -19,25 +19,99 @@
 #endif
 _Static_assert(sizeof(lua_Number)==8 && sizeof(lua_Integer)==8,"64-bit Lua required");
 
+const char lua_ident[] = "$LuaVersion: " LUA_COPYRIGHT " $$LuaAuthors: " LUA_AUTHORS " $";
+
 typedef struct Buffer {
     struct Buffer *next;
     size_t len;
     char bytes[];
 } Buffer;
 
+typedef struct { void *data; size_t size; } HostObject;
+
+typedef struct Continuation {
+    struct Continuation *next;
+    int64_t handle, tid;
+    lua_KContext ctx;
+    lua_KFunction resume;
+} Continuation;
+
 struct lua_State {
+    lua_State *main;
+    lua_State *next_thread;
+    int64_t tid;
+    lua_Alloc alloc;
+    void *alloc_ud;
+    unsigned seed;
+    struct External **external;
     int fd;
     pid_t child;
     lua_CFunction panic;
+    lua_Hook hook;
+    int hook_mask;
+    int hook_count;
+    lua_WarnFunction warn_fn;
+    void *warn_ud;
+    int warn_forward, warn_enabled, warn_cont;
     lua_CFunction *callbacks;
     void **pointers;
     size_t npointers;
     size_t count;
+    int reading;
+    int64_t yield_count, resume_count;
+    int64_t continuation, next_handle;
+    Continuation *pending;
     jmp_buf *handler;
-    Buffer *strings[256];
+    Buffer **strings;
+    Buffer *scratch;
+    HostObject *objects;
+    size_t nobjects;
     size_t length;
     const char *data;
 };
+
+/* lua_getextraspace is a macro in the public Lua header. Each thread
+ * has its own prefix, initialized from the main thread on creation. */
+typedef struct {
+    unsigned char extra[LUA_EXTRASPACE];
+    lua_State state;
+} ThreadBox;
+_Static_assert(offsetof(ThreadBox,state)==LUA_EXTRASPACE,"Lua extraspace alignment");
+
+typedef struct {
+    ThreadBox thread;
+    Buffer *strings[256];
+    struct External *external[256];
+} StateBox;
+
+static lua_State *owner(lua_State *L) { return L->main; }
+
+static void init_default_warning(lua_State *L);
+#include "alloc.inc"
+
+/* Worker handles are stable until the state is closed. Child handles
+ * borrow the socket, allocator and all cross-thread object identities. */
+static lua_State *thread_state(lua_State *L, int64_t tid) {
+    lua_State *main = owner(L);
+    if (!tid) return main;
+    if (tid < 0) return NULL;
+    for (lua_State *t=main->next_thread; t; t=t->next_thread)
+        if (t->tid == tid) return t;
+    ThreadBox *box = client_resize(L,NULL,LUA_TTHREAD,sizeof(*box));
+    if (!box) client_oom(L);
+    memset(box,0,sizeof(*box));
+    memcpy(box->extra,lua_getextraspace(main),LUA_EXTRASPACE);
+    lua_State *t = &box->state;
+    t->main = main;
+    t->fd = main->fd;
+    t->tid = tid;
+    t->hook = L->hook;
+    t->hook_mask = L->hook_mask;
+    t->hook_count = L->hook_count;
+    t->next_thread = main->next_thread;
+    main->next_thread = t;
+    return t;
+}
 
 static int transfer(int fd, void *buf, size_t len, int writing) {
     unsigned char *p = buf;
@@ -51,39 +125,114 @@ static int transfer(int fd, void *buf, size_t len, int writing) {
     return 1;
 }
 
+static int64_t save_k(lua_State *L,lua_KFunction k,lua_KContext ctx) {
+    lua_State *main=owner(L);
+    if(main->next_handle==INT64_MAX) abort();
+    Continuation *entry=client_resize(main,NULL,0,sizeof(*entry));
+    if(!entry) client_oom(L);
+    *entry=(Continuation){main->pending,++main->next_handle,L->tid,ctx,k};
+    main->pending=entry;
+    return entry->handle;
+}
+
+static Continuation take_k(lua_State *L,int64_t handle) {
+    lua_State *main=owner(L);
+    Continuation **link=&main->pending;
+    while(*link && (*link)->handle!=handle) link=&(*link)->next;
+    if(!*link) abort();
+    Continuation *entry=*link, value=*entry;
+    *link=value.next;
+    client_resize(main,entry,sizeof(*entry),0);
+    return value;
+}
+
+/* Drop frames unwound by an error or a reset. Older frames can still be
+ * live when a nested callback raises inside a protected call. */
+static void cancel_continuations(lua_State *L, int64_t after) {
+    Continuation **link=&owner(L)->pending;
+    while (*link && (*link)->handle>after) {
+        Continuation *entry=*link;
+        if (entry->tid==L->tid) {
+            *link=entry->next;
+            client_resize(L,entry,sizeof(*entry),0);
+        } else {
+            link=&entry->next;
+        }
+    }
+    if (!after || L->continuation>after) {
+        L->continuation=0;
+        L->yield_count=0;
+    }
+}
+
 static void release(lua_State *L) {
     close(L->fd);
     while (waitpid(L->child,NULL,0) < 0 && errno == EINTR) {}
+    release_external(L);
     for (size_t i=0;i<256;i++) {
         while (L->strings[i]) {
             Buffer *next = L->strings[i]->next;
-            free(L->strings[i]);
+            client_resize(L,L->strings[i],sizeof(Buffer)+L->strings[i]->len+1,0);
             L->strings[i] = next;
         }
     }
-    free(L->callbacks);
-    free(L->pointers);
-    free(L);
+    while (L->scratch) {
+        Buffer *next=L->scratch->next;
+        client_resize(L,L->scratch,sizeof(Buffer)+L->scratch->len,0);
+        L->scratch=next;
+    }
+    client_resize(L,L->callbacks,L->count*sizeof(*L->callbacks),0);
+    client_resize(L,L->pointers,L->npointers*sizeof(*L->pointers),0);
+    for(size_t i=0;i<L->nobjects;i++)
+        client_resize(L,L->objects[i].data,L->objects[i].size,0);
+    client_resize(L,L->objects,L->nobjects*sizeof(*L->objects),0);
+    while(L->pending) take_k(L,L->pending->handle);
+    while (L->next_thread) {
+        lua_State *t = L->next_thread;
+        L->next_thread = t->next_thread;
+        client_resize(L,lua_getextraspace(t),sizeof(ThreadBox),0);
+    }
+    client_resize(L,lua_getextraspace(L),sizeof(StateBox),0);
 }
 
-static void invoke(lua_State *L, int64_t handle) {
-    if (handle <= 0 || (uint64_t)handle > L->count) abort();
+static void invoke(lua_State *L, int64_t handle, int resuming) {
+    if (!resuming && (handle <= 0 || (uint64_t)handle > owner(L)->count)) abort();
     jmp_buf scope;
     jmp_buf *previous = L->handler;
     L->handler = &scope;
+    int64_t checkpoint=owner(L)->next_handle;
     volatile int result = -1;
-    if (setjmp(scope) == 0) result = L->callbacks[handle-1](L);
+    switch (setjmp(scope)) {
+        case 0:
+            if (resuming) {
+                Continuation k=take_k(L,handle);
+                result=k.resume(L,resuming,k.ctx);
+            } else result=owner(L)->callbacks[handle-1](L);
+            break;
+        case 1: cancel_continuations(L,checkpoint); break;
+        case 2: result=L->continuation ? -3 : -2; break;
+        case 3: result=-4; break;
+    }
     L->handler = previous;
     unsigned char header[40] = "finish";
     int64_t value = result;
     memcpy(header+16,&value,8);
+    if(result==-2 || result==-3) memcpy(header+24,&L->yield_count,8);
+    if(result==-3) {
+        int64_t len=8;
+        memcpy(header+32,&len,8);
+    }
     if (!transfer(L->fd,header,sizeof(header),1)) abort();
+    if(result==-3 && !transfer(L->fd,&L->continuation,8,1)) abort();
 }
 
 static int64_t request(lua_State *L, const char *op, int64_t a, int64_t b,
                        const char *data, size_t len) {
     unsigned char header[40] = {0};
     if (len > (16u<<20) || strlen(op) >= 16) abort();
+    unsigned char context[40]="context";
+    memcpy(context+16,&L->tid,8);
+    if (L->tid && !transfer(L->fd,context,sizeof(context),1)) abort();
     memcpy(header,op,strlen(op));
     int64_t words[] = {a,b,(int64_t)len};
     memcpy(header+16,words,sizeof(words));
@@ -93,36 +242,60 @@ static int64_t request(lua_State *L, const char *op, int64_t a, int64_t b,
         if (!transfer(L->fd,words,sizeof(words),0)) abort();
         int64_t status = words[0], value = words[1], n = words[2];
         if (n < 0 || n > (16<<20)) abort();
-        if (status == 100) { invoke(L,value); continue; }
+        if (status == 100 || (status>=104 && status<=106)) {
+            int64_t tid;
+            if(n!=8 || !transfer(L->fd,&tid,8,0) || tid<0) abort();
+            int code=status==104 ? LUA_YIELD : status==105 ? LUA_ERRRUN : status==106 ? LUA_ERRERR : 0;
+            invoke(thread_state(L,tid),value,code); continue;
+        }
         L->length = n;
         L->data = "";
-        if (n==1 && (!strcmp(op,"tonum") || !strcmp(op,"toint"))) {
+        if (status == 0 && n==1 && (!strcmp(op,"tonum") || !strcmp(op,"toint"))) {
             char valid;
             if (!transfer(L->fd,&valid,1,0) || valid!=1) abort();
             return value;
         }
+        if (status == 0 && !strcmp(op,"resume")) {
+            if (n!=8 || !transfer(L->fd,&L->resume_count,8,0)) abort();
+            return value;
+        }
+        if (status == 103 && !n) {
+            lua_warning(L,"",(int)value);
+            continue;
+        }
         if (n) {
-            Buffer *buf = malloc(sizeof(*buf)+(size_t)n+1);
-            if (!buf || !transfer(L->fd,buf->bytes,n,0)) abort();
+            size_t size = sizeof(Buffer)+(size_t)n+1;
+            Buffer *buf = client_resize(L,NULL,0,size);
+            if (!buf) {
+                char discard[1024];
+                while (n) {
+                    size_t part = (size_t)n < sizeof(discard) ? (size_t)n : sizeof(discard);
+                    if (!transfer(L->fd,discard,part,0)) abort();
+                    if (status == 101) fwrite(discard,1,part,stdout);
+                    n -= part;
+                }
+                if (status == 101 || status == 103) continue;
+                client_oom(L);
+            }
+            if (!transfer(L->fd,buf->bytes,n,0)) abort();
             buf->bytes[n] = 0;
-            if (status == 101) {
-                fwrite(buf->bytes,1,n,stdout);
-                free(buf);
+            if (status == 101 || status == 103) {
+                if (status == 103) lua_warning(L,buf->bytes,(int)value);
+                else fwrite(buf->bytes,1,n,stdout);
+                client_resize(L,buf,size,0);
                 continue;
             }
             /* Retain one stable buffer per distinct byte sequence. */
-            unsigned bucket=0;
-            for (int64_t i=0;i<n;i++) bucket=bucket*33u+(unsigned char)buf->bytes[i];
-            bucket%=256;
-            Buffer *it=L->strings[bucket];
+            unsigned bucket=string_bucket(L,buf->bytes,(size_t)n);
+            Buffer *it=owner(L)->strings[bucket];
             while (it && (it->len!=(size_t)n || memcmp(it->bytes,buf->bytes,n))) it=it->next;
             if (it) {
-                free(buf);
+                client_resize(L,buf,size,0);
                 L->data=it->bytes;
             } else {
                 buf->len=n;
-                buf->next=L->strings[bucket];
-                L->strings[bucket]=buf;
+                buf->next=owner(L)->strings[bucket];
+                owner(L)->strings[bucket]=buf;
                 L->data=buf->bytes;
             }
         }
@@ -133,42 +306,21 @@ static int64_t request(lua_State *L, const char *op, int64_t a, int64_t b,
 
 #define R(op,a,b) request(L,op,a,b,NULL,0)
 
-lua_State *luaL_newstate(void) {
-    const char *path = getenv("LUNOX_WORKER");
-    if (!path || path[0] != '/') return NULL;
-    lua_State *L = calloc(1,sizeof(*L));
-    if (!L) return NULL;
-    int pair[2];
-    if (socketpair(AF_UNIX,SOCK_STREAM|SOCK_CLOEXEC,0,pair)) { free(L); return NULL; }
-    posix_spawn_file_actions_t act;
-    if (pair[0] <= STDERR_FILENO || posix_spawn_file_actions_init(&act)) goto fail;
-    char *args[] = {(char *)path,NULL};
-    int error = posix_spawn_file_actions_adddup2(&act,pair[1],0) ||
-                posix_spawn_file_actions_adddup2(&act,pair[1],1) ||
-                posix_spawn_file_actions_addclosefrom_np(&act,3) ||
-                posix_spawn(&L->child,path,&act,NULL,args,environ);
-    posix_spawn_file_actions_destroy(&act);
-    if (!error) {
-        close(pair[1]);
-        L->fd = pair[0];
-        return L;
-    }
-fail:
-    close(pair[0]); close(pair[1]); free(L);
-    return NULL;
-}
-
-void lua_close(lua_State *L) { R("finish",0,0); release(L); }
+void lua_close(lua_State *L) { L=thread_state(L,0); R("finish",0,0); release(L); }
 void luaL_openselectedlibs(lua_State *L,int load,int preload) {
-    if (load != ~0 || preload) { lua_pushliteral(L,"unsupported library selection"); lua_error(L); }
-    R("open",0,0);
+    R("open",load,preload);
 }
 lua_Number lua_version(lua_State *L) { (void)L; return LUA_VERSION_NUM; }
 void luaL_checkversion_(lua_State *L,lua_Number v,size_t size) {
-    if (v!=lua_version(L) || size!=LUAL_NUMSIZES) { lua_pushliteral(L,"ABI mismatch"); lua_error(L); }
+    if (size != LUAL_NUMSIZES)
+        luaL_error(L, "core and library have incompatible numeric types");
+    else if (v != lua_version(L))
+        luaL_error(L, "version mismatch: app. needs %f, Lua core provides %f", v, lua_version(L));
 }
 int lua_gettop(lua_State *L) { return R("top",0,0); }
 void lua_settop(lua_State *L,int i) { R("resize",i,0); }
+void lua_toclose(lua_State *L,int i) { R("toclose",i,0); }
+void lua_closeslot(lua_State *L,int i) { R("closeslot",i,0); }
 int lua_absindex(lua_State *L,int i) { return i>0 || i<=LUA_REGISTRYINDEX ? i : lua_gettop(L)+i+1; }
 int lua_checkstack(lua_State *L,int n) { return n>=0 && n<=1000000-lua_gettop(L); }
 void lua_rotate(lua_State *L,int i,int n) { R("rotate",i,n); }
@@ -200,7 +352,11 @@ lua_Number lua_tonumberx(lua_State *L,int i,int *ok) {
 const char *lua_tolstring(lua_State *L,int i,size_t *len) {
     int ok=R("tostring",i,0);
     if(len) *len=L->length;
-    return ok ? L->data : NULL;
+    if (!ok) return NULL;
+    unsigned bucket=string_bucket(L,L->data,L->length);
+    for (External *e=owner(L)->external[bucket];e;e=e->next)
+        if (e->len==L->length && !memcmp(e->data,L->data,e->len)) return e->data;
+    return L->data;
 }
 lua_Unsigned lua_rawlen(lua_State *L,int i) { return R("rawlen",i,0); }
 void lua_pushnil(lua_State *L) { R("push",0,0); }
@@ -219,18 +375,18 @@ const char *lua_pushstring(lua_State *L,const char *s) {
 }
 void lua_pushcclosure(lua_State *L,lua_CFunction fn,int n) {
     size_t i=0;
-    while (i<L->count && L->callbacks[i]!=fn) ++i;
-    if (i==L->count) {
+    while (i<owner(L)->count && owner(L)->callbacks[i]!=fn) ++i;
+    if (i==owner(L)->count) {
         if (i>=SIZE_MAX/sizeof(fn)) abort();
-        lua_CFunction *p=realloc(L->callbacks,(i+1)*sizeof(fn));
-        if (!p) abort();
-        L->callbacks=p; p[L->count++]=fn;
+        lua_CFunction *p=client_resize(L,owner(L)->callbacks,i*sizeof(fn),(i+1)*sizeof(fn));
+        if (!p) client_oom(L);
+        owner(L)->callbacks=p; p[owner(L)->count++]=fn;
     }
     R("closure",i+1,n);
 }
 lua_CFunction lua_tocfunction(lua_State *L,int i) {
     size_t h=R("cfunc",i,0);
-    return h && h<=L->count ? L->callbacks[h-1] : NULL;
+    return h && h<=owner(L)->count ? owner(L)->callbacks[h-1] : NULL;
 }
 int lua_iscfunction(lua_State *L,int i) { return R("isc",i,0); }
 int lua_getglobal(lua_State *L,const char *k) { request(L,"push",4,0,k,strlen(k)); return R("get",0,0); }
@@ -269,11 +425,56 @@ void lua_len(lua_State *L,int i) { R("len",i,0); }
 int luaL_ref(lua_State *L,int i) { return R("ref",i,0); }
 void luaL_unref(lua_State *L,int i,int n) { if(n>=0) R("unref",i,n); }
 int lua_gc(lua_State *L,int op,...) {
-    size_t n=0;
-    if(op==LUA_GCSTEP) { va_list ap; va_start(ap,op); n=va_arg(ap,size_t); va_end(ap); }
-    if(op<0||op>LUA_GCISRUNNING) return -1;
-    return R("gc",op,n);
+    if (op < 0 || op > LUA_GCPARAM) return -1;
+    va_list ap;
+    va_start(ap, op);
+    if (op == LUA_GCPARAM) {
+        int parameter = va_arg(ap, int);
+        int value = va_arg(ap, int);
+        va_end(ap);
+        if (parameter < 0 || parameter >= LUA_GCPN) return -1;
+        return R("gcparam",parameter,value);
+    }
+    size_t amount = op == LUA_GCSTEP ? va_arg(ap, size_t) : 0;
+    va_end(ap);
+    return R("gc",op,amount);
 }
+
+void lua_setwarnf(lua_State *L, lua_WarnFunction fn, void *ud) {
+    lua_State *main = owner(L);
+    main->warn_fn = fn;
+    main->warn_ud = ud;
+    /* Forward once per state. Replacing or disabling a callback, even
+     * from inside the warning callback itself, stays local. */
+    if (fn && !main->warn_forward) {
+        R("setwarn",1,0);
+        main->warn_forward = 1;
+    }
+}
+
+void lua_warning(lua_State *L, const char *msg, int more) {
+    lua_State *main = owner(L);
+    if (main->warn_fn) main->warn_fn(main->warn_ud, msg, more);
+}
+
+static void default_warning(void *ud, const char *msg, int more) {
+    lua_State *L = ud;
+    if (!L->warn_cont && !more && *msg == '@') {
+        if (!strcmp(msg, "@off")) L->warn_enabled = 0;
+        else if (!strcmp(msg, "@on")) L->warn_enabled = 1;
+        return;
+    }
+    if (!L->warn_enabled) return;
+    if (!L->warn_cont) fputs("Lua warning: ", stderr);
+    fputs(msg, stderr);
+    if (!more) fputc('\n', stderr);
+    L->warn_cont = more;
+}
+
+static void init_default_warning(lua_State *L) {
+    lua_setwarnf(L, default_warning, L);
+}
+
 int luaL_loadbufferx(lua_State *L,const char *s,size_t n,const char *name,const char *mode) {
     lua_pushstring(L,name);lua_pushstring(L,mode);return request(L,"load",0,0,s,n);
 }
@@ -286,57 +487,71 @@ int lua_dump(lua_State *L,lua_Writer write,void *ud,int strip) {
     lua_settop(L,top);
     return rc;
 }
-int lua_pcallk(lua_State *L,int nargs,int results,int err,lua_KContext ctx,lua_KFunction k) {
-    (void)ctx;
-    if(k) { lua_pushliteral(L,"yieldable client call unsupported"); lua_error(L); }
+static int call_client(lua_State *L,int nargs,int results,int err,
+                       lua_KContext ctx,lua_KFunction k,const char *op) {
     if(err) lua_pushvalue(L,err); else lua_pushnil(L);
-    return R("pcall",nargs,results);
+    if (!k || !L->handler || !lua_isyieldable(L)) return R("pcall",nargs,results);
+    int64_t handle=save_k(L,k,ctx);
+    int status=(int)request(L,op,nargs,results,(const char *)&handle,8);
+    if(status==LUA_YIELD) longjmp(*L->handler,3);
+    take_k(L,handle);
+    return status;
+}
+int lua_pcallk(lua_State *L,int nargs,int results,int err,lua_KContext ctx,lua_KFunction k) {
+    return call_client(L,nargs,results,err,ctx,k,"pcallk");
 }
 void lua_callk(lua_State *L,int nargs,int results,lua_KContext ctx,lua_KFunction k) {
-    if(lua_pcallk(L,nargs,results,0,ctx,k)) lua_error(L);
+    if(call_client(L,nargs,results,0,ctx,k,"callk")) lua_error(L);
 }
 lua_CFunction lua_atpanic(lua_State *L,lua_CFunction fn) {
-    lua_CFunction old=L->panic; L->panic=fn; return old;
+    lua_CFunction old=owner(L)->panic; owner(L)->panic=fn; return old;
 }
 int lua_error(lua_State *L) {
     if(L->handler) longjmp(*L->handler,1);
-    if(L->panic) L->panic(L);
+    if(owner(L)->panic) owner(L)->panic(L);
     abort();
 }
 void luaL_checktype(lua_State *L,int i,int t) {
-    if(lua_type(L,i)!=t) { lua_pushliteral(L,"unexpected argument type"); lua_error(L); }
+    if (lua_type(L, i) != t) luaL_typeerror(L, i, lua_typename(L, t));
 }
 lua_Integer luaL_checkinteger(lua_State *L,int i) {
     int ok; lua_Integer n=lua_tointegerx(L,i,&ok);
-    if(!ok) { lua_pushliteral(L,"integer expected"); lua_error(L); }
+    if (!ok) {
+        if (lua_isnumber(L, i)) luaL_argerror(L, i, "number has no integer representation");
+        else luaL_typeerror(L, i, "number");
+    }
     return n;
 }
 lua_Number luaL_checknumber(lua_State *L,int i) {
     int ok; lua_Number n=lua_tonumberx(L,i,&ok);
-    if(!ok) { lua_pushliteral(L,"number expected"); lua_error(L); }
+    if (!ok) luaL_typeerror(L, i, "number");
     return n;
 }
 const char *luaL_checklstring(lua_State *L,int i,size_t *n) {
     const char *s=lua_tolstring(L,i,n);
-    if(!s) { lua_pushliteral(L,"string expected"); lua_error(L); }
+    if (!s) luaL_typeerror(L, i, "string");
     return s;
 }
 
 /* Pointer identity stays in this address space. */
 void lua_pushlightuserdata(lua_State *L,void *p) {
     size_t i=0;
-    while(i<L->npointers && L->pointers[i]!=p) ++i;
-    if(i==L->npointers) {
+    while(i<owner(L)->npointers && owner(L)->pointers[i]!=p) ++i;
+    if(i==owner(L)->npointers) {
         if(i>=SIZE_MAX/sizeof(p)) abort();
-        void **ptrs=realloc(L->pointers,(i+1)*sizeof(p));
-        if (!ptrs) abort();
-        L->pointers=ptrs; ptrs[L->npointers++]=p;
+        void **ptrs=client_resize(L,owner(L)->pointers,i*sizeof(p),(i+1)*sizeof(p));
+        if (!ptrs) client_oom(L);
+        owner(L)->pointers=ptrs; ptrs[owner(L)->npointers++]=p;
     }
     R("push",2,i+1);
 }
 void *lua_touserdata(lua_State *L,int i) {
+    if(lua_type(L,i)==LUA_TUSERDATA) {
+        size_t id=R("udid",i,0);
+        return id && id<=owner(L)->nobjects ? owner(L)->objects[id-1].data : NULL;
+    }
     size_t h=R("ptr",i,0);
-    return h && h<=L->npointers ? L->pointers[h-1] : NULL;
+    return h && h<=owner(L)->npointers ? owner(L)->pointers[h-1] : NULL;
 }
 int lua_rawgetp(lua_State *L,int i,const void *key) {
     i=lua_absindex(L,i); lua_pushlightuserdata(L,(void*)key); return lua_rawget(L,i);
@@ -345,9 +560,15 @@ void lua_rawsetp(lua_State *L,int i,const void *key) {
     i=lua_absindex(L,i); lua_pushlightuserdata(L,(void*)key);lua_insert(L,-2);lua_rawset(L,i);
 }
 lua_Integer luaL_len(lua_State *L,int i) {
-    lua_len(L,i);lua_Integer n=luaL_checkinteger(L,-1);lua_pop(L,1);return n;
+    int ok;
+    lua_len(L, i);
+    lua_Integer n = lua_tointegerx(L, -1, &ok);
+    if (!ok) luaL_error(L, "object length is not an integer");
+    lua_pop(L, 1);
+    return n;
 }
 void luaL_setfuncs(lua_State *L,const luaL_Reg *f,int n) {
+    luaL_checkstack(L, n, "too many upvalues");
     for (; f->name; ++f) {
         if (f->func) {
             for (int i=0;i<n;i++) lua_pushvalue(L,-n);
@@ -358,7 +579,7 @@ void luaL_setfuncs(lua_State *L,const luaL_Reg *f,int n) {
     lua_pop(L,n);
 }
 void luaL_checkany(lua_State *L,int i) {
-    if(lua_isnone(L,i)) { lua_pushliteral(L,"value expected");lua_error(L); }
+    if (lua_isnone(L, i)) luaL_argerror(L, i, "value expected");
 }
 lua_Integer luaL_optinteger(lua_State *L,int i,lua_Integer d) {
     return luaL_opt(L,luaL_checkinteger,i,d);
@@ -372,7 +593,10 @@ const char *luaL_optlstring(lua_State *L,int i,const char *d,size_t *len) {
     return d;
 }
 void luaL_checkstack(lua_State *L,int n,const char *msg) {
-    if(!lua_checkstack(L,n)){lua_pushstring(L,msg?msg:"stack overflow");lua_error(L);}
+    if (!lua_checkstack(L, n)) {
+        if (msg) luaL_error(L, "stack overflow (%s)", msg);
+        else luaL_error(L, "stack overflow");
+    }
 }
 int luaL_newmetatable(lua_State *L,const char *name) {
     if(luaL_getmetatable(L,name)!=LUA_TNIL) return 0;
@@ -396,17 +620,113 @@ int luaL_callmeta(lua_State *L,int i,const char *key) {
     lua_pushvalue(L,i);lua_call(L,1,1);return 1;
 }
 int lua_load(lua_State *L,lua_Reader read_fn,void *ud,const char *name,const char *mode) {
-    size_t size=0;
-    char *bytes=NULL;
-    for(;;) {
-        size_t len=0;
-        const char *chunk=read_fn(L,ud,&len);
-        if(!chunk || !len) break;
-        char *p=len<=(16u<<20)-size ? realloc(bytes,size+len) : NULL;
-        if(!p) { free(bytes);lua_pushliteral(L,"input too large");return LUA_ERRMEM; }
-        bytes=p;memcpy(bytes+size,chunk,len);size+=len;
+    /* Reader errors must return through lua_load, including when the
+     * reader raises after earlier chunks have been copied. */
+    int base=lua_gettop(L);
+    int reading=L->reading;
+    L->reading=1;
+    jmp_buf scope;
+    jmp_buf *previous=L->handler;
+    char *volatile bytes=NULL;
+    volatile size_t size=0;
+    int status;
+    L->handler=&scope;
+    if (setjmp(scope)) {
+        status=LUA_ERRRUN;
+    } else {
+        for (;;) {
+            size_t len=0;
+            const char *chunk=read_fn(L,ud,&len);
+            if(!chunk || !len) {
+                status=luaL_loadbufferx(L,bytes,size,name?name:"?",mode);
+                break;
+            }
+            char *p=len<=(16u<<20)-size ? client_resize(L,bytes,size,size+len) : NULL;
+            if(!p) {
+                const char msg[]="not enough memory";
+                request(L,"push",4,0,msg,sizeof(msg)-1);
+                status=LUA_ERRMEM;
+                break;
+            }
+            bytes=p;
+            memcpy(bytes+size,chunk,len);
+            size+=len;
+        }
     }
-    int result=luaL_loadbufferx(L,bytes,size,name?name:"?",mode);
-    free(bytes);
-    return result;
+    L->handler=previous;
+    L->reading=reading;
+    client_resize(L,bytes,size,0);
+    if (status!=LUA_OK && lua_gettop(L)>base+1) {
+        lua_replace(L,base+1);
+        lua_settop(L,base+1);
+    }
+    return status;
 }
+
+/* A userdata block stays in the host. The worker owns its metatable,
+ * user values, reachability and finalizer scheduling. */
+void *lua_newuserdatauv(lua_State *L,size_t size,int slots) {
+    if(slots<0 || slots>65535 || size>INT64_MAX || owner(L)->nobjects>=SIZE_MAX/sizeof(HostObject)) {
+        lua_pushliteral(L,"invalid userdata size");lua_error(L);
+    }
+    size_t bytes=size?size:1;
+    void *p=client_resize(L,NULL,LUA_TUSERDATA,bytes);
+    if(!p) client_oom(L);
+    memset(p,0,bytes);
+    size_t old=owner(L)->nobjects*sizeof(HostObject);
+    HostObject *objects=client_resize(L,owner(L)->objects,old,old+sizeof(HostObject));
+    if(!objects) { client_resize(L,p,bytes,0);client_oom(L); }
+    owner(L)->objects=objects;
+    owner(L)->objects[owner(L)->nobjects++]=(HostObject){p,bytes};
+    lua_pushinteger(L,(lua_Integer)owner(L)->nobjects);
+    R("ud",size,slots);
+    return p;
+}
+int lua_getiuservalue(lua_State *L,int i,int n) { return R("getuv",i,n); }
+int lua_setiuservalue(lua_State *L,int i,int n) { return R("setuv",i,n); }
+void *luaL_testudata(lua_State *L,int i,const char *name) {
+    void *p=lua_touserdata(L,i);
+    if(!p || !lua_getmetatable(L,i)) return NULL;
+    luaL_getmetatable(L,name);
+    int same=lua_rawequal(L,-1,-2);
+    lua_pop(L,2);
+    return same?p:NULL;
+}
+void *luaL_checkudata(lua_State *L,int i,const char *name) {
+    void *p=luaL_testudata(L,i,name);
+    if (!p) luaL_typeerror(L, i, name);
+    return p;
+}
+
+#define MODULE(symbol,name) int symbol(lua_State *L) { request(L,"library",0,0,name,sizeof(name)-1);return 1; }
+MODULE(luaopen_base,"_G")
+MODULE(luaopen_package,"package")
+MODULE(luaopen_coroutine,"coroutine")
+MODULE(luaopen_debug,"debug")
+MODULE(luaopen_io,"io")
+MODULE(luaopen_math,"math")
+MODULE(luaopen_os,"os")
+MODULE(luaopen_string,"string")
+MODULE(luaopen_table,"table")
+MODULE(luaopen_utf8,"utf8")
+
+void luaL_requiref(lua_State *L,const char *name,lua_CFunction open_fn,int global) {
+    if(lua_getfield(L,LUA_REGISTRYINDEX,LUA_LOADED_TABLE)!=LUA_TTABLE) {
+        lua_pop(L,1);lua_newtable(L);lua_pushvalue(L,-1);
+        lua_setfield(L,LUA_REGISTRYINDEX,LUA_LOADED_TABLE);
+    }
+    lua_getfield(L,-1,name);
+    if(!lua_toboolean(L,-1)) {
+        lua_pop(L,1);
+        lua_pushcfunction(L,open_fn);lua_pushstring(L,name);lua_call(L,1,1);
+        lua_pushvalue(L,-1);lua_setfield(L,-3,name);
+    }
+    lua_remove(L,-2);
+    if(global) { lua_pushvalue(L,-1);lua_setglobal(L,name); }
+}
+
+#include "debug.inc"
+#include "buffer.inc"
+#include "aux.inc"
+
+#include "threads.inc"

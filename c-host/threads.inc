@@ -1,0 +1,30 @@
+lua_State *lua_newthread(lua_State *L) { return thread_state(L,R("newthread",0,0)); }
+lua_State *lua_tothread(lua_State *L,int idx) { return thread_state(L,R("tothread",idx,0)); }
+int lua_pushthread(lua_State *L) { return (int)R("pushthread",0,0); }
+int lua_status(lua_State *L) { return (int)R("status",0,0); }
+void lua_xmove(lua_State *from,lua_State *to,int n) {
+    if (from==to || !n) return;
+    if (owner(from)!=owner(to) || n<0) abort();
+    request(from,"xout",n,0,NULL,0);
+    request(to,"xin",0,0,NULL,0);
+}
+int lua_resume(lua_State *L,lua_State *from,int nargs,int *nresults) {
+    if(from && owner(from)!=owner(L)) abort();
+    int status=(int)R("resume",nargs,0);
+    if (L->resume_count<0 || L->resume_count>INT_MAX) abort();
+    *nresults=(int)L->resume_count;
+    return status;
+}
+int lua_closethread(lua_State *L,lua_State *from) {
+    if(from && owner(from)!=owner(L)) abort();
+    int status=(int)R("reset",0,0);
+    cancel_continuations(L,0);
+    return status;
+}
+int lua_yieldk(lua_State *L,int n,lua_KContext ctx,lua_KFunction k) {
+
+    if(!L->handler || !lua_isyieldable(L)) return luaL_error(L,"attempt to yield outside a coroutine");
+    L->yield_count=n;
+    L->continuation=k ? save_k(L,k,ctx) : 0;
+    longjmp(*L->handler,2);
+}

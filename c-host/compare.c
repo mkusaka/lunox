@@ -73,6 +73,42 @@ static void extra(lua_State *L) {
     assert(luaL_dostring(L,"assert(lib.nested(function(x) return x+2 end)==42)")==LUA_OK);
     assert(lua_gettop(L)==0);
 }
+static void objects(lua_State *L) {
+    assert(luaL_newmetatable(L,"number.box"));
+    lua_pop(L,1);
+    int *p=lua_newuserdatauv(L,sizeof(*p),2);
+    *p=123;
+    luaL_setmetatable(L,"number.box");
+    assert(lua_rawlen(L,-1)==sizeof(*p));
+    assert(luaL_testudata(L,-1,"missing")==NULL);
+    assert(luaL_checkudata(L,-1,"number.box")==p);
+    lua_newtable(L);
+    lua_pushinteger(L,42);lua_setfield(L,-2,"answer");
+    assert(lua_setiuservalue(L,-2,2));
+    lua_gc(L,LUA_GCCOLLECT);
+    assert(lua_getiuservalue(L,1,2)==LUA_TTABLE);
+    lua_getfield(L,-1,"answer");
+    assert(lua_tointeger(L,-1)==42);
+    assert(lua_getiuservalue(L,1,3)==LUA_TNONE && lua_isnil(L,-1));
+    lua_settop(L,1);
+    lua_setglobal(L,"box");
+    assert(!luaL_dostring(L,"assert(type(box)=='userdata' and debug.getuservalue(box,2).answer==42)"));
+    lua_getglobal(L,"box");assert(*(int*)lua_touserdata(L,-1)==123);lua_pop(L,1);
+}
+static void selected(void) {
+    lua_State *L=luaL_newstate();
+    assert(L);
+    luaL_openselectedlibs(L,LUA_GLIBK|LUA_LOADLIBK,LUA_MATHLIBK);
+    assert(luaL_dostring(L,"assert(not string and not math); assert(require('math').abs(-2)==2)")==0);
+    luaL_requiref(L,"string",luaopen_string,1);
+    assert(lua_istable(L,-1));lua_pop(L,1);
+    assert(luaL_dostring(L,"assert(string.upper('abc')=='ABC')")==0);
+    lua_close(L);
+}
+#include "buffer_test.inc"
+#include "debug_test.inc"
+#include "alloc_test.inc"
+#include "aux_test.inc"
 static void run(lua_State *L) {
     luaL_checkversion(L);
     assert(lua_type(L,1)==LUA_TNONE);
@@ -81,6 +117,9 @@ static void run(lua_State *L) {
     assert(lua_getfield(L,LUA_REGISTRYINDEX,"_LOADED")==LUA_TNIL);
     lua_pop(L,1);
     luaL_openlibs(L);
+    aux_test(L);
+    buffer_test(L);
+    debug_test(L);
     lua_getglobal(L,"print");
     assert(lua_iscfunction(L,-1));
     lua_pop(L,1);
@@ -92,6 +131,7 @@ static void run(lua_State *L) {
     }
     lua_settop(L,0);
     extra(L);
+    objects(L);
     lua_pushinteger(L,2);
     lua_pushcclosure(L,add,1);
     assert(lua_tocfunction(L,-1)==add);
@@ -151,8 +191,10 @@ static void run(lua_State *L) {
     printf("ok %d %d %lld\n",count,lua_gettop(L),(long long)lua_tointeger(L,1));
 }
 int main(void) {
+    alloc_test();
     lua_State *a=luaL_newstate(),*b=luaL_newstate();
     assert(a && b);
+    selected();
     run(a);run(b);
     lua_close(a);lua_close(b);
     assert(finalized==2);

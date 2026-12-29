@@ -1,0 +1,173 @@
+static int inspect_frame(lua_State *L) {
+    lua_Debug ar;
+    assert(lua_getstack(L,0,&ar));
+    assert(lua_getinfo(L,"Suf",&ar));
+    assert(!strcmp(ar.what,"C") && ar.isvararg);
+    assert(lua_tocfunction(L,-1)==inspect_frame);
+    lua_pop(L,1);
+    assert(lua_getstack(L,1,&ar));
+    assert(lua_getinfo(L,"Slu",&ar));
+    assert(ar.currentline>0 && ar.srclen==strlen(ar.source));
+    assert(!strcmp(lua_getlocal(L,&ar,1),"x"));
+    assert(lua_tointeger(L,-1)==40);
+    lua_pop(L,1);
+    lua_pushinteger(L,42);
+    assert(!strcmp(lua_setlocal(L,&ar,1),"x"));
+    assert(!lua_getstack(L,999,&ar));
+    return 0;
+}
+
+static int captured(lua_State *L) {
+    lua_pushvalue(L,lua_upvalueindex(1));
+    return 1;
+}
+
+static int hook_hits[5];
+static void inspect_event(lua_State *L, lua_Debug *ar) {
+    assert(ar->event>=0 && ar->event<5);
+    if (ar->event==LUA_HOOKLINE) assert(ar->currentline>=1);
+    if (ar->event==LUA_HOOKLINE && ar->currentline==2) {
+        assert(!strcmp(lua_getlocal(L,ar,1),"x"));
+        assert(lua_tointeger(L,-1)==1);
+        lua_pop(L,1);
+    }
+    assert(lua_getinfo(L,"S",ar));
+    assert(!strcmp(ar->what,"main"));
+    ++hook_hits[ar->event];
+}
+
+static int resume_marked(lua_State *L,int status,lua_KContext ctx) {
+    assert(status==LUA_YIELD && lua_gettop(L)==4 && lua_tointeger(L,1)==4);
+    assert(lua_tointeger(L,4)==ctx);
+    if (ctx==18) {
+        lua_pushliteral(L,"again");
+        lua_replace(L,4);
+        return lua_yieldk(L,1,19,resume_marked);
+    }
+    assert(ctx==19);
+    lua_closeslot(L,3);
+    lua_pushinteger(L,42);
+    return 1;
+}
+
+static int marked_slots(lua_State *L) {
+    int mode=(int)lua_tointeger(L,1);
+    lua_toclose(L,2);
+    lua_toclose(L,-1);
+    if (mode==4) {
+        lua_pushliteral(L,"paused");
+        return lua_yieldk(L,1,18,resume_marked);
+    }
+    if (mode==3) {
+        lua_pushliteral(L,"paused");
+        return lua_yield(L,1);
+    }
+    if (mode==1) {
+        lua_closeslot(L,3);
+        assert(lua_isnil(L,3));
+        lua_settop(L,1);
+    }
+    if (mode==2) {
+        lua_pushliteral(L,"failed");
+        return lua_error(L);
+    }
+    lua_createtable(L,0,1);
+    lua_pushinteger(L,42);
+    lua_setfield(L,-2,"answer");
+    return 1;
+}
+
+static void debug_test(lua_State *L) {
+    const int top=lua_gettop(L);
+    lua_Debug ar;
+    lua_pushcfunction(L,marked_slots);
+    lua_setglobal(L,"marked_slots");
+    assert(!luaL_dostring(L,
+        "local log='' "
+        "local function object(tag) return setmetatable({}, {__close=function(_,e) "
+        "collectgarbage(); log=log..tag..(e or '') end}) end "
+        "for mode=0,2 do log=''; "
+        "local ok,result=pcall(marked_slots,mode,object('a'),object('b')); "
+        "if mode<2 then assert(ok and result.answer==42 and log=='ba') "
+        "else assert(not ok and result=='failed' and log=='bfailedafailed') end end "
+        "for mode=0,1 do log=''; local co=coroutine.create(marked_slots); "
+        "local ok,r=coroutine.resume(co,3,object('a'),object('b')); "
+        "assert(ok and r=='paused' and log==''); collectgarbage(); "
+        "if mode==0 then assert(coroutine.close(co)) else "
+        "local done,v=coroutine.resume(co,19); assert(done and v==19) end "
+        "assert(log=='ba') end "
+        "log=''; local co=coroutine.create(marked_slots); "
+        "local ok,r=coroutine.resume(co,4,object('a'),object('b')); "
+        "assert(ok and r=='paused' and log==''); collectgarbage(); "
+        "ok,r=coroutine.resume(co,18); assert(ok and r=='again' and log==''); collectgarbage(); "
+        "ok,r=coroutine.resume(co,19); assert(ok and r==42 and log=='ba'); "
+        "assert(not pcall(marked_slots,0,{},nil)); marked_slots=nil"));
+    assert(lua_status(L)==LUA_OK && !lua_isyieldable(L));
+    assert(!lua_getstack(L,0,&ar));
+    int mask=LUA_MASKCALL | LUA_MASKRET | LUA_MASKLINE | LUA_MASKCOUNT;
+    memset(hook_hits,0,sizeof(hook_hits));
+    assert(!luaL_loadstring(L,"local x=1;\nx=x+2;\nreturn x"));
+    lua_sethook(L,inspect_event,mask,1);
+    assert(lua_gethook(L)==inspect_event);
+    assert(lua_gethookmask(L)==mask && lua_gethookcount(L)==1);
+    lua_call(L,0,1);
+    lua_sethook(L,NULL,0,0);
+    assert(!lua_gethook(L) && !lua_gethookmask(L) && !lua_gethookcount(L));
+    assert(hook_hits[LUA_HOOKCALL]==1 && hook_hits[LUA_HOOKRET]==1);
+    assert(hook_hits[LUA_HOOKLINE]==3 && hook_hits[LUA_HOOKCOUNT]==3);
+    assert(lua_tointeger(L,-1)==3);
+    lua_pop(L,1);
+    lua_newtable(L);
+    const void *id=lua_topointer(L,-1);
+    lua_pushvalue(L,-1);
+    assert(id && id==lua_topointer(L,-1));
+    lua_newtable(L);
+    assert(id!=lua_topointer(L,-1));
+    lua_settop(L,top);
+    lua_pushinteger(L,7);
+    lua_pushcclosure(L,captured,1);
+    assert(!strcmp(lua_getupvalue(L,-1,1),""));
+    assert(lua_tointeger(L,-1)==7);
+    lua_pop(L,1);
+    lua_pushinteger(L,8);
+    assert(!strcmp(lua_setupvalue(L,-2,1),""));
+    lua_call(L,0,1);
+    assert(lua_tointeger(L,-1)==8 && !lua_topointer(L,-1));
+    lua_pop(L,1);
+    assert(!luaL_dostring(L,
+        "local a,b=5,11; return function(p) return a+p end,function() return b end"));
+    int f=top+1,g=top+2;
+    assert(!strcmp(lua_getupvalue(L,f,1),"a"));
+    assert(lua_tointeger(L,-1)==5);
+    lua_pop(L,1);
+    assert(lua_getupvalue(L,f,2)==NULL && lua_gettop(L)==g);
+    lua_pushinteger(L,9);
+    assert(!lua_setupvalue(L,f,7) && lua_gettop(L)==g+1);
+    assert(!lua_getlocal(L,NULL,1));
+    lua_pop(L,1);
+    assert(lua_upvalueid(L,f,1)!=lua_upvalueid(L,g,1));
+    lua_upvaluejoin(L,f,1,g,1);
+    assert(lua_upvalueid(L,f,1)==lua_upvalueid(L,g,1));
+    lua_pushinteger(L,12);
+    assert(!strcmp(lua_setupvalue(L,f,1),"a"));
+    lua_pushvalue(L,f);
+    assert(!strcmp(lua_getlocal(L,NULL,1),"p"));
+    assert(lua_getinfo(L,">SufL",&ar));
+    assert(!strcmp(ar.what,"Lua") && ar.nups==1 && ar.nparams==1 && !ar.isvararg);
+    assert(lua_istable(L,-1) && lua_rawequal(L,f,-2));
+    lua_pop(L,2);
+    lua_call(L,0,1);
+    assert(lua_tointeger(L,-1)==12);
+    lua_pop(L,1);
+    lua_pushinteger(L,30);
+    lua_call(L,1,1);
+    assert(lua_tointeger(L,-1)==42);
+    lua_pop(L,1);
+    lua_pushcfunction(L,inspect_frame);
+    lua_setglobal(L,"inspect_frame");
+    assert(!luaL_dostring(L,"local x=40; inspect_frame(); return x"));
+    assert(lua_tointeger(L,-1)==42);
+    lua_settop(L,top);
+    lua_pushnil(L);
+    lua_setglobal(L,"inspect_frame");
+}

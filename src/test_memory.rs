@@ -4,7 +4,7 @@
 use super::{HashMap, Key, Lua, Rc, RefCell, Result, Table, Value, Values, at, bytes};
 
 use crate::stdlib::integer;
-const LIBRARIES: &[&[u8]] = &[
+pub(super) const LIBRARIES: &[&[u8]] = &[
     b"_G",
     b"package",
     b"coroutine",
@@ -157,10 +157,18 @@ impl Lua {
     }
 
     pub(super) fn test_userdata_len(&self, id: usize) -> Option<usize> {
+        #[cfg(feature = "c-host")]
+        if let Some(obj) = self.peer.as_ref().and_then(|p| p.objects.get(&id)) {
+            return Some(obj.1);
+        }
         Some(self.test_heap.as_ref()?.userdata.get(&id)?.0.len())
     }
 
     pub(super) fn test_user_slots(&self, id: usize) -> Option<usize> {
+        #[cfg(feature = "c-host")]
+        if let Some(obj) = self.peer.as_ref().and_then(|p| p.objects.get(&id)) {
+            return Some(obj.2);
+        }
         Some(self.test_heap.as_ref()?.userdata.get(&id)?.1)
     }
 
@@ -221,6 +229,10 @@ impl Lua {
             .test_heap_mut()
             .libraries
             .ok_or("expected independent test state")?;
+        self.open_from_catalog(catalog, name)
+    }
+
+    pub(super) fn open_from_catalog(&mut self, catalog: usize, name: &[u8]) -> Result<Value> {
         if !LIBRARIES.contains(&name) {
             return Err("unknown library".into());
         }

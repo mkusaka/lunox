@@ -21,7 +21,7 @@ values, tables, metamethods and library functions. Test each path separately.
 | `ldump.c`, `lundump.c`, `lzio.c` | `chunk.rs`, `validate.rs` | Buffered binary codec for little-endian instructions, i64 and f64, plus prototype checks |
 | `lvm.c`, `ldo.c`, `lfunc.c`, `ltm.c` | `bytevm.rs`, `vm.rs`, `ops.rs`, `meta.rs`, `diagnostics.rs` | Register execution, calls, shared closure bindings and table metatables |
 | `lgc.c`, `lmem.c` | `gc.rs`, `vm.rs` | Root tracing, incremental sweep, tenuring and table finalizers |
-| `lapi.c`, `lauxlib.c`, `linit.c`, `lbaselib.c` | `lib.rs`, `vm.rs`, `stdlib.rs` | Rust embedding, library registration and base functions |
+| `lapi.c`, `lauxlib.c`, `linit.c`, `lbaselib.c` | `lib.rs`, `vm.rs`, `host_api.rs`, `stdlib.rs` | Rust embedding, library registration and base functions |
 | `ltablib.c`, `lmathlib.c`, `lutf8lib.c` | `table.rs`, `stdlib.rs`, `random.rs` | Sequence operations, numbers, random generator and UTF-8 |
 | `lstrlib.c` | `stdlib.rs`, `format.rs`, `pack.rs`, `pattern.rs` | Byte-string operations, formatting, packing and patterns |
 | `lcorolib.c`, `ldblib.c` | `coroutine.rs`, `debug.rs` | Suspended register frames, hooks and function inspection |
@@ -41,7 +41,7 @@ values, tables, metamethods and library functions. Test each path separately.
 | M3-02 | The validator checks register ranges, open result lists, paired instructions, loop back edges and variadic frame layouts. It does not track register initialization across all paths. | Check instruction boundaries, register ranges, control flow and nested function metadata before execution. |
 | M4-01 | Marking remains atomic. Minor cycles conservatively rescan tenured objects. Exported objects stay pinned until the host clears all exports or destroys the VM. Memory counts are approximate. | Run upstream GC tests with collection during calls and verify reachability across suspended frames. |
 | M4-02 | Coroutines use resumable register frames. Non-yieldable host boundaries reject suspension. Hook counts can differ with the generated instruction sequence. See `scripts/hooks.py` for comparable traces. | Compare yield, resume, protected-call errors and traceback behavior across both execution paths. |
-| M5-01 | `scripts/cli_cases.py` exercises standalone options, startup variables, errors and interactive behavior. Diagnostic wording, locales and signals remain platform dependent. An optional subprocess hosts native modules. The [C client](c-host.md) implements a subset of the embedding ABI in a separate process. | Inventory base, package, I/O, OS, debug and coroutine APIs. Test script arguments, diagnostics and CLI exit codes. Track C-specific cases separately. |
+| M5-01 | `scripts/cli_cases.py` exercises standalone options, startup variables, errors and interactive behavior. Diagnostic wording, locales and signals remain platform dependent. An optional subprocess hosts native modules. The [C client](c-host.md) exposes all public symbols through a separate worker with documented behavioral limits. | Inventory base, package, I/O, OS, debug and coroutine APIs. Test script arguments, diagnostics and CLI exit codes. Track C-specific cases separately. |
 | M6-01 | The curated differential corpus and binary round trips cover selected cases. No complete upstream pass is claimed. | Record results for every basic, complete and internal upstream test. Identify required C helpers, Rust equivalents and justified exclusions. |
 
 ## Reproduction and triage

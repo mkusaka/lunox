@@ -264,6 +264,8 @@ pub struct Lua {
     pending_error: Option<Value>,
     #[cfg(feature = "c-host")]
     handler_exhausted: bool,
+    #[cfg(feature = "c-host")]
+    peer: Option<Box<host_api::Peer>>,
     close_handler: Option<CloseHandler>,
     command_diagnostics: bool,
 }
@@ -321,6 +323,8 @@ impl Lua {
             pending_error: None,
             #[cfg(feature = "c-host")]
             handler_exhausted: false,
+            #[cfg(feature = "c-host")]
+            peer: None,
             close_handler: None,
             command_diagnostics: false,
         };
@@ -2035,6 +2039,8 @@ impl Lua {
     fn native(&mut self, name: &str, mut args: Values) -> Result<Values> {
         let first = at(&args, 0);
         let v = match name {
+            #[cfg(feature = "c-host")]
+            "C.open" => self.peer_library(first)?,
             "T.listcode" | "T.listk" | "T.limits" => self.inspect_prototype(name, first)?,
             name if name.starts_with("T.") => return self.test_api(name, args),
             "command message handler" => self.command_message(first)?,

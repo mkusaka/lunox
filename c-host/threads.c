@@ -1,0 +1,116 @@
+#include <assert.h>
+#include <stdio.h>
+#include <lua.h>
+#include <lauxlib.h>
+#include <lualib.h>
+
+static int pause_once(lua_State *L) {
+    assert(lua_isyieldable(L));
+    assert(lua_gettop(L)==1);
+    lua_pushinteger(L,luaL_checkinteger(L,1)+1);
+    return lua_yield(L,1);
+}
+static int finish(lua_State *L,int status,lua_KContext ctx) {
+    assert(status==LUA_YIELD && ctx==987);
+    assert(lua_tointeger(L,lua_upvalueindex(1))==20);
+    assert(lua_tointeger(L,-1)==8);
+    lua_pushinteger(L,lua_tointeger(L,-1)+20);
+    return 1;
+}
+static int pause_k(lua_State *L) {
+    lua_pushinteger(L,6);
+    return lua_yieldk(L,1,987,finish);
+}
+static void run(lua_State *L,const char *chunk,int result) {
+    int n;
+    lua_State *T=lua_newthread(L);
+    assert(lua_tothread(L,-1)==T);
+    assert(!lua_pushthread(T) && lua_tothread(T,-1)==T);
+    lua_pop(T,1);
+    assert(!luaL_loadstring(L,chunk));
+    lua_pushinteger(L,5);
+    lua_xmove(L,T,2);
+    int status=lua_resume(T,L,1,&n);
+    if(status!=LUA_YIELD) fprintf(stderr,"first resume %d: %s\n",status,lua_tostring(T,-1));
+    assert(status==LUA_YIELD && lua_status(T)==status && n==1);
+    lua_xmove(T,L,n);
+    assert(lua_tointeger(L,-1)==6);
+    lua_pop(L,1);
+    lua_pushinteger(T,8);
+    status=lua_resume(T,L,1,&n);
+    if(status) fprintf(stderr,"second resume %d: %s\n",status,lua_tostring(T,-1));
+    assert(!status && lua_status(T)==LUA_OK && n==1);
+    assert(lua_tointeger(T,-1)==result);
+    assert(lua_closethread(T,L)==LUA_OK && lua_gettop(T)==0);
+    lua_pop(L,1);
+}
+static int after_call(lua_State *L,int status,lua_KContext ctx) {
+    assert(ctx==123 || ctx==456);
+    if(status==LUA_ERRRUN) {
+        assert(ctx==456 && lua_tointeger(L,-1)==99);
+        lua_pushinteger(L,27);
+    } else {
+        assert(status==LUA_YIELD);
+        lua_pushinteger(L,luaL_checkinteger(L,-1)+3);
+    }
+    return 1;
+}
+static int forward(lua_State *L) {
+    lua_callk(L,0,1,123,after_call);
+    lua_pushinteger(L,luaL_checkinteger(L,-1)+1);
+    return 1;
+}
+static int protect(lua_State *L) {
+    int status=lua_pcallk(L,0,1,0,456,after_call);
+    if(status) return lua_error(L);
+    lua_pushinteger(L,luaL_checkinteger(L,-1)+2);
+    return 1;
+}
+static int after_multi(lua_State *L,int status,lua_KContext ctx) {
+    assert(status==LUA_YIELD && ctx==99 && lua_gettop(L)==3);
+    assert(lua_tointeger(L,1)==7 && lua_isnil(L,2) && lua_tointeger(L,3)==8);
+    lua_pushinteger(L,98);return 1;
+}
+static int forward_all(lua_State *L){
+    lua_callk(L,0,LUA_MULTRET,99,after_multi);
+    return luaL_error(L,"wrong route");
+}
+static int handle_error(lua_State *L){
+    int status=lua_pcallk(L,0,0,1,456,after_call);
+    if(status) return lua_error(L);
+    return 0;
+}
+static void continuations(lua_State *L) {
+    lua_register(L,"forward",forward);
+    lua_register(L,"protect",protect);
+    lua_register(L,"forward_all",forward_all);
+    lua_register(L,"handle_error",handle_error);
+    run(L,"return protect(function() return forward(function() coroutine.yield(6);error(99) end) end)",27);
+    run(L,"return forward_all(function() return 7,nil,coroutine.yield(6) end)",98);
+    run(L,"return handle_error(function(x) return x+92 end,function() coroutine.yield(6);collectgarbage();error(7) end)",27);
+    run(L,"return forward(function() return coroutine.yield(6) end)",11);
+    run(L,"return protect(function() return forward(function() return coroutine.yield(6) end) end)",14);
+    run(L,"return protect(function() coroutine.yield(6); error(99) end)",27);
+    run(L,"return protect(function() return pause_k(5) end)",31);
+    run(L,"assert(protect(function() error(99) end)==27); "
+          "assert(forward(function() return 21 end)==22); "
+          "assert(protect(function() return 21 end)==23); return coroutine.yield(6)",8);
+}
+int main(void) {
+    lua_State *L=luaL_newstate();
+    assert(L);
+    luaL_openlibs(L);
+    assert(lua_pushthread(L) && lua_tothread(L,-1)==L);
+    lua_pop(L,1);
+    lua_pushcfunction(L,pause_once);
+    lua_setglobal(L,"pause_once");
+    lua_pushinteger(L,20);
+    lua_pushcclosure(L,pause_k,1);
+    lua_setglobal(L,"pause_k");
+    run(L,"local x=...; return coroutine.yield(x+1)*2",16);
+    run(L,"return pause_once(...)+2",10);
+    run(L,"return pause_k(...)+2",30);
+    continuations(L);
+    lua_close(L);
+    puts("threads ok");
+}

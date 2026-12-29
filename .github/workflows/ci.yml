@@ -49,6 +49,7 @@ jobs:
         run: |
           cargo build --locked --features c-host --example c_host
           bash scripts/c-host.sh
+          LUNOX_UBSAN=1 bash scripts/c-host.sh
       - if: ${{ !cancelled() }}
         run: python3 scripts/compat.py
       - if: ${{ !cancelled() }}

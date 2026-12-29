@@ -1,0 +1,273 @@
+#include <errno.h>
+#include <unistd.h>
+
+static const char *aux_format(lua_State *L, const char *fmt, ...) {
+    va_list args;
+    va_start(args, fmt);
+    const char *result = lua_pushvfstring(L, fmt, args);
+    va_end(args);
+    return result;
+}
+
+static int aux_badtype(lua_State *L) {
+    luaL_where(L, 1);
+    assert(!strcmp(lua_tostring(L, -1), "aux:2: "));
+    luaL_traceback(L, L, "trace", 0);
+    const char *trace = lua_tostring(L, -1);
+    assert(!strcmp(trace, "trace\nstack traceback:\n\t[C]: in global 'aux_badtype'"
+                          "\n\taux:2: in main chunk"));
+    lua_pop(L, 2);
+    return luaL_typeerror(L, 1, "integer");
+}
+
+static int aux_badself(lua_State *L) {
+    return luaL_argerror(L, 1, "expected widget");
+}
+
+static int aux_failure(lua_State *L) {
+    return luaL_error(L, "error %d (%s)", 42, lua_tostring(L, 1));
+}
+
+static void aux_warning(void *ud, const char *msg, int more) {
+    static const char *const parts[] = {"one", "two", "A", "", "3", "@off",
+        "error in ", "__gc", " (", "oops", ")"};
+    static const int continuations[] = {1, 0, 1, 1, 0, 0, 1, 1, 1, 1, 0};
+    int *n = ud;
+    assert(*n >= 0 && *n < 11);
+    assert(!strcmp(msg, parts[*n]) && more == continuations[*n]);
+    ++*n;
+}
+
+static void aux_controls(lua_State *L) {
+    int warnings = 0;
+    lua_setwarnf(L, aux_warning, &warnings);
+    lua_warning(L, "one", 1);
+    lua_warning(L, "two", 0);
+    assert(!luaL_dostring(L, "warn('A', '', 3); warn('@off'); assert(not pcall(warn, 'x', {}))"));
+    assert(!luaL_dostring(L,
+        "local o=setmetatable({}, {__gc=function() error('oops',0) end}); "
+        "o=nil; collectgarbage()"));
+    lua_setwarnf(L, NULL, NULL);
+    lua_warning(L, "ignored", 0);
+    assert(!luaL_dostring(L, "warn('ignored')"));
+    assert(warnings == 11);
+
+    int previous = lua_gc(L, LUA_GCINC);
+    assert(previous == LUA_GCINC || previous == LUA_GCGEN);
+    assert(lua_gc(L, LUA_GCGEN) == LUA_GCINC);
+    assert(lua_gc(L, previous) == LUA_GCGEN);
+    for (int i = 0; i < LUA_GCPN; ++i) {
+        int old = lua_gc(L, LUA_GCPARAM, i, -1);
+        assert(old >= 0);
+        assert(lua_gc(L, LUA_GCPARAM, i, 70) == old);
+        assert(lua_gc(L, LUA_GCPARAM, i, -1) == 68);
+        assert(lua_gc(L, LUA_GCPARAM, i, old) == 68);
+    }
+    assert(!lua_gettop(L));
+}
+
+static int aux_check(lua_State *L) {
+    static const char *const options[] = {"valid", NULL};
+    switch (lua_tointeger(L, 1)) {
+    case 1: luaL_checkinteger(L, 2); break;
+    case 2: luaL_checknumber(L, 2); break;
+    case 3: luaL_checkstring(L, 2); break;
+    case 4: luaL_checktype(L, 2, LUA_TTABLE); break;
+    case 5: luaL_checkany(L, 2); break;
+    case 6: luaL_checkoption(L, 2, NULL, options); break;
+    case 7: luaL_checkudata(L, 2, "widget"); break;
+    case 8: luaL_optinteger(L, 2, 42); break;
+    case 9: luaL_optnumber(L, 2, 0.5); break;
+    case 10: luaL_optstring(L, 2, "ok"); break;
+    case 11: luaL_checkstack(L, 2000000, "%s"); break;
+    case 12: luaL_checkversion_(L, 504, LUAL_NUMSIZES); break;
+    case 13: luaL_checkversion_(L, 505, 0); break;
+    case 14: lua_pushinteger(L, luaL_len(L, 2)); return 1;
+    case 15: luaL_tolstring(L, 2, NULL); return 1;
+    }
+    return 0;
+}
+
+static void aux_check_errors(lua_State *L) {
+    static const struct { const char *args, *reason; } cases[] = {
+        {"1, 1.25", "number has no integer representation"},
+        {"1, '2.3'", "number has no integer representation"},
+        {"1, false", "number expected, got boolean"},
+        {"2", "number expected, got no value"},
+        {"2, 'nan'", "number expected, got string"},
+        {"3, nil", "string expected, got nil"},
+        {"4, false", "table expected, got boolean"},
+        {"5", "value expected"},
+        {"6, '%n'", "invalid option '%n'"},
+        {"7, setmetatable({}, {__name='named'})", "widget expected, got named"},
+        {"8, '1.5'", "number has no integer representation"},
+        {"9, true", "number expected, got boolean"},
+        {"10, {}", "string expected, got table"},
+    };
+    lua_register(L, "aux_check", aux_check);
+    for (size_t i = 0; i < sizeof(cases)/sizeof(*cases); ++i) {
+        char code[128], expected[128];
+        snprintf(code, sizeof(code), "aux_check(%s)", cases[i].args);
+        snprintf(expected, sizeof(expected), "aux:1: bad argument #2 to 'aux_check' (%s)", cases[i].reason);
+        assert(luaL_loadbuffer(L, code, strlen(code), "=aux") == LUA_OK);
+        assert(lua_pcall(L, 0, 0, 0) == LUA_ERRRUN);
+        assert(!strcmp(lua_tostring(L, -1), expected));
+        lua_pop(L, 1);
+    }
+    const char *messages[] = {
+        "aux:1: stack overflow (%s)",
+        "aux:1: version mismatch: app. needs 504.0, Lua core provides 505.0",
+        "aux:1: core and library have incompatible numeric types"
+    };
+    for (int i = 0; i < 3; ++i) {
+        char code[32];
+        snprintf(code, sizeof(code), "aux_check(%d)", 11+i);
+        assert(luaL_loadbuffer(L, code, strlen(code), "=aux") == LUA_OK);
+        assert(lua_pcall(L, 0, 0, 0) == LUA_ERRRUN);
+        assert(!strcmp(lua_tostring(L, -1), messages[i]));
+        lua_pop(L, 1);
+    }
+    assert(!luaL_dostring(L, "aux_check(5,nil); aux_check(8); aux_check(9,nil); aux_check(10)"));
+    const char *metamethods[] = {
+        "aux_check(14, setmetatable({}, {__len=function() return 1.5 end}))",
+        "aux_check(15, setmetatable({}, {__tostring=function() return {} end}))"
+    };
+    const char *errors[] = {
+        "aux:1: object length is not an integer",
+        "aux:1: '__tostring' must return a string"
+    };
+    for (int i = 0; i < 2; ++i) {
+        const char *src = metamethods[i];
+        assert(luaL_loadbuffer(L, src, strlen(src), "=aux") == LUA_OK);
+        assert(lua_pcall(L, 0, 0, 0) == LUA_ERRRUN);
+        assert(!strcmp(lua_tostring(L, -1), errors[i]));
+        lua_pop(L, 1);
+    }
+    assert(!luaL_dostring(L,
+        "local t=setmetatable({}, {__len=function() return '42' end, "
+        "__tostring=function() return 42 end}); "
+        "assert(aux_check(14,t)==42 and aux_check(15,t)=='42')"));
+    lua_pushnil(L); lua_setglobal(L, "aux_check");
+    assert(lua_getfield(L, LUA_REGISTRYINDEX, LUA_LOADED_TABLE) == LUA_TTABLE);
+    lua_newtable(L);
+    lua_pushcfunction(L, aux_check); lua_setfield(L, -2, "check");
+    lua_setfield(L, -2, "auxmod");
+    lua_pop(L, 1);
+    assert(!luaL_dostring(L,
+        "local ok,msg=pcall(package.loaded.auxmod.check, 5); "
+        "assert(not ok and msg==[[bad argument #2 to 'auxmod.check' (value expected)]]) "
+        "package.loaded.auxmod=nil"));
+}
+
+static void aux_test(lua_State *L) {
+    aux_check_errors(L);
+    aux_controls(L);
+    assert(!lua_gettop(L));
+    char number[LUA_N2SBUFFSZ];
+    assert(lua_stringtonumber(L, " -0x2a ") == sizeof(" -0x2a "));
+    assert(lua_isinteger(L, -1) && lua_tointeger(L, -1) == -42);
+    assert(lua_numbertocstring(L, -1, number) == sizeof("-42"));
+    assert(!strcmp(number, "-42") && lua_isinteger(L, -1));
+    lua_pop(L, 1);
+    assert(lua_stringtonumber(L, "1.25e2") == sizeof("1.25e2"));
+    assert(lua_numbertocstring(L, -1, number) == sizeof("125.0"));
+    assert(!strcmp(number, "125.0") && lua_type(L, -1) == LUA_TNUMBER);
+    lua_pop(L, 1);
+    assert(lua_stringtonumber(L, "123bad") == 0 && !lua_gettop(L));
+    lua_pushliteral(L, "42");
+    assert(lua_numbertocstring(L, -1, number) == 0);
+    lua_pop(L, 1);
+
+    const char *result = aux_format(L, "%d/%I/%s/%f/%c/%U/%%/%q", -7,
+        (lua_Integer)4294967297LL, (const char *)NULL, 2.5, 'x', 0x1f314UL);
+    assert(!strcmp(result, "-7/4294967297/(null)/2.5/x/\xf0\x9f\x8c\x94/%/%q"));
+    lua_pop(L, 1);
+    result = lua_pushfstring(L, "%c%U%U%s", 0, 0x7ffUL, 0x7fffffffUL, "%s%n");
+    assert(lua_rawlen(L, -1) == 13);
+    assert(!memcmp(result, "\0\xdf\xbf\xfd\xbf\xbf\xbf\xbf\xbf%s%n", 13));
+    lua_pop(L, 1);
+    char addr[64];
+    snprintf(addr, sizeof(addr), "%p", (void *)L);
+    assert(!strcmp(lua_pushfstring(L, "%p", (void *)L), addr));
+    lua_pop(L, 1);
+
+    luaL_where(L, 0);
+    assert(!strcmp(lua_tostring(L, -1), ""));
+    lua_pop(L, 1);
+    luaL_traceback(L, L, NULL, 0);
+    assert(!strcmp(lua_tostring(L, -1), "stack traceback:"));
+    lua_pop(L, 1);
+
+    lua_State *co = lua_newthread(L);
+    const char co_src[] = "coroutine.yield(7)";
+    assert(luaL_loadbuffer(co, co_src, sizeof(co_src)-1, "=co") == LUA_OK);
+    int results = 0;
+    assert(lua_resume(co, L, 0, &results) == LUA_YIELD && results == 1);
+    luaL_traceback(L, co, "co", 0);
+    assert(!strcmp(lua_tostring(L, -1), "co\nstack traceback:\n\t[C]: in field 'yield'"
+                                       "\n\tco:1: in main chunk"));
+    assert(lua_gettop(co) == 1 && lua_tointeger(co, -1) == 7);
+    assert(lua_closethread(co, L) == LUA_OK);
+    lua_pop(L, 2);
+
+    lua_register(L, "aux_badtype", aux_badtype);
+    lua_register(L, "aux_failure", aux_failure);
+    const char type_src[] = "local t = setmetatable({}, {__name='widget'})\naux_badtype(t)";
+    assert(luaL_loadbuffer(L, type_src, sizeof(type_src)-1, "=aux") == LUA_OK);
+    assert(lua_pcall(L, 0, 0, 0) == LUA_ERRRUN);
+    assert(!strcmp(lua_tostring(L, -1),
+        "aux:2: bad argument #1 to 'aux_badtype' (integer expected, got widget)"));
+    lua_pop(L, 1);
+    const char error_src[] = "aux_failure('%n')";
+    assert(luaL_loadbuffer(L, error_src, sizeof(error_src)-1, "=aux") == LUA_OK);
+    assert(lua_pcall(L, 0, 0, 0) == LUA_ERRRUN);
+    assert(!strcmp(lua_tostring(L, -1), "aux:1: error 42 (%n)"));
+    lua_pop(L, 1);
+    const char method_src[] = "local t = { f=... }; t:f()";
+    assert(luaL_loadbuffer(L, method_src, sizeof(method_src)-1, "=aux") == LUA_OK);
+    lua_pushcfunction(L, aux_badself);
+    assert(lua_pcall(L, 1, 0, 0) == LUA_ERRRUN);
+    assert(!strcmp(lua_tostring(L, -1), "aux:1: calling 'f' on bad self (expected widget)"));
+    lua_pop(L, 1);
+    const char call_src[] = "local t = setmetatable({}, {__call=...}); t()";
+    assert(luaL_loadbuffer(L, call_src, sizeof(call_src)-1, "=aux") == LUA_OK);
+    lua_pushcfunction(L, aux_badself);
+    assert(lua_pcall(L, 1, 0, 0) == LUA_ERRRUN);
+    assert(!strcmp(lua_tostring(L, -1), "aux:1: bad extra argument #1 to 't' (expected widget)"));
+    lua_pop(L, 1);
+    lua_pushnil(L); lua_setglobal(L, "aux_badtype");
+    lua_pushnil(L); lua_setglobal(L, "aux_failure");
+
+    assert(luaL_fileresult(L, 1, NULL) == 1 && lua_toboolean(L, -1));
+    lua_pop(L, 1);
+    errno = ENOENT;
+    assert(luaL_fileresult(L, 0, "aux") == 3);
+    assert(lua_isnil(L, -3) && lua_tointeger(L, -1) == ENOENT);
+    assert(!strncmp(lua_tostring(L, -2), "aux: ", 5));
+    lua_pop(L, 3);
+    errno = 0;
+    assert(luaL_execresult(L, 0) == 3);
+    assert(lua_toboolean(L, -3) && !strcmp(lua_tostring(L, -2), "exit"));
+    assert(lua_tointeger(L, -1) == 0);
+    lua_pop(L, 3);
+    errno = EACCES;
+    assert(luaL_execresult(L, -1) == 3);
+    assert(lua_isnil(L, -3) && lua_tointeger(L, -1) == EACCES);
+    lua_pop(L, 3);
+
+    char name[64];
+    snprintf(name, sizeof(name), "lunox-aux-%ld.lua", (long)getpid());
+    FILE *file = fopen(name, "wx");
+    assert(file);
+    assert(fputs("\xef\xbb\xbf#!/usr/bin/env lua\nreturn 42", file) >= 0);
+    assert(!fclose(file));
+    int status = luaL_loadfilex(L, name, "t");
+    assert(!remove(name));
+    assert(status == LUA_OK && lua_pcall(L, 0, 1, 0) == LUA_OK);
+    assert(lua_tointeger(L, -1) == 42);
+    lua_pop(L, 1);
+    assert(luaL_loadfile(L, name) == LUA_ERRFILE);
+    assert(strstr(lua_tostring(L, -1), name));
+    lua_pop(L, 1);
+    assert(!lua_gettop(L));
+}

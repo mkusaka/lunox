@@ -41,7 +41,7 @@ pub(super) struct DebugState {
     pub(super) stack: Values,
     positions: Vec<Position>,
     pub(super) locals: Vec<super::locals::Locals>,
-    names: Vec<Option<(String, &'static str)>>,
+    pub(super) names: Vec<Option<(String, &'static str)>>,
     pub(super) failed: Option<Vec<Vec<u8>>>,
     pub(super) failed_at: Option<usize>,
 }
