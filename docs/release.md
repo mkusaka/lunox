@@ -71,3 +71,37 @@ maximum. The five process benchmarks gave a geometric mean throughput
 ratio of 0.189 relative to C Lua. Line coverage was 90.81%. Kani passed
 three harnesses. The basic suite failed on that revision. These values
 describe a single hosted run and are not release thresholds.
+
+## Assemble a candidate report
+
+Download the job lists from the two completed runs on the candidate
+revision. Keep the original JSON files for independent review. Only
+job identifiers and links enter the generated report.
+
+```sh
+gh api "repos/mkusaka/lunox/actions/runs/$CI_RUN/jobs" >ci.json
+gh api "repos/mkusaka/lunox/actions/runs/$EXTENDED_RUN/jobs" >extended.json
+python3 scripts/qualify.py "$SHA" ci.json extended.json review.json >report.json
+python3 scripts/check-release.py "$SHA" report.json
+```
+
+The review input has the same revision and checks format as the output.
+It must cover the following decisions. A missing decision fails the
+corresponding check. Do not commit private reviewer notes or raw job logs.
+
+| Key | Inspect before recording a decision |
+| --- | --- |
+| language | Syntax, execution, suspension, closures, errors and hook comparisons across both execution paths |
+| stdlib | Capability policy, library inventory, file lifetimes, clocks, host callbacks and platform differences |
+| official-suite | Basic and unreduced portable outcomes, all skips, complete audit and reasons for non-applicability |
+| resource-limits | Which host enforces the limits, resource accounting, failure recovery and subprocess behavior |
+| assumptions-reviewed | Bounds and assumptions of each Kani harness and Verus model, plus unverified components |
+| documentation | Runnable examples, configuration and known differences for this revision |
+| licenses | Lua notices, project license, shipped dependencies and retained attribution |
+| upstream-policy | Regression cases and decisions for every observed upstream discrepancy |
+
+The join requires the expected jobs on main, one run and attempt per
+workflow, and exact repository, revision and job links. Cancelled, skipped,
+pending or unsuccessful jobs cannot provide positive evidence. The input
+JSON still has to come from a trusted source. The join does not verify
+signatures, infer semantic equivalence or authorize publishing.

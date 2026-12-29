@@ -137,12 +137,27 @@ impl Lua {
         match self.find_module(&name, &path, b".", dir)? {
             Search::Missing(reason) => Ok(vec![reason]),
             Search::Found(filename, data) => {
-                let label = Value::bytes(filename);
+                // A file chunk has an @ source name. The second result of
+                // require remains the exact path returned by the searcher.
+                let source = Value::bytes([b"@".as_slice(), &filename].concat());
                 let loaded =
-                    self.load_value(&[Value::bytes(super::files::script(data)), label.clone()])?;
+                    self.load_value(&[Value::bytes(super::files::script(data)), source])?;
                 match at(&loaded, 0) {
-                    Value::Nil => self.raise(at(&loaded, 1)),
-                    loader => Ok(vec![loader, label]),
+                    Value::Nil => {
+                        let reason = super::render(&at(&loaded, 1));
+                        self.raise(Value::bytes(
+                            [
+                                b"error loading module '".as_slice(),
+                                &name,
+                                b"' from file '",
+                                &filename,
+                                b"':\n\t",
+                                &reason,
+                            ]
+                            .concat(),
+                        ))
+                    }
+                    loader => Ok(vec![loader, Value::bytes(filename)]),
                 }
             }
         }

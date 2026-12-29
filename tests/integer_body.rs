@@ -56,3 +56,26 @@ fn partial_preflight_does_not_mutate_or_skip_side_effects() -> Result<(), String
     assert!(lua.run(b"local x=0 for i=1,50000 do x=x+i end").is_err());
     Ok(())
 }
+
+#[test]
+fn leaf_calls_observe_adjustment_errors_hooks_and_metamethods() -> Result<(), String> {
+    let source = br#"
+        local function f(x,x) return x+1 end
+        local function g(x) return x//0 end
+        local function h(x,y) return x-y end
+        local function args() return 11,41,99 end
+        assert(f(args())==42 and f(0,2.5)==3.5)
+        assert(not pcall(f,1))
+        assert(f(0,setmetatable({},{__add=function() return 'meta' end}))=='meta')
+        local ok,msg=pcall(g,1)
+        assert(not ok and msg:find("divide by zero"))
+        local called=false
+        debug.sethook(function() called=true end,"c")
+        assert(h(10,5)==5)
+        debug.sethook()
+        assert(called)
+        return f(args()), h(2,5)
+    "#;
+    assert_eq!(Lua::new().run(source)?, [Value::Int(42), Value::Int(-3)]);
+    Ok(())
+}

@@ -1144,6 +1144,13 @@ impl Lua {
                 return Ok(values);
             }
             let closure = self.functions[id].clone().ok_or("invalid closure")?;
+            if self.budget.is_none()
+                && !self.debug_state.hook_enabled
+                && !self.collector.due()
+                && let Some(value) = integer_body::leaf(&closure, &args)
+            {
+                return Ok(vec![value]);
+            }
             let mut env = Env {
                 statement: 0,
                 bindings: Default::default(),

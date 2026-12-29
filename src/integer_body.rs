@@ -174,3 +174,38 @@ fn integer_step_is_modular() {
     assert_eq!(Op::Or.eval(a, b), (x | y) as i64);
     assert_eq!(Op::Xor.eval(a, b), (x ^ y) as i64);
 }
+
+// A leaf returning one numeric expression needs no local environment.
+// All arguments have already been evaluated. Resolve the last binding for
+// duplicate formal names, exactly as Env::bind would during frame setup.
+pub(super) fn leaf(closure: &super::Closure, args: &[Value]) -> Option<Value> {
+    if closure.variadic.is_some() {
+        return None;
+    }
+    let [Stmt::Return(exprs)] = closure.body.as_slice() else {
+        return None;
+    };
+    let [Expr::Binary(op, left, right, _)] = exprs.as_slice() else {
+        return None;
+    };
+    if !matches!(
+        *op,
+        "+" | "-" | "*" | "/" | "//" | "%" | "^" | "&" | "|" | "~" | "<<" | ">>"
+    ) {
+        return None;
+    }
+    let operand = |e: &Expr| match e {
+        Expr::Int(n) => Some(Value::Int(*n)),
+        Expr::Float(n) => Some(Value::Float(*n)),
+        Expr::Var(name) => {
+            let index = closure.params.iter().rposition(|v| v == name)?;
+            match args.get(index)? {
+                v @ (Value::Int(_) | Value::Float(_)) => Some(v.clone()),
+                _ => None,
+            }
+        }
+        _ => None,
+    };
+    // Arithmetic errors require the ordinary path for source context.
+    super::binary(op, operand(left)?, operand(right)?).ok()
+}

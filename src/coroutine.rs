@@ -18,7 +18,7 @@ pub(super) const STACK_OVERFLOW: &str = "coroutine stack overflow";
 
 enum State {
     New(Value),
-    Active,
+    Active { yieldable: bool },
     Suspended(Stack),
     Failed(Stack, Value),
     Dead,
@@ -55,6 +55,14 @@ impl Threads {
         } else {
             self.debug.entry(id).or_default()
         }
+    }
+
+    fn enter(&mut self, id: usize, depth: usize, state: &mut super::debug::DebugState) -> usize {
+        // A child can query its caller while the caller is inside a native callback.
+        if let Some(State::Active { yieldable }) = self.states.get_mut(&self.current) {
+            *yieldable = self.yield_depth == Some(depth);
+        }
+        self.switch(id, state)
     }
 
     fn switch(&mut self, id: usize, state: &mut super::debug::DebugState) -> usize {
@@ -112,7 +120,7 @@ impl Threads {
         }
         match self.states.get(&id) {
             Some(State::New(_) | State::Suspended(_)) => "suspended",
-            Some(State::Active) => "normal",
+            Some(State::Active { .. }) => "normal",
             _ => "dead",
         }
     }
@@ -425,18 +433,22 @@ impl Lua {
     }
 
     fn resume_thread(&mut self, id: usize, args: Values) -> std::result::Result<Values, Value> {
-        if id == 0 || matches!(self.threads.states.get(&id), Some(State::Active)) {
+        if id == 0 || matches!(self.threads.states.get(&id), Some(State::Active { .. })) {
             return Err(bytes("cannot resume non-suspended coroutine"));
         }
         if self.threads.status(id) != "suspended" {
             return Err(bytes("cannot resume dead coroutine"));
         }
-        let (mut stack, mut action) = match self.threads.states.insert(id, State::Active) {
+        let (mut stack, mut action) = match self
+            .threads
+            .states
+            .insert(id, State::Active { yieldable: false })
+        {
             Some(State::New(target)) => (Vec::new(), ByteExit::TailCall(target, args)),
             Some(State::Suspended(stack)) => (stack, ByteExit::Return(args)),
             _ => return Err(bytes("invalid coroutine state")),
         };
-        let caller = self.threads.switch(id, &mut self.debug_state);
+        let caller = self.threads.enter(id, self.depth, &mut self.debug_state);
         let mark = self.roots.mark();
         self.roots.value(&Value::Thread(id));
         self.activate_stack(&mut stack);
@@ -499,13 +511,17 @@ impl Lua {
         if id == 0 {
             return Err("cannot close a normal coroutine".into());
         }
-        if matches!(self.threads.states.get(&id), Some(State::Active)) {
+        if matches!(self.threads.states.get(&id), Some(State::Active { .. })) {
             return Err(format!(
                 "cannot close a {} coroutine",
                 self.threads.status(id)
             ));
         }
-        let (mut stack, outcome) = match self.threads.states.insert(id, State::Active) {
+        let (mut stack, outcome) = match self
+            .threads
+            .states
+            .insert(id, State::Active { yieldable: false })
+        {
             Some(State::Suspended(stack)) => (stack, Ok(())),
             Some(State::Failed(stack, error)) => {
                 self.pending_error = Some(error);
@@ -513,7 +529,7 @@ impl Lua {
             }
             _ => (Vec::new(), Ok(())),
         };
-        let caller = self.threads.switch(id, &mut self.debug_state);
+        let caller = self.threads.enter(id, self.depth, &mut self.debug_state);
         let mark = self.roots.mark();
         self.roots.value(&Value::Thread(id));
         self.activate_stack(&mut stack);
@@ -558,12 +574,13 @@ impl Lua {
                 args.push(Value::Thread(current));
             }
             "coroutine.yield" => {
-                return Err(if current == 0 {
+                // Raise a native error object so a stripped Lua caller
+                // cannot add a synthetic source location to this diagnostic.
+                return self.raise(bytes(if current == 0 {
                     "attempt to yield from outside a coroutine"
                 } else {
-                    "attempt to yield across a native call"
-                }
-                .into());
+                    "attempt to yield across a C-call boundary"
+                }));
             }
             "coroutine.create" | "coroutine.wrap" => {
                 let Some(target @ (Value::Function(_) | Value::Native(_))) =
@@ -591,7 +608,15 @@ impl Lua {
         match name {
             "coroutine.status" => Ok(vec![bytes(self.threads.status(id))]),
             "coroutine.isyieldable" => Ok(vec![Value::Bool(
-                id != 0 && (id != current || self.threads.yield_depth == Some(self.depth)),
+                id != 0
+                    && if id == current {
+                        self.threads.yield_depth == Some(self.depth)
+                    } else {
+                        !matches!(
+                            self.threads.states.get(&id),
+                            Some(State::Active { yieldable: false })
+                        )
+                    },
             )]),
             "coroutine.resume" => {
                 args.remove(0);
@@ -777,6 +802,22 @@ mod tests {
             assert(table.concat(events,',')=='call,line,call,return,line,return')
         "#,
         )?;
+        Ok(())
+    }
+
+    #[test]
+    fn native_boundaries_preserve_parent_yieldability() -> Result<()> {
+        for source in [
+            include_bytes!("../tests/lua/native-boundary.lua").as_slice(),
+            include_bytes!("../tests/lua/yield-callbacks.lua").as_slice(),
+            include_bytes!("../tests/lua/yield-handler.lua").as_slice(),
+        ] {
+            Lua::new().run(source)?;
+            Lua::new().run_script(
+                b"local f = assert(load(...)); assert(load(string.dump(f, true)))()",
+                &[source.to_vec()],
+            )?;
+        }
         Ok(())
     }
 
