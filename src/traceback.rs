@@ -46,6 +46,7 @@ impl Lua {
                         .rposition(|f| matches!(f, Value::Native("load")))
                 })
                 .map_or(0, |i| i + 1)
+                .max(debug.failed_at.unwrap_or(0).min(debug.stack.len()))
         };
         let end = start + failed.len();
         let count = (host + failed.len() + debug.stack.len()).saturating_sub(level);
@@ -240,5 +241,30 @@ fn traceback_spans_recursive_source_and_heap_frames() -> Result<()> {
     Lua::new().run_script_named(source, &[], b"=probe")?;
     let proto = crate::codegen::compile_chunk(source, b"=probe")?;
     Lua::new().run_bytecode(&crate::chunk::dump(&proto, false)?)?;
+    Ok(())
+}
+
+#[test]
+fn overflow_trace_keeps_live_callers_below_the_heap_segment() -> Result<()> {
+    let source = br#"local function recurse() recurse() end
+local function enter()
+    recurse()
+end
+local ok, trace = xpcall(enter, debug.traceback)
+assert(not ok and trace:find("stack overflow"), trace)
+local calls = 0
+for line in trace:gmatch("overflow:(%d+):") do
+    if line == "3" then break end
+    assert(line == "1", trace)
+    calls = calls + 1
+end
+assert(calls > 15 and trace:find("overflow:3:", 1, true), trace)
+"#;
+    let mut vm = Lua::new();
+    vm.enable_test_api()?;
+    vm.run_script_named(source, &[], b"=overflow")?;
+    let proto = crate::codegen::compile_chunk(source, b"=overflow")?;
+    vm.run_bytecode(&crate::chunk::dump(&proto, false)?)?;
+    assert_eq!(vm.debug_state.failed_at, None);
     Ok(())
 }

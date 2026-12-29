@@ -238,10 +238,16 @@ impl Lua {
             && message == STACK_OVERFLOW
             && self.pending_error.is_none()
             && self.close_handler.is_some()
-            && self.with_overflow_stack(&stack, |vm| vm.prepare_close_error(message))
-            && let Some(handler) = &mut self.close_handler
         {
-            handler.transformed = true;
+            // The handler runs before unwinding the live source callers.
+            // Insert the captured heap segment above their debug slots.
+            let top = self.debug_state.stack.len();
+            let previous = self.debug_state.failed_at.replace(top);
+            let handled = self.with_overflow_stack(&stack, |vm| vm.prepare_close_error(message));
+            self.debug_state.failed_at = previous;
+            if handled && let Some(handler) = &mut self.close_handler {
+                handler.transformed = true;
+            }
         }
         stack
             .into_iter()

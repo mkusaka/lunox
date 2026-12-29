@@ -43,6 +43,7 @@ pub(super) struct DebugState {
     pub(super) locals: Vec<super::locals::Locals>,
     names: Vec<Option<(String, &'static str)>>,
     pub(super) failed: Option<Vec<Vec<u8>>>,
+    pub(super) failed_at: Option<usize>,
 }
 
 // Defer line-table decoding to inspection. Most calls never ask for it.
