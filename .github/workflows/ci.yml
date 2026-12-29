@@ -32,3 +32,5 @@ jobs:
       - run: cargo test --locked --workspace --doc
       - run: cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
       - run: cargo build --locked --release
+      - run: bash scripts/reference.sh
+      - run: python3 scripts/compat.py

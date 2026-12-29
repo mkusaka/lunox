@@ -1,0 +1,99 @@
+"""Compare standalone Lunox chunks with the pinned Lua interpreter.
+
+Run after bash scripts/reference.sh and a release build. This corpus is
+independent of the full upstream test suite, which also uses C extensions.
+"""
+
+import argparse
+import os
+from pathlib import Path
+import subprocess
+import sys
+
+
+ROOT = Path(__file__).resolve().parent.parent
+CASES = {
+    "version": "print(_VERSION)",
+    "booleans": "print(not 0, not nil, false or 0, true and 'x')",
+    "short-circuit": "print(false and error('bad'), true or error('bad'))",
+    "precedence": "print(1+2*3, 1<<2+1, 8//3*3, 1+2==3 and 5 or 0)",
+    "shift": "print(1 << -1, 10 >> -2, 1 << 64, -1 >> 62)",
+    "overflow": "print(math.maxinteger+1, math.mininteger-1, -math.mininteger)",
+    "hex": "print(0xffffffffffffffff, 0xdeadbeef, math.tointeger(0x1.fp+4))",
+    "literal": r'''print("a\0\255\x00a", [==[hello]=]world]==])''',
+    "comment": "--[==[ ignored token { ]==]\nprint(7)",
+    "function": "local function f(n) if n<=1 then return 1 end return n*f(n-1) end print(f(5))",
+    "capture": "local x=2; local function f() x=x+1 return x end; local x=0; print(f(),f(),x)",
+    "loops": "local s=0; for i=7,1,-2 do s=s+i end; while s>12 do s=s-1 end; print(s)",
+    "repeat": "local x=0; repeat x=x+1; local done=x==4 until done; print(x)",
+    "for-in": "local n=0; for k,v in ipairs({4,3,2}) do n=n+k*v end print(n)",
+    "scope": "local a <const> = 2; do local a=3; print(a) end print(a)",
+    "assign": "local a,b=1,2; a,b=b,a; print(a,b)",
+    "method": "local t={x=42}; function t:f(y) return self.x+y end print(t:f(1))",
+    "varargs": "local function f(...) return select('#', ...), ... end print(f(1,nil,3))",
+    "adjustment": "local function f() return 1,2 end print((f()),f(),f())",
+    "table-key": "local t={[1]='a'}; t[1.0]='b'; print(t[1],t[1.0])",
+    "sequence": "local t={4,1,3}; table.insert(t,2,2); table.sort(t); print(table.concat(t,','))",
+    "pack": "local t=table.pack(1,nil,3,nil); print(t.n,table.unpack(t,1,t.n))",
+    "move": "local t={1,2,3}; table.move(t,1,3,2); print(table.concat(t))",
+    "math": "print(math.type(1),math.type(1.0),math.tointeger(2.5),math.floor(-0.5))",
+    "strings": "print(('abc'):sub(-2),string.rep('a',3,'-'),string.byte('hello',2,4))",
+    "utf8": "local s=utf8.char(97,233,65536); print(#s,utf8.len(s),utf8.codepoint(s,1,-1))",
+    "metatable": "local t=setmetatable({}, {__index={a=2}, __len=function() return 7 end}); print(t.a,#t)",
+    "protected": "local ok=pcall(function() error('failed') end); print(ok)",
+}
+# Deterministic cross-product, including signed division with nonzero divisor.
+for a in (-17, -1, 0, 1, 17):
+    for b in (-5, -1, 1, 5):
+        CASES[f"div-{a}-{b}"] = f"local a,b={a},{b}; print(a//b,a%b,(a//b)*b+a%b)"
+
+
+def run(binary, source):
+    return subprocess.run(
+        [binary, "-"],
+        input=source.encode(),
+        env={**os.environ, "LC_ALL": "C", "TZ": "UTC", "LUA_INIT": "", "LUA_INIT_5_5": ""},
+        capture_output=True,
+        timeout=5,
+        check=False,
+    )
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--lua", type=Path, default=ROOT / "target/reference/lua-5.5.1/src/lua")
+    parser.add_argument("--lunox", type=Path, default=ROOT / "target/release/lunox")
+    options = parser.parse_args()
+    for name, binary in vars(options).items():
+        if not binary.is_file():
+            parser.error(f"missing {name} executable")
+    if options.lua.samefile(options.lunox):
+        parser.error("expected two distinct executables")
+    identity = run(options.lua, "print(_VERSION)")
+    if identity.returncode != 0 or identity.stdout != b"Lua 5.5\n":
+        parser.error("reference does not report Lua 5.5")
+    failed = 0
+    for name, source in CASES.items():
+        try:
+            expected = run(options.lua, source)
+            actual = run(options.lunox, source)
+        except subprocess.TimeoutExpired:
+            print(f"FAIL {name}: timed out", file=sys.stderr)
+            failed += 1
+            continue
+        if (
+            expected.returncode != 0
+            or actual.returncode != 0
+            or actual.stdout != expected.stdout
+            or actual.stderr != expected.stderr
+        ):
+            failed += 1
+            print(f"FAIL {name}: {source}", file=sys.stderr)
+            for label, result in (("lua", expected), ("lunox", actual)):
+                print(f"  {label}: exit={result.returncode}, stdout={result.stdout!r}", file=sys.stderr)
+    print(f"Lua differential tests: {len(CASES) - failed}/{len(CASES)} passed")
+    return int(failed != 0)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

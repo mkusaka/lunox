@@ -1,2 +1,50 @@
-# lunox
-Lua. Proven. Fast. A verified Lua runtime forged in Rust.
+# Lunox
+
+A work in progress toward a safe Rust implementation of Lua 5.5.1.
+The interpreter is experimental. Do not run untrusted scripts or rely on
+complete Lua compatibility, sandboxing, or formal verification yet.
+
+## Local development
+
+Use [Ohm](https://github.com/astral-experiments/ohm-rust) for development
+builds. Install mold on GNU/Linux. The repository config selects it via the
+system compiler driver. Use upstream Rust and Cargo for CI and release builds.
+
+```sh
+ohm build
+ohm test
+./target/debug/lunox -e 'local function square(x) return x*x end print(square(7))'
+```
+
+The library accepts bytes as input and returns Lua values. Output produced
+by print is buffered until the host drains it.
+
+```rust
+use lunox::{Lua, Value};
+
+let mut vm = Lua::new();
+vm.set_budget(Some(10_000));
+assert_eq!(vm.run(b"return 6*7")?, vec![Value::Int(42)]);
+# Ok::<(), String>(())
+```
+
+## Checks
+
+Run the official Cargo commands in the CI workflow with stable Rust, Clippy,
+mold and nextest. To compare a release build with upstream Lua, run
+`bash scripts/reference.sh` and then `python3 scripts/compat.py`.
+Both upstream archives are SHA-256 checked and extracted under target.
+The comparison corpus is separate from the upstream test suite. The suite
+is downloaded for follow-up porting work. No C runtime is linked into Lunox.
+
+## Current boundaries
+
+The source interpreter evaluates a parsed tree. Tables and closures live
+in a VM-owned heap. Collection between chunks does not bound memory during
+a chunk. An evaluation budget does not bound native callbacks, allocations
+or all parsing work. Use only trusted inputs.
+
+The standard library is incomplete. Coroutines, to-be-closed variables,
+native C modules, incremental and generational collection, and full debug
+support remain open. The initial arithmetic and instruction Kani harnesses
+are proof obligations, not a correctness claim.

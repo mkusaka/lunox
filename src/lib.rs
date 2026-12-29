@@ -11,3 +11,4 @@ mod vm;
 
 pub use ops::render;
 pub use vm::{Lua, Value};
+pub mod opcode;
