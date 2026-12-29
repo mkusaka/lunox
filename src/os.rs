@@ -4,6 +4,14 @@ use super::{Key, Lua, Result, Value, Values, at, bytes, render};
 use crate::stdlib::integer;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
+/// A guest requested termination. The embedding application chooses whether
+/// to stop, reuse the state or run finalizers with Lua::close.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ExitRequest {
+    pub status: i64,
+    pub close: bool,
+}
+
 const DAY: i64 = 86400;
 const MONTHS: [&str; 12] = [
     "January",
@@ -225,17 +233,41 @@ impl Date {
 }
 
 impl Lua {
+    /// Inspect the guest termination request without resuming execution.
+    pub fn exit_request(&self) -> Option<ExitRequest> {
+        self.exit_request
+    }
+
+    /// Acknowledge a guest exit. Execution stays suspended until acknowledged.
+    pub fn take_exit_request(&mut self) -> Option<ExitRequest> {
+        self.exit_request.take()
+    }
+
+    pub(super) fn check_exit(&self) -> Result<()> {
+        if self.exit_request.is_some() {
+            Err("guest requested exit".into())
+        } else {
+            Ok(())
+        }
+    }
+}
+
+impl Lua {
     /// Install the UTC-only time library. os.clock measures monotonic elapsed
     /// seconds since installation, not process CPU time. No shell, environment,
     /// locale mutation, or filesystem operations are enabled.
     pub fn enable_os(&mut self) {
-        let id = self.alloc();
+        let id = match self.get(0, bytes("os")) {
+            Value::Table(id) => id,
+            _ => self.alloc(),
+        };
         self.clock_origin = Some(Instant::now());
         for table in [0, self.modules[2]] {
             self.set(table, Key::bytes(b"os".to_vec()), Value::Table(id));
         }
         for name in [
             "os.clock",
+            "os.exit",
             "os.date",
             "os.time",
             "os.difftime",
@@ -286,6 +318,18 @@ impl Lua {
         let start = self.clock_origin.ok_or("time library disabled")?;
         let value = match name {
             "os.clock" => Value::Float(start.elapsed().as_secs_f64()),
+            "os.exit" => {
+                let status = match args.first() {
+                    None | Some(Value::Nil | Value::Bool(true)) => 0,
+                    Some(Value::Bool(false)) => 1,
+                    Some(code) => integer(code)?,
+                };
+                self.exit_request = Some(ExitRequest {
+                    status,
+                    close: args.get(1).is_some_and(super::truth),
+                });
+                return Err("guest requested exit".into());
+            }
             "os.time" => match at(args, 0) {
                 Value::Nil => Value::Int(now()?),
                 Value::Table(id) => Value::Int(self.time_from_table(id)?),
@@ -348,14 +392,14 @@ mod tests {
     use super::*;
 
     #[test]
-    fn only_time_functions_are_installed() -> Result<()> {
+    fn host_shell_is_not_installed() -> Result<()> {
         let mut vm = Lua::new();
         vm.run(b"assert(os == nil)")?;
         vm.enable_os();
         vm.run(
             br#"
             assert(os == require("os"))
-            assert(os.execute == nil and os.getenv == nil and os.exit == nil)
+            assert(os.execute == nil and os.getenv == nil and type(os.exit) == "function")
             assert(os.clock() >= 0 and type(os.time()) == "number")
             assert(os.setlocale("C","time") == "C" and os.setlocale(nil) == "C")
             assert(os.setlocale("missing") == nil and not pcall(os.setlocale, "C", "bogus"))

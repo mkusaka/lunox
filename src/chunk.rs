@@ -6,6 +6,8 @@ use std::rc::Rc;
 
 type Result<T> = std::result::Result<T, String>;
 
+// LUAI_MAXSHORTLEN in the standard Lua 5.5.1 build.
+pub(crate) const MAX_SHORT_STRING: usize = 40;
 const MAX_DEPTH: usize = 100;
 const MAX_BYTES: usize = 64 * 1024 * 1024;
 const MAX_ENTRIES: usize = 2_000_000;
@@ -369,7 +371,8 @@ impl<'a> Writer<'a> {
                 self.data.extend_from_slice(&value.to_le_bytes());
             }
             Constant::Bytes(s) => {
-                self.data.push(if s.len() <= 40 { 4 } else { 20 });
+                self.data
+                    .push(if s.len() <= MAX_SHORT_STRING { 4 } else { 20 });
                 self.string(Some(s))?;
             }
         }

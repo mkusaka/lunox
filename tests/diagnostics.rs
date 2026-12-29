@@ -102,3 +102,65 @@ fn deep_load_uses_register_execution_and_limits_nesting() -> Result<(), String> 
     }
     Ok(())
 }
+
+#[test]
+fn host_owns_guest_exit_and_can_resume() -> Result<(), String> {
+    let mut lua = Lua::new();
+    lua.enable_os();
+    let program=b"local co=coroutine.create(function() os.exit(5,true) end); coroutine.resume(co); print('after')";
+    assert!(lua.run(program).is_err());
+    assert_eq!(
+        lua.exit_request(),
+        Some(lunox::ExitRequest {
+            status: 5,
+            close: true
+        })
+    );
+    assert!(lua.run(b"print('still stopped')").is_err());
+    assert!(lua.take_output().is_empty());
+    assert!(lua.take_exit_request().is_some());
+    lua.run(
+        br#"local f,msg,why=package.loadlib("none","*"); assert(not f and msg and why=="absent")"#,
+    )?;
+    Ok(())
+}
+
+#[test]
+fn commands_require_a_host_callback() -> Result<(), String> {
+    use lunox::{CommandRequest, CommandStatus};
+    let mut lua = Lua::new();
+    lua.enable_os();
+    lua.run(b"assert(io.popen==nil and os.execute==nil)")?;
+    lua.set_command_handler(|request| match request {
+        CommandRequest::Execute(b"run") => Ok((CommandStatus::Exit(0), b"ok".to_vec())),
+        CommandRequest::Read(b"read") => Ok((CommandStatus::Exit(7), b"hello\n".to_vec())),
+        CommandRequest::Write {
+            command: b"feed",
+            input: b"a\0b",
+        } => Ok((CommandStatus::Signal(12), Vec::new())),
+        _ => Err("denied".into()),
+    });
+    lua.run(
+        br#"
+        assert(os.execute())
+        local ok,what,code=os.execute('run')
+        assert(ok and what=='exit' and code==0)
+        assert(not os.execute('other'))
+        assert(not pcall(io.popen,'read','r+'))
+        assert(not io.popen('other'))
+        local f=assert(io.popen('read'))
+        assert(f:read()=='hello' and not f:seek())
+        local ok,what,code=f:close()
+        assert(not ok and what=='exit' and code==7)
+        local w=assert(io.popen('feed','w'))
+        assert(w:write('a\0','b'))
+        local ok,what,code=io.close(w)
+        assert(not ok and what=='signal' and code==12)
+        old=assert(io.popen('feed','w'))
+    "#,
+    )?;
+    assert_eq!(lua.take_output(), b"ok");
+    lua.set_command_handler(|_| Err("no commands".into()));
+    lua.run(b"assert(io.type(old)=='closed file')")?;
+    Ok(())
+}

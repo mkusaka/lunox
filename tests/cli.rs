@@ -317,3 +317,70 @@ fn virtual_overlay_shadows_host_entries_without_changing_them() -> io::Result<()
     assert_eq!(count, 2);
     Ok(())
 }
+
+#[test]
+fn cli_warning_controls_stderr_and_shutdown() -> io::Result<()> {
+    let out = invoke(
+        &[
+            "-E",
+            "-e",
+            r#"
+        io.stderr:write("err\0",42,"\n"):flush()
+        io.output(io.stderr)
+        io.write("routed\n")
+        io.output(io.stdout)
+        print("out")
+        warn("@on")
+        warn("@off","-literal")
+        warn("@off")
+        warn("hidden")
+        local ok,why=pcall(warn,"part",{})
+        assert(not ok and why:find("got table"))
+        warn("@on")
+        setmetatable({}, {__gc=function() error("cleanup",0) end})
+        collectgarbage()
+        keep=setmetatable({}, {__gc=function() error({}) end})
+    "#,
+        ],
+        b"",
+    )?;
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(out.stdout, b"out\n");
+    assert_eq!(out.stderr,b"err\x0042\nrouted\nLua warning: @off-literal\nLua warning: error in __gc (cleanup)\nLua warning: error in __gc (error object is not a string)\n");
+    Ok(())
+}
+
+#[test]
+fn exit_requests_have_cli_status_and_optional_cleanup() -> io::Result<()> {
+    for (argument, status, cleanup) in [
+        ("false", 1, false),
+        ("true", 0, false),
+        ("nil,true", 0, true),
+        ("23,true", 23, true),
+    ] {
+        let source = format!(
+            r#"
+            keep=setmetatable({{}},{{__gc=function() print("gc") end}})
+            print("before")
+            pcall(os.exit,{argument})
+            print("after")
+        "#
+        );
+        let output = invoke(&["-E", "-e", &source], b"")?;
+        assert_eq!(output.status.code(), Some(status));
+        assert!(output.stderr.is_empty());
+        assert_eq!(
+            output.stdout,
+            if cleanup {
+                &b"before\ngc\n"[..]
+            } else {
+                b"before\n"
+            }
+        );
+    }
+    Ok(())
+}

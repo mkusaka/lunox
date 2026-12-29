@@ -17,7 +17,7 @@ values, tables, metamethods and library functions. Test each path separately.
 | `lobject.c`, `lstate.c`, `ltable.c`, `lstring.c` | `vm.rs`, `ops.rs` | Rust enum values, byte strings, dense arrays and sparse hash indexes and VM-local IDs |
 | `llex.c`, `lctype.c`, `lparser.c` | `lexer.rs`, `compiler.rs` | Byte lexer, lexical binding checks and expression tree |
 | `lcode.c`, `lopcodes.h` | `codegen.rs`, `opcode.rs` | Register allocation, jump patching, opcode fields |
-| `ldump.c`, `lundump.c`, `lzio.c` | `chunk.rs` | Buffered binary codec for little-endian instructions, i64 and f64 |
+| `ldump.c`, `lundump.c`, `lzio.c` | `chunk.rs`, `validate.rs` | Buffered binary codec for little-endian instructions, i64 and f64, plus prototype checks |
 | `lvm.c`, `ldo.c`, `lfunc.c`, `ltm.c` | `bytevm.rs`, `vm.rs`, `ops.rs`, `meta.rs` | Register execution, calls, shared closure bindings and table metatables |
 | `lgc.c`, `lmem.c` | `gc.rs`, `vm.rs` | Root tracing, incremental sweep, tenuring and table finalizers |
 | `lapi.c`, `lauxlib.c`, `linit.c`, `lbaselib.c` | `lib.rs`, `vm.rs`, `stdlib.rs` | Rust embedding, library registration and base functions |
@@ -36,7 +36,7 @@ values, tables, metamethods and library functions. Test each path separately.
 | M2-01 | Labels, `goto` and close handling need full conformance checks. The parser limits nesting and expression chains. | Positive and negative grammar cases, scope-exit tests and upstream limit comparisons. |
 | M2-02 | Line records and upvalue names need full verification. Register and constant limits need conformance checks. | Run emitted chunks in Lua and Lunox, inspect debug lines and upvalues with upstream `luac`. |
 | M3-01 | Opcode names and decoding do not establish full execution coverage. To-be-closed slots, closing iterators and tail-call trampolines need deep interoperability tests. | Per-opcode execution tests covering normal and error paths, plus deep tail recursion and close ordering. |
-| M3-02 | The codec checks structure, with register checks at execution time. A structural prepass checks operands and branch targets. Control-flow dataflow verification remains open. | Check instruction boundaries, register ranges, control flow and nested function metadata before execution. |
+| M3-02 | The validator checks register ranges, open result lists, paired instructions, loop back edges and variadic frame layouts. It does not track register initialization across all paths. | Check instruction boundaries, register ranges, control flow and nested function metadata before execution. |
 | M4-01 | Marking remains atomic. Minor cycles conservatively rescan tenured objects. Exported objects remain pinned and memory counts are approximate. | Run upstream GC tests with collection during calls and verify reachability across suspended frames. |
 | M4-02 | Coroutines use resumable register frames. Yielding across native calls and instruction-level debug hooks remain incomplete. | Compare yield, resume, protected-call errors and traceback behavior across both execution paths. |
 | M5-01 | Library surface and CLI flags are incomplete. Native C module loading and a drop-in C ABI are outside the safe Rust core. | Inventory base, package, I/O, OS, debug and coroutine APIs. Test script arguments, diagnostics and CLI exit codes. Track C-specific cases separately. |
@@ -44,7 +44,7 @@ values, tables, metamethods and library functions. Test each path separately.
 
 ## Reproduction and triage
 
-Build release binaries and the `roundtrip` example, then run:
+After building the release binaries and the `roundtrip` example, run the checks below.
 
 ```sh
 bash scripts/reference.sh
@@ -53,13 +53,23 @@ python3 scripts/bytecode.py
 python3 scripts/generated.py
 python3 scripts/upstream.py --inventory
 python3 scripts/upstream.py --compile-inventory
+python3 scripts/upstream.py --large
+python3 scripts/suite_matrix.py --mode dump --compare-reference closure locals
 python3 scripts/upstream.py --individual math pm strings utf8 tpack literals bitwise sort
 python3 scripts/upstream.py
 ```
 
 The setup script verifies the source and test archive checksums. The compatibility and bytecode scripts use curated examples. Inventory
-commands measure parsing and bytecode loading. Individual tests start fresh
+commands measure parsing and bytecode loading. The compile inventory loads
+Lunox chunks in Lua and checks Lua chunks with and without debug data in
+Lunox. It never executes the compiled tests. The large run executes
+`big.lua` and `verybig.lua` at full size. Individual tests start fresh
 VMs under portable settings. The last command runs the basic suite in order.
+
+The matrix command compares test outcomes under both engines. Only joint
+success counts as a pass. With `--mode stripped`, tests expecting local
+names, source lines or hook events may fail on both engines. Compare the
+diagnostics before attributing a failure to either implementation.
 See the [official test instructions](https://www.lua.org/tests/) for the
 separate upstream runs.
 

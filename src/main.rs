@@ -74,13 +74,16 @@ fn repl(lua: &mut Lua) -> io::Result<()> {
             &chunk
         };
         if let Err(error) = execute(lua, code, None, true, b"=stdin") {
+            if lua.exit_request().is_some() {
+                return Ok(());
+            }
             eprintln!("lunox: {error}");
         }
         chunk.clear();
     }
 }
 
-fn run() -> Result<(), String> {
+fn run() -> Result<ExitCode, String> {
     let argv: Vec<OsString> = std::env::args_os().collect();
     let args: Vec<Vec<u8>> = argv.iter().map(|s| s.as_encoded_bytes().to_vec()).collect();
     let mut index = 1;
@@ -109,7 +112,7 @@ fn run() -> Result<(), String> {
             b"-v" => version = true,
             b"-h" | b"--help" => {
                 println!("{USAGE}");
-                return Ok(());
+                return Ok(ExitCode::SUCCESS);
             }
             b"-E" => {}
             b"-W" => commands.push(Command::Warnings),
@@ -142,6 +145,10 @@ fn run() -> Result<(), String> {
     }
     let mut lua = Lua::new();
     lua.enable_os();
+    if files {
+        lua.set_debug_console(io::BufReader::new(io::stdin()), io::stderr());
+    }
+    lua.set_stderr(io::stderr());
     lua.set_warning_handler(|message| {
         let mut err = io::stderr().lock();
         let _ = err
@@ -212,15 +219,24 @@ fn run() -> Result<(), String> {
     })();
     // Run finalizers on both success and script errors, preserving the first
     // error if the final output stream also fails.
-    let trailing = lua.close();
+    let exit = lua.take_exit_request();
+    let trailing = if exit.is_some_and(|e| !e.close) {
+        lua.take_output()
+    } else {
+        lua.close()
+    };
     let mut stdout = io::stdout().lock();
     let flush = stdout.write_all(&trailing).and_then(|()| stdout.flush());
-    status.and(flush.map_err(|e| e.to_string()))
+    if let Some(request) = exit {
+        return Ok(ExitCode::from(request.status as u8));
+    }
+    status.and(flush.map_err(|e| e.to_string()))?;
+    Ok(ExitCode::SUCCESS)
 }
 
 fn main() -> ExitCode {
     match run() {
-        Ok(()) => ExitCode::SUCCESS,
+        Ok(status) => status,
         Err(message) => {
             eprintln!("lunox: {message}");
             ExitCode::FAILURE

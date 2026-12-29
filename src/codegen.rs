@@ -412,7 +412,7 @@ impl Generator<'_> {
             }
             Expr::Index(table, key) => {
                 if let Expr::Bytes(bytes) = key.as_ref()
-                    && bytes.len() <= 40
+                    && bytes.len() <= crate::chunk::MAX_SHORT_STRING
                 {
                     let k = self.constant(Constant::Bytes(bytes.clone()));
                     if u8::try_from(k).is_ok() {
@@ -508,7 +508,7 @@ impl Generator<'_> {
     // require a short string constant whose index fits in the C or B operand.
     fn global(&mut self, name: &str, next: &mut usize) -> Result<(Place, usize)> {
         let k = self.constant(Constant::Bytes(name.as_bytes().to_vec().into()));
-        let field = name.len() <= 40 && u8::try_from(k).is_ok();
+        let field = name.len() <= crate::chunk::MAX_SHORT_STRING && u8::try_from(k).is_ok();
         let table = if let Some(reg) = self.local("_ENV") {
             if field {
                 return Ok((Place::Field(reg, k), k));
@@ -877,7 +877,7 @@ impl Generator<'_> {
             Expr::Method(obj, key, args, _) => {
                 self.expr(obj, base + 1)?;
                 let k = self.constant(Constant::Bytes(key.as_bytes().to_vec().into()));
-                if key.len() <= 40 && u8::try_from(k).is_ok() {
+                if key.len() <= crate::chunk::MAX_SHORT_STRING && u8::try_from(k).is_ok() {
                     self.emit("GETFIELD", base, base + 1, k)?;
                 } else {
                     self.load_index(base, k)?;

@@ -11,7 +11,7 @@ mod stdlib;
 mod vm;
 
 pub use ops::render;
-pub use vm::{Lua, Value};
+pub use vm::{CommandRequest, CommandStatus, ExitRequest, Lua, Value};
 pub mod chunk;
 pub mod codegen;
 pub mod opcode;

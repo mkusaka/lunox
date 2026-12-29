@@ -11,13 +11,15 @@ RELEASE = ROOT / "target/release"
 LUA = ROOT / "target/reference/lua-5.5.1/src/lua"
 
 
-def invoke(command, cwd, timeout=120):
+def invoke(command, cwd, timeout=120, marker=None):
     try:
         result = subprocess.run(command, cwd=cwd, stdin=subprocess.DEVNULL,
                                 capture_output=True, timeout=timeout, check=False)
     except subprocess.TimeoutExpired:
         return "timeout"
     if result.returncode == 0:
+        if marker is not None and marker not in result.stdout.splitlines():
+            return "missing completion marker"
         return "pass"
     message = result.stderr.decode(errors="replace").strip().splitlines()
     if message and command[0] == LUA:
@@ -105,7 +107,8 @@ def main():
             action = "Compiled and loaded" if args.compile_inventory else "Parsed"
             print(f"{action} {passed}/{len(paths)} suite files")
             return int(passed != len(paths))
-        status = invoke([RELEASE / "lunox", "--allow-files", "--temp-files", "-e", "_U=true", "all.lua"], working, timeout=600)
+        status = invoke([RELEASE / "lunox", "--allow-files", "--temp-files", "-e",
+                         "_U=true", "all.lua"], working, timeout=600, marker=b"final OK !!!")
         print("Lua basic suite:", status.replace(temp, "<tmp>"))
         return int(status != "pass")
 

@@ -187,6 +187,12 @@ fn check_op(p: &Proto, pc: usize) -> Result<usize> {
         }
         Ok(())
     };
+    let field = |i| -> Result<()> {
+        match constant(i)? {
+            Constant::Bytes(key) if key.len() <= crate::chunk::MAX_SHORT_STRING => Ok(()),
+            _ => Err("expected short string field name".into()),
+        }
+    };
     let value_c = || -> Result<()> {
         if ins.k() {
             constant(c)?;
@@ -239,6 +245,9 @@ fn check_op(p: &Proto, pc: usize) -> Result<usize> {
         "LOADNIL" => span(a, b + 1)?,
         "LFALSESKIP" => {
             reg(a)?;
+            if require(p, next, "LOADTRUE")?.a() != a {
+                return Err("boolean result uses different registers".into());
+            }
             target(p, next, 1)?;
         }
         "GETUPVAL" | "SETUPVAL" => {
@@ -248,7 +257,7 @@ fn check_op(p: &Proto, pc: usize) -> Result<usize> {
         "GETTABUP" => {
             reg(a)?;
             up(b)?;
-            string(c)?;
+            field(c)?;
         }
         "GETTABLE" => {
             reg(a)?;
@@ -258,11 +267,11 @@ fn check_op(p: &Proto, pc: usize) -> Result<usize> {
         "GETFIELD" | "SELF" => {
             span(a, if name == "SELF" { 2 } else { 1 })?;
             reg(b)?;
-            string(c)?;
+            field(c)?;
         }
         "SETTABUP" => {
             up(a)?;
-            string(b)?;
+            field(b)?;
             value_c()?;
         }
         "SETTABLE" | "SETFIELD" | "SETI" => {
@@ -270,7 +279,7 @@ fn check_op(p: &Proto, pc: usize) -> Result<usize> {
             if name == "SETTABLE" {
                 reg(b)?;
             } else if name == "SETFIELD" {
-                string(b)?;
+                field(b)?;
             }
             value_c()?;
         }
@@ -279,8 +288,15 @@ fn check_op(p: &Proto, pc: usize) -> Result<usize> {
             if name == "SETLIST" {
                 span(a + 1, ins.vb())?;
             }
+            if name == "NEWTABLE" && ins.vb() > u32::BITS as usize {
+                return Err("invalid table hash exponent".into());
+            }
             if name == "NEWTABLE" || ins.k() {
-                require(p, next, "EXTRAARG")?;
+                let high = require(p, next, "EXTRAARG")?.ax();
+                // Lua uses an unsigned int for the assembled size/offset.
+                if high > (u32::MAX >> 10) as usize || ins.k() != (high != 0) {
+                    return Err("inconsistent table extension".into());
+                }
                 width = 2;
             }
         }
@@ -483,6 +499,25 @@ mod tests {
         p.code[0] = jmp | (16_777_217 << 7);
         validate(&p)?;
         p.code[0] = jmp | (16_777_218 << 7);
+        assert!(validate(&p).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn specialized_operands_match_their_lua_layout() -> Result<()> {
+        let end = op("RETURN0", 0, 0, 0)?;
+        let mut p = prototype(vec![op("GETFIELD", 0, 1, 0)?, end]);
+        p.constants.push(Constant::Bytes(vec![0; 40].into()));
+        validate(&p)?;
+        p.constants[0] = Constant::Bytes(vec![0; 41].into());
+        assert!(validate(&p).is_err());
+        p.code = vec![op("LFALSESKIP", 0, 0, 0)?, op("LOADTRUE", 1, 0, 0)?, end];
+        assert!(validate(&p).is_err());
+        p.code = vec![op("NEWTABLE", 0, 0, 0)?, op("EXTRAARG", 1, 0, 0)?, end];
+        assert!(validate(&p).is_err());
+        p.code[0] |= 1 << 15;
+        validate(&p)?;
+        p.code[0] |= 33 << 16;
         assert!(validate(&p).is_err());
         Ok(())
     }

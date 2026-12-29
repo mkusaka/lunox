@@ -34,8 +34,10 @@ Run the official Cargo commands in the CI workflow with stable Rust, Clippy,
 mold and nextest. To compare a release build with upstream Lua, run
 `bash scripts/reference.sh` and then `python3 scripts/compat.py`.
 Both upstream archives are SHA-256 checked and extracted under target.
-The comparison corpus is separate from the upstream test suite. The suite
-is downloaded for follow-up porting work. No C runtime is linked into Lunox.
+The comparison corpus is separate from the upstream test suite. Run
+`python3 scripts/upstream.py` for the official basic suite in a disposable
+directory and `python3 scripts/upstream.py --large` for the full-size
+constructor tests. No C runtime is linked into Lunox.
 
 ## Current boundaries
 
@@ -44,10 +46,11 @@ in a VM-owned heap. Allocation-triggered collection and explicit GC steps do not
 provide a hard memory limit. An evaluation budget does not bound native callbacks, allocations
 or all parsing work. Use only trusted inputs.
 
-The standard library is incomplete. Full coroutine and close semantics,
-native C modules, incremental and generational collection, and full debug
-support remain open. The initial arithmetic and instruction Kani harnesses
-are proof obligations, not a correctness claim.
+The library targets portable Lua. Native C modules and a C ABI are
+outside the current runtime. Debug information, coroutines, GC timing and
+platform-specific behavior may differ. The collector marks atomically and
+sweeps in batches. Kani checks selected Rust functions. Verus covers
+abstract models. Neither establishes correctness of the complete interpreter.
 
 The separate `lunoxc` binary emits Lua 5.5 bytecode for supported source
 constructs. The register VM accepts compatible binary chunks. See the
@@ -70,3 +73,15 @@ with `--allow-files` to read host files while keeping script writes in memory. T
 callbacks and the distinction between CLI and embedding permissions.
 Call `Lua::close` to run outstanding finalizers and retrieve trailing output.
 Dropping the VM does not run Lua callbacks.
+
+Use `-l alias=module` or `-l module` to require modules in command-line
+order. Warnings are silent until `-W` or `warn("@on")`. The CLI ignores
+Lua startup environment variables by default and accepts `-E`. With
+`--allow-files`, the debug console can read host stdin. An embedding can
+supply a separate input and output with `Lua::set_debug_console`. Only
+connect trusted input. Each line runs in the current global environment.
+The [host integration guide](docs/virtual-files.md) also covers exit
+requests, virtual commands, and I/O capabilities.
+
+For validation commands, result interpretation and current qualification limits, see
+[release qualification](docs/release.md).

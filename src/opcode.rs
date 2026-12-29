@@ -1,96 +1,116 @@
 //! Lua 5.5.1 instruction layouts, in the order defined by lopcodes.h.
-pub const NAMES: &[&str] = &[
-    "MOVE",
-    "LOADI",
-    "LOADF",
-    "LOADK",
-    "LOADKX",
-    "LOADFALSE",
-    "LFALSESKIP",
-    "LOADTRUE",
-    "LOADNIL",
-    "GETUPVAL",
-    "SETUPVAL",
-    "GETTABUP",
-    "GETTABLE",
-    "GETI",
-    "GETFIELD",
-    "SETTABUP",
-    "SETTABLE",
-    "SETI",
-    "SETFIELD",
-    "NEWTABLE",
-    "SELF",
-    "ADDI",
-    "ADDK",
-    "SUBK",
-    "MULK",
-    "MODK",
-    "POWK",
-    "DIVK",
-    "IDIVK",
-    "BANDK",
-    "BORK",
-    "BXORK",
-    "SHLI",
-    "SHRI",
-    "ADD",
-    "SUB",
-    "MUL",
-    "MOD",
-    "POW",
-    "DIV",
-    "IDIV",
-    "BAND",
-    "BOR",
-    "BXOR",
-    "SHL",
-    "SHR",
-    "MMBIN",
-    "MMBINI",
-    "MMBINK",
-    "UNM",
-    "BNOT",
-    "NOT",
-    "LEN",
-    "CONCAT",
-    "CLOSE",
-    "TBC",
-    "JMP",
-    "EQ",
-    "LT",
-    "LE",
-    "EQK",
-    "EQI",
-    "LTI",
-    "LEI",
-    "GTI",
-    "GEI",
-    "TEST",
-    "TESTSET",
-    "CALL",
-    "TAILCALL",
-    "RETURN",
-    "RETURN0",
-    "RETURN1",
-    "FORLOOP",
-    "FORPREP",
-    "TFORPREP",
-    "TFORCALL",
-    "TFORLOOP",
-    "SETLIST",
-    "CLOSURE",
-    "VARARG",
-    "GETVARG",
-    "ERRNNIL",
-    "VARARGPREP",
-    "EXTRAARG",
-];
+// Preserve wire numbering and the public mnemonic table from one list.
+// The VM dispatches on a validated discriminant instead of comparing strings.
+macro_rules! opcodes {
+    ($($op:ident => $name:literal),+ $(,)?) => {
+        #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+        #[repr(u8)]
+        pub(crate) enum Opcode { $($op),+ }
+
+        const OPCODES: &[Opcode] = &[$(Opcode::$op),+];
+        pub const NAMES: &[&str] = &[$($name),+];
+    };
+}
+
+opcodes! {
+    Move => "MOVE",
+    Loadi => "LOADI",
+    Loadf => "LOADF",
+    Loadk => "LOADK",
+    Loadkx => "LOADKX",
+    Loadfalse => "LOADFALSE",
+    Lfalseskip => "LFALSESKIP",
+    Loadtrue => "LOADTRUE",
+    Loadnil => "LOADNIL",
+    Getupval => "GETUPVAL",
+    Setupval => "SETUPVAL",
+    Gettabup => "GETTABUP",
+    Gettable => "GETTABLE",
+    Geti => "GETI",
+    Getfield => "GETFIELD",
+    Settabup => "SETTABUP",
+    Settable => "SETTABLE",
+    Seti => "SETI",
+    Setfield => "SETFIELD",
+    Newtable => "NEWTABLE",
+    SelfOp => "SELF",
+    Addi => "ADDI",
+    Addk => "ADDK",
+    Subk => "SUBK",
+    Mulk => "MULK",
+    Modk => "MODK",
+    Powk => "POWK",
+    Divk => "DIVK",
+    Idivk => "IDIVK",
+    Bandk => "BANDK",
+    Bork => "BORK",
+    Bxork => "BXORK",
+    Shli => "SHLI",
+    Shri => "SHRI",
+    Add => "ADD",
+    Sub => "SUB",
+    Mul => "MUL",
+    Mod => "MOD",
+    Pow => "POW",
+    Div => "DIV",
+    Idiv => "IDIV",
+    Band => "BAND",
+    Bor => "BOR",
+    Bxor => "BXOR",
+    Shl => "SHL",
+    Shr => "SHR",
+    Mmbin => "MMBIN",
+    Mmbini => "MMBINI",
+    Mmbink => "MMBINK",
+    Unm => "UNM",
+    Bnot => "BNOT",
+    Not => "NOT",
+    Len => "LEN",
+    Concat => "CONCAT",
+    Close => "CLOSE",
+    Tbc => "TBC",
+    Jmp => "JMP",
+    Eq => "EQ",
+    Lt => "LT",
+    Le => "LE",
+    Eqk => "EQK",
+    Eqi => "EQI",
+    Lti => "LTI",
+    Lei => "LEI",
+    Gti => "GTI",
+    Gei => "GEI",
+    Test => "TEST",
+    Testset => "TESTSET",
+    Call => "CALL",
+    Tailcall => "TAILCALL",
+    Return => "RETURN",
+    Return0 => "RETURN0",
+    Return1 => "RETURN1",
+    Forloop => "FORLOOP",
+    Forprep => "FORPREP",
+    Tforprep => "TFORPREP",
+    Tforcall => "TFORCALL",
+    Tforloop => "TFORLOOP",
+    Setlist => "SETLIST",
+    Closure => "CLOSURE",
+    Vararg => "VARARG",
+    Getvarg => "GETVARG",
+    Errnnil => "ERRNNIL",
+    Varargprep => "VARARGPREP",
+    Extraarg => "EXTRAARG",
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Instruction(pub u32);
 
 impl Instruction {
+    pub(crate) fn opcode(self) -> Result<Opcode, String> {
+        OPCODES
+            .get((self.0 & 127) as usize)
+            .copied()
+            .ok_or_else(|| "invalid opcode".into())
+    }
+
     pub fn name(self) -> Result<&'static str, String> {
         NAMES
             .get((self.0 & 127) as usize)
@@ -151,13 +171,10 @@ impl Instruction {
             .iter()
             .position(|s| *s == name)
             .ok_or("unknown opcode")?;
-        Ok(Self(
-            op as u32
-                | (u32::from(a) << 7)
-                | (u32::from(k) << 15)
-                | (u32::from(b) << 16)
-                | (u32::from(c) << 24),
-        ))
+        // Bits 0..7 are the opcode, 7..15 are A and bit 15 is k.
+        let low = op as u8 + (a << 7);
+        let high = (a >> 1) + (u8::from(k) << 7);
+        Ok(Self(u32::from_le_bytes([low, high, b, c])))
     }
 }
 
@@ -183,16 +200,8 @@ mod tests {
 }
 
 #[cfg(kani)]
-#[kani::proof]
-fn all_instruction_bits_accounted_for() {
-    let word: u32 = kani::any();
-    let i = Instruction(word);
-    assert_eq!(
-        word as usize,
-        (word as usize & 127) | i.a() << 7 | usize::from(i.k()) << 15 | i.b() << 16 | i.c() << 24
-    );
-    assert_eq!(i.bx(), (i.vc() << 7) | (i.vb() << 1) | usize::from(i.k()));
-}
+#[path = "opcode_proofs.rs"]
+mod verification;
 
 #[test]
 fn instruction_fields_match_independent_bit_slices() {

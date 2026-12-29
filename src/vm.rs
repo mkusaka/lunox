@@ -205,6 +205,8 @@ pub struct Lua {
     free_functions: Vec<usize>,
     output: Vec<u8>,
     warnings: warnings::Warnings,
+    exit_request: Option<os::ExitRequest>,
+    console: Option<console::Console>,
     depth: usize,
     budget: Option<u64>,
     clock_origin: Option<std::time::Instant>,
@@ -215,6 +217,7 @@ pub struct Lua {
     upvalue_ids: debug::UpvalueIds,
     file_loader: Option<files::FileLoader>,
     output_limit: Option<usize>,
+    stderr: Option<Box<dyn std::io::Write>>,
     table_budget: Option<usize>,
     function_budget: Option<usize>,
     gc_paused: bool,
@@ -248,6 +251,8 @@ impl Lua {
             free_functions: Vec::new(),
             output: Vec::new(),
             warnings: Default::default(),
+            exit_request: None,
+            console: None,
             depth: 0,
             budget: None,
             clock_origin: None,
@@ -258,6 +263,7 @@ impl Lua {
             upvalue_ids: Default::default(),
             file_loader: None,
             output_limit: None,
+            stderr: None,
             table_budget: None,
             function_budget: None,
             gc_paused: false,
@@ -280,6 +286,7 @@ impl Lua {
         for &name in [
             "math.random",
             "math.randomseed",
+            "debug.debug",
             "debug.getlocal",
             "debug.setlocal",
             "debug.getmetatable",
@@ -453,6 +460,7 @@ impl Lua {
         self.debug_state.root_chunk = None;
         self.debug_state.root_source = previous;
         self.collect_after_chunk(result.as_deref().unwrap_or_default());
+        self.check_exit()?;
         result
     }
 
@@ -515,6 +523,7 @@ impl Lua {
     }
 
     fn tick(&mut self) -> Result<()> {
+        self.check_exit()?;
         if let Some(n) = &mut self.budget {
             *n = n.checked_sub(1).ok_or("execution budget exceeded")?;
         }
@@ -606,6 +615,28 @@ impl Lua {
     }
 
     fn assignment(&mut self, env: &Env, targets: &[Expr], exprs: &[Expr]) -> Result<()> {
+        // One store has no later assignment that could invalidate its
+        // target. Evaluate the target first and adjust the RHS to one value.
+        if let ([target], [rhs]) = (targets, exprs) {
+            match self.target(env, target)? {
+                Target::Local(slot) => {
+                    self.roots.value(&slot.borrow());
+                    let value = self.one(env, rhs)?;
+                    slot.replace(value);
+                }
+                Target::Field(base, key) => {
+                    let value = self.one(env, rhs)?;
+                    let key = Key::new(key.read()).ok_or("invalid table key")?;
+                    self.assign_op(base.read(), key, value)
+                        .map_err(|err| match target {
+                            Expr::Index(base, _) => self.context(err, env, base),
+                            _ => err,
+                        })?
+                        .finish(self)?;
+                }
+            }
+            return Ok(());
+        }
         let mut places = Vec::with_capacity(targets.len());
         for expr in targets {
             let place = self.target(env, expr)?;
@@ -644,6 +675,9 @@ impl Lua {
     }
 
     fn list(&mut self, env: &Env, exprs: &[Expr]) -> Result<Values> {
+        if let [only] = exprs {
+            return self.eval(env, only);
+        }
         let mut out = Vec::with_capacity(exprs.len());
         if let Some((last, rest)) = exprs.split_last() {
             for expr in rest {
@@ -671,6 +705,25 @@ impl Lua {
     }
 
     fn one(&mut self, env: &Env, expr: &Expr) -> Result<Value> {
+        // Literal and local reads cannot call guest code. Preserve fuel,
+        // stack checks and temporary roots without allocating a result list.
+        let simple = match expr {
+            Expr::Nil => Some(Value::Nil),
+            Expr::Bool(v) => Some(Value::Bool(*v)),
+            Expr::Int(v) => Some(Value::Int(*v)),
+            Expr::Float(v) => Some(Value::Float(*v)),
+            Expr::Bytes(v) => Some(Value::Bytes(v.clone())),
+            Expr::Var(name) => env.locals.get(name).map(|slot| slot.borrow().clone()),
+            _ => None,
+        };
+        if let Some(value) = simple {
+            self.tick()?;
+            if self.depth >= 64 {
+                return Err("C stack overflow".into());
+            }
+            self.roots.value(&value);
+            return Ok(value);
+        }
         if matches!(expr, Expr::Vararg) {
             self.tick()?;
             return match &env.varargs {
@@ -958,11 +1011,13 @@ impl Lua {
         args: Values,
         name: Option<(&str, &'static str)>,
     ) -> Result<Values> {
+        self.check_exit()?;
         let mark = self.roots.mark();
         self.roots.value(&f);
         self.roots.values(&args);
         let result = self.guarded(|vm| vm.debug_call(f, args, name));
         self.roots.restore(mark);
+        self.check_exit()?;
         if let Ok(values) = &result {
             self.roots.values(values);
         }
@@ -1799,11 +1854,27 @@ impl Lua {
             }
             _ if name.starts_with("table.") => return self.table_lib(name, args),
             "loadfile" | "dofile" => return self.load_file(name, args),
+            "package.loadlib" => {
+                for i in 0..2 {
+                    if !matches!(
+                        args.get(i),
+                        Some(Value::Bytes(_) | Value::Int(_) | Value::Float(_))
+                    ) {
+                        return Err(self.bad_argument(name, i + 1, "string", &at(&args, i)));
+                    }
+                }
+                return Ok(vec![
+                    Value::Nil,
+                    bytes("dynamic libraries not enabled"),
+                    bytes("absent"),
+                ]);
+            }
             "package.searchpath" => return self.search_path(args),
             "package.lua_searcher" => return self.file_searcher(first),
             "package.native_searcher" => return self.native_searcher(first),
             name if name.starts_with("os.") => return self.os_library(name, &args),
             name if name.starts_with("reader.") => return self.read_io(name, &args),
+            "debug.debug" => return self.debug_console(),
             name if name.starts_with("debug.") => return self.debug_library(name, &args),
             name if name.starts_with("io.") => return self.io_library(name, &args),
             "require" => return self.require_module(first),
@@ -1857,30 +1928,32 @@ mod coroutine;
 #[path = "dump.rs"]
 mod dump;
 
-#[path = "debug.rs"]
-mod debug;
-#[path = "diagnostics.rs"]
-mod diagnostics;
 #[path = "files.rs"]
 mod files;
 #[path = "gmatch.rs"]
 mod gmatch;
+#[path = "os.rs"]
+mod os;
+#[path = "vm_format.rs"]
+mod vm_format;
+pub use os::ExitRequest;
+#[path = "reader.rs"]
+mod reader;
+pub use reader::{CommandRequest, CommandStatus};
+#[path = "debug.rs"]
+mod debug;
+#[path = "diagnostics.rs"]
+mod diagnostics;
 #[path = "io.rs"]
 mod io;
 #[path = "locals.rs"]
 mod locals;
 #[path = "meta.rs"]
 mod meta;
-#[path = "os.rs"]
-mod os;
 #[path = "package.rs"]
 mod package;
-#[path = "reader.rs"]
-mod reader;
 #[path = "symbols.rs"]
 mod symbols;
-#[path = "vm_format.rs"]
-mod vm_format;
 use diagnostics::symbol;
 
 #[path = "gc.rs"]
@@ -1889,6 +1962,8 @@ mod gc;
 #[path = "table.rs"]
 mod table;
 
+#[path = "console.rs"]
+mod console;
 #[path = "warnings.rs"]
 mod warnings;
 

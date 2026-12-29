@@ -226,7 +226,11 @@ impl Lua {
             if let Some(handler) = self.metamethod(&object, "__gc") {
                 // A failed finalizer does not abort the next one or replace
                 // an exception already in flight.
-                let _ = self.call_named(handler, vec![object], Some(("__gc", "metamethod")));
+                if let Err(error) =
+                    self.call_named(handler, vec![object], Some(("__gc", "metamethod")))
+                {
+                    self.warn_finalizer(&error);
+                }
                 self.pending_error = None;
                 self.roots.restore(mark);
             }
@@ -238,6 +242,7 @@ impl Lua {
     /// Run pending table finalizers, including those for reachable objects,
     /// and return buffered output. Dropping a VM never executes guest code.
     pub fn close(mut self) -> Vec<u8> {
+        self.exit_request = None;
         let pending = std::mem::take(&mut self.finalizers.order);
         self.finalize(pending);
         self.take_output()
@@ -315,7 +320,7 @@ impl Lua {
         self.exported
             .extend(returned.iter().filter_map(Object::from_value));
         self.roots.restore(Mark::default());
-        if !self.gc_paused {
+        if !self.gc_paused && self.exit_request.is_none() {
             self.collect_live();
         }
     }

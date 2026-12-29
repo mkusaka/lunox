@@ -18,6 +18,22 @@ impl Lua {
         self.warnings.enabled = enabled;
     }
 
+    pub(super) fn warn_finalizer(&mut self, error: &str) {
+        if self.warnings.enabled
+            && let Some(handler) = self.warnings.handler.as_mut()
+        {
+            let detail = match &self.pending_error {
+                Some(Value::Bytes(text)) => text.as_slice(),
+                Some(_) => b"error object is not a string",
+                None => error.as_bytes(),
+            };
+            let mut message = b"error in __gc (".to_vec();
+            message.extend_from_slice(detail.split(|&b| b == 0).next().unwrap_or_default());
+            message.push(b')');
+            handler(&message);
+        }
+    }
+
     pub(super) fn warn(&mut self, args: &[Value]) -> Result<Values> {
         if args.is_empty() {
             return Err("bad argument #1 to 'warn' (string expected, got no value)".into());
@@ -25,13 +41,15 @@ impl Lua {
         let mut message = Vec::new();
         for (i, v) in args.iter().enumerate() {
             if !matches!(v, Value::Bytes(_) | Value::Int(_) | Value::Float(_)) {
-                return Err(format!(
-                    "bad argument #{} to 'warn' (string expected)",
-                    i + 1
-                ));
+                return Err(self.bad_argument("warn", i + 1, "string", v));
             }
-            let part = render(v);
-            message.extend_from_slice(part.split(|b| *b == 0).next().unwrap_or_default());
+            if args.len() == 1 || (self.warnings.enabled && self.warnings.handler.is_some()) {
+                if let Value::Bytes(bytes) = v {
+                    message.extend_from_slice(bytes.split(|b| *b == 0).next().unwrap_or_default());
+                } else {
+                    message.extend(render(v));
+                }
+            }
         }
         if args.len() == 1 && message.first() == Some(&b'@') {
             match message.as_slice() {

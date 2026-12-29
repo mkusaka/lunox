@@ -5,6 +5,46 @@ use crate::stdlib::{integer, numeric};
 use crate::writer::{FileChange, MAX_SIZE, Writer, failure};
 use std::collections::HashMap;
 
+/// A virtual command operation requested by the guest. Command bytes are
+/// untrusted. Hosts should match allowed commands explicitly.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CommandRequest<'a> {
+    Execute(&'a [u8]),
+    Read(&'a [u8]),
+    Write { command: &'a [u8], input: &'a [u8] },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CommandStatus {
+    Exit(i32),
+    Signal(i32),
+}
+
+impl CommandStatus {
+    fn values(self) -> Values {
+        let (kind, code) = match self {
+            Self::Exit(n) => ("exit", n),
+            Self::Signal(n) => ("signal", n),
+        };
+        vec![
+            if self == Self::Exit(0) {
+                Value::Bool(true)
+            } else {
+                Value::Nil
+            },
+            bytes(kind),
+            Value::Int(code.into()),
+        ]
+    }
+}
+
+type Commands = Box<dyn Fn(CommandRequest<'_>) -> Result<(CommandStatus, Vec<u8>)>>;
+
+enum Pipe {
+    Read(CommandStatus),
+    Write(Vec<u8>),
+}
+
 type Handle = Rc<RefCell<Option<Cursor>>>;
 
 #[derive(Default)]
@@ -16,6 +56,7 @@ pub(super) struct Readers {
     input: Option<usize>,
     pub(super) output: Option<usize>,
     writer: Option<Writer>,
+    commands: Option<Commands>,
     virtual_sinks: bool,
     environment: HashMap<Vec<u8>, Vec<u8>>,
     sequence: u64,
@@ -90,6 +131,7 @@ enum Sink {
 }
 
 struct Cursor {
+    pipe: Option<Pipe>,
     sink: Option<Sink>,
     data: Vec<u8>,
     position: usize,
@@ -108,6 +150,7 @@ impl Cursor {
             data,
             position: 0,
             sink: None,
+            pipe: None,
             readable: true,
             writable: false,
             append: false,
@@ -264,6 +307,85 @@ fn filename(arg: Option<&Value>) -> Result<Vec<u8>> {
 }
 
 impl Lua {
+    /// Supply host-defined operations for os.execute and io.popen. No shell
+    /// or process is started by Lunox. Read pipes receive a snapshot. Write
+    /// pipes deliver their buffered input on explicit or lexical close only.
+    /// The returned bytes are stdout for Execute and Read operations.
+    /// Changing the handler invalidates all open pipes.
+    pub fn set_command_handler(
+        &mut self,
+        handler: impl Fn(CommandRequest<'_>) -> Result<(CommandStatus, Vec<u8>)> + 'static,
+    ) {
+        for handle in self.readers.handles.values() {
+            if handle
+                .borrow()
+                .as_ref()
+                .is_some_and(|file| file.pipe.is_some())
+            {
+                *handle.borrow_mut() = None;
+            }
+        }
+        self.readers.commands = Some(Box::new(handler));
+        self.install_os_entry("execute", "reader.execute");
+        if let Value::Table(io) = self.get(0, bytes("io")) {
+            self.set(
+                io,
+                Key::bytes(b"popen".to_vec()),
+                Value::Native("reader.popen"),
+            );
+            self.set(
+                io,
+                Key::bytes(b"close".to_vec()),
+                Value::Native("reader.io_close"),
+            );
+        }
+    }
+
+    fn command(&mut self, name: &str, args: &[Value]) -> Result<Values> {
+        let handler = self
+            .readers
+            .commands
+            .as_ref()
+            .ok_or("command access disabled")?;
+        if name == "reader.execute" && matches!(args.first(), None | Some(Value::Nil)) {
+            return Ok(vec![Value::Bool(true)]);
+        }
+        let command = filename(args.first()).map_err(|_| "command must be a string")?;
+        if command.contains(&0) {
+            return Err("command contains a zero byte".into());
+        }
+        if name == "reader.execute" {
+            let (status, output) = match handler(CommandRequest::Execute(&command)) {
+                Ok(result) => result,
+                Err(message) => return Ok(failure(&message, 13)),
+            };
+            self.append_output(&output)?;
+            return Ok(status.values());
+        }
+        let read = match args.get(1) {
+            None | Some(Value::Nil) => true,
+            Some(Value::Bytes(mode)) if mode.as_slice() == b"r" => true,
+            Some(Value::Bytes(mode)) if mode.as_slice() == b"w" => false,
+            _ => return Err("invalid mode".into()),
+        };
+        let (pipe, data) = if read {
+            match handler(CommandRequest::Read(&command)) {
+                Ok((status, data)) if data.len() <= MAX_SIZE => (Pipe::Read(status), data),
+                Ok(_) => return Ok(failure("command output too large", 27)),
+                Err(message) => return Ok(failure(&message, 13)),
+            }
+        } else {
+            (Pipe::Write(command), Vec::new())
+        };
+        let (file, handle) = self.add_reader(data)?;
+        let mut state = handle.borrow_mut();
+        let cursor = state.as_mut().ok_or("closed file")?;
+        cursor.writable = matches!(pipe, Pipe::Write(_));
+        cursor.readable = !cursor.writable;
+        cursor.pipe = Some(pipe);
+        Ok(vec![file])
+    }
+
     fn install_os_entry(&mut self, key: &str, action: &'static str) {
         let os = match self.get(0, bytes("os")) {
             Value::Table(os) => os,
@@ -622,6 +744,7 @@ impl Lua {
 
     pub(super) fn read_io(&mut self, name: &str, args: &[Value]) -> Result<Values> {
         match name {
+            "reader.execute" | "reader.popen" => return self.command(name, args),
             "reader.getenv" => {
                 let key = filename(args.first())?;
                 return Ok(vec![
@@ -720,6 +843,34 @@ impl Lua {
         }
         let mut file = handle.borrow_mut();
         let writer = self.readers.writer.as_ref();
+        if file.as_ref().is_some_and(|cursor| cursor.pipe.is_some()) {
+            if name == "reader.seek" {
+                return Ok(failure("illegal seek", 29));
+            }
+            if matches!(name, "reader.close" | "reader.finish") {
+                let cursor = file.take().ok_or("file is already closed")?;
+                return match cursor.pipe {
+                    Some(Pipe::Read(status)) => Ok(status.values()),
+                    Some(Pipe::Write(command)) => {
+                        let handler = self
+                            .readers
+                            .commands
+                            .as_ref()
+                            .ok_or("command access disabled")?;
+                        Ok(
+                            match handler(CommandRequest::Write {
+                                command: &command,
+                                input: &cursor.data,
+                            }) {
+                                Ok((status, _)) => status.values(),
+                                Err(message) => failure(&message, 13),
+                            },
+                        )
+                    }
+                    None => Err("missing pipe".into()),
+                };
+            }
+        }
         if name == "reader.finish" {
             if let Some(mut cursor) = file.take() {
                 cursor.flush(writer)?;

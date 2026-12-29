@@ -120,7 +120,7 @@ fn div_rem(a: i64, b: i64) -> Result<(i64, i64), String> {
         return Err("attempt to divide by zero".into());
     }
     let (q, r) = (a.wrapping_div(b), a.wrapping_rem(b));
-    if r != 0 && (r ^ b) < 0 {
+    if r != 0 && r.is_negative() != b.is_negative() {
         Ok((q - 1, r + b))
     } else {
         Ok((q, r))
@@ -191,7 +191,7 @@ pub fn binary(op: &str, a: Value, b: Value) -> Result<Value, String> {
         "//" => (x / y).floor(),
         "%" => {
             let r = x % y;
-            if (r < 0.0 && y > 0.0) || (r > 0.0 && y < 0.0) {
+            if r != 0.0 && r.is_sign_negative() != y.is_sign_negative() {
                 r + y
             } else {
                 r
@@ -277,38 +277,8 @@ mod tests {
 }
 
 #[cfg(kani)]
-mod proofs {
-    use super::*;
-
-    #[kani::proof]
-    fn logical_shift() {
-        let x: i64 = kani::any();
-        let n: i64 = kani::any();
-        let result = shift(x, n);
-        if n.unsigned_abs() >= 64 {
-            assert_eq!(result, 0);
-        } else if n < 0 {
-            assert_eq!(result as u64, (x as u64) >> n.unsigned_abs());
-        } else {
-            assert_eq!(result as u64, (x as u64) << n);
-        }
-    }
-}
-
-#[cfg(kani)]
-#[kani::proof]
-fn signed_division_small_domain() {
-    let a = i64::from(kani::any::<i8>());
-    let b = i64::from(kani::any::<i8>());
-    if b == 0 {
-        assert!(div_rem(a, b).is_err());
-    } else {
-        let (q, r) = div_rem(a, b).unwrap();
-        assert_eq!(q * b + r, a);
-        assert!(r.abs() < b.abs());
-        assert!(r == 0 || r.signum() == b.signum());
-    }
-}
+#[path = "ops_proofs.rs"]
+mod verification;
 
 #[cfg(test)]
 mod operator_regressions {
@@ -390,4 +360,27 @@ mod operator_regressions {
         assert!(binary("..", Bool(true), Int(1)).is_err());
         assert!(binary("..", Int(1), Nil).is_err());
     }
+}
+
+#[test]
+fn integer_result_tags_and_type_diagnostics() {
+    for (op, result) in [("+", -3), ("-", -7), ("*", -10), ("//", -3), ("%", 1)] {
+        assert_eq!(binary(op, Int(-5), Int(2)), Ok(Int(result)));
+    }
+    assert_eq!(
+        unary("#", Nil),
+        Err("attempt to get length of a nil value".into())
+    );
+    assert_eq!(
+        binary("..", Int(1), Bool(true)),
+        Err("attempt to concatenate a boolean value".into())
+    );
+    assert_eq!(
+        binary("&", Nil, Int(1)),
+        Err("attempt to perform bitwise operation on a nil value".into())
+    );
+    assert_eq!(
+        binary("+", Int(1), Nil),
+        Err("attempt to perform arithmetic on a nil value".into())
+    );
 }

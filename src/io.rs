@@ -2,6 +2,13 @@
 use super::{Key, Lua, Result, Value, Values, bytes, render};
 
 impl Lua {
+    /// Route io.stderr writes and flushes to an explicit host sink.
+    /// Without this opt-in, stdout and stderr share the buffered output.
+    /// The output buffer limit does not apply to an external sink.
+    pub fn set_stderr(&mut self, stream: impl std::io::Write + 'static) {
+        self.stderr = Some(Box::new(stream));
+    }
+
     pub(super) fn open_io(&mut self) {
         let module = self.alloc();
         let stdout = self.alloc();
@@ -83,6 +90,10 @@ impl Lua {
         } else {
             args
         };
+        let external = destination != stdout && self.stderr.is_some();
+        let failed = |err: std::io::Error| {
+            crate::writer::failure(&err.to_string(), i64::from(err.raw_os_error().unwrap_or(5)))
+        };
         let result = match name {
             "io.type" => match args.first() {
                 Some(value) if *value == stdout => bytes("file"),
@@ -90,13 +101,32 @@ impl Lua {
                 None => return Err("value expected".into()),
             },
             "io.file.close" => return Ok(vec![Value::Nil, bytes("cannot close standard file")]),
-            "io.flush" | "io.file.flush" => Value::Bool(true),
+            "io.flush" | "io.file.flush" => {
+                if external
+                    && let Some(stream) = self.stderr.as_mut()
+                    && let Err(err) = stream.flush()
+                {
+                    return Ok(failed(err));
+                }
+                Value::Bool(true)
+            }
             "io.write" | "io.file.write" => {
                 for (index, arg) in args.iter().enumerate() {
-                    match arg {
-                        Value::Bytes(s) => self.append_output(s)?,
-                        Value::Int(_) | Value::Float(_) => self.append_output(&render(arg))?,
+                    let number;
+                    let data = match arg {
+                        Value::Bytes(s) => s.as_slice(),
+                        Value::Int(_) | Value::Float(_) => {
+                            number = render(arg);
+                            number.as_slice()
+                        }
                         _ => return Err(self.bad_argument(name, index + 1, "string", arg)),
+                    };
+                    if external && let Some(stream) = self.stderr.as_mut() {
+                        if let Err(err) = stream.write_all(data) {
+                            return Ok(failed(err));
+                        }
+                    } else {
+                        self.append_output(data)?;
                     }
                 }
                 destination

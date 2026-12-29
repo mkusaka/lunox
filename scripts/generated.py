@@ -30,6 +30,9 @@ def compare(cwd, tools, source):
     expected = invoke(cwd, tools.lua, source)
     if expected.returncode:
         raise ValueError(f"reference source exited {expected.returncode}")
+    source_run = invoke(cwd, tools.lunox, source)
+    if source_run.returncode or source_run.stdout != expected.stdout or source_run.stderr != expected.stderr:
+        raise ValueError("Lunox source execution differs from reference")
     for mode, flags in (("debug", []), ("stripped", ["-s"])):
         # Compile in the other direction too, using the reference compiler
         # through string.dump so this check also works without luac.

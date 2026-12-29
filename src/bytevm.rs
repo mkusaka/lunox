@@ -2,7 +2,7 @@
 use super::meta::Operation;
 use super::{Key, Lua, Rc, RefCell, Result, Slot, Value, Values, at, table_id, truth};
 use crate::chunk::{Constant, Proto, load};
-use crate::opcode::Instruction;
+use crate::opcode::{Instruction, Opcode};
 
 pub(super) enum ByteExit {
     Return(Values),
@@ -220,7 +220,7 @@ impl Frame {
 
     fn extra(&mut self) -> Result<usize> {
         let word = self.fetch()?;
-        if word.name()? != "EXTRAARG" {
+        if word.opcode()? != Opcode::Extraarg {
             return Err("expected EXTRAARG".into());
         }
         Ok(word.ax())
@@ -230,7 +230,7 @@ impl Frame {
     // including when resuming a comparison metamethod. It has no hook event.
     fn next_jump(&mut self) -> Result<()> {
         let branch = self.fetch()?;
-        if branch.name()? != "JMP" {
+        if branch.opcode()? != Opcode::Jmp {
             return Err("expected conditional jump".into());
         }
         self.jump(branch.sj())
@@ -318,20 +318,47 @@ impl Frame {
     }
 }
 
-fn arithmetic(op: &str) -> Option<&'static str> {
+// Primitive +, - and * never consult metatables for two numbers. Preserve
+// modulo-2^64 integer arithmetic and promote mixed pairs to Lua floats.
+fn primitive_math(op: Opcode, lhs: &Value, rhs: &Value) -> Option<Value> {
+    use Opcode::{Add, Addi, Addk, Mul, Mulk, Sub, Subk};
+    use Value::{Float, Int};
+    let (x, y) = match (lhs, rhs) {
+        (Int(x), Int(y)) => {
+            return Some(Int(match op {
+                Add | Addi | Addk => x.wrapping_add(*y),
+                Sub | Subk => x.wrapping_sub(*y),
+                Mul | Mulk => x.wrapping_mul(*y),
+                _ => return None,
+            }));
+        }
+        (Int(x), Float(y)) => (*x as f64, *y),
+        (Float(x), Int(y)) => (*x, *y as f64),
+        (Float(x), Float(y)) => (*x, *y),
+        _ => return None,
+    };
+    Some(Float(match op {
+        Add | Addi | Addk => x + y,
+        Sub | Subk => x - y,
+        Mul | Mulk => x * y,
+        _ => return None,
+    }))
+}
+
+fn arithmetic(op: Opcode) -> Option<&'static str> {
     Some(match op {
-        "ADD" | "ADDI" | "ADDK" => "+",
-        "SUB" | "SUBK" => "-",
-        "MUL" | "MULK" => "*",
-        "MOD" | "MODK" => "%",
-        "POW" | "POWK" => "^",
-        "DIV" | "DIVK" => "/",
-        "IDIV" | "IDIVK" => "//",
-        "BAND" | "BANDK" => "&",
-        "BOR" | "BORK" => "|",
-        "BXOR" | "BXORK" => "~",
-        "SHL" | "SHLI" => "<<",
-        "SHR" | "SHRI" => ">>",
+        Opcode::Add | Opcode::Addi | Opcode::Addk => "+",
+        Opcode::Sub | Opcode::Subk => "-",
+        Opcode::Mul | Opcode::Mulk => "*",
+        Opcode::Mod | Opcode::Modk => "%",
+        Opcode::Pow | Opcode::Powk => "^",
+        Opcode::Div | Opcode::Divk => "/",
+        Opcode::Idiv | Opcode::Idivk => "//",
+        Opcode::Band | Opcode::Bandk => "&",
+        Opcode::Bor | Opcode::Bork => "|",
+        Opcode::Bxor | Opcode::Bxork => "~",
+        Opcode::Shl | Opcode::Shli => "<<",
+        Opcode::Shr | Opcode::Shri => ">>",
         _ => return None,
     })
 }
@@ -360,6 +387,7 @@ impl Lua {
         self.debug_state.pop();
         self.debug_state.root_source = previous;
         self.collect_after_chunk(result.as_deref().unwrap_or_default());
+        self.check_exit()?;
         result
     }
 
@@ -434,53 +462,59 @@ impl Lua {
             {
                 l.registers(&f, r.pc, &r.regs, &varargs, r.regs.len());
             }
-            self.line_hook(&f, r.pc)?;
+            if self.debug_state.hook_enabled {
+                self.line_hook(&f, r.pc)?;
+            }
             let ins = r.fetch()?;
-            let name = ins.name()?;
+            let name = ins.opcode()?;
             let (a, b, c) = (ins.a(), ins.b(), ins.c());
             match name {
-                "MOVE" => r.write(a, r.read(b)?)?,
-                "LOADI" => r.write(a, Value::Int(ins.sbx()))?,
-                "LOADF" => r.write(a, Value::Float(ins.sbx() as f64))?,
-                "LOADK" => r.write(a, r.constant(ins.bx())?)?,
-                "LOADKX" => {
+                Opcode::Move => r.write(a, r.read(b)?)?,
+                Opcode::Loadi => r.write(a, Value::Int(ins.sbx()))?,
+                Opcode::Loadf => r.write(a, Value::Float(ins.sbx() as f64))?,
+                Opcode::Loadk => r.write(a, r.constant(ins.bx())?)?,
+                Opcode::Loadkx => {
                     let idx = r.extra()?;
                     r.write(a, r.constant(idx)?)?;
                 }
-                "LOADFALSE" | "LOADTRUE" | "LFALSESKIP" => {
-                    r.write(a, Value::Bool(name == "LOADTRUE"))?;
-                    if name == "LFALSESKIP" {
+                Opcode::Loadfalse | Opcode::Loadtrue | Opcode::Lfalseskip => {
+                    r.write(a, Value::Bool(name == Opcode::Loadtrue))?;
+                    if name == Opcode::Lfalseskip {
                         r.jump(1)?;
                     }
                 }
-                "LOADNIL" => {
+                Opcode::Loadnil => {
                     for i in a..=a + b {
                         r.write(i, Value::Nil)?;
                     }
                 }
-                "GETUPVAL" => {
+                Opcode::Getupval => {
                     let value = up(b)?.borrow().clone();
                     r.write(a, value)?;
                 }
-                "SETUPVAL" => {
+                Opcode::Setupval => {
                     up(b)?.replace(r.read(a)?);
                 }
-                "GETTABUP" | "GETTABLE" | "GETI" | "GETFIELD" | "SELF" => {
-                    let base = if name == "GETTABUP" {
+                Opcode::Gettabup
+                | Opcode::Gettable
+                | Opcode::Geti
+                | Opcode::Getfield
+                | Opcode::SelfOp => {
+                    let base = if name == Opcode::Gettabup {
                         up(b)?.borrow().clone()
                     } else {
                         r.read(b)?
                     };
                     let key = match name {
-                        "GETTABLE" => r.read(c)?,
-                        "GETI" => Value::Int(c as i64),
+                        Opcode::Gettable => r.read(c)?,
+                        Opcode::Geti => Value::Int(c as i64),
                         _ => r.constant(c)?,
                     };
-                    if name == "SELF" {
+                    if name == Opcode::SelfOp {
                         r.write(a + 1, base.clone())?;
                     }
                     let operation = self.lookup_op(base, key).map_err(|err| {
-                        if name == "GETTABUP" {
+                        if name == Opcode::Gettabup {
                             err
                         } else {
                             super::symbols::index_error(p, r.pc - 1, b, err)
@@ -490,22 +524,22 @@ impl Lua {
                         return Ok(step);
                     }
                 }
-                "SETTABUP" | "SETTABLE" | "SETI" | "SETFIELD" => {
-                    let base = if name == "SETTABUP" {
+                Opcode::Settabup | Opcode::Settable | Opcode::Seti | Opcode::Setfield => {
+                    let base = if name == Opcode::Settabup {
                         up(a)?.borrow().clone()
                     } else {
                         r.read(a)?
                     };
                     let key = match name {
-                        "SETTABLE" => r.read(b)?,
-                        "SETI" => Value::Int(b as i64),
+                        Opcode::Settable => r.read(b)?,
+                        Opcode::Seti => Value::Int(b as i64),
                         _ => r.constant(b)?,
                     };
                     let val = if ins.k() { r.constant(c)? } else { r.read(c)? };
                     let operation = self
                         .assign_op(base, Key::new(key).ok_or("invalid table key")?, val)
                         .map_err(|err| {
-                            if name == "SETTABUP" {
+                            if name == Opcode::Settabup {
                                 err
                             } else {
                                 super::symbols::index_error(p, r.pc - 1, a, err)
@@ -515,11 +549,11 @@ impl Lua {
                         return Ok(step);
                     }
                 }
-                "NEWTABLE" => {
+                Opcode::Newtable => {
                     r.extra()?;
                     r.write(a, Value::Table(self.guest_table()?))?;
                 }
-                "SETLIST" => {
+                Opcode::Setlist => {
                     let id = table_id(r.read(a)?)?;
                     let base = ins.vc() as i64
                         + if ins.k() {
@@ -536,11 +570,11 @@ impl Lua {
                         self.set(id, Key::Int(base + i as i64 + 1), v);
                     }
                 }
-                "UNM" | "BNOT" | "NOT" | "LEN" => {
+                Opcode::Unm | Opcode::Bnot | Opcode::Not | Opcode::Len => {
                     let op = match name {
-                        "UNM" => "-",
-                        "BNOT" => "~",
-                        "NOT" => "not",
+                        Opcode::Unm => "-",
+                        Opcode::Bnot => "~",
+                        Opcode::Not => "not",
                         _ => "#",
                     };
                     let operation = self.prepare_unary(op, r.read(b)?)?;
@@ -548,35 +582,43 @@ impl Lua {
                         return Ok(step);
                     }
                 }
-                "CONCAT" => {
+                Opcode::Concat => {
                     if b < 2 {
                         return Err("missing concat operands".into());
                     }
                     r.concat = Some((a, a + b));
                 }
-                "JMP" => r.jump(ins.sj())?,
-                "TEST" | "TESTSET" => {
-                    let value = r.read(if name == "TEST" { a } else { b })?;
+                Opcode::Jmp => r.jump(ins.sj())?,
+                Opcode::Test | Opcode::Testset => {
+                    let value = r.read(if name == Opcode::Test { a } else { b })?;
                     if truth(&value) != ins.k() {
                         r.jump(1)?;
                     } else {
-                        if name == "TESTSET" {
+                        if name == Opcode::Testset {
                             r.write(a, value)?;
                         }
                         r.next_jump()?;
                     }
                 }
-                "EQ" | "LT" | "LE" | "EQK" | "EQI" | "LTI" | "LEI" | "GTI" | "GEI" => {
+                Opcode::Eq
+                | Opcode::Lt
+                | Opcode::Le
+                | Opcode::Eqk
+                | Opcode::Eqi
+                | Opcode::Lti
+                | Opcode::Lei
+                | Opcode::Gti
+                | Opcode::Gei => {
                     let op = match name {
-                        "LT" | "LTI" => "<",
-                        "LE" | "LEI" => "<=",
-                        "GTI" => ">",
-                        "GEI" => ">=",
+                        Opcode::Lt | Opcode::Lti => "<",
+                        Opcode::Le | Opcode::Lei => "<=",
+                        Opcode::Gti => ">",
+                        Opcode::Gei => ">=",
                         _ => "==",
                     };
                     let rhs = match name {
-                        "EQK" => r.constant(b)?,
-                        "EQ" | "LT" | "LE" => r.read(b)?,
+                        Opcode::Eqk => r.constant(b)?,
+                        Opcode::Eq | Opcode::Lt | Opcode::Le => r.read(b)?,
                         _ if c != 0 => Value::Float(ins.sb() as f64),
                         _ => Value::Int(ins.sb()),
                     };
@@ -585,7 +627,7 @@ impl Lua {
                         return Ok(step);
                     }
                 }
-                "CALL" | "TAILCALL" => {
+                Opcode::Call | Opcode::Tailcall => {
                     if let Some(l) = self.debug_state.locals.last_mut() {
                         l.registers(&f, r.pc - 1, &r.regs, &varargs, a);
                     }
@@ -598,7 +640,7 @@ impl Lua {
                     for dead in &r.regs[end..] {
                         dead.replace(Value::Nil);
                     }
-                    if name == "TAILCALL" {
+                    if name == Opcode::Tailcall {
                         if !r.closers.values.is_empty() {
                             return Err("tail call with a pending close".into());
                         }
@@ -609,7 +651,7 @@ impl Lua {
                     r.waiting = Some(Destination::Results(a, c));
                     return Ok(Step::Call(callee, argv, None));
                 }
-                "RETURN" => {
+                Opcode::Return => {
                     let end = r.end(a, b)?;
                     let values = r.range(a, end)?;
                     if r.closers.values.is_empty() {
@@ -618,16 +660,16 @@ impl Lua {
                     self.roots.values(&values);
                     r.closing = Some((0, Some(values)));
                 }
-                "RETURN0" => return Ok(Step::End(ByteExit::Return(Vec::new()))),
-                "RETURN1" => return Ok(Step::End(ByteExit::Return(vec![r.read(a)?]))),
-                "VARARGPREP" => {
+                Opcode::Return0 => return Ok(Step::End(ByteExit::Return(Vec::new()))),
+                Opcode::Return1 => return Ok(Step::End(ByteExit::Return(vec![r.read(a)?]))),
+                Opcode::Varargprep => {
                     const PF_VATAB: u8 = 2;
                     if p.flags & PF_VATAB != 0 {
                         let packed = self.table_lib("table.pack", varargs.borrow().to_vec())?;
                         r.write(fixed, at(&packed, 0))?;
                     }
                 }
-                "GETVARG" => {
+                Opcode::Getvarg => {
                     let val = match Key::new(r.read(c)?) {
                         Some(Key::Int(n)) if n >= 1 => usize::try_from(n - 1)
                             .ok()
@@ -640,13 +682,13 @@ impl Lua {
                     };
                     r.write(a, val)?;
                 }
-                "VARARG" if !ins.k() => {
+                Opcode::Vararg if !ins.k() => {
                     r.store_results(a, c, &varargs.borrow())?;
                     if c == 0 {
                         r.refresh(self);
                     }
                 }
-                "VARARG" => {
+                Opcode::Vararg => {
                     let id = table_id(r.read(b)?)?;
                     let vals = self.expand_varargs(id, c.checked_sub(1))?;
                     r.store_results(a, c, &vals)?;
@@ -654,7 +696,7 @@ impl Lua {
                         r.refresh(self);
                     }
                 }
-                "CLOSURE" => {
+                Opcode::Closure => {
                     let proto = p.protos.get(ins.bx()).ok_or("invalid prototype")?.clone();
                     let mut upvalues = Vec::new();
                     for item in &proto.upvalues {
@@ -671,7 +713,7 @@ impl Lua {
                         .insert(id, Rc::new(ByteFn { proto, upvalues }));
                     r.write(a, Value::Function(id))?;
                 }
-                "TBC" => {
+                Opcode::Tbc => {
                     let pc = (r.pc - 1) as u32;
                     let name = p
                         .debug
@@ -684,7 +726,7 @@ impl Lua {
                     r.closers
                         .add(self, a, r.read(a)?, &String::from_utf8_lossy(name))?;
                 }
-                "CLOSE" => {
+                Opcode::Close => {
                     for cell in Rc::make_mut(&mut r.regs)
                         .get_mut(a..)
                         .ok_or("invalid close register")?
@@ -695,11 +737,11 @@ impl Lua {
                     r.closing = Some((a, None));
                     r.refresh(self);
                 }
-                "ERRNNIL" if r.read(a)? != Value::Nil => {
+                Opcode::Errnnil if r.read(a)? != Value::Nil => {
                     return Err("global already defined".into());
                 }
-                "ERRNNIL" => {}
-                "FORPREP" => {
+                Opcode::Errnnil => {}
+                Opcode::Forprep => {
                     if let Some(control) = crate::numeric_loop::Control::prepare(
                         r.read(a)?,
                         r.read(a + 1)?,
@@ -712,7 +754,7 @@ impl Lua {
                         r.jump(ins.bx() as i64 + 1)?;
                     }
                 }
-                "FORLOOP" => {
+                Opcode::Forloop => {
                     let mut control = crate::numeric_loop::Control {
                         counter: r.read(a)?,
                         step: r.read(a + 1)?,
@@ -724,14 +766,14 @@ impl Lua {
                         r.jump(-(ins.bx() as i64))?;
                     }
                 }
-                "TFORPREP" => {
+                Opcode::Tforprep => {
                     let close = r.read(a + 3)?;
                     r.closers.add(self, a + 2, close.clone(), "(for state)")?;
                     r.write(a + 3, r.read(a + 2)?)?;
                     r.write(a + 2, close)?;
                     r.jump(ins.bx() as i64)?;
                 }
-                "TFORCALL" => {
+                Opcode::Tforcall => {
                     if let Some(l) = self.debug_state.locals.last_mut() {
                         l.registers(&f, r.pc - 1, &r.regs, &varargs, a);
                     }
@@ -743,22 +785,41 @@ impl Lua {
                         Some(("for iterator", "for iterator")),
                     ));
                 }
-                "TFORLOOP" if r.read(a + 3)? != Value::Nil => r.jump(-(ins.bx() as i64))?,
-                "TFORLOOP" => {}
+                Opcode::Tforloop if r.read(a + 3)? != Value::Nil => r.jump(-(ins.bx() as i64))?,
+                Opcode::Tforloop => {}
                 _ => {
                     let op =
-                        arithmetic(name).ok_or_else(|| format!("unsupported opcode {name}"))?;
+                        arithmetic(name).ok_or_else(|| format!("unsupported opcode {name:?}"))?;
                     let lhs = r.read(b)?;
-                    let rhs = if name.ends_with('K') {
+                    let rhs = if matches!(
+                        name,
+                        Opcode::Addk
+                            | Opcode::Subk
+                            | Opcode::Mulk
+                            | Opcode::Modk
+                            | Opcode::Powk
+                            | Opcode::Divk
+                            | Opcode::Idivk
+                            | Opcode::Bandk
+                            | Opcode::Bork
+                            | Opcode::Bxork
+                    ) {
                         r.constant(c)?
-                    } else if name.ends_with('I') {
+                    } else if matches!(name, Opcode::Addi | Opcode::Shli | Opcode::Shri) {
                         Value::Int(ins.sc())
                     } else {
                         r.read(c)?
                     };
                     let helper = r.fetch()?;
-                    if !matches!(helper.name()?, "MMBIN" | "MMBINI" | "MMBINK") {
+                    if !matches!(
+                        helper.opcode()?,
+                        Opcode::Mmbin | Opcode::Mmbini | Opcode::Mmbink
+                    ) {
                         return Err("arithmetic opcode missing metamethod instruction".into());
+                    }
+                    if let Some(value) = primitive_math(name, &lhs, &rhs) {
+                        r.write(a, value)?;
+                        continue;
                     }
                     let value = if self.raw_metatable(&lhs).is_some()
                         || self.raw_metatable(&rhs).is_some()
@@ -775,9 +836,9 @@ impl Lua {
                             .and_then(|i| original.get(i))
                             .ok_or("invalid binary metamethod")?;
                         let x = r.read(helper.a())?;
-                        let y = match helper.name()? {
-                            "MMBINI" => Value::Int(helper.sb()),
-                            "MMBINK" => r.constant(helper.b())?,
+                        let y = match helper.opcode()? {
+                            Opcode::Mmbini => Value::Int(helper.sb()),
+                            Opcode::Mmbink => r.constant(helper.b())?,
                             _ => r.read(helper.b())?,
                         };
                         if helper.k() {
@@ -785,7 +846,7 @@ impl Lua {
                         } else {
                             self.prepare_binary(event, x, y)?
                         }
-                    } else if name == "SHLI" {
+                    } else if name == Opcode::Shli {
                         self.prepare_binary(op, rhs, lhs)?
                     } else {
                         self.prepare_binary(op, lhs, rhs)?
@@ -803,6 +864,41 @@ impl Lua {
 mod tests {
     use super::*;
     use crate::chunk::{Upvalue, dump};
+
+    #[test]
+    fn register_math_matches_general_numeric_path() -> Result<()> {
+        let numbers = [
+            Value::Int(i64::MIN),
+            Value::Int(-1),
+            Value::Int(i64::MAX),
+            Value::Float(-0.0),
+            Value::Float(0.5),
+            Value::Float(f64::INFINITY),
+        ];
+        for op in [
+            Opcode::Add,
+            Opcode::Addi,
+            Opcode::Addk,
+            Opcode::Sub,
+            Opcode::Subk,
+            Opcode::Mul,
+            Opcode::Mulk,
+        ] {
+            let symbol = arithmetic(op).unwrap();
+            for lhs in &numbers {
+                for rhs in &numbers {
+                    let actual = primitive_math(op, lhs, rhs).unwrap();
+                    let expected = crate::ops::binary(symbol, lhs.clone(), rhs.clone())?;
+                    match (actual, expected) {
+                        (Value::Float(x), Value::Float(y)) => assert_eq!(x.to_bits(), y.to_bits()),
+                        (x, y) => assert_eq!(x, y),
+                    }
+                }
+            }
+            assert!(primitive_math(op, &Value::Table(1), &numbers[0]).is_none());
+        }
+        Ok(())
+    }
 
     fn abc(op: &str, a: u8, b: u8, c: u8) -> Result<u32> {
         Ok(Instruction::abc(op, a, b, c, false)?.0)

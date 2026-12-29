@@ -174,6 +174,11 @@ impl Lua {
             );
         }
         let config = format!("{}\n;\n?\n!\n-\n", std::path::MAIN_SEPARATOR);
+        self.set(
+            package,
+            Key::bytes(b"loadlib".to_vec()),
+            Value::Native("package.loadlib"),
+        );
         self.set(package, Key::bytes(b"config".to_vec()), bytes(&config));
         self.set(package, Key::bytes(b"cpath".to_vec()), bytes(""));
         self.set(
