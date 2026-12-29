@@ -908,6 +908,23 @@ impl Generator<'_> {
     }
 
     fn load(&mut self, dest: usize, value: Constant) -> Result<()> {
+        // Lua's signed Bx operand is biased by 65535. Avoid inserting
+        // small numeric literals into the function's constant table.
+        let immediate = match &value {
+            Constant::Int(n) if (-65_535..=65_536).contains(n) => Some(("LOADI", *n)),
+            Constant::Float(n)
+                if (-65_535.0..=65_536.0).contains(n)
+                    && n.fract() == 0.0
+                    && n.to_bits() != (-0.0f64).to_bits() =>
+            {
+                Some(("LOADF", *n as i64))
+            }
+            _ => None,
+        };
+        if let Some((name, n)) = immediate {
+            self.proto.code.push(bx(name, dest, (n + 65_535) as usize)?);
+            return Ok(());
+        }
         let index = self.constant(value);
         self.load_index(dest, index)
     }
@@ -946,6 +963,19 @@ impl Generator<'_> {
         Ok(())
     }
 
+    // A literal key can travel in the opcode itself. All other keys must
+    // still be evaluated once before the value expression.
+    fn key_operand(&mut self, key: &Expr) -> Option<(&'static str, &'static str, usize)> {
+        match key {
+            Expr::Int(i) => Some(("GETI", "SETI", usize::from(u8::try_from(*i).ok()?))),
+            Expr::Bytes(s) if s.len() <= crate::chunk::MAX_SHORT_STRING => {
+                let index = self.constant(Constant::Bytes(s.clone()));
+                (index <= 255).then_some(("GETFIELD", "SETFIELD", index))
+            }
+            _ => None,
+        }
+    }
+
     fn constructor(&mut self, fields: &[(Option<Expr>, Expr)], dest: usize) -> Result<()> {
         let array = fields.iter().filter(|(key, _)| key.is_none()).count();
         let hash = fields.len() - array;
@@ -971,9 +1001,14 @@ impl Generator<'_> {
         for (i, (key, value)) in fields.iter().enumerate() {
             let next = dest + 1 + pending;
             if let Some(key) = key {
-                self.expr(key, next)?;
-                self.expr(value, next + 1)?;
-                self.emit("SETTABLE", dest, next, next + 1)?;
+                if let Some((_, store, index)) = self.key_operand(key) {
+                    self.expr(value, next)?;
+                    self.emit(store, dest, index, next)?;
+                } else {
+                    self.expr(key, next)?;
+                    self.expr(value, next + 1)?;
+                    self.emit("SETTABLE", dest, next, next + 1)?;
+                }
             } else if i + 1 == fields.len() && self.multiple(value, next, 0)? {
                 self.table_instruction("SETLIST", dest, 0, stored)?;
                 pending = 0;
@@ -1032,8 +1067,12 @@ impl Generator<'_> {
             }
             Expr::Index(table, key) => {
                 self.expr(table, dest)?;
-                self.expr(key, dest + 1)?;
-                self.emit("GETTABLE", dest, dest, dest + 1)
+                if let Some((load, _, index)) = self.key_operand(key) {
+                    self.emit(load, dest, dest, index)
+                } else {
+                    self.expr(key, dest + 1)?;
+                    self.emit("GETTABLE", dest, dest, dest + 1)
+                }
             }
             Expr::Unary(op, value) => {
                 self.expr(value, dest)?;
@@ -1227,8 +1266,51 @@ mod tests {
     }
 
     #[test]
+    fn literal_keys_use_specialized_ops_only_when_they_fit() -> Result<()> {
+        let src = b"local t={x=1, [255]=2, [256]=3} return t.x,t[255],t[256]";
+        let p = compile_chunk(src, b"=fields")?;
+        crate::validate::validate(&p)?;
+        for name in [
+            "SETI", "GETI", "GETFIELD", "SETFIELD", "GETTABLE", "SETTABLE",
+        ] {
+            assert!(
+                p.code
+                    .iter()
+                    .any(|word| Instruction(*word).name() == Ok(name)),
+                "{name}"
+            );
+        }
+        let out = crate::Lua::new().run_bytecode(&crate::chunk::dump(&p, true)?)?;
+        assert_eq!(out, crate::Lua::new().run(src)?);
+        Ok(())
+    }
+
+    #[test]
+    fn small_numbers_keep_their_type_and_negative_zero() -> Result<()> {
+        let values = vec![
+            Expr::Int(-65_535),
+            Expr::Int(65_536),
+            Expr::Float(1.0),
+            Expr::Float(-0.0),
+            Expr::Int(65_537),
+            Expr::Float(0.25),
+        ];
+        let p = generate(&vec![Stmt::Return(values)])?;
+        assert_eq!(p.constants.len(), 3);
+        assert_eq!(Instruction(p.code[1]).sbx(), -65_535);
+        assert_eq!(Instruction(p.code[2]).sbx(), 65_536);
+        assert_eq!(Instruction(p.code[3]).name()?, "LOADF");
+        let out = crate::Lua::new().run_bytecode(&crate::chunk::dump(&p, true)?)?;
+        assert!(matches!(out[2], crate::Value::Float(1.0)));
+        assert!(matches!(out[3], crate::Value::Float(n) if n == 0.0 && n.is_sign_negative()));
+        Ok(())
+    }
+
+    #[test]
     fn wide_constant_pool_uses_extended_indexes() -> Result<()> {
-        let fields = (0..=131_072).map(|n| (None, Expr::Int(n))).collect();
+        let fields = (0..=131_072)
+            .map(|n| (None, Expr::Int(65_537 + n)))
+            .collect();
         let proto = generate(&vec![Stmt::Return(vec![Expr::Table(fields)])])?;
         crate::validate::validate(&proto)?;
         let index = proto

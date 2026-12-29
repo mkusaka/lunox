@@ -71,12 +71,18 @@ impl Lua {
     // Errors in a message handler invoke the same handler again. Model
     // Lua's 200 native frames and final overflow report iteratively.
     pub(super) fn apply_handler(&mut self, handler: Value, mut error: Value) -> Value {
-        for depth in 0..=200 {
-            if depth == 200 {
+        let initial = self.native_depth;
+        let mut result = super::bytes("error in error handling");
+        for depth in initial + 1..=super::NATIVE_LIMIT {
+            self.native_depth = depth;
+            if depth == super::NATIVE_LIMIT {
                 error = super::bytes("C stack overflow");
             }
             match self.call(handler.clone(), vec![error]) {
-                Ok(results) => return super::at(&results, 0),
+                Ok(results) => {
+                    result = super::at(&results, 0);
+                    break;
+                }
                 Err(msg) => {
                     error = self
                         .pending_error
@@ -85,7 +91,8 @@ impl Lua {
                 }
             }
         }
-        super::bytes("error in error handling")
+        self.native_depth = initial;
+        result
     }
 
     pub(super) fn context(&self, message: String, env: &Env, expr: &Expr) -> String {

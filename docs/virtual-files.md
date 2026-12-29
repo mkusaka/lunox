@@ -61,6 +61,28 @@ snapshot. Opening for update or append can submit the current snapshot for
 authorization. A denied write returns an error and leaves the cursor unchanged.
 Use an explicit close, a to-be-closed local, or flush when buffering is enabled.
 
+## Resource limits
+
+Embedders can set `Lua::set_io_limits(Some(handles), Some(bytes))`.
+Both limits are optional. The handle count includes open data cursors,
+including those retained by line iterators, unnamed files and virtual pipes.
+Closing a file or releasing the final reference to a cursor returns its quota.
+The byte ceiling applies independently to each of the following.
+
+* Combined logical size of live cursor data
+* Combined stored bytes in the temporary workspace
+* Each file supplied to a Lua loader and each buffer assembled by `load(reader)`
+
+Reducing a ceiling retains previously allocated data. A write that exceeds a
+limit leaves the cursor and file contents unchanged. Existing workspace and
+per-file limits still apply. These counters exclude spare capacity, temporary
+allocations during an operation, Lua string values and host callback memory.
+Hosts should enforce read limits in their loaders before allocating snapshots.
+
+`Lua::set_output_limit(Some(bytes))` limits buffered output separately.
+An oversized `print` or `io.write` rolls back bytes from that call. Draining
+the output with `Lua::take_output()` makes space for later writes.
+
 ## Compatibility boundaries
 
 * Named handles have independent snapshots. Concurrent writes, renames and
@@ -72,7 +94,7 @@ Use an explicit close, a to-be-closed local, or flush when buffering is enabled.
   `Lua::set_stderr` supplies a separate writer. The CLI uses process stderr
   for `io.stderr` and warnings. An external writer has its own resource limits.
   File operation error codes are portable approximations. These virtual
-  files do not provide host device access, subprocesses or pipes.
+  files do not provide host device access or start processes.
 * The temporary workspace reserves two write-only stream names. `/dev/null`
   discards bytes, while `/dev/full` reports insufficient space on flush.
   Both streams are implemented in memory. No host paths are resolved.
@@ -108,3 +130,18 @@ and a byte buffer or a denial message.
 Pipes do not support seeking or live streaming. Replacing the handler
 invalidates open pipes. Dynamic native modules remain unavailable.
 `package.loadlib` returns nil, a diagnostic, and the reason `absent`.
+
+## Portability
+
+The CLI ignores Lua initialization and module path environment variables
+even without `-E`. Calendar functions use UTC and the C locale. Host file
+reads take byte paths on Unix and UTF-8 paths on other platforms. Lua module
+name expansion uses the first character of `package.config` as the platform
+separator unless the caller supplies an explicit directory separator.
+Virtual filenames are byte strings and reject both slash styles.
+
+When reading a source script, `lunox` and `lunoxc` use its basename for the
+main chunk label. Runtime errors shorten absolute file labels, including
+drive and UNC paths. The original CLI arguments remain available in the
+Lua `arg` table. Raw debug labels from user-provided chunks and paths returned
+by file searchers can still include directories supplied by the caller.

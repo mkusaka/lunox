@@ -253,9 +253,9 @@ impl Lua {
 }
 
 impl Lua {
-    /// Install the UTC-only time library. os.clock measures monotonic elapsed
-    /// seconds since installation, not process CPU time. No shell, environment,
-    /// locale mutation, or filesystem operations are enabled.
+    /// Install UTC calendar functions and a host-managed os.exit request.
+    /// os.clock measures monotonic elapsed seconds since installation.
+    /// No shell, environment, locale mutation, or filesystem access is granted.
     pub fn enable_os(&mut self) {
         let id = match self.get(0, bytes("os")) {
             Value::Table(id) => id,
@@ -392,14 +392,14 @@ mod tests {
     use super::*;
 
     #[test]
-    fn host_shell_is_not_installed() -> Result<()> {
+    fn clock_and_exit_do_not_enable_environment_or_commands() -> Result<()> {
         let mut vm = Lua::new();
         vm.run(b"assert(os == nil)")?;
         vm.enable_os();
         vm.run(
             br#"
             assert(os == require("os"))
-            assert(os.execute == nil and os.getenv == nil and type(os.exit) == "function")
+            assert(os.execute == nil and os.getenv == nil and type(os.exit)=="function")
             assert(os.clock() >= 0 and type(os.time()) == "number")
             assert(os.setlocale("C","time") == "C" and os.setlocale(nil) == "C")
             assert(os.setlocale("missing") == nil and not pcall(os.setlocale, "C", "bogus"))

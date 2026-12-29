@@ -6,6 +6,10 @@ use std::collections::HashMap;
 
 use std::rc::Rc;
 
+// Lua 5.5 LUAI_MAXCCALLS. Protected calls and handler retries consume
+// native frames even when the register VM stores them on the heap.
+const NATIVE_LIMIT: usize = 200;
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum Value {
     Nil,
@@ -208,6 +212,7 @@ pub struct Lua {
     exit_request: Option<os::ExitRequest>,
     console: Option<console::Console>,
     depth: usize,
+    native_depth: usize,
     budget: Option<u64>,
     clock_origin: Option<std::time::Instant>,
     stdout_id: usize,
@@ -254,6 +259,8 @@ impl Lua {
             exit_request: None,
             console: None,
             depth: 0,
+            // Account for the interpreter entry and the initial chunk.
+            native_depth: 2,
             budget: None,
             clock_origin: None,
             stdout_id: 0,
@@ -486,6 +493,11 @@ impl Lua {
             .map_err(|_| "output allocation failed")?;
         self.output.extend_from_slice(data);
         Ok(())
+    }
+
+    fn append_marked(&mut self, mark: usize, data: &[u8]) -> Result<()> {
+        self.append_output(data)
+            .inspect_err(|_| self.output.truncate(mark))
     }
 
     /// Reset the remaining counts of tables and closures Lua may allocate.
@@ -1587,18 +1599,29 @@ impl Lua {
                             return Ok(vec![Value::Nil, bytes(&message)]);
                         }
                     };
-                    match values.first() {
+                    let number;
+                    let next = match values.first() {
                         None | Some(Value::Nil) => break,
                         Some(Value::Bytes(chunk)) if chunk.is_empty() => break,
-                        Some(Value::Bytes(chunk)) => buffer.extend_from_slice(chunk),
-                        Some(n @ (Value::Int(_) | Value::Float(_))) => buffer.extend(render(n)),
+                        Some(Value::Bytes(chunk)) => chunk.as_slice(),
+                        Some(n @ (Value::Int(_) | Value::Float(_))) => {
+                            number = render(n);
+                            number.as_slice()
+                        }
                         _ => {
                             return Ok(vec![
                                 Value::Nil,
                                 bytes("reader function must return a string"),
                             ]);
                         }
+                    };
+                    if !self.input_fits(buffer.len().saturating_add(next.len())) {
+                        return Ok(vec![Value::Nil, bytes("reader data limit exceeded")]);
                     }
+                    buffer
+                        .try_reserve(next.len())
+                        .map_err(|_| "reader allocation failed")?;
+                    buffer.extend_from_slice(next);
                 }
                 &buffer
             }
@@ -1693,14 +1716,15 @@ impl Lua {
         let v = match name {
             "warn" => return self.warn(&args),
             "print" => {
+                let mark = self.output.len();
                 for (i, a) in args.iter().enumerate() {
                     if i > 0 {
-                        self.append_output(b"\t")?;
+                        self.append_marked(mark, b"\t")?;
                     }
                     let text = self.stringify(a)?;
-                    self.append_output(&text)?;
+                    self.append_marked(mark, &text)?;
                 }
-                self.append_output(b"\n")?;
+                self.append_marked(mark, b"\n")?;
                 return Ok(vec![]);
             }
             "tostring" if args.is_empty() => {
@@ -1777,10 +1801,16 @@ impl Lua {
                 } else {
                     None
                 };
+                if self.native_depth + 1 >= NATIVE_LIMIT {
+                    return Ok(vec![Value::Bool(false), bytes("C stack overflow")]);
+                }
                 let previous_trace = self.debug_state.failed.take();
                 self.debug_state.failed = handler.as_ref().map(|_| Vec::new());
-                let mut out = match self.call(first, arguments.collect()) {
-                    Err(msg) if self.threads.closing_self() => {
+                self.native_depth += 1;
+                let outcome = self.call(first, arguments.collect());
+                self.native_depth -= 1;
+                let mut out = match outcome {
+                    Err(msg) if self.threads.closing_self() || self.exit_request.is_some() => {
                         self.debug_state.failed = previous_trace;
                         return Err(msg);
                     }

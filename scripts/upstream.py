@@ -107,10 +107,17 @@ def main():
             action = "Compiled and loaded" if args.compile_inventory else "Parsed"
             print(f"{action} {passed}/{len(paths)} suite files")
             return int(passed != len(paths))
+        if not LUA.exists():
+            parser.error("first build the reference Lua executable")
+        reference = Path(temp) / "reference"
+        shutil.copytree(SUITE, reference)
+        baseline = invoke([LUA, "-E", "-e", "_U=true", "all.lua"], reference,
+                          timeout=600, marker=b"final OK !!!")
+        print("Reference basic suite:", baseline.replace(temp, "<tmp>"), flush=True)
         status = invoke([RELEASE / "lunox", "--allow-files", "--temp-files", "-e",
                          "_U=true", "all.lua"], working, timeout=600, marker=b"final OK !!!")
         print("Lua basic suite:", status.replace(temp, "<tmp>"))
-        return int(status != "pass")
+        return int(status != "pass" or baseline != "pass")
 
 
 if __name__ == "__main__":

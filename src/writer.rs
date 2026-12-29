@@ -43,19 +43,21 @@ impl TempFiles {
         Ok(())
     }
 
-    fn change(&mut self, change: FileChange<'_>) -> Result<(), String> {
+    fn change(&mut self, change: FileChange<'_>, limit: usize) -> Result<(), String> {
         match change {
             FileChange::Create(name) => {
                 if self.data.contains_key(name) {
                     return Err("file already exists".into());
                 }
-                self.change(FileChange::Write { name, data: &[] })?;
+                self.change(FileChange::Write { name, data: &[] }, limit)?;
             }
             FileChange::Write { name, data } => {
                 Self::check(name)?;
                 let old = self.data.get(name);
                 let kept = self.size - old.map_or(0, Vec::len);
-                if data.len() > MAX_SIZE - kept || (old.is_none() && self.data.len() >= 4096) {
+                if (kept + data.len() > limit.min(MAX_SIZE) && kept + data.len() > self.size)
+                    || (old.is_none() && self.data.len() >= 4096)
+                {
                     return Err("virtual workspace full".into());
                 }
                 self.data.insert(name.to_vec(), data.to_vec());
@@ -113,13 +115,15 @@ impl Lua {
             }
             fallback(name)
         });
+        let limit = self.io_byte_limit();
         self.set_file_writer(move |change| {
             if let FileChange::Create(path) = change
                 && reserved(path)
             {
                 return Err("file already exists".into());
             }
-            data.borrow_mut().change(change)
+            data.borrow_mut()
+                .change(change, limit.get().unwrap_or(MAX_SIZE))
         });
         self.enable_virtual_sinks();
         self.set_virtual_environment([(b"PATH".to_vec(), Vec::new())]);

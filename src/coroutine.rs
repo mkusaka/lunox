@@ -203,6 +203,12 @@ impl Lua {
                     } else {
                         None
                     };
+                    if self.native_depth + 1 >= super::NATIVE_LIMIT {
+                        action =
+                            ByteExit::Return(vec![Value::Bool(false), bytes("C stack overflow")]);
+                        continue;
+                    }
+                    self.native_depth += 1;
                     if let Some(f) = &handler {
                         self.roots.value(f);
                     }
@@ -283,6 +289,7 @@ impl Lua {
                     }
                     Some(Activation::Protected(_)) => {
                         stack.pop();
+                        self.native_depth -= 1;
                         if self.threads.yield_depth == Some(self.depth + 1) {
                             self.debug_state.pop();
                         }
@@ -320,7 +327,20 @@ impl Lua {
         }
     }
 
-    fn run_protected_stack(&mut self, stack: &mut Stack, mut action: ByteExit) -> Result<Stop> {
+    fn run_protected_stack(&mut self, stack: &mut Stack, action: ByteExit) -> Result<Stop> {
+        // Suspended pcall frames belong to this activation only. Restore
+        // the caller's count on every exit, including yields and errors.
+        let outer = self.native_depth;
+        self.native_depth += stack
+            .iter()
+            .filter(|a| matches!(a, Activation::Protected(_)))
+            .count();
+        let result = self.resume_protected(stack, action);
+        self.native_depth = outer;
+        result
+    }
+
+    fn resume_protected(&mut self, stack: &mut Stack, mut action: ByteExit) -> Result<Stop> {
         'resume: loop {
             let mut resumed_error = false;
             let mut message = match self.run_stack(stack, action, &mut resumed_error) {
@@ -375,6 +395,7 @@ impl Lua {
                 self.debug_state.pop();
             }
             stack.pop();
+            self.native_depth -= 1;
             action = ByteExit::Return(vec![Value::Bool(false), error]);
         }
     }
@@ -848,5 +869,33 @@ fn protected_handler_observes_frames_before_unwind() -> Result<()> {
         assert(run()=='bad!' and run()==42)
     "#,
     )?;
+    Ok(())
+}
+
+#[test]
+fn native_budget_is_shared_by_recursive_protected_calls() -> Result<()> {
+    let source = br#"
+        local count = 0
+        local function recurse()
+            count = count + 1
+            assert(pcall(recurse))
+        end
+        local ok, msg = pcall(recurse)
+        assert(not ok and msg:find('C stack overflow'))
+        assert(count > 150 and count < 201)
+        local co = coroutine.wrap(function()
+            local ok,value=pcall(function() coroutine.yield(1) return 2 end)
+            assert(ok)
+            return value
+        end)
+        assert(co()==1 and co()==2)
+    "#;
+    let mut vm = Lua::new();
+    let initial = vm.native_depth;
+    vm.run(source)?;
+    assert_eq!(vm.native_depth, initial);
+    let proto = crate::codegen::compile_chunk(source, b"=recursive")?;
+    vm.run_bytecode(&crate::chunk::dump(&proto, false)?)?;
+    assert_eq!(vm.native_depth, initial);
     Ok(())
 }

@@ -31,6 +31,7 @@ jobs:
       - uses: taiki-e/install-action@72c3ce8c13229c05980c8b8d810f42bc12148908 # v2.91.12
         with:
           tool: nextest
+      - run: python3 scripts/test_release.py
       - run: cargo fmt --all -- --check
       - run: cargo nextest run --no-fail-fast --locked --workspace --all-features
       - if: ${{ !cancelled() }}
@@ -53,6 +54,8 @@ jobs:
         run: python3 scripts/properties.py
       - if: ${{ !cancelled() }}
         run: python3 scripts/upstream.py --individual math pm strings utf8 tpack literals bitwise sort vararg events gc gengc goto constructs nextvar locals attrib coroutine closure cstack calls verybig errors db files
+      - if: ${{ !cancelled() }}
+        run: python3 scripts/upstream.py
   portable:
     strategy:
       fail-fast: false

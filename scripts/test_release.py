@@ -1,0 +1,39 @@
+"""Regression tests for the release evidence validator."""
+from pathlib import Path
+import runpy
+import unittest
+
+gate = runpy.run_path(str(Path(__file__).with_name("check-release.py")))
+required = gate["REQUIRED"]
+missing = gate["missing"]
+revision = "a" * 40
+
+
+class Qualification(unittest.TestCase):
+    def setUp(self):
+        self.rows = {key: dict(passed=True, evidence=f"test-{key}") for key in required}
+        self.report = dict(revision=revision, checks=self.rows)
+
+    def test_revision(self):
+        self.assertEqual(missing(self.report, revision), [])
+        self.assertEqual(missing(self.report, "b" * 40), ["revision"])
+        self.assertEqual(missing(dict(revision="abc"), "abc"), ["revision"])
+
+    def test_incomplete(self):
+        for key in required:
+            with self.subTest(key=key):
+                previous = self.rows.pop(key)
+                self.assertEqual(missing(self.report, revision), [key])
+                for invalid in [None, {}, dict(passed=True, evidence=" "),
+                                dict(passed=1, evidence="test"), dict(passed=False, evidence="test")]:
+                    self.rows[key] = invalid
+                    self.assertEqual(missing(self.report, revision), [key])
+                self.rows[key] = previous
+
+    def test_invalid_document(self):
+        self.assertTrue(missing([], revision))
+        self.assertTrue(missing(dict(revision=revision, checks=None), revision))
+
+
+if __name__ == "__main__":
+    unittest.main()

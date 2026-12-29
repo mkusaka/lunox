@@ -129,7 +129,7 @@ fn call_names_survive_serialization() -> Result<(), String> {
 
 #[test]
 fn large_global_names_in_bytecode_errors() -> Result<(), String> {
-    let data = (1..=300)
+    let data = (70_001..=70_300)
         .map(|n| n.to_string())
         .collect::<Vec<_>>()
         .join(",");

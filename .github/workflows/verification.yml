@@ -38,11 +38,15 @@ jobs:
           cargo kani setup
           cargo kani --lib
       - if: matrix.suite == 'operators' || matrix.suite == 'opcodes'
+        uses: taiki-e/install-action@72c3ce8c13229c05980c8b8d810f42bc12148908 # v2.91.12
+        with:
+          tool: nextest
+      - if: matrix.suite == 'operators' || matrix.suite == 'opcodes'
         run: cargo install --locked cargo-mutants
       - if: matrix.suite == 'operators'
-        run: cargo mutants --file src/ops.rs --timeout 60
+        run: cargo mutants --test-tool=nextest --file src/ops.rs --timeout 60
       - if: matrix.suite == 'opcodes'
-        run: cargo mutants --file src/opcode.rs --timeout 60
+        run: cargo mutants --test-tool=nextest --file src/opcode.rs --timeout 60
       - if: matrix.suite == 'soak'
         run: |
           cargo build --release --locked --example soak

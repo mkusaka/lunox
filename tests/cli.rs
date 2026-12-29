@@ -384,3 +384,77 @@ fn exit_requests_have_cli_status_and_optional_cleanup() -> io::Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn environment_and_clock_are_independent_of_host_settings() -> io::Result<()> {
+    let out = Command::new(env!("CARGO_BIN_EXE_lunox"))
+        .env("LUA_INIT", "error('unexpected init')")
+        .env("LUA_INIT_5_5", "error('unexpected versioned init')")
+        .env("LUA_PATH", "ignored")
+        .env("LUA_PATH_5_5", "ignored")
+        .env("TZ", "UTC+11")
+        .env("LC_ALL", "C")
+        .env("LUNOX_TEST_SENTINEL", "from host")
+        .args([
+            "-E",
+            "--temp-files",
+            "-e",
+            r#"
+            assert(os.getenv("LUNOX_TEST_SENTINEL")==nil)
+            assert(package.path~="ignored" and os.setlocale(nil,"time")=="C")
+            print(os.date("%F %T %Z %z",0))
+            print(os.date("!%A %B %Z",0))
+        "#,
+        ])
+        .output()?;
+    assert!(out.status.success());
+    assert!(out.stderr.is_empty());
+    assert_eq!(
+        out.stdout,
+        b"1970-01-01 00:00:00 UTC +0000\nThursday January GMT\n"
+    );
+    Ok(())
+}
+
+#[test]
+fn compiler_labels_omit_parent_directories() -> Result<(), Box<dyn std::error::Error>> {
+    let filename = format!("lunox portable {}.lua", std::process::id());
+    let path = std::env::temp_dir().join(&filename);
+    std::fs::File::create_new(&path)?.write_all(b"return function() return 42 end")?;
+    let result = Command::new(env!("CARGO_BIN_EXE_lunoxc"))
+        .args(["-o", "-", "--"])
+        .arg(&path)
+        .output();
+    std::fs::remove_file(&path)?;
+    let out = result?;
+    assert!(out.status.success());
+    let proto = lunox::chunk::load(&out.stdout)?;
+    let expected = format!("@{filename}");
+    assert!(proto.source.as_deref() == Some(expected.as_bytes()));
+    assert!(proto.protos[0].source == proto.source);
+    Ok(())
+}
+
+#[test]
+fn module_paths_follow_the_native_directory_separator() -> Result<(), String> {
+    let mut vm = lunox::Lua::new();
+    let target = format!("alpha{}beta.lua", std::path::MAIN_SEPARATOR);
+    vm.set_file_loader(move |name| {
+        if name == Some(target.as_bytes()) {
+            Ok(b"return 42".to_vec())
+        } else {
+            Err("no module".into())
+        }
+    });
+    vm.run(
+        br#"
+        local sep = package.config:sub(1,1)
+        package.path = "?.lua"
+        local path = package.searchpath("alpha.beta", package.path)
+        assert(path=="alpha"..sep.."beta.lua")
+        local value, origin = require("alpha.beta")
+        assert(value==42 and origin==path)
+    "#,
+    )?;
+    Ok(())
+}

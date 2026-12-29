@@ -25,15 +25,23 @@ def sample(exe, source):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--samples", type=int, default=11)
+    parser.add_argument(
+        "--registers", action="store_true",
+        help="dump and reload each workload to exercise binary chunk execution",
+    )
     args = parser.parse_args()
     if args.samples < 3:
         parser.error("need at least three samples")
     binaries = [Path("target/reference/lua-5.5.1/src/lua"), Path("target/release/lunox")]
     ratios = []
     print("case,reference_ms,lunox_ms,speedup")
-    for name, source in CASES.items():
+    for name, body in CASES.items():
         timings = [[], []]
-        expected = sample(binaries[0], source)[1]
+        # Keep the oracle independent of the dump/load path. Both timed
+        # processes include serialization, validation and startup costs.
+        expected = sample(binaries[0], body)[1]
+        source = (f"assert(load(string.dump(function() {body} end)))()"
+                  if args.registers else body)
         for i in range(args.samples + 1):
             for j in (i % 2, 1 - i % 2):
                 elapsed, result = sample(binaries[j], source)

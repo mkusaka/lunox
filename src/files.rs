@@ -104,7 +104,8 @@ impl Lua {
             _ => return Err("invalid mode".into()),
         };
         let data = match reader(filename.as_deref()) {
-            Ok(data) => data,
+            Ok(data) if self.input_fits(data.len()) => data,
+            Ok(_) => return Ok(vec![Value::Nil, bytes("file data limit exceeded")]),
             Err(message) => return Ok(vec![Value::Nil, bytes(&message)]),
         };
         let label = filename.map_or_else(

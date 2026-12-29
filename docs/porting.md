@@ -66,6 +66,11 @@ Lunox. It never executes the compiled tests. The large run executes
 `big.lua` and `verybig.lua` at full size. Individual tests start fresh
 VMs under portable settings. The last command runs the basic suite in order.
 
+On Unix, `python3 scripts/bench_compile.py` compares compiler process
+time, child CPU time and stripped bytecode size for five upstream files.
+It includes startup and input/output. Each warmup result must load in
+reference Lua. Run on an idle host before interpreting wall-time ratios.
+
 The matrix command compares test outcomes under both engines. Only joint
 success counts as a pass. With `--mode stripped`, tests expecting local
 names, source lines or hook events may fail on both engines. Compare the

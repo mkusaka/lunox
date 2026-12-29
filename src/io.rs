@@ -111,6 +111,7 @@ impl Lua {
                 Value::Bool(true)
             }
             "io.write" | "io.file.write" => {
+                let mark = self.output.len();
                 for (index, arg) in args.iter().enumerate() {
                     let number;
                     let data = match arg {
@@ -126,7 +127,7 @@ impl Lua {
                             return Ok(failed(err));
                         }
                     } else {
-                        self.append_output(data)?;
+                        self.append_marked(mark, data)?;
                     }
                 }
                 destination

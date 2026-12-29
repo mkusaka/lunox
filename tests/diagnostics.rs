@@ -21,6 +21,13 @@ fn lexical_names_and_error_locations() -> Result<(), String> {
         local f = assert(load("error('stop')", "@/private/dir/example.lua"))
         local ok, msg = pcall(f)
         assert(not ok and msg == "example.lua:1: stop", msg)
+        for _,label in ipairs{[[@Q:\fixture\example.lua]], [[@\\host\share\example.lua]]} do
+            local f=assert(load("error('stop')",label))
+            local ok,msg=pcall(f)
+            assert(not ok and msg=="example.lua:1: stop")
+            local _,why=load("local =",label)
+            assert(why:find("example.lua:1:",1,true)==1)
+        end
         local _, msg = pcall(error, nil)
         assert(msg == "<no error object>")
     "#,

@@ -76,6 +76,9 @@ impl Lua {
             let candidate = replace(template, b"?", &transformed)?;
             let reader = self.file_loader.as_ref().ok_or("file loading disabled")?;
             if let Ok(data) = reader(Some(&candidate)) {
+                if !self.input_fits(data.len()) {
+                    return Err("file data limit exceeded".into());
+                }
                 return Ok(Search::Found(candidate, data));
             }
             if !message.is_empty() {

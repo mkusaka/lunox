@@ -3,6 +3,7 @@
 use super::{Key, Lua, Rc, RefCell, Result, Value, Values, bytes, render};
 use crate::stdlib::{integer, numeric};
 use crate::writer::{FileChange, MAX_SIZE, Writer, failure};
+use std::cell::Cell;
 use std::collections::HashMap;
 
 /// A virtual command operation requested by the guest. Command bytes are
@@ -47,8 +48,43 @@ enum Pipe {
 
 type Handle = Rc<RefCell<Option<Cursor>>>;
 
+// The reservation follows a cursor, including iterators that outlive its
+// userdata. Releasing the last handle automatically returns the quota.
+#[derive(Default)]
+struct Usage {
+    handles: Cell<usize>,
+    bytes: Cell<usize>,
+    handle_limit: Cell<Option<usize>>,
+    byte_limit: Rc<Cell<Option<usize>>>,
+}
+
+impl Usage {
+    fn permits(&self, old: usize, new: usize) -> bool {
+        new <= old
+            || self
+                .byte_limit
+                .get()
+                .is_none_or(|cap| new - old <= cap.saturating_sub(self.bytes.get()))
+    }
+
+    fn check_open(&self, bytes: usize) -> Result<()> {
+        if self
+            .handle_limit
+            .get()
+            .is_some_and(|cap| self.handles.get() >= cap)
+        {
+            return Err("open file limit exceeded".into());
+        }
+        if !self.permits(0, bytes) {
+            return Err("file data limit exceeded".into());
+        }
+        Ok(())
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Readers {
+    usage: Rc<Usage>,
     handles: HashMap<usize, Handle>,
     stdin: Option<Handle>,
     stdin_id: Option<usize>,
@@ -131,6 +167,7 @@ enum Sink {
 }
 
 struct Cursor {
+    usage: Rc<Usage>,
     pipe: Option<Pipe>,
     sink: Option<Sink>,
     data: Vec<u8>,
@@ -144,9 +181,22 @@ struct Cursor {
     line_buffered: bool,
 }
 
+impl Drop for Cursor {
+    fn drop(&mut self) {
+        self.usage.handles.set(self.usage.handles.get() - 1);
+        self.usage
+            .bytes
+            .set(self.usage.bytes.get() - self.data.len());
+    }
+}
+
 impl Cursor {
-    fn handle(data: Vec<u8>) -> Handle {
-        Rc::new(RefCell::new(Some(Self {
+    fn handle(data: Vec<u8>, usage: &Rc<Usage>) -> Result<Handle> {
+        usage.check_open(data.len())?;
+        usage.handles.set(usage.handles.get() + 1);
+        usage.bytes.set(usage.bytes.get() + data.len());
+        Ok(Rc::new(RefCell::new(Some(Self {
+            usage: usage.clone(),
             data,
             position: 0,
             sink: None,
@@ -158,7 +208,14 @@ impl Cursor {
             pending: 0,
             buffer_size: 0,
             line_buffered: false,
-        })))
+        }))))
+    }
+
+    fn replace_data(&mut self, data: Vec<u8>) {
+        self.usage
+            .bytes
+            .set(self.usage.bytes.get() - self.data.len() + data.len());
+        self.data = data;
     }
 
     fn commit(&self, writer: Option<&Writer>, data: &[u8]) -> Result<()> {
@@ -307,6 +364,27 @@ fn filename(arg: Option<&Value>) -> Result<Vec<u8>> {
 }
 
 impl Lua {
+    /// Set optional ceilings for open cursors and their combined contents.
+    /// The same byte ceiling independently limits each file load, load(reader)
+    /// and stored temporary workspace contents. Existing data is retained.
+    /// Host callback allocations and Lua values are outside these counters.
+    pub fn set_io_limits(&mut self, handles: Option<usize>, bytes: Option<usize>) {
+        self.readers.usage.handle_limit.set(handles);
+        self.readers.usage.byte_limit.set(bytes);
+    }
+
+    pub(crate) fn io_byte_limit(&self) -> Rc<Cell<Option<usize>>> {
+        self.readers.usage.byte_limit.clone()
+    }
+
+    pub(super) fn input_fits(&self, bytes: usize) -> bool {
+        self.readers
+            .usage
+            .byte_limit
+            .get()
+            .is_none_or(|limit| bytes <= limit)
+    }
+
     /// Supply host-defined operations for os.execute and io.popen. No shell
     /// or process is started by Lunox. Read pipes receive a snapshot. Write
     /// pipes deliver their buffered input on explicit or lexical close only.
@@ -505,6 +583,7 @@ impl Lua {
     }
 
     fn add_reader(&mut self, data: Vec<u8>) -> Result<(Value, Handle)> {
+        self.readers.usage.check_open(data.len())?;
         let id = self.guest_table()?;
         let mt = self.guest_table()?;
         let methods = self.guest_table()?;
@@ -536,7 +615,7 @@ impl Lua {
             Value::Native("reader.describe"),
         );
         self.metatables.insert(id, mt);
-        let handle = Cursor::handle(data);
+        let handle = Cursor::handle(data, &self.readers.usage)?;
         self.readers.handles.insert(id, handle.clone());
         Ok((Value::Userdata(id), handle))
     }
@@ -618,7 +697,15 @@ impl Lua {
                 Err(message) => return Ok(failure(&message, 2)),
             }
         };
+        // Refuse before invoking a writer that could truncate an existing file.
+        if let Err(message) = self.readers.usage.check_open(data.len()) {
+            return Ok(failure(&message, 24));
+        }
         if writable {
+            // File userdata, methods, and metatable are allocated by add_reader.
+            if self.table_budget.is_some_and(|n| n < 3) {
+                return Err("table allocation budget exceeded".into());
+            }
             let writer = self
                 .readers
                 .writer
@@ -827,7 +914,7 @@ impl Lua {
             }
             if self.readers.stdin.is_none() {
                 let reader = self.file_loader.as_ref().ok_or("file loading disabled")?;
-                self.readers.stdin = Some(Cursor::handle(reader(None)?));
+                self.readers.stdin = Some(Cursor::handle(reader(None)?, &self.readers.usage)?);
             }
             self.readers.stdin.clone().ok_or("closed input")?
         } else {
@@ -849,7 +936,7 @@ impl Lua {
             }
             if matches!(name, "reader.close" | "reader.finish") {
                 let cursor = file.take().ok_or("file is already closed")?;
-                return match cursor.pipe {
+                return match &cursor.pipe {
                     Some(Pipe::Read(status)) => Ok(status.values()),
                     Some(Pipe::Write(command)) => {
                         let handler = self
@@ -859,7 +946,7 @@ impl Lua {
                             .ok_or("command access disabled")?;
                         Ok(
                             match handler(CommandRequest::Write {
-                                command: &command,
+                                command,
                                 input: &cursor.data,
                             }) {
                                 Ok((status, _)) => status.values(),
@@ -907,7 +994,10 @@ impl Lua {
             && let Some(read) = self.file_loader.as_ref()
             && let Ok(latest) = read(Some(path))
         {
-            cursor.data = latest;
+            if !cursor.usage.permits(cursor.data.len(), latest.len()) {
+                return Ok(failure("file data limit exceeded", 27));
+            }
+            cursor.replace_data(latest);
         }
         match name {
             "reader.close" => {
@@ -941,25 +1031,58 @@ impl Lua {
                 };
                 let mut parts = Vec::new();
                 for arg in args {
-                    let data = filename(Some(arg))?;
-                    if start.saturating_add(parts.len()).saturating_add(data.len()) > MAX_SIZE {
+                    let number;
+                    let data = match arg {
+                        Value::Bytes(bytes) => bytes.as_slice(),
+                        Value::Int(_) | Value::Float(_) => {
+                            number = render(arg);
+                            number.as_slice()
+                        }
+                        _ => return Err("string expected".into()),
+                    };
+                    let end = start.saturating_add(parts.len()).saturating_add(data.len());
+                    if end > MAX_SIZE {
                         return Ok(failure("virtual file too large", 27));
                     }
-                    parts.extend(data);
+                    if !cursor.usage.permits(cursor.data.len(), end) {
+                        return Ok(failure("file data limit exceeded", 27));
+                    }
+                    parts
+                        .try_reserve(data.len())
+                        .map_err(|_| "file allocation failed")?;
+                    parts.extend_from_slice(data);
                 }
                 if !parts.is_empty() {
                     let end = start + parts.len();
-                    let mut updated = cursor.data.clone();
-                    updated.resize(updated.len().max(end), 0);
-                    updated[start..end].copy_from_slice(&parts);
                     let pending = cursor.pending.saturating_add(parts.len());
                     let flush = pending >= cursor.buffer_size
                         || (cursor.line_buffered && parts.contains(&b'\n'));
-                    if flush && let Err(err) = cursor.commit(writer, &updated) {
-                        return Ok(failure(&err, 13));
+                    let old = cursor.data.len();
+                    let growth = end.saturating_sub(old);
+                    if flush && cursor.path.is_some() {
+                        // Submit a full candidate snapshot. A denied write must
+                        // leave the live cursor and its reservation untouched.
+                        let mut updated = Vec::new();
+                        updated
+                            .try_reserve_exact(old.max(end))
+                            .map_err(|_| "file allocation failed")?;
+                        updated.extend_from_slice(&cursor.data);
+                        updated.resize(old.max(end), 0);
+                        updated[start..end].copy_from_slice(&parts);
+                        if let Err(err) = cursor.commit(writer, &updated) {
+                            return Ok(failure(&err, 13));
+                        }
+                        cursor.replace_data(updated);
+                    } else {
+                        cursor
+                            .data
+                            .try_reserve(growth)
+                            .map_err(|_| "file allocation failed")?;
+                        cursor.data.resize(old + growth, 0);
+                        cursor.data[start..end].copy_from_slice(&parts);
+                        cursor.usage.bytes.set(cursor.usage.bytes.get() + growth);
                     }
                     cursor.pending = if flush { 0 } else { pending };
-                    cursor.data = updated;
                     cursor.position = end;
                 }
                 Ok(vec![Value::Userdata(*id)])
