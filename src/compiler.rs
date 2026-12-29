@@ -112,6 +112,7 @@ pub(crate) fn parse_bounded(
         deep: false,
         scopes: vec![FunctionScope {
             base: 1,
+            hidden_registers: 0,
             first: 0,
             captured: HashSet::new(),
         }],
@@ -126,7 +127,7 @@ pub(crate) fn parse_bounded(
         labels: HashMap::new(),
         literals: HashSet::new(),
         pending: Vec::new(),
-        bindings: vec![Binding::Local("_ENV".into(), false)],
+        bindings: vec![Binding::Local("_ENV".into(), LocalKind::Mutable)],
     };
     let block = parser.block()?;
     if parser.peek() != &Token::Eof {
@@ -157,15 +158,23 @@ enum Attribute {
     Close,
 }
 
-// The boolean in each variant records the read-only attribute.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LocalKind {
+    Mutable,
+    ReadOnly,
+    // The reference compiler can elide the final constant in a declaration.
+    Foldable,
+}
+
 enum Binding {
-    Local(String, bool),
+    Local(String, LocalKind),
     Global(String, bool),
     Wildcard(bool),
 }
 
 struct FunctionScope {
     base: usize,
+    hidden_registers: usize,
     first: u32,
     captured: HashSet<usize>,
 }
@@ -507,7 +516,9 @@ impl Parser<'_> {
         let mut strict = false;
         for binding in self.bindings.iter().rev() {
             match binding {
-                Binding::Local(n, ro) if n == name => return Ok((false, *ro)),
+                Binding::Local(n, kind) if n == name => {
+                    return Ok((false, *kind != LocalKind::Mutable));
+                }
                 Binding::Global(n, ro) if n == name => return Ok((true, *ro)),
                 Binding::Global(..) => strict = true,
                 Binding::Wildcard(ro) if wildcard.is_none() => wildcard = Some(*ro),
@@ -592,13 +603,21 @@ impl Parser<'_> {
         Ok(stmt)
     }
 
-    fn for_body(&mut self, names: &[String]) -> Parsed<Block> {
+    fn for_body(&mut self, names: &[String], hidden: usize) -> Parsed<Block> {
         let saved = self.bindings.len();
         for (i, name) in names.iter().enumerate() {
-            self.bindings.push(Binding::Local(name.clone(), i == 0));
+            let kind = if i == 0 {
+                LocalKind::ReadOnly
+            } else {
+                LocalKind::Mutable
+            };
+            self.bindings.push(Binding::Local(name.clone(), kind));
         }
         let first_jump = self.pending.len();
+        let scope = self.scopes.len() - 1;
+        self.scopes[scope].hidden_registers += hidden;
         let body = self.loop_body("end")?;
+        self.scopes[scope].hidden_registers -= hidden;
         for (_, depth, _) in &mut self.pending[first_jump..] {
             *depth = saved;
         }
@@ -726,14 +745,14 @@ impl Parser<'_> {
                 Expr::Int(1)
             };
             self.expect("do")?;
-            let body = self.for_body(std::slice::from_ref(&first))?;
+            let body = self.for_body(std::slice::from_ref(&first), 2)?;
             return Ok(Stmt::For(first, from, to, Box::new(step), body));
         }
         let names = self.names(first)?;
         self.expect("in")?;
         let values = self.exprs()?;
         self.expect("do")?;
-        let body = self.for_body(&names)?;
+        let body = self.for_body(&names, 3)?;
         Ok(Stmt::ForIn(names, values, body))
     }
 
@@ -741,7 +760,8 @@ impl Parser<'_> {
         if self.eat("function") {
             let name = self.name()?;
             self.check_locals(1)?;
-            self.bindings.push(Binding::Local(name.clone(), false));
+            self.bindings
+                .push(Binding::Local(name.clone(), LocalKind::Mutable));
             return Ok(Stmt::LocalFunction(name, self.function(false, line)?));
         }
         let default = self.attribute(Attribute::Mutable)?;
@@ -755,7 +775,12 @@ impl Parser<'_> {
                 return Err(self.previous_error("multiple to-be-closed variables in a local list"));
             }
             self.check_locals(bindings.len() + 1)?;
-            bindings.push(Binding::Local(name.clone(), attr != Attribute::Mutable));
+            let kind = match attr {
+                Attribute::Mutable => LocalKind::Mutable,
+                Attribute::Const if self.peek() == &Token::Sym("=") => LocalKind::Foldable,
+                _ => LocalKind::ReadOnly,
+            };
+            bindings.push(Binding::Local(name.clone(), kind));
             names.push(name);
             if !self.eat(",") {
                 break;
@@ -766,6 +791,23 @@ impl Parser<'_> {
         } else {
             Vec::new()
         };
+        let paired = bindings.len() == values.len();
+        if let Some(Binding::Local(_, kind @ LocalKind::Foldable)) = bindings.last_mut()
+            && (!paired
+                || matches!(
+                    values.last(),
+                    Some(
+                        Expr::Table(_)
+                            | Expr::Function(..)
+                            | Expr::Index(..)
+                            | Expr::Call(..)
+                            | Expr::Method(..)
+                            | Expr::Vararg
+                    )
+                ))
+        {
+            *kind = LocalKind::ReadOnly;
+        }
         self.bindings.extend(bindings);
         Ok(match close {
             Some(index) => Stmt::CloseLocal(names, values, index),
@@ -826,18 +868,24 @@ impl Parser<'_> {
         let saved = self.bindings.len();
         self.scopes.push(FunctionScope {
             base: saved,
+            hidden_registers: usize::from(vararg.as_deref() == Some("")),
             first,
             captured: HashSet::new(),
         });
         self.check_locals(
             params.len() + usize::from(vararg.as_ref().is_some_and(|name| !name.is_empty())),
         )?;
-        self.bindings
-            .extend(params.iter().cloned().map(|p| Binding::Local(p, false)));
+        self.bindings.extend(
+            params
+                .iter()
+                .cloned()
+                .map(|p| Binding::Local(p, LocalKind::Mutable)),
+        );
         if let Some(name) = &vararg
             && !name.is_empty()
         {
-            self.bindings.push(Binding::Local(name.clone(), true));
+            self.bindings
+                .push(Binding::Local(name.clone(), LocalKind::ReadOnly));
         }
         let old = (self.loops, self.vararg);
         self.loops = 0;
@@ -1003,10 +1051,10 @@ impl Parser<'_> {
             } else if self.eat(":") {
                 let name = self.name()?;
                 let line = self.token_lines[self.position];
-                base = Expr::Method(Box::new(base), name, self.arguments()?, line);
+                base = Expr::Method(Box::new(base), name, self.arguments(2)?, line);
             } else if matches!(self.peek(), Token::Sym("(" | "{") | Token::Bytes(_)) {
                 let line = self.token_lines[self.position];
-                base = Expr::Call(Box::new(base), self.arguments()?, line);
+                base = Expr::Call(Box::new(base), self.arguments(1)?, line);
             } else {
                 self.nesting = saved;
                 return Ok(base);
@@ -1015,16 +1063,39 @@ impl Parser<'_> {
         }
     }
 
-    fn arguments(&mut self) -> Parsed<Vec<Expr>> {
+    // Reserve a function slot and, for methods, a receiver above the
+    // frame's live locals. Only count bindings if their upper bound is
+    // large enough to risk overflow. Temporary expressions are checked
+    // separately during register lowering.
+    fn check_call_registers(&self, slots: usize) -> Parsed<()> {
+        let scope = &self.scopes[self.scopes.len() - 1];
+        let live = &self.bindings[scope.base..];
+        let required = scope.hidden_registers + slots;
+        if required + live.len() > 255 {
+            let locals = live
+                .iter()
+                .filter(|binding| {
+                    matches!(
+                        binding,
+                        Binding::Local(_, LocalKind::Mutable | LocalKind::ReadOnly)
+                    )
+                })
+                .count();
+            if required + locals > 255 {
+                return Err(self.error("too many registers"));
+            }
+        }
+        Ok(())
+    }
+
+    fn arguments(&mut self, prefix: usize) -> Parsed<Vec<Expr>> {
         match self.take() {
             Token::Sym("(") => {
                 if self.eat(")") {
                     return Ok(Vec::new());
                 }
                 let args = self.exprs()?;
-                if args.len() > 254 {
-                    return Err(self.error("too many registers"));
-                }
+                self.check_call_registers(prefix + args.len())?;
                 self.expect(")")?;
                 Ok(args)
             }

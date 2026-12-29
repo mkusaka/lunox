@@ -83,7 +83,13 @@ and pipes. The same check covers 35 nested entries in the reference
 including searchers, metatables and stream methods. This measures names
 and types only. The I/O and command integration tests exercise finalizer
 timing, iterator reachability and exit statuses without launching a shell.
-Environment initialization is opt-in.
+Environment initialization is opt-in. Lunox accepts `-h` as a help
+option. Parse error wording and C stack frames visible to error-object
+formatters can differ. The CLI comparison checks selected diagnostic
+fragments where program names and stack frames vary.
+The register boundary fixture checks the function slot, method receiver,
+loop controls, local declarations and variadic frame setup. Temporaries
+and compiler-specific constant folding can still affect large expressions.
 
 Run `python3 scripts/cli_cases.py` for process-level comparisons of
 argument handling, interactive prompts, warnings, diagnostics, startup
@@ -165,6 +171,18 @@ engines never counts as a successful comparison.
 
 
 ## Complementary Rust checks
+
+After preparing the reference files, run `ohm run --locked --example upstream_modules`
+on Linux. This executes the original nonportable `attrib.lua` as source and
+as a register chunk. A Rust host supplies nested in-memory files and a
+copying byte-string callback for `lib2-v2.newstr`. This checks string contents,
+table keys and module resolution. The native loader and C allocator remain
+outside this test. The CLI audit still records its own limitations.
+
+Run `ohm run --locked --example upstream_files` to execute the original
+nonportable `files.lua` using 22 virtual command requests. This covers the
+pipe and status assertions with scripted host responses. It never launches
+a shell, delivers an OS signal or executes the C-only nonblocking probe.
 
 | Upstream dependency | What can be checked through the Rust API |
 | --- | --- |

@@ -221,3 +221,46 @@ fn finalizing_pipes_never_submits_commands() -> Result<(), String> {
     assert_eq!(*seen.borrow(), vec![b"lexical".to_vec()]);
     Ok(())
 }
+
+#[test]
+fn closing_exit_unwinds_locals_and_keeps_host_in_control() -> Result<(), String> {
+    let mut vm = Lua::new();
+    vm.enable_os();
+    let script = br#"
+        local a <close> = setmetatable({}, {__close=function(_, e) print("first", e) end})
+        local b <close> = setmetatable({}, {__close=function(_, e)
+            print("second", e)
+            error("cleanup", 0)
+        end})
+        os.exit(23, true)
+    "#;
+    assert!(vm.run(script).is_err());
+    assert_eq!(
+        vm.take_exit_request(),
+        Some(ExitRequest {
+            status: 23,
+            close: true
+        })
+    );
+    assert_eq!(vm.take_output(), b"second\tnil\nfirst\tcleanup\n");
+    vm.run(
+        br#"
+        a = setmetatable({}, {__gc=function() print("old") end})
+        b = setmetatable({}, {__gc=function()
+            print("new")
+            c = setmetatable({}, {__gc=function() print("unexpected") end})
+            os.exit(37, true)
+        end})
+    "#,
+    )?;
+    let (output, exit) = vm.close_with_exit();
+    assert_eq!(output, b"new\nold\n");
+    assert_eq!(
+        exit,
+        Some(ExitRequest {
+            status: 37,
+            close: true
+        })
+    );
+    Ok(())
+}

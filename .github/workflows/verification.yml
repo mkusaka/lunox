@@ -81,6 +81,8 @@ jobs:
           python3 scripts/upstream.py --inventory
           python3 scripts/upstream.py --compile-inventory
           python3 scripts/upstream.py --large
+          cargo run --locked --example upstream_modules
+          cargo run --locked --example upstream_files
       - if: ${{ !cancelled() && matrix.suite == 'upstream' }}
         run: python3 scripts/upstream.py
       - if: ${{ !cancelled() && matrix.suite == 'upstream' }}

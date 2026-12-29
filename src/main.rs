@@ -291,14 +291,14 @@ fn run() -> Result<ExitCode, String> {
     // Run finalizers on both success and script errors, preserving the first
     // error if the final output stream also fails.
     let exit = lua.take_exit_request();
-    let trailing = if exit.is_some_and(|e| !e.close) {
-        lua.take_output()
+    let (trailing, final_exit) = if exit.is_some_and(|e| !e.close) {
+        (lua.take_output(), None)
     } else {
-        lua.close()
+        lua.close_with_exit()
     };
     let mut stdout = io::stdout().lock();
     let flush = stdout.write_all(&trailing).and_then(|()| stdout.flush());
-    if let Some(request) = exit {
+    if let Some(request) = final_exit.or(exit) {
         return Ok(ExitCode::from(request.status as u8));
     }
     status.and(flush.map_err(|e| e.to_string()))?;

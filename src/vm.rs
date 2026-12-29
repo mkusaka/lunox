@@ -1293,17 +1293,32 @@ impl Lua {
     fn unwind<T>(&mut self, closers: Values, mut outcome: Result<T>) -> Result<T> {
         let mark = self.roots.mark();
         self.roots.values(&closers);
+        let mut shutdown = None;
+        let mut clean_exit = false;
         for value in closers.into_iter().rev() {
-            let transformed = outcome
-                .as_ref()
-                .is_err_and(|message| self.prepare_close_error(message));
+            // Closing the state unwinds the main thread as a normal return.
+            // Suspend the exit guard only while running the cleanup methods.
+            if let Some(request) = self.exit_request {
+                if !request.close || self.threads.current != 0 {
+                    break;
+                }
+                shutdown = self.exit_request.take();
+                clean_exit = true;
+                self.pending_error = None;
+            }
+            let transformed = shutdown.is_none()
+                && outcome
+                    .as_ref()
+                    .is_err_and(|message| self.prepare_close_error(message));
             // A close method may itself run pcall. Keep the original error
             // out of the VM's pending slot until this invocation finishes.
             let pending = self.pending_error.take();
             let result = match self.metamethod(&value, "__close") {
                 Some(method) => {
                     let mut args = vec![value];
-                    if let Err(msg) = &outcome {
+                    if clean_exit {
+                        args.push(Value::Nil);
+                    } else if let Err(msg) = &outcome {
                         args.push(Self::protected_error(
                             pending.clone().unwrap_or_else(|| bytes(msg)),
                         ));
@@ -1328,9 +1343,13 @@ impl Lua {
                         handler.transformed = true;
                     }
                 }
-                Err(msg) => outcome = Err(msg),
+                Err(msg) => {
+                    clean_exit = false;
+                    outcome = Err(msg);
+                }
             }
         }
+        self.exit_request = self.exit_request.or(shutdown);
         self.roots.restore(mark);
         outcome
     }

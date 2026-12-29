@@ -127,6 +127,9 @@ The library never terminates the embedding process.
 * To honor a requested shutdown, call `close()`. It consumes the state,
   runs pending finalizers and returns all undrained output, including bytes
   written during cleanup. Leave enough execution and output budget for them.
+* Use `close_with_exit()` to receive the buffered bytes and any new exit
+  request from a finalizer. The CLI gives this request priority over the
+  original exit status. A false close flag stops the remaining finalizers.
 * Dropping the state without calling `close` runs no guest finalizers.
 
 Use `set_warning_handler` and `enable_warnings(true)` to receive warnings,

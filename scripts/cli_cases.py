@@ -93,6 +93,16 @@ CASES = [
     Case("exit-false", ("-e", "os.exit(false,true)"), status=1),
     Case("exit-finalize", ("-e", "t=setmetatable({},{__gc=function() print('done') end});"
                            "os.exit(true,true)")),
+    Case("exit-close", ("-e", "local function guard(n) return setmetatable({},"
+                        "{__close=function(_,e)print(n,e)end}) end;"
+                        "local a <close> = guard(1);local b <close> = guard(2);os.exit(true,true)")),
+    Case("exit-gc", ("-W", "-e", "collectgarbage('stop');local function mark(n) "
+                     "setmetatable({},{__gc=function()print(n)end})end; mark(1);"
+                     "setmetatable({},{__gc=function()print(2);mark(3);"
+                     "print(collectgarbage() or false);os.exit(37,true)end})"), status=37),
+    Case("exit-gc-stop", ("-W", "-e", "a=setmetatable({},{__gc=function()print(1)end});"
+                          "b=setmetatable({},{__gc=function()print(2);os.exit(31,false)end})"),
+         status=31),
     Case("exit-code", ("-e", "print('done'); os.exit(23)"), status=23),
     Case("env-init", ("argv.lua", "3.2"), env={"LUA_INIT": "print(tonumber(arg[1])+1)"}),
     Case("env-versioned", ("-e", "print(x,package.path,package.cpath)"),

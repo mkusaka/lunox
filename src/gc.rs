@@ -223,6 +223,7 @@ impl Lua {
         }
         let original = self.pending_error.take();
         self.finalizers.busy = true;
+        let mut exit = None;
         let mark = self.roots.mark();
         for id in pending.into_iter().rev() {
             self.finalizers.registered.remove(&id);
@@ -237,23 +238,39 @@ impl Lua {
                 if let Err(error) =
                     self.call_named(handler, vec![object], Some(("__gc", "metamethod")))
                 {
-                    self.warn_finalizer(&error);
+                    if let Some(request) = self.take_exit_request() {
+                        // Finish the current snapshot, never recursively close
+                        // the VM or run new finalizers registered during close.
+                        exit = Some(request);
+                    } else {
+                        self.warn_finalizer(&error);
+                    }
                 }
                 self.pending_error = None;
                 self.roots.restore(mark);
+                if exit.is_some_and(|request| !request.close) {
+                    break;
+                }
             }
         }
+        self.exit_request = exit.or(self.exit_request);
         self.finalizers.busy = false;
         self.pending_error = original;
     }
 
     /// Run pending table finalizers, including those for reachable objects,
     /// and return buffered output. Dropping a VM never executes guest code.
-    pub fn close(mut self) -> Vec<u8> {
+    pub fn close(self) -> Vec<u8> {
+        self.close_with_exit().0
+    }
+
+    /// As [`Lua::close`], also report an exit requested during finalization.
+    /// The embedding process remains in control of termination.
+    pub fn close_with_exit(mut self) -> (Vec<u8>, Option<super::ExitRequest>) {
         self.exit_request = None;
         let pending = std::mem::take(&mut self.finalizers.order);
         self.finalize(pending);
-        self.take_output()
+        (self.take_output(), self.take_exit_request())
     }
 
     pub(super) fn control_gc(&mut self, args: &[Value]) -> super::Result<Value> {

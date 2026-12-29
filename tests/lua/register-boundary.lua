@@ -1,0 +1,23 @@
+-- A function and its arguments must fit above the live lexical slots.
+local function boundary(prefix, call, suffix, last)
+    local function build(n)
+        return load(prefix .. "return " .. call .. "(" .. string.rep("a,", n-1) .. "a)" .. suffix)
+    end
+    assert(build(last))
+    local f, message = build(last+1)
+    assert(f == nil and message:find("too many registers", 1, true))
+end
+boundary("", "a", "", 254)
+boundary("local a; ", "a", "", 253)
+boundary("local a; ", "a:m", "", 252)
+boundary("local a,b; ", "a", "", 252)
+boundary("global a; ", "a", "", 254)
+boundary("local k <const> = 1; ", "a", "", 254)
+boundary("local k <const> = {}; ", "a", "", 253)
+boundary("local k <close> = nil; ", "a", "", 253)
+boundary("do local z end; ", "a", "", 254)
+boundary("local a; local function f(x) ", "a", " end", 253)
+boundary("local function f(...) ", "a", " end", 253)
+boundary("for i=1,2 do ", "a", " end", 251)
+boundary("for k,v in pairs(t) do ", "a", " end", 249)
+print("register limits OK")
