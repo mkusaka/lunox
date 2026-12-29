@@ -279,12 +279,7 @@ impl Lua {
                 "VARARG" if !ins.k() => r.store_results(a, c, varargs)?,
                 "VARARG" => {
                     let id = table_id(r.read(b)?)?;
-                    let n = match self.get(id, super::bytes("n")) {
-                        Value::Int(n @ 0..=1_000_000) => n as usize,
-                        _ => return Err("invalid vararg table length".into()),
-                    };
-                    let count = if c == 0 { n } else { n.min(c - 1) };
-                    let vals: Values = (1..=count).map(|i| self.get(id, Value::Int(i as i64))).collect();
+                    let vals = self.expand_varargs(id, c.checked_sub(1))?;
                     r.store_results(a, c, &vals)?;
                 }
                 "CLOSURE" => {

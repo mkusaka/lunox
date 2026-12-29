@@ -4,6 +4,10 @@ use crate::chunk::{Constant, Proto, Upvalue};
 use crate::compiler::{Block, Expr, Stmt};
 use crate::opcode::Instruction;
 
+// The two mutually exclusive vararg storage kinds in Lua 5.5's lobject.h.
+const PF_VAHID: u8 = 1;
+const PF_VATAB: u8 = 2;
+
 type Result<T> = std::result::Result<T, String>;
 
 fn byte(n: usize) -> Result<u8> {
@@ -65,15 +69,19 @@ impl Generator {
     }
 
     fn return_values(&mut self, base: usize, count: usize) -> Result<()> {
-        let adjust = if self.proto.flags == 0 { 0 } else { usize::from(self.proto.num_params) + 1 };
+        let adjust = if self.proto.flags == PF_VAHID { usize::from(self.proto.num_params) + 1 } else { 0 };
         self.emit_k("RETURN", base, count, adjust, true)
     }
 
-    fn closure(&mut self, params: &[String], variadic: bool, body: &Block, dest: usize) -> Result<()> {
+    fn closure(&mut self, params: &[String], variadic: Option<&str>, body: &Block, dest: usize) -> Result<()> {
         let mut child = Generator {
             proto: Proto {
                 num_params: byte(params.len())?,
-                flags: u8::from(variadic),
+                flags: match variadic {
+                    None => 0,
+                    Some("") => PF_VAHID,
+                    Some(_) => PF_VATAB,
+                },
                 max_stack: byte(params.len().max(2))?,
                 ..Proto::default()
             },
@@ -93,8 +101,13 @@ impl Generator {
             child.proto.upvalues.push(Upvalue { in_stack: true, index: byte(*reg)?, kind: 0 });
         }
         byte(child.captured.len())?;
-        if variadic {
+        if let Some(name) = variadic {
+            child.register(params.len())?;
             child.emit("VARARGPREP", 0, 0, 0)?;
+            if !name.is_empty() {
+                child.locals.push((name.to_owned(), child.top));
+                child.top += 1;
+            }
         }
         child.scope(body)?;
         child.return_values(0, 1)?;
@@ -314,12 +327,18 @@ impl Generator {
         Ok(())
     }
 
+    fn varargs(&mut self, dest: usize, count: usize) -> Result<()> {
+        let table = self.proto.flags == PF_VATAB;
+        let reg = usize::from(self.proto.num_params);
+        self.emit_k("VARARG", dest, reg, count, table)
+    }
+
     fn multiple(&mut self, expr: &Expr, base: usize, count: usize) -> Result<bool> {
         match expr {
             Expr::Call(..) | Expr::Method(..) => self.call(expr, base, count)?,
             Expr::Vararg => {
                 self.register(base)?;
-                self.emit("VARARG", base, 0, count)?;
+                self.varargs(base, count)?;
             }
             _ => return Ok(false),
         }
@@ -394,7 +413,7 @@ impl Generator {
                     self.emit("GETTABUP", dest, 0, key)
                 }
             }
-            Expr::Vararg => self.emit("VARARG", dest, 0, 2),
+            Expr::Vararg => self.varargs(dest, 2),
             Expr::Paren(inner) => self.expr(inner, dest),
             Expr::Table(fields) => {
                 self.emit("NEWTABLE", dest, 0, 0)?;
@@ -447,7 +466,7 @@ impl Generator {
                 self.binary(op, dest)
             }
             Expr::Call(..) | Expr::Method(..) => self.call(expr, dest, 2),
-            Expr::Function(params, vararg, body) => self.closure(params, *vararg, body, dest),
+            Expr::Function(params, vararg, body) => self.closure(params, vararg.as_deref(), body, dest),
         }
     }
 
@@ -493,7 +512,7 @@ impl Generator {
 pub fn generate(block: &Block) -> Result<Proto> {
     let mut generator = Generator {
         proto: Proto {
-            flags: 1,
+            flags: PF_VAHID,
             max_stack: 2,
             upvalues: vec![Upvalue { in_stack: true, index: 0, kind: 0 }],
             ..Proto::default()
@@ -520,6 +539,8 @@ mod tests {
     #[test]
     fn bytecode_matches_text_execution() -> Result<()> {
         for source in [
+            "local function f(a,...args) args[1]=a return args.n,... end return f(5,1,2,nil)",
+            "local function f(...args) local function g() return args[2] end return g() end return f(4,9)",
             "global x=4; global function add(y) return x+y end; return add(38)",
             "local x=1; do global x=2; x=x+1 end; return x,_ENV.x",
             "local f={} for i=1,3 do f[i]=function() return i end end return f[1](),f[3]()",
@@ -550,6 +571,26 @@ mod tests {
             }
         }
         Err("missing FORPREP".into())
+    }
+
+    #[test]
+    fn vararg_table_is_a_real_register() -> Result<()> {
+        let block = compile(b"local function f(x,...v) v[1]=x; return ... end return f(4,5,6)")?;
+        let proto = generate(&block)?;
+        let nested = &proto.protos[0];
+        assert_eq!(nested.flags, PF_VATAB);
+        for &word in &nested.code {
+            let op = Instruction(word);
+            match op.name()? {
+                "VARARG" => assert!(op.k() && op.b() == 1),
+                "RETURN" => assert_eq!(op.c(), 0),
+                _ => {}
+            }
+        }
+        let chunk = crate::chunk::dump(&proto, true)?;
+        let expected = vec![crate::Value::Int(4), crate::Value::Int(6)];
+        assert_eq!(crate::Lua::new().run_bytecode(&chunk)?, expected);
+        Ok(())
     }
 
     #[test]

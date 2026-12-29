@@ -1,0 +1,63 @@
+# Lua 5.5.1 port status
+
+Lunox is experimental. Use trusted inputs only. This map tracks responsibilities
+in the [upstream sources](https://github.com/lua/lua/tree/v5.5.1) and the Rust
+implementation. A mapped file does not imply behavioral equivalence. None of
+M1–M6 has met all its acceptance criteria.
+
+Text chunks flow through `lexer`, `compiler` and the tree evaluator in `vm`.
+The separate `lunoxc` path lowers the same tree with `codegen` and serializes
+it with `chunk`. Binary chunks run in `bytevm`. Both evaluators share Lua
+values, tables, metamethods and library functions. Test each path separately.
+
+## Source map
+
+| Lua 5.5.1 | Lunox under `src/` | Current approach |
+| --- | --- | --- |
+| `lobject.c`, `lstate.c`, `ltable.c`, `lstring.c` | `vm.rs`, `ops.rs` | Rust enum values, byte strings, ordered maps and VM-local IDs |
+| `llex.c`, `lctype.c`, `lparser.c` | `lexer.rs`, `compiler.rs` | Byte lexer, lexical binding checks and expression tree |
+| `lcode.c`, `lopcodes.h` | `codegen.rs`, `opcode.rs` | Register allocation, jump patching, opcode fields |
+| `ldump.c`, `lundump.c`, `lzio.c` | `chunk.rs` | Buffered binary codec for little-endian instructions, i64 and f64 |
+| `lvm.c`, `ldo.c`, `lfunc.c`, `ltm.c` | `bytevm.rs`, `vm.rs`, `ops.rs`, `meta.rs` | Register execution, calls, shared closure bindings and table metatables |
+| `lgc.c`, `lmem.c` | `gc.rs`, `vm.rs` | Reachability tracing at chunk boundaries and slot reuse |
+| `lapi.c`, `lauxlib.c`, `linit.c`, `lbaselib.c` | `lib.rs`, `vm.rs`, `stdlib.rs` | Rust embedding, library registration and base functions |
+| `ltablib.c`, `lmathlib.c`, `lutf8lib.c` | `table.rs`, `stdlib.rs`, `random.rs` | Sequence operations, numbers, random generator and UTF-8 |
+| `lstrlib.c` | `stdlib.rs`, `format.rs`, `pack.rs`, `pattern.rs` | Byte-string operations, formatting, packing and patterns |
+| `lua.c`, `luac.c` | `main.rs`, `bin/lunoxc.rs` | Interpreter, interactive input, single-chunk compiler and listing |
+
+## Open work
+
+| ID | Gap | Evidence needed to close |
+| --- | --- | --- |
+| M1-01 | String interning, full userdata and thread values are missing. Numeric object IDs are local to one VM. | Identity, GC lifetime and cross-VM isolation tests for each value type. |
+| M1-02 | Ordered maps differ from Lua's array/hash layout. String formatting and numerical edge cases need comparison. | Compare table borders, integer/float keys, conversions and boundary arithmetic. Do not require a specific `next` order. |
+| M2-01 | Labels, `goto`, and `<close>` are unsupported. The parser limits nesting and expression chains. | Positive and negative grammar cases, scope-exit tests and upstream limit comparisons. |
+| M2-02 | Bytecode generation rejects local `_ENV`, multiple indexed assignments and long global names. Generated chunks lack source-level debug records. | Run emitted chunks in Lua and Lunox, inspect debug lines and upvalues with upstream `luac`. |
+| M3-01 | Opcode names and decoding do not establish full execution coverage. To-be-closed slots and closing iterators are incomplete. Tail calls still use nested host calls. | Per-opcode execution tests covering normal and error paths, plus deep tail recursion and close ordering. |
+| M3-02 | The codec checks structure, with register checks at execution time. Full control-flow and operand validation remains open. | Check instruction boundaries, register ranges, control flow and nested function metadata before execution. |
+| M4-01 | Collection is deferred until a chunk exits. Exported objects remain pinned. Incremental and generational GC, weak keys/values, ephemerons and finalization remain open. | Run upstream GC tests with collection during calls and verify reachability across suspended frames. |
+| M4-02 | Coroutine suspension, resumption and debug hooks are incomplete. | Compare yield, resume, protected-call errors and traceback behavior across both execution paths. |
+| M5-01 | Library surface and CLI flags are incomplete. Native C module loading and a drop-in C ABI are outside the safe Rust core. | Inventory base, package, I/O, OS, debug and coroutine APIs. Test script arguments, diagnostics and CLI exit codes. Track C-specific cases separately. |
+| M6-01 | The curated differential corpus and binary round trips cover selected cases. No complete upstream pass is claimed. | Record results for every basic, complete and internal upstream test. Identify required C helpers, Rust equivalents and justified exclusions. |
+
+## Reproduction and triage
+
+Build release binaries and the `roundtrip` example, then run:
+
+```sh
+bash scripts/reference.sh
+python3 scripts/compat.py
+python3 scripts/bytecode.py
+```
+
+The setup script verifies the source and test archive checksums. The two Python
+scripts exercise curated examples. Downloading the suite does not execute it.
+See the [official test instructions](https://www.lua.org/tests/) for the
+separate upstream runs.
+
+For each mismatch retain a minimal chunk, upstream release and build settings,
+both observed results, the relevant manual section and a regression test.
+Classify it as a port defect, unspecified behavior, intentional divergence or
+suspected upstream defect. Confirm suspected upstream bugs against the pinned
+interpreter before deciding compatibility policy. A skipped case stays open
+until its disposition is documented.

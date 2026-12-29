@@ -265,3 +265,69 @@ fn paused_gc_only_reclaims_at_requested_chunk_boundary() -> Result<(), String> {
     assert_eq!(lua.run(b"return collectgarbage('isrunning')")?, [Bool(true)]);
     Ok(())
 }
+
+#[test]
+fn named_varargs_track_updates_across_both_execution_paths() -> Result<(), String> {
+    let source = br#"
+        local function f(head, ...rest)
+            local old = rest.n
+            rest[1] = head
+            rest[4] = 40
+            rest.n = 4
+            return old, ...
+        end
+        return f(10, 11, nil, 30)
+    "#;
+    let expected = [Int(3), Int(10), Nil, Int(30), Int(40)];
+    assert_eq!(Lua::new().run(source)?, expected);
+    let block = lunox::compiler::compile(source)?;
+    let data = lunox::chunk::dump(&lunox::codegen::generate(&block)?, true)?;
+    assert_eq!(Lua::new().run_bytecode(&data)?, expected);
+    Ok(())
+}
+
+#[test]
+fn named_vararg_expansion_uses_raw_fields_and_original_binding() -> Result<(), String> {
+    let mut lua = Lua::new();
+    let values = lua.run(
+        br#"
+        local function sample(...args)
+            setmetatable(args, {__index=function() return 100 end})
+            local args = {42}
+            return args[1], ...
+        end
+        return sample(nil,9)
+        "#,
+    )?;
+    assert_eq!(values, [Int(42), Nil, Int(9)]);
+    let values = lua.run(
+        br#"
+        local function bad(...args)
+            args.n = 1.5
+            return ...
+        end
+        return (pcall(bad,1))
+        "#,
+    )?;
+    assert_eq!(values, [Bool(false)]);
+    Ok(())
+}
+
+#[test]
+fn sequence_proxies_support_sort_and_ipairs() -> Result<(), String> {
+    let values = Lua::new().run(
+        br#"
+        local data = {4, 3, 1, 2}
+        local proxy = setmetatable({}, {
+            __index=data, __newindex=data, __len=function() return 4 end
+        })
+        table.sort(proxy)
+        local n = 0
+        for _, x in ipairs(proxy) do n = n * 10 + x end
+        local callable = setmetatable({}, {__call=function() return true end})
+        return n, rawlen(proxy), (pcall(table.sort, proxy, callable)), (pcall(ipairs))
+        "#,
+    )?;
+    assert_eq!(values, [Int(1234), Int(0), Bool(false), Bool(false)]);
+    Ok(())
+}

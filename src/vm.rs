@@ -66,9 +66,17 @@ type Table = BTreeMap<Key, Value>;
 type Slot = Rc<RefCell<Value>>;
 type Callback = Box<dyn Fn(&[Value]) -> Result<Values>>;
 #[derive(Clone, Default)]
+enum Varargs {
+    #[default]
+    None,
+    Hidden(Rc<[Value]>),
+    Named(usize),
+}
+
+#[derive(Clone, Default)]
 struct Env {
     locals: HashMap<String, Slot>,
-    varargs: Option<Values>,
+    varargs: Varargs,
 }
 
 impl Env {
@@ -79,7 +87,7 @@ impl Env {
 
 struct Closure {
     params: Vec<String>,
-    variadic: bool,
+    variadic: Option<String>,
     body: Block,
     locals: HashMap<String, Slot>,
 }
@@ -122,6 +130,7 @@ pub struct Lua {
     metatables: HashMap<usize, usize>,
     functions: Vec<Option<Rc<Closure>>>,
     callbacks: HashMap<usize, Callback>,
+    random: crate::random::Random,
     byte_functions: HashMap<usize, Rc<bytevm::ByteFn>>,
     exported: std::collections::BTreeSet<gc::Object>,
     free_tables: Vec<usize>,
@@ -150,6 +159,7 @@ impl Lua {
             metatables: HashMap::new(),
             functions: Vec::new(),
             callbacks: HashMap::new(),
+            random: crate::random::Random::default(),
             byte_functions: HashMap::new(),
             exported: Default::default(),
             free_tables: Vec::new(),
@@ -172,6 +182,7 @@ impl Lua {
         self.tables[0].insert(Key::Bytes(b"_G".to_vec()), Value::Table(0));
         self.tables[0].insert(Key::Bytes(b"_VERSION".to_vec()), bytes("Lua 5.5"));
         for &name in [
+            "math.random", "math.randomseed",
             "print", "tostring", "assert", "error", "pcall", "xpcall", "load", "collectgarbage", "select", "next", "pairs",
             "ipairs", "getmetatable", "setmetatable", "rawequal", "rawlen", "rawget", "rawset", "table.insert", "table.remove", "table.concat",
             "table.unpack", "table.pack", "table.move", "table.sort", "table.create",
@@ -243,7 +254,7 @@ impl Lua {
 
     /// Run a chunk with the supplied byte strings as its varargs.
     pub fn run_script(&mut self, source: &[u8], args: &[Vec<u8>]) -> Result<Values> {
-        let mut env = Env { varargs: Some(args.iter().cloned().map(Value::Bytes).collect()), ..Env::default() };
+        let mut env = Env { varargs: Varargs::Hidden(args.iter().cloned().map(Value::Bytes).collect()), ..Env::default() };
         env.bind("_ENV", Value::Table(0));
         let result = self.execute(&mut env, &compile(source)?);
         self.collect_after_chunk(result.as_deref().unwrap_or_default());
@@ -368,7 +379,29 @@ impl Lua {
         Ok(out)
     }
 
+    // Named varargs are mutable tables. Expansion uses raw integer lookup
+    // and the current n field, independent of shadowing and metamethods.
+    fn expand_varargs(&self, id: usize, wanted: Option<usize>) -> Result<Values> {
+        let n = match self.get(id, bytes("n")) {
+            Value::Int(n) if (0..=i64::from(i32::MAX / 2)).contains(&n) => n as usize,
+            _ => return Err("invalid vararg table length".into()),
+        };
+        let count = wanted.map_or(n, |limit| n.min(limit));
+        if count > 1_000_000 {
+            return Err("too many varargs to expand".into());
+        }
+        Ok((1..=count).map(|i| self.get(id, Value::Int(i as i64))).collect())
+    }
+
     fn one(&mut self, env: &Env, expr: &Expr) -> Result<Value> {
+        if matches!(expr, Expr::Vararg) {
+            self.tick()?;
+            return match &env.varargs {
+                Varargs::None => Err("unexpected '...'".into()),
+                Varargs::Hidden(values) => Ok(at(values, 0)),
+                Varargs::Named(id) => Ok(at(&self.expand_varargs(*id, Some(1))?, 0)),
+            };
+        }
         Ok(self.eval(env, expr)?.into_iter().next().unwrap_or(Value::Nil))
     }
 
@@ -401,7 +434,11 @@ impl Lua {
                     self.lookup(globals, bytes(name))?
                 }
             },
-            Expr::Vararg => return env.varargs.clone().ok_or_else(|| "unexpected '...'".into()),
+            Expr::Vararg => return match &env.varargs {
+                Varargs::None => Err("unexpected '...'".into()),
+                Varargs::Hidden(values) => Ok(values.to_vec()),
+                Varargs::Named(id) => self.expand_varargs(*id, None),
+            },
             Expr::Paren(e) => self.one(env, e)?,
             Expr::Unary(op, e) => {
                 let value = self.one(env, e)?;
@@ -445,7 +482,7 @@ impl Lua {
             Expr::Function(params, variadic, body) => {
                 let closure = Some(Rc::new(Closure {
                     params: params.clone(),
-                    variadic: *variadic,
+                    variadic: variadic.clone(),
                     body: body.clone(),
                     locals: env.locals.clone(),
                 }));
@@ -484,10 +521,21 @@ impl Lua {
                 let closure = vm.functions[id].clone().ok_or("invalid closure")?;
                 let mut env = Env {
                     locals: closure.locals.clone(),
-                    varargs: closure.variadic.then(|| args.iter().skip(closure.params.len()).cloned().collect()),
+                    varargs: Varargs::None,
                 };
-                for (i, param) in closure.params.iter().enumerate() {
-                    env.bind(param, at(&args, i));
+                let mut actuals = args.into_iter();
+                for param in &closure.params {
+                    env.bind(param, actuals.next().unwrap_or(Value::Nil));
+                }
+                if let Some(name) = &closure.variadic {
+                    if name.is_empty() {
+                        env.varargs = Varargs::Hidden(actuals.collect());
+                    } else {
+                        let packed = vm.table_lib("table.pack", actuals.collect())?;
+                        let id = table_id(at(&packed, 0))?;
+                        env.bind(name, Value::Table(id));
+                        env.varargs = Varargs::Named(id);
+                    }
                 }
                 vm.execute(&mut env, &closure.body)
             }
@@ -675,7 +723,7 @@ impl Lua {
             scope.bind("_ENV", env);
             self.guest_function(Some(Rc::new(Closure {
                 params: Vec::new(),
-                variadic: true,
+                variadic: Some(String::new()),
                 body,
                 locals: scope.locals,
             })))?
@@ -769,6 +817,7 @@ impl Lua {
                 }
                 return Ok(vec![Value::Native("next"), first, Value::Nil]);
             }
+            "ipairs" if args.is_empty() => return Err("ipairs expects a value".into()),
             "ipairs" => return Ok(vec![Value::Native("ipairsaux"), first, Value::Int(0)]),
             "ipairsaux" => {
                 let index = Value::Int(integer(at(&args, 1))?.wrapping_add(1));
@@ -798,6 +847,8 @@ impl Lua {
                 Value::Table(id)
             }
             _ if name.starts_with("table.") => return self.table_lib(name, args),
+            "math.random" => return self.random.random(&args),
+            "math.randomseed" => return self.random.randomseed(&args),
             _ => return crate::stdlib::call(name, args),
         };
         Ok(vec![v])

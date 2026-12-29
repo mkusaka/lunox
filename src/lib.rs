@@ -6,6 +6,7 @@ pub mod compiler;
 pub mod lexer;
 mod ops;
 mod pattern;
+mod random;
 mod stdlib;
 mod vm;
 

@@ -34,7 +34,9 @@ pub enum Expr {
     Index(Box<Expr>, Box<Expr>),
     Unary(&'static str, Box<Expr>),
     Binary(&'static str, Box<Expr>, Box<Expr>),
-    Function(Vec<String>, bool, Block),
+    /// None represents fixed arity, Some("") anonymous varargs, otherwise
+    /// the name of the read-only binding to the mutable vararg table.
+    Function(Vec<String>, Option<String>, Block),
     Call(Box<Expr>, Vec<Expr>),
     Method(Box<Expr>, String, Vec<Expr>),
 }
@@ -426,14 +428,18 @@ impl Parser {
     fn function(&mut self, method: bool) -> Parsed<Expr> {
         self.expect("(")?;
         let mut params = Vec::new();
-        let mut vararg = false;
+        let mut vararg = None;
         if method {
             params.push("self".to_owned());
         }
         if !self.eat(")") {
             loop {
                 if self.eat("...") {
-                    vararg = true;
+                    vararg = Some(if matches!(self.peek(), Token::Name(_)) {
+                        self.name()?
+                    } else {
+                        String::new()
+                    });
                     break;
                 }
                 params.push(self.name()?);
@@ -445,9 +451,14 @@ impl Parser {
         }
         let saved = self.bindings.len();
         self.bindings.extend(params.iter().cloned().map(|p| Binding::Local(p, false)));
+        if let Some(name) = &vararg
+            && !name.is_empty()
+        {
+            self.bindings.push(Binding::Local(name.clone(), true));
+        }
         let old = (self.loops, self.vararg);
         self.loops = 0;
-        self.vararg = vararg;
+        self.vararg = vararg.is_some();
         let body = self.block()?;
         self.bindings.truncate(saved);
         (self.loops, self.vararg) = old;
@@ -668,6 +679,18 @@ mod tests {
             "global a <const> = {}; a.b=2",
         ] {
             assert!(compile(source.as_bytes()).is_ok(), "{source}");
+        }
+    }
+
+    #[test]
+    fn named_varargs_are_readonly_and_last() {
+        assert!(compile(b"local function f(a,...args) args[2]=1; return ... end").is_ok());
+        for source in [
+            "local function f(...args) args={} end",
+            "local function f(...args,x) end",
+            "local function f(...args) return function() args={} end end",
+        ] {
+            assert!(compile(source.as_bytes()).is_err(), "{source}");
         }
     }
 

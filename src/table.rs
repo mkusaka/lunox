@@ -120,6 +120,9 @@ impl Lua {
                     return Ok(Vec::new());
                 }
                 let cmp = at(&args, 1);
+                if !matches!(cmp, Value::Nil | Value::Function(_) | Value::Native(_)) {
+                    return Err("table.sort expects a comparator function".into());
+                }
                 if len > 1_000_000 {
                     return Err("array too large to sort".into());
                 }

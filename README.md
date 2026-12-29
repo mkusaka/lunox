@@ -48,3 +48,8 @@ The standard library is incomplete. Coroutines, to-be-closed variables,
 native C modules, incremental and generational collection, and full debug
 support remain open. The initial arithmetic and instruction Kani harnesses
 are proof obligations, not a correctness claim.
+
+The separate `lunoxc` binary emits Lua 5.5 bytecode for supported source
+constructs. The register VM accepts compatible binary chunks. See the
+[porting map](docs/porting.md) and [verification notes](verification/README.md)
+for limitations and open obligations. Neither path is production-ready.
