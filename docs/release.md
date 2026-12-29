@@ -39,14 +39,21 @@ default of 11 samples. The manual command above uses 21 for a longer run.
   portable, reduced-resource execution and omits internal C tests. It also
   dumps and reloads many chunks. Standalone tests start with fresh globals,
   so passing those alone does not establish a basic suite pass.
-- The full-size constructor tests explicitly run outside reduced mode.
+- The extended workflow also runs `scripts/full_suite.py` on both
+  interpreters with `_port=true` and `_soft=false`. Its file order check
+  and final marker guard against silent early exit. See the
+  [coverage notes](porting.md) for the separate complete audit.
+  The full-size constructor tests explicitly run outside reduced mode.
   Lua's native test module, platform-specific commands and full suite remain
   separate obligations. A failed expectation in both interpreters should be
   recorded with the source and options before treating it as an upstream defect.
 - Logical budgets cover VM operations, selected guest allocations and
   buffered output. They do not impose process memory or wall-clock bounds.
   Host callbacks, compilation and operating-system I/O have independent
-  costs. A process supervisor is needed for hard resource limits.
+  costs. On Linux the [worker](embedding.md#enforce-process-limits-on-linux)
+  applies process limits across loading, compilation and execution. Test
+  missing or malformed settings, timeouts, allocation failure and healthy
+  invocations with `ohm nextest run --test limits`.
 - The soak test alternates source and stripped bytecode on a single VM.
   It creates cyclic tables, suspends a coroutine, throws protected errors
   and periodically exhausts and restores the execution budget. Its times

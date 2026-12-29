@@ -4,6 +4,7 @@ use super::{HashMap, Lua, Rc, Result, Value, Values, bytes};
 
 enum Activation {
     Pairs,
+    Forward,
     Lua(Box<Frame>),
     Protected(Option<Value>),
     // A protected error survives a successful, possibly yielding, __close.
@@ -12,6 +13,8 @@ enum Activation {
 }
 
 type Stack = Vec<Activation>;
+
+pub(super) const STACK_OVERFLOW: &str = "coroutine stack overflow";
 
 enum State {
     New(Value),
@@ -24,6 +27,7 @@ enum State {
 #[derive(Default)]
 pub(super) struct Threads {
     pub(super) current: usize,
+    pub(super) overflow_handler: Option<usize>,
     debug: HashMap<usize, super::debug::DebugState>,
     self_close: Option<usize>,
     yield_depth: Option<usize>,
@@ -81,7 +85,7 @@ impl Threads {
                 Activation::Closing(handler, _) | Activation::Protected(Some(handler)) => {
                     visit(handler)
                 }
-                Activation::Pairs | Activation::Protected(None) => {}
+                Activation::Pairs | Activation::Forward | Activation::Protected(None) => {}
             }
         }
     }
@@ -134,7 +138,10 @@ impl Lua {
             .rev()
             .fold(result, |outcome, activation| match activation {
                 Activation::Lua(frame) => frame.close(self, outcome),
-                Activation::Pairs | Activation::Protected(_) | Activation::Closing(..) => outcome,
+                Activation::Pairs
+                | Activation::Forward
+                | Activation::Protected(_)
+                | Activation::Closing(..) => outcome,
             })
     }
 
@@ -145,7 +152,7 @@ impl Lua {
                 Activation::Closing(handler, _) | Activation::Protected(Some(handler)) => {
                     self.roots.value(handler)
                 }
-                Activation::Pairs | Activation::Protected(None) => {}
+                Activation::Pairs | Activation::Forward | Activation::Protected(None) => {}
             }
         }
     }
@@ -161,18 +168,36 @@ impl Lua {
         let mut name = None;
         loop {
             if stack.len() > 4096 {
-                return Err("coroutine stack overflow".into());
+                // A second overflow while handling the first exhausts
+                // Lua's reserve for error handling on this thread.
+                return Err(
+                    if self.threads.overflow_handler == Some(self.threads.current) {
+                        "error in error handling"
+                    } else {
+                        STACK_OVERFLOW
+                    }
+                    .into(),
+                );
             }
             match action {
-                ByteExit::TailCall(Value::Native("dofile"), args) => {
+                ByteExit::TailCall(Value::Native("dofile"), mut args) => {
+                    if self.threads.yield_depth == Some(self.depth + 1) {
+                        self.debug_state.push(Value::Native("dofile"));
+                        self.transfer_hook("call", &mut args)?;
+                    }
                     let target = self.dofile_chunk(args)?;
+                    stack.push(Activation::Forward);
                     action = ByteExit::TailCall(target, vec![]);
                     continue;
                 }
-                ByteExit::TailCall(Value::Native("pairs"), args) => {
+                ByteExit::TailCall(Value::Native("pairs"), mut args) => {
+                    if self.threads.yield_depth == Some(self.depth + 1) {
+                        self.debug_state.push(Value::Native("pairs"));
+                        self.transfer_hook("call", &mut args)?;
+                    }
+                    stack.push(Activation::Pairs);
                     let value = args.first().ok_or("pairs expects a value")?;
                     if let Some(method) = self.metamethod(value, "__pairs") {
-                        stack.push(Activation::Pairs);
                         action = ByteExit::TailCall(method, vec![value.clone()]);
                     } else {
                         action = ByteExit::Return(vec![
@@ -192,7 +217,11 @@ impl Lua {
                     }
                     return Ok(Stop::Yield(args));
                 }
-                ByteExit::TailCall(Value::Native(name @ ("pcall" | "xpcall")), args) => {
+                ByteExit::TailCall(Value::Native(name @ ("pcall" | "xpcall")), mut args) => {
+                    if self.threads.yield_depth == Some(self.depth + 1) {
+                        self.debug_state.push(Value::Native(name));
+                        self.transfer_hook("call", &mut args)?;
+                    }
                     let mut args = args.into_iter();
                     let target = args.next().ok_or("function expected")?;
                     let handler = if name == "xpcall" {
@@ -204,6 +233,7 @@ impl Lua {
                         None
                     };
                     if self.native_depth + 1 >= super::NATIVE_LIMIT {
+                        stack.push(Activation::Forward);
                         action =
                             ByteExit::Return(vec![Value::Bool(false), bytes("C stack overflow")]);
                         continue;
@@ -211,9 +241,6 @@ impl Lua {
                     self.native_depth += 1;
                     if let Some(f) = &handler {
                         self.roots.value(f);
-                    }
-                    if self.threads.yield_depth == Some(self.depth + 1) {
-                        self.debug_state.push(Value::Native(name));
                     }
                     stack.push(Activation::Protected(handler));
                     action = ByteExit::TailCall(target, args.collect());
@@ -273,9 +300,19 @@ impl Lua {
                 }
                 ByteExit::Return(mut values) => match stack.last_mut() {
                     Some(Activation::Lua(frame)) => frame.accept(values)?,
-                    Some(Activation::Pairs) => {
-                        stack.pop();
-                        values.resize(4, Value::Nil);
+                    Some(Activation::Pairs | Activation::Forward | Activation::Protected(_)) => {
+                        match stack.pop() {
+                            Some(Activation::Pairs) => values.resize(4, Value::Nil),
+                            Some(Activation::Protected(_)) => {
+                                self.native_depth -= 1;
+                                values.insert(0, Value::Bool(true));
+                            }
+                            _ => {}
+                        }
+                        if self.threads.yield_depth == Some(self.depth + 1) {
+                            self.transfer_hook("return", &mut values)?;
+                            self.debug_state.pop();
+                        }
                         action = ByteExit::Return(values);
                         continue;
                     }
@@ -285,16 +322,6 @@ impl Lua {
                         let original = std::mem::take(message);
                         stack.pop();
                         return Err(original);
-                    }
-                    Some(Activation::Protected(_)) => {
-                        stack.pop();
-                        self.native_depth -= 1;
-                        if self.threads.yield_depth == Some(self.depth + 1) {
-                            self.debug_state.pop();
-                        }
-                        values.insert(0, Value::Bool(true));
-                        action = ByteExit::Return(values);
-                        continue;
                     }
                     None => return Ok(Stop::Return(values)),
                 },
@@ -359,8 +386,7 @@ impl Lua {
             // xpcall inspects the failing frames before unwinding. A
             // successful __close resumes an already transformed error.
             if !resumed_error && let Activation::Protected(Some(handler)) = &stack[index] {
-                let error = self.pending_error.take().unwrap_or_else(|| bytes(&message));
-                self.pending_error = Some(self.apply_handler(handler.clone(), error));
+                self.pending_error = Some(self.apply_handler(handler.clone(), &message));
             }
             // Keep the register frames for pending closers, but remove
             // failed activations from the debugger before entering __close.
@@ -390,10 +416,9 @@ impl Lua {
                 }
             }
             let error = self.pending_error.take().unwrap_or_else(|| bytes(&message));
-            if self.threads.yield_depth == Some(self.depth + 1) {
-                self.debug_state.pop();
-            }
-            stack.pop();
+            // The protected region has ended, but pcall's return hook is
+            // still observable. An error there belongs to the outer caller.
+            stack[index] = Activation::Forward;
             self.native_depth -= 1;
             action = ByteExit::Return(vec![Value::Bool(false), error]);
         }

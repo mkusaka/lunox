@@ -158,3 +158,19 @@ pub(super) fn execute(env: &Env, name: &str, body: &[Stmt], control: &Control) -
         x = x.wrapping_add(*step);
     }
 }
+
+// Check the exact implementation used by the counted-loop evaluator.
+// Widening before narrowing models reduction modulo 2^64, including MIN.
+#[cfg(kani)]
+#[kani::proof]
+fn integer_step_is_modular() {
+    let a: i64 = kani::any();
+    let b: i64 = kani::any();
+    let (x, y) = (i128::from(a), i128::from(b));
+    assert_eq!(Op::Add.eval(a, b), (x + y) as i64);
+    assert_eq!(Op::Sub.eval(a, b), (x - y) as i64);
+    assert_eq!(Op::Mul.eval(a, b), (x * y) as i64);
+    assert_eq!(Op::And.eval(a, b), (x & y) as i64);
+    assert_eq!(Op::Or.eval(a, b), (x | y) as i64);
+    assert_eq!(Op::Xor.eval(a, b), (x ^ y) as i64);
+}

@@ -96,7 +96,11 @@ Dropping the VM does not run Lua callbacks.
 
 Use `-l alias=module` or `-l module` to require modules in command-line
 order. Warnings are silent until `-W` or `warn("@on")`. The CLI ignores
-Lua startup environment variables by default and accepts `-E`. With
+Lua startup environment variables by default. With `--allow-env`, it
+reads LUA_INIT, LUA_PATH and LUA_CPATH, preferring the corresponding
+_5_5 variants. Only use this option with a trusted environment. A startup
+file also requires `--allow-files`. The `-E` switch disables these variables
+regardless of option order. With
 `--allow-files`, the debug console can read host stdin. An embedding can
 supply a separate input and output with `Lua::set_debug_console`. Only
 connect trusted input. Each line runs in the current global environment.

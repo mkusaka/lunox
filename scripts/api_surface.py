@@ -1,4 +1,4 @@
-"""Compare direct global and library names and types with Lua 5.5 under four CLI policies."""
+"""Compare globals, libraries, searchers and stream metatables with Lua 5.5."""
 import argparse
 from pathlib import Path
 import subprocess
@@ -7,11 +7,36 @@ import tempfile
 ROOT = Path(__file__).resolve().parent.parent
 PROBE = b"""
 assert(_VERSION == "Lua 5.5")
-for _, name in ipairs{"_G","coroutine","debug","io","math","os","package","string","table","utf8"} do
-    for key, value in next, _G[name] do
-        assert(type(key) == "string")
+local function scan(name, t)
+    for key, value in next, t do
+        assert(type(key) == "string" or type(key) == "number")
         print(name .. "." .. key, type(value))
     end
+end
+for _, name in ipairs{"_G","coroutine","debug","io","math","os","package","string","table","utf8"} do
+    scan(name, _G[name])
+end
+scan("@loaded", package.loaded)
+scan("@preload", package.preload)
+scan("@searchers", package.searchers)
+local str = getmetatable("")
+assert(str.__index == string)
+scan("@string", str)
+local file = getmetatable(io.stdout)
+assert(file.__name == "FILE*" and file.__gc == file.__close)
+scan("@file", file)
+scan("@methods", file.__index)
+local function stream(s)
+    assert(io.type(s) == "file" and getmetatable(s) == file)
+    for key, value in next, file.__index do assert(s[key] == value) end
+end
+stream(io.stdout)
+stream(io.stderr)
+if io.stdin then stream(io.stdin) end
+if io.tmpfile then
+    local tmp = assert(io.tmpfile())
+    stream(tmp)
+    assert(tmp:close() and io.type(tmp) == "closed file")
 end
 """
 
@@ -22,6 +47,7 @@ WRITES = {"io.tmpfile", "os.getenv", "os.remove", "os.rename", "os.tmpname"}
 READS = {
     "_G.dofile", "_G.loadfile", "io.close", "io.input", "io.lines", "io.open",
     "io.read", "io.stdin", "package.searchpath",
+    "@searchers.2", "@searchers.3", "@searchers.4",
 }
 POLICIES = {
     (): COMMANDS | WRITES | READS,
@@ -63,7 +89,9 @@ def main():
                 raise ValueError(f"unknown exclusions {sorted(excluded - reference.keys())}")
             expected = {k: v for k, v in reference.items() if k not in excluded}
             actual = inventory(args.lunox.resolve(), flags, cwd)
-            print(f"{label}: {len(actual)} exports, {len(excluded)} excluded from {len(reference)}")
+            nested = sum(key.startswith("@") for key in actual)
+            print(f"{label}: {len(actual) - nested} exports, {nested} nested entries, "
+                  f"{len(excluded)} excluded from {len(reference)}")
             for key in sorted(expected.keys() | actual.keys()):
                 if expected.get(key) != actual.get(key):
                     print(f"  {key}: expected {expected.get(key, 'absent')}, got {actual.get(key, 'absent')}")

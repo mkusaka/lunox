@@ -32,6 +32,7 @@ jobs:
         with:
           tool: nextest
       - run: python3 scripts/test_release.py
+      - run: python3 scripts/test_full_suite.py
       - run: cargo fmt --all -- --check
       - run: cargo nextest run --no-fail-fast --locked --workspace --all-features
       - if: ${{ !cancelled() }}
@@ -52,6 +53,10 @@ jobs:
         run: python3 scripts/generated.py
       - if: ${{ !cancelled() }}
         run: python3 scripts/api_surface.py
+      - if: ${{ !cancelled() }}
+        run: python3 scripts/hooks.py
+      - if: ${{ !cancelled() }}
+        run: python3 scripts/cli_cases.py
       - if: ${{ !cancelled() }}
         run: python3 scripts/opcode_cases.py
       - if: ${{ !cancelled() }}

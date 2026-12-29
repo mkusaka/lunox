@@ -261,9 +261,9 @@ impl Lua {
         if self.debug_state.busy || !self.debug_state.hook_enabled {
             return Ok(());
         }
-        self.count_hook()?;
         let previous = self.debug_state.positions.last().map_or(-1, Position::line);
         self.debug_state.source_line(line);
+        self.count_hook()?;
         if previous != i64::from(line) {
             self.hook("line")?;
         }
@@ -282,12 +282,14 @@ impl Lua {
         if let Some(locals) = self.debug_state.locals.last_mut() {
             locals.source(env);
         }
-        self.count_hook()?;
-        if !self.debug_state.mask.contains(&b'l') {
-            return Ok(());
+        if self.debug_state.remaining != 1
+            && !self.debug_state.mask.contains(&b'l')
+            && !self.debug_state.mask.contains(&b'r')
+        {
+            return self.count_hook();
         }
         let Some(closure) = &env.captured else {
-            return Ok(());
+            return self.count_hook();
         };
         if let Some(line) = statement_line(
             &closure.body,
@@ -296,7 +298,8 @@ impl Lua {
         ) {
             let previous = self.debug_state.positions.last().map_or(-1, Position::line);
             self.debug_state.source_line(line);
-            if back || previous != i64::from(line) {
+            self.count_hook()?;
+            if self.debug_state.mask.contains(&b'l') && (back || previous != i64::from(line)) {
                 // A declaration's initializers run before its names are visible.
                 if let super::Stmt::Local(names, _) = stmt
                     && let Some(locals) = self.debug_state.locals.last_mut()
@@ -309,6 +312,8 @@ impl Lua {
                 }
                 self.hook("line")?;
             }
+        } else {
+            self.count_hook()?;
         }
         Ok(())
     }
@@ -322,15 +327,25 @@ impl Lua {
         if pc == 0 && f.proto.flags & 3 != 0 {
             return Ok(());
         }
-        self.count_hook()?;
-        if self.debug_state.busy || !self.debug_state.mask.contains(&b'l') {
+        if self.debug_state.busy {
             return Ok(());
+        }
+        // Count handlers inspect the current instruction, even when line
+        // hooks are disabled. Avoid decoding line deltas on count-only runs.
+        if !self.debug_state.mask.contains(&b'l') {
+            self.debug_state.byte_line(f.clone(), pc);
+            return self.count_hook();
         }
         let previous = self.debug_state.positions.last().map_or(-1, Position::line);
         let back = matches!(self.debug_state.positions.last(), Some(Position::Byte(_, last)) if pc <= *last);
         self.debug_state.byte_line(f.clone(), pc);
+        // Returning from the count hook restores Lua's saved PC to this
+        // instruction. With both masks enabled, the line hook follows it
+        // even if the previous instruction was on the same source line.
+        let counted = self.debug_state.remaining == 1;
+        self.count_hook()?;
         let next = self.debug_state.positions.last().map_or(-1, Position::line);
-        if back || previous != next || pc == usize::from(f.proto.flags & 3 != 0) {
+        if counted || back || previous != next || pc == usize::from(f.proto.flags & 3 != 0) {
             self.hook("line")?;
         }
         Ok(())
@@ -380,11 +395,14 @@ impl Lua {
             return Ok(());
         };
         let mut lua = false;
+        let mut entry_line = None;
         let mut names = Vec::<Rc<str>>::new();
         if let Some(Value::Function(id)) = self.debug_state.stack.last() {
             if let Some(f) = self.byte_functions.get(id) {
                 lua = true;
                 if !returning {
+                    let pc = usize::from(f.proto.flags & 3 != 0);
+                    entry_line = Some(Position::Byte(f.clone(), pc).line());
                     for i in 0..usize::from(f.proto.num_params) {
                         let name = f
                             .proto
@@ -399,6 +417,9 @@ impl Lua {
             } else if let Some(Some(f)) = self.functions.get(*id) {
                 lua = true;
                 if !returning {
+                    entry_line = Some(i64::from(
+                        *f.lines.statements.first().unwrap_or(&f.lines.return_line),
+                    ));
                     names.extend(f.params.iter().map(|name| Rc::from(name.as_str())));
                 }
             }
@@ -411,6 +432,19 @@ impl Lua {
         };
         frame.materialize();
         let slots = Rc::make_mut(&mut frame.bindings);
+        // Protected calls preserve slots for the message handler and
+        // failed call's status. Transfer indexes are one-based.
+        let prefix = match (returning, self.debug_state.stack.last()) {
+            (true, Some(Value::Native(name @ ("pcall" | "xpcall")))) => {
+                2 * (usize::from(*name == "xpcall")
+                    + usize::from(values.first() == Some(&Value::Bool(false))))
+            }
+            (true, Some(Value::Native("pairs" | "dofile"))) => 1,
+            _ => 0,
+        };
+        for _ in 0..prefix {
+            slots.push((Rc::from(temporary), Rc::new(RefCell::new(Value::Nil))));
+        }
         let base = slots.len();
         frame.transfer = (base + 1, count);
         for i in 0..count {
@@ -426,7 +460,18 @@ impl Lua {
         if !returning && values.len() > count {
             self.roots.values(&values[count..]);
         }
+        // Call hooks can inspect the entry line. Restore the original
+        // position so the subsequent first line event still fires.
+        let previous = entry_line.and_then(|line| {
+            self.debug_state
+                .positions
+                .last_mut()
+                .map(|p| std::mem::replace(p, Position::Line(line)))
+        });
         let result = self.hook(event);
+        if let (Some(old), Some(p)) = (previous, self.debug_state.positions.last_mut()) {
+            *p = old;
+        }
         self.roots.restore(mark);
         if let Some(frame) = self.debug_state.locals.last_mut() {
             if values.len() < count {
@@ -437,6 +482,9 @@ impl Lua {
                 .zip(Rc::make_mut(&mut frame.bindings).drain(base..))
             {
                 *value = slot.borrow().clone();
+            }
+            if prefix > 0 {
+                Rc::make_mut(&mut frame.bindings).truncate(base - prefix);
             }
             frame.transfer = (0, 0);
         }
@@ -453,7 +501,27 @@ impl Lua {
         self.debug_state.set_call_name(name);
         let result = self
             .transfer_hook("call", &mut args)
-            .and_then(|()| self.dispatch(f, args))
+            .and_then(|()| {
+                // The string arithmetic library leaves the original arguments
+                // below its result. UNM consumes only the second conversion.
+                if !self.debug_state.busy
+                    && self.debug_state.mask.contains(&b'r')
+                    && let Value::Native(event) = f
+                    && event.starts_with("__")
+                    && let Some(x) = args.first().and_then(crate::stdlib::numeric)
+                    && args
+                        .get(1)
+                        .is_none_or(|v| crate::stdlib::numeric(v).is_some())
+                    && let Some(frame) = self.debug_state.locals.last_mut()
+                {
+                    use std::{cell::RefCell, rc::Rc};
+                    let slots = Rc::make_mut(&mut frame.bindings);
+                    for v in args.iter().cloned().chain((event == "__unm").then_some(x)) {
+                        slots.push((Rc::from("(C temporary)"), Rc::new(RefCell::new(v))));
+                    }
+                }
+                self.dispatch(f, args)
+            })
             .and_then(|mut v| {
                 self.roots.values(&v);
                 self.transfer_hook("return", &mut v)?;
@@ -1248,6 +1316,102 @@ fn coroutine_hooks_expose_transferred_slots() -> Result<()> {
         assert(ok and yielded==12)
         local done,result=coroutine.resume(co)
         assert(done and result==34 and events==2)
+    "#,
+    )?;
+    Ok(())
+}
+
+#[test]
+fn coroutine_hooks_cover_protected_native_frames() -> Result<()> {
+    let source = br#"
+local function work(a)
+    local ok,x=pcall(function() return coroutine.yield(a) end)
+    local failed,e=xpcall(function() error(10,0) end,function(v)return v+1 end)
+    return ok,x,failed,e
+end
+local co=coroutine.create(work)
+local seen={}
+debug.sethook(co,function(event)
+    local i=debug.getinfo(2,'frl')
+    local kind=i.func==pcall and 'p' or i.func==xpcall and 'x'
+    if kind then
+        local _,v=debug.getlocal(2,i.ftransfer)
+        local e=event..kind..i.ftransfer..'/'..i.ntransfer
+        if event=='return' then e=e..':'..tostring(v) end
+        seen[#seen+1]=e
+    elseif i.func==work then
+        assert(i.currentline>0)
+    end
+end,'cr')
+local a,b=coroutine.resume(co,7)
+assert(a and b==7)
+local ok,success,value,status,err=coroutine.resume(co,32)
+assert(ok and success and value==32 and not status and err==11)
+assert(table.concat(seen,',')=='callp1/1,returnp1/2:true,callx1/2,returnx5/2:false')
+    "#;
+    Lua::new().run(source)?;
+    let p = crate::codegen::compile_chunk(source, b"=hooks")?;
+    Lua::new().run_bytecode(&crate::chunk::dump(&p, false)?)?;
+    Ok(())
+}
+
+#[test]
+fn count_only_hooks_observe_the_current_instruction() -> Result<()> {
+    let source = br#"
+local function worker(n)
+    local value=n+1
+    value=value+2
+    return value
+end
+local co=coroutine.create(worker)
+local previous,events=0,0
+debug.sethook(co,function(event)
+    local info=debug.getinfo(2,"fl")
+    if info.func==worker then
+        local line=info.currentline
+        assert(line>0)
+        if event=='count' and line~=previous then
+            previous=line
+            events=events+1
+        end
+    end
+end,"cr",1)
+local ok,v=coroutine.resume(co,4)
+assert(ok and v==7 and events==3)
+    "#;
+    Lua::new().run(source)?;
+    let p = crate::codegen::compile_chunk(source, b"=hooks")?;
+    Lua::new().run_bytecode(&crate::chunk::dump(&p, false)?)?;
+    Ok(())
+}
+
+#[test]
+fn count_and_line_hooks_include_only_executed_arithmetic_helpers() -> Result<()> {
+    Lua::new().run(
+        br#"
+local function sum(a,b)
+    return a+b
+end
+local mt=getmetatable("")
+local function trace(value)
+    local co=coroutine.create(sum)
+    local counts,lines,offset=0,0,0
+    debug.sethook(co,function(event)
+        local i=debug.getinfo(2,'fr')
+        if i.func==sum then
+            if event=='count' then counts=counts+1 end
+            if event=='line' then lines=lines+1 end
+        elseif i.func==mt.__add and event=='return' then
+            offset=i.ftransfer
+        end
+    end,'rl',1)
+    local ok,result=coroutine.resume(co,value,3)
+    assert(ok and result==5 and counts==lines)
+    return counts,offset
+end
+local n=trace(2)
+local m,offset=trace("2")
+assert(m==n+1 and offset==3)
     "#,
     )?;
     Ok(())

@@ -27,3 +27,42 @@ verus! {
         increasing(-start,-end,magnitude);
     }
 }
+
+// Moving a single integer self-update into a temporary is valid only
+// when no other operation observes its destination during the loop.
+// slots[dst] denotes the original binding, including any aliases of it.
+verus! {
+    spec fn immediate(slots:Seq<i64>, dst:int, indices:Seq<i64>, f:spec_fn(i64,i64)->i64) -> Seq<i64>
+        recommends 0 <= dst < slots.len(),
+        decreases indices.len()
+    {
+        if indices.len() == 0 { slots }
+        else {
+            let next = slots.update(dst, f(slots[dst],indices[0]));
+            immediate(next, dst, indices.drop_first(), f)
+        }
+    }
+
+    spec fn accumulate(acc:i64, indices:Seq<i64>, f:spec_fn(i64,i64)->i64) -> i64
+        decreases indices.len()
+    {
+        if indices.len() == 0 { acc }
+        else { accumulate(f(acc,indices[0]), indices.drop_first(), f) }
+    }
+
+    proof fn write_back(slots:Seq<i64>, dst:int, indices:Seq<i64>, f:spec_fn(i64,i64)->i64)
+        requires 0 <= dst < slots.len(),
+        ensures immediate(slots,dst,indices,f)
+            == slots.update(dst,accumulate(slots[dst],indices,f)),
+        decreases indices.len()
+    {
+        if indices.len() == 0 {
+            assert(slots.update(dst,slots[dst]) =~= slots);
+        } else {
+            let next = slots.update(dst, f(slots[dst],indices[0]));
+            write_back(next,dst,indices.drop_first(),f);
+            let last = accumulate(slots[dst],indices,f);
+            assert(next.update(dst,last) =~= slots.update(dst,last));
+        }
+    }
+}

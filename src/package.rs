@@ -50,20 +50,15 @@ impl Lua {
                 bytes("./?.lua;./?/init.lua"),
             );
         }
-        if let Value::Table(searchers) = self.get(package, bytes("searchers"))
-            && self.get(searchers, Value::Int(2)) == Value::Nil
-        {
-            self.set(
-                searchers,
-                Key::Int(2),
-                Value::Native("package.lua_searcher"),
-            );
-            if self.get(searchers, Value::Int(3)) == Value::Nil {
-                self.set(
-                    searchers,
-                    Key::Int(3),
-                    Value::Native("package.native_searcher"),
-                );
+        if let Value::Table(searchers) = self.get(package, bytes("searchers")) {
+            for (index, name) in [
+                (2, "package.lua_searcher"),
+                (3, "package.native_searcher"),
+                (4, "package.root_searcher"),
+            ] {
+                if self.get(searchers, Value::Int(index)) == Value::Nil {
+                    self.set(searchers, Key::Int(index), Value::Native(name));
+                }
             }
         }
     }
@@ -103,19 +98,33 @@ impl Lua {
         })
     }
 
-    // Report missing C-module paths, but never link native code.
-    pub(super) fn native_searcher(&mut self, name: Value) -> Result<Values> {
+    // Generic Lua still searches cpath before reporting that dynamic
+    // linking is disabled. Never load, decode or execute these bytes.
+    pub(super) fn native_searcher(&mut self, name: Value, root: bool) -> Result<Values> {
         let name = string_arg(Some(name), None)?;
-        let Value::Bytes(path) = self.get(self.modules[0], bytes("cpath")) else {
-            return Err("package.cpath must be a string".into());
+        let key = if root {
+            // The all-in-one searcher only handles submodules. The candidate
+            // uses the first segment, but diagnostics retain the full name.
+            let Some(dot) = name.iter().position(|&b| b == b'.') else {
+                return Ok(Vec::new());
+            };
+            &name[..dot]
+        } else {
+            name.as_slice()
         };
+        let path = string_arg(Some(self.get(self.modules[0], bytes("cpath"))), None)
+            .map_err(|_| "package.cpath must be a string")?;
         if path.is_empty() {
-            return Ok(Vec::new());
+            return Ok(vec![bytes("no file ''")]);
         }
         let dir = std::path::MAIN_SEPARATOR_STR.as_bytes();
-        match self.find_module(&name, &path, b".", dir)? {
+        match self.find_module(key, &path, b".", dir)? {
             Search::Missing(reason) => Ok(vec![reason]),
-            Search::Found(_, _) => Err("native modules are unsupported".into()),
+            Search::Found(filename, _) => Err(format!(
+                "error loading module '{}' from file '{}':\n\tdynamic libraries not enabled; check your Lua installation",
+                String::from_utf8_lossy(&name),
+                String::from_utf8_lossy(&filename)
+            )),
         }
     }
 

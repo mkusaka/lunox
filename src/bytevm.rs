@@ -371,9 +371,12 @@ impl Lua {
     }
 
     pub fn run_bytecode_with_args(&mut self, data: &[u8], args: &[Vec<u8>]) -> Result<Values> {
+        self.run_bytecode_values(data, args.iter().cloned().map(Value::bytes).collect())
+    }
+
+    pub(super) fn run_bytecode_values(&mut self, data: &[u8], args: Values) -> Result<Values> {
         let proto = load(data)?;
         crate::validate::validate(&proto)?;
-        let args = args.iter().cloned().map(Value::bytes).collect();
         let label = proto.source.clone().map(Rc::new);
         let previous = std::mem::replace(&mut self.debug_state.root_source, label);
         let function = Rc::new(ByteFn::loaded(proto, Value::Table(0)));
@@ -384,6 +387,7 @@ impl Lua {
             ByteExit::Return(values) => Ok(values),
             ByteExit::TailCall(target, args) => self.call(target, args),
         });
+        let result = result.map_err(|err| self.command_error(err));
         self.debug_state.pop();
         self.debug_state.root_source = previous;
         self.collect_after_chunk(result.as_deref().unwrap_or_default());
@@ -651,6 +655,18 @@ impl Lua {
                         if !r.closers.values.is_empty() {
                             return Err("tail call with a pending close".into());
                         }
+                        // A native tail callee returns through the trailing
+                        // open RETURN. Its caller stays inspectable across
+                        // a yield and receives a normal return hook.
+                        if matches!(callee, Value::Native(_))
+                            && let Some(&word) = p.code.get(r.pc)
+                            && Instruction(word).opcode()? == Opcode::Return
+                            && Instruction(word).a() == a
+                            && Instruction(word).b() == 0
+                        {
+                            r.waiting = Some(Destination::Results(a, 0));
+                            return Ok(Step::Call(callee, argv, None));
+                        }
                         // Drop this frame before the shared dispatcher enters
                         // its successor. Captured registers retain their slots.
                         return Ok(Step::End(ByteExit::TailCall(callee, argv)));
@@ -828,7 +844,20 @@ impl Lua {
                         r.write(a, value)?;
                         continue;
                     }
-                    let value = if self.raw_metatable(&lhs).is_some()
+                    // Lua skips MMBIN only if the primitive opcode succeeded.
+                    // A count hook can change the operands before the helper,
+                    // so read them from its register fields again afterwards.
+                    let numeric = |v: &Value| matches!(v, Value::Int(_) | Value::Float(_));
+                    let helper_hook =
+                        self.debug_state.hook_enabled && (!numeric(&lhs) || !numeric(&rhs));
+                    if helper_hook {
+                        if let Some(locals) = self.debug_state.locals.last_mut() {
+                            locals.registers(&f, r.pc - 1, &r.regs, &varargs, r.regs.len());
+                        }
+                        self.line_hook(&f, r.pc - 1)?;
+                    }
+                    let value = if helper_hook
+                        || self.raw_metatable(&lhs).is_some()
                         || self.raw_metatable(&rhs).is_some()
                     {
                         // The compiler can flip operands or replace subtraction

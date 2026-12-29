@@ -120,7 +120,9 @@ impl Lua {
                     .map_err(|_| "object length is not an integer")?,
                 value => integer(value)?,
             };
-            if start <= end && start.abs_diff(end) >= 1_000_000 {
+            // Both endpoints are included. A result list cannot occupy the
+            // entire Lua stack, even if the caller discards every result.
+            if start <= end && start.abs_diff(end) >= 1_000_000 - 1 {
                 return Err("too many results to unpack".into());
             }
             return (start..=end)
@@ -294,6 +296,22 @@ mod tests {
             Lua::new().run(source),
             Ok(vec![Value::Int(1), Value::Nil, Value::Int(2), Value::Nil])
         );
+    }
+
+    #[test]
+    fn unpack_rejects_a_full_stack_before_indexing() -> Result<()> {
+        Lua::new().run(
+            br#"
+            local t = setmetatable({}, {__index=function() error("unexpected access") end})
+            for _,start in ipairs{1, -1000000} do
+                local ok, msg = pcall(table.unpack, t, start, start + 999999)
+                assert(not ok and msg:find("too many results to unpack"))
+            end
+            assert(not pcall(table.unpack, t, math.mininteger, math.maxinteger))
+            assert(select('#', table.unpack(t, math.maxinteger, math.mininteger)) == 0)
+        "#,
+        )?;
+        Ok(())
     }
 
     #[test]

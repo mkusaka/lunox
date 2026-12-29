@@ -70,7 +70,16 @@ fn describe(message: String, env: &Env, expr: &Expr) -> String {
 impl Lua {
     // Errors in a message handler invoke the same handler again. Model
     // Lua's 200 native frames and final overflow report iteratively.
-    pub(super) fn apply_handler(&mut self, handler: Value, mut error: Value) -> Value {
+    pub(super) fn apply_handler(&mut self, handler: Value, message: &str) -> Value {
+        let previous = self.threads.overflow_handler;
+        // Explicit error objects can have the same text as a VM overflow.
+        if self.pending_error.is_none() && message == super::coroutine::STACK_OVERFLOW {
+            self.threads.overflow_handler = Some(self.threads.current);
+        }
+        let mut error = self
+            .pending_error
+            .take()
+            .unwrap_or_else(|| super::bytes(message));
         let initial = self.native_depth;
         let mut result = super::bytes("error in error handling");
         for depth in initial + 1..=super::NATIVE_LIMIT {
@@ -92,6 +101,7 @@ impl Lua {
             }
         }
         self.native_depth = initial;
+        self.threads.overflow_handler = previous;
         result
     }
 
@@ -175,4 +185,26 @@ impl Lua {
             ))
         }
     }
+}
+
+#[cfg(test)]
+#[test]
+fn nested_overflow_is_scoped_to_the_active_error_handler() -> super::Result<()> {
+    Lua::new().run(
+        br#"
+        local function recurse() return 1 + recurse() end
+        local ok, result = xpcall(recurse, function(err)
+            local success, nested = pcall(recurse)
+            return not success and nested
+        end)
+        assert(not ok and result == "error in error handling")
+        local again, msg = pcall(recurse)
+        assert(not again and msg:find("stack overflow"))
+        local _, explicit = xpcall(function() error(msg, 0) end, function()
+            return select(2, pcall(recurse))
+        end)
+        assert(explicit == msg)
+    "#,
+    )?;
+    Ok(())
 }

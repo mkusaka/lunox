@@ -1,9 +1,9 @@
 # Evidence and open obligations
 
-Six Kani harnesses check the implementation. See src/opcode_proofs.rs
+Seven Kani harnesses check the implementation. See src/opcode_proofs.rs
 for field extraction, typed dispatch and signed operands, src/ops_proofs.rs
 for shifts and small-domain division, and src/numeric_loop.rs for distance
-and decrement. CI runs cargo kani --lib. The five Verus models are
+and decrement, and src/integer_body.rs for the six modular integer operations. CI runs cargo kani --lib. The five Verus models are
 independent of the crate and require a separate verifier invocation per
 file. Run `verus --crate-type lib verification/instruction.rs` for the
 instruction encoding model.
@@ -42,3 +42,14 @@ values only when both table and key are live. The proofs establish
 monotonicity, root preservation, containment in every closed superset of
 the roots and leastness at convergence. They assume convergence. Concrete
 worklist refinement, resurrections and finalizer ordering remain open.
+
+
+The loop model also proves deferred write-back equivalent to repeated
+writes to the same slot for every finite sequence of indices and total
+binary operation. It assumes a pre-resolved destination, no intervening
+observers and the same index sequence in both evaluations. It does not
+prove that the AST classifier rules out every observer. The fast path
+declines budgets, enabled hooks, pending GC work, globals, nonintegers
+and expressions that may call user code. tests/integer_body.rs compares
+it with budgeted execution. Kani checks the operations against widened
+integer arithmetic followed by conversion to signed 64-bit values.

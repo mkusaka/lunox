@@ -83,3 +83,5 @@ jobs:
           python3 scripts/upstream.py --large
       - if: ${{ !cancelled() && matrix.suite == 'upstream' }}
         run: python3 scripts/upstream.py
+      - if: ${{ !cancelled() && matrix.suite == 'upstream' }}
+        run: python3 scripts/full_suite.py

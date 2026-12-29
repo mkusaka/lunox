@@ -133,8 +133,8 @@ invalidates open pipes. Dynamic native modules remain unavailable.
 
 ## Portability
 
-The CLI ignores Lua initialization and module path environment variables
-even without `-E`. Calendar functions use UTC and the C locale. Host file
+The CLI ignores Lua startup and module path variables unless explicitly
+enabled by `--allow-env`. The `-E` switch takes precedence. Calendar functions use UTC and the C locale. Host file
 reads take byte paths on Unix and UTF-8 paths on other platforms. Lua module
 name expansion uses the first character of `package.config` as the platform
 separator unless the caller supplies an explicit directory separator.

@@ -354,7 +354,9 @@ impl Lua {
                 let date = Date::from_time(timestamp)?;
                 let utc = fmt.starts_with(b"!");
                 let format = &fmt[usize::from(utc)..];
-                if format == b"*t" {
+                // Lua compares the table selector as a C string. Ordinary
+                // format text retains every byte, including embedded NULs.
+                if format == b"*t" || format.starts_with(b"*t\0") {
                     let id = self.guest_table()?;
                     date.write_table(self, id)?;
                     Value::Table(id)
@@ -428,6 +430,36 @@ mod tests {
             assert(not pcall(os.time,{}))
             assert(not pcall(os.date,"!*t",math.maxinteger))
         "#,
+        )?;
+        Ok(())
+    }
+
+    #[test]
+    fn utc_boundaries_modifiers_and_nul_selector() -> Result<()> {
+        let mut vm = Lua::new();
+        vm.enable_os();
+        vm.run(
+            br#"
+            assert(os.date("*t\0", 0).year == 1970)
+            assert(os.date("!*t\0extra", 0).hour == 0)
+            assert(os.date("!*tx", 0) == "*tx")
+            assert(os.date("!zero\0%Y", 0) == "zero\0" .. "1970")
+            assert(os.date("!%Ex %Oy", 0) == "01/01/70 70")
+            for _, n in ipairs{0, 1, 1000, 0x7fffffff, 0x80000000, 2^40} do
+                assert(os.time(os.date("!*t", n)) == n)
+            end
+            local function seconds(s)
+                return os.time{year=1970, month=1, day=1, hour=0, sec=s}
+            end
+            assert(seconds(0x7fffffff) == 0x7fffffff)
+            assert(seconds(-0x80000000) == -0x80000000)
+            assert(not pcall(seconds, 0x80000000))
+            local last = {year=0x7fffffff+1900, month=12, day=31, hour=23, min=59, sec=59}
+            local t = os.time(last)
+            assert(os.date("!*t", t).year == last.year)
+            assert(not pcall(os.date, "%Y", t+1))
+            assert(not pcall(os.date, "%Y", 2^60))
+            "#,
         )?;
         Ok(())
     }

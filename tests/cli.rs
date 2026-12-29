@@ -483,3 +483,88 @@ fn debug_console_returns_input_to_repl() -> io::Result<()> {
     assert!(output.stdout.ends_with(b"> 42\n> \n"));
     Ok(())
 }
+
+#[test]
+fn repl_uses_dynamic_prompts_and_global_print() -> io::Result<()> {
+    let init = "local s='X' _PROMPT=setmetatable({},{__tostring=function() s=s..'X' return s end}) _PROMPT2='...' local p=print print=function(x) p(x*2) end";
+    let output = invoke(&["-e", init, "-i"], b"x=\n10\nx+1\n")?;
+    assert!(output.status.success());
+    assert!(
+        output.stdout.ends_with(b"\nXX...XXX22\nXXXX\n"),
+        "{:?}",
+        output.stdout
+    );
+    let output = invoke(&["-e", "print=nil", "-i"], b"1\n")?;
+    assert!(String::from_utf8_lossy(&output.stderr).contains("error calling 'print'"));
+    Ok(())
+}
+
+#[test]
+fn startup_can_edit_script_arguments() -> io::Result<()> {
+    let result = invoke(
+        &["-e", "arg[1]=100 arg[2]={42}", "-"],
+        b"local x,y=... print(type(x),x,y[1])",
+    )?;
+    assert_eq!(result.stdout, b"number\t100\t42\n");
+    let result = invoke(&["-e", "arg=nil", "-"], b"print(1)")?;
+    assert!(!result.status.success());
+    Ok(())
+}
+
+#[test]
+fn startup_requires_opt_in_and_honors_ignore_environment() -> io::Result<()> {
+    for flags in [
+        &[][..],
+        &["--allow-env", "-E"],
+        &["-E", "--allow-env"],
+        &["--allow-env"],
+    ] {
+        let output = Command::new(env!("CARGO_BIN_EXE_lunox"))
+            .args(flags)
+            .args(["-e", "print(x,package.path,package.cpath)"])
+            .env("LUA_INIT", "error('wrong priority')")
+            .env("LUA_INIT_5_5", "x=42")
+            .env("LUA_PATH", "wrong")
+            .env("LUA_PATH_5_5", "foo;;bar")
+            .env("LUA_CPATH", "abc")
+            .env_remove("LUA_CPATH_5_5")
+            .output()?;
+        assert!(output.status.success());
+        if flags.len() == 1 {
+            assert_eq!(output.stdout, b"42\tfoo;./?.lua;./?/init.lua;bar\tabc\n");
+        } else {
+            assert_eq!(output.stdout, b"nil\t./?.lua;./?/init.lua\t\n");
+        }
+    }
+    let output = Command::new(env!("CARGO_BIN_EXE_lunox"))
+        .args(["--allow-env", "-e", "print(42)"])
+        .env("LUA_INIT_5_5", "@unused.lua")
+        .output()?;
+    assert!(!output.status.success());
+    assert!(output.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("--allow-files"));
+    Ok(())
+}
+
+#[test]
+fn uncaught_object_diagnostics_do_not_affect_pcall() -> io::Result<()> {
+    let out = invoke(&["-e", "error{}"], b"")?;
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("(error object is a table value)"));
+    let out = invoke(
+        &[
+            "-e",
+            r#"
+        local n=0
+        local t=setmetatable({}, {__tostring=function() n=n+1 return "count="..n end})
+        local ok,x=pcall(error,t)
+        assert(not ok and x==t and n==0)
+        error(t)
+    "#,
+        ],
+        b"",
+    )?;
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("count=1"));
+    Ok(())
+}

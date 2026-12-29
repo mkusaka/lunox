@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 mod limit;
-use lunox::{Lua, compiler::compile, render};
+use lunox::{Lua, compiler::compile};
 use std::ffi::OsString;
 use std::io::{self, BufRead, IsTerminal, Read, Write};
 use std::process::ExitCode;
@@ -8,6 +8,7 @@ use std::process::ExitCode;
 const VERSION: &str = concat!("Lunox ", env!("CARGO_PKG_VERSION"), " (Lua 5.5)");
 const USAGE: &str = "Usage: lunox [options] [script [args...]]
   --limits=MiB,ms  Linux process memory and wall time limits (first option)
+  --allow-env  read Lua startup commands and paths from the environment
   -E        ignore environment configuration (default)
   -W        enable warnings
   -l [name=]module  require a module and set a global
@@ -23,27 +24,21 @@ const USAGE: &str = "Usage: lunox [options] [script [args...]]
 fn execute(
     lua: &mut Lua,
     text: &[u8],
-    args: Option<&[Vec<u8>]>,
+    script: bool,
     echo: bool,
     name: &[u8],
 ) -> Result<(), String> {
-    let result = match args {
-        Some(args) if text.starts_with(b"\x1bLua") => lua.run_bytecode_with_args(text, args),
-        _ => lua.run_script_named(text, args.unwrap_or_default(), name),
+    let result = if script {
+        lua.run_command_script(text, name).map(|_| ())
+    } else if echo {
+        lua.run_interactive_chunk(text)
+    } else {
+        lua.run_script_named(text, &[], name).map(|_| ())
     };
     let mut out = io::stdout().lock();
     out.write_all(&lua.take_output())
         .map_err(|e| e.to_string())?;
-    let values = result?;
-    if echo && !values.is_empty() {
-        for (i, value) in values.iter().enumerate() {
-            if i != 0 {
-                out.write_all(b"\t").map_err(|e| e.to_string())?;
-            }
-            out.write_all(&render(value)).map_err(|e| e.to_string())?;
-        }
-        out.write_all(b"\n").map_err(|e| e.to_string())?;
-    }
+    result?;
     out.flush().map_err(|e| e.to_string())
 }
 
@@ -54,14 +49,21 @@ fn repl(lua: &mut Lua) -> io::Result<()> {
     loop {
         {
             let mut stdout = io::stdout().lock();
-            stdout.write_all(if chunk.is_empty() { b"> " } else { b">> " })?;
+            let prompt = lua
+                .repl_prompt(!chunk.is_empty())
+                .map_err(io::Error::other)?;
+            stdout.write_all(&lua.take_output())?;
+            stdout.write_all(&prompt)?;
             stdout.flush()?;
         }
+        let first_line = chunk.is_empty();
         if input.lock().read_until(b'\n', &mut chunk)? == 0 {
-            io::stdout().write_all(b"\n")?;
-            if !chunk.is_empty() {
-                eprintln!("lunox: incomplete input");
+            if !first_line {
+                eprintln!("lunox: incomplete input near <eof>");
+                chunk.clear();
+                continue;
             }
+            io::stdout().write_all(b"\n")?;
             return Ok(());
         }
         let mut expression = b"return ".to_vec();
@@ -69,6 +71,16 @@ fn repl(lua: &mut Lua) -> io::Result<()> {
         let code = if compile(&expression).is_ok() {
             &expression
         } else {
+            if first_line
+                && chunk
+                    .trim_ascii_start()
+                    .strip_prefix(b"local")
+                    .is_some_and(|tail| {
+                        matches!(tail.first(), None | Some(b' ' | b'\t' | b'\n' | b'\r'))
+                    })
+            {
+                eprintln!("warning: locals do not survive across lines in interactive mode");
+            }
             if let Err(error) = compile(&chunk)
                 && (error.ends_with("<eof>") || error.contains("unfinished long"))
             {
@@ -76,14 +88,55 @@ fn repl(lua: &mut Lua) -> io::Result<()> {
             }
             &chunk
         };
-        if let Err(error) = execute(lua, code, None, true, b"=stdin") {
+        if let Err(error) = execute(lua, code, false, true, b"=stdin") {
             if lua.exit_request().is_some() {
                 return Ok(());
             }
             eprintln!("lunox: {error}");
         }
+        lua.clear_exported_values();
         chunk.clear();
     }
+}
+
+fn startup(lua: &mut Lua, files: bool) -> Result<(), String> {
+    let variable = |key: &str| {
+        let versioned = format!("{key}_5_5");
+        std::env::var_os(&versioned)
+            .map(|v| (versioned, v))
+            .or_else(|| std::env::var_os(key).map(|v| (key.to_owned(), v)))
+    };
+    let path = variable("LUA_PATH");
+    let cpath = variable("LUA_CPATH");
+    lua.configure_search_paths(
+        path.as_ref().map(|(_, v)| v.as_encoded_bytes()),
+        cpath.as_ref().map(|(_, v)| v.as_encoded_bytes()),
+    );
+    if let Some((name, init)) = variable("LUA_INIT") {
+        if init.as_encoded_bytes().starts_with(b"@") {
+            if !files {
+                return Err("startup files require --allow-files".into());
+            }
+            let text = init.to_str().ok_or("invalid startup filename")?;
+            let source = std::fs::read(&text[1..]).map_err(|_| "cannot read startup file")?;
+            execute(
+                lua,
+                lunox::compiler::script_body(&source),
+                false,
+                false,
+                b"=startup",
+            )?;
+        } else {
+            execute(
+                lua,
+                init.as_encoded_bytes(),
+                false,
+                false,
+                format!("={name}").as_bytes(),
+            )?;
+        }
+    }
+    Ok(())
 }
 
 fn run() -> Result<ExitCode, String> {
@@ -106,6 +159,8 @@ fn run() -> Result<ExitCode, String> {
     let mut interactive = false;
     let mut version = false;
     let mut literal = false;
+    let mut allow_env = false;
+    let mut ignore_env = false;
     let mut files = false;
     let mut temp_files = false;
     while let Some(option) = args.get(index) {
@@ -124,7 +179,8 @@ fn run() -> Result<ExitCode, String> {
                 println!("{USAGE}");
                 return Ok(ExitCode::SUCCESS);
             }
-            b"-E" => {}
+            b"-E" => ignore_env = true,
+            b"--allow-env" => allow_env = true,
             b"-W" => commands.push(Command::Warnings),
             b"-l" => {
                 index += 1;
@@ -158,6 +214,7 @@ fn run() -> Result<ExitCode, String> {
     }
     let mut lua = Lua::new();
     lua.enable_os();
+    lua.enable_command_diagnostics();
     if files {
         lua.set_debug_console(io::BufReader::with_capacity(1, io::stdin()), io::stderr());
     }
@@ -178,9 +235,12 @@ fn run() -> Result<ExitCode, String> {
     lua.set_args(&args, if index < args.len() { index } else { 0 });
     let status = (|| -> Result<(), String> {
         let implicit_stdin = !has_eval && !version && !interactive;
+        if allow_env && !ignore_env {
+            startup(&mut lua, files)?;
+        }
         for cmd in commands {
             match cmd {
-                Command::Eval(code) => execute(&mut lua, code, None, false, b"=(command line)")?,
+                Command::Eval(code) => execute(&mut lua, code, false, false, b"=(command line)")?,
                 Command::Warnings => lua.enable_warnings(true),
                 Command::Module(spec) => {
                     let (global, module) = if let Some(pos) = spec.iter().position(|b| *b == b'=') {
@@ -199,7 +259,7 @@ fn run() -> Result<ExitCode, String> {
         if index < args.len() || implicit_stdin {
             let mut bytes = Vec::new();
             let mut name = b"=stdin".to_vec();
-            let script_args = if let Some(path) = argv.get(index) {
+            if let Some(path) = argv.get(index) {
                 if !literal && path.as_os_str() == std::ffi::OsStr::new("-") {
                     io::stdin()
                         .read_to_end(&mut bytes)
@@ -210,17 +270,15 @@ fn run() -> Result<ExitCode, String> {
                     name.extend_from_slice(basename.as_encoded_bytes());
                     bytes = std::fs::read(path).map_err(|e| format!("cannot read script: {e}"))?;
                 }
-                &args[index + 1..]
             } else {
                 io::stdin()
                     .read_to_end(&mut bytes)
                     .map_err(|e| e.to_string())?;
-                &args[..0]
             };
             execute(
                 &mut lua,
                 lunox::compiler::script_body(&bytes),
-                Some(script_args),
+                true,
                 false,
                 &name,
             )?;

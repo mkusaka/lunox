@@ -93,6 +93,8 @@ type Result<T> = std::result::Result<T, String>;
 type Values = Vec<Value>;
 #[path = "integer_body.rs"]
 mod integer_body;
+#[path = "interactive.rs"]
+mod interactive;
 #[path = "storage.rs"]
 mod storage;
 use storage::Table;
@@ -232,6 +234,7 @@ pub struct Lua {
     roots: gc::Roots,
     finalizers: gc::Finalizers,
     pending_error: Option<Value>,
+    command_diagnostics: bool,
 }
 
 impl Default for Lua {
@@ -280,6 +283,7 @@ impl Lua {
             roots: Default::default(),
             finalizers: Default::default(),
             pending_error: None,
+            command_diagnostics: false,
         };
         lua.init();
         lua.init_string_metatable();
@@ -442,10 +446,16 @@ impl Lua {
         args: &[Vec<u8>],
         name: &[u8],
     ) -> Result<Values> {
+        self.run_source_values(
+            source,
+            args.iter().cloned().map(Value::bytes).collect(),
+            name,
+        )
+    }
+
+    fn run_source_values(&mut self, source: &[u8], args: Values, name: &[u8]) -> Result<Values> {
         let mut env = Env {
-            varargs: Varargs::Hidden(Rc::new(RefCell::new(
-                args.iter().cloned().map(Value::bytes).collect(),
-            ))),
+            varargs: Varargs::Hidden(Rc::new(RefCell::new(args))),
             ..Env::default()
         };
         env.locals
@@ -464,7 +474,9 @@ impl Lua {
         env.captured = Some(chunk.clone());
         self.debug_state.root_chunk = Some(chunk.clone());
         self.debug_state.push(Value::Nil);
-        let result = self.execute(&mut env, &chunk.body);
+        let result = self
+            .execute(&mut env, &chunk.body)
+            .map_err(|err| self.command_error(err));
         self.debug_state.pop();
         self.debug_state.root_chunk = None;
         self.debug_state.root_source = previous;
@@ -1824,11 +1836,10 @@ impl Lua {
                         return Err(msg);
                     }
                     Err(msg) => {
-                        let error = self.pending_error.take().unwrap_or_else(|| bytes(&msg));
                         let handled = if let Some(f) = handler {
-                            self.apply_handler(f, error)
+                            self.apply_handler(f, &msg)
                         } else {
-                            error
+                            self.pending_error.take().unwrap_or_else(|| bytes(&msg))
                         };
                         self.debug_state.failed = previous_trace;
                         return Ok(vec![Value::Bool(false), handled]);
@@ -1910,7 +1921,8 @@ impl Lua {
             }
             "package.searchpath" => return self.search_path(args),
             "package.lua_searcher" => return self.file_searcher(first),
-            "package.native_searcher" => return self.native_searcher(first),
+            "package.native_searcher" => return self.native_searcher(first, false),
+            "package.root_searcher" => return self.native_searcher(first, true),
             name if name.starts_with("os.") => return self.os_library(name, &args),
             name if name.starts_with("reader.") => return self.read_io(name, &args),
             "debug.debug" => return self.debug_console(),

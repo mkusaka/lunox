@@ -2,8 +2,7 @@
 
 Lunox is experimental. Use trusted inputs only. This map tracks responsibilities
 in the [upstream sources](https://github.com/lua/lua/tree/v5.5.1) and the Rust
-implementation. A mapped file does not imply behavioral equivalence. None of
-M1–M6 has met all its acceptance criteria.
+implementation. A mapped file does not imply behavioral equivalence. The table below lists evidence and remaining differences for M1–M6.
 
 Text chunks flow through `lexer`, `compiler` and the tree evaluator in `vm`.
 When the call stack is shallow, Lua’s `load` also accepts some more deeply
@@ -77,9 +76,23 @@ and nine library tables under four CLI policies. The Lua 5.5.1 reference
 has 153 entries including the argument table. The default CLI exposes
 137, host file reads expose 146, and the virtual filesystem exposes 151
 with or without host reads. The CLI intentionally omits shell execution
-and pipes. This check does not cover file metatables, package searchers,
-or the behavior of each function. Stream handles still differ in methods
-and finalizers. Environment initialization remains disabled.
+and pipes. The same check covers 35 nested entries in the reference
+including searchers, metatables and stream methods. This measures names
+and types only. The I/O and command integration tests exercise finalizer
+timing, iterator reachability and exit statuses without launching a shell.
+Environment initialization is opt-in.
+
+Run `python3 scripts/cli_cases.py` for process-level comparisons of
+argument handling, interactive prompts, warnings, diagnostics, startup
+variables and exit codes. Run `python3 scripts/hooks.py` to compare hook
+traces on identical C-generated chunks. Different compilers can select
+different numbers of instructions from the same source.
+
+The calendar implementation keeps the mathematical year for large
+timestamps. On the Linux reference host, libc rendered the positive year
+2147485547 as a negative year with some strftime directives despite
+returning the positive year in the date table. This platform-dependent
+overflow is not treated as portable Lua behavior.
 
 The opcode check compiles a large constant table, arithmetic with
 metamethod fallback and a named variadic function with both compilers.
@@ -108,3 +121,34 @@ Classify it as a port defect, unspecified behavior, intentional divergence or
 suspected upstream defect. Confirm suspected upstream bugs against the pinned
 interpreter before deciding compatibility policy. A skipped case stays open
 until its disposition is documented.
+
+## Non-soft and internal qualification
+
+After building release binaries and running `bash scripts/reference.sh`,
+use `python3 scripts/full_suite.py` for the portable run with
+`_port=true` and `_soft=false`. This runs the original `all.lua` twice,
+each time in a fresh directory. A joint success requires both programs
+to exit successfully, reach the final marker and visit the expected files
+in order. The runner reports file transitions separately from skipped
+assertions. An isolated check such as
+`python3 scripts/full_suite.py --individual coroutine errors` uses the
+driver's source or dump/load mode but has no earlier test state.
+Run `python3 scripts/test_full_suite.py` for runner regressions.
+
+Use `--nonportable` to probe platform-specific branches of `strings.lua`,
+`attrib.lua`, `gc.lua` and `math.lua`. The `--complete` audit includes
+the portable run, these probes and the three internal-only files. This
+audit returns a failure while any required capability is unavailable.
+It cannot certify a complete upstream pass on standard builds.
+
+| Scope | Remaining prerequisite |
+| --- | --- |
+| `api.lua`, `code.lua`, `memerr.lua` | Upstream's internal `T` test module. These files return early without it. Additional `T`-guarded assertions in other files are also skipped. |
+| `attrib.lua` platform branch | Writable nested module paths such as `libs/P1` and native test libraries including `lib2-v2`. The standard reference build omits those libraries. Lunox's temporary workspace uses flat filenames and has no native loader. |
+| `main.lua` and parts of `files.lua` | Shell, subprocess and signal tests. The runner disables `os.execute` and `io.popen` in both engines. Portable file tests still run. |
+| Locale-specific assertions | Host locale data such as Brazilian Portuguese. The runner starts in the C locale. |
+
+The driver uses `tracegc.lua` and `bwcoercion.lua` as helpers.
+The separate `heavy.lua` deliberately allocates until exhaustion and
+is outside this run. A timeout, missing marker or failure shared by both
+engines never counts as a successful comparison.
