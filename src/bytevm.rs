@@ -1,0 +1,418 @@
+//! Checked register execution for Lua 5.5 binary chunks.
+use super::{Key, Lua, Rc, RefCell, Result, Slot, Value, Values, at, binary, table_id, truth};
+use crate::chunk::{Constant, Proto, load};
+use crate::opcode::Instruction;
+
+pub(super) struct ByteFn {
+    proto: Proto,
+    pub(super) upvalues: Vec<Slot>,
+}
+
+fn slot(v: Value) -> Slot {
+    Rc::new(RefCell::new(v))
+}
+
+struct Frame<'a> {
+    code: &'a [u32],
+    constants: &'a [Constant],
+    regs: Vec<Slot>,
+    pc: usize,
+    top: Option<usize>,
+}
+
+impl Frame<'_> {
+    fn fetch(&mut self) -> Result<Instruction> {
+        let word = self.code.get(self.pc).ok_or("missing instruction")?;
+        self.pc += 1;
+        Ok(Instruction(*word))
+    }
+
+    fn extra(&mut self) -> Result<usize> {
+        let word = self.fetch()?;
+        if word.name()?.trim_start_matches("OP_") != "EXTRAARG" {
+            return Err("expected EXTRAARG".into());
+        }
+        Ok(word.ax())
+    }
+
+    fn jump(&mut self, offset: i64) -> Result<()> {
+        self.pc = self.pc.checked_add_signed(offset as isize)
+            .filter(|&pc| pc < self.code.len()).ok_or("invalid jump target")?;
+        Ok(())
+    }
+
+    fn reg(&self, n: usize) -> Result<&Slot> {
+        self.regs.get(n).ok_or("invalid register".into())
+    }
+
+    fn read(&self, n: usize) -> Result<Value> {
+        Ok(self.reg(n)?.borrow().clone())
+    }
+
+    fn write(&self, n: usize, v: Value) -> Result<()> {
+        self.reg(n)?.replace(v);
+        Ok(())
+    }
+
+    fn constant(&self, n: usize) -> Result<Value> {
+        Ok(match self.constants.get(n).ok_or("invalid constant index")? {
+            Constant::Nil => Value::Nil,
+            Constant::Bool(b) => Value::Bool(*b),
+            Constant::Int(i) => Value::Int(*i),
+            Constant::Float(f) => Value::Float(*f),
+            Constant::Bytes(s) => Value::Bytes(s.clone()),
+        })
+    }
+
+    fn range(&self, begin: usize, end: usize) -> Result<Values> {
+        Ok(self.regs.get(begin..end).ok_or("invalid register range")?.iter()
+            .map(|v| v.borrow().clone()).collect())
+    }
+
+    fn end(&mut self, start: usize, count: usize) -> Result<usize> {
+        if count == 0 {
+            self.top.take().ok_or("missing open result list".into())
+        } else {
+            Ok(start + count - 1)
+        }
+    }
+
+    fn store_results(&mut self, start: usize, count: usize, vals: &[Value]) -> Result<()> {
+        let n = if count == 0 {
+            if start > self.regs.len() {
+                return Err("invalid result register".into());
+            }
+            let end = start + vals.len();
+            self.top = Some(end);
+            if end > self.regs.len() {
+                self.regs.resize_with(end, || slot(Value::Nil));
+            }
+            vals.len()
+        } else {
+            self.top = None;
+            count - 1
+        };
+        for i in 0..n {
+            self.write(start + i, at(vals, i))?;
+        }
+        Ok(())
+    }
+}
+
+fn arithmetic(op: &str) -> Option<&'static str> {
+    Some(match op {
+        "ADD" | "ADDI" | "ADDK" => "+",
+        "SUB" | "SUBK" => "-",
+        "MUL" | "MULK" => "*",
+        "MOD" | "MODK" => "%",
+        "POW" | "POWK" => "^",
+        "DIV" | "DIVK" => "/",
+        "IDIV" | "IDIVK" => "//",
+        "BAND" | "BANDK" => "&",
+        "BOR" | "BORK" => "|",
+        "BXOR" | "BXORK" => "~",
+        "SHL" | "SHLI" => "<<",
+        "SHR" | "SHRI" => ">>",
+        _ => return None,
+    })
+}
+
+impl Lua {
+    /// Load a binary chunk and execute its top-level function with no arguments.
+    /// Unsupported operations fail explicitly. Set a budget to bound VM steps.
+    pub fn run_bytecode(&mut self, data: &[u8]) -> Result<Values> {
+        self.run_bytecode_with_args(data, &[])
+    }
+
+    pub fn run_bytecode_with_args(&mut self, data: &[u8], args: &[Vec<u8>]) -> Result<Values> {
+        let proto = load(data)?;
+        let upvalues = (0..proto.upvalues.len()).map(|i| {
+            slot(if i == 0 { Value::Table(0) } else { Value::Nil })
+        }).collect();
+        let args = args.iter().cloned().map(Value::Bytes).collect();
+        let result = self.run_proto(&ByteFn { proto, upvalues }, args);
+        self.collect_after_chunk(result.as_deref().unwrap_or_default());
+        result
+    }
+
+    pub(super) fn run_proto(&mut self, f: &ByteFn, args: Values) -> Result<Values> {
+        let p = &f.proto;
+        let fixed = usize::from(p.num_params);
+        let mut r = Frame {
+            code: &p.code,
+            constants: &p.constants,
+            regs: (0..usize::from(p.max_stack)).map(|_| slot(Value::Nil)).collect(),
+            pc: 0,
+            top: None,
+        };
+        for i in 0..fixed {
+            r.write(i, at(&args, i))?;
+        }
+        let varargs = args.get(fixed..).unwrap_or_default();
+        let up = |i: usize| f.upvalues.get(i).ok_or("invalid upvalue");
+        loop {
+            self.tick()?;
+            let ins = r.fetch()?;
+            let name = ins.name()?.trim_start_matches("OP_");
+            let (a, b, c) = (ins.a(), ins.b(), ins.c());
+            match name {
+                "MOVE" => r.write(a, r.read(b)?)?,
+                "LOADI" => r.write(a, Value::Int(ins.sbx()))?,
+                "LOADF" => r.write(a, Value::Float(ins.sbx() as f64))?,
+                "LOADK" => r.write(a, r.constant(ins.bx())?)?,
+                "LOADKX" => {
+                    let idx = r.extra()?;
+                    r.write(a, r.constant(idx)?)?;
+                }
+                "LOADFALSE" | "LOADTRUE" | "LFALSESKIP" => {
+                    r.write(a, Value::Bool(name == "LOADTRUE"))?;
+                    if name == "LFALSESKIP" { r.jump(1)?; }
+                }
+                "LOADNIL" => {
+                    for i in a..=a+b { r.write(i, Value::Nil)?; }
+                }
+                "GETUPVAL" => {
+                    let value = up(b)?.borrow().clone();
+                    r.write(a, value)?;
+                }
+                "SETUPVAL" => { up(b)?.replace(r.read(a)?); }
+                "GETTABUP" | "GETTABLE" | "GETI" | "GETFIELD" | "SELF" => {
+                    let base = if name == "GETTABUP" { up(b)?.borrow().clone() } else { r.read(b)? };
+                    let key = match name {
+                        "GETTABLE" => r.read(c)?,
+                        "GETI" => Value::Int(c as i64),
+                        _ => r.constant(c)?,
+                    };
+                    if name == "SELF" { r.write(a + 1, base.clone())?; }
+                    r.write(a, self.lookup(base, key)?)?;
+                }
+                "SETTABUP" | "SETTABLE" | "SETI" | "SETFIELD" => {
+                    let base = if name == "SETTABUP" { up(a)?.borrow().clone() } else { r.read(a)? };
+                    let key = match name {
+                        "SETTABLE" => r.read(b)?,
+                        "SETI" => Value::Int(b as i64),
+                        _ => r.constant(b)?,
+                    };
+                    let val = if ins.k() { r.constant(c)? } else { r.read(c)? };
+                    self.assign(table_id(base)?, Key::new(key).ok_or("invalid table key")?, val)?;
+                }
+                "NEWTABLE" => {
+                    r.extra()?;
+                    r.write(a, Value::Table(self.alloc()))?;
+                }
+                "SETLIST" => {
+                    let id = table_id(r.read(a)?)?;
+                    let base = ins.vc() as i64 + if ins.k() { (r.extra()? as i64) << 10 } else { 0 };
+                    let end = if ins.vb() == 0 { r.end(a+1, 0)? } else { a+1+ins.vb() };
+                    for (i, v) in r.range(a+1, end)?.into_iter().enumerate() {
+                        self.set(id, Key::Int(base + i as i64 + 1), v);
+                    }
+                }
+                "UNM" | "BNOT" | "NOT" | "LEN" => {
+                    let op = match name { "UNM" => "-", "BNOT" => "~", "NOT" => "not", _ => "#" };
+                    r.write(a, self.unary_op(op, r.read(b)?)?)?;
+                }
+                "CONCAT" => {
+                    let mut items = r.range(a, a+b)?;
+                    let mut acc = items.pop().ok_or("empty concat")?;
+                    while let Some(item) = items.pop() {
+                        acc = self.binary_op("..", item, acc)?;
+                    }
+                    r.write(a, acc)?;
+                }
+                "JMP" => r.jump(ins.sj())?,
+                "TEST" | "TESTSET" => {
+                    let value = r.read(if name == "TEST" { a } else { b })?;
+                    if truth(&value) != ins.k() {
+                        r.jump(1)?;
+                    } else if name == "TESTSET" {
+                        r.write(a, value)?;
+                    }
+                }
+                "EQ" | "LT" | "LE" | "EQK" | "EQI" | "LTI" | "LEI" | "GTI" | "GEI" => {
+                    let op = match name {
+                        "LT" | "LTI" => "<", "LE" | "LEI" => "<=",
+                        "GTI" => ">", "GEI" => ">=", _ => "==",
+                    };
+                    let rhs = match name {
+                        "EQK" => r.constant(b)?,
+                        "EQ" | "LT" | "LE" => r.read(b)?,
+                        _ if c != 0 => Value::Float(ins.sb() as f64),
+                        _ => Value::Int(ins.sb()),
+                    };
+                    if truth(&self.binary_op(op, r.read(a)?, rhs)?) != ins.k() { r.jump(1)?; }
+                }
+                "CALL" | "TAILCALL" => {
+                    let end = r.end(a+1, b)?;
+                    let vals = self.call(r.read(a)?, r.range(a+1, end)?)?;
+                    if name == "TAILCALL" { return Ok(vals); }
+                    r.store_results(a, c, &vals)?;
+                }
+                "RETURN" => {
+                    let end = r.end(a, b)?;
+                    return r.range(a, end);
+                }
+                "RETURN0" => return Ok(Vec::new()),
+                "RETURN1" => return Ok(vec![r.read(a)?]),
+                "VARARGPREP" => {}
+                "VARARG" if !ins.k() => r.store_results(a, c, varargs)?,
+                "CLOSURE" => {
+                    let proto = p.protos.get(ins.bx()).ok_or("invalid prototype")?.clone();
+                    let mut upvalues = Vec::new();
+                    for item in &proto.upvalues {
+                        let index = usize::from(item.index);
+                        let value = if item.in_stack { r.reg(index)? } else { up(index)? };
+                        upvalues.push(value.clone());
+                    }
+                    let id = self.alloc_function(None);
+                    self.byte_functions.insert(id, Rc::new(ByteFn { proto, upvalues }));
+                    r.write(a, Value::Function(id))?;
+                }
+                "CLOSE" => {
+                    for cell in r.regs.get_mut(a..).ok_or("invalid close register")? {
+                        let v = cell.borrow().clone();
+                        *cell = slot(v);
+                    }
+                }
+                "ERRNNIL" => {
+                    if r.read(a)? != Value::Nil { return Err("global already defined".into()); }
+                }
+                "FORPREP" | "FORLOOP" => {
+                    let (x, limit, step) = if name == "FORPREP" {
+                        (r.read(a)?, r.read(a+1)?, r.read(a+2)?)
+                    } else {
+                        let step = r.read(a+1)?;
+                        let x = match (r.read(a+2)?, &step) {
+                            (Value::Int(n), Value::Int(delta)) => {
+                                let Some(next) = n.checked_add(*delta) else { continue };
+                                Value::Int(next)
+                            }
+                            (n, delta) => binary("+", n, delta.clone())?,
+                        };
+                        (x, r.read(a)?, step)
+                    };
+                    if truth(&binary("==", step.clone(), Value::Int(0))?) {
+                        return Err("for step is zero".into());
+                    }
+                    let dir = if truth(&binary(">", step.clone(), Value::Int(0))?) { "<=" } else { ">=" };
+                    if truth(&binary(dir, x.clone(), limit.clone())?) {
+                        r.write(a, limit)?;
+                        r.write(a+1, step)?;
+                        r.write(a+2, x)?;
+                        if name == "FORLOOP" { r.jump(-(ins.bx() as i64))?; }
+                    } else if name == "FORPREP" {
+                        r.jump(ins.bx() as i64 + 1)?;
+                    }
+                }
+                "TFORPREP" => {
+                    if truth(&r.read(a+3)?) { return Err("closing iterator unsupported".into()); }
+                    r.write(a+3, r.read(a+2)?)?;
+                    r.write(a+2, Value::Nil)?;
+                    r.jump(ins.bx() as i64)?;
+                }
+                "TFORCALL" => {
+                    let vals = self.call(r.read(a)?, vec![r.read(a+1)?, r.read(a+3)?])?;
+                    r.store_results(a+3, c+1, &vals)?;
+                }
+                "TFORLOOP" => {
+                    if r.read(a+3)? != Value::Nil { r.jump(-(ins.bx() as i64))?; }
+                }
+                _ => {
+                    let op = arithmetic(name).ok_or_else(|| format!("unsupported opcode {name}"))?;
+                    let lhs = r.read(b)?;
+                    let rhs = if name.ends_with('K') { r.constant(c)? }
+                        else if name.ends_with('I') { Value::Int(ins.sc()) }
+                        else { r.read(c)? };
+                    let helper = r.fetch()?;
+                    if !matches!(helper.name()?.trim_start_matches("OP_"), "MMBIN" | "MMBINI" | "MMBINK") {
+                        return Err("arithmetic opcode missing metamethod instruction".into());
+                    }
+                    let value = if name == "SHLI" {
+                        self.binary_op(op, rhs, lhs)?
+                    } else {
+                        self.binary_op(op, lhs, rhs)?
+                    };
+                    r.write(a, value)?;
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::chunk::{Upvalue, dump};
+
+    fn abc(op: &str, a: u8, b: u8, c: u8) -> Result<u32> {
+        Ok(Instruction::abc(op, a, b, c, false)?.0)
+    }
+
+    #[test]
+    fn globals_and_arithmetic() -> Result<()> {
+        let p = Proto {
+            max_stack: 3,
+            upvalues: vec![Upvalue::default()],
+            constants: vec![Constant::Bytes(b"print".to_vec()), Constant::Int(40)],
+            code: vec![
+                abc("GETTABUP", 0, 0, 0)?,
+                abc("LOADK", 1, 0, 0)? | (1 << 15),
+                abc("ADDI", 1, 1, 129)?,
+                abc("MMBINI", 1, 129, 6)?,
+                abc("CALL", 0, 2, 1)?,
+                abc("RETURN1", 1, 0, 0)?,
+            ],
+            ..Proto::default()
+        };
+        let mut vm = Lua::default();
+        assert_eq!(vm.run_bytecode(&dump(&p, true)?)?, [Value::Int(42)]);
+        assert_eq!(vm.take_output(), b"42\n");
+        Ok(())
+    }
+
+    #[test]
+    fn captured_registers_close_and_survive_collection() -> Result<()> {
+        let nested = Proto {
+            max_stack: 2,
+            upvalues: vec![Upvalue { in_stack: true, index: 0, kind: 0 }],
+            code: vec![abc("GETUPVAL", 0, 0, 0)?, abc("RETURN1", 0, 0, 0)?],
+            ..Proto::default()
+        };
+        let p = Proto {
+            max_stack: 2,
+            upvalues: vec![Upvalue::default()],
+            constants: vec![Constant::Bytes(b"saved".to_vec())],
+            protos: vec![nested],
+            code: vec![
+                abc("LOADTRUE", 0, 0, 0)?,
+                abc("CLOSURE", 1, 0, 0)?,
+                abc("SETTABUP", 0, 0, 1)?,
+                abc("CLOSE", 0, 0, 0)?,
+                abc("LOADFALSE", 0, 0, 0)?,
+                abc("RETURN0", 0, 0, 0)?,
+            ],
+            ..Proto::default()
+        };
+        let mut vm = Lua::new();
+        vm.run_bytecode(&dump(&p, true)?)?;
+        assert_eq!(vm.run(b"return saved()")?, [Value::Bool(true)]);
+        Ok(())
+    }
+
+    #[test]
+    fn invalid_operands_and_budget() -> Result<()> {
+        let mut vm = Lua::new();
+        for word in [abc("MOVE", 0, 5, 0)?, abc("JMP", 0, 0, 0)?, abc("LOADK", 1, 0, 0)?] {
+            let p = Proto { max_stack: 2, code: vec![word], ..Proto::default() };
+            assert!(vm.run_bytecode(&dump(&p, true)?).is_err());
+        }
+        let p = Proto {
+            max_stack: 2,
+            code: vec![abc("JMP", 0, 0, 0)? | (16_777_214 << 7)],
+            ..Proto::default()
+        };
+        vm.set_budget(Some(10));
+        assert_eq!(vm.run_bytecode(&dump(&p, true)?), Err("execution budget exceeded".into()));
+        Ok(())
+    }
+}

@@ -64,6 +64,7 @@ type Table = BTreeMap<Key, Value>;
 // A closure captures bindings at declaration, sharing the cells of those
 // bindings. Objects only contain numeric references into the owning VM.
 type Slot = Rc<RefCell<Value>>;
+type Callback = Box<dyn Fn(&[Value]) -> Result<Values>>;
 #[derive(Clone, Default)]
 struct Env {
     locals: HashMap<String, Slot>,
@@ -116,11 +117,12 @@ fn integer(value: Value) -> Result<i64> {
     }
 }
 
-#[derive(Default)]
 pub struct Lua {
     tables: Vec<Table>,
     metatables: HashMap<usize, usize>,
     functions: Vec<Option<Rc<Closure>>>,
+    callbacks: HashMap<usize, Callback>,
+    byte_functions: HashMap<usize, Rc<bytevm::ByteFn>>,
     exported: std::collections::BTreeSet<gc::Object>,
     free_tables: Vec<usize>,
     free_functions: Vec<usize>,
@@ -129,15 +131,32 @@ pub struct Lua {
     budget: Option<u64>,
 }
 
+impl Default for Lua {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl Lua {
     pub fn new() -> Self {
-        let mut lua = Self::default();
+        let mut lua = Self {
+            tables: vec![Table::new()],
+            metatables: HashMap::new(),
+            functions: Vec::new(),
+            callbacks: HashMap::new(),
+            byte_functions: HashMap::new(),
+            exported: Default::default(),
+            free_tables: Vec::new(),
+            free_functions: Vec::new(),
+            output: Vec::new(),
+            depth: 0,
+            budget: None,
+        };
         lua.init();
         lua
     }
 
     fn init(&mut self) {
-        self.tables.push(Table::new());
         self.tables[0].insert(Key::Bytes(b"_G".to_vec()), Value::Table(0));
         self.tables[0].insert(Key::Bytes(b"_VERSION".to_vec()), bytes("Lua 5.5"));
         for &name in [
@@ -172,11 +191,33 @@ impl Lua {
         }
     }
 
+    /// Bind a Rust callback as a global Lua function.
+    ///
+    /// Arguments are borrowed for the duration of the call. Only scalar values
+    /// may be returned, since reference IDs are local to one VM and may expire.
+    /// Returning an error raises a Lua error catchable with pcall. Native
+    /// callbacks must enforce their own resource limits.
+    pub fn set_function<F>(&mut self, name: &str, callback: F)
+    where
+        F: Fn(&[Value]) -> Result<Values> + 'static,
+    {
+        let id = self.alloc_function(None);
+        self.callbacks.insert(id, Box::new(callback));
+        self.set(0, Key::Bytes(name.as_bytes().to_vec()), Value::Function(id));
+    }
+
+    fn alloc_function(&mut self, closure: Option<Rc<Closure>>) -> usize {
+        if let Some(id) = self.free_functions.pop() {
+            self.functions[id] = closure;
+            id
+        } else {
+            self.functions.push(closure);
+            self.functions.len() - 1
+        }
+    }
+
     /// Set the global arg table. The script name occupies index zero.
     pub fn set_args(&mut self, args: &[Vec<u8>], script_index: usize) {
-        if self.tables.is_empty() {
-            self.init();
-        }
         let id = self.alloc();
         for (index, arg) in args.iter().enumerate() {
             self.set(id, Key::Int((index as i64).wrapping_sub(script_index as i64)), Value::Bytes(arg.clone()));
@@ -190,9 +231,6 @@ impl Lua {
 
     /// Run a chunk with the supplied byte strings as its varargs.
     pub fn run_script(&mut self, source: &[u8], args: &[Vec<u8>]) -> Result<Values> {
-        if self.tables.is_empty() {
-            self.init();
-        }
         let mut env = Env { varargs: Some(args.iter().cloned().map(Value::Bytes).collect()), ..Env::default() };
         env.bind("_ENV", Value::Table(0));
         let result = self.execute(&mut env, &compile(source)?);
@@ -361,14 +399,7 @@ impl Lua {
                     body: body.clone(),
                     locals: env.locals.clone(),
                 }));
-                let id = if let Some(id) = self.free_functions.pop() {
-                    self.functions[id] = closure;
-                    id
-                } else {
-                    self.functions.push(closure);
-                    self.functions.len() - 1
-                };
-                Value::Function(id)
+                Value::Function(self.alloc_function(closure))
             }
             Expr::Call(f, args) => {
                 let f = self.one(env, f)?;
@@ -390,6 +421,16 @@ impl Lua {
         self.guarded(|vm| match f {
             Value::Native(name) => vm.native(name, args),
             Value::Function(id) => {
+                if let Some(f) = vm.byte_functions.get(&id).cloned() {
+                    return vm.run_proto(&f, args);
+                }
+                if let Some(callback) = vm.callbacks.get(&id) {
+                    let values = callback(&args)?;
+                    if values.iter().any(|v| matches!(v, Value::Table(_) | Value::Function(_) | Value::Native(_))) {
+                        return Err("host callback returned a non-scalar value".into());
+                    }
+                    return Ok(values);
+                }
                 let closure = vm.functions[id].clone().ok_or("invalid closure")?;
                 let mut env = Env {
                     locals: closure.locals.clone(),
@@ -624,6 +665,9 @@ impl Lua {
         Ok(vec![v])
     }
 }
+
+#[path = "bytevm.rs"]
+mod bytevm;
 
 #[path = "meta.rs"]
 mod meta;

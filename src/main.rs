@@ -14,6 +14,7 @@ const USAGE: &str = "Usage: lunox [options] [script [args...]]
 
 fn execute(lua: &mut Lua, text: &[u8], args: Option<&[Vec<u8>]>, echo: bool) -> Result<(), String> {
     let result = match args {
+        Some(args) if text.starts_with(b"\x1bLua") => lua.run_bytecode_with_args(text, args),
         Some(args) => lua.run_script(text, args),
         None => lua.run(text),
     };

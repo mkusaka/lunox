@@ -2,6 +2,7 @@
 name = "lunox"
 version = "0.1.0"
 edition = "2024"
+default-run = "lunox"
 license = "MIT"
 description = "A safe Rust interpreter targeting Lua 5.5"
 repository = "https://github.com/mkusaka/lunox"

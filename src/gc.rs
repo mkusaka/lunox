@@ -49,6 +49,11 @@ impl Lua {
                     }
                 }
                 Object::Function(id) => {
+                    if let Some(f) = self.byte_functions.get(&id) {
+                        for slot in &f.upvalues {
+                            queue.extend(Object::from_value(&slot.borrow()));
+                        }
+                    }
                     if let Some(closure) = &self.functions[id] {
                         for slot in closure.locals.values() {
                             queue.extend(Object::from_value(&slot.borrow()));
@@ -69,6 +74,8 @@ impl Lua {
         for (id, closure) in self.functions.iter_mut().enumerate() {
             if !marked.contains(&Object::Function(id)) {
                 *closure = None;
+                self.callbacks.remove(&id);
+                self.byte_functions.remove(&id);
                 self.free_functions.push(id);
             }
         }
