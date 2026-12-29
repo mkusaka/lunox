@@ -1,0 +1,126 @@
+"""Check Lua 5.5.1 interoperability in both directions using release binaries.
+
+Run after scripts/reference.sh, the release build, and building the roundtrip
+example in release mode. Work in a fresh directory with relative source names
+so debug records contain only the stable test name.
+"""
+
+from pathlib import Path
+import os
+import subprocess
+import sys
+import tempfile
+
+ROOT = Path(__file__).resolve().parent.parent
+REFERENCE = ROOT / "target/reference/lua-5.5.1/src"
+RELEASE = ROOT / "target/release"
+LUA = REFERENCE / "lua"
+LUAC = REFERENCE / "luac"
+LUNOXC = RELEASE / "lunoxc"
+CODEC = RELEASE / "examples/roundtrip"
+
+# Exercise the standalone codec even for programs with no Lunox VM support.
+CODEC_CASES = {
+    "nested": b"""
+        local function outer(s)
+            return function()
+                local function inner() return s, "same string" end
+                return inner()
+            end
+        end
+        print(outer("same string")())
+    """,
+    "large_constants": (
+        b"print(0x8000000000000000, 0x7fffffffffffffff, 1.25, "
+        b"'a\\0b', '" + b"x" * 200 + b"')"
+    ),
+    "line_records": b"local x=0\n" + b"x=x+1\n" * 260 + b"\n" * 200 + b"print(x)",
+}
+
+
+COMPILER_CASES = {
+    "number": b"print(1 + 2)",
+    "message": b"print('hello')",
+    "sum": b"local n=0; for i=1,5 do n=n+i end print(n)",
+    "branch": b"if 2<3 then print('ok') end",
+    "array": b"local t={1,2}; print(t[1])",
+}
+VM_CASES = {
+    **COMPILER_CASES,
+    "closure": b"local n=20; local function f(x) return n+x end print(f(22))",
+    "library": b"print(string.sub('abcdef', 2, 4))",
+}
+
+
+def invoke(cwd, executable, *args, data=b""):
+    result = subprocess.run(
+        [executable, *args],
+        input=data,
+        cwd=cwd,
+        env={**os.environ, "LUA_INIT": "", "LUA_INIT_5_5": "", "LC_ALL": "C"},
+        capture_output=True,
+        timeout=10,
+        check=False,
+    )
+    if result.returncode != 0:
+        raise ValueError(f"{executable.name} exited with status {result.returncode}")
+    return result.stdout
+
+
+def require_equal(actual, expected, stage):
+    if actual != expected:
+        raise ValueError(f"{stage} differs ({len(actual)} vs {len(expected)} bytes)")
+
+
+def run_case(cwd, name, program):
+    source = cwd / "case.lua"
+    source.write_bytes(program)
+    expected = invoke(cwd, LUA, "-E", source.name)
+    if not expected:
+        raise ValueError("reference program produced no output")
+    dest = cwd / "reference.luac"
+    for flags in ([], ["-s"]):
+        invoke(cwd, LUAC, *flags, "-o", dest.name, source.name)
+        reference = dest.read_bytes()
+        if not flags:
+            stripped = invoke(cwd, CODEC, "--strip", data=reference)
+        if not reference.startswith(b"\x1bLua\x55"):
+            raise ValueError("missing Lua 5.5 chunk signature")
+        encoded = invoke(cwd, CODEC, data=reference)
+        require_equal(encoded, reference, "binary round trip")
+        output = invoke(cwd, LUA, "-E", "-", data=encoded)
+        require_equal(output, expected, "Lua execution after round trip")
+        if name in VM_CASES:
+            output = invoke(cwd, CODEC, "--run", data=reference)
+            require_equal(output, expected, "Lunox execution of luac output")
+    require_equal(stripped, reference, "debug stripping")
+    if name in COMPILER_CASES:
+        dest = cwd / "generated.luac"
+        invoke(cwd, LUNOXC, "-o", dest.name, source.name)
+        if not dest.read_bytes().startswith(b"\x1bLua\x55"):
+            raise ValueError("lunoxc did not emit a Lua 5.5 chunk")
+        output = invoke(cwd, LUA, "-E", dest.name)
+        require_equal(output, expected, "Lua execution of lunoxc output")
+
+
+def main():
+    for exe in [LUA, LUAC, LUNOXC, CODEC]:
+        if not exe.is_file():
+            print(f"missing {exe.name} executable", file=sys.stderr)
+            return 1
+    cases = CODEC_CASES | VM_CASES | COMPILER_CASES
+    failures = 0
+    for name, source in cases.items():
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                run_case(Path(tmp), name, source)
+        except (ValueError, OSError, subprocess.TimeoutExpired) as error:
+            message = str(error) if isinstance(error, ValueError) else type(error).__name__
+            print(f"FAIL {name}: {message}", file=sys.stderr)
+            failures += 1
+    print(f"Bytecode interoperability: {len(cases) - failures}/{len(cases)} passed")
+    return int(failures != 0)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

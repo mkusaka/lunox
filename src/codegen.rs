@@ -1,0 +1,440 @@
+//! Lower supported syntax to stripped, register-based Lua 5.5 instructions.
+//! Each expression owns its destination register and all higher temporaries.
+use crate::chunk::{Constant, Proto, Upvalue};
+use crate::compiler::{Block, Expr, Stmt};
+use crate::opcode::Instruction;
+
+type Result<T> = std::result::Result<T, String>;
+
+fn byte(n: usize) -> Result<u8> {
+    n.try_into().map_err(|_| "bytecode operand overflow".into())
+}
+
+fn bx(op: &str, dest: usize, index: usize) -> Result<u32> {
+    if index > 131_071 {
+        return Err("bytecode index out of range".into());
+    }
+    let opcode = Instruction::abc(op, byte(dest)?, 0, 0, false)?;
+    Ok(opcode.0 | ((index as u32) << 15))
+}
+
+fn jump(from: usize, to: usize) -> Result<u32> {
+    let delta = to as i64 - from as i64 - 1 + 16_777_215;
+    if !(0..=33_554_431).contains(&delta) {
+        return Err("jump out of range".into());
+    }
+    let opcode = Instruction::abc("JMP", 0, 0, 0, false)?;
+    Ok(opcode.0 | ((delta as u32) << 7))
+}
+
+struct Generator {
+    proto: Proto,
+    top: usize,
+    locals: Vec<(String, usize)>,
+    exits: Vec<usize>,
+}
+
+impl Generator {
+    fn emit(&mut self, op: &str, a: usize, b: usize, c: usize) -> Result<()> {
+        self.emit_k(op, a, b, c, false)
+    }
+
+    fn emit_k(&mut self, op: &str, a: usize, b: usize, c: usize, k: bool) -> Result<()> {
+        self.proto.code.push(Instruction::abc(op, byte(a)?, byte(b)?, byte(c)?, k)?.0);
+        Ok(())
+    }
+
+    fn reserve_jump(&mut self) -> Result<usize> {
+        let pc = self.proto.code.len();
+        self.emit("JMP", 0, 0, 0)?;
+        Ok(pc)
+    }
+
+    fn patch(&mut self, pc: usize) -> Result<()> {
+        self.proto.code[pc] = jump(pc, self.proto.code.len())?;
+        Ok(())
+    }
+
+    fn local(&self, name: &str) -> Option<usize> {
+        self.locals.iter().rev().find(|(s, _)| s == name).map(|v| v.1)
+    }
+
+    fn condition(&mut self, expr: &Expr) -> Result<usize> {
+        self.expr(expr, self.top)?;
+        self.emit("TEST", self.top, 0, 0)?;
+        self.reserve_jump()
+    }
+
+    fn scope(&mut self, body: &Block) -> Result<()> {
+        let start = (self.locals.len(), self.top);
+        for stmt in body {
+            self.statement(stmt)?;
+        }
+        self.locals.truncate(start.0);
+        self.top = start.1;
+        Ok(())
+    }
+
+    fn finish_loop(&mut self, outer: usize) -> Result<()> {
+        for i in outer..self.exits.len() {
+            self.patch(self.exits[i])?;
+        }
+        self.exits.truncate(outer);
+        Ok(())
+    }
+
+    fn statement(&mut self, stmt: &Stmt) -> Result<()> {
+        let base = self.top;
+        match stmt {
+            Stmt::Local(names, exprs) => {
+                self.adjust(exprs, base, names.len())?;
+                for name in names {
+                    if name == "_ENV" {
+                        return Err("local _ENV is not supported by bytecode generation".into());
+                    }
+                    self.locals.push((name.clone(), self.top));
+                    self.top += 1;
+                }
+            }
+            Stmt::Assign(targets, values) => {
+                if let [Expr::Index(t, k)] = targets.as_slice() {
+                    self.expr(t, base)?;
+                    self.expr(k, base + 1)?;
+                    self.adjust(values, base + 2, 1)?;
+                    return self.emit("SETTABLE", base, base + 1, base + 2);
+                }
+                self.adjust(values, base, targets.len())?;
+                for (i, target) in targets.iter().enumerate().rev() {
+                    let Expr::Var(name) = target else {
+                        return Err("unsupported multiple indexed assignment".into());
+                    };
+                    if let Some(r) = self.local(name) {
+                        self.emit("MOVE", r, base + i, 0)?;
+                    } else if name == "_ENV" {
+                        self.emit("SETUPVAL", base + i, 0, 0)?;
+                    } else {
+                        let key = self.global_key(name)?;
+                        self.emit("SETTABUP", 0, key, base + i)?;
+                    }
+                }
+            }
+            Stmt::Return(exprs) => {
+                self.register(base)?;
+                let b = self.list(exprs, base)?;
+                self.emit("RETURN", base, b, 1)?;
+            }
+            Stmt::Call(expr) => self.call(expr, base, 1)?,
+            Stmt::Do(body) => self.scope(body)?,
+            Stmt::If(branches, fallback) => {
+                let mut ends = Vec::new();
+                for (condition, body) in branches {
+                    let skip = self.condition(condition)?;
+                    self.scope(body)?;
+                    ends.push(self.reserve_jump()?);
+                    self.patch(skip)?;
+                }
+                self.scope(fallback)?;
+                for end in ends {
+                    self.patch(end)?;
+                }
+            }
+            Stmt::Break => {
+                let pc = self.reserve_jump()?;
+                self.exits.push(pc);
+            }
+            Stmt::While(condition, body) => {
+                let outer = self.exits.len();
+                let start = self.proto.code.len();
+                let skip = self.condition(condition)?;
+                self.scope(body)?;
+                self.proto.code.push(jump(self.proto.code.len(), start)?);
+                self.patch(skip)?;
+                self.finish_loop(outer)?;
+            }
+            Stmt::Repeat(body, condition) => {
+                let outer = self.exits.len();
+                let start = self.proto.code.len();
+                let locals = self.locals.len();
+                for stmt in body {
+                    self.statement(stmt)?;
+                }
+                let again = self.condition(condition)?;
+                self.proto.code[again] = jump(again, start)?;
+                self.locals.truncate(locals);
+                self.top = base;
+                self.finish_loop(outer)?;
+            }
+            Stmt::For(name, first, last, step, body) => {
+                let outer = self.exits.len();
+                self.expr(first, base)?;
+                self.expr(last, base + 1)?;
+                self.expr(step, base + 2)?;
+                self.top += 3;
+                self.locals.push((name.clone(), base + 2));
+                let pc = self.reserve_jump()?;
+                self.scope(body)?;
+                let count = self.proto.code.len() - pc;
+                self.proto.code[pc] = bx("FORPREP", base, count - 1)?;
+                self.proto.code.push(bx("FORLOOP", base, count)?);
+                self.top = base;
+                self.locals.pop();
+                self.finish_loop(outer)?;
+            }
+            Stmt::ForIn(..) => return Err("generic for requires iterator bytecode".into()),
+            Stmt::LocalFunction(..) => return Err("nested function not supported yet".into()),
+        }
+        Ok(())
+    }
+
+    // Lua's open lists encode B=0. Otherwise the operand is the count plus one.
+    fn list(&mut self, exprs: &[Expr], base: usize) -> Result<usize> {
+        for (i, expr) in exprs.iter().enumerate() {
+            if i + 1 == exprs.len() && self.multiple(expr, base + i, 0)? {
+                return Ok(0);
+            }
+            self.expr(expr, base + i)?;
+        }
+        Ok(exprs.len() + 1)
+    }
+
+    fn adjust(&mut self, exprs: &[Expr], base: usize, count: usize) -> Result<()> {
+        if count != 0 {
+            self.register(base + count - 1)?;
+        }
+        for (i, expr) in exprs.iter().enumerate() {
+            if i + 1 == exprs.len() && self.multiple(expr, base + i, count.saturating_sub(i) + 1)? {
+                return Ok(());
+            }
+            self.expr(expr, base + i)?;
+        }
+        if exprs.len() < count {
+            self.emit("LOADNIL", base + exprs.len(), count - exprs.len() - 1, 0)?;
+        }
+        Ok(())
+    }
+
+    fn multiple(&mut self, expr: &Expr, base: usize, count: usize) -> Result<bool> {
+        match expr {
+            Expr::Call(..) | Expr::Method(..) => self.call(expr, base, count)?,
+            Expr::Vararg => {
+                self.register(base)?;
+                self.emit("VARARG", base, 0, count)?;
+            }
+            _ => return Ok(false),
+        }
+        Ok(true)
+    }
+
+    fn call(&mut self, expr: &Expr, base: usize, count: usize) -> Result<()> {
+        let (args, offset) = match expr {
+            Expr::Call(func, args) => {
+                self.expr(func, base)?;
+                (args, 1)
+            }
+            Expr::Method(obj, key, args) => {
+                self.expr(obj, base + 1)?;
+                let k = self.global_key(key)?;
+                self.emit("GETFIELD", base, base + 1, k)?;
+                (args, 2)
+            }
+            _ => return Err("function call expected".into()),
+        };
+        let n = self.list(args, base + offset)?;
+        let b = if n == 0 { 0 } else { n + offset - 1 };
+        self.emit("CALL", base, b, count)
+    }
+
+    fn register(&mut self, dest: usize) -> Result<()> {
+        self.proto.max_stack = self.proto.max_stack.max(byte(dest + 1)?);
+        Ok(())
+    }
+
+    fn constant(&mut self, value: Constant) -> usize {
+        // Do not merge signed zeroes: division can distinguish them.
+        if let Some(i) = self.proto.constants.iter().position(|k| match (k, &value) {
+            (Constant::Float(x), Constant::Float(y)) => x.to_bits() == y.to_bits(),
+            _ => k == &value,
+        }) {
+            return i;
+        }
+        let i = self.proto.constants.len();
+        self.proto.constants.push(value);
+        i
+    }
+
+    fn global_key(&mut self, name: &str) -> Result<usize> {
+        if name.len() > 40 {
+            return Err("long global name requires a register lookup".into());
+        }
+        Ok(self.constant(Constant::Bytes(name.as_bytes().to_vec())))
+    }
+
+    fn load(&mut self, dest: usize, value: Constant) -> Result<()> {
+        let index = self.constant(value);
+        self.proto.code.push(bx("LOADK", dest, index)?);
+        Ok(())
+    }
+
+    fn expr(&mut self, expr: &Expr, dest: usize) -> Result<()> {
+        self.register(dest)?;
+        match expr {
+            Expr::Nil => self.emit("LOADNIL", dest, 0, 0),
+            Expr::Bool(b) => self.emit(if *b { "LOADTRUE" } else { "LOADFALSE" }, dest, 0, 0),
+            Expr::Int(i) => self.load(dest, Constant::Int(*i)),
+            Expr::Float(f) => self.load(dest, Constant::Float(*f)),
+            Expr::Bytes(s) => self.load(dest, Constant::Bytes(s.clone())),
+            Expr::Var(name) => {
+                if let Some(reg) = self.local(name) {
+                    self.emit("MOVE", dest, reg, 0)
+                } else if name == "_ENV" {
+                    self.emit("GETUPVAL", dest, 0, 0)
+                } else {
+                    let key = self.global_key(name)?;
+                    self.emit("GETTABUP", dest, 0, key)
+                }
+            }
+            Expr::Vararg => self.emit("VARARG", dest, 0, 2),
+            Expr::Paren(inner) => self.expr(inner, dest),
+            Expr::Table(fields) => {
+                self.emit("NEWTABLE", dest, 0, 0)?;
+                self.emit("EXTRAARG", 0, 0, 0)?;
+                let mut next = 1;
+                for (i, (key, value)) in fields.iter().enumerate() {
+                    if let Some(key) = key {
+                        self.expr(key, dest + 1)?;
+                        self.expr(value, dest + 2)?;
+                        self.emit("SETTABLE", dest, dest + 1, dest + 2)?;
+                    } else {
+                        if i + 1 == fields.len() && self.multiple(value, dest + 1, 0)? {
+                            let offset = next - 1;
+                            let word = Instruction::abc("SETLIST", byte(dest)?, 0, 0, false)?;
+                            self.proto.code.push(word.0 | ((offset as u32) << 22));
+                            continue;
+                        }
+                        self.expr(value, dest + 1)?;
+                        self.emit("SETI", dest, next, dest + 1)?;
+                        next += 1;
+                    }
+                }
+                Ok(())
+            }
+            Expr::Index(table, key) => {
+                self.expr(table, dest)?;
+                self.expr(key, dest + 1)?;
+                self.emit("GETTABLE", dest, dest, dest + 1)
+            }
+            Expr::Unary(op, value) => {
+                self.expr(value, dest)?;
+                let name = match *op {
+                    "-" => "UNM",
+                    "~" => "BNOT",
+                    "not" => "NOT",
+                    "#" => "LEN",
+                    _ => return Err("unknown unary operator".into()),
+                };
+                self.emit(name, dest, dest, 0)
+            }
+            Expr::Binary(op, left, right) => {
+                self.expr(left, dest)?;
+                if matches!(*op, "and" | "or") {
+                    self.emit_k("TEST", dest, 0, 0, *op == "or")?;
+                    let skip = self.reserve_jump()?;
+                    self.expr(right, dest)?;
+                    return self.patch(skip);
+                }
+                self.expr(right, dest + 1)?;
+                self.binary(op, dest)
+            }
+            Expr::Call(..) | Expr::Method(..) => self.call(expr, dest, 2),
+            Expr::Function(..) => Err("nested function not supported yet".into()),
+        }
+    }
+
+    fn binary(&mut self, op: &str, reg: usize) -> Result<()> {
+        if op == ".." {
+            return self.emit("CONCAT", reg, 2, 0);
+        }
+        let (opcode, event) = match op {
+            "+" => ("ADD", 6),
+            "-" => ("SUB", 7),
+            "*" => ("MUL", 8),
+            "%" => ("MOD", 9),
+            "^" => ("POW", 10),
+            "/" => ("DIV", 11),
+            "//" => ("IDIV", 12),
+            "&" => ("BAND", 13),
+            "|" => ("BOR", 14),
+            "~" => ("BXOR", 15),
+            "<<" => ("SHL", 16),
+            ">>" => ("SHR", 17),
+            _ => {
+                let (name, left, right) = match op {
+                    "==" | "~=" => ("EQ", reg, reg + 1),
+                    "<" => ("LT", reg, reg + 1),
+                    "<=" => ("LE", reg, reg + 1),
+                    ">" => ("LT", reg + 1, reg),
+                    ">=" => ("LE", reg + 1, reg),
+                    _ => return Err("unknown binary operator".into()),
+                };
+                self.emit_k(name, left, right, 0, op != "~=")?;
+                let yes = self.reserve_jump()?;
+                self.emit("LFALSESKIP", reg, 0, 0)?;
+                self.patch(yes)?;
+                return self.emit("LOADTRUE", reg, 0, 0);
+            }
+        };
+        self.emit(opcode, reg, reg, reg + 1)?;
+        self.emit("MMBIN", reg, reg + 1, event)
+    }
+}
+
+/// Emit the main prototype with an external _ENV upvalue and hidden varargs.
+pub fn generate(block: &Block) -> Result<Proto> {
+    let mut generator = Generator {
+        proto: Proto {
+            flags: 1,
+            max_stack: 2,
+            upvalues: vec![Upvalue { in_stack: true, index: 0, kind: 0 }],
+            ..Proto::default()
+        },
+        top: 0,
+        locals: Vec::new(),
+        exits: Vec::new(),
+    };
+    generator.emit("VARARGPREP", 0, 0, 0)?;
+    generator.scope(block)?;
+    if !generator.exits.is_empty() {
+        return Err("break outside loop".into());
+    }
+    generator.emit("RETURN", 0, 1, 1)?;
+    Ok(generator.proto)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::compiler::compile;
+
+    #[test]
+    fn numeric_loop_offsets_follow_the_body() -> Result<()> {
+        let proto = generate(&compile(b"local s=0 for i=1,10 do s=s+i end return s")?)?;
+        for (pc, &word) in proto.code.iter().enumerate() {
+            let op = Instruction(word);
+            if op.name()? == "FORPREP" {
+                let end = pc + op.bx() + 1;
+                let back = Instruction(proto.code[end]);
+                assert_eq!(back.name()?, "FORLOOP");
+                assert_eq!(end - back.bx(), pc);
+                return Ok(());
+            }
+        }
+        Err("missing FORPREP".into())
+    }
+
+    #[test]
+    fn generation_rejects_register_overflow() -> Result<()> {
+        let block = compile(format!("return {}0", "1,".repeat(256)).as_bytes())?;
+        assert!(generate(&block).is_err());
+        Ok(())
+    }
+}

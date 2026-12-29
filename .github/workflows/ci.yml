@@ -37,6 +37,8 @@ jobs:
       - run: cargo build --locked --release
       - run: bash scripts/reference.sh
       - run: python3 scripts/compat.py
+      - run: cargo build --locked --release --example roundtrip
+      - run: python3 scripts/bytecode.py
   portable:
     strategy:
       fail-fast: false
