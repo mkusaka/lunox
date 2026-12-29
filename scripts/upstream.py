@@ -25,8 +25,10 @@ def invoke(command, cwd, timeout=120, marker=None):
     if message and command[0] == LUA:
         # Lua writes a traceback after the diagnostic. Strip the binary
         # path before truncation so even a long checkout path stays private.
-        return message[0].replace(str(LUA), "lua")[:160]
-    return message[-1][:160] if message else f"exit {result.returncode}"
+        detail = message[0].replace(str(LUA), "lua")[:160]
+        return f"exit {result.returncode}: {detail}"
+    detail = message[-1][:160] if message else "no diagnostic"
+    return f"exit {result.returncode}: {detail}"
 
 
 def main():

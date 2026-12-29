@@ -110,7 +110,14 @@ impl Readers {
     }
 
     pub(super) fn remove(&mut self, id: usize) {
-        self.handles.remove(&id);
+        // The in-memory output stream may have been replaced by io.output
+        // without an explicit close. Publish any pending bytes on collection.
+        if let Some(handle) = self.handles.remove(&id)
+            && self.virtual_sinks
+            && let Some(cursor) = handle.borrow_mut().as_mut()
+        {
+            let _ = cursor.flush(self.writer.as_ref());
+        }
         if self.stdin_id == Some(id) {
             self.stdin_id = None;
         }
@@ -776,6 +783,18 @@ impl Lua {
                         .map(|v| String::from_utf8_lossy(&render(v)).into_owned())
                         .unwrap_or_default());
                 };
+                // A workspace commit replaces the full file. Batch small
+                // writes rather than copying the accumulated file each time.
+                // Explicit file handles, host callbacks and quota-controlled
+                // writes retain their original error and visibility timing.
+                if output
+                    && self.readers.virtual_sinks
+                    && self.readers.usage.byte_limit.get().is_none()
+                    && let Some(handle) = self.readers.handles.get(id)
+                    && let Some(cursor) = handle.borrow_mut().as_mut()
+                {
+                    cursor.buffer_size = 8192;
+                }
                 *id
             }
         };

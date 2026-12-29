@@ -1,10 +1,12 @@
 # Evidence and open obligations
 
-The Kani harnesses in src/opcode.rs and src/ops.rs exercise the Rust
-implementation of layout extraction and signed-count logical shifts.
-Run them with upstream Rust and cargo kani. The Verus file models the
-instruction encoding independently. Passing the lemmas alone would not
-establish correspondence with executable code.
+Six Kani harnesses check the implementation. See src/opcode_proofs.rs
+for field extraction, typed dispatch and signed operands, src/ops_proofs.rs
+for shifts and small-domain division, and src/numeric_loop.rs for distance
+and decrement. CI runs cargo kani --lib. The five Verus models are
+independent of the crate and require a separate verifier invocation per
+file. Run `verus --crate-type lib verification/instruction.rs` for the
+instruction encoding model.
 
 No proof result is claimed without a successful verifier run on that revision.
 Open work includes proving program-counter and frame bounds across instructions,
@@ -17,7 +19,7 @@ Run `verus --crate-type lib verification/floor.rs` for the abstract division
 adjustment lemma. It assumes a valid truncating quotient/remainder pair and
 models unbounded integers. The wrapping machine operation needs separate
 checking. The Kani harnesses are compiled with the production crate, while
-these two Verus models are standalone and not a refinement proof.
+the Verus models are standalone and not a refinement proof.
 
 Run `verus --crate-type lib verification/border.rs` for the table length
 search model. It proves that the returned integer is zero or present, and

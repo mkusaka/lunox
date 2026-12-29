@@ -9,3 +9,37 @@ fn all_instruction_bits_accounted_for() {
     );
     assert_eq!(i.bx(), (i.vc() << 7) | (i.vb() << 1) | usize::from(i.k()));
 }
+
+// The 5.5.1 wire format has 85 valid tags and 43 reserved encodings.
+// Quantifying the entire word also checks that operands cannot select a
+// different opcode or turn a reserved tag into a valid instruction.
+#[kani::proof]
+fn typed_dispatch_preserves_wire_discriminants() {
+    let word: u32 = kani::any();
+    let tag = (word % 128) as usize;
+    let instruction = Instruction(word);
+    let decoded = instruction.opcode();
+    assert_eq!(decoded.is_ok(), tag < 85);
+    assert_eq!(instruction.name().is_ok(), decoded.is_ok());
+    if let Ok(opcode) = decoded {
+        assert_eq!(opcode as usize, tag);
+    }
+}
+
+// Lua stores biased signed operands, not two's complement. Check the
+// asymmetric endpoints and reconstruct the encoded fields independently.
+#[kani::proof]
+fn signed_operands_preserve_every_bit() {
+    let word: u32 = kani::any();
+    let i = Instruction(word);
+    let bytes = word.to_le_bytes();
+    assert!((-127..=128).contains(&i.sb()));
+    assert!((-127..=128).contains(&i.sc()));
+    assert_eq!(i.sb() + 127, i64::from(bytes[2]));
+    assert_eq!(i.sc() + 127, i64::from(bytes[3]));
+    assert!((-65_535..=65_536).contains(&i.sbx()));
+    assert!((-16_777_215..=16_777_216).contains(&i.sj()));
+    let raw = i64::from(word);
+    assert_eq!((i.sbx() + 65_535) * 32_768 + raw % 32_768, raw);
+    assert_eq!((i.sj() + 16_777_215) * 128 + raw % 128, raw);
+}

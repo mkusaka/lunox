@@ -1,0 +1,4 @@
+# A mutant can turn a terminating loop into an infinite loop. Terminate the
+# affected test before the outer mutation runner times out the entire suite.
+[profile.mutation]
+slow-timeout = { period = "10s", terminate-after = 3 }

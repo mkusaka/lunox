@@ -420,8 +420,11 @@ impl Lua {
             ));
         }
         let mark = self.roots.mark();
-        for (_, slot) in &slots[base..] {
-            self.roots.slot(slot);
+        frame.root_for_hook(&mut self.roots);
+        // A coroutine call hook precedes construction of its register frame.
+        // Trailing varargs are not part of the fixed parameter transfer.
+        if !returning && values.len() > count {
+            self.roots.values(&values[count..]);
         }
         let result = self.hook(event);
         self.roots.restore(mark);
@@ -1183,5 +1186,69 @@ fn register_hooks_count_paired_branches_as_one_instruction() -> Result<()> {
     "#;
     let p = crate::codegen::compile_chunk(input, b"=paired")?;
     Lua::new().run_bytecode(&crate::chunk::dump(&p, false)?)?;
+    Ok(())
+}
+
+#[test]
+fn return_hook_roots_live_locals_and_replacements() -> Result<()> {
+    let src = br#"
+        local function sample(...)
+            local x={label='local'}
+            return 2
+        end
+        local seen=false
+        debug.sethook(function()
+            if debug.getinfo(2,'f').func ~= sample then return end
+            seen=true
+            collectgarbage()
+            local name,x=debug.getlocal(2,2)
+            assert(name=='x' and x.label=='local')
+            debug.setlocal(2,2,{label='replacement'})
+            debug.setlocal(2,-1,{label='vararg'})
+            collectgarbage()
+            local _,y=debug.getlocal(2,2)
+            local _,z=debug.getlocal(2,-1)
+            assert(y.label=='replacement' and z.label=='vararg')
+        end,'r')
+        assert(sample(0)==2)
+        debug.sethook()
+        assert(seen)
+    "#;
+    Lua::new().run(src)?;
+    let p = crate::codegen::compile_chunk(src, b"=roots")?;
+    Lua::new().run_bytecode(&crate::chunk::dump(&p, false)?)?;
+    Ok(())
+}
+
+#[test]
+fn coroutine_hooks_expose_transferred_slots() -> Result<()> {
+    Lua::new().run(
+        br#"
+        local function sum(a,b)
+            coroutine.yield(a)
+            return a+b
+        end
+        local co=coroutine.create(sum)
+        local events=0
+        debug.sethook(co,function(event)
+            local info=debug.getinfo(2,'fr')
+            if info.func~=sum then return end
+            events=events+1
+            local name,value=debug.getlocal(2,info.ftransfer)
+            if event=='call' then
+                assert(info.ftransfer==1 and info.ntransfer==2)
+                assert(name=='a' and value==11)
+                debug.setlocal(2,1,12)
+            else
+                assert(info.ftransfer==3 and info.ntransfer==1)
+                assert(name=='(temporary)' and value==34)
+            end
+        end,'cr')
+        local ok,yielded=coroutine.resume(co,11,22)
+        assert(ok and yielded==12)
+        local done,result=coroutine.resume(co)
+        assert(done and result==34 and events==2)
+    "#,
+    )?;
     Ok(())
 }

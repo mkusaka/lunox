@@ -184,11 +184,11 @@ impl Lua {
                     }
                     continue;
                 }
-                ByteExit::TailCall(Value::Native("coroutine.yield"), args) => {
+                ByteExit::TailCall(Value::Native("coroutine.yield"), mut args) => {
                     if self.threads.yield_depth == Some(self.depth + 1) {
                         self.roots.values(&args);
                         self.debug_state.push(Value::Native("coroutine.yield"));
-                        self.hook("call")?;
+                        self.transfer_hook("call", &mut args)?;
                     }
                     return Ok(Stop::Yield(args));
                 }
@@ -233,7 +233,7 @@ impl Lua {
                     action = ByteExit::TailCall(method, args);
                     continue;
                 }
-                ByteExit::TailCall(target, args) => {
+                ByteExit::TailCall(target, mut args) => {
                     let f = if let Value::Function(id) = target {
                         if let Some(f) = self.byte_functions.get(&id) {
                             Some(f.clone())
@@ -246,19 +246,18 @@ impl Lua {
                         None
                     };
                     if let Some(f) = f {
-                        let mut frame = Frame::new(f, args)?;
-                        if let Value::Function(id) = target {
-                            frame.owner = Some(id);
-                        }
                         if self.threads.yield_depth == Some(self.depth + 1) {
-                            frame.activate(self);
-                            self.debug_state.push(target);
+                            self.debug_state.push(target.clone());
                             self.debug_state.set_call_name(name.take());
                             if let Some(locals) = self.debug_state.locals.last_mut() {
                                 locals.redirects = redirects;
                                 locals.tail_call = tail;
                             }
-                            self.hook(if tail { "tail call" } else { "call" })?;
+                            self.transfer_hook(if tail { "tail call" } else { "call" }, &mut args)?;
+                        }
+                        let mut frame = Frame::new(f, args)?;
+                        if let Value::Function(id) = target {
+                            frame.owner = Some(id);
                         }
                         stack.push(Activation::Lua(Box::new(frame)));
                     } else {
@@ -310,14 +309,14 @@ impl Lua {
                     name = call_name;
                     ByteExit::TailCall(target, args)
                 }
-                Step::End(exit) => {
+                Step::End(mut exit) => {
                     let Some(Activation::Lua(frame)) = stack.pop() else {
                         return Err("missing coroutine frame".into());
                     };
                     tail = matches!(exit, ByteExit::TailCall(Value::Function(_), _));
                     if self.threads.yield_depth == Some(self.depth + 1) {
-                        if matches!(exit, ByteExit::Return(_)) {
-                            self.hook("return")?;
+                        if let ByteExit::Return(values) = &mut exit {
+                            self.transfer_hook("return", values)?;
                         }
                         self.debug_state.pop();
                     }
@@ -407,7 +406,7 @@ impl Lua {
         if self.threads.status(id) != "suspended" {
             return Err(bytes("cannot resume dead coroutine"));
         }
-        let (mut stack, action) = match self.threads.states.insert(id, State::Active) {
+        let (mut stack, mut action) = match self.threads.states.insert(id, State::Active) {
             Some(State::New(target)) => (Vec::new(), ByteExit::TailCall(target, args)),
             Some(State::Suspended(stack)) => (stack, ByteExit::Return(args)),
             _ => return Err(bytes("invalid coroutine state")),
@@ -417,8 +416,8 @@ impl Lua {
         self.roots.value(&Value::Thread(id));
         self.activate_stack(&mut stack);
         let depth = self.threads.yield_depth.replace(self.depth + 1);
-        let start = if matches!(action, ByteExit::Return(_)) {
-            let result = self.hook("return");
+        let start = if let ByteExit::Return(values) = &mut action {
+            let result = self.transfer_hook("return", values);
             self.debug_state.pop();
             result
         } else {

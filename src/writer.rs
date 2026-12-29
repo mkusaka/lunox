@@ -233,6 +233,38 @@ mod tests {
     }
 
     #[test]
+    fn default_workspace_output_flushes_on_seek_close_and_collection() -> Result<(), String> {
+        let mut vm = Lua::new();
+        vm.enable_temp_files();
+        vm.run(
+            br#"
+            local function read()
+                local f <close> = assert(io.open("output"))
+                return f:read("a")
+            end
+            io.output("output")
+            io.write("a")
+            assert(read()=="")
+            assert(io.flush() and read()=="a")
+            io.write("b")
+            assert(io.output():seek()==2 and read()=="ab")
+            io.write("c")
+            assert(io.close() and read()=="abc")
+            io.output("output")
+            io.write("next")
+            io.output(io.stdout)
+            collectgarbage()
+            assert(read()=="next")
+            io.output("output")
+            io.write(string.rep("x", 8192))
+            assert(#read()==8192)
+            io.close()
+        "#,
+        )?;
+        Ok(())
+    }
+
+    #[test]
     fn buffered_updates_become_visible_on_flush_and_close() -> Result<(), String> {
         let mut vm = Lua::new();
         vm.enable_temp_files();

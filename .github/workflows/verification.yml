@@ -3,9 +3,12 @@ on:
   workflow_dispatch:
   push:
     branches: [main]
-    paths: ['.github/workflows/verification.yml', 'verification/**', 'fuzz/**']
+    paths: ['.github/workflows/verification.yml', 'verification/**', 'fuzz/**', 'src/**', 'tests/**', 'examples/**', 'scripts/**', 'Cargo.*', '.config/nextest.toml']
   schedule:
     - cron: '43 3 * * 1'
+concurrency:
+  group: extended-${{ github.ref }}
+  cancel-in-progress: false
 permissions:
   contents: read
 jobs:
@@ -44,8 +47,12 @@ jobs:
       - if: matrix.suite == 'operators' || matrix.suite == 'opcodes'
         run: cargo install --locked cargo-mutants
       - if: matrix.suite == 'operators'
+        env:
+          NEXTEST_PROFILE: mutation
         run: cargo mutants --test-tool=nextest --file src/ops.rs --timeout 60
       - if: matrix.suite == 'opcodes'
+        env:
+          NEXTEST_PROFILE: mutation
         run: cargo mutants --test-tool=nextest --file src/opcode.rs --timeout 60
       - if: matrix.suite == 'soak'
         run: |

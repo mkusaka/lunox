@@ -468,6 +468,13 @@ impl Lua {
             let ins = r.fetch()?;
             let name = ins.opcode()?;
             let (a, b, c) = (ins.a(), ins.b(), ins.c());
+            if self.debug_state.hook_enabled
+                && matches!(name, Opcode::Return | Opcode::Return0 | Opcode::Return1)
+                && let Some(locals) = self.debug_state.locals.last_mut()
+            {
+                // The returned values begin at A, not at maxstacksize.
+                locals.registers(&f, r.pc - 1, &r.regs, &varargs, a);
+            }
             match name {
                 Opcode::Move => r.write(a, r.read(b)?)?,
                 Opcode::Loadi => r.write(a, Value::Int(ins.sbx()))?,

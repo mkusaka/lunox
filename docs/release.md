@@ -9,7 +9,9 @@ decision. This project does not provide a drop-in C ABI. See
 
 Use Ohm for local builds and tests. CI uses upstream Cargo with the
 checked-in lockfile and mold on Linux GNU. Keep the same Rust profile
-and toolchain on both sides of any performance comparison.
+and toolchain on both sides of any performance comparison. Follow the
+[build and reference setup](porting.md#reproduction-and-triage) before
+running the local differential and benchmark scripts.
 
 | Work | Command or workflow | Evidence required |
 | --- | --- | --- |
@@ -26,6 +28,10 @@ Each name in `REQUIRED` in the script needs a boolean `passed` and an
 `evidence` string identifying the reproducible result. This command checks
 the report structure only. It cannot establish the truth of the entries.
 A scheduled build on a different commit cannot qualify a new release.
+Check the SHA of [Extended checks](../.github/workflows/verification.yml)
+and dispatch it manually on the candidate revision if needed.
+Changes under `src/` trigger it on push. The workflow uses the benchmark
+default of 11 samples. The manual command above uses 21 for a longer run.
 
 ## Interpreting the results
 

@@ -6,6 +6,8 @@ implementation. A mapped file does not imply behavioral equivalence. None of
 M1–M6 has met all its acceptance criteria.
 
 Text chunks flow through `lexer`, `compiler` and the tree evaluator in `vm`.
+When the call stack is shallow, Lua’s `load` also accepts some more deeply
+nested text chunks by lowering them to register instructions for `bytevm`.
 The separate `lunoxc` path lowers the same tree with `codegen` and serializes
 it with `chunk`. Binary chunks run in `bytevm`. Both evaluators share Lua
 values, tables, metamethods and library functions. Test each path separately.
@@ -14,17 +16,17 @@ values, tables, metamethods and library functions. Test each path separately.
 
 | Lua 5.5.1 | Lunox under `src/` | Current approach |
 | --- | --- | --- |
-| `lobject.c`, `lstate.c`, `ltable.c`, `lstring.c` | `vm.rs`, `ops.rs` | Rust enum values, byte strings, dense arrays and sparse hash indexes and VM-local IDs |
+| `lobject.c`, `lstate.c`, `ltable.c`, `lstring.c` | `vm.rs`, `storage.rs`, `ops.rs` | Rust enum values, byte strings, dense arrays and sparse hash indexes and VM-local IDs |
 | `llex.c`, `lctype.c`, `lparser.c` | `lexer.rs`, `compiler.rs` | Byte lexer, lexical binding checks and expression tree |
 | `lcode.c`, `lopcodes.h` | `codegen.rs`, `opcode.rs` | Register allocation, jump patching, opcode fields |
 | `ldump.c`, `lundump.c`, `lzio.c` | `chunk.rs`, `validate.rs` | Buffered binary codec for little-endian instructions, i64 and f64, plus prototype checks |
-| `lvm.c`, `ldo.c`, `lfunc.c`, `ltm.c` | `bytevm.rs`, `vm.rs`, `ops.rs`, `meta.rs` | Register execution, calls, shared closure bindings and table metatables |
+| `lvm.c`, `ldo.c`, `lfunc.c`, `ltm.c` | `bytevm.rs`, `vm.rs`, `ops.rs`, `meta.rs`, `diagnostics.rs` | Register execution, calls, shared closure bindings and table metatables |
 | `lgc.c`, `lmem.c` | `gc.rs`, `vm.rs` | Root tracing, incremental sweep, tenuring and table finalizers |
 | `lapi.c`, `lauxlib.c`, `linit.c`, `lbaselib.c` | `lib.rs`, `vm.rs`, `stdlib.rs` | Rust embedding, library registration and base functions |
 | `ltablib.c`, `lmathlib.c`, `lutf8lib.c` | `table.rs`, `stdlib.rs`, `random.rs` | Sequence operations, numbers, random generator and UTF-8 |
 | `lstrlib.c` | `stdlib.rs`, `format.rs`, `pack.rs`, `pattern.rs` | Byte-string operations, formatting, packing and patterns |
 | `lcorolib.c`, `ldblib.c` | `coroutine.rs`, `debug.rs` | Suspended register frames, hooks and function inspection |
-| `liolib.c`, `loslib.c`, `loadlib.c` | `reader.rs`, `io.rs`, `os.rs`, `package.rs` | Explicit host capabilities, portable calendar and Lua searchers |
+| `liolib.c`, `loslib.c`, `loadlib.c` | `reader.rs`, `writer.rs`, `files.rs`, `io.rs`, `os.rs`, `package.rs` | Explicit host capabilities, portable calendar and Lua searchers |
 | `lua.c`, `luac.c` | `main.rs`, `bin/lunoxc.rs` | Interpreter, interactive input, single-chunk compiler and listing |
 
 ## Open work
@@ -37,16 +39,18 @@ values, tables, metamethods and library functions. Test each path separately.
 | M2-02 | Line records and upvalue names need full verification. Register and constant limits need conformance checks. | Run emitted chunks in Lua and Lunox, inspect debug lines and upvalues with upstream `luac`. |
 | M3-01 | Opcode names and decoding do not establish full execution coverage. To-be-closed slots, closing iterators and tail-call trampolines need deep interoperability tests. | Per-opcode execution tests covering normal and error paths, plus deep tail recursion and close ordering. |
 | M3-02 | The validator checks register ranges, open result lists, paired instructions, loop back edges and variadic frame layouts. It does not track register initialization across all paths. | Check instruction boundaries, register ranges, control flow and nested function metadata before execution. |
-| M4-01 | Marking remains atomic. Minor cycles conservatively rescan tenured objects. Exported objects remain pinned and memory counts are approximate. | Run upstream GC tests with collection during calls and verify reachability across suspended frames. |
+| M4-01 | Marking remains atomic. Minor cycles conservatively rescan tenured objects. Exported objects stay pinned until the host clears all exports or destroys the VM. Memory counts are approximate. | Run upstream GC tests with collection during calls and verify reachability across suspended frames. |
 | M4-02 | Coroutines use resumable register frames. Yielding across native calls and instruction-level debug hooks remain incomplete. | Compare yield, resume, protected-call errors and traceback behavior across both execution paths. |
 | M5-01 | Library surface and CLI flags are incomplete. Native C module loading and a drop-in C ABI are outside the safe Rust core. | Inventory base, package, I/O, OS, debug and coroutine APIs. Test script arguments, diagnostics and CLI exit codes. Track C-specific cases separately. |
 | M6-01 | The curated differential corpus and binary round trips cover selected cases. No complete upstream pass is claimed. | Record results for every basic, complete and internal upstream test. Identify required C helpers, Rust equivalents and justified exclusions. |
 
 ## Reproduction and triage
 
-After building the release binaries and the `roundtrip` example, run the checks below.
+Run from the repository root with Ohm, Python 3 and a C toolchain.
 
 ```sh
+ohm build --locked --release
+ohm build --locked --release --example roundtrip
 bash scripts/reference.sh
 python3 scripts/compat.py
 python3 scripts/bytecode.py

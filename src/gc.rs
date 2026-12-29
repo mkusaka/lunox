@@ -313,8 +313,20 @@ impl Lua {
         Ok(Value::Int(0))
     }
 
-    // Values already returned to Rust have no lifetime parameter, so keep those
-    // object handles pinned until their VM is dropped.
+    /// Release all roots retained for object handles returned to Rust.
+    ///
+    /// Discard all previously returned table, function, thread and userdata
+    /// handles, including clones, before calling this method. A later collection
+    /// may reuse their IDs. Scalars and byte strings remain valid.
+    ///
+    /// This does not run the collector or call finalizers. Objects reachable
+    /// from Lua remain live. Future results are pinned again automatically.
+    pub fn clear_exported_values(&mut self) {
+        self.exported.clear();
+    }
+
+    // Rust handles carry no lifetime, so keep each exported object pinned
+    // until the host explicitly releases the whole set or drops this VM.
     pub(super) fn collect_after_chunk(&mut self, returned: &[Value]) {
         self.pending_error = None;
         self.exported
@@ -671,6 +683,36 @@ mod tests {
                 [Value::Table(*t)]
             );
         }
+        Ok(())
+    }
+
+    #[test]
+    fn clearing_host_roots_reclaims_cycles_and_preserves_globals() -> super::super::Result<()> {
+        let mut vm = Lua::new();
+        drop(vm.run(
+            br#"
+            kept = {42}
+            local t = {}
+            t.self = t
+            t.f = function() return t end
+            weak = setmetatable({t, t.f, kept}, {__mode='v'})
+            return t, t.f, kept
+        "#,
+        )?);
+        vm.run(b"collectgarbage(); assert(weak[2]() == weak[1])")?;
+        vm.clear_exported_values();
+        vm.clear_exported_values();
+        assert!(vm.exported.is_empty());
+        vm.run(
+            br#"
+            assert(weak[1] ~= nil)
+            collectgarbage()
+            assert(weak[1] == nil and weak[2] == nil)
+            assert(weak[3] == kept and kept[1] == 42)
+        "#,
+        )?;
+        drop(vm.run(b"local t = {}; weak[1] = t; return t")?);
+        vm.run(b"collectgarbage(); assert(weak[1] ~= nil)")?;
         Ok(())
     }
 

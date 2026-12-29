@@ -52,6 +52,18 @@ impl Locals {
         });
     }
 
+    // Return hooks run after the activation's ordinary roots have gone
+    // away. Trace the live slots themselves so debug.setlocal remains safe
+    // across multiple collections inside the same hook.
+    pub(super) fn root_for_hook(&self, roots: &mut super::gc::Roots) {
+        for (_, slot) in self.bindings.iter() {
+            roots.slot(slot);
+        }
+        if let Some(values) = &self.extra {
+            roots.extra(values);
+        }
+    }
+
     pub(super) fn materialize(&mut self) {
         let Some(RegisterView {
             function,

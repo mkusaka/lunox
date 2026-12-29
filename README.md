@@ -22,26 +22,42 @@ by print is buffered until the host drains it.
 ```rust
 use lunox::{Lua, Value};
 
-let mut vm = Lua::new();
-vm.set_budget(Some(10_000));
-assert_eq!(vm.run(b"return 6*7")?, vec![Value::Int(42)]);
-# Ok::<(), String>(())
+fn main() -> Result<(), String> {
+    let mut vm = Lua::new();
+    vm.set_budget(Some(10_000));
+    assert_eq!(vm.run(b"return 6*7")?, vec![Value::Int(42)]);
+    Ok(())
+}
 ```
+
+The [Rust embedding guide](docs/embedding.md) includes runnable examples
+for [callbacks and binary arguments](examples/embed.rs) and
+[recovery after quotas and guest exit](examples/recover.rs).
 
 ## Checks
 
 Run the official Cargo commands in the CI workflow with stable Rust, Clippy,
-mold and nextest. To compare a release build with upstream Lua, run
-`bash scripts/reference.sh` and then `python3 scripts/compat.py`.
+mold and nextest. For local comparisons with upstream Lua, build both
+release binaries and the codec example first.
+
+```sh
+ohm build --locked --release
+ohm build --locked --release --example roundtrip
+bash scripts/reference.sh
+python3 scripts/compat.py
+python3 scripts/bytecode.py
+```
+
 Both upstream archives are SHA-256 checked and extracted under target.
 The comparison corpus is separate from the upstream test suite. Run
 `python3 scripts/upstream.py` for the official basic suite in a disposable
 directory and `python3 scripts/upstream.py --large` for the full-size
-constructor tests. No C runtime is linked into Lunox.
+constructor tests. Lunox does not link the Lua C runtime.
 
 ## Current boundaries
 
-The source interpreter evaluates a parsed tree. Tables and closures live
+The source interpreter normally evaluates a parsed tree. Lua’s `load` can
+lower deeply nested source to register instructions. Tables and closures live
 in a VM-owned heap. Allocation-triggered collection and explicit GC steps do not
 provide a hard memory limit. An evaluation budget does not bound native callbacks, allocations
 or all parsing work. Use only trusted inputs.
@@ -80,8 +96,9 @@ Lua startup environment variables by default and accepts `-E`. With
 `--allow-files`, the debug console can read host stdin. An embedding can
 supply a separate input and output with `Lua::set_debug_console`. Only
 connect trusted input. Each line runs in the current global environment.
-The [host integration guide](docs/virtual-files.md) also covers exit
-requests, virtual commands, and I/O capabilities.
+See the [Rust embedding guide](docs/embedding.md) for exit recovery
+and the [virtual file guide](docs/virtual-files.md) for command callbacks
+and I/O capabilities.
 
 For validation commands, result interpretation and current qualification limits, see
 [release qualification](docs/release.md).
