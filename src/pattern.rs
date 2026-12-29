@@ -3,7 +3,7 @@ use crate::vm::Value::{self, Bytes, Int, Nil};
 use std::rc::Rc;
 
 type Result<T> = std::result::Result<T, String>;
-const MAX_WORK: usize = 8_000_000;
+pub(crate) const MAX_WORK: usize = 8_000_000;
 const MAX_OUTPUT: usize = 64 * 1024 * 1024;
 const MAX_CHOICES: usize = 200;
 const MAX_CAPTURES: usize = 32;
@@ -359,12 +359,19 @@ impl Hit {
     }
 }
 
-pub fn search(s: &[u8], p: &[u8], start: usize, find: bool, plain: bool) -> Result<Vec<Value>> {
+pub fn search(
+    s: &[u8],
+    p: &[u8],
+    start: usize,
+    find: bool,
+    plain: bool,
+    work: usize,
+) -> Result<Vec<Value>> {
     if start > s.len() {
         return Ok(vec![Nil]);
     }
     if find && (plain || !p.iter().any(|b| b"^$*+?.([%-".contains(b))) {
-        let mut budget = MAX_WORK;
+        let mut budget = work;
         for at in start..=s.len() {
             if s.len() - at < p.len() {
                 break;
@@ -384,7 +391,7 @@ pub fn search(s: &[u8], p: &[u8], start: usize, find: bool, plain: bool) -> Resu
     let mut matcher = Matcher {
         source: s,
         pattern: &p[usize::from(anchored)..],
-        work: MAX_WORK,
+        work,
     };
     for pos in start..=s.len() {
         if let Some(hit) = matcher.attempt(pos)? {
@@ -403,6 +410,7 @@ pub(crate) fn gmatch(
     source: impl AsRef<Vec<u8>>,
     pattern: impl AsRef<Vec<u8>>,
     start: usize,
+    work: usize,
 ) -> impl Fn(&[Value]) -> Result<Vec<Value>> {
     use std::cell::Cell;
 
@@ -419,7 +427,7 @@ pub(crate) fn gmatch(
         let mut matcher = Matcher {
             source,
             pattern,
-            work: MAX_WORK,
+            work,
         };
         for pos in from..=source.len() {
             if let Some(hit) = matcher.attempt(pos)?
@@ -438,7 +446,7 @@ pub(crate) fn gmatch(
 
 #[cfg(test)]
 fn gsub(s: &[u8], p: &[u8], replacement: &[u8], limit: usize) -> Result<Vec<Value>> {
-    gsub_shared(Rc::new(s.to_vec()), p, replacement, limit)
+    gsub_shared(Rc::new(s.to_vec()), p, replacement, limit, MAX_WORK)
 }
 
 pub(crate) fn gsub_shared(
@@ -446,8 +454,9 @@ pub(crate) fn gsub_shared(
     p: &[u8],
     replacement: &[u8],
     limit: usize,
+    work: usize,
 ) -> Result<Vec<Value>> {
-    substitute(&s, p, limit, replacement.len(), |hit, output| {
+    substitute(&s, p, limit, replacement.len(), work, |hit, output| {
         hit.replace(output, &s, replacement)?;
         Ok(true)
     })
@@ -459,9 +468,10 @@ pub(crate) fn gsub_shared_with(
     s: Rc<Vec<u8>>,
     p: &[u8],
     limit: usize,
+    work: usize,
     mut replace: impl FnMut(Vec<Value>) -> Result<Value>,
 ) -> Result<Vec<Value>> {
-    substitute(&s, p, limit, 0, |hit, output| {
+    substitute(&s, p, limit, 0, work, |hit, output| {
         let result = replace(hit.results(&s, false)?)?;
         match result {
             Nil | Value::Bool(false) => {
@@ -484,13 +494,14 @@ fn substitute(
     p: &[u8],
     limit: usize,
     template_cost: usize,
+    work: usize,
     mut write_match: impl FnMut(&Hit, &mut Vec<u8>) -> Result<bool>,
 ) -> Result<Vec<Value>> {
     let anchored = p.starts_with(b"^");
     let mut matcher = Matcher {
         source: s,
         pattern: &p[usize::from(anchored)..],
-        work: MAX_WORK,
+        work,
     };
     let mut output = Vec::new();
     let mut pos = 0;
@@ -533,15 +544,15 @@ mod tests {
     #[test]
     fn greedy_lazy_and_backreferences() -> Result<()> {
         assert_eq!(
-            search(b"abcabc", b"^(%a+)%1$", 0, false, false)?,
+            search(b"abcabc", b"^(%a+)%1$", 0, false, false, MAX_WORK)?,
             vec![Value::bytes(b"abc".to_vec())]
         );
         assert_eq!(
-            search(b"axbxc", b"()a.-x()", 0, false, false)?,
+            search(b"axbxc", b"()a.-x()", 0, false, false, MAX_WORK)?,
             vec![Int(1), Int(3)]
         );
         assert_eq!(
-            search(b"abc", b"^a?ab[c-z]$", 0, true, false)?,
+            search(b"abc", b"^a?ab[c-z]$", 0, true, false, MAX_WORK)?,
             vec![Int(1), Int(3)]
         );
         Ok(())
@@ -550,15 +561,15 @@ mod tests {
     #[test]
     fn frontiers_balance_and_plain() -> Result<()> {
         assert_eq!(
-            search(b"1hello!", b"%f[%a]%w+%f[%A]", 0, true, false)?,
+            search(b"1hello!", b"%f[%a]%w+%f[%A]", 0, true, false, MAX_WORK)?,
             vec![Int(2), Int(6)]
         );
         assert_eq!(
-            search(b"foo(a(b)c)", b"%b()", 0, true, false)?,
+            search(b"foo(a(b)c)", b"%b()", 0, true, false, MAX_WORK)?,
             vec![Int(4), Int(10)]
         );
         assert_eq!(
-            search(b"foo.*", b".*", 0, true, true)?,
+            search(b"foo.*", b".*", 0, true, true, MAX_WORK)?,
             vec![Int(4), Int(5)]
         );
         Ok(())

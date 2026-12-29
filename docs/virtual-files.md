@@ -1,7 +1,7 @@
 # Virtual files
 
 Lunox does not open host files for Lua code by default. The CLI reads the
-script selected on its command line. Two switches control
+script selected on its command line. Explicit capabilities control
 subsequent file access from that script.
 
 * `--allow-files` gives a trusted script unrestricted reads with the caller's
@@ -130,9 +130,40 @@ and a byte buffer or a denial message.
   at close. The VM discards any returned output. Dropping an unclosed pipe
   discards the buffer without invoking the handler.
 
-Pipes do not support seeking or live streaming. Replacing the handler
-invalidates open pipes. Dynamic native modules remain unavailable.
-`package.loadlib` returns nil, a diagnostic, and the reason `absent`.
+For streaming writes, install `set_write_pipe_handler` after the command
+handler. The host opens a `WritePipe` immediately. It owns the resources
+and must clean them up on drop even when Lua never closes the file. The
+optional `install_pipe_nonblocking` hook requests nonblocking mode.
+The buffered pipes do not support seeking. Replacing the command handler
+invalidates open pipes. Unless the native host is explicitly enabled,
+`package.loadlib` returns nil, a diagnostic and the reason `absent`.
+
+## Trusted host capabilities
+
+Use `--allow-files --allow-writes` only in a private working directory.
+This permits real data loss, including overwriting, renaming and deleting
+regular files in that directory. Paths must be flat UTF-8 names.
+The check against symlinks does not protect against concurrent directory
+changes or hard links. Never share the directory with an untrusted writer.
+The option cannot be combined with `--temp-files`.
+
+The optional `--native-host=PATH` takes an absolute path to a trusted
+Lua 5.5 executable. It requires `--allow-files`. With `--temp-files` the
+overlay additionally accepts nested virtual module paths. A separate
+persistent interpreter loads shared libraries with its own C ABI,
+registry and garbage collector. **Native code has the caller's OS rights**,
+including file writes and process execution, regardless of Lua-level
+capabilities. Use only trusted binaries, dependencies and scripts.
+Do not rely on worker limits to terminate a native host's descendants.
+
+The host accepts scalar arguments including binary strings. It returns
+scalars, callable function handles and acyclic table snapshots. The
+protocol also forwards changed top-level globals with string keys. Shared
+identity across heaps, mutations inside existing tables, userdata,
+callbacks into the Rust VM and coroutine suspension are unsupported.
+The 16 MiB frame limit is a transport limit. A module can still block,
+allocate memory or disrupt the protocol by writing to standard output.
+Function handles live until the host exits.
 
 ## Portability
 
@@ -145,6 +176,6 @@ Virtual filenames are byte strings and reject both slash styles.
 
 When reading a source script, `lunox` and `lunoxc` use its basename for the
 main chunk label. Runtime errors shorten absolute file labels, including
-drive and UNC paths. The original CLI arguments remain available in the
+drive and UNC paths. Lunox capability switches are consumed before constructing the
 Lua `arg` table. Raw debug labels from user-provided chunks and paths returned
 by file searchers can still include directories supplied by the caller.

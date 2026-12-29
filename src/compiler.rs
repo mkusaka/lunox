@@ -164,6 +164,44 @@ enum LocalKind {
     ReadOnly,
     // The reference compiler can elide the final constant in a declaration.
     Foldable,
+    Int(i64),
+    Float(u64),
+}
+
+impl Expr {
+    // lcode.c constfolding: use the VM's integer wrapping and float rules,
+    // but leave exceptional operations, zero divisors, NaN and signed floating
+    // zero for the VM. Never evaluate a string coercion or a metamethod here.
+    pub(crate) fn numeric_constant(&self) -> Option<crate::Value> {
+        use crate::Value::{Float, Int};
+        let result = match self {
+            Self::Int(i) => return Some(Int(*i)),
+            Self::Float(n) => return Some(Float(*n)),
+            Self::Paren(inner) => return inner.numeric_constant(),
+            Self::Unary(op @ ("-" | "~"), value) => {
+                crate::ops::unary(op, value.numeric_constant()?).ok()?
+            }
+            Self::Binary(
+                op @ ("+" | "-" | "*" | "/" | "//" | "%" | "^" | "&" | "|" | "~" | "<<" | ">>"),
+                left,
+                right,
+                _,
+            ) => {
+                let lhs = left.numeric_constant()?;
+                let rhs = right.numeric_constant()?;
+                if matches!(*op, "/" | "//" | "%") && matches!(rhs, Int(0) | Float(0.0)) {
+                    return None;
+                }
+                crate::ops::binary(op, lhs, rhs).ok()?
+            }
+            _ => return None,
+        };
+        match result {
+            Int(_) => Some(result),
+            Float(n) if n != 0.0 && !n.is_nan() => Some(result),
+            _ => None,
+        }
+    }
 }
 
 enum Binding {
@@ -511,15 +549,25 @@ impl Parser<'_> {
         }
     }
 
-    fn resolve(&self, name: &str) -> Parsed<(bool, bool)> {
+    fn resolve(&self, name: &str) -> Parsed<(bool, LocalKind)> {
+        let global = |ro| {
+            (
+                true,
+                if ro {
+                    LocalKind::ReadOnly
+                } else {
+                    LocalKind::Mutable
+                },
+            )
+        };
         let mut wildcard = None;
         let mut strict = false;
         for binding in self.bindings.iter().rev() {
             match binding {
                 Binding::Local(n, kind) if n == name => {
-                    return Ok((false, *kind != LocalKind::Mutable));
+                    return Ok((false, *kind));
                 }
-                Binding::Global(n, ro) if n == name => return Ok((true, *ro)),
+                Binding::Global(n, ro) if n == name => return Ok(global(*ro)),
                 Binding::Global(..) => strict = true,
                 Binding::Wildcard(ro) if wildcard.is_none() => wildcard = Some(*ro),
                 _ => {}
@@ -528,7 +576,7 @@ impl Parser<'_> {
         if strict && wildcard.is_none() {
             return Err(self.previous_error(&format!("variable '{name}' not declared")));
         }
-        Ok((true, wildcard.unwrap_or(false)))
+        Ok(global(wildcard.unwrap_or(false)))
     }
 
     fn check_environment(&self, name: &str) -> Parsed<()> {
@@ -540,8 +588,7 @@ impl Parser<'_> {
 
     fn variable(&mut self, assignment: bool, function: bool) -> Parsed<Expr> {
         let name = self.name()?;
-        let (global, readonly) = self.resolve(&name)?;
-        self.check_capture(if global { "_ENV" } else { &name })?;
+        let (global, kind) = self.resolve(&name)?;
         if global {
             self.check_environment(&name)?;
         }
@@ -550,8 +597,13 @@ impl Parser<'_> {
         } else {
             matches!(self.peek(), Token::Sym("=" | ","))
         };
-        if assignment && direct && readonly {
+        if assignment && direct && kind != LocalKind::Mutable {
             return Err(self.error(&format!("attempt to assign to const variable '{name}'")));
+        }
+        match kind {
+            LocalKind::Int(i) => return Ok(Expr::Int(i)),
+            LocalKind::Float(bits) => return Ok(Expr::Float(f64::from_bits(bits))),
+            _ => self.check_capture(if global { "_ENV" } else { &name })?,
         }
         // An explicit global can shadow an active local of the same name.
         if global
@@ -687,6 +739,9 @@ impl Parser<'_> {
             }
             next = self.prefix(true)?;
         }
+        if targets.len() == 1 && self.peek() != &Token::Sym("=") {
+            return Err(self.error("syntax error"));
+        }
         self.expect("=")?;
         Ok(Stmt::Assign(targets, self.exprs()?))
     }
@@ -807,6 +862,13 @@ impl Parser<'_> {
                 ))
         {
             *kind = LocalKind::ReadOnly;
+        }
+        if let Some(Binding::Local(_, kind @ LocalKind::Foldable)) = bindings.last_mut() {
+            *kind = match values.last().and_then(Expr::numeric_constant) {
+                Some(crate::Value::Int(i)) => LocalKind::Int(i),
+                Some(crate::Value::Float(f)) => LocalKind::Float(f.to_bits()),
+                _ => LocalKind::Foldable,
+            };
         }
         self.bindings.extend(bindings);
         Ok(match close {

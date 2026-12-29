@@ -64,7 +64,16 @@ impl Lua {
     /// Permit CLI reads while keeping all mutations in a private workspace.
     /// Only enable this for trusted scripts. Never opens a host file for writing.
     pub fn enable_cli_overlay(&mut self) {
-        self.install_workspace(cli_read, |name| {
+        self.cli_overlay(false);
+    }
+
+    /// Overlay with nested virtual module paths. Writes remain in memory.
+    pub fn enable_cli_tree_overlay(&mut self) {
+        self.cli_overlay(true);
+    }
+
+    fn cli_overlay(&mut self, tree: bool) {
+        self.install_workspace(tree,cli_read, |name| {
             // Exclusive creation must not reuse a host entry, including
             // dangling symlinks. os.tmpname generates ASCII names.
             #[cfg(unix)]

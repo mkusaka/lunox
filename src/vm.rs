@@ -98,6 +98,8 @@ mod integer_body;
 mod interactive;
 #[path = "storage.rs"]
 mod storage;
+#[path = "string_call.rs"]
+mod string_call;
 use storage::Table;
 // A closure captures bindings at declaration, sharing the cells of those
 // bindings. Objects only contain numeric references into the owning VM.
@@ -223,6 +225,7 @@ pub struct Lua {
     free_tables: Vec<usize>,
     free_functions: Vec<usize>,
     output: Vec<u8>,
+    print_sink: Option<Box<dyn std::io::Write>>,
     warnings: warnings::Warnings,
     exit_request: Option<os::ExitRequest>,
     console: Option<console::Console>,
@@ -237,6 +240,7 @@ pub struct Lua {
     upvalue_ids: debug::UpvalueIds,
     file_loader: Option<files::FileLoader>,
     output_limit: Option<usize>,
+    pattern_work: usize,
     stderr: Option<Box<dyn std::io::Write>>,
     table_budget: Option<usize>,
     function_budget: Option<usize>,
@@ -272,6 +276,7 @@ impl Lua {
             free_tables: Vec::new(),
             free_functions: Vec::new(),
             output: Vec::new(),
+            print_sink: None,
             warnings: Default::default(),
             exit_request: None,
             console: None,
@@ -287,6 +292,7 @@ impl Lua {
             upvalue_ids: Default::default(),
             file_loader: None,
             output_limit: None,
+            pattern_work: crate::pattern::MAX_WORK,
             stderr: None,
             table_budget: None,
             function_budget: None,
@@ -563,6 +569,9 @@ impl Lua {
 
     fn tick(&mut self) -> Result<()> {
         self.check_exit()?;
+        if self.command_diagnostics && crate::interrupt_pending() {
+            return Err("interrupted!".into());
+        }
         if let Some(n) = &mut self.budget {
             *n = n.checked_sub(1).ok_or("execution budget exceeded")?;
         }
@@ -994,6 +1003,15 @@ impl Lua {
                 Value::Function(self.guest_function(closure)?)
             }
             Expr::Call(..) | Expr::Method(..) => {
+                if let Expr::Call(target, args, line) = expr
+                    && !self.debug_state.hook_enabled
+                    && self.budget.is_none()
+                    && self.depth < 16
+                    && let Some(values) = self.simple_string_call(env, target, args)
+                {
+                    self.debug_state.source_line(*line);
+                    return Ok(values);
+                }
                 let (f, args) = self.prepare_call(env, expr)?;
                 let name = match expr {
                     Expr::Call(target, _, _) => symbol(env, target),
@@ -1614,7 +1632,8 @@ impl Lua {
                 if self.budget.is_none()
                     && !self.debug_state.hook_enabled
                     && !self.collector.due()
-                    && integer_body::execute(env, name, body, &control)
+                    && self.depth < 16
+                    && integer_body::execute(self, env, name, body, &control)?
                 {
                     return Ok(Flow::Continue);
                 }
@@ -1673,6 +1692,22 @@ impl Lua {
     }
 
     fn raise(&mut self, value: Value) -> Result<Values> {
+        // The standalone message handler sees the original throwing frame.
+        // Nested errors belong to the handler, not the enclosing command.
+        let value = if self.command_reader()
+            // load(reader) owns its own failure trace and formats the
+            // caught object exactly once in command_reader_error.
+            && self.debug_state.failed.is_none()
+            && !matches!(value, Value::Bytes(_) | Value::Int(_) | Value::Float(_))
+            && self.metamethod(&value, "__tostring").is_some()
+        {
+            self.native_depth += 1;
+            let result = self.call(Value::Native("command message handler"), vec![value]);
+            self.native_depth -= 1;
+            at(&result?, 0)
+        } else {
+            value
+        };
         let message = if value == Value::Nil {
             "<no error object>".to_owned()
         } else {
@@ -1865,6 +1900,8 @@ impl Lua {
     fn native(&mut self, name: &str, mut args: Values) -> Result<Values> {
         let first = at(&args, 0);
         let v = match name {
+            "T.listcode" | "T.listk" | "T.limits" => self.inspect_prototype(name, first)?,
+            "command message handler" => self.command_message(first)?,
             "warn" => return self.warn(&args),
             "print" => {
                 let mark = self.output.len();
@@ -1876,6 +1913,11 @@ impl Lua {
                     self.append_marked(mark, &text)?;
                 }
                 self.append_marked(mark, b"\n")?;
+                if let Some(sink) = &mut self.print_sink {
+                    let result = sink.write_all(&self.output).and_then(|()| sink.flush());
+                    self.output.clear();
+                    result.map_err(|e| e.to_string())?;
+                }
                 return Ok(vec![]);
             }
             "tostring" if args.is_empty() => {
@@ -2094,6 +2136,9 @@ impl Lua {
                 return self.gsub(args);
             }
             "string.gmatch" => return self.gmatch(args),
+            "string.find" | "string.match" | "string.gsub" => {
+                return crate::stdlib::string(name, &args, self.pattern_work);
+            }
             name if name.starts_with("coroutine.") => return self.coroutine(name, args),
             "string.dump" => self.dump_function(first, args.get(1).is_some_and(truth))?,
             name if name.starts_with("__") => self.string_arithmetic(name, &args)?,
@@ -2122,6 +2167,8 @@ mod bytevm;
 mod coroutine;
 #[path = "dump.rs"]
 mod dump;
+#[path = "inspection.rs"]
+mod inspection;
 
 #[path = "files.rs"]
 mod files;
@@ -2134,7 +2181,7 @@ mod vm_format;
 pub use os::ExitRequest;
 #[path = "reader.rs"]
 mod reader;
-pub use reader::{CommandRequest, CommandStatus};
+pub use reader::{CommandRequest, CommandStatus, WritePipe};
 #[path = "debug.rs"]
 mod debug;
 #[path = "diagnostics.rs"]

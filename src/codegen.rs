@@ -199,6 +199,39 @@ impl Generator<'_> {
         self.emit_k("RETURN", base, count, self.return_adjustment(), true)
     }
 
+    // Specialize after lowering the whole body. Even a later closure can
+    // capture a local before a backwards jump reaches an earlier return.
+    fn specialize_returns(&mut self) -> Result<()> {
+        use crate::opcode::Opcode;
+        if self.proto.flags != 0
+            || self
+                .proto
+                .protos
+                .iter()
+                .any(|p| p.upvalues.iter().any(|u| u.in_stack))
+            || self.proto.code.iter().any(|&word| {
+                matches!(
+                    Instruction(word).opcode(),
+                    Ok(Opcode::Tbc | Opcode::Tforprep)
+                )
+            })
+        {
+            return Ok(());
+        }
+        for word in &mut self.proto.code {
+            let i = Instruction(*word);
+            if i.opcode()? == Opcode::Return {
+                let op = match i.b() {
+                    1 => "RETURN0",
+                    2 => "RETURN1",
+                    _ => continue,
+                };
+                *word = Instruction::abc(op, byte(i.a())?, byte(i.b())?, 0, false)?.0;
+            }
+        }
+        Ok(())
+    }
+
     fn closure(
         &mut self,
         params: &[String],
@@ -267,6 +300,7 @@ impl Generator<'_> {
         child.scope(body)?;
         child.line = info.return_line;
         child.return_values(0, 1)?;
+        child.specialize_returns()?;
         byte(child.captured.len())?;
         for name in &child.captured {
             let (in_stack, index) = if let Some(reg) = self.local(name) {
@@ -471,15 +505,35 @@ impl Generator<'_> {
         let mut next = self.top;
         if let ([Expr::Var(name)], [expr]) = (targets, values)
             && let Some(dest) = self.local(name)
-            && self.local_math(expr, dest)?
         {
-            return Ok(());
+            // A literal cannot observe the old destination or invoke a
+            // metamethod. Load it directly so count hooks see one instruction.
+            if matches!(
+                expr,
+                Expr::Nil | Expr::Bool(_) | Expr::Int(_) | Expr::Float(_) | Expr::Bytes(_)
+            ) {
+                return self.expr(expr, dest);
+            }
+            if self.local_math(expr, dest)? {
+                return Ok(());
+            }
         }
         let mut places = Vec::with_capacity(targets.len());
         for expr in targets {
             let place = self.place(expr, &mut next)?;
             self.protect(&mut places, place, &mut next)?;
             places.push(place);
+        }
+        if let ([place], [expr]) = (places.as_slice(), values) {
+            let table = match *place {
+                Place::Index(t, key) => Some(("SETTABLE", t, key)),
+                Place::Field(t, key) => Some(("SETFIELD", t, key)),
+                Place::Upfield(t, key) => Some(("SETTABUP", t, key)),
+                _ => None,
+            };
+            if let Some((op, t, key)) = table {
+                return self.store_field(op, t, key, expr, next);
+            }
         }
         // Keep every table/key temporary below the entire RHS result list.
         self.adjust(values, next, places.len())?;
@@ -982,6 +1036,40 @@ impl Generator<'_> {
         }
     }
 
+    fn folded_number(expr: &Expr) -> Option<Constant> {
+        match expr.numeric_constant()? {
+            crate::Value::Int(i) => Some(Constant::Int(i)),
+            crate::Value::Float(f) => Some(Constant::Float(f)),
+            _ => None,
+        }
+    }
+
+    // SET* can embed an 8-bit constant index. The key has already been
+    // evaluated, so no key temporary is overwritten when C needs a register.
+    fn store_field(
+        &mut self,
+        op: &str,
+        table: usize,
+        key: usize,
+        value: &Expr,
+        next: usize,
+    ) -> Result<()> {
+        let literal = match value {
+            Expr::Bytes(s) => Some(Constant::Bytes(s.clone())),
+            Expr::Bool(b) => Some(Constant::Bool(*b)),
+            Expr::Nil => Some(Constant::Nil),
+            _ => Self::folded_number(value),
+        };
+        if let Some(literal) = literal {
+            let k = self.constant(literal);
+            if u8::try_from(k).is_ok() {
+                return self.emit_k(op, table, key, k, true);
+            }
+        }
+        self.expr(value, next)?;
+        self.emit(op, table, key, next)
+    }
+
     fn constructor(&mut self, fields: &[(Option<Expr>, Expr)], dest: usize) -> Result<()> {
         let array = fields.iter().filter(|(key, _)| key.is_none()).count();
         let hash = fields.len() - array;
@@ -1008,12 +1096,10 @@ impl Generator<'_> {
             let next = dest + 1 + pending;
             if let Some(key) = key {
                 if let Some((_, store, index)) = self.key_operand(key) {
-                    self.expr(value, next)?;
-                    self.emit(store, dest, index, next)?;
+                    self.store_field(store, dest, index, value, next)?;
                 } else {
                     self.expr(key, next)?;
-                    self.expr(value, next + 1)?;
-                    self.emit("SETTABLE", dest, next, next + 1)?;
+                    self.store_field("SETTABLE", dest, next, value, next + 1)?;
                 }
             } else if i + 1 == fields.len() && self.multiple(value, next, 0)? {
                 self.table_instruction("SETLIST", dest, 0, stored)?;
@@ -1052,6 +1138,11 @@ impl Generator<'_> {
 
     fn expr(&mut self, expr: &Expr, dest: usize) -> Result<()> {
         self.register(dest)?;
+        if matches!(expr, Expr::Unary(..) | Expr::Binary(..))
+            && let Some(n) = Self::folded_number(expr)
+        {
+            return self.load(dest, n);
+        }
         match expr {
             Expr::Nil => self.emit("LOADNIL", dest, 0, 0),
             Expr::Bool(b) => self.emit(if *b { "LOADTRUE" } else { "LOADFALSE" }, dest, 0, 0),
@@ -1273,6 +1364,54 @@ pub(crate) fn lower(
 mod tests {
     use super::*;
     use crate::compiler::compile;
+
+    #[test]
+    fn only_closed_fixed_frames_use_short_returns() -> Result<()> {
+        let source = b"local function f(a) return a end
+             local function g(a) return function() return a end end
+             local function h() local x <close> = nil; return 1 end
+             local function v(...) return 1 end";
+        let p = compile_chunk(source, b"=short-returns")?;
+        crate::validate::validate(&p)?;
+        for child in &p.protos {
+            let ops = child
+                .code
+                .iter()
+                .copied()
+                .map(Instruction)
+                .map(Instruction::name)
+                .collect::<Result<Vec<_>>>()?;
+            if child.line_defined == 1 {
+                assert!(ops.contains(&"RETURN1") && ops.contains(&"RETURN0"));
+            } else {
+                assert!(ops.contains(&"RETURN"));
+                assert!(!ops.contains(&"RETURN1") && !ops.contains(&"RETURN0"));
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn local_literal_assignments_need_no_temporary_move() -> Result<()> {
+        let p = compile_chunk(
+            b"local a
+a=1
+a=1
+a=1
+",
+            b"=hooks",
+        )?;
+        let code: Vec<_> = p.code.iter().copied().map(Instruction).collect();
+        assert_eq!(code.iter().filter(|i| i.name() == Ok("LOADI")).count(), 3);
+        assert!(!code.iter().any(|i| i.name() == Ok("MOVE")));
+        for (pc, op) in code.iter().enumerate() {
+            if op.name()? == "LOADI" {
+                assert_eq!((op.a(), op.sbx()), (0, 1));
+                assert_eq!(p.debug.line_deltas[pc], 1);
+            }
+        }
+        Ok(())
+    }
 
     #[test]
     fn bytecode_matches_text_execution() -> Result<()> {

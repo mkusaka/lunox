@@ -90,10 +90,26 @@ fn input_top(word: Instruction) -> Result<Option<usize>> {
     })
 }
 
+// Empty fixed result lists may start at the frame boundary. Neither
+// arithmetic overflow nor an out-of-frame empty range should be accepted.
+fn register_span(base: usize, len: usize, top: usize) -> bool {
+    base <= top && len <= top - base
+}
+
+// next is the PC after fetching the branch. Use unsigned magnitude for
+// backwards jumps, including the most negative representable offset.
+fn branch_target(next: usize, offset: i64, code_len: usize) -> Option<usize> {
+    let distance = usize::try_from(offset.unsigned_abs()).ok()?;
+    let pc = if offset < 0 {
+        next.checked_sub(distance)?
+    } else {
+        next.checked_add(distance)?
+    };
+    (pc < code_len).then_some(pc)
+}
+
 fn target(p: &Proto, next: usize, offset: i64) -> Result<()> {
-    let pc = next
-        .checked_add_signed(offset as isize)
-        .ok_or("invalid branch target")?;
+    let pc = branch_target(next, offset, p.code.len()).ok_or("invalid branch target")?;
     let dest = at(p, pc)?;
     if input_top(dest)?.is_some() {
         return Err("branch skips open result producer".into());
@@ -168,7 +184,7 @@ fn check_op(p: &Proto, pc: usize) -> Result<usize> {
     let next = pc + 1;
     let top = usize::from(p.max_stack);
     let span = |base: usize, len: usize| -> Result<()> {
-        if base + len > top {
+        if !register_span(base, len, top) {
             return Err(format!("{name}: register range exceeds frame"));
         }
         Ok(())
@@ -421,10 +437,30 @@ fn check_op(p: &Proto, pc: usize) -> Result<usize> {
     Ok(width)
 }
 
+#[cfg(kani)]
+#[path = "validate_proofs.rs"]
+mod verification;
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::chunk::Upvalue;
+
+    #[test]
+    fn register_and_jump_boundaries() {
+        assert!(register_span(255, 0, 255));
+        assert!(register_span(254, 1, 255));
+        assert!(!register_span(255, 1, 255));
+        assert!(!register_span(256, 0, 255));
+        assert!(!register_span(usize::MAX, 1, usize::MAX));
+        assert_eq!(branch_target(4, -4, 4), Some(0));
+        assert_eq!(branch_target(4, -5, 4), None);
+        assert_eq!(branch_target(1, 2, 4), Some(3));
+        assert_eq!(branch_target(1, 3, 4), None);
+        assert_eq!(branch_target(0, 0, 0), None);
+        assert_eq!(branch_target(usize::MAX, 1, usize::MAX), None);
+        assert_eq!(branch_target(0, i64::MIN, usize::MAX), None);
+    }
 
     fn op(name: &str, a: u8, b: u8, c: u8) -> Result<u32> {
         Ok(Instruction::abc(name, a, b, c, false)?.0)

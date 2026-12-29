@@ -39,6 +39,12 @@ On Linux, put `--limits=256,5000` first to run a separate worker with a
 256 MiB address-space limit and a five-second deadline. See the
 [worker contract](docs/embedding.md#enforce-process-limits-on-linux).
 
+The default Unix CLI uses the safe API of signal-hook for SIGINT.
+Use `ohm build --no-default-features` for a dependency-free runtime
+without signal handling. The first SIGINT raises an error at a VM
+checkpoint. Another SIGINT before that checkpoint uses the OS default.
+`--pattern-work=N` overrides the default matching work limit of 8,000,000.
+
 ## Checks
 
 Run the official Cargo commands in the CI workflow with stable Rust, Clippy,
@@ -67,8 +73,8 @@ in a VM-owned heap. Allocation-triggered collection and explicit GC steps do not
 provide a hard memory limit. An evaluation budget does not bound native callbacks, allocations
 or all parsing work. Use only trusted inputs.
 
-The library targets portable Lua. Native C modules and a C ABI are
-outside the current runtime. Debug information, coroutines, GC timing and
+The library targets portable Lua. An optional [native host](docs/virtual-files.md#trusted-host-capabilities)
+loads trusted C modules out of process. Lunox has no in-process C ABI. Debug information, coroutines, GC timing and
 platform-specific behavior may differ. The collector marks atomically and
 sweeps in batches. Kani checks selected Rust functions. Verus covers
 abstract models. Neither establishes correctness of the complete interpreter.

@@ -35,11 +35,14 @@ jobs:
           ./verus-x86-linux/verus --crate-type lib verification/border.rs
           ./verus-x86-linux/verus --crate-type lib verification/loops.rs
           ./verus-x86-linux/verus --crate-type lib verification/mark.rs
+          ./verus-x86-linux/verus --crate-type lib verification/frame.rs
+          ./verus-x86-linux/verus --crate-type lib verification/control.rs
+          ./verus-x86-linux/verus --crate-type lib verification/store.rs
       - if: matrix.suite == 'kani'
         run: |
           cargo install --locked kani-verifier
           cargo kani setup
-          cargo kani --lib
+          cargo kani --lib --no-default-features
       - if: matrix.suite == 'operators' || matrix.suite == 'opcodes'
         uses: taiki-e/install-action@72c3ce8c13229c05980c8b8d810f42bc12148908 # v2.91.12
         with:
@@ -83,6 +86,10 @@ jobs:
           python3 scripts/upstream.py --large
           cargo run --locked --example upstream_modules
           cargo run --locked --example upstream_files
+          cargo run --locked --example live_files
+          bash scripts/native-reference.sh
+          python3 scripts/native_cases.py --internal api memerr
+          python3 scripts/standalone.py --native-dir target/reference/native
       - if: ${{ !cancelled() && matrix.suite == 'upstream' }}
         run: python3 scripts/upstream.py
       - if: ${{ !cancelled() && matrix.suite == 'upstream' }}

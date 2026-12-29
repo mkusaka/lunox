@@ -1,9 +1,12 @@
 # Evidence and open obligations
 
-Seven Kani harnesses check the implementation. See src/opcode_proofs.rs
+Kani harnesses check the implementation. See src/opcode_proofs.rs
 for field extraction, typed dispatch and signed operands, src/ops_proofs.rs
 for shifts and small-domain division, and src/numeric_loop.rs for distance
-and decrement, and src/integer_body.rs for the six modular integer operations. CI runs cargo kani --lib. The five Verus models are
+and decrement, and src/integer_body.rs for the six modular integer operations. The validator harnesses in src/validate_proofs.rs compare frame intervals,
+signed branch destinations and biased JMP decoding with widened arithmetic.
+CI runs `cargo kani --lib --no-default-features` to omit the process-wide
+signal handler. The Verus models are
 independent of the crate and require a separate verifier invocation per
 file. Run `verus --crate-type lib verification/instruction.rs` for the
 instruction encoding model.
@@ -40,7 +43,10 @@ Run `verus --crate-type lib verification/mark.rs` for the abstract marking
 model. Rounds propagate strong edges from marked objects and ephemeron
 values only when both table and key are live. The proofs establish
 monotonicity, root preservation, containment in every closed superset of
-the roots and leastness at convergence. They assume convergence. Concrete
+the roots and leastness at convergence. For any finite enumeration covering a closed heap containing the roots,
+each changing round strictly decreases its unmarked position count.
+This proves convergence within the enumeration length even with duplicate
+positions. Concrete
 worklist refinement, resurrections and finalizer ordering remain open.
 
 
@@ -53,3 +59,20 @@ declines budgets, enabled hooks, pending GC work, globals, nonintegers
 and expressions that may call user code. tests/integer_body.rs compares
 it with budgeted execution. Kani checks the operations against widened
 integer arithmetic followed by conversion to signed 64-bit values.
+
+Run Verus separately on `verification/frame.rs` and `verification/control.rs`.
+They check arithmetic for register spans, captures, forward and backward
+branches, including the instruction pointer immediately after fetching.
+The validator applies the corresponding Rust predicates. This does not
+prove reachability or register initialization across the control-flow graph.
+
+The `verification/store.rs` model proves the last value at each table and
+integer-key pair and preservation of untouched addresses. Splitting a batch
+at a polling boundary preserves the result when execution resumes unchanged.
+The model assumes resolved addresses and values and no intermediate observers.
+It does not establish metatable guards or concrete storage correctness.
+
+In `src/integer_body.rs`, the batch harnesses check iteration conservation
+across the full unsigned residual range, a one-step store and a bounded
+nine-term sum. They do not establish the soundness of resolving every
+candidate AST or the effects of asynchronous process signals.

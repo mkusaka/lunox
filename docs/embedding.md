@@ -145,7 +145,9 @@ unrestricted CLI file access to embedded scripts by accident.
 
 The [virtual file guide](virtual-files.md) covers file capabilities,
 virtual environments, standard error routing and optional command
-callbacks. Native dynamic modules remain disabled.
+callbacks. For a trusted external Lua 5.5 host, install a reader and call
+`enable_native_host` before loading modules. See the
+[host contract](virtual-files.md#trusted-host-capabilities).
 
 ## Enforce process limits on Linux
 

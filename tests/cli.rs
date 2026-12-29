@@ -568,3 +568,121 @@ fn uncaught_object_diagnostics_do_not_affect_pcall() -> io::Result<()> {
     assert!(String::from_utf8_lossy(&out.stderr).contains("count=1"));
     Ok(())
 }
+
+#[test]
+fn host_options_require_explicit_permissions_and_stay_out_of_arg() -> io::Result<()> {
+    for flags in [
+        &["--allow-writes"][..],
+        &["--allow-files", "--temp-files", "--allow-writes"],
+        &["--allow-files", "--native-host=relative"],
+    ] {
+        let out = invoke(flags, b"")?;
+        assert!(!out.status.success());
+        assert!(out.stdout.is_empty());
+    }
+    let out = invoke(
+        &[
+            "--allow-files",
+            "-E",
+            "--allow-env",
+            "-e ",
+            "-",
+            "--allow-env",
+        ],
+        b"print(arg[-4],arg[-2],arg[-1],arg[1])",
+    )?;
+    assert!(out.status.success());
+    assert_eq!(out.stdout, b"nil\t-E\t-e \t--allow-env\n");
+    Ok(())
+}
+
+#[test]
+fn readline_request_warns_only_for_enabled_interactive_startup() -> io::Result<()> {
+    for (flags, expected) in [
+        (&["--allow-env", "-W", "-i"][..], true),
+        (&["--allow-env", "-W", "-i", "-E"], false),
+        (&["-W", "-i"], false),
+        (&["--allow-env", "-i"], false),
+        (&["--allow-env", "-W", "-e", "print(1)"], false),
+    ] {
+        let out = Command::new(env!("CARGO_BIN_EXE_lunox"))
+            .args(flags)
+            .env("LUA_READLINELIB", "missing")
+            .env_remove("LUA_INIT")
+            .env_remove("LUA_INIT_5_5")
+            .output()?;
+        assert!(out.status.success());
+        if expected {
+            assert_eq!(
+                out.stderr,
+                b"Lua warning: unable to load readline library 'missing'\n"
+            );
+        } else {
+            assert!(out.stderr.is_empty());
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn command_option_diagnostics_and_release_banner() -> io::Result<()> {
+    for flag in ["-h", "-Ex", "-vv", "-iv", "---"] {
+        let output = invoke(&[flag], b"")?;
+        assert!(!output.status.success());
+        assert!(
+            String::from_utf8_lossy(&output.stderr)
+                .contains(&format!("unrecognized option '{flag}'"))
+        );
+    }
+    assert!(invoke(&["--help"], b"")?.status.success());
+    let output = invoke(&["-v", "-eprint(1)"], b"")?;
+    assert!(output.stdout.ends_with(b"Lua 5.5.1) | Lua by PUC-Rio\n1\n"));
+    let output = invoke(&["-"], b"\xef\xbb")?;
+    assert!(String::from_utf8_lossy(&output.stderr).contains("unexpected symbol"));
+    Ok(())
+}
+
+#[test]
+fn error_rendering_can_inspect_the_throwing_line() -> io::Result<()> {
+    let output = invoke(
+        &["-"],
+        br#"local err = setmetatable({}, {__tostring = function()
+        return tostring(debug.getinfo(4).currentline)
+    end})
+    error(err)
+"#,
+    )?;
+    assert!(!output.status.success());
+    assert_eq!(output.stderr, b"lunox: 4\n");
+    Ok(())
+}
+
+#[test]
+fn pattern_work_is_per_invocation_and_requires_a_positive_limit() -> io::Result<()> {
+    let code = r#"
+        local function attempt(f,...)
+            local ok = pcall(f,...)
+            return ok
+        end
+        for _=1,2 do
+            print(attempt(string.find,"abcd","a+"), attempt(string.match,"abcd","a+"),
+                  attempt(string.gsub,"abcd","a+","X"),
+                  attempt(string.gsub,"abcd","a+",function() return "X" end),
+                  attempt(string.gmatch("abcd","a+")))
+        end
+    "#;
+    for (work, expected) in [
+        ("1", "false\tfalse\tfalse\tfalse\tfalse\n"),
+        ("1000", "true\ttrue\ttrue\ttrue\ttrue\n"),
+    ] {
+        let output = invoke(&[&format!("--pattern-work={work}"), "-e", code], b"")?;
+        assert!(output.status.success());
+        assert_eq!(output.stdout, expected.repeat(2).as_bytes());
+    }
+    for work in ["0", "-1", "nan"] {
+        let output = invoke(&[&format!("--pattern-work={work}"), "-e", "print(1)"], b"")?;
+        assert!(!output.status.success());
+        assert!(output.stdout.is_empty());
+    }
+    Ok(())
+}

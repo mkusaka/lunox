@@ -40,7 +40,7 @@ values, tables, metamethods and library functions. Test each path separately.
 | M3-02 | The validator checks register ranges, open result lists, paired instructions, loop back edges and variadic frame layouts. It does not track register initialization across all paths. | Check instruction boundaries, register ranges, control flow and nested function metadata before execution. |
 | M4-01 | Marking remains atomic. Minor cycles conservatively rescan tenured objects. Exported objects stay pinned until the host clears all exports or destroys the VM. Memory counts are approximate. | Run upstream GC tests with collection during calls and verify reachability across suspended frames. |
 | M4-02 | Coroutines use resumable register frames. Non-yieldable host boundaries reject suspension. Hook counts can differ with the generated instruction sequence. See `scripts/hooks.py` for comparable traces. | Compare yield, resume, protected-call errors and traceback behavior across both execution paths. |
-| M5-01 | `scripts/cli_cases.py` exercises standalone options, startup variables, errors and interactive behavior. Diagnostic wording, locales and signals remain platform dependent. Native C module loading and a drop-in C ABI are outside the safe Rust core. | Inventory base, package, I/O, OS, debug and coroutine APIs. Test script arguments, diagnostics and CLI exit codes. Track C-specific cases separately. |
+| M5-01 | `scripts/cli_cases.py` exercises standalone options, startup variables, errors and interactive behavior. Diagnostic wording, locales and signals remain platform dependent. An optional subprocess hosts native modules. There is no drop-in C ABI. | Inventory base, package, I/O, OS, debug and coroutine APIs. Test script arguments, diagnostics and CLI exit codes. Track C-specific cases separately. |
 | M6-01 | The curated differential corpus and binary round trips cover selected cases. No complete upstream pass is claimed. | Record results for every basic, complete and internal upstream test. Identify required C helpers, Rust equivalents and justified exclusions. |
 
 ## Reproduction and triage
@@ -160,8 +160,8 @@ It cannot certify a complete upstream pass on standard builds.
 | Scope | Remaining prerequisite |
 | --- | --- |
 | `api.lua`, `code.lua`, `memerr.lua` | Upstream's internal `T` test module. These files return early without it. Additional `T`-guarded assertions in other files are also skipped. |
-| `attrib.lua` platform branch | Writable nested module paths such as `libs/P1` and native test libraries including `lib2-v2`. The standard reference build omits those libraries. Lunox's temporary workspace uses flat filenames and has no native loader. |
-| `main.lua` and parts of `files.lua` | Shell, subprocess and signal tests. The runner disables `os.execute` and `io.popen` in both engines. Portable file tests still run. |
+| `attrib.lua` platform branch | Writable nested module paths such as `libs/P1` and native test libraries including `lib2-v2`. The standard reference build omits those libraries. The opt-in native build supplies these libraries and enables nested virtual paths. |
+| `main.lua` and parts of `files.lua` | Shell, subprocess and signal tests. The default runner disables these operations. The Unix host checks below exercise child processes and real signals. |
 | Locale-specific assertions | Host locale data such as Brazilian Portuguese. The runner starts in the C locale. |
 
 The driver uses `tracegc.lua` and `bwcoercion.lua` as helpers.
@@ -194,3 +194,34 @@ a shell, delivers an OS signal or executes the C-only nonblocking probe.
 
 These checks exercise corresponding Rust behavior. They do not execute
 the C test module or imply binary compatibility with the Lua C API.
+
+## Native Linux tests
+
+Only run these commands on a trusted checkout in a disposable environment.
+The first script fetches checksum-pinned sources for Lua 5.5.1 test libraries.
+The Unix driver launches local child processes, writes temporary files and
+sends signals to its own children. Its Python launcher uses an absolute
+host binary and a private directory. The pattern work limit is raised for
+the long-running interrupt test. The executable defaults are unchanged.
+
+```sh
+bash scripts/native-reference.sh
+ohm build --release --locked --bins --example live_files --example inspect_code
+python3 scripts/native_cases.py --internal api memerr
+python3 scripts/standalone.py --native-dir target/reference/native
+python3 scripts/full_suite.py --complete --native-dir target/reference/native
+```
+
+The native tests cover symbol lookup across shared objects, module name
+suffixes, C function arguments, binary strings and loader error recovery.
+The C debug host uses the release line interval for compatibility with
+externally produced bytecode. The C host runs its own internal tests and
+runs `api.lua` and `memerr.lua` compiled by Lunox. These are compiler
+interoperability checks, **not** a Rust implementation of the entire C
+test API. The complete audit still fails when either engine lacks a
+required capability. For `code.lua`, `inspect_code` examines actual Lunox
+prototypes and fails on a different instruction sequence or constant pool.
+
+The nonblocking file example checks actual OS pipe capacity and partial
+writes. Only fixed test child modes are available. No arbitrary Lua
+command string is passed to a shell by the Rust example.

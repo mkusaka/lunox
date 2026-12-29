@@ -27,16 +27,22 @@ pub(crate) const MAX_SIZE: usize = 64 * 1024 * 1024;
 
 #[derive(Default)]
 struct TempFiles {
+    tree: bool,
     data: HashMap<Vec<u8>, Vec<u8>>,
     size: usize,
 }
 
 impl TempFiles {
-    fn check(name: &[u8]) -> Result<(), String> {
+    fn check(&self, name: &[u8]) -> Result<(), String> {
         if name.is_empty()
             || name.len() > 255
             || matches!(name, b"." | b"..")
-            || name.iter().any(|b| matches!(b, b'/' | b'\\' | b':' | 0))
+            || (self.tree
+                && name
+                    .split(|b| *b == b'/')
+                    .any(|c| matches!(c, b"" | b"." | b"..")))
+            || (!self.tree && name.contains(&b'/'))
+            || name.iter().any(|b| matches!(b, b'\\' | b':' | 0))
         {
             return Err("expected a single virtual filename".into());
         }
@@ -52,7 +58,7 @@ impl TempFiles {
                 self.change(FileChange::Write { name, data: &[] }, limit)?;
             }
             FileChange::Write { name, data } => {
-                Self::check(name)?;
+                self.check(name)?;
                 let old = self.data.get(name);
                 let kept = self.size - old.map_or(0, Vec::len);
                 if (kept + data.len() > limit.min(MAX_SIZE) && kept + data.len() > self.size)
@@ -67,7 +73,7 @@ impl TempFiles {
                 self.size -= self.data.remove(name).ok_or("no such file")?.len();
             }
             FileChange::Rename { from, to } => {
-                Self::check(to)?;
+                self.check(to)?;
                 let data = self.data.remove(from).ok_or("no such file")?;
                 if let Some(old) = self.data.insert(to.to_vec(), data) {
                     self.size -= old.len();
@@ -84,6 +90,7 @@ impl Lua {
     /// The virtual standard input is empty and no commands are available.
     pub fn enable_temp_files(&mut self) {
         self.install_workspace(
+            false,
             |name| {
                 if name.is_none() {
                     Ok(Vec::new())
@@ -97,10 +104,14 @@ impl Lua {
 
     pub(crate) fn install_workspace(
         &mut self,
+        tree: bool,
         fallback: impl Fn(Option<&[u8]>) -> Result<Vec<u8>, String> + 'static,
         reserved: impl Fn(&[u8]) -> bool + 'static,
     ) {
-        let data = Rc::new(RefCell::new(TempFiles::default()));
+        let data = Rc::new(RefCell::new(TempFiles {
+            tree,
+            ..TempFiles::default()
+        }));
         let files = data.clone();
         self.set_file_loader(move |name| {
             if let Some(path) = name {
@@ -109,6 +120,17 @@ impl Lua {
                 }
                 // Lua's default package.path uses "./?.lua".
                 let key = path.strip_prefix(b"./").unwrap_or(path);
+                let normalized;
+                let key = if tree && key.windows(3).any(|w| w == b"/./") {
+                    normalized = key
+                        .split(|c| *c == b'/')
+                        .filter(|x| *x != b".")
+                        .collect::<Vec<_>>()
+                        .join(&b'/');
+                    normalized.as_slice()
+                } else {
+                    key
+                };
                 if let Some(bytes) = files.borrow().data.get(key) {
                     return Ok(bytes.clone());
                 }

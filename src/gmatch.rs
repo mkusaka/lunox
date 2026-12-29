@@ -24,7 +24,7 @@ impl Lua {
                 usize::try_from(crate::stdlib::integer(&value)?.max(0)).unwrap_or(usize::MAX)
             }
         };
-        crate::pattern::gsub_shared_with(source, &pattern, limit, |captures| {
+        crate::pattern::gsub_shared_with(source, &pattern, limit, self.pattern_work, |captures| {
             self.tick()?;
             if matches!(replacement, Value::Table(_)) {
                 let key = captures.into_iter().next().ok_or("missing match")?;
@@ -62,7 +62,7 @@ impl Lua {
                 super::Slot::new(Value::Bytes(pattern.clone()).into()),
             ],
         );
-        let iterator = crate::pattern::gmatch(source, pattern, start);
+        let iterator = crate::pattern::gmatch(source, pattern, start, self.pattern_work);
         self.callbacks.insert(id, Box::new(iterator));
         Ok(vec![Value::Function(id)])
     }

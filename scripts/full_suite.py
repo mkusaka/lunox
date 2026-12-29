@@ -1,8 +1,9 @@
 """Compare Lua 5.5.1 and Lunox on the unreduced portable all.lua suite.
 
 --complete probes remaining safe non-portable branches in fresh VMs and
-fails if any tests still require unavailable capabilities. It never launches
-a shell or runs heavy.lua, the separate allocation-until-failure program.
+fails if any tests still require unavailable capabilities. The default probes never launch
+a shell. --native-dir explicitly enables trusted Unix integration tests,
+including real child processes and signals. Neither mode runs heavy.lua.
 --nonportable includes a labelled files.lua probe on a temporary copy
 with the command block disabled. The portable all.lua run uses pristine files.
 --individual runs isolated diagnostics, not a substitute for all.lua.
@@ -115,8 +116,14 @@ def script(name, portable):
     return ["-e", setup + "print('final OK !!!')"]
 
 
-def run(binary, reference, name, portable, timeout):
+def run(binary, reference, name, portable, timeout, native=None):
+    if native and reference and name in INTERNAL:
+        binary = native / "testlua"
+    if native and name == "attrib" and reference:
+        binary = native / "lua"
     args = ["-E"] if reference else ["--allow-files", "--temp-files"]
+    if native and name == "attrib" and not reference:
+        args += [f"--native-host={native / 'lua'}"]
     args += script(name, portable)
     with tempfile.TemporaryDirectory() as temp:
         work = Path(temp)
@@ -125,7 +132,9 @@ def run(binary, reference, name, portable, timeout):
         if name == "files-platform":
             path = work / "files.lua"
             path.write_bytes(files_platform(path.read_bytes()))
-        (work / "libs/P1").mkdir(parents=True)
+        if native and name == "attrib":
+            shutil.copytree(native / "libs", work / "libs")
+        (work / "libs/P1").mkdir(parents=True, exist_ok=True)
         env = {k: v for k, v in os.environ.items() if not k.startswith("LUA_")}
         env.update(LC_ALL="C", TZ="UTC")
         try:
@@ -156,7 +165,10 @@ def coverage(result):
 def compare(opts, name, portable):
     results = []
     for engine, binary in [("Lua", opts.lua), ("Lunox", opts.lunox)]:
-        result = run(binary, engine == "Lua", name, portable, opts.timeout)
+        if opts.native_dir and name == "code" and engine == "Lunox":
+            result = example(opts, "inspect_code", ["code.lua"], b"OK")
+        else:
+            result = run(binary, engine == "Lua", name, portable, opts.timeout, opts.native_dir)
         label = "files.lua (isolated platform checks, command block excluded)" if name == "files-platform" else f"{name}.lua"
         print(f"{label} {engine} {result.status}", flush=True)
         results.append(result)
@@ -171,6 +183,36 @@ def compare(opts, name, portable):
             for text in skips:
                 print(engine, " ".join(text.decode(errors="replace").split()))
     return all(r.passed for r in results)
+
+
+def example(opts, name, inputs, marker):
+    binary = opts.lunox.parent / "examples" / name
+    if not binary.is_file():
+        return Result(f"unavailable (build example {name})", b"")
+    try:
+        job = subprocess.run([binary, *(SUITE / p for p in inputs)],
+                             cwd=SUITE.parents[1], timeout=opts.timeout,
+                             stdin=subprocess.DEVNULL, capture_output=True)
+    except subprocess.TimeoutExpired:
+        return Result("timeout", b"")
+    if job.returncode or marker not in job.stdout.splitlines():
+        return Result(f"failed ({name}, exit {job.returncode})", job.stdout)
+    return Result("pass", job.stdout)
+
+
+def host_cases(opts):
+    if opts.native_dir is None:
+        return blocked_cases()
+    from standalone import run as standalone
+    try:
+        status = standalone(opts.lunox, min(180, opts.timeout), opts.native_dir)
+    except subprocess.TimeoutExpired:
+        status = "timeout"
+    return {
+        "main.lua standalone shell and signals": Result(status, b""),
+        "files.lua popen, execute and T.nonblock":
+            example(opts, "live_files", [], b"live files.lua passed"),
+    }
 
 
 def blocked_cases():
@@ -191,11 +233,19 @@ def main():
     parser.add_argument("--lua", type=Path, default=LUA)
     parser.add_argument("--lunox", type=Path, default=RELEASE / "lunox")
     parser.add_argument("--timeout", type=int, default=1800, help="seconds per process")
+    parser.add_argument("--native-dir", type=Path,
+                        help="opt in to native libraries, shell and signal fixtures")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--complete", action="store_true")
     mode.add_argument("--individual", nargs="+", choices=sorted(set(ORDER)-{"main"}))
     mode.add_argument("--nonportable", action="store_true", help="only safe platform-specific probes")
     opts = parser.parse_args()
+    if opts.native_dir:
+        opts.native_dir = opts.native_dir.resolve()
+        if not opts.complete and not opts.nonportable:
+            parser.error("--native-dir requires --complete or --nonportable")
+        if not all((opts.native_dir / p).is_file() for p in ("lua", "testlua", "libs/lib2-v2.so")):
+            parser.error("run bash scripts/native-reference.sh first")
     opts.lua = opts.lua.resolve()
     opts.lunox = opts.lunox.resolve()
     if not all(p.is_file() for p in (opts.lua, opts.lunox, SUITE / "all.lua")):
@@ -217,7 +267,7 @@ def main():
         print("Internal T member references by file (static inventory, not runtime coverage)")
         for name, members in internal_references():
             print(f"{name}.lua  {members}")
-        for name, result in blocked_cases().items():
+        for name, result in host_cases(opts).items():
             print(name, result.status)
             runs.append(result.passed)
     print(f"Joint successes {sum(runs)}/{len(runs)} requested checks")

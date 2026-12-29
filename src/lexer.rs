@@ -82,7 +82,7 @@ impl Scanner<'_> {
         let len = self.token.len() - self.rest.len();
         let text = &self.token[..len];
         let near = match message {
-            "unexpected character" if text.len() == 1 && !text[0].is_ascii_graphic() => {
+            "unexpected symbol" if text.len() == 1 && !text[0].is_ascii_graphic() => {
                 format!("'<\\{}>'", text[0])
             }
             "unfinished long string" | "unfinished long comment" | "unfinished escape" => {
@@ -187,7 +187,7 @@ impl Scanner<'_> {
             }
         }
         self.pop();
-        Err("unexpected character")
+        Err("unexpected symbol")
     }
 
     fn long_string(&mut self, comment: bool) -> Result<Option<Vec<u8>>, &'static str> {

@@ -41,7 +41,62 @@ impl CommandStatus {
 
 type Commands = Box<dyn Fn(CommandRequest<'_>) -> Result<(CommandStatus, Vec<u8>)>>;
 
+/// A host-owned unbuffered output pipe. Lua writes reach the host immediately.
+/// Explicit and lexical close flush and consume the pipe. GC, VM teardown and
+/// handler replacement only drop it. Implement Drop to release resources on
+/// those paths, without starting new work or waiting indefinitely.
+pub trait WritePipe: std::io::Write {
+    fn set_nonblocking(&mut self) -> std::io::Result<()> {
+        Err(std::io::ErrorKind::Unsupported.into())
+    }
+
+    fn close(self: Box<Self>) -> std::io::Result<CommandStatus>;
+}
+
+type OpenPipe = Box<dyn Fn(&[u8]) -> Result<Box<dyn WritePipe>>>;
+
+fn pipe_error(error: std::io::Error) -> Values {
+    failure(
+        &error.to_string(),
+        i64::from(error.raw_os_error().unwrap_or(5)),
+    )
+}
+
+fn write_live(pipe: &mut dyn WritePipe, id: usize, args: &[Value]) -> Result<Values> {
+    use std::io::{Error, ErrorKind};
+    let mut count = 0i64;
+    for arg in args {
+        let number;
+        let mut part = match arg {
+            Value::Bytes(bytes) => bytes.as_slice(),
+            Value::Int(_) | Value::Float(_) => {
+                number = render(arg);
+                number.as_slice()
+            }
+            _ => return Err("string expected".into()),
+        };
+        while !part.is_empty() {
+            let error = match pipe.write(part) {
+                Ok(0) => Error::from(ErrorKind::WriteZero),
+                Ok(n) if n <= part.len() => {
+                    count = count.saturating_add(n as i64);
+                    part = &part[n..];
+                    continue;
+                }
+                Ok(_) => Error::from(ErrorKind::InvalidData),
+                Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                Err(e) => e,
+            };
+            let mut values = pipe_error(error);
+            values.push(Value::Int(count));
+            return Ok(values);
+        }
+    }
+    Ok(vec![Value::Userdata(id)])
+}
+
 enum Pipe {
+    Live(Box<dyn WritePipe>),
     Read(CommandStatus),
     Write(Vec<u8>),
 }
@@ -94,6 +149,7 @@ pub(super) struct Readers {
     pub(super) output: Option<usize>,
     writer: Option<Writer>,
     commands: Option<Commands>,
+    open_pipe: Option<OpenPipe>,
     virtual_sinks: bool,
     environment: HashMap<Vec<u8>, Vec<u8>>,
     sequence: u64,
@@ -429,8 +485,44 @@ impl Lua {
                 *handle.borrow_mut() = None;
             }
         }
+        self.readers.open_pipe = None;
         self.readers.commands = Some(Box::new(handler));
         self.install_os_entry("execute", "reader.execute");
+        self.install_popen();
+    }
+
+    /// Opt in to immediate writes for io.popen(command, "w"). Install after
+    /// set_command_handler, which resets this permission. The opener must
+    /// validate untrusted command bytes and enforce any traffic limits.
+    /// An opener error never falls back to buffered command delivery.
+    pub fn set_write_pipe_handler(
+        &mut self,
+        open: impl Fn(&[u8]) -> Result<Box<dyn WritePipe>> + 'static,
+    ) {
+        for handle in self.readers.handles.values() {
+            let mut state = handle.borrow_mut();
+            if matches!(
+                state.as_ref().and_then(|c| c.pipe.as_ref()),
+                Some(Pipe::Live(_) | Pipe::Write(_))
+            ) {
+                *state = None;
+            }
+        }
+        self.readers.open_pipe = Some(Box::new(open));
+        self.install_popen();
+    }
+
+    /// Explicitly expose a named Lua callback for switching an open host
+    /// write pipe to nonblocking mode. Other file handles are rejected.
+    pub fn install_pipe_nonblocking(&mut self, name: &str) {
+        self.set(
+            0,
+            Key::bytes(name.as_bytes().to_vec()),
+            Value::Native("reader.nonblock"),
+        );
+    }
+
+    fn install_popen(&mut self) {
         if let Value::Table(io) = self.get(0, bytes("io")) {
             self.set(
                 io,
@@ -446,11 +538,7 @@ impl Lua {
     }
 
     fn command(&mut self, name: &str, args: &[Value]) -> Result<Values> {
-        let handler = self
-            .readers
-            .commands
-            .as_ref()
-            .ok_or("command access disabled")?;
+        let handler = self.readers.commands.as_ref();
         if name == "reader.execute" && matches!(args.first(), None | Some(Value::Nil)) {
             return Ok(vec![Value::Bool(true)]);
         }
@@ -459,6 +547,7 @@ impl Lua {
             return Err("command contains a zero byte".into());
         }
         if name == "reader.execute" {
+            let handler = handler.ok_or("command access disabled")?;
             let (status, output) = match handler(CommandRequest::Execute(&command)) {
                 Ok(result) => result,
                 Err(message) => return Ok(failure(&message, 13)),
@@ -473,18 +562,26 @@ impl Lua {
             _ => return Err("invalid mode".into()),
         };
         let (pipe, data) = if read {
+            let handler = handler.ok_or("command access disabled")?;
             match handler(CommandRequest::Read(&command)) {
                 Ok((status, data)) if data.len() <= MAX_SIZE => (Pipe::Read(status), data),
                 Ok(_) => return Ok(failure("command output too large", 27)),
                 Err(message) => return Ok(failure(&message, 13)),
             }
+        } else if let Some(open) = &self.readers.open_pipe {
+            self.readers.usage.check_open(0)?;
+            match open(&command) {
+                Ok(pipe) => (Pipe::Live(pipe), Vec::new()),
+                Err(message) => return Ok(failure(&message, 13)),
+            }
         } else {
+            handler.ok_or("command access disabled")?;
             (Pipe::Write(command), Vec::new())
         };
         let (file, handle) = self.add_reader(data)?;
         let mut state = handle.borrow_mut();
         let cursor = state.as_mut().ok_or("closed file")?;
-        cursor.writable = matches!(pipe, Pipe::Write(_));
+        cursor.writable = !read;
         cursor.readable = !cursor.writable;
         cursor.pipe = Some(pipe);
         Ok(vec![file])
@@ -1015,12 +1112,20 @@ impl Lua {
                 return Ok(failure("illegal seek", 29));
             }
             if matches!(name, "reader.close" | "reader.finish") {
-                let cursor = file.take().ok_or("file is already closed")?;
+                let mut cursor = file.take().ok_or("file is already closed")?;
                 // A GC cycle must never initiate a host command.
                 if name == "reader.finish" && self.finalizing() {
                     return Ok(Vec::new());
                 }
-                let result = match &cursor.pipe {
+                let result = match cursor.pipe.take() {
+                    Some(Pipe::Live(mut pipe)) => {
+                        let flush = pipe.flush();
+                        let closed = pipe.close();
+                        Ok(match flush.and(closed) {
+                            Ok(status) => status.values(),
+                            Err(error) => pipe_error(error),
+                        })
+                    }
                     Some(Pipe::Read(status)) => Ok(status.values()),
                     Some(Pipe::Write(command)) => {
                         let handler = self
@@ -1030,7 +1135,7 @@ impl Lua {
                             .ok_or("command access disabled")?;
                         Ok(
                             match handler(CommandRequest::Write {
-                                command,
+                                command: &command,
                                 input: &cursor.data,
                             }) {
                                 Ok((status, _)) => status.values(),
@@ -1046,6 +1151,28 @@ impl Lua {
                     result
                 };
             }
+        }
+        if let Some(Pipe::Live(pipe)) = file.as_mut().and_then(|cursor| cursor.pipe.as_mut()) {
+            match name {
+                "reader.nonblock" => {
+                    pipe.set_nonblocking().map_err(|e| e.to_string())?;
+                    return Ok(Vec::new());
+                }
+                "reader.write" => return write_live(pipe.as_mut(), *id, args),
+                "reader.flush" => {
+                    return Ok(match pipe.flush() {
+                        Ok(()) => vec![Value::Bool(true)],
+                        Err(error) => pipe_error(error),
+                    });
+                }
+                "reader.setvbuf" if buffer_mode(args)?.0 != 0 => {
+                    return Ok(failure("live pipes are unbuffered", 22));
+                }
+                _ => {}
+            }
+        }
+        if name == "reader.nonblock" {
+            return Err("live write pipe expected".into());
         }
         if name == "reader.finish" {
             if let Some(mut cursor) = file.take() {

@@ -397,7 +397,7 @@ fn offset(s: &[u8], args: &[Value]) -> Result<Vec<Value>, String> {
     Ok(vec![Int(pos as i64 + 1), Int(end as i64 + 1)])
 }
 
-fn string(name: &str, args: &[Value]) -> Result<Vec<Value>, String> {
+pub(crate) fn string(name: &str, args: &[Value], work: usize) -> Result<Vec<Value>, String> {
     if name == "string.char" || name == "utf8.char" {
         let mut bytes = Vec::new();
         for v in args {
@@ -430,7 +430,7 @@ fn string(name: &str, args: &[Value]) -> Result<Vec<Value>, String> {
                     }
                     _ => return Err("string or number replacement expected".into()),
                 };
-                return crate::pattern::gsub_shared(s.clone(), pattern, replacement, count);
+                return crate::pattern::gsub_shared(s.clone(), pattern, replacement, count, work);
             }
             let start = relative(opt_int(args.get(2), 1)?, len).max(1) - 1;
             let plain = !matches!(args.get(3), None | Some(Nil | Bool(false)));
@@ -440,6 +440,7 @@ fn string(name: &str, args: &[Value]) -> Result<Vec<Value>, String> {
                 start as usize,
                 name == "string.find",
                 plain,
+                work,
             );
         }
         "string.pack" => pack::pack(s, &args[1..])?,
@@ -551,7 +552,7 @@ pub fn call(name: &str, args: Vec<Value>) -> Result<Vec<Value>, String> {
         return math(name, &args);
     }
     if name != "type" && name != "tonumber" {
-        return string(name, &args);
+        return string(name, &args, crate::pattern::MAX_WORK);
     }
     let x = args.first().ok_or("value expected")?;
     let result = if name == "type" {

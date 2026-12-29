@@ -76,6 +76,17 @@ impl Lua {
 }
 
 impl Lua {
+    /// Report an explicit readline request through the current warning sink.
+    /// The portable REPL has no dynamic line editing dependency.
+    pub fn warn_readline_unavailable(&mut self, name: &[u8]) -> Result<()> {
+        self.warn(&[
+            bytes("unable to load readline library '"),
+            Value::bytes(name.to_vec()),
+            bytes("'"),
+        ])
+        .map(|_| ())
+    }
+
     /// Apply supplied search paths. The first double separator expands
     /// to the existing default. This does not install a file loader.
     pub fn configure_search_paths(&mut self, path: Option<&[u8]>, cpath: Option<&[u8]>) {
@@ -105,6 +116,18 @@ impl Lua {
 }
 
 impl Lua {
+    /// Set the per-operation work budget for string patterns. Iterators
+    /// capture the setting at creation and reset it on every invocation.
+    pub fn set_pattern_work(&mut self, work: usize) {
+        self.pattern_work = work;
+    }
+
+    /// Flush buffered standard output after every completed Lua `print`.
+    /// The default embedding retains output until `take_output`.
+    pub fn set_print_sink(&mut self, sink: impl std::io::Write + 'static) {
+        self.print_sink = Some(Box::new(sink));
+    }
+
     /// Enable standalone error messages. Uncaught non-string guest errors
     /// can run a __tostring metamethod. Protected calls keep the original value.
     pub fn enable_command_diagnostics(&mut self) {
@@ -121,18 +144,21 @@ impl Lua {
         if matches!(value, Value::Bytes(_) | Value::Int(_) | Value::Float(_)) {
             return original;
         }
-        let kind = crate::stdlib::type_name(&value);
-        if let Some(method) = self.metamethod(&value, "__tostring") {
-            match self.call(method, vec![value]) {
-                Ok(values) => {
-                    if let Some(Value::Bytes(message)) = values.first() {
-                        return String::from_utf8_lossy(message).into_owned();
-                    }
-                }
-                Err(e) => return e,
-            }
+        match self.command_message(value) {
+            Ok(Value::Bytes(message)) => String::from_utf8_lossy(&message).into_owned(),
+            Ok(_) => original,
+            Err(err) => err,
         }
-        format!("(error object is a {kind} value)")
+    }
+
+    pub(super) fn command_message(&mut self, value: Value) -> Result<Value> {
+        let kind = crate::stdlib::type_name(&value);
+        if let Some(method) = self.metamethod(&value, "__tostring")
+            && let Some(text @ Value::Bytes(_)) = self.call(method, vec![value])?.first()
+        {
+            return Ok(text.clone());
+        }
+        Ok(bytes(&format!("(error object is a {kind} value)")))
     }
 }
 

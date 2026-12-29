@@ -5,15 +5,22 @@ use std::ffi::OsString;
 use std::io::{self, BufRead, IsTerminal, Read, Write};
 use std::process::ExitCode;
 
-const VERSION: &str = concat!("Lunox ", env!("CARGO_PKG_VERSION"), " (Lua 5.5)");
+const VERSION: &str = concat!(
+    "Lunox ",
+    env!("CARGO_PKG_VERSION"),
+    " (Lua 5.5.1) | Lua by PUC-Rio"
+);
 const USAGE: &str = "Usage: lunox [options] [script [args...]]
   --limits=MiB,ms  Linux process memory and wall time limits (first option)
+  --pattern-work=N  per-operation Lua pattern work limit (default 8000000)
   --allow-env  read Lua startup commands and paths from the environment
   -E        ignore environment configuration (default)
   -W        enable warnings
   -l [name=]module  require a module and set a global
   -e code   execute a chunk before the script
   --allow-files  permit unrestricted file reads for trusted scripts
+  --allow-writes permit trusted writes in the working directory (requires --allow-files)
+  --native-host=PATH  run native modules via an absolute Lua host path (requires --allow-files)
   --temp-files   write only to a temporary in-memory filesystem
                  combine with --allow-files to read host files too
   -i        enter interactive mode after executing the script
@@ -163,6 +170,10 @@ fn run() -> Result<ExitCode, String> {
     let mut ignore_env = false;
     let mut files = false;
     let mut temp_files = false;
+    let mut writes = false;
+    let mut native_host = None;
+    let mut pattern_work = None;
+    let mut host_flags = Vec::new();
     while let Some(option) = args.get(index) {
         match option.as_slice() {
             b"--" => {
@@ -171,23 +182,52 @@ fn run() -> Result<ExitCode, String> {
                 break;
             }
             b"-" => break,
-            b"--allow-files" => files = true,
-            b"--temp-files" => temp_files = true,
+            b"--allow-files" | b"--temp-files" | b"--allow-env" | b"--allow-writes" => {
+                host_flags.push(index);
+                match option.as_slice() {
+                    b"--allow-files" => files = true,
+                    b"--temp-files" => temp_files = true,
+                    b"--allow-env" => allow_env = true,
+                    _ => writes = true,
+                }
+            }
+            flag if flag.starts_with(b"--pattern-work=") => {
+                let work = std::str::from_utf8(&flag[b"--pattern-work=".len()..])
+                    .ok()
+                    .and_then(|n| n.parse::<usize>().ok())
+                    .filter(|n| *n > 0)
+                    .ok_or("--pattern-work needs a positive integer")?;
+                if pattern_work.replace(work).is_some() {
+                    return Err("duplicate --pattern-work".into());
+                }
+                host_flags.push(index);
+            }
+            flag if flag.starts_with(b"--native-host=") => {
+                let path = argv[index]
+                    .to_str()
+                    .and_then(|s| s.strip_prefix("--native-host="))
+                    .map(std::path::Path::new)
+                    .filter(|p| p.is_absolute())
+                    .ok_or("--native-host needs an absolute path")?;
+                if native_host.replace(path).is_some() {
+                    return Err("duplicate --native-host".into());
+                }
+                host_flags.push(index);
+            }
             b"-i" => interactive = true,
             b"-v" => version = true,
-            b"-h" | b"--help" => {
+            b"--help" => {
                 println!("{USAGE}");
                 return Ok(ExitCode::SUCCESS);
             }
             b"-E" => ignore_env = true,
-            b"--allow-env" => allow_env = true,
             b"-W" => commands.push(Command::Warnings),
             b"-l" => {
                 index += 1;
                 let module = args
                     .get(index)
                     .filter(|arg| !arg.starts_with(b"-"))
-                    .ok_or("missing argument for -l")?;
+                    .ok_or("missing argument for -l ('-l' needs argument)")?;
                 commands.push(Command::Module(module));
             }
             [b'-', b'l', module @ ..] => commands.push(Command::Module(module)),
@@ -196,14 +236,30 @@ fn run() -> Result<ExitCode, String> {
                 let code = args
                     .get(index)
                     .filter(|arg| !arg.starts_with(b"-"))
-                    .ok_or("missing argument for -e")?;
+                    .ok_or("missing argument for -e ('-e' needs argument)")?;
                 commands.push(Command::Eval(code));
             }
             [b'-', b'e', code @ ..] => commands.push(Command::Eval(code)),
-            [b'-', ..] => return Err(format!("unrecognized option\n{USAGE}")),
+            [b'-', ..] => {
+                let label = if option
+                    .iter()
+                    .all(|b| b.is_ascii_alphanumeric() || *b == b'-')
+                {
+                    format!(" '{}'", String::from_utf8_lossy(option))
+                } else {
+                    String::new()
+                };
+                return Err(format!("unrecognized option{label}\n{USAGE}"));
+            }
             _ => break,
         }
         index += 1;
+    }
+    if writes && (!files || temp_files) {
+        return Err("--allow-writes requires --allow-files without --temp-files".into());
+    }
+    if native_host.is_some() && !files {
+        return Err("--native-host requires --allow-files".into());
     }
     let has_eval = commands.iter().any(|cmd| matches!(cmd, Command::Eval(_)));
     if index == args.len() && !has_eval && !version && io::stdin().is_terminal() {
@@ -212,12 +268,17 @@ fn run() -> Result<ExitCode, String> {
     if version || interactive {
         println!("{VERSION}");
     }
+    lunox::install_interrupt_handler()?;
     let mut lua = Lua::new();
+    if let Some(work) = pattern_work {
+        lua.set_pattern_work(work);
+    }
     lua.enable_os();
     lua.enable_command_diagnostics();
     if files {
         lua.set_debug_console(io::BufReader::with_capacity(1, io::stdin()), io::stderr());
     }
+    lua.set_print_sink(io::stdout());
     lua.set_stderr(io::stderr());
     lua.set_warning_handler(|message| {
         let mut err = io::stderr().lock();
@@ -227,12 +288,41 @@ fn run() -> Result<ExitCode, String> {
             .and_then(|_| err.write_all(b"\n"));
     });
     match (files, temp_files) {
+        (true, true) if native_host.is_some() => lua.enable_cli_tree_overlay(),
         (true, true) => lua.enable_cli_overlay(),
         (true, false) => lua.enable_cli_files(),
         (false, true) => lua.enable_temp_files(),
         (false, false) => {}
     }
-    lua.set_args(&args, if index < args.len() { index } else { 0 });
+    if writes {
+        lua.enable_cli_writes();
+    }
+    if let Some(host) = native_host {
+        lua.enable_native_host(host)?;
+    }
+    // Keep host-only settings (including executable paths) out of guest argv.
+    let script_index = if index < args.len() {
+        index - host_flags.len()
+    } else {
+        0
+    };
+    if host_flags.is_empty() {
+        lua.set_args(&args, script_index);
+    } else {
+        let mut flags = host_flags.into_iter().peekable();
+        let visible: Vec<_> = args
+            .iter()
+            .enumerate()
+            .filter_map(|(i, arg)| {
+                if flags.next_if_eq(&i).is_some() {
+                    None
+                } else {
+                    Some(arg.clone())
+                }
+            })
+            .collect();
+        lua.set_args(&visible, script_index);
+    }
     let status = (|| -> Result<(), String> {
         let implicit_stdin = !has_eval && !version && !interactive;
         if allow_env && !ignore_env {
@@ -268,7 +358,9 @@ fn run() -> Result<ExitCode, String> {
                     name = vec![b'@'];
                     let basename = std::path::Path::new(path).file_name().unwrap_or_default();
                     name.extend_from_slice(basename.as_encoded_bytes());
-                    bytes = std::fs::read(path).map_err(|e| format!("cannot read script: {e}"))?;
+                    bytes = std::fs::read(path).map_err(|e| {
+                        format!("cannot read script {}: {e}", basename.to_string_lossy())
+                    })?;
                 }
             } else {
                 io::stdin()
@@ -284,6 +376,13 @@ fn run() -> Result<ExitCode, String> {
             )?;
         }
         if interactive {
+            if allow_env
+                && !ignore_env
+                && let Some(lib) = std::env::var_os("LUA_READLINELIB")
+            {
+                let name = std::path::Path::new(&lib).file_name().unwrap_or_default();
+                lua.warn_readline_unavailable(name.as_encoded_bytes())?;
+            }
             repl(&mut lua).map_err(|e| e.to_string())?;
         }
         Ok(())
@@ -309,7 +408,14 @@ fn main() -> ExitCode {
     match run() {
         Ok(status) => status,
         Err(message) => {
-            eprintln!("lunox: {message}");
+            let executable = std::env::args_os().next().unwrap_or_default();
+            let program = std::path::Path::new(&executable);
+            let program = if program.parent() == Some(std::path::Path::new(".")) {
+                program.to_string_lossy()
+            } else {
+                "lunox".into()
+            };
+            eprintln!("{program}: {message}");
             ExitCode::FAILURE
         }
     }
