@@ -23,8 +23,50 @@ Adding a harness or passing a Rust test alone provides no verifier result.
 | [ops_proofs.rs](../src/ops_proofs.rs) | All signed 64-bit values and counts for the shift helper. Division of signed 8-bit pairs widened to 64 bits, including zero divisors. Every signed 64-bit dividend with divisor −1, including the wrapping minimum | Dispatch through metamethods. The separate Verus kernel covers full-width signed division |
 
 The [instruction model](instruction.rs) covers partitioning a word and
-reconstructing register field A. Encoding and decoding a word leave
-the semantics of the resulting VM transition open.
+reconstructing register field A. A separate proof connects decoded
+operands to register transitions for the fragment below.
+
+## Register transition simulation
+
+Run `verus --crate-type lib verification/register.rs`. The [register
+model](register.rs) executes a word stream against a vector of independent
+registers and a constant pool. The reference semantics uses immutable
+sequences. For every initial state and finite instruction count for which
+the reference trace is defined, `execute` succeeds and returns the same
+program counter and register contents. Code and constants are unchanged.
+The proof relates each step to a functional update and uses the remaining
+trace as the loop invariant. Backward branches are allowed. The count
+measures dispatched instructions, so a consumed helper word or skipped
+instruction does not count as another dispatch.
+
+The simulation admits 38 primary opcode tags under these conditions.
+
+| Family | Admitted transitions |
+| --- | --- |
+| Transfers | MOVE, LOADI, LOADK, LOADKX followed by EXTRAARG, LOADFALSE, LOADTRUE and LFALSESKIP |
+| Integer arithmetic | ADD, SUB, MUL, their constant forms and ADDI, with signed 64-bit wrapping |
+| Bit operations | BAND, BOR, BXOR, their constant forms, SHL, SHR, SHLI and SHRI on integers |
+| Control | JMP, TEST, TESTSET and the nil check and backward jump of TFORLOOP |
+| Integer comparisons | EQ, LT, LE, EQK, EQI, LTI, LEI, GTI and GEI with integer operands and no floating immediate |
+| Assertions | ERRNNIL when the register is nil |
+
+The trace requires valid indices and in-bounds branch targets. Comparisons
+and tests consume a paired JMP or skip it, with both successors in bounds.
+Arithmetic and bit operations consume a following MMBIN, MMBINI or MMBINK
+word without invoking a metamethod. The model represents other values
+by opaque identities when only copying or testing truth. It models
+right-shift counts by wrapping subtraction from zero.
+
+The source checker compares the complete `branch_target`, `primitive_integer`
+and `shift` bodies. It also checks wire numbers, ten operand method bodies,
+the truth expression and eight dispatch arm groups in [bytevm.rs](../src/bytevm.rs)
+starting at Move, Loadi, Loadk, Loadkx, Loadfalse, Jmp, Test and Tforloop.
+These checks cover the selected text. The model supplies its own frame
+accessors and decoding for the admitted tags. It specializes arithmetic
+and comparison dispatch to integer inputs. It does not prove that the
+validator establishes the trace preconditions, that shared runtime cells
+refine the vector representation, or that every opcode dispatch, error,
+hook, collection or suspended call agrees with Lua.
 
 ## Arithmetic and runtime models
 
@@ -176,13 +218,15 @@ operations. The Rust boundary tests run separately from the verifier.
 
 ## Diagnostic stack
 
-Two Kani harnesses in `src/test_stack.rs` call the implementation used
+Three Kani harnesses in `src/test_stack.rs` call the implementation used
 by the opt-in API interpreter. They cover signed 64-bit indices and
 rotation counts with 0–68,000 live slots and 0–255 upvalues. The first
 checks resolved stack and registry-relative addresses against their
 original indices. The second checks that the rotation of a nonempty
 suffix normalizes to an in-range shift congruent to the requested count,
-and that an empty suffix or excessive count is rejected. They leave token
+and that an empty suffix or excessive count is rejected. The third checks
+that freezing a valid negative index before pushing arguments preserves
+its address, as does adjusting it by the number pushed. They leave token
 parsing, slot lifetimes, calls and GC to independent runtime checks.
 
 Two further Kani harnesses in `src/test_api.rs` exercise the resumable
@@ -251,6 +295,27 @@ at every length on selected inputs. Neither the Kani check nor the Verus
 kernel proves loop recognition, writes to captured variables, table stores,
 cancellation of paired string reversals or the handoff to ordinary dispatch
 for the final iterations.
+
+## Register helper checks
+
+Six Kani harnesses in [bytevm_proofs.rs](../src/bytevm_proofs.rs) call
+the production scalar helpers.
+
+- `result_end` consumes an open top exactly once. A fixed count preserves
+  the saved top and detects end-position overflow.
+- `split_range` partitions a valid range into fixed registers and spill
+  positions without changing the length or the position of any argument.
+- `select_offset` computes a suffix for a signed integer selector when
+  the borrowed tail contains the entire suffix. The tail length is
+  assumed to be at most the full argument count.
+- Numeric and generic loop destinations use the post-fetch PC. The
+  harness assumes paired Bx fields and an in-bounds loop tail.
+- The add and subtract forms use arbitrary signed 64-bit operands.
+  A separate multiplication harness checks MUL and MULK with an
+  arbitrary signed 64-bit accumulator and a factor from 0 through 255.
+
+These properties concern scalar positions, arithmetic and branch
+destinations. They leave copying, aliasing and the dispatch guards open.
 
 ## Open register results
 

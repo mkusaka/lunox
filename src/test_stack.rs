@@ -641,3 +641,35 @@ mod tests {
         Ok(())
     }
 }
+
+// A relative index must be frozen before pushing the next argument.
+// Check both the preserved absolute address and the shifted relative
+// address, including separation from the registry and all upvalues.
+#[cfg(kani)]
+#[kani::proof]
+fn pushing_arguments_preserves_frozen_stack_addresses() {
+    let top = i64::from(kani::any::<u32>());
+    let added = i64::from(kani::any::<u32>());
+    kani::assume(top + added <= MAX_STACK);
+    let n = kani::any::<i64>();
+    kani::assume(n >= -top && n < 0);
+    let upvalues = usize::from(kani::any::<u8>());
+    let frozen = absolute(n, top);
+    let old = address(frozen, top as usize, upvalues);
+    let new_top = top + added;
+    assert!(matches!(old, Some(Address::Stack(_))));
+    assert_eq!(
+        address(absolute(frozen, new_top), new_top as usize, upvalues),
+        old
+    );
+    assert_eq!(
+        address(absolute(n - added, new_top), new_top as usize, upvalues),
+        old
+    );
+    if added > 0 {
+        assert_ne!(
+            address(absolute(n, new_top), new_top as usize, upvalues),
+            old
+        );
+    }
+}

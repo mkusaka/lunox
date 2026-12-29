@@ -3,12 +3,11 @@
 #define _GNU_SOURCE
 #include <errno.h>
 #include <setjmp.h>
-#include <spawn.h>
+#include <pthread.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
-#include <sys/wait.h>
 #include <unistd.h>
 #include <lua.h>
 #include <lauxlib.h>
@@ -45,7 +44,7 @@ struct lua_State {
     unsigned seed;
     struct External **external;
     int fd;
-    pid_t child;
+    pthread_t vm_thread;
     lua_CFunction panic;
     lua_Hook *hooks;
     size_t nhooks;
@@ -86,6 +85,7 @@ typedef struct {
 static lua_State *owner(lua_State *L) { return L->main; }
 
 static void init_default_warning(lua_State *L);
+#define LUNOX_PAYLOAD_LIMIT ((size_t)PTRDIFF_MAX - sizeof(Buffer) - 1)
 #include "alloc.inc"
 
 /* Worker handles are stable until the state is closed. Child handles
@@ -163,7 +163,7 @@ static void cancel_continuations(lua_State *L, int64_t after) {
 
 static void release(lua_State *L) {
     close(L->fd);
-    while (waitpid(L->child,NULL,0) < 0 && errno == EINTR) {}
+    if (pthread_join(L->vm_thread,NULL)) abort();
     release_external(L);
     for (size_t i=0;i<256;i++) {
         while (L->strings[i]) {
@@ -229,7 +229,7 @@ static void invoke(lua_State *L, int64_t handle, int resuming) {
 static int64_t request(lua_State *L, const char *op, int64_t a, int64_t b,
                        const char *data, size_t len) {
     unsigned char header[40] = {0};
-    if (len > (16u<<20) || strlen(op) >= 16) abort();
+    if (len > LUNOX_PAYLOAD_LIMIT || strlen(op) >= 16) abort();
     unsigned char context[40]="context";
     memcpy(context+16,&L->tid,8);
     if (L->tid && !transfer(L->fd,context,sizeof(context),1)) abort();
@@ -241,7 +241,7 @@ static int64_t request(lua_State *L, const char *op, int64_t a, int64_t b,
     for (;;) {
         if (!transfer(L->fd,words,sizeof(words),0)) abort();
         int64_t status = words[0], value = words[1], n = words[2];
-        if (n < 0 || n > (16<<20)) abort();
+        if (n < 0 || (uint64_t)n > LUNOX_PAYLOAD_LIMIT) abort();
         if (status == 100 || (status>=104 && status<=107)) {
             int64_t tid;
             if(n!=8 || !transfer(L->fd,&tid,8,0) || tid<0) abort();
@@ -373,7 +373,40 @@ const char *lua_pushstring(lua_State *L,const char *s) {
     if (!s) { lua_pushnil(L); return NULL; }
     return lua_pushlstring(L,s,strlen(s));
 }
+/* Every builtin needs its own real, callable C address. IDs are determined
+ * by the VM's initial sorted catalog, independent of client lookup order,
+ * the lifetime of a state, and subsequent changes to its globals. */
+static int invoke_native(lua_State *L,int index) {
+    int args=lua_gettop(L);
+    R("native",index,0);
+    lua_insert(L,1);
+    lua_call(L,args,LUA_MULTRET);
+    return lua_gettop(L);
+}
+#define NATIVE_ROW(F,x) \
+    F(x,0) F(x,1) F(x,2) F(x,3) F(x,4) F(x,5) F(x,6) F(x,7) \
+    F(x,8) F(x,9) F(x,a) F(x,b) F(x,c) F(x,d) F(x,e) F(x,f)
+#define NATIVE_ROWS(F) \
+    NATIVE_ROW(F,0) NATIVE_ROW(F,1) NATIVE_ROW(F,2) NATIVE_ROW(F,3) \
+    NATIVE_ROW(F,4) NATIVE_ROW(F,5) NATIVE_ROW(F,6) NATIVE_ROW(F,7) \
+    NATIVE_ROW(F,8) NATIVE_ROW(F,9) NATIVE_ROW(F,a) NATIVE_ROW(F,b) \
+    NATIVE_ROW(F,c) NATIVE_ROW(F,d) NATIVE_ROW(F,e) NATIVE_ROW(F,f)
+#define NATIVE_FUNC(x,y) \
+    static int native_##x##y(lua_State *L) { return invoke_native(L,0x##x##y); }
+NATIVE_ROWS(NATIVE_FUNC)
+#define NATIVE_ADDR(x,y) native_##x##y,
+static const lua_CFunction natives[]={ NATIVE_ROWS(NATIVE_ADDR) };
+#undef NATIVE_ADDR
+#undef NATIVE_FUNC
+#undef NATIVE_ROWS
+#undef NATIVE_ROW
+
 void lua_pushcclosure(lua_State *L,lua_CFunction fn,int n) {
+    if (!n) {
+        for (size_t j=0;j<sizeof(natives)/sizeof(*natives);++j) {
+            if (fn==natives[j]) { R("native",j,0); return; }
+        }
+    }
     size_t i=0;
     while (i<owner(L)->count && owner(L)->callbacks[i]!=fn) ++i;
     if (i==owner(L)->count) {
@@ -385,8 +418,12 @@ void lua_pushcclosure(lua_State *L,lua_CFunction fn,int n) {
     R("closure",i+1,n);
 }
 lua_CFunction lua_tocfunction(lua_State *L,int i) {
-    size_t h=R("cfunc",i,0);
-    return h && h<=owner(L)->count ? owner(L)->callbacks[h-1] : NULL;
+    int64_t h=R("cfunc",i,0);
+    if (h<0) {
+        uint64_t index=-(h+1);
+        return index<sizeof(natives)/sizeof(*natives) ? natives[index] : NULL;
+    }
+    return h && (uint64_t)h<=owner(L)->count ? owner(L)->callbacks[h-1] : NULL;
 }
 int lua_iscfunction(lua_State *L,int i) { return R("isc",i,0); }
 int lua_getglobal(lua_State *L,const char *k) { request(L,"push",4,0,k,strlen(k)); return R("get",0,0); }
@@ -641,7 +678,7 @@ int lua_load(lua_State *L,lua_Reader read_fn,void *ud,const char *name,const cha
                 status=luaL_loadbufferx(L,bytes,size,name?name:"?",mode);
                 break;
             }
-            char *p=len<=(16u<<20)-size ? client_resize(L,bytes,size,size+len) : NULL;
+            char *p=len<=LUNOX_PAYLOAD_LIMIT-size ? client_resize(L,bytes,size,size+len) : NULL;
             if(!p) {
                 const char msg[]="not enough memory";
                 request(L,"push",4,0,msg,sizeof(msg)-1);

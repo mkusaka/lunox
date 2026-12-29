@@ -1,83 +1,90 @@
-# Embedding Lunox from a Lua 5.5 C client
+# In-process Lua 5.5.1 C ABI
 
-The optional Linux client exports the 156 public functions declared in the
-Lua 5.5.1 headers and the lua_ident data symbol. Behavioral coverage depends
-on the operations and host assumptions below. A C
-program links to a small client library that starts one Rust worker per
-state. All Lua execution and GC occur in the worker. The default Rust
-build has no dependency on C, a Lua installation or the worker. The
-client is separate C code subject to the C compiler and Lua API's
-pointer and lifetime rules. Rust code continues to forbid unsafe code.
+On little-endian Linux the optional shared library exports the 156 public
+functions and `lua_ident` declared by the default Lua 5.5.1 headers. It
+uses 64-bit Lua integers and double precision numbers. A C or C++ client
+can link against `liblua.so` or load the matching SONAME `liblua.so.5.5`.
+Use the Lua 5.5 headers and their default structure layout and extraspace.
+Distribution-specific symbol versions, alternate number layouts and private
+Lua internals are outside this ABI.
 
-## Try the same object file with both implementations
+## Build and run
 
-Use little-endian Linux with glibc 2.34 or newer, the standard 64-bit Lua
-integer and double configuration, mold and a C compiler. Keep standard
-descriptors 0, 1 and 2 open. Run from the repository root.
+Use a C compiler, GNU binutils, mold and the reference headers prepared by
+the reference script. Run these commands from the repository root.
 
 ```sh
 bash scripts/reference.sh
-ohm build --locked --features c-host --example c_host
+ohm rustc --locked --lib --features c-host --crate-type staticlib -- -C link-dead-code=yes -C symbol-mangling-version=v0
+bash scripts/build-host.sh
+cc -Itarget/reference/lua-5.5.1/src c-host/extra.c -Ltarget/c-host -llua -o target/example-host
+LD_LIBRARY_PATH=target/c-host target/example-host
+```
+
+For an optimized build, add `--release` before `--lib` and set
+`LUNOX_ARCHIVE=target/release/liblunox.a` when invoking the build script.
+The script finds the unique v0 entry symbol in the same build, links the
+Rust archive privately and exports only the C facade. The link flags
+retain the entry without an unsafe Rust export attribute. The Lua
+reference VM is never linked into this library. The ordinary Rust crate
+and CLI do not require the C facade.
+
+Each independent state has one joinable thread in the host process.
+The Rust VM lives on that thread. The calling thread owns the C stack,
+runs callbacks and handles errors and yields. No longjmp crosses a Rust
+frame. A private Unix socket pair carries synchronous stack operations.
+The startup callback passes ownership of a descriptor to C. No worker
+executable, child process or standard stream is used for this channel.
+Closing the state joins its thread. Lua coroutines share that thread.
+The standalone `c_host` example remains a separate protocol driver for
+testing.
+
+## Verify the ABI
+
+```sh
 bash scripts/c-host.sh
 LUNOX_UBSAN=1 bash scripts/c-host.sh
 ```
 
-The script compiles each consumer once against the official headers and
-links it twice. Only the reference executable links the upstream VM.
-Both executables must pass the same assertions and print identical output.
-The declaration list from preprocessing the headers, shared library exports
-and references from the three object files must also match. These checks
-establish symbol coverage. A reference to a function does not exercise
-every argument combination or error path.
+The script compares preprocessed API declarations, exported symbols and
+test object imports. It also runs three consumers against the original
+archive and Lunox with matching assertions and output.
 
 * [compare.c](../c-host/compare.c) checks state isolation, library selection,
   callback upvalues, error objects, binary chunks, reader and writer
-  callbacks, debug events, close methods, buffers and allocation lifetimes.
-* [extra.c](../c-host/extra.c) exercises library entry points, userdata
-  and auxiliary APIs.
+  callbacks, debug events, close methods, buffers and allocator lifetimes.
+* [extra.c](../c-host/extra.c) checks library entry points, userdata and
+  auxiliary APIs.
 * [threads.c](../c-host/threads.c) transfers values across stacks, yields
   from Lua and C, resumes nested calls and checks protected errors.
 
-To use an existing compatible client, link it with
-`-Ltarget/c-host -llunox-host`, make the shared library available to the
-loader and set `LUNOX_WORKER` to the absolute path of your trusted
-`c_host` executable. Build the worker and adapter from the same revision.
-The client exposes the symbols defined in [client.c](../c-host/client.c).
-Inspect them with `nm -D --defined-only target/c-host/liblunox-host.so`.
+The [replacement test](../c-host/replace.c) links one executable and one
+[plugin](../c-host/module.c) against a test-only official shared library.
+The loader runs those same binaries against both libraries. The test
+checks the loaded path, a binary string exceeding 16 MiB, callbacks with
+thread-local state, extraspace, concurrent independent states and absence
+of child processes. UBSan instruments the C facade and consumers.
 
-## Boundaries
+## Operating limits
 
-* Use trusted client programs and scripts. The worker inherits the
-  caller's OS privileges and environment. It communicates on standard
-  input and output using a private synchronous protocol. No operation
-  timeout is imposed. Use a supervisor for an unresponsive host or worker.
-* Use one OS thread per session. Open libraries explicitly with
-  `luaL_openlibs`, `luaL_openselectedlibs` or individual open functions.
-  The worker enables OS and temporary file capabilities. Keep warning
-  handlers non-reentrant. Asynchronous hooks and yielding from hooks
-  are outside the tested profile.
-* Custom allocation functions control client storage only. They do not
-  account for Rust allocations or determine the worker's hash seed.
-  The client owns userdata payloads and external strings. Lua values
-  crossing the process boundary use handles or copied bytes. External
-  string reclamation can be deferred until state close.
-* Light userdata and callback addresses stay in the client. The worker
-  receives integer handles. C function pointer lookup is available for
-  callbacks originating in this client. Built-in Rust functions have no
-  callable C address. Pointer identity, buffers and host callbacks do not
-  survive closing a state.
-* Strings returned to C retain stable storage until close. Repeated
-  identical data shares storage. Distinct strings, dumps, userdata and thread handles can grow
-  client memory even when Lua has released them. Use short-lived states.
-  A single request or response payload is limited to 16 MiB. Stack
-  resizing and result requests are limited to one million slots.
-* Observe normal Lua stack preconditions. Unprotected errors invoke the
-  panic callback and abort if it returns. Transport failure, allocation
-  failure in the client or oversized frames can abort the client.
-  `lua_pcall` protects guest errors, not transport errors.
-* Debug frame layouts, error wording, GC counts and the timing of
-  finalization can differ. The adapter does not support arbitrary shared
-  memory or provide an in-process replacement for liblua. Test client
-  code against both implementations before deployment. Stack operations
-  incur process round trips. For Rust workloads use
-  [direct embedding](embedding.md).
+* Use trusted scripts and clients. A fault in the host or the adapter
+  affects the entire process. There is no isolation or operation timeout.
+  Serialize access to a state. Use independent states for parallel work.
+  Do not reuse an open state after fork.
+* Open libraries explicitly. OS and temporary file capabilities are
+  enabled for the adapter. Warning sinks must be non-reentrant. Yielding
+  from debug hooks and asynchronous hook installation are untested.
+* The custom Lua allocator covers C storage. Rust uses its own allocator
+  and hash seed. The client owns userdata payloads and external strings.
+  Handles and copied bytes cross the channel. Returned strings retain
+  stable storage until close. Distinct strings, dumps, userdata and thread
+  handles can grow client memory even after Lua collection. External
+  string release can be delayed until close.
+* Respect stack preconditions and the one-million-slot ceiling. Unprotected
+  errors invoke the panic function and abort if it returns. Transport or
+  host allocation failure can abort the process. Protected calls handle
+  guest errors only.
+* Symbol and binary compatibility do not establish identical diagnostics,
+  GC counts, exact stack frames, allocation behavior or finalization time.
+  Validate the application with the intended host. The synchronous calls
+  add overhead. Rust applications can use [direct embedding](embedding.md).

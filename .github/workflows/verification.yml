@@ -3,7 +3,7 @@ on:
   workflow_dispatch:
   push:
     branches: [main]
-    paths: ['.github/workflows/verification.yml', 'verification/**', 'fuzz/**', 'src/**', 'tests/**', 'examples/**', 'scripts/**', 'c-host/**', 'Cargo.*', '.config/nextest.toml']
+    paths: ['.github/workflows/verification.yml', 'verification/**', 'fuzz/**', 'src/**', 'tests/**', 'examples/**', 'scripts/**', 'c-host/**', 'Cargo.*', '.cargo/**', '.config/nextest.toml']
   schedule:
     - cron: '43 3 * * 1'
 concurrency:
@@ -23,7 +23,12 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - run: sudo apt-get update && sudo apt-get install -y mold
+      # The pinned manifest includes both mold and ld.mold for Linux.
+      - if: matrix.suite != 'verus'
+        uses: taiki-e/install-action@72c3ce8c13229c05980c8b8d810f42bc12148908 # v2.91.12
+        with:
+          tool: mold
+          fallback: none
       - if: matrix.suite == 'verus'
         run: |
           rustup toolchain install 1.100.1 --profile minimal
@@ -31,51 +36,48 @@ jobs:
           echo '5ba9497f2f90cf652b3aced4b5cb259cac6345b69f47c4c704c6a8702e78ac75  verus.zip' | sha256sum -c -
           unzip -q verus.zip
           python3 scripts/check_proof_bodies.py
-          ./verus-x86-linux/verus --crate-type lib verification/instruction.rs
-          ./verus-x86-linux/verus --crate-type lib verification/floor.rs
-          ./verus-x86-linux/verus --crate-type lib verification/border.rs
-          ./verus-x86-linux/verus --crate-type lib verification/loops.rs
-          ./verus-x86-linux/verus --crate-type lib verification/mark.rs
-          ./verus-x86-linux/verus --crate-type lib verification/frame.rs
-          ./verus-x86-linux/verus --crate-type lib verification/control.rs
-          ./verus-x86-linux/verus --crate-type lib verification/store.rs
-          ./verus-x86-linux/verus --crate-type lib verification/batch.rs
-          ./verus-x86-linux/verus --crate-type lib verification/bitmap.rs
-          ./verus-x86-linux/verus --crate-type lib verification/unpack.rs
+          for unit in verification/*.rs; do
+            echo "Verifying $unit"
+            ./verus-x86-linux/verus --crate-type lib "$unit"
+          done
       - if: matrix.suite == 'kani'
         run: |
-          cargo install --locked kani-verifier
+          cargo install --locked kani-verifier --version 0.69.0
           cargo kani setup
-          cargo kani --lib --no-default-features
+          cargo kani --lib --no-default-features --jobs=2 --output-format=terse
       - if: matrix.suite == 'operators' || matrix.suite == 'opcodes'
         uses: taiki-e/install-action@72c3ce8c13229c05980c8b8d810f42bc12148908 # v2.91.12
         with:
-          tool: nextest
+          tool: nextest,cargo-mutants
+          fallback: none
       - if: matrix.suite == 'operators' || matrix.suite == 'opcodes'
-        run: cargo install --locked cargo-mutants
-      - if: matrix.suite == 'operators'
         env:
           NEXTEST_PROFILE: mutation
-        run: cargo mutants --test-tool=nextest --file src/ops.rs --timeout 60
-      - if: matrix.suite == 'opcodes'
-        env:
-          NEXTEST_PROFILE: mutation
-        run: cargo mutants --test-tool=nextest --file src/opcode.rs --timeout 60
+          NEXTEST_TEST_THREADS: 2
+          # Keep two incremental builds hot and avoid relinking debug info.
+          CARGO_PROFILE_TEST_INCREMENTAL: 'true'
+          CARGO_PROFILE_TEST_DEBUG: '0'
+          MUTATION_FILE: ${{ matrix.suite == 'operators' && 'src/ops.rs' || 'src/opcode.rs' }}
+        run: cargo mutants --jobs 2 --test-tool=nextest --file "$MUTATION_FILE" --timeout 60
       - if: matrix.suite == 'soak'
         run: |
           cargo build --release --locked --example soak
           /usr/bin/time -v target/release/examples/soak 100000
       - if: matrix.suite == 'coverage'
+        uses: taiki-e/install-action@72c3ce8c13229c05980c8b8d810f42bc12148908 # v2.91.12
+        with:
+          tool: cargo-llvm-cov
+          fallback: none
+      - if: matrix.suite == 'coverage'
         run: |
           rustup component add llvm-tools-preview
-          cargo install --locked cargo-llvm-cov
           cargo llvm-cov --workspace --summary-only
       - if: matrix.suite == 'fuzz' || matrix.suite == 'upstream'
         run: bash scripts/reference.sh
       - if: matrix.suite == 'fuzz'
         run: |
           rustup toolchain install nightly --profile minimal
-          cargo install --locked cargo-fuzz
+          cargo install --locked --debug cargo-fuzz --version 0.13.2
           mkdir -p fuzz/corpus/chunk
           (cd fuzz && ../target/reference/lua-5.5.1/src/lua -E seed.lua)
           cargo +nightly fuzz run source -- -max_len=65536 -runs=10000

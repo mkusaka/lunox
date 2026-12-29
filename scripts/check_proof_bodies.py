@@ -11,6 +11,9 @@ from textwrap import dedent, indent
 
 ROOT = Path(__file__).resolve().parents[1]
 KERNELS = [
+    ("validate", "register", "branch_target"),
+    ("bytevm", "register", "primitive_integer"),
+    ("ops", "register", "shift"),
     ("table", "unpack", "unpack_offset"),
     ("ops", "floor", "floor_pair"),
     ("gc_edges", "bitmap", "entry_edges"),
@@ -45,7 +48,7 @@ def check(module, model, name):
         if len(methods) != 1:
             raise ValueError("expected exactly one batch method")
         rust = dedent(methods[0])
-    signatures = re.findall(rf"^((?:pub\(super\) )?fn {name}\(.*?\) -> )([^\n]+?) \{{\n(.*?)^\}}$", rust, re.M | re.S)
+    signatures = re.findall(rf"^((?:pub\((?:super|crate)\) )?fn {name}\(.*?\) -> )([^\n]+?) \{{\n(.*?)^\}}$", rust, re.M | re.S)
     if len(signatures) != 1:
         raise ValueError(f"{name} expected exactly one Rust function")
     head, ty, body = signatures[0]
@@ -61,6 +64,55 @@ def check(module, model, name):
     print(f"{name} matches")
 
 
+def check_register_fragment():
+    source = (ROOT / "src/bytevm.rs").read_text(encoding="utf8")
+    opcode = (ROOT / "src/opcode.rs").read_text(encoding="utf8")
+    model = (ROOT / "verification/register.rs").read_text(encoding="utf8")
+    # The model uses only a subset of the opcode enum and omits const
+    # evaluation. Compare the discriminants and operand method bodies.
+    names = re.findall(r'^    (\w+) => "[A-Z0-9]+",$', opcode, re.M)
+    tags = re.findall(r"^            (\d+) => Ok\(Opcode::(\w+)\),$", model, re.M)
+    if (len(names) != 85 or names[46:49] != ["Mmbin", "Mmbini", "Mmbink"]
+            or names[84] != "Extraarg"):
+        raise ValueError("opcode list changed")
+    # Each variant must occur exactly once in the decoder contract and
+    # once in its executable body, at the same wire discriminant.
+    variants = re.findall(r"enum Opcode \{([^}]+)\}", model)
+    if len(variants) != 1:
+        raise ValueError("expected one register proof opcode enum")
+    expected = [name.strip() for name in variants[0].split(",") if name.strip()]
+    if sorted(name for _, name in tags) != sorted(expected * 2):
+        raise ValueError("register proof wire tag coverage mismatch")
+    for tag, name in tags:
+        if names[int(tag)] != name:
+            raise ValueError(f"wrong wire tag for {name}")
+    ops = (ROOT / "src/ops.rs").read_text(encoding="utf8")
+    for text in (ops, model):
+        if text.count("    !matches!(v, Nil | Bool(false))\n") != 1:
+            raise ValueError("register proof truth test mismatch")
+    for field in ("a", "b", "c", "bx", "ax", "sbx", "sj", "sc", "sb", "k"):
+        rust = re.findall(rf"^    pub const fn {field}\(self\) -> (\w+) \{{\n(.*?)^    \}}$", opcode, re.M | re.S)
+        proof = re.findall(rf"^    fn {field}\(self\) -> \(\w+:(\w+)\)\n.*?^    \{{\n(.*?)^    \}}$", model, re.M | re.S)
+        if len(rust) != 1 or rust != proof:
+            raise ValueError(f"register proof: {field} mismatch")
+
+    # Compare full selected match arms after removing common indentation.
+    # The proof supplies simplified frame accessors, not the Rc/RefCell heap.
+    for name in ("Move", "Loadi", "Loadk", "Loadkx", "Loadfalse", "Jmp", "Test", "Tforloop"):
+        def arm(text, spaces):
+            pad = " " * spaces
+            pattern = rf"^{pad}Opcode::{name}\b[^\n]*?=> (?:\{{\n.*?^{pad}\}}|[^\n]+,)$"
+            matches = re.findall(pattern, text, re.M | re.S)
+            if len(matches) != 1:
+                raise ValueError(f"expected one {name} dispatch arm")
+            return dedent(matches[0])
+
+        if arm(source, 16) != arm(model, 8):
+            raise ValueError(f"register proof: {name} dispatch mismatch")
+    print("register wire tags, operand methods and selected dispatch arms match")
+
+
 if __name__ == "__main__":
+    check_register_fragment()
     for entry in KERNELS:
         check(*entry)

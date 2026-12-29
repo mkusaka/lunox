@@ -2,3 +2,9 @@
 # affected test before the outer mutation runner times out the entire suite.
 [profile.mutation]
 slow-timeout = { period = "10s", terminate-after = 3 }
+
+# Run the cheapest direct checks before integration tests on each mutant.
+# This changes scheduling only. All tests remain eligible on every run.
+[[profile.mutation.overrides]]
+filter = 'test(/^ops::/) | test(/^opcode::/)'
+priority = 90

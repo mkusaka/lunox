@@ -4,7 +4,7 @@
 #include <limits.h>
 #include <stdio.h>
 
-#define LUNOX_BUFFER_LIMIT ((size_t)16 << 20)
+#define LUNOX_BUFFER_LIMIT LUNOX_PAYLOAD_LIMIT
 
 static _Noreturn void buffer_error(lua_State *L, const char *message) {
     lua_pushstring(L, message);

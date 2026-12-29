@@ -107,6 +107,24 @@ pub(super) struct Frame {
     spill_extent: usize,
 }
 
+// Fixed results encode their arity plus one. Only an open consumer
+// consumes the top established by the preceding producer.
+fn result_end(top: &mut Option<usize>, start: usize, count: usize) -> Option<usize> {
+    if count == 0 {
+        top.take()
+    } else {
+        start.checked_add(count - 1)
+    }
+}
+
+fn split_range(end: usize, registers: usize) -> (usize, usize) {
+    (end.min(registers), end.saturating_sub(registers))
+}
+
+#[cfg(kani)]
+#[path = "bytevm_proofs.rs"]
+mod verification;
+
 impl Frame {
     pub(super) fn last_instruction(&self) -> Option<(Rc<ByteFn>, usize)> {
         Some((self.function.clone(), self.pc.checked_sub(1)?))
@@ -272,10 +290,7 @@ impl Frame {
     }
 
     fn jump(&mut self, offset: i64) -> Result<()> {
-        self.pc = self
-            .pc
-            .checked_add_signed(offset as isize)
-            .filter(|&pc| pc < self.function.proto.code.len())
+        self.pc = crate::validate::branch_target(self.pc, offset, self.function.proto.code.len())
             .ok_or("invalid jump target")?;
         Ok(())
     }
@@ -312,13 +327,14 @@ impl Frame {
     }
 
     fn range(&self, begin: usize, end: usize) -> Result<Values> {
+        let (fixed_end, spill_end) = split_range(end, self.regs.len());
         let fixed = self
             .regs
-            .get(begin..end.min(self.regs.len()))
+            .get(begin..fixed_end)
             .ok_or("invalid register range")?;
         let tail = self
             .spill
-            .get(..end.saturating_sub(self.regs.len()))
+            .get(..spill_end)
             .ok_or("invalid open result range")?;
         let mut values = Vec::with_capacity(fixed.len() + tail.len());
         values.extend(fixed.iter().map(|v| v.borrow().clone()));
@@ -339,13 +355,7 @@ impl Frame {
     }
 
     fn end(&mut self, start: usize, count: usize) -> Result<usize> {
-        if count == 0 {
-            self.top
-                .take()
-                .ok_or_else(|| "missing open result list".into())
-        } else {
-            Ok(start + count - 1)
-        }
+        result_end(&mut self.top, start, count).ok_or_else(|| "missing open result list".into())
     }
 
     fn store_results(&mut self, start: usize, count: usize, vals: &[Value]) -> Result<()> {
@@ -395,20 +405,22 @@ impl Frame {
     }
 }
 
+fn primitive_integer(op: Opcode, x: i64, y: i64) -> Option<i64> {
+    match op {
+        Opcode::Add | Opcode::Addi | Opcode::Addk => Some(x.wrapping_add(y)),
+        Opcode::Sub | Opcode::Subk => Some(x.wrapping_sub(y)),
+        Opcode::Mul | Opcode::Mulk => Some(x.wrapping_mul(y)),
+        _ => None,
+    }
+}
+
 // Primitive +, - and * never consult metatables for two numbers. Preserve
 // modulo-2^64 integer arithmetic and promote mixed pairs to Lua floats.
 fn primitive_math(op: Opcode, lhs: &Value, rhs: &Value) -> Option<Value> {
     use Opcode::{Add, Addi, Addk, Mul, Mulk, Sub, Subk};
     use Value::{Float, Int};
     let (x, y) = match (lhs, rhs) {
-        (Int(x), Int(y)) => {
-            return Some(Int(match op {
-                Add | Addi | Addk => x.wrapping_add(*y),
-                Sub | Subk => x.wrapping_sub(*y),
-                Mul | Mulk => x.wrapping_mul(*y),
-                _ => return None,
-            }));
-        }
+        (Int(x), Int(y)) => return primitive_integer(op, *x, *y).map(Int),
         (Int(x), Float(y)) => (*x as f64, *y),
         (Float(x), Int(y)) => (*x, *y as f64),
         (Float(x), Float(y)) => (*x, *y),
@@ -829,7 +841,7 @@ impl Lua {
                     let argv = r.range(a + 1, end)?;
                     // CALL sets the stack top. Dead temporaries above it must
                     // not retain weak keys through a collection in the callee.
-                    r.spill.truncate(end.saturating_sub(r.regs.len()));
+                    r.spill.truncate(split_range(end, r.regs.len()).1);
                     for dead in &r.regs[end.min(r.regs.len())..] {
                         dead.replace(Value::Nil);
                     }

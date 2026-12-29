@@ -8,8 +8,7 @@ flags=(-std=c11 -O2 -Wall -Wextra -Werror -I"$src" -fuse-ld=mold)
 if [[ ${LUNOX_UBSAN:-0} == 1 ]]; then
     flags+=(-fsanitize=undefined -fno-sanitize-recover=all)
 fi
-cc "${flags[@]}" -fPIC -shared -Wl,-z,defs c-host/client.c -o "$out/liblunox-host.so"
-export LUNOX_WORKER=${LUNOX_WORKER:-"$PWD/target/debug/examples/c_host"}
+bash scripts/build-host.sh
 for name in compare extra threads; do
     cc "${flags[@]}" -c "c-host/$name.c" -o "$out/$name.o"
     cc "${flags[@]}" "$out/$name.o" "$src/liblua.a" -lm -ldl -o "$out/reference"
@@ -49,3 +48,21 @@ diff -u "$out/declared" "$out/imported"
 grep -qx lua_ident "$out/declared"
 printf 'Lua C API declarations, exports and test imports match (%d functions + lua_ident)\n' \
     "$(grep -vcx lua_ident "$out/declared")"
+
+# Compile an independent official DSO without linking the reference into
+# Lunox. Reuse the *same* executable and plugin under both dynamic loaders.
+ref="$out/official"
+mkdir -p "$ref"
+sources=()
+while read -r object; do
+    sources+=("$src/${object%.o}.c")
+done < <(ar t "$src/liblua.a")
+cc -O2 -fPIC -shared -fuse-ld=mold -Wl,-soname,liblua.so.5.5 \
+    "${sources[@]}" -lm -ldl -o "$ref/liblua.so.5.5"
+ln -sf liblua.so.5.5 "$ref/liblua.so"
+cc "${flags[@]}" -fPIC -shared c-host/module.c -L"$ref" -llua -o "$out/module.so"
+cc "${flags[@]}" -pthread c-host/replace.c -L"$ref" -llua -ldl -o "$out/replace"
+for lib in "$ref" "$out"; do
+    LD_LIBRARY_PATH="$PWD/$lib:${LD_LIBRARY_PATH:-}" \
+        timeout 45 "$out/replace" "$out/module.so" "/$lib/liblua.so.5.5"
+done

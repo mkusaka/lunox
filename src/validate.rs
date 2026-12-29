@@ -98,8 +98,8 @@ fn register_span(base: usize, len: usize, top: usize) -> bool {
 
 // next is the PC after fetching the branch. Use unsigned magnitude for
 // backwards jumps, including the most negative representable offset.
-fn branch_target(next: usize, offset: i64, code_len: usize) -> Option<usize> {
-    let distance = usize::try_from(offset.unsigned_abs()).ok()?;
+pub(crate) fn branch_target(next: usize, offset: i64, code_len: usize) -> Option<usize> {
+    let distance = usize::try_from(offset.abs_diff(0)).ok()?;
     let pc = if offset < 0 {
         next.checked_sub(distance)?
     } else {

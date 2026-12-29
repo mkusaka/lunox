@@ -210,6 +210,17 @@ fn integer(value: Value) -> Result<i64> {
     }
 }
 
+// Offset into the available tail of a logical argument list. An index
+// before that tail needs the full call, even when it is otherwise valid.
+fn select_offset(index: i64, len: usize, available: usize) -> Option<usize> {
+    let count = match index {
+        ..=-1 => usize::try_from(index.unsigned_abs()).ok()?,
+        0 => return None,
+        1.. => len.saturating_sub(usize::try_from(index - 1).unwrap_or(usize::MAX)),
+    };
+    available.checked_sub(count)
+}
+
 // The innermost ordinary xpcall owns its handler until every protected
 // scope has closed. Resumable frames use their own activation stack.
 struct CloseHandler {
@@ -804,13 +815,11 @@ impl Lua {
         {
             return None;
         }
-        let count = match index {
-            Value::Bytes(s) if s.starts_with(b"#") => return Some(vec![Value::Int(len as i64)]),
-            Value::Int(i) if *i < 0 => usize::try_from(i.unsigned_abs()).ok()?,
-            Value::Int(i) if *i > 0 => len.saturating_sub(usize::try_from(*i - 1).ok()?),
-            _ => return None,
-        };
-        Some(tail.get(tail.len().checked_sub(count)?..)?.to_vec())
+        match index {
+            Value::Bytes(s) if s.starts_with(b"#") => Some(vec![Value::Int(len as i64)]),
+            Value::Int(i) => Some(tail[select_offset(*i, len, tail.len())?..].to_vec()),
+            _ => None,
+        }
     }
 
     fn list(&mut self, env: &Env, exprs: &[Expr]) -> Result<Values> {

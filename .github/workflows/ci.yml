@@ -13,10 +13,14 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - run: go install github.com/suzuki-shunsuke/pinact/v5/cmd/pinact@v5.0.2
+      - name: Install pinact v5.0.2
+        working-directory: ${{ runner.temp }}
+        run: |
+          curl -fsSL --retry 3 https://github.com/suzuki-shunsuke/pinact/releases/download/v5.0.2/pinact_linux_amd64.tar.gz -o pinact.tar.gz
+          echo '7f003d8f51e984c2264d2009d430e3e0e87ae404a0e2dc2a9a277b0f731bf5b7  pinact.tar.gz' | sha256sum -c -
+          tar -xzf pinact.tar.gz pinact
       - run: |
-          export PATH="$(go env GOPATH)/bin:$PATH"
-          pinact run -u
+          "$RUNNER_TEMP/pinact" run -u
           git diff --exit-code
         env:
           GITHUB_TOKEN: ${{ github.token }}
@@ -27,10 +31,10 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - run: sudo apt-get update && sudo apt-get install -y mold
       - uses: taiki-e/install-action@72c3ce8c13229c05980c8b8d810f42bc12148908 # v2.91.12
         with:
-          tool: nextest
+          tool: mold,nextest
+          fallback: none
       - run: python3 scripts/test_release.py
       - run: python3 scripts/test_qualify.py
       - run: python3 scripts/test_full_suite.py
@@ -42,18 +46,16 @@ jobs:
       - if: ${{ !cancelled() }}
         run: cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
       - if: ${{ !cancelled() }}
-        run: cargo build --locked --release
+        run: cargo build --locked --release --bins --example roundtrip
       - if: ${{ !cancelled() }}
         run: bash scripts/reference.sh
       - if: ${{ !cancelled() }}
         run: |
-          cargo build --locked --features c-host --example c_host
+          cargo rustc --locked --lib --features c-host --crate-type staticlib -- -C link-dead-code=yes -C symbol-mangling-version=v0
           bash scripts/c-host.sh
           LUNOX_UBSAN=1 bash scripts/c-host.sh
       - if: ${{ !cancelled() }}
         run: python3 scripts/compat.py
-      - if: ${{ !cancelled() }}
-        run: cargo build --locked --release --example roundtrip
       - if: ${{ !cancelled() }}
         run: python3 scripts/bytecode.py
       - if: ${{ !cancelled() }}

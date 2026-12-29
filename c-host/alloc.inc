@@ -1,5 +1,5 @@
-/* Allocators and the seed belong to this C client. The separate Rust
- * worker owns its own heap, collection schedule and hash tables. */
+/* Allocators and the seed belong to this C client. The Rust
+ * VM owns its own heap, collection schedule and hash tables. */
 #include <sys/random.h>
 #include <time.h>
 
@@ -78,7 +78,7 @@ static unsigned string_bucket(lua_State *L, const char *s, size_t len) {
 const char *lua_pushexternalstring(lua_State *L, const char *s, size_t len,
                                    lua_Alloc dispose, void *ud) {
     if (!s || len == SIZE_MAX) abort();
-    External *e = len <= (16u<<20) ? client_resize(L, NULL, 0, sizeof(*e)) : NULL;
+    External *e = len <= LUNOX_PAYLOAD_LIMIT ? client_resize(L, NULL, 0, sizeof(*e)) : NULL;
     if (!e) {
         if (dispose) dispose(ud, (void *)s, len+1, 0);
         client_oom(L);
@@ -96,9 +96,56 @@ lua_State *luaL_newstate(void) {
     return L;
 }
 
+/* The C caller owns all pointers. Rust reflects the opaque token only
+ * during setup. No Lua callback or longjmp crosses a Rust frame. */
+extern void run_vm(void (*ready)(uintptr_t, int), uintptr_t token)
+    __asm__(LUNOX_ENTRY);
+typedef struct {
+    pthread_mutex_t mutex;
+    pthread_cond_t ready;
+    int fd;
+    int published;
+} Startup;
+
+static void publish_fd(uintptr_t token, int fd) {
+    Startup *s=(Startup *)token;
+    pthread_mutex_lock(&s->mutex);
+    s->fd=fd;
+    s->published=1;
+    pthread_cond_signal(&s->ready);
+    pthread_mutex_unlock(&s->mutex);
+}
+
+static void *vm_entry(void *arg) {
+    run_vm(publish_fd,(uintptr_t)arg);
+    return NULL;
+}
+
+static int start_vm(lua_State *L) {
+    Startup s={PTHREAD_MUTEX_INITIALIZER,PTHREAD_COND_INITIALIZER,-1,0};
+    pthread_attr_t attr;
+    int err=pthread_attr_init(&attr);
+    if (!err) {
+        err=pthread_attr_setstacksize(&attr,8u<<20);
+        if (!err) err=pthread_create(&L->vm_thread,&attr,vm_entry,&s);
+        pthread_attr_destroy(&attr);
+    }
+    if (!err) {
+        pthread_mutex_lock(&s.mutex);
+        while (!s.published) pthread_cond_wait(&s.ready,&s.mutex);
+        L->fd=s.fd;
+        pthread_mutex_unlock(&s.mutex);
+        if (L->fd<0) {
+            pthread_join(L->vm_thread,NULL);
+            err=1;
+        }
+    }
+    pthread_cond_destroy(&s.ready);
+    pthread_mutex_destroy(&s.mutex);
+    return !err;
+}
+
 lua_State *lua_newstate(lua_Alloc f, void *ud, unsigned seed) {
-    const char *path = getenv("LUNOX_WORKER");
-    if (!path || path[0] != '/') return NULL;
     if (!f) return NULL;
     StateBox *box = f(ud,NULL,LUA_TTHREAD,sizeof(*box));
     if (!box) return NULL;
@@ -109,22 +156,7 @@ lua_State *lua_newstate(lua_Alloc f, void *ud, unsigned seed) {
     L->external = box->external;
     lua_setallocf(L,f,ud);
     L->seed = seed;
-    int pair[2];
-    if (socketpair(AF_UNIX,SOCK_STREAM|SOCK_CLOEXEC,0,pair)) { client_resize(L,box,sizeof(*box),0); return NULL; }
-    posix_spawn_file_actions_t act;
-    if (pair[0] <= STDERR_FILENO || posix_spawn_file_actions_init(&act)) goto fail;
-    char *args[] = {(char *)path,NULL};
-    int error = posix_spawn_file_actions_adddup2(&act,pair[1],0) ||
-                posix_spawn_file_actions_adddup2(&act,pair[1],1) ||
-                posix_spawn_file_actions_addclosefrom_np(&act,3) ||
-                posix_spawn(&L->child,path,&act,NULL,args,environ);
-    posix_spawn_file_actions_destroy(&act);
-    if (!error) {
-        close(pair[1]);
-        L->fd = pair[0];
-        return L;
-    }
-fail:
-    close(pair[0]); close(pair[1]); client_resize(L,box,sizeof(*box),0);
+    if (start_vm(L)) return L;
+    client_resize(L,box,sizeof(*box),0);
     return NULL;
 }

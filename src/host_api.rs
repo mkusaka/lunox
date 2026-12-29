@@ -1,4 +1,4 @@
-//! A process-local stack protocol. Only the separate C client ever sees
+//! A state-local stack protocol. Only the C client ever sees
 //! pointers. Handles referring to C code are opaque positive integers.
 use super::{
     Callback, Key, Lua, Result, Value, Values, at, bytes, render, table_id, test_stack::ApiStack,
@@ -15,6 +15,7 @@ use std::{
 use super::test_memory::LIBRARIES;
 pub(super) struct Peer {
     catalog: usize,
+    natives: Vec<&'static str>,
     transfer: Values,
     closing: std::collections::HashMap<usize, Vec<usize>>,
     pub(super) objects: std::collections::HashMap<usize, (i64, usize, usize)>,
@@ -24,18 +25,55 @@ mod host_control;
 #[path = "host_debug.rs"]
 mod host_debug;
 const MAX: usize = 1_000_000;
-const BYTES: usize = 16 << 20;
+const BYTES: usize = isize::MAX as usize;
+
+#[cfg(target_os = "linux")]
+thread_local! {
+    static CHANNEL: std::cell::OnceCell<std::os::unix::net::UnixStream> = const { std::cell::OnceCell::new() };
+}
+
+#[cfg(target_os = "linux")]
+impl Lua {
+    /// Internal entry point for the adapter's dedicated pthread. The build
+    /// selects the Rust symbol from the matching archive. No foreign address
+    /// is dereferenced here. The caller owns the descriptor after publication.
+    #[doc(hidden)]
+    pub extern "C" fn lunox_host_entry(ready: extern "C" fn(usize, i32), token: usize) {
+        use std::os::{fd::IntoRawFd, unix::net::UnixStream};
+        let mut published = false;
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let Ok((client, vm)) = UnixStream::pair() else {
+                return;
+            };
+            if CHANNEL.with(|ch| ch.set(vm)).is_err() {
+                return;
+            }
+            published = true;
+            ready(token, client.into_raw_fd());
+            let _ = Self::serve_c_host();
+        }));
+        if !published {
+            ready(token, -1)
+        }
+    }
+}
 
 fn receive() -> std::io::Result<(String, i64, i64, Vec<u8>)> {
-    let mut input = std::io::stdin().lock();
+    #[cfg(target_os = "linux")]
+    if let Some(result) = CHANNEL.with(|ch| ch.get().map(read_request)) {
+        return result;
+    }
+    read_request(std::io::stdin().lock())
+}
+
+fn read_request(mut input: impl Read) -> std::io::Result<(String, i64, i64, Vec<u8>)> {
     let mut h = [0; 40];
     input.read_exact(&mut h)?;
     let word = |n: usize| i64::from_le_bytes(h[n..n + 8].try_into().unwrap());
-    let n = word(32) as usize;
-    if n > BYTES {
-        return Err(std::io::Error::other("C request exceeds frame limit"));
-    }
-    let mut data = vec![0; n];
+    let n = usize::try_from(word(32)).map_err(|_| std::io::Error::other("invalid frame length"))?;
+    let mut data = Vec::new();
+    data.try_reserve_exact(n).map_err(std::io::Error::other)?;
+    data.resize(n, 0);
     input.read_exact(&mut data)?;
     Ok((
         String::from_utf8_lossy(&h[..16])
@@ -47,7 +85,17 @@ fn receive() -> std::io::Result<(String, i64, i64, Vec<u8>)> {
     ))
 }
 fn send(status: i64, value: i64, data: &[u8]) -> Result<()> {
-    let mut out = std::io::stdout().lock();
+    #[cfg(target_os = "linux")]
+    if let Some(result) = CHANNEL.with(|ch| {
+        ch.get()
+            .map(|socket| write_reply(socket, status, value, data))
+    }) {
+        return result;
+    }
+    write_reply(std::io::stdout().lock(), status, value, data)
+}
+
+fn write_reply(mut out: impl Write, status: i64, value: i64, data: &[u8]) -> Result<()> {
     let mut write = || -> std::io::Result<()> {
         for w in [status, value, data.len() as i64] {
             out.write_all(&w.to_le_bytes())?
@@ -88,9 +136,23 @@ impl Lua {
         // independently until the caller explicitly opens them.
         vm.enable_os();
         vm.enable_temp_files();
+        // Assign the same one-based native IDs in every state before the
+        // client can change any library tables. Include functions returned
+        // by iterators or installed lazily, absent from the initial tables.
+        let mut natives = vec!["C.open", "ipairsaux", "utf8.codes.strict", "utf8.codes.lax"];
+        for table in &vm.tables {
+            for (_, value) in table.entries() {
+                if let Native(name) = value {
+                    natives.push(*name);
+                }
+            }
+        }
+        natives.sort_unstable();
+        natives.dedup();
         let saved = vm.alloc();
         vm.peer = Some(Box::new(Peer {
             catalog: saved,
+            natives,
             transfer: vec![],
             closing: Default::default(),
             objects: Default::default(),
@@ -592,11 +654,32 @@ impl Lua {
                 )
             }
             "cfunc" => {
-                if let Function(id) = x
+                // Positive handles are client callbacks. Negative handles
+                // identify VM builtins by name even if a global is replaced.
+                if let Native(name) = x {
+                    let index = self
+                        .peer
+                        .as_ref()
+                        .ok_or("no host")?
+                        .natives
+                        .binary_search(&name)
+                        .map_err(|_| "unknown builtin")?;
+                    n = -(index as i64 + 1);
+                } else if let Function(id) = x
                     && let Some(Callback::Peer(h)) = self.callbacks.get(&id)
                 {
                     n = *h
                 }
+            }
+            "native" => {
+                let name = self
+                    .peer
+                    .as_ref()
+                    .ok_or("no host")?
+                    .natives
+                    .get(count(a)?)
+                    .ok_or("invalid builtin")?;
+                s.values.push(Native(name));
             }
             "closure" => {
                 // Light C functions compare by address. The client interns that

@@ -11,10 +11,65 @@ static int panic1(lua_State *L) { (void)L; return 0; }
 static int panic2(lua_State *L) { (void)L; return 0; }
 static int length(lua_State *L) { lua_pushinteger(L, 77); return 1; }
 
+static void builtin_functions(lua_State *L) {
+    lua_State *other = luaL_newstate();
+    assert(other);
+    luaL_openlibs(other);
+    lua_getglobal(other, "type");
+    lua_CFunction type = lua_tocfunction(other, -1);
+    lua_getglobal(other, "math");
+    lua_getfield(other, -1, "abs");
+    lua_CFunction abs_fn = lua_tocfunction(other, -1);
+    assert(type && abs_fn && type != abs_fn);
+    lua_close(other);
+
+    lua_getglobal(L, "math");
+    lua_getfield(L, -1, "abs");
+    assert(lua_tocfunction(L, -1) == abs_fn);
+    lua_pushcfunction(L, abs_fn);
+    assert(lua_rawequal(L, -1, -2));
+    lua_pushinteger(L, -31);
+    lua_call(L, 1, 1);
+    assert(lua_tointeger(L, -1) == 31);
+    lua_settop(L, 0);
+    lua_getglobal(L, "type");
+    assert(lua_tocfunction(L, -1) == type);
+    lua_pushcfunction(L, type);
+    assert(lua_rawequal(L, -1, -2));
+    lua_pushnil(L);
+    lua_setglobal(L, "type");
+    lua_pushinteger(L, 1);
+    lua_call(L, 1, 1);
+    assert(!strcmp(lua_tostring(L, -1), "number"));
+    lua_pop(L, 1);
+    lua_setglobal(L, "type");
+
+    lua_pushinteger(L, -17);
+    assert(abs_fn(L) == 1 && lua_tointeger(L, -1) == 17);
+    lua_settop(L, 0);
+    lua_pushinteger(L, 77);
+    lua_pushcclosure(L, abs_fn, 1);
+    assert(lua_tocfunction(L, -1) == abs_fn);
+    lua_pushinteger(L, -18);
+    lua_call(L, 1, 1);
+    assert(lua_tointeger(L, -1) == 18);
+    assert(!lua_tocfunction(L, -1));
+    lua_pop(L, 1);
+    assert(luaL_loadstring(L, "return ipairs({11})") == LUA_OK);
+    assert(!lua_tocfunction(L, -1));
+    lua_call(L, 0, 3);
+    lua_CFunction step = lua_tocfunction(L, 1);
+    assert(step && step != type);
+    lua_pushcfunction(L, step);
+    assert(lua_rawequal(L, 1, -1));
+    lua_settop(L, 0);
+}
+
 int main(void) {
     lua_State *L = luaL_newstate();
     assert(L);
     luaL_openlibs(L);
+    builtin_functions(L);
     assert(lua_version(L) == 505);
     assert(strstr(lua_ident, LUA_COPYRIGHT) && strstr(lua_ident, LUA_AUTHORS));
     lua_atpanic(L, panic1);
