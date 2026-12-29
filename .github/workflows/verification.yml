@@ -1,6 +1,9 @@
 name: Extended checks
 on:
   workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/verification.yml', 'verification/**', 'fuzz/**']
   schedule:
     - cron: '43 3 * * 1'
 permissions:
@@ -12,12 +15,20 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        suite: [kani, mutation, coverage, fuzz, upstream]
+        suite: [verus, kani, mutation, coverage, fuzz, upstream]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - run: sudo apt-get update && sudo apt-get install -y mold
+      - if: matrix.suite == 'verus'
+        run: |
+          rustup toolchain install 1.100.1 --profile minimal
+          curl -fsSL --retry 3 'https://github.com/verus-lang/verus/releases/download/release/0.2026.12.27.fb52791/verus-0.2026.12.27.fb52791-x86-linux.zip' -o verus.zip
+          echo '5ba9497f2f90cf652b3aced4b5cb259cac6345b69f47c4c704c6a8702e78ac75  verus.zip' | sha256sum -c -
+          unzip -q verus.zip
+          ./verus-x86-linux/verus --crate-type lib verification/instruction.rs
+          ./verus-x86-linux/verus --crate-type lib verification/floor.rs
       - if: matrix.suite == 'kani'
         run: |
           cargo install --locked kani-verifier
@@ -47,5 +58,6 @@ jobs:
           cargo build --locked --release
           python3 scripts/bench.py
           python3 scripts/upstream.py --inventory
+          python3 scripts/upstream.py --compile-inventory
       - if: ${{ !cancelled() && matrix.suite == 'upstream' }}
         run: python3 scripts/upstream.py
