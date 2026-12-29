@@ -46,6 +46,10 @@ jobs:
       - if: ${{ !cancelled() }}
         run: bash scripts/reference.sh
       - if: ${{ !cancelled() }}
+        run: |
+          cargo build --locked --features c-host --example c_host
+          bash scripts/c-host.sh
+      - if: ${{ !cancelled() }}
         run: python3 scripts/compat.py
       - if: ${{ !cancelled() }}
         run: cargo build --locked --release --example roundtrip

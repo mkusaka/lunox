@@ -1,4 +1,7 @@
 //! Checked register execution for Lua 5.5 binary chunks.
+#[path = "register_loop.rs"]
+mod register_loop;
+
 use super::meta::Operation;
 use super::{Key, Lua, Rc, RefCell, Result, Slot, Value, Values, at, table_id, truth};
 use crate::chunk::{Constant, Proto, load};
@@ -96,6 +99,12 @@ pub(super) struct Frame {
     regs: Rc<Vec<Slot>>,
     pc: usize,
     top: Option<usize>,
+    // Values past maxstacksize cannot be operands of a regular instruction.
+    // Plain scalars here need neither a GC root nor a separately shared slot.
+    spill: Values,
+    // CALL clears everything above its arguments. Retain the logical
+    // extent for debug hooks without rewriting an already-cleared tail.
+    spill_extent: usize,
 }
 
 impl Frame {
@@ -137,6 +146,8 @@ impl Frame {
             regs: Rc::new(regs),
             pc: 0,
             top: None,
+            spill: vec![],
+            spill_extent: 0,
         })
     }
 
@@ -301,13 +312,30 @@ impl Frame {
     }
 
     fn range(&self, begin: usize, end: usize) -> Result<Values> {
-        Ok(self
+        let fixed = self
             .regs
-            .get(begin..end)
-            .ok_or("invalid register range")?
-            .iter()
-            .map(|v| v.borrow().clone())
-            .collect())
+            .get(begin..end.min(self.regs.len()))
+            .ok_or("invalid register range")?;
+        let tail = self
+            .spill
+            .get(..end.saturating_sub(self.regs.len()))
+            .ok_or("invalid open result range")?;
+        let mut values = Vec::with_capacity(fixed.len() + tail.len());
+        values.extend(fixed.iter().map(|v| v.borrow().clone()));
+        values.extend_from_slice(tail);
+        Ok(values)
+    }
+
+    // Debug hooks can read and replace even temporary values. Materialize
+    // before exposing the frame, or if a later open list needs GC roots.
+    fn materialize_spill(&mut self) {
+        if self.spill_extent != 0 {
+            let regs = Rc::make_mut(&mut self.regs);
+            let end = regs.len() + self.spill_extent;
+            regs.extend(self.spill.drain(..).map(slot));
+            regs.resize_with(end, || slot(Value::Nil));
+            self.spill_extent = 0;
+        }
     }
 
     fn end(&mut self, start: usize, count: usize) -> Result<usize> {
@@ -325,12 +353,37 @@ impl Frame {
             if start > self.regs.len() {
                 return Err("invalid result register".into());
             }
-            let end = start + vals.len();
+            let end = start
+                .checked_add(vals.len())
+                .ok_or("open result overflow")?;
             self.top = Some(end);
             if end > self.regs.len() {
-                Rc::make_mut(&mut self.regs).resize_with(end, || slot(Value::Nil));
+                let fixed = self.regs.len() - start;
+                let tail = &vals[fixed..];
+                if tail.iter().all(|v| {
+                    matches!(
+                        v,
+                        Value::Nil | Value::Bool(_) | Value::Int(_) | Value::Float(_)
+                    )
+                }) {
+                    // Keep any slots above the new top until CALL clears
+                    // them. A shorter result list does not write those slots.
+                    self.spill_extent = self.spill_extent.max(tail.len());
+                    if self.spill.len() < tail.len() {
+                        self.spill.resize(tail.len(), Value::Nil);
+                    }
+                    self.spill[..tail.len()].clone_from_slice(tail);
+                    fixed
+                } else {
+                    self.materialize_spill();
+                    if end > self.regs.len() {
+                        Rc::make_mut(&mut self.regs).resize_with(end, || slot(Value::Nil));
+                    }
+                    vals.len()
+                }
+            } else {
+                vals.len()
             }
-            vals.len()
         } else {
             self.top = None;
             count - 1
@@ -499,6 +552,11 @@ impl Lua {
             }
             if let Some((level, results)) = r.closing.take() {
                 if let Some(value) = r.closers.pop_from(level) {
+                    if r.spill_extent != 0 {
+                        r.materialize_spill();
+                        r.refresh(self);
+                        self.roots.value(&value);
+                    }
                     // A close method can inspect the locals live at CLOSE
                     // or RETURN, which need not match the preceding CALL.
                     let pc = r.pc - 1;
@@ -535,6 +593,10 @@ impl Lua {
                     return Ok(step);
                 }
                 continue;
+            }
+            if self.debug_state.hook_enabled && r.spill_extent != 0 {
+                r.materialize_spill();
+                r.refresh(self);
             }
             if self.debug_state.hook_enabled
                 && let Some(l) = self.debug_state.locals.last_mut()
@@ -751,7 +813,8 @@ impl Lua {
                     let argv = r.range(a + 1, end)?;
                     // CALL sets the stack top. Dead temporaries above it must
                     // not retain weak keys through a collection in the callee.
-                    for dead in &r.regs[end..] {
+                    r.spill.truncate(end.saturating_sub(r.regs.len()));
+                    for dead in &r.regs[end.min(r.regs.len())..] {
                         dead.replace(Value::Nil);
                     }
                     if name == Opcode::Tailcall {
@@ -876,6 +939,7 @@ impl Lua {
                         r.write(a, control.counter)?;
                         r.write(a + 1, control.step)?;
                         r.write(a + 2, control.index)?;
+                        register_loop::accelerate(self, r, a, ins.bx())?;
                     } else {
                         r.jump(ins.bx() as i64 + 1)?;
                     }
@@ -985,6 +1049,43 @@ impl Lua {
 mod tests {
     use super::*;
     use crate::chunk::{Upvalue, dump};
+
+    #[test]
+    fn open_scalar_tail_is_bounded_and_materializes_before_collectables() -> Result<()> {
+        let proto = Proto {
+            max_stack: 3,
+            ..Proto::default()
+        };
+        let mut frame = Frame::new(Rc::new(ByteFn::loaded(proto, Value::Nil)), vec![])?;
+        let mut values = vec![Value::Int(9); 1024];
+        frame.store_results(1, 0, &values)?;
+        assert_eq!(frame.regs.len(), 3);
+        assert_eq!(frame.end(1, 0)?, 1025);
+        assert!(frame.end(1, 0).is_err());
+        assert_eq!(frame.range(1, 1025)?, values);
+        assert!(frame.range(1, 1026).is_err());
+        assert!(frame.range(3, 2).is_err());
+        assert!(frame.store_results(4, 0, &values).is_err());
+        frame.spill.truncate(20);
+        frame.materialize_spill();
+        assert_eq!(frame.regs.len(), 1025);
+        assert_eq!(frame.read(22)?, Value::Int(9));
+        assert_eq!(frame.read(23)?, Value::Nil);
+        let proto = Proto {
+            max_stack: 3,
+            ..Proto::default()
+        };
+        let mut frame = Frame::new(Rc::new(ByteFn::loaded(proto, Value::Nil)), vec![])?;
+        frame.store_results(1, 0, &values)?;
+        values[900] = Value::Table(1);
+        frame.store_results(1, 0, &values)?;
+        assert!(frame.spill.is_empty());
+        let mut traced = false;
+        frame.trace(&mut |v| traced |= *v == Value::Table(1));
+        assert!(traced);
+        assert_eq!(frame.range(1, 1025)?, values);
+        Ok(())
+    }
 
     #[test]
     fn register_math_matches_general_numeric_path() -> Result<()> {

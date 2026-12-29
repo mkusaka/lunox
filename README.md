@@ -74,10 +74,13 @@ provide a hard memory limit. An evaluation budget does not bound native callback
 or all parsing work. Use only trusted inputs.
 
 The library targets portable Lua. An optional [native host](docs/virtual-files.md#trusted-host-capabilities)
-loads trusted C modules out of process. Lunox has no in-process C ABI. Debug information, coroutines, GC timing and
+loads trusted C modules out of process. In the other direction the optional
+[Linux C adapter](docs/c-host.md) supports a subset of the Lua 5.5
+embedding API using a separate Rust worker. Lunox has no in-process C ABI. Debug information, coroutines, GC timing and
 platform-specific behavior may differ. The collector marks atomically and
 sweeps in batches. Kani checks selected Rust functions. Verus covers
-abstract models. Neither establishes correctness of the complete interpreter.
+abstract models and three arithmetic kernels checked against the Rust
+source. Whole-interpreter correctness remains open.
 
 The separate `lunoxc` binary emits Lua 5.5 bytecode for supported source
 constructs. The register VM accepts compatible binary chunks. See the

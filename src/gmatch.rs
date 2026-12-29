@@ -63,7 +63,8 @@ impl Lua {
             ],
         );
         let iterator = crate::pattern::gmatch(source, pattern, start, self.pattern_work);
-        self.callbacks.insert(id, Box::new(iterator));
+        self.callbacks
+            .insert(id, super::Callback::Rust(Box::new(iterator)));
         Ok(vec![Value::Function(id)])
     }
 }

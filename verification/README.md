@@ -3,7 +3,13 @@
 [Verification CI](../.github/workflows/verification.yml) runs
 `cargo kani --lib --no-default-features` on the selected Rust target,
 omitting the optional process-wide signal handler. Each Verus file is a
-standalone model. Run a model with a command such as
+standalone verification unit. Before running Verus, use
+`python3 scripts/check_proof_bodies.py` to compare the executable kernels
+with the runtime after stripping common leading indentation. This checks
+the named Rust signatures and complete bodies against the marked portions
+of their Verus counterparts. It is a source consistency check. It does
+not prove the extraction script, the compiler, or the surrounding dispatch.
+Run an individual unit with a command such as
 `verus --crate-type lib verification/instruction.rs`. Check the verifier
 logs for the exact revision before reporting a property as verified.
 Adding a harness or passing a Rust test alone provides no verifier result.
@@ -14,7 +20,7 @@ Adding a harness or passing a Rust test alone provides no verifier result.
 | --- | --- | --- |
 | [opcode_proofs.rs](../src/opcode_proofs.rs) | All 32-bit words. Reconstruct fields, check signed biases, accept tags 0–84 and preserve the tag in the decoded enum | Opcode implementation and mapping of each tag to its Lua name |
 | [validate_proofs.rs](../src/validate_proofs.rs) | Target-width register ranges, signed 64-bit branch offsets, and encoded jump destinations with an in-bounds instruction pointer | A destination being a valid instruction boundary, paired instructions and open result flow |
-| [ops_proofs.rs](../src/ops_proofs.rs) | All signed 64-bit values and counts for the shift helper. Division of signed 8-bit pairs widened to 64 bits, including zero divisors. Every signed 64-bit dividend with divisor −1, including the wrapping minimum | Dispatch through metamethods and general full-width signed division |
+| [ops_proofs.rs](../src/ops_proofs.rs) | All signed 64-bit values and counts for the shift helper. Division of signed 8-bit pairs widened to 64 bits, including zero divisors. Every signed 64-bit dividend with divisor −1, including the wrapping minimum | Dispatch through metamethods. The separate Verus kernel covers full-width signed division |
 
 The [instruction model](instruction.rs) covers partitioning a word and
 reconstructing register field A. Encoding and decoding a word leave
@@ -22,10 +28,15 @@ the semantics of the resulting VM transition open.
 
 ## Arithmetic and runtime models
 
-Run `verus --crate-type lib verification/floor.rs` for the abstract division
-adjustment lemma. It assumes a valid truncating quotient/remainder pair and
-models unbounded integers. The separate Kani check for divisor −1 requires a zero
-remainder and checks that the minimum signed dividend wraps to itself.
+[`floor.rs`](floor.rs) verifies the signed `floor_pair` kernel from
+[`src/ops.rs`](../src/ops.rs) on every pair of `i64` values. Zero divisors
+return `None`. The minimum dividend with divisor −1 returns the minimum
+and a zero remainder. In every other case the postcondition uses mathematical
+integers to check the quotient identity, the remainder sign and the strict
+bound on its magnitude. The proof derives truncating division from Euclidean
+division and verifies the sign-mask test and that the adjustment fits.
+Kani independently checks the error wrapper on a small domain and every
+dividend with divisor −1.
 
 Run `verus --crate-type lib verification/border.rs` for the table length
 search model. It proves that the returned integer is zero or present, and
@@ -37,7 +48,16 @@ storage bookkeeping or the refinement from hash lookups to a boolean slice.
 Run `verus --crate-type lib verification/loops.rs` for integer FORPREP.
 The increasing and decreasing lemmas prove that the last value selected by
 the quotient stays inside the bound and one more step crosses it. Their
-premises exclude empty loops and assume a rounded limit. The Kani harness in
+premises exclude empty loops and assume a rounded limit. The executable
+`integer_remaining` contract also covers empty ranges and all signed
+endpoints with any nonzero signed step. It establishes a live-loop
+invariant over the current index, signed step, rounded bound and unsigned
+remaining count. The `integer_next` transition preserves that invariant
+and strictly decreases the residual count, or terminates exactly when
+the next index would exceed the bound. The mathematical candidate past
+the last iteration need not fit in `i64`. These proofs assume successful
+numeric conversion, no external writes and intact counter bits across
+register transfers. The Kani harness in
 `src/numeric_loop.rs` calls `Control::prepare` and, for nonempty loops,
 `Control::advance` once. It checks all signed 64-bit endpoint pairs for
 steps 1, −1, 2, −2 and the minimum signed integer against widened arithmetic.
@@ -55,8 +75,27 @@ the roots and leastness at convergence. For any finite enumeration covering
 a closed heap containing the roots, each changing round strictly decreases
 its unmarked position count.
 This proves convergence within the enumeration length even with duplicate
-positions. Concrete worklist refinement, resurrection and finalizer
-ordering remain open.
+positions.
+
+The queue proof in the same file replays any finite expansion order
+that processes only previously queued objects. Each pop discovers
+ordinary successors, values waiting on this key, and entries whose key
+was already marked when their table was expanded. This includes a table
+used as its own key. When the sets of expanded and discovered objects
+coincide, the result equals the fixed point of the round-based model.
+The proof uses sets and permits redundant pops. It leaves concrete
+queue storage, iteration order, and finalization to other checks.
+
+Two Kani harnesses in [`src/gc_edges.rs`](../src/gc_edges.rs) check the
+runtime's entry classifier on symbolic table IDs, both weakness flags,
+key liveness and absent or present object endpoints, and the two-way
+index translation between a finite table/function arena and the sweep
+bitmap when its size is representable. Threads have no bitmap position.
+Tests compare the collector with a synchronous three-node reference
+closure for 2,048 combinations of roots, strong links, optional entries
+and weak modes. A suspended coroutine test checks a key retained and
+then cleared through a shared upvalue. These checks do not establish
+completeness of root discovery in arbitrary programs.
 
 ## Loop optimizations and frame bounds
 
@@ -70,7 +109,11 @@ allocation fault injection before attempting this optimization. It can
 resolve certain local leaf calls and indexed stores. An indexed store
 can grow a table and fail. [Integer loop tests](../tests/integer_body.rs)
 and [store tests](../tests/loop_stores.rs) compare selected cases with
-ordinary evaluation. Kani checks six operations against widened integer
+ordinary evaluation. The projection lemmas require one copy with no
+intermediate observers, reading either the index, an invariant input or
+the destination itself. The last case is idempotent. No lemma establishes
+that every AST selected by the optimizer meets these assumptions.
+Kani checks six operations against widened integer
 arithmetic followed by conversion to signed 64-bit values.
 
 Run Verus separately on `verification/frame.rs` and `verification/control.rs`.
@@ -165,6 +208,15 @@ and iteration with a `BTreeMap` model. See the
 [allocation pressure tests](../docs/embedding.md#test-allocation-pressure)
 for checks that exercise actual reservations.
 
+## Register loops
+
+The [register batch check](../src/register_loop.rs) covers a full 1,024-visit
+batch for arbitrary signed 64-bit initial value, start and step. It compares
+index accumulation and last-index projection with widened arithmetic modulo
+2^64. A separate executable test covers every partial length on selected
+inputs. Loop recognition and the legality of skipping intermediate writes
+are outside this proof.
+
 ## Next checks against the runtime
 
 These are open obligations. Each item identifies an observable failure
@@ -176,20 +228,17 @@ that the current arithmetic checks and abstract models can miss.
    Inject failure before migration and check that the old entries survive.
    Check that constructor emission and decoding supply the expected
    hints, including a final expression with a variable number of results.
-2. **GC and close ordering.** Compare a small concrete heap with the
-   closure computed by the marking model. Include suspended registers,
-   shared upvalues and weak keys. Check that weak values clear before
-   resurrection, that live IDs never enter the free list, and that a
-   finalizer cannot deliver debug hooks while it runs. Check hook
-   restoration after both successful and failing finalizers.
+2. **GC and close ordering.** Extend the queue invariant to the concrete
+   pending map and the second mark pass. Prove the finalization and hook
+   ordering currently exercised by the resurrection, weak-key, suspended
+   upvalue and failed-finalizer tests.
 3. **Bytecode control flow.** For short validated instruction sequences,
    check every successor against the actual dispatch step. Include
    jumps around `EXTRAARG`, skipped comparisons, open calls and variable
    result counts. Require the consumer to see the producer's stack top.
-4. **Machine arithmetic.** Extend the first-step check to arbitrary
-   nonzero steps and establish a repeated-step invariant. For signed
-   divisors other than zero and −1, verify the floor division identity
-   and remainder bounds over the full machine range.
+4. **Machine arithmetic.** Connect numeric coercion and floating-limit
+   rounding to integer preparation and prove preservation of the count
+   bit pattern across all frame moves and conversions.
 
 End-to-end equivalence between source execution and generated bytecode
 remains open, including side effects, error objects, yielded calls and

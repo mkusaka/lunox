@@ -16,7 +16,7 @@ CASES = {
 
 
 # Keep this group separate so the original five-case geometric mean stays
-# comparable. The nested call and side effect force ordinary AST evaluation.
+# comparable. Include a nested identity and a captured counter update.
 def leaf(declaration, call, check=""):
     return (f"{declaration} local n=0 for i=1,100000 do n={call} end "
             f"{check} print(n)")

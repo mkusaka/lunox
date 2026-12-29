@@ -1,7 +1,7 @@
 # Release qualification
 
 The intended initial target is Rust embedding and CLI execution of trusted
-Lua 5.5.1 programs. An explicit subprocess host provides native module calls. This project does not provide a drop-in C ABI. See
+Lua 5.5.1 programs. An explicit subprocess host provides native module calls. The optional [C adapter](c-host.md) supports a tested subset of the ABI. See
 [the source map](porting.md) for the language and library work in M1–M6.
 
 ## Candidate profile
@@ -45,7 +45,7 @@ running the local differential and benchmark scripts.
 | M7 compatibility and properties | `ohm nextest run --locked --workspace --all-features`, `ohm test --doc`, `ohm clippy --locked --all-targets --all-features -- -D warnings` | Unit and integration results, properties, minimized regressions, no unexplained skips |
 | M7 differential execution | `scripts/compat.py`, `scripts/generated.py`, `scripts/bytecode.py`, `scripts/upstream.py` | Separate direct execution, bidirectional chunk loading and official suite results |
 | M8 test strength | Extended checks for fuzz, coverage, opcodes and operators | Preserve reproductions, inspect surviving mutations and uncovered branches |
-| M9 verification | Kani on the Rust crate and Verus on the [models](../verification/README.md) | Record each harness, domain and assumption separately. Recheck after changes |
+| M9 verification | Kani on the Rust crate and Verus on the [models and arithmetic kernels](../verification/README.md) | Record each harness, domain and assumption separately. Recheck after changes |
 | M10 performance | `python3 scripts/bench.py --samples 21` | Paired medians, command output equality, build flags and reference version |
 | M11 operational tests | `ohm run --release --example soak -- 100000` and `python3 scripts/upstream.py --large` | Repeated invocations, error recovery, memory high-water mark and GC latency |
 | M12 release | `python3 scripts/check-release.py REVISION REPORT.json` | Same-revision evidence, manual review, platform results and known differences |
@@ -73,8 +73,12 @@ interpreter. Speedup uses the ratio of reference to Lunox wall medians.
 The separate `--paths` group keeps the original five-case mean comparable.
 The integer loops run 100,000 iterations each. Identity, literal,
 duplicate-parameter and increment returns exercise the source loop
-optimization. Nested calls and observable counter updates require ordinary
-evaluation. The unpack pair reads identical sparse intervals four times,
+optimization. The nested case composes two pure calls. The counter
+case updates one captured integer before returning its argument. Both
+can run through guarded source loops. An active hook, execution budget,
+or an unrecognized side effect keeps ordinary evaluation. The string
+case retains copy-on-write semantics and rechecks its target after
+each collector checkpoint. The unpack pair reads identical sparse intervals four times,
 directly and through an `__index` proxy. Both check holes, cardinality and
 the last entry. Each timed output must match direct C Lua execution.
 Compare individual rows between builds on the same host. Small workloads

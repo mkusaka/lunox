@@ -214,3 +214,154 @@ fn integer_leaf_return_keeps_hooks_and_budgets_visible() -> Result<(), String> {
     assert_eq!(vm.run(script)?, [Value::Int(500)]);
     Ok(())
 }
+
+#[test]
+fn nested_integer_calls_only_fold_single_pure_results() -> Result<(), String> {
+    compare(
+        r#"
+        local function id(a) return a end
+        local function plus(a) return a+1 end
+        local function pick(a,a) return a end
+        local function pair() return 1,2 end
+        local x,y,z=math.maxinteger,0,0
+        for i=13,1,-1 do
+            x=id(plus(x))
+            y=pick(x,id(i))
+            z=plus(id(y))
+        end
+        assert(x==math.mininteger+12 and y==1 and z==2)
+        for i=1,12 do x=pick(pair()) end
+        assert(x==2)
+        local function bad() error('must run') end
+        assert(not pcall(function() for i=1,12 do x=id(i,bad()) end end))
+        return x,y,z
+    "#,
+    )?;
+    Ok(())
+}
+
+#[test]
+fn captured_update_preserves_input_snapshot_and_binding_identity() -> Result<(), String> {
+    compare(
+        r#"
+        local c=math.maxinteger
+        local function bump(a) c=c+1 return a end
+        local function shadow(c) c=c+1 return c end
+        local last,t=0,{}
+        for i=1,15 do last=bump(c) t[i]=bump(c) end
+        assert(c==math.mininteger+29 and last==c-2 and t[15]==c-1)
+        for i=1,16 do c=bump(c) end
+        assert(c==math.mininteger+29)
+        do
+            local c=30
+            for i=1,17 do c=bump(c) end
+            assert(c==30)
+        end
+        assert(c==math.mininteger+46)
+        for i=1,13 do last=shadow(i) end
+        assert(last==14 and c==math.mininteger+46)
+        local function id(x) return x end
+        for i=1,15 do last=id(i,bump(c)) end
+        assert(last==15 and c==math.mininteger+61)
+        return c,last,t[1],t[15]
+    "#,
+    )?;
+    Ok(())
+}
+
+#[test]
+fn string_loop_preserves_aliases_and_rechecks_callee_after_collection() -> Result<(), String> {
+    compare(
+        r#"
+        local initial="A\0b\255"
+        local s=initial
+        local t={[initial]=17}
+        local reverse=string.reverse
+        for i=1,11 do s=reverse(s) end
+        assert(s=="\255b\0A" and t[initial]==17 and not t[s])
+        for i=1,12 do s=string.lower(s) end
+        assert(s=="\255b\0a")
+        for i=1,12 do s=string.upper(s) end
+        assert(s=="\255B\0A")
+        assert(not pcall(function() for string=1,12 do s=string.reverse(s) end end))
+        assert(not pcall(function() for reverse=1,12 do s=reverse(s) end end))
+        local calls=0
+        local function replace()
+            string.reverse=function(v) calls=calls+1 return reverse(v) end
+        end
+        collectgarbage("stop")
+        for i=1,300 do s=reverse(s) end
+        assert(s=="\255B\0A")
+        -- Use non-interned strings so the loop itself creates GC pressure.
+        s=string.rep(s,32)
+        local expected=reverse(s)
+        collectgarbage()
+        do local obj=setmetatable({}, {__gc=replace}) end
+        collectgarbage("restart")
+        for i=1,1001 do s=string.reverse(s) end
+        string.reverse=reverse
+        assert(calls>0 and s==expected)
+        return s,initial,t[initial]
+    "#,
+    )?;
+    Ok(())
+}
+
+#[test]
+fn string_transform_hook_and_budget_guards() -> Result<(), String> {
+    compare(
+        r#"
+        local seen,s=0,"abc"
+        local reverse=string.reverse
+        debug.sethook(function(event)
+            if event=="call" and debug.getinfo(2,"f").func==reverse then seen=seen+1 end
+        end,"c")
+        for i=1,30 do s=reverse(s) end
+        debug.sethook()
+        assert(seen==30)
+        return seen,s
+    "#,
+    )?;
+    let mut vm = Lua::new();
+    vm.set_budget(Some(200));
+    let source = br#"local s="abc" for i=1,100 do s=string.reverse(s) end return s"#;
+    assert!(vm.run(source).unwrap_err().contains("budget"));
+    vm.set_budget(None);
+    assert_eq!(vm.run(source)?, [Value::bytes(b"abc".to_vec())]);
+    Ok(())
+}
+
+#[test]
+fn single_projection_batches_publish_the_last_value() -> Result<(), String> {
+    for count in [9, 1023, 1024, 1025, 2048, 2049] {
+        compare(&format!(
+            r#"
+            local function id(x) return x end
+            local x,y,z,w=0,0,17,0
+            for i=1,{count} do x=id(id(i)) end
+            for i=math.mininteger+{count}-1,math.mininteger,-1 do y=id(i) end
+            for i=1,{count} do z=id(z) end
+            for i=1,{count} do w=id(x) end
+            assert(x=={count} and y==math.mininteger and z==17 and w==x)
+            return x,y,z,w
+        "#
+        ))?;
+    }
+    Ok(())
+}
+
+#[test]
+fn transformed_strings_match_ordinary_storage_accounting() -> Result<(), String> {
+    compare(
+        r#"
+        local s=string.char(32,56,52)
+        collectgarbage()
+        local before=collectgarbage("count")
+        for i=1,20 do s=string.reverse(s) end
+        _G.dst=s
+        collectgarbage()
+        return s,collectgarbage("count")-before
+    "#,
+    )?;
+    Ok(())
+}

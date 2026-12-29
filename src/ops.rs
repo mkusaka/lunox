@@ -115,16 +115,26 @@ fn shift(x: i64, n: i64) -> i64 {
     }
 }
 
-fn div_rem(a: i64, b: i64) -> Result<(i64, i64), String> {
+// Checked against the executable body in verification/floor.rs.
+fn floor_pair(a: i64, b: i64) -> Option<(i64, i64)> {
     if b == 0 {
-        return Err("attempt to divide by zero".into());
+        return None;
     }
-    let (q, r) = (a.wrapping_div(b), a.wrapping_rem(b));
-    if r != 0 && r.is_negative() != b.is_negative() {
-        Ok((q - 1, r + b))
+    if a == i64::MIN && b == -1 {
+        return Some((i64::MIN, 0));
+    }
+    let q = a / b;
+    let r = a % b;
+    // Arithmetic right shift yields the sign mask, even for i64::MIN.
+    if r != 0 && (r >> 63) != (b >> 63) {
+        Some((q - 1, r + b))
     } else {
-        Ok((q, r))
+        Some((q, r))
     }
+}
+
+fn div_rem(a: i64, b: i64) -> Result<(i64, i64), String> {
+    floor_pair(a, b).ok_or_else(|| "attempt to divide by zero".into())
 }
 
 fn equal(a: &Value, b: &Value) -> bool {
@@ -237,6 +247,26 @@ mod tests {
         }
         assert_eq!(div_rem(i64::MIN, -1), Ok((i64::MIN, 0)));
         assert!(div_rem(1, 0).is_err());
+    }
+
+    #[test]
+    fn floor_extremes_match_widened_division() {
+        let edges = [i64::MIN, i64::MIN + 1, -3, -1, 0, 1, 2, i64::MAX];
+        for a in edges {
+            for b in edges {
+                if b == 0 {
+                    assert_eq!(div_rem(a, b).unwrap_err(), "attempt to divide by zero");
+                    continue;
+                }
+                let (x, y) = (i128::from(a), i128::from(b));
+                let q = if y > 0 {
+                    x.div_euclid(y)
+                } else {
+                    (-x).div_euclid(-y)
+                };
+                assert_eq!(div_rem(a, b), Ok((q as i64, (x - q * y) as i64)));
+            }
+        }
     }
 
     #[test]

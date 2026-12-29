@@ -94,6 +94,8 @@ impl Roots {
     }
 }
 
+#[path = "gc_edges.rs"]
+mod edges;
 #[path = "gc_observation.rs"]
 mod observation;
 
@@ -536,20 +538,18 @@ impl Lua {
                             weak_tables.push((id, weak_values));
                         }
                         for (key, value) in self.tables[id].entries() {
-                            let key = Object::from_key(key);
-                            if !weak_keys {
-                                queue.extend(key);
-                            }
-                            if weak_values {
-                                continue;
-                            }
-                            let Some(target) = Object::from_value(value) else {
-                                continue;
-                            };
-                            if let Some(k) = key.filter(|k| weak_keys && !marked.contains(k)) {
-                                pending.entry(k).or_default().push(target);
-                            } else {
-                                queue.push(target);
+                            let (strong, target) = edges::entry_edges(
+                                weak_keys,
+                                weak_values,
+                                Object::from_key(key),
+                                Object::from_value(value),
+                                |k| marked.contains(&k),
+                            );
+                            queue.extend(strong);
+                            match target {
+                                edges::Target::Skip => {}
+                                edges::Target::Ready(v) => queue.push(v),
+                                edges::Target::Wait(k, v) => pending.entry(k).or_default().push(v),
                             }
                         }
                     }
@@ -664,10 +664,8 @@ impl Lua {
                 candidates[tables + id] = false
             }
             for obj in marked {
-                match obj {
-                    Object::Table(id) => candidates[id] = false,
-                    Object::Function(id) => candidates[tables + id] = false,
-                    Object::Thread(_) => {}
+                if let Some(slot) = edges::slot(tables, obj) {
+                    candidates[slot] = false;
                 }
             }
             self.collector.work.extend(
@@ -675,13 +673,7 @@ impl Lua {
                     .into_iter()
                     .enumerate()
                     .filter(|(_, dead)| *dead)
-                    .map(|(i, _)| {
-                        if i < tables {
-                            Object::Table(i)
-                        } else {
-                            Object::Function(i - tables)
-                        }
-                    }),
+                    .map(|(i, _)| edges::object(tables, i)),
             );
         } else {
             marked.extend(self.free_tables.iter().copied().map(Object::Table));

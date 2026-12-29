@@ -106,7 +106,15 @@ use storage::Table;
 // A closure captures bindings at declaration, sharing the cells of those
 // bindings. Objects only contain numeric references into the owning VM.
 type Slot = Rc<RefCell<Value>>;
-type Callback = Box<dyn Fn(&[Value]) -> Result<Values>>;
+type ScalarCallback = Box<dyn Fn(&[Value]) -> Result<Values>>;
+enum Callback {
+    Rust(ScalarCallback),
+    #[cfg(feature = "c-host")]
+    Peer(i64),
+}
+#[cfg(feature = "c-host")]
+#[path = "host_api.rs"]
+mod host_api;
 #[derive(Clone, Default)]
 enum Varargs {
     #[default]
@@ -254,6 +262,8 @@ pub struct Lua {
     roots: gc::Roots,
     finalizers: gc::Finalizers,
     pending_error: Option<Value>,
+    #[cfg(feature = "c-host")]
+    handler_exhausted: bool,
     close_handler: Option<CloseHandler>,
     command_diagnostics: bool,
 }
@@ -309,6 +319,8 @@ impl Lua {
             roots: Default::default(),
             finalizers: Default::default(),
             pending_error: None,
+            #[cfg(feature = "c-host")]
+            handler_exhausted: false,
             close_handler: None,
             command_diagnostics: false,
         };
@@ -429,7 +441,8 @@ impl Lua {
         F: Fn(&[Value]) -> Result<Values> + 'static,
     {
         let id = self.alloc_function(None);
-        self.callbacks.insert(id, Box::new(callback));
+        self.callbacks
+            .insert(id, Callback::Rust(Box::new(callback)));
         self.set(0, Key::bytes(name.as_bytes().to_vec()), Value::Function(id));
     }
 
@@ -1251,7 +1264,11 @@ impl Lua {
                 return self.invoke_api(id, fixed, args);
             }
             if let Some(callback) = self.callbacks.get(&id) {
-                let values = callback(&args)?;
+                let values = match callback {
+                    Callback::Rust(call) => call(&args)?,
+                    #[cfg(feature = "c-host")]
+                    Callback::Peer(handle) => return self.host_callback(*handle, id, args),
+                };
                 if values.iter().any(|v| {
                     matches!(
                         v,
@@ -1751,9 +1768,15 @@ impl Lua {
                         .push((Rc::from("(for state)"), Rc::new(RefCell::new(Value::Nil))));
                 }
                 scope.bind(name, Value::Nil);
+                let transform = string_call::Transform::parse(name, body);
                 let mark = self.roots.mark();
                 loop {
                     self.roots.restore(mark);
+                    if let Some(transform) = &transform
+                        && transform.run(self, env, &mut control)?
+                    {
+                        break;
+                    }
                     self.tick()?;
                     scope.bindings[base].1.replace(control.counter.clone());
                     scope.bindings[base + 1].1.replace(control.step.clone());

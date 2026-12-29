@@ -99,6 +99,8 @@ impl Lua {
             .take()
             .unwrap_or_else(|| super::bytes(message));
         let initial = self.native_depth;
+        #[cfg(feature = "c-host")]
+        let mut exhausted = true;
         let mut result = super::bytes("error in error handling");
         for depth in initial + 1..=super::NATIVE_LIMIT {
             self.native_depth = depth;
@@ -107,6 +109,10 @@ impl Lua {
             }
             match self.call(handler.clone(), vec![error]) {
                 Ok(results) => {
+                    #[cfg(feature = "c-host")]
+                    {
+                        exhausted = false;
+                    }
                     result = Self::protected_error(super::at(&results, 0));
                     break;
                 }
@@ -117,6 +123,10 @@ impl Lua {
                         .unwrap_or_else(|| super::bytes(&msg))
                 }
             }
+        }
+        #[cfg(feature = "c-host")]
+        {
+            self.handler_exhausted = exhausted;
         }
         self.native_depth = initial;
         self.threads.overflow_handler = previous;

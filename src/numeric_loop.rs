@@ -8,6 +8,22 @@ pub(crate) struct Control {
     pub index: Value,
 }
 
+// These two kernels are checked against verification/loops.rs.
+// numeric_for rejects a zero step before converting the limit.
+fn integer_remaining(start: i64, end: i64, delta: i64) -> Option<u64> {
+    if (delta > 0 && start > end) || (delta < 0 && start < end) {
+        return None;
+    }
+    Some(start.abs_diff(end) / delta.abs_diff(0))
+}
+
+fn integer_next(count: u64, x: i64, delta: i64) -> Option<(u64, i64)> {
+    if count == 0 {
+        return None;
+    }
+    Some((count - 1, x.wrapping_add(delta)))
+}
+
 impl Control {
     pub fn prepare(initial: Value, limit: Value, step: Value) -> Result<Option<Self>, String> {
         let (index, limit, step) = crate::ops::numeric_for(initial, limit, step)?;
@@ -24,10 +40,10 @@ impl Control {
                     Float(f) => f.ceil() as i64,
                     _ => return Err("invalid numeric limit".into()),
                 };
-                if (*delta > 0 && *start > end) || (*delta < 0 && *start < end) {
+                let Some(remaining) = integer_remaining(*start, end, *delta) else {
                     return Ok(None);
-                }
-                Int((start.abs_diff(end) / delta.unsigned_abs()) as i64)
+                };
+                Int(remaining as i64)
             }
             (Float(x), Float(end), Float(delta)) => {
                 if if *delta > 0.0 { end < *x } else { *x < end } {
@@ -47,11 +63,11 @@ impl Control {
     pub fn advance(&mut self) -> Result<bool, String> {
         match (&mut self.counter, &self.step, &mut self.index) {
             (Int(count), Int(delta), Int(x)) if *delta != 0 => {
-                if *count == 0 {
+                let Some((remaining, next)) = integer_next(*count as u64, *x, *delta) else {
                     return Ok(false);
-                }
-                *count = count.wrapping_sub(1);
-                *x = x.wrapping_add(*delta);
+                };
+                *count = remaining as i64;
+                *x = next;
             }
             (Float(end), Float(delta), Float(x)) if *delta != 0.0 => {
                 let next = *x + delta;

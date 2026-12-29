@@ -772,7 +772,7 @@ impl Lua {
         self.callback_slots.insert(id, slots);
         self.callbacks.insert(
             id,
-            Box::new(move |_| {
+            super::Callback::Rust(Box::new(move |_| {
                 let mut file = handle.borrow_mut();
                 let cursor = file.as_mut().ok_or("file is already closed")?;
                 if !cursor.readable {
@@ -786,7 +786,7 @@ impl Lua {
                     return Ok(Vec::new());
                 }
                 Ok(values)
-            }),
+            })),
         );
         let iterator = Value::Function(id);
         Ok(if auto {
@@ -1080,8 +1080,10 @@ impl Lua {
                 "reader.read" if stdout => return Ok(failure("bad file descriptor", 9)),
                 "reader.lines" if stdout => {
                     let id = self.guest_function(None)?;
-                    self.callbacks
-                        .insert(id, Box::new(|_| Err("bad file descriptor".into())));
+                    self.callbacks.insert(
+                        id,
+                        super::Callback::Rust(Box::new(|_| Err("bad file descriptor".into()))),
+                    );
                     return Ok(vec![Value::Function(id)]);
                 }
                 _ => {}

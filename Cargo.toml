@@ -17,6 +17,7 @@ lto = "thin"
 codegen-units = 1
 
 [features]
+c-host = []
 default = ["signals"]
 signals = ["dep:signal-hook"]
 
@@ -25,3 +26,7 @@ signal-hook = { version = "0.4.7", default-features = false, optional = true }
 
 [target.'cfg(unix)'.dev-dependencies]
 rustix = { version = "1.1.7", features = ["fs", "pipe", "process"] }
+
+[[example]]
+name = "c_host"
+required-features = ["c-host"]

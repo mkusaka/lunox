@@ -1,4 +1,4 @@
-//! Resolve local integer assignments, pure leaf calls and plain indexed
+//! Resolve local integer assignments, guarded leaf calls and plain indexed
 //! table writes once for a counted loop.
 //! All guards run before the first store. The selected operators are total
 //! on integers and preserve the operand type. No guest allocation, calls,
@@ -27,6 +27,7 @@ impl Input<'_> {
     }
 }
 
+#[derive(Clone, Copy)]
 enum Op {
     Add,
     Sub,
@@ -64,13 +65,67 @@ impl Op {
     }
 }
 
+// A leaf can update one captured integer before returning a pure
+// expression over its arguments. Resolve the captured slot in the
+// declaring environment. A same-named local in the caller is unrelated.
+struct Update {
+    slot: Slot,
+    op: Op,
+    delta: i64,
+}
+
+impl Update {
+    fn resolve(f: &super::Closure, targets: &[Expr], values: &[Expr]) -> Option<Self> {
+        let ([Expr::Var(name)], [Expr::Binary(op, lhs, rhs, _)]) = (targets, values) else {
+            return None;
+        };
+        if f.params.contains(name) || !matches!(&**lhs, Expr::Var(var) if var == name) {
+            return None;
+        }
+        let Expr::Int(delta) = &**rhs else {
+            return None;
+        };
+        let slot = f.locals.get(name)?;
+        if !matches!(*slot.borrow(), Value::Int(_)) {
+            return None;
+        }
+        Some(Self {
+            slot: slot.clone(),
+            op: Op::parse(op)?,
+            delta: *delta,
+        })
+    }
+
+    fn apply(&self) {
+        let mut value = self.slot.borrow_mut();
+        let Value::Int(n) = &mut *value else {
+            unreachable!("preflight checked integer")
+        };
+        *n = self.op.eval(*n, self.delta);
+    }
+}
+
+#[derive(Clone, Copy)]
 enum Source<'a> {
     Read(Input<'a>),
     Binary(Input<'a>, Op, Input<'a>),
 }
 
 impl<'a> Source<'a> {
-    fn resolve(vm: &Lua, env: &'a Env, index: &str, expr: &Expr) -> Option<Self> {
+    fn input(self) -> Option<Input<'a>> {
+        match self {
+            Self::Read(input) => Some(input),
+            Self::Binary(..) => None,
+        }
+    }
+
+    fn resolve(
+        vm: &Lua,
+        env: &'a Env,
+        index: &str,
+        expr: &Expr,
+        depth: u8,
+    ) -> Option<(Self, Option<Update>)> {
         let input = |expr: &Expr| match expr {
             Expr::Var(var) if var == index => Some(Input::Index),
             Expr::Var(var) => Some(Input::Local(integer_slot(env, var)?)),
@@ -78,12 +133,11 @@ impl<'a> Source<'a> {
             _ => None,
         };
         match expr {
-            Expr::Binary(op, left, right, _) => {
-                Some(Self::Binary(input(left)?, Op::parse(op)?, input(right)?))
-            }
-            Expr::Call(target, args, _) => {
-                // Resolve only stable local Lua functions. Validate even
-                // discarded arguments so no side effects can be skipped.
+            Expr::Binary(op, left, right, _) => Some((
+                Self::Binary(input(left)?, Op::parse(op)?, input(right)?),
+                None,
+            )),
+            Expr::Call(target, args, _) if depth < 4 => {
                 let Expr::Var(name) = target.as_ref() else {
                     return None;
                 };
@@ -97,30 +151,43 @@ impl<'a> Source<'a> {
                 if f.variadic.is_some() {
                     return None;
                 }
-                let [Stmt::Return(values)] = f.body.as_slice() else {
-                    return None;
+                let (values, update) = match f.body.as_slice() {
+                    [Stmt::Return(values)] => (values, None),
+                    [Stmt::Assign(targets, rhs), Stmt::Return(values)] if depth == 0 => {
+                        (values, Some(Update::resolve(f, targets, rhs)?))
+                    }
+                    _ => return None,
                 };
                 let [result] = values.as_slice() else {
                     return None;
                 };
-                let args = args.iter().map(input).collect::<Option<Vec<_>>>()?;
+                // Nested arguments must be pure and single-valued. Validate
+                // all of them even if the function ignores an argument.
+                let args = args
+                    .iter()
+                    .map(|arg| {
+                        let (value, None) = Self::resolve(vm, env, index, arg, depth + 1)? else {
+                            return None;
+                        };
+                        Some(value)
+                    })
+                    .collect::<Option<Vec<_>>>()?;
                 let operand = |expr: &Expr| match expr {
-                    Expr::Int(i) => Some(Input::Constant(*i)),
+                    Expr::Int(i) => Some(Self::Read(Input::Constant(*i))),
                     Expr::Var(name) => args.get(f.params.iter().rposition(|p| p == name)?).copied(),
                     _ => None,
                 };
-                match result {
-                    Expr::Binary(op, left, right, _) => Some(Self::Binary(
-                        operand(left)?,
+                let result = match result {
+                    Expr::Binary(op, left, right, _) => Self::Binary(
+                        operand(left)?.input()?,
                         Op::parse(op)?,
-                        operand(right)?,
-                    )),
-                    // Resolve returned parameters just like operands, retaining
-                    // their slot so earlier loop stores remain observable.
-                    _ => Some(Self::Read(operand(result)?)),
-                }
+                        operand(right)?.input()?,
+                    ),
+                    _ => operand(result)?,
+                };
+                Some((result, update))
             }
-            _ => Some(Self::Read(input(expr)?)),
+            _ => Some((Self::Read(input(expr)?), None)),
         }
     }
 
@@ -146,6 +213,7 @@ enum Dest<'a> {
 struct Store<'a> {
     dest: Dest<'a>,
     source: Source<'a>,
+    update: Option<Update>,
 }
 
 impl<'a> Store<'a> {
@@ -177,15 +245,22 @@ impl<'a> Store<'a> {
             }
             _ => return None,
         };
+        let (source, update) = Source::resolve(vm, env, index, source, 0)?;
         Some(Self {
             dest,
-            source: Source::resolve(vm, env, index, source)?,
+            source,
+            update,
         })
     }
 
     #[inline]
     fn apply(&self, vm: &mut Lua, index: i64) -> super::Result<()> {
+        // Arguments are snapshots from before the captured write, even
+        // when the captured slot is itself an argument or the destination.
         let value = Value::Int(self.source.eval(index));
+        if let Some(update) = &self.update {
+            update.apply();
+        }
         match self.dest {
             Dest::Local(slot) => {
                 slot.replace(value);
@@ -223,11 +298,35 @@ pub(super) fn execute(
     else {
         return Ok(false);
     };
+    // One projection has no intermediate observers. Even when the input
+    // aliases the destination, repeated copies of that slot are idempotent.
+    // Publish the last write of each batch before checking for interrupts.
+    if let [
+        Store {
+            dest: Dest::Local(dest),
+            source: Source::Read(input),
+            update: None,
+        },
+    ] = stores.as_slice()
+    {
+        loop {
+            let (steps, tail) = batch_bounds(remaining);
+            // The residual count excludes the current visit. Do not form
+            // the full trip count (which may be 2^64).
+            let last = x.wrapping_add(step.wrapping_mul((steps - 1) as i64));
+            dest.replace(Value::Int(input.read(last)));
+            let Some(next) = tail else { return Ok(true) };
+            x = last.wrapping_add(*step);
+            remaining = next;
+            vm.tick()?;
+        }
+    }
     // A single self-update has no other readers. Keep its running value
     // in a register and write back to the original (possibly captured) slot.
     if let [
         Store {
             dest: Dest::Local(dest),
+            update: None,
             source: Source::Binary(Input::Local(lhs), op, rhs),
         },
     ] = stores.as_slice()

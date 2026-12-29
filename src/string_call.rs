@@ -1,6 +1,8 @@
 //! Resolve side-effect-free calls without a temporary debug frame. Resolve
 //! bindings anew on every call, including after a collector callback.
-use super::{Env, Expr, Key, Lua, Value, Values, bytes};
+use super::{Env, Expr, Key, Lua, Stmt, Value, Values, bytes};
+use crate::numeric_loop::Control;
+use std::rc::Rc;
 
 impl Lua {
     pub(super) fn simple_string_call(
@@ -14,6 +16,13 @@ impl Lua {
         if !matches!(*input, Value::Bytes(_)) {
             return None;
         }
+        let op = self.string_native(env, target)?;
+        // Use the standard implementation. Lua::eval still accounts for
+        // string allocations and roots the adjusted result as usual.
+        crate::stdlib::call(op, vec![input.clone()]).ok()
+    }
+
+    fn string_native(&self, env: &Env, target: &Expr) -> Option<&'static str> {
         let raw = |name: &str| {
             if let Some(slot) = env.locals.get(name) {
                 return Some(slot.borrow().clone());
@@ -43,8 +52,95 @@ impl Lua {
         else {
             return None;
         };
-        // Use the standard implementation. Lua::eval still accounts for
-        // string allocations and roots the adjusted result as usual.
-        crate::stdlib::call(op, vec![input.clone()]).ok()
+        Some(op)
+    }
+}
+
+// Keep only the syntax across a GC boundary. A finalizer can replace
+// the library, mutate a captured binding or install a hook.
+pub(super) struct Transform<'a> {
+    arg: &'a str,
+    target: &'a Expr,
+}
+
+impl<'a> Transform<'a> {
+    pub(super) fn parse(index: &str, body: &'a [Stmt]) -> Option<Self> {
+        let [Stmt::Assign(lhs, rhs)] = body else {
+            return None;
+        };
+        let ([Expr::Var(dest)], [Expr::Call(target, args, _)]) = (lhs.as_slice(), rhs.as_slice())
+        else {
+            return None;
+        };
+        let [Expr::Var(arg)] = args.as_slice() else {
+            return None;
+        };
+        let callee = match target.as_ref() {
+            Expr::Var(name) => name,
+            Expr::Index(base, _) => {
+                let Expr::Var(name) = base.as_ref() else {
+                    return None;
+                };
+                name
+            }
+            _ => return None,
+        };
+        if dest != arg || dest == index || callee == index || index == "_ENV" {
+            return None;
+        }
+        Some(Self { arg, target })
+    }
+
+    // Finish as many iterations as possible before the next GC checkpoint.
+    // On fallback, control already points at the first unexecuted iteration.
+    pub(super) fn run(
+        &self,
+        vm: &mut Lua,
+        env: &Env,
+        control: &mut Control,
+    ) -> super::Result<bool> {
+        if vm.budget.is_some()
+            || vm.debug_state.hook_enabled
+            || vm.depth >= 15
+            || vm.test_heap.is_some()
+            || (!vm.gc_paused && vm.collector.due())
+        {
+            return Ok(false);
+        }
+        let Some(slot) = env.locals.get(self.arg) else {
+            return Ok(false);
+        };
+        if !matches!(*slot.borrow(), Value::Bytes(_)) {
+            return Ok(false);
+        }
+        let transform: fn(&mut [u8]) = match vm.string_native(env, self.target) {
+            Some("string.reverse") => <[u8]>::reverse,
+            Some("string.lower") => <[u8]>::make_ascii_lowercase,
+            Some("string.upper") => <[u8]>::make_ascii_uppercase,
+            _ => return Ok(false),
+        };
+        let mut value = slot.borrow_mut();
+        let Value::Bytes(data) = &mut *value else {
+            unreachable!()
+        };
+        // Shared strings include aliases, literals and table keys. Copy
+        // before the first write, then reuse storage between checkpoints.
+        let bytes = Rc::make_mut(data);
+        // Ordinary transforms allocate exactly the result length. Match the
+        // storage reported by collectgarbage("count") for a later table store.
+        if bytes.capacity() > bytes.len() {
+            *bytes = bytes.as_slice().to_vec();
+        }
+        loop {
+            vm.tick()?;
+            transform(bytes);
+            vm.collector.charge(bytes.len().saturating_add(24));
+            if !control.advance()? {
+                return Ok(true);
+            }
+            if !vm.gc_paused && vm.collector.due() {
+                return Ok(false);
+            }
+        }
     }
 }
