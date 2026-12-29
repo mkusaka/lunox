@@ -17,7 +17,7 @@ impl Lua {
                 // just as a string census before sweeping would.
                 for table in &self.tables {
                     for (key, value) in table.entries() {
-                        if let Key::Bytes(s) = key {
+                        if let Key::Bytes(s) = &key {
                             visit(s);
                         }
                         if let Value::Bytes(s) = value {

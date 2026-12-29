@@ -1,0 +1,170 @@
+//! Register update arithmetic for every legal batch length.
+//! Each visit computes the next iteration's index modulo 2^64 and updates
+//! the accumulator in the same ring. Only the last accumulator is observed.
+//! This assumes the optimizer has already selected a valid update and no
+//! hooks or aliases can change the operands or observe intermediate writes.
+use vstd::prelude::*;
+
+verus! {
+enum Update {
+    AddIndex,
+    Add(i64),
+    Index(i64),
+    Constant(i64),
+}
+
+spec fn modulus() -> int { 18446744073709551616 }
+
+#[verifier::opaque]
+spec fn visit(op: &Update, value:int, index:int, step:int, n:int) -> int
+    decreases n
+{
+    if n <= 0 { value % modulus() }
+    else {
+        let old = visit(op,value,index,step,n-1);
+        let i = (index + (n-1)*step) % modulus();
+        match *op {
+            Update::AddIndex => (old + i) % modulus(),
+            Update::Add(d) => (old + d) % modulus(),
+            Update::Index(d) => (i + d) % modulus(),
+            Update::Constant(c) => c as int % modulus(),
+        }
+    }
+}
+
+spec fn closed(op:&Update, value:int, index:int, step:int, n:int) -> int {
+    match *op {
+        Update::AddIndex => value + index*n + step*(n*(n-1)/2),
+        Update::Add(d) => value + n*d,
+        Update::Index(d) => index + step*(n-1) + d,
+        Update::Constant(c) => c as int,
+    }
+}
+
+proof fn triangular(n:int)
+    ensures (n-1)*(n-2)/2 + (n-1) == n*(n-1)/2,
+{
+    assert(n*(n-1)==(n-1)*(n-2)+2*(n-1)) by(nonlinear_arith);
+}
+
+proof fn mod_add(x:int,y:int)
+    ensures (x%modulus() + y%modulus())%modulus() == (x+y)%modulus(),
+            (x%modulus() + y)%modulus() == (x+y)%modulus(),
+{}
+
+proof fn mul_add(x:i64,y:i64,z:i64)
+    ensures x.wrapping_add(y.wrapping_mul(z)) as int % modulus()
+            == (x as int + y as int * z as int) % modulus(),
+{
+    mod_add(x as int,y as int*z as int);
+    mod_add(x as int,y.wrapping_mul(z) as int);
+    assert(y.wrapping_mul(z) as int % modulus() == (y as int*z as int) % modulus());
+    assert(x.wrapping_add(y.wrapping_mul(z)) as int % modulus()
+            == (x as int + y.wrapping_mul(z) as int) % modulus());
+}
+
+// Induct on visits, separately from the concrete width bound on n.
+proof fn fold(op:&Update, value:int, index:int, step:int, n:int)
+    requires n >= 1,
+    ensures visit(op,value,index,step,n)==closed(op,value,index,step,n)%modulus(),
+    decreases n,
+{
+    if n == 1 {
+        reveal_with_fuel(visit,2);
+        mod_add(value,index);
+        match *op {
+            Update::Add(d) => { mod_add(value,d as int); }
+            Update::Index(d) => { mod_add(index,d as int); }
+            _ => {}
+        }
+        return;
+    }
+    fold(op,value,index,step,n-1);
+    reveal_with_fuel(visit,1);
+    match *op {
+        Update::AddIndex => {
+            mod_add(closed(op,value,index,step,n-1),index+(n-1)*step);
+            triangular(n);
+            assert(value + index*(n-1) + step*((n-1)*(n-2)/2) + index + (n-1)*step
+                  == value + index*n + step*(n*(n-1)/2)) by(nonlinear_arith)
+                requires (n-1)*(n-2)/2 + (n-1) == n*(n-1)/2;
+        }
+        Update::Add(d) => {
+            mod_add(value+(n-1)*d,d as int);
+            assert(value+(n-1)*d+d==value+n*d) by(nonlinear_arith);
+        }
+        Update::Index(d) => {
+            mod_add(index+(n-1)*step,d as int);
+            assert((n-1)*step==step*(n-1)) by(nonlinear_arith);
+        }
+        Update::Constant(_) => {}
+    }
+}
+
+// Relate each sequence of wrapping operations to its closed form.
+proof fn equivalence(op:&Update, value:i64, index:i64, step:i64, n:i64)
+    requires 1 <= n <= 1024, 0 <= n*(n-1) <= 1047552,
+    ensures
+        ({
+            let k=(n-1) as i64;
+            let t=(n*(n-1)/2) as i64;
+            match *op {
+                Update::AddIndex => value.wrapping_add(index.wrapping_mul(n)).wrapping_add(step.wrapping_mul(t)),
+                Update::Add(d) => value.wrapping_add(n.wrapping_mul(d)),
+                Update::Index(d) => index.wrapping_add(step.wrapping_mul(k)).wrapping_add(d),
+                Update::Constant(c) => c,
+            }
+        }) as int % modulus() == closed(op,value as int,index as int,step as int,n as int)%modulus(),
+{
+    match *op {
+        Update::AddIndex => {
+            let t=(n*(n-1)/2) as i64;
+            let subtotal=value.wrapping_add(index.wrapping_mul(n));
+            mul_add(value,index,n);
+            mul_add(subtotal,step,t);
+            mod_add(subtotal as int,step*t);
+            mod_add(value+index*n,step*t);
+        }
+        Update::Add(d) => { mul_add(value,n,d); }
+        Update::Index(d) => {
+            let k=(n-1) as i64;
+            let last=index.wrapping_add(step.wrapping_mul(k));
+            mul_add(index,step,k);
+            mod_add(last as int,d as int);
+            mod_add(index+step*k,d as int);
+            assert(last.wrapping_add(d) as int % modulus() == (last+d)%modulus());
+        }
+        Update::Constant(_) => {}
+    }
+}
+
+impl Update {
+    fn batch(&self, value: i64, index: i64, step: i64, n: i64) -> (result: i64)
+        requires 1 <= n <= 1024,
+        ensures result as int % modulus() == visit(self,value as int,index as int,step as int,n as int),
+    {
+        proof {
+            fold(self,value as int,index as int,step as int,n as int);
+            assert(0 <= n*(n-1) <= 1047552) by(nonlinear_arith) requires 1 <= n <= 1024;
+            equivalence(self,value,index,step,n);
+        }
+        // START RUST
+        match *self {
+            Self::AddIndex => {
+                // The triangle fits in i64 since batches contain at most
+                // 1024 steps. Reduce modulo 2^64 after dividing by two.
+                let triangle = n * (n - 1) / 2;
+                value
+                    .wrapping_add(index.wrapping_mul(n))
+                    .wrapping_add(step.wrapping_mul(triangle))
+            }
+            Self::Add(delta) => value.wrapping_add(n.wrapping_mul(delta)),
+            Self::Index(delta) => index
+                .wrapping_add(step.wrapping_mul(n - 1))
+                .wrapping_add(delta),
+            Self::Constant(c) => c,
+        }
+        // END RUST
+    }
+}
+}

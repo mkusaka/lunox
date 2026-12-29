@@ -47,7 +47,7 @@ running the local differential and benchmark scripts.
 | M8 test strength | Extended checks for fuzz, coverage, opcodes and operators | Preserve reproductions, inspect surviving mutations and uncovered branches |
 | M9 verification | Kani on the Rust crate and Verus on the [models and arithmetic kernels](../verification/README.md) | Record each harness, domain and assumption separately. Recheck after changes |
 | M10 performance | `python3 scripts/bench.py --samples 21` | Paired medians, command output equality, build flags and reference version |
-| M11 operational tests | `ohm run --release --example soak -- 100000` and `python3 scripts/upstream.py --large` | Repeated invocations, error recovery, memory high-water mark and GC latency |
+| M11 operational tests | `ohm run --release --example soak -- 100000` and `python3 scripts/upstream.py --large`, `python3 scripts/heavy.py` | Repeated invocations, error recovery, memory high-water mark and GC latency |
 | M12 release | `python3 scripts/check-release.py REVISION REPORT.json` | Same-revision evidence, manual review, platform results and known differences |
 
 The release report contains a full Git SHA in `revision` and a `checks` map.
@@ -77,8 +77,11 @@ optimization. The nested case composes two pure calls. The counter
 case updates one captured integer before returning its argument. Both
 can run through guarded source loops. An active hook, execution budget,
 or an unrecognized side effect keeps ordinary evaluation. The string
-case retains copy-on-write semantics and rechecks its target after
-each collector checkpoint. The unpack pair reads identical sparse intervals four times,
+case retains copy-on-write semantics. Repeated transforms can reuse
+a completed major mark only while the traced graph remains unchanged.
+Weak tables, possible guest finalizers, callbacks, additional threads and
+instrumentation keep the ordinary collector path. Dense tables now store
+one value per array slot, reconstructing integer keys during iteration. The unpack pair reads identical sparse intervals four times,
 directly and through an `__index` proxy. Both check holes, cardinality and
 the last entry. Each timed output must match direct C Lua execution.
 Compare individual rows between builds on the same host. Small workloads

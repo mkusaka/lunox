@@ -88,6 +88,11 @@ static void continuations(lua_State *L) {
     run(L,"return protect(function() return forward(function() coroutine.yield(6);error(99) end) end)",27);
     run(L,"return forward_all(function() return 7,nil,coroutine.yield(6) end)",98);
     run(L,"return handle_error(function(x) return x+92 end,function() coroutine.yield(6);collectgarbage();error(7) end)",27);
+    run(L,"local function probe() "
+          "assert(debug.getinfo(2,'S').what=='C' and debug.getinfo(3,'S').what=='main'); "
+          "assert(not debug.getinfo(4)); local n=coroutine.yield(6); "
+          "assert(debug.getinfo(3,'S').what=='main' and not debug.getinfo(4)); return n end "
+          "local n=forward(probe);return n",11);
     run(L,"return forward(function() return coroutine.yield(6) end)",11);
     run(L,"return protect(function() return forward(function() return coroutine.yield(6) end) end)",14);
     run(L,"return protect(function() coroutine.yield(6); error(99) end)",27);

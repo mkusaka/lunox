@@ -240,13 +240,13 @@ impl Lua {
             let base: Vec<_> = self.tables[catalog]
                 .entries()
                 .filter_map(|(key, value)| {
-                    let Key::Bytes(k) = key else { return None };
+                    let Key::Bytes(k) = &key else { return None };
                     if k.as_slice() == b"require"
                         || (k.as_slice() != b"_G" && LIBRARIES.contains(&k.as_slice()))
                     {
                         return None;
                     }
-                    Some((key.clone(), value.clone()))
+                    Some((key, value.clone()))
                 })
                 .collect();
             for (key, value) in base {
@@ -328,7 +328,7 @@ impl Lua {
                         total += size_of::<Vec<u8>>() + s.capacity();
                     }
                 };
-                if let Key::Bytes(s) = k {
+                if let Key::Bytes(s) = &k {
                     charge(s);
                 }
                 if let Value::Bytes(s) = v {

@@ -84,13 +84,13 @@ impl Lua {
             let dest = table_id(dest.clone())?;
             let mut entries = Vec::new();
             for (key, value) in self.tables[source].range(Key::Int(first)..=Key::Int(last)) {
-                if let Key::Int(i) = *key {
+                if let Key::Int(i) = key {
                     entries.push((Key::Int(target + (i - first)), value.clone()));
                 }
             }
             let keys: Vec<_> = self.tables[dest]
                 .range(Key::Int(target)..=Key::Int(end))
-                .map(|(key, _)| key.clone())
+                .map(|(key, _)| key)
                 .collect();
             for key in keys {
                 self.tables[dest].remove(&key);
@@ -118,7 +118,7 @@ impl Lua {
         if name == "table.pack" {
             let id = self.guest_table()?;
             if self.test_limits_active() {
-                self.test_alloc(args.len() * size_of::<(Key, Value)>())?;
+                self.test_alloc(args.len() * size_of::<Value>())?;
                 self.test_alloc(size_of::<(Key, Value)>())?;
                 self.tables[id].reserve(args.len(), 1)?;
             }
@@ -183,7 +183,7 @@ impl Lua {
                     values.push(Value::Nil);
                 }
                 for (key, value) in self.tables[id].range(Key::Int(start)..=Key::Int(end)) {
-                    if let Key::Int(index) = *key {
+                    if let Key::Int(index) = key {
                         self.roots.value(value);
                         values[start.abs_diff(index) as usize] = value.clone();
                     }

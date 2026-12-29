@@ -31,6 +31,14 @@ pub(super) struct DebugState {
     pub(super) root_chunk: Option<std::rc::Rc<super::Closure>>,
     pub(super) root_source: Option<std::rc::Rc<Vec<u8>>>,
     pub(super) hook_enabled: bool,
+    // Positive handles refer to C hooks interned by the client. The Lua
+    // debug library has a single distinct hook (-1) and owns _HOOKKEY.
+    #[cfg(feature = "c-host")]
+    pub(super) hook_token: i64,
+    #[cfg(feature = "c-host")]
+    pub(super) hook_mask: u8,
+    #[cfg(feature = "c-host")]
+    pub(super) hook_count: i32,
     mask: Vec<u8>,
     count: u32,
     remaining: u32,
@@ -89,6 +97,25 @@ pub(super) struct SuspendedFrames {
 }
 
 impl DebugState {
+    #[cfg(feature = "c-host")]
+    pub(super) fn set_host_hook(&mut self, token: i64, mask: u8, count: i32) {
+        self.hook_token = if mask == 0 { 0 } else { token };
+        self.hook_mask = mask;
+        self.hook_count = count;
+        self.mask = b"crl"
+            .iter()
+            .enumerate()
+            .filter_map(|(i, &c)| (mask & (1 << i) != 0).then_some(c))
+            .collect();
+        self.count = if mask & 8 != 0 {
+            count.max(0) as u32
+        } else {
+            0
+        };
+        self.remaining = self.count;
+        self.hook_enabled = mask != 0;
+    }
+
     // Lua discards failed call frames before running __close handlers
     // under the protection of pcall/xpcall.
     pub(super) fn suspend_failed(&mut self) -> Option<SuspendedFrames> {
@@ -200,7 +227,7 @@ impl Lua {
         }
     }
 
-    fn hook_function(&self, thread: usize) -> Value {
+    pub(super) fn hook_function(&self, thread: usize) -> Value {
         match self.get(self.registry, bytes("_HOOKKEY")) {
             Value::Table(id) => self.get(id, Value::Thread(thread)),
             _ => Value::Nil,
@@ -216,9 +243,16 @@ impl Lua {
         if self.debug_state.busy || (event != "count" && !self.debug_state.mask.contains(&flag)) {
             return Ok(());
         }
-        if let f @ (Value::Function(_) | Value::Native(_)) =
+        #[cfg(feature = "c-host")]
+        let external = self.debug_state.hook_token > 0;
+        #[cfg(not(feature = "c-host"))]
+        let external = false;
+        let f = if external {
+            Value::Nil
+        } else {
             self.hook_function(self.threads.current)
-        {
+        };
+        if external || matches!(f, Value::Function(_) | Value::Native(_)) {
             self.debug_state.busy = true;
             let line = if event == "line" {
                 self.debug_state
@@ -231,7 +265,15 @@ impl Lua {
                 Value::Nil
             };
             self.debug_state.yieldable_hook = matches!(event, "line" | "count");
-            let result = self.call_named(f, vec![bytes(event), line], Some(("?", "hook")));
+            let args = vec![bytes(event), line];
+            #[cfg(feature = "c-host")]
+            let result = if external {
+                self.host_hook(self.debug_state.hook_token, args)
+            } else {
+                self.call_named(f, args, Some(("?", "hook")))
+            };
+            #[cfg(not(feature = "c-host"))]
+            let result = self.call_named(f, args, Some(("?", "hook")));
             self.debug_state.yieldable_hook = false;
             if result.is_err() {
                 self.debug_state.hook_yield = false;
@@ -874,7 +916,11 @@ impl Lua {
                     let f=self.hook_function(id);
                     let state=self.threads.debug_for(id,&mut self.debug_state);
                     if !state.hook_enabled { return Ok(vec![Value::Nil]); }
-                    return Ok(vec![f,Value::bytes(state.mask.clone()),Value::Int(i64::from(state.count))]);
+                    #[cfg(feature="c-host")]
+                    let (f,count)=(if state.hook_token>0 {bytes("external hook")} else {f},i64::from(state.hook_count));
+                    #[cfg(not(feature="c-host"))]
+                    let count=i64::from(state.count);
+                    return Ok(vec![f,Value::bytes(state.mask.clone()),Value::Int(count)]);
                 }
                 let (f,mask,count)=match at(args,0) {
                     Value::Nil=>(Value::Nil,Vec::new(),0),
@@ -882,7 +928,7 @@ impl Lua {
                         let Value::Bytes(mask) = at(args, 1) else { return Err("mask expected".into()); };
                         let count=match args.get(2) {
                             None|Some(Value::Nil)=>0,
-                            Some(n)=>(integer(n)? as i32).max(0) as u32,
+                            Some(n)=>integer(n)? as i32,
                         };
                         (f,b"crl".iter().copied().filter(|c| mask.contains(c)).collect(),count)
                     }
@@ -900,6 +946,14 @@ impl Lua {
                 };
                 self.set(hooks,Key::Thread(id),f);
                 let state=self.threads.debug_for(id,&mut self.debug_state);
+                #[cfg(feature="c-host")]
+                {
+                    let flags=b"crl".iter().enumerate().fold(if count>0 {8}else{0}, |bits,(i,c)| bits | (u8::from(mask.contains(c))<<i));
+                    state.hook_token=if flags==0 {0}else{-1};
+                    state.hook_count=count;
+                    state.hook_mask=flags;
+                }
+                let count=count.max(0) as u32;
                 state.count=count;
                 state.remaining=count;
                 state.hook_enabled=count!=0 || !mask.is_empty();

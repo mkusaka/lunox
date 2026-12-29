@@ -3,7 +3,7 @@
 //! All guards run before the first store. The selected operators are total
 //! on integers and preserve the operand type. No guest allocation, calls,
 //! hooks or visible intermediate observations can occur on this path.
-use super::{Env, Expr, Key, Lua, Slot, Stmt, Value};
+use super::{Env, Expr, Lua, Slot, Stmt, Value};
 use crate::numeric_loop::Control;
 use std::rc::Rc;
 
@@ -257,18 +257,16 @@ impl<'a> Store<'a> {
     fn apply(&self, vm: &mut Lua, index: i64) -> super::Result<()> {
         // Arguments are snapshots from before the captured write, even
         // when the captured slot is itself an argument or the destination.
-        let value = Value::Int(self.source.eval(index));
+        let value = self.source.eval(index);
         if let Some(update) = &self.update {
             update.apply();
         }
         match self.dest {
             Dest::Local(slot) => {
-                slot.replace(value);
+                slot.replace(Value::Int(value));
             }
             Dest::Indexed(id) => {
-                let t = &mut vm.tables[id];
-                t.prepare_insert(&Key::Int(index))?;
-                t.insert(Key::Int(index), value);
+                vm.tables[id].store_integer(index, value)?;
             }
         }
         Ok(())

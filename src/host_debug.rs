@@ -27,10 +27,39 @@ fn level(vm: &Lua, token: i64) -> Result<i64> {
     Ok(level as i64)
 }
 
-fn hook_frame(vm: &Lua, index: usize) -> bool {
-    matches!(vm.debug_state.names.get(index), Some(Some((_, "hook"))))
-        && matches!(vm.debug_state.stack.get(index),Some(Function(id))
-            if matches!(vm.callbacks.get(id), Some(Callback::Peer(_))))
+impl Lua {
+    // A native hook runs in the interrupted frame, with no call/return
+    // events or debug-visible trampoline between it and the interrupted code.
+    pub(in super::super) fn host_hook(&mut self, handle: i64, args: Values) -> Result<Values> {
+        let mut s = ApiStack::new(&[], args)?;
+        s.status = "HOOK".into();
+        s.registry = Table(self.registry);
+        send(107, handle, &(self.threads.current as i64).to_le_bytes())?;
+        self.host_session(&mut s)
+    }
+
+    pub(super) fn host_hook_op(
+        &mut self,
+        id: usize,
+        op: &str,
+        a: i64,
+        b: i64,
+        data: Vec<u8>,
+    ) -> Result<(i64, Vec<u8>)> {
+        let state = self.threads.debug_for(id, &mut self.debug_state);
+        let n = match op {
+            "dbhook" => {
+                let token = i64::from_le_bytes(data.try_into().map_err(|_| "invalid hook handle")?);
+                state.set_host_hook(token, a as u8, b as i32);
+                0
+            }
+            "dbgethook" => state.hook_token,
+            "dbmask" => i64::from(state.hook_mask),
+            "dbcount" => i64::from(state.hook_count),
+            _ => return Err("invalid hook operation".into()),
+        };
+        Ok((n, vec![]))
+    }
 }
 
 pub(super) fn step(
@@ -43,28 +72,20 @@ pub(super) fn step(
 ) -> Result<(i64, Vec<u8>)> {
     let mut out = vec![];
     let n = match op {
-        "dbhook" => {
-            let hook = s.pop()?;
-            vm.debug_library("debug.sethook", &[hook, Value::bytes(data), Int(b)])?;
+        "dbinvokehook" => {
+            let event = ["call", "return", "line", "count", "tail call"]
+                .get(a as usize)
+                .ok_or("invalid hook event")?;
+            if let hook @ (Function(_) | Native(_)) = vm.hook_function(vm.threads.current) {
+                vm.call(hook, vec![bytes(event), if b < 0 { Nil } else { Int(b) }])?;
+            }
             0
         }
-        "dbishook" => i64::from(
-            vm.debug_state.busy
-                && vm
-                    .debug_state
-                    .stack
-                    .len()
-                    .checked_sub(1)
-                    .is_some_and(|i| hook_frame(vm, i)),
-        ),
         "dbstack" => {
-            // The peer hook trampoline is invisible to a C hook inspecting
-            // the interrupted frame, including through nested calls.
-            let Some(token) = (0..vm.debug_state.stack.len())
-                .rev()
-                .filter(|&i| !hook_frame(vm, i))
-                .nth(usize::try_from(a).unwrap_or(usize::MAX))
-                .map(|i| i + 1)
+            let Some(token) = usize::try_from(a)
+                .ok()
+                .and_then(|level| vm.debug_state.stack.len().checked_sub(level))
+                .filter(|&n| n > 0)
             else {
                 return Ok((0, out));
             };
@@ -97,7 +118,7 @@ pub(super) fn step(
             if a == 0 && !matches!(target, Function(_)) {
                 return Ok((0, out));
             }
-            if target == Int(0) {
+            if target == Int(0) && s.status != "HOOK" {
                 // A native callback's actual parameters are its API stack.
                 if b <= 0 || !s.valid(b) {
                     return Ok((0, out));
@@ -112,7 +133,12 @@ pub(super) fn step(
                 }
                 return Ok((1, b"(C temporary)".to_vec()));
             }
-            let args = [target, Int(b), if write { s.get(-1) } else { Nil }];
+            let args = [
+                Thread(vm.threads.current),
+                target,
+                Int(b),
+                if write { s.get(-1) } else { Nil },
+            ];
             let result = vm.debug_local(write, &args)?;
             if write && matches!(result.first(), Some(Bytes(_))) {
                 s.pop()?;

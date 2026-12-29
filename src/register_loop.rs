@@ -2,7 +2,7 @@
 //! Leave the final iteration to dispatch. It sets CALL temporaries, top,
 //! debug positions and the final index exactly as an ordinary last trip.
 //! Never cross a checkpoint at which guest code could change an operand.
-use super::{ByteFn, Frame, Instruction as I, Key, Lua, Opcode::*, Rc, Result, Slot, Value};
+use super::{ByteFn, Frame, Instruction as I, Lua, Opcode::*, Rc, Result, Slot, Value};
 use Value::Int;
 
 enum Update {
@@ -295,9 +295,7 @@ pub(super) fn accelerate(vm: &mut Lua, r: &Frame, a: usize, len: usize) -> Resul
             Plan::Store(id, source) => {
                 for offset in 0..n {
                     let index = x.wrapping_add(offset.wrapping_mul(step));
-                    let key = Key::Int(index);
-                    vm.tables[*id].prepare_insert(&key)?;
-                    vm.tables[*id].insert(key, Int(source.batch(0, index, 0, 1)));
+                    vm.tables[*id].store_integer(index, source.batch(0, index, 0, 1))?;
                 }
             }
             Plan::Reverse => {

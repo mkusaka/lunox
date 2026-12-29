@@ -365,3 +365,62 @@ fn transformed_strings_match_ordinary_storage_accounting() -> Result<(), String>
     )?;
     Ok(())
 }
+
+#[test]
+fn string_transforms_keep_weak_reachability_and_collection_schedule() -> Result<(), String> {
+    for count in [1050, 1079, 2115, 4095] {
+        compare(&format!(
+            r#"
+            local s = 'Abc'
+            local alias = s
+            local weak = setmetatable({{}}, {{__mode='v'}})
+            local live = {{}}
+            weak[1],weak[2] = live,{{}}
+            collectgarbage()
+            for i=1,{count} do s=string.reverse(s) end
+            assert(weak[1]==live and weak[2]==nil and alias=='Abc')
+            -- Keep the collector phase observable after leaving the fast loop.
+            live=nil
+            local n=0
+            while weak[1] and n<200 do
+                n=n+1
+                local pad={{}}
+            end
+            assert(weak[1]==nil)
+            return s,n
+        "#
+        ))?;
+    }
+    Ok(())
+}
+
+#[test]
+fn weak_keys_and_library_bindings_are_rechecked_after_transform_gc() -> Result<(), String> {
+    compare(
+        r#"
+        local weak = setmetatable({}, {__mode='v'})
+        local witness = setmetatable({}, {__mode='v'})
+        local s = 'abc'
+        collectgarbage()
+        do
+            local key = {}
+            weak[key] = {}
+            witness[1] = key
+        end
+        for i=1,2001 do s=string.reverse(s) end
+        assert(witness[1]==nil and s=='cba')
+        local env = setmetatable({}, {__mode='v'})
+        local function f()
+            local _ENV = env
+            for i=1,2000 do s=lib.reverse(s) end
+        end
+        collectgarbage('generational')
+        collectgarbage('collect')
+        env.lib = {reverse=string.reverse}
+        local ok = pcall(f)
+        assert(not ok and env.lib==nil)
+        return ok
+    "#,
+    )?;
+    Ok(())
+}

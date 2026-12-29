@@ -166,8 +166,11 @@ It cannot certify a complete upstream pass on standard builds.
 | Locale-specific assertions | Host locale data such as Brazilian Portuguese. The runner starts in the C locale. |
 
 The driver uses `tracegc.lua` and `bwcoercion.lua` as helpers.
-The separate `heavy.lua` deliberately allocates until exhaustion and
-is outside this run. A timeout, missing marker or failure shared by both
+The separate `python3 scripts/heavy.py` audit runs the unmodified active
+table-growth case in `heavy.lua` under a 48 MiB Linux address space limit.
+Both VMs must catch the allocation failure, report a nonempty table and
+finish with `OK` for source and both compilers' chunks. Table capacities
+can differ. The commented-out exhaustion experiments remain disabled. A timeout, missing marker or failure shared by both
 engines never counts as a successful comparison.
 
 

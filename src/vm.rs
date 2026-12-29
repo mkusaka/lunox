@@ -1044,7 +1044,7 @@ impl Lua {
                     let array = fields.iter().filter(|(key, _)| key.is_none()).count();
                     let hash = fields.len() - array;
                     let array = array - usize::from(open);
-                    self.test_alloc(array * size_of::<(Key, Value)>())?;
+                    self.test_alloc(array * size_of::<Value>())?;
                     self.test_alloc(hash * size_of::<(Key, Value)>())?;
                     self.tables[id].reserve(array, hash)?;
                 }

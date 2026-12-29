@@ -36,6 +36,42 @@ static void inspect_event(lua_State *L, lua_Debug *ar) {
     ++hook_hits[ar->event];
 }
 
+static int nested_hook_seen;
+static void nested_hook(lua_State *L,lua_Debug *ar) {
+    assert(ar->event==LUA_HOOKLINE);
+    if (nested_hook_seen) return;
+    nested_hook_seen=1;
+    /* A native hook executes in the interrupted frame. */
+    assert(!luaL_dostring(L,"assert(debug.getinfo(2,'S').what=='main' and not debug.getinfo(3))"));
+}
+
+static void replace_hook(lua_State *L) {
+    nested_hook_seen=0;
+    lua_sethook(L,nested_hook,LUA_MASKLINE,13);
+    assert(!luaL_dostring(L,
+        "local f,m,n=debug.gethook(); assert(f=='external hook' and m=='l' and n==13); "
+        "debug.sethook(function() end,'cr',7)"));
+    assert(nested_hook_seen);
+    lua_Hook guest=lua_gethook(L);
+    assert(guest && guest!=nested_hook);
+    assert(lua_gethookmask(L)==(LUA_MASKCALL|LUA_MASKRET|LUA_MASKCOUNT));
+    assert(lua_gethookcount(L)==7);
+    lua_sethook(L,nested_hook,LUA_MASKLINE,17);
+    lua_State *T=lua_newthread(L);
+    assert(lua_gethook(T)==nested_hook && lua_gethookmask(T)==LUA_MASKLINE && lua_gethookcount(T)==17);
+    lua_sethook(T,NULL,0,0);
+    assert(!lua_gethook(T) && lua_gethook(L)==nested_hook);
+    lua_pop(L,1);
+    lua_sethook(L,guest,LUA_MASKRET,3);
+    assert(!luaL_dostring(L,
+        "local f,m,n=debug.gethook(); assert(type(f)=='function' and m=='r' and n==3); "
+        "debug.sethook()"));
+    assert(!lua_gethook(L) && !lua_gethookmask(L) && !lua_gethookcount(L));
+    lua_sethook(L,NULL,0,41);
+    assert(!lua_gethook(L) && !lua_gethookmask(L) && lua_gethookcount(L)==41);
+    lua_sethook(L,NULL,0,0);
+}
+
 static int resume_marked(lua_State *L,int status,lua_KContext ctx) {
     assert(status==LUA_YIELD && lua_gettop(L)==4 && lua_tointeger(L,1)==4);
     assert(lua_tointeger(L,4)==ctx);
@@ -104,6 +140,7 @@ static void debug_test(lua_State *L) {
         "assert(not pcall(marked_slots,0,{},nil)); marked_slots=nil"));
     assert(lua_status(L)==LUA_OK && !lua_isyieldable(L));
     assert(!lua_getstack(L,0,&ar));
+    replace_hook(L);
     int mask=LUA_MASKCALL | LUA_MASKRET | LUA_MASKLINE | LUA_MASKCOUNT;
     memset(hook_hits,0,sizeof(hook_hits));
     assert(!luaL_loadstring(L,"local x=1;\nx=x+2;\nreturn x"));

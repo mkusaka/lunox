@@ -2,6 +2,16 @@
 //! These functions operate on slot counts and never allocate.
 pub(super) const MAX_HINT: usize = 1 << 24;
 
+/// A slot index always comes from an allocated Vec<Value>, whose byte
+/// length is bounded by isize::MAX. Lua's array keys start at one.
+pub(super) fn slot_key(i: usize) -> i64 {
+    i as i64 + 1
+}
+
+pub(super) fn array_offset(key: i64) -> Option<usize> {
+    usize::try_from(key).ok()?.checked_sub(1)
+}
+
 /// Charge physical hash slots so a source constructor and its encoded
 /// NEWTABLE instruction face the same limit.
 pub(super) fn initial_hash(array: usize, hash: usize) -> Option<usize> {
@@ -35,6 +45,20 @@ pub(super) fn sparse_remainder(
 #[cfg(kani)]
 mod proofs {
     use super::*;
+
+    #[kani::proof]
+    fn implicit_table_keys_round_trip() {
+        let i: usize = kani::any();
+        kani::assume(i < isize::MAX as usize);
+        let k = slot_key(i);
+        assert!(k > 0 && array_offset(k) == Some(i));
+        let key: i64 = kani::any();
+        if let Some(offset) = array_offset(key) {
+            assert!(key > 0 && slot_key(offset) == key);
+        } else {
+            assert!(key <= 0 || key as u128 > usize::MAX as u128);
+        }
+    }
 
     // Rounding and summing in a wider type leaves room for a rejected
     // hint one slot above the largest representable power of two.

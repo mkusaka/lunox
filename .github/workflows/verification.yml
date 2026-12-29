@@ -39,6 +39,8 @@ jobs:
           ./verus-x86-linux/verus --crate-type lib verification/frame.rs
           ./verus-x86-linux/verus --crate-type lib verification/control.rs
           ./verus-x86-linux/verus --crate-type lib verification/store.rs
+          ./verus-x86-linux/verus --crate-type lib verification/batch.rs
+          ./verus-x86-linux/verus --crate-type lib verification/bitmap.rs
       - if: matrix.suite == 'kani'
         run: |
           cargo install --locked kani-verifier
@@ -87,6 +89,7 @@ jobs:
           python3 scripts/upstream.py --inventory
           python3 scripts/upstream.py --compile-inventory
           python3 scripts/upstream.py --large
+          python3 scripts/heavy.py
           cargo run --locked --example upstream_modules
           cargo run --locked --example upstream_files
           cargo run --locked --example live_files

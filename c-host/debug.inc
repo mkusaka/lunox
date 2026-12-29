@@ -96,10 +96,12 @@ int lua_isyieldable(lua_State *L) { return !L->reading && R("dbyield",0,0); }
 
 /* The ordinary C callback protocol transports events and Lua values.
  * The actual hook function stays entirely in this process. */
-static int dispatch_hook(lua_State *L) {
+static int dispatch_hook(lua_State *L, int64_t handle) {
+    if (handle<=0 || (uint64_t)handle>owner(L)->nhooks) abort();
+    lua_Hook hook=owner(L)->hooks[handle-1];
     lua_Debug ar;
     const char *event=lua_tostring(L,1);
-    if (!L->hook || !event || !R("dbishook",0,0) || !lua_getstack(L,0,&ar)) return 0;
+    if (!event || !lua_getstack(L,0,&ar)) return 0;
     if (!strcmp(event,"call")) ar.event=LUA_HOOKCALL;
     else if (!strcmp(event,"return")) ar.event=LUA_HOOKRET;
     else if (!strcmp(event,"tail call")) ar.event=LUA_HOOKTAILCALL;
@@ -108,24 +110,43 @@ static int dispatch_hook(lua_State *L) {
     else return 0;
     ar.currentline=ar.event==LUA_HOOKLINE ? (int)lua_tointeger(L,2) : -1;
     lua_settop(L,0);
-    L->hook(L,&ar);
+    hook(L,&ar);
     return 0;
+}
+
+/* Lua's hook dispatcher has a stable identity, even if the Lua closure
+ * is replaced. Reinstalling it uses the guest's existing registry entry. */
+static void guest_hook(lua_State *L, lua_Debug *ar) {
+    R("dbinvokehook",ar->event,ar->currentline);
+}
+
+static int64_t hook_handle(lua_State *L,lua_Hook hook) {
+    if (!hook) return 0;
+    if (hook==guest_hook) return -1;
+    lua_State *main=owner(L);
+    size_t i=0;
+    while (i<main->nhooks && main->hooks[i]!=hook) ++i;
+    if (i==main->nhooks) {
+        if (i>=SIZE_MAX/sizeof(hook)) client_oom(L);
+        lua_Hook *hooks=client_resize(L,main->hooks,i*sizeof(hook),(i+1)*sizeof(hook));
+        if (!hooks) client_oom(L);
+        main->hooks=hooks;
+        main->hooks[main->nhooks++]=hook;
+    }
+    return (int64_t)i+1;
 }
 
 void lua_sethook(lua_State *L, lua_Hook hook, int mask, int count) {
     if (!hook || !mask) { hook=NULL; mask=0; }
-    char flags[3];
-    size_t n=0;
-    if (mask & LUA_MASKCALL) flags[n++]='c';
-    if (mask & LUA_MASKRET) flags[n++]='r';
-    if (mask & LUA_MASKLINE) flags[n++]='l';
-    if (hook) lua_pushcfunction(L,dispatch_hook);
-    else lua_pushnil(L);
-    request(L,"dbhook",0,(mask & LUA_MASKCOUNT) ? count : 0,flags,n);
-    L->hook=hook;
-    L->hook_count=count;
-    L->hook_mask=(unsigned char)mask;
+    int64_t handle=hook_handle(L,hook);
+    request(L,"dbhook",(unsigned char)mask,count,(const char *)&handle,sizeof(handle));
 }
-lua_Hook lua_gethook(lua_State *L) { return L->hook; }
-int lua_gethookmask(lua_State *L) { return L->hook_mask; }
-int lua_gethookcount(lua_State *L) { return L->hook_count; }
+lua_Hook lua_gethook(lua_State *L) {
+    int64_t handle=R("dbgethook",0,0);
+    if (handle==-1) return guest_hook;
+    if (!handle) return NULL;
+    if ((uint64_t)handle>owner(L)->nhooks) abort();
+    return owner(L)->hooks[handle-1];
+}
+int lua_gethookmask(lua_State *L) { return (int)R("dbmask",0,0); }
+int lua_gethookcount(lua_State *L) { return (int)R("dbcount",0,0); }

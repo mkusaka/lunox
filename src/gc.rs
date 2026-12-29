@@ -215,6 +215,21 @@ impl Collector {
             .max(1024)
     }
 
+    fn finish_mark(&mut self, full: bool, minor: bool, live: usize) {
+        if minor {
+            self.minors += 1;
+            let growth = live.saturating_sub(self.base);
+            self.major = self.minors >= 8
+                || growth.saturating_mul(100) > self.base.saturating_mul(self.minormajor);
+        } else {
+            let growth = self.old.len().saturating_sub(self.base);
+            let freed = self.old.len().saturating_sub(live);
+            self.major = full || freed.saturating_mul(100) < growth.saturating_mul(self.majorminor);
+            self.base = live;
+            self.minors = 0;
+        }
+    }
+
     fn param(&mut self, args: &[Value]) -> super::Result<Value> {
         let Some(Value::Bytes(key)) = args.get(1) else {
             return Err("GC parameter expected".into());
@@ -432,6 +447,49 @@ impl Lua {
         }
     }
 
+    // The transform loop changes only byte strings, which are not traced
+    // objects. Establish its live set with an ordinary major cycle first.
+    // No callback, finalizer or observation can intervene on this path.
+    pub(super) fn string_loop_checkpoint(&mut self, stable: bool) -> bool {
+        if !stable {
+            let c = &self.collector;
+            // The standard streams have __gc methods, but the collector
+            // unconditionally roots stdout and every reader root.
+            let may_finalize =
+                self.finalizers.order.iter().any(|&id| {
+                    id != self.stdout_id && !self.readers.roots().any(|root| root == id)
+                });
+            if self.finalizers.busy
+                || may_finalize
+                || c.observations.is_some()
+                || !c.work.is_empty()
+                || c.mode != Mode::Generational
+                || !c.major
+                || !self.callbacks.is_empty()
+                || self.threads.test_count() != 1
+            {
+                return false;
+            }
+            // Clearing a weak value may release its key only in the next
+            // major cycle, or remove a library reachable via a weak _ENV.
+            let mode = Key::bytes(b"__mode".to_vec());
+            if self.metatables.values().any(|&id| {
+                matches!(self.tables[id].get(&mode), Some(Value::Bytes(v))
+                    if v.contains(&b'k') || v.contains(&b'v'))
+            }) {
+                return false;
+            }
+            self.gc_step(0);
+            return self.collector.work.is_empty();
+        }
+        // The previous major cycle tenured every reachable object. Every
+        // subsequent mark has exactly that live set until this loop exits.
+        let c = &mut self.collector;
+        c.debt = 0;
+        c.finish_mark(false, !c.major, c.old.len());
+        true
+    }
+
     // Emergency allocation retries must not run arbitrary guest code.
     pub(super) fn emergency_collection(&mut self) {
         self.finalizers.busy = true;
@@ -541,7 +599,7 @@ impl Lua {
                             let (strong, target) = edges::entry_edges(
                                 weak_keys,
                                 weak_values,
-                                Object::from_key(key),
+                                Object::from_key(&key),
                                 Object::from_value(value),
                                 |k| marked.contains(&k),
                             );
@@ -589,23 +647,7 @@ impl Lua {
                 break;
             }
             // Tenure only ordinary live objects, never temporary resurrection roots.
-            if minor {
-                self.collector.minors += 1;
-                let growth = marked.len().saturating_sub(self.collector.base);
-                self.collector.major = self.collector.minors >= 8
-                    || growth.saturating_mul(100)
-                        > self
-                            .collector
-                            .base
-                            .saturating_mul(self.collector.minormajor);
-            } else {
-                let growth = self.collector.old.len().saturating_sub(self.collector.base);
-                let freed = self.collector.old.len().saturating_sub(marked.len());
-                self.collector.major = full
-                    || freed.saturating_mul(100) < growth.saturating_mul(self.collector.majorminor);
-                self.collector.base = marked.len();
-                self.collector.minors = 0;
-            }
+            self.collector.finish_mark(full, minor, marked.len());
             if !full && self.collector.mode == Mode::Generational {
                 self.collector.old.clone_from(&marked);
             } else {

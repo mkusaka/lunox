@@ -119,28 +119,37 @@ impl<'a> Transform<'a> {
             Some("string.upper") => <[u8]>::make_ascii_uppercase,
             _ => return Ok(false),
         };
-        let mut value = slot.borrow_mut();
-        let Value::Bytes(data) = &mut *value else {
-            unreachable!()
-        };
-        // Shared strings include aliases, literals and table keys. Copy
-        // before the first write, then reuse storage between checkpoints.
-        let bytes = Rc::make_mut(data);
-        // Ordinary transforms allocate exactly the result length. Match the
-        // storage reported by collectgarbage("count") for a later table store.
-        if bytes.capacity() > bytes.len() {
-            *bytes = bytes.as_slice().to_vec();
-        }
+        let mut stable = false;
         loop {
-            vm.tick()?;
-            transform(bytes);
-            vm.collector.charge(bytes.len().saturating_add(24));
-            if !control.advance()? {
-                return Ok(true);
+            let mut value = slot.borrow_mut();
+            let Value::Bytes(data) = &mut *value else {
+                unreachable!()
+            };
+            // Shared strings include aliases, literals and table keys. Copy
+            // before the first write, then reuse storage between checkpoints.
+            let bytes = Rc::make_mut(data);
+            // Match the storage reported by collectgarbage("count").
+            if bytes.capacity() > bytes.len() {
+                *bytes = bytes.as_slice().to_vec();
             }
-            if !vm.gc_paused && vm.collector.due() {
+            loop {
+                vm.tick()?;
+                transform(bytes);
+                vm.collector.charge(bytes.len().saturating_add(24));
+                if !control.advance()? {
+                    return Ok(true);
+                }
+                if !vm.gc_paused && vm.collector.due() {
+                    break;
+                }
+            }
+            // The outer statement already rooted the environment. The
+            // hidden numeric control variables add no collectible roots.
+            drop(value);
+            if !vm.string_loop_checkpoint(stable) {
                 return Ok(false);
             }
+            stable = true;
         }
     }
 }

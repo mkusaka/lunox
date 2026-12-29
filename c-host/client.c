@@ -47,9 +47,8 @@ struct lua_State {
     int fd;
     pid_t child;
     lua_CFunction panic;
-    lua_Hook hook;
-    int hook_mask;
-    int hook_count;
+    lua_Hook *hooks;
+    size_t nhooks;
     lua_WarnFunction warn_fn;
     void *warn_ud;
     int warn_forward, warn_enabled, warn_cont;
@@ -105,9 +104,6 @@ static lua_State *thread_state(lua_State *L, int64_t tid) {
     t->main = main;
     t->fd = main->fd;
     t->tid = tid;
-    t->hook = L->hook;
-    t->hook_mask = L->hook_mask;
-    t->hook_count = L->hook_count;
     t->next_thread = main->next_thread;
     main->next_thread = t;
     return t;
@@ -181,6 +177,7 @@ static void release(lua_State *L) {
         client_resize(L,L->scratch,sizeof(Buffer)+L->scratch->len,0);
         L->scratch=next;
     }
+    client_resize(L,L->hooks,L->nhooks*sizeof(*L->hooks),0);
     client_resize(L,L->callbacks,L->count*sizeof(*L->callbacks),0);
     client_resize(L,L->pointers,L->npointers*sizeof(*L->pointers),0);
     for(size_t i=0;i<L->nobjects;i++)
@@ -195,6 +192,8 @@ static void release(lua_State *L) {
     client_resize(L,lua_getextraspace(L),sizeof(StateBox),0);
 }
 
+static int dispatch_hook(lua_State *L, int64_t handle);
+
 static void invoke(lua_State *L, int64_t handle, int resuming) {
     if (!resuming && (handle <= 0 || (uint64_t)handle > owner(L)->count)) abort();
     jmp_buf scope;
@@ -204,7 +203,8 @@ static void invoke(lua_State *L, int64_t handle, int resuming) {
     volatile int result = -1;
     switch (setjmp(scope)) {
         case 0:
-            if (resuming) {
+            if (resuming<0) result=dispatch_hook(L,handle);
+            else if (resuming) {
                 Continuation k=take_k(L,handle);
                 result=k.resume(L,resuming,k.ctx);
             } else result=owner(L)->callbacks[handle-1](L);
@@ -242,10 +242,10 @@ static int64_t request(lua_State *L, const char *op, int64_t a, int64_t b,
         if (!transfer(L->fd,words,sizeof(words),0)) abort();
         int64_t status = words[0], value = words[1], n = words[2];
         if (n < 0 || n > (16<<20)) abort();
-        if (status == 100 || (status>=104 && status<=106)) {
+        if (status == 100 || (status>=104 && status<=107)) {
             int64_t tid;
             if(n!=8 || !transfer(L->fd,&tid,8,0) || tid<0) abort();
-            int code=status==104 ? LUA_YIELD : status==105 ? LUA_ERRRUN : status==106 ? LUA_ERRERR : 0;
+            int code=status==104 ? LUA_YIELD : status==105 ? LUA_ERRRUN : status==106 ? LUA_ERRERR : status==107 ? -1 : 0;
             invoke(thread_state(L,tid),value,code); continue;
         }
         L->length = n;
@@ -727,6 +727,6 @@ void luaL_requiref(lua_State *L,const char *name,lua_CFunction open_fn,int globa
 
 #include "debug.inc"
 #include "buffer.inc"
-#include "aux.inc"
+#include "auxiliary.inc"
 
 #include "threads.inc"

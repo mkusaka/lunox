@@ -209,15 +209,11 @@ impl Lua {
         if results != -1 && base + count(results)? > MAX {
             return Err("stack overflow".into());
         }
-        let mut args = s.values.split_off(base);
-        let wrapper = if handler == Nil {
-            "pcall"
-        } else {
-            args.insert(1, handler);
-            "xpcall"
-        };
+        let args = s.values.split_off(base + 1);
+        let target = s.pop()?;
+        let handler = (handler != Nil).then_some(handler);
         let previous = std::mem::take(&mut self.handler_exhausted);
-        let result = self.host_nested_call(Native(wrapper), args);
+        let result = self.host_nested_call(target, args, handler);
         let exhausted = std::mem::replace(&mut self.handler_exhausted, previous);
         let (paused, mut values) = result?;
         if paused {
@@ -347,6 +343,9 @@ impl Lua {
                         stack.values.push(v);
                         (0, vec![])
                     }),
+                "dbhook" | "dbgethook" | "dbmask" | "dbcount" => {
+                    self.host_hook_op(id, &op, a, b, data)
+                }
                 "dbyield" if !current => {
                     let r = self.coroutine("coroutine.isyieldable", vec![Thread(id)])?;
                     Ok((i64::from(truth(&at(&r, 0))), vec![]))

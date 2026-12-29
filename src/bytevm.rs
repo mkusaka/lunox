@@ -718,7 +718,7 @@ impl Lua {
                             0
                         };
                     let id = self.guest_table()?;
-                    self.test_alloc(array.saturating_mul(size_of::<(Key, Value)>()))?;
+                    self.test_alloc(array.saturating_mul(size_of::<Value>()))?;
                     self.test_alloc(hash.saturating_mul(size_of::<(Key, Value)>()))?;
                     self.tables[id].reserve(array, hash)?;
                     r.write(a, Value::Table(id))?;

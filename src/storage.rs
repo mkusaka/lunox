@@ -10,7 +10,8 @@ type Entry = (Key, Value);
 
 #[derive(Default)]
 pub(super) struct Table {
-    array: Vec<Entry>,
+    // Positive integer keys are implicit in the slot index.
+    array: Vec<Value>,
     sparse: Vec<Entry>,
     index: HashMap<Key, usize>,
     holes: usize,
@@ -77,10 +78,8 @@ impl Table {
         let mut capacity = self.array.capacity();
         let mut sparse = self.sparse.len() - self.holes + 1;
         if counts.iter().any(|&n| n != 0) {
-            for (k, v) in &self.array {
-                if *v != Value::Nil
-                    && let Some(i) = Self::offset(k).filter(|&i| i < growth::MAX_HINT)
-                {
+            for (i, v) in self.array.iter().enumerate() {
+                if *v != Value::Nil && i < growth::MAX_HINT {
                     counts[(usize::BITS - i.leading_zeros()) as usize] += 1;
                 }
             }
@@ -112,13 +111,19 @@ impl Table {
         // Complete every reservation before moving any live entry.
         let mut fresh = Self::new();
         fresh.reserve(capacity, sparse)?;
-        for (k, v) in self.array.drain(..).chain(self.sparse.drain(..)) {
+        for (k, v) in self
+            .array
+            .drain(..)
+            .enumerate()
+            .map(|(i, v)| (Key::Int(growth::slot_key(i)), v))
+            .chain(self.sparse.drain(..))
+        {
             if v == Value::Nil {
                 continue;
             }
             if let Some(i) = Self::offset(&k).filter(|&i| i < capacity) {
                 fresh.pad_array(i + 1);
-                fresh.array[i].1 = v;
+                fresh.array[i] = v;
             } else {
                 fresh.index.insert(k.clone(), fresh.sparse.len());
                 fresh.sparse.push((k, v));
@@ -131,7 +136,7 @@ impl Table {
 
     fn pad_array(&mut self, size: usize) {
         while self.array.len() < size {
-            let key = Key::Int(self.array.len() as i64 + 1);
+            let key = Key::Int(growth::slot_key(self.array.len()));
             let v = if let Some(&slot) = self.index.get(&key) {
                 let v = std::mem::replace(&mut self.sparse[slot].1, Value::Nil);
                 self.holes += usize::from(v != Value::Nil);
@@ -139,7 +144,7 @@ impl Table {
             } else {
                 Value::Nil
             };
-            self.array.push((key, v));
+            self.array.push(v);
         }
     }
 
@@ -172,7 +177,7 @@ impl Table {
         if i < array {
             return Ok(vec![
                 Int(index),
-                self.array.get(i).map_or(Nil, |(_, v)| v.clone()),
+                self.array.get(i).cloned().unwrap_or(Nil),
                 Nil,
             ]);
         }
@@ -188,7 +193,8 @@ impl Table {
     }
 
     pub(super) fn storage_bytes(&self) -> usize {
-        (self.array.capacity() + self.sparse.capacity()) * size_of::<Entry>()
+        self.array.capacity() * size_of::<Value>()
+            + self.sparse.capacity() * size_of::<Entry>()
             + self.index.capacity() * size_of::<(Key, usize)>()
     }
 
@@ -201,7 +207,7 @@ impl Table {
 
     fn offset(key: &Key) -> Option<usize> {
         let Key::Int(n) = key else { return None };
-        usize::try_from(*n).ok()?.checked_sub(1)
+        growth::array_offset(*n)
     }
 
     pub(super) fn contains_key(&self, key: &Key) -> bool {
@@ -211,8 +217,8 @@ impl Table {
     pub(super) fn get(&self, key: &Key) -> Option<&Value> {
         let entry = Self::offset(key)
             .and_then(|i| self.array.get(i))
-            .or_else(|| self.index.get(key).map(|&i| &self.sparse[i]))?;
-        (entry.1 != Value::Nil).then_some(&entry.1)
+            .or_else(|| self.index.get(key).map(|&i| &self.sparse[i].1))?;
+        (*entry != Value::Nil).then_some(entry)
     }
 
     pub(super) fn growth_bytes(&self, key: &Key) -> usize {
@@ -221,7 +227,7 @@ impl Table {
                 return 0;
             }
             if i == self.array.len() && self.sparse.len() == self.sparse.capacity() {
-                return self.array.capacity().max(1) * size_of::<Entry>();
+                return self.array.capacity().max(1) * size_of::<Value>();
             }
         }
         if self.index.contains_key(key) {
@@ -240,6 +246,24 @@ impl Table {
         index + entries
     }
 
+    // Counted loops have already excluded metatables, weak tables and
+    // non-integer values. Keep scalar growth and failure boundaries.
+    #[inline]
+    pub(super) fn store_integer(&mut self, index: i64, value: i64) -> Result<()> {
+        if self.sparse.is_empty()
+            && growth::array_offset(index) == Some(self.array.len())
+            && self.array.len() < self.array.capacity()
+        {
+            self.array.push(Value::Int(value));
+            self.live += 1;
+        } else {
+            let key = Key::Int(index);
+            self.prepare_insert(&key)?;
+            self.insert(key, Value::Int(value));
+        }
+        Ok(())
+    }
+
     pub(super) fn insert(&mut self, key: Key, value: Value) {
         if value == Value::Nil {
             self.remove(&key);
@@ -249,7 +273,7 @@ impl Table {
             if i > self.array.len() && i < self.array.capacity() {
                 self.pad_array(i);
             }
-            if let Some((_, slot)) = self.array.get_mut(i) {
+            if let Some(slot) = self.array.get_mut(i) {
                 self.live += usize::from(*slot == Value::Nil);
                 *slot = value;
                 return;
@@ -258,8 +282,10 @@ impl Table {
                 && (i < self.array.capacity() || self.sparse.len() == self.sparse.capacity())
             {
                 // An out-of-order index may have been stored in the sparse part.
-                self.remove(&key);
-                self.array.push((key, value));
+                if !self.sparse.is_empty() {
+                    self.remove(&key);
+                }
+                self.array.push(value);
                 self.live += 1;
                 return;
             }
@@ -289,7 +315,7 @@ impl Table {
     }
 
     pub(super) fn remove(&mut self, key: &Key) {
-        let slot = if let Some((_, slot)) = Self::offset(key).and_then(|i| self.array.get_mut(i)) {
+        let slot = if let Some(slot) = Self::offset(key).and_then(|i| self.array.get_mut(i)) {
             slot
         } else if let Some(&i) = self.index.get(key) {
             let slot = &mut self.sparse[i].1;
@@ -303,32 +329,47 @@ impl Table {
     }
 
     pub(super) fn retain(&mut self, mut keep: impl FnMut(&Key, &Value) -> bool) {
-        let array_len = self.array.len();
-        for (i, (key, value)) in self.array.iter_mut().chain(&mut self.sparse).enumerate() {
+        for (i, value) in self.array.iter_mut().enumerate() {
+            if *value != Value::Nil && !keep(&Key::Int(growth::slot_key(i)), value) {
+                self.live -= 1;
+                *value = Value::Nil;
+            }
+        }
+        for (key, value) in &mut self.sparse {
             if *value != Value::Nil && !keep(key, value) {
-                self.holes += usize::from(i >= array_len);
+                self.holes += 1;
                 self.live -= 1;
                 *value = Value::Nil;
             }
         }
     }
 
-    pub(super) fn entries(&self) -> impl Iterator<Item = (&Key, &Value)> {
-        self.array
+    fn entries_from(&self, array: usize, sparse: usize) -> impl Iterator<Item = (Key, &Value)> {
+        self.array[array..]
             .iter()
-            .chain(&self.sparse)
-            .filter(|(_, v)| *v != Value::Nil)
-            .map(|(k, v)| (k, v))
+            .enumerate()
+            .filter(|(_, v)| **v != Value::Nil)
+            .map(move |(i, v)| (Key::Int(growth::slot_key(array + i)), v))
+            .chain(
+                self.sparse[sparse..]
+                    .iter()
+                    .filter(|(_, v)| *v != Value::Nil)
+                    .map(|(k, v)| (k.clone(), v)),
+            )
+    }
+
+    pub(super) fn entries(&self) -> impl Iterator<Item = (Key, &Value)> {
+        self.entries_from(0, 0)
     }
 
     pub(super) fn range(
         &self,
         range: std::ops::RangeInclusive<Key>,
-    ) -> impl Iterator<Item = (&Key, &Value)> {
+    ) -> impl Iterator<Item = (Key, &Value)> {
         self.entries().filter(move |(k, _)| range.contains(k))
     }
 
-    pub(super) fn next(&self, key: Option<Key>) -> Result<Option<&Entry>> {
+    pub(super) fn next(&self, key: Option<Key>) -> Result<Option<(Key, &Value)>> {
         let (array, sparse) = match key {
             None => (0, 0),
             Some(k) => {
@@ -342,10 +383,7 @@ impl Table {
                 }
             }
         };
-        Ok(self.array[array..]
-            .iter()
-            .chain(&self.sparse[sparse..])
-            .find(|(_, v)| *v != Value::Nil))
+        Ok(self.entries_from(array, sparse).next())
     }
 }
 
@@ -361,6 +399,30 @@ impl Extend<Entry> for Table {
 mod tests {
     use super::*;
     use std::collections::BTreeMap;
+
+    #[test]
+    fn dense_keys_are_implicit_across_holes_and_rehashes() -> Result<()> {
+        let mut t = Table::new();
+        t.reserve(1024, 0)?;
+        for i in 1..=1024 {
+            t.store_integer(i, i)?;
+        }
+        assert_eq!(t.storage_bytes(), t.array.capacity() * size_of::<Value>());
+        assert_eq!(t.growth_bytes(&Key::Int(1025)), t.storage_bytes());
+        t.retain(|key, _| matches!(key,Key::Int(i) if i%2==0));
+        for i in [1027, 1025, 1026, 0, -1, i64::MAX] {
+            let key = Key::Int(i);
+            t.prepare_insert(&key)?;
+            t.insert(key, Value::Int(i));
+        }
+        assert_eq!(t.len(), 518);
+        for (key, value) in t.entries() {
+            assert_eq!(key.value(), *value);
+            assert_eq!(t.get(&key), Some(value));
+        }
+        assert_eq!(t.next(Some(Key::Int(2)))?.unwrap().0.value(), Value::Int(4));
+        Ok(())
+    }
 
     #[test]
     fn mixed_updates_match_ordered_model() -> Result<()> {
@@ -382,7 +444,6 @@ mod tests {
         }
         let mut previous = None;
         while let Some((key, value)) = table.next(previous)? {
-            let key = key.clone();
             assert_eq!(model.remove(&key).as_ref(), Some(value));
             table.remove(&key);
             previous = Some(key);
@@ -466,9 +527,9 @@ mod tests {
                 let mut visited = BTreeMap::new();
                 let mut key = None;
                 while let Some((k, v)) = t.next(key)? {
-                    assert_eq!(t.get(k), Some(v));
+                    assert_eq!(t.get(&k), Some(v));
                     assert!(visited.insert(k.clone(), v.clone()).is_none());
-                    key = Some(k.clone());
+                    key = Some(k);
                 }
                 assert!(visited == model);
             }
