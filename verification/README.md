@@ -574,12 +574,12 @@ the production scalar helpers.
   A separate multiplication harness checks MUL and MULK with an
   arbitrary signed 64-bit accumulator and a factor from 0 through 255.
 
-- The two floating-point harnesses exercise the actual numeric fast path
+- The four floating-point harnesses exercise the actual numeric fast path
   for binary64 addition, subtraction and multiplication, and integer/float
   subtraction in both orders. The comparison uses Rust operators in Kani,
   distinguishes signed zeros and permits different NaN payloads. It checks
   operand selection and promotion, not the target processor or libm.
-  The binary64 pair proof excludes operations that generate a new NaN
+  The binary64 pair proofs exclude operations that generate a new NaN
   from two non-NaN operands because CBMC rejects the operation itself.
   Input NaNs remain in scope. The test `invalid_infinite_operations_produce_nan`
   checks all 26 excluded opcode and operand pairs, including signed zeros,

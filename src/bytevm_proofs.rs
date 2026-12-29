@@ -159,32 +159,54 @@ fn mixed_subtraction_promotes_the_integer_in_place() {
     assert!(actual.to_bits() == expected.to_bits() || (actual.is_nan() && expected.is_nan()));
 }
 
-#[kani::proof]
-fn float_fast_paths_preserve_binary64_results() {
+// A separate harness per arithmetic operation keeps the bit-vector
+// solver from combining three unrelated binary64 circuits. CBMC treats
+// generating a fresh NaN from non-NaN operands as an error. The runtime
+// test covers all excluded opcode and operand pairs.
+fn check_float_result(op: Opcode, x: f64, y: f64, expected: f64) {
     use super::Value::Float;
-    let x = f64::from_bits(kani::any());
-    let y = f64::from_bits(kani::any());
-    // CBMC treats generating a fresh NaN from non-NaN operands as an
-    // error, including the reference expression. The disallowed pairs
-    // are finite in number and checked exhaustively by the runtime test.
-    let form = kani::any::<u8>();
-    let invalid = match form {
-        0..=2 => x.is_infinite() && y.is_infinite() && x != y,
-        3..=4 => x.is_infinite() && x == y,
-        _ => (x.is_infinite() && y == 0.0) || (y.is_infinite() && x == 0.0),
-    };
-    kani::assume(!invalid);
-    let (op, expected) = match form {
-        0 => (Opcode::Add, x + y),
-        1 => (Opcode::Addk, x + y),
-        2 => (Opcode::Addi, x + y),
-        3 => (Opcode::Sub, x - y),
-        4 => (Opcode::Subk, x - y),
-        5 => (Opcode::Mul, x * y),
-        _ => (Opcode::Mulk, x * y),
-    };
     let Some(Float(actual)) = super::primitive_math(op, &Float(x), &Float(y)) else {
         panic!("expected a float")
     };
     assert!(actual.to_bits() == expected.to_bits() || (actual.is_nan() && expected.is_nan()));
+}
+
+#[kani::proof]
+fn float_add_preserves_binary64_results() {
+    let x = f64::from_bits(kani::any());
+    let y = f64::from_bits(kani::any());
+    kani::assume(!(x.is_infinite() && y.is_infinite() && x != y));
+    let op = match kani::any::<u8>() {
+        0 => Opcode::Add,
+        1 => Opcode::Addk,
+        _ => Opcode::Addi,
+    };
+    check_float_result(op, x, y, x + y);
+}
+
+#[kani::proof]
+fn float_sub_preserves_binary64_results() {
+    let x = f64::from_bits(kani::any());
+    let y = f64::from_bits(kani::any());
+    kani::assume(!(x.is_infinite() && x == y));
+    let op = if kani::any() {
+        Opcode::Sub
+    } else {
+        Opcode::Subk
+    };
+    check_float_result(op, x, y, x - y);
+}
+
+#[kani::proof]
+fn float_mul_preserves_binary64_results() {
+    let x = f64::from_bits(kani::any());
+    let y = f64::from_bits(kani::any());
+    kani::assume(!(x.is_infinite() && y == 0.0));
+    kani::assume(!(y.is_infinite() && x == 0.0));
+    let op = if kani::any() {
+        Opcode::Mul
+    } else {
+        Opcode::Mulk
+    };
+    check_float_result(op, x, y, x * y);
 }
