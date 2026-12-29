@@ -147,6 +147,10 @@ impl Default for Collector {
 }
 
 impl Collector {
+    pub(super) fn due(&self) -> bool {
+        self.debt >= self.threshold()
+    }
+
     pub(super) fn charge(&mut self, bytes: usize) {
         self.debt = self.debt.saturating_add(bytes);
     }
@@ -207,6 +211,10 @@ impl Lua {
         {
             self.finalizers.order.push(id);
         }
+    }
+
+    pub(super) fn finalizing(&self) -> bool {
+        self.finalizers.busy
     }
 
     fn finalize(&mut self, pending: Vec<usize>) {
@@ -339,10 +347,7 @@ impl Lua {
 
     // Called only with the lexical environment or all registers rooted.
     pub(super) fn gc_checkpoint(&mut self) {
-        if !self.gc_paused
-            && !self.finalizers.busy
-            && self.collector.debt >= self.collector.threshold()
-        {
+        if !self.gc_paused && !self.finalizers.busy && self.collector.due() {
             self.gc_step(0);
         }
     }

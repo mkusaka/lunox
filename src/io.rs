@@ -15,10 +15,7 @@ impl Lua {
         self.stdout_id = stdout;
         let stderr = self.alloc();
         self.readers.stderr_id = Some(stderr);
-        let methods = self.alloc();
-        let mt = self.alloc();
-        self.set(mt, Key::bytes(b"__index".to_vec()), Value::Table(methods));
-        self.set(mt, Key::bytes(b"__name".to_vec()), bytes("FILE*"));
+        let mt = self.create_file_metatable();
         self.install_metatable(stdout, mt);
         self.install_metatable(stderr, mt);
         self.set(
@@ -37,9 +34,6 @@ impl Lua {
             (module, "output", "io.output"),
             (module, "flush", "io.flush"),
             (module, "type", "io.type"),
-            (methods, "write", "io.file.write"),
-            (methods, "flush", "io.file.flush"),
-            (methods, "close", "io.file.close"),
         ] {
             self.set(id, Key::bytes(key.as_bytes().to_vec()), Value::Native(name));
         }
@@ -59,16 +53,6 @@ impl Lua {
             }
             let mut call = vec![file];
             call.extend_from_slice(args);
-            if self.readers.stderr_id == Some(id) {
-                return self.io_library(
-                    if name == "io.write" {
-                        "io.file.write"
-                    } else {
-                        "io.file.flush"
-                    },
-                    &call,
-                );
-            }
             return self.read_io(
                 if name == "io.write" {
                     "reader.write"
@@ -96,11 +80,11 @@ impl Lua {
         };
         let result = match name {
             "io.type" => match args.first() {
+                Some(value) if !self.has_file_metatable(value) => Value::Nil,
                 Some(value) if *value == stdout => bytes("file"),
                 Some(value) => self.readers.file_type(value),
                 None => return Err("value expected".into()),
             },
-            "io.file.close" => return Ok(vec![Value::Nil, bytes("cannot close standard file")]),
             "io.flush" | "io.file.flush" => {
                 if external
                     && let Some(stream) = self.stderr.as_mut()

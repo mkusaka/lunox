@@ -91,6 +91,8 @@ impl Key {
 
 type Result<T> = std::result::Result<T, String>;
 type Values = Vec<Value>;
+#[path = "integer_body.rs"]
+mod integer_body;
 #[path = "storage.rs"]
 mod storage;
 use storage::Table;
@@ -1516,6 +1518,13 @@ impl Lua {
                 let Some(mut control) = control else {
                     return Ok(Flow::Continue);
                 };
+                if self.budget.is_none()
+                    && !self.debug_state.hook_enabled
+                    && !self.collector.due()
+                    && integer_body::execute(env, name, body, &control)
+                {
+                    return Ok(Flow::Continue);
+                }
                 let mut scope = env.clone();
                 let base = env.bindings.len();
                 for _ in 0..2 {

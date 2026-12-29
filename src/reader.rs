@@ -84,6 +84,7 @@ impl Usage {
 
 #[derive(Default)]
 pub(super) struct Readers {
+    file_metatable: Option<usize>,
     usage: Rc<Usage>,
     handles: HashMap<usize, Handle>,
     stdin: Option<Handle>,
@@ -104,9 +105,15 @@ impl Readers {
     }
 
     pub(super) fn roots(&self) -> impl Iterator<Item = usize> {
-        [self.stdin_id, self.stderr_id, self.input, self.output]
-            .into_iter()
-            .flatten()
+        [
+            self.file_metatable,
+            self.stdin_id,
+            self.stderr_id,
+            self.input,
+            self.output,
+        ]
+        .into_iter()
+        .flatten()
     }
 
     pub(super) fn remove(&mut self, id: usize) {
@@ -362,6 +369,18 @@ impl Cursor {
     }
 }
 
+fn buffer_mode(args: &[Value]) -> Result<(usize, bool)> {
+    let mode = filename(args.first())?;
+    if !matches!(mode.as_slice(), b"no" | b"line" | b"full") {
+        return Err("invalid buffer mode".into());
+    }
+    let size = match args.get(1) {
+        None | Some(Value::Nil) => 8192,
+        Some(n) => usize::try_from(integer(n)?).map_err(|_| "invalid buffer size")?,
+    };
+    Ok((if mode == b"no" { 0 } else { size }, mode == b"line"))
+}
+
 fn filename(arg: Option<&Value>) -> Result<Vec<u8>> {
     match arg {
         Some(Value::Bytes(s)) => Ok(s.to_vec()),
@@ -549,34 +568,12 @@ impl Lua {
             *handle.borrow_mut() = None;
         }
         if let Value::Table(io) = self.get(0, bytes("io")) {
-            let stdin = self.alloc();
+            let stdin = self.readers.stdin_id.unwrap_or_else(|| self.alloc());
             self.readers.stdin_id = Some(stdin);
-            let methods = self.alloc();
-            let mt = self.alloc();
-            self.set(mt, Key::bytes(b"__index".to_vec()), Value::Table(methods));
-            self.set(mt, Key::bytes(b"__name".to_vec()), bytes("FILE*"));
-            self.set(
-                mt,
-                Key::bytes(b"__gc".to_vec()),
-                Value::Native("reader.finish"),
-            );
-            self.install_metatable(stdin, mt);
+            if let Some(mt) = self.readers.file_metatable {
+                self.install_metatable(stdin, mt);
+            }
             self.set(io, Key::bytes(b"stdin".to_vec()), Value::Userdata(stdin));
-            self.set(
-                methods,
-                Key::bytes(b"read".to_vec()),
-                Value::Native("reader.read"),
-            );
-            self.set(
-                methods,
-                Key::bytes(b"lines".to_vec()),
-                Value::Native("reader.lines"),
-            );
-            self.set(
-                methods,
-                Key::bytes(b"close".to_vec()),
-                Value::Native("reader.close"),
-            );
             for (key, name) in [
                 ("open", "reader.open"),
                 ("input", "reader.input"),
@@ -589,11 +586,11 @@ impl Lua {
         }
     }
 
-    fn add_reader(&mut self, data: Vec<u8>) -> Result<(Value, Handle)> {
-        self.readers.usage.check_open(data.len())?;
-        let id = self.guest_table()?;
-        let mt = self.guest_table()?;
-        let methods = self.guest_table()?;
+    // The registry keeps the canonical FILE* metatable alive even if
+    // debug.setmetatable replaces it on every currently open stream.
+    pub(super) fn create_file_metatable(&mut self) -> usize {
+        let mt = self.alloc();
+        let methods = self.alloc();
         self.set(mt, Key::bytes(b"__index".to_vec()), Value::Table(methods));
         self.set(mt, Key::bytes(b"__name".to_vec()), bytes("FILE*"));
         for (key, name) in [
@@ -621,7 +618,29 @@ impl Lua {
             Key::bytes(b"__tostring".to_vec()),
             Value::Native("reader.describe"),
         );
-        self.metatables.insert(id, mt);
+        self.set(
+            mt,
+            Key::bytes(b"__gc".to_vec()),
+            Value::Native("reader.finish"),
+        );
+        self.readers.file_metatable = Some(mt);
+        mt
+    }
+
+    pub(super) fn has_file_metatable(&self, value: &Value) -> bool {
+        matches!(value, Value::Userdata(_))
+            && self.readers.file_metatable.is_some()
+            && self.raw_metatable(value) == self.readers.file_metatable
+    }
+
+    fn add_reader(&mut self, data: Vec<u8>) -> Result<(Value, Handle)> {
+        self.readers.usage.check_open(data.len())?;
+        let id = self.guest_table()?;
+        let mt = self
+            .readers
+            .file_metatable
+            .ok_or("file library unavailable")?;
+        self.install_metatable(id, mt);
         let handle = Cursor::handle(data, &self.readers.usage)?;
         self.readers.handles.insert(id, handle.clone());
         Ok((Value::Userdata(id), handle))
@@ -631,7 +650,8 @@ impl Lua {
         &mut self,
         handle: Handle,
         args: &[Value],
-        close: Option<Value>,
+        file: Value,
+        auto: bool,
     ) -> Result<Values> {
         if handle.borrow().is_none() {
             return Err("file is already closed".into());
@@ -640,8 +660,19 @@ impl Lua {
             return Err("too many arguments".into());
         }
         let formats = formats(args)?;
-        let auto = close.is_some();
         let id = self.guest_function(None)?;
+        // FILE* must remain reachable through the iterator even if the
+        // fourth result of io.lines is discarded by the caller.
+        let slots = [
+            file.clone(),
+            Value::Int(args.len() as i64),
+            Value::Bool(auto),
+        ]
+        .into_iter()
+        .chain(args.iter().cloned())
+        .map(|value| Rc::new(RefCell::new(value)))
+        .collect();
+        self.callback_slots.insert(id, slots);
         self.callbacks.insert(
             id,
             Box::new(move |_| {
@@ -661,9 +692,10 @@ impl Lua {
             }),
         );
         let iterator = Value::Function(id);
-        Ok(match close {
-            Some(file) => vec![iterator, Value::Nil, Value::Nil, file],
-            None => vec![iterator],
+        Ok(if auto {
+            vec![iterator, Value::Nil, Value::Nil, file]
+        } else {
+            vec![iterator]
         })
     }
 
@@ -709,8 +741,8 @@ impl Lua {
             return Ok(failure(&message, 24));
         }
         if writable {
-            // File userdata, methods, and metatable are allocated by add_reader.
-            if self.table_budget.is_some_and(|n| n < 3) {
+            // The userdata needs one slot. Its metatable and methods are shared.
+            if self.table_budget == Some(0) {
                 return Err("table allocation budget exceeded".into());
             }
             let writer = self
@@ -751,8 +783,9 @@ impl Lua {
         };
         let id = match arg {
             Some(Value::Userdata(id))
-                if *id == default
-                    || self.readers.file_type(&Value::Userdata(*id)) == bytes("file") =>
+                if self.has_file_metatable(&Value::Userdata(*id))
+                    && (*id == self.stdout_id
+                        || self.readers.file_type(&Value::Userdata(*id)) == bytes("file")) =>
             {
                 *id
             }
@@ -875,14 +908,9 @@ impl Lua {
             "reader.input" => return Ok(vec![self.default_stream(false, args.first())?]),
             "reader.io_close" => {
                 let file = match args.first() {
-                    None | Some(Value::Nil) => self.default_stream(true, None)?,
+                    None => self.default_stream(true, None)?,
                     Some(v) => v.clone(),
                 };
-                if file == Value::Userdata(self.stdout_id)
-                    || matches!(file,Value::Userdata(id) if self.readers.stderr_id==Some(id))
-                {
-                    return Ok(failure("cannot close standard file", 9));
-                }
                 return self.read_io("reader.close", &[file]);
             }
             "reader.stdin" | "reader.io_lines" => {
@@ -921,16 +949,48 @@ impl Lua {
             }
             _ => {}
         }
-        let Some(Value::Userdata(id)) = args.first() else {
-            return Err("file expected, got no value".into());
+        let Some(value @ Value::Userdata(id)) = args.first() else {
+            return Err(if args.is_empty() {
+                "file expected, got no value"
+            } else {
+                "file expected"
+            }
+            .into());
         };
-        let handle = if self.readers.stdin_id == Some(*id) {
-            if name == "reader.finish" {
-                return Ok(Vec::new());
+        if !self.has_file_metatable(value) {
+            return Err("file expected".into());
+        }
+        let stdin = self.readers.stdin_id == Some(*id);
+        let stdout = self.stdout_id == *id || self.readers.stderr_id == Some(*id);
+        if stdin || stdout {
+            match name {
+                "reader.finish" => return Ok(Vec::new()),
+                "reader.describe" => return Ok(vec![bytes(&format!("file ({id:#x})"))]),
+                "reader.close" => return Ok(vec![Value::Nil, bytes("cannot close standard file")]),
+                "reader.seek" => return Ok(failure("illegal seek", 29)),
+                "reader.setvbuf" => {
+                    buffer_mode(&args[1..])?;
+                    return Ok(vec![Value::Bool(true)]);
+                }
+                "reader.flush" if stdin => return Ok(vec![Value::Bool(true)]),
+                "reader.write" if stdin => {
+                    let mut result = failure("bad file descriptor", 9);
+                    result.push(Value::Int(0));
+                    return Ok(result);
+                }
+                "reader.write" => return self.io_library("io.file.write", args),
+                "reader.flush" => return self.io_library("io.file.flush", args),
+                "reader.read" if stdout => return Ok(failure("bad file descriptor", 9)),
+                "reader.lines" if stdout => {
+                    let id = self.guest_function(None)?;
+                    self.callbacks
+                        .insert(id, Box::new(|_| Err("bad file descriptor".into())));
+                    return Ok(vec![Value::Function(id)]);
+                }
+                _ => {}
             }
-            if name == "reader.close" {
-                return Ok(failure("cannot close standard file", 9));
-            }
+        }
+        let handle = if stdin {
             if self.readers.stdin.is_none() {
                 let reader = self.file_loader.as_ref().ok_or("file loading disabled")?;
                 self.readers.stdin = Some(Cursor::handle(reader(None)?, &self.readers.usage)?);
@@ -944,7 +1004,8 @@ impl Lua {
             return self.read_lines(
                 handle,
                 args,
-                (name == "reader.auto_lines").then_some(Value::Userdata(*id)),
+                Value::Userdata(*id),
+                name == "reader.auto_lines",
             );
         }
         let mut file = handle.borrow_mut();
@@ -955,7 +1016,11 @@ impl Lua {
             }
             if matches!(name, "reader.close" | "reader.finish") {
                 let cursor = file.take().ok_or("file is already closed")?;
-                return match &cursor.pipe {
+                // A GC cycle must never initiate a host command.
+                if name == "reader.finish" && self.finalizing() {
+                    return Ok(Vec::new());
+                }
+                let result = match &cursor.pipe {
                     Some(Pipe::Read(status)) => Ok(status.values()),
                     Some(Pipe::Write(command)) => {
                         let handler = self
@@ -974,6 +1039,11 @@ impl Lua {
                         )
                     }
                     None => Err("missing pipe".into()),
+                };
+                return if name == "reader.finish" {
+                    Ok(Vec::new())
+                } else {
+                    result
                 };
             }
         }
@@ -1108,16 +1178,7 @@ impl Lua {
             }
             "reader.flush" => Ok(vec![Value::Bool(true)]),
             "reader.setvbuf" => {
-                let mode = filename(args.first())?;
-                if !matches!(mode.as_slice(), b"no" | b"full" | b"line") {
-                    return Err("invalid buffer mode".into());
-                }
-                let size = match args.get(1) {
-                    None | Some(Value::Nil) => 8192,
-                    Some(n) => usize::try_from(integer(n)?).map_err(|_| "invalid buffer size")?,
-                };
-                cursor.buffer_size = if mode == b"no" { 0 } else { size };
-                cursor.line_buffered = mode == b"line";
+                (cursor.buffer_size, cursor.line_buffered) = buffer_mode(args)?;
                 Ok(vec![Value::Bool(true)])
             }
             _ => Err("unsupported read operation".into()),
@@ -1201,8 +1262,10 @@ mod tests {
             remaining = assert(io.open("sample")):lines()
         "#,
         )?;
+        vm.run(br#"collectgarbage();assert(remaining()=="  -3.5e1 0x1p+2")"#)?;
+        assert_eq!(vm.readers.handles.len(), 1);
+        vm.run(b"remaining=nil;collectgarbage();collectgarbage()")?;
         assert!(vm.readers.handles.is_empty());
-        vm.run(br#"assert(remaining()=="  -3.5e1 0x1p+2")"#)?;
         Ok(())
     }
 }
