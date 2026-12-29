@@ -113,3 +113,22 @@ fn utf8_iterator_positions_and_validation() -> Result<(), String> {
     "#,
     )
 }
+
+#[test]
+fn repeat_empty_and_partial_periods() -> Result<(), String> {
+    check(
+        r#"
+        for _,s in ipairs{"","a","abc","\0x"} do
+          for _,sep in ipairs{"","/","\0::"} do
+            for n=-1,35 do
+              local parts={}
+              for i=1,n do parts[i]=s end
+              assert(string.rep(s,n,sep)==table.concat(parts,sep))
+            end
+          end
+        end
+        assert(string.rep("",math.maxinteger)=="")
+        assert(not pcall(string.rep,"abc",math.maxinteger))
+    "#,
+    )
+}

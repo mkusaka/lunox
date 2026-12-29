@@ -1,4 +1,5 @@
 #![forbid(unsafe_code)]
+mod limit;
 use lunox::{Lua, compiler::compile, render};
 use std::ffi::OsString;
 use std::io::{self, BufRead, IsTerminal, Read, Write};
@@ -6,6 +7,7 @@ use std::process::ExitCode;
 
 const VERSION: &str = concat!("Lunox ", env!("CARGO_PKG_VERSION"), " (Lua 5.5)");
 const USAGE: &str = "Usage: lunox [options] [script [args...]]
+  --limits=MiB,ms  Linux process memory and wall time limits (first option)
   -E        ignore environment configuration (default)
   -W        enable warnings
   -l [name=]module  require a module and set a global
@@ -86,6 +88,13 @@ fn repl(lua: &mut Lua) -> io::Result<()> {
 
 fn run() -> Result<ExitCode, String> {
     let argv: Vec<OsString> = std::env::args_os().collect();
+    if let Some(spec) = argv
+        .get(1)
+        .and_then(|arg| arg.to_str())
+        .and_then(|s| s.strip_prefix("--limits="))
+    {
+        return limit::supervise(spec, &argv[2..]);
+    }
     let args: Vec<Vec<u8>> = argv.iter().map(|s| s.as_encoded_bytes().to_vec()).collect();
     let mut index = 1;
     enum Command<'a> {

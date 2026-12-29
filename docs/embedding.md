@@ -143,3 +143,30 @@ unrestricted CLI file access to embedded scripts by accident.
 The [virtual file guide](virtual-files.md) covers file capabilities,
 virtual environments, standard error routing and optional command
 callbacks. Native dynamic modules remain disabled.
+
+## Enforce process limits on Linux
+
+Use a fresh worker for jobs that need a ceiling across compilation, guest
+execution and shutdown. The first CLI option takes a virtual address space
+limit in MiB and a wall-clock deadline in milliseconds.
+
+```sh
+lunox --limits=256,5000 -e 'print(6 * 7)'
+lunox --limits=256,5000 program.lua
+```
+
+The parent starts the same interpreter through util-linux prlimit. Both
+soft and hard RLIMIT_AS include the loader, code, stack and heap. Core
+dumps are disabled. RLIMIT_CPU adds a fallback if the parent cannot run.
+The deadline includes startup and I/O. The parent checks at intervals of
+up to 5 ms, kills an overdue worker, waits for it and exits with 124.
+Scheduling and blocked kernel operations can delay observation and cleanup.
+
+Normal guest exit codes are preserved. Signal deaths return 128 plus the
+signal. An allocation failure can abort the worker without running Lua
+finalizers. A signal or nonzero status alone does not identify the cause.
+Guest exit codes can overlap the supervisor codes. Missing prlimit,
+unsupported hosts and invalid options fail before script evaluation.
+These limits apply to the child process. In-process callbacks and the Rust
+embedding API retain their existing budget semantics. Use trusted scripts
+and separately control access to files, input and output.

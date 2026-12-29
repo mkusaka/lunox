@@ -467,11 +467,15 @@ fn string(name: &str, args: &[Value]) -> Result<Vec<Value>, String> {
             }
             let mut out = Vec::with_capacity(size);
             if size != 0 {
-                for i in 0..count {
-                    if i != 0 {
-                        out.extend_from_slice(sep);
-                    }
-                    out.extend_from_slice(s);
+                // Repeat the period (text, separator), cutting off the last
+                // separator. At least one byte is seeded even for empty text.
+                out.extend_from_slice(s);
+                if count > 1 {
+                    out.extend_from_slice(sep);
+                }
+                while out.len() < size {
+                    let copy = out.len().min(size - out.len());
+                    out.extend_from_within(..copy);
                 }
             }
             Value::bytes(out)

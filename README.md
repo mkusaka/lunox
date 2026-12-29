@@ -34,6 +34,10 @@ The [Rust embedding guide](docs/embedding.md) includes runnable examples
 for [callbacks and binary arguments](examples/embed.rs) and
 [recovery after quotas and guest exit](examples/recover.rs).
 
+On Linux, put `--limits=256,5000` first to run a separate worker with a
+256 MiB address-space limit and a five-second deadline. See the
+[worker contract](docs/embedding.md#enforce-process-limits-on-linux).
+
 ## Checks
 
 Run the official Cargo commands in the CI workflow with stable Rust, Clippy,
