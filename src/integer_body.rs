@@ -100,7 +100,7 @@ impl<'a> Source<'a> {
                 let [Stmt::Return(values)] = f.body.as_slice() else {
                     return None;
                 };
-                let [Expr::Binary(op, left, right, _)] = values.as_slice() else {
+                let [result] = values.as_slice() else {
                     return None;
                 };
                 let args = args.iter().map(input).collect::<Option<Vec<_>>>()?;
@@ -109,11 +109,16 @@ impl<'a> Source<'a> {
                     Expr::Var(name) => args.get(f.params.iter().rposition(|p| p == name)?).copied(),
                     _ => None,
                 };
-                Some(Self::Binary(
-                    operand(left)?,
-                    Op::parse(op)?,
-                    operand(right)?,
-                ))
+                match result {
+                    Expr::Binary(op, left, right, _) => Some(Self::Binary(
+                        operand(left)?,
+                        Op::parse(op)?,
+                        operand(right)?,
+                    )),
+                    // Resolve returned parameters just like operands, retaining
+                    // their slot so earlier loop stores remain observable.
+                    _ => Some(Self::Read(operand(result)?)),
+                }
             }
             _ => Some(Self::Read(input(expr)?)),
         }
@@ -179,14 +184,19 @@ impl<'a> Store<'a> {
     }
 
     #[inline]
-    fn apply(&self, vm: &mut Lua, index: i64) {
+    fn apply(&self, vm: &mut Lua, index: i64) -> super::Result<()> {
         let value = Value::Int(self.source.eval(index));
         match self.dest {
             Dest::Local(slot) => {
                 slot.replace(value);
             }
-            Dest::Indexed(id) => vm.tables[id].insert(Key::Int(index), value),
+            Dest::Indexed(id) => {
+                let t = &mut vm.tables[id];
+                t.prepare_insert(&Key::Int(index))?;
+                t.insert(Key::Int(index), value);
+            }
         }
+        Ok(())
     }
 }
 
@@ -249,7 +259,7 @@ pub(super) fn execute(
     }
     loop {
         for store in &stores {
-            store.apply(vm, x);
+            store.apply(vm, x)?;
         }
         if remaining == 0 {
             return Ok(true);

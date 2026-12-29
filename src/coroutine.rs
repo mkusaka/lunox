@@ -6,6 +6,7 @@ enum Activation {
     Pairs,
     Forward,
     Lua(Box<Frame>),
+    Api(Box<super::test_api::ApiContinuation>),
     Protected(Option<Value>),
     // A protected error survives a successful, possibly yielding, __close.
     // An error in that handler replaces this one.
@@ -28,13 +29,16 @@ impl TestFrames {
     }
 }
 
+const FRAME_LIMIT: usize = 4096;
+const ERROR_RESERVE: usize = 200;
+
 pub(super) const STACK_OVERFLOW: &str = "coroutine stack overflow";
 
 enum State {
     New(Value),
     Active { yieldable: bool },
     Suspended(Stack),
-    Failed(Stack, Value),
+    Failed(Stack, Value, bool),
     Dead,
 }
 
@@ -44,10 +48,14 @@ pub(super) struct Threads {
     pub(super) overflow_handler: Option<usize>,
     debug: HashMap<usize, super::debug::DebugState>,
     self_close: Option<usize>,
-    yield_depth: Option<usize>,
+    pub(super) yield_depth: Option<usize>,
     next: usize,
     states: HashMap<usize, State>,
     wrappers: HashMap<usize, usize>,
+    // Host API slots are separate from the private register frames. xmove
+    // and resume transfer only the explicitly exposed suffix.
+    test_slots: HashMap<usize, Values>,
+    pub(super) api_request: Option<(Option<Value>, Box<super::test_api::ApiContinuation>)>,
 }
 
 impl Threads {
@@ -91,14 +99,24 @@ impl Threads {
     }
 
     pub(super) fn trace(&self, id: usize, mut visit: impl FnMut(&Value)) {
+        if let Some(values) = self.test_slots.get(&id) {
+            values.iter().for_each(&mut visit);
+        }
         if let Some(debug) = self.debug.get(&id) {
+            // A suspended native test closure exposes its argument slots
+            // through debug.getlocal and debug.setlocal.
+            if let Some(frame) = debug.locals.last() {
+                for (_, slot) in frame.bindings.iter() {
+                    visit(&slot.borrow());
+                }
+            }
             for value in &debug.stack {
                 visit(value);
             }
         }
         let stack = match self.states.get(&id) {
             Some(State::New(f)) => return visit(f),
-            Some(State::Failed(stack, e)) => {
+            Some(State::Failed(stack, e, _)) => {
                 visit(e);
                 stack
             }
@@ -108,6 +126,7 @@ impl Threads {
         for activation in stack {
             match activation {
                 Activation::Lua(f) => f.trace(&mut visit),
+                Activation::Api(f) => f.trace(&mut visit),
                 Activation::Closing(handler, _) | Activation::Protected(Some(handler)) => {
                     visit(handler)
                 }
@@ -119,6 +138,7 @@ impl Threads {
     pub(super) fn retain(&mut self, mut live: impl FnMut(usize) -> bool) {
         self.states.retain(|id, _| live(*id));
         self.debug.retain(|id, _| live(*id));
+        self.test_slots.retain(|id, _| live(*id));
     }
 
     pub(super) fn wrapper(&self, id: usize) -> Option<usize> {
@@ -150,6 +170,30 @@ enum Stop {
 }
 
 impl Lua {
+    // Keep the failing activation stack alive while running a message
+    // handler. Native calls from the handler can use a smaller heap stack.
+    // The ordinary frame buffer is restored when protection returns.
+    fn with_overflow_stack<T>(&mut self, stack: &Stack, f: impl FnOnce(&mut Self) -> T) -> T {
+        let saved = self.test_heap.as_mut().map(|memory| {
+            let (top, capacity) = memory.frames.active;
+            std::mem::replace(
+                &mut memory.frames,
+                TestFrames {
+                    spare: Stack::with_capacity(ERROR_RESERVE),
+                    active: (
+                        top + stack.len().saturating_sub(1),
+                        capacity + stack.capacity(),
+                    ),
+                },
+            )
+        });
+        let result = f(self);
+        if let Some(frames) = saved {
+            self.test_heap_mut().frames = frames;
+        }
+        result
+    }
+
     // Deep non-tail recursion uses the same heap frames as a coroutine.
     // This entry point cannot suspend across a host or AST boundary.
     pub(super) fn run_deep_call(&mut self, target: Value, args: Values) -> Result<Values> {
@@ -190,11 +234,21 @@ impl Lua {
                 self.debug_state.byte_line(f, pc);
             }
         }
+        if let Err(message) = &result
+            && message == STACK_OVERFLOW
+            && self.pending_error.is_none()
+            && self.close_handler.is_some()
+            && self.with_overflow_stack(&stack, |vm| vm.prepare_close_error(message))
+            && let Some(handler) = &mut self.close_handler
+        {
+            handler.transformed = true;
+        }
         stack
             .into_iter()
             .rev()
             .fold(result, |outcome, activation| match activation {
                 Activation::Lua(frame) => frame.close(self, outcome),
+                Activation::Api(_) => outcome,
                 Activation::Pairs
                 | Activation::Forward
                 | Activation::Protected(_)
@@ -206,12 +260,33 @@ impl Lua {
         for activation in stack {
             match activation {
                 Activation::Lua(frame) => frame.activate(self),
+                Activation::Api(frame) => frame.trace(|v| self.roots.value(v)),
                 Activation::Closing(handler, _) | Activation::Protected(Some(handler)) => {
                     self.roots.value(handler)
                 }
                 Activation::Pairs | Activation::Forward | Activation::Protected(None) => {}
             }
         }
+    }
+
+    // Park the native activation before entering the callee. A direct
+    // yield has no callee, so resume arguments go to the continuation.
+    fn park_api(
+        &mut self,
+        stack: &mut Stack,
+        args: Values,
+    ) -> Result<std::result::Result<ByteExit, Stop>> {
+        let (callee, continuation) = self
+            .threads
+            .api_request
+            .take()
+            .ok_or("missing API continuation")?;
+        continuation.trace(|v| self.roots.value(v));
+        stack.push(Activation::Api(continuation));
+        Ok(match callee {
+            Some(f) => Ok(ByteExit::TailCall(f, args)),
+            None => Err(Stop::Yield(args)),
+        })
     }
 
     fn run_stack(
@@ -223,8 +298,22 @@ impl Lua {
         let mut redirects = 0;
         let mut tail = false;
         let mut name = None;
+        let recovering = self.threads.overflow_handler == Some(self.threads.current);
+        // The first heap activation already has a debug slot. Charge the
+        // older source frames too, so xpcall consumes exactly one slot
+        // regardless of where dispatch switched to the heap.
+        let limit = if recovering {
+            ERROR_RESERVE
+        } else if self.threads.yield_depth == Some(self.depth + 1) {
+            FRAME_LIMIT
+        } else {
+            FRAME_LIMIT.saturating_sub(self.debug_state.stack.len().saturating_sub(1))
+        };
         loop {
-            if stack.len() > 4096 {
+            if stack.len() > limit
+                || (stack.len() == limit
+                    && matches!(action, ByteExit::TailCall(Value::Function(_), _)))
+            {
                 // A second overflow while handling the first exhausts
                 // Lua's reserve for error handling on this thread.
                 return Err(
@@ -298,6 +387,30 @@ impl Lua {
                     self.native_depth += 1;
                     if let Some(f) = &handler {
                         self.roots.value(f);
+                    }
+                    // A full stack cannot push the protected marker. Return
+                    // its failure directly instead of overflowing a second
+                    // time on the way back from the handler.
+                    if stack.len() == limit {
+                        let message = if recovering {
+                            "error in error handling"
+                        } else {
+                            STACK_OVERFLOW
+                        };
+                        let error = match handler {
+                            Some(handler) => self.with_overflow_stack(stack, |vm| {
+                                vm.apply_handler(handler, message)
+                            }),
+                            None => bytes(message),
+                        };
+                        self.native_depth -= 1;
+                        let mut values = vec![Value::Bool(false), error];
+                        if self.threads.yield_depth == Some(self.depth + 1) {
+                            self.transfer_hook("return", &mut values)?;
+                            self.debug_state.pop();
+                        }
+                        action = ByteExit::Return(values);
+                        continue;
                     }
                     stack.push(Activation::Protected(handler));
                     action = ByteExit::TailCall(target, args.collect());
@@ -382,6 +495,13 @@ impl Lua {
                         if let Some(previous) = saved {
                             self.close_handler = previous;
                         }
+                        if std::mem::take(&mut self.debug_state.native_yield) {
+                            action = match self.park_api(stack, result?)? {
+                                Ok(next) => next,
+                                Err(stop) => return Ok(stop),
+                            };
+                            continue;
+                        }
                         if result.is_err() && self.threads.yield_depth == Some(self.depth + 1) {
                             // Unhandled coroutine errors retain the failing native
                             // frame until coroutine.close releases the stack.
@@ -393,6 +513,24 @@ impl Lua {
                 }
                 ByteExit::Return(mut values) => match stack.last_mut() {
                     Some(Activation::Lua(frame)) => frame.accept(values)?,
+                    Some(Activation::Api(_)) => {
+                        let Some(Activation::Api(continuation)) = stack.pop() else {
+                            return Err("missing API frame".into());
+                        };
+                        self.roots.values(&values);
+                        let mut out = self.guarded(|vm| continuation.resume(vm, values))?;
+                        if std::mem::take(&mut self.debug_state.native_yield) {
+                            action = match self.park_api(stack, out)? {
+                                Ok(next) => next,
+                                Err(stop) => return Ok(stop),
+                            };
+                            continue;
+                        }
+                        self.transfer_hook("return", &mut out)?;
+                        self.debug_state.pop();
+                        action = ByteExit::Return(out);
+                        continue;
+                    }
                     Some(Activation::Pairs | Activation::Forward | Activation::Protected(_)) => {
                         match stack.pop() {
                             Some(Activation::Pairs) => values.resize(4, Value::Nil),
@@ -425,6 +563,7 @@ impl Lua {
                 return Err("missing coroutine frame".into());
             };
             action = match self.step_frame(frame)? {
+                Step::HookYield => return Ok(Stop::Yield(vec![])),
                 Step::Call(target, args, call_name) => {
                     name = call_name;
                     ByteExit::TailCall(target, args)
@@ -501,6 +640,15 @@ impl Lua {
                     action = ByteExit::TailCall(method, vec![value, error]);
                     continue 'resume;
                 }
+                if matches!(stack.last(), Some(Activation::Api(_))) {
+                    if let Some(Activation::Api(frame)) = stack.pop() {
+                        message = frame
+                            .close(self, Err(message))
+                            .err()
+                            .ok_or("missing coroutine error")?;
+                    }
+                    continue;
+                }
                 if let Some(Activation::Lua(frame)) = stack.pop() {
                     message = frame
                         .close::<()>(self, Err(message))
@@ -518,10 +666,21 @@ impl Lua {
     }
 
     fn resume_thread(&mut self, id: usize, args: Values) -> std::result::Result<Values, Value> {
-        if id == 0 || matches!(self.threads.states.get(&id), Some(State::Active { .. })) {
+        self.resume_target(id, args, false)
+    }
+
+    fn resume_target(
+        &mut self,
+        id: usize,
+        args: Values,
+        remote_main: bool,
+    ) -> std::result::Result<Values, Value> {
+        if (id == 0 && !remote_main)
+            || matches!(self.threads.states.get(&id), Some(State::Active { .. }))
+        {
             return Err(bytes("cannot resume non-suspended coroutine"));
         }
-        if self.threads.status(id) != "suspended" {
+        if !remote_main && self.threads.status(id) != "suspended" {
             return Err(bytes("cannot resume dead coroutine"));
         }
         let (mut stack, mut action) = match self
@@ -538,7 +697,13 @@ impl Lua {
         self.roots.value(&Value::Thread(id));
         self.activate_stack(&mut stack);
         let depth = self.threads.yield_depth.replace(self.depth + 1);
-        let start = if let ByteExit::Return(values) = &mut action {
+        // Hook yields have no native activation to return from. Resume the
+        // interrupted instruction without consuming any values as results.
+        let hook = matches!(stack.last(), Some(Activation::Lua(frame)) if frame.paused_hook())
+            || matches!(stack.last(),Some(Activation::Api(frame)) if frame.direct);
+        let start = if let ByteExit::Return(values) = &mut action
+            && !hook
+        {
             let result = self.transfer_hook("return", values);
             self.debug_state.pop();
             result
@@ -556,11 +721,25 @@ impl Lua {
         self.roots.restore(mark);
         self.threads.switch(caller, &mut self.debug_state);
         let (state, result) = match outcome {
-            Ok(Stop::Yield(values)) => (State::Suspended(stack), Ok(values)),
+            Ok(Stop::Yield(values)) => {
+                // Ordinary coroutine yields need no continuation scan.
+                if self.test_heap.is_some() {
+                    for activation in &mut stack {
+                        if let Activation::Api(frame) = activation {
+                            frame.suspended = true;
+                        }
+                    }
+                }
+                (State::Suspended(stack), Ok(values))
+            }
             Ok(Stop::Return(values)) => (State::Dead, Ok(values)),
             Err(msg) => {
+                let memory_error = self.pending_error.is_none() && msg == "not enough memory";
                 let error = self.take_protected_error(&msg);
-                (State::Failed(stack, error.clone()), Err(error))
+                (
+                    State::Failed(stack, error.clone(), memory_error),
+                    Err(error),
+                )
             }
         };
         self.threads.states.insert(id, state);
@@ -570,7 +749,9 @@ impl Lua {
     fn finish_close(&mut self, stack: Stack, mut outcome: Result<()>) -> Result<()> {
         self.threads.self_close = None;
         for activation in stack.into_iter().rev() {
-            if let Activation::Lua(frame) = activation {
+            if let Activation::Api(frame) = activation {
+                outcome = frame.close(self, outcome);
+            } else if let Activation::Lua(frame) = activation {
                 outcome = frame.close(self, outcome);
                 if self.threads.closing_self() {
                     self.threads.self_close = None;
@@ -608,7 +789,7 @@ impl Lua {
             .insert(id, State::Active { yieldable: false })
         {
             Some(State::Suspended(stack)) => (stack, Ok(())),
-            Some(State::Failed(stack, error)) => {
+            Some(State::Failed(stack, error, _)) => {
                 self.pending_error = Some(error);
                 (stack, Err("coroutine failed".to_owned()))
             }
@@ -627,16 +808,151 @@ impl Lua {
         Ok(outcome.err().map(|msg| self.take_protected_error(&msg)))
     }
 
+    pub(super) fn api_thread(
+        &mut self,
+        s: &mut super::test_stack::ApiStack,
+        command: &str,
+    ) -> Result<()> {
+        let id = |s: &mut super::test_stack::ApiStack, allow_zero: bool| {
+            let i = s.index()?;
+            match s.get(i) {
+                Value::Thread(id) => Ok(Some(id)),
+                _ if allow_zero && i == 0 => Ok(None),
+                _ => Err(String::from("thread expected")),
+            }
+        };
+        if command == "newthread" {
+            self.test_alloc(size_of::<State>())?;
+            self.threads.next = self.threads.next.checked_add(1).ok_or("too many threads")?;
+            let id = self.threads.next;
+            self.threads.states.insert(id, State::New(Value::Nil));
+            self.roots.value(&Value::Thread(id));
+            s.values.push(Value::Thread(id));
+            return Ok(());
+        }
+        if command == "xmove" {
+            let from = id(s, true)?;
+            let to = id(s, true)?;
+            let n = usize::try_from(s.number()?).map_err(|_| "negative count")?;
+            if from == to {
+                return Ok(());
+            }
+            let source = if let Some(id) = from {
+                self.threads.test_slots.entry(id).or_default()
+            } else {
+                &mut s.values
+            };
+            let at = if n == 0 {
+                0
+            } else {
+                source.len().checked_sub(n).ok_or("stack underflow")?
+            };
+            let tail = source.split_off(at);
+            self.roots.values(&tail);
+            let dest = if let Some(id) = to {
+                self.threads.test_slots.entry(id).or_default()
+            } else {
+                &mut s.values
+            };
+            if dest.len().saturating_add(tail.len()) > 68000 {
+                return Err("stack overflow".into());
+            }
+            dest.extend(tail);
+            return Ok(());
+        }
+        let target = id(s, false)?.ok_or("thread expected")?;
+        if command == "isyieldable" {
+            let mut result =
+                self.coroutine("coroutine.isyieldable", vec![Value::Thread(target)])?;
+            s.values.append(&mut result);
+            return Ok(());
+        }
+        let nargs = usize::try_from(s.number()?).map_err(|_| "negative count")?;
+        let same = target == self.threads.current;
+        // A separate test state has no active Rust/Lua caller. Its main
+        // thread may be driven through lua_resume like an ordinary thread.
+        let remote_main = same && target == 0 && self.depth == 0;
+        let mut slots = if same {
+            std::mem::take(&mut s.values)
+        } else {
+            self.threads.test_slots.remove(&target).unwrap_or_default()
+        };
+        let at = slots.len().checked_sub(nargs).ok_or("stack underflow")?;
+        let args = slots.split_off(at);
+        self.roots.values(&slots);
+        if (!same || remote_main)
+            && matches!(
+                self.threads.states.get(&target),
+                None | Some(State::New(Value::Nil) | State::Dead)
+            )
+            && let Some(body) = slots.pop()
+        {
+            self.threads.states.insert(target, State::New(body));
+        }
+        let result = self.resume_target(target, args, remote_main);
+        let yielded = matches!(self.threads.states.get(&target), Some(State::Suspended(_)));
+        if remote_main {
+            if yielded {
+                self.threads
+                    .test_slots
+                    .insert(target, std::mem::take(&mut slots));
+            } else if let Some(saved) = self.threads.test_slots.remove(&target) {
+                slots = saved;
+            }
+        }
+        match result {
+            Ok(out) => {
+                s.status = if yielded { "YIELD" } else { "OK" }.into();
+                self.roots.values(&out);
+                slots.extend(out);
+            }
+            Err(err) => {
+                s.status = "ERRRUN".into();
+                slots.push(err);
+            }
+        }
+        if same {
+            s.values = slots
+        } else {
+            self.threads.test_slots.insert(target, slots);
+        }
+        Ok(())
+    }
+
+    pub(super) fn test_resume(&mut self, args: Values) -> Result<Values> {
+        let Some(&Value::Thread(id)) = args.first() else {
+            return Err("coroutine expected".into());
+        };
+        Ok(match self.resume_thread(id, Vec::new()) {
+            Ok(_) => vec![Value::Bool(true)],
+            // coresume in ltests.c inserts false below the caller's last
+            // argument. The error remains on the failed thread.
+            Err(_) => vec![
+                Value::Bool(false),
+                args.last().cloned().unwrap_or(Value::Nil),
+            ],
+        })
+    }
+
     pub(super) fn resume_wrapped(&mut self, id: usize, args: Values) -> Result<Values> {
         match self.resume_thread(id, args) {
             Ok(values) => Ok(values),
             Err(error) => {
+                // Lua never prefixes an allocator failure with a location.
+                // Keep the identity so a closer can still replace the error.
+                let memory_error = match self.threads.states.get(&id) {
+                    Some(State::Failed(_, Value::Bytes(bytes), true)) => Some(bytes.clone()),
+                    _ => None,
+                };
                 let error = if matches!(self.threads.states.get(&id), Some(State::Failed(..))) {
                     self.close_thread(id)?.unwrap_or(error)
                 } else {
                     error
                 };
                 if let Value::Bytes(message) = &error
+                    && !memory_error
+                        .as_ref()
+                        .is_some_and(|v| Rc::ptr_eq(v, message))
                     && let Some(mut prefix) = self.error_location(1)
                 {
                     prefix.extend_from_slice(message);
@@ -1046,5 +1362,44 @@ fn native_budget_is_shared_by_recursive_protected_calls() -> Result<()> {
     let proto = crate::codegen::compile_chunk(source, b"=recursive")?;
     vm.run_bytecode(&crate::chunk::dump(&proto, false)?)?;
     assert_eq!(vm.native_depth, initial);
+    Ok(())
+}
+
+#[test]
+fn protected_overflow_restores_the_full_caller_stack() -> Result<()> {
+    let mut vm = Lua::new();
+    vm.enable_test_api()?;
+    vm.run(
+        br#"
+        local level, limit, cap, handled = 0, -1, nil, 0
+        local function handler(message)
+            local _, during = T.stacklevel()
+            assert(message:find("stack overflow") and during == cap + 200)
+            handled = handled + 1
+            return true
+        end
+        local function recurse()
+            local top
+            top, cap = T.stacklevel()
+            if level == limit then
+                local ok, caught = xpcall(recurse, handler)
+                assert(not ok and caught == true)
+                local after, restored = T.stacklevel()
+                assert(after == top and restored == cap)
+                return
+            end
+            level = level + 1
+            recurse()
+        end
+        local before, initial = T.stacklevel()
+        local ok, caught = xpcall(recurse, handler)
+        assert(not ok and caught == true)
+        local after, restored = T.stacklevel()
+        assert(after == before and restored < 2 * initial)
+        limit, level = level, 0
+        recurse()
+        assert(handled == 2)
+        "#,
+    )?;
     Ok(())
 }

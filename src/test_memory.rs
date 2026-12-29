@@ -66,6 +66,9 @@ impl Lua {
                 result?;
             }
         }
+        if value != Value::Nil {
+            self.tables[id].prepare_insert(&key)?;
+        }
         self.set(id, key, value);
         Ok(())
     }
@@ -101,7 +104,7 @@ impl Lua {
         self.test_alloc(reserve(
             locals.len(),
             locals.capacity(),
-            locals.first().map_or(0, size_of_val),
+            size_of::<super::locals::Locals>(),
         ))?;
         self.debug_state.stack.try_reserve(1).map_err(|_| OOM)?;
         self.debug_state.locals.try_reserve(1).map_err(|_| OOM)?;
@@ -116,6 +119,11 @@ impl Lua {
     }
 
     pub(super) fn test_heap_mut(&mut self) -> &mut TestMemory {
+        if self.test_heap.is_none() {
+            // Reserve space for native entries up to the transition to
+            // heap-backed Lua calls. Keep the ordinary budget after errors.
+            self.debug_state.stack.reserve(20);
+        }
         self.test_heap.get_or_insert_with(Box::default)
     }
 
@@ -170,10 +178,10 @@ impl Lua {
         let mut data = Vec::new();
         data.try_reserve_exact(size).map_err(|_| OOM)?;
         data.resize(size, 0);
-        let id = self.alloc();
+        let id = self.allocate_guest_slot()?;
         self.tables[id].reserve(nuv, 0)?;
         self.test_heap_mut().userdata.insert(id, (data, nuv));
-        self.collector.charge(total);
+        self.collector.charge(total.saturating_sub(64));
         Ok(Value::Userdata(id))
     }
 
@@ -280,7 +288,7 @@ impl Lua {
             Err(msg) => {
                 let status = if msg == OOM {
                     4
-                } else if crate::compiler::compile(source).is_err() {
+                } else if crate::compiler::parse_named(source, None, true).is_err() {
                     3
                 } else {
                     2
@@ -413,6 +421,14 @@ impl Lua {
         self.test_heap_mut();
         let first = at(&args, 0);
         let result = match name.strip_prefix("T.").unwrap_or(name) {
+            "querytab" => {
+                let id = super::table_id(first)?;
+                let index = match args.get(1) {
+                    None | Some(Value::Nil) => -1,
+                    Some(v) => integer(v)?,
+                };
+                return self.tables[id].query(index);
+            }
             "totalmem" => return self.memory_limit(&args),
             "alloccount" => {
                 let count = args
@@ -440,7 +456,7 @@ impl Lua {
             }),
             "newstate" => match self.fresh_test_state() {
                 Ok(child) => {
-                    let id = self.alloc();
+                    let id = self.allocate_guest_slot()?;
                     self.put_test_state(id, child);
                     Value::Userdata(id)
                 }
@@ -613,5 +629,84 @@ mod tests {
         )?;
         assert!(vm.test_heap_mut().userdata.is_empty());
         Ok(())
+    }
+    #[test]
+    fn test_handles_share_the_table_budget_once() -> Result<()> {
+        let mut vm = Lua::new();
+        vm.enable_test_api()?;
+        vm.set_allocation_budget(Some(2), None);
+        vm.run(
+            br#"
+            T.alloccount(2)
+            local u=T.newuserdata(128,2)
+            local child=assert(T.newstate())
+            T.alloccount()
+            T.closestate(child)
+            assert(not pcall(T.newuserdata,1))
+            assert(not pcall(T.newstate))
+        "#,
+        )?;
+        assert_eq!(vm.table_budget, Some(0));
+        Ok(())
+    }
+
+    #[test]
+    fn string_failure_does_not_publish_partial_results() -> Result<()> {
+        let source = br#"
+            local s=string.rep('x',100)
+            local items={s,'abc'}
+            local function check(op, expected)
+                assert(op()==expected)
+                T.alloccount(0)
+                local ok,msg=pcall(op)
+                T.alloccount()
+                assert(not ok and msg=='not enough memory',msg)
+                T.alloccount(1)
+                local ok,v=pcall(op)
+                T.alloccount()
+                assert(ok and v==expected)
+            end
+            check(function() return s..42 end, s..'42')
+            check(function() return string.rep(s,2,'!') end, s..'!'..s)
+            check(function() return table.concat(items,'',1,1) end,s)
+            local wrapped=coroutine.wrap(function() return string.rep(s,2) end)
+            local function invoke() return (wrapped()) end
+            T.alloccount(0)
+            local ok,msg=pcall(invoke)
+            T.alloccount()
+            assert(not ok and msg=='not enough memory',msg)
+            local explicit=coroutine.wrap(function() error('not enough memory',0) end)
+            local ok,msg=pcall(function() return (explicit()) end)
+            assert(not ok and msg:find(': not enough memory',1,true),'explicit '..tostring(msg))
+            local o=setmetatable({},{__concat=function() return s end})
+            T.alloccount(0)
+            local x=o..s
+            T.alloccount()
+            assert(x==s)
+        "#;
+        let mut vm = Lua::new();
+        vm.enable_test_api()?;
+        vm.run_script_named(source, &[], b"@oom.lua")
+            .map_err(|e| format!("source {e}"))?;
+        let proto = crate::codegen::compile_chunk(source, b"=strings")?;
+        vm.run_bytecode(&crate::chunk::dump(&proto, false)?)
+            .map_err(|e| format!("dump {e}"))?;
+        Ok(())
+    }
+
+    #[test]
+    fn string_capacity_overflow_returns_an_error_before_copying() {
+        assert_eq!(
+            crate::stdlib::string_buffer(usize::MAX, |_| Ok(())),
+            Err("string length overflow".into())
+        );
+        assert_eq!(
+            crate::stdlib::string_buffer(isize::MAX as usize + 1, |_| Ok(())),
+            Err(OOM.into())
+        );
+        assert_eq!(
+            crate::stdlib::string_buffer(0, |_| Err(OOM.into())),
+            Ok(vec![])
+        );
     }
 }

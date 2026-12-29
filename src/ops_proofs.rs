@@ -30,3 +30,15 @@ fn signed_division_small_domain() {
         assert!(r == 0 || r.signum() == b.signum());
     }
 }
+
+#[kani::proof]
+fn division_by_negative_one_wraps() {
+    let a: i64 = kani::any();
+    let (q, r) = div_rem(a, -1).unwrap();
+    assert_eq!(r, 0);
+    if a == i64::MIN {
+        assert_eq!(q, i64::MIN);
+    } else {
+        assert_eq!(q, -a);
+    }
+}

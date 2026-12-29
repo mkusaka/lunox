@@ -167,16 +167,25 @@ impl Lua {
         value: &Value,
     ) -> String {
         let kind = self.diagnostic_type(value);
-        if let Some(method) = self.debug_state.method_name() {
-            if index == 1 {
-                return format!("calling '{method}' on bad self ({expected} expected, got {kind})");
-            }
-            return format!(
-                "bad argument #{} to '{method}' ({expected} expected, got {kind})",
-                index - 1
-            );
+        self.argument_error(name, index, &format!("{expected} expected, got {kind}"))
+    }
+
+    pub(super) fn argument_error(&self, name: &str, index: usize, detail: &str) -> String {
+        let extra = self
+            .debug_state
+            .locals
+            .last()
+            .map_or(0, |frame| usize::from(frame.redirects));
+        let method = self.debug_state.method_name();
+        let name = method.unwrap_or(name);
+        if index <= extra {
+            return format!("bad extra argument #{index} to '{name}' ({detail})");
         }
-        format!("bad argument #{index} to '{name}' ({expected} expected, got {kind})")
+        let arg = index - extra - usize::from(method.is_some());
+        if arg == 0 {
+            return format!("calling '{name}' on bad self ({detail})");
+        }
+        format!("bad argument #{arg} to '{name}' ({detail})")
     }
 
     pub(super) fn operand_message(&self, message: String, value: &Value) -> String {

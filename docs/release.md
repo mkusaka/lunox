@@ -18,7 +18,9 @@ reference, process-limit or performance runs.
 - Require both portable suites, the differential corpus and Rust integration
   checks. Require all eleven checks in `--complete --native-dir target/reference/native` on Linux. Its
   [exclusions and substitute tests](porting.md#complementary-rust-checks)
-  cannot support a claim of full native Lua equivalence.
+  cannot support a claim of full native Lua equivalence. Require the
+  [test-library runs](porting.md#rust-test-library) on the same revision
+  to cover internal assertions in both fresh and shared states.
 - Check diagnostic wording, stack depth, debug events, time, locale, GC
   pauses and memory headroom against the application. Retain the last
   working binary and source programs. Roll back together if outputs,
@@ -55,10 +57,28 @@ the report structure only. It cannot establish the truth of the entries.
 A scheduled build on a different commit cannot qualify a new release.
 Check the SHA of [Extended checks](../.github/workflows/verification.yml)
 and dispatch it manually on the candidate revision if needed.
-Changes under `src/` trigger it on push. The workflow uses the benchmark
-default of 11 samples. The manual command above uses 21 for a longer run.
+Changes under `src/` trigger it on push. The workflow and the release
+commands use 21 measured samples per interpreter, excluding a warmup pair.
+Omitting `--samples` selects 11 samples for a shorter local run.
 Use `python3 scripts/bench.py --samples 21 --registers` to compare
 execution through dump and reload, including compilation and startup.
+
+Run `python3 scripts/bench.py --paths --cpu --samples 21` on POSIX to
+measure the optimized cases and their fallbacks. Repeat with `--registers`
+to compare the same workloads after dump and reload. Use `--lunox PATH`
+to select a candidate or a baseline executable. Each sample starts a new
+process. The CPU columns report median user plus system time for each
+interpreter. Speedup uses the ratio of reference to Lunox wall medians.
+
+The separate `--paths` group keeps the original five-case mean comparable.
+The integer loops run 100,000 iterations each. Identity, literal,
+duplicate-parameter and increment returns exercise the source loop
+optimization. Nested calls and observable counter updates require ordinary
+evaluation. The unpack pair reads identical sparse intervals four times,
+directly and through an `__index` proxy. Both check holes, cardinality and
+the last entry. Each timed output must match direct C Lua execution.
+Compare individual rows between builds on the same host. Small workloads
+can be dominated by startup, and contention can distort wall time.
 
 ## Interpreting the results
 

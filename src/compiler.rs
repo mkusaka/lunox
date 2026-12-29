@@ -87,14 +87,15 @@ pub struct FunctionLines {
 }
 
 pub(crate) fn parse(source: &[u8]) -> Parsed<(Block, FunctionLines)> {
-    parse_named(source, None)
+    parse_named(source, None, false)
 }
 
 pub(crate) fn parse_named(
     source: &[u8],
     name: Option<Rc<Vec<u8>>>,
+    reserve_global: bool,
 ) -> Parsed<(Block, FunctionLines)> {
-    parse_bounded(source, name, false).map(|(body, lines, _)| (body, lines))
+    parse_bounded(source, name, false, reserve_global).map(|(body, lines, _)| (body, lines))
 }
 
 // A shallow load can use a larger parser budget. Report whether it was
@@ -103,9 +104,19 @@ pub(crate) fn parse_bounded(
     source: &[u8],
     name: Option<Rc<Vec<u8>>>,
     allow_deep: bool,
+    reserve_global: bool,
 ) -> Parsed<(Block, FunctionLines, bool)> {
     let mut token_lines = Vec::new();
-    let tokens = lex_with_lines(source, |line| token_lines.push(line as u32))?;
+    let mut tokens = lex_with_lines(source, |line| token_lines.push(line as u32))?;
+    // The Lua test library is built with LUA_COMPAT_GLOBAL=0. Restrict
+    // this extra pass to diagnostic states, including their nested loads.
+    if reserve_global {
+        for token in &mut tokens {
+            if matches!(token, Token::Name(word) if word == "global") {
+                *token = Token::Sym("global");
+            }
+        }
+    }
     let mut parser = Parser {
         input: source,
         limit: if allow_deep { 104 } else { 48 },
@@ -734,6 +745,9 @@ impl Parser<'_> {
         }
         // In standard Lua 5.5 "global" is contextual. Only declarations
         // reserve it. The C test build can instead reserve it everywhere.
+        if self.eat("global") {
+            return self.global(line);
+        }
         if matches!(self.peek(), Token::Name(name) if name == "global")
             && matches!(
                 self.tokens.get(1),

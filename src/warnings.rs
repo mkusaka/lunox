@@ -5,6 +5,7 @@ type Handler = Box<dyn FnMut(&[u8])>;
 #[derive(Default)]
 pub(super) struct Warnings {
     enabled: bool,
+    store: bool,
     handler: Option<Handler>,
 }
 
@@ -19,9 +20,7 @@ impl Lua {
     }
 
     pub(super) fn warn_finalizer(&mut self, error: &str) {
-        if self.warnings.enabled
-            && let Some(handler) = self.warnings.handler.as_mut()
-        {
+        if self.warnings.store || (self.warnings.enabled && self.warnings.handler.is_some()) {
             let detail = match &self.pending_error {
                 Some(Value::Bytes(text)) => text.as_slice(),
                 Some(Value::Nil) => b"<no error object>",
@@ -31,7 +30,21 @@ impl Lua {
             let mut message = b"error in __gc (".to_vec();
             message.extend_from_slice(detail.split(|&b| b == 0).next().unwrap_or_default());
             message.push(b')');
-            handler(&message);
+            self.emit_warning(message);
+        }
+    }
+
+    fn emit_warning(&mut self, message: Vec<u8>) {
+        if self.warnings.store {
+            self.set(
+                0,
+                super::Key::bytes(b"_WARN".to_vec()),
+                Value::bytes(message),
+            );
+        } else if self.warnings.enabled
+            && let Some(handler) = &mut self.warnings.handler
+        {
+            handler(&message)
         }
     }
 
@@ -44,7 +57,10 @@ impl Lua {
             if !matches!(v, Value::Bytes(_) | Value::Int(_) | Value::Float(_)) {
                 return Err(self.bad_argument("warn", i + 1, "string", v));
             }
-            if args.len() == 1 || (self.warnings.enabled && self.warnings.handler.is_some()) {
+            if args.len() == 1
+                || self.warnings.store
+                || (self.warnings.enabled && self.warnings.handler.is_some())
+            {
                 if let Value::Bytes(bytes) = v {
                     message.extend_from_slice(bytes.split(|b| *b == 0).next().unwrap_or_default());
                 } else {
@@ -56,12 +72,12 @@ impl Lua {
             match message.as_slice() {
                 b"@on" => self.enable_warnings(true),
                 b"@off" => self.enable_warnings(false),
+                b"@store" if self.test_heap.is_some() => self.warnings.store = true,
+                b"@normal" | b"@allow" if self.test_heap.is_some() => self.warnings.store = false,
                 _ => {}
             }
-        } else if self.warnings.enabled
-            && let Some(handler) = self.warnings.handler.as_mut()
-        {
-            handler(&message);
+        } else {
+            self.emit_warning(message);
         }
         Ok(vec![])
     }

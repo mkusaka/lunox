@@ -89,17 +89,78 @@ fn extreme_counts_and_rounding() -> Result<(), String> {
     Ok(())
 }
 
+// Keep the divisor constant per instantiation so symbolic verification
+// covers full-width bounds without bit-blasting an unconstrained division.
+#[cfg(any(test, kani))]
+fn check_integer_step<const STEP: i64>(start: i64, end: i64) {
+    let prepared = Control::prepare(Int(start), Int(end), Int(STEP)).unwrap();
+    let distance = if STEP > 0 {
+        i128::from(end) - i128::from(start)
+    } else {
+        i128::from(start) - i128::from(end)
+    };
+    if distance < 0 {
+        assert!(prepared.is_none());
+        return;
+    }
+    let mut state = prepared.unwrap();
+    let remaining = distance / i128::from(STEP).abs();
+    assert_eq!(state.index, Int(start));
+    assert_eq!(state.step, Int(STEP));
+    assert_eq!(state.counter, Int(remaining as i64));
+
+    let next = i128::from(start) + i128::from(STEP);
+    let active = if STEP > 0 {
+        next <= i128::from(end)
+    } else {
+        next >= i128::from(end)
+    };
+    assert_eq!(state.advance().unwrap(), active);
+    assert_eq!(state.step, Int(STEP));
+    if active {
+        assert_eq!(state.index, Int(i64::try_from(next).unwrap()));
+        assert_eq!(state.counter, Int((remaining - 1) as i64));
+    } else {
+        assert_eq!(state.index, Int(start));
+        assert_eq!(state.counter, Int(0));
+    }
+}
+
+#[cfg(any(test, kani))]
+fn check_integer_bounds(start: i64, end: i64) {
+    check_integer_step::<1>(start, end);
+    check_integer_step::<-1>(start, end);
+    check_integer_step::<2>(start, end);
+    check_integer_step::<-2>(start, end);
+    check_integer_step::<{ i64::MIN }>(start, end);
+}
+
 #[cfg(kani)]
 #[kani::proof]
-fn signed_distance_covers_the_integer_range() {
-    let start: i64 = kani::any();
-    let end: i64 = kani::any();
-    let distance = start.abs_diff(end);
-    let signed = i128::from(start) - i128::from(end);
-    assert_eq!(i128::from(distance), signed.abs());
-    let mut bits = distance as i64;
-    if bits != 0 {
-        bits = bits.wrapping_sub(1);
-        assert_eq!(bits as u64, distance - 1);
+fn integer_preparation_and_first_advance() {
+    check_integer_bounds(kani::any(), kani::any());
+}
+
+#[test]
+fn integer_control_matches_widened_arithmetic() {
+    let limits = [
+        i64::MIN,
+        i64::MIN + 1,
+        -2,
+        -1,
+        0,
+        1,
+        2,
+        i64::MAX - 1,
+        i64::MAX,
+    ];
+    for start in limits {
+        for end in limits {
+            check_integer_bounds(start, end);
+            check_integer_step::<3>(start, end);
+            check_integer_step::<-3>(start, end);
+            check_integer_step::<{ i64::MAX }>(start, end);
+        }
     }
+    assert!(Control::prepare(Int(0), Int(1), Int(0)).is_err());
 }

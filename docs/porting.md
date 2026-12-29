@@ -230,9 +230,36 @@ CLI and library leave `T` unset. The `internal` example runs pristine
 `api.lua` and `memerr.lua` on the Rust VM. Stack commands use the same
 call, metamethod, close, error and collection paths as ordinary programs.
 `inspect_code` runs `code.lua` against the generated prototypes.
+Run `python3 scripts/native_cases.py --internal api code memerr --portable --diagnostics gc gengc events strings calls nextvar sort coroutine errors --rust-suite`
+after building the Linux reference and release examples. The nine diagnostic
+comparisons start a fresh state on each side. They include the closing
+finalizer marker for `gc.lua`. The separate `--rust-suite` run keeps one
+Rust state for the full portable driver with `T` enabled. It checks the
+file sequence, completion marker and absence of internal-test skips. The
+C runs use the native test module on both source and Lunox bytecode.
+Like the upstream test configuration, enabling this mode reserves
+`global` in declarations and adds the legacy math functions, including
+`atan2` as an alias of `atan`. Ordinary VMs retain contextual `global`
+and the standard math library. The diagnostic hash uses a deterministic
+seed for byte strings. It does not expose the host table hasher or
+reproduce randomized C bucket positions.
 The API covers the commands used by these programs. Other upstream files
 can request additional debug commands. The interpreter does not export
 C symbols or give guest programs raw pointers.
+
+When comparing limits, account for VM-specific frame sizes.
+`table.unpack` caps the result count at one million and allocation may
+fail earlier. The C limit also depends on available stack slots. With
+explicit indices, both evaluate the sequence length first, including
+errors and mutations from `__len`. For an eligible optimized integer
+loop, interrupt checks can be up to 1,024 iterations apart. Budgeting
+or an active hook disables batching.
+
+The Lua 5.5.1 test library has a discrepancy in `ltests.c`. On failure,
+`coresume` leaves the thread argument on the caller's stack. As a result,
+`T.resume(co)` returns `false, co` even though its comment describes an
+error message. Lunox preserves this result for the diagnostic function.
+Ordinary `coroutine.resume` still returns the error object on failure.
 
 The diagnostic allocator accounts for guest storage and selected growth
 operations. Its failure injection cannot reproduce every Rust allocation,

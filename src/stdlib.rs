@@ -209,6 +209,11 @@ fn math(name: &str, args: &[Value]) -> Result<Vec<Value>, String> {
             let fraction = if n == n.trunc() { 0.0 } else { n.fract() };
             return Ok(vec![rounded(n.trunc()), Float(fraction)]);
         }
+        "math.sinh" => Float(float()?.sinh()),
+        "math.cosh" => Float(float()?.cosh()),
+        "math.tanh" => Float(float()?.tanh()),
+        "math.pow" => Float(float()?.powf(as_float(second()?)?)),
+        "math.log10" => Float(float()?.log10()),
         "math.sin" => Float(float()?.sin()),
         "math.cos" => Float(float()?.cos()),
         "math.tan" => Float(float()?.tan()),
@@ -397,6 +402,60 @@ fn offset(s: &[u8], args: &[Value]) -> Result<Vec<Value>, String> {
     Ok(vec![Int(pos as i64 + 1), Int(end as i64 + 1)])
 }
 
+pub(crate) fn string_buffer(
+    size: usize,
+    charge: impl FnOnce(usize) -> Result<(), String>,
+) -> Result<Vec<u8>, String> {
+    if size > 0 {
+        charge(
+            size.checked_add(size_of::<Vec<u8>>())
+                .ok_or("string length overflow")?,
+        )?;
+    }
+    let mut out = Vec::new();
+    out.try_reserve_exact(size)
+        .map_err(|_| "not enough memory")?;
+    Ok(out)
+}
+
+pub(crate) fn repeat(
+    args: &[Value],
+    charge: impl FnOnce(usize) -> Result<(), String>,
+) -> Result<Value, String> {
+    let Some(Bytes(s)) = args.first() else {
+        return Err("string expected".into());
+    };
+    let count = integer(args.get(1).ok_or("count expected")?)?.max(0) as usize;
+    let sep: &[u8] = match args.get(2) {
+        None | Some(Nil) => &[],
+        Some(Bytes(v)) => v,
+        _ => return Err("string expected".into()),
+    };
+    let limit = 64 * 1024 * 1024;
+    let size = s
+        .len()
+        .saturating_mul(count)
+        .saturating_add(sep.len().saturating_mul(count.saturating_sub(1)));
+    if size > limit {
+        return Err("string result too large".into());
+    }
+    let mut out = string_buffer(size, charge)?;
+    if size != 0 {
+        // Repeat the period (text, separator), cutting off the last
+        // separator. At least one byte is seeded even for empty text.
+        out.extend_from_slice(s);
+        if count > 1 {
+            out.extend_from_slice(sep);
+        }
+        while out.len() < size {
+            let copy = out.len().min(size - out.len());
+            out.extend_from_within(..copy);
+        }
+    }
+
+    Ok(Value::bytes(out))
+}
+
 pub(crate) fn string(name: &str, args: &[Value], work: usize) -> Result<Vec<Value>, String> {
     if name == "string.char" || name == "utf8.char" {
         let mut bytes = Vec::new();
@@ -451,36 +510,7 @@ pub(crate) fn string(name: &str, args: &[Value], work: usize) -> Result<Vec<Valu
         "string.lower" => Value::bytes(s.to_ascii_lowercase()),
         "string.upper" => Value::bytes(s.to_ascii_uppercase()),
         "string.reverse" => Value::bytes(s.iter().rev().copied().collect()),
-        "string.rep" => {
-            let count = integer(args.get(1).ok_or("count expected")?)?.max(0) as usize;
-            let sep: &[u8] = match args.get(2) {
-                None | Some(Nil) => &[],
-                Some(Bytes(v)) => v,
-                _ => return Err("string expected".into()),
-            };
-            let limit = 64 * 1024 * 1024;
-            let size = s
-                .len()
-                .saturating_mul(count)
-                .saturating_add(sep.len().saturating_mul(count.saturating_sub(1)));
-            if size > limit {
-                return Err("string result too large".into());
-            }
-            let mut out = Vec::with_capacity(size);
-            if size != 0 {
-                // Repeat the period (text, separator), cutting off the last
-                // separator. At least one byte is seeded even for empty text.
-                out.extend_from_slice(s);
-                if count > 1 {
-                    out.extend_from_slice(sep);
-                }
-                while out.len() < size {
-                    let copy = out.len().min(size - out.len());
-                    out.extend_from_within(..copy);
-                }
-            }
-            Value::bytes(out)
-        }
+        "string.rep" => repeat(args, |_| Ok(()))?,
         "string.sub" | "string.byte" => {
             if name == "string.sub" && matches!(args.get(1), None | Some(Nil)) {
                 return Err("index expected".into());

@@ -3,6 +3,9 @@
 //! so clearing the current field during next/pairs remains well-defined.
 use super::{HashMap, Key, Result, Value};
 
+#[path = "table_growth.rs"]
+mod growth;
+
 type Entry = (Key, Value);
 
 #[derive(Default)]
@@ -20,9 +23,7 @@ impl Table {
     }
 
     pub(super) fn reserve(&mut self, array: usize, hash: usize) -> Result<()> {
-        if array.saturating_add(hash) > 1 << 24 {
-            return Err("table overflow".into());
-        }
+        let hash = growth::initial_hash(array, hash).ok_or("table overflow")?;
         self.array
             .try_reserve_exact(array)
             .map_err(|_| "table overflow")?;
@@ -31,6 +32,159 @@ impl Table {
             .map_err(|_| "table overflow")?;
         self.index.try_reserve(hash).map_err(|_| "table overflow")?;
         Ok(())
+    }
+
+    // Pointer-free equivalent of Lua's size histogram. Only recompute it
+    // when both insertion areas are full. A long dense prefix can grow in
+    // place; appends do not scan or rebuild the existing entries.
+    #[inline]
+    pub(super) fn prepare_insert(&mut self, key: &Key) -> Result<()> {
+        let offset = Self::offset(key);
+        if offset.is_some_and(|i| i < self.array.capacity())
+            || self.sparse.len() < self.sparse.capacity()
+            || self.index.contains_key(key)
+        {
+            return Ok(());
+        }
+        self.rebalance(key, offset)
+    }
+
+    #[cold]
+    fn rebalance(&mut self, key: &Key, offset: Option<usize>) -> Result<()> {
+        let dense = offset == Some(self.array.len())
+            && self.sparse.is_empty()
+            && self.array.len() == self.live;
+        let total = self.live.checked_add(1).ok_or("table overflow")?;
+        if dense {
+            let target = growth::round_slots(total, false).ok_or("table overflow")?;
+            return self
+                .array
+                .try_reserve_exact(target - self.live)
+                .map_err(|_| "not enough memory".into());
+        }
+        let mut counts = [0usize; usize::BITS as usize];
+        let mut record = |k: &Key| {
+            if let Some(i) = Self::offset(k).filter(|&i| i < growth::MAX_HINT) {
+                counts[(usize::BITS - i.leading_zeros()) as usize] += 1;
+            }
+        };
+        record(key);
+        for (k, v) in &self.sparse {
+            if *v != Value::Nil {
+                record(k);
+            }
+        }
+        let mut capacity = self.array.capacity();
+        let mut sparse = self.sparse.len() - self.holes + 1;
+        if counts.iter().any(|&n| n != 0) {
+            for (k, v) in &self.array {
+                if *v != Value::Nil
+                    && let Some(i) = Self::offset(k).filter(|&i| i < growth::MAX_HINT)
+                {
+                    counts[(usize::BITS - i.leading_zeros()) as usize] += 1;
+                }
+            }
+            capacity = 0;
+            sparse = total;
+            let mut filled = 0usize;
+            for (i, count) in counts.into_iter().enumerate() {
+                filled += count;
+                let n = 1usize << i;
+                if n > total.saturating_mul(3) {
+                    break;
+                }
+                if let Some(rest) = growth::sparse_remainder(n, count, filled, total) {
+                    capacity = n;
+                    sparse = rest;
+                }
+            }
+        }
+        sparse = growth::round_slots(sparse, self.holes != 0).ok_or("table overflow")?;
+        if capacity == self.array.capacity() && self.holes == 0 && sparse >= self.sparse.len() {
+            self.index
+                .try_reserve(sparse - self.sparse.len())
+                .map_err(|_| "not enough memory")?;
+            self.sparse
+                .try_reserve_exact(sparse - self.sparse.len())
+                .map_err(|_| "not enough memory")?;
+            return Ok(());
+        }
+        // Complete every reservation before moving any live entry.
+        let mut fresh = Self::new();
+        fresh.reserve(capacity, sparse)?;
+        for (k, v) in self.array.drain(..).chain(self.sparse.drain(..)) {
+            if v == Value::Nil {
+                continue;
+            }
+            if let Some(i) = Self::offset(&k).filter(|&i| i < capacity) {
+                fresh.pad_array(i + 1);
+                fresh.array[i].1 = v;
+            } else {
+                fresh.index.insert(k.clone(), fresh.sparse.len());
+                fresh.sparse.push((k, v));
+            }
+            fresh.live += 1;
+        }
+        *self = fresh;
+        Ok(())
+    }
+
+    fn pad_array(&mut self, size: usize) {
+        while self.array.len() < size {
+            let key = Key::Int(self.array.len() as i64 + 1);
+            let v = if let Some(&slot) = self.index.get(&key) {
+                let v = std::mem::replace(&mut self.sparse[slot].1, Value::Nil);
+                self.holes += usize::from(v != Value::Nil);
+                v
+            } else {
+                Value::Nil
+            };
+            self.array.push((key, v));
+        }
+    }
+
+    pub(super) fn ensure_array_size(&mut self, size: usize) -> Result<()> {
+        if size > self.array.capacity() {
+            if size > growth::MAX_HINT {
+                return Err("table overflow".into());
+            }
+            self.array
+                .try_reserve_exact(size - self.array.len())
+                .map_err(|_| "not enough memory")?;
+            self.pad_array(size);
+        }
+        Ok(())
+    }
+
+    // Report physical entry storage. HashMap's private bucket allocation
+    // and probe paths are not exposed. The iteration vector is unchained.
+    pub(super) fn query(&self, index: i64) -> Result<super::Values> {
+        use Value::{Int, Nil};
+        let array = self.array.capacity();
+        if index == -1 {
+            return Ok(vec![
+                Int(array as i64),
+                Int(self.sparse.capacity() as i64),
+                Int(self.array.len() as i64),
+            ]);
+        }
+        let i = usize::try_from(index).map_err(|_| "index out of range")?;
+        if i < array {
+            return Ok(vec![
+                Int(index),
+                self.array.get(i).map_or(Nil, |(_, v)| v.clone()),
+                Nil,
+            ]);
+        }
+        let Some((k, v)) = self.sparse.get(i - array) else {
+            return Ok(vec![Nil, Nil, Int(0)]);
+        };
+        let key = if *v == Nil && !matches!(k, Key::Int(_) | Key::Float(_)) {
+            super::bytes("<undef>")
+        } else {
+            k.value()
+        };
+        Ok(vec![key, v.clone(), Int(0)])
     }
 
     pub(super) fn storage_bytes(&self) -> usize {
@@ -62,13 +216,13 @@ impl Table {
     }
 
     pub(super) fn growth_bytes(&self, key: &Key) -> usize {
-        if let Some(i) = Self::offset(key)
-            && i <= self.array.len()
-        {
+        if let Some(i) = Self::offset(key) {
             if i < self.array.capacity() {
                 return 0;
             }
-            return self.array.capacity().max(4) * size_of::<Entry>();
+            if i == self.array.len() && self.sparse.len() == self.sparse.capacity() {
+                return self.array.capacity().max(1) * size_of::<Entry>();
+            }
         }
         if self.index.contains_key(key) {
             return 0;
@@ -92,12 +246,17 @@ impl Table {
             return;
         }
         if let Some(i) = Self::offset(&key) {
+            if i > self.array.len() && i < self.array.capacity() {
+                self.pad_array(i);
+            }
             if let Some((_, slot)) = self.array.get_mut(i) {
                 self.live += usize::from(*slot == Value::Nil);
                 *slot = value;
                 return;
             }
-            if i == self.array.len() {
+            if i == self.array.len()
+                && (i < self.array.capacity() || self.sparse.len() == self.sparse.capacity())
+            {
                 // An out-of-order index may have been stored in the sparse part.
                 self.remove(&key);
                 self.array.push((key, value));
@@ -245,6 +404,75 @@ mod tests {
             assert(not pcall(next, {10,20},3))
         "#,
         )?;
+        Ok(())
+    }
+    #[test]
+    fn physical_capacity_and_slot_access_match_actual_storage() -> Result<()> {
+        let mut vm = super::super::Lua::new();
+        vm.enable_test_api()?;
+        let source = br#"
+            local t={10,20,30,x=40,y=50,z=60}
+            local n,h=T.querytab(t)
+            assert(n==3 and h==4)
+            local k,v,link=T.querytab(t,2)
+            assert(k==2 and v==30 and link==nil)
+            local slots={}
+            for i=n,n+h-1 do
+                k,v,link=T.querytab(t,i)
+                assert(link==0)
+                if k~=nil then slots[k]=v end
+            end
+            assert(slots.x==40 and slots.y==50 and slots.z==60)
+            local reverse={}
+            for i=1024,1,-1 do reverse[i]=i end
+            local a,b=T.querytab(reverse)
+            assert(a==1024 and b==0)
+            for i=3,1024 do reverse[i]=nil end
+            reverse[1025]=12
+            a,b=T.querytab(reverse)
+            assert(a==2 and b==1)
+            assert(reverse[1]==1 and reverse[2]==2 and reverse[1025]==12)
+            local function fill(...) return {1,2,...} end
+            assert(T.querytab(fill(3,4,5))==5)
+        "#;
+        vm.run(source)?;
+        let p = crate::codegen::compile_chunk(source, b"=querytab")?;
+        vm.run_bytecode(&crate::chunk::dump(&p, false)?)?;
+        Ok(())
+    }
+
+    #[test]
+    fn rehash_keeps_values_and_next_consistent() -> Result<()> {
+        let mut t = Table::new();
+        let mut model = BTreeMap::new();
+        let mut x = 813u32;
+        for n in 1..=6000 {
+            x = x.wrapping_mul(1664525).wrapping_add(1013904223);
+            let key = if n % 25 == 0 {
+                Key::Int(i64::MAX)
+            } else {
+                Key::Int(i64::from(x >> 22) - 128)
+            };
+            if x & 128 != 0 {
+                t.remove(&key);
+                model.remove(&key);
+            } else {
+                t.prepare_insert(&key)?;
+                t.insert(key.clone(), Value::Int(n));
+                model.insert(key, Value::Int(n));
+            }
+            assert_eq!(t.len(), model.len());
+            if n % 101 == 0 {
+                let mut visited = BTreeMap::new();
+                let mut key = None;
+                while let Some((k, v)) = t.next(key)? {
+                    assert_eq!(t.get(k), Some(v));
+                    assert!(visited.insert(k.clone(), v.clone()).is_none());
+                    key = Some(k.clone());
+                }
+                assert!(visited == model);
+            }
+        }
         Ok(())
     }
 }

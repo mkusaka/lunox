@@ -79,8 +79,10 @@ jobs:
       - if: matrix.suite == 'upstream'
         run: |
           cargo build --locked --release --bins --example live_files --example inspect_code --example internal
-          python3 scripts/bench.py
-          python3 scripts/bench.py --registers
+          python3 scripts/bench.py --samples 21
+          python3 scripts/bench.py --samples 21 --registers
+          python3 scripts/bench.py --samples 21 --paths --cpu
+          python3 scripts/bench.py --samples 21 --paths --cpu --registers
           python3 scripts/upstream.py --inventory
           python3 scripts/upstream.py --compile-inventory
           python3 scripts/upstream.py --large
@@ -88,7 +90,7 @@ jobs:
           cargo run --locked --example upstream_files
           cargo run --locked --example live_files
           bash scripts/native-reference.sh
-          python3 scripts/native_cases.py --internal api code memerr --portable
+          python3 scripts/native_cases.py --internal api code memerr --portable --diagnostics gc gengc events strings calls nextvar sort coroutine errors --rust-suite
           python3 scripts/standalone.py --native-dir target/reference/native
       - if: ${{ !cancelled() && matrix.suite == 'upstream' }}
         run: python3 scripts/upstream.py

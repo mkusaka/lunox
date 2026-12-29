@@ -5,6 +5,7 @@ from unittest.mock import patch
 from types import SimpleNamespace
 
 import full_suite as runner
+import native_cases
 
 
 class FullSuite(unittest.TestCase):
@@ -61,6 +62,15 @@ class FullSuite(unittest.TestCase):
         self.assertTrue(result.passed)
         cwd = run.call_args.kwargs["cwd"]
         self.assertEqual(cwd / "target/reference/lua-5.5.1-tests", runner.SUITE)
+
+    def test_internal_driver_rejects_skips_and_incomplete_shutdown(self):
+        skipped = b"testC not active\n" + self.transcript()
+        with patch.object(subprocess, "run", return_value=subprocess.CompletedProcess(
+                [], 0, skipped, b"")), self.assertRaisesRegex(SystemExit, "skipped internal"):
+            native_cases.portable(runner.SUITE, "source with T", runner.RELEASE)
+        with patch.object(subprocess, "run", return_value=subprocess.CompletedProcess(
+                [], 0, b"OK\n", b"")), self.assertRaisesRegex(SystemExit, "gc.lua failed"):
+            native_cases.diagnostics(runner.RELEASE, runner.SUITE, ["gc"])
 
     def test_platform_probe_refuses_unknown_layouts(self):
         with self.assertRaises(ValueError):

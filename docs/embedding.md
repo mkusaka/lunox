@@ -114,6 +114,72 @@ Budget exhaustion does not undo host callback effects. Host callbacks,
 external output streams, parsing and individual Lua values need separate
 resource policies.
 
+### Account for guest allocations
+
+`lua.set_allocation_budget(Some(100), Some(20))` allows 100 guest table
+slots and 20 guest function slots across subsequent chunks. Collecting an
+object frees its slot for reuse. Reusing it spends another unit. A failed
+operation can consume a slot before a later reservation fails. Installing
+libraries, setting arguments and registering host functions are outside
+these counters.
+
+Each independent `Lua::new()` has its own counters. A single table can
+grow to hold millions of entries while using only one table unit. Account
+separately for string payloads, table storage, compiler temporaries, host
+callbacks and the collector's own working memory. Use a
+[limited worker](#enforce-process-limits-on-linux) for a process-wide ceiling.
+
+### Plan for large tables
+
+Lunox stores dense positive integer keys in an array. Other keys use an
+entry vector and a separate hash index. Dense appends grow the array to
+the next power of two. When space runs out in a mixed table, Lunox counts
+integer keys in successively larger ranges. It can move entries in either
+direction, choosing an array range with at least one occupied slot per
+three positions. A rebuild can temporarily hold both sets of storage.
+Deleting entries alone need not release capacity.
+
+Source constructors reserve space for the known list and keyed fields
+before evaluating them. A final call or vararg expression can add more
+results. Binary chunks supply size hints in `NEWTABLE` and can extend
+the array with `SETLIST`. The same reservation path serves
+`table.create(array, hash)`. It rounds a nonzero hash hint up to a power
+of two and rejects a combined initial reservation above 16,777,216 slots.
+For example, three hash entries count as four slots in both source and
+bytecode. This limit applies to initial reservations only.
+
+The entry count alone gives no byte ceiling. Repeated keys and nil
+values can leave much of a reservation unused. A high list offset can
+require initializing all intervening array slots. For large inputs,
+bound the hints and batch size before constructing the table. Prefer
+returning scalar aggregates when possible.
+
+### Test allocation pressure
+
+For trusted tests only, `enable_test_api()` installs the Lua `T` library.
+`T.alloccount(n)` and `T.totalmem(limit)` inject failures at instrumented
+guest allocations. Reset them with `T.alloccount()` and `T.totalmem(0)`.
+`T.totalmem()` estimates guest storage. The estimate excludes allocator
+metadata and many temporary allocations. Child states made by
+`T.newstate()` have separate globals and share the injection limits.
+Each state handle and `T.newuserdata` object consumes one table slot
+in its creator. `T.querytab(t)` reports array capacity, sparse entry
+capacity and initialized array length. These are implementation details
+and can differ from `#t` or the number of live keys.
+
+Run the [guest allocation tests](../src/test_memory.rs) and
+[table storage tests](../src/storage.rs) with the local Ohm toolchain.
+The [Linux worker tests](../tests/limits.rs) also exercise actual address
+space exhaustion under `prlimit`. They check that `pcall` can catch a
+failed result-buffer reservation in `string.rep`, `table.concat` and
+`..`. Other allocation failures can still terminate the process.
+
+```sh
+ohm test --lib vm::test_memory
+ohm test --lib vm::storage
+ohm test --test limits
+```
+
 ## Handle exit and cleanup
 
 Calling `enable_os` installs clock and calendar functions and `os.exit`.

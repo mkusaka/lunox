@@ -59,7 +59,9 @@ pub(super) struct ApiStack {
     pub(super) values: Values,
     pub(super) status: String,
     pub(super) registry: Value,
-    pub(super) upvalues: Values,
+    // Share the closure cells with debug.setupvalue, nested calls, and
+    // continuations. Borrow a cell only for a single read or write.
+    pub(super) upvalues: Vec<super::Slot>,
     program: Vec<u8>,
     pc: usize,
 }
@@ -196,29 +198,25 @@ impl ApiStack {
         )
     }
 
-    fn slot(&self, n: i64) -> Option<&Value> {
-        Some(match self.resolve(n)? {
-            Address::Registry => &self.registry,
-            Address::Upvalue(i) => &self.upvalues[i],
-            Address::Stack(i) => &self.values[i],
-        })
-    }
-
     pub(super) fn get(&self, n: i64) -> Value {
-        self.slot(n).cloned().unwrap_or(Nil)
+        match self.resolve(n) {
+            Some(Address::Registry) => self.registry.clone(),
+            Some(Address::Upvalue(i)) => self.upvalues[i].borrow().clone(),
+            Some(Address::Stack(i)) => self.values[i].clone(),
+            None => Nil,
+        }
     }
 
     pub(super) fn valid(&self, n: i64) -> bool {
-        self.slot(n).is_some()
+        self.resolve(n).is_some()
     }
 
     pub(super) fn put(&mut self, n: i64, value: Value) -> Result<()> {
-        let target = match self.resolve(n).ok_or("invalid stack index")? {
-            Address::Registry => &mut self.registry,
-            Address::Upvalue(i) => &mut self.upvalues[i],
-            Address::Stack(i) => &mut self.values[i],
-        };
-        *target = value;
+        match self.resolve(n).ok_or("invalid stack index")? {
+            Address::Registry => self.registry = value,
+            Address::Upvalue(i) => *self.upvalues[i].borrow_mut() = value,
+            Address::Stack(i) => self.values[i] = value,
+        }
         Ok(())
     }
 
@@ -551,11 +549,11 @@ mod tests {
             b"replace U1;pushvalue U1;isnull U2;isnil U2;pushupvalueindex 1;absindex -2",
             vec![Int(8)],
         )?;
-        stack.upvalues = vec![Int(0)];
+        stack.upvalues = vec![std::rc::Rc::new(std::cell::RefCell::new(Int(0)))];
         while let Some(cmd) = stack.next()? {
             assert!(stack.basic(&cmd)?);
         }
-        assert_eq!(stack.upvalues, [Int(8)]);
+        assert_eq!(stack.get(REGISTRY - 1), Int(8));
         assert_eq!(
             stack.values,
             [Int(8), Bool(true), Bool(false), Int(-1_073_742_824), Int(3)]

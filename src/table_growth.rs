@@ -1,0 +1,143 @@
+//! Scalar decisions shared by reservations and mixed-table rehashing.
+//! These functions operate on slot counts and never allocate.
+pub(super) const MAX_HINT: usize = 1 << 24;
+
+/// Charge physical hash slots so a source constructor and its encoded
+/// NEWTABLE instruction face the same limit.
+pub(super) fn initial_hash(array: usize, hash: usize) -> Option<usize> {
+    let slots = round_slots(hash, false)?;
+    (array.checked_add(slots)? <= MAX_HINT).then_some(slots)
+}
+
+/// Keep some headroom after deletions to avoid rehashing on every new key.
+pub(super) fn round_slots(needed: usize, deleted: bool) -> Option<usize> {
+    if needed == 0 {
+        return Some(0);
+    }
+    let extra = if deleted { needed / 4 } else { 0 };
+    needed.checked_add(extra)?.checked_next_power_of_two()
+}
+
+/// A candidate prefix must add at least one key and be at least one-third
+/// full. Return the required number of entries outside the chosen prefix.
+pub(super) fn sparse_remainder(
+    slots: usize,
+    added: usize,
+    filled: usize,
+    total: usize,
+) -> Option<usize> {
+    if added == 0 || slots > filled.saturating_mul(3) {
+        return None;
+    }
+    total.checked_sub(filled)
+}
+
+#[cfg(kani)]
+mod proofs {
+    use super::*;
+
+    // Rounding and summing in a wider type leaves room for a rejected
+    // hint one slot above the largest representable power of two.
+    #[kani::proof]
+    fn table_hints_respect_the_initial_limit() {
+        let array: usize = kani::any();
+        let hash: usize = kani::any();
+        let result = initial_hash(array, hash);
+        let encoded = if hash == 0 {
+            0
+        } else {
+            (hash as u128).next_power_of_two()
+        };
+        assert_eq!(result.is_some(), array as u128 + encoded <= 16_777_216);
+        if encoded <= usize::MAX as u128 {
+            assert_eq!(result, initial_hash(array, encoded as usize));
+        }
+        if let Some(n) = result {
+            assert!(n >= hash && n <= 16_777_216);
+            assert_eq!(n == 0, hash == 0);
+            if n > 0 {
+                assert!(n.is_power_of_two() && n / 2 < hash);
+            }
+        }
+    }
+
+    #[kani::proof]
+    fn table_growth_provides_minimal_headroom_or_rejects_overflow() {
+        let live: usize = kani::any();
+        let deleted: bool = kani::any();
+        let needed = live as u128 + if deleted { (live as u128) >> 2 } else { 0 };
+        let result = round_slots(live, deleted);
+        let largest = 1u128 << (usize::BITS - 1);
+        assert_eq!(result.is_some(), needed <= largest);
+        if let Some(n) = result {
+            assert_eq!(n == 0, live == 0);
+            if n > 0 {
+                assert!(n.is_power_of_two());
+                assert!(((n / 2) as u128) < needed && needed <= n as u128);
+            }
+        }
+    }
+
+    #[kani::proof]
+    fn table_prefix_selection_conserves_entries() {
+        let slots: usize = kani::any();
+        let added: usize = kani::any();
+        let filled: usize = kani::any();
+        let total: usize = kani::any();
+        let result = sparse_remainder(slots, added, filled, total);
+        let eligible = added != 0 && filled <= total && slots as u128 <= 3 * filled as u128;
+        assert_eq!(result.is_some(), eligible);
+        if let Some(rest) = result {
+            assert_eq!(rest as u128 + filled as u128, total as u128);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hints_charge_the_encoded_hash_capacity() {
+        assert_eq!(initial_hash(MAX_HINT, 0), Some(0));
+        assert_eq!(initial_hash(MAX_HINT - 4, 3), Some(4));
+        assert_eq!(initial_hash(MAX_HINT - 4, 4), Some(4));
+        assert_eq!(initial_hash(MAX_HINT - 3, 3), None);
+        assert_eq!(initial_hash(MAX_HINT - 3, 4), None);
+        assert_eq!(initial_hash(0, MAX_HINT), Some(MAX_HINT));
+        assert_eq!(initial_hash(usize::MAX, 1), None);
+    }
+
+    #[test]
+    fn growth_handles_zero_slack_and_word_boundaries() {
+        assert_eq!(round_slots(0, true), Some(0));
+        assert_eq!(round_slots(1, false), Some(1));
+        assert_eq!(round_slots(3, true), Some(4));
+        assert_eq!(round_slots(4, true), Some(8));
+        assert_eq!(round_slots(256, false), Some(256));
+        assert_eq!(round_slots(256, true), Some(512));
+        let top = 1usize << (usize::BITS - 1);
+        assert_eq!(round_slots(top, false), Some(top));
+        assert_eq!(round_slots(top, true), None);
+        assert_eq!(round_slots(top + 1, false), None);
+        assert_eq!(round_slots(usize::MAX, true), None);
+    }
+
+    #[test]
+    fn prefix_requires_new_keys_and_sufficient_density() {
+        assert_eq!(sparse_remainder(16, 1, 5, 7), None);
+        assert_eq!(sparse_remainder(16, 1, 6, 7), Some(1));
+        assert_eq!(sparse_remainder(16, 0, 6, 7), None);
+        assert_eq!(sparse_remainder(16, 1, 8, 7), None);
+        assert_eq!(
+            sparse_remainder(usize::MAX, 1, usize::MAX, usize::MAX),
+            Some(0)
+        );
+        for slots in 1..=64 {
+            for fill in 0..=slots {
+                let expected = (fill > 0 && slots <= 3 * fill).then_some(64 - fill);
+                assert_eq!(sparse_remainder(slots, fill, fill, 64), expected);
+            }
+        }
+    }
+}

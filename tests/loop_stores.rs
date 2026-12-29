@@ -160,3 +160,57 @@ fn counted_batch_boundaries_include_the_last_iteration() -> Result<(), String> {
     }
     Ok(())
 }
+
+#[test]
+fn integer_leaf_return_preserves_argument_order_and_aliases() -> Result<(), String> {
+    let result = compare(
+        r#"
+        local x,y,t=0,0,{}
+        local function pick(a,a) return a end
+        local function literal(_) return 33 end
+        local function read() return x end
+        for i=1,1025 do
+            x=pick(x,i)
+            y=literal(x)
+            t[i]=pick(i,x)
+        end
+        assert(read()==1025 and y==33 and t[1024]==1024)
+        local calls=0
+        local function side() calls=calls+1 return 2 end
+        local function identity(a) return a end
+        for i=1,20 do x=identity(i,side()) end
+        assert(calls==20 and x==20)
+        for i=1,20 do x=pick(i) end
+        return calls,x,read()
+    "#,
+    )?;
+    assert_eq!(result, [Value::Int(20), Value::Nil, Value::Nil]);
+    Ok(())
+}
+
+#[test]
+fn integer_leaf_return_keeps_hooks_and_budgets_visible() -> Result<(), String> {
+    let result = compare(
+        r#"
+        local function identity(x) return x end
+        local seen,n=0,0
+        debug.sethook(function(event)
+            if event=="call" and debug.getinfo(2,"f").func==identity then
+                seen=seen+1
+            end
+        end,"c")
+        for i=1,20 do n=identity(i) end
+        debug.sethook()
+        return seen,n
+    "#,
+    )?;
+    assert_eq!(result, [Value::Int(20), Value::Int(20)]);
+    let mut vm = Lua::new();
+    vm.set_budget(Some(200));
+    let script = b"local function id(a) return a end local x=0 for i=1,500 do x=id(i) end return x";
+    let error = vm.run(script).unwrap_err();
+    assert!(error.contains("budget"), "{error}");
+    vm.set_budget(None);
+    assert_eq!(vm.run(script)?, [Value::Int(500)]);
+    Ok(())
+}

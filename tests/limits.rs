@@ -60,3 +60,29 @@ fn enforce_limits_and_preserve_guest_status() {
     assert!(result.status.success(), "{:?}", result.stderr);
     assert_eq!(result.stdout, b"50331648\n");
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn oversized_string_buffers_are_catchable_inside_the_guest() {
+    // Keep individual inputs small enough for instrumentation builds. A
+    // 64 MiB result alone cannot fit in a 64 MiB address space with the VM.
+    let result = run(
+        "64,20000",
+        &[
+            "-e",
+            r#"
+        local function check(op, ...)
+            local ok, msg = pcall(op, ...)
+            assert(not ok and msg:find("not enough memory", 1, true), msg)
+        end
+        check(string.rep, 'x', 64*1024*1024)
+        local s = string.rep('a', 8*1024*1024)
+        check(table.concat, {s,s,s,s,s,s,s,s})
+        check(function() return s..s..s..s..s..s..s..s end)
+        print('recovered')
+    "#,
+        ],
+    );
+    assert!(result.status.success(), "{:?}", result.stderr);
+    assert_eq!(result.stdout, b"recovered\n");
+}

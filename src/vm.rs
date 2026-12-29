@@ -488,7 +488,8 @@ impl Lua {
         env.locals
             .insert("_ENV".into(), Rc::new(RefCell::new(Value::Table(0))));
         let label = Rc::new(name.to_vec());
-        let (body, lines) = crate::compiler::parse_named(source, Some(label.clone()))?;
+        let (body, lines) =
+            crate::compiler::parse_named(source, Some(label.clone()), self.test_heap.is_some())?;
         let previous = self.debug_state.root_source.replace(label);
         let chunk = Rc::new(Closure {
             lines,
@@ -552,6 +553,17 @@ impl Lua {
 
     fn guest_table(&mut self) -> Result<usize> {
         self.test_table_alloc(size_of::<Table>())?;
+        self.allocate_guest_slot()
+    }
+
+    // A userdata or an independent-state handle uses one backing slot too.
+    // The caller accounts for its payload as a single guest allocation.
+    fn allocate_guest_slot(&mut self) -> Result<usize> {
+        if self.free_tables.is_empty() {
+            self.tables
+                .try_reserve(1)
+                .map_err(|_| "not enough memory")?;
+        }
         if let Some(count) = &mut self.table_budget {
             *count = count
                 .checked_sub(1)
@@ -563,6 +575,11 @@ impl Lua {
 
     fn guest_function(&mut self, closure: Option<Rc<Closure>>) -> Result<usize> {
         self.test_alloc(size_of::<Closure>())?;
+        if self.free_functions.is_empty() {
+            self.functions
+                .try_reserve(1)
+                .map_err(|_| "not enough memory")?;
+        }
         if let Some(count) = &mut self.function_budget {
             *count = count
                 .checked_sub(1)
@@ -608,6 +625,7 @@ impl Lua {
         if value == Value::Nil {
             self.tables[id].remove(&key);
         } else {
+            self.collector.store(id, &key, &value);
             self.tables[id].insert(key, value);
         }
     }
@@ -830,15 +848,7 @@ impl Lua {
     fn eval(&mut self, env: &Env, expr: &Expr) -> Result<Values> {
         self.tick()?;
         let mark = self.roots.mark();
-        let mut result = self.guarded(|vm| vm.eval_inner(env, expr));
-        if self.test_heap.is_some()
-            && matches!(expr, Expr::Concat(_) | Expr::Binary("..", ..))
-            && let Ok(values) = &result
-            && let Some(Value::Bytes(data)) = values.first()
-            && let Err(error) = self.test_alloc(data.len() + size_of::<Vec<u8>>())
-        {
-            result = Err(error);
-        }
+        let result = self.guarded(|vm| vm.eval_inner(env, expr));
         if let Ok(values) = &result
             && matches!(
                 expr,
@@ -1009,9 +1019,14 @@ impl Lua {
             Expr::Table(fields) => {
                 let id = self.guest_table()?;
                 self.roots.value(&Value::Table(id));
-                if self.test_limits_active() {
+                if !fields.is_empty() {
+                    let open = matches!(
+                        fields.last(),
+                        Some((None, Expr::Call(..) | Expr::Method(..) | Expr::Vararg))
+                    );
                     let array = fields.iter().filter(|(key, _)| key.is_none()).count();
                     let hash = fields.len() - array;
+                    let array = array - usize::from(open);
                     self.test_alloc(array * size_of::<(Key, Value)>())?;
                     self.test_alloc(hash * size_of::<(Key, Value)>())?;
                     self.tables[id].reserve(array, hash)?;
@@ -1029,6 +1044,9 @@ impl Lua {
                         } else {
                             vec![self.one(env, e)?]
                         };
+                        if i + 1 == fields.len() && !vals.is_empty() {
+                            self.tables[id].ensure_array_size(seq as usize - 1 + vals.len())?;
+                        }
                         for v in vals {
                             self.checked_set(id, Key::Int(seq), v)?;
                             seq += 1;
@@ -1416,12 +1434,25 @@ impl Lua {
                             pending.clone().unwrap_or_else(|| bytes(msg)),
                         ));
                     }
+                    // Lua attributes an implicit close to the caller's
+                    // closing instruction. A native API frame has no such
+                    // instruction, so its closer has no inferred name.
+                    let name = if self
+                        .debug_state
+                        .stack
+                        .last()
+                        .is_some_and(|caller| self.is_host_callable(caller))
+                    {
+                        None
+                    } else {
+                        Some(("close", "metamethod"))
+                    };
                     let suspended = if outcome.is_err() {
                         self.debug_state.suspend_failed()
                     } else {
                         None
                     };
-                    let result = self.call_named(method, args, Some(("close", "metamethod")));
+                    let result = self.call_named(method, args, name);
                     if let Some(frames) = suspended {
                         self.debug_state.restore_failed(frames);
                     }
@@ -1928,38 +1959,42 @@ impl Lua {
                     _ => Rc::new(b"=(load)".to_vec()),
                 },
             };
-            let (body, lines) =
-                match crate::compiler::parse_bounded(data, Some(label.clone()), self.depth < 10) {
-                    Ok((body, lines, false)) => (body, lines),
-                    Ok((body, lines, true)) => {
-                        let proto = crate::codegen::lower(
-                            &body,
-                            Some(&lines.statements),
-                            Some((*label).clone()),
-                        )
-                        .and_then(|p| {
-                            crate::validate::validate(&p)?;
-                            Ok(p)
-                        });
-                        let proto = match proto {
-                            Ok(proto) => proto,
-                            Err(message) => return Ok(vec![Value::Nil, bytes(&message)]),
-                        };
-                        let id = self.guest_function(None)?;
-                        self.byte_functions
-                            .insert(id, Rc::new(bytevm::ByteFn::loaded(proto, env)));
-                        return Ok(vec![Value::Function(id)]);
-                    }
-                    Err(msg) => {
-                        let source = debug::error_source(&label);
-                        let location = msg
-                            .strip_prefix("chunk:")
-                            .or_else(|| msg.strip_prefix("line "))
-                            .unwrap_or(&msg);
-                        let message = format!("{}:{location}", String::from_utf8_lossy(&source));
-                        return Ok(vec![Value::Nil, bytes(&message)]);
-                    }
-                };
+            let (body, lines) = match crate::compiler::parse_bounded(
+                data,
+                Some(label.clone()),
+                self.depth < 10,
+                self.test_heap.is_some(),
+            ) {
+                Ok((body, lines, false)) => (body, lines),
+                Ok((body, lines, true)) => {
+                    let proto = crate::codegen::lower(
+                        &body,
+                        Some(&lines.statements),
+                        Some((*label).clone()),
+                    )
+                    .and_then(|p| {
+                        crate::validate::validate(&p)?;
+                        Ok(p)
+                    });
+                    let proto = match proto {
+                        Ok(proto) => proto,
+                        Err(message) => return Ok(vec![Value::Nil, bytes(&message)]),
+                    };
+                    let id = self.guest_function(None)?;
+                    self.byte_functions
+                        .insert(id, Rc::new(bytevm::ByteFn::loaded(proto, env)));
+                    return Ok(vec![Value::Function(id)]);
+                }
+                Err(msg) => {
+                    let source = debug::error_source(&label);
+                    let location = msg
+                        .strip_prefix("chunk:")
+                        .or_else(|| msg.strip_prefix("line "))
+                        .unwrap_or(&msg);
+                    let message = format!("{}:{location}", String::from_utf8_lossy(&source));
+                    return Ok(vec![Value::Nil, bytes(&message)]);
+                }
+            };
             let mut scope = Env::default();
             scope.bind("_ENV", env);
             self.guest_function(Some(Rc::new(Closure {
@@ -2204,6 +2239,7 @@ impl Lua {
                 }
                 return crate::stdlib::call(name, args);
             }
+            "string.rep" => crate::stdlib::repeat(&args, |n| self.test_alloc(n))?,
             "string.format" => return self.string_format(&args),
             "string.gsub"
                 if matches!(
@@ -2249,6 +2285,8 @@ mod dump;
 mod inspection;
 #[path = "test_api.rs"]
 mod test_api;
+#[path = "test_hash.rs"]
+mod test_hash;
 #[path = "test_hooks.rs"]
 mod test_hooks;
 #[path = "test_stack.rs"]

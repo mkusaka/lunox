@@ -34,7 +34,10 @@ pub(super) struct DebugState {
     mask: Vec<u8>,
     count: u32,
     remaining: u32,
-    busy: bool,
+    pub(super) busy: bool,
+    pub(super) yieldable_hook: bool,
+    pub(super) hook_yield: bool,
+    pub(super) native_yield: bool,
     pub(super) stack: Values,
     positions: Vec<Position>,
     pub(super) locals: Vec<super::locals::Locals>,
@@ -226,7 +229,12 @@ impl Lua {
             } else {
                 Value::Nil
             };
+            self.debug_state.yieldable_hook = matches!(event, "line" | "count");
             let result = self.call_named(f, vec![bytes(event), line], Some(("?", "hook")));
+            self.debug_state.yieldable_hook = false;
+            if result.is_err() {
+                self.debug_state.hook_yield = false;
+            }
             self.debug_state.busy = false;
             result?;
         }
@@ -533,13 +541,17 @@ impl Lua {
             })
             .and_then(|mut v| {
                 self.roots.values(&v);
-                self.transfer_hook("return", &mut v)?;
+                if !self.debug_state.native_yield {
+                    self.transfer_hook("return", &mut v)?;
+                }
                 Ok(v)
             });
         if result.is_err() && self.debug_state.failed.is_some() {
             self.record_failed_call();
         }
-        self.debug_state.pop();
+        if !self.debug_state.native_yield {
+            self.debug_state.pop();
+        }
         result
     }
 

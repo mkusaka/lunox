@@ -94,12 +94,43 @@ impl Roots {
     }
 }
 
-// Lua 5.5 stores GC ratios as a five-bit significand scaled by a power
-// of two, with subnormal values below 16. Keep the decoded percentages.
-fn parameter(value: u32) -> usize {
+#[path = "gc_observation.rs"]
+mod observation;
+
+// Lua 5.5 stores GC ratios as an excess-7 float with four fraction bits.
+pub(super) fn encode(value: u32) -> u8 {
     let scaled = (value.min(396_800) * 128).div_ceil(100);
-    let shift = scaled.checked_ilog2().unwrap_or_default().saturating_sub(4);
-    (((scaled >> shift) << shift) * 100 / 128) as usize
+    if scaled < 16 {
+        return scaled as u8;
+    }
+    let shift = scaled.ilog2() - 4;
+    ((shift << 4) + (scaled >> shift)) as u8
+}
+
+pub(super) fn apply(code: u8, x: i64) -> i64 {
+    let e = code >> 4;
+    let m = i64::from(code & 15) + if e == 0 { 0 } else { 16 };
+    let max = i64::MAX / 31;
+    if e >= 8 {
+        let shift = e - 8;
+        if x >= max >> shift {
+            return i64::MAX;
+        }
+        x.wrapping_mul(m) << shift
+    } else {
+        let shift = 8 - e.max(1);
+        if x < max {
+            x.wrapping_mul(m) >> shift
+        } else if (x >> shift) < max {
+            (x >> shift) * m
+        } else {
+            i64::MAX
+        }
+    }
+}
+
+fn parameter(value: u32) -> usize {
+    apply(encode(value), 100) as usize
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -109,6 +140,7 @@ enum Mode {
 }
 
 pub(super) struct Collector {
+    observations: Option<Box<observation::Observations>>,
     mode: Mode,
     // A minor cycle scans tenured objects as roots. This handles references
     // from old tables and closed-over slots to new objects without barriers.
@@ -129,6 +161,7 @@ pub(super) struct Collector {
 impl Default for Collector {
     fn default() -> Self {
         Self {
+            observations: None,
             mode: Mode::Generational,
             old: BTreeSet::new(),
             base: 0,
@@ -147,6 +180,15 @@ impl Default for Collector {
 }
 
 impl Collector {
+    pub(super) fn observe(&mut self) {
+        self.observations.get_or_insert_with(Default::default);
+    }
+    #[inline]
+    pub(super) fn store(&mut self, id: usize, key: &Key, v: &Value) {
+        if let Some(obs) = &mut self.observations {
+            obs.store(id, key, v)
+        }
+    }
     pub(super) fn due(&self) -> bool {
         self.debt >= self.threshold()
     }
@@ -204,6 +246,9 @@ pub(super) struct Finalizers {
 
 impl Lua {
     pub(super) fn install_metatable(&mut self, id: usize, mt: usize) {
+        if let Some(obs) = &mut self.collector.observations {
+            obs.metatable(id, mt)
+        }
         self.metatables.insert(id, mt);
         // Adding __gc to a metatable later does not mark earlier instances.
         if self.tables[mt].contains_key(&Key::bytes(b"__gc".to_vec()))
@@ -227,6 +272,9 @@ impl Lua {
         }
         let original = self.pending_error.take();
         self.finalizers.busy = true;
+        // Lua suspends debug hooks while running finalizers. A collection
+        // can itself begin in a hook, so restore the incoming busy flag.
+        let busy = std::mem::replace(&mut self.debug_state.busy, true);
         let mut exit = None;
         let mark = self.roots.mark();
         for id in pending.into_iter().rev() {
@@ -261,6 +309,7 @@ impl Lua {
             }
         }
         self.exit_request = exit.or(self.exit_request);
+        self.debug_state.busy = busy;
         self.finalizers.busy = false;
         self.pending_error = original;
     }
@@ -389,6 +438,9 @@ impl Lua {
     }
 
     fn collect_live(&mut self) {
+        if let Some(obs) = &mut self.collector.observations {
+            obs.reset()
+        }
         self.sweep(usize::MAX);
         self.collector.debt = 0;
         self.mark_live(true);
@@ -396,6 +448,12 @@ impl Lua {
     }
 
     fn gc_step(&mut self, size: i64) -> bool {
+        if self.collector.mode == Mode::Incremental
+            && (self.collector.stepsize == 0 || self.collector.stepmul == 0)
+        {
+            self.collect_live();
+            return true;
+        }
         self.collector.debt = 0;
         if self.collector.work.is_empty() {
             self.mark_live(false);
@@ -411,6 +469,9 @@ impl Lua {
     }
 
     fn mark_live(&mut self, full: bool) {
+        self.trace_live(full, false)
+    }
+    fn trace_live(&mut self, full: bool, stop_before_atomic: bool) {
         let mut queue: Vec<_> = self.exported.iter().copied().collect();
         queue.extend(self.roots.objects.iter().copied());
         for extra in &self.roots.extras {
@@ -518,6 +579,12 @@ impl Lua {
                     }
                 }
             }
+            if stop_before_atomic {
+                if let Some(obs) = &mut self.collector.observations {
+                    obs.pause_before_atomic(marked)
+                }
+                return;
+            }
             if !finalizing.is_empty() {
                 break;
             }
@@ -567,6 +634,9 @@ impl Lua {
             }
             queue.extend(finalizing.iter().copied().map(Object::Table));
         }
+        if let Some(obs) = &mut self.collector.observations {
+            obs.finish(&marked, full, self.collector.mode == Mode::Generational)
+        }
         // Clear dead references before indices can be reused. Strong edges
         // are already marked. Strings and other scalar keys/values are
         // represented inline and are never dropped merely for being weak.
@@ -578,16 +648,51 @@ impl Lua {
         }
         // Free slots are already reusable. Unreachable objects discovered now
         // remain unavailable until their sweep step removes all side metadata.
-        marked.extend(self.free_tables.iter().copied().map(Object::Table));
-        marked.extend(self.free_functions.iter().copied().map(Object::Function));
         self.threads
             .retain(|id| marked.contains(&Object::Thread(id)));
-        self.collector.work.extend(
-            (0..self.tables.len())
-                .map(Object::Table)
-                .chain((0..self.functions.len()).map(Object::Function))
-                .filter(|obj| !marked.contains(obj)),
-        );
+        // A short-lived large graph leaves many free slots. Re-inserting
+        // them into the ordered mark set on every later cycle costs
+        // O(free * log(free)). Use one byte per slot for the complement.
+        let tables = self.tables.len();
+        let functions = self.functions.len();
+        if self.free_tables.len() + self.free_functions.len() > 512 {
+            let mut candidates = vec![true; tables + functions];
+            for &id in &self.free_tables {
+                candidates[id] = false
+            }
+            for &id in &self.free_functions {
+                candidates[tables + id] = false
+            }
+            for obj in marked {
+                match obj {
+                    Object::Table(id) => candidates[id] = false,
+                    Object::Function(id) => candidates[tables + id] = false,
+                    Object::Thread(_) => {}
+                }
+            }
+            self.collector.work.extend(
+                candidates
+                    .into_iter()
+                    .enumerate()
+                    .filter(|(_, dead)| *dead)
+                    .map(|(i, _)| {
+                        if i < tables {
+                            Object::Table(i)
+                        } else {
+                            Object::Function(i - tables)
+                        }
+                    }),
+            );
+        } else {
+            marked.extend(self.free_tables.iter().copied().map(Object::Table));
+            marked.extend(self.free_functions.iter().copied().map(Object::Function));
+            self.collector.work.extend(
+                (0..tables)
+                    .map(Object::Table)
+                    .chain((0..functions).map(Object::Function))
+                    .filter(|obj| !marked.contains(obj)),
+            );
+        }
         self.finalize(finalizing);
     }
 
@@ -651,21 +756,45 @@ impl Lua {
                     }
                 }
             }
-            "T.gcstate" if arg == super::bytes("enteratomic") => {
-                if self.finalizing() {
-                    return Err("collection already in progress".into());
-                }
+            "T.gcstate" if arg == Value::Nil => {
+                return Ok(vec![super::bytes(
+                    self.collector
+                        .observations
+                        .as_ref()
+                        .map_or("pause", |obs| obs.phase()),
+                )]);
+            }
+            "T.gcstate" if self.finalizing() => return Err("collection already in progress".into()),
+            "T.gcstate" if arg == super::bytes("propagate") => {
                 self.sweep(usize::MAX);
+                self.collector
+                    .observations
+                    .get_or_insert_with(Default::default)
+                    .begin();
+            }
+            "T.gcstate" if arg == super::bytes("enteratomic") => {
+                self.sweep(usize::MAX);
+                self.trace_live(true, true);
+            }
+            "T.gcstate" if arg == super::bytes("sweepallgc") => {
+                self.sweep(usize::MAX);
+                self.collector
+                    .observations
+                    .get_or_insert_with(Default::default)
+                    .before_sweep();
                 self.mark_live(true);
             }
             "T.gcstate" if arg == super::bytes("pause") => self.collect_live(),
-            "T.gccolor" => {
-                let color = match Object::from_value(&arg) {
-                    None => "no collectable",
-                    Some(obj) if self.collector.work.contains(&obj) => "white",
-                    Some(_) => "black",
-                };
-                return Ok(vec![super::bytes(color)]);
+            "T.gcage" | "T.gccolor" => {
+                let obs = self
+                    .collector
+                    .observations
+                    .get_or_insert_with(Default::default);
+                return Ok(vec![super::bytes(if name == "T.gcage" {
+                    obs.age(&arg)
+                } else {
+                    obs.color(&arg)
+                })]);
             }
             _ => return Err("unsupported collector state".into()),
         }
@@ -676,6 +805,55 @@ impl Lua {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn finalizers_suppress_debug_hooks_and_restore_the_caller() -> super::super::Result<()> {
+        let mut lua = Lua::new();
+        lua.run(
+            br#"
+            local log={}
+            local function record(event)
+              log[#log+1]=debug.getinfo(2,"n").name or event
+            end
+            local ran=0
+            local function nested() ran=ran+1 end
+            collectgarbage("stop")
+            do
+              local obj=setmetatable({},{__gc=function() nested() end})
+              local other=setmetatable({},{__gc=function() nested() error("ignored") end})
+            end
+            debug.sethook(record,"cr")
+            collectgarbage()
+            debug.sethook()
+            assert(ran==2)
+            assert(table.concat(log,",")=="sethook,collectgarbage,collectgarbage,sethook")
+        "#,
+        )?;
+        Ok(())
+    }
+
+    #[test]
+    fn large_free_lists_keep_only_unreachable_slots_and_preserve_reuse_order() {
+        let mut lua = Lua::new();
+        let tables = (0..1024).map(|_| lua.alloc()).collect::<Vec<_>>();
+        let functions = (0..1024)
+            .map(|_| lua.alloc_function(None))
+            .collect::<Vec<_>>();
+        lua.set(0, Key::Int(1), Value::Table(tables[511]));
+        lua.set(tables[511], Key::Int(1), Value::Function(functions[27]));
+        lua.collect_live();
+        assert!(!lua.free_tables.contains(&tables[511]));
+        assert!(!lua.free_functions.contains(&functions[27]));
+        let free_tables = lua.free_tables.clone();
+        let free_functions = lua.free_functions.clone();
+        lua.collect_live();
+        assert_eq!(lua.free_tables, free_tables);
+        assert_eq!(lua.free_functions, free_functions);
+        lua.set(0, Key::Int(1), Value::Nil);
+        lua.collect_live();
+        assert_eq!(lua.alloc(), tables[511]);
+        assert_eq!(lua.alloc_function(None), functions[27]);
+    }
 
     #[test]
     fn collect_cycles_and_trace_keys_and_closed_upvalues() -> super::super::Result<()> {

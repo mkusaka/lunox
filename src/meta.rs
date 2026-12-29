@@ -293,8 +293,19 @@ impl Lua {
     pub(super) fn prepare_binary(&self, op: &str, mut a: Value, mut b: Value) -> Result<Operation> {
         let number = |v: &Value| matches!(v, Value::Int(_) | Value::Float(_));
         let stringlike = |v: &Value| number(v) || matches!(v, Value::Bytes(_));
+        if op == ".." && stringlike(&a) && stringlike(&b) {
+            let left = super::table::as_string(&a)?;
+            let right = super::table::as_string(&b)?;
+            let len = left
+                .len()
+                .checked_add(right.len())
+                .ok_or("string length overflow")?;
+            let mut out = crate::stdlib::string_buffer(len, |n| self.test_alloc(n))?;
+            out.extend_from_slice(&left);
+            out.extend_from_slice(&right);
+            return Ok(Operation::Ready(Value::bytes(out)));
+        }
         if (number(&a) && number(&b))
-            || (op == ".." && stringlike(&a) && stringlike(&b))
             || (matches!(op, "<" | "<=" | ">" | ">=")
                 && matches!((&a, &b), (Value::Bytes(_), Value::Bytes(_))))
             || (!matches!((&a, &b), (Value::Bytes(_), _) | (_, Value::Bytes(_)))

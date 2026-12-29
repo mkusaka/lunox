@@ -1,0 +1,94 @@
+"""Exercise benchmark sampling and validation without building either VM."""
+import io
+import sys
+import unittest
+from contextlib import redirect_stdout
+from types import SimpleNamespace
+from unittest.mock import patch
+
+import bench
+
+
+def run_bench(sample, *args):
+    output = io.StringIO()
+    with patch.object(sys, "argv", ["bench.py", *args]), redirect_stdout(output), \
+            patch.object(bench, "sample", side_effect=sample):
+        bench.main()
+    return output.getvalue().splitlines()
+
+
+class Benchmark(unittest.TestCase):
+    def test_default_baseline_and_sample_count(self):
+        calls = []
+
+        def sample(exe, source):
+            calls.append(exe.name)
+            return 1.0, b"ok"
+
+        lines = run_bench(sample)
+        self.assertEqual(lines[0], "case,reference_ms,lunox_ms,speedup")
+        self.assertEqual([line.split(",")[0] for line in lines[1:-1]],
+                         ["startup", "sum", "table", "calls", "strings"])
+        # One independent C result, one warmup pair and eleven measured pairs.
+        self.assertEqual(calls.count("lua"), 5 * 13)
+        self.assertEqual(calls.count("lunox"), 5 * 12)
+
+    def test_mismatch_aborts_even_if_both_register_vms_agree(self):
+        # Check warmup, later results from each VM and a shared dump/load error.
+        for failures in ({2}, {7}, {8}, set(range(1, 9))):
+            with self.subTest(failures=failures):
+                index = iter(range(9))
+
+                def sample(exe, source):
+                    return 1.0, b"bad" if next(index) in failures else b"ok"
+
+                with self.assertRaisesRegex(SystemExit, "result mismatch in identity"):
+                    run_bench(sample, "--paths", "--registers", "--samples", "3")
+
+    def test_cpu_medians_exclude_warmup_and_preserve_pairing(self):
+        cpu = 0
+        # First C call is the untimed output oracle.
+        times = {"lua": iter([1000, 800, 9, 7, 3]),
+                 "candidate": iter([900, 11, 15, 5])}
+
+        def sample(exe, source):
+            nonlocal cpu
+            cpu += next(times[exe.name])
+            return (2.0 if exe.name == "lua" else 4.0), b"ok"
+
+        def usage(which):
+            self.assertEqual(which, -1)
+            return SimpleNamespace(ru_utime=cpu / 4000, ru_stime=3 * cpu / 4000)
+
+        resource = SimpleNamespace(RUSAGE_CHILDREN=-1, getrusage=usage)
+        with patch.dict(sys.modules, resource=resource), \
+                patch.object(bench, "CASES", {"single": "print(1)"}):
+            rows = run_bench(sample, "--cpu", "--samples", "3", "--lunox", "candidate")
+        self.assertTrue(rows[0].endswith(",reference_cpu_ms,lunox_cpu_ms"))
+        self.assertEqual(rows[1], "single,2.0000,4.0000,0.500,7.0000,11.0000")
+        self.assertEqual(rows[2], "geometric mean speedup: 0.500")
+
+    def test_path_modes_share_bodies_and_unwrapped_oracle(self):
+        names = ["identity", "literal", "duplicate", "increment", "nested",
+                 "side_effect", "unpack_sparse", "unpack_index"]
+        for flags in ([], ["--registers"]):
+            calls = []
+
+            def sample(exe, source):
+                calls.append((exe.name, source))
+                return 1.0, b"ok"
+
+            lines = run_bench(sample, "--paths", "--samples", "3", *flags)
+            self.assertEqual([row.split(",")[0] for row in lines[1:-1]], names)
+            self.assertEqual(len(calls), len(names) * 9)
+            for i, name in enumerate(names):
+                body = bench.PATH_CASES[name]
+                group = calls[9 * i:9 * i + 9]
+                self.assertEqual(group[0], ("lua", body))
+                timed = f"assert(load(string.dump(function() {body} end)))()" if flags else body
+                order = ("lua", "lunox", "lunox", "lua") * 2
+                self.assertEqual(group[1:], [(exe, timed) for exe in order])
+
+
+if __name__ == "__main__":
+    unittest.main()

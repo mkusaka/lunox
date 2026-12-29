@@ -7,6 +7,178 @@ use crate::stdlib::{as_float, integer};
 use Value::*;
 use std::{cell::RefCell, rc::Rc};
 
+// Resuming a plain yield returns the resume arguments. A callk that
+// completed synchronously continues in the original program. An error
+// caught by pcallk takes precedence over any preceding suspension.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ResumeTarget {
+    Return,
+    Continue,
+    Yielded(i64),
+    Failed(i64),
+}
+
+fn resume_target(context: Option<i64>, suspended: bool, failed: bool) -> ResumeTarget {
+    match context {
+        None => ResumeTarget::Return,
+        Some(i) if failed => ResumeTarget::Failed(i),
+        Some(i) if suspended => ResumeTarget::Yielded(i),
+        Some(_) => ResumeTarget::Continue,
+    }
+}
+
+// An error object must not be discarded or padded to the requested
+// arity, even when the callee was called for zero results.
+fn result_count(base: usize, received: usize, requested: i64, failed: bool) -> Option<usize> {
+    let n = if failed || requested == -1 {
+        received
+    } else {
+        usize::try_from(requested).ok()?
+    };
+    (base.checked_add(n)? <= 68_000).then_some(n)
+}
+
+#[cfg(kani)]
+#[kani::proof]
+fn only_errors_or_suspensions_select_the_continuation() {
+    let index = kani::any::<i64>();
+    let context = kani::any::<bool>().then_some(index);
+    let suspended = kani::any::<bool>();
+    let failed = kani::any::<bool>();
+    let target = resume_target(context, suspended, failed);
+    assert_eq!(matches!(target, ResumeTarget::Return), context.is_none());
+    assert_eq!(
+        matches!(target, ResumeTarget::Continue),
+        context.is_some() && !failed && !suspended
+    );
+    assert_eq!(
+        matches!(target, ResumeTarget::Yielded(i) if i == index),
+        context.is_some() && suspended && !failed
+    );
+    assert_eq!(
+        matches!(target, ResumeTarget::Failed(i) if i == index),
+        context.is_some() && failed
+    );
+}
+
+#[cfg(kani)]
+#[kani::proof]
+fn result_adjustment_preserves_errors_and_never_overfills_the_stack() {
+    let base = kani::any::<usize>();
+    let received = kani::any::<usize>();
+    let requested = kani::any::<i64>();
+    let failed = kani::any::<bool>();
+    // A wider mathematical sum provides an independent overflow oracle.
+    let preserve = failed || requested == -1;
+    let n = if preserve {
+        received as i128
+    } else {
+        i128::from(requested)
+    };
+    let count = result_count(base, received, requested, failed);
+    assert_eq!(count.is_some(), n >= 0 && base as i128 + n <= 68_000);
+    if let Some(len) = count {
+        assert!(base + len <= 68_000);
+        assert_eq!(len as i128, n);
+        if failed && received == 1 {
+            assert_eq!(len, 1);
+        }
+    }
+}
+
+#[test]
+fn continuation_priorities_and_stack_boundaries() {
+    assert_eq!(resume_target(None, true, false), ResumeTarget::Return);
+    assert_eq!(resume_target(Some(2), false, false), ResumeTarget::Continue);
+    assert_eq!(
+        resume_target(Some(-3), true, false),
+        ResumeTarget::Yielded(-3)
+    );
+    assert_eq!(
+        resume_target(Some(-3), true, true),
+        ResumeTarget::Failed(-3)
+    );
+    assert_eq!(result_count(67_999, 1, 0, true), Some(1));
+    assert_eq!(result_count(68_000, 1, 0, true), None);
+    assert_eq!(result_count(68_000, 1, 0, false), Some(0));
+    assert_eq!(result_count(67_999, 2, -1, false), None);
+    assert_eq!(result_count(67_999, 0, 1, false), Some(1));
+    assert_eq!(result_count(0, 1, -2, false), None);
+    assert_eq!(result_count(usize::MAX, 1, -1, false), None);
+    assert_eq!(result_count(1, usize::MAX, -1, false), None);
+}
+
+pub(super) struct ApiContinuation {
+    slots: ApiStack,
+    close: Vec<(i64, Value)>,
+    // Preserve the original return values across every implicit closer.
+    returning: Option<Values>,
+    context: Option<i64>,
+    protected: bool,
+    count: i64,
+    pub(super) suspended: bool,
+    pub(super) direct: bool,
+}
+
+impl ApiContinuation {
+    pub(super) fn trace(&self, mut visit: impl FnMut(&Value)) {
+        self.slots.values.iter().for_each(&mut visit);
+        for slot in &self.slots.upvalues {
+            visit(&slot.borrow());
+        }
+        if let Some(values) = &self.returning {
+            values.iter().for_each(&mut visit);
+        }
+        self.close.iter().for_each(|(_, v)| visit(v));
+    }
+
+    fn finish(self, lua: &mut Lua, result: Result<Values>) -> Result<Values> {
+        let closing = self.close.into_iter().map(|(_, v)| v).collect();
+        match lua.close_scope(closing, result.map(Flow::Return))? {
+            Flow::Return(values) => Ok(values),
+            _ => Err("invalid return".into()),
+        }
+    }
+
+    pub(super) fn close(self, lua: &mut Lua, result: Result<()>) -> Result<()> {
+        self.finish(lua, result.map(|()| vec![])).map(|_| ())
+    }
+
+    pub(super) fn resume(mut self, lua: &mut Lua, mut values: Values) -> Result<Values> {
+        if let Some(returning) = self.returning.take() {
+            // A closer's own return list is discarded, even after a yield.
+            return lua.finish_api(&mut self.slots, self.close, Ok(returning));
+        }
+        let failed = self.protected && !values.is_empty() && values.remove(0) != Bool(true);
+        let target = resume_target(self.context, self.suspended, failed);
+        if target == ResumeTarget::Return {
+            return lua.finish_api(&mut self.slots, self.close, Ok(values));
+        }
+        let Some(count) = result_count(self.slots.values.len(), values.len(), self.count, failed)
+        else {
+            return self.finish(lua, Err("stack overflow".into()));
+        };
+        values.resize(count, Nil);
+        self.slots.values.extend(values);
+        if let ResumeTarget::Yielded(ctx) | ResumeTarget::Failed(ctx) = target {
+            let Bytes(script) = self.slots.get(ctx) else {
+                return self.finish(lua, Err("invalid continuation".into()));
+            };
+            let status = if matches!(target, ResumeTarget::Failed(_)) {
+                "ERRRUN"
+            } else {
+                "YIELD"
+            };
+            lua.set(0, Key::bytes(b"status".to_vec()), bytes(status));
+            lua.set(0, Key::bytes(b"ctx".to_vec()), Int(ctx));
+            let mut next = ApiStack::new(&script, self.slots.values)?;
+            next.upvalues = self.slots.upvalues;
+            self.slots = next;
+        }
+        lua.continue_api(&mut self.slots, self.close)
+    }
+}
+
 fn take(s: &mut ApiStack, n: i64) -> Result<Values> {
     let start = s
         .values
@@ -65,9 +237,33 @@ impl Lua {
     /// Enable internal diagnostics and allocation fault injection for trusted tests.
     pub fn enable_test_api(&mut self) -> Result<()> {
         self.enable_test_inspection()?;
+        // ltests.h enables LUA_COMPAT_MATHLIB for the test interpreter.
+        if let Table(math) = self.get(0, bytes("math")) {
+            for name in [
+                "math.sinh",
+                "math.cosh",
+                "math.tanh",
+                "math.pow",
+                "math.log10",
+            ] {
+                self.set(
+                    math,
+                    Key::bytes(name.as_bytes()[5..].to_vec()),
+                    Native(name),
+                );
+            }
+            self.set(math, Key::bytes(b"atan2".to_vec()), Native("math.atan"));
+        }
+        self.collector.observe();
+        self.set(0, Key::bytes(b"_WARN".to_vec()), Bool(false));
         self.test_heap_mut();
         let t = table_id(self.get(0, bytes("T")))?;
         for name in [
+            "T.gcage",
+            "T.hash",
+            "T.querytab",
+            "T.codeparam",
+            "T.applyparam",
             "T.testC",
             "T.makeCfunc",
             "T.d2s",
@@ -93,6 +289,7 @@ impl Lua {
             "T.ref",
             "T.resetCI",
             "T.sethook",
+            "T.resume",
             "T.stacklevel",
             "T.totalmem",
             "T.trick",
@@ -119,8 +316,17 @@ impl Lua {
             "T.pushuserdata" => UpvalueId(integer(&first)? as u64),
             "T.makeCfunc" => self.api_closure(args, true)?,
             "T.querystr" | "T.stacklevel" => return self.test_stats(name),
-            "T.gcstate" | "T.gccolor" | "T.checkmemory" => return self.test_gc(name, first),
+            "T.hash" => super::test_hash::hash(&args)?,
+            "T.codeparam" => Int(i64::from(super::gc::encode(integer(&first)? as u32))),
+            "T.applyparam" => Int(super::gc::apply(
+                integer(&first)? as u8,
+                integer(&at(&args, 1))?,
+            )),
+            "T.gcage" | "T.gcstate" | "T.gccolor" | "T.checkmemory" => {
+                return self.test_gc(name, first);
+            }
             "T.sethook" => return self.set_test_hook(&args),
+            "T.resume" => return self.test_resume(args),
             "T.ref" | "T.getref" | "T.unref" | "T.upvalue" => return self.test_ref(name, args),
             "T.testC" => {
                 if matches!(first, Thread(_) | Userdata(_)) {
@@ -164,17 +370,17 @@ impl Lua {
             .get(&id)
             .ok_or("missing closure")?
             .clone();
-        let up: Values = slots.iter().map(|v| v.borrow().clone()).collect();
-        let Bytes(p) = at(if fixed { &up } else { &args }, 0) else {
+        let program = if fixed {
+            slots.first().map(|v| v.borrow().clone()).unwrap_or(Nil)
+        } else {
+            at(&args, 0)
+        };
+        let Bytes(p) = program else {
             return Err("program expected".into());
         };
         let mut s = ApiStack::new(&p, args)?;
-        s.upvalues = up;
-        let result = self.execute_api(&mut s);
-        for (v, x) in slots.iter().zip(s.upvalues) {
-            v.replace(x);
-        }
-        result
+        s.upvalues = slots;
+        self.execute_api(&mut s)
     }
     pub(super) fn run_api(
         &mut self,
@@ -183,27 +389,65 @@ impl Lua {
         upvalues: Values,
     ) -> Result<Values> {
         let mut s = ApiStack::new(program, values)?;
-        s.upvalues = upvalues;
+        s.upvalues = upvalues
+            .into_iter()
+            .map(|v| Rc::new(RefCell::new(v)))
+            .collect();
         self.execute_api(&mut s)
     }
     fn execute_api(&mut self, s: &mut ApiStack) -> Result<Values> {
+        self.continue_api(s, vec![])
+    }
+    fn continue_api(&mut self, s: &mut ApiStack, mut close: Vec<(i64, Value)>) -> Result<Values> {
         s.registry = Table(self.registry);
         let mark = self.roots.mark();
         self.roots.values(&s.values);
-        self.roots.values(&s.upvalues);
-        let mut close = vec![];
+        for slot in &s.upvalues {
+            self.roots.slot(slot);
+        }
         let result = self.api_loop(s, &mut close);
-        let result = self.close_scope(
-            close.into_iter().map(|(_, v)| v).collect(),
-            result.map(Flow::Return),
-        );
+        let result = self.finish_api(s, close, result);
         self.roots.restore(mark);
-        match result? {
-            Flow::Return(v) => Ok(v),
+        result
+    }
+    fn finish_api(
+        &mut self,
+        s: &mut ApiStack,
+        mut close: Vec<(i64, Value)>,
+        mut result: Result<Values>,
+    ) -> Result<Values> {
+        // Only a normal native return can suspend in __close. Explicit
+        // closeslot, error unwinding and host boundaries remain synchronous.
+        if self.threads.yield_depth == Some(self.depth)
+            && !self.debug_state.busy
+            && result.is_ok()
+            && let Some((_, value)) = close.pop()
+        {
+            if let Some(method) = self.metamethod(&value, "__close") {
+                let slots = std::mem::replace(s, ApiStack::new(b"", vec![])?);
+                let next = ApiContinuation {
+                    slots,
+                    close,
+                    returning: Some(result?),
+                    context: None,
+                    protected: false,
+                    count: 0,
+                    suspended: false,
+                    direct: false,
+                };
+                self.threads.api_request = Some((Some(method), Box::new(next)));
+                self.debug_state.native_yield = true;
+                return Ok(vec![value]);
+            }
+            result = Err("attempt to call a nil value (metamethod 'close')".into());
+        }
+        let closing = close.into_iter().map(|(_, v)| v).collect();
+        match self.close_scope(closing, result.map(Flow::Return))? {
+            Flow::Return(values) => Ok(values),
             _ => Err("invalid return".into()),
         }
     }
-    fn is_host_callable(&self, value: &Value) -> bool {
+    pub(super) fn is_host_callable(&self, value: &Value) -> bool {
         match value {
             Native(_) => true,
             Function(id) => self.callbacks.contains_key(id) || self.api_closures.contains_key(id),
@@ -275,6 +519,20 @@ impl Lua {
                 continue;
             }
             if s.basic(&cmd)? {
+                // A callback can replace a cell with a new object. Once copied onto
+                // the stack that object must survive subsequent writes to the cell.
+                if !s.upvalues.is_empty() {
+                    if cmd == "pushvalue"
+                        && let Some(v) = s.values.last()
+                    {
+                        self.roots.value(v);
+                    }
+                    if cmd == "copy" {
+                        for slot in &s.upvalues {
+                            self.roots.value(&slot.borrow());
+                        }
+                    }
+                }
                 while close.last().is_some_and(|(n, _)| *n > s.top()) {
                     let (_, v) = close.pop().ok_or("no closing slot")?;
                     self.close_scope(vec![v], Ok(Flow::Return(vec![])))?;
@@ -285,6 +543,75 @@ impl Lua {
                 "return" => {
                     let n = s.number()?;
                     return take(s, n);
+                }
+                "newthread" | "isyieldable" | "resume" | "xmove" => {
+                    self.api_thread(s, &cmd)?;
+                    continue;
+                }
+                "yield" | "yieldk" | "callk" | "pcallk" => {
+                    let n = s.number()?;
+                    let direct = cmd.starts_with("yield");
+                    let protected = cmd == "pcallk";
+                    let count = if direct { -1 } else { s.number()? };
+                    if !(-1..=68000).contains(&count) {
+                        return Err("stack overflow".into());
+                    }
+                    let context = if cmd == "yield" {
+                        None
+                    } else {
+                        Some(s.index()?)
+                    };
+                    let mut values = take(s, n)?;
+                    let target = if direct {
+                        values = self.test_yield(values, &s.values)?;
+                        if self.debug_state.busy {
+                            return Ok(values);
+                        }
+                        None
+                    } else {
+                        let f = s.pop()?;
+                        if self.threads.yield_depth != Some(self.depth) || self.debug_state.busy {
+                            let mut out = if protected {
+                                values.insert(0, f);
+                                let mut out = self.call(Native("pcall"), values)?;
+                                if out.remove(0) != Bool(true) {
+                                    s.status = "ERRRUN".into();
+                                    s.values.extend(out);
+                                    continue;
+                                }
+                                out
+                            } else {
+                                self.call(f, values)?
+                            };
+                            if count >= 0 {
+                                out.resize(count as usize, Nil)
+                            }
+                            s.values.extend(out);
+                            continue;
+                        }
+                        self.debug_state.native_yield = true;
+                        if protected {
+                            values.insert(0, f);
+                            Some(Native("pcall"))
+                        } else {
+                            Some(f)
+                        }
+                    };
+                    let slots = std::mem::replace(s, ApiStack::new(b"", vec![])?);
+                    self.threads.api_request = Some((
+                        target,
+                        Box::new(ApiContinuation {
+                            slots,
+                            close: std::mem::take(close),
+                            returning: None,
+                            context,
+                            protected,
+                            count,
+                            suspended: false,
+                            direct,
+                        }),
+                    ));
+                    return Ok(values);
                 }
                 "error" => return self.raise(s.pop()?),
                 "topointer" | "touserdata" | "func2num" | "tocfunction" => {
@@ -324,6 +651,7 @@ impl Lua {
                             mt.clone(),
                         );
                     }
+                    self.roots.value(&mt);
                     s.values.push(mt);
                     Bool(new)
                 }
@@ -335,6 +663,19 @@ impl Lua {
                             && mt != Nil
                             && self.raw_metatable(&obj).map(Table) == Some(mt),
                     )
+                }
+                "traceback" => self
+                    .debug_library(
+                        "debug.traceback",
+                        &[Value::bytes(s.token_bytes()?), Int(s.number()?)],
+                    )?
+                    .into_iter()
+                    .next()
+                    .ok_or("missing traceback")?,
+                "argerror" => {
+                    let n = usize::try_from(s.number()?).map_err(|_| "invalid argument number")?;
+                    let text = s.token_bytes()?;
+                    return Err(self.argument_error("?", n, &String::from_utf8_lossy(&text)));
                 }
                 "threadstatus" => bytes(self.test_thread_status()),
                 "sethook" => {
@@ -548,6 +889,140 @@ impl Lua {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn compatibility_math_is_opt_in() -> Result<()> {
+        let mut vm = Lua::new();
+        vm.run(b"assert(not (math.atan2 or math.pow or math.cosh or math.log10 or math.sinh or math.tanh))")?;
+        vm.enable_test_api()?;
+        vm.run(
+            br#"
+            assert(math.atan == math.atan2)
+            assert(math.sinh(0)==0 and math.cosh(0)==1 and math.tanh(0)==0)
+            assert(math.pow(2,3)==8 and math.type(math.pow(2,3))=="float")
+            assert(math.log10(10,2)==1 and not pcall(math.pow,2))
+        "#,
+        )?;
+        Ok(())
+    }
+    #[test]
+    fn diagnostic_states_reserve_global_across_source_and_load() -> Result<()> {
+        let mut vm = Lua::new();
+        let ordinary = b"local global = 7; return global";
+        assert_eq!(vm.run(ordinary)?, [Int(7)]);
+        vm.enable_test_api()?;
+        assert!(vm.run(ordinary).is_err());
+        vm.run(
+            br#"
+            global <const> *
+            assert(not load("global = 1; return global"))
+            assert(not load("return {global=1}"))
+            assert(load("global thing; thing=9; return thing")()==9)
+            assert(load("return 'global'")()=="global")
+            local child = T.newstate()
+            local ok,_,code = T.doremote(child,"local global = 1; return global")
+            T.closestate(child)
+            assert(ok==nil and code==3)
+        "#,
+        )?;
+        assert_eq!(Lua::new().run(ordinary)?, [Int(7)]);
+        Ok(())
+    }
+
+    #[test]
+    fn native_return_can_suspend_while_explicit_closeslot_cannot() -> Result<()> {
+        let mut vm = Lua::new();
+        vm.enable_test_api()?;
+        vm.run(
+            br#"
+            local closed={}
+            local function obj(tag)
+                return setmetatable({}, {__close=function()
+                    closed[#closed+1]=tag
+                    local arg=coroutine.yield(tag)
+                    assert(arg==tag*10)
+                    return "unused"
+                end})
+            end
+            local f=T.makeCfunc("toclose 1; toclose 2; return .")
+            local wrap=coroutine.wrap(f)
+            assert(wrap(obj(1),obj(2),{k=7},9,2)==2)
+            collectgarbage()
+            assert(wrap(20)==1)
+            local a,b,c=wrap(10)
+            assert(a.k==7 and b==9 and c==nil)
+            assert(closed[1]==2 and closed[2]==1)
+            local g=T.makeCfunc("toclose 1; closeslot 1")
+            local ok,err=coroutine.resume(coroutine.create(g),obj(3))
+            assert(not ok and err:find("attempt to yield across"))
+        "#,
+        )?;
+        Ok(())
+    }
+
+    #[test]
+    fn return_hooks_distinguish_native_and_lua_closers() -> Result<()> {
+        let mut vm = Lua::new();
+        vm.enable_test_api()?;
+        vm.run(
+            br#"
+            local log={}
+            local function hook() log[#log+1]=debug.getinfo(2,"n").name or "?" end
+            local obj=setmetatable({}, {__close=function() log[#log+1]="done" end})
+            local function f(g)
+                local x <close> = g
+                return 9
+            end
+            debug.sethook(hook,"r")
+            local a=T.testC("toclose 2; pushint 7; return 1",obj)
+            local b=f(obj)
+            debug.sethook()
+            assert(a==7 and b==9)
+            local trace=table.concat(log,"|")
+            assert(trace=="sethook|done|?|testC|done|close|f",trace)
+        "#,
+        )?;
+        Ok(())
+    }
+
+    #[test]
+    fn api_metatable_survives_registry_removal() -> Result<()> {
+        let mut vm = Lua::new();
+        vm.enable_test_api()?;
+        vm.run(
+            br#"
+            local m=T.testC([[
+                newmetatable keep; pop 1
+                pushnil; setfield R keep
+                pushvalue 2; call 0 0; return 1
+            ]], collectgarbage)
+            assert(m.__name=="keep" and debug.getregistry().keep==nil)
+        "#,
+        )?;
+        Ok(())
+    }
+
+    #[test]
+    fn api_closures_share_upvalues_with_reentrant_calls_and_continuations() -> Result<()> {
+        let mut vm = Lua::new();
+        vm.enable_test_api()?;
+        vm.run(
+            br#"
+            local f=T.makeCfunc("pushvalue 1; call 0 0; pushvalue U2; return 1",1)
+            local got=f(function() debug.setupvalue(f,2,{v=7}); collectgarbage() end)
+            assert(got.v==7 and select(2,debug.getupvalue(f,2))==got)
+            local g=T.makeCfunc("pushint 7; replace U2; yieldk 0 U3",1,"pushvalue U2; return 1")
+            local c=coroutine.create(g)
+            assert(coroutine.resume(c))
+            assert(select(2,debug.getupvalue(g,2))==7)
+            debug.setupvalue(g,2,{v=8})
+            collectgarbage()
+            local ok,result=coroutine.resume(c)
+            assert(ok and result.v==8)
+        "#,
+        )?;
+        Ok(())
+    }
 
     #[test]
     fn api_stack_roots_and_callbacks_survive_nested_collection() -> Result<()> {

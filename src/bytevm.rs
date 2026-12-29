@@ -67,8 +67,14 @@ enum Destination {
 }
 
 pub(super) enum Step {
+    HookYield,
     Call(Value, Values, Option<(&'static str, &'static str)>),
     End(ByteExit),
+}
+
+enum Pause {
+    Instruction,
+    Arithmetic(Instruction, usize),
 }
 
 /// A frame owns every value needed to continue after a CALL, including
@@ -78,6 +84,9 @@ pub(super) struct Frame {
     pub(super) owner: Option<usize>,
     varargs: super::locals::Extra,
     waiting: Option<Destination>,
+    // A hook runs before its instruction. A paired arithmetic helper has
+    // already consumed its first opcode and must retain the result slot.
+    paused_hook: Option<Pause>,
     concat: Option<(usize, usize)>,
     closers: CloseStack,
     // A yielding __close may suspend either CLOSE or RETURN. The latter
@@ -120,6 +129,7 @@ impl Frame {
             owner: None,
             varargs: Rc::new(RefCell::new(extra)),
             waiting: None,
+            paused_hook: None,
             concat: None,
             closers: CloseStack::default(),
             closing: None,
@@ -167,6 +177,16 @@ impl Frame {
         for value in self.varargs.borrow().iter().chain(&self.closers.values) {
             visit(value);
         }
+    }
+
+    pub(super) fn paused_hook(&self) -> bool {
+        self.paused_hook.is_some()
+    }
+
+    fn pause_hook(&mut self, point: Pause) -> Step {
+        self.paused_hook = Some(point);
+        self.waiting = Some(Destination::Discard);
+        Step::HookYield
     }
 
     pub(super) fn accept(&mut self, results: Values) -> Result<()> {
@@ -411,6 +431,7 @@ impl Lua {
                 Step::Call(callee, args, name) => {
                     frame.accept(self.call_named(callee, args, name)?)?
                 }
+                Step::HookYield => return Err("attempt to yield across a C-call boundary".into()),
                 Step::End(exit) => return Ok(exit),
             }
         }
@@ -428,6 +449,31 @@ impl Lua {
         })
     }
 
+    fn arithmetic_helper(&mut self, r: &Frame, helper: Instruction) -> Result<Operation> {
+        // The compiler can flip operands or replace subtraction
+        // with addition of the negated immediate. The helper
+        // carries the original operation and operand order.
+        let original = [
+            "+", "-", "*", "%", "^", "/", "//", "&", "|", "~", "<<", ">>",
+        ];
+        let event = helper
+            .c()
+            .checked_sub(6)
+            .and_then(|i| original.get(i))
+            .ok_or("invalid binary metamethod")?;
+        let x = r.read(helper.a())?;
+        let y = match helper.opcode()? {
+            Opcode::Mmbini => Value::Int(helper.sb()),
+            Opcode::Mmbink => r.constant(helper.b())?,
+            _ => r.read(helper.b())?,
+        };
+        if helper.k() {
+            self.prepare_binary(event, y, x)
+        } else {
+            self.prepare_binary(event, x, y)
+        }
+    }
+
     fn step_frame_inner(&mut self, r: &mut Frame) -> Result<Step> {
         r.refresh(self);
         let f = r.function.clone();
@@ -435,9 +481,22 @@ impl Lua {
         let fixed = usize::from(p.num_params);
         let varargs = r.varargs.clone();
         let up = |i: usize| f.upvalues.get(i).ok_or("invalid upvalue");
+        let mut skip_hook = match r.paused_hook.take() {
+            Some(Pause::Arithmetic(helper, target)) => {
+                let op = self.arithmetic_helper(r, helper)?;
+                if let Some(step) = r.evaluate(op, Destination::Register(target))? {
+                    return Ok(step);
+                }
+                false
+            }
+            Some(Pause::Instruction) => true,
+            None => false,
+        };
         loop {
-            self.tick()?;
-            self.gc_checkpoint();
+            if !skip_hook {
+                self.tick()?;
+                self.gc_checkpoint();
+            }
             if let Some((level, results)) = r.closing.take() {
                 if let Some(value) = r.closers.pop_from(level) {
                     // A close method can inspect the locals live at CLOSE
@@ -470,7 +529,6 @@ impl Lua {
                 // Temporary strings must advance incremental GC even if
                 // this loop creates no tables or closures.
                 if let Operation::Ready(Value::Bytes(data)) = &operation {
-                    self.test_alloc(data.len() + size_of::<Vec<u8>>())?;
                     self.collector.charge(data.len().saturating_add(24));
                 }
                 if let Some(step) = r.evaluate(operation, Destination::Register(end - 2))? {
@@ -483,8 +541,13 @@ impl Lua {
             {
                 l.registers(&f, r.pc, &r.regs, &varargs, r.regs.len());
             }
-            if self.debug_state.hook_enabled {
+            if std::mem::take(&mut skip_hook) {
+                // Already counted and inspected before the hook suspended.
+            } else if self.debug_state.hook_enabled {
                 self.line_hook(&f, r.pc)?;
+                if std::mem::take(&mut self.debug_state.hook_yield) {
+                    return Ok(r.pause_hook(Pause::Instruction));
+                }
             }
             let ins = r.fetch()?;
             let name = ins.opcode()?;
@@ -578,8 +641,25 @@ impl Lua {
                     }
                 }
                 Opcode::Newtable => {
-                    r.extra()?;
-                    r.write(a, Value::Table(self.guest_table()?))?;
+                    let extra = r.extra()?;
+                    let hash = if ins.vb() == 0 {
+                        0
+                    } else {
+                        1usize
+                            .checked_shl(ins.vb() as u32 - 1)
+                            .ok_or("table overflow")?
+                    };
+                    let array = ins.vc()
+                        + if ins.k() {
+                            extra.checked_mul(1024).ok_or("table overflow")?
+                        } else {
+                            0
+                        };
+                    let id = self.guest_table()?;
+                    self.test_alloc(array.saturating_mul(size_of::<(Key, Value)>()))?;
+                    self.test_alloc(hash.saturating_mul(size_of::<(Key, Value)>()))?;
+                    self.tables[id].reserve(array, hash)?;
+                    r.write(a, Value::Table(id))?;
                 }
                 Opcode::Setlist => {
                     let id = table_id(r.read(a)?)?;
@@ -594,7 +674,13 @@ impl Lua {
                     } else {
                         a + 1 + ins.vb()
                     };
-                    for (i, v) in r.range(a + 1, end)?.into_iter().enumerate() {
+                    let values = r.range(a + 1, end)?;
+                    if !values.is_empty() {
+                        let size = usize::try_from(base + values.len() as i64)
+                            .map_err(|_| "table overflow")?;
+                        self.tables[id].ensure_array_size(size)?;
+                    }
+                    for (i, v) in values.into_iter().enumerate() {
                         self.checked_set(id, Key::Int(base + i as i64 + 1), v)?;
                     }
                 }
@@ -872,33 +958,15 @@ impl Lua {
                             locals.registers(&f, r.pc - 1, &r.regs, &varargs, r.regs.len());
                         }
                         self.line_hook(&f, r.pc - 1)?;
+                        if std::mem::take(&mut self.debug_state.hook_yield) {
+                            return Ok(r.pause_hook(Pause::Arithmetic(helper, a)));
+                        }
                     }
                     let value = if helper_hook
                         || self.raw_metatable(&lhs).is_some()
                         || self.raw_metatable(&rhs).is_some()
                     {
-                        // The compiler can flip operands or replace subtraction
-                        // with addition of the negated immediate. The helper
-                        // carries the original operation and operand order.
-                        let original = [
-                            "+", "-", "*", "%", "^", "/", "//", "&", "|", "~", "<<", ">>",
-                        ];
-                        let event = helper
-                            .c()
-                            .checked_sub(6)
-                            .and_then(|i| original.get(i))
-                            .ok_or("invalid binary metamethod")?;
-                        let x = r.read(helper.a())?;
-                        let y = match helper.opcode()? {
-                            Opcode::Mmbini => Value::Int(helper.sb()),
-                            Opcode::Mmbink => r.constant(helper.b())?,
-                            _ => r.read(helper.b())?,
-                        };
-                        if helper.k() {
-                            self.prepare_binary(event, y, x)?
-                        } else {
-                            self.prepare_binary(event, x, y)?
-                        }
+                        self.arithmetic_helper(r, helper)?
                     } else if name == Opcode::Shli {
                         self.prepare_binary(op, rhs, lhs)?
                     } else {
