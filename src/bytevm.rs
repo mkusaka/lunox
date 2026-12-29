@@ -67,7 +67,7 @@ enum Destination {
 }
 
 pub(super) enum Step {
-    Call(Value, Values),
+    Call(Value, Values, Option<(&'static str, &'static str)>),
     End(ByteExit),
 }
 
@@ -182,9 +182,9 @@ impl Frame {
                 self.complete(dest, v)?;
                 Ok(None)
             }
-            Operation::Call(f, args) => {
+            Operation::Call(f, args, event) => {
                 self.waiting = Some(dest);
-                Ok(Some(Step::Call(f, args)))
+                Ok(Some(Step::Call(f, args, Some((event, "metamethod")))))
             }
         }
     }
@@ -356,7 +356,9 @@ impl Lua {
     fn run_frame(&mut self, frame: &mut Frame) -> Result<ByteExit> {
         loop {
             match self.step_frame(frame)? {
-                Step::Call(callee, args) => frame.accept(self.call(callee, args)?)?,
+                Step::Call(callee, args, name) => {
+                    frame.accept(self.call_named(callee, args, name)?)?
+                }
                 Step::End(exit) => return Ok(exit),
             }
         }
@@ -379,7 +381,11 @@ impl Lua {
                         .ok_or("attempt to call a nil value (metamethod 'close')")?;
                     r.closing = Some((level, results));
                     r.waiting = Some(Destination::Discard);
-                    return Ok(Step::Call(handler, vec![value]));
+                    return Ok(Step::Call(
+                        handler,
+                        vec![value],
+                        Some(("close", "metamethod")),
+                    ));
                 }
                 if let Some(values) = results {
                     return Ok(Step::End(ByteExit::Return(values)));
@@ -445,7 +451,13 @@ impl Lua {
                     if name == "SELF" {
                         r.write(a + 1, base.clone())?;
                     }
-                    let operation = self.lookup_op(base, key)?;
+                    let operation = self.lookup_op(base, key).map_err(|err| {
+                        if name == "GETTABUP" {
+                            err
+                        } else {
+                            super::symbols::index_error(p, r.pc - 1, b, err)
+                        }
+                    })?;
                     if let Some(step) = r.evaluate(operation, Destination::Register(a))? {
                         return Ok(step);
                     }
@@ -462,8 +474,15 @@ impl Lua {
                         _ => r.constant(b)?,
                     };
                     let val = if ins.k() { r.constant(c)? } else { r.read(c)? };
-                    let operation =
-                        self.assign_op(base, Key::new(key).ok_or("invalid table key")?, val)?;
+                    let operation = self
+                        .assign_op(base, Key::new(key).ok_or("invalid table key")?, val)
+                        .map_err(|err| {
+                            if name == "SETTABUP" {
+                                err
+                            } else {
+                                super::symbols::index_error(p, r.pc - 1, a, err)
+                            }
+                        })?;
                     if let Some(step) = r.evaluate(operation, Destination::Discard)? {
                         return Ok(step);
                     }
@@ -557,7 +576,7 @@ impl Lua {
                         return Ok(Step::End(ByteExit::TailCall(callee, argv)));
                     }
                     r.waiting = Some(Destination::Results(a, c));
-                    return Ok(Step::Call(callee, argv));
+                    return Ok(Step::Call(callee, argv, None));
                 }
                 "RETURN" => {
                     let end = r.end(a, b)?;
@@ -672,7 +691,11 @@ impl Lua {
                     }
                     self.debug_state.byte_line(f.clone(), r.pc - 1);
                     r.waiting = Some(Destination::Results(a + 3, c + 1));
-                    return Ok(Step::Call(r.read(a)?, vec![r.read(a + 1)?, r.read(a + 3)?]));
+                    return Ok(Step::Call(
+                        r.read(a)?,
+                        vec![r.read(a + 1)?, r.read(a + 3)?],
+                        Some(("for iterator", "for iterator")),
+                    ));
                 }
                 "TFORLOOP" if r.read(a + 3)? != Value::Nil => r.jump(-(ins.bx() as i64))?,
                 "TFORLOOP" => {}

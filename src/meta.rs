@@ -5,14 +5,16 @@ use super::{Key, Lua, Result, Value, at, binary, bytes, render, truth, unary};
 /// instruction with its results. Tree evaluation resolves it immediately.
 pub(super) enum Operation {
     Ready(Value),
-    Call(Value, Vec<Value>),
+    Call(Value, Vec<Value>, &'static str),
 }
 
 impl Operation {
     pub(super) fn finish(self, vm: &mut Lua) -> Result<Value> {
         match self {
             Self::Ready(v) => Ok(v),
-            Self::Call(f, args) => Ok(at(&vm.call(f, args)?, 0)),
+            Self::Call(f, args, event) => {
+                Ok(at(&vm.call_named(f, args, Some((event, "metamethod")))?, 0))
+            }
         }
     }
 }
@@ -125,7 +127,7 @@ impl Lua {
                 None if matches!(base, Value::Table(_)) => return Ok(Operation::Ready(Value::Nil)),
                 None => return Err(index_error(&base)),
                 Some(f @ (Value::Function(_) | Value::Native(_))) => {
-                    return Ok(Operation::Call(f, vec![base, key]));
+                    return Ok(Operation::Call(f, vec![base, key], "index"));
                 }
                 Some(other) => base = other,
             }
@@ -163,7 +165,11 @@ impl Lua {
                     return Ok(Operation::Ready(Value::Nil));
                 }
                 Some(f @ (Value::Function(_) | Value::Native(_))) => {
-                    return Ok(Operation::Call(f, vec![base, key.value(), value]));
+                    return Ok(Operation::Call(
+                        f,
+                        vec![base, key.value(), value],
+                        "newindex",
+                    ));
                 }
                 Some(other) => base = other,
             }
@@ -189,7 +195,11 @@ impl Lua {
             _ => return unary(op, value).map(Operation::Ready),
         };
         if let Some(method) = self.metamethod(&value, event) {
-            return Ok(Operation::Call(method, vec![value.clone(), value]));
+            return Ok(Operation::Call(
+                method,
+                vec![value.clone(), value],
+                &event[2..],
+            ));
         }
         match (op, value) {
             ("#", Value::Table(id)) => Ok(Value::Int(self.len(id))),
@@ -283,7 +293,7 @@ impl Lua {
         };
         self.check_callable(&f)
             .map_err(|err| format!("{err} (metamethod '{}')", &event[2..]))?;
-        Ok(Operation::Call(f, vec![a, b]))
+        Ok(Operation::Call(f, vec![a, b], &event[2..]))
     }
 }
 

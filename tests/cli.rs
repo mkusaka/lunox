@@ -245,3 +245,28 @@ fn chunk_labels_exclude_host_directories() -> io::Result<()> {
     assert_eq!(invoke(&["-"], source.as_bytes())?.stdout, b"=stdin\n");
     Ok(())
 }
+
+#[test]
+fn cli_requires_and_warnings_follow_argument_order() -> io::Result<()> {
+    let out = invoke(
+        &[
+            "-E",
+            "-e",
+            "warn('silent'); package.preload['a-v2']=function() return 42 end",
+            "-la-v2",
+            "-W",
+            "-l",
+            "m=math",
+            "-e",
+            "warn('a',a);warn('@off');warn(3);print(m.floor(a))",
+        ],
+        b"",
+    )?;
+    assert!(out.status.success());
+    assert_eq!(out.stdout, b"42\n");
+    assert_eq!(out.stderr, b"Lua warning: a42\n");
+    let out = invoke(&["-lstring"], b"print(string.upper('ok'))")?;
+    assert_eq!(out.stdout, b"OK\n");
+    assert!(!invoke(&["-l"], b"")?.status.success());
+    Ok(())
+}

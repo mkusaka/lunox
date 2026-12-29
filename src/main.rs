@@ -6,6 +6,9 @@ use std::process::ExitCode;
 
 const VERSION: &str = concat!("Lunox ", env!("CARGO_PKG_VERSION"), " (Lua 5.5)");
 const USAGE: &str = "Usage: lunox [options] [script [args...]]
+  -E        ignore environment configuration (default)
+  -W        enable warnings
+  -l [name=]module  require a module and set a global
   -e code   execute a chunk before the script
   --allow-files  permit unrestricted file reads for trusted scripts
   --temp-files   use a temporary in-memory filesystem for script I/O
@@ -80,6 +83,11 @@ fn run() -> Result<(), String> {
     let argv: Vec<OsString> = std::env::args_os().collect();
     let args: Vec<Vec<u8>> = argv.iter().map(|s| s.as_encoded_bytes().to_vec()).collect();
     let mut index = 1;
+    enum Command<'a> {
+        Eval(&'a [u8]),
+        Module(&'a [u8]),
+        Warnings,
+    }
     let mut commands = Vec::new();
     let mut interactive = false;
     let mut version = false;
@@ -102,18 +110,30 @@ fn run() -> Result<(), String> {
                 println!("{USAGE}");
                 return Ok(());
             }
+            b"-E" => {}
+            b"-W" => commands.push(Command::Warnings),
+            b"-l" => {
+                index += 1;
+                let module = args
+                    .get(index)
+                    .filter(|arg| !arg.starts_with(b"-"))
+                    .ok_or("missing argument for -l")?;
+                commands.push(Command::Module(module));
+            }
+            [b'-', b'l', module @ ..] => commands.push(Command::Module(module)),
             b"-e" => {
                 index += 1;
                 let code = args.get(index).ok_or("missing argument for -e")?;
-                commands.push(code.as_slice());
+                commands.push(Command::Eval(code));
             }
-            [b'-', b'e', code @ ..] => commands.push(code),
+            [b'-', b'e', code @ ..] => commands.push(Command::Eval(code)),
             [b'-', ..] => return Err(format!("unrecognized option\n{USAGE}")),
             _ => break,
         }
         index += 1;
     }
-    if index == args.len() && commands.is_empty() && !version && io::stdin().is_terminal() {
+    let has_eval = commands.iter().any(|cmd| matches!(cmd, Command::Eval(_)));
+    if index == args.len() && !has_eval && !version && io::stdin().is_terminal() {
         interactive = true;
     }
     if version || interactive {
@@ -121,6 +141,13 @@ fn run() -> Result<(), String> {
     }
     let mut lua = Lua::new();
     lua.enable_os();
+    lua.set_warning_handler(|message| {
+        let mut err = io::stderr().lock();
+        let _ = err
+            .write_all(b"Lua warning: ")
+            .and_then(|_| err.write_all(message))
+            .and_then(|_| err.write_all(b"\n"));
+    });
     if files && temp_files {
         return Err("--allow-files and --temp-files cannot be combined".into());
     }
@@ -132,9 +159,24 @@ fn run() -> Result<(), String> {
     }
     lua.set_args(&args, if index < args.len() { index } else { 0 });
     let status = (|| -> Result<(), String> {
-        let implicit_stdin = commands.is_empty() && !version && !interactive;
-        for code in commands {
-            execute(&mut lua, code, None, false, b"=(command line)")?;
+        let implicit_stdin = !has_eval && !version && !interactive;
+        for cmd in commands {
+            match cmd {
+                Command::Eval(code) => execute(&mut lua, code, None, false, b"=(command line)")?,
+                Command::Warnings => lua.enable_warnings(true),
+                Command::Module(spec) => {
+                    let (global, module) = if let Some(pos) = spec.iter().position(|b| *b == b'=') {
+                        (&spec[..pos], &spec[pos + 1..])
+                    } else {
+                        (spec.split(|b| *b == b'-').next().unwrap_or_default(), spec)
+                    };
+                    let result = lua.require_as(module, global);
+                    io::stdout()
+                        .write_all(&lua.take_output())
+                        .map_err(|e| e.to_string())?;
+                    result?;
+                }
+            }
         }
         if index < args.len() || implicit_stdin {
             let mut bytes = Vec::new();

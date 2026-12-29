@@ -19,7 +19,28 @@ pub(super) fn call_site(p: &Proto, pc: usize) -> Option<(&[u8], &'static str)> {
         "CALL" => {}
         _ => return None,
     }
-    let mut reg = call.a();
+    register(p, pc, call.a())
+}
+
+pub(super) fn index_error(p: &Proto, pc: usize, reg: usize, message: String) -> String {
+    if message.ends_with(" value")
+        && let Some((key, kind)) = register(p, pc, reg)
+    {
+        return format!("{message} ({kind} '{}')", String::from_utf8_lossy(key));
+    }
+    message
+}
+
+fn register(p: &Proto, pc: usize, mut reg: usize) -> Option<(&[u8], &'static str)> {
+    if let Some(local) = p
+        .debug
+        .locals
+        .iter()
+        .filter(|v| (v.start_pc..v.end_pc).contains(&(pc as u32)))
+        .nth(reg)
+    {
+        return Some((local.name.as_deref()?, "local"));
+    }
     for (pos, &word) in p.code[..pc].iter().enumerate().rev() {
         let ins = Instruction(word);
         let op = ins.name().ok()?;
@@ -49,11 +70,35 @@ pub(super) fn call_site(p: &Proto, pc: usize) -> Option<(&[u8], &'static str)> {
             "SELF" => Some((field(p, ins.c())?, "method")),
             "GETFIELD" => Some((field(p, ins.c())?, "field")),
             "GETTABLE" => {
-                let key = Instruction(*p.code.get(pos.checked_sub(1)?)?);
-                if key.name().ok()? != "LOADK" || key.a() != ins.c() {
-                    return None;
-                }
-                Some((field(p, key.bx())?, "field"))
+                // Wide global accesses materialize both _ENV and the key.
+                // LOADKX stores its full index in the following EXTRAARG.
+                let mut start = pos.checked_sub(1)?;
+                let last = Instruction(p.code[start]);
+                let index = match last.name().ok()? {
+                    "LOADK" if last.a() == ins.c() => last.bx(),
+                    "EXTRAARG" => {
+                        start = start.checked_sub(1)?;
+                        let key = Instruction(p.code[start]);
+                        if key.name().ok()? != "LOADKX" || key.a() != ins.c() {
+                            return None;
+                        }
+                        last.ax()
+                    }
+                    _ => return None,
+                };
+                let env = start
+                    .checked_sub(1)
+                    .map(|i| Instruction(p.code[i]))
+                    .is_some_and(|load| {
+                        load.name() == Ok("GETUPVAL")
+                            && load.a() == ins.b()
+                            && p.debug
+                                .upvalue_names
+                                .get(load.b())
+                                .and_then(Option::as_deref)
+                                == Some(b"_ENV")
+                    });
+                Some((field(p, index)?, if env { "global" } else { "field" }))
             }
             _ => None,
         };
@@ -79,5 +124,20 @@ fn call_names_survive_serialization() -> Result<(), String> {
     Lua::new().run(src)?;
     let proto = codegen::compile_chunk(src, b"@symbols.lua")?;
     Lua::new().run_bytecode(&chunk::dump(&proto, false)?)?;
+    Ok(())
+}
+
+#[test]
+fn large_global_names_in_bytecode_errors() -> Result<(), String> {
+    let data = (1..=300)
+        .map(|n| n.to_string())
+        .collect::<Vec<_>>()
+        .join(",");
+    let src = format!("local t={{{data}}} return missing[5]");
+    let p = crate::codegen::compile_chunk(src.as_bytes(), b"=global")?;
+    let error = crate::Lua::new()
+        .run_bytecode(&crate::chunk::dump(&p, false)?)
+        .expect_err("missing global");
+    assert!(error.contains("global 'missing'"), "{error}");
     Ok(())
 }

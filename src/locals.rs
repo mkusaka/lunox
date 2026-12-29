@@ -55,7 +55,7 @@ impl Locals {
                     .map(|slot| (label.clone(), slot.clone())),
             );
         }
-        self.extra = Some(extra.clone());
+        self.extra = (proto.flags & 1 != 0).then(|| extra.clone());
     }
 }
 

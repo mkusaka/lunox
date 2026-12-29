@@ -204,6 +204,7 @@ pub struct Lua {
     free_tables: Vec<usize>,
     free_functions: Vec<usize>,
     output: Vec<u8>,
+    warnings: warnings::Warnings,
     depth: usize,
     budget: Option<u64>,
     clock_origin: Option<std::time::Instant>,
@@ -246,6 +247,7 @@ impl Lua {
             free_tables: Vec::new(),
             free_functions: Vec::new(),
             output: Vec::new(),
+            warnings: Default::default(),
             depth: 0,
             budget: None,
             clock_origin: None,
@@ -303,6 +305,7 @@ impl Lua {
             "coroutine.yield",
             "coroutine.close",
             "coroutine.status",
+            "warn",
             "print",
             "tostring",
             "assert",
@@ -1613,6 +1616,7 @@ impl Lua {
     fn native(&mut self, name: &str, mut args: Values) -> Result<Values> {
         let first = at(&args, 0);
         let v = match name {
+            "warn" => return self.warn(&args),
             "print" => {
                 for (i, a) in args.iter().enumerate() {
                     if i > 0 {
@@ -1864,6 +1868,9 @@ mod gc;
 
 #[path = "table.rs"]
 mod table;
+
+#[path = "warnings.rs"]
+mod warnings;
 
 #[cfg(test)]
 mod tests {

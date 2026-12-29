@@ -243,6 +243,24 @@ impl Lua {
     }
 }
 
+impl Lua {
+    /// Resolve a module using this VM's current require function, then
+    /// assign the first returned value to the requested global.
+    pub fn require_as(&mut self, module: &[u8], global: &[u8]) -> Result<()> {
+        let require = self.get(0, Value::bytes(b"require".to_vec()));
+        let result = self.call(require, vec![Value::bytes(module.to_vec())]);
+        if let Ok(values) = &result {
+            self.set(
+                0,
+                Key::bytes(global.to_vec()),
+                values.first().cloned().unwrap_or(Value::Nil),
+            );
+        }
+        self.collect_after_chunk(&[]);
+        result.map(|_| ())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

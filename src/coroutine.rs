@@ -1,6 +1,6 @@
 //! Cooperative suspension of register frames. No replay or host threads.
 use super::bytevm::{ByteExit, Frame, Step};
-use super::{HashMap, Lua, Rc, Result, Value, Values, at, bytes};
+use super::{HashMap, Lua, Rc, Result, Value, Values, bytes};
 
 enum Activation {
     Pairs,
@@ -150,9 +150,15 @@ impl Lua {
         }
     }
 
-    fn run_stack(&mut self, stack: &mut Stack, mut action: ByteExit) -> Result<Stop> {
+    fn run_stack(
+        &mut self,
+        stack: &mut Stack,
+        mut action: ByteExit,
+        resumed_error: &mut bool,
+    ) -> Result<Stop> {
         let mut redirects = 0;
         let mut tail = false;
+        let mut name = None;
         loop {
             if stack.len() > 4096 {
                 return Err("coroutine stack overflow".into());
@@ -241,6 +247,7 @@ impl Lua {
                         if self.threads.yield_depth == Some(self.depth + 1) {
                             frame.activate(self);
                             self.debug_state.push(target);
+                            self.debug_state.set_call_name(name.take());
                             if let Some(locals) = self.debug_state.locals.last_mut() {
                                 locals.redirects = redirects;
                                 locals.tail_call = tail;
@@ -249,7 +256,7 @@ impl Lua {
                         }
                         stack.push(Activation::Lua(Box::new(frame)));
                     } else {
-                        let result = self.call(target.clone(), args);
+                        let result = self.call_named(target.clone(), args, name.take());
                         if result.is_err() && self.threads.yield_depth == Some(self.depth + 1) {
                             // Unhandled coroutine errors retain the failing native
                             // frame until coroutine.close releases the stack.
@@ -268,6 +275,7 @@ impl Lua {
                         continue;
                     }
                     Some(Activation::Closing(error, message)) => {
+                        *resumed_error = true;
                         self.pending_error = Some(error.clone());
                         let original = std::mem::take(message);
                         stack.pop();
@@ -291,7 +299,10 @@ impl Lua {
                 return Err("missing coroutine frame".into());
             };
             action = match self.step_frame(frame)? {
-                Step::Call(target, args) => ByteExit::TailCall(target, args),
+                Step::Call(target, args, call_name) => {
+                    name = call_name;
+                    ByteExit::TailCall(target, args)
+                }
                 Step::End(exit) => {
                     let Some(Activation::Lua(frame)) = stack.pop() else {
                         return Err("missing coroutine frame".into());
@@ -311,7 +322,8 @@ impl Lua {
 
     fn run_protected_stack(&mut self, stack: &mut Stack, mut action: ByteExit) -> Result<Stop> {
         'resume: loop {
-            let mut message = match self.run_stack(stack, action) {
+            let mut resumed_error = false;
+            let mut message = match self.run_stack(stack, action, &mut resumed_error) {
                 Ok(stop) => return Ok(stop),
                 Err(msg) => msg,
             };
@@ -325,6 +337,12 @@ impl Lua {
             else {
                 return Err(message);
             };
+            // xpcall inspects the failing frames before unwinding. A
+            // successful __close resumes an already transformed error.
+            if !resumed_error && let Activation::Protected(Some(handler)) = &stack[index] {
+                let error = self.pending_error.take().unwrap_or_else(|| bytes(&message));
+                self.pending_error = Some(self.apply_handler(handler.clone(), error));
+            }
             // Keep the register frames for pending closers, but remove
             // failed activations from the debugger before entering __close.
             if self.threads.yield_depth == Some(self.depth + 1) {
@@ -356,18 +374,8 @@ impl Lua {
             if self.threads.yield_depth == Some(self.depth + 1) {
                 self.debug_state.pop();
             }
-            let handled = if let Some(Activation::Protected(Some(handler))) = stack.pop() {
-                match self.call(handler, vec![error]) {
-                    Ok(values) => at(&values, 0),
-                    Err(_) => {
-                        self.pending_error = None;
-                        bytes("error in error handling")
-                    }
-                }
-            } else {
-                error
-            };
-            action = ByteExit::Return(vec![Value::Bool(false), handled]);
+            stack.pop();
+            action = ByteExit::Return(vec![Value::Bool(false), error]);
         }
     }
 
@@ -814,6 +822,30 @@ fn close_can_suspend_during_return_and_protected_error() -> Result<()> {
         assert(s=="a" and n==42)
         ok,n=co()
         assert(not ok and n==42)
+    "#,
+    )?;
+    Ok(())
+}
+
+#[test]
+fn protected_handler_observes_frames_before_unwind() -> Result<()> {
+    Lua::new().run(
+        br#"
+        local run=coroutine.wrap(function()
+            local t=setmetatable({}, {__newindex=function() error('denied',0) end})
+            local ok,msg=xpcall(function() t.x=3 end,debug.traceback)
+            assert(not ok and msg:find("'newindex'"))
+            local count=0
+            local ok,err=xpcall(function()
+                local x <close> = setmetatable({},{__close=function(_,e)
+                    coroutine.yield(e)
+                end})
+                error('bad',0)
+            end,function(e) count=count+1; return e..'!' end)
+            assert(not ok and count==1 and err=='bad!')
+            return 42
+        end)
+        assert(run()=='bad!' and run()==42)
     "#,
     )?;
     Ok(())

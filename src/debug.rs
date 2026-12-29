@@ -122,6 +122,12 @@ impl DebugState {
         self.names.push(None);
     }
 
+    pub(super) fn set_call_name(&mut self, name: Option<(&str, &'static str)>) {
+        if let Some(slot) = self.names.last_mut() {
+            *slot = name.map(|(n, k)| (n.to_owned(), k));
+        }
+    }
+
     pub(super) fn pop(&mut self) {
         self.stack.pop();
         self.positions.pop();
@@ -440,9 +446,7 @@ impl Lua {
         name: Option<(&str, &'static str)>,
     ) -> Result<Values> {
         self.debug_state.push(f.clone());
-        if let Some(slot) = self.debug_state.names.last_mut() {
-            *slot = name.map(|(n, k)| (n.to_owned(), k));
-        }
+        self.debug_state.set_call_name(name);
         let result = self
             .transfer_hook("call", &mut args)
             .and_then(|()| self.dispatch(f, args))
@@ -477,7 +481,7 @@ impl Lua {
                 .get(index)
                 .and_then(Option::as_ref)
                 .cloned()
-                .unwrap_or_default();
+                .unwrap_or_else(|| b"(no name)".to_vec());
             return Some((Value::bytes(name), f.upvalues.get(index)?.clone()));
         }
         if let Some(slots) = self.callback_slots.get(&id) {
