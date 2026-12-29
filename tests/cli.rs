@@ -23,6 +23,20 @@ fn eval_chunks_share_globals() -> io::Result<()> {
 }
 
 #[test]
+fn eval_requires_a_separate_non_option_or_attached_code() -> io::Result<()> {
+    for token in ["-W", "--", "-", "--comment"] {
+        let output = invoke(&["-e", "print(1)", "-e", token], b"")?;
+        assert!(!output.status.success());
+        assert!(output.stdout.is_empty());
+        assert!(String::from_utf8_lossy(&output.stderr).contains("missing argument for -e"));
+    }
+    let output = invoke(&["-e--comment", "-e", "", "-eprint(2)"], b"")?;
+    assert!(output.status.success());
+    assert_eq!(output.stdout, b"2\n");
+    Ok(())
+}
+
+#[test]
 fn stdin_skips_bom_and_interpreter_line() -> io::Result<()> {
     let output = invoke(&[], b"\xef\xbb\xbf#!/usr/bin/env lunox\nprint('hi')")?;
     assert!(output.status.success());
@@ -56,7 +70,7 @@ fn repl_evaluates_expressions_and_recovers_after_errors() -> io::Result<()> {
         b"function add(a,b)\nreturn a+b\nend\nerror('oops')\nadd(20,22)\n",
     )?;
     assert!(output.status.success());
-    assert!(output.stdout.ends_with(b"42\n"));
+    assert!(output.stdout.ends_with(b"\n> >> >> > > 42\n> \n"));
     assert!(String::from_utf8_lossy(&output.stderr).contains("oops"));
     Ok(())
 }
@@ -456,5 +470,16 @@ fn module_paths_follow_the_native_directory_separator() -> Result<(), String> {
         assert(value==42 and origin==path)
     "#,
     )?;
+    Ok(())
+}
+
+#[test]
+fn debug_console_returns_input_to_repl() -> io::Result<()> {
+    let output = invoke(
+        &["-i", "--allow-files"],
+        b"debug.debug()\ncont\nprint(42)\n",
+    )?;
+    assert!(output.status.success());
+    assert!(output.stdout.ends_with(b"> 42\n> \n"));
     Ok(())
 }

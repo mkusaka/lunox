@@ -1,0 +1,78 @@
+"""Compare direct global and library names and types with Lua 5.5 under four CLI policies."""
+import argparse
+from pathlib import Path
+import subprocess
+import tempfile
+
+ROOT = Path(__file__).resolve().parent.parent
+PROBE = b"""
+assert(_VERSION == "Lua 5.5")
+for _, name in ipairs{"_G","coroutine","debug","io","math","os","package","string","table","utf8"} do
+    for key, value in next, _G[name] do
+        assert(type(key) == "string")
+        print(name .. "." .. key, type(value))
+    end
+end
+"""
+
+# The CLI has no command handler. A virtual filesystem enables the writable
+# operations plus virtual environment access, even without host reads.
+COMMANDS = {"io.popen", "os.execute"}
+WRITES = {"io.tmpfile", "os.getenv", "os.remove", "os.rename", "os.tmpname"}
+READS = {
+    "_G.dofile", "_G.loadfile", "io.close", "io.input", "io.lines", "io.open",
+    "io.read", "io.stdin", "package.searchpath",
+}
+POLICIES = {
+    (): COMMANDS | WRITES | READS,
+    ("--allow-files",): COMMANDS | WRITES,
+    ("--temp-files",): COMMANDS,
+    ("--allow-files", "--temp-files"): COMMANDS,
+}
+
+
+def inventory(executable, flags, cwd):
+    proc = subprocess.run(
+        [executable, "-E", *flags, "-"], input=PROBE, cwd=cwd,
+        capture_output=True, timeout=10, check=False,
+    )
+    if proc.returncode or proc.stderr:
+        raise ValueError(f"probe failed (exit {proc.returncode})")
+    entries = {}
+    for line in proc.stdout.decode("ascii").splitlines():
+        key, kind = line.split("\t")
+        if key in entries:
+            raise ValueError(f"duplicate key {key}")
+        entries[key] = kind
+    if entries.get("_G._VERSION") != "string":
+        raise ValueError("incomplete probe output")
+    return entries
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--lua", type=Path, default=ROOT / "target/reference/lua-5.5.1/src/lua")
+    parser.add_argument("--lunox", type=Path, default=ROOT / "target/release/lunox")
+    args = parser.parse_args()
+    failed = False
+    with tempfile.TemporaryDirectory() as cwd:
+        reference = inventory(args.lua.resolve(), (), cwd)
+        for flags, excluded in POLICIES.items():
+            label = " ".join(flags) or "default"
+            if excluded - reference.keys():
+                raise ValueError(f"unknown exclusions {sorted(excluded - reference.keys())}")
+            expected = {k: v for k, v in reference.items() if k not in excluded}
+            actual = inventory(args.lunox.resolve(), flags, cwd)
+            print(f"{label}: {len(actual)} exports, {len(excluded)} excluded from {len(reference)}")
+            for key in sorted(expected.keys() | actual.keys()):
+                if expected.get(key) != actual.get(key):
+                    print(f"  {key}: expected {expected.get(key, 'absent')}, got {actual.get(key, 'absent')}")
+                    failed = True
+    return int(failed)
+
+
+if __name__ == "__main__":
+    try:
+        raise SystemExit(main())
+    except (OSError, subprocess.TimeoutExpired, ValueError) as error:
+        raise SystemExit(str(error) if isinstance(error, ValueError) else type(error).__name__) from None

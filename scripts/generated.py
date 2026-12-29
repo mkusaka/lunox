@@ -14,14 +14,14 @@ import tempfile
 from compat import CASES, ROOT
 
 
-def invoke(cwd, binary, data, *args):
+def invoke(cwd, binary, data, *args, timeout=5):
     return subprocess.run(
         [binary, *args, "-"],
         input=data,
         cwd=cwd,
         env={**os.environ, "LC_ALL": "C", "TZ": "UTC", "LUA_INIT": "", "LUA_INIT_5_5": ""},
         capture_output=True,
-        timeout=5,
+        timeout=timeout,
         check=False,
     )
 

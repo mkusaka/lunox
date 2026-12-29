@@ -2,7 +2,7 @@ name: CI
 on: [push, pull_request, workflow_dispatch]
 concurrency:
   group: build-${{ github.ref }}
-  cancel-in-progress: false
+  cancel-in-progress: ${{ github.event_name == 'push' }}
 permissions:
   contents: read
 jobs:
@@ -50,6 +50,10 @@ jobs:
         run: python3 scripts/bytecode.py
       - if: ${{ !cancelled() }}
         run: python3 scripts/generated.py
+      - if: ${{ !cancelled() }}
+        run: python3 scripts/api_surface.py
+      - if: ${{ !cancelled() }}
+        run: python3 scripts/opcode_cases.py
       - if: ${{ !cancelled() }}
         run: python3 scripts/properties.py
       - if: ${{ !cancelled() }}

@@ -75,6 +75,10 @@ for a in (-17, -1, 0, 1, 17):
         CASES[f"div-{a}-{b}"] = f"local a,b={a},{b}; print(a//b,a%b,(a//b)*b+a%b)"
 
 
+for script in sorted((ROOT / "tests" / "lua").glob("*.lua")):
+    CASES[f"script-{script.stem}"] = script.read_text(encoding="utf8")
+
+
 def run(binary, source):
     return subprocess.run(
         [binary, "-"],

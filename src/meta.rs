@@ -48,6 +48,17 @@ fn primitive(v: &Value) -> usize {
     }
 }
 
+const STRING_ARITHMETIC: [(&str, &str); 8] = [
+    ("__add", "+"),
+    ("__sub", "-"),
+    ("__mul", "*"),
+    ("__mod", "%"),
+    ("__pow", "^"),
+    ("__div", "/"),
+    ("__idiv", "//"),
+    ("__unm", "-"),
+];
+
 impl Lua {
     pub(super) fn init_string_metatable(&mut self) {
         let mt = self.alloc();
@@ -56,7 +67,54 @@ impl Lua {
             Key::bytes(b"__index".to_vec()),
             self.get(0, bytes("string")),
         );
+        for (event, _) in STRING_ARITHMETIC {
+            self.set(
+                mt,
+                Key::bytes(event.as_bytes().to_vec()),
+                Value::Native(event),
+            );
+        }
         self.set_raw_metatable(&bytes(""), Some(mt));
+    }
+
+    // Numeric coercion belongs to the string library. Replacing the
+    // metatable must replace this behavior, even for a numeric string.
+    pub(super) fn string_arithmetic(&mut self, event: &str, args: &[Value]) -> Result<Value> {
+        use crate::stdlib::{numeric, type_name};
+        let (_, op) = STRING_ARITHMETIC
+            .iter()
+            .find(|(name, _)| *name == event)
+            .ok_or("unknown string operation")?;
+        let a = at(args, 0);
+        let b = at(args, 1);
+        if let Some(x) = numeric(&a) {
+            // lstrlib pushes the first conversion before reading stack
+            // position two, which matters when the function is called directly.
+            let y = args.get(1).unwrap_or(&x);
+            if let Some(y) = numeric(y) {
+                return if event == "__unm" {
+                    unary(op, y)
+                } else {
+                    binary(op, x, y)
+                };
+            }
+        }
+        if !matches!(b, Value::Bytes(_))
+            && let Some(method) = self.metamethod(&b, event)
+        {
+            return Ok(at(&self.call(method, vec![a, b])?, 0));
+        }
+        let action = &event[2..];
+        let mut message = self.error_location(1).unwrap_or_default();
+        message.extend_from_slice(
+            format!(
+                "attempt to {action} a '{}' with a '{}'",
+                type_name(&a),
+                type_name(&b)
+            )
+            .as_bytes(),
+        );
+        Err(String::from_utf8_lossy(&message).into_owned())
     }
 
     pub(super) fn raw_metatable(&self, v: &Value) -> Option<usize> {
@@ -203,6 +261,10 @@ impl Lua {
         }
         match (op, value) {
             ("#", Value::Table(id)) => Ok(Value::Int(self.len(id))),
+            ("-", Value::Bytes(_)) => Err("attempt to perform arithmetic on a string value".into()),
+            ("~", Value::Bytes(_)) => {
+                Err("attempt to perform bitwise operation on a string value".into())
+            }
             (_, v @ (Value::Table(_) | Value::Userdata(_) | Value::UpvalueId(_))) => {
                 unary(op, v.clone()).map_err(|err| self.operand_message(err, &v))
             }
@@ -235,7 +297,9 @@ impl Lua {
             || (op == ".." && stringlike(&a) && stringlike(&b))
             || (matches!(op, "<" | "<=" | ">" | ">=")
                 && matches!((&a, &b), (Value::Bytes(_), Value::Bytes(_))))
-            || (self.raw_metatable(&a).is_none() && self.raw_metatable(&b).is_none())
+            || (!matches!((&a, &b), (Value::Bytes(_), _) | (_, Value::Bytes(_)))
+                && self.raw_metatable(&a).is_none()
+                && self.raw_metatable(&b).is_none())
         {
             return binary(op, a, b).map(Operation::Ready);
         }
@@ -278,6 +342,18 @@ impl Lua {
                 } else {
                     format!("attempt to compare {left} with {right}")
                 });
+            }
+            if op != ".." && matches!((&a, &b), (Value::Bytes(_), _) | (_, Value::Bytes(_))) {
+                let operand = if number(&a) { &b } else { &a };
+                let kind = if matches!(op, "&" | "|" | "~" | "<<" | ">>") {
+                    "bitwise operation"
+                } else {
+                    "arithmetic"
+                };
+                return Err(format!(
+                    "attempt to perform {kind} on a {} value",
+                    self.diagnostic_type(operand)
+                ));
             }
             let operand = if stringlike(&a) { &b } else { &a };
             if matches!(
@@ -369,4 +445,42 @@ mod tests {
         )?;
         Ok(())
     }
+}
+
+#[test]
+fn string_arithmetic_is_installed_and_replaceable() -> Result<()> {
+    let source = br#"
+        local mt=getmetatable("")
+        assert(mt.__add("2","3")==5 and mt.__sub("0x10",3)==13)
+        assert(mt.__mul("6",7)==42 and mt.__mod("13",5)==3)
+        assert(mt.__pow("2","3")==8 and mt.__div("7",2)==3.5)
+        assert(mt.__idiv("-7","2")==-4 and mt.__unm("2")==-2)
+        assert(mt.__unm("2","5")==-5 and mt.__add("3")==6)
+        assert(-"3"==-3 and math.type(-"3")=="integer")
+        assert(" 4 " - "3"==1 and "1.25"*4==5)
+        local ok,msg=pcall(function() return "bad"+1 end)
+        assert(not ok and msg:find("attempt to add a 'string' with a 'number'",1,true))
+        local right=setmetatable({}, {__sub=function(a,b)
+            assert(a=="2" and type(b)=="table")
+            return "right",false
+        end})
+        assert("2" - right=="right")
+        assert(not pcall(function() return "2" & 2 end))
+        assert(not pcall(function() return ~"2" end))
+        local old=mt.__add
+        mt.__add=nil
+        assert(not pcall(function() return 1+"2" end))
+        mt.__add=function(a,b) return a..b end
+        assert("2"+3=="23")
+        mt.__add=old
+        debug.setmetatable("",nil)
+        assert(not pcall(function() return "3"+1 end))
+        assert(not pcall(function() return -"3" end))
+        debug.setmetatable("",mt)
+        assert(1+"2"==3)
+    "#;
+    Lua::new().run(source)?;
+    let p = crate::codegen::compile_chunk(source, b"=string-arithmetic")?;
+    Lua::new().run_bytecode(&crate::chunk::dump(&p, false)?)?;
+    Ok(())
 }

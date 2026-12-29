@@ -1932,6 +1932,7 @@ impl Lua {
             "string.gmatch" => return self.gmatch(args),
             name if name.starts_with("coroutine.") => return self.coroutine(name, args),
             "string.dump" => self.dump_function(first, args.get(1).is_some_and(truth))?,
+            name if name.starts_with("__") => self.string_arithmetic(name, &args)?,
             "math.random" => return self.random.random(&args),
             "math.randomseed" => return self.random.randomseed(&args),
             _ => {

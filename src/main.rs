@@ -46,16 +46,17 @@ fn execute(
 }
 
 fn repl(lua: &mut Lua) -> io::Result<()> {
-    let interactive = io::stdin().is_terminal();
-    let mut input = io::stdin().lock();
+    // Explicit -i also requests prompts when standard input is piped.
+    let input = io::stdin();
     let mut chunk = Vec::new();
     loop {
-        if interactive {
+        {
             let mut stdout = io::stdout().lock();
             stdout.write_all(if chunk.is_empty() { b"> " } else { b">> " })?;
             stdout.flush()?;
         }
-        if input.read_until(b'\n', &mut chunk)? == 0 {
+        if input.lock().read_until(b'\n', &mut chunk)? == 0 {
+            io::stdout().write_all(b"\n")?;
             if !chunk.is_empty() {
                 eprintln!("lunox: incomplete input");
             }
@@ -127,7 +128,10 @@ fn run() -> Result<ExitCode, String> {
             [b'-', b'l', module @ ..] => commands.push(Command::Module(module)),
             b"-e" => {
                 index += 1;
-                let code = args.get(index).ok_or("missing argument for -e")?;
+                let code = args
+                    .get(index)
+                    .filter(|arg| !arg.starts_with(b"-"))
+                    .ok_or("missing argument for -e")?;
                 commands.push(Command::Eval(code));
             }
             [b'-', b'e', code @ ..] => commands.push(Command::Eval(code)),
@@ -146,7 +150,7 @@ fn run() -> Result<ExitCode, String> {
     let mut lua = Lua::new();
     lua.enable_os();
     if files {
-        lua.set_debug_console(io::BufReader::new(io::stdin()), io::stderr());
+        lua.set_debug_console(io::BufReader::with_capacity(1, io::stdin()), io::stderr());
     }
     lua.set_stderr(io::stderr());
     lua.set_warning_handler(|message| {

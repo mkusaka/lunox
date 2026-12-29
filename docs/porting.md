@@ -55,6 +55,8 @@ bash scripts/reference.sh
 python3 scripts/compat.py
 python3 scripts/bytecode.py
 python3 scripts/generated.py
+python3 scripts/api_surface.py
+python3 scripts/opcode_cases.py
 python3 scripts/upstream.py --inventory
 python3 scripts/upstream.py --compile-inventory
 python3 scripts/upstream.py --large
@@ -69,6 +71,24 @@ Lunox chunks in Lua and checks Lua chunks with and without debug data in
 Lunox. It never executes the compiled tests. The large run executes
 `big.lua` and `verybig.lua` at full size. Individual tests start fresh
 VMs under portable settings. The last command runs the basic suite in order.
+
+The API check compares direct entries and their Lua types in globals
+and nine library tables under four CLI policies. The Lua 5.5.1 reference
+has 153 entries including the argument table. The default CLI exposes
+137, host file reads expose 146, and the virtual filesystem exposes 151
+with or without host reads. The CLI intentionally omits shell execution
+and pipes. This check does not cover file metatables, package searchers,
+or the behavior of each function. Stream handles still differ in methods
+and finalizers. Environment initialization remains disabled.
+
+The opcode check compiles a large constant table, arithmetic with
+metamethod fallback and a named variadic function with both compilers.
+It inspects instruction tags and runs all four compiler/VM combinations.
+Compiler output need not be identical. For example, Lunox uses registers
+where Lua can use immediate or constant operands. Inline helper words
+are not independent debug hook events. The differential corpus under
+`tests/lua` also checks weak references across suspension, error objects
+held until close, resurrection, and yielding close handlers.
 
 On Unix, `python3 scripts/bench_compile.py` compares compiler process
 time, child CPU time and stripped bytecode size for five upstream files.
