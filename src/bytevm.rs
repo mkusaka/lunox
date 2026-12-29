@@ -8,6 +8,15 @@ pub(super) struct ByteFn {
     pub(super) upvalues: Vec<Slot>,
 }
 
+impl ByteFn {
+    pub(super) fn loaded(proto: Proto, env: Value) -> Self {
+        let upvalues = (0..proto.upvalues.len()).map(|i| {
+            slot(if i == 0 { env.clone() } else { Value::Nil })
+        }).collect();
+        Self { proto, upvalues }
+    }
+}
+
 fn slot(v: Value) -> Slot {
     Rc::new(RefCell::new(v))
 }
@@ -29,7 +38,7 @@ impl Frame<'_> {
 
     fn extra(&mut self) -> Result<usize> {
         let word = self.fetch()?;
-        if word.name()?.trim_start_matches("OP_") != "EXTRAARG" {
+        if word.name()? != "EXTRAARG" {
             return Err("expected EXTRAARG".into());
         }
         Ok(word.ax())
@@ -126,11 +135,8 @@ impl Lua {
 
     pub fn run_bytecode_with_args(&mut self, data: &[u8], args: &[Vec<u8>]) -> Result<Values> {
         let proto = load(data)?;
-        let upvalues = (0..proto.upvalues.len()).map(|i| {
-            slot(if i == 0 { Value::Table(0) } else { Value::Nil })
-        }).collect();
         let args = args.iter().cloned().map(Value::Bytes).collect();
-        let result = self.run_proto(&ByteFn { proto, upvalues }, args);
+        let result = self.run_proto(&ByteFn::loaded(proto, Value::Table(0)), args);
         self.collect_after_chunk(result.as_deref().unwrap_or_default());
         result
     }
@@ -153,7 +159,7 @@ impl Lua {
         loop {
             self.tick()?;
             let ins = r.fetch()?;
-            let name = ins.name()?.trim_start_matches("OP_");
+            let name = ins.name()?;
             let (a, b, c) = (ins.a(), ins.b(), ins.c());
             match name {
                 "MOVE" => r.write(a, r.read(b)?)?,
@@ -198,7 +204,7 @@ impl Lua {
                 }
                 "NEWTABLE" => {
                     r.extra()?;
-                    r.write(a, Value::Table(self.alloc()))?;
+                    r.write(a, Value::Table(self.guest_table()?))?;
                 }
                 "SETLIST" => {
                     let id = table_id(r.read(a)?)?;
@@ -254,8 +260,33 @@ impl Lua {
                 }
                 "RETURN0" => return Ok(Vec::new()),
                 "RETURN1" => return Ok(vec![r.read(a)?]),
-                "VARARGPREP" => {}
+                "VARARGPREP" => {
+                    const PF_VATAB: u8 = 2;
+                    if p.flags & PF_VATAB != 0 {
+                        let packed = self.table_lib("table.pack", varargs.to_vec())?;
+                        r.write(fixed, at(&packed, 0))?;
+                    }
+                }
+                "GETVARG" => {
+                    let val = match Key::new(r.read(c)?) {
+                        Some(Key::Int(n)) if n >= 1 => usize::try_from(n-1).ok()
+                            .and_then(|index| varargs.get(index)).cloned().unwrap_or(Value::Nil),
+                        Some(Key::Bytes(s)) if s == b"n" => Value::Int(varargs.len() as i64),
+                        _ => Value::Nil,
+                    };
+                    r.write(a, val)?;
+                }
                 "VARARG" if !ins.k() => r.store_results(a, c, varargs)?,
+                "VARARG" => {
+                    let id = table_id(r.read(b)?)?;
+                    let n = match self.get(id, super::bytes("n")) {
+                        Value::Int(n @ 0..=1_000_000) => n as usize,
+                        _ => return Err("invalid vararg table length".into()),
+                    };
+                    let count = if c == 0 { n } else { n.min(c - 1) };
+                    let vals: Values = (1..=count).map(|i| self.get(id, Value::Int(i as i64))).collect();
+                    r.store_results(a, c, &vals)?;
+                }
                 "CLOSURE" => {
                     let proto = p.protos.get(ins.bx()).ok_or("invalid prototype")?.clone();
                     let mut upvalues = Vec::new();
@@ -264,7 +295,7 @@ impl Lua {
                         let value = if item.in_stack { r.reg(index)? } else { up(index)? };
                         upvalues.push(value.clone());
                     }
-                    let id = self.alloc_function(None);
+                    let id = self.guest_function(None)?;
                     self.byte_functions.insert(id, Rc::new(ByteFn { proto, upvalues }));
                     r.write(a, Value::Function(id))?;
                 }
@@ -324,10 +355,24 @@ impl Lua {
                         else if name.ends_with('I') { Value::Int(ins.sc()) }
                         else { r.read(c)? };
                     let helper = r.fetch()?;
-                    if !matches!(helper.name()?.trim_start_matches("OP_"), "MMBIN" | "MMBINI" | "MMBINK") {
+                    if !matches!(helper.name()?, "MMBIN" | "MMBINI" | "MMBINK") {
                         return Err("arithmetic opcode missing metamethod instruction".into());
                     }
-                    let value = if name == "SHLI" {
+                    let value = if matches!(lhs, Value::Table(_)) || matches!(rhs, Value::Table(_)) {
+                        // The compiler can flip operands or replace subtraction
+                        // with addition of the negated immediate. The helper
+                        // carries the original operation and operand order.
+                        let original = ["+", "-", "*", "%", "^", "/", "//", "&", "|", "~", "<<", ">>"];
+                        let event = helper.c().checked_sub(6).and_then(|i| original.get(i))
+                            .ok_or("invalid binary metamethod")?;
+                        let x = r.read(helper.a())?;
+                        let y = match helper.name()? {
+                            "MMBINI" => Value::Int(helper.sb()),
+                            "MMBINK" => r.constant(helper.b())?,
+                            _ => r.read(helper.b())?,
+                        };
+                        if helper.k() { self.binary_op(event, y, x)? } else { self.binary_op(event, x, y)? }
+                    } else if name == "SHLI" {
                         self.binary_op(op, rhs, lhs)?
                     } else {
                         self.binary_op(op, lhs, rhs)?
@@ -396,6 +441,25 @@ mod tests {
         let mut vm = Lua::new();
         vm.run_bytecode(&dump(&p, true)?)?;
         assert_eq!(vm.run(b"return saved()")?, [Value::Bool(true)]);
+        Ok(())
+    }
+
+    #[test]
+    fn named_varargs_read_the_mutated_table() -> Result<()> {
+        let p = Proto {
+            flags: 2,
+            max_stack: 3,
+            code: vec![
+                abc("VARARGPREP", 0, 0, 0)?,
+                abc("LOADTRUE", 1, 0, 0)?,
+                abc("SETI", 0, 1, 1)?,
+                Instruction::abc("VARARG", 1, 0, 0, true)?.0,
+                abc("RETURN", 1, 0, 0)?,
+            ],
+            ..Proto::default()
+        };
+        let vals = Lua::default().run_bytecode_with_args(&dump(&p, true)?, &[vec![1], vec![2]])?;
+        assert_eq!(vals, [Value::Bool(true), Value::Bytes(vec![2])]);
         Ok(())
     }
 

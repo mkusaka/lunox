@@ -6,6 +6,7 @@ pub type Block = Vec<Stmt>;
 #[derive(Debug, Clone, PartialEq)]
 pub enum Stmt {
     Local(Vec<String>, Vec<Expr>),
+    Global(Vec<String>, Vec<Expr>),
     LocalFunction(String, Expr),
     Assign(Vec<Expr>, Vec<Expr>),
     Call(Expr),
@@ -48,7 +49,7 @@ pub fn compile(source: &[u8]) -> Result<Block, String> {
         nesting: 0,
         loops: 0,
         vararg: true,
-        bindings: Vec::new(),
+        bindings: vec![Binding::Local("_ENV".into(), false)],
     };
     let block = parser.block()?;
     if parser.peek() != &Token::Eof {
@@ -57,13 +58,20 @@ pub fn compile(source: &[u8]) -> Result<Block, String> {
     Ok(block)
 }
 
+// The boolean in each variant records the read-only attribute.
+enum Binding {
+    Local(String, bool),
+    Global(String, bool),
+    Wildcard(bool),
+}
+
 struct Parser {
     tokens: std::collections::VecDeque<Token>,
     position: usize,
     nesting: usize,
     loops: usize,
     vararg: bool,
-    bindings: Vec<(String, bool)>,
+    bindings: Vec<Binding>,
 }
 
 fn binding_power(op: &str) -> Option<(u8, u8)> {
@@ -142,8 +150,14 @@ impl Parser {
     }
 
     fn block(&mut self) -> Parsed<Block> {
-        self.enter()?;
         let saved = self.bindings.len();
+        let body = self.statements()?;
+        self.bindings.truncate(saved);
+        Ok(body)
+    }
+
+    fn statements(&mut self) -> Parsed<Block> {
+        self.enter()?;
         let mut body = Vec::new();
         while !self.at_end() {
             if self.eat(";") {
@@ -161,7 +175,6 @@ impl Parser {
             }
             body.push(self.statement()?);
         }
-        self.bindings.truncate(saved);
         self.nesting -= 1;
         Ok(body)
     }
@@ -186,19 +199,87 @@ impl Parser {
         }
     }
 
-    fn writable(&self, target: &Expr) -> Parsed<()> {
-        if let Expr::Var(name) = target
-            && let Some((_, true)) = self.bindings.iter().rev().find(|(n, _)| n == name)
-        {
+    fn resolve(&self, name: &str) -> Parsed<(bool, bool)> {
+        let mut wildcard = None;
+        let mut strict = false;
+        for binding in self.bindings.iter().rev() {
+            match binding {
+                Binding::Local(n, ro) if n == name => return Ok((false, *ro)),
+                Binding::Global(n, ro) if n == name => return Ok((true, *ro)),
+                Binding::Global(..) => strict = true,
+                Binding::Wildcard(ro) if wildcard.is_none() => wildcard = Some(*ro),
+                _ => {}
+            }
+        }
+        if strict && wildcard.is_none() {
+            return Err(self.error(&format!("variable '{name}' not declared")));
+        }
+        Ok((true, wildcard.unwrap_or(false)))
+    }
+
+    fn variable(&mut self, assignment: bool, function: bool) -> Parsed<Expr> {
+        let name = self.name()?;
+        let (global, readonly) = self.resolve(&name)?;
+        let direct = if function {
+            self.peek() == &Token::Sym("(")
+        } else {
+            matches!(self.peek(), Token::Sym("=" | ","))
+        };
+        if assignment && direct && readonly {
             return Err(self.error(&format!("attempt to assign to const variable '{name}'")));
         }
-        Ok(())
+        // An explicit global can shadow an active local of the same name.
+        if global && self.bindings.iter().any(|b| matches!(b, Binding::Local(n, _) if n == &name)) {
+            return Ok(Expr::Index(
+                Box::new(Expr::Var("_ENV".into())),
+                Box::new(Expr::Bytes(name.into_bytes())),
+            ));
+        }
+        Ok(Expr::Var(name))
+    }
+
+    fn global(&mut self) -> Parsed<Stmt> {
+        if self.eat("function") {
+            let name = self.name()?;
+            if name == "_ENV" {
+                return Err(self.error("_ENV cannot be global"));
+            }
+            self.bindings.push(Binding::Global(name.clone(), false));
+            return Ok(Stmt::Global(vec![name], vec![self.function(false)?]));
+        }
+        let default = self.attribute(false)?;
+        if self.eat("*") {
+            self.bindings.push(Binding::Wildcard(default));
+            return Ok(Stmt::Do(Vec::new()));
+        }
+        let mut names = Vec::new();
+        let mut bindings = Vec::new();
+        loop {
+            let name = self.name()?;
+            if name == "_ENV" {
+                return Err(self.error("_ENV cannot be global"));
+            }
+            let constant = self.attribute(default)?;
+            bindings.push(Binding::Global(name.clone(), constant));
+            names.push(name);
+            if !self.eat(",") {
+                break;
+            }
+        }
+        // A declaration's initializer is in the outer lexical scope.
+        let stmt = if self.eat("=") {
+            Stmt::Global(names, self.exprs()?)
+        } else {
+            Stmt::Do(Vec::new())
+        };
+        self.bindings.extend(bindings);
+        Ok(stmt)
     }
 
     fn for_body(&mut self, names: &[String]) -> Parsed<Block> {
         let saved = self.bindings.len();
         for (i, name) in names.iter().enumerate() {
-            self.bindings.push((name.clone(), i == 0));
+            self.bindings.push(Binding::Local(name.clone(), i == 0));
         }
         let body = self.loop_body("end")?;
         self.bindings.truncate(saved);
@@ -241,8 +322,14 @@ impl Parser {
             return Ok(Stmt::While(cond, self.loop_body("end")?));
         }
         if self.eat("repeat") {
-            let body = self.loop_body("until")?;
-            return Ok(Stmt::Repeat(body, self.expr(0)?));
+            let saved = self.bindings.len();
+            self.loops += 1;
+            let body = self.statements()?;
+            self.loops -= 1;
+            self.expect("until")?;
+            let condition = self.expr(0)?;
+            self.bindings.truncate(saved);
+            return Ok(Stmt::Repeat(body, condition));
         }
         if self.eat("for") {
             let first = self.name()?;
@@ -266,10 +353,13 @@ impl Parser {
             let body = self.for_body(&names)?;
             return Ok(Stmt::ForIn(names, values, body));
         }
+        if self.eat("global") {
+            return self.global();
+        }
         if self.eat("local") {
             if self.eat("function") {
                 let name = self.name()?;
-                self.bindings.push((name.clone(), false));
+                self.bindings.push(Binding::Local(name.clone(), false));
                 return Ok(Stmt::LocalFunction(name, self.function(false)?));
             }
             let default = self.attribute(false)?;
@@ -278,7 +368,7 @@ impl Parser {
             loop {
                 let name = self.name()?;
                 let constant = self.attribute(default)?;
-                bindings.push((name.clone(), constant));
+                bindings.push(Binding::Local(name.clone(), constant));
                 names.push(name);
                 if !self.eat(",") {
                     break;
@@ -293,7 +383,7 @@ impl Parser {
             return Ok(Stmt::Local(names, values));
         }
         if self.eat("function") {
-            let mut target = Expr::Var(self.name()?);
+            let mut target = self.variable(true, true)?;
             let saved = self.nesting;
             while self.eat(".") {
                 self.enter()?;
@@ -304,10 +394,9 @@ impl Parser {
             if method {
                 target = self.field(target)?;
             }
-            self.writable(&target)?;
             return Ok(Stmt::Assign(vec![target], vec![self.function(method)?]));
         }
-        let mut next = self.prefix()?;
+        let mut next = self.prefix(true)?;
         if matches!(next, Expr::Call(..) | Expr::Method(..)) {
             return Ok(Stmt::Call(next));
         }
@@ -316,12 +405,11 @@ impl Parser {
             if !matches!(next, Expr::Var(_) | Expr::Index(..)) {
                 return Err(self.error("invalid assignment target"));
             }
-            self.writable(&next)?;
             targets.push(next);
             if !self.eat(",") {
                 break;
             }
-            next = self.prefix()?;
+            next = self.prefix(true)?;
         }
         self.expect("=")?;
         Ok(Stmt::Assign(targets, self.exprs()?))
@@ -356,7 +444,7 @@ impl Parser {
             self.expect(")")?;
         }
         let saved = self.bindings.len();
-        self.bindings.extend(params.iter().cloned().map(|p| (p, false)));
+        self.bindings.extend(params.iter().cloned().map(|p| Binding::Local(p, false)));
         let old = (self.loops, self.vararg);
         self.loops = 0;
         self.vararg = vararg;
@@ -379,7 +467,7 @@ impl Parser {
         let saved = self.nesting;
         self.enter()?;
         let mut lhs = match self.peek() {
-            Token::Name(_) | Token::Sym("(") => self.prefix()?,
+            Token::Name(_) | Token::Sym("(") => self.prefix(false)?,
             _ => match self.take() {
                 Token::Int(i) => Expr::Int(i),
                 Token::Float(f) => Expr::Float(f),
@@ -416,14 +504,14 @@ impl Parser {
         Ok(Expr::Index(Box::new(base), Box::new(key)))
     }
 
-    fn prefix(&mut self) -> Parsed<Expr> {
+    fn prefix(&mut self, assignment: bool) -> Parsed<Expr> {
         let saved = self.nesting;
         let mut base = if self.eat("(") {
             let inner = self.expr(0)?;
             self.expect(")")?;
             Expr::Paren(Box::new(inner))
         } else {
-            Expr::Var(self.name()?)
+            self.variable(assignment, false)?
         };
         loop {
             if self.eat(".") {
@@ -558,6 +646,29 @@ mod tests {
             t:test { 1, 2 }
         "#;
         assert!(compile(source).is_ok());
+    }
+
+    #[test]
+    fn global_scope_and_readonly_declarations() {
+        for source in [
+            "global a; a = b",
+            "global a <const> = 1; a = 2",
+            "global <const> *; function f() end",
+            "global f; function f() return missing end",
+            "global print; do global a; a=2 end; print(a)",
+        ] {
+            assert!(compile(source.as_bytes()).is_err(), "{source}");
+        }
+        for source in [
+            "global print; global x = 2; print(x)",
+            "global function f(n) if n>0 then return f(n-1) end end",
+            "global <const> *; global x; x = y",
+            "local x=1; do global x=2; x=x+1 end; return x",
+            "global print; repeat local a=2 until a==2",
+            "global a <const> = {}; a.b=2",
+        ] {
+            assert!(compile(source.as_bytes()).is_ok(), "{source}");
+        }
     }
 
     #[test]

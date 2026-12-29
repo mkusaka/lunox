@@ -99,10 +99,10 @@ impl Lua {
                     return Err("table capacity out of range".into());
                 }
             }
-            return Ok(vec![Value::Table(self.alloc())]);
+            return Ok(vec![Value::Table(self.guest_table()?)]);
         }
         if name == "table.pack" {
-            let id = self.alloc();
+            let id = self.guest_table()?;
             self.set(id, Key::Bytes(b"n".to_vec()), Value::Int(args.len() as i64));
             for (index, value) in args.into_iter().enumerate() {
                 self.set(id, Key::Int(index as i64 + 1), value);

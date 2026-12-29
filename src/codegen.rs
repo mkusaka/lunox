@@ -32,6 +32,7 @@ struct Generator {
     top: usize,
     locals: Vec<(String, usize)>,
     exits: Vec<usize>,
+    captured: Vec<String>,
 }
 
 impl Generator {
@@ -59,6 +60,50 @@ impl Generator {
         self.locals.iter().rev().find(|(s, _)| s == name).map(|v| v.1)
     }
 
+    fn upvalue(&self, name: &str) -> Option<usize> {
+        self.captured.iter().rposition(|n| n == name)
+    }
+
+    fn return_values(&mut self, base: usize, count: usize) -> Result<()> {
+        let adjust = if self.proto.flags == 0 { 0 } else { usize::from(self.proto.num_params) + 1 };
+        self.emit_k("RETURN", base, count, adjust, true)
+    }
+
+    fn closure(&mut self, params: &[String], variadic: bool, body: &Block, dest: usize) -> Result<()> {
+        let mut child = Generator {
+            proto: Proto {
+                num_params: byte(params.len())?,
+                flags: u8::from(variadic),
+                max_stack: byte(params.len().max(2))?,
+                ..Proto::default()
+            },
+            top: params.len(),
+            locals: params.iter().cloned().enumerate().map(|(i, n)| (n, i)).collect(),
+            exits: Vec::new(),
+            captured: Vec::new(),
+        };
+        // Keep _ENV first, followed by lexically visible parent bindings.
+        // Shadowing chooses the innermost entry during lookup.
+        for (i, name) in self.captured.iter().enumerate() {
+            child.captured.push(name.clone());
+            child.proto.upvalues.push(Upvalue { in_stack: false, index: byte(i)?, kind: 0 });
+        }
+        for (name, reg) in &self.locals {
+            child.captured.push(name.clone());
+            child.proto.upvalues.push(Upvalue { in_stack: true, index: byte(*reg)?, kind: 0 });
+        }
+        byte(child.captured.len())?;
+        if variadic {
+            child.emit("VARARGPREP", 0, 0, 0)?;
+        }
+        child.scope(body)?;
+        child.return_values(0, 1)?;
+        let index = self.proto.protos.len();
+        self.proto.protos.push(child.proto);
+        self.proto.code.push(bx("CLOSURE", dest, index)?);
+        Ok(())
+    }
+
     fn condition(&mut self, expr: &Expr) -> Result<usize> {
         self.expr(expr, self.top)?;
         self.emit("TEST", self.top, 0, 0)?;
@@ -69,6 +114,9 @@ impl Generator {
         let start = (self.locals.len(), self.top);
         for stmt in body {
             self.statement(stmt)?;
+        }
+        if self.top > start.1 && !self.proto.protos.is_empty() {
+            self.emit("CLOSE", start.1, 0, 0)?;
         }
         self.locals.truncate(start.0);
         self.top = start.1;
@@ -86,6 +134,17 @@ impl Generator {
     fn statement(&mut self, stmt: &Stmt) -> Result<()> {
         let base = self.top;
         match stmt {
+            Stmt::Global(names, exprs) => {
+                self.adjust(exprs, base, names.len())?;
+                let temp = base + names.len();
+                self.register(temp)?;
+                for (i, name) in names.iter().enumerate().rev() {
+                    let key = self.global_key(name)?;
+                    self.emit("GETTABUP", temp, 0, key)?;
+                    self.proto.code.push(bx("ERRNNIL", temp, key + 1)?);
+                    self.emit("SETTABUP", 0, key, base + i)?;
+                }
+            }
             Stmt::Local(names, exprs) => {
                 self.adjust(exprs, base, names.len())?;
                 for name in names {
@@ -110,8 +169,8 @@ impl Generator {
                     };
                     if let Some(r) = self.local(name) {
                         self.emit("MOVE", r, base + i, 0)?;
-                    } else if name == "_ENV" {
-                        self.emit("SETUPVAL", base + i, 0, 0)?;
+                    } else if let Some(index) = self.upvalue(name) {
+                        self.emit("SETUPVAL", base + i, index, 0)?;
                     } else {
                         let key = self.global_key(name)?;
                         self.emit("SETTABUP", 0, key, base + i)?;
@@ -121,7 +180,7 @@ impl Generator {
             Stmt::Return(exprs) => {
                 self.register(base)?;
                 let b = self.list(exprs, base)?;
-                self.emit("RETURN", base, b, 1)?;
+                self.return_values(base, b)?;
             }
             Stmt::Call(expr) => self.call(expr, base, 1)?,
             Stmt::Do(body) => self.scope(body)?,
@@ -150,6 +209,9 @@ impl Generator {
                 self.proto.code.push(jump(self.proto.code.len(), start)?);
                 self.patch(skip)?;
                 self.finish_loop(outer)?;
+                if usize::from(self.proto.max_stack) > base && !self.proto.protos.is_empty() {
+                    self.emit("CLOSE", base, 0, 0)?;
+                }
             }
             Stmt::Repeat(body, condition) => {
                 let outer = self.exits.len();
@@ -158,11 +220,18 @@ impl Generator {
                 for stmt in body {
                     self.statement(stmt)?;
                 }
-                let again = self.condition(condition)?;
-                self.proto.code[again] = jump(again, start)?;
+                self.expr(condition, self.top)?;
+                if !self.proto.protos.is_empty() {
+                    self.emit("CLOSE", base, 0, 0)?;
+                }
+                self.emit("TEST", self.top, 0, 0)?;
+                self.proto.code.push(jump(self.proto.code.len(), start)?);
                 self.locals.truncate(locals);
                 self.top = base;
                 self.finish_loop(outer)?;
+                if usize::from(self.proto.max_stack) > base && !self.proto.protos.is_empty() {
+                    self.emit("CLOSE", base, 0, 0)?;
+                }
             }
             Stmt::For(name, first, last, step, body) => {
                 let outer = self.exits.len();
@@ -173,15 +242,47 @@ impl Generator {
                 self.locals.push((name.clone(), base + 2));
                 let pc = self.reserve_jump()?;
                 self.scope(body)?;
+                if !self.proto.protos.is_empty() {
+                    self.emit("CLOSE", base + 2, 0, 0)?;
+                }
                 let count = self.proto.code.len() - pc;
                 self.proto.code[pc] = bx("FORPREP", base, count - 1)?;
                 self.proto.code.push(bx("FORLOOP", base, count)?);
                 self.top = base;
                 self.locals.pop();
                 self.finish_loop(outer)?;
+                if usize::from(self.proto.max_stack) > base && !self.proto.protos.is_empty() {
+                    self.emit("CLOSE", base, 0, 0)?;
+                }
             }
-            Stmt::ForIn(..) => return Err("generic for requires iterator bytecode".into()),
-            Stmt::LocalFunction(..) => return Err("nested function not supported yet".into()),
+            Stmt::ForIn(names, values, body) => {
+                let outer = self.exits.len();
+                let nlocals = self.locals.len();
+                self.adjust(values, base, 4)?;
+                self.register(base + 2 + names.len().max(3))?;
+                self.top = base + 3 + names.len();
+                for (i, name) in names.iter().enumerate() {
+                    self.locals.push((name.clone(), base + 3 + i));
+                }
+                let prep = self.reserve_jump()?;
+                self.scope(body)?;
+                if !self.proto.protos.is_empty() {
+                    self.emit("CLOSE", base + 3, 0, 0)?;
+                }
+                let size = self.proto.code.len() - prep - 1;
+                self.proto.code[prep] = bx("TFORPREP", base, size)?;
+                self.emit("TFORCALL", base, 0, names.len())?;
+                self.proto.code.push(bx("TFORLOOP", base, size + 2)?);
+                self.finish_loop(outer)?;
+                self.emit("CLOSE", base, 0, 0)?;
+                self.locals.truncate(nlocals);
+                self.top = base;
+            }
+            Stmt::LocalFunction(name, expr) => {
+                self.locals.push((name.clone(), base));
+                self.top += 1;
+                self.expr(expr, base)?;
+            }
         }
         Ok(())
     }
@@ -286,8 +387,8 @@ impl Generator {
             Expr::Var(name) => {
                 if let Some(reg) = self.local(name) {
                     self.emit("MOVE", dest, reg, 0)
-                } else if name == "_ENV" {
-                    self.emit("GETUPVAL", dest, 0, 0)
+                } else if let Some(index) = self.upvalue(name) {
+                    self.emit("GETUPVAL", dest, index, 0)
                 } else {
                     let key = self.global_key(name)?;
                     self.emit("GETTABUP", dest, 0, key)
@@ -346,7 +447,7 @@ impl Generator {
                 self.binary(op, dest)
             }
             Expr::Call(..) | Expr::Method(..) => self.call(expr, dest, 2),
-            Expr::Function(..) => Err("nested function not supported yet".into()),
+            Expr::Function(params, vararg, body) => self.closure(params, *vararg, body, dest),
         }
     }
 
@@ -400,13 +501,14 @@ pub fn generate(block: &Block) -> Result<Proto> {
         top: 0,
         locals: Vec::new(),
         exits: Vec::new(),
+        captured: vec!["_ENV".to_owned()],
     };
     generator.emit("VARARGPREP", 0, 0, 0)?;
     generator.scope(block)?;
     if !generator.exits.is_empty() {
         return Err("break outside loop".into());
     }
-    generator.emit("RETURN", 0, 1, 1)?;
+    generator.return_values(0, 1)?;
     Ok(generator.proto)
 }
 
@@ -414,6 +516,25 @@ pub fn generate(block: &Block) -> Result<Proto> {
 mod tests {
     use super::*;
     use crate::compiler::compile;
+
+    #[test]
+    fn bytecode_matches_text_execution() -> Result<()> {
+        for source in [
+            "global x=4; global function add(y) return x+y end; return add(38)",
+            "local x=1; do global x=2; x=x+1 end; return x,_ENV.x",
+            "local f={} for i=1,3 do f[i]=function() return i end end return f[1](),f[3]()",
+            "local s=0; for i,v in ipairs({5,7}) do s=s+i*v end; return s",
+            "local n=0; repeat n=n+1 until n>5; return n",
+            "local function inc(x) return function() x=x+1 return x end end local f=inc(3) return f(),f()",
+        ] {
+            let proto = generate(&compile(source.as_bytes())?)?;
+            let chunk = crate::chunk::dump(&proto, true)?;
+            let actual = crate::Lua::new().run_bytecode(&chunk)?;
+            let expected = crate::Lua::new().run(source.as_bytes())?;
+            assert_eq!(actual, expected, "{source}");
+        }
+        Ok(())
+    }
 
     #[test]
     fn numeric_loop_offsets_follow_the_body() -> Result<()> {

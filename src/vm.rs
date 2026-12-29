@@ -129,6 +129,12 @@ pub struct Lua {
     output: Vec<u8>,
     depth: usize,
     budget: Option<u64>,
+    output_limit: Option<usize>,
+    table_budget: Option<usize>,
+    function_budget: Option<usize>,
+    gc_paused: bool,
+    gc_requested: bool,
+    pending_error: Option<Value>,
 }
 
 impl Default for Lua {
@@ -151,6 +157,12 @@ impl Lua {
             output: Vec::new(),
             depth: 0,
             budget: None,
+            output_limit: None,
+            table_budget: None,
+            function_budget: None,
+            gc_paused: false,
+            gc_requested: false,
+            pending_error: None,
         };
         lua.init();
         lua
@@ -160,7 +172,7 @@ impl Lua {
         self.tables[0].insert(Key::Bytes(b"_G".to_vec()), Value::Table(0));
         self.tables[0].insert(Key::Bytes(b"_VERSION".to_vec()), bytes("Lua 5.5"));
         for &name in [
-            "print", "tostring", "assert", "error", "pcall", "select", "next", "pairs",
+            "print", "tostring", "assert", "error", "pcall", "xpcall", "load", "collectgarbage", "select", "next", "pairs",
             "ipairs", "getmetatable", "setmetatable", "rawequal", "rawlen", "rawget", "rawset", "table.insert", "table.remove", "table.concat",
             "table.unpack", "table.pack", "table.move", "table.sort", "table.create",
         ].iter().chain(crate::stdlib::BUILTINS) {
@@ -240,6 +252,44 @@ impl Lua {
 
     pub fn take_output(&mut self) -> Vec<u8> {
         std::mem::take(&mut self.output)
+    }
+
+    /// Bound buffered output in bytes, including tabs and newlines. A lower
+    /// limit preserves already buffered bytes. Drain those with take_output().
+    pub fn set_output_limit(&mut self, bytes: Option<usize>) {
+        self.output_limit = bytes;
+    }
+
+    fn append_output(&mut self, data: &[u8]) -> Result<()> {
+        if self.output_limit.is_some_and(|max| data.len() > max.saturating_sub(self.output.len())) {
+            return Err("output limit exceeded".into());
+        }
+        self.output.try_reserve(data.len()).map_err(|_| "output allocation failed")?;
+        self.output.extend_from_slice(data);
+        Ok(())
+    }
+
+    /// Reset the remaining counts of tables and closures Lua may allocate.
+    /// Counts span chunks and include reused slots. Host setup (libraries,
+    /// set_args, set_function) is excluded. These counts do not bound bytes
+    /// stored in individual objects or the memory used by the host.
+    pub fn set_allocation_budget(&mut self, tables: Option<usize>, functions: Option<usize>) {
+        self.table_budget = tables;
+        self.function_budget = functions;
+    }
+
+    fn guest_table(&mut self) -> Result<usize> {
+        if let Some(count) = &mut self.table_budget {
+            *count = count.checked_sub(1).ok_or("table allocation budget exceeded")?;
+        }
+        Ok(self.alloc())
+    }
+
+    fn guest_function(&mut self, closure: Option<Rc<Closure>>) -> Result<usize> {
+        if let Some(count) = &mut self.function_budget {
+            *count = count.checked_sub(1).ok_or("function allocation budget exceeded")?;
+        }
+        Ok(self.alloc_function(closure))
     }
 
     /// Limit remaining evaluation steps. Setting a new budget resets the counter.
@@ -370,7 +420,7 @@ impl Lua {
                 }
             }
             Expr::Table(fields) => {
-                let id = self.alloc();
+                let id = self.guest_table()?;
                 let mut seq = 1;
                 for (i, (key, e)) in fields.iter().enumerate() {
                     if let Some(k) = key {
@@ -399,7 +449,7 @@ impl Lua {
                     body: body.clone(),
                     locals: env.locals.clone(),
                 }));
-                Value::Function(self.alloc_function(closure))
+                Value::Function(self.guest_function(closure)?)
             }
             Expr::Call(f, args) => {
                 let f = self.one(env, f)?;
@@ -465,6 +515,17 @@ impl Lua {
                 Stmt::Break => return Ok(Flow::Break),
                 Stmt::Return(exprs) => return Ok(Flow::Return(self.list(env, exprs)?)),
                 Stmt::Call(expr) => { self.eval(env, expr)?; }
+                Stmt::Global(names, exprs) => {
+                    let values = self.list(env, exprs)?;
+                    for (i, name) in names.iter().enumerate().rev() {
+                        let globals = env.locals["_ENV"].borrow().clone();
+                        let key = bytes(name);
+                        if self.lookup(globals.clone(), key)? != Value::Nil {
+                            return Err(format!("global '{name}' already defined"));
+                        }
+                        self.assign(table_id(globals)?, Key::Bytes(name.as_bytes().to_vec()), at(&values, i))?;
+                    }
+                }
                 Stmt::Local(names, exprs) => {
                     let values = self.list(env, exprs)?;
                     for (i, name) in names.iter().enumerate() {
@@ -570,16 +631,67 @@ impl Lua {
         Ok(Flow::Continue)
     }
 
+    fn raise(&mut self, value: Value) -> Result<Values> {
+        let message = String::from_utf8_lossy(&render(&value)).into_owned();
+        self.pending_error = Some(value);
+        Err(message)
+    }
+
+    fn load_value(&mut self, args: &[Value]) -> Result<Values> {
+        let Some(Value::Bytes(data)) = args.first() else {
+            return Err("load expects a string; reader functions are unsupported".into());
+        };
+        let mode: &[u8] = match args.get(2) {
+            None | Some(Value::Nil) => b"bt",
+            Some(Value::Bytes(m)) if !m.contains(&b'B') => m,
+            _ => return Err("invalid load mode".into()),
+        };
+        let env = args.get(3).cloned().unwrap_or(Value::Table(0));
+        let binary_chunk = data.first() == Some(&0x1b);
+        if !mode.contains(&if binary_chunk { b'b' } else { b't' }) {
+            return Ok(vec![Value::Nil, bytes("chunk type not allowed by load mode")]);
+        }
+        let id = if binary_chunk {
+            let proto = match crate::chunk::load(data) {
+                Ok(p) => p,
+                Err(msg) => return Ok(vec![Value::Nil, bytes(&msg)]),
+            };
+            let id = self.guest_function(None)?;
+            self.byte_functions.insert(id, Rc::new(bytevm::ByteFn::loaded(proto, env)));
+            id
+        } else {
+            let body = match compile(data) {
+                Ok(body) => body,
+                Err(msg) => {
+                    let message = match args.get(1) {
+                        Some(Value::Bytes(label)) => format!("{}: {msg}", String::from_utf8_lossy(label)),
+                        _ => msg,
+                    };
+                    return Ok(vec![Value::Nil, bytes(&message)]);
+                }
+            };
+            let mut scope = Env::default();
+            scope.bind("_ENV", env);
+            self.guest_function(Some(Rc::new(Closure {
+                params: Vec::new(),
+                variadic: true,
+                body,
+                locals: scope.locals,
+            })))?
+        };
+        Ok(vec![Value::Function(id)])
+    }
+
     fn native(&mut self, name: &str, mut args: Values) -> Result<Values> {
         let first = at(&args, 0);
         let v = match name {
             "print" => {
                 for (i, a) in args.iter().enumerate() {
-                    if i > 0 { self.output.push(b'\t'); }
+                    if i > 0 { self.append_output(b"\t")?; }
                     let text = self.stringify(a)?;
-                    self.output.extend(text);
+                    self.append_output(&text)?;
                 }
-                self.output.push(b'\n');
+                self.append_output(b"\n")?;
                 return Ok(vec![]);
             }
             "tostring" => Value::Bytes(self.stringify(&first)?),
@@ -602,14 +714,39 @@ impl Lua {
                 }
                 first
             }
-            "error" => return Err(String::from_utf8_lossy(&render(&first)).into_owned()),
+            "error" => return self.raise(first),
+            "load" => return self.load_value(&args),
+            "collectgarbage" => self.control_gc(first)?,
             "assert" => {
                 if truth(&first) { return Ok(args); }
-                return Err(args.get(1).map_or_else(|| "assertion failed!".to_owned(), |v| String::from_utf8_lossy(&render(v)).into_owned()));
+                return self.raise(args.get(1).cloned().unwrap_or_else(|| bytes("assertion failed!")));
             }
-            "pcall" => {
-                let mut out = match self.call(first, args.into_iter().skip(1).collect()) {
-                    Err(msg) => return Ok(vec![Value::Bool(false), bytes(&msg)]),
+            "pcall" | "xpcall" => {
+                let mut arguments = args.into_iter().skip(1);
+                let handler = if name == "xpcall" {
+                    match arguments.next() {
+                        Some(f @ (Value::Function(_) | Value::Native(_))) => Some(f),
+                        _ => return Err("xpcall expects a message handler".into()),
+                    }
+                } else {
+                    None
+                };
+                let mut out = match self.call(first, arguments.collect()) {
+                    Err(msg) => {
+                        let error = self.pending_error.take().unwrap_or_else(|| bytes(&msg));
+                        let handled = if let Some(f) = handler {
+                            match self.call(f, vec![error]) {
+                                Ok(values) => at(&values, 0),
+                                Err(_) => {
+                                    self.pending_error = None;
+                                    bytes("error in error handling")
+                                }
+                            }
+                        } else {
+                            error
+                        };
+                        return Ok(vec![Value::Bool(false), handled]);
+                    }
                     Ok(values) => values,
                 };
                 out.insert(0, Value::Bool(true));

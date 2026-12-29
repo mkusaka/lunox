@@ -1,4 +1,9 @@
 //! Stateless Lua library functions. All byte indices exposed to Lua are one-based.
+#[path = "format.rs"]
+pub(crate) mod format;
+#[path = "pack.rs"]
+mod pack;
+
 use crate::lexer::{Token, lex};
 use crate::vm::Value::{self, *};
 use std::cmp::Ordering;
@@ -8,7 +13,8 @@ pub const BUILTINS: &[&str] = &[
     "math.cos", "math.deg", "math.exp", "math.floor", "math.fmod", "math.frexp", "math.ldexp",
     "math.log", "math.max", "math.min", "math.modf", "math.rad", "math.sin", "math.sqrt",
     "math.tan", "math.tointeger", "math.type", "math.ult", "string.byte", "string.char",
-    "string.find", "string.match", "string.gsub", "string.len", "string.lower", "string.rep", "string.reverse", "string.sub", "string.upper",
+    "string.pack", "string.unpack", "string.packsize",
+    "string.format", "string.find", "string.match", "string.gsub", "string.len", "string.lower", "string.rep", "string.reverse", "string.sub", "string.upper",
     "utf8.char", "utf8.codepoint", "utf8.len", "utf8.offset",
 ];
 
@@ -328,6 +334,10 @@ fn string(name: &str, args: &[Value]) -> Result<Vec<Value>, String> {
             let plain = !matches!(args.get(3), None | Some(Nil | Bool(false)));
             return crate::pattern::search(s, pattern, start as usize, name == "string.find", plain);
         }
+        "string.pack" => pack::pack(s, &args[1..])?,
+        "string.unpack" => return pack::unpack(s, &args[1..]),
+        "string.packsize" => pack::packsize(s)?,
+        "string.format" => Bytes(format::apply(s, &args[1..])?),
         "string.len" => Int(len),
         "string.lower" => Bytes(s.to_ascii_lowercase()),
         "string.upper" => Bytes(s.to_ascii_uppercase()),

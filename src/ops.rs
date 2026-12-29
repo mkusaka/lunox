@@ -6,12 +6,28 @@ pub fn truth(v: &Value) -> bool {
     !matches!(v, Nil | Bool(false))
 }
 
+// Lua 5.5 starts with 15 significant digits and retries with 17 if needed.
+fn float_text(x: f64) -> String {
+    use crate::stdlib::format::decimal;
+    if !x.is_finite() {
+        return x.to_string().to_ascii_lowercase();
+    }
+    let mut s = decimal(x, b'g', 15, false);
+    if s.parse::<f64>() != Ok(x) {
+        s = decimal(x, b'g', 17, false);
+    }
+    if !s.contains(['.', 'e']) {
+        s.push_str(".0");
+    }
+    s
+}
+
 pub fn render(v: &Value) -> Vec<u8> {
     match v {
         Nil => b"nil".to_vec(),
         Bool(b) => b.to_string().into_bytes(),
         Int(i) => i.to_string().into_bytes(),
-        Float(x) => format!("{x:?}").into_bytes(),
+        Float(x) => float_text(*x).into_bytes(),
         Bytes(bytes) => bytes.clone(),
         Table(id) => format!("table: {id:#x}").into_bytes(),
         Function(id) => format!("function: {id:#x}").into_bytes(),
@@ -116,6 +132,15 @@ pub fn binary(op: &str, a: Value, b: Value) -> Result<Value, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn float_round_trip() {
+        for n in [0.0_f64, -0.0, 0.1, 1.0 / 3.0, 1.0e-5, f64::MAX, f64::MIN_POSITIVE] {
+            assert_eq!(float_text(n).parse::<f64>().unwrap().to_bits(), n.to_bits());
+        }
+        assert_eq!(float_text(42.0), "42.0");
+        assert_eq!(float_text(1e-5), "1e-05");
+    }
 
     #[test]
     fn floor_division_laws() {

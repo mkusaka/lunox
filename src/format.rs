@@ -1,0 +1,317 @@
+//! Byte-oriented string.format. Never forwards Lua format strings to a C formatter.
+use super::{as_float, integer};
+use crate::ops::render;
+use crate::vm::Value;
+
+const OUTPUT_LIMIT: usize = 64 * 1024 * 1024;
+
+struct Spec<'a> {
+    flags: &'a [u8],
+    width: usize,
+    precision: Option<usize>,
+    kind: u8,
+}
+
+fn digits(input: &mut &[u8]) -> usize {
+    let mut n = 0;
+    for _ in 0..2 {
+        let Some((&b, rest)) = input.split_first() else {
+            break;
+        };
+        if !b.is_ascii_digit() {
+            break;
+        }
+        n = n * 10 + usize::from(b - b'0');
+        *input = rest;
+    }
+    n
+}
+
+impl<'a> Spec<'a> {
+    fn parse(input: &mut &'a [u8]) -> Result<Self, String> {
+        let len = input.iter().take_while(|b| b"-+#0 ".contains(b)).count();
+        let (flags, rest) = (*input).split_at(len);
+        *input = rest;
+        let width = digits(input);
+        let precision = if let Some(rest) = input.strip_prefix(b".") {
+            *input = rest;
+            Some(digits(input))
+        } else {
+            None
+        };
+        let (&kind, rest) = input.split_first().ok_or("unfinished format")?;
+        *input = rest;
+        let allowed: &[u8] = match kind {
+            b'd' | b'i' => b"-+0 ",
+            b'u' => b"-0",
+            b'o' | b'x' | b'X' => b"-#0",
+            b'a' | b'A' | b'f' | b'e' | b'E' | b'g' | b'G' => b"-+#0 ",
+            b'c' if precision.is_none() => b"-",
+            b's' => b"-",
+            b'q' if precision.is_none() && width == 0 => b"",
+            _ => return Err("invalid or unsupported format".into()),
+        };
+        if !flags.iter().all(|b| allowed.contains(b)) {
+            return Err("invalid format flags".into());
+        }
+        Ok(Self { flags, width, precision, kind })
+    }
+
+    fn sign(&self, negative: bool) -> &'static str {
+        if negative {
+            "-"
+        } else if self.flags.contains(&b'+') {
+            "+"
+        } else if self.flags.contains(&b' ') {
+            " "
+        } else {
+            ""
+        }
+    }
+
+    fn padded(&self, prefix: &str, body: &[u8], zero: bool) -> Vec<u8> {
+        let pad = self.width.saturating_sub(prefix.len() + body.len());
+        let left = self.flags.contains(&b'-');
+        let zeros = zero && self.flags.contains(&b'0') && !left;
+        let mut out = Vec::new();
+        if !zeros && !left {
+            out.resize(pad, b' ');
+        }
+        out.extend_from_slice(prefix.as_bytes());
+        if zeros {
+            out.resize(out.len() + pad, b'0');
+        }
+        out.extend_from_slice(body);
+        if left {
+            out.resize(out.len() + pad, b' ');
+        }
+        out
+    }
+
+    fn int(&self, n: i64) -> Vec<u8> {
+        let mut prefix = "";
+        let mut s = match self.kind {
+            b'd' | b'i' => {
+                prefix = self.sign(n < 0);
+                n.unsigned_abs().to_string()
+            }
+            b'o' => format!("{n:o}"),
+            b'x' => format!("{n:x}"),
+            b'X' => format!("{n:X}"),
+            _ => (n as u64).to_string(),
+        };
+        if self.precision == Some(0) && n == 0 {
+            s.clear();
+        }
+        if let Some(width) = self.precision {
+            s = format!("{s:0>width$}");
+        }
+        if self.flags.contains(&b'#') {
+            prefix = match self.kind {
+                b'o' if !s.starts_with('0') => "0",
+                b'x' if n != 0 => "0x",
+                b'X' if n != 0 => "0X",
+                _ => "",
+            };
+        }
+        self.padded(prefix, s.as_bytes(), self.precision.is_none())
+    }
+
+    fn float(&self, n: f64) -> Vec<u8> {
+        let mut prefix = self.sign(n.is_sign_negative()).to_owned();
+        let absolute = n.abs();
+        let alt = self.flags.contains(&b'#');
+        let mut body = if !n.is_finite() {
+            if n.is_nan() { "nan" } else { "inf" }.to_owned()
+        } else if matches!(self.kind, b'a' | b'A') {
+            prefix.push_str("0x");
+            hex_float(absolute, self.precision, alt)
+        } else {
+            decimal(absolute, self.kind, self.precision.unwrap_or(6), alt)
+        };
+        if self.kind.is_ascii_uppercase() {
+            body.make_ascii_uppercase();
+            prefix.make_ascii_uppercase();
+        }
+        self.padded(&prefix, body.as_bytes(), n.is_finite())
+    }
+
+    fn value(&self, value: &Value) -> Result<Vec<u8>, String> {
+        Ok(match self.kind {
+            b'q' => return quoted(value),
+            b's' => {
+                let mut s = render(value);
+                if (self.width != 0 || self.precision.is_some() || !self.flags.is_empty())
+                    && s.contains(&0)
+                {
+                    return Err("string contains zeros".into());
+                }
+                if let Some(limit) = self.precision {
+                    s.truncate(limit);
+                }
+                self.padded("", &s, false)
+            }
+            b'c' => self.padded("", &[integer(value)? as u8], false),
+            b'd' | b'i' | b'x' | b'X' | b'o' | b'u' => self.int(integer(value)?),
+            _ => self.float(as_float(value)?),
+        })
+    }
+}
+
+pub(crate) fn decimal(n: f64, kind: u8, precision: usize, alt: bool) -> String {
+    let general = matches!(kind, b'g' | b'G');
+    let places = if general { precision.saturating_sub(1) } else { precision };
+    let mut exponent = None;
+    let mut digits = if kind == b'f' {
+        format!("{n:.places$}")
+    } else {
+        let exp = format!("{n:.places$e}");
+        let Some((mantissa, power)) = exp.split_once('e') else {
+            return exp;
+        };
+        let power = power.parse::<i32>().unwrap_or(0);
+        if general && power >= -4 && power <= places as i32 {
+            let count = (places as i32 - power) as usize;
+            format!("{n:.count$}")
+        } else {
+            exponent = Some(power);
+            mantissa.to_owned()
+        }
+    };
+    if general && !alt && digits.contains('.') {
+        digits.truncate(digits.trim_end_matches('0').trim_end_matches('.').len());
+    }
+    if alt && !digits.contains('.') {
+        digits.push('.');
+    }
+    if let Some(e) = exponent {
+        digits.push_str(&format!("e{e:+03}"));
+    }
+    digits
+}
+
+// Return the unsigned mantissa and binary exponent, without the "0x" prefix.
+fn hex_float(n: f64, precision: Option<usize>, alternate: bool) -> String {
+    let bits = n.to_bits();
+    let raw = (bits >> 52) as i32;
+    let power = if n == 0.0 { 0 } else { raw.max(1) - 1023 };
+    let mut mantissa = bits & ((1_u64 << 52) - 1);
+    if raw != 0 {
+        mantissa |= 1_u64 << 52;
+    }
+    if let Some(p @ 0..=12) = precision {
+        let unit = 1_u64 << (52 - 4 * p);
+        let low = mantissa % unit;
+        if low > unit / 2 || (low == unit / 2 && mantissa & unit != 0) {
+            mantissa += unit;
+        }
+    }
+    let high = mantissa >> 52;
+    let mut fraction = format!("{:013x}", mantissa & ((1_u64 << 52) - 1));
+    if let Some(places) = precision {
+        fraction.truncate(places);
+        fraction.extend(std::iter::repeat_n('0', places.saturating_sub(13)));
+    } else {
+        fraction.truncate(fraction.trim_end_matches('0').len());
+    }
+    let dot = if !fraction.is_empty() || alternate { "." } else { "" };
+    format!("{high}{dot}{fraction}p{power:+}")
+}
+
+fn quoted(value: &Value) -> Result<Vec<u8>, String> {
+    match value {
+        Value::Bytes(bytes) => {
+            let mut output = vec![b'"'];
+            for (i, &b) in bytes.iter().enumerate() {
+                match b {
+                    b'"' | b'\\' | b'\n' => output.extend_from_slice(&[b'\\', b]),
+                    b if b.is_ascii_control() => {
+                        let width = if bytes.get(i + 1).is_some_and(u8::is_ascii_digit) { 3 } else { 1 };
+                        output.extend_from_slice(format!("\\{b:0width$}").as_bytes());
+                    }
+                    _ => output.push(b),
+                }
+                if output.len() >= OUTPUT_LIMIT {
+                    return Err("formatted string too large".into());
+                }
+            }
+            output.push(b'"');
+            Ok(output)
+        }
+        Value::Int(i64::MIN) => Ok(b"0x8000000000000000".to_vec()),
+        Value::Int(_) | Value::Bool(_) | Value::Nil => Ok(render(value)),
+        Value::Float(f) => {
+            let sign = if f.is_sign_negative() { "-" } else { "" };
+            let s = if f.is_nan() {
+                "(0/0)".to_owned()
+            } else if f.is_infinite() {
+                format!("{sign}1e9999")
+            } else {
+                format!("{sign}0x{}", hex_float(f.abs(), None, false))
+            };
+            Ok(s.into_bytes())
+        }
+        _ => Err("value has no literal form".into()),
+    }
+}
+
+pub(super) fn apply(mut template: &[u8], args: &[Value]) -> Result<Vec<u8>, String> {
+    let mut out = Vec::new();
+    let mut values = args.iter();
+    while let Some((&b, rest)) = template.split_first() {
+        template = rest;
+        if b != b'%' {
+            out.push(b);
+        } else if let Some(tail) = template.strip_prefix(b"%") {
+            template = tail;
+            out.push(b'%');
+        } else {
+            let spec = Spec::parse(&mut template)?;
+            let arg = values.next().ok_or("missing format argument")?;
+            let value = spec.value(arg)?;
+            if value.len() > OUTPUT_LIMIT - out.len() {
+                return Err("formatted string too large".into());
+            }
+            out.extend(value);
+        }
+        if out.len() > OUTPUT_LIMIT {
+            return Err("formatted string too large".into());
+        }
+    }
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::vm::Value::{Bytes, Float, Int};
+
+    #[test]
+    fn signed_width_and_precision() -> Result<(), String> {
+        let args = [Int(-7), Int(31), Int(0), Int(-1)];
+        assert_eq!(apply(b"%+05d %#06x %.0d %u", &args)?, b"-0007 0x001f  18446744073709551615");
+        Ok(())
+    }
+
+    #[test]
+    fn strings_are_byte_sequences() -> Result<(), String> {
+        assert_eq!(apply(b"%-4.2s%%", &[Bytes(vec![255, 1, 2])])?, [255, 1, 32, 32, 37]);
+        assert_eq!(apply(b"%q", &[Bytes(vec![0, b'2', b'"'])])?, b"\"\\0002\\\"\"");
+        assert!(apply(b"%3s", &[Bytes(vec![0])]).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn real_conversions() -> Result<(), String> {
+        let args = [Float(1.25), Float(125.0), Float(0.1), Float(-0.0), Float(1.5)];
+        assert_eq!(apply(b"%.1f %.2E %g %q %a", &args)?, b"1.2 1.25E+02 0.1 -0x0p+0 0x1.8p+0");
+        Ok(())
+    }
+
+    #[test]
+    fn unsupported_or_incomplete_format() {
+        for format in [b"%".as_slice(), b"%100d", b"%0s", b"%+u", b"%.1q", b"%*s"] {
+            assert!(apply(format, &[Int(1)]).is_err());
+        }
+    }
+}

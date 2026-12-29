@@ -27,10 +27,33 @@ impl Object {
 }
 
 impl Lua {
+    // No active stack is traced, so explicit collection is deferred until
+    // the current top-level chunk returns or unwinds.
+    pub(super) fn control_gc(&mut self, option: Value) -> super::Result<Value> {
+        let action: &[u8] = match &option {
+            Value::Nil => b"collect",
+            Value::Bytes(b) => b,
+            _ => return Err("collectgarbage expects a string".into()),
+        };
+        match action {
+            b"stop" => self.gc_paused = true,
+            b"restart" => self.gc_paused = false,
+            b"collect" => self.gc_requested = true,
+            b"isrunning" => return Ok(Value::Bool(!self.gc_paused)),
+            _ => return Err("unsupported collectgarbage option".into()),
+        }
+        Ok(Value::Int(0))
+    }
+
     // Values already returned to Rust have no lifetime parameter, so keep those
     // object handles pinned until their VM is dropped.
     pub(super) fn collect_after_chunk(&mut self, returned: &[Value]) {
+        self.pending_error = None;
         self.exported.extend(returned.iter().filter_map(Object::from_value));
+        if self.gc_paused && !self.gc_requested {
+            return;
+        }
+        self.gc_requested = false;
         let mut queue: Vec<_> = self.exported.iter().copied().collect();
         queue.push(Object::Table(0));
         let mut marked = BTreeSet::new();

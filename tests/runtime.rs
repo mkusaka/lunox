@@ -148,3 +148,120 @@ fn unreferenced_host_callbacks_release_captured_resources() -> Result<(), String
     assert!(observer.upgrade().is_none());
     Ok(())
 }
+
+#[test]
+fn buffered_output_never_exceeds_limit_and_can_be_drained() -> Result<(), String> {
+    let mut lua = Lua::default();
+    lua.set_output_limit(Some(4));
+    lua.run(b"print('a', 'b')")?;
+    assert_eq!(lua.run(b"print()"), Err("output limit exceeded".into()));
+    assert_eq!(lua.take_output(), b"a\tb\n");
+    assert_eq!(lua.run(b"print('oversize')"), Err("output limit exceeded".into()));
+    assert!(lua.take_output().is_empty());
+    lua.run(b"print(123)")?;
+    assert_eq!(lua.take_output(), b"123\n");
+    Ok(())
+}
+
+#[test]
+fn allocation_budgets_cover_library_constructors_and_recycled_slots() -> Result<(), String> {
+    let mut lua = Lua::new();
+    lua.set_allocation_budget(Some(2), Some(1));
+    lua.run(b"local t={}; local f=function() return t end")?;
+    lua.run(b"local t=table.pack(1,2)")?;
+    for program in ["return table.create(1)", "return {}", "return table.pack()"] {
+        assert_eq!(lua.run(program.as_bytes()), Err("table allocation budget exceeded".into()));
+    }
+    assert_eq!(
+        lua.run(b"return function() end"),
+        Err("function allocation budget exceeded".into())
+    );
+    lua.set_allocation_budget(None, None);
+    lua.run(b"local f=function() return {} end; f()")?;
+    Ok(())
+}
+
+#[test]
+fn bytecode_and_source_share_host_limits() -> Result<(), String> {
+    let block = lunox::compiler::compile(b"local t = {}; print(123)")?;
+    let chunk = lunox::chunk::dump(&lunox::codegen::generate(&block)?, true)?;
+    let mut lua = Lua::new();
+    lua.set_output_limit(Some(6));
+    lua.set_allocation_budget(Some(1), None);
+    lua.run_bytecode(&chunk)?;
+    assert_eq!(lua.run(b"return {}"), Err("table allocation budget exceeded".into()));
+    assert_eq!(lua.run(b"print(456)"), Err("output limit exceeded".into()));
+    assert_eq!(lua.take_output(), b"123\n");
+    Ok(())
+}
+
+#[test]
+fn load_honors_environment_varargs_and_mode() -> Result<(), String> {
+    let mut lua = Lua::new();
+    lua.run(
+        br#"
+        local env = {x=9}
+        saved = assert(load("return x, ...", "loaded", "t", env))
+        env.x = 42
+        local bad, msg = load("return )", "bad")
+        assert(bad == nil and type(msg) == "string")
+        assert(load("return 1", nil, "b") == nil)
+        "#,
+    )?;
+    assert_eq!(lua.run(b"return saved(1,nil,3)")?, [Int(42), Int(1), Nil, Int(3)]);
+    Ok(())
+}
+
+#[test]
+fn binary_load_receives_custom_environment() -> Result<(), String> {
+    let block = lunox::compiler::compile(b"return x")?;
+    let data = lunox::chunk::dump(&lunox::codegen::generate(&block)?, true)?;
+    let mut lua = Lua::new();
+    lua.set_function("getchunk", move |_| Ok(vec![Bytes(data.clone())]));
+    let result = lua.run(
+        br#"
+        assert(load(getchunk(),nil,'t') == nil)
+        local f=assert(load(getchunk(),nil,'b',{x=81}))
+        return f()
+        "#,
+    )?;
+    assert_eq!(result, [Int(81)]);
+    Ok(())
+}
+
+#[test]
+fn protected_calls_preserve_error_objects_and_multiple_results() -> Result<(), String> {
+    let mut lua = Lua::new();
+    let result = lua.run(
+        br#"
+        local t = {x=42}
+        local good, obj = pcall(error, t)
+        assert(not good and obj == t)
+        local ok, n = xpcall(error, function(e) return e.x, 0 end, t)
+        assert(not ok and n==42)
+        local ok2, msg = xpcall(error,error,t)
+        assert(not ok2 and msg=='error in error handling')
+        return xpcall(function(...) return ... end, error, 1,nil,3)
+        "#,
+    )?;
+    assert_eq!(result, [Bool(true), Int(1), Nil, Int(3)]);
+    Ok(())
+}
+
+#[test]
+fn paused_gc_only_reclaims_at_requested_chunk_boundary() -> Result<(), String> {
+    let mut lua = Lua::new();
+    let captured = std::rc::Rc::new(());
+    let observer = std::rc::Rc::downgrade(&captured);
+    lua.set_function("temporary", move |_| {
+        let _keep_alive = &captured;
+        Ok(vec![])
+    });
+    lua.run(b"collectgarbage('stop'); temporary=nil; assert(not collectgarbage('isrunning'))")?;
+    assert!(observer.upgrade().is_some());
+    lua.run(b"collectgarbage('collect')")?;
+    assert!(observer.upgrade().is_none());
+    lua.run(b"assert(not collectgarbage('isrunning')); collectgarbage('restart')")?;
+    assert_eq!(lua.run(b"return collectgarbage('isrunning')")?, [Bool(true)]);
+    Ok(())
+}
