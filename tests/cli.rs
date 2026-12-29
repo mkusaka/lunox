@@ -203,3 +203,21 @@ fn temp_files_do_not_read_or_modify_the_host() -> io::Result<()> {
     assert!(!invoke(&["--allow-files", "--temp-files", "-e", "return"], b"")?.status.success());
     Ok(())
 }
+
+#[test]
+fn chunk_labels_exclude_host_directories() -> io::Result<()> {
+    let file = std::env::temp_dir().join(format!("lunox-label-{}.lua", std::process::id()));
+    std::fs::File::create_new(&file)?.write_all(
+        b"local function f() end print(debug.getinfo(1).short_src,debug.getinfo(f).source)",
+    )?;
+    let result = Command::new(env!("CARGO_BIN_EXE_lunox")).arg(&file).output();
+    std::fs::remove_file(&file)?;
+    let output = result?;
+    let basename = file.file_name().unwrap().to_string_lossy();
+    assert!(output.status.success());
+    assert_eq!(output.stdout, format!("{basename}\t@{basename}\n").as_bytes());
+    let source = "print(debug.getinfo(1).source)";
+    assert_eq!(invoke(&["-e", source], &[])?.stdout, b"=(command line)\n");
+    assert_eq!(invoke(&["-"], source.as_bytes())?.stdout, b"=stdin\n");
+    Ok(())
+}

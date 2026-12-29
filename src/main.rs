@@ -14,11 +14,10 @@ const USAGE: &str = "Usage: lunox [options] [script [args...]]
   --        stop option processing
   -         read the script from stdin";
 
-fn execute(lua: &mut Lua, text: &[u8], args: Option<&[Vec<u8>]>, echo: bool) -> Result<(), String> {
+fn execute(lua: &mut Lua, text: &[u8], args: Option<&[Vec<u8>]>, echo: bool, name: &[u8]) -> Result<(), String> {
     let result = match args {
         Some(args) if text.starts_with(b"\x1bLua") => lua.run_bytecode_with_args(text, args),
-        Some(args) => lua.run_script(text, args),
-        None => lua.run(text),
+        _ => lua.run_script_named(text, args.unwrap_or_default(), name),
     };
     let mut out = io::stdout().lock();
     out.write_all(&lua.take_output()).map_err(|e| e.to_string())?;
@@ -63,7 +62,7 @@ fn repl(lua: &mut Lua) -> io::Result<()> {
             }
             &chunk
         };
-        if let Err(error) = execute(lua, code, None, true) {
+        if let Err(error) = execute(lua, code, None, true, b"=stdin") {
             eprintln!("lunox: {error}");
         }
         chunk.clear();
@@ -124,14 +123,18 @@ fn run() -> Result<(), String> {
     let status = (|| -> Result<(), String> {
         let implicit_stdin = commands.is_empty() && !version && !interactive;
         for code in commands {
-            execute(&mut lua, code, None, false)?;
+            execute(&mut lua, code, None, false, b"=(command line)")?;
         }
         if index < args.len() || implicit_stdin {
             let mut bytes = Vec::new();
+            let mut name = b"=stdin".to_vec();
             let script_args = if let Some(path) = argv.get(index) {
                 if !literal && path.as_os_str() == std::ffi::OsStr::new("-") {
                     io::stdin().read_to_end(&mut bytes).map_err(|e| e.to_string())?;
                 } else {
+                    name = vec![b'@'];
+                    let basename = std::path::Path::new(path).file_name().unwrap_or_default();
+                    name.extend_from_slice(basename.as_encoded_bytes());
                     bytes = std::fs::read(path).map_err(|e| format!("cannot read script: {e}"))?;
                 }
                 &args[index + 1..]
@@ -139,7 +142,7 @@ fn run() -> Result<(), String> {
                 io::stdin().read_to_end(&mut bytes).map_err(|e| e.to_string())?;
                 &args[..0]
             };
-            execute(&mut lua, lunox::compiler::script_body(&bytes), Some(script_args), false)?;
+            execute(&mut lua, lunox::compiler::script_body(&bytes), Some(script_args), false, &name)?;
         }
         if interactive {
             repl(&mut lua).map_err(|e| e.to_string())?;

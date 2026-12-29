@@ -8,6 +8,7 @@ pub(super) type Extra = Rc<RefCell<Values>>;
 
 #[derive(Default)]
 pub(super) struct Locals {
+    pub(super) redirects: u8,
     bindings: Bindings,
     extra: Option<Extra>,
 }
@@ -94,6 +95,7 @@ fn inspect_live_values_and_parameters() -> Result<()> {
         local function f(a,b,...)
             local d=debug
             assert(d.getlocal(1,1)=='a')
+            assert(d.getlocal(1,3)=='(vararg table)' and d.getlocal(1,4)=='d')
             assert(d.setlocal(1,2,20)=='b')
             local k,v=d.getlocal(1,-1)
             assert(k=='(vararg)' and v==9)
@@ -105,5 +107,45 @@ fn inspect_live_values_and_parameters() -> Result<()> {
     Lua::new().run(src)?;
     let proto=crate::codegen::compile_chunk(src,b"@test.lua")?;
     Lua::new().run_bytecode(&crate::chunk::dump(&proto,false)?)?;
+    Ok(())
+}
+
+#[test]
+fn repeat_bindings_live_through_closing_handlers() -> Result<()> {
+    Lua::new().run(br#"
+        local observations={}
+        local function visit(done)
+            repeat
+                local x=11
+                local guard <close> = setmetatable({}, {__close=function()
+                    local name,value=debug.getlocal(2,2)
+                    assert(name=='x' and value==11)
+                    observations[#observations+1]=debug.getlocal(2,3)
+                    done=true
+                end})
+            until done
+        end
+        visit(false)
+        assert(#observations==2 and observations[1]=='guard' and observations[2]=='guard')
+    "#)?;
+    Ok(())
+}
+
+#[test]
+fn debug_replaced_varargs_survive_nested_collection() -> Result<()> {
+    let source = br#"
+        local function replace()
+            assert(debug.setlocal(2, -1, {answer=42}))
+            collectgarbage("collect")
+        end
+        local function inspect(...)
+            replace()
+            assert((...).answer==42)
+        end
+        inspect(false)
+    "#;
+    Lua::new().run(source)?;
+    let proto = crate::codegen::compile_chunk(source, b"@gc.lua")?;
+    Lua::new().run_bytecode(&crate::chunk::dump(&proto, false)?)?;
     Ok(())
 }

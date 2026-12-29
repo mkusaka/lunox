@@ -99,7 +99,7 @@ pub(crate) fn parse_named(source: &[u8], name: Option<Rc<Vec<u8>>>) -> Parsed<(B
         nesting: 0,
         loops: 0,
         vararg: true,
-        labels: HashSet::new(),
+        labels: HashMap::new(),
         literals: HashSet::new(),
         pending: Vec::new(),
         bindings: vec![Binding::Local("_ENV".into(), false)],
@@ -137,9 +137,9 @@ struct Parser {
     loops: usize,
     vararg: bool,
     bindings: Vec<Binding>,
-    labels: HashSet<String>,
+    labels: HashMap<String, u32>,
     literals: HashSet<Rc<Vec<u8>>>,
-    pending: Vec<(String, usize)>,
+    pending: Vec<(String, usize, u32)>,
 }
 
 fn binding_power(op: &str) -> Option<(u8, u8)> {
@@ -192,11 +192,15 @@ impl Parser {
     fn error(&self, message: &str) -> String {
         let line = self.token_lines.get(self.position)
             .or_else(|| self.token_lines.last()).copied().unwrap_or(1);
-        if self.tokens.is_empty() || (message.starts_with("expected") && self.peek() == &Token::Eof) {
-            format!("chunk:{line}: {message} near <eof>")
-        } else {
-            format!("chunk:{line}: {message} near token {}", self.position + 1)
-        }
+        let token = match self.peek() {
+            Token::Eof => "<eof>".to_owned(),
+            Token::Name(s) => format!("'{s}'"),
+            Token::Sym(s) => format!("'{s}'"),
+            Token::Int(n) => format!("'{n}'"),
+            Token::Float(n) => format!("'{n}'"),
+            Token::Bytes(b) => format!("'{}'", String::from_utf8_lossy(b)),
+        };
+        format!("chunk:{line}: {message} near {token}")
     }
 
     fn expect(&mut self, symbol: &'static str) -> Parsed<()> {
@@ -238,8 +242,8 @@ impl Parser {
     }
 
     fn check_jumps(&self) -> Parsed<()> {
-        if let Some((name, _)) = self.pending.first() {
-            return Err(self.error(&format!("no visible label '{name}' for <goto>")));
+        if let Some((name, _, line)) = self.pending.first() {
+            return Err(self.error(&format!("no visible label '{name}' for <goto> at line {line}")));
         }
         Ok(())
     }
@@ -260,8 +264,8 @@ impl Parser {
             if self.eat("::") {
                 let name = self.name()?;
                 self.expect("::")?;
-                if !self.labels.insert(name.clone()) {
-                    return Err(self.error(&format!("label '{name}' already defined")));
+                if let Some(line) = self.labels.insert(name.clone(),self.token_lines[first_token]) {
+                    return Err(self.error(&format!("label '{name}' already defined on line {line}")));
                 }
                 labels.insert(name.clone(), (body.len(), self.bindings.len()));
                 body.push(Stmt::Label(name));
@@ -269,7 +273,7 @@ impl Parser {
             }
             if self.eat("goto") {
                 let name = self.name()?;
-                self.pending.push((name.clone(), self.bindings.len()));
+                self.pending.push((name.clone(), self.bindings.len(),self.token_lines[first_token]));
                 body.push(Stmt::Goto(name));
                 continue;
             }
@@ -285,9 +289,9 @@ impl Parser {
             }
             let stmt = self.statement()?;
             match &stmt {
-                Stmt::Assign(_,values) if matches!(values.first(),Some(Expr::Binary(..,Some(_)))) => {
-                    if let Expr::Binary(..,Some((operator,_))) = values[0] {
-                        self.lines[line_index] = operator;
+                Stmt::Assign(_, values) => {
+                    if let Some(Expr::Binary(.., Some((operator, _)))) = values.first() {
+                        self.lines[line_index] = *operator;
                     }
                 }
                 Stmt::Repeat(..) | Stmt::LocalFunction(..) => {
@@ -308,7 +312,7 @@ impl Parser {
             } else {
                 body.iter().rposition(|s| !matches!(s, Stmt::Label(_)))
             };
-            for (name, depth) in self.pending.split_off(first_jump) {
+            for (name, depth, line) in self.pending.split_off(first_jump) {
                 if let Some(&(index, target)) = labels.get(&name) {
                     if target > depth && last.is_some_and(|end| index < end) {
                         let local = match &self.bindings[depth] {
@@ -318,7 +322,7 @@ impl Parser {
                         return Err(self.error(&format!("<goto {name}> jumps into the scope of '{local}'")));
                     }
                 } else {
-                    self.pending.push((name, base));
+                    self.pending.push((name, base,line));
                 }
             }
         }
@@ -447,7 +451,7 @@ impl Parser {
         }
         let first_jump = self.pending.len();
         let body = self.loop_body("end")?;
-        for (_, depth) in &mut self.pending[first_jump..] {
+        for (_, depth, _) in &mut self.pending[first_jump..] {
             *depth = saved;
         }
         self.bindings.truncate(saved);
@@ -736,6 +740,7 @@ impl Parser {
             self.expect(")")?;
             Expr::Paren(Box::new(inner))
         } else {
+            if !matches!(self.peek(), Token::Name(_)) { return Err(self.error("unexpected symbol")); }
             self.variable(assignment, false)?
         };
         loop {

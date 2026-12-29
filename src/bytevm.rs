@@ -122,7 +122,7 @@ impl Frame {
         for cell in self.regs.iter().chain(&self.function.upvalues) {
             vm.roots.slot(cell);
         }
-        vm.roots.values(&self.varargs.borrow());
+        vm.roots.extra(&self.varargs);
         vm.roots.values(&self.closers.values);
         if let Some((_, Some(values))) = &self.closing {
             vm.roots.values(values);
@@ -292,6 +292,8 @@ impl Lua {
         let proto = load(data)?;
         crate::validate::validate(&proto)?;
         let args = args.iter().cloned().map(Value::bytes).collect();
+        let label = proto.source.clone().map(Rc::new);
+        let previous = std::mem::replace(&mut self.debug_state.root_source, label);
         self.debug_state.push(Value::Nil);
         let result = self.run_proto(Rc::new(ByteFn::loaded(proto, Value::Table(0))), args)
             .and_then(|exit| match exit {
@@ -299,6 +301,7 @@ impl Lua {
                 ByteExit::TailCall(target, args) => self.call(target, args),
             });
         self.debug_state.pop();
+        self.debug_state.root_source = previous;
         self.collect_after_chunk(result.as_deref().unwrap_or_default());
         result
     }

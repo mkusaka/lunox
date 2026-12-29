@@ -195,10 +195,9 @@ impl Generator<'_> {
         if let Some(name) = variadic {
             child.register(params.len())?;
             child.emit("VARARGPREP", 0, 0, 0)?;
-            if !name.is_empty() && indexed.is_none() {
-                child.locals.push((name.to_owned(), child.top));
-                child.top += 1;
-            }
+            let label = if name.is_empty() { "(vararg table)" } else { name };
+            child.locals.push((label.to_owned(), child.top));
+            child.top += 1;
         }
         child.begin_locals();
         child.scope(body)?;
@@ -837,7 +836,7 @@ impl Generator<'_> {
                 self.emit("CONCAT", dest, parts.len(), 0)
             }
             Expr::Binary(op, left, right, span) => {
-                if let Some((line,_))=span { self.flush_lines(); self.line= *line; }
+                if let Some((line,_))=span { self.flush_lines(); self.line = *line; }
                 self.expr(left, dest)?;
                 if matches!(*op, "and" | "or") {
                     self.emit_k("TEST", dest, 0, 0, *op == "or")?;
@@ -845,11 +844,11 @@ impl Generator<'_> {
                     self.expr(right, dest)?;
                     return self.patch(skip);
                 }
-                if let Some((_,line))=span { self.flush_lines(); self.line= *line; }
+                if let Some((_,line))=span { self.flush_lines(); self.line = *line; }
                 self.expr(right, dest + 1)?;
-                if let Some((line,_))=span { self.flush_lines(); self.line= *line; }
+                if let Some((line,_))=span { self.flush_lines(); self.line = *line; }
                 self.binary(op, dest)?;
-                if let Some((_,line))=span { self.flush_lines(); self.line= *line; }
+                if let Some((_,line))=span { self.flush_lines(); self.line = *line; }
                 Ok(())
             }
             Expr::Call(..) | Expr::Method(..) => self.call(expr, dest, 2),

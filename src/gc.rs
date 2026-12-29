@@ -34,23 +34,31 @@ impl Object {
 #[derive(Default)]
 pub(super) struct Roots {
     slots: Vec<Slot>,
+    extras: Vec<super::locals::Extra>,
     objects: Vec<Object>,
 }
 
 #[derive(Clone, Copy, Default)]
 pub(super) struct Mark {
     slots: usize,
+    extras: usize,
     objects: usize,
 }
 
 impl Roots {
     pub(super) fn mark(&self) -> Mark {
-        Mark { slots: self.slots.len(), objects: self.objects.len() }
+        Mark { slots: self.slots.len(), extras:self.extras.len(), objects: self.objects.len() }
     }
 
     pub(super) fn restore(&mut self, mark: Mark) {
         self.slots.truncate(mark.slots);
+        self.extras.truncate(mark.extras);
         self.objects.truncate(mark.objects);
+    }
+
+    // A nested debug.setlocal may replace a vararg during a call.
+    pub(super) fn extra(&mut self, args: &super::locals::Extra) {
+        if !args.borrow().is_empty() { self.extras.push(args.clone()); }
     }
 
     pub(super) fn slot(&mut self, slot: &Slot) {
@@ -72,7 +80,7 @@ impl Roots {
         self.slots.extend(env.bindings.iter().map(|(_,s)| s.clone()));
         match &env.varargs {
             Varargs::Named(id) => self.objects.push(Object::Table(*id)),
-            Varargs::Hidden(args) => self.values(&args.borrow()),
+            Varargs::Hidden(args) => self.extra(args),
             Varargs::None => {}
         }
     }
@@ -309,6 +317,9 @@ impl Lua {
     fn mark_live(&mut self, full: bool) {
         let mut queue: Vec<_> = self.exported.iter().copied().collect();
         queue.extend(self.roots.objects.iter().copied());
+        for extra in &self.roots.extras {
+            queue.extend(extra.borrow().iter().filter_map(Object::from_value));
+        }
         for slot in &self.roots.slots {
             queue.extend(Object::from_value(&slot.borrow()));
         }
@@ -319,7 +330,7 @@ impl Lua {
         queue.push(Object::Thread(0));
         queue.push(Object::Table(self.stdout_id));
         queue.extend(self.readers.roots().map(Object::Table));
-        queue.extend(self.debug_state.hook.as_ref().and_then(Object::from_value));
+        queue.push(Object::Table(self.registry));
         queue.extend(self.modules.map(Object::Table));
         let minor = !full && self.collector.mode == Mode::Generational && !self.collector.major;
         if minor { queue.extend(self.collector.old.iter().copied()); }

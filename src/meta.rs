@@ -9,7 +9,7 @@ pub(super) enum Operation {
 }
 
 impl Operation {
-    fn finish(self, vm: &mut Lua) -> Result<Value> {
+    pub(super) fn finish(self, vm: &mut Lua) -> Result<Value> {
         match self {
             Self::Ready(v) => Ok(v),
             Self::Call(f, args) => Ok(at(&vm.call(f, args)?, 0)),
@@ -200,6 +200,10 @@ impl Lua {
 
     pub(super) fn binary_op(&mut self, op: &str, a: Value, b: Value) -> Result<Value> {
         let operation = self.prepare_binary(op, a, b)?;
+        self.finish_binary(op, operation)
+    }
+
+    pub(super) fn finish_binary(&mut self, op: &str, operation: Operation) -> Result<Value> {
         if let Operation::Ready(value) = operation {
             return Ok(value);
         }
@@ -256,6 +260,8 @@ impl Lua {
             }
             return binary(op, a, b).map(Operation::Ready);
         };
+        self.check_callable(&f)
+            .map_err(|err| format!("{err} (metamethod '{}')", &event[2..]))?;
         Ok(Operation::Call(f, vec![a, b]))
     }
 }

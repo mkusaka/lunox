@@ -184,6 +184,7 @@ fn integer(value: Value) -> Result<i64> {
 
 pub struct Lua {
     modules: [usize; 3],
+    registry: usize,
     tables: Vec<Table>,
     metatables: HashMap<usize, usize>,
     primitive_metatables: [Option<usize>; 7],
@@ -224,6 +225,7 @@ impl Lua {
     pub fn new() -> Self {
         let mut lua = Self {
             modules: [0; 3],
+            registry: 0,
             tables: vec![Table::new()],
             metatables: HashMap::new(),
             primitive_metatables: [None; 7],
@@ -257,6 +259,7 @@ impl Lua {
         lua.init_string_metatable();
         lua.open_io();
         lua.open_package();
+        lua.open_registry();
         lua
     }
 
@@ -266,7 +269,7 @@ impl Lua {
         for &name in [
             "math.random", "math.randomseed",
             "debug.getlocal", "debug.setlocal", "debug.getmetatable", "debug.setmetatable", "debug.getinfo", "debug.traceback",
-            "debug.gethook", "debug.sethook", "debug.getupvalue", "debug.setupvalue", "debug.upvalueid",
+            "debug.getregistry", "debug.gethook", "debug.sethook", "debug.getupvalue", "debug.setupvalue", "debug.upvalueid",
             "string.gmatch", "string.dump",
             "coroutine.create", "coroutine.wrap", "coroutine.running", "coroutine.isyieldable",
             "coroutine.resume", "coroutine.yield", "coroutine.close", "coroutine.status",
@@ -345,9 +348,17 @@ impl Lua {
 
     /// Run a chunk with the supplied byte strings as its varargs.
     pub fn run_script(&mut self, source: &[u8], args: &[Vec<u8>]) -> Result<Values> {
+        self.run_script_named(source, args, b"=?")
+    }
+
+    /// Attach a Lua chunk label to the main frame and its nested closures.
+    /// The caller supplies a label including its '@' or '=' prefix.
+    pub fn run_script_named(&mut self, source: &[u8], args: &[Vec<u8>], name: &[u8]) -> Result<Values> {
         let mut env = Env { varargs: Varargs::Hidden(Rc::new(RefCell::new(args.iter().cloned().map(Value::bytes).collect()))), ..Env::default() };
         env.locals.insert("_ENV".into(),Rc::new(RefCell::new(Value::Table(0))));
-        let (body, lines) = crate::compiler::parse(source)?;
+        let label = Rc::new(name.to_vec());
+        let (body, lines) = crate::compiler::parse_named(source, Some(label.clone()))?;
+        let previous = self.debug_state.root_source.replace(label);
         let chunk = Rc::new(Closure {
             lines, body, params: Vec::new(), indexed_only: false,
             variadic: Some(String::new()), locals: HashMap::new(),
@@ -356,6 +367,7 @@ impl Lua {
         self.debug_state.push(Value::Nil);
         let result = self.execute(&mut env, &chunk.body);
         self.debug_state.pop();
+        self.debug_state.root_source = previous;
         self.collect_after_chunk(result.as_deref().unwrap_or_default());
         result
     }
@@ -519,7 +531,10 @@ impl Lua {
                 Target::Local(slot) => { slot.replace(value); }
                 Target::Field(base, key) => {
                     let key = Key::new(key.read()).ok_or("invalid table key")?;
-                    self.assign_value(base.read(), key, value)?;
+                    self.assign_op(base.read(), key, value).map_err(|err| match &targets[i] {
+                        Expr::Index(base, _) => context(err, env, base),
+                        _ => err,
+                    })?.finish(self)?;
                 }
             }
         }
@@ -614,7 +629,7 @@ impl Lua {
             Expr::Paren(e) => self.one(env, e)?,
             Expr::Unary(op, e) => {
                 let value = self.one(env, e)?;
-                self.unary_op(op, value)?
+                self.prepare_unary(op, value).map_err(|err| context(err,env,e))?.finish(self)?
             }
             Expr::Concat(parts) => {
                 // Evaluate left to right before invoking any __concat
@@ -640,31 +655,17 @@ impl Lua {
                         if let Some((_,end))=lines { self.expression_hook(*end)?; }
                         let right = self.one(env, b)?;
                         if let Some((op,_))=lines { self.expression_hook(*op)?; }
-                        let field = if matches!(*op, "&" | "|" | "~" | "<<" | ">>") {
-                            let operand = if matches!(left, Value::Float(x) if crate::stdlib::exact_int(x).is_none()) {
-                                a
-                            } else {
-                                b
-                            };
-                            match operand.as_ref() {
-                                Expr::Index(_, key) => match key.as_ref() {
-                                    Expr::Bytes(field) => Some(field),
-                                    _ => None,
-                                },
-                                _ => None,
-                            }
-                        } else {
-                            None
+                        let operand = match &left {
+                            Value::Int(_) => b,
+                            Value::Float(x) if matches!(*op, "&" | "|" | "~" | "<<" | ">>")
+                                && crate::stdlib::exact_int(*x).is_none() => a,
+                            Value::Float(_) => b,
+                            Value::Bytes(_) if *op == ".." => b,
+                            _ => a,
                         };
-                        let result=self.binary_op(op, left, right).map_err(|err| {
-                            if err == "number has no integer representation"
-                                && let Some(name) = field
-                            {
-                                return format!("number (field '{}') has no integer representation",
-                                    String::from_utf8_lossy(name));
-                            }
-                            err
-                        })?;
+                        let operation = self.prepare_binary(op, left, right)
+                            .map_err(|err| context(err, env, operand))?;
+                        let result = self.finish_binary(op, operation)?;
                         if let Some((_,end))=lines {
                             self.roots.value(&result);
                             self.expression_hook(*end)?;
@@ -708,7 +709,7 @@ impl Lua {
             Expr::Index(base, key) => {
                 let v = self.one(env, base)?;
                 let k = self.one(env, key)?;
-                self.lookup(v, k)?
+                self.lookup_op(v, k).map_err(|err| context(err,env,base))?.finish(self)?
             }
             Expr::Function(params, variadic, body, lines) => {
                 let closure = Some(Rc::new(Closure {
@@ -724,24 +725,8 @@ impl Lua {
             Expr::Call(..) | Expr::Method(..) => {
                 let (f, args) = self.prepare_call(env, expr)?;
                 let name = match expr {
-                    Expr::Call(target, _, _) => match target.as_ref() {
-                        Expr::Var(name) => {
-                            let kind = if !env.locals.contains_key(name) {
-                                "global"
-                            } else if env.captured.as_ref().and_then(|f| f.locals.get(name))
-                                .is_some_and(|slot| Rc::ptr_eq(slot, &env.locals[name])) {
-                                "upvalue"
-                            } else { "local" };
-                            Some((name.as_str(),kind))
-                        }
-                        Expr::Index(_, key) => match key.as_ref() {
-                            Expr::Bytes(key) => str::from_utf8(key).ok().map(|s| (s, "field")),
-                            _ => None,
-                        },
-                        _ => None,
-                    },
-                    Expr::Method(_, name, _, _) => Some((name.as_str(),"method")),
-                    _ => None,
+                    Expr::Call(target, _, _) => symbol(env, target),
+                    _ => symbol(env, expr),
                 };
                 return self.call_named(f, args, name);
             }
@@ -757,16 +742,18 @@ impl Lua {
                 let call = (self.one(env, f)?, self.list(env, args)?);
                 if let Some(l) = self.debug_state.locals.last_mut() { l.source(env); }
                 self.debug_state.source_line(*line);
+                self.check_callable(&call.0).map_err(|err| context(err,env,f))?;
                 Ok(call)
             }
             Expr::Method(base, name, args, line) => {
                 let recv = self.one(env, base)?;
-                let f = self.lookup(recv.clone(), bytes(name))?;
+                let f = self.lookup_op(recv.clone(), bytes(name)).map_err(|err| context(err,env,base))?.finish(self)?;
                 self.roots.value(&f);
                 let mut argv = vec![recv];
                 argv.extend(self.list(env, args)?);
                 if let Some(l) = self.debug_state.locals.last_mut() { l.source(env); }
                 self.debug_state.source_line(*line);
+                self.check_callable(&f).map_err(|err| context(err,env,expr))?;
                 Ok((f, argv))
             }
             _ => Err("call expression expected".into()),
@@ -794,11 +781,17 @@ impl Lua {
             self.roots.restore(mark);
             self.roots.value(&f);
             self.roots.values(&args);
+            if let Some(locals) = self.debug_state.locals.last_mut() {
+                locals.redirects = redirects;
+            }
+            if redirects > 0 && let Some(frame) = self.debug_state.stack.last_mut() {
+                *frame = f.clone();
+            }
             let id = match f {
                 Value::Native(name) => return self.native(name, args),
                 Value::Function(id) => id,
                 _ => {
-                    if redirects >= 64 {
+                    if redirects >= 15 {
                         return Err("'__call' chain too long".into());
                     }
                     let target = self.metamethod(&f, "__call")
@@ -849,6 +842,8 @@ impl Lua {
             }
             if let Some(name) = &closure.variadic {
                 if name.is_empty() || closure.indexed_only {
+                    let label = if name.is_empty() { "(vararg table)" } else { name };
+                    Rc::make_mut(&mut env.bindings).push((Rc::from(label),Rc::new(RefCell::new(Value::Nil))));
                     env.varargs = Varargs::Hidden(Rc::new(RefCell::new(actuals.collect())));
                 } else {
                     let packed = self.table_lib("table.pack", actuals.collect())?;
@@ -952,6 +947,12 @@ impl Lua {
     fn block(&mut self, env: &mut Env, block: &Block) -> Result<Flow> {
         let mut closers = Vec::new();
         let result = self.statements(env, block, &mut closers);
+        if !closers.is_empty() {
+            self.roots.env(env);
+            if let Some(locals) = self.debug_state.locals.last_mut() {
+                locals.source(env);
+            }
+        }
         self.close_scope(closers, result)
     }
 
@@ -1132,6 +1133,11 @@ impl Lua {
                             Ok(flow)
                         }
                     });
+                // Both paths out of the test still expose the iteration's
+                // locals to debug.getlocal from a closing metamethod.
+                if !pending.is_empty() && let Some(locals) = self.debug_state.locals.last_mut() {
+                    locals.source(&scope);
+                }
                 let flow = self.close_scope(pending, result)?;
                 self.roots.restore(mark);
                 match flow {
@@ -1184,6 +1190,7 @@ impl Lua {
     }
 
     fn raise(&mut self, value: Value) -> Result<Values> {
+        let value = if value == Value::Nil { bytes("<no error object>") } else { value };
         let message = String::from_utf8_lossy(&render(&value)).into_owned();
         self.pending_error = Some(value);
         Err(message)
@@ -1247,13 +1254,12 @@ impl Lua {
                     _ => Rc::new(b"=(load)".to_vec()),
                 },
             };
-            let (body, lines) = match crate::compiler::parse_named(data, Some(label)) {
+            let (body, lines) = match crate::compiler::parse_named(data, Some(label.clone())) {
                 Ok(body) => body,
                 Err(msg) => {
-                    let message = match args.get(1) {
-                        Some(Value::Bytes(label)) => format!("{}: {msg}", String::from_utf8_lossy(label)),
-                        _ => msg,
-                    };
+                    let source = debug::short_source(&label);
+                    let location = msg.strip_prefix("chunk:").or_else(||msg.strip_prefix("line ")).unwrap_or(&msg);
+                    let message = format!("{}:{location}", String::from_utf8_lossy(&source));
                     return Ok(vec![Value::Nil, bytes(&message)]);
                 }
             };
@@ -1283,6 +1289,7 @@ impl Lua {
                 self.append_output(b"\n")?;
                 return Ok(vec![]);
             }
+            "tostring" if args.is_empty() => return Err("bad argument #1 to 'tostring' (value expected)".into()),
             "tostring" => Value::bytes(self.stringify(&first)?),
             "rawequal" => binary("==", first, at(&args, 1))?,
             "rawlen" => match first {
@@ -1303,7 +1310,20 @@ impl Lua {
                 }
                 first
             }
-            "error" => return self.raise(first),
+            "error" => {
+                let level = match args.get(1) {
+                    None | Some(Value::Nil) => 1,
+                    Some(v) => crate::stdlib::integer(v)?,
+                };
+                if let Value::Bytes(message) = &first && level > 0
+                    && let Ok(level) = usize::try_from(level)
+                    && let Some(mut prefix) = self.error_location(level)
+                {
+                    prefix.extend_from_slice(message);
+                    return self.raise(Value::bytes(prefix));
+                }
+                return self.raise(first);
+            }
             "load" => return self.load_value(&args),
             "collectgarbage" => self.control_gc(&args)?,
             "assert" => {
@@ -1448,6 +1468,9 @@ mod io;
 mod package;
 #[path = "meta.rs"]
 mod meta;
+#[path = "diagnostics.rs"]
+mod diagnostics;
+use diagnostics::{context, symbol};
 
 #[path = "gc.rs"]
 mod gc;

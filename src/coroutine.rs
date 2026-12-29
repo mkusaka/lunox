@@ -8,7 +8,7 @@ enum Activation {
     Protected(Option<Value>),
     // A protected error survives a successful, possibly yielding, __close.
     // An error in that handler replaces this one.
-    Closing(Value),
+    Closing(Value, String),
 }
 
 type Stack = Vec<Activation>;
@@ -23,7 +23,7 @@ enum State {
 
 #[derive(Default)]
 pub(super) struct Threads {
-    current: usize,
+    pub(super) current: usize,
     debug: HashMap<usize, super::debug::DebugState>,
     self_close: Option<usize>,
     yield_depth: Option<usize>,
@@ -58,7 +58,7 @@ impl Threads {
 
     pub(super) fn trace(&self, id: usize, mut visit: impl FnMut(&Value)) {
         if let Some(debug) = self.debug.get(&id) {
-            for value in debug.stack.iter().chain(debug.hook.iter()) {
+            for value in &debug.stack {
                 visit(value);
             }
         }
@@ -74,7 +74,7 @@ impl Threads {
         for activation in stack {
             match activation {
                 Activation::Lua(f) => f.trace(&mut visit),
-                Activation::Closing(handler) | Activation::Protected(Some(handler)) => visit(handler),
+                Activation::Closing(handler, _) | Activation::Protected(Some(handler)) => visit(handler),
                 Activation::Pairs | Activation::Protected(None) => {}
             }
         }
@@ -128,7 +128,7 @@ impl Lua {
             .rev()
             .fold(result, |outcome, activation| match activation {
                 Activation::Lua(frame) => frame.close(self, outcome),
-                Activation::Pairs | Activation::Protected(_) | Activation::Closing(_) => outcome,
+                Activation::Pairs | Activation::Protected(_) | Activation::Closing(..) => outcome,
             })
     }
 
@@ -136,7 +136,7 @@ impl Lua {
         for activation in stack {
             match activation {
                 Activation::Lua(frame) => frame.activate(self),
-                Activation::Closing(handler) | Activation::Protected(Some(handler)) => self.roots.value(handler),
+                Activation::Closing(handler, _) | Activation::Protected(Some(handler)) => self.roots.value(handler),
                 Activation::Pairs | Activation::Protected(None) => {}
             }
         }
@@ -196,7 +196,7 @@ impl Lua {
                 ByteExit::TailCall(target, mut args)
                     if !matches!(target, Value::Native(_) | Value::Function(_)) =>
                 {
-                    if redirects >= 64 {
+                    if redirects >= 15 {
                         return Err("'__call' chain too long".into());
                     }
                     let method = self
@@ -227,6 +227,9 @@ impl Lua {
                         if self.threads.yield_depth == Some(self.depth + 1) {
                             frame.activate(self);
                             self.debug_state.push(target);
+                            if let Some(locals) = self.debug_state.locals.last_mut() {
+                                locals.redirects = redirects;
+                            }
                             self.hook("call")?;
                         }
                         stack.push(Activation::Lua(Box::new(frame)));
@@ -243,10 +246,11 @@ impl Lua {
                         action = ByteExit::Return(values);
                         continue;
                     }
-                    Some(Activation::Closing(error)) => {
+                    Some(Activation::Closing(error, message)) => {
                         self.pending_error = Some(error.clone());
+                        let original = std::mem::take(message);
                         stack.pop();
-                        return Err("resuming protected unwinding".into());
+                        return Err(original);
                     }
                     Some(Activation::Protected(_)) => {
                         stack.pop();
@@ -309,7 +313,7 @@ impl Lua {
                     };
                     let error = self.pending_error.take().unwrap_or_else(|| bytes(&message));
                     self.roots.value(&error);
-                    stack.push(Activation::Closing(error.clone()));
+                    stack.push(Activation::Closing(error.clone(), message));
                     action = ByteExit::TailCall(method, vec![value, error]);
                     continue 'resume;
                 }
@@ -455,6 +459,12 @@ impl Lua {
                 } else {
                     error
                 };
+                if let Value::Bytes(message) = &error
+                    && let Some(mut prefix) = self.error_location(1)
+                {
+                    prefix.extend_from_slice(message);
+                    return self.raise(Value::bytes(prefix));
+                }
                 self.raise(error)
             }
         }

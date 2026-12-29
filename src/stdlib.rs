@@ -106,7 +106,14 @@ pub(crate) fn less(a: &Value, b: &Value) -> Result<bool, String> {
         (Float(a), Float(b)) => a < b,
         (Int(a), Float(b)) => compare(*a, *b) == Some(Ordering::Less),
         (Float(a), Int(b)) => compare(*b, *a) == Some(Ordering::Greater),
-        _ => return Err("attempt to compare incompatible values".into()),
+        _ => {
+            let (left, right) = (type_name(a), type_name(b));
+            return Err(if left == right {
+                format!("attempt to compare two {left} values")
+            } else {
+                format!("attempt to compare {left} with {right}")
+            });
+        }
     })
 }
 
