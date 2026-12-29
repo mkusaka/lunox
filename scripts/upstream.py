@@ -11,10 +11,10 @@ RELEASE = ROOT / "target/release"
 LUA = ROOT / "target/reference/lua-5.5.1/src/lua"
 
 
-def invoke(command, cwd):
+def invoke(command, cwd, timeout=120):
     try:
         result = subprocess.run(command, cwd=cwd, stdin=subprocess.DEVNULL,
-                                capture_output=True, timeout=120, check=False)
+                                capture_output=True, timeout=timeout, check=False)
     except subprocess.TimeoutExpired:
         return "timeout"
     if result.returncode == 0:
@@ -30,6 +30,8 @@ def main():
                       help="Cross-load Lunox and reference chunks without executing them.")
     mode.add_argument("--inventory", action="store_true",
                         help="Run syntax checks only. Do not infer semantic compatibility.")
+    mode.add_argument("--large", action="store_true",
+                      help="Run big and verybig without the portable suite's reduced limits.")
     mode.add_argument("--individual", nargs="+", metavar="TEST",
                       help="Run named portable tests in fresh VMs. This does not replace all.lua.")
     args = parser.parse_args()
@@ -38,6 +40,21 @@ def main():
     with tempfile.TemporaryDirectory() as temp:
         working = Path(temp) / "tests"
         shutil.copytree(SUITE, working)
+        if args.large:
+            # big.lua expects the caller to resume its coroutine after
+            # receiving 'b'. verybig.lua needs a writable scratch file.
+            commands = {
+                "big": ["--allow-files", "-e",
+                        'local f=coroutine.wrap(assert(loadfile("big.lua"))); '
+                        'assert(f()=="b"); assert(f()=="a")'],
+                "verybig": ["--temp-files", "verybig.lua"],
+            }
+            passed = 0
+            for name, flags in commands.items():
+                status = invoke([RELEASE / "lunox", *flags], working, timeout=300)
+                print(name, status.replace(temp, "<tmp>"), flush=True)
+                passed += status == "pass"
+            return int(passed != len(commands))
         if args.individual:
             if len(set(args.individual)) != len(args.individual):
                 parser.error("duplicate test")

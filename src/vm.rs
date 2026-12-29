@@ -1589,6 +1589,18 @@ impl Lua {
             };
             let (body, lines) = match crate::compiler::parse_named(data, Some(label.clone())) {
                 Ok(body) => body,
+                Err(msg)
+                    if self.depth < 10 && msg.contains(": syntax nesting limit overflow near ") =>
+                {
+                    let proto = match crate::compiler::compile_deep(data, label) {
+                        Ok(proto) => proto,
+                        Err(message) => return Ok(vec![Value::Nil, bytes(&message)]),
+                    };
+                    let id = self.guest_function(None)?;
+                    self.byte_functions
+                        .insert(id, Rc::new(bytevm::ByteFn::loaded(proto, env)));
+                    return Ok(vec![Value::Function(id)]);
+                }
                 Err(msg) => {
                     let source = debug::error_source(&label);
                     let location = msg

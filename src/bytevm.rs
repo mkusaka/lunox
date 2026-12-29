@@ -106,10 +106,15 @@ impl Frame {
                 })
             })
             .collect();
+        let extra = if function.proto.flags & 3 == 0 {
+            Vec::new()
+        } else {
+            args.collect()
+        };
         Ok(Self {
             function,
             owner: None,
-            varargs: Rc::new(RefCell::new(args.collect())),
+            varargs: Rc::new(RefCell::new(extra)),
             waiting: None,
             concat: None,
             closers: CloseStack::default(),
@@ -171,7 +176,8 @@ impl Frame {
         match dest {
             Destination::Register(reg) => self.write(reg, value),
             Destination::Test(expected) if truth(&value) != expected => self.jump(1),
-            Destination::Test(_) | Destination::Discard => Ok(()),
+            Destination::Test(_) => self.next_jump(),
+            Destination::Discard => Ok(()),
             Destination::Results(start, count) => self.store_results(start, count, &[value]),
         }
     }
@@ -218,6 +224,16 @@ impl Frame {
             return Err("expected EXTRAARG".into());
         }
         Ok(word.ax())
+    }
+
+    // Lua executes the jump paired with a test in the same dispatch,
+    // including when resuming a comparison metamethod. It has no hook event.
+    fn next_jump(&mut self) -> Result<()> {
+        let branch = self.fetch()?;
+        if branch.name()? != "JMP" {
+            return Err("expected conditional jump".into());
+        }
+        self.jump(branch.sj())
     }
 
     fn jump(&mut self, offset: i64) -> Result<()> {
@@ -531,8 +547,11 @@ impl Lua {
                     let value = r.read(if name == "TEST" { a } else { b })?;
                     if truth(&value) != ins.k() {
                         r.jump(1)?;
-                    } else if name == "TESTSET" {
-                        r.write(a, value)?;
+                    } else {
+                        if name == "TESTSET" {
+                            r.write(a, value)?;
+                        }
+                        r.next_jump()?;
                     }
                 }
                 "EQ" | "LT" | "LE" | "EQK" | "EQI" | "LTI" | "LEI" | "GTI" | "GEI" => {

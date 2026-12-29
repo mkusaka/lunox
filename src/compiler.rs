@@ -94,10 +94,28 @@ pub(crate) fn parse_named(
     source: &[u8],
     name: Option<Rc<Vec<u8>>>,
 ) -> Parsed<(Block, FunctionLines)> {
+    parse_bounded(source, name, 48)
+}
+
+// A load from a shallow Lua frame can parse deeper source. Lower that
+// source immediately so the tree interpreter never recurses through it.
+pub(crate) fn compile_deep(source: &[u8], name: Rc<Vec<u8>>) -> Parsed<crate::chunk::Proto> {
+    let (body, lines) = parse_bounded(source, Some(name.clone()), 104)?;
+    let proto = crate::codegen::lower(&body, Some(&lines.statements), Some((*name).clone()))?;
+    crate::validate::validate(&proto)?;
+    Ok(proto)
+}
+
+fn parse_bounded(
+    source: &[u8],
+    name: Option<Rc<Vec<u8>>>,
+    limit: usize,
+) -> Parsed<(Block, FunctionLines)> {
     let mut token_lines = Vec::new();
     let tokens = lex_with_lines(source, |line| token_lines.push(line as u32))?;
     let mut parser = Parser {
         input: source,
+        limit,
         scopes: vec![FunctionScope {
             base: 1,
             first: 0,
@@ -158,6 +176,7 @@ struct FunctionScope {
 }
 
 struct Parser<'a> {
+    limit: usize,
     scopes: Vec<FunctionScope>,
     input: &'a [u8],
     source: Option<Rc<Vec<u8>>>,
@@ -308,8 +327,8 @@ impl Parser<'_> {
 
     // Bound parser recursion and left-associated expression chains separately.
     fn enter(&mut self) -> Parsed<()> {
-        if self.nesting >= 48 {
-            return Err(self.error("syntax nesting limit exceeded"));
+        if self.nesting >= self.limit {
+            return Err(self.error("syntax nesting limit overflow"));
         }
         self.nesting += 1;
         Ok(())
@@ -599,64 +618,19 @@ impl Parser<'_> {
             return Ok(Stmt::Break);
         }
         if self.eat("do") {
-            let body = self.block()?;
-            self.expect("end")?;
-            return Ok(Stmt::Do(body));
+            return self.do_statement();
         }
         if self.eat("if") {
-            let mut branches = Vec::new();
-            loop {
-                let cond = self.expr(0)?;
-                self.expect("then")?;
-                branches.push((cond, self.block()?));
-                if !self.eat("elseif") {
-                    break;
-                }
-            }
-            let otherwise = if self.eat("else") {
-                self.block()?
-            } else {
-                Vec::new()
-            };
-            self.expect("end")?;
-            return Ok(Stmt::If(branches, otherwise));
+            return self.if_statement();
         }
         if self.eat("while") {
-            let cond = self.expr(0)?;
-            self.expect("do")?;
-            return Ok(Stmt::While(cond, self.loop_body("end")?));
+            return self.while_statement();
         }
         if self.eat("repeat") {
-            let saved = self.bindings.len();
-            self.loops += 1;
-            let body = self.statements()?;
-            self.loops -= 1;
-            self.expect("until")?;
-            let condition = self.expr(0)?;
-            self.bindings.truncate(saved);
-            return Ok(Stmt::Repeat(body, condition));
+            return self.repeat_statement();
         }
         if self.eat("for") {
-            let first = self.name()?;
-            if self.eat("=") {
-                let from = self.expr(0)?;
-                self.expect(",")?;
-                let to = self.expr(0)?;
-                let step = if self.eat(",") {
-                    self.expr(0)?
-                } else {
-                    Expr::Int(1)
-                };
-                self.expect("do")?;
-                let body = self.for_body(std::slice::from_ref(&first))?;
-                return Ok(Stmt::For(first, from, to, Box::new(step), body));
-            }
-            let names = self.names(first)?;
-            self.expect("in")?;
-            let values = self.exprs()?;
-            self.expect("do")?;
-            let body = self.for_body(&names)?;
-            return Ok(Stmt::ForIn(names, values, body));
+            return self.for_statement();
         }
         // In standard Lua 5.5 "global" is contextual. Only declarations
         // reserve it. The C test build can instead reserve it everywhere.
@@ -670,59 +644,15 @@ impl Parser<'_> {
             return self.global(line);
         }
         if self.eat("local") {
-            if self.eat("function") {
-                let name = self.name()?;
-                self.check_locals(1)?;
-                self.bindings.push(Binding::Local(name.clone(), false));
-                return Ok(Stmt::LocalFunction(name, self.function(false, line)?));
-            }
-            let default = self.attribute(Attribute::Mutable)?;
-            let mut close = None;
-            let mut names = Vec::new();
-            let mut bindings = Vec::new();
-            loop {
-                let name = self.name()?;
-                let attr = self.attribute(default)?;
-                if attr == Attribute::Close && close.replace(names.len()).is_some() {
-                    return Err(
-                        self.previous_error("multiple to-be-closed variables in a local list")
-                    );
-                }
-                self.check_locals(bindings.len() + 1)?;
-                bindings.push(Binding::Local(name.clone(), attr != Attribute::Mutable));
-                names.push(name);
-                if !self.eat(",") {
-                    break;
-                }
-            }
-            let values = if self.eat("=") {
-                self.exprs()?
-            } else {
-                Vec::new()
-            };
-            self.bindings.extend(bindings);
-            return Ok(match close {
-                Some(index) => Stmt::CloseLocal(names, values, index),
-                None => Stmt::Local(names, values),
-            });
+            return self.local_statement(line);
         }
         if self.eat("function") {
-            let mut target = self.variable(true, true)?;
-            let saved = self.nesting;
-            while self.eat(".") {
-                self.enter()?;
-                target = self.field(target)?;
-            }
-            self.nesting = saved;
-            let method = self.eat(":");
-            if method {
-                target = self.field(target)?;
-            }
-            return Ok(Stmt::Assign(
-                vec![target],
-                vec![self.function(method, line)?],
-            ));
+            return self.function_statement(line);
         }
+        self.assignment_or_call()
+    }
+
+    fn assignment_or_call(&mut self) -> Parsed<Stmt> {
         let mut next = self.prefix(true)?;
         if matches!(next, Expr::Call(..) | Expr::Method(..)) {
             return Ok(Stmt::Call(next));
@@ -743,6 +673,125 @@ impl Parser<'_> {
         }
         self.expect("=")?;
         Ok(Stmt::Assign(targets, self.exprs()?))
+    }
+
+    fn do_statement(&mut self) -> Parsed<Stmt> {
+        let body = self.block()?;
+        self.expect("end")?;
+        Ok(Stmt::Do(body))
+    }
+
+    fn if_statement(&mut self) -> Parsed<Stmt> {
+        let mut branches = Vec::new();
+        loop {
+            let cond = self.expr(0)?;
+            self.expect("then")?;
+            branches.push((cond, self.block()?));
+            if !self.eat("elseif") {
+                break;
+            }
+        }
+        let otherwise = if self.eat("else") {
+            self.block()?
+        } else {
+            Vec::new()
+        };
+        self.expect("end")?;
+        Ok(Stmt::If(branches, otherwise))
+    }
+
+    fn while_statement(&mut self) -> Parsed<Stmt> {
+        let cond = self.expr(0)?;
+        self.expect("do")?;
+        Ok(Stmt::While(cond, self.loop_body("end")?))
+    }
+
+    fn repeat_statement(&mut self) -> Parsed<Stmt> {
+        let saved = self.bindings.len();
+        self.loops += 1;
+        let body = self.statements()?;
+        self.loops -= 1;
+        self.expect("until")?;
+        let condition = self.expr(0)?;
+        self.bindings.truncate(saved);
+        Ok(Stmt::Repeat(body, condition))
+    }
+
+    fn for_statement(&mut self) -> Parsed<Stmt> {
+        let first = self.name()?;
+        if self.eat("=") {
+            let from = self.expr(0)?;
+            self.expect(",")?;
+            let to = self.expr(0)?;
+            let step = if self.eat(",") {
+                self.expr(0)?
+            } else {
+                Expr::Int(1)
+            };
+            self.expect("do")?;
+            let body = self.for_body(std::slice::from_ref(&first))?;
+            return Ok(Stmt::For(first, from, to, Box::new(step), body));
+        }
+        let names = self.names(first)?;
+        self.expect("in")?;
+        let values = self.exprs()?;
+        self.expect("do")?;
+        let body = self.for_body(&names)?;
+        Ok(Stmt::ForIn(names, values, body))
+    }
+
+    fn local_statement(&mut self, line: u32) -> Parsed<Stmt> {
+        if self.eat("function") {
+            let name = self.name()?;
+            self.check_locals(1)?;
+            self.bindings.push(Binding::Local(name.clone(), false));
+            return Ok(Stmt::LocalFunction(name, self.function(false, line)?));
+        }
+        let default = self.attribute(Attribute::Mutable)?;
+        let mut close = None;
+        let mut names = Vec::new();
+        let mut bindings = Vec::new();
+        loop {
+            let name = self.name()?;
+            let attr = self.attribute(default)?;
+            if attr == Attribute::Close && close.replace(names.len()).is_some() {
+                return Err(self.previous_error("multiple to-be-closed variables in a local list"));
+            }
+            self.check_locals(bindings.len() + 1)?;
+            bindings.push(Binding::Local(name.clone(), attr != Attribute::Mutable));
+            names.push(name);
+            if !self.eat(",") {
+                break;
+            }
+        }
+        let values = if self.eat("=") {
+            self.exprs()?
+        } else {
+            Vec::new()
+        };
+        self.bindings.extend(bindings);
+        Ok(match close {
+            Some(index) => Stmt::CloseLocal(names, values, index),
+            None => Stmt::Local(names, values),
+        })
+    }
+
+    fn function_statement(&mut self, line: u32) -> Parsed<Stmt> {
+        let mut target = self.variable(true, true)?;
+        let saved = self.nesting;
+        while self.eat(".") {
+            self.enter()?;
+            target = self.field(target)?;
+        }
+        self.nesting = saved;
+        let method = self.eat(":");
+        if method {
+            target = self.field(target)?;
+        }
+        Ok(Stmt::Assign(
+            vec![target],
+            vec![self.function(method, line)?],
+        ))
     }
 
     fn names(&mut self, first: String) -> Parsed<Vec<String>> {
@@ -831,15 +880,8 @@ impl Parser<'_> {
         Ok(result)
     }
 
-    fn expr(&mut self, limit: u8) -> Parsed<Expr> {
-        let saved = self.nesting;
-        self.enter()?;
-        let start = self
-            .token_lines
-            .get(self.position)
-            .copied()
-            .unwrap_or_default();
-        let mut lhs = match self.peek() {
+    fn primary(&mut self) -> Parsed<Expr> {
+        Ok(match self.peek() {
             Token::Name(_) | Token::Sym("(") => self.prefix(false)?,
             _ => match self.take() {
                 Token::Int(i) => Expr::Int(i),
@@ -858,7 +900,18 @@ impl Parser<'_> {
                 }
                 _ => return Err(self.previous_error("expected expression")),
             },
-        };
+        })
+    }
+
+    fn expr(&mut self, limit: u8) -> Parsed<Expr> {
+        let saved = self.nesting;
+        self.enter()?;
+        let start = self
+            .token_lines
+            .get(self.position)
+            .copied()
+            .unwrap_or_default();
+        let mut lhs = self.primary()?;
         while let Token::Sym(op) = *self.peek() {
             let Some((left, right)) = binding_power(op) else {
                 break;
@@ -866,13 +919,13 @@ impl Parser<'_> {
             if left <= limit {
                 break;
             }
-            self.enter()?;
             let operator = self.token_lines[self.position];
             self.take();
             if op == ".." {
                 // A concat chain is one Lua CONCAT instruction. Parse each
                 // operand at higher precedence without recursing per link.
                 let next = self.expr(left)?;
+                self.enter()?;
                 if self.eat("..") {
                     let mut parts = vec![lhs, next];
                     loop {
@@ -897,6 +950,7 @@ impl Parser<'_> {
                 }
             } else {
                 let next = self.expr(right)?;
+                self.enter()?;
                 let end = self.token_lines[self.position - 1];
                 if start == end && left == right && self.nesting > saved + 3 {
                     if let Expr::Chain(_, steps) = &mut lhs {
@@ -928,7 +982,7 @@ impl Parser<'_> {
 
     fn prefix(&mut self, assignment: bool) -> Parsed<Expr> {
         let saved = self.nesting;
-        let mut base = if self.eat("(") {
+        let base = if self.eat("(") {
             let inner = self.expr(0)?;
             self.expect(")")?;
             Expr::Paren(Box::new(inner))
@@ -938,28 +992,29 @@ impl Parser<'_> {
             }
             self.variable(assignment, false)?
         };
+        self.suffix(base, saved)
+    }
+
+    fn suffix(&mut self, mut base: Expr, saved: usize) -> Parsed<Expr> {
         loop {
             if self.eat(".") {
-                self.enter()?;
                 base = self.field(base)?;
             } else if self.eat("[") {
-                self.enter()?;
                 let index = self.expr(0)?;
                 self.expect("]")?;
                 base = Expr::Index(Box::new(base), Box::new(index));
             } else if self.eat(":") {
-                self.enter()?;
                 let name = self.name()?;
                 let line = self.token_lines[self.position];
                 base = Expr::Method(Box::new(base), name, self.arguments()?, line);
             } else if matches!(self.peek(), Token::Sym("(" | "{") | Token::Bytes(_)) {
-                self.enter()?;
                 let line = self.token_lines[self.position];
                 base = Expr::Call(Box::new(base), self.arguments()?, line);
             } else {
                 self.nesting = saved;
                 return Ok(base);
             }
+            self.enter()?;
         }
     }
 

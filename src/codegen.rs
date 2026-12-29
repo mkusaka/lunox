@@ -528,202 +528,261 @@ impl Generator<'_> {
     }
 
     fn statement(&mut self, stmt: &Stmt) -> Result<()> {
-        let base = self.top;
         match stmt {
-            Stmt::Global(names, exprs) => {
-                let mut next = base;
-                let mut globals = Vec::with_capacity(names.len());
-                for name in names {
-                    globals.push(self.global(name, &mut next)?);
-                }
-                self.adjust(exprs, next, names.len())?;
-                let temp = next + names.len();
-                self.register(temp)?;
-                for (i, (place, key)) in globals.into_iter().enumerate().rev() {
-                    self.read(temp, place)?;
-                    self.proto.code.push(bx("ERRNNIL", temp, key + 1)?);
-                    self.store(place, next + i)?;
-                }
+            Stmt::Global(names, exprs) => self.global_declaration(names, exprs),
+            Stmt::Local(names, exprs) => self.local_declaration(names, exprs, None),
+            Stmt::CloseLocal(names, exprs, index) => {
+                self.local_declaration(names, exprs, Some(*index))
             }
-            Stmt::Local(names, exprs) | Stmt::CloseLocal(names, exprs, _) => {
-                self.adjust(exprs, base, names.len())?;
-                for name in names {
-                    self.locals.push((name.clone(), self.top));
-                    self.top += 1;
-                }
-                self.begin_locals();
-                if let Stmt::CloseLocal(_, _, index) = stmt {
-                    if *index >= names.len() {
-                        return Err("invalid to-be-closed local index".into());
-                    }
-                    self.inside_closing_scope = true;
-                    self.emit("TBC", base + index, 0, 0)?;
-                }
-            }
-            Stmt::Assign(targets, values) => self.assign(targets, values)?,
-            Stmt::Return(exprs) => {
-                self.register(base)?;
-                // Only a bare, single call can transfer its frame. An iterator
-                // may still have a pending close operation, even in nested blocks.
-                if !self.inside_closing_scope
-                    && let [call @ (Expr::Call(..) | Expr::Method(..))] = exprs.as_slice()
-                {
-                    let argc = self.call_operands(call, base)?;
-                    self.emit_call(call, base, argc, self.return_adjustment(), true)?;
-                    self.return_values(base, 0)?;
-                } else {
-                    let b = self.list(exprs, base)?;
-                    self.return_values(base, b)?;
-                }
-            }
-            Stmt::Call(expr) => self.call(expr, base, 1)?,
-            Stmt::Do(body) => self.scope(body)?,
-            Stmt::If(branches, fallback) => {
-                let mut ends = Vec::new();
-                for (condition, body) in branches {
-                    let skip = self.condition(condition)?;
-                    self.scope(body)?;
-                    ends.push(self.reserve_jump()?);
-                    self.patch(skip)?;
-                }
-                self.scope(fallback)?;
-                for end in ends {
-                    self.patch(end)?;
-                }
-            }
-            Stmt::Label(name) => {
-                let label = self
-                    .labels
-                    .last_mut()
-                    .and_then(|m| m.get_mut(name))
-                    .ok_or("missing label")?;
-                label.pc = self.proto.code.len();
-            }
-            Stmt::Goto(name) => {
-                let scope = self
-                    .labels
-                    .iter()
-                    .rposition(|m| m.contains_key(name))
-                    .ok_or("unresolved goto")?;
-                let level = self.labels[scope][name].level;
-                if level > self.top {
-                    return Err("goto enters a local scope".into());
-                }
-                if level < self.top {
-                    self.emit("CLOSE", level, 0, 0)?;
-                }
-                let pc = self.reserve_jump()?;
-                self.labels[scope]
-                    .get_mut(name)
-                    .ok_or("missing label")?
-                    .jumps
-                    .push(pc);
-            }
+            Stmt::LocalFunction(name, expr) => self.local_function(name, expr),
+            Stmt::Assign(targets, values) => self.assign(targets, values),
+            Stmt::Return(exprs) => self.return_statement(exprs),
+            Stmt::Call(expr) => self.call(expr, self.top, 1),
+            Stmt::Do(body) => self.scope(body),
+            Stmt::If(branches, fallback) => self.conditional(branches, fallback),
+            Stmt::Label(name) => self.mark_label(name),
+            Stmt::Goto(name) => self.jump_to(name),
             Stmt::Break => {
                 let pc = self.reserve_jump()?;
                 self.exits.push(pc);
+                Ok(())
             }
-            Stmt::While(condition, body) => {
-                let outer = self.exits.len();
-                let start = self.proto.code.len();
-                let skip = self.condition(condition)?;
-                self.scope(body)?;
-                self.proto.code.push(jump(self.proto.code.len(), start)?);
-                self.patch(skip)?;
-                if self.exits.len() > outer {
-                    self.finish_loop(outer)?;
-                    self.emit("CLOSE", base, 0, 0)?;
-                }
-            }
-            Stmt::Repeat(body, condition) => {
-                let outer = self.exits.len();
-                let start = self.proto.code.len();
-                let locals = self.locals.len();
-                let previous = self.inside_closing_scope;
-                self.statements(body, true)?;
-                self.expr(condition, self.top)?;
-                // Test while the locals are live. A close handler may call
-                // back into Lua or mutate an upvalue used in the condition.
-                self.emit_k("TEST", self.top, 0, 0, true)?;
-                let done = self.reserve_jump()?;
-                let cleanup = self.inside_closing_scope || !self.proto.protos.is_empty();
-                if cleanup {
-                    self.emit("CLOSE", base, 0, 0)?;
-                }
-                self.proto.code.push(jump(self.proto.code.len(), start)?);
-                self.patch(done)?;
-                if cleanup || self.exits.len() > outer {
-                    self.finish_loop(outer)?;
-                    self.emit("CLOSE", base, 0, 0)?;
-                }
-                self.end_locals(base);
-                self.locals.truncate(locals);
-                self.top = base;
-                self.inside_closing_scope = previous;
-            }
+            Stmt::While(condition, body) => self.while_loop(condition, body),
+            Stmt::Repeat(body, condition) => self.repeat_loop(body, condition),
             Stmt::For(name, first, last, step, body) => {
-                let outer = self.exits.len();
-                self.expr(first, base)?;
-                self.expr(last, base + 1)?;
-                self.expr(step, base + 2)?;
-                self.top += 3;
-                self.locals.push((name.clone(), base + 2));
-                let pc = self.reserve_jump()?;
-                let first_child = self.proto.protos.len();
-                self.scope(body)?;
-                if self.proto.protos[first_child..].iter().any(|child| {
-                    child
-                        .upvalues
-                        .iter()
-                        .any(|u| u.in_stack && usize::from(u.index) == base + 2)
-                }) {
-                    self.emit("CLOSE", base + 2, 0, 0)?;
-                }
-                let count = self.proto.code.len() - pc;
-                self.proto.code[pc] = bx("FORPREP", base, count - 1)?;
-                self.proto.code.push(bx("FORLOOP", base, count)?);
-                self.top = base;
-                self.end_locals(base);
-                self.locals.pop();
-                if self.exits.len() > outer {
-                    self.finish_loop(outer)?;
-                    self.emit("CLOSE", base, 0, 0)?;
-                }
+                self.numeric_loop(name, first, last, step, body)
             }
-            Stmt::ForIn(names, values, body) => {
-                let outer = self.exits.len();
-                let nlocals = self.locals.len();
-                self.adjust(values, base, 4)?;
-                self.register(base + 2 + names.len().max(3))?;
-                self.top = base + 3 + names.len();
-                for (i, name) in names.iter().enumerate() {
-                    self.locals.push((name.clone(), base + 3 + i));
-                }
-                let prep = self.reserve_jump()?;
-                let previous = self.inside_closing_scope;
-                self.inside_closing_scope = true;
-                self.scope(body)?;
-                self.inside_closing_scope = previous;
-                if !self.proto.protos.is_empty() {
-                    self.emit("CLOSE", base + 3, 0, 0)?;
-                }
-                let size = self.proto.code.len() - prep - 1;
-                self.proto.code[prep] = bx("TFORPREP", base, size)?;
-                self.emit("TFORCALL", base, 0, names.len())?;
-                self.proto.code.push(bx("TFORLOOP", base, size + 2)?);
-                self.finish_loop(outer)?;
-                self.emit("CLOSE", base, 0, 0)?;
-                self.end_locals(base);
-                self.locals.truncate(nlocals);
-                self.top = base;
-            }
-            Stmt::LocalFunction(name, expr) => {
-                self.locals.push((name.clone(), base));
-                self.top += 1;
-                self.expr(expr, base)?;
-                self.begin_locals();
-            }
+            Stmt::ForIn(names, values, body) => self.generic_loop(names, values, body),
         }
+    }
+
+    fn global_declaration(&mut self, names: &[String], exprs: &[Expr]) -> Result<()> {
+        let base = self.top;
+        let mut next = base;
+        let mut globals = Vec::with_capacity(names.len());
+        for name in names {
+            globals.push(self.global(name, &mut next)?);
+        }
+        self.adjust(exprs, next, names.len())?;
+        let temp = next + names.len();
+        self.register(temp)?;
+        for (i, (place, key)) in globals.into_iter().enumerate().rev() {
+            self.read(temp, place)?;
+            // Zero means the name does not fit the Bx operand.
+            let name_index = if key < 131_071 { key + 1 } else { 0 };
+            self.proto.code.push(bx("ERRNNIL", temp, name_index)?);
+            self.store(place, next + i)?;
+        }
+        Ok(())
+    }
+
+    fn local_declaration(
+        &mut self,
+        names: &[String],
+        exprs: &[Expr],
+        close: Option<usize>,
+    ) -> Result<()> {
+        let base = self.top;
+        self.adjust(exprs, base, names.len())?;
+        for name in names {
+            self.locals.push((name.clone(), self.top));
+            self.top += 1;
+        }
+        self.begin_locals();
+        if let Some(index) = close {
+            if index >= names.len() {
+                return Err("invalid to-be-closed local index".into());
+            }
+            self.inside_closing_scope = true;
+            self.emit("TBC", base + index, 0, 0)?;
+        }
+        Ok(())
+    }
+
+    fn local_function(&mut self, name: &str, expr: &Expr) -> Result<()> {
+        let base = self.top;
+        self.locals.push((name.to_owned(), base));
+        self.top += 1;
+        self.expr(expr, base)?;
+        self.begin_locals();
+        Ok(())
+    }
+
+    fn return_statement(&mut self, exprs: &[Expr]) -> Result<()> {
+        let base = self.top;
+        self.register(base)?;
+        // Only a bare, single call can transfer its frame. An iterator
+        // may still have a pending close operation, even in nested blocks.
+        if !self.inside_closing_scope
+            && let [call @ (Expr::Call(..) | Expr::Method(..))] = exprs
+        {
+            let argc = self.call_operands(call, base)?;
+            self.emit_call(call, base, argc, self.return_adjustment(), true)?;
+            self.return_values(base, 0)?;
+        } else {
+            let b = self.list(exprs, base)?;
+            self.return_values(base, b)?;
+        }
+        Ok(())
+    }
+
+    fn conditional(&mut self, branches: &[(Expr, Block)], fallback: &Block) -> Result<()> {
+        let mut ends = Vec::new();
+        for (condition, body) in branches {
+            let skip = self.condition(condition)?;
+            self.scope(body)?;
+            ends.push(self.reserve_jump()?);
+            self.patch(skip)?;
+        }
+        self.scope(fallback)?;
+        for end in ends {
+            self.patch(end)?;
+        }
+        Ok(())
+    }
+
+    fn mark_label(&mut self, name: &str) -> Result<()> {
+        let label = self
+            .labels
+            .last_mut()
+            .and_then(|m| m.get_mut(name))
+            .ok_or("missing label")?;
+        label.pc = self.proto.code.len();
+        Ok(())
+    }
+
+    fn jump_to(&mut self, name: &str) -> Result<()> {
+        let scope = self
+            .labels
+            .iter()
+            .rposition(|m| m.contains_key(name))
+            .ok_or("unresolved goto")?;
+        let level = self.labels[scope][name].level;
+        if level > self.top {
+            return Err("goto enters a local scope".into());
+        }
+        if level < self.top {
+            self.emit("CLOSE", level, 0, 0)?;
+        }
+        let pc = self.reserve_jump()?;
+        self.labels[scope]
+            .get_mut(name)
+            .ok_or("missing label")?
+            .jumps
+            .push(pc);
+        Ok(())
+    }
+
+    fn while_loop(&mut self, condition: &Expr, body: &Block) -> Result<()> {
+        let base = self.top;
+        let outer = self.exits.len();
+        let start = self.proto.code.len();
+        let skip = self.condition(condition)?;
+        self.scope(body)?;
+        self.proto.code.push(jump(self.proto.code.len(), start)?);
+        self.patch(skip)?;
+        if self.exits.len() > outer {
+            self.finish_loop(outer)?;
+            self.emit("CLOSE", base, 0, 0)?;
+        }
+        Ok(())
+    }
+
+    fn repeat_loop(&mut self, body: &Block, condition: &Expr) -> Result<()> {
+        let base = self.top;
+        let outer = self.exits.len();
+        let start = self.proto.code.len();
+        let locals = self.locals.len();
+        let previous = self.inside_closing_scope;
+        self.statements(body, true)?;
+        self.expr(condition, self.top)?;
+        // Test while the locals are live. A close handler may call
+        // back into Lua or mutate an upvalue used in the condition.
+        self.emit_k("TEST", self.top, 0, 0, true)?;
+        let done = self.reserve_jump()?;
+        let cleanup = self.inside_closing_scope || !self.proto.protos.is_empty();
+        if cleanup {
+            self.emit("CLOSE", base, 0, 0)?;
+        }
+        self.proto.code.push(jump(self.proto.code.len(), start)?);
+        self.patch(done)?;
+        if cleanup || self.exits.len() > outer {
+            self.finish_loop(outer)?;
+            self.emit("CLOSE", base, 0, 0)?;
+        }
+        self.end_locals(base);
+        self.locals.truncate(locals);
+        self.top = base;
+        self.inside_closing_scope = previous;
+        Ok(())
+    }
+
+    fn numeric_loop(
+        &mut self,
+        name: &str,
+        first: &Expr,
+        last: &Expr,
+        step: &Expr,
+        body: &Block,
+    ) -> Result<()> {
+        let base = self.top;
+        let outer = self.exits.len();
+        self.expr(first, base)?;
+        self.expr(last, base + 1)?;
+        self.expr(step, base + 2)?;
+        self.top += 3;
+        self.locals.push((name.to_owned(), base + 2));
+        let pc = self.reserve_jump()?;
+        let first_child = self.proto.protos.len();
+        self.scope(body)?;
+        if self.proto.protos[first_child..].iter().any(|child| {
+            child
+                .upvalues
+                .iter()
+                .any(|u| u.in_stack && usize::from(u.index) == base + 2)
+        }) {
+            self.emit("CLOSE", base + 2, 0, 0)?;
+        }
+        let count = self.proto.code.len() - pc;
+        self.proto.code[pc] = bx("FORPREP", base, count - 1)?;
+        self.proto.code.push(bx("FORLOOP", base, count)?);
+        self.top = base;
+        self.end_locals(base);
+        self.locals.pop();
+        if self.exits.len() > outer {
+            self.finish_loop(outer)?;
+            self.emit("CLOSE", base, 0, 0)?;
+        }
+        Ok(())
+    }
+
+    fn generic_loop(&mut self, names: &[String], values: &[Expr], body: &Block) -> Result<()> {
+        let base = self.top;
+        let outer = self.exits.len();
+        let nlocals = self.locals.len();
+        self.adjust(values, base, 4)?;
+        self.register(base + 2 + names.len().max(3))?;
+        self.top = base + 3 + names.len();
+        for (i, name) in names.iter().enumerate() {
+            self.locals.push((name.clone(), base + 3 + i));
+        }
+        let prep = self.reserve_jump()?;
+        let previous = self.inside_closing_scope;
+        self.inside_closing_scope = true;
+        self.scope(body)?;
+        self.inside_closing_scope = previous;
+        if !self.proto.protos.is_empty() {
+            self.emit("CLOSE", base + 3, 0, 0)?;
+        }
+        let size = self.proto.code.len() - prep - 1;
+        self.proto.code[prep] = bx("TFORPREP", base, size)?;
+        self.emit("TFORCALL", base, 0, names.len())?;
+        self.proto.code.push(bx("TFORLOOP", base, size + 2)?);
+        self.finish_loop(outer)?;
+        self.emit("CLOSE", base, 0, 0)?;
+        self.end_locals(base);
+        self.locals.truncate(nlocals);
+        self.top = base;
         Ok(())
     }
 
