@@ -238,7 +238,7 @@ impl Lua {
         }
         if name == b"_G" {
             let base: Vec<_> = self.tables[catalog]
-                .entries()
+                .stored_entries()
                 .filter_map(|(key, value)| {
                     let Key::Bytes(k) = &key else { return None };
                     if k.as_slice() == b"require"
@@ -322,7 +322,7 @@ impl Lua {
         let mut strings = std::collections::HashSet::new();
         for table in &self.tables {
             total += table.storage_bytes();
-            for (k, v) in table.entries() {
+            for (k, v) in table.stored_entries() {
                 let mut charge = |s: &Rc<Vec<u8>>| {
                     if strings.insert(Rc::as_ptr(s)) {
                         total += size_of::<Vec<u8>>() + s.capacity();

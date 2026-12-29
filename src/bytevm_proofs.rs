@@ -128,3 +128,53 @@ fn small_integer_factors_preserve_wrapped_products() {
     let expected = i128::from(x) * i128::from(y);
     assert_eq!(primitive_integer(op, x, y), Some(expected as i64));
 }
+
+// Compare mixed execution to the primitive binary64 operations. Keep
+// operand order visible for subtraction and compare signed zeros by bits.
+// NaN payload propagation is deliberately not part of Lua equality.
+#[kani::proof]
+fn mixed_subtraction_promotes_the_integer_in_place() {
+    use super::Value::{Float, Int};
+    let integer = kani::any::<i64>();
+    let float = f64::from_bits(kani::any());
+    let op = if kani::any() {
+        Opcode::Sub
+    } else {
+        Opcode::Subk
+    };
+    let (result, expected) = if kani::any() {
+        (
+            super::primitive_math(op, &Int(integer), &Float(float)),
+            integer as f64 - float,
+        )
+    } else {
+        (
+            super::primitive_math(op, &Float(float), &Int(integer)),
+            float - integer as f64,
+        )
+    };
+    let Some(Float(actual)) = result else {
+        panic!("expected a float")
+    };
+    assert!(actual.to_bits() == expected.to_bits() || (actual.is_nan() && expected.is_nan()));
+}
+
+#[kani::proof]
+fn float_fast_paths_preserve_binary64_results() {
+    use super::Value::Float;
+    let x = f64::from_bits(kani::any());
+    let y = f64::from_bits(kani::any());
+    let (op, expected) = match kani::any::<u8>() {
+        0 => (Opcode::Add, x + y),
+        1 => (Opcode::Addk, x + y),
+        2 => (Opcode::Addi, x + y),
+        3 => (Opcode::Sub, x - y),
+        4 => (Opcode::Subk, x - y),
+        5 => (Opcode::Mul, x * y),
+        _ => (Opcode::Mulk, x * y),
+    };
+    let Some(Float(actual)) = super::primitive_math(op, &Float(x), &Float(y)) else {
+        panic!("expected a float")
+    };
+    assert!(actual.to_bits() == expected.to_bits() || (actual.is_nan() && expected.is_nan()));
+}

@@ -13,6 +13,10 @@ struct Address { table:usize, key:Value }
 struct Entry { at:Address, value:Value }
 
 struct Layout {
+    hidden:bool,
+    fixed:usize,
+    args:Vec<Value>,
+    n_token:u64,
     regs:Vec<usize>,
     up:Vec<usize>,
     constants:Vec<Value>,
@@ -300,3 +304,9 @@ fn execute(l:&Layout,s:&mut State,code:&Vec<u32>)
 
 #[path = "interleave.rs"]
 mod interleave;
+
+#[path = "variadic.rs"]
+mod variadic;
+
+#[path = "capture.rs"]
+mod capture;

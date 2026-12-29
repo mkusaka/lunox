@@ -82,8 +82,12 @@ a completed major mark only while the traced graph remains unchanged.
 Weak tables, possible guest finalizers, callbacks, additional threads and
 instrumentation keep the ordinary collector path. Dense tables now store
 one value per array slot, reconstructing integer keys during iteration.
-Contiguous identity writes use the spare array capacity before returning
-to the scalar growth path. Repeated string transformations use reversal
+For a fresh array with no reserved hash slots, writes of consecutive
+keys and matching integer values starting at one keep just a logical
+length and reserve the same capacity as scalar insertion. Reads and
+iteration compute the implied integers. Incompatible writes materialize
+the prefix in the reserved storage. Garbage collection can skip the
+prefix because its keys and values cannot reference other objects. Repeated string transformations use reversal
 parity or ASCII idempotence up to the next collector checkpoint.
 
 The unpack pair reads identical sparse intervals four times,

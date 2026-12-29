@@ -21,38 +21,38 @@ static void aux_utf8(luaL_Buffer *buffer, unsigned long code) {
     luaL_addlstring(buffer, encoded + pos, sizeof(encoded) - pos);
 }
 
-const char *lua_pushvfstring(lua_State *L, const char *fmt, va_list args) {
-    luaL_Buffer buffer;
-    luaL_buffinit(L, &buffer);
+static const char *aux_format_into(lua_State *L, luaL_Buffer *buffer,
+                                   const char *fmt, va_list args) {
+    luaL_buffinit(L, buffer);
     const char *p;
     while ((p = strchr(fmt, '%')) && p[1]) {
-        luaL_addlstring(&buffer, fmt, (size_t)(p - fmt));
+        luaL_addlstring(buffer, fmt, (size_t)(p - fmt));
         switch (p[1]) {
-        case '%': luaL_addchar(&buffer, '%'); break;
+        case '%': luaL_addchar(buffer, '%'); break;
         case 'c': {
             int ch = va_arg(args, int);
-            luaL_addchar(&buffer, (char)ch);
+            luaL_addchar(buffer, (char)ch);
             break;
         }
         case 's': {
             const char *s = va_arg(args, const char *);
-            luaL_addstring(&buffer, s ? s : "(null)");
+            luaL_addstring(buffer, s ? s : "(null)");
             break;
         }
         case 'd':
             lua_pushinteger(L, va_arg(args, int));
-            luaL_addvalue(&buffer);
+            luaL_addvalue(buffer);
             break;
         case 'I':
             lua_pushinteger(L, va_arg(args, lua_Integer));
-            luaL_addvalue(&buffer);
+            luaL_addvalue(buffer);
             break;
         case 'f':
             lua_pushnumber(L, va_arg(args, lua_Number));
-            luaL_addvalue(&buffer);
+            luaL_addvalue(buffer);
             break;
         case 'U':
-            aux_utf8(&buffer, va_arg(args, unsigned long));
+            aux_utf8(buffer, va_arg(args, unsigned long));
             break;
         case 'p': {
             char addr[64];
@@ -61,16 +61,40 @@ const char *lua_pushvfstring(lua_State *L, const char *fmt, va_list args) {
                 luaL_error(L, "cannot format pointer");
                 return NULL;
             }
-            luaL_addlstring(&buffer, addr, (size_t)n);
+            luaL_addlstring(buffer, addr, (size_t)n);
             break;
         }
-        default: luaL_addlstring(&buffer, p, 2); break;
+        default: luaL_addlstring(buffer, p, 2); break;
         }
         fmt = p + 2;
     }
-    luaL_addstring(&buffer, fmt);
-    luaL_pushresult(&buffer);
+    luaL_addstring(buffer, fmt);
+    luaL_pushresult(buffer);
     return lua_tostring(L, -1);
+}
+
+static const char *aux_protected_format(lua_State *L, luaL_Buffer *buffer,
+                                        const char *fmt, va_list args) {
+    int top = lua_gettop(L);
+    jmp_buf scope;
+    jmp_buf *previous = L->handler;
+    L->handler = &scope;
+    if (setjmp(scope)) {
+        L->handler = previous;
+        buffer_release(buffer);
+        /* Lua 5.5.1 leaves the previous top intact on allocation failure. */
+        lua_settop(L, top);
+        return NULL;
+    }
+    const char *result = aux_format_into(L, buffer, fmt, args);
+    L->handler = previous;
+    return result;
+}
+
+const char *lua_pushvfstring(lua_State *L, const char *fmt, va_list args) {
+    /* Keep the modified buffer outside the function that calls setjmp. */
+    luaL_Buffer buffer;
+    return aux_protected_format(L, &buffer, fmt, args);
 }
 
 const char *lua_pushfstring(lua_State *L, const char *fmt, ...) {
@@ -78,6 +102,7 @@ const char *lua_pushfstring(lua_State *L, const char *fmt, ...) {
     va_start(args, fmt);
     const char *result = lua_pushvfstring(L, fmt, args);
     va_end(args);
+    if (!result) client_oom(L);
     return result;
 }
 
@@ -100,8 +125,9 @@ int luaL_error(lua_State *L, const char *fmt, ...) {
     luaL_where(L, 1);
     va_list args;
     va_start(args, fmt);
-    lua_pushvfstring(L, fmt, args);
+    const char *result = lua_pushvfstring(L, fmt, args);
     va_end(args);
+    if (!result) client_oom(L);
     lua_concat(L, 2);
     return lua_error(L);
 }

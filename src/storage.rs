@@ -58,6 +58,30 @@ fn dense_run_stops_at_capacity_or_count() {
 }
 
 impl Table {
+    // An otherwise empty table with live entries represents the range
+    // 1..=live mapped to itself. Reserve exactly the ordinary Vec capacity
+    // at each growth boundary so expanding it never needs an allocation.
+    #[inline]
+    pub(super) fn is_range(&self) -> bool {
+        self.live != 0 && self.array.is_empty() && self.sparse.is_empty()
+    }
+
+    fn array_len(&self) -> usize {
+        if self.is_range() {
+            self.live
+        } else {
+            self.array.len()
+        }
+    }
+
+    #[inline]
+    fn materialize(&mut self) {
+        if self.is_range() {
+            debug_assert!(self.live <= self.array.capacity());
+            self.array.extend((1..=self.live as i64).map(Value::Int));
+        }
+    }
+
     pub(super) fn new() -> Self {
         Self::default()
     }
@@ -91,6 +115,15 @@ impl Table {
 
     #[cold]
     fn rebalance(&mut self, key: &Key, offset: Option<usize>) -> Result<()> {
+        if self.is_range() && offset == Some(self.live) {
+            let total = self.live.checked_add(1).ok_or("table overflow")?;
+            let target = growth::round_slots(total, false).ok_or("table overflow")?;
+            return self
+                .array
+                .try_reserve_exact(target)
+                .map_err(|_| "not enough memory".into());
+        }
+        self.materialize();
         let dense = offset == Some(self.array.len())
             && self.sparse.is_empty()
             && self.array.len() == self.live;
@@ -188,6 +221,7 @@ impl Table {
     }
 
     pub(super) fn ensure_array_size(&mut self, size: usize) -> Result<()> {
+        self.materialize();
         if size > self.array.capacity() {
             if size > growth::MAX_HINT {
                 return Err("table overflow".into());
@@ -209,14 +243,18 @@ impl Table {
             return Ok(vec![
                 Int(array as i64),
                 Int(self.sparse.capacity() as i64),
-                Int(self.array.len() as i64),
+                Int(self.array_len() as i64),
             ]);
         }
         let i = usize::try_from(index).map_err(|_| "index out of range")?;
         if i < array {
             return Ok(vec![
                 Int(index),
-                self.array.get(i).cloned().unwrap_or(Nil),
+                if self.is_range() && i < self.live {
+                    Int(growth::slot_key(i))
+                } else {
+                    self.array.get(i).cloned().unwrap_or(Nil)
+                },
                 Nil,
             ]);
         }
@@ -250,10 +288,20 @@ impl Table {
     }
 
     pub(super) fn contains_key(&self, key: &Key) -> bool {
-        self.get(key).is_some()
+        if self.is_range() {
+            return Self::offset(key).is_some_and(|i| i < self.live);
+        }
+        self.stored(key).is_some()
     }
 
-    pub(super) fn get(&self, key: &Key) -> Option<&Value> {
+    pub(super) fn get(&self, key: &Key) -> Option<Value> {
+        if self.is_range() {
+            return self.contains_key(key).then(|| key.value());
+        }
+        self.stored(key).cloned()
+    }
+
+    fn stored(&self, key: &Key) -> Option<&Value> {
         let entry = Self::offset(key)
             .and_then(|i| self.array.get(i))
             .or_else(|| self.index.get(key).map(|&i| &self.sparse[i].1))?;
@@ -265,7 +313,7 @@ impl Table {
             if i < self.array.capacity() {
                 return 0;
             }
-            if i == self.array.len() && self.sparse.len() == self.sparse.capacity() {
+            if i == self.array_len() && self.sparse.len() == self.sparse.capacity() {
                 return self.array.capacity().max(1) * size_of::<Value>();
             }
         }
@@ -289,6 +337,14 @@ impl Table {
     // non-integer values. Keep scalar growth and failure boundaries.
     #[inline]
     pub(super) fn store_integer(&mut self, index: i64, value: i64) -> Result<()> {
+        if self.is_range() {
+            if index == value && growth::array_offset(index) == Some(self.live) {
+                self.prepare_insert(&Key::Int(index))?;
+                self.live += 1;
+                return Ok(());
+            }
+            self.materialize();
+        }
         if self.sparse.is_empty()
             && growth::array_offset(index) == Some(self.array.len())
             && self.array.len() < self.array.capacity()
@@ -308,6 +364,25 @@ impl Table {
     // for replacements, sparse entries and nonpositive indices. This keeps
     // both the capacity seen by the guest and the partial writes on failure.
     pub(super) fn store_identity_run(&mut self, mut index: i64, mut count: usize) -> Result<()> {
+        // Spare hash capacity can absorb even the first positive key.
+        // Keep such tables on the ordinary insertion path.
+        if self.sparse.capacity() == 0
+            && self.array.is_empty()
+            && growth::array_offset(index) == Some(self.live)
+        {
+            while count != 0 {
+                self.prepare_insert(&Key::Int(index))?;
+                let Some((n, end)) = dense_run(index, count, self.live, self.array.capacity())
+                else {
+                    return Err("invalid dense range".into());
+                };
+                self.live += n;
+                count -= n;
+                index = end;
+            }
+            return Ok(());
+        }
+        self.materialize();
         while count != 0 {
             if self.sparse.is_empty()
                 && let Some((n, end)) =
@@ -330,6 +405,17 @@ impl Table {
         if value == Value::Nil {
             self.remove(&key);
             return;
+        }
+        if self.is_range() {
+            if let (Key::Int(k), Value::Int(v)) = (&key, &value)
+                && k == v
+                && growth::array_offset(*k) == Some(self.live)
+                && self.live < self.array.capacity()
+            {
+                self.live += 1;
+                return;
+            }
+            self.materialize();
         }
         if let Some(i) = Self::offset(&key) {
             if i > self.array.len() && i < self.array.capacity() {
@@ -377,6 +463,10 @@ impl Table {
     }
 
     pub(super) fn remove(&mut self, key: &Key) {
+        if self.is_range() && !self.contains_key(key) {
+            return;
+        }
+        self.materialize();
         let slot = if let Some(slot) = Self::offset(key).and_then(|i| self.array.get_mut(i)) {
             slot
         } else if let Some(&i) = self.index.get(key) {
@@ -391,6 +481,7 @@ impl Table {
     }
 
     pub(super) fn retain(&mut self, mut keep: impl FnMut(&Key, &Value) -> bool) {
+        self.materialize();
         for (i, value) in self.array.iter_mut().enumerate() {
             if *value != Value::Nil && !keep(&Key::Int(growth::slot_key(i)), value) {
                 self.live -= 1;
@@ -420,18 +511,38 @@ impl Table {
             )
     }
 
-    pub(super) fn entries(&self) -> impl Iterator<Item = (Key, &Value)> {
+    // Implicit integers cannot contain collectible references or strings.
+    pub(super) fn stored_entries(&self) -> impl Iterator<Item = (Key, &Value)> {
         self.entries_from(0, 0)
     }
 
-    pub(super) fn range(
-        &self,
-        range: std::ops::RangeInclusive<Key>,
-    ) -> impl Iterator<Item = (Key, &Value)> {
-        self.entries().filter(move |(k, _)| range.contains(k))
+    pub(super) fn integer_range(&self, start: i64, end: i64) -> impl Iterator<Item = (Key, Value)> {
+        let len = if self.is_range() { self.live as i64 } else { 0 };
+        (start.max(1)..=end.min(len))
+            .map(|i| (Key::Int(i), Value::Int(i)))
+            .chain(
+                self.stored_entries()
+                    .filter(move |(k, _)| matches!(k, Key::Int(i) if start <= *i && *i <= end))
+                    .map(|(k, v)| (k, v.clone())),
+            )
     }
 
-    pub(super) fn next(&self, key: Option<Key>) -> Result<Option<(Key, &Value)>> {
+    pub(super) fn next(&self, key: Option<Key>) -> Result<Option<(Key, Value)>> {
+        if self.is_range() {
+            let i = match key {
+                None => 0,
+                Some(key) => {
+                    Self::offset(&key)
+                        .filter(|&i| i < self.live)
+                        .ok_or("invalid key to next")?
+                        + 1
+                }
+            };
+            return Ok((i < self.live).then(|| {
+                let k = growth::slot_key(i);
+                (Key::Int(k), Value::Int(k))
+            }));
+        }
         let (array, sparse) = match key {
             None => (0, 0),
             Some(k) => {
@@ -445,7 +556,10 @@ impl Table {
                 }
             }
         };
-        Ok(self.entries_from(array, sparse).next())
+        Ok(self
+            .entries_from(array, sparse)
+            .next()
+            .map(|(k, v)| (k, v.clone())))
     }
 }
 
@@ -478,9 +592,9 @@ mod tests {
             t.insert(key, Value::Int(i));
         }
         assert_eq!(t.len(), 518);
-        for (key, value) in t.entries() {
+        for (key, value) in t.stored_entries() {
             assert_eq!(key.value(), *value);
-            assert_eq!(t.get(&key), Some(value));
+            assert_eq!(t.get(&key).as_ref(), Some(value));
         }
         assert_eq!(t.next(Some(Key::Int(2)))?.unwrap().0.value(), Value::Int(4));
         Ok(())
@@ -505,7 +619,87 @@ mod tests {
             batched.store_identity_run(start, count)?;
             assert_eq!(scalar.len(), batched.len());
             assert_eq!(scalar.storage_bytes(), batched.storage_bytes());
-            assert!(scalar.entries().eq(batched.entries()));
+            assert!(
+                scalar
+                    .integer_range(i64::MIN, i64::MAX)
+                    .eq(batched.integer_range(i64::MIN, i64::MAX))
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn ranges_respect_hash_reservations_and_survive_expansion() -> Result<()> {
+        for (array, hash) in [(0, 4), (1, 4), (9, 32), (0, 0), (8, 0)] {
+            let mut scalar = Table::new();
+            let mut compact = Table::new();
+            for table in [&mut scalar, &mut compact] {
+                table.reserve(array, hash)?;
+            }
+            for key in 1..=129 {
+                scalar.store_integer(key, key)?;
+            }
+            compact.store_identity_run(1, 128)?;
+            compact.store_integer(129, 129)?;
+            assert_eq!(compact.is_range(), hash == 0);
+            assert_eq!(compact.storage_bytes(), scalar.storage_bytes());
+            for i in -1..=130 {
+                assert_eq!(compact.query(i), scalar.query(i));
+                assert_eq!(compact.get(&Key::Int(i)), scalar.get(&Key::Int(i)));
+                let before = (i != 0).then_some(Key::Int(i));
+                assert!(compact.next(before.clone()) == scalar.next(before));
+            }
+            for table in [&mut scalar, &mut compact] {
+                table.remove(&Key::Int(23));
+                table.insert(Key::Int(29), Value::Bool(false));
+                table.insert(Key::Int(-3), Value::Int(32));
+            }
+            assert!(scalar.stored_entries().eq(compact.stored_entries()));
+        }
+        Ok(())
+    }
+
+    // Exhaust all four-operation histories over three integer positions
+    // and a binary string key. Start from the compact representation and
+    // compare every prefix, including after a failed reservation.
+    #[test]
+    fn bounded_table_migrations_preserve_each_prefix() -> Result<()> {
+        let keys = [
+            Key::Int(1),
+            Key::Int(3),
+            Key::Int(9),
+            Key::bytes(vec![0, 255]),
+        ];
+        for mut trace in 0..8usize.pow(4) {
+            let mut table = Table::new();
+            table.store_identity_run(1, 2)?;
+            let mut model =
+                BTreeMap::from([(Key::Int(1), Value::Int(1)), (Key::Int(2), Value::Int(2))]);
+            for step in 0..4 {
+                let key = keys[trace % 4].clone();
+                if trace & 4 == 0 {
+                    table.remove(&key);
+                    model.remove(&key);
+                } else {
+                    let value = Value::Int(30 + step);
+                    table.prepare_insert(&key)?;
+                    table.insert(key.clone(), value.clone());
+                    model.insert(key, value);
+                }
+                trace /= 8;
+                assert!(table.reserve(usize::MAX, 1).is_err());
+                assert_eq!(table.len(), model.len());
+                for key in &keys {
+                    assert_eq!(table.get(key).as_ref(), model.get(key));
+                }
+                let mut remaining = model.clone();
+                let mut after = None;
+                while let Some((key, value)) = table.next(after)? {
+                    assert_eq!(remaining.remove(&key), Some(value));
+                    after = Some(key);
+                }
+                assert!(remaining.is_empty());
+            }
         }
         Ok(())
     }
@@ -526,11 +720,11 @@ mod tests {
                 model.insert(k.clone(), Value::Int(i));
             }
             assert_eq!(table.len(), model.len());
-            assert_eq!(table.get(&k), model.get(&k));
+            assert_eq!(table.get(&k).as_ref(), model.get(&k));
         }
         let mut previous = None;
         while let Some((key, value)) = table.next(previous)? {
-            assert_eq!(model.remove(&key).as_ref(), Some(value));
+            assert_eq!(model.remove(&key), Some(value));
             table.remove(&key);
             previous = Some(key);
         }
@@ -613,8 +807,8 @@ mod tests {
                 let mut visited = BTreeMap::new();
                 let mut key = None;
                 while let Some((k, v)) = t.next(key)? {
-                    assert_eq!(t.get(&k), Some(v));
-                    assert!(visited.insert(k.clone(), v.clone()).is_none());
+                    assert_eq!(t.get(&k).as_ref(), Some(&v));
+                    assert!(visited.insert(k.clone(), v).is_none());
                     key = Some(k);
                 }
                 assert!(visited == model);

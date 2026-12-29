@@ -11,6 +11,10 @@ from textwrap import dedent, indent
 
 ROOT = Path(__file__).resolve().parents[1]
 KERNELS = [
+    ("vm", "selection", "select_offset"),
+    ("table_growth", "identity", "slot_key"),
+    ("table_growth", "identity", "array_offset"),
+    ("storage", "identity", "dense_run"),
     ("numeric_loop", "register", "integer_remaining"),
     ("numeric_loop", "register", "integer_next"),
     ("bytevm", "register", "result_end"),
@@ -95,6 +99,17 @@ def check_register_fragment():
         raise ValueError("binding model wire numbers changed")
     if names[68:73] != ["Call", "Tailcall", "Return", "Return0", "Return1"]:
         raise ValueError("call model wire numbers changed")
+    if names[79:84] != ["Closure", "Vararg", "Getvarg", "Errnnil", "Varargprep"]:
+        raise ValueError("closure or variadic wire numbers changed")
+    # The fallback model produces an index into the runtime event list.
+    helpers = re.findall(r"fn arithmetic_helper\(.*?^    \}", source, re.M | re.S)
+    if len(helpers) != 1:
+        raise ValueError("expected one arithmetic helper")
+    order = re.findall(r"let original = \[(.*?)\];", helpers[0], re.S)
+    events = ["+", "-", "*", "%", "^", "/", "//", "&", "|", "~", "<<", ">>"]
+    if (len(order) != 1 or re.findall(r'"([^"]+)"', order[0]) != events
+            or helpers[0].count(".checked_sub(6)") != 1):
+        raise ValueError("arithmetic fallback event order changed")
     for tag, name in tags:
         if names[int(tag)] != name:
             raise ValueError(f"wrong wire tag for {name}")

@@ -117,13 +117,13 @@ impl Lua {
             let source = table_id(source)?;
             let dest = table_id(dest.clone())?;
             let mut entries = Vec::new();
-            for (key, value) in self.tables[source].range(Key::Int(first)..=Key::Int(last)) {
+            for (key, value) in self.tables[source].integer_range(first, last) {
                 if let Key::Int(i) = key {
-                    entries.push((Key::Int(target + (i - first)), value.clone()));
+                    entries.push((Key::Int(target + (i - first)), value));
                 }
             }
             let keys: Vec<_> = self.tables[dest]
-                .range(Key::Int(target)..=Key::Int(end))
+                .integer_range(target, end)
                 .map(|(key, _)| key)
                 .collect();
             for key in keys {
@@ -217,12 +217,12 @@ impl Lua {
                 // Visit the source first. Only nil falls through to the
                 // next table; false and zero are ordinary overrides.
                 for &table in tables {
-                    for (key, value) in self.tables[table].range(Key::Int(start)..=Key::Int(end)) {
+                    for (key, value) in self.tables[table].integer_range(start, end) {
                         if let Key::Int(index) = key {
                             let slot = &mut values[unpack_offset(start, index)];
                             if matches!(slot, Value::Nil) {
-                                self.roots.value(value);
-                                *slot = value.clone();
+                                self.roots.value(&value);
+                                *slot = value;
                             }
                         }
                     }

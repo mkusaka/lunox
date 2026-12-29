@@ -1,7 +1,7 @@
 //! Structural checks for Lua 5.5 prototypes. This pass does not infer register
 //! types, prove termination or replace the VM's runtime bounds checks.
 use crate::chunk::{Constant, Proto};
-use crate::opcode::Instruction;
+use crate::opcode::{Instruction, Opcode};
 
 type Result<T> = std::result::Result<T, String>;
 
@@ -31,18 +31,14 @@ fn check_proto(p: &Proto, depth: usize) -> Result<()> {
     let mut open = None;
     while pc < p.code.len() {
         let word = Instruction(p.code[pc]);
-        match (open, input_top(word)?) {
+        let (input, output) = top_flow(word)?;
+        match (open, input) {
             (None, None) => {}
             (Some(base), Some(start)) if base >= start => {}
             (Some(_), None) => return Err(format!("instruction {pc}: unused open results")),
             _ => return Err(format!("instruction {pc}: missing open results")),
         }
-        open = match word.name()? {
-            "CALL" | "VARARG" if word.c() == 0 => Some(word.a()),
-            // Upstream emits a fallback RETURN after a tail call.
-            "TAILCALL" => Some(word.a()),
-            _ => None,
-        };
+        open = output;
         let consumed = check_op(p, pc).map_err(|err| format!("instruction {pc}: {err}"))?;
         pc += consumed;
     }
@@ -81,13 +77,23 @@ fn require(p: &Proto, pc: usize, kind: &str) -> Result<Instruction> {
 // In Lua's register convention a variable-length list is passed straight
 // to the next instruction. Its length may be zero. Even in that case the
 // consumer must have a valid range, including any preceding fixed values.
-fn input_top(word: Instruction) -> Result<Option<usize>> {
-    Ok(match word.name()? {
-        "RETURN" if word.b() == 0 => Some(word.a()),
-        "CALL" | "TAILCALL" if word.b() == 0 => Some(word.a() + 1),
-        "SETLIST" if word.vb() == 0 => Some(word.a() + 1),
+// (first open input, first open output). A CALL may consume and
+// produce an open list at the same instruction. SETLIST uses vB, not B.
+fn top_flow(word: Instruction) -> Result<(Option<usize>, Option<usize>)> {
+    let op = word.opcode()?;
+    let input = match op {
+        Opcode::Return if word.b() == 0 => Some(word.a()),
+        Opcode::Call | Opcode::Tailcall if word.b() == 0 => Some(word.a() + 1),
+        Opcode::Setlist if word.vb() == 0 => Some(word.a() + 1),
         _ => None,
-    })
+    };
+    let output = match op {
+        Opcode::Call | Opcode::Vararg if word.c() == 0 => Some(word.a()),
+        // Upstream emits a fallback RETURN after a tail call.
+        Opcode::Tailcall => Some(word.a()),
+        _ => None,
+    };
+    Ok((input, output))
 }
 
 // Empty fixed result lists may start at the frame boundary. Neither
@@ -111,7 +117,7 @@ pub(crate) fn branch_target(next: usize, offset: i64, code_len: usize) -> Option
 fn target(p: &Proto, next: usize, offset: i64) -> Result<()> {
     let pc = branch_target(next, offset, p.code.len()).ok_or("invalid branch target")?;
     let dest = at(p, pc)?;
-    if input_top(dest)?.is_some() {
+    if top_flow(dest)?.0.is_some() {
         return Err("branch skips open result producer".into());
     }
     match dest.name()? {

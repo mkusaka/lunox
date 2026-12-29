@@ -7,14 +7,14 @@ verus! {
 type Result<T> = core::result::Result<T, ()>;
 
 #[derive(Clone,Copy,PartialEq,Eq,Structural)]
-enum Value { Nil, Bool(bool), Int(i64), Opaque(u64), Text(u64), Table(usize) }
+enum Value { Nil, Bool(bool), Int(i64), Opaque(u64), Text(u64,usize), Table(usize), FloatImmediate(i64) }
 
 #[derive(Clone,Copy,PartialEq,Eq,Structural)]
-enum Opcode { Move, Loadi, Loadk, Loadkx, Loadfalse, Lfalseskip, Loadtrue, Jmp, Test, Testset, Tforloop, Errnnil,
-              Addi, Addk, Subk, Mulk, Add, Sub, Mul,
+enum Opcode { Move, Loadi, Loadf, Loadk, Loadkx, Loadfalse, Lfalseskip, Loadtrue, Jmp, Test, Testset, Tforloop, Errnnil,
+              Addi, Addk, Subk, Mulk, Modk, Idivk, Add, Sub, Mul, Mod, Idiv,
               Bandk, Bork, Bxork, Shli, Shri, Band, Bor, Bxor, Shl, Shr,
               Eq, Lt, Le, Eqk, Eqi, Lti, Lei, Gti, Gei,
-              Loadnil, Unm, Bnot, Not, Forloop, Forprep }
+              Loadnil, Unm, Bnot, Not, Len, Close, Tbc, Forloop, Forprep, Tforprep }
 
 #[derive(Clone,Copy)]
 struct Instruction(u32);
@@ -91,6 +91,7 @@ impl Instruction {
         ensures op == match tag(self.0) {
             0 => Ok(Opcode::Move),
             1 => Ok(Opcode::Loadi),
+            2 => Ok(Opcode::Loadf),
             3 => Ok(Opcode::Loadk),
             4 => Ok(Opcode::Loadkx),
             5 => Ok(Opcode::Loadfalse),
@@ -100,9 +101,13 @@ impl Instruction {
             22 => Ok(Opcode::Addk),
             23 => Ok(Opcode::Subk),
             24 => Ok(Opcode::Mulk),
+            25 => Ok(Opcode::Modk),
+            28 => Ok(Opcode::Idivk),
             34 => Ok(Opcode::Add),
             35 => Ok(Opcode::Sub),
             36 => Ok(Opcode::Mul),
+            37 => Ok(Opcode::Mod),
+            40 => Ok(Opcode::Idiv),
             29 => Ok(Opcode::Bandk),
             30 => Ok(Opcode::Bork),
             31 => Ok(Opcode::Bxork),
@@ -126,8 +131,12 @@ impl Instruction {
             49 => Ok(Opcode::Unm),
             50 => Ok(Opcode::Bnot),
             51 => Ok(Opcode::Not),
+            52 => Ok(Opcode::Len),
+            54 => Ok(Opcode::Close),
+            55 => Ok(Opcode::Tbc),
             73 => Ok(Opcode::Forloop),
             74 => Ok(Opcode::Forprep),
+            75 => Ok(Opcode::Tforprep),
             56 => Ok(Opcode::Jmp),
             66 => Ok(Opcode::Test),
             67 => Ok(Opcode::Testset),
@@ -139,6 +148,7 @@ impl Instruction {
         match self.0 & 127 {
             0 => Ok(Opcode::Move),
             1 => Ok(Opcode::Loadi),
+            2 => Ok(Opcode::Loadf),
             3 => Ok(Opcode::Loadk),
             4 => Ok(Opcode::Loadkx),
             5 => Ok(Opcode::Loadfalse),
@@ -148,9 +158,13 @@ impl Instruction {
             22 => Ok(Opcode::Addk),
             23 => Ok(Opcode::Subk),
             24 => Ok(Opcode::Mulk),
+            25 => Ok(Opcode::Modk),
+            28 => Ok(Opcode::Idivk),
             34 => Ok(Opcode::Add),
             35 => Ok(Opcode::Sub),
             36 => Ok(Opcode::Mul),
+            37 => Ok(Opcode::Mod),
+            40 => Ok(Opcode::Idiv),
             29 => Ok(Opcode::Bandk),
             30 => Ok(Opcode::Bork),
             31 => Ok(Opcode::Bxork),
@@ -174,8 +188,12 @@ impl Instruction {
             49 => Ok(Opcode::Unm),
             50 => Ok(Opcode::Bnot),
             51 => Ok(Opcode::Not),
+            52 => Ok(Opcode::Len),
+            54 => Ok(Opcode::Close),
+            55 => Ok(Opcode::Tbc),
             73 => Ok(Opcode::Forloop),
             74 => Ok(Opcode::Forprep),
+            75 => Ok(Opcode::Tforprep),
             56 => Ok(Opcode::Jmp),
             66 => Ok(Opcode::Test),
             67 => Ok(Opcode::Testset),
@@ -378,12 +396,14 @@ spec fn arithmetic_value(w:u32, regs:Seq<Value>, constants:Seq<Value>) -> Value 
     let x = regs[b_of(w)]->Int_0;
     let y = match tag(w) {
         21 | 32 | 33 => (c_of(w)-127) as i64,
-        22 | 23 | 24 | 29 | 30 | 31 => constants[c_of(w)]->Int_0,
+        22 | 23 | 24 | 25 | 28 | 29 | 30 | 31 => constants[c_of(w)]->Int_0,
         _ => regs[c_of(w)]->Int_0,
     };
     Value::Int(match tag(w) {
         21 | 22 | 34 => x.wrapping_add(y),
         23 | 35 => x.wrapping_sub(y),
+        25 | 37 => floor::result(x,y).1,
+        28 | 40 => floor::result(x,y).0,
         29 | 41 => x & y,
         30 | 42 => x | y,
         31 | 43 => x ^ y,
@@ -499,12 +519,14 @@ spec fn advance_regs(regs:Seq<Value>, a:int) -> Seq<Value> {
 spec fn valid(w:u32, regs:Seq<Value>, constants:Seq<Value>, pc:int, code:Seq<u32>) -> bool {
     let k=constants.len();
     let len = regs.len();
-    if tag(w)==56 {
+    if tag(w)==54 {
+        a_of(w) <= len
+    } else if tag(w)==56 {
         0 <= pc + 1 + delta(w) < code.len()
     } else {
         a_of(w) < len && match tag(w) {
             0 => b_of(w) < len,
-            1 | 5 | 7 => true,
+            1 | 2 | 5 | 7 => true,
             3 => bx_of(w) < k,
             4 => 0 <= pc + 1 < code.len() && tag(code[pc+1])==84
                     && delta(code[pc+1])+16777215 < k,
@@ -512,6 +534,10 @@ spec fn valid(w:u32, regs:Seq<Value>, constants:Seq<Value>, pc:int, code:Seq<u32
             8 => a_of(w) + b_of(w) < len,
             49 | 50 => b_of(w) < len && regs[b_of(w)] is Int,
             51 => b_of(w) < len,
+            55 => !live(regs[a_of(w)]),
+            52 => b_of(w) < len && regs[b_of(w)] is Text && regs[b_of(w)]->Text_1 <= i64::MAX,
+            75 => a_of(w)+3 < len && !live(regs[a_of(w)+3])
+                && 0 <= pc+1+bx_of(w) < code.len() && tag(code[pc+1+bx_of(w)]) == 76,
             73 | 74 => {
                 let a = a_of(w);
                 a+2 < len && regs[a] is Int && regs[a+1] is Int && regs[a+2] is Int
@@ -521,12 +547,15 @@ spec fn valid(w:u32, regs:Seq<Value>, constants:Seq<Value>, pc:int, code:Seq<u32
                     regs[a+2]->Int_0 != 0 && 0 <= pc+2+bx_of(w) < code.len()
                 }
             },
-            21 | 22 | 23 | 24 | 29 | 30 | 31 | 32 | 33 | 34 | 35 | 36 | 41 | 42 | 43 | 44 | 45 =>
+            21 | 22 | 23 | 24 | 25 | 28 | 29 | 30 | 31 | 32 | 33 | 34 | 35 | 36 | 37 | 40 | 41 | 42 | 43 | 44 | 45 =>
                 0 <= pc+1 < code.len() && 46 <= tag(code[pc+1]) <= 48
                 && b_of(w) < len && regs[b_of(w)] is Int
                 && match tag(w) {
                     21 | 32 | 33 => true,
-                    22 | 23 | 24 | 29 | 30 | 31 => c_of(w)<k && constants[c_of(w)] is Int,
+                    22 | 23 | 24 | 25 | 28 | 29 | 30 | 31 =>
+                            c_of(w)<k && constants[c_of(w)] is Int
+                            && ((tag(w)==25 || tag(w)==28) ==> constants[c_of(w)]->Int_0 != 0),
+                    37 | 40 => c_of(w)<len && regs[c_of(w)] is Int && regs[c_of(w)]->Int_0 != 0,
                     _ => c_of(w)<len && regs[c_of(w)] is Int,
                 },
             57 | 58 | 59 | 60 | 61 | 62 | 63 | 64 | 65 =>
@@ -553,17 +582,23 @@ spec fn update(w:u32, regs:Seq<Value>, constants:Seq<Value>, code:Seq<u32>, pc:i
         49 => Value::Int(0i64.wrapping_sub(regs[b_of(w)]->Int_0)),
         50 => Value::Int(!regs[b_of(w)]->Int_0),
         51 => Bool(!live(regs[b_of(w)])),
-        21 | 22 | 23 | 24 | 29 | 30 | 31 | 32 | 33 | 34 | 35 | 36 | 41 | 42 | 43 | 44 | 45 => arithmetic_value(w,regs,constants),
+        52 => Value::Int(regs[b_of(w)]->Text_1 as i64),
+        21 | 22 | 23 | 24 | 25 | 28 | 29 | 30 | 31 | 32 | 33 | 34 | 35 | 36 | 37 | 40 | 41 | 42 | 43 | 44 | 45 => arithmetic_value(w,regs,constants),
         1 => Value::Int((bx_of(w)-65535) as i64),
+        2 => Value::FloatImmediate((bx_of(w)-65535) as i64),
         3 => constants[bx_of(w)],
         4 => constants[delta(code[pc+1])+16777215],
         _ => Value::Bool(tag(w)==7),
     };
     match tag(w) {
-        56 | 57 | 58 | 59 | 60 | 61 | 62 | 63 | 64 | 65 | 66 | 77 | 82 => regs,
+        54 | 55 | 56 | 57 | 58 | 59 | 60 | 61 | 62 | 63 | 64 | 65 | 66 | 77 | 82 => regs,
         8 => cleared(regs,a_of(w),(b_of(w)+1) as nat),
         73 => advance_regs(regs,a_of(w)),
         74 => prepare_regs(regs,a_of(w)),
+        75 => {
+            let a = a_of(w);
+            regs.update(a+3,regs[a+2]).update(a+2,regs[a+3])
+        },
         67 if !taken(w,regs) => regs,
         _ => regs.update(a_of(w),v),
     }
@@ -571,7 +606,7 @@ spec fn update(w:u32, regs:Seq<Value>, constants:Seq<Value>, code:Seq<u32>, pc:i
 
 spec fn next_pc(w:u32, pc:int, regs:Seq<Value>, constants:Seq<Value>, code:Seq<u32>) -> int {
     match tag(w) {
-        4 | 6 | 21 | 22 | 23 | 24 | 29 | 30 | 31 | 32 | 33 | 34 | 35 | 36 | 41 | 42 | 43 | 44 | 45 => pc+2,
+        4 | 6 | 21 | 22 | 23 | 24 | 25 | 28 | 29 | 30 | 31 | 32 | 33 | 34 | 35 | 36 | 37 | 40 | 41 | 42 | 43 | 44 | 45 => pc+2,
         56 => pc+1+delta(w),
         57 | 58 | 59 | 60 | 61 | 62 | 63 | 64 | 65 =>
             if compare(w,regs,constants) == (w & (1u32 << 15) != 0) {
@@ -580,6 +615,7 @@ spec fn next_pc(w:u32, pc:int, regs:Seq<Value>, constants:Seq<Value>, code:Seq<u
         66 | 67 => if taken(w,regs) { pc+2+delta(code[pc+1]) } else { pc+2 },
         73 if regs[a_of(w)]->Int_0 as u64 != 0 => pc+1-bx_of(w),
         74 if prepared(regs,a_of(w)).is_none() => pc+2+bx_of(w),
+        75 => pc+1+bx_of(w),
         77 if regs[a_of(w)+3] != Nil => pc+1-bx_of(w),
         _ => pc+1,
     }
@@ -605,6 +641,16 @@ fn step(r:&mut Frame) -> (out:Result<()>)
     match name {
         Opcode::Jmp => r.jump(ins.sj())?,
         Opcode::Loadnil => clear(r,a,b)?,
+        Opcode::Tbc => {
+            if truth(&r.read(a)?) { return Err(()); }
+        }
+        // The scalar model projects away the slot identity change.
+        // The mixed trace separately checks the alias restriction.
+        Opcode::Close => {}
+        Opcode::Len => {
+            let Value::Text(_,n) = r.read(b)? else { return Err(()); };
+            r.write(a,Value::Int(n as i64))?;
+        }
         Opcode::Not => r.write(a,Bool(!truth(&r.read(b)?)))?,
         Opcode::Unm | Opcode::Bnot => {
             let Value::Int(x) = r.read(b)? else { return Err(()); };
@@ -661,18 +707,25 @@ fn step(r:&mut Frame) -> (out:Result<()>)
                 r.next_jump()?;
             }
         }
+        Opcode::Tforprep => {
+            let close = r.read(a+3)?;
+            if truth(&close) { return Err(()); }
+            r.write(a+3,r.read(a+2)?)?;
+            r.write(a+2,close)?;
+            r.jump(ins.bx() as i64)?;
+        }
         Opcode::Tforloop if r.read(a + 3)? != Value::Nil => r.jump(-(ins.bx() as i64))?,
         Opcode::Tforloop => {}
         Opcode::Errnnil if r.read(a)? != Value::Nil => { return Err(()); }
         Opcode::Errnnil => {}
         Opcode::Move => r.write(a, r.read(b)?)?,
-        Opcode::Addi | Opcode::Addk | Opcode::Subk | Opcode::Mulk
-        | Opcode::Add | Opcode::Sub | Opcode::Mul
+        Opcode::Addi | Opcode::Addk | Opcode::Subk | Opcode::Mulk | Opcode::Modk | Opcode::Idivk
+        | Opcode::Add | Opcode::Sub | Opcode::Mul | Opcode::Mod | Opcode::Idiv
         | Opcode::Bandk | Opcode::Bork | Opcode::Bxork | Opcode::Shli | Opcode::Shri
         | Opcode::Band | Opcode::Bor | Opcode::Bxor | Opcode::Shl | Opcode::Shr => {
             let lhs = r.read(b)?;
             let rhs = match name {
-                Opcode::Addk | Opcode::Subk | Opcode::Mulk
+                Opcode::Addk | Opcode::Subk | Opcode::Mulk | Opcode::Modk | Opcode::Idivk
                 | Opcode::Bandk | Opcode::Bork | Opcode::Bxork => r.constant(c)?,
                 Opcode::Addi | Opcode::Shli | Opcode::Shri => Value::Int(ins.sc()),
                 _ => r.read(c)?,
@@ -681,6 +734,8 @@ fn step(r:&mut Frame) -> (out:Result<()>)
             if (helper.0 & 127) < 46 || (helper.0 & 127) > 48 { return Err(()); }
             let (Value::Int(x),Value::Int(y)) = (lhs,rhs) else { return Err(()); };
             let z = match name {
+                Opcode::Mod | Opcode::Modk => floor::nonzero_pair(x,y).1,
+                Opcode::Idiv | Opcode::Idivk => floor::nonzero_pair(x,y).0,
                 Opcode::Band | Opcode::Bandk => x & y,
                 Opcode::Bor | Opcode::Bork => x | y,
                 Opcode::Bxor | Opcode::Bxork => x ^ y,
@@ -695,6 +750,7 @@ fn step(r:&mut Frame) -> (out:Result<()>)
             r.write(a,Value::Int(z))?;
         }
         Opcode::Loadi => r.write(a, Value::Int(ins.sbx()))?,
+        Opcode::Loadf => r.write(a,Value::FloatImmediate(ins.sbx()))?,
         Opcode::Loadk => r.write(a, r.constant(ins.bx())?)?,
         Opcode::Loadkx => {
             let idx = r.extra()?;
@@ -925,3 +981,8 @@ fn invoke_fixed(caller:&mut Frame, body:&mut Frame, fuel:usize) -> (out:Result<(
 
 #[path = "fragments/bindings.rs"]
 mod bindings;
+
+mod floor;
+
+#[path = "fragments/fallback.rs"]
+mod fallback;

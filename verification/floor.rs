@@ -75,9 +75,35 @@ verus! {
         assert((x >> 63) == (if x < 0 { -1i64 } else { 0i64 })) by(bit_vector);
     }
 
+    // This projection also supplies a deterministic transition for
+    // the register machine. Its floor law follows from floor_pair.
+    pub(crate) closed spec fn result(a:i64, b:i64) -> (i64, i64)
+        recommends b != 0,
+    {
+        if a == i64::MIN && b == -1 {
+            (i64::MIN, 0)
+        } else {
+            let q = quotient(a as int,b as int);
+            let r = residue(a as int,b as int);
+            if r != 0 && (r < 0) != (b < 0) {
+                ((q-1) as i64, (r+b) as i64)
+            } else {
+                (q as i64, r as i64)
+            }
+        }
+    }
+
+    pub(crate) fn nonzero_pair(a:i64,b:i64) -> (pair:(i64,i64))
+        requires b != 0,
+        ensures pair == result(a,b),
+    {
+        floor_pair(a,b).unwrap()
+    }
+
     fn floor_pair(a: i64, b: i64) -> (pair: Option<(i64, i64)>)
         ensures
             pair.is_none() <==> b == 0,
+            b != 0 ==> pair == Some(result(a,b)),
             match pair {
                 None => true,
                 Some((q,r)) =>

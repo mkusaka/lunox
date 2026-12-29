@@ -378,7 +378,7 @@ impl Lua {
                 }
                 for table in &self.tables {
                     bytes += table.storage_bytes();
-                    for (key, value) in table.entries() {
+                    for (key, value) in table.stored_entries() {
                         if let Key::Bytes(s) = key {
                             bytes += s.capacity();
                         }
@@ -617,7 +617,7 @@ impl Lua {
                         if weak_keys || weak_values {
                             weak_tables.push((id, weak_values));
                         }
-                        for (key, value) in self.tables[id].entries() {
+                        for (key, value) in self.tables[id].stored_entries() {
                             let (strong, target) = edges::entry_edges(
                                 weak_keys,
                                 weak_values,
@@ -705,6 +705,9 @@ impl Lua {
         // are already marked. Strings and other scalar keys/values are
         // represented inline and are never dropped merely for being weak.
         for (id, _) in weak_tables {
+            if self.tables[id].is_range() {
+                continue;
+            }
             self.tables[id].retain(|key, value| {
                 Object::from_key(key).is_none_or(|k| marked.contains(&k))
                     && Object::from_value(value).is_none_or(|v| marked.contains(&v))

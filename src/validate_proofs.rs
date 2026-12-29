@@ -47,3 +47,22 @@ fn jump_from_encoded_word_uses_post_fetch_pc() {
         assert!(target as i128 == expected);
     }
 }
+
+// Independent numeric wire positions are checked against lopcodes.h when
+// preparing the reference interpreter. Quantify all operands and tags.
+#[kani::proof]
+fn open_result_flow_matches_wire_layout() {
+    let word: u32 = kani::any();
+    let tag = word % 128;
+    let a = (word / 128 % 256) as usize;
+    let b = word / 65536 % 256;
+    let c = word / 16777216;
+    let result = top_flow(Instruction(word));
+    assert_eq!(result.is_ok(), tag < 85);
+    if let Ok((input, output)) = result {
+        let consumes = (matches!(tag, 68..=70) && b == 0) || (tag == 78 && b % 64 == 0);
+        let produces = tag == 69 || (matches!(tag, 68 | 80) && c == 0);
+        assert_eq!(input, consumes.then_some(a + usize::from(tag != 70)));
+        assert_eq!(output, produces.then_some(a));
+    }
+}

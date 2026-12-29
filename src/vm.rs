@@ -217,7 +217,7 @@ fn integer(value: Value) -> Result<i64> {
 // before that tail needs the full call, even when it is otherwise valid.
 fn select_offset(index: i64, len: usize, available: usize) -> Option<usize> {
     let count = match index {
-        ..=-1 => usize::try_from(index.unsigned_abs()).ok()?,
+        ..=-1 => usize::try_from(index.abs_diff(0)).ok()?,
         0 => return None,
         1.. => len.saturating_sub(usize::try_from(index - 1).unwrap_or(usize::MAX)),
     };
@@ -430,7 +430,7 @@ impl Lua {
                 } else {
                     let key = Key::bytes(module.as_bytes().to_vec());
                     let id = if let Some(Value::Table(id)) = self.tables[0].get(&key) {
-                        *id
+                        id
                     } else {
                         let id = self.alloc();
                         let hint = match module {
@@ -673,7 +673,6 @@ impl Lua {
     fn get(&self, id: usize, key: Value) -> Value {
         Key::new(key)
             .and_then(|k| self.tables[id].get(&k))
-            .cloned()
             .unwrap_or(Value::Nil)
     }
 
@@ -2313,7 +2312,7 @@ impl Lua {
                     Some(Key::new(key).ok_or("invalid key to next")?)
                 })?;
                 if let Some((k, v)) = pair {
-                    return Ok(vec![k.value(), v.clone()]);
+                    return Ok(vec![k.value(), v]);
                 }
                 Value::Nil
             }

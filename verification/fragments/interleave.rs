@@ -2,6 +2,7 @@
 //! cell vector is the register window. Upvalues may name any cell.
 use crate::{Frame, Value};
 use crate::bindings as bind;
+use super::variadic;
 use super::{Action, Entry, Layout, State};
 use vstd::prelude::*;
 
@@ -13,11 +14,46 @@ spec fn coherent(l:&Layout, r:&Frame, s:&State) -> bool {
     &&& forall |i:int| 0 <= i < l.regs.len() ==> #[trigger] l.regs@[i] == i
 }
 
+// CLOSE replaces slots at and above A. Projecting that replacement
+// away is valid only when no observable upvalue names those slots.
+spec fn detached(l:&Layout, base:int) -> bool {
+    forall |i:int| 0 <= i < l.up.len() ==> !(base <= #[trigger] l.up@[i] < l.regs.len())
+}
+
+spec fn address(base:int, n:int, i:int) -> int {
+    if i < base { i } else { n + i - base }
+}
+
+// A concrete replacement allocates a fresh copy of the suffix.
+// The address renaming preserves every accessible register and
+// upvalue read, including equality of addresses for future writes.
+proof fn close_projection(l:&Layout, cells:Seq<Value>, base:int)
+    requires
+        0 <= base <= l.regs.len() <= cells.len(),
+        detached(l,base),
+    ensures ({
+        let n = cells.len() as int;
+        let fresh = cells + cells.subrange(base,l.regs.len() as int);
+        &&& forall |i:int| 0 <= i < l.regs.len()
+            ==> 0 <= #[trigger] address(base,n,i) < fresh.len() && fresh[address(base,n,i)] == cells[i]
+        &&& forall |i:int,j:int| 0 <= i < l.regs.len() && 0 <= j < l.regs.len()
+            ==> (#[trigger] address(base,n,i) == #[trigger] address(base,n,j)) == (i == j)
+        &&& forall |u:int| 0 <= u < l.up.len() && l.up@[u] < n ==>
+            fresh[#[trigger] l.up@[u] as int] == cells[l.up@[u] as int]
+        &&& forall |i:int,u:int| 0 <= i < l.regs.len() && 0 <= u < l.up.len() && l.up@[u] < n
+            ==> (#[trigger] address(base,n,i) == #[trigger] l.up@[u]) == (i == l.up@[u])
+    }),
+{
+}
+
 spec fn valid(l:&Layout, cells:Seq<Value>, pc:int, code:Seq<u32>) -> bool {
     let w = code[pc];
     &&& 0 <= pc < code.len()
     &&& l.regs.len() <= cells.len()
-    &&& if bind::supported(w) {
+    &&& (crate::tag(w) == 54 ==> detached(l,crate::a_of(w)))
+    &&& if variadic::supported(w) {
+        variadic::valid(l,cells,w,pc,code)
+    } else if bind::supported(w) {
         bind::valid(l,cells,bind::decode_spec(w))
     } else {
         crate::valid(w,cells.take(l.regs.len() as int),l.constants@,pc,code)
@@ -28,7 +64,9 @@ type Snapshot = (Seq<Value>,Seq<Entry>,int);
 
 spec fn transition(l:&Layout, cells:Seq<Value>, log:Seq<Entry>, pc:int, code:Seq<u32>) -> Snapshot {
     let w = code[pc];
-    if bind::supported(w) {
+    if variadic::supported(w) {
+        (variadic::writes(l,cells,w),log,pc+1)
+    } else if bind::supported(w) {
         let a = bind::decode_spec(w);
         (bind::writes(l,cells,log,a),bind::stores(l,cells,log,a),pc+1)
     } else {
@@ -93,13 +131,20 @@ fn step(l:&Layout, r:&mut Frame, s:&mut State) -> (out:crate::Result<()>)
     let word = r.code[r.pc];
     let tag = word & 127;
     let n = l.regs.len();
-    if (9 <= tag && tag <= 18) || tag == 20 {
+    if tag == 80 || tag == 81 || tag == 83 {
+        variadic::step(l,&mut s.cells,word,r.pc,&r.code);
+        r.fetch()?;
+        mirror(&mut r.regs,&s.cells,n);
+    } else if (9 <= tag && tag <= 18) || tag == 20 {
         proof { binding_size(l,s.cells@,s.log@,bind::decode_spec(word)); }
         bind::step(l,s,word);
         r.fetch()?;
         mirror(&mut r.regs,&s.cells,n);
     } else {
-        proof { register_size(word,r.regs@,r.constants@,r.code@,r.pc as int); }
+        proof {
+            register_size(word,r.regs@,r.constants@,r.code@,r.pc as int);
+            if tag == 54 { close_projection(l,s.cells@,crate::a_of(word)); }
+        }
         crate::step(r)?;
         mirror(&mut s.cells,&r.regs,n);
         assert(s.cells@ =~= r.regs@ + old(s).cells@.skip(n as int));

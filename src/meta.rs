@@ -138,9 +138,7 @@ impl Lua {
 
     pub(super) fn metamethod(&self, v: &Value, field: &str) -> Option<Value> {
         let mt = self.raw_metatable(v)?;
-        self.tables[mt]
-            .get(&Key::bytes(field.as_bytes().to_vec()))
-            .cloned()
+        self.tables[mt].get(&Key::bytes(field.as_bytes().to_vec()))
     }
 
     pub(super) fn metatable_of(&self, value: &Value) -> Value {

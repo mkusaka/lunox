@@ -226,6 +226,16 @@ interoperability. The eleven checks in the complete audit count the
 portable comparison, five platform probes, three internal programs and two
 host integrations separately.
 
+### Formatting under allocation failure
+
+The Lua 5.5.1 manual entry for `lua_pushvfstring` says an error pushes a
+message and returns `NULL`. In `c-host/alloc_test.inc` a C callback starts
+with the integer 77 on its stack, refuses all allocation growth and formats
+a string of `2 * LUAL_BUFFERSIZE - 1` bytes with `%s`. The pinned Lua 5.5.1
+library returns `NULL` with the stack still containing only 77. Lunox
+follows this observed behavior. The same callback then restores allocation
+and checks that formatting succeeds again.
+
 ### Rust test library
 
 Only trusted test hosts should call `Lua::enable_test_api()`. The default

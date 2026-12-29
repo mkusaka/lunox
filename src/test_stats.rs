@@ -16,7 +16,7 @@ impl Lua {
                 // Include nested and unreachable-but-not-yet-collected tables,
                 // just as a string census before sweeping would.
                 for table in &self.tables {
-                    for (key, value) in table.entries() {
+                    for (key, value) in table.stored_entries() {
                         if let Key::Bytes(s) = &key {
                             visit(s);
                         }

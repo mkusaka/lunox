@@ -1,6 +1,7 @@
 /* Supplement compare.c with direct probes for the remaining basic
  * stack, optional argument, table and metatable operations. */
 #include <stdio.h>
+#include <math.h>
 #include <string.h>
 #include <assert.h>
 #include <lua.h>
@@ -10,6 +11,79 @@
 static int panic1(lua_State *L) { (void)L; return 0; }
 static int panic2(lua_State *L) { (void)L; return 0; }
 static int length(lua_State *L) { lua_pushinteger(L, 77); return 1; }
+
+static int raw_events;
+
+static void observe_raw(lua_State *L, lua_Debug *ar) {
+    (void)L;
+    (void)ar;
+    ++raw_events;
+}
+
+static int invalid_raw_key(lua_State *L) {
+    lua_newtable(L);
+    lua_pushvalue(L, 1);
+    lua_pushboolean(L, 1);
+    lua_rawset(L, -3);
+    return 0;
+}
+
+static void raw_operations(lua_State *L) {
+    lua_newtable(L);
+    lua_pushinteger(L, 7);
+    lua_rawseti(L, 1, 3);
+    lua_sethook(L, observe_raw, LUA_MASKCALL | LUA_MASKRET, 0);
+    assert(lua_rawequal(L, 1, 1) && !lua_rawequal(L, 2, 2));
+    lua_pushnil(L);
+    assert(lua_next(L, 1));
+    assert(lua_tointeger(L, 2) == 3 && lua_tointeger(L, 3) == 7);
+    lua_pop(L, 1);
+    assert(!lua_next(L, 1) && lua_gettop(L) == 1);
+    lua_sethook(L, NULL, 0, 0);
+    assert(raw_events == 0);
+    lua_pop(L, 1);
+    for (int nan_key=0; nan_key<2; ++nan_key) {
+        lua_pushcfunction(L, invalid_raw_key);
+        if (nan_key) lua_pushnumber(L, NAN);
+        else lua_pushnil(L);
+        assert(lua_pcall(L, 1, 0, 0) == LUA_ERRRUN);
+        assert(!strcmp(lua_tostring(L, -1),
+                       nan_key ? "table index is NaN" : "table index is nil"));
+        lua_pop(L, 1);
+    }
+}
+
+static void replacement_globals(lua_State *L) {
+    lua_pushglobaltable(L);
+    assert(luaL_loadstring(L, "return _ENV") == LUA_OK);
+    lua_newtable(L);
+    lua_pushinteger(L, 77);
+    lua_setfield(L, 3, "x");
+    lua_pushvalue(L, 3);
+    lua_rawseti(L, LUA_REGISTRYINDEX, LUA_RIDX_GLOBALS);
+    assert(lua_getglobal(L, "x") == LUA_TNUMBER && lua_tointeger(L, -1) == 77);
+    lua_pop(L, 1);
+    lua_pushinteger(L, 88);
+    lua_setglobal(L, "y");
+    assert(lua_getfield(L, 3, "y") == LUA_TNUMBER && lua_tointeger(L, -1) == 88);
+    lua_pop(L, 1);
+    assert(luaL_dostring(L, "return _ENV, x+y") == LUA_OK);
+    assert(lua_rawequal(L, 3, -2) && lua_tointeger(L, -1) == 165);
+    lua_settop(L, 2);
+    lua_call(L, 0, 1);
+    assert(lua_rawequal(L, 1, 2));
+    lua_pop(L, 1);
+    lua_rawseti(L, LUA_REGISTRYINDEX, LUA_RIDX_GLOBALS);
+}
+
+static void signed_nan(lua_State *L) {
+    char text[LUA_N2SBUFFSZ];
+    lua_pushnumber(L, -NAN);
+    assert(lua_numbertocstring(L, 1, text) == sizeof("-nan"));
+    assert(!strcmp(text, "-nan") && !strcmp(lua_tostring(L, 1), text));
+    assert(!strcmp(lua_pushfstring(L, "%f:%f:%f", -NAN, -0.0, INFINITY), "-nan:-0.0:inf"));
+    lua_pop(L, 2);
+}
 
 static void builtin_functions(lua_State *L) {
     lua_State *other = luaL_newstate();
@@ -69,6 +143,10 @@ int main(void) {
     lua_State *L = luaL_newstate();
     assert(L);
     luaL_openlibs(L);
+    raw_operations(L);
+    replacement_globals(L);
+    signed_nan(L);
+    assert(lua_gettop(L) == 0);
     builtin_functions(L);
     assert(lua_version(L) == 505);
     assert(strstr(lua_ident, LUA_COPYRIGHT) && strstr(lua_ident, LUA_AUTHORS));

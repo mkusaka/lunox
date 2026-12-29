@@ -109,6 +109,16 @@ fn write_reply(mut out: impl Write, status: i64, value: i64, data: &[u8]) -> Res
     };
     write().map_err(|e| e.to_string())
 }
+// The Linux Lua build formats both NaN signs with the system formatter.
+// Rust Display discards a negative NaN's sign.
+fn host_text(v: &Value) -> Vec<u8> {
+    if matches!(v, Float(n) if n.is_nan() && n.is_sign_negative()) {
+        b"-nan".to_vec()
+    } else {
+        render(v)
+    }
+}
+
 fn kind(v: &Value) -> i64 {
     match v {
         Nil => 0,
@@ -145,7 +155,7 @@ impl Lua {
         // by iterators or installed lazily, absent from the initial tables.
         let mut natives = vec!["ipairsaux", "utf8.codes.strict", "utf8.codes.lax"];
         for table in &vm.tables {
-            for (_, value) in table.entries() {
+            for (_, value) in table.stored_entries() {
                 if let Native(name) = value {
                     natives.push(*name);
                 }
@@ -467,6 +477,12 @@ impl Lua {
             }
         }
     }
+    // LUA_RIDX_GLOBALS can be replaced independently of the original
+    // environment. Existing closures keep their own _ENV upvalue.
+    fn host_globals(&self) -> Value {
+        self.get(self.registry, Int(2))
+    }
+
     fn host_step(
         &mut self,
         s: &mut ApiStack,
@@ -539,7 +555,7 @@ impl Lua {
             }
             "numstr" => {
                 if matches!(x, Int(_) | Float(_)) {
-                    payload = render(&x);
+                    payload = host_text(&x);
                     n = payload.len() as i64 + 1
                 }
             }
@@ -661,7 +677,7 @@ impl Lua {
                 {
                     n = handle.wire(Kind::External);
                 } else if matches!(x, Bytes(_) | Int(_) | Float(_)) {
-                    payload = render(&x);
+                    payload = host_text(&x);
                     n = 1;
                     if !matches!(x, Bytes(_)) {
                         s.put(a, Value::bytes(payload.clone()))?
@@ -747,7 +763,7 @@ impl Lua {
             "load" => {
                 let mode = s.pop()?;
                 let name = s.pop()?;
-                let r = self.load_value(&[Value::bytes(data), name, mode])?;
+                let r = self.load_value(&[Value::bytes(data), name, mode, self.host_globals()])?;
                 if at(&r, 0) == Nil {
                     n = 3;
                     s.values.push(at(&r, 1))
@@ -790,9 +806,14 @@ impl Lua {
                 let set = op.ends_with("set");
                 let value = if set { s.pop()? } else { Nil };
                 let key = s.pop()?;
-                let table = if a == 0 { Table(0) } else { x };
+                let table = if a == 0 { self.host_globals() } else { x };
                 if set {
-                    let key = Key::new(key).ok_or("invalid table key")?;
+                    let error = if key == Nil {
+                        "table index is nil"
+                    } else {
+                        "table index is NaN"
+                    };
+                    let key = Key::new(key).ok_or(error)?;
                     if op == "rawset" {
                         self.set(table_id(table)?, key, value)
                     } else {
@@ -830,7 +851,8 @@ impl Lua {
             "len" => s.values.push(self.unary_op("#", x)?),
             "next" => {
                 let key = s.pop()?;
-                let r = self.call(Native("next"), vec![x, key])?;
+                // Raw C operations do not introduce call or return hooks.
+                let r = self.native("next", vec![x, key])?;
                 if at(&r, 0) != Nil {
                     n = 1;
                     s.values.extend(r)
@@ -845,10 +867,7 @@ impl Lua {
             }
             "equal" => {
                 n = i64::from(
-                    s.valid(a)
-                        && s.valid(b)
-                        && self.call(Native("rawequal"), vec![x, s.get(b)])?.first()
-                            == Some(&Bool(true)),
+                    s.valid(a) && s.valid(b) && super::binary("==", x, s.get(b))? == Bool(true),
                 )
             }
             "eq" | "lt" | "le" => {

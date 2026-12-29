@@ -3,7 +3,7 @@
 [Verification CI](../.github/workflows/verification.yml) runs
 `cargo kani --lib --no-default-features` on the selected Rust target,
 omitting the optional process-wide signal handler. Each top-level Rust file in this
-directory is a Verus unit. The register unit includes both modules in
+directory is a Verus unit. The register unit includes the modules in
 `fragments/`. Before running Verus, use
 `python3 scripts/check_proof_bodies.py` to compare the executable kernels
 with the runtime after stripping common leading indentation. This checks
@@ -65,16 +65,20 @@ trace as the loop invariant. Backward branches are allowed. The count
 measures dispatched instructions, so a consumed helper word or skipped
 instruction does not count as another dispatch.
 
-The simulation admits 44 primary opcode tags under these conditions.
+The simulation admits 53 primary opcode tags under these conditions.
 
 | Family | Admitted transitions |
 | --- | --- |
-| Transfers | MOVE, LOADI, LOADK, LOADKX followed by EXTRAARG, LOADFALSE, LOADTRUE, LFALSESKIP and inclusive LOADNIL ranges |
-| Integer arithmetic | ADD, SUB, MUL, their constant forms ADDI and UNM, with signed 64-bit wrapping |
+| Transfers | MOVE, LOADI, symbolic LOADF, LOADK, LOADKX followed by EXTRAARG, LOADFALSE, LOADTRUE, LFALSESKIP and inclusive LOADNIL ranges |
+| Integer arithmetic | ADD, SUB, MUL, their constant forms, ADDI and UNM, with signed 64-bit wrapping |
+| Floor division | IDIV, IDIVK, MOD, MODK on signed integers with nonzero divisor, including the minimum divided by −1 |
+| String length | LEN on byte strings whose lengths fit in signed 64 bits |
 | Bit operations | BAND, BOR, BXOR, their constant forms, SHL, SHR, SHLI and SHRI and BNOT on integers |
 | Control | JMP, NOT, TEST, TESTSET and the nil check and backward jump of TFORLOOP |
 | Integer comparisons | EQ, LT, LE, EQK, EQI, LTI, LEI, GTI and GEI with integer operands and no floating immediate |
+| Generic loop setup | TFORPREP with no pending closers, nil or false in A+3 and a TFORCALL target |
 | Numeric loops | FORPREP and FORLOOP with integer inputs, nonzero step and batching disabled |
+| Closing | TBC on nil or false and CLOSE without pending closers or observable suffix aliases |
 | Assertions | ERRNNIL when the register is nil |
 
 The trace requires valid indices and in-bounds branch targets. Comparisons
@@ -83,6 +87,13 @@ Arithmetic and bit operations consume a following MMBIN, MMBINI or MMBINK
 word without invoking a metamethod. The model represents other values
 by opaque identities when only copying or testing truth. It models
 right-shift counts by wrapping subtraction from zero.
+
+LOADF stores the decoded signed immediate with a distinct float tag.
+The model does not verify conversion to IEEE 754 or numeric operations
+on these symbolic values. LEN reads a supplied byte length, with no
+proof that the token and length came from an actual string. TFORPREP
+swaps the control and closing slots and jumps to the iterator call.
+The trace must stop there because TFORCALL itself is outside the model.
 
 The numeric loop transitions use the same integer kernels as
 [loops.rs](loops.rs). They require both the jump target and control
@@ -103,10 +114,24 @@ validator establishes the trace preconditions, that shared runtime cells
 refine the vector representation, or that every opcode dispatch, error,
 hook, collection or suspended call agrees with Lua.
 
+## Arithmetic helper operands
+
+[fallback.rs](fragments/fallback.rs) checks the operand plan for MMBIN,
+MMBINI and MMBINK separately from the primary opcode simulation. Given
+the frame at helper execution, it checks the event index, register,
+constant or signed-immediate selection, operand reversal and rejection of
+invalid events or out-of-bounds reads. It also checks restoration of the
+original signed operand when ADDI encodes subtraction or SHRI encodes
+left shift, assuming the pairing and negation conditions checked in
+[validate.rs](../src/validate.rs). The source checker compares the event
+list order and offset with [bytevm.rs](../src/bytevm.rs). The model
+stops at the operands to `prepare_binary`. It does not prove helper
+selection, hook execution, dynamic metamethod lookup or calls.
+
 ## Fixed calls and returns
 
 The `invoke_fixed` theorem in [register.rs](register.rs) composes one
-CALL, a finite trace in the 44-tag fragment and one fixed RETURN, RETURN0
+CALL, a finite trace in the 53-tag fragment and one fixed RETURN, RETURN0
 or RETURN1. Both CALL counts must be nonzero. A CALL with fields B and C
 passes exactly B − 1 arguments and requests C − 1 results. Applying this
 model requires an already resolved callee with exactly B − 1 fixed
@@ -145,18 +170,50 @@ actual hash and array storage, key conversion, collector and hooks open.
 For validated bytecode, the key constants in GETTABUP, GETFIELD, SELF,
 SETFIELD and SETTABUP must be byte strings of at most 40 bytes, as
 required by [validate.rs](../src/validate.rs). The model identifies
-strings by tokens and does not check their lengths.
+strings by tokens paired with lengths. It does not enforce that limit
+or verify interning.
+
+## Closure captures and hidden arguments
+
+[capture.rs](fragments/capture.rs) checks the cell selection loop of
+CLOSURE separately. Each valid descriptor selects the parent's register
+or inherited upvalue address, in descriptor order. A subsequent write
+to any cell changes the observed value at a captured position exactly
+as a read through that address would. This covers duplicate captures.
+It excludes creating function identities, allocation, registration,
+reference counting, garbage collection and closure invocation.
+
+[variadic.rs](fragments/variadic.rs) handles hidden arguments only.
+VARARGPREP runs at entry without packing a table. VARARG with K clear
+and C nonzero writes C − 1 results starting at A, padding with nil or
+discarding excess values and preserving every other cell. GETVARG
+requires B equal to the fixed parameter count. It reads an integer or
+string key from C before writing A. The integer case uses one-based
+indexing with nil for absent positions. A designated single-byte token
+represents the string `n` and reads the count. Other strings yield nil.
+The proof assumes a validated variadic frame, immutable hidden arguments
+whose count fits in a signed 64-bit integer, and consistent text tokens.
+It excludes float-key conversion, open result lists and packed tables.
 
 ## Mixed register and binding traces
 
-[interleave.rs](fragments/interleave.rs) composes the two executable
+[interleave.rs](fragments/interleave.rs) composes three executable
 step functions in the same Verus unit. Any finite trace can interleave
-the 44 register tags and 11 binding tags, provided each executed step
-meets its fragment's preconditions. A single program counter follows
+53 register tags, 11 binding tags and three hidden argument tags,
+provided each executed step meets its fragment's preconditions. A single program counter follows
 the actual branch and skip decisions of the model. The register window
 must occupy distinct consecutive cells starting at zero. Upvalues can
 alias those cells or one another, including in the remaining cells.
-Both fragments use the same constants.
+The register and binding fragments use the same constants.
+
+For TBC on nil or false, the runtime does not register a closer. Both
+TBC and CLOSE assume an empty closer stack. CLOSE additionally requires
+that no upvalue in the layout refer to a register at or above A. The
+`close_projection` lemma compares fresh copies of that suffix with the
+old register window. Every readable register or upvalue retains its
+value, and the equality relation on their cell addresses is unchanged.
+The mixed trace can therefore keep its old layout. This excludes external
+observers of cell identity and aliases hidden in other closures.
 
 The proof checks that synchronizing the window preserves all cells
 outside it and restores agreement after each step. Execution yields
@@ -164,7 +221,28 @@ exactly the cells, table write log and program counter specified by the
 recursive transition on this common store. This is a simulation between
 models. The runtime does not copy the register window this way. The
 proof leaves the representation of shared runtime cells open. Fixed
-calls and returns remain a separate theorem over the 44-tag fragment.
+calls and returns remain a separate theorem over the 53-tag fragment.
+
+## Tags outside the mixed trace
+
+Of the 85 [wire tags](../src/opcode.rs), 67 can start a mixed-model
+step under the restrictions above. The remaining 18 include 14 primary
+operations and four suffix words. The count describes the model. Only
+the selected runtime bodies and dispatch arms listed above are compared
+directly with [bytevm.rs](../src/bytevm.rs).
+
+| Wire numbers | Tags | Boundary |
+| --- | --- | --- |
+| 19 | NEWTABLE | Allocation of a fresh table and reservation of array and hash storage |
+| 26, 27, 38, 39 | POWK, DIVK, POW, DIV | Floating-point conversion, exponentiation and division |
+| 46–48 | MMBIN, MMBINI, MMBINK | Arithmetic suffixes consumed on success. Operand reconstruction is checked separately, dynamic dispatch remains open |
+| 53 | CONCAT | Right-to-left reduction, string allocation and resumable metamethod calls |
+| 68, 70–72 | CALL, RETURN, RETURN0, RETURN1 | Separate fixed-call theorem over a restricted callee. Mixed traces have no call stack or open result lists |
+| 69 | TAILCALL | Frame replacement and native tail-call continuations |
+| 76 | TFORCALL | Iterator invocation and placement of its results before TFORLOOP |
+| 78 | SETLIST | Bulk table writes, including open lists and array growth |
+| 79 | CLOSURE | Capture addresses are checked separately. Function creation and registration remain open |
+| 84 | EXTRAARG | Suffix consumed by LOADKX. NEWTABLE and extended SETLIST are outside the trace |
 
 ## Arithmetic and runtime models
 
@@ -177,6 +255,11 @@ bound on its magnitude. The proof derives truncating division from Euclidean
 division and verifies the sign-mask test and that the adjustment fits.
 Kani independently checks the error wrapper on a small domain and every
 dividend with divisor −1.
+
+The register model imports this same file. For nonzero divisors the
+model projects the quotient or remainder from the verified pair. The
+floor proof runs both standalone and inside the register unit. Summing
+Verus counts across units therefore counts these checks twice.
 
 Run `verus --crate-type lib verification/border.rs` for the table length
 search model. It proves that the returned integer is zero or present, and
@@ -398,6 +481,23 @@ and iteration with a `BTreeMap` model. See the
 [allocation pressure tests](../docs/embedding.md#test-allocation-pressure)
 for checks that exercise actual reservations.
 
+## Compact identity arrays
+
+[identity.rs](identity.rs) compares the count representing a dense
+`t[i] = i` array with an explicit sequence of integers. The source
+checker compares the complete `dense_run`, `slot_key` and `array_offset`
+functions. The run stops at the requested count or the first capacity
+boundary. For any finite schedule of capacities below `i64::MAX`, the
+model commits exactly a prefix of the scalar writes. If it falls short,
+the schedule ended or the next reservation did not supply a free slot.
+
+The model also checks expansion, integer membership, reads and the
+key/value pair returned by `next`, including its end and invalid-key cases.
+It assumes a hole-free identity array with no sparse entries or spare hash
+capacity. The model uses a loop to expand the array. It does not verify
+the runtime iterator, allocation policy, detection of the compact form,
+fallback to ordinary storage, mutations after expansion or GC.
+
 ## Register loops
 
 Run `verus --crate-type lib verification/batch.rs` to check the
@@ -422,7 +522,7 @@ for the final iterations.
 
 ## Register helper checks
 
-Six Kani harnesses in [bytevm_proofs.rs](../src/bytevm_proofs.rs) call
+Eight Kani harnesses in [bytevm_proofs.rs](../src/bytevm_proofs.rs) call
 the production scalar helpers.
 
 - `result_end` consumes an open top exactly once. A fixed count preserves
@@ -438,6 +538,17 @@ the production scalar helpers.
   A separate multiplication harness checks MUL and MULK with an
   arbitrary signed 64-bit accumulator and a factor from 0 through 255.
 
+- The two floating-point harnesses exercise the actual numeric fast path
+  for binary64 addition, subtraction and multiplication, and integer/float
+  subtraction in both orders. The comparison uses Rust operators in Kani,
+  distinguishes signed zeros and permits different NaN payloads. It checks
+  operand selection and promotion, not the target processor or libm.
+
+A separate [validator harness](../src/validate_proofs.rs) compares the
+consumer and producer offsets returned by `top_flow` to the wire bits of
+every instruction word. This includes calls with both lists open and
+the six-bit argument count used by SETLIST.
+
 These properties concern scalar positions, arithmetic and branch
 destinations. They leave copying, aliasing and the dispatch guards open.
 
@@ -451,8 +562,14 @@ budgeted and unbudgeted execution of stripped and unstripped chunks.
 Cases include open calls, varargs, constructors and debug hook access.
 
 The source and register evaluators can use `select_tail` for a native
-`select` count or a suffix available in the borrowed tail. Tests cover
-positive and negative positions, a count, an empty suffix and a rebound
+`select` count or a suffix available in the borrowed tail.
+[selection.rs](selection.rs) checks the actual `select_offset` helper
+for every signed integer index. Given a tail equal to a suffix of the
+complete list, success requires a nonzero index and a requested suffix
+that fits in that tail. The returned offset exposes exactly those
+values. Positive indices beyond the end select an empty suffix. Zero,
+out-of-range negative indices and unavailable prefixes require fallback.
+Tests cover positive and negative positions, a count, an empty suffix and a rebound
 callee. The Kani and Verus checks do not prove tail storage, hook
 visibility, GC reachability or equivalence of this shortcut to a call.
 

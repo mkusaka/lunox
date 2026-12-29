@@ -6,7 +6,7 @@ typedef union {
     max_align_t align;
     struct { size_t size; int userdata; };
 } Allocation;
-typedef struct { size_t live; int reject; size_t userdata; } Ledger;
+typedef struct { size_t live; int reject; size_t userdata; size_t limit; } Ledger;
 
 static void *tracked_alloc(void *ud, void *ptr, size_t old, size_t size) {
     Ledger *ledger = ud;
@@ -21,6 +21,7 @@ static void *tracked_alloc(void *ud, void *ptr, size_t old, size_t size) {
         }
         return NULL;
     }
+    if (ledger->limit && size > ledger->limit) return NULL;
     if (ledger->reject || size > SIZE_MAX-sizeof(Allocation)) return NULL;
     int fresh = !ptr;
     Allocation *p = realloc(block, sizeof(Allocation)+size);
@@ -41,6 +42,47 @@ static void *switched_alloc(void *ud, void *ptr, size_t old, size_t size) {
 static int alloc_callback(lua_State *L) {
     lua_pushliteral(L,"ok");
     return 1;
+}
+
+static const char *aux_format(lua_State *L, const char *fmt, ...);
+
+static int conversion_without_allocator(lua_State *L) {
+    void *ud = NULL;
+    lua_getallocf(L, &ud);
+    Ledger *ledger = ud;
+    lua_pushnumber(L, 1.25);
+    char text[LUA_N2SBUFFSZ];
+    ledger->reject = 1;
+    unsigned n = lua_numbertocstring(L, -1, text);
+    ledger->reject = 0;
+    assert(n == sizeof("1.25") && !strcmp(text, "1.25"));
+    assert(lua_type(L, -1) == LUA_TNUMBER);
+
+    lua_settop(L, 0);
+    lua_pushinteger(L, 77);
+    char large[2 * LUAL_BUFFERSIZE];
+    memset(large, 'x', sizeof(large) - 1);
+    large[sizeof(large) - 1] = 0;
+    ledger->reject = 1;
+    const char *message = aux_format(L, "%s", large);
+    ledger->reject = 0;
+    assert(!message && lua_gettop(L) == 1 && lua_tointeger(L, 1) == 77);
+    assert(!strcmp(aux_format(L, "v=%d", 42), "v=42"));
+    lua_pop(L, 1);
+
+    /* Permit the initial growth, then deny the larger combined buffer. */
+    luaL_Buffer outer;
+    char *bytes = luaL_buffinitsize(L, &outer, sizeof(large));
+    bytes[0] = 'x';
+    int base = lua_gettop(L);
+    size_t before = ledger->live;
+    ledger->limit = 3 * LUAL_BUFFERSIZE;
+    message = aux_format(L, "%s%s", large, large);
+    ledger->limit = 0;
+    assert(!message && lua_gettop(L) == base && ledger->live <= before);
+    luaL_pushresultsize(&outer, 1);
+    assert(!strcmp(lua_tostring(L, -1), "x"));
+    return 0;
 }
 
 static int fail_external(lua_State *L) {
@@ -220,6 +262,10 @@ static void alloc_test(void) {
 
     allocation_lifetimes(L, &state);
     thread_lifetimes(L, &state);
+    lua_pushcfunction(L, conversion_without_allocator);
+    int converted = lua_pcall(L, 0, 0, 0);
+    state.reject = 0;
+    assert(converted == LUA_OK);
     int step = 0;
     lua_pushinteger(L, 27);
     assert(lua_load(L, fail_reader, &step, "=reader", "t") == LUA_ERRRUN);

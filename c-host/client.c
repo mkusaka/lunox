@@ -66,6 +66,7 @@ struct lua_State {
     HostObject *objects;
     size_t nobjects, free_object;
     size_t length;
+    char numeral[LUA_N2SBUFFSZ];
     const char *data;
 };
 
@@ -254,6 +255,13 @@ static int64_t request(lua_State *L, const char *op, int64_t a, int64_t b,
         if (status == 0 && n==1 && (!strcmp(op,"tonum") || !strcmp(op,"toint"))) {
             char valid;
             if (!transfer(L->fd,&valid,1,0) || valid!=1) abort();
+            return value;
+        }
+        /* lua_numbertocstring must also work while the Lua allocator
+         * refuses all allocations. The caller copies these bytes at once. */
+        if (status == 0 && n && !strcmp(op,"numstr")) {
+            if ((size_t)n>=sizeof(L->numeral) || !transfer(L->fd,L->numeral,n,0)) abort();
+            L->data=L->numeral;
             return value;
         }
         if (status == 0 && !strcmp(op,"resume")) {
