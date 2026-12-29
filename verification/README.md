@@ -25,3 +25,11 @@ its successor is absent, even with holes. The caller provides a witness
 that at least one key in 1..=upper is missing. The runtime uses one more
 than the number of live keys for this bound. The model does not prove
 storage bookkeeping or the refinement from hash lookups to a boolean slice.
+
+Run `verus --crate-type lib verification/loops.rs` for integer FORPREP.
+The increasing and decreasing lemmas prove that the last value selected by
+the quotient stays inside the bound and one more step crosses it. Their
+premises exclude empty loops and assume a rounded limit. A separate Kani
+harness checks the full-width distance and signed counter decrement. Neither
+covers floating conversion, debug writes or preservation by the compiler.
+The signed division Kani harness covers pairs of i8 widened to i64.

@@ -2,6 +2,9 @@
 use super::{Key, Lua, Result, Slot, Value, Values, at, bytes, render};
 use crate::stdlib::integer;
 
+#[path = "traceback.rs"]
+mod traceback;
+
 #[derive(Default)]
 pub(super) struct UpvalueIds {
     entries: Vec<(std::rc::Weak<std::cell::RefCell<Value>>, u64)>,
@@ -25,8 +28,9 @@ impl UpvalueIds {
 
 #[derive(Default)]
 pub(super) struct DebugState {
+    pub(super) root_chunk: Option<std::rc::Rc<super::Closure>>,
     pub(super) root_source: Option<std::rc::Rc<Vec<u8>>>,
-    hook_enabled: bool,
+    pub(super) hook_enabled: bool,
     mask: Vec<u8>,
     count: u32,
     remaining: u32,
@@ -51,7 +55,9 @@ impl Position {
             Self::Byte(f, pc) => {
                 let p = &f.proto;
                 let debug = &p.debug;
-                let count = debug.absolute_lines.partition_point(|&(i, _)| i as usize <= *pc);
+                let count = debug
+                    .absolute_lines
+                    .partition_point(|&(i, _)| i as usize <= *pc);
                 let (start, mut line) = match debug.absolute_lines[..count].last() {
                     Some(&(index, line)) => (index as usize + 1, i64::from(line)),
                     None => (0, i64::from(p.line_defined)),
@@ -82,7 +88,11 @@ impl DebugState {
     // Lua discards failed call frames before running __close handlers
     // under the protection of pcall/xpcall.
     pub(super) fn suspend_failed(&mut self) -> Option<SuspendedFrames> {
-        let top = self.stack.iter().rposition(|f| matches!(f, Value::Native("pcall" | "xpcall")))? + 1;
+        let top = self
+            .stack
+            .iter()
+            .rposition(|f| matches!(f, Value::Native("pcall" | "xpcall")))?
+            + 1;
         Some(SuspendedFrames {
             stack: self.stack.split_off(top),
             positions: self.positions.split_off(top),
@@ -96,6 +106,13 @@ impl DebugState {
         self.positions.extend(frames.positions);
         self.locals.extend(frames.locals);
         self.names.extend(frames.names);
+    }
+
+    pub(super) fn method_name(&self) -> Option<&str> {
+        match self.names.last()? {
+            Some((name, "method")) => Some(name),
+            _ => None,
+        }
     }
 
     pub(super) fn push(&mut self, f: Value) {
@@ -127,56 +144,82 @@ impl DebugState {
 
 // FunctionLines stores statements in lexical preorder, independent of
 // control flow. Only walk this metadata when source line hooks are active.
-fn statement_line(body:&super::Block, target:usize, lines:&mut std::slice::Iter<'_,u32>) -> Option<u32> {
+fn statement_line(
+    body: &super::Block,
+    target: usize,
+    lines: &mut std::slice::Iter<'_, u32>,
+) -> Option<u32> {
     use super::Stmt;
     for stmt in body {
-        let line=*lines.next()?;
-        if std::ptr::from_ref(stmt).addr() == target {return Some(line);}
-        let nested=match stmt {
-            Stmt::Do(body) | Stmt::While(_,body) | Stmt::Repeat(body,_) |
-            Stmt::For(_,_,_,_,body) | Stmt::ForIn(_,_,body)=>statement_line(body,target,lines),
-            Stmt::If(branches,otherwise)=>branches.iter().find_map(|(_,branch)|statement_line(branch,target,lines))
-                .or_else(||statement_line(otherwise,target,lines)),
-            _=>None,
+        let line = *lines.next()?;
+        if std::ptr::from_ref(stmt).addr() == target {
+            return Some(line);
+        }
+        let nested = match stmt {
+            Stmt::Do(body)
+            | Stmt::While(_, body)
+            | Stmt::Repeat(body, _)
+            | Stmt::For(_, _, _, _, body)
+            | Stmt::ForIn(_, _, body) => statement_line(body, target, lines),
+            Stmt::If(branches, otherwise) => branches
+                .iter()
+                .find_map(|(_, branch)| statement_line(branch, target, lines))
+                .or_else(|| statement_line(otherwise, target, lines)),
+            _ => None,
         };
-        if nested.is_some(){return nested;}
+        if nested.is_some() {
+            return nested;
+        }
     }
     None
 }
 
 impl Lua {
     pub(super) fn open_registry(&mut self) {
-        let registry=self.alloc();
-        self.registry=registry;
-        self.set(registry,Key::Int(1),Value::Bool(false));
-        self.set(registry,Key::Int(2),Value::Table(0));
-        self.set(registry,Key::Int(3),Value::Thread(0));
-        for (key,value) in [
-            ("_PRELOAD",Value::Table(self.modules[1])),
-            ("_LOADED",Value::Table(self.modules[2])),
-            ("_IO_output",Value::Userdata(self.stdout_id)),
+        let registry = self.alloc();
+        self.registry = registry;
+        self.set(registry, Key::Int(1), Value::Bool(false));
+        self.set(registry, Key::Int(2), Value::Table(0));
+        self.set(registry, Key::Int(3), Value::Thread(0));
+        for (key, value) in [
+            ("_PRELOAD", Value::Table(self.modules[1])),
+            ("_LOADED", Value::Table(self.modules[2])),
+            ("_IO_output", Value::Userdata(self.stdout_id)),
         ] {
-            self.set(registry,Key::bytes(key.as_bytes().to_vec()),value);
+            self.set(registry, Key::bytes(key.as_bytes().to_vec()), value);
         }
     }
 
-    fn hook_function(&self, thread:usize) -> Value {
-        match self.get(self.registry,bytes("_HOOKKEY")) {
-            Value::Table(id) => self.get(id,Value::Thread(thread)),
-            _=> Value::Nil,
+    fn hook_function(&self, thread: usize) -> Value {
+        match self.get(self.registry, bytes("_HOOKKEY")) {
+            Value::Table(id) => self.get(id, Value::Thread(thread)),
+            _ => Value::Nil,
         }
     }
 
     pub(super) fn hook(&mut self, event: &str) -> Result<()> {
-        let flag = if event=="tail call" { b'c' } else { event.as_bytes()[0] };
-        if self.debug_state.busy || (event!="count" && !self.debug_state.mask.contains(&flag)) {
+        let flag = if event == "tail call" {
+            b'c'
+        } else {
+            event.as_bytes()[0]
+        };
+        if self.debug_state.busy || (event != "count" && !self.debug_state.mask.contains(&flag)) {
             return Ok(());
         }
-        if let f @ (Value::Function(_) | Value::Native(_)) = self.hook_function(self.threads.current) {
+        if let f @ (Value::Function(_) | Value::Native(_)) =
+            self.hook_function(self.threads.current)
+        {
             self.debug_state.busy = true;
-            let line = if event=="line" {
-                self.debug_state.positions.last().map(|p| Value::Int(p.line())).unwrap_or(Value::Nil)
-            } else { Value::Nil };
+            let line = if event == "line" {
+                self.debug_state
+                    .positions
+                    .last()
+                    .map(Position::line)
+                    .filter(|line| *line >= 0)
+                    .map_or(Value::Nil, Value::Int)
+            } else {
+                Value::Nil
+            };
             let result = self.call_named(f, vec![bytes(event), line], Some(("?", "hook")));
             self.debug_state.busy = false;
             result?;
@@ -185,7 +228,9 @@ impl Lua {
     }
 
     pub(super) fn count_hook(&mut self) -> Result<()> {
-        if self.debug_state.remaining == 0 || self.debug_state.busy { return Ok(()); }
+        if self.debug_state.remaining == 0 || self.debug_state.busy {
+            return Ok(());
+        }
         self.debug_state.remaining -= 1;
         if self.debug_state.remaining == 0 {
             self.debug_state.remaining = self.debug_state.count;
@@ -194,55 +239,109 @@ impl Lua {
         Ok(())
     }
 
-    pub(super) fn expression_hook(&mut self, line:u32) -> Result<()> {
-        if self.debug_state.busy || !self.debug_state.mask.contains(&b'l') {return Ok(());}
+    pub(super) fn expression_hook(&mut self, line: u32) -> Result<()> {
+        if self.debug_state.busy || !self.debug_state.mask.contains(&b'l') {
+            return Ok(());
+        }
         let previous = self.debug_state.positions.last().map_or(-1, Position::line);
         self.debug_state.source_line(line);
-        if previous != i64::from(line) { self.hook("line")?; }
-        Ok(())
-    }
-
-    pub(super) fn implicit_return_hook(&mut self, line:u32) -> Result<()> {
-        if self.debug_state.busy || !self.debug_state.hook_enabled { return Ok(()); }
-        self.count_hook()?;
-        let previous = self.debug_state.positions.last().map_or(-1, Position::line);
-        self.debug_state.source_line(line);
-        if previous != i64::from(line) { self.hook("line")?; }
-        Ok(())
-    }
-
-    pub(super) fn statement_hook(&mut self, env:&super::Env, stmt:&super::Stmt, back:bool) -> Result<()> {
-        if self.debug_state.busy || !self.debug_state.hook_enabled {return Ok(());}
-        self.count_hook()?;
-        if !self.debug_state.mask.contains(&b'l') {return Ok(());}
-        let Some(closure) = &env.captured else {return Ok(())};
-        if let Some(line) = statement_line(&closure.body,std::ptr::from_ref(stmt).addr(),&mut closure.lines.statements.iter()) {
-            let previous = self.debug_state.positions.last().map_or(-1, Position::line);
-            self.debug_state.source_line(line);
-            if back || previous!=i64::from(line) { self.hook("line")?; }
+        if previous != i64::from(line) {
+            self.hook("line")?;
         }
         Ok(())
     }
 
-    pub(super) fn line_hook(&mut self, f: &std::rc::Rc<super::bytevm::ByteFn>, pc: usize) -> Result<()> {
-        // VARARGPREP runs before the source function starts.
-        if pc == 0 && f.proto.flags & 3 != 0 { return Ok(()); }
+    pub(super) fn implicit_return_hook(&mut self, line: u32) -> Result<()> {
+        if self.debug_state.busy || !self.debug_state.hook_enabled {
+            return Ok(());
+        }
         self.count_hook()?;
-        if self.debug_state.busy || !self.debug_state.mask.contains(&b'l') { return Ok(()); }
+        let previous = self.debug_state.positions.last().map_or(-1, Position::line);
+        self.debug_state.source_line(line);
+        if previous != i64::from(line) {
+            self.hook("line")?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn statement_hook(
+        &mut self,
+        env: &super::Env,
+        stmt: &super::Stmt,
+        back: bool,
+    ) -> Result<()> {
+        if self.debug_state.busy || !self.debug_state.hook_enabled {
+            return Ok(());
+        }
+        if let Some(locals) = self.debug_state.locals.last_mut() {
+            locals.source(env);
+        }
+        self.count_hook()?;
+        if !self.debug_state.mask.contains(&b'l') {
+            return Ok(());
+        }
+        let Some(closure) = &env.captured else {
+            return Ok(());
+        };
+        if let Some(line) = statement_line(
+            &closure.body,
+            std::ptr::from_ref(stmt).addr(),
+            &mut closure.lines.statements.iter(),
+        ) {
+            let previous = self.debug_state.positions.last().map_or(-1, Position::line);
+            self.debug_state.source_line(line);
+            if back || previous != i64::from(line) {
+                // A declaration's initializers run before its names are visible.
+                if let super::Stmt::Local(names, _) = stmt
+                    && let Some(locals) = self.debug_state.locals.last_mut()
+                {
+                    use std::{cell::RefCell, rc::Rc};
+                    let bindings = Rc::make_mut(&mut locals.bindings);
+                    for _ in names {
+                        bindings.push((Rc::from("(temporary)"), Rc::new(RefCell::new(Value::Nil))));
+                    }
+                }
+                self.hook("line")?;
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn line_hook(
+        &mut self,
+        f: &std::rc::Rc<super::bytevm::ByteFn>,
+        pc: usize,
+    ) -> Result<()> {
+        // VARARGPREP runs before the source function starts.
+        if pc == 0 && f.proto.flags & 3 != 0 {
+            return Ok(());
+        }
+        self.count_hook()?;
+        if self.debug_state.busy || !self.debug_state.mask.contains(&b'l') {
+            return Ok(());
+        }
         let previous = self.debug_state.positions.last().map_or(-1, Position::line);
         let back = matches!(self.debug_state.positions.last(), Some(Position::Byte(_, last)) if pc <= *last);
         self.debug_state.byte_line(f.clone(), pc);
         let next = self.debug_state.positions.last().map_or(-1, Position::line);
-        if back || previous != next || pc == 0 { self.hook("line")?; }
+        if back || previous != next || pc == usize::from(f.proto.flags & 3 != 0) {
+            self.hook("line")?;
+        }
         Ok(())
     }
 
     /// The current native frame is level zero. Hide absolute host directories
     /// in error locations even when the caller supplied an absolute file name.
     pub(super) fn error_location(&self, level: usize) -> Option<Vec<u8>> {
-        let index = self.debug_state.stack.len().checked_sub(level.checked_add(1)?)?;
+        let index = self
+            .debug_state
+            .stack
+            .len()
+            .checked_sub(level.checked_add(1)?)?;
         let line = self.debug_state.positions.get(index)?.line();
-        if line <= 0 { return None; }
+        if line <= 0 {
+            return None;
+        }
         let source: &[u8] = match self.debug_state.stack.get(index)? {
             Value::Nil => self.debug_state.root_source.as_ref()?,
             Value::Function(id) => {
@@ -254,26 +353,110 @@ impl Lua {
             }
             _ => return None,
         };
-        if source == b"=?" { return None; }
+        if source == b"=?" {
+            return None;
+        }
         let mut prefix = error_source(source);
         prefix.extend_from_slice(format!(":{line}: ").as_bytes());
         Some(prefix)
     }
 
-    pub(super) fn debug_call(&mut self, f: Value, args: Values, name: Option<(&str, &'static str)>) -> Result<Values> {
+    // During call and return events Lua exposes the transferred values as
+    // numbered stack slots. Changes made by debug.setlocal affect the call.
+    pub(super) fn transfer_hook(&mut self, event: &str, values: &mut Values) -> Result<()> {
+        use std::{cell::RefCell, rc::Rc};
+        let returning = event == "return";
+        let flag = if returning { b'r' } else { b'c' };
+        if self.debug_state.busy || !self.debug_state.mask.contains(&flag) {
+            return Ok(());
+        }
+        let Some(frame) = self.debug_state.locals.last_mut() else {
+            return Ok(());
+        };
+        let mut lua = false;
+        let mut names = Vec::<Rc<str>>::new();
+        if let Some(Value::Function(id)) = self.debug_state.stack.last() {
+            if let Some(f) = self.byte_functions.get(id) {
+                lua = true;
+                if !returning {
+                    for i in 0..usize::from(f.proto.num_params) {
+                        let name = f
+                            .proto
+                            .debug
+                            .locals
+                            .get(i)
+                            .and_then(|v| v.name.as_deref())
+                            .unwrap_or(b"(temporary)");
+                        names.push(Rc::from(String::from_utf8_lossy(name).as_ref()));
+                    }
+                }
+            } else if let Some(Some(f)) = self.functions.get(*id) {
+                lua = true;
+                if !returning {
+                    names.extend(f.params.iter().map(|name| Rc::from(name.as_str())));
+                }
+            }
+        }
+        let temporary = if lua { "(temporary)" } else { "(C temporary)" };
+        let count = if !returning && lua {
+            names.len()
+        } else {
+            values.len()
+        };
+        let slots = Rc::make_mut(&mut frame.bindings);
+        let base = slots.len();
+        frame.transfer = (base + 1, count);
+        for i in 0..count {
+            slots.push((
+                names.get(i).cloned().unwrap_or_else(|| Rc::from(temporary)),
+                Rc::new(RefCell::new(at(values, i))),
+            ));
+        }
+        let mark = self.roots.mark();
+        for (_, slot) in &slots[base..] {
+            self.roots.slot(slot);
+        }
+        let result = self.hook(event);
+        self.roots.restore(mark);
+        if let Some(frame) = self.debug_state.locals.last_mut() {
+            if values.len() < count {
+                values.resize(count, Value::Nil);
+            }
+            for (value, (_, slot)) in values
+                .iter_mut()
+                .zip(Rc::make_mut(&mut frame.bindings).drain(base..))
+            {
+                *value = slot.borrow().clone();
+            }
+            frame.transfer = (0, 0);
+        }
+        result
+    }
+
+    pub(super) fn debug_call(
+        &mut self,
+        f: Value,
+        mut args: Values,
+        name: Option<(&str, &'static str)>,
+    ) -> Result<Values> {
         self.debug_state.push(f.clone());
         if let Some(slot) = self.debug_state.names.last_mut() {
-            *slot = name.map(|(n,k)| (n.to_owned(),k));
+            *slot = name.map(|(n, k)| (n.to_owned(), k));
         }
-        let result = self.hook("call").and_then(|()| self.dispatch(f, args)).and_then(|v| {
-            self.roots.values(&v);
-            self.hook("return")?;
-            Ok(v)
-        });
-        if result.is_err() && let Some(trace) = &mut self.debug_state.failed {
+        let result = self
+            .transfer_hook("call", &mut args)
+            .and_then(|()| self.dispatch(f, args))
+            .and_then(|mut v| {
+                self.roots.values(&v);
+                self.transfer_hook("return", &mut v)?;
+                Ok(v)
+            });
+        if result.is_err()
+            && let Some(trace) = &mut self.debug_state.failed
+        {
             let line = self.debug_state.positions.last().map_or(-1, Position::line);
             if line >= 0 {
-                let frame = match name.map(|(n,_)| n) {
+                let frame = match name.map(|(n, _)| n) {
                     Some("close") => "in metamethod 'close'".to_owned(),
                     Some(name) => format!("in function '{name}'"),
                     None => "in function <?>".to_owned(),
@@ -287,17 +470,29 @@ impl Lua {
 
     fn upvalue_at(&self, id: usize, index: usize) -> Option<(Value, Slot)> {
         if let Some(f) = self.byte_functions.get(&id) {
-            let name = f.proto.debug.upvalue_names.get(index).and_then(Option::as_ref)
-                .cloned().unwrap_or_default();
+            let name = f
+                .proto
+                .debug
+                .upvalue_names
+                .get(index)
+                .and_then(Option::as_ref)
+                .cloned()
+                .unwrap_or_default();
             return Some((Value::bytes(name), f.upvalues.get(index)?.clone()));
         }
         if let Some(slots) = self.callback_slots.get(&id) {
             return Some((Value::bytes(vec![]), slots.get(index)?.clone()));
         }
         let f = self.functions.get(id)?.as_ref()?;
+        if f.lines.first == 0 && index == 0 {
+            return Some((bytes("_ENV"), f.locals.get("_ENV")?.clone()));
+        }
         let frame = f.compile_frame().ok()?;
         let name = frame.proto.debug.upvalue_names.get(index)?.as_ref()?;
-        Some((Value::bytes(name.clone()), frame.upvalues.get(index)?.clone()))
+        Some((
+            Value::bytes(name.clone()),
+            frame.upvalues.get(index)?.clone(),
+        ))
     }
 
     fn active_lines(&mut self, index: usize) -> Result<Value> {
@@ -314,7 +509,9 @@ impl Lua {
         for (pc, &d) in func.proto.debug.line_deltas.iter().enumerate() {
             if d == i8::MIN {
                 let &(at, absolute) = anchors.next().ok_or("missing line anchor")?;
-                if at as usize != pc { return Err("invalid line anchor".into()); }
+                if at as usize != pc {
+                    return Err("invalid line anchor".into());
+                }
                 line = i64::from(absolute);
             } else {
                 line += i64::from(d);
@@ -326,23 +523,36 @@ impl Lua {
         Ok(Value::Table(table))
     }
 
-    fn info(&mut self, target: Value, options: Value) -> Result<Value> {
+    fn info(&mut self, thread: Option<usize>, target: Value, options: Value) -> Result<Value> {
         let mut currentline = -1;
         let mut extraargs = 0;
         let mut tail_call = false;
+        let mut transfer = (0, 0);
         let mut name = Value::Nil;
         let mut namewhat = "";
         let f = match target {
             Value::Native(_) | Value::Function(_) => target,
             v => {
                 let level = integer(&v)?;
-                let Some(f) = self.debug_state.stack.iter().rev().nth(level as usize) else {
+                let state = if let Some(id) = thread.filter(|id| *id != self.threads.current) {
+                    let Some(state) = self.threads.saved_debug(id) else {
+                        return Ok(Value::Nil);
+                    };
+                    state
+                } else {
+                    &self.debug_state
+                };
+                let Some(f) = state.stack.iter().rev().nth(level as usize) else {
                     return Ok(Value::Nil);
                 };
-                if let Some(Some((caller, kind))) = self.debug_state.names.iter().rev().nth(level as usize) {
+                if let Some(Some((caller, kind))) = state.names.iter().rev().nth(level as usize) {
                     name = bytes(caller);
                     namewhat = kind;
-                } else if let Some(Position::Byte(parent, pc)) = self.debug_state.positions.iter().rev().nth((level as usize).saturating_add(1))
+                } else if let Some(Position::Byte(parent, pc)) = state
+                    .positions
+                    .iter()
+                    .rev()
+                    .nth((level as usize).saturating_add(1))
                     && let Some((label, kind)) = super::symbols::call_site(&parent.proto, *pc)
                 {
                     name = Value::bytes(label.to_vec());
@@ -350,19 +560,51 @@ impl Lua {
                 } else if let Value::Native(native) = f {
                     name = bytes(native.rsplit('.').next().unwrap_or(native));
                 }
-                if let Some(locals) = self.debug_state.locals.iter().rev().nth(level as usize) {
+                if let Some(locals) = state.locals.iter().rev().nth(level as usize) {
                     extraargs = i64::from(locals.redirects);
                     tail_call = locals.tail_call;
+                    transfer = locals.transfer;
                 }
-                currentline = self.debug_state.positions.iter().rev().nth(level as usize)
+                currentline = state
+                    .positions
+                    .iter()
+                    .rev()
+                    .nth(level as usize)
                     .map_or(-1, Position::line);
                 f.clone()
             }
         };
         let opts = match options {
             Value::Nil => b"flnSrtu".to_vec(),
-            Value::Bytes(v) if v.iter().all(|b| b"flnSLrtu".contains(b)) => std::rc::Rc::unwrap_or_clone(v),
+            Value::Bytes(v) if v.iter().all(|b| b"flnSLrtu".contains(b)) => {
+                std::rc::Rc::unwrap_or_clone(v)
+            }
             _ => return Err("invalid debug options".into()),
+        };
+        // Create a guest handle only when inspection requests the main
+        // function. Subsequent inspections reuse the rooted stack entry.
+        let f = if f == Value::Nil && (opts.contains(&b'f') || opts.contains(&b'L')) {
+            let state = if let Some(id) = thread {
+                self.threads.debug_for(id, &mut self.debug_state)
+            } else {
+                &mut self.debug_state
+            };
+            if let Some(chunk) = state.root_chunk.clone() {
+                let handle = Value::Function(self.guest_function(Some(chunk))?);
+                let state = if let Some(id) = thread {
+                    self.threads.debug_for(id, &mut self.debug_state)
+                } else {
+                    &mut self.debug_state
+                };
+                if let Some(root) = state.stack.first_mut() {
+                    *root = handle.clone();
+                }
+                handle
+            } else {
+                f
+            }
+        } else {
+            f
         };
         let id = self.guest_table()?;
         let mut what = "C";
@@ -371,7 +613,12 @@ impl Lua {
         if f == Value::Nil {
             // Top-level executions have no guest function handle.
             what = "main";
-            source = self.debug_state.root_source.clone().map(Value::Bytes).unwrap_or_else(|| bytes("=?"));
+            source = self
+                .debug_state
+                .root_source
+                .clone()
+                .map(Value::Bytes)
+                .unwrap_or_else(|| bytes("=?"));
             first = 0;
             last = 0;
             nups = 1;
@@ -381,35 +628,64 @@ impl Lua {
                 first = i64::from(p.line_defined);
                 last = i64::from(p.last_line_defined);
                 what = if first == 0 { "main" } else { "Lua" };
-                source = p.source.clone().map(Value::bytes).unwrap_or_else(|| bytes("=?"));
+                source = p
+                    .source
+                    .clone()
+                    .map(Value::bytes)
+                    .unwrap_or_else(|| bytes("=?"));
                 nups = p.upvalues.len();
                 params = usize::from(p.num_params);
                 vararg = p.flags & 3 != 0;
+            } else if let Some(slots) = self.callback_slots.get(&index) {
+                nups = slots.len();
             } else if let Some(func) = self.functions[index].as_ref() {
                 first = i64::from(func.lines.first);
                 last = i64::from(func.lines.last);
                 what = if first == 0 { "main" } else { "Lua" };
-                source = func.lines.source.clone().map(Value::Bytes).unwrap_or_else(|| bytes("=?"));
+                source = func
+                    .lines
+                    .source
+                    .clone()
+                    .map(Value::Bytes)
+                    .unwrap_or_else(|| bytes("=?"));
                 if opts.contains(&b'u') {
-                    nups = func.compile_frame()?.upvalues.len();
+                    nups = if first == 0 {
+                        1
+                    } else {
+                        func.compile_frame()?.upvalues.len()
+                    };
                 }
                 params = func.params.len();
                 vararg = func.variadic.is_some();
             }
         }
-        if opts.contains(&b'L') && let Value::Function(index) = f {
+        if opts.contains(&b'L')
+            && let Value::Function(index) = f
+        {
             let lines = self.active_lines(index)?;
             self.set(id, Key::bytes(b"activelines".to_vec()), lines);
         }
-        if opts.contains(&b'S') && let Value::Bytes(label) = &source {
-            self.set(id, Key::bytes(b"short_src".to_vec()), Value::bytes(short_source(label)));
+        if opts.contains(&b'S')
+            && let Value::Bytes(label) = &source
+        {
+            self.set(
+                id,
+                Key::bytes(b"short_src".to_vec()),
+                Value::bytes(short_source(label)),
+            );
         }
         for (flag, key, value) in [
-            (b'S', "what", bytes(what)), (b'S', "source", source),
-            (b'S', "linedefined", Value::Int(first)), (b'S', "lastlinedefined", Value::Int(last)),
-            (b'f', "func", f), (b'u', "nups", Value::Int(nups as i64)),
-            (b'u', "nparams", Value::Int(params as i64)), (b'u', "isvararg", Value::Bool(vararg)),
+            (b'S', "what", bytes(what)),
+            (b'S', "source", source),
+            (b'S', "linedefined", Value::Int(first)),
+            (b'S', "lastlinedefined", Value::Int(last)),
+            (b'f', "func", f),
+            (b'u', "nups", Value::Int(nups as i64)),
+            (b'u', "nparams", Value::Int(params as i64)),
+            (b'u', "isvararg", Value::Bool(vararg)),
             (b'l', "currentline", Value::Int(currentline)),
+            (b'r', "ftransfer", Value::Int(transfer.0 as i64)),
+            (b'r', "ntransfer", Value::Int(transfer.1 as i64)),
             (b't', "extraargs", Value::Int(extraargs)),
             (b't', "istailcall", Value::Bool(tail_call)),
             (b'n', "name", name),
@@ -442,7 +718,10 @@ impl Lua {
                 self.set_raw_metatable(&first, mt);
                 first
             }
-            "debug.getinfo" => self.info(first, at(args, 1))?,
+            "debug.getinfo" => match first {
+                Value::Thread(id) => self.info(Some(id),at(args,1),at(args,2))?,
+                target => self.info(None,target,at(args,1))?,
+            },
             "debug.upvalueid" => {
                 let index = integer(&at(args, 1))?.wrapping_sub(1) as usize;
                 let Value::Function(id) = first else {
@@ -525,32 +804,7 @@ impl Lua {
                 state.mask=mask;
                 return Ok(vec![]);
             }
-            "debug.traceback" => {
-                let mut text = match first {
-                    Value::Nil => Vec::new(),
-                    Value::Bytes(_) | Value::Int(_) | Value::Float(_) => {
-                        let mut s = render(&first);
-                        s.push(b'\n');
-                        s
-                    }
-                    _ => return Ok(vec![first]),
-                };
-                let level = match args.get(1) { None | Some(Value::Nil) => 1, Some(v) => integer(v)?.max(0) as usize };
-                let failed = self.debug_state.failed.as_deref().unwrap_or_default();
-                text.extend_from_slice(b"stack traceback:");
-                for (line, description) in failed {
-                    text.extend_from_slice(format!("\n\t?:{line}: {description}").as_bytes());
-                }
-                for (caller,name) in self.debug_state.stack.iter().zip(&self.debug_state.names).rev().skip(level) {
-                    text.extend_from_slice(b"\n\t");
-                    if let Some((name,kind))=name {
-                        text.extend_from_slice(format!("in {kind} '{name}'").as_bytes());
-                    } else {
-                        text.extend(render(caller));
-                    }
-                }
-                Value::bytes(text)
-            }
+            "debug.traceback" => self.traceback(args)?,
             _ => return Err("unknown debug function".into()),
         };
         Ok(vec![result])
@@ -559,7 +813,8 @@ impl Lua {
 
 #[test]
 fn inspection_and_hook_reentrancy() -> Result<()> {
-    Lua::new().run(br#"
+    Lua::new().run(
+        br#"
         local d = require'debug'
         local t,mt = {},{__metatable='private'}
         assert(d.setmetatable(t,mt)==t and getmetatable(t)=='private' and d.getmetatable(t)==mt)
@@ -576,7 +831,8 @@ fn inspection_and_hook_reentrancy() -> Result<()> {
         local g=load('return x',nil,nil,{x=3})
         assert(d.setupvalue(g,1,{x=42})=='_ENV' and g()==42)
         assert(d.traceback('hello'):match('^hello'))
-    "#)?;
+    "#,
+    )?;
     Ok(())
 }
 
@@ -599,7 +855,9 @@ fn call_lines_match_across_multiline_returns_and_nested_calls() -> Result<()> {
 fn loaded_chunks_track_mixed_newlines_and_absolute_records() -> Result<()> {
     let mut vm = Lua::new();
     for (literal, line) in [("'a\\z  \n\n\nb'", 4), ("[[\rabc\n\rdef\r\n]]", 4)] {
-        let source = format!("local f=assert(load([==[return {literal}, require'debug'.getinfo(1).currentline]==])) local _,n=f() assert(n=={line})");
+        let source = format!(
+            "local f=assert(load([==[return {literal}, require'debug'.getinfo(1).currentline]==])) local _,n=f() assert(n=={line})"
+        );
         vm.run(source.as_bytes())?;
     }
     let source = format!("{}print(debug.getinfo(1).currentline)", "\n".repeat(300));
@@ -624,6 +882,16 @@ local id=debug.upvalueid(capture,1)
 assert(type(id)=='userdata' and id==debug.upvalueid(again,1))
 assert(id~=debug.upvalueid(separate(),1))
 assert(debug.setupvalue(capture,1,7)=='b' and again()==7)
+assert(debug.upvalueid(capture,3)==nil and debug.upvalueid(print,1)==nil)
+assert(not pcall(debug.upvaluejoin,capture,0,again,1))
+assert(not pcall(debug.upvaluejoin,capture,1,print,1))
+debug.upvaluejoin(capture,2,again,1)
+assert(debug.upvalueid(capture,2)==id)
+assert(debug.setupvalue(again,1,9)=='b')
+local x,y=capture()
+assert(x==9 and y==9)
+local iter=string.gmatch('ab','.')
+assert(debug.upvalueid(iter,1) and debug.upvalueid(iter,1)~=debug.upvalueid(iter,2))
 local rebuilt=assert(load(string.dump(capture)))
 assert(debug.getinfo(rebuilt).linedefined==2)
 "#;
@@ -656,17 +924,31 @@ fn close_only_receives_second_argument_on_error() -> Result<()> {
 
 pub(super) fn error_source(source: &[u8]) -> Vec<u8> {
     match source {
-        [b'@', path @ ..] if path.starts_with(b"/") || path.starts_with(b"\\") || path.get(1) == Some(&b':') =>
-            path.rsplit(|b| matches!(b,b'/'|b'\\')).next().unwrap_or_default().to_vec(),
+        [b'@', path @ ..]
+            if path.starts_with(b"/") || path.starts_with(b"\\") || path.get(1) == Some(&b':') =>
+        {
+            path.rsplit(|b| matches!(b, b'/' | b'\\'))
+                .next()
+                .unwrap_or_default()
+                .to_vec()
+        }
         _ => short_source(source),
     }
 }
 
-pub(super) fn statement_location(env: &super::Env) -> Option<Vec<u8>> {
+pub(super) fn statement_location(env: &super::Env, line: Option<u32>) -> Option<Vec<u8>> {
     let closure = env.captured.as_ref()?;
     let source = closure.lines.source.as_ref()?;
-    if source.as_slice() == b"=?" {return None;}
-    let line = statement_line(&closure.body,env.statement,&mut closure.lines.statements.iter())?;
+    if source.as_slice() == b"=?" {
+        return None;
+    }
+    let line = line.or_else(|| {
+        statement_line(
+            &closure.body,
+            env.statement,
+            &mut closure.lines.statements.iter(),
+        )
+    })?;
     let mut prefix = error_source(source);
     prefix.extend_from_slice(format!(":{line}: ").as_bytes());
     Some(prefix)
@@ -676,7 +958,7 @@ pub(super) fn short_source(source: &[u8]) -> Vec<u8> {
     let source = source.split(|&b| b == 0).next().unwrap_or_default();
     match source {
         [b'=', literal @ ..] => literal[..literal.len().min(59)].to_vec(),
-        [b'@', path @ ..] if path.len() > 59 => [b"...", &path[path.len()-56..]].concat(),
+        [b'@', path @ ..] if path.len() > 59 => [b"...", &path[path.len() - 56..]].concat(),
         [b'@', path @ ..] => path.to_vec(),
         _ => {
             let first = source.split(|&b| b == b'\n').next().unwrap_or_default();
@@ -693,7 +975,8 @@ pub(super) fn short_source(source: &[u8]) -> Vec<u8> {
 
 #[test]
 fn source_labels_and_active_code_lines() -> Result<()> {
-    Lua::new().run(br#"
+    Lua::new().run(
+        br#"
         local info = debug.getinfo
         assert(info(print).short_src == '[C]')
         assert(info(print,'L').activelines==nil)
@@ -704,15 +987,17 @@ fn source_labels_and_active_code_lines() -> Result<()> {
         assert(info(load('return 1','=test')).short_src=='test')
         assert(info(load('return 1','@'..('a'):rep(75))).short_src=='...'..('a'):rep(56))
         assert(next(info(load(string.dump(f,true)), 'L').activelines)==nil)
-    "#)?;
+    "#,
+    )?;
     Ok(())
 }
 
 #[cfg(test)]
 #[test]
 fn hooks_trace_control_flow_and_preserve_active_frames() -> Result<()> {
-    let mut vm=Lua::new();
-    vm.run(br#"
+    let mut vm = Lua::new();
+    vm.run(
+        br#"
         local function probe(input,expected)
             local f=assert(load(input))
             local lines={}
@@ -726,14 +1011,15 @@ fn hooks_trace_control_flow_and_preserve_active_frames() -> Result<()> {
         probe('local n=0\nwhile n<2 do\nn=n+1\nend', '1,2,3,2,3,2,4')
         probe('local n=0\nrepeat\nn=n+1\nuntil n==2', '1,3,4,3,4')
         probe('for i=1,2 do\nlocal a=i\nend', '1,2,1,2,1,3')
-    "#)?;
+    "#,
+    )?;
     Ok(())
 }
 
 #[cfg(test)]
 #[test]
 fn hooks_count_progress_and_disable_without_recursion() -> Result<()> {
-    let source=br#"
+    let source = br#"
         local count=0
         local function hook() count=count+1 end
         debug.sethook(hook,'',4)
@@ -749,17 +1035,17 @@ fn hooks_count_progress_and_disable_without_recursion() -> Result<()> {
         assert(select(3,debug.gethook())==2^24-1)
         debug.sethook()
     "#;
-    let mut vm=Lua::new();
+    let mut vm = Lua::new();
     vm.run(source)?;
-    let proto=crate::codegen::compile_chunk(source,b"=hooks")?;
-    vm.run_bytecode(&crate::chunk::dump(&proto,false)?)?;
+    let proto = crate::codegen::compile_chunk(source, b"=hooks")?;
+    vm.run_bytecode(&crate::chunk::dump(&proto, false)?)?;
     Ok(())
 }
 
 #[cfg(test)]
 #[test]
 fn multiline_operators_use_their_source_positions_in_both_engines() -> Result<()> {
-    let mut vm=Lua::new();
+    let mut vm = Lua::new();
     vm.run(br#"
         local source='local b={1}\na=b[1]'..string.rep('\n',130)..'+'..string.rep('\n',300)..'b[1]\nb=4'
         local f=assert(load(source))
@@ -778,8 +1064,9 @@ fn multiline_operators_use_their_source_positions_in_both_engines() -> Result<()
 #[cfg(test)]
 #[test]
 fn registry_weakly_tracks_threads_and_hook_frames_survive_collection() -> Result<()> {
-    let mut vm=Lua::new();
-    vm.run(br#"
+    let mut vm = Lua::new();
+    vm.run(
+        br#"
         local reg=debug.getregistry()
         assert(reg[2]==_G and reg[3]==coroutine.running())
         assert(reg._PRELOAD==package.preload and reg._LOADED==package.loaded)
@@ -803,14 +1090,15 @@ fn registry_weakly_tracks_threads_and_hook_frames_survive_collection() -> Result
         collectgarbage()
         assert(getmetatable(reg._HOOKKEY).__mode=='k')
         for key in pairs(reg._HOOKKEY) do assert(type(key)~='thread') end
-    "#)?;
+    "#,
+    )?;
     Ok(())
 }
 
 #[cfg(test)]
 #[test]
 fn tail_hooks_replace_the_callers_identity_and_preserve_parent_frames() -> Result<()> {
-    let input=br#"
+    let input = br#"
         local events={}
         local function child()
             local frame=debug.getinfo(1,'tf')
@@ -830,9 +1118,44 @@ fn tail_hooks_replace_the_callers_identity_and_preserve_parent_frames() -> Resul
         assert(tail and f==child)
         assert(events[1]=='call' and events[2]=='tail call')
     "#;
-    let mut vm=Lua::new();
+    let mut vm = Lua::new();
     vm.run(input)?;
-    let p=crate::codegen::compile_chunk(input,b"=tail")?;
-    vm.run_bytecode(&crate::chunk::dump(&p,false)?)?;
+    let p = crate::codegen::compile_chunk(input, b"=tail")?;
+    vm.run_bytecode(&crate::chunk::dump(&p, false)?)?;
+    Ok(())
+}
+
+#[test]
+fn hooks_see_fixed_parameters_and_returned_values() -> Result<()> {
+    let input = br#"
+        local function f(a,...) return ... end
+        local got_call,got_return=false,false
+        debug.sethook(function(event)
+            local info=debug.getinfo(2,"fr")
+            if info.func==f then
+                local first=info.ftransfer
+                local key,x=debug.getlocal(2,first)
+                if event=="call" then
+                    got_call=true
+                    assert(info.ntransfer==1 and key=="a" and x==10,"call")
+                else
+                    got_return=true
+                    assert(info.ntransfer==2 and x==20,"return")
+                end
+            end
+        end,"cr")
+        f(10,20,30)
+        debug.sethook()
+        assert(got_call and got_return,"events")
+        local stripped=load(string.dump(f,true))
+        local line=true
+        debug.sethook(function(_,n) line=n end,"l")
+        stripped(10,20); debug.sethook()
+        assert(line==nil,"stripped")
+    "#;
+    let mut vm = Lua::new();
+    vm.run(input)?;
+    let p = crate::codegen::compile_chunk(input, b"=transfer")?;
+    vm.run_bytecode(&crate::chunk::dump(&p, false)?)?;
     Ok(())
 }

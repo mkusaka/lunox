@@ -74,7 +74,10 @@ fn validate(p: &Proto) -> Result<()> {
     if p.max_stack < p.num_params || p.upvalues.len() > 255 {
         return Err("invalid function descriptor".into());
     }
-    if p.code.iter().any(|op| (op & 127) as usize >= crate::opcode::NAMES.len()) {
+    if p.code
+        .iter()
+        .any(|op| (op & 127) as usize >= crate::opcode::NAMES.len())
+    {
         return Err("invalid Lua 5.5 opcode".into());
     }
     if !p.debug.line_deltas.is_empty() && p.debug.line_deltas.len() != p.code.len() {
@@ -83,8 +86,14 @@ fn validate(p: &Proto) -> Result<()> {
     if !p.debug.upvalue_names.is_empty() && p.debug.upvalue_names.len() != p.upvalues.len() {
         return Err("wrong number of upvalue names".into());
     }
-    if p.debug.locals.iter().any(|l| l.end_pc < l.start_pc || l.end_pc as usize > p.code.len())
-        || p.debug.absolute_lines.iter().any(|&(pc, _)| pc as usize >= p.code.len())
+    if p.debug
+        .locals
+        .iter()
+        .any(|l| l.end_pc < l.start_pc || l.end_pc as usize > p.code.len())
+        || p.debug
+            .absolute_lines
+            .iter()
+            .any(|&(pc, _)| pc as usize >= p.code.len())
     {
         return Err("invalid debug program counter".into());
     }
@@ -107,7 +116,9 @@ impl<'a> Reader<'a> {
     }
 
     fn fixed<const N: usize>(&mut self) -> Result<[u8; N]> {
-        self.take(N)?.try_into().map_err(|_| "truncated value".into())
+        self.take(N)?
+            .try_into()
+            .map_err(|_| "truncated value".into())
     }
 
     fn byte(&mut self) -> Result<u8> {
@@ -138,7 +149,10 @@ impl<'a> Reader<'a> {
 
     fn count(&mut self) -> Result<usize> {
         let count = self.int()? as usize;
-        self.remaining_entries = self.remaining_entries.checked_sub(count).ok_or("too many entries")?;
+        self.remaining_entries = self
+            .remaining_entries
+            .checked_sub(count)
+            .ok_or("too many entries")?;
         if count > self.data.len() - self.pos {
             return Err("truncated vector".into());
         }
@@ -158,7 +172,10 @@ impl<'a> Reader<'a> {
             if id == 0 {
                 return Ok(None);
             }
-            self.strings.get(id - 1).ok_or("unknown string index")?.clone()
+            self.strings
+                .get(id - 1)
+                .ok_or("unknown string index")?
+                .clone()
         } else {
             let raw = self.take(len)?;
             let bytes = raw.strip_suffix(&[0]).ok_or("missing string terminator")?;
@@ -166,7 +183,10 @@ impl<'a> Reader<'a> {
             self.strings.push(bytes.clone());
             bytes
         };
-        self.remaining_bytes = self.remaining_bytes.checked_sub(bytes.len()).ok_or("string budget exceeded")?;
+        self.remaining_bytes = self
+            .remaining_bytes
+            .checked_sub(bytes.len())
+            .ok_or("string budget exceeded")?;
         Ok(Some(bytes))
     }
 
@@ -214,7 +234,11 @@ impl<'a> Reader<'a> {
             if location > 1 {
                 return Err("invalid upvalue location".into());
             }
-            p.upvalues.push(Upvalue { in_stack: location == 1, index, kind });
+            p.upvalues.push(Upvalue {
+                in_stack: location == 1,
+                index,
+                kind,
+            });
         }
         for _ in 0..self.count()? {
             p.protos.push(self.proto(depth + 1)?);
@@ -252,6 +276,9 @@ pub fn load(data: &[u8]) -> Result<Proto> {
         return Err("chunk too large".into());
     }
     let expected = header();
+    if data.len() < expected.len() && expected.starts_with(data) {
+        return Err("truncated Lua chunk header".into());
+    }
     if !data.starts_with(&expected) {
         return Err("unsupported Lua chunk header".into());
     }
@@ -296,7 +323,10 @@ impl<'a> Writer<'a> {
     }
 
     fn count(&mut self, n: usize) -> Result<()> {
-        self.remaining_entries = self.remaining_entries.checked_sub(n).ok_or("too many entries")?;
+        self.remaining_entries = self
+            .remaining_entries
+            .checked_sub(n)
+            .ok_or("too many entries")?;
         self.var(n as u64);
         Ok(())
     }
@@ -310,7 +340,10 @@ impl<'a> Writer<'a> {
             self.data.extend_from_slice(&[0, 0]);
             return Ok(());
         };
-        self.remaining_bytes = self.remaining_bytes.checked_sub(s.len()).ok_or("string budget exceeded")?;
+        self.remaining_bytes = self
+            .remaining_bytes
+            .checked_sub(s.len())
+            .ok_or("string budget exceeded")?;
         if let Some(&id) = self.strings.get(s) {
             self.data.push(0);
             self.var(id);
@@ -350,7 +383,8 @@ impl<'a> Writer<'a> {
         validate(p)?;
         self.int(p.line_defined)?;
         self.int(p.last_line_defined)?;
-        self.data.extend_from_slice(&[p.num_params, p.flags & !4, p.max_stack]);
+        self.data
+            .extend_from_slice(&[p.num_params, p.flags & !4, p.max_stack]);
         self.count(p.code.len())?;
         self.align();
         for word in &p.code {
@@ -362,7 +396,8 @@ impl<'a> Writer<'a> {
         }
         self.count(p.upvalues.len())?;
         for up in &p.upvalues {
-            self.data.extend_from_slice(&[u8::from(up.in_stack), up.index, up.kind]);
+            self.data
+                .extend_from_slice(&[u8::from(up.in_stack), up.index, up.kind]);
         }
         self.count(p.protos.len())?;
         for child in &p.protos {
@@ -407,7 +442,9 @@ pub fn dump(proto: &Proto, strip: bool) -> Result<Vec<u8>> {
         remaining_entries: MAX_ENTRIES,
         remaining_bytes: MAX_BYTES,
     };
-    writer.data.push(u8::try_from(proto.upvalues.len()).map_err(|_| "too many upvalues")?);
+    writer
+        .data
+        .push(u8::try_from(proto.upvalues.len()).map_err(|_| "too many upvalues")?);
     writer.proto(proto, 0)?;
     if writer.data.len() > MAX_BYTES {
         return Err("chunk too large".into());
@@ -437,11 +474,19 @@ mod tests {
                 Constant::Bool(false),
                 Constant::Bool(true),
             ],
-            upvalues: vec![Upvalue { in_stack: true, index: 0, kind: 0 }],
+            upvalues: vec![Upvalue {
+                in_stack: true,
+                index: 0,
+                kind: 0,
+            }],
             debug: DebugInfo {
                 line_deltas: vec![i8::MIN],
                 absolute_lines: vec![(0, 1234)],
-                locals: vec![Local { name: Some(b"a".to_vec()), start_pc: 0, end_pc: 1 }],
+                locals: vec![Local {
+                    name: Some(b"a".to_vec()),
+                    start_pc: 0,
+                    end_pc: 1,
+                }],
                 upvalue_names: vec![Some(b"_ENV".to_vec())],
             },
             ..Proto::default()

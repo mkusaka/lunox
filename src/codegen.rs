@@ -46,7 +46,31 @@ struct Label {
     jumps: Vec<usize>,
 }
 
+// Keep integer, float and string literals distinct. Float bit patterns
+// preserve the sign of zero, which arithmetic can observe.
+#[derive(PartialEq, Eq, Hash)]
+enum Literal {
+    Nil,
+    Bool(bool),
+    Int(i64),
+    Float(u64),
+    Bytes(std::rc::Rc<Vec<u8>>),
+}
+
+impl From<&Constant> for Literal {
+    fn from(value: &Constant) -> Self {
+        match value {
+            Constant::Nil => Self::Nil,
+            Constant::Bool(v) => Self::Bool(*v),
+            Constant::Int(v) => Self::Int(*v),
+            Constant::Float(v) => Self::Float(v.to_bits()),
+            Constant::Bytes(v) => Self::Bytes(v.clone()),
+        }
+    }
+}
+
 struct Generator<'a> {
+    literals: std::collections::HashMap<Literal, usize>,
     debug_slots: Vec<usize>,
     indexed_vararg: Option<String>,
     lines: Option<&'a [u32]>,
@@ -83,12 +107,17 @@ impl Generator<'_> {
     }
 
     fn begin_locals(&mut self) {
-        if self.lines.is_none() { return; }
-        let end = self.locals.last().map_or(0, |(_, i)| *i+1);
+        if self.lines.is_none() {
+            return;
+        }
+        let end = self.locals.last().map_or(0, |(_, i)| *i + 1);
         while self.debug_slots.len() < end {
             let reg = self.debug_slots.len();
-            let name = self.locals.iter().find(|(_,r)| *r == reg)
-                .map_or("(for state)", |(n,_)| n.as_str());
+            let name = self
+                .locals
+                .iter()
+                .find(|(_, r)| *r == reg)
+                .map_or("(for state)", |(n, _)| n.as_str());
             self.debug_slots.push(self.proto.debug.locals.len());
             self.proto.debug.locals.push(crate::chunk::Local {
                 name: Some(name.as_bytes().to_vec()),
@@ -109,8 +138,11 @@ impl Generator<'_> {
     fn finish_debug(&mut self) {
         self.end_locals(0);
         self.flush_lines();
-        self.proto.debug.upvalue_names = self.captured.iter()
-            .map(|name| Some(name.as_bytes().to_vec())).collect();
+        self.proto.debug.upvalue_names = self
+            .captured
+            .iter()
+            .map(|name| Some(name.as_bytes().to_vec()))
+            .collect();
     }
 
     fn emit(&mut self, op: &str, a: usize, b: usize, c: usize) -> Result<()> {
@@ -118,7 +150,9 @@ impl Generator<'_> {
     }
 
     fn emit_k(&mut self, op: &str, a: usize, b: usize, c: usize, k: bool) -> Result<()> {
-        self.proto.code.push(Instruction::abc(op, byte(a)?, byte(b)?, byte(c)?, k)?.0);
+        self.proto
+            .code
+            .push(Instruction::abc(op, byte(a)?, byte(b)?, byte(c)?, k)?.0);
         Ok(())
     }
 
@@ -134,7 +168,11 @@ impl Generator<'_> {
     }
 
     fn local(&self, name: &str) -> Option<usize> {
-        self.locals.iter().rev().find(|(s, _)| s == name).map(|v| v.1)
+        self.locals
+            .iter()
+            .rev()
+            .find(|(s, _)| s == name)
+            .map(|v| v.1)
     }
 
     // Upvalue indices follow first use, including references from children.
@@ -161,9 +199,17 @@ impl Generator<'_> {
         self.emit_k("RETURN", base, count, self.return_adjustment(), true)
     }
 
-    fn closure(&mut self, params: &[String], variadic: Option<&str>, body: &Block, info: &FunctionLines, dest: usize) -> Result<()> {
+    fn closure(
+        &mut self,
+        params: &[String],
+        variadic: Option<&str>,
+        body: &Block,
+        info: &FunctionLines,
+        dest: usize,
+    ) -> Result<()> {
         let indexed = variadic.filter(|n| crate::vararg::indexed_only(n, body));
         let mut child = Generator {
+            literals: Default::default(),
             debug_slots: Vec::new(),
             indexed_vararg: indexed.map(str::to_owned),
             lines: Some(&info.statements),
@@ -171,7 +217,11 @@ impl Generator<'_> {
             previous_line: info.first,
             labels: Vec::new(),
             proto: Proto {
-                source: self.proto.source.clone().or_else(|| info.source.as_deref().cloned()),
+                source: self
+                    .proto
+                    .source
+                    .clone()
+                    .or_else(|| info.source.as_deref().cloned()),
                 line_defined: info.first,
                 last_line_defined: info.last,
                 num_params: byte(params.len())?,
@@ -185,17 +235,31 @@ impl Generator<'_> {
                 ..Proto::default()
             },
             top: params.len(),
-            locals: params.iter().cloned().enumerate().map(|(i, n)| (n, i)).collect(),
+            locals: params
+                .iter()
+                .cloned()
+                .enumerate()
+                .map(|(i, n)| (n, i))
+                .collect(),
             exits: Vec::new(),
             inside_closing_scope: false,
             captured: Vec::new(),
-            outer: self.outer.iter().chain(&self.captured)
-                .chain(self.locals.iter().map(|(name, _)| name)).cloned().collect(),
+            outer: self
+                .outer
+                .iter()
+                .chain(&self.captured)
+                .chain(self.locals.iter().map(|(name, _)| name))
+                .cloned()
+                .collect(),
         };
         if let Some(name) = variadic {
             child.register(params.len())?;
             child.emit("VARARGPREP", 0, 0, 0)?;
-            let label = if name.is_empty() { "(vararg table)" } else { name };
+            let label = if name.is_empty() {
+                "(vararg table)"
+            } else {
+                name
+            };
             child.locals.push((label.to_owned(), child.top));
             child.top += 1;
         }
@@ -208,9 +272,16 @@ impl Generator<'_> {
             let (in_stack, index) = if let Some(reg) = self.local(name) {
                 (true, reg)
             } else {
-                (false, self.upvalue(name).ok_or("unresolved parent upvalue")?)
+                (
+                    false,
+                    self.upvalue(name).ok_or("unresolved parent upvalue")?,
+                )
             };
-            child.proto.upvalues.push(Upvalue { in_stack, index: byte(index)?, kind: 0 });
+            child.proto.upvalues.push(Upvalue {
+                in_stack,
+                index: byte(index)?,
+                kind: 0,
+            });
         }
         child.finish_debug();
         let index = self.proto.protos.len();
@@ -240,8 +311,16 @@ impl Generator<'_> {
                 Stmt::Local(names, _) | Stmt::CloseLocal(names, _, _) => level += names.len(),
                 Stmt::LocalFunction(_, _) => level += 1,
                 Stmt::Label(name) => {
-                    let level = if last.is_some_and(|end| index < end) { level } else { self.top };
-                    let label = Label { level, pc: 0, jumps: Vec::new() };
+                    let level = if last.is_some_and(|end| index < end) {
+                        level
+                    } else {
+                        self.top
+                    };
+                    let label = Label {
+                        level,
+                        pc: 0,
+                        jumps: Vec::new(),
+                    };
                     if labels.insert(name.clone(), label).is_some() {
                         return Err("duplicate label".into());
                     }
@@ -265,7 +344,12 @@ impl Generator<'_> {
         }
         self.flush_lines();
         self.line = outer_line;
-        for label in self.labels.pop().ok_or("missing label scope")?.into_values() {
+        for label in self
+            .labels
+            .pop()
+            .ok_or("missing label scope")?
+            .into_values()
+        {
             for pc in label.jumps {
                 self.proto.code[pc] = jump(pc, label.pc)?;
             }
@@ -438,7 +522,7 @@ impl Generator<'_> {
         };
         let key = *next;
         self.register(key)?;
-        self.proto.code.push(bx("LOADK", key, k)?);
+        self.load_index(key, k)?;
         *next += 1;
         Ok((Place::Index(table, key), k))
     }
@@ -508,11 +592,19 @@ impl Generator<'_> {
                 }
             }
             Stmt::Label(name) => {
-                let label = self.labels.last_mut().and_then(|m| m.get_mut(name)).ok_or("missing label")?;
+                let label = self
+                    .labels
+                    .last_mut()
+                    .and_then(|m| m.get_mut(name))
+                    .ok_or("missing label")?;
                 label.pc = self.proto.code.len();
             }
             Stmt::Goto(name) => {
-                let scope = self.labels.iter().rposition(|m| m.contains_key(name)).ok_or("unresolved goto")?;
+                let scope = self
+                    .labels
+                    .iter()
+                    .rposition(|m| m.contains_key(name))
+                    .ok_or("unresolved goto")?;
                 let level = self.labels[scope][name].level;
                 if level > self.top {
                     return Err("goto enters a local scope".into());
@@ -521,7 +613,11 @@ impl Generator<'_> {
                     self.emit("CLOSE", level, 0, 0)?;
                 }
                 let pc = self.reserve_jump()?;
-                self.labels[scope].get_mut(name).ok_or("missing label")?.jumps.push(pc);
+                self.labels[scope]
+                    .get_mut(name)
+                    .ok_or("missing label")?
+                    .jumps
+                    .push(pc);
             }
             Stmt::Break => {
                 let pc = self.reserve_jump()?;
@@ -575,8 +671,12 @@ impl Generator<'_> {
                 let pc = self.reserve_jump()?;
                 let first_child = self.proto.protos.len();
                 self.scope(body)?;
-                if self.proto.protos[first_child..].iter().any(|child| child.upvalues.iter()
-                    .any(|u| u.in_stack && usize::from(u.index)==base+2)) {
+                if self.proto.protos[first_child..].iter().any(|child| {
+                    child
+                        .upvalues
+                        .iter()
+                        .any(|u| u.in_stack && usize::from(u.index) == base + 2)
+                }) {
                     self.emit("CLOSE", base + 2, 0, 0)?;
                 }
                 let count = self.proto.code.len() - pc;
@@ -677,7 +777,14 @@ impl Generator<'_> {
         self.emit_call(expr, base, b, count, false)
     }
 
-    fn emit_call(&mut self, expr: &Expr, base: usize, argc: usize, count: usize, tail: bool) -> Result<()> {
+    fn emit_call(
+        &mut self,
+        expr: &Expr,
+        base: usize,
+        argc: usize,
+        count: usize,
+        tail: bool,
+    ) -> Result<()> {
         let line = match expr {
             Expr::Call(_, _, line) | Expr::Method(_, _, _, line) => *line,
             _ => return Err("function call expected".into()),
@@ -685,7 +792,13 @@ impl Generator<'_> {
         let previous = self.line;
         self.flush_lines();
         self.line = line;
-        self.emit_k(if tail { "TAILCALL" } else { "CALL" }, base, argc, count, tail)?;
+        self.emit_k(
+            if tail { "TAILCALL" } else { "CALL" },
+            base,
+            argc,
+            count,
+            tail,
+        )?;
         self.flush_lines();
         self.line = previous;
         Ok(())
@@ -703,7 +816,7 @@ impl Generator<'_> {
                 if key.len() <= 40 && u8::try_from(k).is_ok() {
                     self.emit("GETFIELD", base, base + 1, k)?;
                 } else {
-                    self.proto.code.push(bx("LOADK", base, k)?);
+                    self.load_index(base, k)?;
                     self.emit("GETTABLE", base, base + 1, base)?;
                 }
                 (args, 2)
@@ -720,27 +833,44 @@ impl Generator<'_> {
     }
 
     fn constant(&mut self, value: Constant) -> usize {
-        // Do not merge signed zeroes: division can distinguish them.
-        if let Some(i) = self.proto.constants.iter().position(|k| match (k, &value) {
-            (Constant::Float(x), Constant::Float(y)) => x.to_bits() == y.to_bits(),
-            _ => k == &value,
-        }) {
-            return i;
-        }
-        let i = self.proto.constants.len();
-        self.proto.constants.push(value);
-        i
+        *self
+            .literals
+            .entry(Literal::from(&value))
+            .or_insert_with(|| {
+                let index = self.proto.constants.len();
+                self.proto.constants.push(value);
+                index
+            })
     }
 
     fn load(&mut self, dest: usize, value: Constant) -> Result<()> {
         let index = self.constant(value);
-        self.proto.code.push(bx("LOADK", dest, index)?);
+        self.load_index(dest, index)
+    }
+
+    fn load_index(&mut self, dest: usize, index: usize) -> Result<()> {
+        if index <= 131_071 {
+            self.proto.code.push(bx("LOADK", dest, index)?);
+        } else {
+            if index > 33_554_431 {
+                return Err("too many constants".into());
+            }
+            self.emit("LOADKX", dest, 0, 0)?;
+            let extra = Instruction::abc("EXTRAARG", 0, 0, 0, false)?;
+            self.proto.code.push(extra.0 | ((index as u32) << 7));
+        }
         Ok(())
     }
 
     // Lua 5.5 uses a 6-bit vB and a 10-bit vC for table sizes and
     // SETLIST offsets. NEWTABLE always consumes the following EXTRAARG.
-    fn table_instruction(&mut self, op: &str, dest: usize, count: usize, offset: usize) -> Result<()> {
+    fn table_instruction(
+        &mut self,
+        op: &str,
+        dest: usize,
+        count: usize,
+        offset: usize,
+    ) -> Result<()> {
         let offset = u32::try_from(offset).map_err(|_| "table too large")?;
         let extra = offset >> 10;
         let word = Instruction::abc(op, byte(dest)?, byte(count)?, 0, extra != 0)?;
@@ -770,8 +900,15 @@ impl Generator<'_> {
             Expr::Table(fields) => {
                 let array = fields.iter().filter(|(key, _)| key.is_none()).count();
                 let hash = fields.len() - array;
-                let hash_bits = if hash == 0 { 0 } else { hash.next_power_of_two().ilog2() as usize + 1 };
-                let open = matches!(fields.last(), Some((None, Expr::Call(..) | Expr::Method(..) | Expr::Vararg)));
+                let hash_bits = if hash == 0 {
+                    0
+                } else {
+                    hash.next_power_of_two().ilog2() as usize + 1
+                };
+                let open = matches!(
+                    fields.last(),
+                    Some((None, Expr::Call(..) | Expr::Method(..) | Expr::Vararg))
+                );
                 self.table_instruction("NEWTABLE", dest, hash_bits, array - usize::from(open))?;
                 // Match maxtostore in Lua's lparser.c. Keep list values in
                 // order across record fields and release registers per batch.
@@ -806,7 +943,8 @@ impl Generator<'_> {
                 }
                 Ok(())
             }
-            Expr::Index(table, key) if matches!(table.as_ref(), Expr::Var(v) if Some(v) == self.indexed_vararg.as_ref()) => {
+            Expr::Index(table, key) if matches!(table.as_ref(), Expr::Var(v) if Some(v) == self.indexed_vararg.as_ref()) =>
+            {
                 self.expr(key, dest)?;
                 self.emit("GETVARG", dest, usize::from(self.proto.num_params), dest)
             }
@@ -826,6 +964,21 @@ impl Generator<'_> {
                 };
                 self.emit(name, dest, dest, 0)
             }
+            Expr::Chain(first, steps) => {
+                self.expr(first, dest)?;
+                for (op, rhs) in steps {
+                    if matches!(*op, "and" | "or") {
+                        self.emit_k("TEST", dest, 0, 0, *op == "or")?;
+                        let skip = self.reserve_jump()?;
+                        self.expr(rhs, dest)?;
+                        self.patch(skip)?;
+                    } else {
+                        self.expr(rhs, dest + 1)?;
+                        self.binary(op, dest)?;
+                    }
+                }
+                Ok(())
+            }
             Expr::Concat(parts) => {
                 if parts.len() < 2 {
                     return Err("invalid concatenation".into());
@@ -836,7 +989,10 @@ impl Generator<'_> {
                 self.emit("CONCAT", dest, parts.len(), 0)
             }
             Expr::Binary(op, left, right, span) => {
-                if let Some((line,_))=span { self.flush_lines(); self.line = *line; }
+                if let Some((line, _)) = span {
+                    self.flush_lines();
+                    self.line = *line;
+                }
                 self.expr(left, dest)?;
                 if matches!(*op, "and" | "or") {
                     self.emit_k("TEST", dest, 0, 0, *op == "or")?;
@@ -844,15 +1000,26 @@ impl Generator<'_> {
                     self.expr(right, dest)?;
                     return self.patch(skip);
                 }
-                if let Some((_,line))=span { self.flush_lines(); self.line = *line; }
+                if let Some((_, line)) = span {
+                    self.flush_lines();
+                    self.line = *line;
+                }
                 self.expr(right, dest + 1)?;
-                if let Some((line,_))=span { self.flush_lines(); self.line = *line; }
+                if let Some((line, _)) = span {
+                    self.flush_lines();
+                    self.line = *line;
+                }
                 self.binary(op, dest)?;
-                if let Some((_,line))=span { self.flush_lines(); self.line = *line; }
+                if let Some((_, line)) = span {
+                    self.flush_lines();
+                    self.line = *line;
+                }
                 Ok(())
             }
             Expr::Call(..) | Expr::Method(..) => self.call(expr, dest, 2),
-            Expr::Function(params, vararg, body, info) => self.closure(params, vararg.as_deref(), body, info, dest),
+            Expr::Function(params, vararg, body, info) => {
+                self.closure(params, vararg.as_deref(), body, info, dest)
+            }
         }
     }
 
@@ -906,8 +1073,13 @@ pub fn compile_chunk(source: &[u8], name: &[u8]) -> Result<Proto> {
     lower(&block, Some(&lines.statements), Some(name.to_vec()))
 }
 
-pub(crate) fn lower(block: &Block, lines: Option<&[u32]>, source: Option<Vec<u8>>) -> Result<Proto> {
+pub(crate) fn lower(
+    block: &Block,
+    lines: Option<&[u32]>,
+    source: Option<Vec<u8>>,
+) -> Result<Proto> {
     let mut generator = Generator {
+        literals: Default::default(),
         debug_slots: Vec::new(),
         indexed_vararg: None,
         lines,
@@ -918,7 +1090,11 @@ pub(crate) fn lower(block: &Block, lines: Option<&[u32]>, source: Option<Vec<u8>
             source,
             flags: PF_VAHID,
             max_stack: 2,
-            upvalues: vec![Upvalue { in_stack: true, index: 0, kind: 0 }],
+            upvalues: vec![Upvalue {
+                in_stack: true,
+                index: 0,
+                kind: 0,
+            }],
             ..Proto::default()
         },
         top: 0,
@@ -967,8 +1143,13 @@ mod tests {
 
     #[test]
     fn wide_table_constructor_uses_extended_offsets() -> Result<()> {
-        let fields = (1..=1100).map(|n| n.to_string()).collect::<Vec<_>>().join(",");
-        let source = format!("local function f() return 9,10 end local t={{{fields},z=3,f()}} print(#t,t[256],t[1025],t[1100],t.z,t[1102])");
+        let fields = (1..=1100)
+            .map(|n| n.to_string())
+            .collect::<Vec<_>>()
+            .join(",");
+        let source = format!(
+            "local function f() return 9,10 end local t={{{fields},z=3,f()}} print(#t,t[256],t[1025],t[1100],t.z,t[1102])"
+        );
         let proto = generate(&compile(source.as_bytes())?)?;
         crate::validate::validate(&proto)?;
         let mut vm = crate::Lua::new();
@@ -978,12 +1159,48 @@ mod tests {
     }
 
     #[test]
+    fn wide_constant_pool_uses_extended_indexes() -> Result<()> {
+        let fields = (0..=131_072).map(|n| (None, Expr::Int(n))).collect();
+        let proto = generate(&vec![Stmt::Return(vec![Expr::Table(fields)])])?;
+        crate::validate::validate(&proto)?;
+        let index = proto
+            .code
+            .iter()
+            .position(|&word| Instruction(word).name() == Ok("LOADKX"))
+            .ok_or("missing extended constant")?;
+        let extra = Instruction(proto.code[index + 1]);
+        assert_eq!(extra.name()?, "EXTRAARG");
+        assert_eq!(extra.0 >> 7, 131_072);
+        Ok(())
+    }
+
+    #[test]
+    fn long_expressions_reuse_the_accumulator() -> Result<()> {
+        let sum = (1..=200)
+            .map(|n| n.to_string())
+            .collect::<Vec<_>>()
+            .join("+");
+        let source =
+            format!("local a={sum}; assert(a==20100 and a-1-2-3-4==20090 and true or error())");
+        let proto = generate(&compile(source.as_bytes())?)?;
+        crate::validate::validate(&proto)?;
+        let mut vm = crate::Lua::new();
+        vm.run(source.as_bytes())?;
+        vm.run_bytecode(&crate::chunk::dump(&proto, false)?)?;
+        Ok(())
+    }
+
+    #[test]
     fn long_concat_uses_one_instruction() -> Result<()> {
         let chain = vec!["x"; 100].join("..");
         let source = format!("local x='a'; print(#({chain}))");
         let proto = generate(&compile(source.as_bytes())?)?;
         let ops = proto.code.iter().map(|&word| Instruction(word));
-        assert_eq!(ops.filter(|op| op.name() == Ok("CONCAT") && op.b() == 100).count(), 1);
+        assert_eq!(
+            ops.filter(|op| op.name() == Ok("CONCAT") && op.b() == 100)
+                .count(),
+            1
+        );
         let mut vm = crate::Lua::new();
         vm.run(source.as_bytes())?;
         vm.run_bytecode(&crate::chunk::dump(&proto, true)?)?;
@@ -994,10 +1211,19 @@ mod tests {
     #[test]
     fn jumps_match_lua_5_5_1() -> Result<()> {
         for (source, expected) in [
-            ("local i=0 ::again:: i=i+1 if i<4 then goto again end print(i)", "4\n"),
+            (
+                "local i=0 ::again:: i=i+1 if i<4 then goto again end print(i)",
+                "4\n",
+            ),
             ("do goto done local x=9 ::done:: end print(1)", "1\n"),
-            ("local f={} local i=0 ::l:: i=i+1 local x=i f[i]=function() return x end if i<3 then goto l end print(f[1](),f[3]())", "1\t3\n"),
-            ("for i=1,3 do if i==2 then goto done end print(i) end ::done:: print(4)", "1\n4\n"),
+            (
+                "local f={} local i=0 ::l:: i=i+1 local x=i f[i]=function() return x end if i<3 then goto l end print(f[1](),f[3]())",
+                "1\t3\n",
+            ),
+            (
+                "for i=1,3 do if i==2 then goto done end print(i) end ::done:: print(4)",
+                "1\n4\n",
+            ),
         ] {
             let proto = generate(&compile(source.as_bytes())?)?;
             let chunk = crate::chunk::dump(&proto, true)?;
@@ -1013,12 +1239,30 @@ mod tests {
     fn lexical_environment_matches_lua_5_5_1() -> Result<()> {
         for (source, expected) in [
             ("local p=print; local _ENV={x=3}; x=x+4; p(x)", "7\n"),
-            ("local p=print; local _ENV={x=1}; local function f() x=x+1; return x end; _ENV={x=20}; p(f(),x)", "21\t21\n"),
-            ("local function f(_ENV) x=x+1; return x end print(f({x=7}))", "8\n"),
-            ("local p=print; local a,b={},{}; local _ENV=a; x,_ENV=1,b; p(a.x,b.x)", "1\tnil\n"),
-            ("local p=print; local _ENV={}; global a,b=2,3; p(a,b)", "2\t3\n"),
-            ("local p=print; local _ENV={}; do local _ENV={x=3} p(x) end p(x)", "3\nnil\n"),
-            ("this_is_a_long_global_identifier_that_needs_a_register=42; print(this_is_a_long_global_identifier_that_needs_a_register)", "42\n"),
+            (
+                "local p=print; local _ENV={x=1}; local function f() x=x+1; return x end; _ENV={x=20}; p(f(),x)",
+                "21\t21\n",
+            ),
+            (
+                "local function f(_ENV) x=x+1; return x end print(f({x=7}))",
+                "8\n",
+            ),
+            (
+                "local p=print; local a,b={},{}; local _ENV=a; x,_ENV=1,b; p(a.x,b.x)",
+                "1\tnil\n",
+            ),
+            (
+                "local p=print; local _ENV={}; global a,b=2,3; p(a,b)",
+                "2\t3\n",
+            ),
+            (
+                "local p=print; local _ENV={}; do local _ENV={x=3} p(x) end p(x)",
+                "3\nnil\n",
+            ),
+            (
+                "this_is_a_long_global_identifier_that_needs_a_register=42; print(this_is_a_long_global_identifier_that_needs_a_register)",
+                "42\n",
+            ),
         ] {
             let proto = generate(&compile(source.as_bytes())?)?;
             let chunk = crate::chunk::dump(&proto, true)?;
@@ -1033,14 +1277,35 @@ mod tests {
     fn indexed_store_order_matches_lua_5_5_1() -> Result<()> {
         // Expected output collected by executing these chunks with Lua 5.5.1.
         for (source, expected) in [
-            ("local t={1,2}; t[1],t[2]=t[2],t[1]; print(t[1],t[2])", "2\t1\n"),
-            ("local a={}; local t=a; t.x,t=1,{}; print(a.x,t.x)", "1\tnil\n"),
-            ("local t={}; local i=1; t[i],i=11,2; print(t[1],t[2],i)", "11\tnil\t2\n"),
-            ("local t={}; local i=1; i,t[i]=2,11; print(t[1],t[2],i)", "11\tnil\t2\n"),
+            (
+                "local t={1,2}; t[1],t[2]=t[2],t[1]; print(t[1],t[2])",
+                "2\t1\n",
+            ),
+            (
+                "local a={}; local t=a; t.x,t=1,{}; print(a.x,t.x)",
+                "1\tnil\n",
+            ),
+            (
+                "local t={}; local i=1; t[i],i=11,2; print(t[1],t[2],i)",
+                "11\tnil\t2\n",
+            ),
+            (
+                "local t={}; local i=1; i,t[i]=2,11; print(t[1],t[2],i)",
+                "11\tnil\t2\n",
+            ),
             ("local t={}; t[1],t[1]=20,30; print(t[1])", "20\n"),
-            ("local t={} local seq='' local function k(s) seq=seq..s return s end local function rhs() seq=seq..'R' return 3,4 end t[k('a')],t[k('b')]=rhs() print(seq,t.a,t.b)", "abR\t3\t4\n"),
-            ("local t={}; local i=1; local function update() i=2 return 7 end; t[i],t.x=update(),3; print(t[1],t[2],t.x)", "nil\t7\t3\n"),
-            ("local t={}; local i=1; local function update() i=2 return 7 end; local function test() t[i],t.x=update(),3 end test(); print(t[1],t[2],t.x)", "7\tnil\t3\n"),
+            (
+                "local t={} local seq='' local function k(s) seq=seq..s return s end local function rhs() seq=seq..'R' return 3,4 end t[k('a')],t[k('b')]=rhs() print(seq,t.a,t.b)",
+                "abR\t3\t4\n",
+            ),
+            (
+                "local t={}; local i=1; local function update() i=2 return 7 end; t[i],t.x=update(),3; print(t[1],t[2],t.x)",
+                "nil\t7\t3\n",
+            ),
+            (
+                "local t={}; local i=1; local function update() i=2 return 7 end; local function test() t[i],t.x=update(),3 end test(); print(t[1],t[2],t.x)",
+                "7\tnil\t3\n",
+            ),
         ] {
             let proto = generate(&compile(source.as_bytes())?)?;
             let chunk = crate::chunk::dump(&proto, true)?;
@@ -1061,7 +1326,11 @@ mod tests {
             ("for k in pairs(t) do return f(k) end", false),
         ] {
             let proto = generate(&compile(source.as_bytes())?)?;
-            let tail = proto.code.iter().copied().map(Instruction)
+            let tail = proto
+                .code
+                .iter()
+                .copied()
+                .map(Instruction)
                 .find(|i| i.name() == Ok("TAILCALL"));
             assert_eq!(tail.is_some(), expected, "{source}");
             if let Some(op) = tail {
@@ -1133,14 +1402,20 @@ mod tests {
             "do local x <close> = nil end",
         ] {
             let proto = generate(&compile(source.as_bytes())?)?;
-            assert!(proto.code.iter().any(|&word| Instruction(word).name() == Ok("CLOSE")));
+            assert!(
+                proto
+                    .code
+                    .iter()
+                    .any(|&word| Instruction(word).name() == Ok("CLOSE"))
+            );
         }
         Ok(())
     }
 
     #[test]
     fn generation_rejects_register_overflow() -> Result<()> {
-        let block = compile(format!("return {}0", "1,".repeat(256)).as_bytes())?;
+        assert!(compile(format!("return {}0", "1,".repeat(256)).as_bytes()).is_err());
+        let block = vec![Stmt::Return(vec![Expr::Int(0); 257])];
         assert!(generate(&block).is_err());
         Ok(())
     }

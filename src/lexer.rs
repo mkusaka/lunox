@@ -10,20 +10,23 @@ pub enum Token {
 }
 
 const KEYWORDS: &[&str] = &[
-    "and", "break", "do", "else", "elseif", "end", "false", "for", "function", "goto",
-    "if", "in", "local", "nil", "not", "or", "repeat", "return", "then", "true", "until", "while",
+    "and", "break", "do", "else", "elseif", "end", "false", "for", "function", "goto", "if", "in",
+    "local", "nil", "not", "or", "repeat", "return", "then", "true", "until", "while",
 ];
 
 const SYMBOLS: &[&str] = &[
-    "...", "..", "//", "==", ">=", "<=", "~=", "<<", ">>", "::", "+", "-", "*", "/", "%", "^",
-    "#", "&", "~", "|", "<", ">", "=", "(", ")", "{", "}", "[", "]", ";", ":", ",", ".",
+    "...", "..", "//", "==", ">=", "<=", "~=", "<<", ">>", "::", "+", "-", "*", "/", "%", "^", "#",
+    "&", "~", "|", "<", ">", "=", "(", ")", "{", "}", "[", "]", ";", ":", ",", ".",
 ];
 
 pub fn lex(source: &[u8]) -> Result<Vec<Token>, String> {
     lex_with_lines(source, |_| {})
 }
 
-pub(crate) fn lex_with_lines(source: &[u8], mut record: impl FnMut(usize)) -> Result<Vec<Token>, String> {
+pub(crate) fn lex_with_lines(
+    source: &[u8],
+    mut record: impl FnMut(usize),
+) -> Result<Vec<Token>, String> {
     let mut scanner = Scanner {
         rest: source,
         token: source,
@@ -42,6 +45,21 @@ pub(crate) fn lex_with_lines(source: &[u8], mut record: impl FnMut(usize)) -> Re
         }
         tokens.push(token);
     }
+}
+
+// Recover the original spelling only on a parse error. Keeping a second
+// copy of each literal would penalize all successful compilations.
+pub(crate) fn spelling_at(source: &[u8], index: usize) -> Option<&[u8]> {
+    let mut scanner = Scanner {
+        rest: source,
+        token: source,
+        line: 1,
+        token_line: 1,
+    };
+    for _ in 0..=index {
+        scanner.next_token().ok()?;
+    }
+    Some(&scanner.token[..scanner.token.len() - scanner.rest.len()])
 }
 
 struct Scanner<'a> {
@@ -64,7 +82,12 @@ impl Scanner<'_> {
         let len = self.token.len() - self.rest.len();
         let text = &self.token[..len];
         let near = match message {
-            "unfinished long string" | "unfinished long comment" | "unfinished escape" => "<eof>".into(),
+            "unexpected character" if text.len() == 1 && !text[0].is_ascii_graphic() => {
+                format!("'<\\{}>'", text[0])
+            }
+            "unfinished long string" | "unfinished long comment" | "unfinished escape" => {
+                "<eof>".into()
+            }
             "unfinished string" if self.rest.is_empty() => "<eof>".into(),
             _ => format!("'{}'", String::from_utf8_lossy(text)),
         };
@@ -128,7 +151,9 @@ impl Scanner<'_> {
         let Some(first) = self.peek() else {
             return Ok(Token::Eof);
         };
-        if first == b'[' && let Some(bytes) = self.long_string(false)? {
+        if first == b'['
+            && let Some(bytes) = self.long_string(false)?
+        {
             return Ok(Token::Bytes(bytes));
         }
         if matches!(first, b'\'' | b'"') {
@@ -137,7 +162,10 @@ impl Scanner<'_> {
         }
         if first.is_ascii_alphabetic() || first == b'_' {
             let input = self.rest;
-            while self.peek().is_some_and(|b| b.is_ascii_alphanumeric() || b == b'_') {
+            while self
+                .peek()
+                .is_some_and(|b| b.is_ascii_alphanumeric() || b == b'_')
+            {
                 self.pop();
             }
             let word = str::from_utf8(&input[..input.len() - self.rest.len()])
@@ -221,8 +249,14 @@ impl Scanner<'_> {
                     b @ (b'\\' | b'\'' | b'"') => bytes.push(b),
                     b'z' => self.skip_space(),
                     b'x' => {
-                        let hi = self.pop().and_then(digit).ok_or("hexadecimal digit expected")?;
-                        let lo = self.pop().and_then(digit).ok_or("hexadecimal digit expected")?;
+                        let hi = self
+                            .pop()
+                            .and_then(digit)
+                            .ok_or("hexadecimal digit expected")?;
+                        let lo = self
+                            .pop()
+                            .and_then(digit)
+                            .ok_or("hexadecimal digit expected")?;
                         bytes.push((hi * 16 + lo) as u8);
                     }
                     b'u' => self.unicode(&mut bytes)?,
@@ -253,7 +287,10 @@ impl Scanner<'_> {
         if self.pop() != Some(b'{') {
             return Err("missing '{'");
         }
-        let mut code = self.pop().and_then(digit).ok_or("hexadecimal digit expected")?;
+        let mut code = self
+            .pop()
+            .and_then(digit)
+            .ok_or("hexadecimal digit expected")?;
         while let Some(n) = self.peek().and_then(digit) {
             self.pop();
             if code > 0x07ff_ffff {
@@ -303,7 +340,10 @@ impl Scanner<'_> {
         }
         // Lua consumes the first adjacent identifier byte so malformed
         // numbers report the same prefix without swallowing a whole name.
-        if self.peek().is_some_and(|b| b.is_ascii_alphabetic() || b == b'_') {
+        if self
+            .peek()
+            .is_some_and(|b| b.is_ascii_alphabetic() || b == b'_')
+        {
             self.pop();
         }
         let raw = str::from_utf8(&source[..source.len() - self.rest.len()])
@@ -313,7 +353,9 @@ impl Scanner<'_> {
         } else if let Ok(n) = raw.parse::<i64>() {
             Ok(Token::Int(n))
         } else {
-            raw.parse().map(Token::Float).map_err(|_| "malformed number")
+            raw.parse()
+                .map(Token::Float)
+                .map_err(|_| "malformed number")
         }
     }
 }
@@ -373,7 +415,15 @@ mod tests {
     fn identifiers_comments_and_longest_symbols() {
         assert_eq!(
             lex(b"--[=[foo\n]=]global g_1 = ... // 2 -- end"),
-            Ok(vec![Name("global".into()), Name("g_1".into()), Sym("="), Sym("..."), Sym("//"), Int(2), Eof])
+            Ok(vec![
+                Name("global".into()),
+                Name("g_1".into()),
+                Sym("="),
+                Sym("..."),
+                Sym("//"),
+                Int(2),
+                Eof
+            ])
         );
     }
 
@@ -381,7 +431,11 @@ mod tests {
     fn literal_bytes_and_lines() {
         assert_eq!(
             lex(b"[=[\r\none\n\rtwo]=] '\\xFF\\000\\z \n\\u{1f600}'"),
-            Ok(vec![Bytes(b"one\ntwo".to_vec()), Bytes(vec![255, 0, 240, 159, 152, 128]), Eof])
+            Ok(vec![
+                Bytes(b"one\ntwo".to_vec()),
+                Bytes(vec![255, 0, 240, 159, 152, 128]),
+                Eof
+            ])
         );
     }
 
@@ -395,7 +449,16 @@ mod tests {
 
     #[test]
     fn invalid_literals() {
-        for src in ["1..2", "0x", "2abc", "1e+", "'\\256'", "'\\u{80000000}'", "--[=[", "[==x"] {
+        for src in [
+            "1..2",
+            "0x",
+            "2abc",
+            "1e+",
+            "'\\256'",
+            "'\\u{80000000}'",
+            "--[=[",
+            "[==x",
+        ] {
             assert!(lex(src.as_bytes()).is_err(), "{src}");
         }
     }

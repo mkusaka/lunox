@@ -22,9 +22,20 @@ impl Lua {
 impl Closure {
     pub(super) fn compile_frame(&self) -> Result<ByteFn> {
         if self.lines.first == 0 {
-            let proto = crate::codegen::lower(&self.body, Some(&self.lines.statements), self.lines.source.as_deref().cloned())?;
-            let env = self.locals.get("_ENV").ok_or("missing environment")?.clone();
-            return Ok(ByteFn { proto, upvalues: vec![env] });
+            let proto = crate::codegen::lower(
+                &self.body,
+                Some(&self.lines.statements),
+                self.lines.source.as_deref().cloned(),
+            )?;
+            let env = self
+                .locals
+                .get("_ENV")
+                .ok_or("missing environment")?
+                .clone();
+            return Ok(ByteFn {
+                proto,
+                upvalues: vec![env],
+            });
         }
         // Recreate the lexical names in a synthetic parent so that codegen
         // distinguishes captured locals from globals. The parent is discarded.
@@ -54,11 +65,19 @@ impl Closure {
         let mut upvalues = Vec::with_capacity(proto.upvalues.len());
         for capture in &proto.upvalues {
             let name = if capture.in_stack {
-                names.get(usize::from(capture.index)).ok_or("missing captured local")?.as_str()
+                names
+                    .get(usize::from(capture.index))
+                    .ok_or("missing captured local")?
+                    .as_str()
             } else {
                 "_ENV"
             };
-            upvalues.push(self.locals.get(name).ok_or("missing captured binding")?.clone());
+            upvalues.push(
+                self.locals
+                    .get(name)
+                    .ok_or("missing captured binding")?
+                    .clone(),
+            );
         }
         Ok(ByteFn { proto, upvalues })
     }

@@ -21,5 +21,8 @@ fn main() -> Result<(), String> {
         Some("--strip") => chunk::dump(&chunk::load(&data)?, true)?,
         _ => return Err("usage: roundtrip [--strip|--run]".into()),
     };
-    io::stdout().lock().write_all(&output).map_err(|err| err.to_string())
+    io::stdout()
+        .lock()
+        .write_all(&output)
+        .map_err(|err| err.to_string())
 }

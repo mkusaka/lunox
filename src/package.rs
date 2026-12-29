@@ -53,9 +53,17 @@ impl Lua {
         if let Value::Table(searchers) = self.get(package, bytes("searchers"))
             && self.get(searchers, Value::Int(2)) == Value::Nil
         {
-            self.set(searchers, Key::Int(2), Value::Native("package.lua_searcher"));
+            self.set(
+                searchers,
+                Key::Int(2),
+                Value::Native("package.lua_searcher"),
+            );
             if self.get(searchers, Value::Int(3)) == Value::Nil {
-                self.set(searchers, Key::Int(3), Value::Native("package.native_searcher"));
+                self.set(
+                    searchers,
+                    Key::Int(3),
+                    Value::Native("package.native_searcher"),
+                );
             }
         }
     }
@@ -148,7 +156,17 @@ impl Lua {
                 Value::Table(id),
             );
         }
-        for name in ["_G", "io", "debug", "coroutine", "package", "math", "table", "string", "utf8"] {
+        for name in [
+            "_G",
+            "io",
+            "debug",
+            "coroutine",
+            "package",
+            "math",
+            "table",
+            "string",
+            "utf8",
+        ] {
             self.set(
                 loaded,
                 Key::bytes(name.as_bytes().to_vec()),
@@ -158,7 +176,11 @@ impl Lua {
         let config = format!("{}\n;\n?\n!\n-\n", std::path::MAIN_SEPARATOR);
         self.set(package, Key::bytes(b"config".to_vec()), bytes(&config));
         self.set(package, Key::bytes(b"cpath".to_vec()), bytes(""));
-        self.set(package, Key::bytes(b"path".to_vec()), bytes("./?.lua;./?/init.lua"));
+        self.set(
+            package,
+            Key::bytes(b"path".to_vec()),
+            bytes("./?.lua;./?/init.lua"),
+        );
         self.set(searchers, Key::Int(1), Value::Native("package.preloader"));
         self.modules = [package, preload, loaded];
     }
@@ -166,7 +188,10 @@ impl Lua {
     pub(super) fn preload_searcher(&self, name: Value) -> Values {
         let loader = self.get(self.modules[1], name.clone());
         if loader == Value::Nil {
-            vec![bytes(&format!("no field package.preload['{}']", String::from_utf8_lossy(&super::render(&name))))]
+            vec![bytes(&format!(
+                "no field package.preload['{}']",
+                String::from_utf8_lossy(&super::render(&name))
+            ))]
         } else {
             vec![loader, bytes(":preload:")]
         }

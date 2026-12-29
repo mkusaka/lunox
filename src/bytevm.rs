@@ -1,8 +1,8 @@
 //! Checked register execution for Lua 5.5 binary chunks.
+use super::meta::Operation;
 use super::{Key, Lua, Rc, RefCell, Result, Slot, Value, Values, at, table_id, truth};
 use crate::chunk::{Constant, Proto, load};
 use crate::opcode::Instruction;
-use super::meta::Operation;
 
 pub(super) enum ByteExit {
     Return(Values),
@@ -48,9 +48,9 @@ impl ByteFn {
     }
 
     pub(super) fn loaded(proto: Proto, env: Value) -> Self {
-        let upvalues = (0..proto.upvalues.len()).map(|i| {
-            slot(if i == 0 { env.clone() } else { Value::Nil })
-        }).collect();
+        let upvalues = (0..proto.upvalues.len())
+            .map(|i| slot(if i == 0 { env.clone() } else { Value::Nil }))
+            .collect();
         Self { proto, upvalues }
     }
 }
@@ -60,7 +60,7 @@ fn slot(v: Value) -> Slot {
 }
 
 enum Destination {
-    Results(usize,usize),
+    Results(usize, usize),
     Register(usize),
     Test(bool),
     Discard,
@@ -78,7 +78,7 @@ pub(super) struct Frame {
     pub(super) owner: Option<usize>,
     varargs: super::locals::Extra,
     waiting: Option<Destination>,
-    concat: Option<(usize,usize)>,
+    concat: Option<(usize, usize)>,
     closers: CloseStack,
     // A yielding __close may suspend either CLOSE or RETURN. The latter
     // must retain the original result list across all handler calls.
@@ -97,9 +97,15 @@ impl Frame {
             return Err("function arguments exceed frame".into());
         }
         let mut args = args.into_iter();
-        let regs = (0..size).map(|i| {
-            slot(if i < fixed { args.next().unwrap_or(Value::Nil) } else { Value::Nil })
-        }).collect();
+        let regs = (0..size)
+            .map(|i| {
+                slot(if i < fixed {
+                    args.next().unwrap_or(Value::Nil)
+                } else {
+                    Value::Nil
+                })
+            })
+            .collect();
         Ok(Self {
             function,
             owner: None,
@@ -119,7 +125,9 @@ impl Frame {
     // in a new dynamic context must push a fresh set of roots.
     pub(super) fn activate(&mut self, vm: &mut Lua) {
         self.mark = Some(vm.roots.mark());
-        if let Some(id) = self.owner { vm.roots.value(&Value::Function(id)); }
+        if let Some(id) = self.owner {
+            vm.roots.value(&Value::Function(id));
+        }
         for cell in self.regs.iter().chain(&self.function.upvalues) {
             vm.roots.slot(cell);
         }
@@ -138,7 +146,9 @@ impl Frame {
     }
 
     pub(super) fn trace(&self, visit: &mut impl FnMut(&Value)) {
-        if let Some(id) = self.owner { visit(&Value::Function(id)); }
+        if let Some(id) = self.owner {
+            visit(&Value::Function(id));
+        }
         for cell in self.regs.iter().chain(&self.function.upvalues) {
             visit(&cell.borrow());
         }
@@ -152,26 +162,29 @@ impl Frame {
 
     pub(super) fn accept(&mut self, results: Values) -> Result<()> {
         match self.waiting.take().ok_or("no suspended call")? {
-            Destination::Results(start,count) => self.store_results(start,count,&results),
-            dest => self.complete(dest, at(&results,0)),
+            Destination::Results(start, count) => self.store_results(start, count, &results),
+            dest => self.complete(dest, at(&results, 0)),
         }
     }
 
-    fn complete(&mut self, dest:Destination, value:Value) -> Result<()> {
+    fn complete(&mut self, dest: Destination, value: Value) -> Result<()> {
         match dest {
-            Destination::Register(reg) => self.write(reg,value),
+            Destination::Register(reg) => self.write(reg, value),
             Destination::Test(expected) if truth(&value) != expected => self.jump(1),
             Destination::Test(_) | Destination::Discard => Ok(()),
-            Destination::Results(start,count) => self.store_results(start,count,&[value]),
+            Destination::Results(start, count) => self.store_results(start, count, &[value]),
         }
     }
 
-    fn evaluate(&mut self, op:Operation, dest:Destination) -> Result<Option<Step>> {
+    fn evaluate(&mut self, op: Operation, dest: Destination) -> Result<Option<Step>> {
         match op {
-            Operation::Ready(v) => { self.complete(dest,v)?; Ok(None) }
-            Operation::Call(f,args) => {
-                self.waiting=Some(dest);
-                Ok(Some(Step::Call(f,args)))
+            Operation::Ready(v) => {
+                self.complete(dest, v)?;
+                Ok(None)
+            }
+            Operation::Call(f, args) => {
+                self.waiting = Some(dest);
+                Ok(Some(Step::Call(f, args)))
             }
         }
     }
@@ -182,12 +195,19 @@ impl Frame {
 
     pub(super) fn close<T>(self, vm: &mut Lua, outcome: Result<T>) -> Result<T> {
         let result = vm.unwind(self.closers.values, outcome);
-        if let Some(mark) = self.mark { vm.roots.restore(mark); }
+        if let Some(mark) = self.mark {
+            vm.roots.restore(mark);
+        }
         result
     }
 
     fn fetch(&mut self) -> Result<Instruction> {
-        let word = self.function.proto.code.get(self.pc).ok_or("missing instruction")?;
+        let word = self
+            .function
+            .proto
+            .code
+            .get(self.pc)
+            .ok_or("missing instruction")?;
         self.pc += 1;
         Ok(Instruction(*word))
     }
@@ -201,8 +221,11 @@ impl Frame {
     }
 
     fn jump(&mut self, offset: i64) -> Result<()> {
-        self.pc = self.pc.checked_add_signed(offset as isize)
-            .filter(|&pc| pc < self.function.proto.code.len()).ok_or("invalid jump target")?;
+        self.pc = self
+            .pc
+            .checked_add_signed(offset as isize)
+            .filter(|&pc| pc < self.function.proto.code.len())
+            .ok_or("invalid jump target")?;
         Ok(())
     }
 
@@ -220,23 +243,38 @@ impl Frame {
     }
 
     fn constant(&self, n: usize) -> Result<Value> {
-        Ok(match self.function.proto.constants.get(n).ok_or("invalid constant index")? {
-            Constant::Nil => Value::Nil,
-            Constant::Bool(b) => Value::Bool(*b),
-            Constant::Int(i) => Value::Int(*i),
-            Constant::Float(f) => Value::Float(*f),
-            Constant::Bytes(s) => Value::Bytes(s.clone()),
-        })
+        Ok(
+            match self
+                .function
+                .proto
+                .constants
+                .get(n)
+                .ok_or("invalid constant index")?
+            {
+                Constant::Nil => Value::Nil,
+                Constant::Bool(b) => Value::Bool(*b),
+                Constant::Int(i) => Value::Int(*i),
+                Constant::Float(f) => Value::Float(*f),
+                Constant::Bytes(s) => Value::Bytes(s.clone()),
+            },
+        )
     }
 
     fn range(&self, begin: usize, end: usize) -> Result<Values> {
-        Ok(self.regs.get(begin..end).ok_or("invalid register range")?.iter()
-            .map(|v| v.borrow().clone()).collect())
+        Ok(self
+            .regs
+            .get(begin..end)
+            .ok_or("invalid register range")?
+            .iter()
+            .map(|v| v.borrow().clone())
+            .collect())
     }
 
     fn end(&mut self, start: usize, count: usize) -> Result<usize> {
         if count == 0 {
-            self.top.take().ok_or_else(|| "missing open result list".into())
+            self.top
+                .take()
+                .ok_or_else(|| "missing open result list".into())
         } else {
             Ok(start + count - 1)
         }
@@ -295,12 +333,14 @@ impl Lua {
         let args = args.iter().cloned().map(Value::bytes).collect();
         let label = proto.source.clone().map(Rc::new);
         let previous = std::mem::replace(&mut self.debug_state.root_source, label);
-        self.debug_state.push(Value::Nil);
-        let result = self.run_proto(Rc::new(ByteFn::loaded(proto, Value::Table(0))), args)
-            .and_then(|exit| match exit {
-                ByteExit::Return(values) => Ok(values),
-                ByteExit::TailCall(target, args) => self.call(target, args),
-            });
+        let function = Rc::new(ByteFn::loaded(proto, Value::Table(0)));
+        let main = self.alloc_function(None);
+        self.byte_functions.insert(main, function.clone());
+        self.debug_state.push(Value::Function(main));
+        let result = self.run_proto(function, args).and_then(|exit| match exit {
+            ByteExit::Return(values) => Ok(values),
+            ByteExit::TailCall(target, args) => self.call(target, args),
+        });
         self.debug_state.pop();
         self.debug_state.root_source = previous;
         self.collect_after_chunk(result.as_deref().unwrap_or_default());
@@ -334,7 +374,8 @@ impl Lua {
             self.gc_checkpoint();
             if let Some((level, results)) = r.closing.take() {
                 if let Some(value) = r.closers.pop_from(level) {
-                    let handler = self.metamethod(&value, "__close")
+                    let handler = self
+                        .metamethod(&value, "__close")
                         .ok_or("attempt to call a nil value (metamethod 'close')")?;
                     r.closing = Some((level, results));
                     r.waiting = Some(Destination::Discard);
@@ -344,11 +385,20 @@ impl Lua {
                     return Ok(Step::End(ByteExit::Return(values)));
                 }
             }
-            if let Some((start,end))=r.concat.take() {
-                if end>start+2 { r.concat=Some((start,end-1)); }
-                let operation=self.prepare_binary("..",r.read(end-2)?,r.read(end-1)?)?;
-                if let Some(step)=r.evaluate(operation,Destination::Register(end-2))? { return Ok(step); }
+            if let Some((start, end)) = r.concat.take() {
+                if end > start + 2 {
+                    r.concat = Some((start, end - 1));
+                }
+                let operation = self.prepare_binary("..", r.read(end - 2)?, r.read(end - 1)?)?;
+                if let Some(step) = r.evaluate(operation, Destination::Register(end - 2))? {
+                    return Ok(step);
+                }
                 continue;
+            }
+            if self.debug_state.hook_enabled
+                && let Some(l) = self.debug_state.locals.last_mut()
+            {
+                l.registers(p, r.pc, &r.regs, &varargs, r.regs.len());
             }
             self.line_hook(&f, r.pc)?;
             let ins = r.fetch()?;
@@ -365,37 +415,58 @@ impl Lua {
                 }
                 "LOADFALSE" | "LOADTRUE" | "LFALSESKIP" => {
                     r.write(a, Value::Bool(name == "LOADTRUE"))?;
-                    if name == "LFALSESKIP" { r.jump(1)?; }
+                    if name == "LFALSESKIP" {
+                        r.jump(1)?;
+                    }
                 }
                 "LOADNIL" => {
-                    for i in a..=a+b { r.write(i, Value::Nil)?; }
+                    for i in a..=a + b {
+                        r.write(i, Value::Nil)?;
+                    }
                 }
                 "GETUPVAL" => {
                     let value = up(b)?.borrow().clone();
                     r.write(a, value)?;
                 }
-                "SETUPVAL" => { up(b)?.replace(r.read(a)?); }
+                "SETUPVAL" => {
+                    up(b)?.replace(r.read(a)?);
+                }
                 "GETTABUP" | "GETTABLE" | "GETI" | "GETFIELD" | "SELF" => {
-                    let base = if name == "GETTABUP" { up(b)?.borrow().clone() } else { r.read(b)? };
+                    let base = if name == "GETTABUP" {
+                        up(b)?.borrow().clone()
+                    } else {
+                        r.read(b)?
+                    };
                     let key = match name {
                         "GETTABLE" => r.read(c)?,
                         "GETI" => Value::Int(c as i64),
                         _ => r.constant(c)?,
                     };
-                    if name == "SELF" { r.write(a + 1, base.clone())?; }
-                    let operation=self.lookup_op(base,key)?;
-                    if let Some(step)=r.evaluate(operation,Destination::Register(a))? { return Ok(step); }
+                    if name == "SELF" {
+                        r.write(a + 1, base.clone())?;
+                    }
+                    let operation = self.lookup_op(base, key)?;
+                    if let Some(step) = r.evaluate(operation, Destination::Register(a))? {
+                        return Ok(step);
+                    }
                 }
                 "SETTABUP" | "SETTABLE" | "SETI" | "SETFIELD" => {
-                    let base = if name == "SETTABUP" { up(a)?.borrow().clone() } else { r.read(a)? };
+                    let base = if name == "SETTABUP" {
+                        up(a)?.borrow().clone()
+                    } else {
+                        r.read(a)?
+                    };
                     let key = match name {
                         "SETTABLE" => r.read(b)?,
                         "SETI" => Value::Int(b as i64),
                         _ => r.constant(b)?,
                     };
                     let val = if ins.k() { r.constant(c)? } else { r.read(c)? };
-                    let operation=self.assign_op(base, Key::new(key).ok_or("invalid table key")?, val)?;
-                    if let Some(step)=r.evaluate(operation,Destination::Discard)? { return Ok(step); }
+                    let operation =
+                        self.assign_op(base, Key::new(key).ok_or("invalid table key")?, val)?;
+                    if let Some(step) = r.evaluate(operation, Destination::Discard)? {
+                        return Ok(step);
+                    }
                 }
                 "NEWTABLE" => {
                     r.extra()?;
@@ -403,20 +474,38 @@ impl Lua {
                 }
                 "SETLIST" => {
                     let id = table_id(r.read(a)?)?;
-                    let base = ins.vc() as i64 + if ins.k() { (r.extra()? as i64) << 10 } else { 0 };
-                    let end = if ins.vb() == 0 { r.end(a+1, 0)? } else { a+1+ins.vb() };
-                    for (i, v) in r.range(a+1, end)?.into_iter().enumerate() {
+                    let base = ins.vc() as i64
+                        + if ins.k() {
+                            (r.extra()? as i64) << 10
+                        } else {
+                            0
+                        };
+                    let end = if ins.vb() == 0 {
+                        r.end(a + 1, 0)?
+                    } else {
+                        a + 1 + ins.vb()
+                    };
+                    for (i, v) in r.range(a + 1, end)?.into_iter().enumerate() {
                         self.set(id, Key::Int(base + i as i64 + 1), v);
                     }
                 }
                 "UNM" | "BNOT" | "NOT" | "LEN" => {
-                    let op = match name { "UNM" => "-", "BNOT" => "~", "NOT" => "not", _ => "#" };
-                    let operation=self.prepare_unary(op,r.read(b)?)?;
-                    if let Some(step)=r.evaluate(operation,Destination::Register(a))? { return Ok(step); }
+                    let op = match name {
+                        "UNM" => "-",
+                        "BNOT" => "~",
+                        "NOT" => "not",
+                        _ => "#",
+                    };
+                    let operation = self.prepare_unary(op, r.read(b)?)?;
+                    if let Some(step) = r.evaluate(operation, Destination::Register(a))? {
+                        return Ok(step);
+                    }
                 }
                 "CONCAT" => {
-                    if b<2 { return Err("missing concat operands".into()); }
-                    r.concat=Some((a,a+b));
+                    if b < 2 {
+                        return Err("missing concat operands".into());
+                    }
+                    r.concat = Some((a, a + b));
                 }
                 "JMP" => r.jump(ins.sj())?,
                 "TEST" | "TESTSET" => {
@@ -429,8 +518,11 @@ impl Lua {
                 }
                 "EQ" | "LT" | "LE" | "EQK" | "EQI" | "LTI" | "LEI" | "GTI" | "GEI" => {
                     let op = match name {
-                        "LT" | "LTI" => "<", "LE" | "LEI" => "<=",
-                        "GTI" => ">", "GEI" => ">=", _ => "==",
+                        "LT" | "LTI" => "<",
+                        "LE" | "LEI" => "<=",
+                        "GTI" => ">",
+                        "GEI" => ">=",
+                        _ => "==",
                     };
                     let rhs = match name {
                         "EQK" => r.constant(b)?,
@@ -438,20 +530,24 @@ impl Lua {
                         _ if c != 0 => Value::Float(ins.sb() as f64),
                         _ => Value::Int(ins.sb()),
                     };
-                    let operation=self.prepare_binary(op,r.read(a)?,rhs)?;
-                    if let Some(step)=r.evaluate(operation,Destination::Test(ins.k()))? { return Ok(step); }
+                    let operation = self.prepare_binary(op, r.read(a)?, rhs)?;
+                    if let Some(step) = r.evaluate(operation, Destination::Test(ins.k()))? {
+                        return Ok(step);
+                    }
                 }
                 "CALL" | "TAILCALL" => {
-                    if let Some(l)=self.debug_state.locals.last_mut() {
-                        l.registers(p,r.pc-1,&r.regs,&varargs);
+                    if let Some(l) = self.debug_state.locals.last_mut() {
+                        l.registers(p, r.pc - 1, &r.regs, &varargs, a);
                     }
                     self.debug_state.byte_line(f.clone(), r.pc - 1);
-                    let end = r.end(a+1, b)?;
+                    let end = r.end(a + 1, b)?;
                     let callee = r.read(a)?;
                     let argv = r.range(a + 1, end)?;
                     // CALL sets the stack top. Dead temporaries above it must
                     // not retain weak keys through a collection in the callee.
-                    for dead in &r.regs[end..] { dead.replace(Value::Nil); }
+                    for dead in &r.regs[end..] {
+                        dead.replace(Value::Nil);
+                    }
                     if name == "TAILCALL" {
                         if !r.closers.values.is_empty() {
                             return Err("tail call with a pending close".into());
@@ -460,7 +556,7 @@ impl Lua {
                         // its successor. Captured registers retain their slots.
                         return Ok(Step::End(ByteExit::TailCall(callee, argv)));
                     }
-                    r.waiting = Some(Destination::Results(a,c));
+                    r.waiting = Some(Destination::Results(a, c));
                     return Ok(Step::Call(callee, argv));
                 }
                 "RETURN" => {
@@ -483,33 +579,46 @@ impl Lua {
                 }
                 "GETVARG" => {
                     let val = match Key::new(r.read(c)?) {
-                        Some(Key::Int(n)) if n >= 1 => usize::try_from(n-1).ok()
-                            .and_then(|index| varargs.borrow().get(index).cloned()).unwrap_or(Value::Nil),
-                        Some(Key::Bytes(s)) if s.as_slice() == b"n" => Value::Int(varargs.borrow().len() as i64),
+                        Some(Key::Int(n)) if n >= 1 => usize::try_from(n - 1)
+                            .ok()
+                            .and_then(|index| varargs.borrow().get(index).cloned())
+                            .unwrap_or(Value::Nil),
+                        Some(Key::Bytes(s)) if s.as_slice() == b"n" => {
+                            Value::Int(varargs.borrow().len() as i64)
+                        }
                         _ => Value::Nil,
                     };
                     r.write(a, val)?;
                 }
                 "VARARG" if !ins.k() => {
                     r.store_results(a, c, &varargs.borrow())?;
-                    if c == 0 { r.refresh(self); }
+                    if c == 0 {
+                        r.refresh(self);
+                    }
                 }
                 "VARARG" => {
                     let id = table_id(r.read(b)?)?;
                     let vals = self.expand_varargs(id, c.checked_sub(1))?;
                     r.store_results(a, c, &vals)?;
-                    if c == 0 { r.refresh(self); }
+                    if c == 0 {
+                        r.refresh(self);
+                    }
                 }
                 "CLOSURE" => {
                     let proto = p.protos.get(ins.bx()).ok_or("invalid prototype")?.clone();
                     let mut upvalues = Vec::new();
                     for item in &proto.upvalues {
                         let index = usize::from(item.index);
-                        let value = if item.in_stack { r.reg(index)? } else { up(index)? };
+                        let value = if item.in_stack {
+                            r.reg(index)?
+                        } else {
+                            up(index)?
+                        };
                         upvalues.push(value.clone());
                     }
                     let id = self.guest_function(None)?;
-                    self.byte_functions.insert(id, Rc::new(ByteFn { proto, upvalues }));
+                    self.byte_functions
+                        .insert(id, Rc::new(ByteFn { proto, upvalues }));
                     r.write(a, Value::Function(id))?;
                 }
                 "TBC" => r.closers.add(self, a, r.read(a)?)?,
@@ -521,60 +630,80 @@ impl Lua {
                     r.closing = Some((a, None));
                     r.refresh(self);
                 }
-                "ERRNNIL" if r.read(a)? != Value::Nil => return Err("global already defined".into()),
+                "ERRNNIL" if r.read(a)? != Value::Nil => {
+                    return Err("global already defined".into());
+                }
                 "ERRNNIL" => {}
                 "FORPREP" => {
-                    if let Some(control)=crate::numeric_loop::Control::prepare(r.read(a)?, r.read(a+1)?, r.read(a+2)?)? {
-                        r.write(a,control.counter)?;
-                        r.write(a+1,control.step)?;
-                        r.write(a+2,control.index)?;
+                    if let Some(control) = crate::numeric_loop::Control::prepare(
+                        r.read(a)?,
+                        r.read(a + 1)?,
+                        r.read(a + 2)?,
+                    )? {
+                        r.write(a, control.counter)?;
+                        r.write(a + 1, control.step)?;
+                        r.write(a + 2, control.index)?;
                     } else {
                         r.jump(ins.bx() as i64 + 1)?;
                     }
                 }
                 "FORLOOP" => {
-                    let mut control=crate::numeric_loop::Control {
-                        counter:r.read(a)?,step:r.read(a+1)?,index:r.read(a+2)?,
+                    let mut control = crate::numeric_loop::Control {
+                        counter: r.read(a)?,
+                        step: r.read(a + 1)?,
+                        index: r.read(a + 2)?,
                     };
                     if control.advance()? {
-                        r.write(a,control.counter)?;
-                        r.write(a+2,control.index)?;
+                        r.write(a, control.counter)?;
+                        r.write(a + 2, control.index)?;
                         r.jump(-(ins.bx() as i64))?;
                     }
                 }
                 "TFORPREP" => {
-                    let close = r.read(a+3)?;
-                    r.closers.add(self, a+2, close.clone())?;
-                    r.write(a+3, r.read(a+2)?)?;
-                    r.write(a+2, close)?;
+                    let close = r.read(a + 3)?;
+                    r.closers.add(self, a + 2, close.clone())?;
+                    r.write(a + 3, r.read(a + 2)?)?;
+                    r.write(a + 2, close)?;
                     r.jump(ins.bx() as i64)?;
                 }
                 "TFORCALL" => {
-                    if let Some(l)=self.debug_state.locals.last_mut() {
-                        l.registers(p,r.pc-1,&r.regs,&varargs);
+                    if let Some(l) = self.debug_state.locals.last_mut() {
+                        l.registers(p, r.pc - 1, &r.regs, &varargs, a);
                     }
                     self.debug_state.byte_line(f.clone(), r.pc - 1);
-                    r.waiting = Some(Destination::Results(a+3,c+1));
-                    return Ok(Step::Call(r.read(a)?, vec![r.read(a+1)?, r.read(a+3)?]));
+                    r.waiting = Some(Destination::Results(a + 3, c + 1));
+                    return Ok(Step::Call(r.read(a)?, vec![r.read(a + 1)?, r.read(a + 3)?]));
                 }
                 "TFORLOOP" if r.read(a + 3)? != Value::Nil => r.jump(-(ins.bx() as i64))?,
                 "TFORLOOP" => {}
                 _ => {
-                    let op = arithmetic(name).ok_or_else(|| format!("unsupported opcode {name}"))?;
+                    let op =
+                        arithmetic(name).ok_or_else(|| format!("unsupported opcode {name}"))?;
                     let lhs = r.read(b)?;
-                    let rhs = if name.ends_with('K') { r.constant(c)? }
-                        else if name.ends_with('I') { Value::Int(ins.sc()) }
-                        else { r.read(c)? };
+                    let rhs = if name.ends_with('K') {
+                        r.constant(c)?
+                    } else if name.ends_with('I') {
+                        Value::Int(ins.sc())
+                    } else {
+                        r.read(c)?
+                    };
                     let helper = r.fetch()?;
                     if !matches!(helper.name()?, "MMBIN" | "MMBINI" | "MMBINK") {
                         return Err("arithmetic opcode missing metamethod instruction".into());
                     }
-                    let value = if self.raw_metatable(&lhs).is_some() || self.raw_metatable(&rhs).is_some() {
+                    let value = if self.raw_metatable(&lhs).is_some()
+                        || self.raw_metatable(&rhs).is_some()
+                    {
                         // The compiler can flip operands or replace subtraction
                         // with addition of the negated immediate. The helper
                         // carries the original operation and operand order.
-                        let original = ["+", "-", "*", "%", "^", "/", "//", "&", "|", "~", "<<", ">>"];
-                        let event = helper.c().checked_sub(6).and_then(|i| original.get(i))
+                        let original = [
+                            "+", "-", "*", "%", "^", "/", "//", "&", "|", "~", "<<", ">>",
+                        ];
+                        let event = helper
+                            .c()
+                            .checked_sub(6)
+                            .and_then(|i| original.get(i))
                             .ok_or("invalid binary metamethod")?;
                         let x = r.read(helper.a())?;
                         let y = match helper.name()? {
@@ -582,13 +711,19 @@ impl Lua {
                             "MMBINK" => r.constant(helper.b())?,
                             _ => r.read(helper.b())?,
                         };
-                        if helper.k() { self.prepare_binary(event, y, x)? } else { self.prepare_binary(event, x, y)? }
+                        if helper.k() {
+                            self.prepare_binary(event, y, x)?
+                        } else {
+                            self.prepare_binary(event, x, y)?
+                        }
                     } else if name == "SHLI" {
                         self.prepare_binary(op, rhs, lhs)?
                     } else {
                         self.prepare_binary(op, lhs, rhs)?
                     };
-                    if let Some(step)=r.evaluate(value,Destination::Register(a))? { return Ok(step); }
+                    if let Some(step) = r.evaluate(value, Destination::Register(a))? {
+                        return Ok(step);
+                    }
                 }
             }
         }
@@ -607,16 +742,21 @@ mod tests {
     #[test]
     fn close_registers_unwind_once_on_explicit_close_return_and_error() -> Result<()> {
         let mut vm = Lua::new();
-        vm.run(br#"
+        vm.run(
+            br#"
             log=''
             local mt={__close=function(self,e) log=log..self.tag..(e and '!' or '.') end}
             outer=setmetatable({tag='a'},mt)
             inner=setmetatable({tag='b'},mt)
-        "#)?;
+        "#,
+        )?;
         let mut p = Proto {
             max_stack: 3,
             upvalues: vec![Upvalue::default()],
-            constants: vec![Constant::Bytes(b"outer".to_vec().into()), Constant::Bytes(b"inner".to_vec().into())],
+            constants: vec![
+                Constant::Bytes(b"outer".to_vec().into()),
+                Constant::Bytes(b"inner".to_vec().into()),
+            ],
             code: vec![
                 abc("GETTABUP", 0, 0, 0)?,
                 abc("TBC", 0, 0, 0)?,
@@ -661,7 +801,11 @@ mod tests {
     fn captured_registers_close_and_survive_collection() -> Result<()> {
         let nested = Proto {
             max_stack: 2,
-            upvalues: vec![Upvalue { in_stack: true, index: 0, kind: 0 }],
+            upvalues: vec![Upvalue {
+                in_stack: true,
+                index: 0,
+                kind: 0,
+            }],
             code: vec![abc("GETUPVAL", 0, 0, 0)?, abc("RETURN1", 0, 0, 0)?],
             ..Proto::default()
         };
@@ -708,8 +852,16 @@ mod tests {
     #[test]
     fn invalid_operands_and_budget() -> Result<()> {
         let mut vm = Lua::new();
-        for word in [abc("MOVE", 0, 5, 0)?, abc("JMP", 0, 0, 0)?, abc("LOADK", 1, 0, 0)?] {
-            let p = Proto { max_stack: 2, code: vec![word], ..Proto::default() };
+        for word in [
+            abc("MOVE", 0, 5, 0)?,
+            abc("JMP", 0, 0, 0)?,
+            abc("LOADK", 1, 0, 0)?,
+        ] {
+            let p = Proto {
+                max_stack: 2,
+                code: vec![word],
+                ..Proto::default()
+            };
             assert!(vm.run_bytecode(&dump(&p, true)?).is_err());
         }
         let p = Proto {
@@ -718,26 +870,32 @@ mod tests {
             ..Proto::default()
         };
         vm.set_budget(Some(10));
-        assert_eq!(vm.run_bytecode(&dump(&p, true)?), Err("execution budget exceeded".into()));
+        assert_eq!(
+            vm.run_bytecode(&dump(&p, true)?),
+            Err("execution budget exceeded".into())
+        );
         Ok(())
     }
 
     // A binary chunk equivalent to "return step(...)". Use a hand-built
     // instruction stream so the test does not rely on compiler optimizations.
     fn relay_chunk() -> Result<Vec<u8>> {
-        dump(&Proto {
-            flags: 1,
-            max_stack: 2,
-            constants: vec![Constant::Bytes(b"step".to_vec().into())],
-            upvalues: vec![Upvalue::default()],
-            code: vec![
-                abc("VARARGPREP", 0, 0, 0)?,
-                abc("GETTABUP", 0, 0, 0)?,
-                abc("VARARG", 1, 0, 0)?,
-                abc("TAILCALL", 0, 0, 1)?,
-            ],
-            ..Proto::default()
-        }, true)
+        dump(
+            &Proto {
+                flags: 1,
+                max_stack: 2,
+                constants: vec![Constant::Bytes(b"step".to_vec().into())],
+                upvalues: vec![Upvalue::default()],
+                code: vec![
+                    abc("VARARGPREP", 0, 0, 0)?,
+                    abc("GETTABUP", 0, 0, 0)?,
+                    abc("VARARG", 1, 0, 0)?,
+                    abc("TAILCALL", 0, 0, 1)?,
+                ],
+                ..Proto::default()
+            },
+            true,
+        )
     }
 
     #[test]
@@ -746,14 +904,16 @@ mod tests {
         vm.set_budget(Some(100_000));
         let data = relay_chunk()?;
         vm.set_function("chunk", move |_| Ok(vec![Value::bytes(data.clone())]));
-        let result = vm.run(br#"
+        let result = vm.run(
+            br#"
             relay = assert(load(chunk(), nil, "b"))
             function step(n, ...)
                 if n == 0 then return ... end
                 return relay(n - 1, ...)
             end
             return relay(2000, 99, nil, 7)
-        "#)?;
+        "#,
+        )?;
         assert_eq!(result, [Value::Int(99), Value::Nil, Value::Int(7)]);
         Ok(())
     }
@@ -766,7 +926,10 @@ mod tests {
         vm.set_function("chunk", move |_| Ok(vec![Value::bytes(data.clone())]));
         vm.run(b"step = assert(load(chunk(), nil, 'b'))")?;
         vm.set_budget(Some(10_000));
-        assert_eq!(vm.run_bytecode(&chunk), Err("execution budget exceeded".into()));
+        assert_eq!(
+            vm.run_bytecode(&chunk),
+            Err("execution budget exceeded".into())
+        );
         vm.set_budget(Some(100));
         vm.set_function("step", |args| Ok(args.to_vec()));
         let args = [b"a".to_vec(), b"b".to_vec()];

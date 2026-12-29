@@ -47,7 +47,11 @@ pub(super) struct Mark {
 
 impl Roots {
     pub(super) fn mark(&self) -> Mark {
-        Mark { slots: self.slots.len(), extras:self.extras.len(), objects: self.objects.len() }
+        Mark {
+            slots: self.slots.len(),
+            extras: self.extras.len(),
+            objects: self.objects.len(),
+        }
     }
 
     pub(super) fn restore(&mut self, mark: Mark) {
@@ -58,7 +62,9 @@ impl Roots {
 
     // A nested debug.setlocal may replace a vararg during a call.
     pub(super) fn extra(&mut self, args: &super::locals::Extra) {
-        if !args.borrow().is_empty() { self.extras.push(args.clone()); }
+        if !args.borrow().is_empty() {
+            self.extras.push(args.clone());
+        }
     }
 
     pub(super) fn slot(&mut self, slot: &Slot) {
@@ -72,12 +78,14 @@ impl Roots {
     }
 
     pub(super) fn values(&mut self, values: &[Value]) {
-        self.objects.extend(values.iter().filter_map(Object::from_value));
+        self.objects
+            .extend(values.iter().filter_map(Object::from_value));
     }
 
     pub(super) fn env(&mut self, env: &Env) {
         self.slots.extend(env.locals.values().cloned());
-        self.slots.extend(env.bindings.iter().map(|(_,s)| s.clone()));
+        self.slots
+            .extend(env.bindings.iter().map(|(_, s)| s.clone()));
         match &env.varargs {
             Varargs::Named(id) => self.objects.push(Object::Table(*id)),
             Varargs::Hidden(args) => self.extra(args),
@@ -144,17 +152,25 @@ impl Collector {
     }
 
     fn threshold(&self) -> usize {
-        if !self.work.is_empty() { return self.stepsize.max(1); }
+        if !self.work.is_empty() {
+            return self.stepsize.max(1);
+        }
         let ratio = if self.mode == Mode::Generational {
             self.minormul
         } else {
             self.pause.saturating_sub(100)
         };
-        self.base.saturating_mul(64).saturating_mul(ratio).div_ceil(100).max(1024)
+        self.base
+            .saturating_mul(64)
+            .saturating_mul(ratio)
+            .div_ceil(100)
+            .max(1024)
     }
 
     fn param(&mut self, args: &[Value]) -> super::Result<Value> {
-        let Some(Value::Bytes(key)) = args.get(1) else { return Err("GC parameter expected".into()) };
+        let Some(Value::Bytes(key)) = args.get(1) else {
+            return Err("GC parameter expected".into());
+        };
         let setting = match key.as_slice() {
             b"minormul" => &mut self.minormul,
             b"majorminor" => &mut self.majorminor,
@@ -194,7 +210,9 @@ impl Lua {
     }
 
     fn finalize(&mut self, pending: Vec<usize>) {
-        if pending.is_empty() { return; }
+        if pending.is_empty() {
+            return;
+        }
         let original = self.pending_error.take();
         self.finalizers.busy = true;
         let mark = self.roots.mark();
@@ -208,7 +226,7 @@ impl Lua {
             if let Some(handler) = self.metamethod(&object, "__gc") {
                 // A failed finalizer does not abort the next one or replace
                 // an exception already in flight.
-                let _ = self.call(handler, vec![object]);
+                let _ = self.call_named(handler, vec![object], Some(("__gc", "metamethod")));
                 self.pending_error = None;
                 self.roots.restore(mark);
             }
@@ -226,7 +244,9 @@ impl Lua {
     }
 
     pub(super) fn control_gc(&mut self, args: &[Value]) -> super::Result<Value> {
-        if self.finalizers.busy { return Ok(Value::Nil); }
+        if self.finalizers.busy {
+            return Ok(Value::Nil);
+        }
         let action: &[u8] = match args.first().unwrap_or(&Value::Nil) {
             Value::Nil => b"collect",
             Value::Bytes(b) => b,
@@ -236,13 +256,19 @@ impl Lua {
             // Approximate VM storage, including shared strings per reference, excluding
             // callbacks and shared code.
             b"count" => {
-                let mut bytes = (self.tables.len() - self.free_tables.len()) * std::mem::size_of::<super::Table>()
-                    + (self.functions.len() - self.free_functions.len()) * std::mem::size_of::<Option<super::Rc<super::Closure>>>();
+                let mut bytes = (self.tables.len() - self.free_tables.len())
+                    * std::mem::size_of::<super::Table>()
+                    + (self.functions.len() - self.free_functions.len())
+                        * std::mem::size_of::<Option<super::Rc<super::Closure>>>();
                 for table in &self.tables {
                     bytes += table.storage_bytes();
                     for (key, value) in table.entries() {
-                        if let Key::Bytes(s) = key { bytes += s.capacity(); }
-                        if let Value::Bytes(s) = value { bytes += s.capacity(); }
+                        if let Key::Bytes(s) = key {
+                            bytes += s.capacity();
+                        }
+                        if let Value::Bytes(s) = value {
+                            bytes += s.capacity();
+                        }
                     }
                 }
                 return Ok(Value::Float(bytes as f64 / 1024.0));
@@ -260,7 +286,11 @@ impl Lua {
             b"param" => return self.collector.param(args),
             b"generational" | b"incremental" => {
                 let previous = self.collector.mode;
-                let mode = if action == b"generational" { Mode::Generational } else { Mode::Incremental };
+                let mode = if action == b"generational" {
+                    Mode::Generational
+                } else {
+                    Mode::Incremental
+                };
                 if previous != mode {
                     self.sweep(usize::MAX);
                     self.collector.old.clear();
@@ -273,7 +303,7 @@ impl Lua {
                 }));
             }
             b"isrunning" => return Ok(Value::Bool(!self.gc_paused)),
-            _ => return Err("unsupported collectgarbage option".into()),
+            _ => return Err("bad argument #1 to 'collectgarbage' (invalid option)".into()),
         }
         Ok(Value::Int(0))
     }
@@ -282,7 +312,8 @@ impl Lua {
     // object handles pinned until their VM is dropped.
     pub(super) fn collect_after_chunk(&mut self, returned: &[Value]) {
         self.pending_error = None;
-        self.exported.extend(returned.iter().filter_map(Object::from_value));
+        self.exported
+            .extend(returned.iter().filter_map(Object::from_value));
         self.roots.restore(Mark::default());
         if !self.gc_paused {
             self.collect_live();
@@ -291,7 +322,10 @@ impl Lua {
 
     // Called only with the lexical environment or all registers rooted.
     pub(super) fn gc_checkpoint(&mut self) {
-        if !self.gc_paused && !self.finalizers.busy && self.collector.debt >= self.collector.threshold() {
+        if !self.gc_paused
+            && !self.finalizers.busy
+            && self.collector.debt >= self.collector.threshold()
+        {
             self.gc_step(0);
         }
     }
@@ -308,7 +342,11 @@ impl Lua {
         if self.collector.work.is_empty() {
             self.mark_live(false);
         }
-        let units = if size > 0 {size as usize} else {self.collector.stepsize / 64};
+        let units = if size > 0 {
+            size as usize
+        } else {
+            self.collector.stepsize / 64
+        };
         let work = units.saturating_mul(self.collector.stepmul).div_ceil(100);
         self.sweep(work.max(1));
         self.collector.work.is_empty()
@@ -326,14 +364,22 @@ impl Lua {
         queue.extend(self.pending_error.as_ref().and_then(Object::from_value));
         queue.extend(self.debug_state.stack.iter().filter_map(Object::from_value));
         queue.push(Object::Table(0));
-        queue.extend(self.primitive_metatables.iter().flatten().copied().map(Object::Table));
+        queue.extend(
+            self.primitive_metatables
+                .iter()
+                .flatten()
+                .copied()
+                .map(Object::Table),
+        );
         queue.push(Object::Thread(0));
         queue.push(Object::Table(self.stdout_id));
         queue.extend(self.readers.roots().map(Object::Table));
         queue.push(Object::Table(self.registry));
         queue.extend(self.modules.map(Object::Table));
         let minor = !full && self.collector.mode == Mode::Generational && !self.collector.major;
-        if minor { queue.extend(self.collector.old.iter().copied()); }
+        if minor {
+            queue.extend(self.collector.old.iter().copied());
+        }
         let mut marked = BTreeSet::new();
         let mut weak_tables = Vec::new();
         let mode_key = Key::bytes(b"__mode".to_vec());
@@ -378,7 +424,9 @@ impl Lua {
                             if weak_values {
                                 continue;
                             }
-                            let Some(target) = Object::from_value(value) else { continue };
+                            let Some(target) = Object::from_value(value) else {
+                                continue;
+                            };
                             if let Some(k) = key.filter(|k| weak_keys && !marked.contains(k)) {
                                 pending.entry(k).or_default().push(target);
                             } else {
@@ -387,7 +435,8 @@ impl Lua {
                         }
                     }
                     Object::Thread(id) => {
-                        self.threads.trace(id, |v| queue.extend(Object::from_value(v)));
+                        self.threads
+                            .trace(id, |v| queue.extend(Object::from_value(v)));
                     }
                     Object::Function(id) => {
                         if let Some(thread) = self.threads.wrapper(id) {
@@ -411,17 +460,24 @@ impl Lua {
                     }
                 }
             }
-            if !finalizing.is_empty() { break; }
+            if !finalizing.is_empty() {
+                break;
+            }
             // Tenure only ordinary live objects, never temporary resurrection roots.
             if minor {
                 self.collector.minors += 1;
                 let growth = marked.len().saturating_sub(self.collector.base);
-                self.collector.major = self.collector.minors >= 8 ||
-                    growth.saturating_mul(100) > self.collector.base.saturating_mul(self.collector.minormajor);
+                self.collector.major = self.collector.minors >= 8
+                    || growth.saturating_mul(100)
+                        > self
+                            .collector
+                            .base
+                            .saturating_mul(self.collector.minormajor);
             } else {
                 let growth = self.collector.old.len().saturating_sub(self.collector.base);
                 let freed = self.collector.old.len().saturating_sub(marked.len());
-                self.collector.major = full || freed.saturating_mul(100) < growth.saturating_mul(self.collector.majorminor);
+                self.collector.major = full
+                    || freed.saturating_mul(100) < growth.saturating_mul(self.collector.majorminor);
                 self.collector.base = marked.len();
                 self.collector.minors = 0;
             }
@@ -440,14 +496,15 @@ impl Lua {
                     false
                 }
             });
-            if finalizing.is_empty() { break; }
+            if finalizing.is_empty() {
+                break;
+            }
             // Lua clears weak values before resurrection. Weak keys survive
             // until the next cycle so the finalizer can consult side data.
             for &(id, weak_values) in &weak_tables {
                 if weak_values {
-                    self.tables[id].retain(|_, v| {
-                        Object::from_value(v).is_none_or(|o| marked.contains(&o))
-                    });
+                    self.tables[id]
+                        .retain(|_, v| Object::from_value(v).is_none_or(|o| marked.contains(&o)));
                 }
             }
             queue.extend(finalizing.iter().copied().map(Object::Table));
@@ -465,16 +522,22 @@ impl Lua {
         // remain unavailable until their sweep step removes all side metadata.
         marked.extend(self.free_tables.iter().copied().map(Object::Table));
         marked.extend(self.free_functions.iter().copied().map(Object::Function));
-        self.threads.retain(|id| marked.contains(&Object::Thread(id)));
-        self.collector.work.extend((0..self.tables.len()).map(Object::Table)
-            .chain((0..self.functions.len()).map(Object::Function))
-            .filter(|obj| !marked.contains(obj)));
+        self.threads
+            .retain(|id| marked.contains(&Object::Thread(id)));
+        self.collector.work.extend(
+            (0..self.tables.len())
+                .map(Object::Table)
+                .chain((0..self.functions.len()).map(Object::Function))
+                .filter(|obj| !marked.contains(obj)),
+        );
         self.finalize(finalizing);
     }
 
     fn sweep(&mut self, mut remaining: usize) {
         while remaining != 0 {
-            let Some(obj) = self.collector.work.pop() else { break; };
+            let Some(obj) = self.collector.work.pop() else {
+                break;
+            };
             remaining -= 1;
             match obj {
                 Object::Table(id) => {
@@ -571,7 +634,10 @@ mod tests {
         for _ in 0..64 {
             vm.set_budget(Some(200));
             vm.set_allocation_budget(Some(2), Some(1));
-            assert!(vm.run(b"local t = setmetatable({}, {__call=function() end}); error(t)").is_err());
+            assert!(
+                vm.run(b"local t = setmetatable({}, {__call=function() end}); error(t)")
+                    .is_err()
+            );
             assert_eq!(vm.tables.len(), initial + 2);
             assert_eq!(vm.free_tables.len(), 2);
             assert_eq!(vm.free_functions.len(), 1);
@@ -595,7 +661,10 @@ mod tests {
             assert!(!vm.free_tables.contains(t));
             assert!(!vm.free_functions.contains(f));
             assert_eq!(vm.get(*t, Value::Int(1)), Value::Int(123));
-            assert_eq!(vm.call(Value::Function(*f), Vec::new())?, [Value::Table(*t)]);
+            assert_eq!(
+                vm.call(Value::Function(*f), Vec::new())?,
+                [Value::Table(*t)]
+            );
         }
         Ok(())
     }
@@ -603,18 +672,22 @@ mod tests {
     #[test]
     fn weak_values_clear_dead_objects_before_slot_reuse() -> super::super::Result<()> {
         let mut vm = Lua::new();
-        vm.run(br#"
+        vm.run(
+            br#"
             keep = {}
             weak = setmetatable({
                 dead={}, live=keep, word='string', number=7, func=function() end
             }, {__mode='v'})
-        "#)?;
-        vm.run(br#"
+        "#,
+        )?;
+        vm.run(
+            br#"
             local recycled = {}
             assert(weak.live == keep and weak.dead == nil and weak.func == nil)
             assert(weak.word == 'string' and weak.number == 7)
             keep=nil
-        "#)?;
+        "#,
+        )?;
         vm.run(b"assert(weak.live==nil)")?;
         Ok(())
     }
@@ -622,7 +695,8 @@ mod tests {
     #[test]
     fn ephemerons_reach_a_fixpoint_without_retaining_dead_cycles() -> super::super::Result<()> {
         let mut vm = Lua::new();
-        vm.run(br#"
+        vm.run(
+            br#"
             root = {}
             weak = setmetatable({}, {__mode='k'})
             local a, b, dead = {}, {}, {}
@@ -631,15 +705,18 @@ mod tests {
             weak[b] = {answer=42}
             weak[dead] = {back=dead}
             weak.word = {answer=33}
-        "#)?;
-        vm.run(br#"
+        "#,
+        )?;
+        vm.run(
+            br#"
             assert(weak[weak[weak[root]]].answer==42)
             assert(weak.word.answer==33)
             local n=0
             for k, v in pairs(weak) do n=n+1 end
             assert(n==4)
             root=nil
-        "#)?;
+        "#,
+        )?;
         vm.run(b"assert(next(weak)=='word' and next(weak,'word')==nil)")?;
         Ok(())
     }
@@ -647,23 +724,27 @@ mod tests {
     #[test]
     fn fully_weak_entries_require_both_ends_to_survive() -> super::super::Result<()> {
         let mut vm = Lua::new();
-        vm.run(br#"
+        vm.run(
+            br#"
             k, v = {}, {}
             weak = setmetatable({}, {__mode='kv'})
             weak[k] = v
             weak[{}] = v
             weak.temp = {}
             weak[function() end] = 7
-        "#)?;
+        "#,
+        )?;
         vm.run(b"assert(weak[k]==v and next(weak)==k and next(weak,k)==nil); v=nil")?;
         vm.run(b"assert(next(weak)==nil)")?;
         Ok(())
     }
 
     #[test]
-    fn explicit_collection_rescans_locals_and_clears_weak_values_immediately() -> super::super::Result<()> {
+    fn explicit_collection_rescans_locals_and_clears_weak_values_immediately()
+    -> super::super::Result<()> {
         let mut vm = Lua::new();
-        vm.run(br#"
+        vm.run(
+            br#"
             collectgarbage('stop')
             local refs=setmetatable({}, {__mode='v'})
             local live={n=42}
@@ -675,14 +756,17 @@ mod tests {
             while not collectgarbage('step') do end
             assert(refs[1]==nil and not collectgarbage('isrunning'))
             collectgarbage('restart')
-        "#)?;
+        "#,
+        )?;
         Ok(())
     }
 
     #[test]
-    fn active_operands_and_close_results_survive_reentrant_collections() -> super::super::Result<()> {
+    fn active_operands_and_close_results_survive_reentrant_collections() -> super::super::Result<()>
+    {
         let mut vm = Lua::new();
-        vm.run(br#"
+        vm.run(
+            br#"
             local function pressure()
                 collectgarbage()
                 local a,b,c,d={},{},{},{}
@@ -709,14 +793,16 @@ mod tests {
             end
             swap()
             assert(token.n==6)
-        "#)?;
+        "#,
+        )?;
         Ok(())
     }
 
     #[test]
     fn active_and_suspended_register_frames_keep_their_slots() -> super::super::Result<()> {
         let mut vm = Lua::new();
-        vm.run(br#"
+        vm.run(
+            br#"
             local f=assert(load(string.dump(function()
                 local a={x=17}
                 collectgarbage()
@@ -740,7 +826,8 @@ mod tests {
             collectgarbage()
             local ok,v=coroutine.resume(co)
             assert(ok and v==18)
-        "#)?;
+        "#,
+        )?;
         Ok(())
     }
 
@@ -748,7 +835,8 @@ mod tests {
     fn collection_reclaims_unreachable_objects_inside_a_long_chunk() -> super::super::Result<()> {
         let mut vm = Lua::new();
         let base = vm.tables.len();
-        vm.run(br#"
+        vm.run(
+            br#"
             for i=1,100 do
                 do
                     local t={}
@@ -757,7 +845,8 @@ mod tests {
                 end
                 collectgarbage()
             end
-        "#)?;
+        "#,
+        )?;
         assert!(vm.tables.len() <= base + 1);
         assert!(vm.functions.len() <= 1);
         Ok(())
@@ -766,7 +855,8 @@ mod tests {
     #[test]
     fn finalizers_run_in_reverse_order_and_can_resurrect_objects() -> super::super::Result<()> {
         let mut vm = Lua::new();
-        vm.run(br#"
+        vm.run(
+            br#"
             log=''
             local mt={__gc=function(t)
                 log=log..t.id
@@ -785,14 +875,16 @@ mod tests {
             saved=nil
             collectgarbage()
             assert(log=='ba')
-        "#)?;
+        "#,
+        )?;
         Ok(())
     }
 
     #[test]
     fn pending_finalizers_keep_weak_keys_but_not_weak_values() -> super::super::Result<()> {
-        let mut vm=Lua::new();
-        vm.run(br#"
+        let mut vm = Lua::new();
+        vm.run(
+            br#"
             local keys=setmetatable({}, {__mode='k'})
             local vals=setmetatable({}, {__mode='v'})
             local observed=false
@@ -808,14 +900,17 @@ mod tests {
             assert(observed and next(keys)~=nil)
             collectgarbage()
             assert(next(keys)==nil)
-        "#)?;
+        "#,
+        )?;
         Ok(())
     }
 
     #[test]
-    fn registration_requires_gc_field_and_shutdown_runs_remaining_handlers_once() -> super::super::Result<()> {
-        let mut vm=Lua::new();
-        vm.run(br#"
+    fn registration_requires_gc_field_and_shutdown_runs_remaining_handlers_once()
+    -> super::super::Result<()> {
+        let mut vm = Lua::new();
+        vm.run(
+            br#"
             local mt={}
             stale=setmetatable({id='stale'},mt)
             mt.__gc=function(t)
@@ -828,15 +923,17 @@ mod tests {
             last=setmetatable({id='b'},mt)
             do local t=setmetatable({id='once'},mt) end
             collectgarbage()
-        "#)?;
+        "#,
+        )?;
         assert_eq!(vm.close(), b"once\nb\na\n");
         Ok(())
     }
 
     #[test]
     fn suspended_frame_keeps_its_function_alive() -> super::super::Result<()> {
-        let mut vm=Lua::new();
-        vm.run(br#"
+        let mut vm = Lua::new();
+        vm.run(
+            br#"
             local weak=setmetatable({}, {__mode='v'})
             local function f() coroutine.yield() end
             weak[1]=f
@@ -848,13 +945,14 @@ mod tests {
             assert(coroutine.resume(thread))
             collectgarbage()
             assert(weak[1]==nil)
-        "#)?;
+        "#,
+        )?;
         Ok(())
     }
 
     #[test]
     fn mode_changes_and_parameter_quantization_match_lua() -> super::super::Result<()> {
-        let mut vm=Lua::new();
+        let mut vm = Lua::new();
         vm.run(br#"
             assert(collectgarbage('incremental')=='generational')
             assert(collectgarbage('incremental')=='incremental')
@@ -877,9 +975,10 @@ mod tests {
 
     #[test]
     fn incremental_steps_reclaim_objects_in_bounded_batches() -> super::super::Result<()> {
-        let mut vm=Lua::new();
+        let mut vm = Lua::new();
         vm.set_budget(Some(20_000));
-        vm.run(br#"
+        vm.run(
+            br#"
             collectgarbage('incremental')
             collectgarbage('stop')
             collectgarbage('param','stepmul',100)
@@ -895,14 +994,17 @@ mod tests {
             end
             local slow,fast=measure(2),measure(10)
             assert(slow>fast and fast>1)
-        "#)?;
+        "#,
+        )?;
         Ok(())
     }
 
     #[test]
-    fn minor_collection_retains_old_generation_and_traces_new_children() -> super::super::Result<()> {
-        let mut vm=Lua::new();
-        vm.run(br#"
+    fn minor_collection_retains_old_generation_and_traces_new_children() -> super::super::Result<()>
+    {
+        let mut vm = Lua::new();
+        vm.run(
+            br#"
             collectgarbage('stop')
             local old={}
             local weak=setmetatable({old=old},{__mode='v'})
@@ -916,15 +1018,17 @@ mod tests {
             assert(weak.dead==nil and weak.old.child==weak.child and weak.child.n==17)
             collectgarbage()
             assert(weak.child==nil and weak.old==nil)
-        "#)?;
+        "#,
+        )?;
         Ok(())
     }
 
     #[test]
     fn allocation_debt_triggers_finalization_before_chunk_end() -> super::super::Result<()> {
-        let mut vm=Lua::new();
+        let mut vm = Lua::new();
         vm.set_budget(Some(20_000));
-        vm.run(br#"
+        vm.run(
+            br#"
             local n=0
             local mt={__gc=function() n=n+1 end}
             do local a=setmetatable({},mt) end
@@ -934,7 +1038,8 @@ mod tests {
                 if n>0 then break end
             end
             assert(n==1 and keep[1]==42)
-        "#)?;
+        "#,
+        )?;
         Ok(())
     }
 }

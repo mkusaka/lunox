@@ -51,7 +51,10 @@ fn shows_version_without_running_stdin() -> io::Result<()> {
 
 #[test]
 fn repl_evaluates_expressions_and_recovers_after_errors() -> io::Result<()> {
-    let output = invoke(&["-i"], b"function add(a,b)\nreturn a+b\nend\nerror('oops')\nadd(20,22)\n")?;
+    let output = invoke(
+        &["-i"],
+        b"function add(a,b)\nreturn a+b\nend\nerror('oops')\nadd(20,22)\n",
+    )?;
     assert!(output.status.success());
     assert!(output.stdout.ends_with(b"42\n"));
     assert!(String::from_utf8_lossy(&output.stderr).contains("oops"));
@@ -137,8 +140,11 @@ fn compile_stdin(source: &[u8], strip: bool) -> io::Result<Output> {
 }
 
 #[test]
-fn compiler_preserves_source_lines_and_strips_debug_records() -> Result<(), Box<dyn std::error::Error>> {
-    let mut source = b"\xef\xbb\xbf#!/usr/bin/env lunox\nlocal x=5\nlocal function f()\nreturn x\nend\n".to_vec();
+fn compiler_preserves_source_lines_and_strips_debug_records()
+-> Result<(), Box<dyn std::error::Error>> {
+    let mut source =
+        b"\xef\xbb\xbf#!/usr/bin/env lunox\nlocal x=5\nlocal function f()\nreturn x\nend\n"
+            .to_vec();
     source.extend_from_slice(&[b'\n'; 160]);
     source.extend_from_slice(b"print(f())");
     let result = compile_stdin(&source, false)?;
@@ -146,7 +152,13 @@ fn compiler_preserves_source_lines_and_strips_debug_records() -> Result<(), Box<
     let proto = lunox::chunk::load(&result.stdout)?;
     assert_eq!(proto.source.as_deref(), Some(b"=stdin".as_slice()));
     assert_eq!(proto.debug.line_deltas.len(), proto.code.len());
-    assert!(proto.debug.absolute_lines.iter().any(|&(_, line)| line == 166));
+    assert!(
+        proto
+            .debug
+            .absolute_lines
+            .iter()
+            .any(|&(_, line)| line == 166)
+    );
     let child = &proto.protos[0];
     assert_eq!(child.source, proto.source);
     assert_eq!(child.line_defined, 3);
@@ -167,9 +179,8 @@ fn compiler_preserves_source_lines_and_strips_debug_records() -> Result<(), Box<
 #[test]
 fn shutdown_finalizers_flush_on_success_and_error() -> io::Result<()> {
     for (tail, success) in [("", true), ("error('stop')", false)] {
-        let code = format!(
-            "obj = setmetatable({{}}, {{__gc=function() print('closing') end}}) {tail}"
-        );
+        let code =
+            format!("obj = setmetatable({{}}, {{__gc=function() print('closing') end}}) {tail}");
         let result = invoke(&["-e", &code], b"")?;
         assert_eq!(result.status.success(), success);
         assert_eq!(result.stdout, b"closing\n");
@@ -184,13 +195,17 @@ fn temp_files_do_not_read_or_modify_the_host() -> io::Result<()> {
     std::fs::write(dir.join("sample"), b"host")?;
     let result = Command::new(env!("CARGO_BIN_EXE_lunox"))
         .current_dir(&dir)
-        .args(["--temp-files", "-e", r#"
+        .args([
+            "--temp-files",
+            "-e",
+            r#"
             assert(os.getenv("PATH") == "" and os.getenv("HOME") == nil)
             assert(not io.open("sample"))
             assert(io.open("sample","w")):write("return 42"):close()
             assert(io.open("virtual","w")):close()
             print(dofile("sample"))
-        "#])
+        "#,
+        ])
         .output();
     let contents = std::fs::read(dir.join("sample"))?;
     let leaked = dir.join("virtual").exists();
@@ -200,7 +215,11 @@ fn temp_files_do_not_read_or_modify_the_host() -> io::Result<()> {
     assert_eq!(output.stdout, b"42\n");
     assert_eq!(contents, b"host");
     assert!(!leaked);
-    assert!(!invoke(&["--allow-files", "--temp-files", "-e", "return"], b"")?.status.success());
+    assert!(
+        !invoke(&["--allow-files", "--temp-files", "-e", "return"], b"")?
+            .status
+            .success()
+    );
     Ok(())
 }
 
@@ -210,12 +229,17 @@ fn chunk_labels_exclude_host_directories() -> io::Result<()> {
     std::fs::File::create_new(&file)?.write_all(
         b"local function f() end print(debug.getinfo(1).short_src,debug.getinfo(f).source)",
     )?;
-    let result = Command::new(env!("CARGO_BIN_EXE_lunox")).arg(&file).output();
+    let result = Command::new(env!("CARGO_BIN_EXE_lunox"))
+        .arg(&file)
+        .output();
     std::fs::remove_file(&file)?;
     let output = result?;
     let basename = file.file_name().unwrap().to_string_lossy();
     assert!(output.status.success());
-    assert_eq!(output.stdout, format!("{basename}\t@{basename}\n").as_bytes());
+    assert_eq!(
+        output.stdout,
+        format!("{basename}\t@{basename}\n").as_bytes()
+    );
     let source = "print(debug.getinfo(1).source)";
     assert_eq!(invoke(&["-e", source], &[])?.stdout, b"=(command line)\n");
     assert_eq!(invoke(&["-"], source.as_bytes())?.stdout, b"=stdin\n");

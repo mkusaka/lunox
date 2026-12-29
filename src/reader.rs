@@ -328,6 +328,11 @@ impl Lua {
             let mt = self.alloc();
             self.set(mt, Key::bytes(b"__index".to_vec()), Value::Table(methods));
             self.set(mt, Key::bytes(b"__name".to_vec()), bytes("FILE*"));
+            self.set(
+                mt,
+                Key::bytes(b"__gc".to_vec()),
+                Value::Native("reader.finish"),
+            );
             self.install_metatable(stdin, mt);
             self.set(io, Key::bytes(b"stdin".to_vec()), Value::Userdata(stdin));
             self.set(
@@ -509,7 +514,15 @@ impl Lua {
                 ));
             }
             _ => {
-                let path = filename(arg)?;
+                let path = filename(arg).map_err(|msg| match arg {
+                    Some(value) => self.bad_argument(
+                        if output { "io.output" } else { "io.input" },
+                        1,
+                        "FILE*",
+                        value,
+                    ),
+                    None => msg,
+                })?;
                 let opened = self.open_file(path, if output { b"w" } else { b"r" })?;
                 let Some(Value::Userdata(id)) = opened.first() else {
                     return Err(opened
@@ -640,6 +653,9 @@ impl Lua {
             return Err("file expected, got no value".into());
         };
         let handle = if self.readers.stdin_id == Some(*id) {
+            if name == "reader.finish" {
+                return Ok(Vec::new());
+            }
             if name == "reader.close" {
                 return Ok(failure("cannot close standard file", 9));
             }

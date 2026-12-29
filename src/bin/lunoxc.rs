@@ -41,7 +41,9 @@ fn run() -> Result<(), String> {
     let input = input.ok_or("missing input")?;
     let mut data = Vec::new();
     if input == std::path::Path::new("-") {
-        io::stdin().read_to_end(&mut data).map_err(|e| e.to_string())?;
+        io::stdin()
+            .read_to_end(&mut data)
+            .map_err(|e| e.to_string())?;
     } else {
         data = std::fs::read(&input).map_err(|e| e.to_string())?;
     }
@@ -69,7 +71,14 @@ fn run() -> Result<(), String> {
     if list {
         for (pc, &word) in proto.code.iter().enumerate() {
             let op = Instruction(word);
-            eprintln!("{}\t{}\t{} {} {}\t{word:08x}", pc + 1, op.name()?, op.a(), op.b(), op.c());
+            eprintln!(
+                "{}\t{}\t{} {} {}\t{word:08x}",
+                pc + 1,
+                op.name()?,
+                op.a(),
+                op.b(),
+                op.c()
+            );
         }
     }
     if !parse_only {

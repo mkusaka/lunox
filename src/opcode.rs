@@ -92,7 +92,10 @@ pub struct Instruction(pub u32);
 
 impl Instruction {
     pub fn name(self) -> Result<&'static str, String> {
-        NAMES.get((self.0 & 127) as usize).copied().ok_or_else(|| "invalid opcode".into())
+        NAMES
+            .get((self.0 & 127) as usize)
+            .copied()
+            .ok_or_else(|| "invalid opcode".into())
     }
 
     pub const fn a(self) -> usize {
@@ -144,9 +147,17 @@ impl Instruction {
     }
 
     pub fn abc(name: &str, a: u8, b: u8, c: u8, k: bool) -> Result<Self, String> {
-        let op = NAMES.iter().position(|s| *s == name).ok_or("unknown opcode")?;
-        Ok(Self(op as u32 | (u32::from(a) << 7) | (u32::from(k) << 15)
-            | (u32::from(b) << 16) | (u32::from(c) << 24)))
+        let op = NAMES
+            .iter()
+            .position(|s| *s == name)
+            .ok_or("unknown opcode")?;
+        Ok(Self(
+            op as u32
+                | (u32::from(a) << 7)
+                | (u32::from(k) << 15)
+                | (u32::from(b) << 16)
+                | (u32::from(c) << 24),
+        ))
     }
 }
 
@@ -160,7 +171,10 @@ mod tests {
             for n in 0..=255u8 {
                 let ins = Instruction::abc(name, n, !n, n, n % 2 == 1).unwrap();
                 assert_eq!(ins.name().unwrap(), *name);
-                assert_eq!((ins.a(), ins.b(), ins.c()), (n.into(), (!n).into(), n.into()));
+                assert_eq!(
+                    (ins.a(), ins.b(), ins.c()),
+                    (n.into(), (!n).into(), n.into())
+                );
                 assert_eq!(ins.k(), n % 2 == 1);
             }
         }
@@ -173,7 +187,30 @@ mod tests {
 fn all_instruction_bits_accounted_for() {
     let word: u32 = kani::any();
     let i = Instruction(word);
-    assert_eq!(word as usize, (word as usize & 127) | i.a() << 7
-        | usize::from(i.k()) << 15 | i.b() << 16 | i.c() << 24);
+    assert_eq!(
+        word as usize,
+        (word as usize & 127) | i.a() << 7 | usize::from(i.k()) << 15 | i.b() << 16 | i.c() << 24
+    );
     assert_eq!(i.bx(), (i.vc() << 7) | (i.vb() << 1) | usize::from(i.k()));
+}
+
+#[test]
+fn instruction_fields_match_independent_bit_slices() {
+    for word in (0..32)
+        .map(|n| 1u32 << n)
+        .chain([0, u32::MAX, 0x1234_5678, 0xdead_beef])
+    {
+        let i = Instruction(word);
+        let raw = word.to_le_bytes();
+        let fields = u16::from_le_bytes([raw[2], raw[3]]);
+        assert_eq!(i.vb(), usize::from(raw[2] % 64));
+        assert_eq!(i.vc(), usize::from(fields / 64));
+        assert_eq!(i.bx(), (word / 32768) as usize);
+        assert_eq!(i.ax(), (word / 128) as usize);
+        assert_eq!(i.sb(), i64::from(raw[2]) - 127);
+        assert_eq!(i.sc(), i64::from(raw[3]) - 127);
+        assert_eq!(i.sbx(), i64::from(word / 32768) - 65535);
+        assert_eq!(i.sj(), i64::from(word / 128) - 16777215);
+    }
+    assert!(Instruction::abc("invalid", 0, 0, 0, false).is_err());
 }

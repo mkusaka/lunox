@@ -29,9 +29,34 @@ pub(super) fn symbol<'a>(env: &Env, expr: &'a Expr) -> Option<(&'a str, &'static
     }
 }
 
+// SELF encodes the method name in one byte. If it cannot fit, Lua
+// loads the key separately and reports the resulting call as a field.
+// Resolve the constant slot only when a method call actually fails.
+fn uses_field(env: &Env, name: &str) -> bool {
+    if name.len() > 40 {
+        return true;
+    }
+    let Some(closure) = &env.captured else {
+        return false;
+    };
+    let Ok(proto) = crate::codegen::generate(&closure.body) else {
+        return false;
+    };
+    proto
+        .constants
+        .iter()
+        .skip(256)
+        .any(|c| matches!(c,crate::chunk::Constant::Bytes(key) if key.as_slice()==name.as_bytes()))
+}
+
 fn describe(message: String, env: &Env, expr: &Expr) -> String {
     let Some((name, kind)) = symbol(env, expr) else {
         return message;
+    };
+    let kind = if kind == "method" && uses_field(env, name) {
+        "field"
+    } else {
+        kind
     };
     if message == "number has no integer representation" {
         format!("number ({kind} '{name}') has no integer representation")
@@ -43,13 +68,92 @@ fn describe(message: String, env: &Env, expr: &Expr) -> String {
 }
 
 impl Lua {
+    // Errors in a message handler invoke the same handler again. Model
+    // Lua's 200 native frames and final overflow report iteratively.
+    pub(super) fn apply_handler(&mut self, handler: Value, mut error: Value) -> Value {
+        for depth in 0..=200 {
+            if depth == 200 {
+                error = super::bytes("C stack overflow");
+            }
+            match self.call(handler.clone(), vec![error]) {
+                Ok(results) => return super::at(&results, 0),
+                Err(msg) => {
+                    error = self
+                        .pending_error
+                        .take()
+                        .unwrap_or_else(|| super::bytes(&msg))
+                }
+            }
+        }
+        super::bytes("error in error handling")
+    }
+
     pub(super) fn context(&self, message: String, env: &Env, expr: &Expr) -> String {
+        self.context_at(message, env, expr, None)
+    }
+
+    pub(super) fn context_at(
+        &self,
+        message: String,
+        env: &Env,
+        expr: &Expr,
+        line: Option<u32>,
+    ) -> String {
         let message = describe(message, env, expr);
-        if let Some(prefix) = super::debug::statement_location(env).or_else(|| self.error_location(0)) {
+        if let Some(prefix) =
+            super::debug::statement_location(env, line).or_else(|| self.error_location(0))
+        {
             format!("{}{message}", String::from_utf8_lossy(&prefix))
         } else {
             message
         }
+    }
+
+    pub(super) fn diagnostic_type(&self, value: &Value) -> String {
+        if matches!(value, Value::Table(_) | Value::Userdata(_))
+            && let Some(Value::Bytes(name)) = self.metamethod(value, "__name")
+        {
+            return String::from_utf8_lossy(&name).into_owned();
+        }
+        if matches!(value, Value::UpvalueId(_)) {
+            return "light userdata".into();
+        }
+        type_name(value).into()
+    }
+
+    pub(super) fn bad_argument(
+        &self,
+        name: &str,
+        index: usize,
+        expected: &str,
+        value: &Value,
+    ) -> String {
+        let kind = self.diagnostic_type(value);
+        if let Some(method) = self.debug_state.method_name() {
+            if index == 1 {
+                return format!("calling '{method}' on bad self ({expected} expected, got {kind})");
+            }
+            return format!(
+                "bad argument #{} to '{method}' ({expected} expected, got {kind})",
+                index - 1
+            );
+        }
+        format!("bad argument #{index} to '{name}' ({expected} expected, got {kind})")
+    }
+
+    pub(super) fn operand_message(&self, message: String, value: &Value) -> String {
+        if message.ends_with(" value")
+            && matches!(
+                value,
+                Value::Table(_) | Value::Userdata(_) | Value::UpvalueId(_)
+            )
+        {
+            return message.replace(
+                &format!("a {} value", type_name(value)),
+                &format!("a {} value", self.diagnostic_type(value)),
+            );
+        }
+        message
     }
 
     pub(super) fn check_callable(&self, value: &Value) -> Result<(), String> {
@@ -58,7 +162,10 @@ impl Lua {
         {
             Ok(())
         } else {
-            Err(format!("attempt to call a {} value", type_name(value)))
+            Err(format!(
+                "attempt to call a {} value",
+                self.diagnostic_type(value)
+            ))
         }
     }
 }

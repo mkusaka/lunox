@@ -17,7 +17,10 @@ fn all_byte_escapes_have_identical_decimal_and_hex_forms() {
     for b in 0..=255_u8 {
         let src = format!("'\\{b:03}' \"\\x{b:02X}\"");
         let expected = Token::Bytes(vec![b]);
-        assert_eq!(lex(src.as_bytes()), Ok(vec![expected.clone(), expected, Token::Eof]));
+        assert_eq!(
+            lex(src.as_bytes()),
+            Ok(vec![expected.clone(), expected, Token::Eof])
+        );
     }
 }
 
@@ -26,7 +29,10 @@ fn hex_literals_preserve_low_64_bits() {
     for bits in words().take(2048) {
         let src = format!("0x{bits:x} 0Xff{bits:016X}");
         let expected = Token::Int(bits as i64);
-        assert_eq!(lex(src.as_bytes()), Ok(vec![expected.clone(), expected, Token::Eof]));
+        assert_eq!(
+            lex(src.as_bytes()),
+            Ok(vec![expected.clone(), expected, Token::Eof])
+        );
     }
 }
 
@@ -56,7 +62,10 @@ fn byte_strings_survive_reversal_and_splitting() -> Result<(), String> {
             );
             let actual = lua.run_script(src.as_bytes(), std::slice::from_ref(&data))?;
             let expected = Value::bytes(data.clone());
-            assert_eq!(actual, vec![Value::Int(len as i64), expected.clone(), expected]);
+            assert_eq!(
+                actual,
+                vec![Value::Int(len as i64), expected.clone(), expected]
+            );
         }
     }
     Ok(())
@@ -65,7 +74,10 @@ fn byte_strings_survive_reversal_and_splitting() -> Result<(), String> {
 #[test]
 fn unicode_scalar_encoding_agrees_with_rust() -> Result<(), String> {
     let mut lua = Lua::new();
-    for c in words().filter_map(|n| char::from_u32((n % 0x110000) as u32)).take(512) {
+    for c in words()
+        .filter_map(|n| char::from_u32((n % 0x110000) as u32))
+        .take(512)
+    {
         let n = u32::from(c);
         let src = format!(
             "local x = utf8.char({n}); return x, '\\u{{{n:x}}}', utf8.len(x), utf8.codepoint(x)"
@@ -73,7 +85,12 @@ fn unicode_scalar_encoding_agrees_with_rust() -> Result<(), String> {
         let expected = Value::bytes(c.to_string().into_bytes());
         assert_eq!(
             lua.run(src.as_bytes())?,
-            vec![expected.clone(), expected, Value::Int(1), Value::Int(n.into())]
+            vec![
+                expected.clone(),
+                expected,
+                Value::Int(1),
+                Value::Int(n.into())
+            ]
         );
     }
     Ok(())
@@ -86,8 +103,14 @@ fn plain_search_agrees_with_byte_window_search() -> Result<(), String> {
     for len in 1..=128 {
         let data: Vec<u8> = stream.by_ref().take(len).map(|x| x as u8).collect();
         for needle in [data[len / 2..].to_vec(), vec![0, 255], vec![b'.']] {
-            let expected = match data.windows(needle.len()).position(|window| window == needle) {
-                Some(i) => vec![Value::Int(i as i64 + 1), Value::Int((i + needle.len()) as i64)],
+            let expected = match data
+                .windows(needle.len())
+                .position(|window| window == needle)
+            {
+                Some(i) => vec![
+                    Value::Int(i as i64 + 1),
+                    Value::Int((i + needle.len()) as i64),
+                ],
                 None => vec![Value::Nil],
             };
             let actual = lua.run_script(

@@ -92,11 +92,11 @@ impl Lua {
             "io.file.close" => return Ok(vec![Value::Nil, bytes("cannot close standard file")]),
             "io.flush" | "io.file.flush" => Value::Bool(true),
             "io.write" | "io.file.write" => {
-                for arg in args {
+                for (index, arg) in args.iter().enumerate() {
                     match arg {
                         Value::Bytes(s) => self.append_output(s)?,
                         Value::Int(_) | Value::Float(_) => self.append_output(&render(arg))?,
-                        _ => return Err("string expected".into()),
+                        _ => return Err(self.bad_argument(name, index + 1, "string", arg)),
                     }
                 }
                 destination

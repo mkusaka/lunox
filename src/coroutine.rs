@@ -37,6 +37,10 @@ impl Threads {
         self.self_close == Some(self.current)
     }
 
+    pub(super) fn saved_debug(&self, id: usize) -> Option<&super::debug::DebugState> {
+        self.debug.get(&id)
+    }
+
     pub(super) fn debug_for<'a>(
         &'a mut self,
         id: usize,
@@ -74,7 +78,9 @@ impl Threads {
         for activation in stack {
             match activation {
                 Activation::Lua(f) => f.trace(&mut visit),
-                Activation::Closing(handler, _) | Activation::Protected(Some(handler)) => visit(handler),
+                Activation::Closing(handler, _) | Activation::Protected(Some(handler)) => {
+                    visit(handler)
+                }
                 Activation::Pairs | Activation::Protected(None) => {}
             }
         }
@@ -136,7 +142,9 @@ impl Lua {
         for activation in stack {
             match activation {
                 Activation::Lua(frame) => frame.activate(self),
-                Activation::Closing(handler, _) | Activation::Protected(Some(handler)) => self.roots.value(handler),
+                Activation::Closing(handler, _) | Activation::Protected(Some(handler)) => {
+                    self.roots.value(handler)
+                }
                 Activation::Pairs | Activation::Protected(None) => {}
             }
         }
@@ -161,7 +169,12 @@ impl Lua {
                         stack.push(Activation::Pairs);
                         action = ByteExit::TailCall(method, vec![value.clone()]);
                     } else {
-                        action = ByteExit::Return(vec![Value::Native("next"), value.clone(), Value::Nil, Value::Nil]);
+                        action = ByteExit::Return(vec![
+                            Value::Native("next"),
+                            value.clone(),
+                            Value::Nil,
+                            Value::Nil,
+                        ]);
                     }
                     continue;
                 }
@@ -232,11 +245,17 @@ impl Lua {
                                 locals.redirects = redirects;
                                 locals.tail_call = tail;
                             }
-                            self.hook(if tail {"tail call"} else {"call"})?;
+                            self.hook(if tail { "tail call" } else { "call" })?;
                         }
                         stack.push(Activation::Lua(Box::new(frame)));
                     } else {
-                        action = ByteExit::Return(self.call(target, args)?);
+                        let result = self.call(target.clone(), args);
+                        if result.is_err() && self.threads.yield_depth == Some(self.depth + 1) {
+                            // Unhandled coroutine errors retain the failing native
+                            // frame until coroutine.close releases the stack.
+                            self.debug_state.push(target);
+                        }
+                        action = ByteExit::Return(result?);
                         continue;
                     }
                 }
@@ -764,7 +783,8 @@ mod tests {
 
 #[test]
 fn close_can_suspend_during_return_and_protected_error() -> Result<()> {
-    Lua::new().run(br#"
+    Lua::new().run(
+        br#"
         local function resource(label)
             return setmetatable({}, {__close=function(_, err)
                 coroutine.yield(label, err)
@@ -794,6 +814,7 @@ fn close_can_suspend_during_return_and_protected_error() -> Result<()> {
         assert(s=="a" and n==42)
         ok,n=co()
         assert(not ok and n==42)
-    "#)?;
+    "#,
+    )?;
     Ok(())
 }

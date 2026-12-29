@@ -14,13 +14,20 @@ const USAGE: &str = "Usage: lunox [options] [script [args...]]
   --        stop option processing
   -         read the script from stdin";
 
-fn execute(lua: &mut Lua, text: &[u8], args: Option<&[Vec<u8>]>, echo: bool, name: &[u8]) -> Result<(), String> {
+fn execute(
+    lua: &mut Lua,
+    text: &[u8],
+    args: Option<&[Vec<u8>]>,
+    echo: bool,
+    name: &[u8],
+) -> Result<(), String> {
     let result = match args {
         Some(args) if text.starts_with(b"\x1bLua") => lua.run_bytecode_with_args(text, args),
         _ => lua.run_script_named(text, args.unwrap_or_default(), name),
     };
     let mut out = io::stdout().lock();
-    out.write_all(&lua.take_output()).map_err(|e| e.to_string())?;
+    out.write_all(&lua.take_output())
+        .map_err(|e| e.to_string())?;
     let values = result?;
     if echo && !values.is_empty() {
         for (i, value) in values.iter().enumerate() {
@@ -117,8 +124,12 @@ fn run() -> Result<(), String> {
     if files && temp_files {
         return Err("--allow-files and --temp-files cannot be combined".into());
     }
-    if temp_files { lua.enable_temp_files(); }
-    if files { lua.enable_cli_files(); }
+    if temp_files {
+        lua.enable_temp_files();
+    }
+    if files {
+        lua.enable_cli_files();
+    }
     lua.set_args(&args, if index < args.len() { index } else { 0 });
     let status = (|| -> Result<(), String> {
         let implicit_stdin = commands.is_empty() && !version && !interactive;
@@ -130,7 +141,9 @@ fn run() -> Result<(), String> {
             let mut name = b"=stdin".to_vec();
             let script_args = if let Some(path) = argv.get(index) {
                 if !literal && path.as_os_str() == std::ffi::OsStr::new("-") {
-                    io::stdin().read_to_end(&mut bytes).map_err(|e| e.to_string())?;
+                    io::stdin()
+                        .read_to_end(&mut bytes)
+                        .map_err(|e| e.to_string())?;
                 } else {
                     name = vec![b'@'];
                     let basename = std::path::Path::new(path).file_name().unwrap_or_default();
@@ -139,10 +152,18 @@ fn run() -> Result<(), String> {
                 }
                 &args[index + 1..]
             } else {
-                io::stdin().read_to_end(&mut bytes).map_err(|e| e.to_string())?;
+                io::stdin()
+                    .read_to_end(&mut bytes)
+                    .map_err(|e| e.to_string())?;
                 &args[..0]
             };
-            execute(&mut lua, lunox::compiler::script_body(&bytes), Some(script_args), false, &name)?;
+            execute(
+                &mut lua,
+                lunox::compiler::script_body(&bytes),
+                Some(script_args),
+                false,
+                &name,
+            )?;
         }
         if interactive {
             repl(&mut lua).map_err(|e| e.to_string())?;

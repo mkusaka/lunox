@@ -22,7 +22,11 @@ struct Field {
 
 impl<'a> Format<'a> {
     fn new(format: &'a [u8]) -> Self {
-        Self { rest: format, little: NATIVE_LE, alignment: 1 }
+        Self {
+            rest: format,
+            little: NATIVE_LE,
+            alignment: 1,
+        }
     }
 
     fn size(&mut self, default: Option<usize>) -> Result<usize> {
@@ -31,7 +35,9 @@ impl<'a> Format<'a> {
             if !b.is_ascii_digit() {
                 break;
             }
-            let n = value.unwrap_or(0_usize).checked_mul(10)
+            let n = value
+                .unwrap_or(0_usize)
+                .checked_mul(10)
                 .and_then(|n| n.checked_add(usize::from(b - b'0')))
                 .ok_or("invalid format option size")?;
             value = Some(n);
@@ -87,7 +93,11 @@ impl<'a> Format<'a> {
                 b'z' => 0,
                 _ => return Err(format!("invalid format option '{}'", char::from(kind))),
             };
-            let align = if kind == b'c' { 1 } else { size.min(self.alignment).max(1) };
+            let align = if kind == b'c' {
+                1
+            } else {
+                size.min(self.alignment).max(1)
+            };
             if !align.is_power_of_two() {
                 return Err("format asks for alignment not power of 2".into());
             }
@@ -128,7 +138,14 @@ impl Field {
                 return Err("unsigned overflow".into());
             }
         }
-        self.write(out, if self.signed() { n as u128 } else { u128::from(n as u64) });
+        self.write(
+            out,
+            if self.signed() {
+                n as u128
+            } else {
+                u128::from(n as u64)
+            },
+        );
         Ok(())
     }
 
@@ -184,7 +201,10 @@ pub(super) fn pack(format: &[u8], args: &[Value]) -> Result<Value> {
                     return Err("string expected".into());
                 };
                 let trailing = match f.kind {
-                    b'c' => f.len.checked_sub(bytes.len()).ok_or("string longer than field")?,
+                    b'c' => f
+                        .len
+                        .checked_sub(bytes.len())
+                        .ok_or("string longer than field")?,
                     b'z' => {
                         if bytes.contains(&0) {
                             return Err("string contains zeros".into());
@@ -192,7 +212,8 @@ pub(super) fn pack(format: &[u8], args: &[Value]) -> Result<Value> {
                         1
                     }
                     _ => {
-                        f.write_integer(&mut out, bytes.len() as i64).map_err(|_| "string length does not fit in given size")?;
+                        f.write_integer(&mut out, bytes.len() as i64)
+                            .map_err(|_| "string length does not fit in given size")?;
                         0
                     }
                 };
@@ -215,9 +236,14 @@ pub(super) fn packsize(format: &[u8]) -> Result<Value> {
         if matches!(f.kind, b's' | b'z') {
             return Err("variable-length format".into());
         }
-        pos = pos.checked_add(f.pad).and_then(|n| n.checked_add(f.len)).ok_or("format result too large")?;
+        pos = pos
+            .checked_add(f.pad)
+            .and_then(|n| n.checked_add(f.len))
+            .ok_or("format result too large")?;
     }
-    Ok(Int(i64::try_from(pos).map_err(|_| "format result too large")?))
+    Ok(Int(
+        i64::try_from(pos).map_err(|_| "format result too large")?
+    ))
 }
 
 pub(super) fn unpack(format: &[u8], args: &[Value]) -> Result<Vec<Value>> {
@@ -251,7 +277,10 @@ pub(super) fn unpack(format: &[u8], args: &[Value]) -> Result<Vec<Value>> {
                 Value::bytes(bytes.to_vec())
             }
             b'z' => {
-                let n = input[pos..].iter().position(|&b| b == 0).ok_or("unfinished string")?;
+                let n = input[pos..]
+                    .iter()
+                    .position(|&b| b == 0)
+                    .ok_or("unfinished string")?;
                 let bytes = &input[pos..pos + n];
                 pos += n + 1;
                 Value::bytes(bytes.to_vec())
@@ -277,17 +306,40 @@ mod tests {
                 assert_eq!(decoded, [Int(-128), Int(255), Int(2 * width + 1)]);
             }
         }
-        assert_eq!(pack(b"<I2>I2", &[Int(258), Int(258)])?, Value::bytes(vec![2, 1, 1, 2]));
+        assert_eq!(
+            pack(b"<I2>I2", &[Int(258), Int(258)])?,
+            Value::bytes(vec![2, 1, 1, 2])
+        );
         Ok(())
     }
 
     #[test]
     fn align_and_strings() -> Result<()> {
         let fmt = b"<!4bXi4c3s1z";
-        let packed = pack(fmt, &[Int(2), Value::bytes(vec![3]), Value::bytes(vec![4, 0]), Value::bytes(vec![5])])?;
-        assert_eq!(packed, Value::bytes(vec![2, 0, 0, 0, 3, 0, 0, 2, 4, 0, 5, 0]));
+        let packed = pack(
+            fmt,
+            &[
+                Int(2),
+                Value::bytes(vec![3]),
+                Value::bytes(vec![4, 0]),
+                Value::bytes(vec![5]),
+            ],
+        )?;
+        assert_eq!(
+            packed,
+            Value::bytes(vec![2, 0, 0, 0, 3, 0, 0, 2, 4, 0, 5, 0])
+        );
         let decoded = unpack(fmt, &[packed])?;
-        assert_eq!(decoded, [Int(2), Value::bytes(vec![3, 0, 0]), Value::bytes(vec![4, 0]), Value::bytes(vec![5]), Int(13)]);
+        assert_eq!(
+            decoded,
+            [
+                Int(2),
+                Value::bytes(vec![3, 0, 0]),
+                Value::bytes(vec![4, 0]),
+                Value::bytes(vec![5]),
+                Int(13)
+            ]
+        );
         assert_eq!(packsize(b"<!4bXi4c3")?, Int(7));
         Ok(())
     }

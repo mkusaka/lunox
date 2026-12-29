@@ -27,7 +27,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--compile-inventory", action="store_true",
-                      help="Compile each source and load the binary with Lua without executing it.")
+                      help="Cross-load Lunox and reference chunks without executing them.")
     mode.add_argument("--inventory", action="store_true",
                         help="Run syntax checks only. Do not infer semantic compatibility.")
     mode.add_argument("--individual", nargs="+", metavar="TEST",
@@ -61,8 +61,21 @@ def main():
                 if args.compile_inventory:
                     status = invoke([RELEASE / "lunoxc", "-o", "inventory.luac", path.name], working)
                     if status == "pass":
-                        status = invoke([LUA, "-E", "-e",
-                                         'assert(loadfile("inventory.luac", "b"))'], working)
+                        # Cross-load in both directions. string.dump retains
+                        # prototype structure without running any suite code.
+                        dump = """
+                            assert(loadfile("inventory.luac", "b"))
+                            local f = assert(loadfile(arg[1], "t"))
+                            for _,strip in ipairs({false, true}) do
+                              local out = assert(io.open(tostring(strip)..".luac", "wb"))
+                              assert(out:write(string.dump(f, strip)))
+                              assert(out:close())
+                            end
+                        """
+                        status = invoke([LUA, "-E", "-e", dump, "-", path.name], working)
+                    for chunk in ("false.luac", "true.luac"):
+                        if status == "pass":
+                            status = invoke([RELEASE / "lunoxc", "-p", chunk], working)
                 else:
                     status = invoke([RELEASE / "lunoxc", "-p", path.name], working)
                 print(path.name, status.replace(temp, "<tmp>"))

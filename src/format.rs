@@ -29,7 +29,13 @@ fn digits(input: &mut &[u8]) -> usize {
 
 impl<'a> Spec<'a> {
     fn parse(input: &mut &'a [u8]) -> Result<Self, String> {
-        if input.iter().take_while(|b| b"-+#0 .123456789".contains(b)).take(21).count() > 20 {
+        if input
+            .iter()
+            .take_while(|b| b"-+#0 .123456789".contains(b))
+            .take(21)
+            .count()
+            > 20
+        {
             return Err("format too long".into());
         }
         let len = input.iter().take_while(|b| b"-+#0 ".contains(b)).count();
@@ -42,7 +48,9 @@ impl<'a> Spec<'a> {
         } else {
             None
         };
-        let (&kind, rest) = input.split_first().ok_or("invalid conversion specification")?;
+        let (&kind, rest) = input
+            .split_first()
+            .ok_or("invalid conversion specification")?;
         *input = rest;
         let allowed: &[u8] = match kind {
             b'd' | b'i' => b"-+0 ",
@@ -58,7 +66,12 @@ impl<'a> Spec<'a> {
         if !flags.iter().all(|b| allowed.contains(b)) {
             return Err("invalid conversion specification".into());
         }
-        Ok(Self { flags, width, precision, kind })
+        Ok(Self {
+            flags,
+            width,
+            precision,
+            kind,
+        })
     }
 
     fn sign(&self, negative: bool) -> &'static str {
@@ -140,7 +153,11 @@ impl<'a> Spec<'a> {
         self.padded(&prefix, body.as_bytes(), n.is_finite())
     }
 
-    fn value(&self, value: &Value, stringify: &mut impl FnMut(&Value) -> Result<Vec<u8>, String>) -> Result<Vec<u8>, String> {
+    fn value(
+        &self,
+        value: &Value,
+        stringify: &mut impl FnMut(&Value) -> Result<Vec<u8>, String>,
+    ) -> Result<Vec<u8>, String> {
         Ok(match self.kind {
             b'q' => return quoted(value),
             b'p' => {
@@ -154,9 +171,14 @@ impl<'a> Spec<'a> {
                     Value::Nil | Value::Bool(_) | Value::Int(_) | Value::Float(_) => {
                         return Ok(self.padded("", b"(null)", false));
                     }
-                    Value::Bytes(data) if data.len() > 40 => HASHER.hash_one((tag, std::rc::Rc::as_ptr(data))),
+                    Value::Bytes(data) if data.len() > 40 => {
+                        HASHER.hash_one((tag, std::rc::Rc::as_ptr(data)))
+                    }
                     Value::Bytes(data) => HASHER.hash_one((tag, data)),
-                    Value::Userdata(i) | Value::Table(i) | Value::Thread(i) | Value::Function(i) => HASHER.hash_one((tag, i)),
+                    Value::Userdata(i)
+                    | Value::Table(i)
+                    | Value::Thread(i)
+                    | Value::Function(i) => HASHER.hash_one((tag, i)),
                     Value::Native(name) => HASHER.hash_one((tag, name)),
                     Value::UpvalueId(id) => HASHER.hash_one((tag, id)),
                 };
@@ -183,7 +205,11 @@ impl<'a> Spec<'a> {
 
 pub(crate) fn decimal(n: f64, kind: u8, precision: usize, alt: bool) -> String {
     let general = matches!(kind, b'g' | b'G');
-    let places = if general { precision.saturating_sub(1) } else { precision };
+    let places = if general {
+        precision.saturating_sub(1)
+    } else {
+        precision
+    };
     let mut exponent = None;
     let mut digits = if kind == b'f' {
         format!("{n:.places$}")
@@ -237,7 +263,11 @@ fn hex_float(n: f64, precision: Option<usize>, alternate: bool) -> String {
     } else {
         fraction.truncate(fraction.trim_end_matches('0').len());
     }
-    let dot = if !fraction.is_empty() || alternate { "." } else { "" };
+    let dot = if !fraction.is_empty() || alternate {
+        "."
+    } else {
+        ""
+    };
     format!("{high}{dot}{fraction}p{power:+}")
 }
 
@@ -249,7 +279,11 @@ fn quoted(value: &Value) -> Result<Vec<u8>, String> {
                 match b {
                     b'"' | b'\\' | b'\n' => output.extend_from_slice(&[b'\\', b]),
                     b if b.is_ascii_control() => {
-                        let width = if bytes.get(i + 1).is_some_and(u8::is_ascii_digit) { 3 } else { 1 };
+                        let width = if bytes.get(i + 1).is_some_and(u8::is_ascii_digit) {
+                            3
+                        } else {
+                            1
+                        };
                         output.extend_from_slice(format!("\\{b:0width$}").as_bytes());
                     }
                     _ => output.push(b),
@@ -282,7 +316,11 @@ pub(super) fn apply(template: &[u8], args: &[Value]) -> Result<Vec<u8>, String> 
     apply_with(template, args, |value| Ok(render(value)))
 }
 
-pub(crate) fn apply_with(mut template: &[u8], args: &[Value], mut stringify: impl FnMut(&Value) -> Result<Vec<u8>, String>) -> Result<Vec<u8>, String> {
+pub(crate) fn apply_with(
+    mut template: &[u8],
+    args: &[Value],
+    mut stringify: impl FnMut(&Value) -> Result<Vec<u8>, String>,
+) -> Result<Vec<u8>, String> {
     let mut out = Vec::new();
     let mut values = args.iter();
     while let Some((&b, rest)) = template.split_first() {
@@ -316,22 +354,40 @@ mod tests {
     #[test]
     fn signed_width_and_precision() -> Result<(), String> {
         let args = [Int(-7), Int(31), Int(0), Int(-1)];
-        assert_eq!(apply(b"%+05d %#06x %.0d %u", &args)?, b"-0007 0x001f  18446744073709551615");
+        assert_eq!(
+            apply(b"%+05d %#06x %.0d %u", &args)?,
+            b"-0007 0x001f  18446744073709551615"
+        );
         Ok(())
     }
 
     #[test]
     fn strings_are_byte_sequences() -> Result<(), String> {
-        assert_eq!(apply(b"%-4.2s%%", &[Value::bytes(vec![255, 1, 2])])?, [255, 1, 32, 32, 37]);
-        assert_eq!(apply(b"%q", &[Value::bytes(vec![0, b'2', b'"'])])?, b"\"\\0002\\\"\"");
+        assert_eq!(
+            apply(b"%-4.2s%%", &[Value::bytes(vec![255, 1, 2])])?,
+            [255, 1, 32, 32, 37]
+        );
+        assert_eq!(
+            apply(b"%q", &[Value::bytes(vec![0, b'2', b'"'])])?,
+            b"\"\\0002\\\"\""
+        );
         assert!(apply(b"%3s", &[Value::bytes(vec![0])]).is_err());
         Ok(())
     }
 
     #[test]
     fn real_conversions() -> Result<(), String> {
-        let args = [Float(1.25), Float(125.0), Float(0.1), Float(-0.0), Float(1.5)];
-        assert_eq!(apply(b"%.1f %.2E %g %q %a", &args)?, b"1.2 1.25E+02 0.1 -0x0p+0 0x1.8p+0");
+        let args = [
+            Float(1.25),
+            Float(125.0),
+            Float(0.1),
+            Float(-0.0),
+            Float(1.5),
+        ];
+        assert_eq!(
+            apply(b"%.1f %.2E %g %q %a", &args)?,
+            b"1.2 1.25E+02 0.1 -0x0p+0 0x1.8p+0"
+        );
         Ok(())
     }
 

@@ -42,3 +42,40 @@ fn metamethod_errors_are_not_relabelled() -> Result<(), String> {
     )?;
     Ok(())
 }
+
+#[test]
+fn protected_calls_retry_handlers_and_recover() -> Result<(), String> {
+    Lua::new().run(
+        br#"
+        local function handler(n)
+            if type(n)~="number" then return n end
+            if n>0 then error(n-1) end
+            return "ok"
+        end
+        local ok, message=xpcall(error,handler,150)
+        assert(not ok and message=="ok")
+        local ok, message=xpcall(error,handler,250)
+        assert(not ok and message=="C stack overflow")
+        assert(pcall(function() return 42 end))
+    "#,
+    )?;
+    Ok(())
+}
+
+#[test]
+fn source_limits_and_original_token_spelling() -> Result<(), String> {
+    Lua::new().run(
+        br#"
+        assert(load("local a"..(",a"):rep(199)))
+        local f,msg=load("local a"..(",a"):rep(200))
+        assert(f==nil and msg:find("too many local variables"))
+        local f,msg=load("f(x"..(",x"):rep(260)..")")
+        assert(f==nil and msg:find("too many registers"))
+        for _,token in ipairs{"1.000", "'hello'", "[[world]]"} do
+            local f,msg=load(token)
+            assert(f==nil and msg:find("near '"..token.."'",1,true),msg)
+        end
+    "#,
+    )?;
+    Ok(())
+}

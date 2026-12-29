@@ -9,13 +9,51 @@ use crate::vm::Value::{self, *};
 use std::cmp::Ordering;
 
 pub const BUILTINS: &[&str] = &[
-    "type", "tonumber", "math.abs", "math.acos", "math.asin", "math.atan", "math.ceil",
-    "math.cos", "math.deg", "math.exp", "math.floor", "math.fmod", "math.frexp", "math.ldexp",
-    "math.log", "math.max", "math.min", "math.modf", "math.rad", "math.sin", "math.sqrt",
-    "math.tan", "math.tointeger", "math.type", "math.ult", "string.byte", "string.char",
-    "string.pack", "string.unpack", "string.packsize",
-    "string.format", "string.find", "string.match", "string.gsub", "string.len", "string.lower", "string.rep", "string.reverse", "string.sub", "string.upper",
-    "utf8.char", "utf8.codes", "utf8.codepoint", "utf8.len", "utf8.offset",
+    "type",
+    "tonumber",
+    "math.abs",
+    "math.acos",
+    "math.asin",
+    "math.atan",
+    "math.ceil",
+    "math.cos",
+    "math.deg",
+    "math.exp",
+    "math.floor",
+    "math.fmod",
+    "math.frexp",
+    "math.ldexp",
+    "math.log",
+    "math.max",
+    "math.min",
+    "math.modf",
+    "math.rad",
+    "math.sin",
+    "math.sqrt",
+    "math.tan",
+    "math.tointeger",
+    "math.type",
+    "math.ult",
+    "string.byte",
+    "string.char",
+    "string.pack",
+    "string.unpack",
+    "string.packsize",
+    "string.format",
+    "string.find",
+    "string.match",
+    "string.gsub",
+    "string.len",
+    "string.lower",
+    "string.rep",
+    "string.reverse",
+    "string.sub",
+    "string.upper",
+    "utf8.char",
+    "utf8.codes",
+    "utf8.codepoint",
+    "utf8.len",
+    "utf8.offset",
 ];
 
 fn text(s: &str) -> Value {
@@ -23,7 +61,9 @@ fn text(s: &str) -> Value {
 }
 
 fn numeric_string(bytes: &[u8], base: Option<u32>) -> Option<Value> {
-    let s = str::from_utf8(bytes).ok()?.trim_matches(|c| matches!(c, ' ' | '\t'..='\r'));
+    let s = str::from_utf8(bytes)
+        .ok()?
+        .trim_matches(|c| matches!(c, ' ' | '\t'..='\r'));
     let negative = s.starts_with('-');
     let unsigned = s.strip_prefix(['-', '+']).unwrap_or(s);
     if unsigned.is_empty() {
@@ -32,9 +72,15 @@ fn numeric_string(bytes: &[u8], base: Option<u32>) -> Option<Value> {
     if let Some(radix) = base {
         let mut result = 0_i64;
         for c in unsigned.chars() {
-            result = result.wrapping_mul(radix.into()).wrapping_add(c.to_digit(radix)?.into());
+            result = result
+                .wrapping_mul(radix.into())
+                .wrapping_add(c.to_digit(radix)?.into());
         }
-        return Some(Int(if negative { result.wrapping_neg() } else { result }));
+        return Some(Int(if negative {
+            result.wrapping_neg()
+        } else {
+            result
+        }));
     }
     if let Ok(n) = s.parse::<i64>() {
         return Some(Int(n));
@@ -144,7 +190,11 @@ fn math(name: &str, args: &[Value]) -> Result<Vec<Value>, String> {
         "math.min" | "math.max" => {
             let mut best = x;
             for y in &args[1..] {
-                let replace = if name == "math.max" { less(best, y)? } else { less(y, best)? };
+                let replace = if name == "math.max" {
+                    less(best, y)?
+                } else {
+                    less(y, best)?
+                };
                 if replace {
                     best = y;
                 }
@@ -384,7 +434,13 @@ fn string(name: &str, args: &[Value]) -> Result<Vec<Value>, String> {
             }
             let start = relative(opt_int(args.get(2), 1)?, len).max(1) - 1;
             let plain = !matches!(args.get(3), None | Some(Nil | Bool(false)));
-            return crate::pattern::search(s, pattern, start as usize, name == "string.find", plain);
+            return crate::pattern::search(
+                s,
+                pattern,
+                start as usize,
+                name == "string.find",
+                plain,
+            );
         }
         "string.pack" => pack::pack(s, &args[1..])?,
         "string.unpack" => return pack::unpack(s, &args[1..]),
@@ -402,7 +458,9 @@ fn string(name: &str, args: &[Value]) -> Result<Vec<Value>, String> {
                 _ => return Err("string expected".into()),
             };
             let limit = 64 * 1024 * 1024;
-            let size = s.len().saturating_mul(count)
+            let size = s
+                .len()
+                .saturating_mul(count)
                 .saturating_add(sep.len().saturating_mul(count.saturating_sub(1)));
             if size > limit {
                 return Err("string result too large".into());
@@ -425,7 +483,9 @@ fn string(name: &str, args: &[Value]) -> Result<Vec<Value>, String> {
             let start = relative(opt_int(args.get(1), 1)?, len);
             let default = if name == "string.sub" { -1 } else { start };
             let end = relative(opt_int(args.get(2), default)?, len).min(len);
-            let slice = s.get((start.max(1) - 1) as usize..end as usize).unwrap_or_default();
+            let slice = s
+                .get((start.max(1) - 1) as usize..end as usize)
+                .unwrap_or_default();
             if name == "string.byte" {
                 return Ok(slice.iter().map(|&b| Int(b.into())).collect());
             }
@@ -525,7 +585,10 @@ mod tests {
 
     #[test]
     fn numeric_base_and_extremes() {
-        assert!(matches!(numeric_string(b" -FF ", Some(16)), Some(Int(-255))));
+        assert!(matches!(
+            numeric_string(b" -FF ", Some(16)),
+            Some(Int(-255))
+        ));
         assert!(numeric_string(b"1--note", None).is_none());
         assert_eq!(exact_int(i64::MIN as f64), Some(i64::MIN));
         assert_eq!(exact_int(-(i64::MIN as f64)), None);
@@ -537,7 +600,10 @@ mod tests {
             let mut bytes = Vec::new();
             utf_char(n, &mut bytes)?;
             assert_eq!(decode(&bytes, true), Some((n, bytes.len())));
-            assert_eq!(decode(&bytes, false).is_some(), char::from_u32(n as u32).is_some());
+            assert_eq!(
+                decode(&bytes, false).is_some(),
+                char::from_u32(n as u32).is_some()
+            );
         }
         Ok(())
     }

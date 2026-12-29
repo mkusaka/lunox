@@ -11,6 +11,9 @@ pub fn validate(proto: &Proto) -> Result<()> {
     check_proto(proto, 0)
 }
 
+const HIDDEN_ARGS: u8 = 1;
+const TABLE_ARGS: u8 = 2;
+
 fn check_proto(p: &Proto, depth: usize) -> Result<()> {
     if depth > 100 {
         return Err("function nesting limit".into());
@@ -18,14 +21,21 @@ fn check_proto(p: &Proto, depth: usize) -> Result<()> {
     if p.code.is_empty() || p.max_stack < p.num_params || p.upvalues.len() > 255 {
         return Err("invalid prototype descriptor".into());
     }
+    if p.flags != 0 {
+        if !matches!(p.flags, HIDDEN_ARGS | TABLE_ARGS) || p.max_stack <= p.num_params {
+            return Err("invalid variadic frame".into());
+        }
+        require(p, 0, "VARARGPREP")?;
+    }
     let mut pc = 0;
     let mut open = None;
     while pc < p.code.len() {
         let word = Instruction(p.code[pc]);
-        if let Some(start) = input_top(word)?
-            && !open.is_some_and(|base| base >= start)
-        {
-            return Err(format!("instruction {pc}: missing open results"));
+        match (open, input_top(word)?) {
+            (None, None) => {}
+            (Some(base), Some(start)) if base >= start => {}
+            (Some(_), None) => return Err(format!("instruction {pc}: unused open results")),
+            _ => return Err(format!("instruction {pc}: missing open results")),
         }
         open = match word.name()? {
             "CALL" | "VARARG" if word.c() == 0 => Some(word.a()),
@@ -38,7 +48,11 @@ fn check_proto(p: &Proto, depth: usize) -> Result<()> {
     }
     for (index, child) in p.protos.iter().enumerate() {
         for up in &child.upvalues {
-            let limit = if up.in_stack { usize::from(p.max_stack) } else { p.upvalues.len() };
+            let limit = if up.in_stack {
+                usize::from(p.max_stack)
+            } else {
+                p.upvalues.len()
+            };
             if usize::from(up.index) >= limit {
                 return Err(format!("prototype {index}: invalid captured variable"));
             }
@@ -49,7 +63,11 @@ fn check_proto(p: &Proto, depth: usize) -> Result<()> {
 }
 
 fn at(p: &Proto, pc: usize) -> Result<Instruction> {
-    p.code.get(pc).copied().map(Instruction).ok_or_else(|| "missing instruction".into())
+    p.code
+        .get(pc)
+        .copied()
+        .map(Instruction)
+        .ok_or_else(|| "missing instruction".into())
 }
 
 fn require(p: &Proto, pc: usize, kind: &str) -> Result<Instruction> {
@@ -73,15 +91,74 @@ fn input_top(word: Instruction) -> Result<Option<usize>> {
 }
 
 fn target(p: &Proto, next: usize, offset: i64) -> Result<()> {
-    let pc = next.checked_add_signed(offset as isize).ok_or("invalid branch target")?;
+    let pc = next
+        .checked_add_signed(offset as isize)
+        .ok_or("invalid branch target")?;
     let dest = at(p, pc)?;
     if input_top(dest)?.is_some() {
         return Err("branch skips open result producer".into());
     }
     match dest.name()? {
-        "EXTRAARG" | "MMBIN" | "MMBINK" | "MMBINI" => Err("branch into instruction pair".into()),
+        "EXTRAARG" | "MMBIN" | "MMBINK" | "MMBINI" | "TFORLOOP" => {
+            Err("branch into instruction pair".into())
+        }
+        "VARARGPREP" => Err("branch into variadic prologue".into()),
         _ => Ok(()),
     }
+}
+
+// Numeric loop tails jump to the first instruction after FORPREP.
+// Generic loops have an additional TFORCALL before their back edge.
+// Check both directions so a second tail cannot borrow another loop's frame.
+fn loop_header(p: &Proto, pc: usize, tail: Instruction, generic: bool) -> Result<()> {
+    let header = pc.checked_sub(tail.bx()).ok_or("invalid loop back edge")?;
+    let (kind, distance) = if generic {
+        ("TFORPREP", 2)
+    } else {
+        ("FORPREP", 1)
+    };
+    let prep = require(p, header, kind)?;
+    if prep.a() != tail.a() || prep.bx() + distance != tail.bx() {
+        return Err("inconsistent loop bounds".into());
+    }
+    if generic {
+        require(
+            p,
+            pc.checked_sub(1).ok_or("missing iterator call")?,
+            "TFORCALL",
+        )?;
+    }
+    Ok(())
+}
+
+// lcode.c emits a fast numeric operation and a fallback metamethod.
+// x - n and x << n may use ADDI/SHRI with the opposite immediate.
+fn check_helper(name: &str, ins: Instruction, helper: Instruction) -> Result<()> {
+    let event = match name {
+        "ADDI" if helper.c() == 7 => 7,
+        "SHRI" if helper.c() == 16 => 16,
+        "ADD" | "ADDK" | "ADDI" => 6,
+        "SUB" | "SUBK" => 7,
+        "MUL" | "MULK" => 8,
+        "MOD" | "MODK" => 9,
+        "POW" | "POWK" => 10,
+        "DIV" | "DIVK" => 11,
+        "IDIV" | "IDIVK" => 12,
+        "BAND" | "BANDK" => 13,
+        "BOR" | "BORK" => 14,
+        "BXOR" | "BXORK" => 15,
+        "SHL" | "SHLI" => 16,
+        "SHR" | "SHRI" => 17,
+        _ => return Err("unsupported arithmetic operation".into()),
+    };
+    let rhs_ok = match (name, event) {
+        ("ADDI", 7) | ("SHRI", 16) => helper.sb() == -ins.sc(),
+        _ => helper.b() == ins.c(),
+    };
+    if helper.a() != ins.b() || helper.c() != event || !rhs_ok {
+        return Err("inconsistent arithmetic fallback".into());
+    }
+    Ok(())
 }
 
 fn check_op(p: &Proto, pc: usize) -> Result<usize> {
@@ -119,6 +196,16 @@ fn check_op(p: &Proto, pc: usize) -> Result<usize> {
         Ok(())
     };
     let mut width = 1;
+    if matches!(name, "RETURN" | "TAILCALL") {
+        let adjustment = if p.flags == HIDDEN_ARGS {
+            usize::from(p.num_params) + 1
+        } else {
+            0
+        };
+        if c != adjustment {
+            return Err("wrong return frame adjustment".into());
+        }
+    }
     match name {
         "RETURN0" => return Ok(1),
         "RETURN1" => {
@@ -197,9 +284,9 @@ fn check_op(p: &Proto, pc: usize) -> Result<usize> {
                 width = 2;
             }
         }
-        "ADDI" | "SHLI" | "SHRI" | "ADDK" | "SUBK" | "MULK" | "MODK" | "POWK"
-        | "DIVK" | "IDIVK" | "BANDK" | "BORK" | "BXORK" | "ADD" | "SUB" | "MUL"
-        | "MOD" | "POW" | "DIV" | "IDIV" | "BAND" | "BOR" | "BXOR" | "SHL" | "SHR" => {
+        "ADDI" | "SHLI" | "SHRI" | "ADDK" | "SUBK" | "MULK" | "MODK" | "POWK" | "DIVK"
+        | "IDIVK" | "BANDK" | "BORK" | "BXORK" | "ADD" | "SUB" | "MUL" | "MOD" | "POW" | "DIV"
+        | "IDIV" | "BAND" | "BOR" | "BXOR" | "SHL" | "SHR" => {
             reg(a)?;
             reg(b)?;
             let helper = if name.ends_with('I') {
@@ -218,9 +305,7 @@ fn check_op(p: &Proto, pc: usize) -> Result<usize> {
                 helper
             };
             reg(helper.a())?;
-            if !(6..=17).contains(&helper.c()) {
-                return Err("invalid binary metamethod".into());
-            }
+            check_helper(name, ins, helper)?;
             width = 2;
         }
         "MMBIN" | "MMBINI" | "MMBINK" | "EXTRAARG" => {
@@ -233,8 +318,7 @@ fn check_op(p: &Proto, pc: usize) -> Result<usize> {
             span(a, b)?;
         }
         "CLOSE" => span(a, 0)?,
-        "EQ" | "LT" | "LE" | "EQK" | "EQI" | "LTI" | "LEI" | "GTI" | "GEI" | "TEST"
-        | "TESTSET" => {
+        "EQ" | "LT" | "LE" | "EQK" | "EQI" | "LTI" | "LEI" | "GTI" | "GEI" | "TEST" | "TESTSET" => {
             reg(a)?;
             if matches!(name, "EQ" | "LT" | "LE" | "TESTSET") {
                 reg(b)?;
@@ -253,25 +337,32 @@ fn check_op(p: &Proto, pc: usize) -> Result<usize> {
         }
         "FORPREP" => {
             span(a, 3)?;
-            if require(p, next + ins.bx(), "FORLOOP")?.a() != a {
+            let tail = require(p, next + ins.bx(), "FORLOOP")?;
+            if tail.a() != a || tail.bx() != ins.bx() + 1 {
                 return Err("numeric loop uses different registers".into());
             }
             target(p, next, ins.bx() as i64 + 1)?;
         }
         "TFORPREP" => {
             span(a, 4)?;
-            if require(p, next + ins.bx(), "TFORCALL")?.a() != a {
+            let call = require(p, next + ins.bx(), "TFORCALL")?;
+            let tail = require(p, next + ins.bx() + 1, "TFORLOOP")?;
+            if call.a() != a || tail.bx() != ins.bx() + 2 {
                 return Err("iterator loop uses different registers".into());
             }
         }
         "TFORCALL" => {
-            span(a, 3 + c.max(1))?;
+            if c == 0 {
+                return Err("iterator requires a result register".into());
+            }
+            span(a, 3 + c)?;
             if require(p, next, "TFORLOOP")?.a() != a {
                 return Err("iterator loop uses different registers".into());
             }
         }
         "FORLOOP" | "TFORLOOP" => {
             span(a, if name == "FORLOOP" { 3 } else { 4 })?;
+            loop_header(p, pc, ins, name == "TFORLOOP")?;
             target(p, next, -(ins.bx() as i64))?;
         }
         "CLOSURE" => {
@@ -280,13 +371,20 @@ fn check_op(p: &Proto, pc: usize) -> Result<usize> {
         }
         "VARARG" => {
             span(a, c.saturating_sub(1))?;
-            if ins.k() {
-                reg(b)?;
+            if p.flags == 0 || ins.k() != (p.flags == TABLE_ARGS) {
+                return Err("wrong vararg storage kind".into());
+            }
+            if ins.k() && b != usize::from(p.num_params) {
+                return Err("wrong vararg table register".into());
             }
         }
         "GETVARG" => {
             reg(a)?;
+            reg(b)?;
             reg(c)?;
+            if p.flags != HIDDEN_ARGS || b != usize::from(p.num_params) {
+                return Err("invalid hidden vararg register".into());
+            }
         }
         "ERRNNIL" => {
             reg(a)?;
@@ -294,7 +392,11 @@ fn check_op(p: &Proto, pc: usize) -> Result<usize> {
                 string(ins.bx() - 1)?;
             }
         }
-        "VARARGPREP" => {}
+        "VARARGPREP" => {
+            if pc != 0 || p.flags == 0 {
+                return Err("unexpected variadic prologue".into());
+            }
+        }
         _ => return Err(format!("unclassified opcode {name}")),
     }
     if pc + width >= p.code.len() {
@@ -313,7 +415,11 @@ mod tests {
     }
 
     fn prototype(code: Vec<u32>) -> Proto {
-        Proto { max_stack: 2, code, ..Proto::default() }
+        Proto {
+            max_stack: 2,
+            code,
+            ..Proto::default()
+        }
     }
 
     #[test]
@@ -332,13 +438,13 @@ mod tests {
 
     #[test]
     fn check_open_result_flow() -> Result<()> {
-        let open = op("VARARG", 1, 0, 0)?;
+        let open = op("CALL", 1, 1, 0)?;
         let call = op("CALL", 0, 0, 0)?;
         let ret = op("RETURN", 0, 0, 0)?;
         validate(&prototype(vec![open, call, ret]))?;
         assert!(validate(&prototype(vec![ret])).is_err());
         assert!(validate(&prototype(vec![open, op("MOVE", 0, 1, 0)?, ret])).is_err());
-        assert!(validate(&prototype(vec![op("VARARG", 0, 0, 0)?, call, ret])).is_err());
+        assert!(validate(&prototype(vec![op("CALL", 0, 1, 0)?, call, ret])).is_err());
         let skip = op("JMP", 0, 0, 0)? | (16_777_216 << 7);
         assert!(validate(&prototype(vec![skip, open, ret])).is_err());
         Ok(())
@@ -382,10 +488,71 @@ mod tests {
     }
 
     #[test]
+    fn loop_pairs_have_matching_back_edges_and_registers() -> Result<()> {
+        for (prep, tail, distance) in [("FORPREP", "FORLOOP", 1), ("TFORPREP", "TFORLOOP", 2)] {
+            let mut code = vec![op(prep, 0, 0, 0)?];
+            if distance == 2 {
+                code.push(op("TFORCALL", 0, 0, 1)?);
+            }
+            code.push(op(tail, 0, 0, 0)? | (distance << 15));
+            code.push(op("RETURN0", 0, 0, 0)?);
+            let mut p = prototype(code);
+            p.max_stack = 4;
+            validate(&p)?;
+            p.code[distance as usize] ^= 1 << 15;
+            assert!(validate(&p).is_err());
+            p.code[distance as usize] ^= 1 << 15;
+            p.code[0] = op("LOADTRUE", 0, 0, 0)?;
+            assert!(validate(&p).is_err());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn hidden_argument_frame_has_a_single_entry_point() -> Result<()> {
+        let mut p = prototype(vec![
+            op("VARARGPREP", 0, 0, 0)?,
+            op("GETVARG", 1, 0, 1)?,
+            op("RETURN", 1, 2, 1)?,
+        ]);
+        p.flags = HIDDEN_ARGS;
+        validate(&p)?;
+        for word in [
+            op("VARARGPREP", 0, 0, 0)?,
+            op("GETVARG", 1, 1, 1)?,
+            op("GETVARG", 1, 2, 1)?,
+            op("JMP", 0, 0, 0)? | (16_777_213 << 7),
+        ] {
+            p.code[1] = word;
+            assert!(validate(&p).is_err());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn arithmetic_helper_matches_fast_path() -> Result<()> {
+        let mut p = prototype(vec![
+            op("ADDI", 0, 1, 124)?,
+            op("MMBINI", 1, 130, 7)?,
+            op("RETURN1", 0, 0, 0)?,
+        ]);
+        validate(&p)?;
+        for (a, b, event) in [(1, 130, 6), (0, 130, 7), (1, 130, 10), (1, 124, 7)] {
+            p.code[1] = op("MMBINI", a, b, event)?;
+            assert!(validate(&p).is_err());
+        }
+        Ok(())
+    }
+
+    #[test]
     fn captured_variables_are_relative_to_parent() -> Result<()> {
         let mut p = prototype(vec![op("RETURN0", 0, 0, 0)?]);
         let mut child = p.clone();
-        child.upvalues.push(Upvalue { in_stack: true, index: 1, kind: 0 });
+        child.upvalues.push(Upvalue {
+            in_stack: true,
+            index: 1,
+            kind: 0,
+        });
         p.protos.push(child);
         validate(&p)?;
         p.protos[0].upvalues[0].index = 2;

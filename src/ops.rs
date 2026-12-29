@@ -1,5 +1,5 @@
 //! Primitive operations. The VM handles metatables and short-circuit evaluation.
-use crate::stdlib::{type_name, as_float, exact_int, integer, less, numeric};
+use crate::stdlib::{as_float, exact_int, integer, less, numeric, type_name};
 use crate::vm::Value::{self, *};
 
 pub fn truth(v: &Value) -> bool {
@@ -41,7 +41,11 @@ pub fn render(v: &Value) -> Vec<u8> {
 // Integer iteration depends on the original types of the initial value
 // and step. A numeric string in either position forces float iteration.
 // Mixed comparison with the limit avoids rounding i64::MAX up to 2^63.
-pub(crate) fn numeric_for(initial: Value, limit: Value, step: Value) -> Result<(Value, Value, Value), String> {
+pub(crate) fn numeric_for(
+    initial: Value,
+    limit: Value,
+    step: Value,
+) -> Result<(Value, Value, Value), String> {
     let invalid = |which: &str, value: &Value| {
         let kind = match value {
             Nil => "nil",
@@ -57,14 +61,18 @@ pub(crate) fn numeric_for(initial: Value, limit: Value, step: Value) -> Result<(
         format!("bad 'for' {which} (number expected, got {kind})")
     };
     if matches!((&initial, &step), (Int(_), Int(_))) {
-        if step == Int(0) { return Err("'for' step is zero".into()); }
+        if step == Int(0) {
+            return Err("'for' step is zero".into());
+        }
         let bound = numeric(&limit).ok_or_else(|| invalid("limit", &limit))?;
         return Ok((initial, bound, step));
     }
     let bound = as_float(&limit).map_err(|_| invalid("limit", &limit))?;
     let delta = as_float(&step).map_err(|_| invalid("step", &step))?;
     let start = as_float(&initial).map_err(|_| invalid("initial value", &initial))?;
-    if delta == 0.0 { return Err("'for' step is zero".into()); }
+    if delta == 0.0 {
+        return Err("'for' step is zero".into());
+    }
     Ok((Float(start), Float(bound), Float(delta)))
 }
 
@@ -79,7 +87,13 @@ fn invalid(op: &str, value: &Value) -> String {
 }
 
 fn bit_operand(value: &Value) -> Result<i64, String> {
-    integer(value).map_err(|err| if err == "integer expected" { invalid("&",value) } else { err })
+    integer(value).map_err(|err| {
+        if err == "integer expected" {
+            invalid("&", value)
+        } else {
+            err
+        }
+    })
 }
 
 pub fn unary(op: &str, a: Value) -> Result<Value, String> {
@@ -88,8 +102,8 @@ pub fn unary(op: &str, a: Value) -> Result<Value, String> {
         ("#", Bytes(b)) => Ok(Int(b.len() as i64)),
         ("~", v) => Ok(Int(!bit_operand(&v)?)),
         ("-", Int(x)) => Ok(Int(x.wrapping_neg())),
-        ("-", v) => Ok(Float(-as_float(&v).map_err(|_| invalid(op,&v))?)),
-        (_, v) => Err(invalid(op,&v)),
+        ("-", v) => Ok(Float(-as_float(&v).map_err(|_| invalid(op, &v))?)),
+        (_, v) => Err(invalid(op, &v)),
     }
 }
 
@@ -130,7 +144,14 @@ pub fn binary(op: &str, a: Value, b: Value) -> Result<Value, String> {
             if !matches!(a, Int(_) | Float(_) | Bytes(_))
                 || !matches!(b, Int(_) | Float(_) | Bytes(_))
             {
-                return Err(invalid(op, if matches!(a, Int(_) | Float(_) | Bytes(_)) { &b } else { &a }));
+                return Err(invalid(
+                    op,
+                    if matches!(a, Int(_) | Float(_) | Bytes(_)) {
+                        &b
+                    } else {
+                        &a
+                    },
+                ));
             }
             let mut buf = render(&a);
             buf.extend(render(&b));
@@ -148,8 +169,8 @@ pub fn binary(op: &str, a: Value, b: Value) -> Result<Value, String> {
         }
         _ => {}
     }
-    let x = numeric(&a).ok_or_else(|| invalid(op,&a))?;
-    let y = numeric(&b).ok_or_else(|| invalid(op,&b))?;
+    let x = numeric(&a).ok_or_else(|| invalid(op, &a))?;
+    let y = numeric(&b).ok_or_else(|| invalid(op, &b))?;
     if let (Int(i), Int(j)) = (&x, &y) {
         match op {
             "+" => return Ok(Int(i.wrapping_add(*j))),
@@ -170,7 +191,11 @@ pub fn binary(op: &str, a: Value, b: Value) -> Result<Value, String> {
         "//" => (x / y).floor(),
         "%" => {
             let r = x % y;
-            if (r < 0.0 && y > 0.0) || (r > 0.0 && y < 0.0) { r + y } else { r }
+            if (r < 0.0 && y > 0.0) || (r > 0.0 && y < 0.0) {
+                r + y
+            } else {
+                r
+            }
         }
         "^" => x.powf(y),
         _ => return Err(format!("unsupported operator {op}")),
@@ -183,7 +208,15 @@ mod tests {
 
     #[test]
     fn float_round_trip() {
-        for n in [0.0_f64, -0.0, 0.1, 1.0 / 3.0, 1.0e-5, f64::MAX, f64::MIN_POSITIVE] {
+        for n in [
+            0.0_f64,
+            -0.0,
+            0.1,
+            1.0 / 3.0,
+            1.0e-5,
+            f64::MAX,
+            f64::MIN_POSITIVE,
+        ] {
             assert_eq!(float_text(n).parse::<f64>().unwrap().to_bits(), n.to_bits());
         }
         assert_eq!(float_text(42.0), "42.0");
@@ -209,15 +242,27 @@ mod tests {
     #[test]
     fn modulo_sign_survives_tiny_operands() {
         let small = 2.0_f64.powi(-900);
-        assert_eq!(binary("%", Float(-small), Float(4.0 * small)), Ok(Float(3.0 * small)));
-        assert_eq!(binary("%", Float(small), Float(-4.0 * small)), Ok(Float(-3.0 * small)));
+        assert_eq!(
+            binary("%", Float(-small), Float(4.0 * small)),
+            Ok(Float(3.0 * small))
+        );
+        assert_eq!(
+            binary("%", Float(small), Float(-4.0 * small)),
+            Ok(Float(-3.0 * small))
+        );
     }
 
     #[test]
     fn numeric_loop_modes_follow_initial_and_step_types() {
         let text = || Value::bytes(b"1".to_vec());
-        assert_eq!(numeric_for(text(), Int(2), Int(1)), Ok((Float(1.0), Float(2.0), Float(1.0))));
-        assert_eq!(numeric_for(Int(1), text(), Int(1)), Ok((Int(1), Int(1), Int(1))));
+        assert_eq!(
+            numeric_for(text(), Int(2), Int(1)),
+            Ok((Float(1.0), Float(2.0), Float(1.0)))
+        );
+        assert_eq!(
+            numeric_for(Int(1), text(), Int(1)),
+            Ok((Int(1), Int(1), Int(1)))
+        );
         assert!(numeric_for(Int(1), Int(2), Float(-0.0)).is_err());
     }
 
@@ -283,10 +328,18 @@ mod operator_regressions {
 
     #[test]
     fn logical_shifts_and_bit_masks() {
-        for (op, result) in [("&",2), ("|",11), ("~",9), ("<<",80), (">>",1)] {
+        for (op, result) in [("&", 2), ("|", 11), ("~", 9), ("<<", 80), (">>", 1)] {
             assert_eq!(binary(op, Int(10), Int(3)), Ok(Int(result)));
         }
-        for (n,result) in [(-64,0),(-63,1),(-1,i64::MAX),(0,-1),(1,-2),(63,i64::MIN),(64,0)] {
+        for (n, result) in [
+            (-64, 0),
+            (-63, 1),
+            (-1, i64::MAX),
+            (0, -1),
+            (1, -2),
+            (63, i64::MIN),
+            (64, 0),
+        ] {
             assert_eq!(binary("<<", Int(-1), Int(n)), Ok(Int(result)));
             assert_eq!(binary(">>", Int(-1), Int(-n)), Ok(Int(result)));
         }
@@ -295,32 +348,46 @@ mod operator_regressions {
 
     #[test]
     fn mixed_comparison_matrix() {
-        for (op,results) in [
-            ("==",[false,true,false]), ("~=",[true,false,true]),
-            ("<",[true,false,false]), ("<=",[true,true,false]),
-            (">",[false,false,true]), (">=",[false,true,true]),
+        for (op, results) in [
+            ("==", [false, true, false]),
+            ("~=", [true, false, true]),
+            ("<", [true, false, false]),
+            ("<=", [true, true, false]),
+            (">", [false, false, true]),
+            (">=", [false, true, true]),
         ] {
-            for (i,b) in results.into_iter().enumerate() {
-                assert_eq!(binary(op,Int(i as i64),Float(1.)),Ok(Bool(b)));
+            for (i, b) in results.into_iter().enumerate() {
+                assert_eq!(binary(op, Int(i as i64), Float(1.)), Ok(Bool(b)));
             }
         }
-        assert_eq!(binary("~=", Float(f64::NAN), Float(f64::NAN)), Ok(Bool(true)));
+        assert_eq!(
+            binary("~=", Float(f64::NAN), Float(f64::NAN)),
+            Ok(Bool(true))
+        );
     }
 
     #[test]
     fn mixed_arithmetic_matrix() {
         for (op, result) in [
-            ("+", -3.), ("-", -7.), ("*", -10.), ("/", -2.5),
-            ("//", -3.), ("%", 1.), ("^", 25.)
+            ("+", -3.),
+            ("-", -7.),
+            ("*", -10.),
+            ("/", -2.5),
+            ("//", -3.),
+            ("%", 1.),
+            ("^", 25.),
         ] {
-            assert_eq!(binary(op,Float(-5.),Int(2)),Ok(Float(result)));
+            assert_eq!(binary(op, Float(-5.), Int(2)), Ok(Float(result)));
         }
         assert_eq!(binary("%", Float(5.), Float(2.)), Ok(Float(1.)));
         assert_eq!(binary("%", Float(-5.), Float(-2.)), Ok(Float(-1.)));
         assert_eq!(binary("%", Float(4.), Float(-2.)), Ok(Float(0.)));
         assert_eq!(binary("%", Float(-4.), Float(2.)), Ok(Float(0.)));
-        assert_eq!(binary("..",Int(12),Int(34)),Ok(Value::bytes(b"1234".to_vec())));
-        assert!(binary("..",Bool(true),Int(1)).is_err());
-        assert!(binary("..",Int(1),Nil).is_err());
+        assert_eq!(
+            binary("..", Int(12), Int(34)),
+            Ok(Value::bytes(b"1234".to_vec()))
+        );
+        assert!(binary("..", Bool(true), Int(1)).is_err());
+        assert!(binary("..", Int(1), Nil).is_err());
     }
 }

@@ -25,9 +25,14 @@ const WORK: &[u8] = br#"
 "#;
 
 fn main() -> Result<(), String> {
-    let n: usize = std::env::args().nth(1).unwrap_or_else(|| "10000".into())
-        .parse().map_err(|_| "expected iteration count")?;
-    if n == 0 { return Err("expected a positive count".into()); }
+    let n: usize = std::env::args()
+        .nth(1)
+        .unwrap_or_else(|| "10000".into())
+        .parse()
+        .map_err(|_| "expected iteration count")?;
+    if n == 0 {
+        return Err("expected a positive count".into());
+    }
     let mut vm = Lua::new();
     vm.set_output_limit(Some(4096));
     let mut samples = Vec::with_capacity(n);
@@ -36,7 +41,11 @@ fn main() -> Result<(), String> {
     let chunk = lunox::chunk::dump(&proto, true)?;
     for i in 1..=n {
         vm.set_budget(Some(100_000));
-        let result = if i % 2 == 0 { vm.run_bytecode(&chunk)? } else { vm.run(WORK)? };
+        let result = if i % 2 == 0 {
+            vm.run_bytecode(&chunk)?
+        } else {
+            vm.run(WORK)?
+        };
         assert_eq!(result, [Value::Int(i as i64)]);
         if i % 100 == 0 {
             vm.set_budget(Some(100));
@@ -49,7 +58,12 @@ fn main() -> Result<(), String> {
     }
     assert!(vm.close().is_empty());
     samples.sort_unstable();
-    println!("cycles={n} elapsed_ms={} collect_p50_ns={} collect_p99_ns={} collect_max_ns={}",
-        start.elapsed().as_millis(),samples[n/2],samples[(n-1)*99/100],samples[n-1]);
+    println!(
+        "cycles={n} elapsed_ms={} collect_p50_ns={} collect_p99_ns={} collect_max_ns={}",
+        start.elapsed().as_millis(),
+        samples[n / 2],
+        samples[(n - 1) * 99 / 100],
+        samples[n - 1]
+    );
     Ok(())
 }

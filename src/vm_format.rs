@@ -42,7 +42,8 @@ mod tests {
 
     #[test]
     fn opaque_ids_respect_lua_string_reuse() -> Result<()> {
-        Lua::new().run(br#"
+        Lua::new().run(
+            br#"
             local function id(v) return string.format("%p", v) end
             local s = string.rep("xyz", 24)
             assert(id(s) == id(s) and id(s) ~= id(string.rep("xyz", 24)))
@@ -51,7 +52,8 @@ mod tests {
             assert(id(s) == id(string.gsub(s, "x", function() return false end)))
             assert(id(s) ~= id(string.gsub(s, "x", "x")))
             assert(id(s) ~= id(string.gsub(s, "x", function(c) return c end)))
-        "#)?;
+        "#,
+        )?;
         Ok(())
     }
 }

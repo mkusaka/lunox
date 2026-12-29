@@ -9,7 +9,8 @@ fn check(program: &str) -> Result<(), String> {
 
 #[test]
 fn format_bytes_flags_and_literals() -> Result<(), String> {
-    check(r#"
+    check(
+        r#"
         local fmt = string.format
         assert(fmt("%% %04d %#x %#o", -1, 255, 9) == "% -001 0xff 011")
         assert(fmt("%-5.2s|%+6.2f", "bytes", 2.5) == "by   | +2.50")
@@ -21,12 +22,14 @@ fn format_bytes_flags_and_literals() -> Result<(), String> {
         assert(not pcall(fmt, "%q", {}))
         assert(not pcall(fmt, "%4s", "a\0b"))
         assert(not pcall(fmt, "%100s", "a"))
-    "#)
+    "#,
+    )
 }
 
 #[test]
 fn pack_alignment_offsets_and_byte_order() -> Result<(), String> {
-    check(r#"
+    check(
+        r#"
         local f = "<!4BXi4I2>i2c3"
         local x = string.pack(f, 7, 258, -2, "xy")
         assert(string.packsize(f) == 11)
@@ -40,12 +43,14 @@ fn pack_alignment_offsets_and_byte_order() -> Result<(), String> {
         assert(not pcall(string.pack, "z", "x\0y"))
         assert(not pcall(string.pack, "i1", 128))
         assert(not pcall(string.unpack, "I2", "a"))
-    "#)
+    "#,
+    )
 }
 
 #[test]
 fn seeded_random_projection_and_replay() -> Result<(), String> {
-    check(r#"
+    check(
+        r#"
         local a,b = math.randomseed(42)
         assert(a == 42 and b == 0)
         assert(math.random() == 0.9308121780395682)
@@ -59,12 +64,14 @@ fn seeded_random_projection_and_replay() -> Result<(), String> {
         math.randomseed(x,y)
         assert(full == math.random(math.mininteger, math.maxinteger))
         assert(not pcall(math.random, 2, 1))
-    "#)
+    "#,
+    )
 }
 
 #[test]
 fn pattern_backtracking_captures_and_empty_matches() -> Result<(), String> {
-    check(r#"
+    check(
+        r#"
         local a,b,word = string.find("4apple!", "%f[%a](%a+)%f[%A]")
         assert(a == 2 and b == 6 and word == "apple")
         assert(string.match("xx(ab(cd)e)yy", "%b()") == "(ab(cd)e)")
@@ -78,12 +85,14 @@ fn pattern_backtracking_captures_and_empty_matches() -> Result<(), String> {
         assert(swapped == "42/abc def:93" and count == 1)
         assert(not pcall(string.match, "x", "["))
         assert(not pcall(string.match, "x", "%1"))
-    "#)
+    "#,
+    )
 }
 
 #[test]
 fn utf8_iterator_positions_and_validation() -> Result<(), String> {
-    check(r#"
+    check(
+        r#"
         local s = utf8.char(65, 233, 65536, 0)
         local seen = ""
         for pos,code in utf8.codes(s) do
@@ -101,5 +110,6 @@ fn utf8_iterator_positions_and_validation() -> Result<(), String> {
         local index,code = lax(extended, 0)
         assert(index == 1 and code == 0x110000)
         assert(select('#', lax(extended, index)) == 0)
-    "#)
+    "#,
+    )
 }

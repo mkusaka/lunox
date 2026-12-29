@@ -132,7 +132,8 @@ impl Lua {
                 })
                 .collect();
         }
-        let id = table_id(at(&args, 0))?;
+        let id = table_id(at(&args, 0))
+            .map_err(|_| self.bad_argument(name, 1, "table", &at(&args, 0)))?;
         if name == "table.move" {
             return self.move_sequence(id, &args);
         }
@@ -252,7 +253,10 @@ mod tests {
             })
             return table.concat(t, ",")
         "#;
-        assert_eq!(Lua::new().run(source), Ok(vec![Value::bytes(b"1,2,3".to_vec())]));
+        assert_eq!(
+            Lua::new().run(source),
+            Ok(vec![Value::bytes(b"1,2,3".to_vec())])
+        );
     }
 
     #[test]
@@ -263,7 +267,10 @@ mod tests {
             table.sort(t, function(a, b) return a > b end)
             return table.concat(t)
         "#;
-        assert_eq!(Lua::new().run(source), Ok(vec![Value::bytes(b"4321".to_vec())]));
+        assert_eq!(
+            Lua::new().run(source),
+            Ok(vec![Value::bytes(b"4321".to_vec())])
+        );
     }
 
     #[test]

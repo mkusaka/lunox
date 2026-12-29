@@ -41,7 +41,10 @@ pub enum Expr {
     Unary(&'static str, Box<Expr>),
     /// The optional pair identifies the operator and final operand on
     /// expressions spanning multiple source lines.
-    Binary(&'static str, Box<Expr>, Box<Expr>, Option<(u32,u32)>),
+    Binary(&'static str, Box<Expr>, Box<Expr>, Option<(u32, u32)>),
+    /// A long left-associated sequence can use one accumulator. Keep its
+    /// operands flat so traversal and destruction do not consume host stack.
+    Chain(Box<Expr>, Vec<(&'static str, Expr)>),
     Concat(Vec<Expr>),
     /// None represents fixed arity, Some("") anonymous varargs, otherwise
     /// the name of the read-only binding to the mutable vararg table.
@@ -87,10 +90,19 @@ pub(crate) fn parse(source: &[u8]) -> Parsed<(Block, FunctionLines)> {
     parse_named(source, None)
 }
 
-pub(crate) fn parse_named(source: &[u8], name: Option<Rc<Vec<u8>>>) -> Parsed<(Block, FunctionLines)> {
+pub(crate) fn parse_named(
+    source: &[u8],
+    name: Option<Rc<Vec<u8>>>,
+) -> Parsed<(Block, FunctionLines)> {
     let mut token_lines = Vec::new();
     let tokens = lex_with_lines(source, |line| token_lines.push(line as u32))?;
     let mut parser = Parser {
+        input: source,
+        scopes: vec![FunctionScope {
+            base: 1,
+            first: 0,
+            captured: HashSet::new(),
+        }],
         source: name.clone(),
         tokens: tokens.into(),
         token_lines,
@@ -109,8 +121,20 @@ pub(crate) fn parse_named(source: &[u8], name: Option<Rc<Vec<u8>>>) -> Parsed<(B
         return Err(parser.error("unexpected block terminator"));
     }
     parser.check_jumps()?;
-    let return_line = parser.token_lines.get(parser.position.saturating_sub(1)).copied().unwrap_or(1);
-    Ok((block, FunctionLines { source: name, return_line, statements: Rc::new(parser.lines), ..Default::default() }))
+    let return_line = parser
+        .token_lines
+        .get(parser.position.saturating_sub(1))
+        .copied()
+        .unwrap_or(1);
+    Ok((
+        block,
+        FunctionLines {
+            source: name,
+            return_line,
+            statements: Rc::new(parser.lines),
+            ..Default::default()
+        },
+    ))
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -127,7 +151,15 @@ enum Binding {
     Wildcard(bool),
 }
 
-struct Parser {
+struct FunctionScope {
+    base: usize,
+    first: u32,
+    captured: HashSet<usize>,
+}
+
+struct Parser<'a> {
+    scopes: Vec<FunctionScope>,
+    input: &'a [u8],
     source: Option<Rc<Vec<u8>>>,
     token_lines: Vec<u32>,
     lines: Vec<u32>,
@@ -159,7 +191,55 @@ fn binding_power(op: &str) -> Option<(u8, u8)> {
     })
 }
 
-impl Parser {
+impl Parser<'_> {
+    fn check_locals(&self, extra: usize) -> Parsed<()> {
+        let Some(scope) = self.scopes.last() else {
+            return Ok(());
+        };
+        let locals = &self.bindings[scope.base..];
+        if locals.len() + extra > 200
+            && locals
+                .iter()
+                .filter(|b| matches!(b, Binding::Local(..)))
+                .count()
+                + extra
+                > 200
+        {
+            return Err(self.previous_error(&format!(
+                "too many local variables (limit is 200) in function at line {}",
+                scope.first
+            )));
+        }
+        Ok(())
+    }
+
+    // Every intervening function captures the same outer binding. No
+    // bookkeeping is needed if fewer than 256 bindings are visible.
+    fn check_capture(&mut self, name: &str) -> Parsed<()> {
+        if self.scopes.last().is_none_or(|s| s.base <= 255) {
+            return Ok(());
+        }
+        let Some(index) = self
+            .bindings
+            .iter()
+            .rposition(|b| matches!(b, Binding::Local(n,_) if n==name))
+        else {
+            return Ok(());
+        };
+        for scope in self.scopes.iter_mut().rev() {
+            if index >= scope.base || scope.base <= 255 {
+                break;
+            }
+            if scope.captured.insert(index) && scope.captured.len() > 255 {
+                let first = scope.first;
+                return Err(self.previous_error(&format!(
+                    "too many upvalues (limit is 255) in function at line {first}"
+                )));
+            }
+        }
+        Ok(())
+    }
+
     // A chunk and its nested prototypes share the lexical string table.
     // Separately compiled chunks and runtime concatenations stay independent.
     fn literal(&mut self, bytes: Vec<u8>) -> Expr {
@@ -190,15 +270,23 @@ impl Parser {
     }
 
     fn error(&self, message: &str) -> String {
-        let line = self.token_lines.get(self.position)
-            .or_else(|| self.token_lines.last()).copied().unwrap_or(1);
-        let token = match self.peek() {
-            Token::Eof => "<eof>".to_owned(),
-            Token::Name(s) => format!("'{s}'"),
-            Token::Sym(s) => format!("'{s}'"),
-            Token::Int(n) => format!("'{n}'"),
-            Token::Float(n) => format!("'{n}'"),
-            Token::Bytes(b) => format!("'{}'", String::from_utf8_lossy(b)),
+        self.error_at(self.position, message)
+    }
+
+    fn previous_error(&self, message: &str) -> String {
+        self.error_at(self.position.saturating_sub(1), message)
+    }
+
+    fn error_at(&self, position: usize, message: &str) -> String {
+        let line = self
+            .token_lines
+            .get(position)
+            .or_else(|| self.token_lines.last())
+            .copied()
+            .unwrap_or(1);
+        let token = match crate::lexer::spelling_at(self.input, position) {
+            Some(text) if !text.is_empty() => format!("'{}'", String::from_utf8_lossy(text)),
+            _ => "<eof>".to_owned(),
         };
         format!("chunk:{line}: {message} near {token}")
     }
@@ -214,7 +302,7 @@ impl Parser {
     fn name(&mut self) -> Parsed<String> {
         match self.take() {
             Token::Name(s) => Ok(s),
-            _ => Err(self.error("expected name")),
+            _ => Err(self.previous_error("expected name")),
         }
     }
 
@@ -243,7 +331,9 @@ impl Parser {
 
     fn check_jumps(&self) -> Parsed<()> {
         if let Some((name, _, line)) = self.pending.first() {
-            return Err(self.error(&format!("no visible label '{name}' for <goto> at line {line}")));
+            return Err(self.error(&format!(
+                "no visible label '{name}' for <goto> at line {line}"
+            )));
         }
         Ok(())
     }
@@ -264,8 +354,13 @@ impl Parser {
             if self.eat("::") {
                 let name = self.name()?;
                 self.expect("::")?;
-                if let Some(line) = self.labels.insert(name.clone(),self.token_lines[first_token]) {
-                    return Err(self.error(&format!("label '{name}' already defined on line {line}")));
+                if let Some(line) = self
+                    .labels
+                    .insert(name.clone(), self.token_lines[first_token])
+                {
+                    return Err(self.previous_error(&format!(
+                        "label '{name}' already defined on line {line}"
+                    )));
                 }
                 labels.insert(name.clone(), (body.len(), self.bindings.len()));
                 body.push(Stmt::Label(name));
@@ -273,7 +368,11 @@ impl Parser {
             }
             if self.eat("goto") {
                 let name = self.name()?;
-                self.pending.push((name.clone(), self.bindings.len(),self.token_lines[first_token]));
+                self.pending.push((
+                    name.clone(),
+                    self.bindings.len(),
+                    self.token_lines[first_token],
+                ));
                 body.push(Stmt::Goto(name));
                 continue;
             }
@@ -283,16 +382,40 @@ impl Parser {
                 } else {
                     self.exprs()?
                 };
+                // A fixed RETURN encodes count+1 in an eight-bit operand.
+                // An open final call or vararg uses zero instead.
+                if values.len() > 255 {
+                    return Err(self.error("too many registers"));
+                }
+                if values.len() == 255
+                    && !matches!(
+                        values.last(),
+                        Some(Expr::Call(..) | Expr::Method(..) | Expr::Vararg)
+                    )
+                {
+                    return Err(self.error("too many returns"));
+                }
                 body.push(Stmt::Return(values));
                 self.eat(";");
                 break;
             }
             let stmt = self.statement()?;
             match &stmt {
-                Stmt::Assign(_, values) => {
+                Stmt::Assign(targets, values) => {
                     if let Some(Expr::Binary(.., Some((operator, _)))) = values.first() {
                         self.lines[line_index] = *operator;
+                    } else if matches!(values.first(), Some(Expr::Unary(..)))
+                        && matches!(targets.as_slice(), [Expr::Var(_)])
+                    {
+                        self.lines[line_index] = self.token_lines[first_token + 2];
                     }
+                }
+                Stmt::ForIn(names, ..) => {
+                    let first_expr = first_token + 2 * names.len() + 1;
+                    self.lines[line_index] = self.token_lines[first_expr];
+                }
+                Stmt::Local(_, values) if matches!(values.first(), Some(Expr::Function(..))) => {
+                    self.lines[line_index] = self.token_lines[self.position - 1];
                 }
                 Stmt::Repeat(..) | Stmt::LocalFunction(..) => {
                     self.lines[line_index] = self.token_lines[self.position - 1];
@@ -319,10 +442,12 @@ impl Parser {
                             Binding::Local(n, _) | Binding::Global(n, _) => n.as_str(),
                             Binding::Wildcard(_) => "*",
                         };
-                        return Err(self.error(&format!("<goto {name}> jumps into the scope of '{local}'")));
+                        return Err(
+                            self.error(&format!("<goto {name}> jumps into the scope of '{local}'"))
+                        );
                     }
                 } else {
-                    self.pending.push((name, base,line));
+                    self.pending.push((name, base, line));
                 }
             }
         }
@@ -374,7 +499,7 @@ impl Parser {
             }
         }
         if strict && wildcard.is_none() {
-            return Err(self.error(&format!("variable '{name}' not declared")));
+            return Err(self.previous_error(&format!("variable '{name}' not declared")));
         }
         Ok((true, wildcard.unwrap_or(false)))
     }
@@ -389,6 +514,7 @@ impl Parser {
     fn variable(&mut self, assignment: bool, function: bool) -> Parsed<Expr> {
         let name = self.name()?;
         let (global, readonly) = self.resolve(&name)?;
+        self.check_capture(if global { "_ENV" } else { &name })?;
         if global {
             self.check_environment(&name)?;
         }
@@ -401,7 +527,12 @@ impl Parser {
             return Err(self.error(&format!("attempt to assign to const variable '{name}'")));
         }
         // An explicit global can shadow an active local of the same name.
-        if global && self.bindings.iter().any(|b| matches!(b, Binding::Local(n, _) if n == &name)) {
+        if global
+            && self
+                .bindings
+                .iter()
+                .any(|b| matches!(b, Binding::Local(n, _) if n == &name))
+        {
             return Ok(Expr::Index(
                 Box::new(Expr::Var("_ENV".into())),
                 Box::new(self.literal(name.into_bytes())),
@@ -419,7 +550,8 @@ impl Parser {
         }
         let default = self.global_attribute(Attribute::Mutable)?;
         if self.eat("*") {
-            self.bindings.push(Binding::Wildcard(default == Attribute::Const));
+            self.bindings
+                .push(Binding::Wildcard(default == Attribute::Const));
             return Ok(Stmt::Do(Vec::new()));
         }
         let mut names = Vec::new();
@@ -529,7 +661,10 @@ impl Parser {
         // In standard Lua 5.5 "global" is contextual. Only declarations
         // reserve it. The C test build can instead reserve it everywhere.
         if matches!(self.peek(), Token::Name(name) if name == "global")
-            && matches!(self.tokens.get(1), Some(Token::Name(_) | Token::Sym("<" | "*" | "function")))
+            && matches!(
+                self.tokens.get(1),
+                Some(Token::Name(_) | Token::Sym("<" | "*" | "function"))
+            )
         {
             self.take();
             return self.global(line);
@@ -537,6 +672,7 @@ impl Parser {
         if self.eat("local") {
             if self.eat("function") {
                 let name = self.name()?;
+                self.check_locals(1)?;
                 self.bindings.push(Binding::Local(name.clone(), false));
                 return Ok(Stmt::LocalFunction(name, self.function(false, line)?));
             }
@@ -548,8 +684,11 @@ impl Parser {
                 let name = self.name()?;
                 let attr = self.attribute(default)?;
                 if attr == Attribute::Close && close.replace(names.len()).is_some() {
-                    return Err(self.error("multiple to-be-closed variables in a local list"));
+                    return Err(
+                        self.previous_error("multiple to-be-closed variables in a local list")
+                    );
                 }
+                self.check_locals(bindings.len() + 1)?;
                 bindings.push(Binding::Local(name.clone(), attr != Attribute::Mutable));
                 names.push(name);
                 if !self.eat(",") {
@@ -579,7 +718,10 @@ impl Parser {
             if method {
                 target = self.field(target)?;
             }
-            return Ok(Stmt::Assign(vec![target], vec![self.function(method, line)?]));
+            return Ok(Stmt::Assign(
+                vec![target],
+                vec![self.function(method, line)?],
+            ));
         }
         let mut next = self.prefix(true)?;
         if matches!(next, Expr::Call(..) | Expr::Method(..)) {
@@ -589,6 +731,9 @@ impl Parser {
         loop {
             if !matches!(next, Expr::Var(_) | Expr::Index(..)) {
                 return Err(self.error("invalid assignment target"));
+            }
+            if targets.len() >= 200 {
+                return Err(self.error("C stack overflow"));
             }
             targets.push(next);
             if !self.eat(",") {
@@ -633,7 +778,16 @@ impl Parser {
             self.expect(")")?;
         }
         let saved = self.bindings.len();
-        self.bindings.extend(params.iter().cloned().map(|p| Binding::Local(p, false)));
+        self.scopes.push(FunctionScope {
+            base: saved,
+            first,
+            captured: HashSet::new(),
+        });
+        self.check_locals(
+            params.len() + usize::from(vararg.as_ref().is_some_and(|name| !name.is_empty())),
+        )?;
+        self.bindings
+            .extend(params.iter().cloned().map(|p| Binding::Local(p, false)));
         if let Some(name) = &vararg
             && !name.is_empty()
         {
@@ -648,13 +802,25 @@ impl Parser {
         let body = self.block()?;
         let statements = Rc::new(std::mem::replace(&mut self.lines, outer));
         self.check_jumps()?;
+        self.scopes.pop();
         self.labels = labels;
         self.pending = pending;
         self.bindings.truncate(saved);
         (self.loops, self.vararg) = old;
         self.expect("end")?;
         let last = self.token_lines[self.position - 1];
-        Ok(Expr::Function(params, vararg, body, FunctionLines { first, last, return_line: last, statements, source: self.source.clone() }))
+        Ok(Expr::Function(
+            params,
+            vararg,
+            body,
+            FunctionLines {
+                first,
+                last,
+                return_line: last,
+                statements,
+                source: self.source.clone(),
+            },
+        ))
     }
 
     fn exprs(&mut self) -> Parsed<Vec<Expr>> {
@@ -668,7 +834,11 @@ impl Parser {
     fn expr(&mut self, limit: u8) -> Parsed<Expr> {
         let saved = self.nesting;
         self.enter()?;
-        let start = self.token_lines.get(self.position).copied().unwrap_or_default();
+        let start = self
+            .token_lines
+            .get(self.position)
+            .copied()
+            .unwrap_or_default();
         let mut lhs = match self.peek() {
             Token::Name(_) | Token::Sym("(") => self.prefix(false)?,
             _ => match self.take() {
@@ -679,12 +849,14 @@ impl Parser {
                 Token::Sym("true") => Expr::Bool(true),
                 Token::Sym("false") => Expr::Bool(false),
                 Token::Sym("...") if self.vararg => Expr::Vararg,
-                Token::Sym("function") => self.function(false, self.token_lines[self.position - 1])?,
+                Token::Sym("function") => {
+                    self.function(false, self.token_lines[self.position - 1])?
+                }
                 Token::Sym("{") => self.table()?,
                 Token::Sym(op @ ("not" | "#" | "-" | "~")) => {
                     Expr::Unary(op, Box::new(self.expr(12)?))
                 }
-                _ => return Err(self.error("expected expression")),
+                _ => return Err(self.previous_error("expected expression")),
             },
         };
         while let Token::Sym(op) = *self.peek() {
@@ -695,7 +867,7 @@ impl Parser {
                 break;
             }
             self.enter()?;
-            let operator=self.token_lines[self.position];
+            let operator = self.token_lines[self.position];
             self.take();
             if op == ".." {
                 // A concat chain is one Lua CONCAT instruction. Parse each
@@ -714,13 +886,34 @@ impl Parser {
                     }
                     lhs = Expr::Concat(parts);
                 } else {
-                    let end = self.token_lines[self.position-1];
-                    lhs = Expr::Binary(op, Box::new(lhs), Box::new(next), (start!=end).then_some((operator,end)));
+                    let end = self.token_lines[self.position - 1];
+                    lhs = Expr::Binary(
+                        op,
+                        Box::new(lhs),
+                        Box::new(next),
+                        (start != end || self.lines.last() != Some(&operator))
+                            .then_some((operator, end)),
+                    );
                 }
             } else {
-                let next=self.expr(right)?;
-                let end = self.token_lines[self.position-1];
-                lhs = Expr::Binary(op, Box::new(lhs), Box::new(next), (start!=end).then_some((operator,end)));
+                let next = self.expr(right)?;
+                let end = self.token_lines[self.position - 1];
+                if start == end && left == right && self.nesting > saved + 3 {
+                    if let Expr::Chain(_, steps) = &mut lhs {
+                        steps.push((op, next));
+                        self.nesting -= 1;
+                    } else {
+                        lhs = Expr::Chain(Box::new(lhs), vec![(op, next)]);
+                    }
+                } else {
+                    lhs = Expr::Binary(
+                        op,
+                        Box::new(lhs),
+                        Box::new(next),
+                        (start != end || self.lines.last() != Some(&operator))
+                            .then_some((operator, end)),
+                    );
+                }
             }
         }
         self.nesting = saved;
@@ -740,7 +933,9 @@ impl Parser {
             self.expect(")")?;
             Expr::Paren(Box::new(inner))
         } else {
-            if !matches!(self.peek(), Token::Name(_)) { return Err(self.error("unexpected symbol")); }
+            if !matches!(self.peek(), Token::Name(_)) {
+                return Err(self.error("unexpected symbol"));
+            }
             self.variable(assignment, false)?
         };
         loop {
@@ -775,6 +970,9 @@ impl Parser {
                     return Ok(Vec::new());
                 }
                 let args = self.exprs()?;
+                if args.len() > 254 {
+                    return Err(self.error("too many registers"));
+                }
                 self.expect(")")?;
                 Ok(args)
             }
@@ -831,9 +1029,12 @@ mod tests {
             &["*", "/", "//", "%"],
             &["^"],
         ];
-        let all = || levels.iter().enumerate().flat_map(|(n, ops)| {
-            ops.iter().map(move |&op| (n, op))
-        });
+        let all = || {
+            levels
+                .iter()
+                .enumerate()
+                .flat_map(|(n, ops)| ops.iter().map(move |&op| (n, op)))
+        };
         for (i, first) in all() {
             for (j, second) in all() {
                 let source = format!("return 1 {first} 2 {second} 3");

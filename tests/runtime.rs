@@ -1,6 +1,6 @@
 //! End-to-end regression tests using only the public embedding API.
-use lunox::{Lua, Value};
 use Value::{Bool, Int, Nil};
+use lunox::{Lua, Value};
 
 #[test]
 fn shared_upvalues_and_shadowing_survive_separate_chunks() -> Result<(), String> {
@@ -42,9 +42,18 @@ fn metatable_chains_use_raw_access_and_preserve_identity() -> Result<(), String>
     )?;
     assert_eq!(
         lua.run(b"return a.key, rawget(a,'key'), a==b, rawequal(a,b), getmetatable(a)")?,
-        [Int(23), Nil, Bool(true), Bool(false), Value::bytes(b"sealed".to_vec())]
+        [
+            Int(23),
+            Nil,
+            Bool(true),
+            Bool(false),
+            Value::bytes(b"sealed".to_vec())
+        ]
     );
-    assert_eq!(lua.run(b"return (pcall(setmetatable, a, {}))")?, [Bool(false)]);
+    assert_eq!(
+        lua.run(b"return (pcall(setmetatable, a, {}))")?,
+        [Bool(false)]
+    );
     Ok(())
 }
 
@@ -156,7 +165,10 @@ fn buffered_output_never_exceeds_limit_and_can_be_drained() -> Result<(), String
     lua.run(b"print('a', 'b')")?;
     assert_eq!(lua.run(b"print()"), Err("output limit exceeded".into()));
     assert_eq!(lua.take_output(), b"a\tb\n");
-    assert_eq!(lua.run(b"print('oversize')"), Err("output limit exceeded".into()));
+    assert_eq!(
+        lua.run(b"print('oversize')"),
+        Err("output limit exceeded".into())
+    );
     assert!(lua.take_output().is_empty());
     lua.run(b"print(123)")?;
     assert_eq!(lua.take_output(), b"123\n");
@@ -170,7 +182,10 @@ fn allocation_budgets_cover_library_constructors_and_recycled_slots() -> Result<
     lua.run(b"local t={}; local f=function() return t end")?;
     lua.run(b"local t=table.pack(1,2)")?;
     for program in ["return table.create(1)", "return {}", "return table.pack()"] {
-        assert_eq!(lua.run(program.as_bytes()), Err("table allocation budget exceeded".into()));
+        assert_eq!(
+            lua.run(program.as_bytes()),
+            Err("table allocation budget exceeded".into())
+        );
     }
     assert_eq!(
         lua.run(b"return function() end"),
@@ -189,7 +204,10 @@ fn bytecode_and_source_share_host_limits() -> Result<(), String> {
     lua.set_output_limit(Some(6));
     lua.set_allocation_budget(Some(1), None);
     lua.run_bytecode(&chunk)?;
-    assert_eq!(lua.run(b"return {}"), Err("table allocation budget exceeded".into()));
+    assert_eq!(
+        lua.run(b"return {}"),
+        Err("table allocation budget exceeded".into())
+    );
     assert_eq!(lua.run(b"print(456)"), Err("output limit exceeded".into()));
     assert_eq!(lua.take_output(), b"123\n");
     Ok(())
@@ -208,7 +226,10 @@ fn load_honors_environment_varargs_and_mode() -> Result<(), String> {
         assert(load("return 1", nil, "b") == nil)
         "#,
     )?;
-    assert_eq!(lua.run(b"return saved(1,nil,3)")?, [Int(42), Int(1), Nil, Int(3)]);
+    assert_eq!(
+        lua.run(b"return saved(1,nil,3)")?,
+        [Int(42), Int(1), Nil, Int(3)]
+    );
     Ok(())
 }
 
@@ -262,7 +283,10 @@ fn paused_gc_only_reclaims_at_requested_chunk_boundary() -> Result<(), String> {
     lua.run(b"collectgarbage('collect')")?;
     assert!(observer.upgrade().is_none());
     lua.run(b"assert(not collectgarbage('isrunning')); collectgarbage('restart')")?;
-    assert_eq!(lua.run(b"return collectgarbage('isrunning')")?, [Bool(true)]);
+    assert_eq!(
+        lua.run(b"return collectgarbage('isrunning')")?,
+        [Bool(true)]
+    );
     Ok(())
 }
 
@@ -385,7 +409,10 @@ fn tail_calls_respect_limits_error_boundaries_and_parentheses() -> Result<(), St
         local function single() return (pass()) end
         return select('#',single()),pcall(fail,1000)
     "#;
-    assert_eq!(lua.run(source)?, [Int(1), Bool(false), Value::bytes(b"stopped".to_vec())]);
+    assert_eq!(
+        lua.run(source)?,
+        [Int(1), Bool(false), Value::bytes(b"stopped".to_vec())]
+    );
     Ok(())
 }
 
@@ -394,14 +421,35 @@ fn indexed_assignments_follow_register_lifetimes() -> Result<(), String> {
     // Locals can be read at store time, while captured keys are copied
     // when the assignment target is evaluated.
     for (source, expected) in [
-        ("local t={}; local i=1; local function update() i=2 return 7 end; t[i],t.x=update(),3; print(t[1],t[2],t.x)", "nil\t7\t3\n"),
-        ("local t={}; local i=1; local function update() i=2 return 7 end; local function test() t[i],t.x=update(),3 end test(); print(t[1],t[2],t.x)", "7\tnil\t3\n"),
-        ("local t={}; local i=1; t[i],i=11,2; print(t[1],t[2],i)", "11\tnil\t2\n"),
-        ("local t={}; local i=1; i,t[i]=2,11; print(t[1],t[2],i)", "11\tnil\t2\n"),
-        ("local a={}; local t=a; t.x,t=1,{}; print(a.x,t.x)", "1\tnil\n"),
+        (
+            "local t={}; local i=1; local function update() i=2 return 7 end; t[i],t.x=update(),3; print(t[1],t[2],t.x)",
+            "nil\t7\t3\n",
+        ),
+        (
+            "local t={}; local i=1; local function update() i=2 return 7 end; local function test() t[i],t.x=update(),3 end test(); print(t[1],t[2],t.x)",
+            "7\tnil\t3\n",
+        ),
+        (
+            "local t={}; local i=1; t[i],i=11,2; print(t[1],t[2],i)",
+            "11\tnil\t2\n",
+        ),
+        (
+            "local t={}; local i=1; i,t[i]=2,11; print(t[1],t[2],i)",
+            "11\tnil\t2\n",
+        ),
+        (
+            "local a={}; local t=a; t.x,t=1,{}; print(a.x,t.x)",
+            "1\tnil\n",
+        ),
         ("local t={}; t[1],t[1]=20,30; print(t[1])", "20\n"),
-        ("local t={} local seq='' local function k(s) seq=seq..s return s end local function rhs() seq=seq..'R' return 3,4 end t[k('a')],t[k('b')]=rhs() print(seq,t.a,t.b)", "abR\t3\t4\n"),
-        ("local t={1,2}; t[1],t[2]=t[2],t[1]; print(t[1],t[2])", "2\t1\n"),
+        (
+            "local t={} local seq='' local function k(s) seq=seq..s return s end local function rhs() seq=seq..'R' return 3,4 end t[k('a')],t[k('b')]=rhs() print(seq,t.a,t.b)",
+            "abR\t3\t4\n",
+        ),
+        (
+            "local t={1,2}; t[1],t[2]=t[2],t[1]; print(t[1],t[2])",
+            "2\t1\n",
+        ),
     ] {
         let mut lua = Lua::new();
         lua.run(source.as_bytes())?;
@@ -505,7 +553,8 @@ fn close_locals_accept_nil_and_false_but_reject_other_nonclosables() -> Result<(
 fn backward_goto_rebinds_locals_and_unwinds_close_handlers() -> Result<(), String> {
     let mut lua = Lua::new();
     lua.set_budget(Some(2000));
-    let out = lua.run(br#"
+    let out = lua.run(
+        br#"
         local n, log, slots = 0, '', {}
         local x='base'
         ::again::
@@ -516,7 +565,8 @@ fn backward_goto_rebinds_locals_and_unwinds_close_handlers() -> Result<(), Strin
         slots[n]=function() return x end
         if n<3 then goto again end
         return log,slots[1](),slots[2](),slots[3]()
-    "#)?;
+    "#,
+    )?;
     assert_eq!(out, [Value::bytes(b"12".to_vec()), Int(1), Int(2), Int(3)]);
     Ok(())
 }
@@ -525,7 +575,8 @@ fn backward_goto_rebinds_locals_and_unwinds_close_handlers() -> Result<(), Strin
 fn goto_can_reach_skipped_labels_and_exit_nested_scopes() -> Result<(), String> {
     let mut lua = Lua::new();
     lua.set_budget(Some(2000));
-    let out = lua.run(br#"
+    let out = lua.run(
+        br#"
         local n=0
         goto start
         ::skipped::
@@ -538,7 +589,8 @@ fn goto_can_reach_skipped_labels_and_exit_nested_scopes() -> Result<(), String> 
         end
         ::done::
         return n
-    "#)?;
+    "#,
+    )?;
     assert_eq!(out, [Int(11)]);
     lua.set_budget(Some(100));
     assert!(lua.run(b"::loop:: goto loop").is_err());
@@ -547,7 +599,8 @@ fn goto_can_reach_skipped_labels_and_exit_nested_scopes() -> Result<(), String> 
 
 #[test]
 fn deep_non_tail_calls_preserve_capture_and_unwind() -> Result<(), String> {
-    Lua::new().run(br#"
+    Lua::new().run(
+        br#"
         local calls, closed = 0, 0
         local mt = {__close=function() closed=closed+1 end}
         local function recurse(n, fail)
@@ -563,18 +616,21 @@ fn deep_non_tail_calls_preserve_capture_and_unwind() -> Result<(), String> {
         assert(calls==301 and closed==301)
         assert(not pcall(recurse,300,true))
         assert(calls==602 and closed==602)
-    "#)?;
+    "#,
+    )?;
     Ok(())
 }
 
 #[test]
 fn failed_integer_conversion_reports_the_field() -> Result<(), String> {
-    Lua::new().run(br#"
+    Lua::new().run(
+        br#"
         for _,s in ipairs{'math.huge << 1', '1 << math.huge'} do
             local ok,msg = pcall(assert(load('return '..s)))
             assert(not ok and msg:find("field 'huge'", 1, true))
         end
-    "#)?;
+    "#,
+    )?;
     Ok(())
 }
 
@@ -582,7 +638,8 @@ fn failed_integer_conversion_reports_the_field() -> Result<(), String> {
 fn yield_through_file_and_pairs_continuations() -> Result<(), String> {
     let mut vm = Lua::new();
     vm.set_file_loader(|_| Ok(b"local a,b=coroutine.yield(1);return a+b".to_vec()));
-    vm.run(br#"
+    vm.run(
+        br#"
         local file = coroutine.wrap(dofile)
         assert(file('example.lua')==1 and file(20,22)==42)
         local t=setmetatable({}, {__pairs=function()
@@ -592,13 +649,15 @@ fn yield_through_file_and_pairs_continuations() -> Result<(), String> {
         local f=coroutine.wrap(function() return pairs(t) end)
         assert(f()=='paused')
         assert(select('#',f())==4)
-    "#)?;
+    "#,
+    )?;
     Ok(())
 }
 
 #[test]
-fn protected_coroutine_unwinding_detaches_failed_debug_frames() -> Result<(),String> {
-    Lua::new().run(br#"
+fn protected_coroutine_unwinding_detaches_failed_debug_frames() -> Result<(), String> {
+    Lua::new().run(
+        br#"
         local seen
         local function fail()
             local guard <close> = setmetatable({}, {__close=function(_,e)
@@ -612,6 +671,42 @@ fn protected_coroutine_unwinding_detaches_failed_debug_frames() -> Result<(),Str
             assert(not ok and err==43 and seen=='C')
             assert(select('#',pairs({}))==4)
         end)()
-    "#)?;
+    "#,
+    )?;
+    Ok(())
+}
+
+#[test]
+fn debug_mutations_affect_pending_arithmetic() -> Result<(), String> {
+    Lua::new().run(
+        br#"
+        local function update()
+            local n,x=debug.getlocal(2,3)
+            assert(n=="(temporary)" and x==1)
+            assert(not debug.getlocal(2,4))
+            assert(debug.setlocal(2,3,10)==n)
+            return 20
+        end
+        local function add(a,b) return (a+1)+update() end
+        assert(add(0,0)==30)
+    "#,
+    )?;
+    Ok(())
+}
+
+#[test]
+fn main_function_identity_and_native_closure_slots() -> Result<(), String> {
+    let input = br#"
+        local main=debug.getinfo(1)
+        assert(main.what=='main' and main.isvararg and main.nups==1)
+        collectgarbage()
+        assert(main.func==debug.getinfo(1,'f').func)
+        local name,env=debug.getupvalue(main.func,1)
+        assert(name=='_ENV' and env==_G)
+        assert(debug.getinfo(string.gmatch('abc','a'),'u').nups>0)
+    "#;
+    Lua::new().run(input)?;
+    let p = lunox::codegen::compile_chunk(input, b"@main.lua")?;
+    Lua::new().run_bytecode(&lunox::chunk::dump(&p, false)?)?;
     Ok(())
 }

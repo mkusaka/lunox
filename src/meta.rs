@@ -193,6 +193,9 @@ impl Lua {
         }
         match (op, value) {
             ("#", Value::Table(id)) => Ok(Value::Int(self.len(id))),
+            (_, v @ (Value::Table(_) | Value::Userdata(_) | Value::UpvalueId(_))) => {
+                unary(op, v.clone()).map_err(|err| self.operand_message(err, &v))
+            }
             (_, v) => unary(op, v),
         }
         .map(Operation::Ready)
@@ -257,6 +260,24 @@ impl Lua {
         else {
             if matches!(op, ">" | ">=") {
                 std::mem::swap(&mut a, &mut b);
+            }
+            if matches!(op, "<" | ">" | "<=" | ">=") {
+                let (left, right) = (self.diagnostic_type(&a), self.diagnostic_type(&b));
+                return Err(if left == right {
+                    format!("attempt to compare two {left} values")
+                } else {
+                    format!("attempt to compare {left} with {right}")
+                });
+            }
+            let operand = if stringlike(&a) { &b } else { &a };
+            if matches!(
+                operand,
+                Value::Table(_) | Value::Userdata(_) | Value::UpvalueId(_)
+            ) {
+                let value = operand.clone();
+                return binary(op, a, b)
+                    .map(Operation::Ready)
+                    .map_err(|err| self.operand_message(err, &value));
             }
             return binary(op, a, b).map(Operation::Ready);
         };
