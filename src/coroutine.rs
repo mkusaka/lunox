@@ -3,8 +3,12 @@ use super::bytevm::{ByteExit, Frame, Step};
 use super::{HashMap, Lua, Rc, Result, Value, Values, at, bytes};
 
 enum Activation {
-    Lua(Frame),
+    Pairs,
+    Lua(Box<Frame>),
     Protected(Option<Value>),
+    // A protected error survives a successful, possibly yielding, __close.
+    // An error in that handler replaces this one.
+    Closing(Value),
 }
 
 type Stack = Vec<Activation>;
@@ -33,8 +37,16 @@ impl Threads {
         self.self_close == Some(self.current)
     }
 
-    pub(super) fn debug_for<'a>(&'a mut self, id: usize, current: &'a mut super::debug::DebugState) -> &'a mut super::debug::DebugState {
-        if id == self.current { current } else { self.debug.entry(id).or_default() }
+    pub(super) fn debug_for<'a>(
+        &'a mut self,
+        id: usize,
+        current: &'a mut super::debug::DebugState,
+    ) -> &'a mut super::debug::DebugState {
+        if id == self.current {
+            current
+        } else {
+            self.debug.entry(id).or_default()
+        }
     }
 
     fn switch(&mut self, id: usize, state: &mut super::debug::DebugState) -> usize {
@@ -46,7 +58,9 @@ impl Threads {
 
     pub(super) fn trace(&self, id: usize, mut visit: impl FnMut(&Value)) {
         if let Some(debug) = self.debug.get(&id) {
-            for value in debug.stack.iter().chain(debug.hook.iter()) { visit(value); }
+            for value in debug.stack.iter().chain(debug.hook.iter()) {
+                visit(value);
+            }
         }
         let stack = match self.states.get(&id) {
             Some(State::New(f)) => return visit(f),
@@ -60,8 +74,8 @@ impl Threads {
         for activation in stack {
             match activation {
                 Activation::Lua(f) => f.trace(&mut visit),
-                Activation::Protected(Some(handler)) => visit(handler),
-                Activation::Protected(None) => {}
+                Activation::Closing(handler) | Activation::Protected(Some(handler)) => visit(handler),
+                Activation::Pairs | Activation::Protected(None) => {}
             }
         }
     }
@@ -109,30 +123,47 @@ impl Lua {
             Ok(Stop::Yield(_)) => Err("attempt to yield across a non-yieldable boundary".into()),
             Err(message) => Err(message),
         };
-        stack.into_iter().rev().fold(result, |outcome, activation| {
-            match activation {
+        stack
+            .into_iter()
+            .rev()
+            .fold(result, |outcome, activation| match activation {
                 Activation::Lua(frame) => frame.close(self, outcome),
-                Activation::Protected(_) => outcome,
-            }
-        })
+                Activation::Pairs | Activation::Protected(_) | Activation::Closing(_) => outcome,
+            })
     }
 
     fn activate_stack(&mut self, stack: &mut Stack) {
         for activation in stack {
             match activation {
                 Activation::Lua(frame) => frame.activate(self),
-                Activation::Protected(Some(handler)) => self.roots.value(handler),
-                Activation::Protected(None) => {}
+                Activation::Closing(handler) | Activation::Protected(Some(handler)) => self.roots.value(handler),
+                Activation::Pairs | Activation::Protected(None) => {}
             }
         }
     }
 
     fn run_stack(&mut self, stack: &mut Stack, mut action: ByteExit) -> Result<Stop> {
+        let mut redirects = 0;
         loop {
             if stack.len() > 4096 {
                 return Err("coroutine stack overflow".into());
             }
             match action {
+                ByteExit::TailCall(Value::Native("dofile"), args) => {
+                    let target = self.dofile_chunk(args)?;
+                    action = ByteExit::TailCall(target, vec![]);
+                    continue;
+                }
+                ByteExit::TailCall(Value::Native("pairs"), args) => {
+                    let value = args.first().ok_or("pairs expects a value")?;
+                    if let Some(method) = self.metamethod(value, "__pairs") {
+                        stack.push(Activation::Pairs);
+                        action = ByteExit::TailCall(method, vec![value.clone()]);
+                    } else {
+                        action = ByteExit::Return(vec![Value::Native("next"), value.clone(), Value::Nil]);
+                    }
+                    continue;
+                }
                 ByteExit::TailCall(Value::Native("coroutine.yield"), args) => {
                     if self.threads.yield_depth == Some(self.depth + 1) {
                         self.roots.values(&args);
@@ -152,12 +183,28 @@ impl Lua {
                     } else {
                         None
                     };
-                    if let Some(f) = &handler { self.roots.value(f); }
+                    if let Some(f) = &handler {
+                        self.roots.value(f);
+                    }
                     if self.threads.yield_depth == Some(self.depth + 1) {
                         self.debug_state.push(Value::Native(name));
                     }
                     stack.push(Activation::Protected(handler));
                     action = ByteExit::TailCall(target, args.collect());
+                    continue;
+                }
+                ByteExit::TailCall(target, mut args)
+                    if !matches!(target, Value::Native(_) | Value::Function(_)) =>
+                {
+                    if redirects >= 64 {
+                        return Err("'__call' chain too long".into());
+                    }
+                    let method = self
+                        .metamethod(&target, "__call")
+                        .ok_or("attempt to call a non-function value")?;
+                    args.insert(0, target);
+                    redirects += 1;
+                    action = ByteExit::TailCall(method, args);
                     continue;
                 }
                 ByteExit::TailCall(target, args) => {
@@ -174,13 +221,15 @@ impl Lua {
                     };
                     if let Some(f) = f {
                         let mut frame = Frame::new(f, args)?;
-                        if let Value::Function(id) = target { frame.owner = Some(id); }
+                        if let Value::Function(id) = target {
+                            frame.owner = Some(id);
+                        }
                         if self.threads.yield_depth == Some(self.depth + 1) {
                             frame.activate(self);
                             self.debug_state.push(target);
                             self.hook("call")?;
                         }
-                        stack.push(Activation::Lua(frame));
+                        stack.push(Activation::Lua(Box::new(frame)));
                     } else {
                         action = ByteExit::Return(self.call(target, args)?);
                         continue;
@@ -188,9 +237,22 @@ impl Lua {
                 }
                 ByteExit::Return(mut values) => match stack.last_mut() {
                     Some(Activation::Lua(frame)) => frame.accept(values)?,
+                    Some(Activation::Pairs) => {
+                        stack.pop();
+                        values.resize(4, Value::Nil);
+                        action = ByteExit::Return(values);
+                        continue;
+                    }
+                    Some(Activation::Closing(error)) => {
+                        self.pending_error = Some(error.clone());
+                        stack.pop();
+                        return Err("resuming protected unwinding".into());
+                    }
                     Some(Activation::Protected(_)) => {
                         stack.pop();
-                        if self.threads.yield_depth == Some(self.depth + 1) { self.debug_state.pop(); }
+                        if self.threads.yield_depth == Some(self.depth + 1) {
+                            self.debug_state.pop();
+                        }
                         values.insert(0, Value::Bool(true));
                         action = ByteExit::Return(values);
                         continue;
@@ -198,6 +260,7 @@ impl Lua {
                     None => return Ok(Stop::Return(values)),
                 },
             }
+            redirects = 0;
             let Some(Activation::Lua(frame)) = stack.last_mut() else {
                 return Err("missing coroutine frame".into());
             };
@@ -208,7 +271,9 @@ impl Lua {
                         return Err("missing coroutine frame".into());
                     };
                     if self.threads.yield_depth == Some(self.depth + 1) {
-                        if matches!(exit, ByteExit::Return(_)) { self.hook("return")?; }
+                        if matches!(exit, ByteExit::Return(_)) {
+                            self.hook("return")?;
+                        }
                         self.debug_state.pop();
                     }
                     frame.close(self, Ok(exit))?
@@ -218,22 +283,40 @@ impl Lua {
     }
 
     fn run_protected_stack(&mut self, stack: &mut Stack, mut action: ByteExit) -> Result<Stop> {
-        loop {
+        'resume: loop {
             let mut message = match self.run_stack(stack, action) {
                 Ok(stop) => return Ok(stop),
                 Err(msg) => msg,
             };
             // Closing the running thread bypasses pcall recovery points.
-            if self.threads.closing_self() { return Err(message); }
+            if self.threads.closing_self() {
+                return Err(message);
+            }
             let Some(index) = stack
                 .iter()
                 .rposition(|a| matches!(a, Activation::Protected(_)))
             else {
                 return Err(message);
             };
-            for activation in stack.drain(index + 1..).rev() {
-                if let Activation::Lua(frame) = activation {
-                    if self.threads.yield_depth == Some(self.depth + 1) { self.debug_state.pop(); }
+            while stack.len() > index + 1 {
+                if let Some(Activation::Lua(frame)) = stack.last_mut()
+                    && let Some(value) = frame.next_closer()
+                {
+                    let Some(method) = self.metamethod(&value, "__close") else {
+                        message = "attempt to call a nil value (metamethod 'close')".into();
+                        self.pending_error = None;
+                        continue;
+                    };
+                    let error = self.pending_error.take().unwrap_or_else(|| bytes(&message));
+                    self.roots.value(&error);
+                    stack.push(Activation::Closing(error.clone()));
+                    action = ByteExit::TailCall(method, vec![value, error]);
+                    continue 'resume;
+                }
+                if let Some(Activation::Lua(frame)) = stack.pop() {
+                    if self.threads.yield_depth == Some(self.depth + 1) {
+                        self.debug_state.pop();
+                    }
                     message = frame
                         .close::<()>(self, Err(message))
                         .err()
@@ -241,7 +324,9 @@ impl Lua {
                 }
             }
             let error = self.pending_error.take().unwrap_or_else(|| bytes(&message));
-            if self.threads.yield_depth == Some(self.depth + 1) { self.debug_state.pop(); }
+            if self.threads.yield_depth == Some(self.depth + 1) {
+                self.debug_state.pop();
+            }
             let handled = if let Some(Activation::Protected(Some(handler))) = stack.pop() {
                 match self.call(handler, vec![error]) {
                     Ok(values) => at(&values, 0),
@@ -278,11 +363,15 @@ impl Lua {
             let result = self.hook("return");
             self.debug_state.pop();
             result
-        } else { Ok(()) };
+        } else {
+            Ok(())
+        };
         let mut outcome = start.and_then(|()| self.run_protected_stack(&mut stack, action));
         if self.threads.closing_self() {
             self.threads.yield_depth = None;
-            outcome = self.finish_close(std::mem::take(&mut stack), Ok(())).map(|()| Stop::Return(Vec::new()));
+            outcome = self
+                .finish_close(std::mem::take(&mut stack), Ok(()))
+                .map(|()| Stop::Return(Vec::new()));
         }
         self.threads.yield_depth = depth;
         self.roots.restore(mark);
@@ -311,16 +400,23 @@ impl Lua {
                 }
             }
         }
+        while !self.debug_state.stack.is_empty() {
+            self.debug_state.pop();
+        }
         outcome
     }
 
     fn close_thread(&mut self, id: usize) -> Result<Option<Value>> {
         if id == self.threads.current {
-            if id == 0 { return Err("cannot close main thread".into()); }
+            if id == 0 {
+                return Err("cannot close main thread".into());
+            }
             self.threads.self_close = Some(id);
             return Err("coroutine closed itself".into());
         }
-        if id == 0 { return Err("cannot close a normal coroutine".into()); }
+        if id == 0 {
+            return Err("cannot close a normal coroutine".into());
+        }
         if matches!(self.threads.states.get(&id), Some(State::Active)) {
             return Err(format!(
                 "cannot close a {} coroutine",
@@ -406,7 +502,9 @@ impl Lua {
         };
         match name {
             "coroutine.status" => Ok(vec![bytes(self.threads.status(id))]),
-            "coroutine.isyieldable" => Ok(vec![Value::Bool(id != 0 && (id != current || self.threads.yield_depth == Some(self.depth)))]),
+            "coroutine.isyieldable" => Ok(vec![Value::Bool(
+                id != 0 && (id != current || self.threads.yield_depth == Some(self.depth)),
+            )]),
             "coroutine.resume" => {
                 args.remove(0);
                 match self.resume_thread(id, args) {
@@ -567,4 +665,119 @@ mod tests {
         vm.run(b"assert(next(threads)==nil)")?;
         Ok(())
     }
+
+    #[test]
+    fn hook_state_is_local_to_the_resumed_thread() -> Result<()> {
+        let mut vm = Lua::new();
+        vm.run(
+            br#"
+            local events={}
+            local function hook(event,line)
+                events[#events+1]=event
+                if event=='line' then assert(line>0) end
+            end
+            local thread=coroutine.create(function()
+                coroutine.yield()
+                return 4
+            end)
+            debug.sethook(thread,hook,'clr')
+            assert(debug.gethook()==nil and debug.gethook(thread)==hook)
+            assert(coroutine.resume(thread))
+            collectgarbage()
+            local ok,value=coroutine.resume(thread)
+            assert(ok and value==4)
+            assert(table.concat(events,',')=='call,line,call,return,line,return')
+        "#,
+        )?;
+        Ok(())
+    }
+
+    #[test]
+    fn close_self_aborts_protected_calls_and_unwinds_in_nonyieldable_context() -> Result<()> {
+        let mut vm = Lua::new();
+        vm.run(
+            br#"
+            local closed=false
+            local co=coroutine.create(function()
+                local resource <close> = setmetatable({}, {__close=function()
+                    assert(not coroutine.isyieldable())
+                    closed=true
+                end})
+                string.gsub("x","x",function()
+                    assert(not coroutine.isyieldable())
+                    pcall(coroutine.close)
+                    error('unreachable')
+                end)
+            end)
+            local ok,v=coroutine.resume(co)
+            assert(ok and v==nil and closed and coroutine.status(co)=='dead')
+        "#,
+        )?;
+        Ok(())
+    }
+
+    #[test]
+    fn suspended_metamethods_resume_the_original_destination() -> Result<()> {
+        let mut vm = Lua::new();
+        vm.run(
+            br#"
+            local mt={
+                __call=function(t,n) coroutine.yield('call') return n end,
+                __newindex=function(t,k,v) coroutine.yield('write') rawset(t,k,v) end,
+                __index=function(t,k) coroutine.yield('read') return 3 end,
+                __add=function(a,b) coroutine.yield('add') return a.x+b end,
+                __lt=function(a,b) coroutine.yield('lt') return a.x<b end,
+                __concat=function(a,b) coroutine.yield('concat') return a.x..b end
+            }
+            local t=setmetatable({},mt)
+            local f=coroutine.wrap(function()
+                t.x=t(2)
+                local n=t+t.y
+                if t<n then return 'v'..t..n end
+            end)
+            for _,kind in ipairs({'call','write','read','add','lt','concat'}) do
+                assert(f()==kind)
+                collectgarbage()
+            end
+            assert(f()=='v25')
+        "#,
+        )?;
+        Ok(())
+    }
+}
+
+#[test]
+fn close_can_suspend_during_return_and_protected_error() -> Result<()> {
+    Lua::new().run(br#"
+        local function resource(label)
+            return setmetatable({}, {__close=function(_, err)
+                coroutine.yield(label, err)
+                if label == "b" and err then error(42) end
+            end})
+        end
+        local function f(fail)
+            local a <close> = resource("a")
+            local b <close> = resource("b")
+            if fail then error(10) end
+            return 1,nil,3
+        end
+        local co = coroutine.wrap(function()
+            do local x <close> = resource("scope") end
+            coroutine.yield(pcall(f,false))
+            return pcall(f,true)
+        end)
+        assert(co()=="scope")
+        assert(co()=="b")
+        collectgarbage()
+        assert(co()=="a")
+        local ok,x,y,z=co()
+        assert(ok and x==1 and y==nil and z==3)
+        local s,n=co()
+        assert(s=="b" and n==10)
+        s,n=co()
+        assert(s=="a" and n==42)
+        ok,n=co()
+        assert(not ok and n==42)
+    "#)?;
+    Ok(())
 }

@@ -459,6 +459,19 @@ fn string(name: &str, args: &[Value]) -> Result<Vec<Value>, String> {
     Ok(vec![result])
 }
 
+pub(crate) fn type_name(value: &Value) -> &'static str {
+    match value {
+        Nil => "nil",
+        Bool(_) => "boolean",
+        Int(_) | Float(_) => "number",
+        Bytes(_) => "string",
+        Table(_) => "table",
+        Userdata(_) | UpvalueId(_) => "userdata",
+        Thread(_) => "thread",
+        Function(_) | Native(_) => "function",
+    }
+}
+
 pub fn call(name: &str, args: Vec<Value>) -> Result<Vec<Value>, String> {
     if matches!(name, "utf8.codes" | "utf8.codes.strict" | "utf8.codes.lax") {
         return codes(name, args);
@@ -471,17 +484,7 @@ pub fn call(name: &str, args: Vec<Value>) -> Result<Vec<Value>, String> {
     }
     let x = args.first().ok_or("value expected")?;
     let result = if name == "type" {
-        text(match x {
-            Nil => "nil",
-            Bool(_) => "boolean",
-            Int(_) | Float(_) => "number",
-            Bytes(_) => "string",
-            Table(_) => "table",
-            Userdata(_) => "userdata",
-            Thread(_) => "thread",
-            Function(_) | Native(_) => "function",
-            UpvalueId(_) => "userdata",
-        })
+        text(type_name(x))
     } else if let Some(base) = args.get(1).filter(|v| !matches!(v, Nil)) {
         let radix = integer(base)?;
         if !(2..=36).contains(&radix) {

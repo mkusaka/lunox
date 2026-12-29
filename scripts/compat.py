@@ -13,6 +13,22 @@ import sys
 
 ROOT = Path(__file__).resolve().parent.parent
 CASES = {
+    "named-read": "local function f(x,...v) return v[1.0],v.n,v[x],v[0],v[false],... end print(f(2,6,7))",
+    "named-write": "local function f(...v) v.n=4; v[4]=7; return ... end print(f(1,2))",
+    "generic-close": "local mt={__close=function() print('done') end} for k in function() return nil end,nil,nil,setmetatable({},mt) do end",
+    "coroutine": "local t=coroutine.create(function(a) local x=coroutine.yield(a,2) return x+4 end) print(coroutine.resume(t,'hi')); print(coroutine.resume(t,8)); print(coroutine.status(t))",
+    "coroutine-protected": "local f=coroutine.wrap(function() return pcall(function() coroutine.yield(1); return 5,6 end) end) print(f()); print(f())",
+    "pairs-yield": "local t=setmetatable({}, {__pairs=function() coroutine.yield('paused'); return next,{},nil,1 end}); local f=coroutine.wrap(function() return pairs(t) end); print(f());print(select('#',f()))",
+    "weak-key": "local t=setmetatable({},{__mode='k'}) do local k={} t[k]={k} end collectgarbage() collectgarbage() print(next(t)==nil)",
+    "gc-final": "local t=setmetatable({},{__gc=function() print('final') end}); t=nil; collectgarbage(); print('after')",
+    "dump": "local function add(x) return x+2 end print(assert(load(string.dump(add,true)))(40))",
+    "dbg": "local function f(x,y,...) return x end local d=debug.getinfo(f,'u') print(d.nparams,d.isvararg)",
+    "virtual-userdata": "print(type(io.stdout),io.type(io.stdout), (pcall(rawlen,io.stdout)))",
+    "global-const": "global print; global <const> k=20 print(k+22)",
+    "dense": "local t=table.create(100,4); for i=100,1,-1 do t[i]=i end; print(#t,table.concat(t,',',98,100))",
+    "sparse": "local t={} t[1]=42; t[3]=1; t[7]=true; print(t[#t]~=nil and not t[#t+1])",
+    "eq-numeric": "print(9007199254740993==9007199254740992.0,math.maxinteger<9223372036854775808.0)",
+    "term-key": "local t={1,2,3,x=4} local n=0; for k in pairs(t) do t[k]=nil n=n+1 end print(n,next(t))",
     "reader": "local a={'ret','urn ',8,', x'} local i=0 local f=assert(load(function() i=i+1 return a[i] end,'reader','t',{x=9})) print(f())",
     "reader-error": "local f,e=load(function() error({}) end) print(f,type(e))",
     "reader-type": "local f,e=load(function() return {} end) print(f,type(e))",

@@ -63,3 +63,9 @@ The portable CLI clock measures monotonic elapsed time. Calendar operations
 use UTC and the C locale. The file loader provides read-only snapshots with opaque
 userdata handles. Use `Value::bytes(vec)` to construct a byte string. Standard output uses the VM output buffer. Debug support
 includes call/return hooks, table metatables and partial function inspection.
+
+Use `--temp-files` for a per-VM writable in-memory workspace. The
+[virtual file guide](docs/virtual-files.md) describes filename limits,
+callbacks and the distinction between CLI and embedding permissions.
+Call `Lua::close` to run outstanding finalizers and retrieve trailing output.
+Dropping the VM does not run Lua callbacks.

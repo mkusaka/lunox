@@ -1,7 +1,7 @@
 //! Lower supported syntax to stripped, register-based Lua 5.5 instructions.
 //! Each expression owns its destination register and all higher temporaries.
 use crate::chunk::{Constant, Proto, Upvalue};
-use crate::compiler::{Block, Expr, Lines, Stmt};
+use crate::compiler::{Block, Expr, FunctionLines, Stmt};
 use crate::opcode::Instruction;
 
 // The two mutually exclusive vararg storage kinds in Lua 5.5's lobject.h.
@@ -47,8 +47,9 @@ struct Label {
 }
 
 struct Generator<'a> {
+    debug_slots: Vec<usize>,
     indexed_vararg: Option<String>,
-    lines: Option<&'a Lines>,
+    lines: Option<&'a [u32]>,
     line: u32,
     previous_line: u32,
     labels: Vec<std::collections::HashMap<String, Label>>,
@@ -81,7 +82,32 @@ impl Generator<'_> {
         }
     }
 
+    fn begin_locals(&mut self) {
+        if self.lines.is_none() { return; }
+        let end = self.locals.last().map_or(0, |(_, i)| *i+1);
+        while self.debug_slots.len() < end {
+            let reg = self.debug_slots.len();
+            let name = self.locals.iter().find(|(_,r)| *r == reg)
+                .map_or("(for state)", |(n,_)| n.as_str());
+            self.debug_slots.push(self.proto.debug.locals.len());
+            self.proto.debug.locals.push(crate::chunk::Local {
+                name: Some(name.as_bytes().to_vec()),
+                start_pc: self.proto.code.len() as u32,
+                end_pc: 0,
+            });
+        }
+    }
+
+    fn end_locals(&mut self, top: usize) {
+        while self.debug_slots.len() > top {
+            if let Some(i) = self.debug_slots.pop() {
+                self.proto.debug.locals[i].end_pc = self.proto.code.len() as u32;
+            }
+        }
+    }
+
     fn finish_debug(&mut self) {
+        self.end_locals(0);
         self.flush_lines();
         self.proto.debug.upvalue_names = self.captured.iter()
             .map(|name| Some(name.as_bytes().to_vec())).collect();
@@ -135,18 +161,19 @@ impl Generator<'_> {
         self.emit_k("RETURN", base, count, self.return_adjustment(), true)
     }
 
-    fn closure(&mut self, params: &[String], variadic: Option<&str>, body: &Block, dest: usize) -> Result<()> {
+    fn closure(&mut self, params: &[String], variadic: Option<&str>, body: &Block, info: &FunctionLines, dest: usize) -> Result<()> {
         let indexed = variadic.filter(|n| crate::vararg::indexed_only(n, body));
         let mut child = Generator {
+            debug_slots: Vec::new(),
             indexed_vararg: indexed.map(str::to_owned),
-            lines: self.lines,
-            line: self.line,
-            previous_line: self.line,
+            lines: Some(&info.statements),
+            line: info.first,
+            previous_line: info.first,
             labels: Vec::new(),
             proto: Proto {
-                source: self.proto.source.clone(),
-                line_defined: self.line,
-                last_line_defined: self.line,
+                source: self.proto.source.clone().or_else(|| info.source.as_deref().cloned()),
+                line_defined: info.first,
+                last_line_defined: info.last,
                 num_params: byte(params.len())?,
                 flags: match variadic {
                     None => 0,
@@ -173,8 +200,9 @@ impl Generator<'_> {
                 child.top += 1;
             }
         }
+        child.begin_locals();
         child.scope(body)?;
-        child.line = child.proto.last_line_defined;
+        child.line = info.return_line;
         child.return_values(0, 1)?;
         byte(child.captured.len())?;
         for name in &child.captured {
@@ -227,7 +255,9 @@ impl Generator<'_> {
         for stmt in body {
             if let Some(lines) = self.lines {
                 self.flush_lines();
-                self.line = lines[&std::ptr::from_ref(stmt)];
+                let (&line, remaining) = lines.split_first().ok_or("missing statement line")?;
+                self.lines = Some(remaining);
+                self.line = line;
                 if self.proto.line_defined != 0 {
                     self.proto.last_line_defined = self.proto.last_line_defined.max(self.line);
                 }
@@ -245,6 +275,7 @@ impl Generator<'_> {
     }
 
     fn scope(&mut self, body: &Block) -> Result<()> {
+        self.begin_locals();
         let start = (self.locals.len(), self.top);
         let previous = self.inside_closing_scope;
         self.statements(body, false)?;
@@ -252,6 +283,7 @@ impl Generator<'_> {
             self.emit("CLOSE", start.1, 0, 0)?;
         }
         self.inside_closing_scope = previous;
+        self.end_locals(start.1);
         self.locals.truncate(start.0);
         self.top = start.1;
         Ok(())
@@ -436,6 +468,7 @@ impl Generator<'_> {
                     self.locals.push((name.clone(), self.top));
                     self.top += 1;
                 }
+                self.begin_locals();
                 if let Stmt::CloseLocal(_, _, index) = stmt {
                     if *index >= names.len() {
                         return Err("invalid to-be-closed local index".into());
@@ -528,6 +561,7 @@ impl Generator<'_> {
                     self.finish_loop(outer)?;
                     self.emit("CLOSE", base, 0, 0)?;
                 }
+                self.end_locals(base);
                 self.locals.truncate(locals);
                 self.top = base;
                 self.inside_closing_scope = previous;
@@ -540,14 +574,17 @@ impl Generator<'_> {
                 self.top += 3;
                 self.locals.push((name.clone(), base + 2));
                 let pc = self.reserve_jump()?;
+                let first_child = self.proto.protos.len();
                 self.scope(body)?;
-                if !self.proto.protos.is_empty() {
+                if self.proto.protos[first_child..].iter().any(|child| child.upvalues.iter()
+                    .any(|u| u.in_stack && usize::from(u.index)==base+2)) {
                     self.emit("CLOSE", base + 2, 0, 0)?;
                 }
                 let count = self.proto.code.len() - pc;
                 self.proto.code[pc] = bx("FORPREP", base, count - 1)?;
                 self.proto.code.push(bx("FORLOOP", base, count)?);
                 self.top = base;
+                self.end_locals(base);
                 self.locals.pop();
                 if self.exits.len() > outer {
                     self.finish_loop(outer)?;
@@ -577,6 +614,7 @@ impl Generator<'_> {
                 self.proto.code.push(bx("TFORLOOP", base, size + 2)?);
                 self.finish_loop(outer)?;
                 self.emit("CLOSE", base, 0, 0)?;
+                self.end_locals(base);
                 self.locals.truncate(nlocals);
                 self.top = base;
             }
@@ -584,6 +622,7 @@ impl Generator<'_> {
                 self.locals.push((name.clone(), base));
                 self.top += 1;
                 self.expr(expr, base)?;
+                self.begin_locals();
             }
         }
         Ok(())
@@ -797,7 +836,8 @@ impl Generator<'_> {
                 }
                 self.emit("CONCAT", dest, parts.len(), 0)
             }
-            Expr::Binary(op, left, right) => {
+            Expr::Binary(op, left, right, span) => {
+                if let Some((line,_))=span { self.flush_lines(); self.line= *line; }
                 self.expr(left, dest)?;
                 if matches!(*op, "and" | "or") {
                     self.emit_k("TEST", dest, 0, 0, *op == "or")?;
@@ -805,11 +845,15 @@ impl Generator<'_> {
                     self.expr(right, dest)?;
                     return self.patch(skip);
                 }
+                if let Some((_,line))=span { self.flush_lines(); self.line= *line; }
                 self.expr(right, dest + 1)?;
-                self.binary(op, dest)
+                if let Some((line,_))=span { self.flush_lines(); self.line= *line; }
+                self.binary(op, dest)?;
+                if let Some((_,line))=span { self.flush_lines(); self.line= *line; }
+                Ok(())
             }
             Expr::Call(..) | Expr::Method(..) => self.call(expr, dest, 2),
-            Expr::Function(params, vararg, body) => self.closure(params, vararg.as_deref(), body, dest),
+            Expr::Function(params, vararg, body, info) => self.closure(params, vararg.as_deref(), body, info, dest),
         }
     }
 
@@ -859,12 +903,13 @@ pub fn generate(block: &Block) -> Result<Proto> {
 /// Compile source with statement-level line records and lexical upvalue names.
 /// The caller supplies the Lua chunk name, including its '@' or '=' prefix.
 pub fn compile_chunk(source: &[u8], name: &[u8]) -> Result<Proto> {
-    let (block, lines) = crate::compiler::parse(source, true)?;
-    lower(&block, Some(&lines), Some(name.to_vec()))
+    let (block, lines) = crate::compiler::parse(source)?;
+    lower(&block, Some(&lines.statements), Some(name.to_vec()))
 }
 
-fn lower(block: &Block, lines: Option<&Lines>, source: Option<Vec<u8>>) -> Result<Proto> {
+pub(crate) fn lower(block: &Block, lines: Option<&[u32]>, source: Option<Vec<u8>>) -> Result<Proto> {
     let mut generator = Generator {
+        debug_slots: Vec::new(),
         indexed_vararg: None,
         lines,
         line: u32::from(lines.is_some()),

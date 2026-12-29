@@ -157,7 +157,7 @@ impl Date {
                 out.push(byte);
                 continue;
             }
-            let (&first, tail) = format.split_first().ok_or("unfinished date format")?;
+            let (&first, tail) = format.split_first().ok_or("invalid conversion specifier in date format")?;
             let mut code = first;
             format = tail;
             if matches!(code, b'E' | b'O') {
@@ -166,9 +166,9 @@ impl Date {
                 } else {
                     b"deHImMSuUVwWy"
                 };
-                let (&next, tail) = format.split_first().ok_or("unfinished date format")?;
+                let (&next, tail) = format.split_first().ok_or("invalid conversion specifier in date format")?;
                 if !valid.contains(&next) {
-                    return Err("invalid date format".into());
+                    return Err("invalid conversion specifier in date format".into());
                 }
                 format = tail;
                 code = next;

@@ -1,7 +1,8 @@
-//! Read-only snapshots supplied by the explicitly installed FileLoader.
+//! Snapshots from an explicit FileLoader. Writes require a separate callback.
 //! Lua handles are opaque userdata. The bytes and cursor stay private to this VM.
 use super::{Key, Lua, Rc, RefCell, Result, Value, Values, bytes, render};
 use crate::stdlib::{integer, numeric};
+use crate::writer::{FileChange, MAX_SIZE, Writer, failure};
 use std::collections::HashMap;
 
 type Handle = Rc<RefCell<Option<Cursor>>>;
@@ -11,9 +12,25 @@ pub(super) struct Readers {
     handles: HashMap<usize, Handle>,
     stdin: Option<Handle>,
     stdin_id: Option<usize>,
+    pub(super) stderr_id: Option<usize>,
+    input: Option<usize>,
+    pub(super) output: Option<usize>,
+    writer: Option<Writer>,
+    environment: HashMap<Vec<u8>, Vec<u8>>,
+    sequence: u64,
 }
 
 impl Readers {
+    pub(super) fn is_userdata(&self, id: usize) -> bool {
+        self.stdin_id == Some(id) || self.stderr_id == Some(id) || self.handles.contains_key(&id)
+    }
+
+    pub(super) fn roots(&self) -> impl Iterator<Item = usize> {
+        [self.stdin_id, self.stderr_id, self.input, self.output]
+            .into_iter()
+            .flatten()
+    }
+
     pub(super) fn remove(&mut self, id: usize) {
         self.handles.remove(&id);
         if self.stdin_id == Some(id) {
@@ -23,7 +40,9 @@ impl Readers {
 
     pub(super) fn file_type(&self, value: &Value) -> Value {
         match value {
-            Value::Userdata(id) if self.stdin_id == Some(*id) => bytes("file"),
+            Value::Userdata(id) if self.stdin_id == Some(*id) || self.stderr_id == Some(*id) => {
+                bytes("file")
+            }
             Value::Userdata(id) if self.handles.contains_key(id) => {
                 bytes(if self.handles[id].borrow().is_some() {
                     "file"
@@ -55,7 +74,7 @@ fn formats(args: &[Value]) -> Result<Vec<Format>> {
                 Some(b'L') => Ok(Format::Line(true)),
                 Some(b'a') => Ok(Format::All),
                 Some(b'n') => Ok(Format::Number),
-                _ => Err("invalid read format".into()),
+                _ => Err("invalid format".into()),
             },
             _ => Err("string or integer expected".into()),
         })
@@ -65,11 +84,44 @@ fn formats(args: &[Value]) -> Result<Vec<Format>> {
 struct Cursor {
     data: Vec<u8>,
     position: usize,
+    readable: bool,
+    writable: bool,
+    append: bool,
+    path: Option<Vec<u8>>,
+    pending: usize,
+    buffer_size: usize,
+    line_buffered: bool,
 }
 
 impl Cursor {
     fn handle(data: Vec<u8>) -> Handle {
-        Rc::new(RefCell::new(Some(Self { data, position: 0 })))
+        Rc::new(RefCell::new(Some(Self {
+            data,
+            position: 0,
+            readable: true,
+            writable: false,
+            append: false,
+            path: None,
+            pending: 0,
+            buffer_size: 0,
+            line_buffered: false,
+        })))
+    }
+
+    fn commit(&self, writer: Option<&Writer>, data: &[u8]) -> Result<()> {
+        if let Some(name) = &self.path {
+            let save = writer.ok_or("file writing disabled")?;
+            save(FileChange::Write { name, data })?;
+        }
+        Ok(())
+    }
+
+    fn flush(&mut self, writer: Option<&Writer>) -> Result<()> {
+        if self.pending > 0 {
+            self.commit(writer, &self.data)?;
+            self.pending = 0;
+        }
+        Ok(())
     }
 
     fn read(&mut self, formats: &[Format]) -> Values {
@@ -118,7 +170,9 @@ impl Cursor {
         let start = self.position;
         let sign = |b| matches!(b, b'+' | b'-');
         self.consume(sign);
-        let hex = self.consume(|b| b == b'0') && self.consume(|b| matches!(b, b'x' | b'X'));
+        let zero = self.consume(|b| b == b'0');
+        let hex = zero && self.consume(|b| matches!(b, b'x' | b'X'));
+        let mut digits = zero && !hex;
         let digit = |b: u8| {
             if hex {
                 b.is_ascii_hexdigit()
@@ -126,13 +180,34 @@ impl Cursor {
                 b.is_ascii_digit()
             }
         };
-        while self.consume(digit) {}
-        if self.consume(|b| b == b'.') {
-            while self.consume(digit) {}
+        while self.consume(digit) {
+            digits = true;
+            if self.position - start > 200 {
+                self.position = start + 200;
+                return Value::Nil;
+            }
         }
-        if self.consume(|b| b.to_ascii_lowercase() == if hex { b'p' } else { b'e' }) {
+        if self.consume(|b| b == b'.') {
+            while self.consume(digit) {
+                digits = true;
+                if self.position - start > 200 {
+                    self.position = start + 200;
+                    return Value::Nil;
+                }
+            }
+        }
+        if digits && self.consume(|b| b.to_ascii_lowercase() == if hex { b'p' } else { b'e' }) {
             self.consume(sign);
-            while self.consume(|b| b.is_ascii_digit()) {}
+            while self.consume(|b| b.is_ascii_digit()) {
+                if self.position - start > 200 {
+                    self.position = start + 200;
+                    return Value::Nil;
+                }
+            }
+        }
+        if self.position - start > 200 {
+            self.position = start + 200;
+            return Value::Nil;
         }
         numeric(&Value::bytes(self.data[start..self.position].to_vec())).unwrap_or(Value::Nil)
     }
@@ -175,8 +250,77 @@ fn filename(arg: Option<&Value>) -> Result<Vec<u8>> {
 }
 
 impl Lua {
+    fn install_os_entry(&mut self, key: &str, action: &'static str) {
+        let os = match self.get(0, bytes("os")) {
+            Value::Table(os) => os,
+            _ => {
+                let id = self.alloc();
+                self.set(0, Key::bytes(b"os".to_vec()), Value::Table(id));
+                self.set(
+                    self.modules[2],
+                    Key::bytes(b"os".to_vec()),
+                    Value::Table(id),
+                );
+                id
+            }
+        };
+        self.set(
+            os,
+            Key::bytes(key.as_bytes().to_vec()),
+            Value::Native(action),
+        );
+    }
+
+    /// Supply the entire virtual environment used by os.getenv.
+    /// There is no fallback to the host process.
+    pub fn set_virtual_environment(&mut self, vars: impl IntoIterator<Item = (Vec<u8>, Vec<u8>)>) {
+        self.readers.environment = vars.into_iter().collect();
+        self.install_os_entry("getenv", "reader.getenv");
+    }
+
+    /// Enable write-through virtual files after set_file_loader. The callback
+    /// receives complete snapshots and must validate each name and operation.
+    /// Replacing the file loader revokes write access.
+    pub fn set_file_writer<F>(&mut self, writer: F)
+    where
+        F: Fn(FileChange<'_>) -> Result<()> + 'static,
+    {
+        if self.readers.writer.is_some() {
+            for handle in self.readers.handles.values() {
+                if handle
+                    .borrow()
+                    .as_ref()
+                    .is_some_and(|cursor| cursor.writable)
+                {
+                    *handle.borrow_mut() = None;
+                }
+            }
+        }
+        self.readers.writer = Some(Box::new(writer));
+        for (key, native) in [
+            ("remove", "reader.remove"),
+            ("rename", "reader.rename"),
+            ("tmpname", "reader.tmpname"),
+        ] {
+            self.install_os_entry(key, native);
+        }
+        if let Value::Table(io) = self.get(0, bytes("io")) {
+            self.set(
+                io,
+                Key::bytes(b"tmpfile".to_vec()),
+                Value::Native("reader.tmpfile"),
+            );
+        }
+    }
+
     pub(super) fn install_readers(&mut self) {
         self.readers.stdin = None;
+        self.readers.writer = None;
+        self.readers.input = None;
+        self.readers.output = None;
+        for handle in self.readers.handles.values() {
+            *handle.borrow_mut() = None;
+        }
         if let Value::Table(io) = self.get(0, bytes("io")) {
             let stdin = self.alloc();
             self.readers.stdin_id = Some(stdin);
@@ -203,8 +347,9 @@ impl Lua {
             );
             for (key, name) in [
                 ("open", "reader.open"),
+                ("input", "reader.input"),
                 ("read", "reader.stdin"),
-                ("close", "reader.close"),
+                ("close", "reader.io_close"),
                 ("lines", "reader.io_lines"),
             ] {
                 self.set(io, Key::bytes(key.as_bytes().to_vec()), Value::Native(name));
@@ -222,16 +367,27 @@ impl Lua {
             ("read", "reader.read"),
             ("lines", "reader.lines"),
             ("seek", "reader.seek"),
+            ("write", "reader.write"),
+            ("flush", "reader.flush"),
+            ("setvbuf", "reader.setvbuf"),
             ("close", "reader.close"),
         ] {
-            self.set(methods, Key::bytes(key.as_bytes().to_vec()), Value::Native(name));
+            self.set(
+                methods,
+                Key::bytes(key.as_bytes().to_vec()),
+                Value::Native(name),
+            );
         }
         self.set(
             mt,
             Key::bytes(b"__close".to_vec()),
             Value::Native("reader.finish"),
         );
-        self.set(mt, Key::bytes(b"__metatable".to_vec()), bytes("file"));
+        self.set(
+            mt,
+            Key::bytes(b"__tostring".to_vec()),
+            Value::Native("reader.describe"),
+        );
         self.metatables.insert(id, mt);
         let handle = Cursor::handle(data);
         self.readers.handles.insert(id, handle.clone());
@@ -247,6 +403,9 @@ impl Lua {
         if handle.borrow().is_none() {
             return Err("file is already closed".into());
         }
+        if args.len() > 250 {
+            return Err("too many arguments".into());
+        }
         let formats = formats(args)?;
         let auto = close.is_some();
         let id = self.guest_function(None)?;
@@ -254,10 +413,11 @@ impl Lua {
             id,
             Box::new(move |_| {
                 let mut file = handle.borrow_mut();
-                let values = file
-                    .as_mut()
-                    .ok_or("file is already closed")?
-                    .read(&formats);
+                let cursor = file.as_mut().ok_or("file is already closed")?;
+                if !cursor.readable {
+                    return Err("file not open for reading".into());
+                }
+                let values = cursor.read(&formats);
                 if values.first() == Some(&Value::Nil) {
                     if auto {
                         *file = None;
@@ -274,78 +434,318 @@ impl Lua {
         })
     }
 
-    pub(super) fn read_io(&mut self, name: &str, args: &[Value]) -> Result<Values> {
-        let reader = self.file_loader.as_ref().ok_or("file loading disabled")?;
-        if matches!(name, "reader.read" | "reader.lines" | "reader.close")
-            && matches!(args.first(), Some(Value::Userdata(id)) if self.readers.stdin_id == Some(*id))
-        {
-            return match name {
-                "reader.read" => self.read_io("reader.stdin", &args[1..]),
-                "reader.lines" => {
-                    let mut request = args.to_vec();
-                    request[0] = Value::Nil;
-                    self.read_io("reader.io_lines", &request)
-                }
-                _ => Ok(vec![Value::Nil, bytes("cannot close standard file")]),
-            };
+    fn open_file(&mut self, path: Vec<u8>, mode: &[u8]) -> Result<Values> {
+        let mode = mode.strip_suffix(b"b").unwrap_or(mode);
+        if !matches!(mode, b"r" | b"w" | b"a" | b"r+" | b"w+" | b"a+") {
+            return Err("invalid mode".into());
         }
-        if name == "reader.stdin"
-            || (name == "reader.io_lines" && matches!(args.first(), None | Some(Value::Nil)))
-        {
-            if self.readers.stdin.is_none() {
-                self.readers.stdin = Some(Cursor::handle(reader(None)?));
-            }
-            let input = self.readers.stdin.clone().ok_or("missing input")?;
-            if name == "reader.io_lines" {
-                return self.read_lines(input, args.get(1..).unwrap_or_default(), None);
-            }
-            return Ok(input
-                .borrow_mut()
-                .as_mut()
-                .ok_or("closed input")?
-                .read(&formats(args)?));
-        }
-        if matches!(name, "reader.open" | "reader.io_lines") {
-            let path = filename(args.first())?;
-            let open = name == "reader.open";
-            if open && !matches!(args.get(1), None | Some(Value::Nil)) {
-                let mode = filename(args.get(1))?;
-                if !matches!(mode.as_slice(), b"r" | b"rb") {
-                    return Err("only read-only modes r and rb are available".into());
-                }
-            }
-            let data = match reader(Some(&path)) {
+        let writable = mode != b"r";
+        let read = self.file_loader.as_ref().ok_or("file loading disabled")?;
+        let mut create = false;
+        let data = if mode[0] == b'w' {
+            Vec::new()
+        } else {
+            match read(Some(&path)) {
                 Ok(data) => data,
-                Err(err) if open => return Ok(vec![Value::Nil, bytes(&err)]),
-                Err(err) => return Err(err),
-            };
-            let (file, handle) = self.add_reader(data)?;
-            if open {
-                return Ok(vec![file]);
+                Err(_) if mode[0] == b'a' => {
+                    create = true;
+                    Vec::new()
+                }
+                Err(message) => return Ok(failure(&message, 2)),
             }
-            return self.read_lines(handle, &args[1..], Some(file));
+        };
+        if writable {
+            let writer = self
+                .readers
+                .writer
+                .as_ref()
+                .ok_or("file writing disabled")?;
+            let request = if create {
+                FileChange::Create(&path)
+            } else {
+                FileChange::Write {
+                    name: &path,
+                    data: &data,
+                }
+            };
+            if let Err(e) = writer(request) {
+                return Ok(failure(&e, 13));
+            }
+        }
+        let (file, handle) = self.add_reader(data)?;
+        let mut state = handle.borrow_mut();
+        let cursor = state.as_mut().ok_or("closed file")?;
+        cursor.readable = mode[0] == b'r' || mode.ends_with(b"+");
+        cursor.writable = writable;
+        cursor.append = mode[0] == b'a';
+        if mode == b"a" {
+            cursor.position = cursor.data.len();
+        }
+        cursor.path = Some(path);
+        Ok(vec![file])
+    }
+
+    pub(super) fn default_stream(&mut self, output: bool, arg: Option<&Value>) -> Result<Value> {
+        let default = if output {
+            self.stdout_id
+        } else {
+            self.readers.stdin_id.ok_or("input disabled")?
+        };
+        let id = match arg {
+            Some(Value::Userdata(id))
+                if *id == default
+                    || self.readers.file_type(&Value::Userdata(*id)) == bytes("file") =>
+            {
+                *id
+            }
+            None | Some(Value::Nil) => {
+                return Ok(Value::Userdata(
+                    if output {
+                        self.readers.output
+                    } else {
+                        self.readers.input
+                    }
+                    .unwrap_or(default),
+                ));
+            }
+            _ => {
+                let path = filename(arg)?;
+                let opened = self.open_file(path, if output { b"w" } else { b"r" })?;
+                let Some(Value::Userdata(id)) = opened.first() else {
+                    return Err(opened
+                        .get(1)
+                        .map(|v| String::from_utf8_lossy(&render(v)).into_owned())
+                        .unwrap_or_default());
+                };
+                *id
+            }
+        };
+        if output {
+            self.readers.output = (id != default).then_some(id);
+        } else {
+            self.readers.input = (id != default).then_some(id);
+        }
+        Ok(Value::Userdata(id))
+    }
+
+    fn mutate_file(&mut self, name: &str, args: &[Value]) -> Result<Values> {
+        let writer = self
+            .readers
+            .writer
+            .as_ref()
+            .ok_or("file writing disabled")?;
+        if name == "reader.tmpname" {
+            self.readers.sequence = self
+                .readers
+                .sequence
+                .checked_add(1)
+                .ok_or("no temporary names available")?;
+            let path = format!("lunox-{:016x}.tmp", self.readers.sequence).into_bytes();
+            writer(FileChange::Create(&path))?;
+            return Ok(vec![Value::bytes(path)]);
+        }
+        if name == "reader.tmpfile" {
+            let (file, handle) = self.add_reader(Vec::new())?;
+            handle.borrow_mut().as_mut().ok_or("closed file")?.writable = true;
+            return Ok(vec![file]);
+        }
+        let path = filename(args.first())?;
+        let status = if name == "reader.rename" {
+            writer(FileChange::Rename {
+                from: &path,
+                to: &filename(args.get(1))?,
+            })
+        } else {
+            writer(FileChange::Remove(&path))
+        };
+        Ok(match status {
+            Ok(()) => vec![Value::Bool(true)],
+            Err(e) => failure(&e, 2),
+        })
+    }
+
+    pub(super) fn read_io(&mut self, name: &str, args: &[Value]) -> Result<Values> {
+        match name {
+            "reader.getenv" => {
+                let key = filename(args.first())?;
+                return Ok(vec![
+                    self.readers
+                        .environment
+                        .get(&key)
+                        .cloned()
+                        .map(Value::bytes)
+                        .unwrap_or(Value::Nil),
+                ]);
+            }
+            "reader.remove" | "reader.rename" | "reader.tmpname" | "reader.tmpfile" => {
+                return self.mutate_file(name, args);
+            }
+            "reader.open" => {
+                let mode = match args.get(1) {
+                    None | Some(Value::Nil) => b"r".to_vec(),
+                    m => filename(m)?,
+                };
+                return self.open_file(filename(args.first())?, &mode);
+            }
+            "reader.input" => return Ok(vec![self.default_stream(false, args.first())?]),
+            "reader.io_close" => {
+                let file = match args.first() {
+                    None | Some(Value::Nil) => self.default_stream(true, None)?,
+                    Some(v) => v.clone(),
+                };
+                if file == Value::Userdata(self.stdout_id)
+                    || matches!(file,Value::Userdata(id) if self.readers.stderr_id==Some(id))
+                {
+                    return Ok(failure("cannot close standard file", 9));
+                }
+                return self.read_io("reader.close", &[file]);
+            }
+            "reader.stdin" | "reader.io_lines" => {
+                let is_lines = name == "reader.io_lines";
+                let (file, auto) = if is_lines && !matches!(args.first(), None | Some(Value::Nil)) {
+                    let opened = self.open_file(filename(args.first())?, b"r")?;
+                    let Some(Value::Userdata(id)) = opened.first() else {
+                        return Err(opened
+                            .get(1)
+                            .map(|v| String::from_utf8_lossy(&render(v)).into_owned())
+                            .unwrap_or_default());
+                    };
+                    (Value::Userdata(*id), true)
+                } else {
+                    (self.default_stream(false, None)?, false)
+                };
+                if self.readers.file_type(&file) == bytes("closed file") {
+                    return Err("default input file is closed".into());
+                }
+                let mut call = vec![file];
+                call.extend_from_slice(if is_lines {
+                    args.get(1..).unwrap_or_default()
+                } else {
+                    args
+                });
+                return self.read_io(
+                    if auto {
+                        "reader.auto_lines"
+                    } else if is_lines {
+                        "reader.lines"
+                    } else {
+                        "reader.read"
+                    },
+                    &call,
+                );
+            }
+            _ => {}
         }
         let Some(Value::Userdata(id)) = args.first() else {
-            return Err("file expected".into());
+            return Err("file expected, got no value".into());
         };
-        let handle = self.readers.handles.get(id).ok_or("file expected")?.clone();
+        let handle = if self.readers.stdin_id == Some(*id) {
+            if name == "reader.close" {
+                return Ok(failure("cannot close standard file", 9));
+            }
+            if self.readers.stdin.is_none() {
+                let reader = self.file_loader.as_ref().ok_or("file loading disabled")?;
+                self.readers.stdin = Some(Cursor::handle(reader(None)?));
+            }
+            self.readers.stdin.clone().ok_or("closed input")?
+        } else {
+            self.readers.handles.get(id).ok_or("file expected")?.clone()
+        };
         let args = &args[1..];
-        if name == "reader.lines" {
-            return self.read_lines(handle, args, None);
+        if matches!(name, "reader.lines" | "reader.auto_lines") {
+            return self.read_lines(
+                handle,
+                args,
+                (name == "reader.auto_lines").then_some(Value::Userdata(*id)),
+            );
         }
         let mut file = handle.borrow_mut();
+        let writer = self.readers.writer.as_ref();
         if name == "reader.finish" {
-            *file = None;
+            if let Some(mut cursor) = file.take() {
+                cursor.flush(writer)?;
+            }
             return Ok(Vec::new());
         }
+        if name == "reader.describe" {
+            return Ok(vec![if file.is_some() {
+                bytes(&format!("file ({id:#x})"))
+            } else {
+                bytes("file (closed)")
+            }]);
+        }
         let cursor = file.as_mut().ok_or("attempt to use a closed file")?;
+        if matches!(
+            name,
+            "reader.close" | "reader.flush" | "reader.setvbuf" | "reader.seek"
+        ) && let Err(err) = cursor.flush(writer)
+        {
+            return Ok(failure(&err, 13));
+        }
         match name {
             "reader.close" => {
                 *file = None;
                 Ok(vec![Value::Bool(true)])
             }
+            "reader.read" if !cursor.readable => Ok(failure("file not open for reading", 9)),
             "reader.read" => Ok(cursor.read(&formats(args)?)),
-            "reader.seek" => cursor.seek(args),
+            "reader.seek" => {
+                if !cursor.writable
+                    && self.readers.writer.is_some()
+                    && let Some(path) = &cursor.path
+                    && let Some(read) = self.file_loader.as_ref()
+                    && let Ok(latest) = read(Some(path))
+                {
+                    cursor.data = latest;
+                }
+                cursor.seek(args)
+            }
+            "reader.write" if !cursor.writable => Ok(failure("file not open for writing", 9)),
+            "reader.write" => {
+                let start = if cursor.append {
+                    cursor.data.len()
+                } else {
+                    cursor.position
+                };
+                let mut parts = Vec::new();
+                for arg in args {
+                    let data = filename(Some(arg))?;
+                    if start.saturating_add(parts.len()).saturating_add(data.len()) > MAX_SIZE {
+                        return Ok(failure("virtual file too large", 27));
+                    }
+                    parts.extend(data);
+                }
+                if !parts.is_empty() {
+                    let end = start + parts.len();
+                    let mut updated = cursor.data.clone();
+                    updated.resize(updated.len().max(end), 0);
+                    updated[start..end].copy_from_slice(&parts);
+                    let pending = cursor.pending.saturating_add(parts.len());
+                    let flush = pending >= cursor.buffer_size
+                        || (cursor.line_buffered && parts.contains(&b'\n'));
+                    if flush && let Err(err) = cursor.commit(writer, &updated) {
+                        return Ok(failure(&err, 13));
+                    }
+                    cursor.pending = if flush { 0 } else { pending };
+                    cursor.data = updated;
+                    cursor.position = end;
+                }
+                Ok(vec![Value::Userdata(*id)])
+            }
+            "reader.flush" => Ok(vec![Value::Bool(true)]),
+            "reader.setvbuf" => {
+                let mode = filename(args.first())?;
+                if !matches!(mode.as_slice(), b"no" | b"full" | b"line") {
+                    return Err("invalid buffer mode".into());
+                }
+                let size = match args.get(1) {
+                    None | Some(Value::Nil) => 8192,
+                    Some(n) => usize::try_from(integer(n)?).map_err(|_| "invalid buffer size")?,
+                };
+                cursor.buffer_size = if mode == b"no" { 0 } else { size };
+                cursor.line_buffered = mode == b"line";
+                Ok(vec![Value::Bool(true)])
+            }
             _ => Err("unsupported read operation".into()),
         }
     }

@@ -21,6 +21,11 @@ impl Lua {
 
 impl Closure {
     pub(super) fn compile_frame(&self) -> Result<ByteFn> {
+        if self.lines.first == 0 {
+            let proto = crate::codegen::lower(&self.body, Some(&self.lines.statements), self.lines.source.as_deref().cloned())?;
+            let env = self.locals.get("_ENV").ok_or("missing environment")?.clone();
+            return Ok(ByteFn { proto, upvalues: vec![env] });
+        }
         // Recreate the lexical names in a synthetic parent so that codegen
         // distinguishes captured locals from globals. The parent is discarded.
         // _ENV is already the generator's first upvalue.
@@ -39,6 +44,7 @@ impl Closure {
             self.params.clone(),
             self.variadic.clone(),
             self.body.clone(),
+            self.lines.clone(),
         )]));
         let proto = crate::codegen::generate(&parent)?
             .protos

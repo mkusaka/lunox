@@ -7,7 +7,8 @@ use std::process::ExitCode;
 const VERSION: &str = concat!("Lunox ", env!("CARGO_PKG_VERSION"), " (Lua 5.5)");
 const USAGE: &str = "Usage: lunox [options] [script [args...]]
   -e code   execute a chunk before the script
-  --allow-files  enable loadfile and dofile for trusted scripts
+  --allow-files  permit unrestricted file reads for trusted scripts
+  --temp-files   use a temporary in-memory filesystem for script I/O
   -i        enter interactive mode after executing the script
   -v        print the version
   --        stop option processing
@@ -78,6 +79,7 @@ fn run() -> Result<(), String> {
     let mut version = false;
     let mut literal = false;
     let mut files = false;
+    let mut temp_files = false;
     while let Some(option) = args.get(index) {
         match option.as_slice() {
             b"--" => {
@@ -87,6 +89,7 @@ fn run() -> Result<(), String> {
             }
             b"-" => break,
             b"--allow-files" => files = true,
+            b"--temp-files" => temp_files = true,
             b"-i" => interactive = true,
             b"-v" => version = true,
             b"-h" | b"--help" => {
@@ -112,6 +115,10 @@ fn run() -> Result<(), String> {
     }
     let mut lua = Lua::new();
     lua.enable_os();
+    if files && temp_files {
+        return Err("--allow-files and --temp-files cannot be combined".into());
+    }
+    if temp_files { lua.enable_temp_files(); }
     if files { lua.enable_cli_files(); }
     lua.set_args(&args, if index < args.len() { index } else { 0 });
     let status = (|| -> Result<(), String> {

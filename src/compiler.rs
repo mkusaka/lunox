@@ -22,7 +22,7 @@ pub enum Stmt {
     If(Vec<(Expr, Block)>, Block),
     While(Expr, Block),
     Repeat(Block, Expr),
-    For(String, Expr, Expr, Expr, Block),
+    For(String, Expr, Expr, Box<Expr>, Block),
     ForIn(Vec<String>, Vec<Expr>, Block),
 }
 
@@ -39,11 +39,13 @@ pub enum Expr {
     Table(Vec<(Option<Expr>, Expr)>),
     Index(Box<Expr>, Box<Expr>),
     Unary(&'static str, Box<Expr>),
-    Binary(&'static str, Box<Expr>, Box<Expr>),
+    /// The optional pair identifies the operator and final operand on
+    /// expressions spanning multiple source lines.
+    Binary(&'static str, Box<Expr>, Box<Expr>, Option<(u32,u32)>),
     Concat(Vec<Expr>),
     /// None represents fixed arity, Some("") anonymous varargs, otherwise
     /// the name of the read-only binding to the mutable vararg table.
-    Function(Vec<String>, Option<String>, Block),
+    Function(Vec<String>, Option<String>, Block, FunctionLines),
     /// Last operand is the line of the argument list, as in Lua's funcargs.
     Call(Box<Expr>, Vec<Expr>, u32),
     Method(Box<Expr>, String, Vec<Expr>, u32),
@@ -53,7 +55,7 @@ type Parsed<T> = Result<T, String>;
 
 /// Parse a text chunk, including its top-level vararg scope.
 pub fn compile(source: &[u8]) -> Result<Block, String> {
-    parse(source, false).map(|(block, _)| block)
+    parse(source).map(|(block, _)| block)
 }
 
 /// File loaders preserve the interpreter line for source diagnostics, but
@@ -70,18 +72,29 @@ pub fn script_body(input: &[u8]) -> &[u8] {
     &input[line + usize::from(binary)..]
 }
 
-// Keys identify statements in finalized Vec buffers, never dereferenced.
-// Only used by compile_chunk while the original AST is immutable and alive.
-pub(crate) type Lines = HashMap<*const Stmt, u32>;
+/// Statement lines in lexical preorder, excluding nested function bodies.
+/// Shared across AST clones so suspended closures keep source positions.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct FunctionLines {
+    pub source: Option<Rc<Vec<u8>>>,
+    pub first: u32,
+    pub last: u32,
+    pub return_line: u32,
+    pub statements: Rc<Vec<u32>>,
+}
 
-pub(crate) fn parse(source: &[u8], debug: bool) -> Parsed<(Block, Lines)> {
+pub(crate) fn parse(source: &[u8]) -> Parsed<(Block, FunctionLines)> {
+    parse_named(source, None)
+}
+
+pub(crate) fn parse_named(source: &[u8], name: Option<Rc<Vec<u8>>>) -> Parsed<(Block, FunctionLines)> {
     let mut token_lines = Vec::new();
     let tokens = lex_with_lines(source, |line| token_lines.push(line as u32))?;
     let mut parser = Parser {
+        source: name.clone(),
         tokens: tokens.into(),
         token_lines,
-        debug,
-        lines: Lines::new(),
+        lines: Vec::new(),
         position: 0,
         nesting: 0,
         loops: 0,
@@ -96,7 +109,8 @@ pub(crate) fn parse(source: &[u8], debug: bool) -> Parsed<(Block, Lines)> {
         return Err(parser.error("unexpected block terminator"));
     }
     parser.check_jumps()?;
-    Ok((block, parser.lines))
+    let return_line = parser.token_lines.get(parser.position.saturating_sub(1)).copied().unwrap_or(1);
+    Ok((block, FunctionLines { source: name, return_line, statements: Rc::new(parser.lines), ..Default::default() }))
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -114,9 +128,9 @@ enum Binding {
 }
 
 struct Parser {
+    source: Option<Rc<Vec<u8>>>,
     token_lines: Vec<u32>,
-    debug: bool,
-    lines: Lines,
+    lines: Vec<u32>,
     tokens: std::collections::VecDeque<Token>,
     position: usize,
     nesting: usize,
@@ -236,14 +250,13 @@ impl Parser {
         let mut labels = HashMap::new();
         self.enter()?;
         let mut body = Vec::new();
-        let mut lines = Vec::new();
         while !self.at_end() {
             if self.eat(";") {
                 continue;
             }
-            if self.debug {
-                lines.push(self.token_lines[self.position]);
-            }
+            let line_index = self.lines.len();
+            let first_token = self.position;
+            self.lines.push(self.token_lines[self.position]);
             if self.eat("::") {
                 let name = self.name()?;
                 self.expect("::")?;
@@ -270,7 +283,22 @@ impl Parser {
                 self.eat(";");
                 break;
             }
-            body.push(self.statement()?);
+            let stmt = self.statement()?;
+            match &stmt {
+                Stmt::Assign(_,values) if matches!(values.first(),Some(Expr::Binary(..,Some(_)))) => {
+                    if let Expr::Binary(..,Some((operator,_))) = values[0] {
+                        self.lines[line_index] = operator;
+                    }
+                }
+                Stmt::Repeat(..) | Stmt::LocalFunction(..) => {
+                    self.lines[line_index] = self.token_lines[self.position - 1];
+                }
+                Stmt::While(..) | Stmt::If(..) => {
+                    self.lines[line_index] = self.token_lines[first_token + 1];
+                }
+                _ => {}
+            }
+            body.push(stmt);
         }
         // Resolve in the innermost block first. A jump leaving this block
         // cannot use its locals to enter a new scope in the outer block.
@@ -296,9 +324,6 @@ impl Parser {
         }
         for name in labels.keys() {
             self.labels.remove(name);
-        }
-        for (stmt, line) in body.iter().zip(lines) {
-            self.lines.insert(std::ptr::from_ref(stmt), line);
         }
         self.nesting -= 1;
         Ok(body)
@@ -381,12 +406,12 @@ impl Parser {
         Ok(Expr::Var(name))
     }
 
-    fn global(&mut self) -> Parsed<Stmt> {
+    fn global(&mut self, line: u32) -> Parsed<Stmt> {
         if self.eat("function") {
             let name = self.name()?;
             self.bindings.push(Binding::Global(name.clone(), false));
             self.check_environment(&name)?;
-            return Ok(Stmt::Global(vec![name], vec![self.function(false)?]));
+            return Ok(Stmt::Global(vec![name], vec![self.function(false, line)?]));
         }
         let default = self.global_attribute(Attribute::Mutable)?;
         if self.eat("*") {
@@ -430,6 +455,7 @@ impl Parser {
     }
 
     fn statement(&mut self) -> Parsed<Stmt> {
+        let line = self.token_lines[self.position];
         if self.eat("break") {
             if self.loops == 0 {
                 return Err(self.error("break outside loop"));
@@ -487,7 +513,7 @@ impl Parser {
                 };
                 self.expect("do")?;
                 let body = self.for_body(std::slice::from_ref(&first))?;
-                return Ok(Stmt::For(first, from, to, step, body));
+                return Ok(Stmt::For(first, from, to, Box::new(step), body));
             }
             let names = self.names(first)?;
             self.expect("in")?;
@@ -502,13 +528,13 @@ impl Parser {
             && matches!(self.tokens.get(1), Some(Token::Name(_) | Token::Sym("<" | "*" | "function")))
         {
             self.take();
-            return self.global();
+            return self.global(line);
         }
         if self.eat("local") {
             if self.eat("function") {
                 let name = self.name()?;
                 self.bindings.push(Binding::Local(name.clone(), false));
-                return Ok(Stmt::LocalFunction(name, self.function(false)?));
+                return Ok(Stmt::LocalFunction(name, self.function(false, line)?));
             }
             let default = self.attribute(Attribute::Mutable)?;
             let mut close = None;
@@ -549,7 +575,7 @@ impl Parser {
             if method {
                 target = self.field(target)?;
             }
-            return Ok(Stmt::Assign(vec![target], vec![self.function(method)?]));
+            return Ok(Stmt::Assign(vec![target], vec![self.function(method, line)?]));
         }
         let mut next = self.prefix(true)?;
         if matches!(next, Expr::Call(..) | Expr::Method(..)) {
@@ -578,7 +604,7 @@ impl Parser {
         Ok(names)
     }
 
-    fn function(&mut self, method: bool) -> Parsed<Expr> {
+    fn function(&mut self, method: bool, first: u32) -> Parsed<Expr> {
         self.expect("(")?;
         let mut params = Vec::new();
         let mut vararg = None;
@@ -614,14 +640,17 @@ impl Parser {
         self.vararg = vararg.is_some();
         let labels = std::mem::take(&mut self.labels);
         let pending = std::mem::take(&mut self.pending);
+        let outer = std::mem::take(&mut self.lines);
         let body = self.block()?;
+        let statements = Rc::new(std::mem::replace(&mut self.lines, outer));
         self.check_jumps()?;
         self.labels = labels;
         self.pending = pending;
         self.bindings.truncate(saved);
         (self.loops, self.vararg) = old;
         self.expect("end")?;
-        Ok(Expr::Function(params, vararg, body))
+        let last = self.token_lines[self.position - 1];
+        Ok(Expr::Function(params, vararg, body, FunctionLines { first, last, return_line: last, statements, source: self.source.clone() }))
     }
 
     fn exprs(&mut self) -> Parsed<Vec<Expr>> {
@@ -635,6 +664,7 @@ impl Parser {
     fn expr(&mut self, limit: u8) -> Parsed<Expr> {
         let saved = self.nesting;
         self.enter()?;
+        let start = self.token_lines.get(self.position).copied().unwrap_or_default();
         let mut lhs = match self.peek() {
             Token::Name(_) | Token::Sym("(") => self.prefix(false)?,
             _ => match self.take() {
@@ -645,7 +675,7 @@ impl Parser {
                 Token::Sym("true") => Expr::Bool(true),
                 Token::Sym("false") => Expr::Bool(false),
                 Token::Sym("...") if self.vararg => Expr::Vararg,
-                Token::Sym("function") => self.function(false)?,
+                Token::Sym("function") => self.function(false, self.token_lines[self.position - 1])?,
                 Token::Sym("{") => self.table()?,
                 Token::Sym(op @ ("not" | "#" | "-" | "~")) => {
                     Expr::Unary(op, Box::new(self.expr(12)?))
@@ -661,6 +691,7 @@ impl Parser {
                 break;
             }
             self.enter()?;
+            let operator=self.token_lines[self.position];
             self.take();
             if op == ".." {
                 // A concat chain is one Lua CONCAT instruction. Parse each
@@ -679,10 +710,13 @@ impl Parser {
                     }
                     lhs = Expr::Concat(parts);
                 } else {
-                    lhs = Expr::Binary(op, Box::new(lhs), Box::new(next));
+                    let end = self.token_lines[self.position-1];
+                    lhs = Expr::Binary(op, Box::new(lhs), Box::new(next), (start!=end).then_some((operator,end)));
                 }
             } else {
-                lhs = Expr::Binary(op, Box::new(lhs), Box::new(self.expr(right)?));
+                let next=self.expr(right)?;
+                let end = self.token_lines[self.position-1];
+                lhs = Expr::Binary(op, Box::new(lhs), Box::new(next), (start!=end).then_some((operator,end)));
             }
         }
         self.nesting = saved;
@@ -806,7 +840,7 @@ mod tests {
                     assert!(matches!(values.as_slice(), [Expr::Concat(parts)] if parts.len() == 3));
                     continue;
                 }
-                let [Expr::Binary(op, left, right)] = values.as_slice() else {
+                let [Expr::Binary(op, left, right, _)] = values.as_slice() else {
                     return Err(source);
                 };
                 if i < j || (i == j && matches!(first, ".." | "^")) {
@@ -824,8 +858,8 @@ mod tests {
     #[test]
     fn unary_binds_less_tightly_than_power() {
         let result = compile(b"return -2^3^4");
-        let power = Expr::Binary("^", Box::new(Expr::Int(3)), Box::new(Expr::Int(4)));
-        let product = Expr::Binary("^", Box::new(Expr::Int(2)), Box::new(power));
+        let power = Expr::Binary("^", Box::new(Expr::Int(3)), Box::new(Expr::Int(4)), None);
+        let product = Expr::Binary("^", Box::new(Expr::Int(2)), Box::new(power), None);
         let value = Expr::Unary("-", Box::new(product));
         assert_eq!(result, Ok(vec![Stmt::Return(vec![value])]));
     }

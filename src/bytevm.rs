@@ -2,6 +2,7 @@
 use super::{Key, Lua, Rc, RefCell, Result, Slot, Value, Values, at, binary, table_id, truth};
 use crate::chunk::{Constant, Proto, load};
 use crate::opcode::Instruction;
+use super::meta::Operation;
 
 pub(super) enum ByteExit {
     Return(Values),
@@ -26,10 +27,12 @@ impl CloseStack {
         Ok(())
     }
 
-    fn take_from(&mut self, reg: usize) -> Values {
-        let index = self.registers.partition_point(|&i| i < reg);
-        self.registers.truncate(index);
-        self.values.split_off(index)
+    fn pop_from(&mut self, reg: usize) -> Option<Value> {
+        if *self.registers.last()? < reg {
+            return None;
+        }
+        self.registers.pop();
+        self.values.pop()
     }
 }
 
@@ -55,6 +58,13 @@ fn slot(v: Value) -> Slot {
     Rc::new(RefCell::new(v))
 }
 
+enum Destination {
+    Results(usize,usize),
+    Register(usize),
+    Test(bool),
+    Discard,
+}
+
 pub(super) enum Step {
     Call(Value, Values),
     End(ByteExit),
@@ -65,9 +75,13 @@ pub(super) enum Step {
 pub(super) struct Frame {
     function: Rc<ByteFn>,
     pub(super) owner: Option<usize>,
-    varargs: Rc<[Value]>,
-    waiting: Option<(usize, usize)>,
+    varargs: super::locals::Extra,
+    waiting: Option<Destination>,
+    concat: Option<(usize,usize)>,
     closers: CloseStack,
+    // A yielding __close may suspend either CLOSE or RETURN. The latter
+    // must retain the original result list across all handler calls.
+    closing: Option<(usize, Option<Values>)>,
     mark: Option<super::gc::Mark>,
     regs: Vec<Slot>,
     pc: usize,
@@ -88,9 +102,11 @@ impl Frame {
         Ok(Self {
             function,
             owner: None,
-            varargs: args.collect(),
+            varargs: Rc::new(RefCell::new(args.collect())),
             waiting: None,
+            concat: None,
             closers: CloseStack::default(),
+            closing: None,
             mark: None,
             regs,
             pc: 0,
@@ -106,8 +122,11 @@ impl Frame {
         for cell in self.regs.iter().chain(&self.function.upvalues) {
             vm.roots.slot(cell);
         }
-        vm.roots.values(&self.varargs);
+        vm.roots.values(&self.varargs.borrow());
         vm.roots.values(&self.closers.values);
+        if let Some((_, Some(values))) = &self.closing {
+            vm.roots.values(values);
+        }
     }
 
     fn refresh(&mut self, vm: &mut Lua) {
@@ -122,14 +141,42 @@ impl Frame {
         for cell in self.regs.iter().chain(&self.function.upvalues) {
             visit(&cell.borrow());
         }
-        for value in self.varargs.iter().chain(&self.closers.values) {
+        if let Some((_, Some(values))) = &self.closing {
+            values.iter().for_each(&mut *visit);
+        }
+        for value in self.varargs.borrow().iter().chain(&self.closers.values) {
             visit(value);
         }
     }
 
     pub(super) fn accept(&mut self, results: Values) -> Result<()> {
-        let (start, count) = self.waiting.take().ok_or("no suspended call")?;
-        self.store_results(start, count, &results)
+        match self.waiting.take().ok_or("no suspended call")? {
+            Destination::Results(start,count) => self.store_results(start,count,&results),
+            dest => self.complete(dest, at(&results,0)),
+        }
+    }
+
+    fn complete(&mut self, dest:Destination, value:Value) -> Result<()> {
+        match dest {
+            Destination::Register(reg) => self.write(reg,value),
+            Destination::Test(expected) if truth(&value) != expected => self.jump(1),
+            Destination::Test(_) | Destination::Discard => Ok(()),
+            Destination::Results(start,count) => self.store_results(start,count,&[value]),
+        }
+    }
+
+    fn evaluate(&mut self, op:Operation, dest:Destination) -> Result<Option<Step>> {
+        match op {
+            Operation::Ready(v) => { self.complete(dest,v)?; Ok(None) }
+            Operation::Call(f,args) => {
+                self.waiting=Some(dest);
+                Ok(Some(Step::Call(f,args)))
+            }
+        }
+    }
+
+    pub(super) fn next_closer(&mut self) -> Option<Value> {
+        self.closers.pop_from(0)
     }
 
     pub(super) fn close<T>(self, vm: &mut Lua, outcome: Result<T>) -> Result<T> {
@@ -281,6 +328,24 @@ impl Lua {
         loop {
             self.tick()?;
             self.gc_checkpoint();
+            if let Some((level, results)) = r.closing.take() {
+                if let Some(value) = r.closers.pop_from(level) {
+                    let handler = self.metamethod(&value, "__close")
+                        .ok_or("attempt to call a nil value (metamethod 'close')")?;
+                    r.closing = Some((level, results));
+                    r.waiting = Some(Destination::Discard);
+                    return Ok(Step::Call(handler, vec![value]));
+                }
+                if let Some(values) = results {
+                    return Ok(Step::End(ByteExit::Return(values)));
+                }
+            }
+            if let Some((start,end))=r.concat.take() {
+                if end>start+2 { r.concat=Some((start,end-1)); }
+                let operation=self.prepare_binary("..",r.read(end-2)?,r.read(end-1)?)?;
+                if let Some(step)=r.evaluate(operation,Destination::Register(end-2))? { return Ok(step); }
+                continue;
+            }
             self.line_hook(&f, r.pc)?;
             let ins = r.fetch()?;
             let name = ins.name()?;
@@ -314,7 +379,8 @@ impl Lua {
                         _ => r.constant(c)?,
                     };
                     if name == "SELF" { r.write(a + 1, base.clone())?; }
-                    r.write(a, self.lookup(base, key)?)?;
+                    let operation=self.lookup_op(base,key)?;
+                    if let Some(step)=r.evaluate(operation,Destination::Register(a))? { return Ok(step); }
                 }
                 "SETTABUP" | "SETTABLE" | "SETI" | "SETFIELD" => {
                     let base = if name == "SETTABUP" { up(a)?.borrow().clone() } else { r.read(a)? };
@@ -324,7 +390,8 @@ impl Lua {
                         _ => r.constant(b)?,
                     };
                     let val = if ins.k() { r.constant(c)? } else { r.read(c)? };
-                    self.assign_value(base, Key::new(key).ok_or("invalid table key")?, val)?;
+                    let operation=self.assign_op(base, Key::new(key).ok_or("invalid table key")?, val)?;
+                    if let Some(step)=r.evaluate(operation,Destination::Discard)? { return Ok(step); }
                 }
                 "NEWTABLE" => {
                     r.extra()?;
@@ -340,15 +407,12 @@ impl Lua {
                 }
                 "UNM" | "BNOT" | "NOT" | "LEN" => {
                     let op = match name { "UNM" => "-", "BNOT" => "~", "NOT" => "not", _ => "#" };
-                    r.write(a, self.unary_op(op, r.read(b)?)?)?;
+                    let operation=self.prepare_unary(op,r.read(b)?)?;
+                    if let Some(step)=r.evaluate(operation,Destination::Register(a))? { return Ok(step); }
                 }
                 "CONCAT" => {
-                    let mut items = r.range(a, a+b)?;
-                    let mut acc = items.pop().ok_or("empty concat")?;
-                    while let Some(item) = items.pop() {
-                        acc = self.binary_op("..", item, acc)?;
-                    }
-                    r.write(a, acc)?;
+                    if b<2 { return Err("missing concat operands".into()); }
+                    r.concat=Some((a,a+b));
                 }
                 "JMP" => r.jump(ins.sj())?,
                 "TEST" | "TESTSET" => {
@@ -370,13 +434,20 @@ impl Lua {
                         _ if c != 0 => Value::Float(ins.sb() as f64),
                         _ => Value::Int(ins.sb()),
                     };
-                    if truth(&self.binary_op(op, r.read(a)?, rhs)?) != ins.k() { r.jump(1)?; }
+                    let operation=self.prepare_binary(op,r.read(a)?,rhs)?;
+                    if let Some(step)=r.evaluate(operation,Destination::Test(ins.k()))? { return Ok(step); }
                 }
                 "CALL" | "TAILCALL" => {
+                    if let Some(l)=self.debug_state.locals.last_mut() {
+                        l.registers(p,r.pc-1,&r.regs,&varargs);
+                    }
                     self.debug_state.byte_line(f.clone(), r.pc - 1);
                     let end = r.end(a+1, b)?;
                     let callee = r.read(a)?;
                     let argv = r.range(a + 1, end)?;
+                    // CALL sets the stack top. Dead temporaries above it must
+                    // not retain weak keys through a collection in the callee.
+                    for dead in &r.regs[end..] { dead.replace(Value::Nil); }
                     if name == "TAILCALL" {
                         if !r.closers.values.is_empty() {
                             return Err("tail call with a pending close".into());
@@ -385,35 +456,38 @@ impl Lua {
                         // its successor. Captured registers retain their slots.
                         return Ok(Step::End(ByteExit::TailCall(callee, argv)));
                     }
-                    r.waiting = Some((a, c));
+                    r.waiting = Some(Destination::Results(a,c));
                     return Ok(Step::Call(callee, argv));
                 }
                 "RETURN" => {
                     let end = r.end(a, b)?;
                     let values = r.range(a, end)?;
-                    if !r.closers.values.is_empty() { self.roots.values(&values); }
-                    return Ok(Step::End(ByteExit::Return(values)));
+                    if r.closers.values.is_empty() {
+                        return Ok(Step::End(ByteExit::Return(values)));
+                    }
+                    self.roots.values(&values);
+                    r.closing = Some((0, Some(values)));
                 }
                 "RETURN0" => return Ok(Step::End(ByteExit::Return(Vec::new()))),
                 "RETURN1" => return Ok(Step::End(ByteExit::Return(vec![r.read(a)?]))),
                 "VARARGPREP" => {
                     const PF_VATAB: u8 = 2;
                     if p.flags & PF_VATAB != 0 {
-                        let packed = self.table_lib("table.pack", varargs.to_vec())?;
+                        let packed = self.table_lib("table.pack", varargs.borrow().to_vec())?;
                         r.write(fixed, at(&packed, 0))?;
                     }
                 }
                 "GETVARG" => {
                     let val = match Key::new(r.read(c)?) {
                         Some(Key::Int(n)) if n >= 1 => usize::try_from(n-1).ok()
-                            .and_then(|index| varargs.get(index)).cloned().unwrap_or(Value::Nil),
-                        Some(Key::Bytes(s)) if s.as_slice() == b"n" => Value::Int(varargs.len() as i64),
+                            .and_then(|index| varargs.borrow().get(index).cloned()).unwrap_or(Value::Nil),
+                        Some(Key::Bytes(s)) if s.as_slice() == b"n" => Value::Int(varargs.borrow().len() as i64),
                         _ => Value::Nil,
                     };
                     r.write(a, val)?;
                 }
                 "VARARG" if !ins.k() => {
-                    r.store_results(a, c, &varargs)?;
+                    r.store_results(a, c, &varargs.borrow())?;
                     if c == 0 { r.refresh(self); }
                 }
                 "VARARG" => {
@@ -440,7 +514,7 @@ impl Lua {
                         let v = cell.borrow().clone();
                         *cell = slot(v);
                     }
-                    self.unwind(r.closers.take_from(a), Ok(()))?;
+                    r.closing = Some((a, None));
                     r.refresh(self);
                 }
                 "ERRNNIL" if r.read(a)? != Value::Nil => return Err("global already defined".into()),
@@ -480,8 +554,11 @@ impl Lua {
                     r.jump(ins.bx() as i64)?;
                 }
                 "TFORCALL" => {
+                    if let Some(l)=self.debug_state.locals.last_mut() {
+                        l.registers(p,r.pc-1,&r.regs,&varargs);
+                    }
                     self.debug_state.byte_line(f.clone(), r.pc - 1);
-                    r.waiting = Some((a+3, c+1));
+                    r.waiting = Some(Destination::Results(a+3,c+1));
                     return Ok(Step::Call(r.read(a)?, vec![r.read(a+1)?, r.read(a+3)?]));
                 }
                 "TFORLOOP" if r.read(a + 3)? != Value::Nil => r.jump(-(ins.bx() as i64))?,
@@ -509,13 +586,13 @@ impl Lua {
                             "MMBINK" => r.constant(helper.b())?,
                             _ => r.read(helper.b())?,
                         };
-                        if helper.k() { self.binary_op(event, y, x)? } else { self.binary_op(event, x, y)? }
+                        if helper.k() { self.prepare_binary(event, y, x)? } else { self.prepare_binary(event, x, y)? }
                     } else if name == "SHLI" {
-                        self.binary_op(op, rhs, lhs)?
+                        self.prepare_binary(op, rhs, lhs)?
                     } else {
-                        self.binary_op(op, lhs, rhs)?
+                        self.prepare_binary(op, lhs, rhs)?
                     };
-                    r.write(a, value)?;
+                    if let Some(step)=r.evaluate(value,Destination::Register(a))? { return Ok(step); }
                 }
             }
         }

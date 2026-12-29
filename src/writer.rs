@@ -1,0 +1,204 @@
+//! Optional virtual filesystem mutations. No process-wide state is changed.
+use crate::{Lua, Value};
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::rc::Rc;
+
+/// A mutation requested by a Lua script. Names and contents are untrusted
+/// bytes. A host callback must validate all names and deny unwanted changes.
+#[derive(Debug, Clone, Copy)]
+pub enum FileChange<'a> {
+    /// Create an empty file only if the name does not exist.
+    Create(&'a [u8]),
+    /// Replace the entire contents, creating if necessary.
+    Write {
+        name: &'a [u8],
+        data: &'a [u8],
+    },
+    Remove(&'a [u8]),
+    Rename {
+        from: &'a [u8],
+        to: &'a [u8],
+    },
+}
+
+pub(crate) type Writer = Box<dyn Fn(FileChange<'_>) -> Result<(), String>>;
+pub(crate) const MAX_SIZE: usize = 64 * 1024 * 1024;
+
+#[derive(Default)]
+struct TempFiles {
+    data: HashMap<Vec<u8>, Vec<u8>>,
+    size: usize,
+}
+
+impl TempFiles {
+    fn check(name: &[u8]) -> Result<(), String> {
+        if name.is_empty()
+            || name.len() > 255
+            || matches!(name, b"." | b"..")
+            || name.iter().any(|b| matches!(b, b'/' | b'\\' | b':' | 0))
+        {
+            return Err("expected a single virtual filename".into());
+        }
+        Ok(())
+    }
+
+    fn change(&mut self, change: FileChange<'_>) -> Result<(), String> {
+        match change {
+            FileChange::Create(name) => {
+                if self.data.contains_key(name) {
+                    return Err("file already exists".into());
+                }
+                self.change(FileChange::Write { name, data: &[] })?;
+            }
+            FileChange::Write { name, data } => {
+                Self::check(name)?;
+                let old = self.data.get(name);
+                let kept = self.size - old.map_or(0, Vec::len);
+                if data.len() > MAX_SIZE - kept || (old.is_none() && self.data.len() >= 4096) {
+                    return Err("virtual workspace full".into());
+                }
+                self.data.insert(name.to_vec(), data.to_vec());
+                self.size = kept + data.len();
+            }
+            FileChange::Remove(name) => {
+                self.size -= self.data.remove(name).ok_or("no such file")?.len();
+            }
+            FileChange::Rename { from, to } => {
+                Self::check(to)?;
+                let data = self.data.remove(from).ok_or("no such file")?;
+                if let Some(old) = self.data.insert(to.to_vec(), data) {
+                    self.size -= old.len();
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+impl Lua {
+    /// Create a new in-memory workspace, discarding previous file callbacks.
+    /// Flat filenames only, at most 4096 files and 64 MiB of stored bytes.
+    /// The virtual standard input is empty and no commands are available.
+    pub fn enable_temp_files(&mut self) {
+        let data = Rc::new(RefCell::new(TempFiles::default()));
+        let files = data.clone();
+        self.set_file_loader(move |name| match name {
+            None => Ok(Vec::new()),
+            Some(name) => files
+                .borrow()
+                .data
+                .get(name)
+                .cloned()
+                .ok_or_else(|| "no such file".into()),
+        });
+        self.set_file_writer(move |change| data.borrow_mut().change(change));
+        self.set_virtual_environment([(b"PATH".to_vec(), Vec::new())]);
+    }
+}
+
+pub(crate) fn failure(message: &str, code: i64) -> Vec<Value> {
+    vec![
+        Value::Nil,
+        Value::bytes(message.as_bytes().to_vec()),
+        Value::Int(code),
+    ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn temp_files_are_local_to_one_vm() -> Result<(), String> {
+        let mut vm = Lua::new();
+        vm.enable_os();
+        vm.enable_temp_files();
+        vm.run(
+            br#"
+            assert(os.getenv("PATH")=="" and os.getenv("HOME")==nil)
+            assert(not io.open("../outside", "w"))
+            assert(not io.open("/outside", "w"))
+            assert(not io.open("bad\0name", "w"))
+            local f = assert(io.open("notes", "w+b"))
+            assert(f:write("123", 45):seek("set", 1)==1)
+            f:write("a\0")
+            f:seek("set")
+            assert(f:read("a")=="1a\00045")
+            assert(f:close() and io.type(f)=="closed file")
+            local g = assert(io.open("notes", "a"))
+            g:seek("set",0)
+            assert(g:write("!") and g:close())
+            assert(os.rename("notes", "moved"))
+            assert(not io.open("notes"))
+            assert(io.open("moved"):read("a")=="1a\00045!")
+            assert(os.remove("moved") and not os.remove("moved"))
+            io.output("out")
+            io.write("return ",21*2)
+            assert(io.close())
+            assert(dofile("out")==42)
+            io.input("out")
+            collectgarbage()
+            assert(io.read("a")=="return 42")
+        "#,
+        )?;
+        let mut other = Lua::new();
+        other.enable_temp_files();
+        other.run(b"assert(not io.open('out'))")?;
+        Ok(())
+    }
+
+    #[test]
+    fn callback_denial_keeps_cursor_and_data() -> Result<(), String> {
+        let mut vm = Lua::new();
+        vm.set_file_loader(|_| Ok(b"abc".to_vec()));
+        vm.set_file_writer(|change| match change {
+            FileChange::Write {
+                name: b"safe",
+                data: b"abc",
+            } => Ok(()),
+            _ => Err("denied".into()),
+        });
+        vm.run(
+            br#"
+            assert(not io.open("other", "w"))
+            local f = assert(io.open("safe","r+"))
+            local ok, reason=f:write("no")
+            assert(not ok and reason=="denied" and f:seek()==0 and f:read("a")=="abc")
+            assert(not os.remove("safe") and not os.rename("safe","other"))
+        "#,
+        )?;
+        vm.set_file_loader(|_| Ok(Vec::new()));
+        vm.run(b"assert(not pcall(io.open,'safe','w'))")?;
+        Ok(())
+    }
+
+    #[test]
+    fn buffered_updates_become_visible_on_flush_and_close() -> Result<(), String> {
+        let mut vm = Lua::new();
+        vm.enable_temp_files();
+        vm.run(
+            br#"
+            local writer = assert(io.open("data", "w"))
+            local reader = assert(io.open("data", "r"))
+            writer:setvbuf("full", 128)
+            writer:write("left")
+            assert(reader:read("a") == "")
+            writer:flush()
+            reader:seek("set")
+            assert(reader:read("a") == "left")
+            writer:setvbuf("line")
+            writer:write("right")
+            reader:seek("set")
+            assert(reader:read("a") == "left")
+            writer:write("\n")
+            reader:seek("set")
+            assert(reader:read("a") == "leftright\n")
+            writer:write("last"):close()
+            reader:seek("end", -4)
+            assert(reader:read("a") == "last")
+        "#,
+        )?;
+        Ok(())
+    }
+}

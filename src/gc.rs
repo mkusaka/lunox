@@ -69,9 +69,10 @@ impl Roots {
 
     pub(super) fn env(&mut self, env: &Env) {
         self.slots.extend(env.locals.values().cloned());
+        self.slots.extend(env.bindings.iter().map(|(_,s)| s.clone()));
         match &env.varargs {
             Varargs::Named(id) => self.objects.push(Object::Table(*id)),
-            Varargs::Hidden(args) => self.values(args),
+            Varargs::Hidden(args) => self.values(&args.borrow()),
             Varargs::None => {}
         }
     }
@@ -191,7 +192,11 @@ impl Lua {
         let mark = self.roots.mark();
         for id in pending.into_iter().rev() {
             self.finalizers.registered.remove(&id);
-            let object = Value::Table(id);
+            let object = if id == self.stdout_id || self.readers.is_userdata(id) {
+                Value::Userdata(id)
+            } else {
+                Value::Table(id)
+            };
             if let Some(handler) = self.metamethod(&object, "__gc") {
                 // A failed finalizer does not abort the next one or replace
                 // an exception already in flight.
@@ -220,7 +225,7 @@ impl Lua {
             _ => return Err("collectgarbage expects a string".into()),
         };
         match action {
-            // Lower bound on VM-owned storage excluding allocator overhead,
+            // Approximate VM storage, including shared strings per reference, excluding
             // callbacks and shared code.
             b"count" => {
                 let mut bytes = (self.tables.len() - self.free_tables.len()) * std::mem::size_of::<super::Table>()
@@ -313,6 +318,7 @@ impl Lua {
         queue.extend(self.primitive_metatables.iter().flatten().copied().map(Object::Table));
         queue.push(Object::Thread(0));
         queue.push(Object::Table(self.stdout_id));
+        queue.extend(self.readers.roots().map(Object::Table));
         queue.extend(self.debug_state.hook.as_ref().and_then(Object::from_value));
         queue.extend(self.modules.map(Object::Table));
         let minor = !full && self.collector.mode == Mode::Generational && !self.collector.major;

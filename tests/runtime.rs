@@ -577,3 +577,21 @@ fn failed_integer_conversion_reports_the_field() -> Result<(), String> {
     "#)?;
     Ok(())
 }
+
+#[test]
+fn yield_through_file_and_pairs_continuations() -> Result<(), String> {
+    let mut vm = Lua::new();
+    vm.set_file_loader(|_| Ok(b"local a,b=coroutine.yield(1);return a+b".to_vec()));
+    vm.run(br#"
+        local file = coroutine.wrap(dofile)
+        assert(file('example.lua')==1 and file(20,22)==42)
+        local t=setmetatable({}, {__pairs=function()
+            coroutine.yield('paused')
+            return next,{a=1},nil,'extra'
+        end})
+        local f=coroutine.wrap(function() return pairs(t) end)
+        assert(f()=='paused')
+        assert(select('#',f())==4)
+    "#)?;
+    Ok(())
+}

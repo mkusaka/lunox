@@ -1,5 +1,5 @@
 //! Tree execution, lexical environments and Lua's adjustment of result lists.
-use crate::compiler::{Block, Expr, Stmt, compile};
+use crate::compiler::{Block, Expr, Stmt};
 use crate::ops::{binary, render, truth, unary};
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -94,12 +94,13 @@ type Callback = Box<dyn Fn(&[Value]) -> Result<Values>>;
 enum Varargs {
     #[default]
     None,
-    Hidden(Rc<[Value]>),
+    Hidden(locals::Extra),
     Named(usize),
 }
 
 #[derive(Clone, Default)]
 struct Env {
+    bindings: locals::Bindings,
     // Compare slot identity with the declaring closure to distinguish
     // captures from same-named locals introduced in the current frame.
     captured: Option<Rc<Closure>>,
@@ -109,11 +110,14 @@ struct Env {
 
 impl Env {
     fn bind(&mut self, name: &str, value: Value) {
-        self.locals.insert(name.to_owned(), Rc::new(RefCell::new(value)));
+        let slot = Rc::new(RefCell::new(value));
+        Rc::make_mut(&mut self.bindings).push((Rc::from(name),slot.clone()));
+        self.locals.insert(name.to_owned(), slot);
     }
 }
 
 struct Closure {
+    lines: crate::compiler::FunctionLines,
     indexed_only: bool,
     params: Vec<String>,
     variadic: Option<String>,
@@ -261,7 +265,7 @@ impl Lua {
         self.tables[0].insert(Key::bytes(b"_VERSION".to_vec()), bytes("Lua 5.5"));
         for &name in [
             "math.random", "math.randomseed",
-            "debug.getmetatable", "debug.setmetatable", "debug.getinfo", "debug.traceback",
+            "debug.getlocal", "debug.setlocal", "debug.getmetatable", "debug.setmetatable", "debug.getinfo", "debug.traceback",
             "debug.gethook", "debug.sethook", "debug.getupvalue", "debug.setupvalue", "debug.upvalueid",
             "string.gmatch", "string.dump",
             "coroutine.create", "coroutine.wrap", "coroutine.running", "coroutine.isyieldable",
@@ -341,11 +345,16 @@ impl Lua {
 
     /// Run a chunk with the supplied byte strings as its varargs.
     pub fn run_script(&mut self, source: &[u8], args: &[Vec<u8>]) -> Result<Values> {
-        let mut env = Env { varargs: Varargs::Hidden(args.iter().cloned().map(Value::bytes).collect()), ..Env::default() };
-        env.bind("_ENV", Value::Table(0));
-        let block = compile(source)?;
+        let mut env = Env { varargs: Varargs::Hidden(Rc::new(RefCell::new(args.iter().cloned().map(Value::bytes).collect()))), ..Env::default() };
+        env.locals.insert("_ENV".into(),Rc::new(RefCell::new(Value::Table(0))));
+        let (body, lines) = crate::compiler::parse(source)?;
+        let chunk = Rc::new(Closure {
+            lines, body, params: Vec::new(), indexed_only: false,
+            variadic: Some(String::new()), locals: HashMap::new(),
+        });
+        env.captured = Some(chunk.clone());
         self.debug_state.push(Value::Nil);
-        let result = self.execute(&mut env, &block);
+        let result = self.execute(&mut env, &chunk.body);
         self.debug_state.pop();
         self.collect_after_chunk(result.as_deref().unwrap_or_default());
         result
@@ -547,7 +556,7 @@ impl Lua {
             self.tick()?;
             return match &env.varargs {
                 Varargs::None => Err("unexpected '...'".into()),
-                Varargs::Hidden(values) => Ok(at(values, 0)),
+                Varargs::Hidden(values) => Ok(at(&values.borrow(), 0)),
                 Varargs::Named(id) => {
                     let value = at(&self.expand_varargs(*id, Some(1))?, 0);
                     self.roots.value(&value);
@@ -599,7 +608,7 @@ impl Lua {
             },
             Expr::Vararg => return match &env.varargs {
                 Varargs::None => Err("unexpected '...'".into()),
-                Varargs::Hidden(values) => Ok(values.to_vec()),
+                Varargs::Hidden(values) => Ok(values.borrow().to_vec()),
                 Varargs::Named(id) => self.expand_varargs(*id, None),
             },
             Expr::Paren(e) => self.one(env, e)?,
@@ -620,14 +629,17 @@ impl Lua {
                 }
                 result
             }
-            Expr::Binary(op, a, b) => {
+            Expr::Binary(op, a, b, lines) => {
+                if let Some((op,_))=lines { self.expression_hook(*op)?; }
                 let left = self.one(env, a)?;
                 match *op {
                     "and" if !truth(&left) => left,
                     "or" if truth(&left) => left,
                     "and" | "or" => self.one(env, b)?,
                     _ => {
+                        if let Some((_,end))=lines { self.expression_hook(*end)?; }
                         let right = self.one(env, b)?;
+                        if let Some((op,_))=lines { self.expression_hook(*op)?; }
                         let field = if matches!(*op, "&" | "|" | "~" | "<<" | ">>") {
                             let operand = if matches!(left, Value::Float(x) if crate::stdlib::exact_int(x).is_none()) {
                                 a
@@ -644,7 +656,7 @@ impl Lua {
                         } else {
                             None
                         };
-                        self.binary_op(op, left, right).map_err(|err| {
+                        let result=self.binary_op(op, left, right).map_err(|err| {
                             if err == "number has no integer representation"
                                 && let Some(name) = field
                             {
@@ -652,7 +664,12 @@ impl Lua {
                                     String::from_utf8_lossy(name));
                             }
                             err
-                        })?
+                        })?;
+                        if let Some((_,end))=lines {
+                            self.roots.value(&result);
+                            self.expression_hook(*end)?;
+                        }
+                        result
                     }
                 }
             }
@@ -679,9 +696,11 @@ impl Lua {
                 && let Some(f) = &env.captured
                 && f.indexed_only && f.variadic.as_ref() == Some(name)
                 && let Varargs::Hidden(values) = &env.varargs => {
-                match Key::new(self.one(env, key)?) {
+                let key = Key::new(self.one(env, key)?);
+                let values = values.borrow();
+                match key {
                     Some(Key::Int(i)) if i > 0 => usize::try_from(i-1).ok()
-                        .map_or(Value::Nil, |n| at(values, n)),
+                        .map_or(Value::Nil, |n| at(&values, n)),
                     Some(Key::Bytes(b)) if b.as_slice() == b"n" => Value::Int(values.len() as i64),
                     _ => Value::Nil,
                 }
@@ -691,8 +710,9 @@ impl Lua {
                 let k = self.one(env, key)?;
                 self.lookup(v, k)?
             }
-            Expr::Function(params, variadic, body) => {
+            Expr::Function(params, variadic, body, lines) => {
                 let closure = Some(Rc::new(Closure {
+                    lines: lines.clone(),
                     indexed_only: variadic.as_deref().is_some_and(|n| crate::vararg::indexed_only(n, body)),
                     params: params.clone(),
                     variadic: variadic.clone(),
@@ -705,14 +725,22 @@ impl Lua {
                 let (f, args) = self.prepare_call(env, expr)?;
                 let name = match expr {
                     Expr::Call(target, _, _) => match target.as_ref() {
-                        Expr::Var(name) => Some(name.as_str()),
+                        Expr::Var(name) => {
+                            let kind = if !env.locals.contains_key(name) {
+                                "global"
+                            } else if env.captured.as_ref().and_then(|f| f.locals.get(name))
+                                .is_some_and(|slot| Rc::ptr_eq(slot, &env.locals[name])) {
+                                "upvalue"
+                            } else { "local" };
+                            Some((name.as_str(),kind))
+                        }
                         Expr::Index(_, key) => match key.as_ref() {
-                            Expr::Bytes(key) => str::from_utf8(key).ok(),
+                            Expr::Bytes(key) => str::from_utf8(key).ok().map(|s| (s, "field")),
                             _ => None,
                         },
                         _ => None,
                     },
-                    Expr::Method(_, name, _, _) => Some(name.as_str()),
+                    Expr::Method(_, name, _, _) => Some((name.as_str(),"method")),
                     _ => None,
                 };
                 return self.call_named(f, args, name);
@@ -727,6 +755,7 @@ impl Lua {
         match expr {
             Expr::Call(f, args, line) => {
                 let call = (self.one(env, f)?, self.list(env, args)?);
+                if let Some(l) = self.debug_state.locals.last_mut() { l.source(env); }
                 self.debug_state.source_line(*line);
                 Ok(call)
             }
@@ -736,6 +765,7 @@ impl Lua {
                 self.roots.value(&f);
                 let mut argv = vec![recv];
                 argv.extend(self.list(env, args)?);
+                if let Some(l) = self.debug_state.locals.last_mut() { l.source(env); }
                 self.debug_state.source_line(*line);
                 Ok((f, argv))
             }
@@ -747,7 +777,7 @@ impl Lua {
         self.call_named(f, args, None)
     }
 
-    fn call_named(&mut self, f: Value, args: Values, name: Option<&str>) -> Result<Values> {
+    fn call_named(&mut self, f: Value, args: Values, name: Option<(&str, &'static str)>) -> Result<Values> {
         let mark = self.roots.mark();
         self.roots.value(&f);
         self.roots.values(&args);
@@ -772,7 +802,7 @@ impl Lua {
                         return Err("'__call' chain too long".into());
                     }
                     let target = self.metamethod(&f, "__call")
-                        .ok_or("attempt to call a non-function value")?;
+                        .ok_or_else(|| format!("attempt to call a {} value", crate::stdlib::type_name(&f)))?;
                     redirects += 1;
                     args.insert(0, f);
                     f = target;
@@ -808,6 +838,7 @@ impl Lua {
             }
             let closure = self.functions[id].clone().ok_or("invalid closure")?;
             let mut env = Env {
+                bindings: Default::default(),
                 captured: Some(closure.clone()),
                 locals: closure.locals.clone(),
                 varargs: Varargs::None,
@@ -818,7 +849,7 @@ impl Lua {
             }
             if let Some(name) = &closure.variadic {
                 if name.is_empty() || closure.indexed_only {
-                    env.varargs = Varargs::Hidden(actuals.collect());
+                    env.varargs = Varargs::Hidden(Rc::new(RefCell::new(actuals.collect())));
                 } else {
                     let packed = self.table_lib("table.pack", actuals.collect())?;
                     let id = table_id(at(&packed, 0))?;
@@ -827,7 +858,10 @@ impl Lua {
                 }
             }
             match self.block(&mut env, &closure.body)? {
-                Flow::Continue => return Ok(Vec::new()),
+                Flow::Continue => {
+                    self.implicit_return_hook(closure.lines.return_line)?;
+                    return Ok(Vec::new());
+                }
                 Flow::Break => return Err("break outside loop".into()),
                 Flow::Goto(label) => return Err(format!("no visible label '{label}'")),
                 Flow::Return(values) => return Ok(values),
@@ -845,7 +879,10 @@ impl Lua {
 
     fn execute(&mut self, env: &mut Env, block: &Block) -> Result<Values> {
         match self.block(env, block)? {
-            Flow::Continue => Ok(vec![]),
+            Flow::Continue => {
+                if let Some(chunk) = &env.captured { self.implicit_return_hook(chunk.lines.return_line)?; }
+                Ok(vec![])
+            }
             Flow::Return(values) => Ok(values),
             Flow::TailCall(target, args) => self.call(target, args),
             Flow::Break => Err("break outside loop".into()),
@@ -884,13 +921,24 @@ impl Lua {
             // A close method may itself run pcall. Keep the original error
             // out of the VM's pending slot until this invocation finishes.
             let pending = self.pending_error.take();
-            let error = match &outcome {
-                Ok(_) => Value::Nil,
-                Err(msg) => pending.clone().unwrap_or_else(|| bytes(msg)),
-            };
             let result = match self.metamethod(&value, "__close") {
-                Some(method) => self.call(method, vec![value, error]),
-                None => Err("missing __close metamethod".into()),
+                Some(method) => {
+                    let mut args = vec![value];
+                    if let Err(msg) = &outcome {
+                        args.push(pending.clone().unwrap_or_else(|| bytes(msg)));
+                    }
+                    let suspended = if outcome.is_err() {
+                        self.debug_state.suspend_failed()
+                    } else {
+                        None
+                    };
+                    let result = self.call_named(method, args, Some(("close", "metamethod")));
+                    if let Some(frames) = suspended {
+                        self.debug_state.restore_failed(frames);
+                    }
+                    result
+                }
+                None => Err("attempt to call a nil value (metamethod 'close')".into()),
             };
             match result {
                 Ok(_) => self.pending_error = pending,
@@ -907,21 +955,24 @@ impl Lua {
         self.close_scope(closers, result)
     }
 
-    fn for_in(&mut self, env: &Env, names: &[String], iter: &[Value], body: &Block) -> Result<Flow> {
+    fn for_in(&mut self, env: &Env, stmt:&Stmt, names: &[String], iter: &[Value], body: &Block) -> Result<Flow> {
         let mut control = at(iter, 2);
         let mark = self.roots.mark();
         loop {
             self.roots.restore(mark);
             self.tick()?;
-            let vals = self.call(at(iter, 0), vec![at(iter, 1), control])?;
+            let vals = self.call_named(at(iter, 0), vec![at(iter, 1), control], Some(("for iterator","for iterator")))?;
             control = at(&vals, 0);
             if control == Value::Nil { return Ok(Flow::Continue); }
             let mut scope = env.clone();
+            for i in [0,1,3] {
+                Rc::make_mut(&mut scope.bindings).push((Rc::from("(for state)"), Rc::new(RefCell::new(at(iter,i)))));
+            }
             for (i, name) in names.iter().enumerate() {
                 scope.bind(name, at(&vals, i));
             }
             match self.block(&mut scope, body)? {
-                Flow::Continue => {}
+                Flow::Continue => self.statement_hook(env,stmt,true)?,
                 Flow::Break => return Ok(Flow::Continue),
                 flow => return Ok(flow),
             }
@@ -965,6 +1016,9 @@ impl Lua {
                 if let Some(slot) = previous { self.roots.slot(slot); }
             }
             self.gc_checkpoint();
+            if !matches!(stmt, Stmt::Label(_) | Stmt::Do(_) | Stmt::Repeat(..)) {
+                self.statement_hook(env,stmt,false)?;
+            }
             match self.statement(env, stmt, closers)? {
                 Flow::Continue => pc += 1,
                 Flow::Goto(label) => {
@@ -976,6 +1030,7 @@ impl Lua {
                         if let Some(&(_, depth, _, _)) = bindings.get(index) {
                             self.unwind(closers.split_off(depth), Ok(()))?;
                             for (_, _, name, old) in bindings.drain(index..).rev() {
+                                Rc::make_mut(&mut env.bindings).pop();
                                 if let Some(slot) = old {
                                     env.locals.insert(name.clone(), slot);
                                 } else {
@@ -1053,7 +1108,7 @@ impl Lua {
                 while truth(&self.one(env, condition)?) {
                     self.roots.restore(mark);
                     match self.block(&mut env.clone(), body)? {
-                        Flow::Continue => {}
+                        Flow::Continue => self.statement_hook(env,stmt,true)?,
                         Flow::Break => break,
                         flow => return Ok(flow),
                     }
@@ -1068,6 +1123,9 @@ impl Lua {
                     .and_then(|flow| {
                         self.roots.env(&scope);
                         self.roots.values(&pending);
+                        if matches!(flow, Flow::Continue) {
+                            self.statement_hook(env,stmt,false)?;
+                        }
                         if matches!(flow, Flow::Continue) && truth(&self.one(&scope, condition)?) {
                             Ok(Flow::Break)
                         } else {
@@ -1086,8 +1144,16 @@ impl Lua {
                 let (mut x, limit, step) = crate::ops::numeric_for(
                     self.one(env, init)?, self.one(env, limit)?, self.one(env, step)?,
                 )?;
+                // The limit and step are separate register loads.
+                self.count_hook()?;
+                self.count_hook()?;
                 let direction = if truth(&binary(">", step.clone(), Value::Int(0))?) { "<=" } else { ">=" };
-                while truth(&binary(direction, x.clone(), limit.clone())?) {
+                let mut first_iteration=true;
+                loop {
+                    let active=truth(&binary(direction, x.clone(), limit.clone())?);
+                    if !first_iteration { self.statement_hook(env,stmt,active)?; }
+                    if !active {break;}
+                    first_iteration=false;
                     self.tick()?;
                     let mut scope = env.clone();
                     scope.bind(name, x.clone());
@@ -1109,7 +1175,7 @@ impl Lua {
                 let iter = self.list(env, exprs)?;
                 let mut pending = Vec::new();
                 self.register_close(&mut pending, "(for state)", at(&iter, 3))?;
-                let result = self.for_in(env, names, &iter, body);
+                let result = self.for_in(env, stmt, names, &iter, body);
                 let flow = self.close_scope(pending, result)?;
                 if !matches!(flow, Flow::Continue) { return Ok(flow); }
             }
@@ -1156,13 +1222,14 @@ impl Lua {
         let mode: &[u8] = match args.get(2) {
             None | Some(Value::Nil) => b"bt",
             Some(Value::Bytes(m)) if !m.contains(&b'B') => m,
-            _ => return Err("invalid load mode".into()),
+            _ => return Err("invalid mode".into()),
         };
         let env = args.get(3).cloned().unwrap_or(Value::Table(0));
         let binary_chunk = data.first() == Some(&0x1b);
         let requested = if binary_chunk { b'b' } else { b't' };
         if !mode.contains(&requested) {
-            return Ok(vec![Value::Nil, bytes("chunk type not allowed by load mode")]);
+            let kind = if binary_chunk { "binary" } else { "text" };
+            return Ok(vec![Value::Nil, bytes(&format!("attempt to load a {kind} chunk (mode is '{}')", String::from_utf8_lossy(mode)))]);
         }
         let id = if binary_chunk {
             let proto = match crate::chunk::load(data).and_then(|p| { crate::validate::validate(&p)?; Ok(p) }) {
@@ -1173,7 +1240,14 @@ impl Lua {
             self.byte_functions.insert(id, Rc::new(bytevm::ByteFn::loaded(proto, env)));
             id
         } else {
-            let body = match compile(data) {
+            let label = match args.get(1) {
+                Some(Value::Bytes(s)) => s.clone(),
+                _ => match args.first() {
+                    Some(Value::Bytes(s)) => s.clone(),
+                    _ => Rc::new(b"=(load)".to_vec()),
+                },
+            };
+            let (body, lines) = match crate::compiler::parse_named(data, Some(label)) {
                 Ok(body) => body,
                 Err(msg) => {
                     let message = match args.get(1) {
@@ -1186,6 +1260,7 @@ impl Lua {
             let mut scope = Env::default();
             scope.bind("_ENV", env);
             self.guest_function(Some(Rc::new(Closure {
+                lines,
                 indexed_only: false,
                 params: Vec::new(),
                 variadic: Some(String::new()),
@@ -1245,8 +1320,13 @@ impl Lua {
                 } else {
                     None
                 };
+                let previous_trace = self.debug_state.failed.take();
+                self.debug_state.failed = handler.as_ref().map(|_| Vec::new());
                 let mut out = match self.call(first, arguments.collect()) {
-                    Err(msg) if self.threads.closing_self() => return Err(msg),
+                    Err(msg) if self.threads.closing_self() => {
+                        self.debug_state.failed = previous_trace;
+                        return Err(msg);
+                    }
                     Err(msg) => {
                         let error = self.pending_error.take().unwrap_or_else(|| bytes(&msg));
                         let handled = if let Some(f) = handler {
@@ -1260,10 +1340,12 @@ impl Lua {
                         } else {
                             error
                         };
+                        self.debug_state.failed = previous_trace;
                         return Ok(vec![Value::Bool(false), handled]);
                     }
                     Ok(values) => values,
                 };
+                self.debug_state.failed = previous_trace;
                 out.insert(0, Value::Bool(true));
                 return Ok(out);
             }
@@ -1280,9 +1362,11 @@ impl Lua {
             "pairs" | "ipairs" if args.is_empty() => return Err(format!("bad argument #1 to '{name}' (value expected)")),
             "pairs" => {
                 if let Some(method) = self.metamethod(&first, "__pairs") {
-                    return self.call(method, vec![first]);
+                    let mut results = self.call(method, vec![first])?;
+                    results.resize(4, Value::Nil);
+                    return Ok(results);
                 }
-                return Ok(vec![Value::Native("next"), first, Value::Nil]);
+                return Ok(vec![Value::Native("next"), first, Value::Nil, Value::Nil]);
             }
             "ipairs" => return Ok(vec![Value::Native("ipairsaux"), first, Value::Int(0)]),
             "ipairsaux" => {
@@ -1352,6 +1436,10 @@ mod files;
 mod os;
 #[path = "reader.rs"]
 mod reader;
+#[path = "locals.rs"]
+mod locals;
+#[path = "symbols.rs"]
+mod symbols;
 #[path = "debug.rs"]
 mod debug;
 #[path = "io.rs"]

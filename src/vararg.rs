@@ -33,7 +33,7 @@ fn read(name: &str, expr: &Expr) -> bool {
         Expr::Var(n) => n != name,
         Expr::Index(base,key) => (matches!(base.as_ref(), Expr::Var(n) if n == name) || valid(base)) && valid(key),
         Expr::Paren(e) | Expr::Unary(_,e) => valid(e),
-        Expr::Binary(_,a,b) => valid(a) && valid(b),
+        Expr::Binary(_,a,b,_) => valid(a) && valid(b),
         Expr::Table(items) => items.iter().all(|(k,v)| k.as_ref().is_none_or(valid) && valid(v)),
         Expr::Concat(values) => values.iter().all(valid),
         Expr::Function(..) => false,

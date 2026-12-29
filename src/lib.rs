@@ -18,3 +18,6 @@ pub mod validate;
 pub mod codegen;
 
 mod vararg;
+
+mod writer;
+pub use writer::FileChange;

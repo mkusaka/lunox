@@ -61,9 +61,21 @@ impl Lua {
         self.set_file_loader(cli_read);
     }
 
+    pub(super) fn dofile_chunk(&mut self, mut args: Values) -> Result<Value> {
+        args.truncate(1);
+        let loaded = self.load_file("loadfile", args)?;
+        match at(&loaded, 0) {
+            Value::Nil => Err(String::from_utf8_lossy(&render(&at(&loaded, 1))).into_owned()),
+            function => Ok(function),
+        }
+    }
+
     pub(super) fn load_file(&mut self, name: &str, args: Values) -> Result<Values> {
+        if name == "dofile" {
+            let function = self.dofile_chunk(args)?;
+            return self.call(function, Vec::new());
+        }
         let reader = self.file_loader.as_ref().ok_or("file loading disabled")?;
-        let run = name == "dofile";
         let mut args = args.into_iter();
         let filename = match args.next() {
             Some(Value::Bytes(path)) => Some(std::rc::Rc::unwrap_or_clone(path)),
@@ -71,32 +83,26 @@ impl Lua {
             Some(Value::Nil) | None => None,
             _ => return Err("filename must be a string".into()),
         };
-        let mode = if run {
-            Value::Nil
-        } else {
-            match args.next() {
-                None | Some(Value::Nil) => Value::Nil,
-                Some(Value::Bytes(m)) if !m.contains(&b'B') => Value::Bytes(m),
-                Some(n @ (Value::Int(_) | Value::Float(_))) => Value::bytes(render(&n)),
-                _ => return Err("invalid load mode".into()),
-            }
+        let mode = match args.next() {
+            None | Some(Value::Nil) => Value::Nil,
+            Some(Value::Bytes(m)) if !m.contains(&b'B') => Value::Bytes(m),
+            Some(n @ (Value::Int(_) | Value::Float(_))) => Value::bytes(render(&n)),
+            _ => return Err("invalid mode".into()),
         };
         let data = match reader(filename.as_deref()) {
             Ok(data) => data,
-            Err(message) if run => return Err(message),
             Err(message) => return Ok(vec![Value::Nil, bytes(&message)]),
         };
-        let label = filename.map_or_else(|| bytes("stdin"), Value::bytes);
+        let label = filename.map_or_else(
+            || bytes("=stdin"),
+            |mut path| {
+                path.insert(0, b'@');
+                Value::bytes(path)
+            },
+        );
         let mut inputs = vec![Value::bytes(script(data)), label, mode];
-        if !run {
-            inputs.extend(args.take(1));
-            return self.load_value(&inputs);
-        }
-        let loaded = self.load_value(&inputs)?;
-        match at(&loaded, 0) {
-            Value::Nil => self.raise(at(&loaded, 1)),
-            function => self.call(function, Vec::new()),
-        }
+        inputs.extend(args.take(1));
+        self.load_value(&inputs)
     }
 }
 

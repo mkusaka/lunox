@@ -176,3 +176,30 @@ fn shutdown_finalizers_flush_on_success_and_error() -> io::Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn temp_files_do_not_read_or_modify_the_host() -> io::Result<()> {
+    let dir = std::env::temp_dir().join(format!("lunox-virtual-{}", std::process::id()));
+    std::fs::create_dir(&dir)?;
+    std::fs::write(dir.join("sample"), b"host")?;
+    let result = Command::new(env!("CARGO_BIN_EXE_lunox"))
+        .current_dir(&dir)
+        .args(["--temp-files", "-e", r#"
+            assert(os.getenv("PATH") == "" and os.getenv("HOME") == nil)
+            assert(not io.open("sample"))
+            assert(io.open("sample","w")):write("return 42"):close()
+            assert(io.open("virtual","w")):close()
+            print(dofile("sample"))
+        "#])
+        .output();
+    let contents = std::fs::read(dir.join("sample"))?;
+    let leaked = dir.join("virtual").exists();
+    std::fs::remove_dir_all(dir)?;
+    let output = result?;
+    assert!(output.status.success());
+    assert_eq!(output.stdout, b"42\n");
+    assert_eq!(contents, b"host");
+    assert!(!leaked);
+    assert!(!invoke(&["--allow-files", "--temp-files", "-e", "return"], b"")?.status.success());
+    Ok(())
+}
