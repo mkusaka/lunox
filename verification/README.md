@@ -579,6 +579,11 @@ the production scalar helpers.
   subtraction in both orders. The comparison uses Rust operators in Kani,
   distinguishes signed zeros and permits different NaN payloads. It checks
   operand selection and promotion, not the target processor or libm.
+  The binary64 pair proof excludes operations that generate a new NaN
+  from two non-NaN operands because CBMC rejects the operation itself.
+  Input NaNs remain in scope. The test `invalid_infinite_operations_produce_nan`
+  checks all 26 excluded opcode and operand pairs, including signed zeros,
+  both signs of infinity and both orders for multiplication.
 
 A separate [validator harness](../src/validate_proofs.rs) compares the
 consumer and producer offsets returned by `top_flow` to the wire bits of

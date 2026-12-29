@@ -164,7 +164,17 @@ fn float_fast_paths_preserve_binary64_results() {
     use super::Value::Float;
     let x = f64::from_bits(kani::any());
     let y = f64::from_bits(kani::any());
-    let (op, expected) = match kani::any::<u8>() {
+    // CBMC treats generating a fresh NaN from non-NaN operands as an
+    // error, including the reference expression. The disallowed pairs
+    // are finite in number and checked exhaustively by the runtime test.
+    let form = kani::any::<u8>();
+    let invalid = match form {
+        0..=2 => x.is_infinite() && y.is_infinite() && x != y,
+        3..=4 => x.is_infinite() && x == y,
+        _ => (x.is_infinite() && y == 0.0) || (y.is_infinite() && x == 0.0),
+    };
+    kani::assume(!invalid);
+    let (op, expected) = match form {
         0 => (Opcode::Add, x + y),
         1 => (Opcode::Addk, x + y),
         2 => (Opcode::Addi, x + y),

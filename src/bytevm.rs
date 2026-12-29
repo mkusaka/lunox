@@ -1128,6 +1128,29 @@ mod tests {
     }
 
     #[test]
+    fn invalid_infinite_operations_produce_nan() {
+        use Opcode::{Add, Addi, Addk, Mul, Mulk, Sub, Subk};
+        let check = |op, x, y| {
+            let result = primitive_math(op, &Value::Float(x), &Value::Float(y));
+            assert!(matches!(result, Some(Value::Float(n)) if n.is_nan()));
+        };
+        for inf in [f64::INFINITY, f64::NEG_INFINITY] {
+            for op in [Add, Addi, Addk] {
+                check(op, inf, -inf);
+            }
+            for op in [Sub, Subk] {
+                check(op, inf, inf);
+            }
+            for zero in [0.0, -0.0] {
+                for op in [Mul, Mulk] {
+                    check(op, inf, zero);
+                    check(op, zero, inf);
+                }
+            }
+        }
+    }
+
+    #[test]
     fn register_math_matches_general_numeric_path() -> Result<()> {
         let numbers = [
             Value::Int(i64::MIN),

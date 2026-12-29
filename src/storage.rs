@@ -118,6 +118,14 @@ impl Table {
         if self.is_range() && offset == Some(self.live) {
             let total = self.live.checked_add(1).ok_or("table overflow")?;
             let target = growth::round_slots(total, false).ok_or("table overflow")?;
+            // The old allocation contains no initialized slots. A realloc
+            // may still copy all its pages. Prefer an empty reservation and
+            // fall back to in-place growth under address-space pressure.
+            let mut empty = Vec::new();
+            if empty.try_reserve_exact(target).is_ok() {
+                self.array = empty;
+                return Ok(());
+            }
             return self
                 .array
                 .try_reserve_exact(target)
