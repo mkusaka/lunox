@@ -1,0 +1,470 @@
+//! Stateless Lua library functions. All byte indices exposed to Lua are one-based.
+use crate::lexer::{Token, lex};
+use crate::vm::Value::{self, *};
+use std::cmp::Ordering;
+
+pub const BUILTINS: &[&str] = &[
+    "type", "tonumber", "math.abs", "math.acos", "math.asin", "math.atan", "math.ceil",
+    "math.cos", "math.deg", "math.exp", "math.floor", "math.fmod", "math.frexp", "math.ldexp",
+    "math.log", "math.max", "math.min", "math.modf", "math.rad", "math.sin", "math.sqrt",
+    "math.tan", "math.tointeger", "math.type", "math.ult", "string.byte", "string.char",
+    "string.find", "string.match", "string.gsub", "string.len", "string.lower", "string.rep", "string.reverse", "string.sub", "string.upper",
+    "utf8.char", "utf8.codepoint", "utf8.len", "utf8.offset",
+];
+
+fn text(s: &str) -> Value {
+    Bytes(s.as_bytes().to_vec())
+}
+
+fn numeric_string(bytes: &[u8], base: Option<u32>) -> Option<Value> {
+    let s = str::from_utf8(bytes).ok()?.trim_matches(|c| matches!(c, ' ' | '\t'..='\r'));
+    let negative = s.starts_with('-');
+    let unsigned = s.strip_prefix(['-', '+']).unwrap_or(s);
+    if unsigned.is_empty() {
+        return None;
+    }
+    if let Some(radix) = base {
+        let mut result = 0_i64;
+        for c in unsigned.chars() {
+            result = result.wrapping_mul(radix.into()).wrapping_add(c.to_digit(radix)?.into());
+        }
+        return Some(Int(if negative { result.wrapping_neg() } else { result }));
+    }
+    if let Ok(n) = s.parse::<i64>() {
+        return Some(Int(n));
+    }
+    if unsigned.contains("--") || unsigned.bytes().any(|b| b.is_ascii_whitespace() || b == 11) {
+        return None;
+    }
+    match lex(unsigned.as_bytes()).ok()?.as_slice() {
+        [Token::Int(n), Token::Eof] => Some(Int(if negative { n.wrapping_neg() } else { *n })),
+        [Token::Float(n), Token::Eof] => Some(Float(if negative { -*n } else { *n })),
+        _ => None,
+    }
+}
+
+pub(crate) fn numeric(value: &Value) -> Option<Value> {
+    match value {
+        Int(_) | Float(_) => Some(value.clone()),
+        Bytes(s) => numeric_string(s, None),
+        _ => None,
+    }
+}
+
+pub(crate) fn exact_int(n: f64) -> Option<i64> {
+    (n.fract() == 0.0 && (i64::MIN as f64..-(i64::MIN as f64)).contains(&n)).then_some(n as i64)
+}
+
+pub(crate) fn integer(value: &Value) -> Result<i64, String> {
+    match numeric(value) {
+        Some(Int(n)) => Ok(n),
+        Some(Float(n)) => exact_int(n).ok_or_else(|| "number has no integer representation".into()),
+        _ => Err("integer expected".into()),
+    }
+}
+
+fn opt_int(value: Option<&Value>, fallback: i64) -> Result<i64, String> {
+    match value {
+        Some(v) if !matches!(v, Nil) => integer(v),
+        _ => Ok(fallback),
+    }
+}
+
+pub(crate) fn as_float(value: &Value) -> Result<f64, String> {
+    match numeric(value) {
+        Some(Float(n)) => Ok(n),
+        Some(Int(n)) => Ok(n as f64),
+        _ => Err("number expected".into()),
+    }
+}
+
+fn rounded(n: f64) -> Value {
+    exact_int(n).map_or(Float(n), Int)
+}
+
+pub(crate) fn less(a: &Value, b: &Value) -> Result<bool, String> {
+    fn compare(i: i64, f: f64) -> Option<Ordering> {
+        if let Some(n) = exact_int(f) {
+            Some(i.cmp(&n))
+        } else {
+            (i as f64).partial_cmp(&f)
+        }
+    }
+    Ok(match (a, b) {
+        (Bytes(a), Bytes(b)) => a < b,
+        (Int(a), Int(b)) => a < b,
+        (Float(a), Float(b)) => a < b,
+        (Int(a), Float(b)) => compare(*a, *b) == Some(Ordering::Less),
+        (Float(a), Int(b)) => compare(*b, *a) == Some(Ordering::Greater),
+        _ => return Err("attempt to compare incompatible values".into()),
+    })
+}
+
+fn math(name: &str, args: &[Value]) -> Result<Vec<Value>, String> {
+    let x = args.first().ok_or("value expected")?;
+    let second = || args.get(1).ok_or("second argument expected");
+    let float = || as_float(x);
+    let result = match name {
+        "math.type" => match x {
+            Int(_) => text("integer"),
+            Float(_) => text("float"),
+            _ => Nil,
+        },
+        "math.tointeger" => integer(x).map_or(Nil, Int),
+        "math.ult" => Bool((integer(x)? as u64) < integer(second()?)? as u64),
+        "math.abs" => match x {
+            Int(i) => Int(i.wrapping_abs()),
+            _ => Float(float()?.abs()),
+        },
+        "math.ceil" | "math.floor" if matches!(x, Int(_)) => x.clone(),
+        "math.ceil" => rounded(float()?.ceil()),
+        "math.floor" => rounded(float()?.floor()),
+        "math.fmod" => match (x, second()?) {
+            (Int(_), Int(0)) => return Err("zero divisor".into()),
+            (Int(i), Int(j)) => Int(i.wrapping_rem(*j)),
+            (_, y) => Float(float()? % as_float(y)?),
+        },
+        "math.min" | "math.max" => {
+            let mut best = x;
+            for y in &args[1..] {
+                let replace = if name == "math.max" { less(best, y)? } else { less(y, best)? };
+                if replace {
+                    best = y;
+                }
+            }
+            best.clone()
+        }
+        "math.modf" => {
+            if matches!(x, Int(_)) {
+                return Ok(vec![x.clone(), Float(0.0)]);
+            }
+            let n = float()?;
+            let fraction = if n == n.trunc() { 0.0 } else { n.fract() };
+            return Ok(vec![rounded(n.trunc()), Float(fraction)]);
+        }
+        "math.sin" => Float(float()?.sin()),
+        "math.cos" => Float(float()?.cos()),
+        "math.tan" => Float(float()?.tan()),
+        "math.asin" => Float(float()?.asin()),
+        "math.acos" => Float(float()?.acos()),
+        "math.atan" => Float(float()?.atan2(match args.get(1) {
+            None | Some(Nil) => 1.0,
+            Some(y) => as_float(y)?,
+        })),
+        "math.exp" => Float(float()?.exp()),
+        "math.log" => Float(match args.get(1) {
+            None | Some(Nil) => float()?.ln(),
+            Some(y) => match as_float(y)? {
+                2.0 => float()?.log2(),
+                10.0 => float()?.log10(),
+                base => float()?.log(base),
+            },
+        }),
+        "math.rad" => Float(float()?.to_radians()),
+        "math.deg" => Float(float()?.to_degrees()),
+        "math.sqrt" => Float(float()?.sqrt()),
+        "math.frexp" => {
+            let mut f = float()?;
+            let mut exponent = 0;
+            if f != 0.0 && f.is_finite() {
+                if f.is_subnormal() {
+                    f *= 2_f64.powi(54);
+                    exponent -= 54;
+                }
+                let bits = f.to_bits();
+                exponent += ((bits >> 52) & 2047) as i64 - 1022;
+                f = f64::from_bits((bits & !(2047 << 52)) | (1022 << 52));
+            }
+            return Ok(vec![Float(f), Int(exponent)]);
+        }
+        "math.ldexp" => {
+            let mut f = float()?;
+            let mut n = integer(second()?)?.clamp(-4096, 4096);
+            while n != 0 {
+                let step = n.clamp(-1022, 1023);
+                f *= 2_f64.powi(step as i32);
+                n -= step;
+            }
+            Float(f)
+        }
+        _ => return Err(format!("unknown builtin {name}")),
+    };
+    Ok(vec![result])
+}
+
+fn relative(pos: i64, len: i64) -> i64 {
+    if pos < 0 { (len + pos + 1).max(0) } else { pos }
+}
+
+fn utf_char(code: i64, output: &mut Vec<u8>) -> Result<(), String> {
+    if !(0..=0x7fff_ffff).contains(&code) {
+        return Err("value out of range".into());
+    }
+    if code < 128 {
+        output.push(code as u8);
+        return Ok(());
+    }
+    let mut n = code;
+    let mut mask = 63;
+    let start = output.len();
+    while n > mask {
+        output.push(0x80 | (n & 63) as u8);
+        n >>= 6;
+        mask >>= 1;
+    }
+    output.push((!((mask << 1) | 1) | n) as u8);
+    output[start..].reverse();
+    Ok(())
+}
+
+fn decode(s: &[u8], lax: bool) -> Option<(i64, usize)> {
+    let first = *s.first()?;
+    if first < 128 {
+        return Some((first.into(), 1));
+    }
+    let width = first.leading_ones() as usize;
+    if !(2..=6).contains(&width) {
+        return None;
+    }
+    let mut code = i64::from(first & (127 >> width));
+    for b in s.get(1..width)? {
+        if b & 192 != 128 {
+            return None;
+        }
+        code = (code << 6) | i64::from(b & 63);
+    }
+    let minimum = [0, 0, 128, 2048, 65536, 2097152, 67108864];
+    if code < minimum[width] || (!lax && char::from_u32(code as u32).is_none()) {
+        return None;
+    }
+    Some((code, width))
+}
+
+fn offset(s: &[u8], args: &[Value]) -> Result<Vec<Value>, String> {
+    let len = s.len() as i64;
+    let mut n = integer(args.get(1).ok_or("integer expected")?)?;
+    let default = if n < 0 { len + 1 } else { 1 };
+    let pos = relative(opt_int(args.get(2), default)?, len);
+    if !(1..=len + 1).contains(&pos) {
+        return Err("position out of bounds".into());
+    }
+    let mut pos = (pos - 1) as usize;
+    let continuation = |i| s.get(i).is_some_and(|b: &u8| b & 192 == 128);
+    if n == 0 {
+        while pos > 0 && continuation(pos) {
+            pos -= 1;
+        }
+    } else if continuation(pos) {
+        return Err("initial position is a continuation byte".into());
+    } else if n < 0 {
+        while n < 0 && pos > 0 {
+            pos -= 1;
+            while pos > 0 && continuation(pos) {
+                pos -= 1;
+            }
+            n += 1;
+        }
+    } else {
+        n -= 1;
+        while n > 0 && pos < s.len() {
+            pos += 1;
+            while continuation(pos) {
+                pos += 1;
+            }
+            n -= 1;
+        }
+    }
+    if n != 0 {
+        return Ok(vec![Nil]);
+    }
+    if continuation(pos) {
+        return Err("initial position is a continuation byte".into());
+    }
+    let mut end = pos;
+    if s.get(pos).is_some_and(|b| *b >= 128) {
+        while continuation(end + 1) {
+            end += 1;
+        }
+    }
+    Ok(vec![Int(pos as i64 + 1), Int(end as i64 + 1)])
+}
+
+fn string(name: &str, args: &[Value]) -> Result<Vec<Value>, String> {
+    if name == "string.char" || name == "utf8.char" {
+        let mut bytes = Vec::new();
+        for v in args {
+            let n = integer(v)?;
+            if name == "string.char" {
+                bytes.push(u8::try_from(n).map_err(|_| "value out of range")?);
+            } else {
+                utf_char(n, &mut bytes)?;
+            }
+        }
+        return Ok(vec![Bytes(bytes)]);
+    }
+    let Some(Bytes(s)) = args.first() else {
+        return Err("string expected".into());
+    };
+    let len = s.len() as i64;
+    let result = match name {
+        "string.find" | "string.match" | "string.gsub" => {
+            let Some(Bytes(pattern)) = args.get(1) else {
+                return Err("pattern expected".into());
+            };
+            if name == "string.gsub" {
+                let count = opt_int(args.get(3), len.saturating_add(1))?.max(0) as usize;
+                let number;
+                let replacement = match args.get(2) {
+                    Some(Bytes(bytes)) => bytes.as_slice(),
+                    Some(v @ (Int(_) | Float(_))) => {
+                        number = crate::ops::render(v);
+                        number.as_slice()
+                    }
+                    _ => return Err("string or number replacement expected".into()),
+                };
+                return crate::pattern::gsub(s, pattern, replacement, count);
+            }
+            let start = relative(opt_int(args.get(2), 1)?, len).max(1) - 1;
+            let plain = !matches!(args.get(3), None | Some(Nil | Bool(false)));
+            return crate::pattern::search(s, pattern, start as usize, name == "string.find", plain);
+        }
+        "string.len" => Int(len),
+        "string.lower" => Bytes(s.to_ascii_lowercase()),
+        "string.upper" => Bytes(s.to_ascii_uppercase()),
+        "string.reverse" => Bytes(s.iter().rev().copied().collect()),
+        "string.rep" => {
+            let count = integer(args.get(1).ok_or("count expected")?)?.max(0) as usize;
+            let sep: &[u8] = match args.get(2) {
+                None | Some(Nil) => &[],
+                Some(Bytes(v)) => v,
+                _ => return Err("string expected".into()),
+            };
+            let limit = 64 * 1024 * 1024;
+            let size = s.len().saturating_mul(count)
+                .saturating_add(sep.len().saturating_mul(count.saturating_sub(1)));
+            if size > limit {
+                return Err("string result too large".into());
+            }
+            let mut out = Vec::with_capacity(size);
+            if size != 0 {
+                for i in 0..count {
+                    if i != 0 {
+                        out.extend_from_slice(sep);
+                    }
+                    out.extend_from_slice(s);
+                }
+            }
+            Bytes(out)
+        }
+        "string.sub" | "string.byte" => {
+            if name == "string.sub" && matches!(args.get(1), None | Some(Nil)) {
+                return Err("index expected".into());
+            }
+            let start = relative(opt_int(args.get(1), 1)?, len);
+            let default = if name == "string.sub" { -1 } else { start };
+            let end = relative(opt_int(args.get(2), default)?, len).min(len);
+            let slice = s.get((start.max(1) - 1) as usize..end as usize).unwrap_or_default();
+            if name == "string.byte" {
+                return Ok(slice.iter().map(|&b| Int(b.into())).collect());
+            }
+            Bytes(slice.to_vec())
+        }
+        "utf8.offset" => return offset(s, args),
+        "utf8.len" | "utf8.codepoint" => {
+            let start = relative(opt_int(args.get(1), 1)?, len);
+            let count = name == "utf8.len";
+            let end = relative(opt_int(args.get(2), if count { -1 } else { start })?, len);
+            if start < 1 || (count && start > len + 1) || end > len {
+                return Err("position out of bounds".into());
+            }
+            let lax = !matches!(args.get(3), None | Some(Nil | Bool(false)));
+            let mut pos = (start - 1) as usize;
+            let mut values = Vec::new();
+            let mut n = 0;
+            while pos < end as usize {
+                let Some((code, width)) = decode(&s[pos..], lax) else {
+                    if count {
+                        return Ok(vec![Nil, Int(pos as i64 + 1)]);
+                    }
+                    return Err("invalid UTF-8 code".into());
+                };
+                pos += width;
+                n += 1;
+                if !count {
+                    values.push(Int(code));
+                }
+            }
+            if !count {
+                return Ok(values);
+            }
+            Int(n)
+        }
+        _ => return Err(format!("unknown builtin {name}")),
+    };
+    Ok(vec![result])
+}
+
+pub fn call(name: &str, args: Vec<Value>) -> Result<Vec<Value>, String> {
+    if name.starts_with("math.") {
+        return math(name, &args);
+    }
+    if name != "type" && name != "tonumber" {
+        return string(name, &args);
+    }
+    let x = args.first().ok_or("value expected")?;
+    let result = if name == "type" {
+        text(match x {
+            Nil => "nil",
+            Bool(_) => "boolean",
+            Int(_) | Float(_) => "number",
+            Bytes(_) => "string",
+            Table(_) => "table",
+            Function(_) | Native(_) => "function",
+        })
+    } else if let Some(base) = args.get(1).filter(|v| !matches!(v, Nil)) {
+        let radix = integer(base)?;
+        if !(2..=36).contains(&radix) {
+            return Err("base out of range".into());
+        }
+        let Bytes(s) = x else {
+            return Err("string expected".into());
+        };
+        numeric_string(s, Some(radix as u32)).unwrap_or(Nil)
+    } else {
+        numeric(x).unwrap_or(Nil)
+    };
+    Ok(vec![result])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn numeric_base_and_extremes() {
+        assert!(matches!(numeric_string(b" -FF ", Some(16)), Some(Int(-255))));
+        assert!(numeric_string(b"1--note", None).is_none());
+        assert_eq!(exact_int(i64::MIN as f64), Some(i64::MIN));
+        assert_eq!(exact_int(-(i64::MIN as f64)), None);
+    }
+
+    #[test]
+    fn extended_utf8_round_trip() -> Result<(), String> {
+        for n in [0, 127, 128, 2048, 0xd800, 0x1f600, 0x7fff_ffff] {
+            let mut bytes = Vec::new();
+            utf_char(n, &mut bytes)?;
+            assert_eq!(decode(&bytes, true), Some((n, bytes.len())));
+            assert_eq!(decode(&bytes, false).is_some(), char::from_u32(n as u32).is_some());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn byte_offsets_and_invalid_sequences() -> Result<(), String> {
+        let bounds = call("utf8.offset", vec![text("Aあ"), Int(-1)])?;
+        assert!(matches!(bounds.as_slice(), [Int(2), Int(4)]));
+        let err = call("utf8.len", vec![Bytes(vec![12, 255])])?;
+        assert!(matches!(err.as_slice(), [Nil, Int(2)]));
+        Ok(())
+    }
+}

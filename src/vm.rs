@@ -1,0 +1,678 @@
+//! Tree execution, lexical environments and Lua's adjustment of result lists.
+use crate::compiler::{Block, Expr, Stmt, compile};
+use crate::ops::{binary, render, truth, unary};
+use std::cell::RefCell;
+use std::collections::{BTreeMap, HashMap};
+use std::ops::Bound::{Excluded, Unbounded};
+use std::rc::Rc;
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum Value {
+    Nil,
+    Bool(bool),
+    Int(i64),
+    Float(f64),
+    Bytes(Vec<u8>),
+    Table(usize),
+    Function(usize),
+    Native(&'static str),
+}
+
+#[derive(Clone, Eq, PartialEq, Ord, PartialOrd)]
+enum Key {
+    Bool(bool),
+    Int(i64),
+    Float(u64),
+    Bytes(Vec<u8>),
+    Table(usize),
+    Function(usize),
+    Native(&'static str),
+}
+
+impl Key {
+    fn new(v: Value) -> Option<Self> {
+        Some(match v {
+            Value::Nil => return None,
+            Value::Float(x) if x.is_nan() => return None,
+            Value::Float(x) if x.fract() == 0.0 && (i64::MIN as f64..-(i64::MIN as f64)).contains(&x) => Self::Int(x as i64),
+            Value::Float(x) => Self::Float(x.to_bits()),
+            Value::Bool(x) => Self::Bool(x),
+            Value::Int(x) => Self::Int(x),
+            Value::Bytes(x) => Self::Bytes(x),
+            Value::Table(x) => Self::Table(x),
+            Value::Function(x) => Self::Function(x),
+            Value::Native(x) => Self::Native(x),
+        })
+    }
+
+    fn value(&self) -> Value {
+        match self {
+            Self::Bool(x) => Value::Bool(*x),
+            Self::Int(x) => Value::Int(*x),
+            Self::Float(x) => Value::Float(f64::from_bits(*x)),
+            Self::Bytes(x) => Value::Bytes(x.clone()),
+            Self::Table(x) => Value::Table(*x),
+            Self::Function(x) => Value::Function(*x),
+            Self::Native(x) => Value::Native(x),
+        }
+    }
+}
+
+type Result<T> = std::result::Result<T, String>;
+type Values = Vec<Value>;
+type Table = BTreeMap<Key, Value>;
+// A closure captures bindings at declaration, sharing the cells of those
+// bindings. Objects only contain numeric references into the owning VM.
+type Slot = Rc<RefCell<Value>>;
+#[derive(Clone, Default)]
+struct Env {
+    locals: HashMap<String, Slot>,
+    varargs: Option<Values>,
+}
+
+impl Env {
+    fn bind(&mut self, name: &str, value: Value) {
+        self.locals.insert(name.to_owned(), Rc::new(RefCell::new(value)));
+    }
+}
+
+struct Closure {
+    params: Vec<String>,
+    variadic: bool,
+    body: Block,
+    locals: HashMap<String, Slot>,
+}
+
+enum Target {
+    Local(Slot),
+    Field(usize, Key),
+}
+
+enum Flow {
+    Continue,
+    Break,
+    Return(Values),
+}
+
+fn at(values: &[Value], i: usize) -> Value {
+    values.get(i).cloned().unwrap_or(Value::Nil)
+}
+
+fn bytes(s: &str) -> Value {
+    Value::Bytes(s.as_bytes().to_vec())
+}
+
+fn table_id(value: Value) -> Result<usize> {
+    match value {
+        Value::Table(id) => Ok(id),
+        _ => Err("table expected".into()),
+    }
+}
+
+fn integer(value: Value) -> Result<i64> {
+    match Key::new(value) {
+        Some(Key::Int(n)) => Ok(n),
+        _ => Err("integer expected".into()),
+    }
+}
+
+#[derive(Default)]
+pub struct Lua {
+    tables: Vec<Table>,
+    metatables: HashMap<usize, usize>,
+    functions: Vec<Option<Rc<Closure>>>,
+    exported: std::collections::BTreeSet<gc::Object>,
+    free_tables: Vec<usize>,
+    free_functions: Vec<usize>,
+    output: Vec<u8>,
+    depth: usize,
+    budget: Option<u64>,
+}
+
+impl Lua {
+    pub fn new() -> Self {
+        let mut lua = Self::default();
+        lua.init();
+        lua
+    }
+
+    fn init(&mut self) {
+        self.tables.push(Table::new());
+        self.tables[0].insert(Key::Bytes(b"_G".to_vec()), Value::Table(0));
+        self.tables[0].insert(Key::Bytes(b"_VERSION".to_vec()), bytes("Lua 5.5"));
+        for &name in [
+            "print", "tostring", "assert", "error", "pcall", "select", "next", "pairs",
+            "ipairs", "getmetatable", "setmetatable", "rawequal", "rawlen", "rawget", "rawset", "table.insert", "table.remove", "table.concat",
+            "table.unpack", "table.pack", "table.move", "table.sort", "table.create",
+        ].iter().chain(crate::stdlib::BUILTINS) {
+            let (id, field) = if let Some((module, field)) = name.split_once('.') {
+                let key = Key::Bytes(module.as_bytes().to_vec());
+                let id = if let Some(Value::Table(id)) = self.tables[0].get(&key) {
+                    *id
+                } else {
+                    let id = self.alloc();
+                    self.tables[0].insert(key, Value::Table(id));
+                    id
+                };
+                (id, field)
+            } else {
+                (0, name)
+            };
+            self.tables[id].insert(Key::Bytes(field.as_bytes().to_vec()), Value::Native(name));
+        }
+        if let Value::Table(math) = self.get(0, bytes("math")) {
+            for (field, value) in [
+                ("pi", Value::Float(std::f64::consts::PI)),
+                ("huge", Value::Float(f64::INFINITY)),
+                ("maxinteger", Value::Int(i64::MAX)),
+                ("mininteger", Value::Int(i64::MIN)),
+            ] {
+                self.set(math, Key::Bytes(field.as_bytes().to_vec()), value);
+            }
+        }
+    }
+
+    /// Set the global arg table. The script name occupies index zero.
+    pub fn set_args(&mut self, args: &[Vec<u8>], script_index: usize) {
+        if self.tables.is_empty() {
+            self.init();
+        }
+        let id = self.alloc();
+        for (index, arg) in args.iter().enumerate() {
+            self.set(id, Key::Int((index as i64).wrapping_sub(script_index as i64)), Value::Bytes(arg.clone()));
+        }
+        self.set(0, Key::Bytes(b"arg".to_vec()), Value::Table(id));
+    }
+
+    pub fn run(&mut self, source: &[u8]) -> Result<Values> {
+        self.run_script(source, &[])
+    }
+
+    /// Run a chunk with the supplied byte strings as its varargs.
+    pub fn run_script(&mut self, source: &[u8], args: &[Vec<u8>]) -> Result<Values> {
+        if self.tables.is_empty() {
+            self.init();
+        }
+        let mut env = Env { varargs: Some(args.iter().cloned().map(Value::Bytes).collect()), ..Env::default() };
+        env.bind("_ENV", Value::Table(0));
+        let result = self.execute(&mut env, &compile(source)?);
+        self.collect_after_chunk(result.as_deref().unwrap_or_default());
+        result
+    }
+
+    pub fn take_output(&mut self) -> Vec<u8> {
+        std::mem::take(&mut self.output)
+    }
+
+    /// Limit remaining evaluation steps. Setting a new budget resets the counter.
+    pub fn set_budget(&mut self, budget: Option<u64>) {
+        self.budget = budget;
+    }
+
+    fn tick(&mut self) -> Result<()> {
+        if let Some(n) = &mut self.budget {
+            *n = n.checked_sub(1).ok_or("execution budget exceeded")?;
+        }
+        Ok(())
+    }
+
+    fn alloc(&mut self) -> usize {
+        if let Some(id) = self.free_tables.pop() {
+            return id;
+        }
+        let id = self.tables.len();
+        self.tables.push(Table::new());
+        id
+    }
+
+    fn get(&self, id: usize, key: Value) -> Value {
+        Key::new(key).and_then(|k| self.tables[id].get(&k)).cloned().unwrap_or(Value::Nil)
+    }
+
+    fn set(&mut self, id: usize, key: Key, value: Value) {
+        if value == Value::Nil {
+            self.tables[id].remove(&key);
+        } else {
+            self.tables[id].insert(key, value);
+        }
+    }
+
+    fn len(&self, id: usize) -> i64 {
+        let mut lo = 0;
+        let mut hi = self.tables[id].len() as i64 + 1;
+        while hi - lo > 1 {
+            let mid = lo + (hi - lo) / 2;
+            if self.tables[id].contains_key(&Key::Int(mid)) {
+                lo = mid;
+            } else {
+                hi = mid;
+            }
+        }
+        lo
+    }
+
+    fn target(&mut self, env: &Env, expr: &Expr) -> Result<Target> {
+        match expr {
+            Expr::Var(name) => {
+                if let Some(slot) = env.locals.get(name) {
+                    return Ok(Target::Local(slot.clone()));
+                }
+                let id = table_id(env.locals["_ENV"].borrow().clone())?;
+                Ok(Target::Field(id, Key::Bytes(name.as_bytes().to_vec())))
+            }
+            Expr::Index(base, key) => {
+                let id = table_id(self.one(env, base)?)?;
+                let key = Key::new(self.one(env, key)?).ok_or("invalid table key")?;
+                Ok(Target::Field(id, key))
+            }
+            _ => Err("assignment target expected".into()),
+        }
+    }
+
+    fn list(&mut self, env: &Env, exprs: &[Expr]) -> Result<Values> {
+        let mut out = Vec::with_capacity(exprs.len());
+        if let Some((last, rest)) = exprs.split_last() {
+            for expr in rest {
+                out.push(self.one(env, expr)?);
+            }
+            out.extend(self.eval(env, last)?);
+        }
+        Ok(out)
+    }
+
+    fn one(&mut self, env: &Env, expr: &Expr) -> Result<Value> {
+        Ok(self.eval(env, expr)?.into_iter().next().unwrap_or(Value::Nil))
+    }
+
+    fn eval(&mut self, env: &Env, expr: &Expr) -> Result<Values> {
+        self.tick()?;
+        self.guarded(|vm| vm.eval_inner(env, expr))
+    }
+
+    fn guarded<T>(&mut self, f: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
+        if self.depth >= 64 {
+            return Err("stack overflow".into());
+        }
+        self.depth += 1;
+        let result = f(self);
+        self.depth -= 1;
+        result
+    }
+
+    fn eval_inner(&mut self, env: &Env, expr: &Expr) -> Result<Values> {
+        let v = match expr {
+            Expr::Nil => Value::Nil,
+            Expr::Bool(x) => Value::Bool(*x),
+            Expr::Int(x) => Value::Int(*x),
+            Expr::Float(x) => Value::Float(*x),
+            Expr::Bytes(s) => Value::Bytes(s.clone()),
+            Expr::Var(name) => match env.locals.get(name) {
+                Some(cell) => cell.borrow().clone(),
+                None => {
+                    let globals = env.locals["_ENV"].borrow().clone();
+                    self.lookup(globals, bytes(name))?
+                }
+            },
+            Expr::Vararg => return env.varargs.clone().ok_or("unexpected '...'".into()),
+            Expr::Paren(e) => self.one(env, e)?,
+            Expr::Unary(op, e) => {
+                let value = self.one(env, e)?;
+                self.unary_op(op, value)?
+            }
+            Expr::Binary(op, a, b) => {
+                let left = self.one(env, a)?;
+                match *op {
+                    "and" if !truth(&left) => left,
+                    "or" if truth(&left) => left,
+                    "and" | "or" => self.one(env, b)?,
+                    _ => {
+                        let right = self.one(env, b)?;
+                        self.binary_op(op, left, right)?
+                    }
+                }
+            }
+            Expr::Table(fields) => {
+                let id = self.alloc();
+                let mut seq = 1;
+                for (i, (key, e)) in fields.iter().enumerate() {
+                    if let Some(k) = key {
+                        let k = Key::new(self.one(env, k)?).ok_or("invalid table key")?;
+                        let v = self.one(env, e)?;
+                        self.set(id, k, v);
+                    } else {
+                        let vals = if i + 1 == fields.len() { self.eval(env, e)? } else { vec![self.one(env, e)?] };
+                        for v in vals {
+                            self.set(id, Key::Int(seq), v);
+                            seq += 1;
+                        }
+                    }
+                }
+                Value::Table(id)
+            }
+            Expr::Index(base, key) => {
+                let v = self.one(env, base)?;
+                let k = self.one(env, key)?;
+                self.lookup(v, k)?
+            }
+            Expr::Function(params, variadic, body) => {
+                let closure = Some(Rc::new(Closure {
+                    params: params.clone(),
+                    variadic: *variadic,
+                    body: body.clone(),
+                    locals: env.locals.clone(),
+                }));
+                let id = if let Some(id) = self.free_functions.pop() {
+                    self.functions[id] = closure;
+                    id
+                } else {
+                    self.functions.push(closure);
+                    self.functions.len() - 1
+                };
+                Value::Function(id)
+            }
+            Expr::Call(f, args) => {
+                let f = self.one(env, f)?;
+                let args = self.list(env, args)?;
+                return self.call(f, args);
+            }
+            Expr::Method(base, name, args) => {
+                let recv = self.one(env, base)?;
+                let f = self.lookup(recv.clone(), bytes(name))?;
+                let mut argv = vec![recv];
+                argv.extend(self.list(env, args)?);
+                return self.call(f, argv);
+            }
+        };
+        Ok(vec![v])
+    }
+
+    fn call(&mut self, f: Value, args: Values) -> Result<Values> {
+        self.guarded(|vm| match f {
+            Value::Native(name) => vm.native(name, args),
+            Value::Function(id) => {
+                let closure = vm.functions[id].clone().ok_or("invalid closure")?;
+                let mut env = Env {
+                    locals: closure.locals.clone(),
+                    varargs: closure.variadic.then(|| args.iter().skip(closure.params.len()).cloned().collect()),
+                };
+                for (i, param) in closure.params.iter().enumerate() {
+                    env.bind(param, at(&args, i));
+                }
+                vm.execute(&mut env, &closure.body)
+            }
+            _ => {
+                let fmeta = vm.metamethod(&f, "__call").ok_or("attempt to call a non-function value")?;
+                let mut argv = vec![f];
+                argv.extend(args);
+                vm.call(fmeta, argv)
+            }
+        })
+    }
+
+    fn execute(&mut self, env: &mut Env, block: &Block) -> Result<Values> {
+        match self.block(env, block)? {
+            Flow::Continue => Ok(vec![]),
+            Flow::Return(values) => Ok(values),
+            Flow::Break => Err("break outside loop".into()),
+        }
+    }
+
+    fn block(&mut self, env: &mut Env, block: &Block) -> Result<Flow> {
+        for stmt in block {
+            self.tick()?;
+            match stmt {
+                Stmt::Break => return Ok(Flow::Break),
+                Stmt::Return(exprs) => return Ok(Flow::Return(self.list(env, exprs)?)),
+                Stmt::Call(expr) => { self.eval(env, expr)?; }
+                Stmt::Local(names, exprs) => {
+                    let values = self.list(env, exprs)?;
+                    for (i, name) in names.iter().enumerate() {
+                        env.bind(name, at(&values, i));
+                    }
+                }
+                Stmt::LocalFunction(name, expr) => {
+                    env.bind(name, Value::Nil);
+                    let value = self.one(env, expr)?;
+                    env.locals[name].replace(value);
+                }
+                Stmt::Assign(targets, exprs) => {
+                    let targets = targets.iter().map(|e| self.target(env, e)).collect::<Result<Vec<_>>>()?;
+                    let values = self.list(env, exprs)?;
+                    for (i, target) in targets.into_iter().enumerate().rev() {
+                        let value = at(&values, i);
+                        match target {
+                            Target::Local(slot) => { slot.replace(value); }
+                            Target::Field(id, key) => self.assign(id, key, value)?,
+                        }
+                    }
+                }
+                Stmt::Do(body) => {
+                    let flow = self.block(&mut env.clone(), body)?;
+                    if !matches!(flow, Flow::Continue) { return Ok(flow); }
+                }
+                Stmt::If(branches, fallback) => {
+                    let mut selected = fallback;
+                    for (condition, body) in branches {
+                        if truth(&self.one(env, condition)?) {
+                            selected = body;
+                            break;
+                        }
+                    }
+                    let flow = self.block(&mut env.clone(), selected)?;
+                    if !matches!(flow, Flow::Continue) { return Ok(flow); }
+                }
+                Stmt::While(condition, body) => {
+                    while truth(&self.one(env, condition)?) {
+                        match self.block(&mut env.clone(), body)? {
+                            Flow::Continue => {}
+                            Flow::Break => break,
+                            flow => return Ok(flow),
+                        }
+                    }
+                }
+                Stmt::Repeat(body, condition) => loop {
+                    let mut scope = env.clone();
+                    match self.block(&mut scope, body)? {
+                        Flow::Continue => {}
+                        Flow::Break => break,
+                        flow => return Ok(flow),
+                    }
+                    if truth(&self.one(&scope, condition)?) { break; }
+                },
+                Stmt::For(name, init, limit, step, body) => {
+                    let mut x = self.one(env, init)?;
+                    let limit = self.one(env, limit)?;
+                    let step = self.one(env, step)?;
+                    if truth(&binary("==", step.clone(), Value::Int(0))?) {
+                        return Err("for step is zero".into());
+                    }
+                    let direction = if truth(&binary(">", step.clone(), Value::Int(0))?) { "<=" } else { ">=" };
+                    while truth(&binary(direction, x.clone(), limit.clone())?) {
+                        self.tick()?;
+                        let mut scope = env.clone();
+                        scope.bind(name, x.clone());
+                        match self.block(&mut scope, body)? {
+                            Flow::Continue => {}
+                            Flow::Break => break,
+                            flow => return Ok(flow),
+                        }
+                        x = match (&x, &step) {
+                            (Value::Int(a), Value::Int(b)) => match a.checked_add(*b) {
+                                Some(n) => Value::Int(n),
+                                None => break,
+                            },
+                            _ => binary("+", x, step.clone())?,
+                        };
+                    }
+                }
+                Stmt::ForIn(names, exprs, body) => {
+                    let iter = self.list(env, exprs)?;
+                    let mut control = at(&iter, 2);
+                    loop {
+                        self.tick()?;
+                        let vals = self.call(at(&iter, 0), vec![at(&iter, 1), control])?;
+                        control = at(&vals, 0);
+                        if control == Value::Nil { break; }
+                        let mut scope = env.clone();
+                        for (i, name) in names.iter().enumerate() {
+                            scope.bind(name, at(&vals, i));
+                        }
+                        match self.block(&mut scope, body)? {
+                            Flow::Continue => {}
+                            Flow::Break => break,
+                            flow => return Ok(flow),
+                        }
+                    }
+                }
+            }
+        }
+        Ok(Flow::Continue)
+    }
+
+    fn native(&mut self, name: &str, mut args: Values) -> Result<Values> {
+        let first = at(&args, 0);
+        let v = match name {
+            "print" => {
+                for (i, a) in args.iter().enumerate() {
+                    if i > 0 { self.output.push(b'\t'); }
+                    let text = self.stringify(a)?;
+                    self.output.extend(text);
+                }
+                self.output.push(b'\n');
+                return Ok(vec![]);
+            }
+            "tostring" => Value::Bytes(self.stringify(&first)?),
+            "rawequal" => binary("==", first, at(&args, 1))?,
+            "rawlen" => match first {
+                Value::Table(id) => Value::Int(self.len(id)),
+                Value::Bytes(s) => Value::Int(s.len() as i64),
+                _ => return Err("table or string expected".into()),
+            },
+            "getmetatable" => self.metatable_of(&first),
+            "setmetatable" => {
+                let id = table_id(first.clone())?;
+                if self.metamethod(&first, "__metatable").is_some() {
+                    return Err("cannot change a protected metatable".into());
+                }
+                match args.get(1) {
+                    Some(Value::Table(mt)) => { self.metatables.insert(id, *mt); }
+                    Some(Value::Nil) => { self.metatables.remove(&id); }
+                    _ => return Err("nil or table expected".into()),
+                }
+                first
+            }
+            "error" => return Err(String::from_utf8_lossy(&render(&first)).into_owned()),
+            "assert" => {
+                if truth(&first) { return Ok(args); }
+                return Err(args.get(1).map_or_else(|| "assertion failed!".to_owned(), |v| String::from_utf8_lossy(&render(v)).into_owned()));
+            }
+            "pcall" => {
+                let mut out = match self.call(first, args.into_iter().skip(1).collect()) {
+                    Err(msg) => return Ok(vec![Value::Bool(false), bytes(&msg)]),
+                    Ok(values) => values,
+                };
+                out.insert(0, Value::Bool(true));
+                return Ok(out);
+            }
+            "select" => {
+                let n = args.len() as i64;
+                if first == bytes("#") {
+                    return Ok(vec![Value::Int(n - 1)]);
+                }
+                let i = integer(first)?;
+                let start = if i < 0 { n + i } else { i.min(n) };
+                if start < 1 { return Err("index out of range".into()); }
+                return Ok(args.split_off(start as usize));
+            }
+            "pairs" => {
+                if let Some(method) = self.metamethod(&first, "__pairs") {
+                    return self.call(method, vec![first]);
+                }
+                return Ok(vec![Value::Native("next"), first, Value::Nil]);
+            }
+            "ipairs" => return Ok(vec![Value::Native("ipairsaux"), first, Value::Int(0)]),
+            "ipairsaux" => {
+                let index = Value::Int(integer(at(&args, 1))?.wrapping_add(1));
+                let v = self.lookup(first, index.clone())?;
+                if v != Value::Nil { return Ok(vec![index, v]); }
+                Value::Nil
+            }
+            "next" => {
+                let tab = &self.tables[table_id(first)?];
+                let key = at(&args, 1);
+                let pair = if key == Value::Nil {
+                    tab.first_key_value()
+                } else {
+                    let k = Key::new(key).ok_or("invalid key to next")?;
+                    tab.range((Excluded(k), Unbounded)).next()
+                };
+                if let Some((k, v)) = pair {
+                    return Ok(vec![k.value(), v.clone()]);
+                }
+                Value::Nil
+            }
+            "rawget" => self.get(table_id(first)?, at(&args, 1)),
+            "rawset" => {
+                let id = table_id(first)?;
+                let key = Key::new(at(&args, 1)).ok_or("invalid table key")?;
+                self.set(id, key, at(&args, 2));
+                Value::Table(id)
+            }
+            _ if name.starts_with("table.") => return self.table_lib(name, args),
+            _ => return crate::stdlib::call(name, args),
+        };
+        Ok(vec![v])
+    }
+}
+
+#[path = "meta.rs"]
+mod meta;
+
+#[path = "gc.rs"]
+mod gc;
+
+#[path = "table.rs"]
+mod table;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn return_adjustment_and_shadowing() -> Result<()> {
+        let mut lua = Lua::new();
+        let v = lua.run(b"
+            local x = 1
+            local function f(...) x = x + 1; return x, ... end
+            local x = 9
+            local a, b = (f(3))
+            return x, a, b, f(4,5)
+        ")?;
+        assert_eq!(v, vec![Value::Int(9), Value::Int(2), Value::Nil, Value::Int(3), Value::Int(4), Value::Int(5)]);
+        Ok(())
+    }
+
+    #[test]
+    fn closure_and_table_iteration() -> Result<()> {
+        let mut lua = Lua::new();
+        let v = lua.run(b"
+            local a = {}
+            for i=1,4 do a[i] = function() return i end end
+            local n = 0
+            for _, f in ipairs(a) do n = n + f() end
+            return n
+        ")?;
+        assert_eq!(v, vec![Value::Int(10)]);
+        Ok(())
+    }
+
+    #[test]
+    fn budget_and_error_recovery() -> Result<()> {
+        let mut lua = Lua::new();
+        lua.set_budget(Some(100));
+        assert!(lua.run(b"while true do end").is_err());
+        lua.set_budget(None);
+        assert_eq!(lua.run(b"return pcall(error, 'bad')")?, vec![Value::Bool(false), bytes("bad")]);
+        Ok(())
+    }
+}

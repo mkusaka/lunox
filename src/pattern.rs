@@ -1,0 +1,425 @@
+//! Lua byte patterns. Backtracking uses a bounded explicit stack, never Rust recursion.
+use crate::vm::Value::{self, Bytes, Int, Nil};
+
+type Result<T> = std::result::Result<T, String>;
+const MAX_WORK: usize = 8_000_000;
+const MAX_OUTPUT: usize = 64 * 1024 * 1024;
+const MAX_CHOICES: usize = 200;
+const MAX_CAPTURES: usize = 32;
+
+#[derive(Clone, Copy)]
+enum Capture {
+    Open(usize),
+    Position(usize),
+    Span(usize, usize),
+}
+
+struct Hit {
+    start: usize,
+    end: usize,
+    captures: Vec<Capture>,
+}
+
+enum Retry {
+    Shorter { min: usize },
+    Longer { atom: usize, end: usize },
+}
+
+struct Choice {
+    at: usize,
+    resume: usize,
+    retry: Retry,
+    captures: Vec<Capture>,
+}
+
+fn class(b: u8, code: u8) -> bool {
+    let positive = match code.to_ascii_lowercase() {
+        b'a' => b.is_ascii_alphabetic(),
+        b'c' => b.is_ascii_control(),
+        b'd' => b.is_ascii_digit(),
+        b'g' => b.is_ascii_graphic(),
+        b'l' => b.is_ascii_lowercase(),
+        b'p' => b.is_ascii_punctuation(),
+        b's' => matches!(b, b' ' | b'\t'..=b'\r'),
+        b'u' => b.is_ascii_uppercase(),
+        b'w' => b.is_ascii_alphanumeric(),
+        b'x' => b.is_ascii_hexdigit(),
+        b'z' => b == 0,
+        _ => return code == b,
+    };
+    positive != code.is_ascii_uppercase()
+}
+
+// The first ']' in a set is literal. Escaped ']' never closes the set.
+fn set_end(pattern: &[u8], start: usize) -> Result<usize> {
+    let mut i = start + 1;
+    if pattern.get(i) == Some(&b'^') {
+        i += 1;
+    }
+    while let Some(&b) = pattern.get(i) {
+        i += if b == b'%' { 2 } else { 1 };
+        if pattern.get(i) == Some(&b']') {
+            return Ok(i + 1);
+        }
+    }
+    Err("malformed pattern (missing ']')".into())
+}
+
+fn set_contains(b: u8, set: &[u8]) -> bool {
+    let inverse = set[1] == b'^';
+    let mut items = &set[1 + usize::from(inverse)..set.len() - 1];
+    while let Some(&head) = items.first() {
+        let (hit, advance) = match items {
+            [b'%', code, ..] => (class(b, *code), 2),
+            [lo, b'-', hi, ..] => (*lo <= b && b <= *hi, 3),
+            _ => (head == b, 1),
+        };
+        if hit {
+            return !inverse;
+        }
+        items = &items[advance..];
+    }
+    inverse
+}
+
+struct Matcher<'a> {
+    source: &'a [u8],
+    pattern: &'a [u8],
+    work: usize,
+}
+
+impl Matcher<'_> {
+    fn spend(&mut self, units: usize) -> Result<()> {
+        self.work = self.work.checked_sub(units).ok_or("pattern too complex")?;
+        Ok(())
+    }
+
+    fn accepts(&mut self, at: usize, start: usize, end: usize) -> Result<bool> {
+        self.spend(end - start)?;
+        let Some(&b) = self.source.get(at) else {
+            return Ok(false);
+        };
+        Ok(match self.pattern[start] {
+            b'.' => true,
+            b'%' => class(b, self.pattern[start + 1]),
+            b'[' => set_contains(b, &self.pattern[start..end]),
+            literal => b == literal,
+        })
+    }
+
+    fn balanced(&mut self, at: usize, left: u8, right: u8) -> Result<Option<usize>> {
+        if self.source.get(at) != Some(&left) {
+            return Ok(None);
+        }
+        let mut depth = 1;
+        for i in at + 1..self.source.len() {
+            self.spend(1)?;
+            if self.source[i] == right {
+                depth -= 1;
+                if depth == 0 {
+                    return Ok(Some(i + 1));
+                }
+            } else if self.source[i] == left {
+                depth += 1;
+            }
+        }
+        Ok(None)
+    }
+
+    fn attempt(&mut self, start: usize) -> Result<Option<Hit>> {
+        let p = self.pattern;
+        let s = self.source;
+        let mut at = start;
+        let mut i = 0;
+        let mut captures = Vec::new();
+        let mut stack: Vec<Choice> = Vec::new();
+        'scan: loop {
+            self.spend(1)?;
+            let Some(&b) = p.get(i) else {
+                if captures.iter().any(|c| matches!(c, Capture::Open(_))) {
+                    return Err("unfinished capture".into());
+                }
+                return Ok(Some(Hit { start, end: at, captures }));
+            };
+            match b {
+                b'(' => {
+                    if captures.len() == MAX_CAPTURES {
+                        return Err("too many captures".into());
+                    }
+                    if p.get(i + 1) == Some(&b')') {
+                        captures.push(Capture::Position(at));
+                        i += 2;
+                    } else {
+                        captures.push(Capture::Open(at));
+                        i += 1;
+                    }
+                    continue;
+                }
+                b')' => {
+                    let Some(slot) = captures.iter_mut().rev().find(|c| matches!(c, Capture::Open(_))) else {
+                        return Err("invalid pattern capture".into());
+                    };
+                    if let Capture::Open(begin) = *slot {
+                        *slot = Capture::Span(begin, at);
+                    }
+                    i += 1;
+                    continue;
+                }
+                b'$' if i + 1 == p.len() => {
+                    if at == s.len() {
+                        i += 1;
+                        continue;
+                    }
+                }
+                b'%' if p.get(i + 1) == Some(&b'b') => {
+                    let pair = p.get(i + 2..i + 4).ok_or("missing arguments to %b")?;
+                    if let Some(next) = self.balanced(at, pair[0], pair[1])? {
+                        at = next;
+                        i += 4;
+                        continue;
+                    }
+                }
+                b'%' if p.get(i + 1) == Some(&b'f') => {
+                    if p.get(i + 2) != Some(&b'[') {
+                        return Err("missing '[' after %f".into());
+                    }
+                    let end = set_end(p, i + 2)?;
+                    self.spend(end - i)?;
+                    let set = &p[i + 2..end];
+                    let prev = if at == 0 { 0 } else { s[at - 1] };
+                    let next = s.get(at).copied().unwrap_or(0);
+                    if !set_contains(prev, set) && set_contains(next, set) {
+                        i = end;
+                        continue;
+                    }
+                }
+                b'%' if p.get(i + 1).is_some_and(u8::is_ascii_digit) => {
+                    let number = usize::from(p[i + 1] - b'0');
+                    let Some(Capture::Span(a, z)) = number.checked_sub(1).and_then(|n| captures.get(n)) else {
+                        return Err("invalid capture index".into());
+                    };
+                    self.spend(z - a)?;
+                    if s[at..].starts_with(&s[*a..*z]) {
+                        at += z - a;
+                        i += 2;
+                        continue;
+                    }
+                }
+                _ => {
+                    let end = match b {
+                        b'[' => set_end(p, i)?,
+                        b'%' if i + 1 == p.len() => return Err("pattern ends with '%'".into()),
+                        b'%' => i + 2,
+                        _ => i + 1,
+                    };
+                    match p.get(end) {
+                        Some(b'-') => {
+                            stack.push(Choice {
+                                at, resume: end + 1, retry: Retry::Longer { atom: i, end },
+                                captures: captures.clone(),
+                            });
+                            i = end + 1;
+                        }
+                        Some(quantifier @ (b'+' | b'*' | b'?')) => {
+                            let begin = at;
+                            while self.accepts(at, i, end)? {
+                                at += 1;
+                                if *quantifier == b'?' {
+                                    break;
+                                }
+                            }
+                            let min = begin + usize::from(*quantifier == b'+');
+                            if at >= min {
+                                if at > min {
+                                    stack.push(Choice {
+                                        at, resume: end + 1, retry: Retry::Shorter { min },
+                                        captures: captures.clone(),
+                                    });
+                                }
+                                i = end + 1;
+                            }
+                        }
+                        _ if self.accepts(at, i, end)? => {
+                            i = end;
+                            at += 1;
+                        }
+                        _ => {}
+                    }
+                    if stack.len() > MAX_CHOICES {
+                        return Err("pattern too complex".into());
+                    }
+                    if i >= end {
+                        continue;
+                    }
+                }
+            }
+            while let Some(frame) = stack.last_mut() {
+                let possible = match frame.retry {
+                    Retry::Shorter { min } if frame.at > min => {
+                        frame.at -= 1;
+                        true
+                    }
+                    Retry::Longer { atom, end } if self.accepts(frame.at, atom, end)? => {
+                        frame.at += 1;
+                        true
+                    }
+                    _ => false,
+                };
+                if possible {
+                    at = frame.at;
+                    i = frame.resume;
+                    captures.clone_from(&frame.captures);
+                    continue 'scan;
+                }
+                stack.pop();
+            }
+            return Ok(None);
+        }
+    }
+}
+
+fn extend(out: &mut Vec<u8>, value: &[u8]) -> Result<()> {
+    if value.len() > MAX_OUTPUT - out.len() {
+        return Err("pattern result too large".into());
+    }
+    out.extend_from_slice(value);
+    Ok(())
+}
+
+impl Hit {
+    fn capture(&self, index: usize) -> Result<Capture> {
+        if index == 0 || (index == 1 && self.captures.is_empty()) {
+            return Ok(Capture::Span(self.start, self.end));
+        }
+        self.captures.get(index - 1).copied().ok_or_else(|| "invalid capture index".into())
+    }
+
+    fn results(&self, s: &[u8], find: bool) -> Result<Vec<Value>> {
+        let mut result = Vec::new();
+        if find {
+            result.push(Int(self.start as i64 + 1));
+            result.push(Int(self.end as i64));
+        }
+        let mut remaining = MAX_OUTPUT;
+        for i in 1..=self.captures.len().max(usize::from(!find)) {
+            result.push(match self.capture(i)? {
+                Capture::Position(at) => Int(at as i64 + 1),
+                Capture::Span(a, b) => {
+                    remaining = remaining.checked_sub(b - a).ok_or("pattern result too large")?;
+                    Bytes(s[a..b].to_vec())
+                }
+                Capture::Open(_) => return Err("unfinished capture".into()),
+            });
+        }
+        Ok(result)
+    }
+
+    fn replace(&self, out: &mut Vec<u8>, source: &[u8], replacement: &[u8]) -> Result<()> {
+        let mut bytes = replacement.iter();
+        while let Some(&b) = bytes.next() {
+            if b != b'%' {
+                extend(out, &[b])?;
+                continue;
+            }
+            match bytes.next() {
+                Some(b'%') => extend(out, b"%")?,
+                Some(n @ b'0'..=b'9') => match self.capture(usize::from(*n - b'0'))? {
+                    Capture::Span(a, b) => extend(out, &source[a..b])?,
+                    Capture::Position(at) => extend(out, (at + 1).to_string().as_bytes())?,
+                    Capture::Open(_) => return Err("unfinished capture".into()),
+                },
+                _ => return Err("invalid use of '%' in replacement string".into()),
+            }
+        }
+        Ok(())
+    }
+}
+
+pub fn search(s: &[u8], p: &[u8], start: usize, find: bool, plain: bool) -> Result<Vec<Value>> {
+    if start > s.len() {
+        return Ok(vec![Nil]);
+    }
+    if find && (plain || !p.iter().any(|b| b"^$*+?.([%-".contains(b))) {
+        let mut budget = MAX_WORK;
+        for at in start..=s.len() {
+            if s.len() - at < p.len() {
+                break;
+            }
+            if p.is_empty() || s.get(at) == p.first() {
+                budget = budget.checked_sub(p.len()).ok_or("plain search too complex")?;
+                if s[at..].starts_with(p) {
+                    return Ok(vec![Int(at as i64 + 1), Int((at + p.len()) as i64)]);
+                }
+            }
+        }
+        return Ok(vec![Nil]);
+    }
+    let anchored = p.starts_with(b"^");
+    let mut matcher = Matcher { source: s, pattern: &p[usize::from(anchored)..], work: MAX_WORK };
+    for pos in start..=s.len() {
+        if let Some(hit) = matcher.attempt(pos)? {
+            return hit.results(s, find);
+        }
+        if anchored {
+            break;
+        }
+    }
+    Ok(vec![Nil])
+}
+
+pub fn gsub(s: &[u8], p: &[u8], replacement: &[u8], limit: usize) -> Result<Vec<Value>> {
+    let anchored = p.starts_with(b"^");
+    let mut matcher = Matcher { source: s, pattern: &p[usize::from(anchored)..], work: MAX_WORK };
+    let mut output = Vec::new();
+    let mut pos = 0;
+    let mut previous = None;
+    let mut count = 0;
+    while count < limit {
+        if let Some(hit) = matcher.attempt(pos)?.filter(|hit| Some(hit.end) != previous) {
+            matcher.spend(replacement.len())?;
+            hit.replace(&mut output, s, replacement)?;
+            count += 1;
+            pos = hit.end;
+            previous = Some(pos);
+        } else if let Some(byte) = s.get(pos) {
+            extend(&mut output, &[*byte])?;
+            pos += 1;
+        } else {
+            break;
+        }
+        if anchored {
+            break;
+        }
+    }
+    extend(&mut output, &s[pos..])?;
+    Ok(vec![Bytes(output), Int(count as i64)])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn greedy_lazy_and_backreferences() -> Result<()> {
+        assert_eq!(search(b"abcabc", b"^(%a+)%1$", 0, false, false)?, vec![Bytes(b"abc".to_vec())]);
+        assert_eq!(search(b"axbxc", b"()a.-x()", 0, false, false)?, vec![Int(1), Int(4)]);
+        assert_eq!(search(b"abc", b"^a?ab[c-z]$", 0, true, false)?, vec![Int(1), Int(3)]);
+        Ok(())
+    }
+
+    #[test]
+    fn frontiers_balance_and_plain() -> Result<()> {
+        assert_eq!(search(b"1hello!", b"%f[%a]%w+%f[%A]", 0, true, false)?, vec![Int(2), Int(6)]);
+        assert_eq!(search(b"foo(a(b)c)", b"%b()", 0, true, false)?, vec![Int(4), Int(10)]);
+        assert_eq!(search(b"foo.*", b".*", 0, true, true)?, vec![Int(4), Int(5)]);
+        Ok(())
+    }
+
+    #[test]
+    fn replacements_progress_after_empty_match() -> Result<()> {
+        assert_eq!(gsub(b"ab", b"", b"-", 5)?, vec![Bytes(b"-a-b-".to_vec()), Int(3)]);
+        assert_eq!(gsub(b"3:4", b"(%d)", b"[%1]", 1)?, vec![Bytes(b"[3]:4".to_vec()), Int(1)]);
+        assert!(gsub(b"", b"[", b"foo", 5).is_err());
+        Ok(())
+    }
+}

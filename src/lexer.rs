@@ -1,0 +1,363 @@
+//! Lua 5.5 source lexer. Input and string literals are byte sequences.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Token {
+    Name(String),
+    Int(i64),
+    Float(f64),
+    Bytes(Vec<u8>),
+    Sym(&'static str),
+    Eof,
+}
+
+const KEYWORDS: &[&str] = &[
+    "and", "break", "do", "else", "elseif", "end", "false", "for", "function", "global", "goto",
+    "if", "in", "local", "nil", "not", "or", "repeat", "return", "then", "true", "until", "while",
+];
+
+const SYMBOLS: &[&str] = &[
+    "...", "..", "//", "==", ">=", "<=", "~=", "<<", ">>", "::", "+", "-", "*", "/", "%", "^",
+    "#", "&", "~", "|", "<", ">", "=", "(", ")", "{", "}", "[", "]", ";", ":", ",", ".",
+];
+
+pub fn lex(source: &[u8]) -> Result<Vec<Token>, String> {
+    let mut scanner = Scanner {
+        rest: source,
+        line: 1,
+    };
+    let mut tokens = Vec::new();
+    loop {
+        let token = scanner
+            .next_token()
+            .map_err(|message| format!("line {}: {message}", scanner.line))?;
+        if token == Token::Eof {
+            tokens.push(token);
+            return Ok(tokens);
+        }
+        tokens.push(token);
+    }
+}
+
+struct Scanner<'a> {
+    rest: &'a [u8],
+    line: usize,
+}
+
+fn space(byte: u8) -> bool {
+    matches!(byte, b' ' | b'\t'..=b'\r')
+}
+
+fn digit(byte: u8) -> Option<u32> {
+    char::from(byte).to_digit(16)
+}
+
+impl Scanner<'_> {
+    fn peek(&self) -> Option<u8> {
+        self.rest.first().copied()
+    }
+
+    fn pop(&mut self) -> Option<u8> {
+        let (head, tail) = self.rest.split_first()?;
+        self.rest = tail;
+        Some(*head)
+    }
+
+    fn take(&mut self, expected: u8) -> bool {
+        if self.peek() == Some(expected) {
+            self.rest = &self.rest[1..];
+            true
+        } else {
+            false
+        }
+    }
+
+    fn newline(&mut self) -> bool {
+        if self.take(b'\n') {
+            self.take(b'\r');
+        } else if self.take(b'\r') {
+            self.take(b'\n');
+        } else {
+            return false;
+        }
+        self.line += 1;
+        true
+    }
+
+    fn skip_space(&mut self) {
+        while self.peek().is_some_and(space) {
+            if !self.newline() {
+                self.pop();
+            }
+        }
+    }
+
+    fn next_token(&mut self) -> Result<Token, &'static str> {
+        loop {
+            self.skip_space();
+            if !self.rest.starts_with(b"--") {
+                break;
+            }
+            self.rest = &self.rest[2..];
+            if self.long_string(true)?.is_none() {
+                while !matches!(self.peek(), None | Some(b'\r' | b'\n')) {
+                    self.pop();
+                }
+            }
+        }
+        let Some(first) = self.peek() else {
+            return Ok(Token::Eof);
+        };
+        if first == b'[' && let Some(bytes) = self.long_string(false)? {
+            return Ok(Token::Bytes(bytes));
+        }
+        if matches!(first, b'\'' | b'"') {
+            self.pop();
+            return self.quoted(first).map(Token::Bytes);
+        }
+        if first.is_ascii_alphabetic() || first == b'_' {
+            let input = self.rest;
+            while self.peek().is_some_and(|b| b.is_ascii_alphanumeric() || b == b'_') {
+                self.pop();
+            }
+            let word = str::from_utf8(&input[..input.len() - self.rest.len()])
+                .map_err(|_| "invalid identifier")?;
+            return Ok(match KEYWORDS.iter().copied().find(|&kw| kw == word) {
+                Some(keyword) => Token::Sym(keyword),
+                None => Token::Name(word.to_owned()),
+            });
+        }
+        if first.is_ascii_digit()
+            || (first == b'.' && self.rest.get(1).is_some_and(u8::is_ascii_digit))
+        {
+            return self.number();
+        }
+        for &symbol in SYMBOLS {
+            if let Some(tail) = self.rest.strip_prefix(symbol.as_bytes()) {
+                self.rest = tail;
+                return Ok(Token::Sym(symbol));
+            }
+        }
+        Err("unexpected character")
+    }
+
+    fn long_string(&mut self, comment: bool) -> Result<Option<Vec<u8>>, &'static str> {
+        let Some(rest) = self.rest.strip_prefix(b"[") else {
+            return Ok(None);
+        };
+        let equals = rest.iter().take_while(|&&b| b == b'=').count();
+        if rest.get(equals) != Some(&b'[') {
+            return if equals == 0 || comment {
+                Ok(None)
+            } else {
+                Err("invalid long string delimiter")
+            };
+        }
+        self.rest = &rest[equals + 1..];
+        self.newline();
+        let mut bytes = Vec::new();
+        loop {
+            if self.rest.starts_with(b"]")
+                && self.rest[1..].starts_with(&rest[..equals])
+                && self.rest.get(equals + 1) == Some(&b']')
+            {
+                self.rest = &self.rest[equals + 2..];
+                return Ok(Some(bytes));
+            }
+            let byte = if self.newline() {
+                b'\n'
+            } else {
+                self.pop().ok_or(if comment {
+                    "unfinished long comment"
+                } else {
+                    "unfinished long string"
+                })?
+            };
+            if !comment {
+                bytes.push(byte);
+            }
+        }
+    }
+
+    fn quoted(&mut self, quote: u8) -> Result<Vec<u8>, &'static str> {
+        let mut bytes = Vec::new();
+        loop {
+            match self.pop().ok_or("unfinished string")? {
+                b if b == quote => return Ok(bytes),
+                b'\n' | b'\r' => return Err("unfinished string"),
+                b'\\' if self.newline() => bytes.push(b'\n'),
+                b'\\' => match self.pop().ok_or("unfinished escape")? {
+                    b'a' => bytes.push(7),
+                    b'b' => bytes.push(8),
+                    b'f' => bytes.push(12),
+                    b'n' => bytes.push(b'\n'),
+                    b'r' => bytes.push(b'\r'),
+                    b't' => bytes.push(b'\t'),
+                    b'v' => bytes.push(11),
+                    b @ (b'\\' | b'\'' | b'"') => bytes.push(b),
+                    b'z' => self.skip_space(),
+                    b'x' => {
+                        let hi = self.pop().and_then(digit).ok_or("hex digit expected")?;
+                        let lo = self.pop().and_then(digit).ok_or("hex digit expected")?;
+                        bytes.push((hi * 16 + lo) as u8);
+                    }
+                    b'u' => self.unicode(&mut bytes)?,
+                    b @ b'0'..=b'9' => {
+                        let mut n = u16::from(b - b'0');
+                        for _ in 0..2 {
+                            if let Some(d @ b'0'..=b'9') = self.peek() {
+                                n = n * 10 + u16::from(d - b'0');
+                                self.pop();
+                            }
+                        }
+                        bytes.push(u8::try_from(n).map_err(|_| "decimal escape too large")?);
+                    }
+                    _ => return Err("invalid escape"),
+                },
+                b => bytes.push(b),
+            }
+        }
+    }
+
+    // Lua accepts the original UTF-8 range up to 31 bits, including surrogates.
+    fn unicode(&mut self, bytes: &mut Vec<u8>) -> Result<(), &'static str> {
+        if !self.take(b'{') {
+            return Err("missing '{'");
+        }
+        let mut code = self.pop().and_then(digit).ok_or("hex digit expected")?;
+        while let Some(n) = self.peek().and_then(digit) {
+            if code > 0x07ff_ffff {
+                return Err("UTF-8 value too large");
+            }
+            self.pop();
+            code = (code << 4) | n;
+        }
+        if !self.take(b'}') {
+            return Err("missing '}'");
+        }
+        if code < 128 {
+            bytes.push(code as u8);
+            return Ok(());
+        }
+        let mut tail = [0; 5];
+        let mut mask = 0x3f;
+        let mut count = 0;
+        while code > mask {
+            tail[count] = 0x80 | (code & 63) as u8;
+            code >>= 6;
+            mask >>= 1;
+            count += 1;
+        }
+        bytes.push((!((mask << 1) | 1) | code) as u8);
+        bytes.extend(tail[..count].iter().rev());
+        Ok(())
+    }
+
+    fn number(&mut self) -> Result<Token, &'static str> {
+        let source = self.rest;
+        let hex = source.starts_with(b"0x") || source.starts_with(b"0X");
+        let exp = if hex { b'p' } else { b'e' };
+        while let Some(b) = self.peek() {
+            if b.to_ascii_lowercase() == exp {
+                self.pop();
+                if !self.take(b'+') {
+                    self.take(b'-');
+                }
+            } else if b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.') {
+                self.pop();
+            } else {
+                break;
+            }
+        }
+        let raw = str::from_utf8(&source[..source.len() - self.rest.len()])
+            .map_err(|_| "malformed number")?;
+        if hex {
+            hex_number(&raw[2..]).ok_or("malformed number")
+        } else if let Ok(n) = raw.parse::<i64>() {
+            Ok(Token::Int(n))
+        } else {
+            raw.parse().map(Token::Float).map_err(|_| "malformed number")
+        }
+    }
+}
+
+fn hex_number(raw: &str) -> Option<Token> {
+    let (mantissa, exponent) = match raw.split_once(['p', 'P']) {
+        Some((m, e)) => (m, Some(e.parse::<i32>().ok()?)),
+        None => (raw, None),
+    };
+    let mut int = 0_i64;
+    let mut float = 0.0;
+    let mut scale = exponent.unwrap_or(0);
+    let mut point = false;
+    let mut seen = false;
+    let mut significant = 0;
+    for byte in mantissa.bytes() {
+        if byte == b'.' && !point {
+            point = true;
+            continue;
+        }
+        let n = digit(byte)?;
+        seen = true;
+        int = int.wrapping_mul(16).wrapping_add(i64::from(n));
+        if point {
+            scale = scale.saturating_sub(4);
+        }
+        if significant < 16 {
+            float = float * 16.0 + f64::from(n);
+            if n != 0 || significant != 0 {
+                significant += 1;
+            }
+        } else {
+            scale = scale.saturating_add(4);
+        }
+    }
+    if !seen {
+        return None;
+    }
+    if !point && exponent.is_none() {
+        return Some(Token::Int(int));
+    }
+    if float == 0.0 {
+        return Some(Token::Float(0.0));
+    }
+    if scale < -1022 {
+        float *= 2.0_f64.powi(-1022);
+        scale += 1022;
+    }
+    Some(Token::Float(float * 2.0_f64.powi(scale.clamp(-1022, 1024))))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Token::*, lex};
+
+    #[test]
+    fn identifiers_comments_and_longest_symbols() {
+        assert_eq!(
+            lex(b"--[=[foo\n]=]global g_1 = ... // 2 -- end"),
+            Ok(vec![Sym("global"), Name("g_1".into()), Sym("="), Sym("..."), Sym("//"), Int(2), Eof])
+        );
+    }
+
+    #[test]
+    fn literal_bytes_and_lines() {
+        assert_eq!(
+            lex(b"[=[\r\none\n\rtwo]=] '\\xFF\\000\\z \n\\u{1f600}'"),
+            Ok(vec![Bytes(b"one\ntwo".to_vec()), Bytes(vec![255, 0, 240, 159, 152, 128]), Eof])
+        );
+    }
+
+    #[test]
+    fn integer_wrap_and_floats() {
+        assert_eq!(
+            lex(b"0xffffffffffffffff .5 1e-2 0x1.8p+2"),
+            Ok(vec![Int(-1), Float(0.5), Float(0.01), Float(6.0), Eof])
+        );
+    }
+
+    #[test]
+    fn invalid_literals() {
+        for src in ["1..2", "0x", "2abc", "1e+", "'\\256'", "'\\u{80000000}'", "--[=[", "[==x"] {
+            assert!(lex(src.as_bytes()).is_err(), "{src}");
+        }
+    }
+}

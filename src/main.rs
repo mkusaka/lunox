@@ -1,0 +1,152 @@
+#![forbid(unsafe_code)]
+use lunox::{Lua, compiler::compile, render};
+use std::ffi::OsString;
+use std::io::{self, BufRead, IsTerminal, Read, Write};
+use std::process::ExitCode;
+
+const VERSION: &str = concat!("Lunox ", env!("CARGO_PKG_VERSION"), " (Lua 5.5)");
+const USAGE: &str = "Usage: lunox [options] [script [args...]]
+  -e code   execute a chunk before the script
+  -i        enter interactive mode after executing the script
+  -v        print the version
+  --        stop option processing
+  -         read the script from stdin";
+
+fn execute(lua: &mut Lua, text: &[u8], args: Option<&[Vec<u8>]>, echo: bool) -> Result<(), String> {
+    let result = match args {
+        Some(args) => lua.run_script(text, args),
+        None => lua.run(text),
+    };
+    let mut out = io::stdout().lock();
+    out.write_all(&lua.take_output()).map_err(|e| e.to_string())?;
+    let values = result?;
+    if echo && !values.is_empty() {
+        for (i, value) in values.iter().enumerate() {
+            if i != 0 {
+                out.write_all(b"\t").map_err(|e| e.to_string())?;
+            }
+            out.write_all(&render(value)).map_err(|e| e.to_string())?;
+        }
+        out.write_all(b"\n").map_err(|e| e.to_string())?;
+    }
+    out.flush().map_err(|e| e.to_string())
+}
+
+fn repl(lua: &mut Lua) -> io::Result<()> {
+    let mut input = io::stdin().lock();
+    let mut chunk = Vec::new();
+    loop {
+        if input.is_terminal() {
+            let mut stdout = io::stdout().lock();
+            stdout.write_all(if chunk.is_empty() { b"> " } else { b">> " })?;
+            stdout.flush()?;
+        }
+        if input.read_until(b'\n', &mut chunk)? == 0 {
+            if !chunk.is_empty() {
+                eprintln!("lunox: incomplete input");
+            }
+            return Ok(());
+        }
+        let mut expression = b"return ".to_vec();
+        expression.extend_from_slice(&chunk);
+        let code = if compile(&expression).is_ok() {
+            &expression
+        } else {
+            if let Err(error) = compile(&chunk)
+                && (error.ends_with("<eof>") || error.contains("unfinished long"))
+            {
+                continue;
+            }
+            &chunk
+        };
+        if let Err(error) = execute(lua, code, None, true) {
+            eprintln!("lunox: {error}");
+        }
+        chunk.clear();
+    }
+}
+
+fn script_body(input: &[u8]) -> &[u8] {
+    let input = input.strip_prefix(b"\xef\xbb\xbf").unwrap_or(input);
+    if input.starts_with(b"#") {
+        &input[input.iter().position(|&b| b == b'\n').unwrap_or(input.len())..]
+    } else {
+        input
+    }
+}
+
+fn run() -> Result<(), String> {
+    let argv: Vec<OsString> = std::env::args_os().collect();
+    let args: Vec<Vec<u8>> = argv.iter().map(|s| s.as_encoded_bytes().to_vec()).collect();
+    let mut index = 1;
+    let mut commands = Vec::new();
+    let mut interactive = false;
+    let mut version = false;
+    let mut literal = false;
+    while let Some(option) = args.get(index) {
+        match option.as_slice() {
+            b"--" => {
+                literal = true;
+                index += 1;
+                break;
+            }
+            b"-" => break,
+            b"-i" => interactive = true,
+            b"-v" => version = true,
+            b"-h" | b"--help" => {
+                println!("{USAGE}");
+                return Ok(());
+            }
+            b"-e" => {
+                index += 1;
+                let code = args.get(index).ok_or("missing argument for -e")?;
+                commands.push(code.as_slice());
+            }
+            [b'-', b'e', code @ ..] => commands.push(code),
+            [b'-', ..] => return Err(format!("unrecognized option\n{USAGE}")),
+            _ => break,
+        }
+        index += 1;
+    }
+    if index == args.len() && commands.is_empty() && !version && io::stdin().is_terminal() {
+        interactive = true;
+    }
+    if version || interactive {
+        println!("{VERSION}");
+    }
+    let mut lua = Lua::new();
+    lua.set_args(&args, if index < args.len() { index } else { 0 });
+    let implicit_stdin = commands.is_empty() && !version && !interactive;
+    for code in commands {
+        execute(&mut lua, code, None, false)?;
+    }
+    if index < args.len() || implicit_stdin {
+        let mut bytes = Vec::new();
+        let script_args = if let Some(path) = argv.get(index) {
+            if !literal && path.as_os_str() == std::ffi::OsStr::new("-") {
+                io::stdin().read_to_end(&mut bytes).map_err(|e| e.to_string())?;
+            } else {
+                bytes = std::fs::read(path).map_err(|e| format!("cannot read script: {e}"))?;
+            }
+            &args[index + 1..]
+        } else {
+            io::stdin().read_to_end(&mut bytes).map_err(|e| e.to_string())?;
+            &args[..0]
+        };
+        execute(&mut lua, script_body(&bytes), Some(script_args), false)?;
+    }
+    if interactive {
+        repl(&mut lua).map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
+fn main() -> ExitCode {
+    match run() {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(message) => {
+            eprintln!("lunox: {message}");
+            ExitCode::FAILURE
+        }
+    }
+}
