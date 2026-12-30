@@ -119,6 +119,14 @@ impl<'a> Source<'a> {
         }
     }
 
+    fn reads(&self, slot: &Slot) -> bool {
+        let aliases = |input: &Input<'_>| matches!(input, Input::Local(s) if Rc::ptr_eq(s,slot));
+        match self {
+            Self::Read(input) => aliases(input),
+            Self::Binary(left, _, right) => aliases(left) || aliases(right),
+        }
+    }
+
     fn resolve(
         vm: &Lua,
         env: &'a Env,
@@ -368,6 +376,39 @@ pub(super) fn execute(
             }
         }
     }
+    // A computed projection may also update a separate captured counter.
+    // Batch only when neither write can feed the expression or alias the
+    // other write. Arguments observing the captured cell need snapshots.
+    if let [store] = stores.as_slice()
+        && let Dest::Local(dest) = store.dest
+        && !store.source.reads(dest)
+        && store
+            .update
+            .as_ref()
+            .is_none_or(|u| !Rc::ptr_eq(&u.slot, dest) && !store.source.reads(&u.slot))
+    {
+        // Preserve the generic path's exact first partial batch, then
+        // publish both writes at each multiple of 1024 remaining visits.
+        while let Some((n, _, tail)) = identity_batch(x, remaining) {
+            let last = x.wrapping_add(step.wrapping_mul(n as i64 - 1));
+            let result = store.source.eval(last);
+            if let Some(update) = &store.update {
+                let Value::Int(acc) = *update.slot.borrow() else {
+                    unreachable!("preflight checked integer")
+                };
+                let (value, _, _) = run_batch(&update.op, acc, update.delta, 0, n as u64 - 1);
+                update.slot.replace(Value::Int(value));
+            }
+            dest.replace(Value::Int(result));
+            x = last.wrapping_add(step);
+            remaining = tail;
+            if poll(vm, control, remaining)? {
+                return Ok(false);
+            }
+        }
+        store.apply(vm, x)?;
+        return Ok(true);
+    }
     // A single self-update has no other readers. Keep its running value
     // in a register and write back to the original (possibly captured) slot.
     if let [
@@ -509,6 +550,14 @@ fn run_batch(
     remaining: u64,
 ) -> (i64, i64, Option<u64>) {
     let (steps, tail) = batch_bounds(remaining);
+    // Complete batches have constant coefficients, including for
+    // descending and invariant operands. A partial tail still uses
+    // exactly the scalar steps determined by the residual counter.
+    if steps == 1024 && matches!(op, Op::Add | Op::Sub) {
+        let sum = super::bytevm::register_loop::sum_1024(operand, delta);
+        let next = operand.wrapping_add(delta.wrapping_mul(1024));
+        return (op.eval(acc, sum), next, tail);
+    }
     for _ in 0..steps {
         acc = op.eval(acc, operand);
         operand = operand.wrapping_add(delta);
@@ -581,6 +630,20 @@ fn nine_additions_match_series() {
     assert!(tail.is_none());
 }
 
+#[cfg(kani)]
+#[kani::proof]
+fn complete_source_batches_match_widened_series() {
+    let acc = kani::any::<i64>();
+    let operand = kani::any::<i64>();
+    let delta = kani::any::<i64>();
+    let sum = 1024 * i128::from(operand) + 523776 * i128::from(delta);
+    let next = (i128::from(operand) + 1024 * i128::from(delta)) as i64;
+    let add = run_batch(&Op::Add, acc, operand, delta, 1023);
+    let sub = run_batch(&Op::Sub, acc, operand, delta, 1024);
+    assert_eq!(add, ((i128::from(acc) + sum) as i64, next, None));
+    assert_eq!(sub, ((i128::from(acc) - sum) as i64, next, Some(0)));
+}
+
 #[test]
 fn publication_boundaries_match_immediate_execution() {
     assert_eq!(batch_bounds(u64::MAX), (1024, Some(u64::MAX - 1024)));
@@ -602,4 +665,29 @@ fn publication_boundaries_match_immediate_execution() {
             }
         }
     }
+}
+
+#[test]
+fn projection_preserves_captured_argument_snapshots_and_destination_aliases() -> super::Result<()> {
+    let source = br#"local n,c=0,2
+local function nextval(x) c=c+7 return x*3 end
+for i=4099,1,-2 do n=nextval(i) end
+print(n,c)
+local function capture(x) c=c+1 return x end
+for i=1,2050 do n=capture(c) end
+print(n,c)
+local function alias(x) n=n+2 return x+1 end
+for i=1,1030 do n=alias(n) end
+print(n,c)
+local function sub(x) return x-200 end
+for i=1,1024 do n=sub(i) end
+print(n)
+"#;
+    let mut vm = Lua::new();
+    vm.run(source)?;
+    assert_eq!(
+        vm.take_output(),
+        b"3\t14352\n16401\t16402\n17431\t16402\n824\n"
+    );
+    Ok(())
 }

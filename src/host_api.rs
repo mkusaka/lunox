@@ -53,7 +53,7 @@ pub(super) struct Peer {
     thread_handles: std::collections::HashSet<usize>,
     stack_bytes: std::collections::HashMap<usize, (usize, usize)>,
     // Coroutine and stack prefix beneath a direct host call.
-    call_base: (usize, usize),
+    call_bases: Vec<(usize, usize)>,
     identities: std::collections::BTreeMap<super::gc::Object, i64>,
     next_identity: i64,
     released_identities: Vec<i64>,
@@ -64,6 +64,19 @@ pub(super) struct Peer {
     // shares the lifetime of the enclosing, suspended C request.
     parked: std::collections::HashMap<usize, (String, Vec<super::Slot>)>,
     pub(super) objects: std::collections::HashMap<usize, (Handle, usize, usize)>,
+}
+
+// A callback can address any suspended caller. Its prefix is the
+// newest outstanding call on that Lua thread, not the last call overall.
+fn thread_prefix(bases: &[(usize, usize)], id: usize) -> usize {
+    let mut i = bases.len();
+    while i > 0 {
+        i -= 1;
+        if bases[i].0 == id {
+            return bases[i].1;
+        }
+    }
+    0
 }
 
 fn thread_baseline(children: usize) -> u128 {
@@ -458,7 +471,7 @@ impl Lua {
             patterns: Default::default(),
             thread_handles: Default::default(),
             stack_bytes: Default::default(),
-            call_base: (0, 0),
+            call_bases: Vec::new(),
             // The client reserves these two addresses before publishing
             // the state. Keep the ordinals synchronized with init_roots.
             identities: [
@@ -584,6 +597,14 @@ impl Lua {
             && !self.peer.as_ref().unwrap().is_external(message)
     }
 
+    pub(super) fn host_thrown_value(&mut self, value: &Value) {
+        if let Bytes(message) = value
+            && self.host_memory_message(message)
+        {
+            self.mark_allocation_error(message);
+        }
+    }
+
     fn host_finish(
         &mut self,
         s: &mut ApiStack,
@@ -592,14 +613,10 @@ impl Lua {
     ) -> Result<Values> {
         // Lua 5.5.1 lua_error treats its interned memory message specially.
         // External strings are never interned, even for the same bytes.
-        if results < 0
-            && let Bytes(message) = s.get(-1)
-            && self.host_memory_message(&message)
-        {
-            self.mark_allocation_error(&message);
-        }
         let outcome = if results < 0 {
-            self.raise(s.get(-1))
+            let error = s.get(-1);
+            self.host_thrown_value(&error);
+            self.raise(error)
         } else {
             let start = s
                 .values
@@ -1140,13 +1157,17 @@ impl Lua {
                 (&mut other, &mut markers)
             };
             let mut paused = None;
-            let previous = self.peer.as_ref().unwrap().call_base;
-            let prefix = if previous.0 == id { previous.1 } else { 0 };
-            if matches!(op.as_str(), "call" | "pcall" | "pcallk" | "callk") {
+            let direct = matches!(op.as_str(), "call" | "pcall" | "pcallk" | "callk");
+            let prefix = if direct || op == "checkstack" {
+                thread_prefix(&self.peer.as_ref().unwrap().call_bases, id)
+            } else {
+                0
+            };
+            if direct {
                 // The wire includes the error handler after the arguments.
                 // The callee begins above the caller's function slot.
                 let base = call_prefix(prefix, stack.values.len(), count(a)?);
-                self.peer.as_mut().unwrap().call_base = (id, base);
+                self.peer.as_mut().unwrap().call_bases.push((id, base));
             }
             // Only direct, unprotected C calls extend the failed frame
             // chain. lua_pcall must still unwind its own callee immediately.
@@ -1273,7 +1294,9 @@ impl Lua {
             if unprotected {
                 self.threads.peer_failure.as_mut().unwrap().unprotected -= 1;
             }
-            self.peer.as_mut().unwrap().call_base = previous;
+            if direct {
+                self.peer.as_mut().unwrap().call_bases.pop();
+            }
             if let Err(e) = &result {
                 stack
                     .values

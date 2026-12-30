@@ -423,7 +423,13 @@ and control flow through callbacks.
   a request. A failed `lua_resume` retains that status through
   `lua_status` and `lua_closethread`. In a chain of direct C callbacks
   made with `lua_call`, the innermost failed frame remains below the
-  error object. Pending closers in those frames run on reset and
+  error object. For a runtime error, clearing the entire frame before
+  reset exposes the failed function as the error object.
+  Failed arithmetic, indexing and call instructions can expose the
+  register frame and an operand description below the error.
+  A failed `error` or `assert` retains the thrown value, plus the
+  original text when Lua adds a source location.
+  Pending closers in those frames run on reset and
   can replace the original error and its status.
   When a C callback closes its own coroutine, nested protected C calls
   unwind without returning. The first close method receives one argument.

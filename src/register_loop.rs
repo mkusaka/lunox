@@ -41,10 +41,18 @@ impl Update {
     }
 }
 
+// Share the verified arithmetic-series reduction with the source
+// evaluator. This entry point only accepts a complete batch.
+#[inline]
+pub(in crate::vm) fn sum_1024(index: i64, step: i64) -> i64 {
+    Update::AddIndex.batch(0, index, step, 1024)
+}
+
 enum Plan {
     Write(usize, Update, Option<(Slot, i64)>),
     Store(usize, Update),
     Reverse,
+    Case(usize, &'static str),
 }
 
 fn integer(slot: &Slot) -> Option<i64> {
@@ -64,6 +72,77 @@ fn leaf<'a>(vm: &'a Lua, r: &Frame, base: usize, load: I) -> Option<&'a ByteFn> 
     };
     let f = vm.byte_functions.get(&id)?;
     (f.proto.flags & 3 == 0).then_some(f)
+}
+
+// Resolve a single string operand without invoking guest code. The
+// callee must remain independent of the overwritten destination and
+// the loop control registers. Only raw table hits can prove this.
+fn string_plan(vm: &Lua, r: &Frame, a: usize, dst: usize, head: I, args: &[u32]) -> Option<Plan> {
+    #[cfg(feature = "c-host")]
+    if vm.peer.as_ref().is_some_and(|peer| peer.custom_allocator) {
+        return None;
+    }
+    let temp = a + 3;
+    let callee = if args.is_empty() && head.opcode().ok()? == SelfOp && head.b() == dst {
+        let Value::Bytes(name) = r.constant(head.c()).ok()? else {
+            return None;
+        };
+        vm.raw_string_method(&r.read(dst).ok()?, &name)?
+    } else {
+        let (&arg, prefix) = args.split_last()?;
+        let arg = I(arg);
+        if arg.opcode().ok()? != Move || arg.a() != temp + 1 || arg.b() != dst {
+            return None;
+        }
+        match (head.opcode().ok()?, prefix) {
+            (Move, []) if head.b() < a => r.read(head.b()).ok()?,
+            (Getfield, []) if head.b() < a => {
+                let Value::Table(lib) = r.read(head.b()).ok()? else {
+                    return None;
+                };
+                vm.get(lib, r.constant(head.c()).ok()?)
+            }
+            (Gettabup, [field]) => {
+                let field = I(*field);
+                if field.opcode().ok()? != Getfield || field.a() != temp || field.b() != temp {
+                    return None;
+                }
+                let env = r.function.upvalues.get(head.b())?;
+                if r.regs.get(temp..)?.iter().any(|s| Rc::ptr_eq(s, env)) {
+                    return None;
+                }
+                let Value::Table(env) = *env.borrow() else {
+                    return None;
+                };
+                let Value::Table(lib) = vm.get(env, r.constant(head.c()).ok()?) else {
+                    return None;
+                };
+                vm.get(lib, r.constant(field.c()).ok()?)
+            }
+            _ => return None,
+        }
+    };
+    match callee {
+        Value::Native("string.reverse") => Some(Plan::Reverse),
+        Value::Native(name @ ("string.lower" | "string.upper")) => Some(Plan::Case(dst, name)),
+        _ => None,
+    }
+}
+
+// ADDI already encodes a signed delta, even for source subtraction.
+// For constant-pool operands, retain integer wraparound (including MIN)
+// and decline float constants before touching the accumulator.
+fn offset_delta(f: &ByteFn, op: I, helper: I) -> Option<i64> {
+    match (op.opcode().ok()?, helper.opcode().ok()?) {
+        (Addi, Mmbini) => Some(op.sc()),
+        (kind @ (Addk | Subk), Mmbink) => {
+            let crate::chunk::Constant::Int(n) = f.proto.constants.get(op.c())? else {
+                return None;
+            };
+            Some(if kind == Subk { n.wrapping_neg() } else { *n })
+        }
+        _ => None,
+    }
 }
 
 // Accept one-result straight-line functions only. Bind parameters to the
@@ -87,56 +166,8 @@ fn call(vm: &Lua, r: &Frame, a: usize, body: &[u32]) -> Option<Plan> {
     if I(head).a() != temp {
         return None;
     }
-    // SELF saves a copy of the receiver before fetching the method.
-    // Both it and the CALL result live above the loop control registers.
-    #[cfg(feature = "c-host")]
-    if matches!(I(head).opcode().ok()?, SelfOp | Gettabup)
-        && vm.peer.as_ref().is_some_and(|peer| peer.custom_allocator)
-    {
-        return None;
-    }
-    if args.is_empty() && I(head).opcode().ok()? == SelfOp && I(head).b() == dst && call.b() == 2 {
-        let Value::Bytes(name) = r.constant(I(head).c()).ok()? else {
-            return None;
-        };
-        return matches!(
-            vm.raw_string_method(&r.read(dst).ok()?, &name),
-            Some(Value::Native("string.reverse"))
-        )
-        .then_some(Plan::Reverse);
-    }
-    // A pair of raw hits resolving an actual native involution. An even
-    // number of calls preserves the byte string, including embedded NULs.
-    if let [field, arg] = args
-        && I(head).opcode().ok()? == Gettabup
-    {
-        let (head, field, arg) = (I(head), I(*field), I(*arg));
-        if field.opcode().ok()? != Getfield
-            || field.a() != temp
-            || field.b() != temp
-            || arg.opcode().ok()? != Move
-            || arg.a() != temp + 1
-            || arg.b() != dst
-            || call.b() != 2
-            || !matches!(r.read(dst).ok()?, Value::Bytes(_))
-        {
-            return None;
-        }
-        let env = r.function.upvalues.get(head.b())?;
-        if r.regs.get(temp..)?.iter().any(|s| Rc::ptr_eq(s, env)) {
-            return None;
-        }
-        let Value::Table(env) = *env.borrow() else {
-            return None;
-        };
-        let Value::Table(lib) = vm.get(env, r.constant(head.c()).ok()?) else {
-            return None;
-        };
-        return matches!(
-            vm.get(lib, r.constant(field.c()).ok()?),
-            Value::Native("string.reverse")
-        )
-        .then_some(Plan::Reverse);
+    if call.b() == 2 && matches!(*r.regs.get(dst)?.borrow(), Value::Bytes(_)) {
+        return string_plan(vm, r, a, dst, I(head), args);
     }
     integer(r.regs.get(dst)?)?;
     let f = leaf(vm, r, a, I(head))?;
@@ -188,16 +219,15 @@ fn call(vm: &Lua, r: &Frame, a: usize, body: &[u32]) -> Option<Plan> {
     let update = match first.opcode().ok()? {
         Return1 => input(first.a())?,
         Loadi if ret(1, first.a()) => Update::Constant(first.sbx()),
-        Addi if ins(1)?.opcode().ok()? == Mmbini && ret(2, first.a()) => {
-            input(first.b())?.offset(first.sc())?
+        Addi | Addk | Subk if ret(2, first.a()) => {
+            input(first.b())?.offset(offset_delta(f, first, ins(1)?)?)?
         }
         Getupval => {
             let (add, set) = (ins(1)?, ins(3)?);
             let tmp = first.a();
-            if add.opcode().ok()? != Addi
-                || add.b() != tmp
+            let delta = offset_delta(f, add, ins(2)?)?;
+            if add.b() != tmp
                 || add.a() != tmp
-                || ins(2)?.opcode().ok()? != Mmbini
                 || set.opcode().ok()? != Setupval
                 || set.a() != tmp
                 || set.b() != first.b()
@@ -220,7 +250,7 @@ fn call(vm: &Lua, r: &Frame, a: usize, body: &[u32]) -> Option<Plan> {
             return Some(Plan::Write(
                 dst,
                 Update::Index(0),
-                Some((cell.clone(), add.sc())),
+                Some((cell.clone(), delta)),
             ));
         }
         _ => return None,
@@ -256,16 +286,32 @@ fn resolve(vm: &Lua, r: &Frame, a: usize, len: usize) -> Option<Plan> {
     }
     if let [_, helper] = body
         && dst < a
-        && op.b() == dst
     {
         integer(r.regs.get(dst)?)?;
-        let update = match (op.opcode().ok()?, I(*helper).opcode().ok()?) {
-            (Add, Mmbin) if op.c() == a + 2 => Update::AddIndex,
-            (Addi, Mmbini) => Update::Add(op.sc()),
-            (Add, Mmbin) if op.c() < a && op.c() != dst => {
-                Update::Add(integer(r.regs.get(op.c())?)?)
+        let helper = I(*helper);
+        let update = if op.opcode().ok()? == Add && helper.opcode().ok()? == Mmbin {
+            let reg = if op.b() == dst {
+                op.c()
+            } else if op.c() == dst {
+                op.b()
+            } else {
+                return None;
+            };
+            if reg == a + 2 {
+                Update::AddIndex
+            } else if reg < a && reg != dst {
+                Update::Add(integer(r.regs.get(reg)?)?)
+            } else {
+                return None;
             }
-            _ => return None,
+        } else {
+            let delta = offset_delta(&r.function, op, helper)?;
+            match op.b() {
+                reg if reg == dst => Update::Add(delta),
+                reg if reg == a + 2 => Update::Index(delta),
+                reg if reg < a => Update::Constant(integer(r.regs.get(reg)?)?.wrapping_add(delta)),
+                _ => return None,
+            }
         };
         return Some(Plan::Write(dst, update, None));
     }
@@ -323,6 +369,14 @@ pub(super) fn accelerate(vm: &mut Lua, r: &Frame, a: usize, len: usize) -> Resul
                     vm.loop_store(*id, index, source.batch(0, index, 0, 1))?;
                 }
             }
+            Plan::Case(dst, name) => {
+                // Case conversion is idempotent. Execute the real native
+                // before the next poll and leave the input aliases alone.
+                if count == rem as u64 {
+                    let values = crate::stdlib::call(name, vec![r.read(*dst)?])?;
+                    r.write(*dst, super::at(&values, 0))?;
+                }
+            }
             Plan::Reverse => {
                 n &= !1;
                 if n == 0 {
@@ -335,6 +389,63 @@ pub(super) fn accelerate(vm: &mut Lua, r: &Frame, a: usize, len: usize) -> Resul
         r.write(a, Int(count as i64))?;
         r.write(a + 2, Int(x))?;
     }
+    Ok(())
+}
+
+#[test]
+fn integer_offsets_preserve_wrapping_commutation_and_float_fallback() -> Result<()> {
+    let source = br#"local n=math.maxinteger
+for i=1,3099 do n=n+512 end
+print(n)
+for i=1,1026 do n=i+n end
+print(n)
+for i=1,1026 do n=n-129 end
+print(n)
+for i=1,1026 do n=i+32768 end
+print(n)
+local function f(x) return x-5000 end
+for i=1,1026 do n=f(n) end
+print(n)
+local t=0
+for i=1,1030 do t=t+1000.5 end
+print(t,math.type(t))
+local a=1
+for i=1,9 do a=a+a end
+print(a)
+"#;
+    let p = crate::codegen::compile_chunk(source, b"=offsets")?;
+    crate::validate::validate(&p)?;
+    let mut vm = Lua::new();
+    vm.run_bytecode(&crate::chunk::dump(&p, true)?)?;
+    let expected = b"-9223372036853189121\n-9223372036852662270\n-9223372036852794624\n33794\n-5096206\n1030515.0\tfloat\n512\n";
+    assert_eq!(vm.take_output(), expected);
+    Ok(())
+}
+
+#[test]
+fn string_loop_resolves_local_aliases_without_skipping_proxy_callbacks() -> Result<()> {
+    let source = br#"local lib=string
+local rev=string.reverse
+local s='aB\0c\255'
+local alias=s
+for i=1,1029 do s=rev(s) end
+for i=1,2048 do s=lib.upper(s) end
+assert(s=='\255C\0BA' and alias=='aB\0c\255')
+for i=1,1026 do s=s:lower() end
+assert(s=='\255c\0ba')
+for i=1,1033 do s=string.reverse(s) end
+assert(s=='ab\0c\255')
+local calls=0
+local proxy=setmetatable({},{__index=function(t,k) calls=calls+1 return lib[k] end})
+for i=1,19 do s=proxy.reverse(s) end
+assert(calls==19 and s=='\255c\0ba')
+print(calls)
+"#;
+    let p = crate::codegen::compile_chunk(source, b"=transforms")?;
+    crate::validate::validate(&p)?;
+    let mut vm = Lua::new();
+    vm.run_bytecode(&crate::chunk::dump(&p, true)?)?;
+    assert_eq!(vm.take_output(), b"19\n");
     Ok(())
 }
 

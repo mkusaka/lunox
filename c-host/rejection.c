@@ -189,6 +189,30 @@ static void rehash(lua_State *L) {
     assert(live==before);
 }
 
+/* A reused VM slot receives a new wire ID before old releases arrive.
+ * Make every ID collide and exercise both signs of the newest node. */
+static void delayed_identity_release(lua_State *L, int function) {
+    size_t before=live;
+    uint64_t layout[]={8,16};
+    int64_t fresh=INT64_MAX, missing=fresh-HOST_BUCKETS;
+    int64_t older=missing-HOST_BUCKETS, first=older-HOST_BUCKETS;
+    assert(register_constructor(L,first,0,layout));
+    assert(register_constructor(L,older,1,layout));
+    deny=sizeof(ObjectAddress);
+    assert(!register_constructor(L,missing,0,layout));
+    deny=0;
+    assert(register_constructor(L,fresh,function,layout));
+    Identity *saved=*identity_slot(L,fresh);
+    assert(saved && saved->id==(function ? -fresh : fresh));
+    release_identity(L,identity_slot(L,older));
+    release_identity(L,identity_slot(L,missing));
+    release_identity(L,identity_slot(L,first));
+    release_identity(L,identity_slot(L,older));
+    assert(*identity_slot(L,fresh)==saved);
+    release_identity(L,identity_slot(L,fresh));
+    assert(live==before);
+}
+
 /* Fail light-userdata catalog growth before crossing into libc. The
  * worker must receive one complete reply and the stream stays untouched. */
 static void reject_marker(lua_State *L) {
@@ -251,6 +275,8 @@ int main(void) {
     }
     Identity *roots[HOST_BUCKETS];
     memcpy(roots,shared(L)->identities,sizeof(roots));
+    delayed_identity_release(L,0);
+    delayed_identity_release(L,1);
     rehash(L);
     size_t before=live;
     static const char payload[]="xxabcdefghijklmnopqrstuvwxyz0123456789ABCDEF";

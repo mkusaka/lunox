@@ -17,6 +17,31 @@ enum Activation {
 
 type Stack = Vec<Activation>;
 
+// With a positive level luaB_error retains the original string below
+// the concatenated one, even when luaL_where supplies an empty prefix.
+#[cfg(feature = "c-host")]
+fn base_error_prefix(target: &Value, args: &[Value]) -> Option<Value> {
+    let original = match target {
+        Value::Native("error") => {
+            if let Some(level) = args.get(1)
+                && *level != Value::Nil
+                && crate::stdlib::integer(level).ok()? as i32 <= 0
+            {
+                return None;
+            }
+            args.first()?
+        }
+        Value::Native("assert") if args.first().is_some_and(|v| !super::truth(v)) => {
+            let Some(message) = args.get(1) else {
+                return Some(bytes("assertion failed!"));
+            };
+            message
+        }
+        _ => return None,
+    };
+    matches!(original, Value::Bytes(_)).then(|| original.clone())
+}
+
 fn protected_boundary(stack: &[Activation]) -> Option<(usize, Option<usize>)> {
     let mut i = stack.len();
     while i != 0 {
@@ -682,6 +707,12 @@ impl Lua {
                         } else {
                             None
                         };
+                        #[cfg(feature = "c-host")]
+                        let original = if self.peer.is_some() {
+                            base_error_prefix(&target, &args)
+                        } else {
+                            None
+                        };
                         let result = self.call_named(target.clone(), args, name.take());
                         if let Some(usage) = previous_usage {
                             self.test_heap_mut().frames.active = usage;
@@ -704,6 +735,27 @@ impl Lua {
                             frame.release_error_argument();
                         }
                         if result.is_err() && self.threads.yield_depth == Some(self.depth + 1) {
+                            #[cfg(feature = "c-host")]
+                            if matches!(target, Value::Native("error" | "assert"))
+                                && let Some(error) = &self.pending_error
+                                && protected_boundary(stack).is_none()
+                                && let Some(failure) = &mut self.threads.peer_failure
+                                && failure.id == self.threads.current
+                                && failure.deferred.is_empty()
+                            {
+                                // luaB_error leaves the thrown object on its own
+                                // stack before lua_resume appends another copy.
+                                let mut values: Values = original.into_iter().collect();
+                                values.push(Self::protected_error(error.clone()));
+                                let slots = super::test_stack::ApiStack::new(&[], values)?;
+                                failure
+                                    .deferred
+                                    .push(super::test_api::ApiContinuation::peer(
+                                        slots,
+                                        vec![],
+                                        None,
+                                    ));
+                            }
                             // Unhandled coroutine errors retain the failing native
                             // frame until coroutine.close releases the stack.
                             self.debug_state.push(target);
@@ -944,7 +996,7 @@ impl Lua {
         #[cfg(feature = "c-host")]
         if let Some(saved) = saved {
             let mut frame = std::mem::replace(&mut self.threads.peer_failure, saved).unwrap();
-            if outcome.is_err() {
+            if let Err(message) = &mut outcome {
                 // Only the innermost failed callback exposes its stack.
                 // Self-close has reset the thread to its base instead.
                 let mut slots = Vec::new();
@@ -957,6 +1009,15 @@ impl Lua {
                     for function in frame.failed_calls.into_iter().rev() {
                         self.debug_state.push(function);
                     }
+                } else if !self.threads.closing_self()
+                    && self.pending_error.is_none()
+                    && let Some(Activation::Lua(inner)) = stack.last()
+                    && let Some(registers) = inner.host_error_slots(&mut self.debug_state, message)
+                {
+                    slots = registers;
+                    let error = bytes(message);
+                    self.pending_error = Some(error.clone());
+                    slots.push(error);
                 }
                 // C callbacks exited innermost first. Rebuild their stack
                 // order so finish_close passes each error to the next slot.
@@ -2073,8 +2134,15 @@ impl Lua {
         let failed = match self.threads.states.get_mut(&id) {
             Some(State::Failed(_, Value::Bytes(s), true)) => Some(s.clone()),
             Some(State::Failed(_, error, false)) => {
-                // luaD_seterrorobj reads the current top for LUA_ERRRUN.
-                if let Some(value) = slots.last() {
+                // luaD_seterrorobj reads top - 1 for LUA_ERRRUN. If the
+                // caller popped every slot, that is the failed function.
+                let top = slots.last().or_else(|| {
+                    self.threads
+                        .debug
+                        .get(&id)
+                        .and_then(|state| state.stack.last())
+                });
+                if let Some(value) = top {
                     *error = value.clone();
                 }
                 None

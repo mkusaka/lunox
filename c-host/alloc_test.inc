@@ -1381,6 +1381,104 @@ static void exposed_close_markers(lua_State *L) {
     }
 }
 
+static void failed_register_frames(lua_State *L) {
+    static const struct {
+        const char *source, *operand;
+        int count;
+    } cases[]={
+        {"local x=9; return x//0",NULL,4},
+        {"local x=9; local y=0; return x%y",NULL,5},
+        {"local x=9; local y=nil; return y+1"," (local 'y')",6},
+        {"local x=9; local y=nil; return y.bad"," (local 'y')",6},
+        {"local x=9; local y=nil; return y()"," (local 'y')",6},
+        {"local x=9; local y=nil; return x .. y"," (local 'y')",7},
+    };
+    for (size_t i=0; i<sizeof cases/sizeof cases[0]; ++i) {
+        lua_State *t=lua_newthread(L);
+        assert(luaL_loadstring(t,cases[i].source)==LUA_OK);
+        int n=-1;
+        assert(lua_resume(t,L,0,&n)==LUA_ERRRUN && n==cases[i].count);
+        assert(lua_gettop(t)==n && lua_tointeger(t,1)==9);
+        lua_gc(L,LUA_GCCOLLECT);
+        assert(lua_rawequal(t,-1,-2) && lua_topointer(t,-1)==lua_topointer(t,-2));
+        if (cases[i].operand) {
+            assert(!strcmp(lua_tostring(t,-3),cases[i].operand));
+            assert(strstr(lua_tostring(t,-1),cases[i].operand));
+        }
+        lua_Debug ar;
+        assert(lua_getstack(t,0,&ar));
+        const char *name=lua_getlocal(t,&ar,1);
+        assert(name && !strcmp(name,"x") && lua_tointeger(t,-1)==9);
+        lua_pop(t,1);
+        assert(lua_closethread(t,L)==LUA_ERRRUN && lua_gettop(t)==1);
+        lua_pop(L,1);
+    }
+}
+
+static void native_error_frames(void) {
+    lua_State *L=luaL_newstate();
+    assert(L);
+    static const struct {
+        const char *source, *original;
+        int count, status;
+    } cases[]={
+        {"error('stop',0)","stop",2,LUA_ERRRUN},
+        {"error('stop')","stop",3,LUA_ERRRUN},
+        {"error('stop',100)","stop",3,LUA_ERRRUN},
+        {"error(nil)","<no error object>",2,LUA_ERRRUN},
+        {"assert(false)","assertion failed!",3,LUA_ERRRUN},
+        {"assert(false,nil)","<no error object>",2,LUA_ERRRUN},
+        {"pcall(error,'caught'); error('real')","real",3,LUA_ERRRUN},
+        {"error('not enough memory',0)","not enough memory",2,LUA_ERRMEM},
+    };
+    luaL_requiref(L,LUA_GNAME,luaopen_base,1);
+    lua_pop(L,1);
+    for (size_t i=0; i<sizeof cases/sizeof cases[0]; ++i) {
+        lua_State *t=lua_newthread(L);
+        assert(luaL_loadstring(t,cases[i].source)==LUA_OK);
+        int n=-1;
+        assert(lua_resume(t,L,0,&n)==cases[i].status);
+        assert(n==cases[i].count && lua_gettop(t)==n);
+        lua_gc(L,LUA_GCCOLLECT);
+        assert(!strcmp(lua_tostring(t,1),cases[i].original));
+        assert(lua_rawequal(t,-1,-2));
+        assert(lua_closethread(t,L)==cases[i].status);
+        lua_pop(L,1);
+    }
+    lua_close(L);
+}
+
+static int clear_failure(lua_State *L) {
+    lua_pushliteral(L,"failed");
+    return lua_error(L);
+}
+
+static int call_clear_failure(lua_State *L) {
+    lua_pushcfunction(L,clear_failure);
+    lua_call(L,0,0);
+    abort();
+}
+
+static void cleared_error_stack(lua_State *L) {
+    for (int mode=0; mode<3; ++mode) {
+        lua_State *t=lua_newthread(L);
+        if (mode==2) {
+            assert(luaL_loadstring(t,"local x=nil; return x+1")==LUA_OK);
+        } else {
+            lua_pushcfunction(t,mode ? call_clear_failure : clear_failure);
+        }
+        const void *body=lua_topointer(t,1);
+        int n;
+        assert(lua_resume(t,L,0,&n)==LUA_ERRRUN);
+        lua_settop(t,0);
+        lua_gc(L,LUA_GCCOLLECT);
+        assert(lua_closethread(t,L)==LUA_ERRRUN && lua_gettop(t)==1);
+        if (mode==2) assert(lua_isfunction(t,1) && lua_topointer(t,1)==body);
+        else assert(lua_tocfunction(t,1)==clear_failure);
+        lua_pop(L,1);
+    }
+}
+
 static int late_closes, replace_error;
 
 static int late_close(lua_State *L) {
@@ -2823,7 +2921,33 @@ static int large_callback(lua_State *L) {
     return 0;
 }
 
+static int reserve_parent(lua_State *T) {
+    lua_State *L=lua_touserdata(T,1);
+    assert(lua_gettop(L)==2 && lua_checkstack(L,4000));
+    return 0;
+}
+static int child_reservation(lua_State *L) {
+    lua_State *T=lua_newthread(L);
+    lua_pushcfunction(T,reserve_parent);
+    lua_pushlightuserdata(T,L);
+    lua_call(T,1,0);
+    return 0;
+}
 static void callback_capacity(void) {
+    for (int prefix=0;prefix<=10;prefix+=5) {
+        Ledger state={0};
+        lua_State *L=lua_newstate(tracked_alloc,&state,1);
+        assert(L);
+        for (int i=0;i<prefix;i++) lua_pushinteger(L,i);
+        state.watch_stack=720;
+        lua_pushcfunction(L,child_reservation);
+        lua_pushinteger(L,11);
+        lua_call(L,1,0);
+        assert(state.resized==(size_t)(4000+prefix+4+5)*16);
+        assert(lua_gettop(L)==prefix);
+        lua_close(L);
+        assert(!state.live);
+    }
     for (int prefix=0;prefix<3;prefix++) {
         Ledger state={0};
         lua_State *L=lua_newstate(tracked_alloc,&state,1);
@@ -3100,6 +3224,9 @@ static void alloc_test(void) {
     edit_suspended(L);
     edit_close_slot(L);
     exposed_close_markers(L);
+    cleared_error_stack(L);
+    native_error_frames();
+    failed_register_frames(L);
     deferred_closing(L);
     deferred_nested_closing(L,0);
     deferred_nested_closing(L,1);

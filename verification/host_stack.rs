@@ -34,6 +34,30 @@ verus! {
         // END RUST
     }
 
+    fn thread_prefix(bases: &[(usize, usize)], id: usize) -> (out: usize)
+        ensures
+            (forall |j:int| 0<=j<bases.len() ==> (#[trigger] bases@[j]).0 != id) ==> out==0,
+            forall |j:int| 0<=j<bases.len() && (#[trigger] bases@[j]).0==id &&
+                (forall |k:int| j<k<bases.len() ==> (#[trigger] bases@[k]).0!=id)
+                ==> out==bases@[j].1,
+    {
+        // START RUST
+        let mut i = bases.len();
+        while i > 0
+            invariant
+                i<=bases.len(),
+                forall |j:int| i<=j<bases.len() ==> (#[trigger] bases@[j]).0!=id,
+            decreases i,
+        {
+            i -= 1;
+            if bases[i].0 == id {
+                return bases[i].1;
+            }
+        }
+        0
+        // END RUST
+    }
+
     fn call_prefix(prefix: usize, slots: usize, nargs: usize) -> (base: usize)
         requires
             nargs + 2 <= slots,
@@ -278,5 +302,31 @@ verus! {
             1
         }
         // END RUST
+    }
+
+    // A child reserves space through the parent's C pointer. Intervening
+    // calls on other threads cannot displace the last parent prefix.
+    fn reserve_parent(s: &mut ApiStack, bases: &[(usize, usize)], parent: usize,
+                      n: i64, capacity: i64, Ghost(last): Ghost<int>) -> (out: i64)
+        requires
+            0<=last<bases.len(),
+            bases@[last].0==parent,
+            forall |i:int| last<i<bases.len() ==> (#[trigger] bases@[i]).0!=parent,
+            old(s).values.request.is_none(), 40<=capacity<=MAX,
+        ensures
+            final(s).values.count==old(s).values.count,
+            ({
+                let need=bases@[last].1+old(s).values.count+1+n;
+                let valid=n>=0 && need<=MAX;
+                &&& final(s).values.request.is_some()==valid
+                &&& valid ==> final(s).values.request.unwrap()==n
+                &&& (out!=0)==(valid && old(s).values.accepts)
+                &&& out==1 ==> need<=capacity
+                &&& out!=0 && out!=1 ==> capacity<out<=MAX && need<=out
+            }),
+    {
+        let prefix = thread_prefix(bases, parent);
+        assert(prefix==bases@[last].1);
+        reserve_stack(s,prefix,n,capacity)
     }
 }

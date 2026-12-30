@@ -94,7 +94,7 @@ fn definition(p: &Proto, mut stop: usize, reg: usize) -> Option<usize> {
     state.1
 }
 
-fn register(p: &Proto, mut pc: usize, mut reg: usize) -> Option<(&[u8], &'static str)> {
+pub(super) fn register(p: &Proto, mut pc: usize, mut reg: usize) -> Option<(&[u8], &'static str)> {
     loop {
         if let Some(local) = p
             .debug

@@ -79,6 +79,7 @@ KERNELS = [
     ("compiler", "captures", "capture_start"),
     ("compiler", "captures", "capture_route"),
     ("gc", "queue", "pop_mark"),
+    ("host_api", "queue", "identity"),
     ("gc", "queue", "defer_value"),
     ("gc", "captures", "cell_cost"),
     ("lowering", "fragments/branch", "jump_word"),
@@ -91,6 +92,7 @@ KERNELS = [
     ("host_api", "host_stack", "replace_thread"),
     ("host_api", "host_stack", "stack_target"),
     ("host_api", "host_stack", "call_prefix"),
+    ("host_api", "host_stack", "thread_prefix"),
     ("host_api", "host_stack", "frame_target"),
     ("host_api", "host_stack", "reserve_stack"),
     ("reader", "host_input", "callback_values"),
@@ -1616,6 +1618,16 @@ def check(module, model, name):
         if verus.count(clauses) != 1:
             raise ValueError("local_slot loop annotations changed")
         verus = verus.replace(clauses, "        while n != 0 {")
+    if name == "thread_prefix":
+        clauses = """        while i > 0
+            invariant
+                i<=bases.len(),
+                forall |j:int| i<=j<bases.len() ==> (#[trigger] bases@[j]).0!=id,
+            decreases i,
+        {"""
+        if verus.count(clauses) != 1:
+            raise ValueError("thread prefix loop annotations changed")
+        verus = verus.replace(clauses, "        while i > 0 {")
     if model == "host_stack":
         for source in (rust, verus):
             if source.count("const MAX: usize = 1_000_000;") != 1:
@@ -2022,6 +2034,57 @@ def check(module, model, name):
         start = rust.index(signature)
         rust = dedent(rust[start - 4:rust.index("\n    }", start) + 6])
         rust = rust.replace(signature, "fn charge(&mut self, bytes: usize) -> () {")
+    if name == "identity":
+        client = (ROOT / "c-host/client.c").read_text(encoding="utf8")
+        bounds = (ROOT / "c-host/bounds.h").read_text(encoding="utf8")
+        slot = """static Identity **identity_slot(lua_State *L, int64_t id) {
+    if (id < 3) abort();
+    Identity **slot=&shared(L)->identities[id % HOST_BUCKETS];
+    while (*slot && (*slot)->id != id && (*slot)->id != -id) slot=&(*slot)->next;
+    return slot;
+}"""
+        release = """static void release_identity(lua_State *L, Identity **slot) {
+    Identity *node=*slot;
+    if (!node) return;  /* client allocation was rejected */
+    *slot=node->next;"""
+        delivery = """                for id in peer.released_identities.drain(..) {
+                    send(Reply::ReleaseIdentity, id, &[])?;
+                }"""
+        receipt = """        if (status == LX_RELEASE_IDENTITY && !n) {
+            release_identity(L,identity_slot(L,value));
+            continue;
+        }"""
+        refused = """        let wire = peer.identity(object)?;
+        if !Self::host_approve(status, wire, layout)? {
+            peer.identities.remove(&object);
+            return self.host_quota_error();
+        }"""
+        if rust.count(refused) != 1:
+            raise ValueError("review refused constructor identity withdrawal")
+        if (bounds.count("enum { HOST_BUCKETS=8 };") != 1 or client.count(slot) != 1
+                or client.count(release) != 1 or client.count(receipt) != 1
+                or rust.count(delivery) != 1 or verus.count("if wire%8==current%8 {") != 1):
+            raise ValueError("review signed identity lookup, unlink or release delivery")
+        forget = """    pub(super) fn forget_identity(&mut self, object: super::gc::Object) {
+        if let super::gc::Object::Table(id) = object
+            && let Some(hidden) = self.templates.get_mut(id)
+        {
+            *hidden = false;
+        }
+        if let Some(id) = self.identities.remove(&object) {
+            self.released_identities.push(id);
+        }
+    }"""
+        retire = forget[forget.index("        if let Some(id) = self.identities.remove"):]
+        fields = ("identities: std::collections::BTreeMap<super::gc::Object, i64>,",
+                  "next_identity: i64,", "released_identities: Vec<i64>,",
+                  "(super::gc::Object::Table(vm.registry), 3),",
+                  "(super::gc::Object::Table(0), 4),", "next_identity: 4,")
+        if (rust.count(forget) != 1 or verus.count(retire) != 1
+                or any(rust.count(field) != 1 for field in fields)):
+            raise ValueError("review C identity publication, initial numbering and release queue")
+        rust = rust.replace("fn identity(&mut self, object: super::gc::Object)",
+                            "fn identity(&mut self, object: K)")
     if name == "forget_wrapper":
         rust = rust.replace("fn forget_wrapper(&mut self, id: usize) {",
                             "fn forget_wrapper(&mut self, id: usize) -> () {")
@@ -2085,7 +2148,7 @@ def check(module, model, name):
             rust = rust.replace("        use std::hash::{BuildHasher, RandomState};\n", "")
             rust = rust.replace("seed = RandomState::new().hash_one(0_u64) as u32;",
                                 "seed = self.next_seed();")
-    if name in ("sort_get", "sort_swap", "partition", "sort_range",
+    if name in ("sort_get", "sort_swap", "partition", "sort_range", "identity",
                 "value", "sequence_read", "copy_index",
                 "close_metamethod", "protected_error", "set_host_hook", "frame", "mark", "restore", "finish_mark", "batch", "pop_from", "pause_hook", "take_destination",
                 "threshold", "due", "charges_until_due", "forget_wrapper", "truncate", "accept", "complete", "evaluate"):

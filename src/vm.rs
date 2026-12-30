@@ -2411,6 +2411,21 @@ impl Lua {
         Ok(Flow::Continue)
     }
 
+    fn raise_base_error(&mut self, mut value: Value, level: i32) -> Result<Values> {
+        if let Value::Bytes(message) = &value
+            && level > 0
+            && let Some(mut prefix) = self.error_location(level as usize)
+        {
+            prefix.extend_from_slice(message);
+            value = Value::bytes(prefix);
+        }
+        #[cfg(feature = "c-host")]
+        if self.peer.is_some() {
+            self.host_thrown_value(&value);
+        }
+        self.raise(value)
+    }
+
     fn raise(&mut self, value: Value) -> Result<Values> {
         // The standalone message handler sees the original throwing frame.
         // Nested errors belong to the handler, not the enclosing command.
@@ -2822,15 +2837,7 @@ impl Lua {
                     None | Some(Value::Nil) => 1,
                     Some(v) => crate::stdlib::integer(v)?,
                 };
-                if let Value::Bytes(message) = &first
-                    && level > 0
-                    && let Ok(level) = usize::try_from(level)
-                    && let Some(mut prefix) = self.error_location(level)
-                {
-                    prefix.extend_from_slice(message);
-                    return self.raise(Value::bytes(prefix));
-                }
-                return self.raise(first);
+                return self.raise_base_error(first, level as i32);
             }
             "load"
                 if self.command_reader()
@@ -2854,13 +2861,7 @@ impl Lua {
                     .get(1)
                     .cloned()
                     .unwrap_or_else(|| bytes("assertion failed!"));
-                if let Value::Bytes(text) = &message
-                    && let Some(mut prefix) = self.error_location(1)
-                {
-                    prefix.extend_from_slice(text);
-                    return self.raise(Value::bytes(prefix));
-                }
-                return self.raise(message);
+                return self.raise_base_error(message, 1);
             }
             "pcall" | "xpcall" => {
                 let mut arguments = args.into_iter().skip(1);

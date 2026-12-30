@@ -1860,28 +1860,21 @@ impl Generator<'_> {
         let Some(event) = Self::arithmetic(op) else {
             return Ok(false);
         };
-        let Expr::Var(x) = left.as_ref() else {
-            return Ok(false);
+        let local = |value: &Expr| match Self::unparen(value) {
+            Expr::Var(name) => self.local(name),
+            _ => None,
         };
-        let Some(lhs) = self.local(x) else {
-            return Ok(false);
-        };
-        match right.as_ref() {
-            Expr::Var(y) => {
-                let Some(rhs) = self.local(y) else {
-                    return Ok(false);
-                };
+        match (local(left), local(right)) {
+            (Some(lhs), Some(rhs)) => {
                 self.register_math(event, dest, lhs, rhs)?;
+                Ok(true)
             }
-            Expr::Int(n) if *op == "+" => {
-                let Some(encoded) = lowering::immediate(event, false, *n) else {
-                    return Ok(false);
-                };
-                lowering::emit_immediate(&mut self.proto.code, encoded, byte(dest)?, byte(lhs)?);
-            }
-            _ => return Ok(false),
+            // constant_math emits only when the other operand folds to
+            // a number. The remaining input is already a local, so no
+            // temporary can overwrite the destination before MMBIN*.
+            (Some(_), None) | (None, Some(_)) => self.constant_math(op, event, left, right, dest),
+            (None, None) => Ok(false),
         }
-        Ok(true)
     }
 
     fn binary(&mut self, op: &str, reg: usize, lhs: usize, rhs: usize) -> Result<()> {
@@ -2180,6 +2173,37 @@ mod tests {
                 vm.set_budget(Some(2_000));
                 vm.run_bytecode(&crate::chunk::dump(&p, strip)?)?;
             }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn arithmetic_assignment_keeps_aliased_local_live_for_fallback() -> Result<()> {
+        let source = br#"local t
+t=setmetatable({}, {
+ __mul=function(a,b) assert(a==512 and b==t) return b end,
+ __sub=function(a,b) assert(a==t and b==1) return 12 end
+})
+t=512*t
+t=t-1
+print(t)
+"#;
+        let p = compile_chunk(source, b"=alias")?;
+        crate::validate::validate(&p)?;
+        for name in ["MULK", "ADDI"] {
+            let ins = p
+                .code
+                .iter()
+                .copied()
+                .map(Instruction)
+                .find(|i| i.name() == Ok(name))
+                .ok_or("expected arithmetic instruction")?;
+            assert_eq!((ins.a(), ins.b()), (0, 0));
+        }
+        for strip in [false, true] {
+            let mut vm = crate::Lua::new();
+            vm.run_bytecode(&crate::chunk::dump(&p, strip)?)?;
+            assert_eq!(vm.take_output(), b"12\n");
         }
         Ok(())
     }

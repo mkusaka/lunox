@@ -265,6 +265,12 @@ current capacity and a larger reply covers the entire request within
 the limit. The model assumes an initial capacity of at least 40 and
 abstracts storage allocation as an arbitrary success or failure. It
 does not assume the C allocator can commit the proposed growth.
+`thread_prefix` scans outstanding calls backwards. The loop invariant
+excludes the requested thread from the suffix already visited. The
+returned prefix belongs to its most recent call or is zero if absent.
+This assumes a balanced sequence of successful pushes and pops. A C
+callback test reserves 4,000 positions through the parent while a second
+thread is active and compares the actual allocation at three depths.
 For a valid direct call, `enter_and_reserve` composes the caller prefix
 with the callee reservation. The trailing error handler is removed from
 the wire frame and the function slot stays below the visible arguments.
@@ -893,6 +899,25 @@ sequence satisfies `gc_graph::seeded`, the initial premise in
 `drained_pass`, for a heap whose roots are the identities of these
 snapshots. The checker compares root collection order and the minor
 condition. Extracting those snapshots from the real VM remains open.
+
+The C peer uses a separate ordered map for table and closure wire IDs.
+In `queue.rs`, `identity` checks the actual lookup and checked increment
+body with a generic ordered object key and a borrowed error string.
+`retire` projects the map removal and release append in `forget_identity`.
+`reuse` composes these operations before release delivery. It preserves
+the other mappings and returns an ID above all old and queued IDs, or
+leaves the key absent on counter exhaustion. It assumes valid key order,
+a valid map and IDs between 3 and the counter, initially 4.
+`distinct_wires` establishes uniqueness and disjointness of live and
+queued IDs for the initial registry and globals. The invariant survives
+fresh issue, retirement, withdrawal without notification on constructor
+refusal and draining the queue. Given successful publication of any
+live address, `deliver` projects its client
+bucket as a sequence. It checks both signs of a wire ID, first-match
+lookup and unlinking under arbitrary collisions. No queued release
+removes the live signed ID and address pair. The checker pins the bucket
+count, lookup, unlink and delivery sites. C pointer validity, allocation
+approval, template visibility and transport are outside this proof.
 
 Run `verus --crate-type lib verification/queue.rs` for the source-checked
 `pop_mark` step in the collector. Its contract describes the exact stack,

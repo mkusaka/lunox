@@ -1,6 +1,6 @@
 //! Checked register execution for Lua 5.5 binary chunks.
 #[path = "register_loop.rs"]
-mod register_loop;
+pub(super) mod register_loop;
 
 use super::locals::{extra_field, shared_extra, with_extra};
 use super::meta::Operation;
@@ -442,6 +442,78 @@ fn open_top(start: usize, results: usize) -> Option<usize> {
 mod verification;
 
 impl Frame {
+    // A failing instruction leaves the active registers below the error
+    // object. luaG_typeerror can also leave the operand description on
+    // that stack. Recover it only for an actual fault in this Lua frame.
+    #[cfg(feature = "c-host")]
+    pub(super) fn host_error_slots(
+        &self,
+        debug: &mut super::debug::DebugState,
+        message: &mut String,
+    ) -> Option<Values> {
+        if debug.stack.last()? != &Value::Function(self.owner?) {
+            return None;
+        }
+        let pc = self.pc.checked_sub(1)?;
+        let proto = &self.function.proto;
+        let ins = Instruction(*proto.code.get(pc)?);
+        let op = ins.opcode().ok()?;
+        let reg = match op {
+            Opcode::Mmbin => {
+                if matches!(self.read(ins.a()).ok()?, Value::Int(_) | Value::Float(_)) {
+                    ins.b()
+                } else {
+                    ins.a()
+                }
+            }
+            Opcode::Mmbini
+            | Opcode::Mmbink
+            | Opcode::Settable
+            | Opcode::Seti
+            | Opcode::Setfield
+            | Opcode::Call
+            | Opcode::Tailcall => ins.a(),
+            Opcode::Gettable
+            | Opcode::Geti
+            | Opcode::Getfield
+            | Opcode::SelfOp
+            | Opcode::Unm
+            | Opcode::Bnot
+            | Opcode::Len => ins.b(),
+            Opcode::Concat if ins.b() == 2 => {
+                if matches!(
+                    self.read(ins.a()).ok()?,
+                    Value::Int(_) | Value::Float(_) | Value::Bytes(_)
+                ) {
+                    ins.a() + 1
+                } else {
+                    ins.a()
+                }
+            }
+            _ => return None,
+        };
+        let mut slots: Values = self.regs.iter().map(|cell| cell.borrow().clone()).collect();
+        if let Some((key, kind)) = super::symbols::register(proto, pc, reg) {
+            let label = format!(" ({kind} '{}')", String::from_utf8_lossy(key));
+            if message.ends_with(" value") {
+                message.push_str(&label);
+            }
+            if message.ends_with(&label) {
+                slots.push(super::bytes(&label));
+            }
+        }
+        if let Some(locals) = debug.locals.last_mut() {
+            locals.registers(
+                &self.function,
+                pc,
+                &self.regs,
+                self.varargs.as_ref(),
+                self.regs.len(),
+            );
+        }
+        Some(slots)
+    }
+
     pub(super) fn last_instruction(&self) -> Option<(Rc<ByteFn>, usize)> {
         Some((self.function.clone(), self.pc.checked_sub(1)?))
     }
