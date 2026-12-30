@@ -185,6 +185,14 @@ and control flow through callbacks.
   empty string preserves the opposite string's address, while an external
   empty string participates in copying. A new concatenation result requests
   custom-allocator storage before the call returns.
+  The same check applies to `luaL_where` and `luaL_traceback`. For threads
+  of one state the traceback moves to the caller before this check, so a
+  refused allocation raises on the caller and preserves the inspected stack.
+  The guest memory count includes ordinary exports until sweep. For
+  example, two equal 40-byte strings share one 65-byte allocation. Two
+  independent 41-byte strings consume 148 bytes while both survive.
+  Inserting the exported value into a preallocated table does not
+  duplicate that charge.
   Short external string keys (up to 40 bytes) are copied into ordinary
   strings on insertion. Values and longer keys retain their external
   owners. The guest count includes the header, excluding client storage.

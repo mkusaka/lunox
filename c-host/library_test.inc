@@ -263,6 +263,39 @@ static void prototype_aliases(lua_State *L, Ledger *ledger) {
     }
 }
 
+static void exported_counts(lua_State *L) {
+    lua_gc(L,LUA_GCCOLLECT);
+    lua_gc(L,LUA_GCSTOP);
+    lua_createtable(L,2,0);
+    char data[41];
+    memset(data,'q',sizeof(data));
+    data[11]=0;
+    size_t start=reported_bytes(L);
+    for (int n=40; n<=41; ++n) {
+        size_t before=reported_bytes(L);
+        const char *first=lua_pushlstring(L,data,(size_t)n);
+        size_t cost=(size_t)n+(n==40 ? 25 : 33);
+        assert(reported_bytes(L)==before+cost);
+        lua_pushvalue(L,-1);
+        lua_rawseti(L,1,n-39);
+        assert(reported_bytes(L)==before+cost);
+        const char *second=lua_pushlstring(L,data,(size_t)n);
+        assert((first==second)==(n==40));
+        lua_pop(L,2);
+        assert(reported_bytes(L)==before+(n==40 ? cost : cost*2));
+        lua_gc(L,LUA_GCCOLLECT);
+        assert(reported_bytes(L)==before+cost);
+    }
+    lua_pushnil(L);
+    lua_rawseti(L,1,1);
+    lua_pushnil(L);
+    lua_rawseti(L,1,2);
+    lua_gc(L,LUA_GCCOLLECT);
+    assert(reported_bytes(L)==start);
+    lua_pop(L,1);
+    lua_gc(L,LUA_GCRESTART);
+}
+
 static void fresh_library_quotas(void) {
     random_quotas();
     library_metatables();
@@ -274,6 +307,7 @@ static void fresh_library_quotas(void) {
     external_keys(L);
     short_aliases(L,&ledger);
     prototype_aliases(L,&ledger);
+    exported_counts(L);
     lua_pushliteral(L,"fresh");
     assert(!lua_getmetatable(L,-1));
     lua_pop(L,1);

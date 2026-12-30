@@ -41,6 +41,10 @@ impl Peer {
             .any(|(_, weak, _)| weak.as_ptr() == Rc::as_ptr(value))
     }
 
+    pub(super) fn string_exports(&self) -> impl Iterator<Item = (usize, Option<super::ByteKey>)> {
+        self.copies.lengths()
+    }
+
     pub(super) fn external_layout(&self) -> impl Iterator<Item = (*const Vec<u8>, bool)> {
         self.external
             .iter()

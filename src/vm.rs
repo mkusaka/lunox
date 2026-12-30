@@ -285,6 +285,7 @@ pub struct Lua {
     callbacks: HashMap<usize, Callback>,
     api_ids: Option<Box<test_api::Identities>>,
     api_closures: HashMap<usize, bool>,
+    test_dispatch: Option<&'static test_api::Dispatch>,
     callback_slots: HashMap<usize, Vec<Slot>>,
     random: crate::random::Random,
     byte_functions: HashMap<usize, Rc<bytevm::ByteFn>>,
@@ -348,6 +349,7 @@ impl Lua {
             callbacks: HashMap::new(),
             api_ids: None,
             api_closures: HashMap::new(),
+            test_dispatch: None,
             callback_slots: HashMap::new(),
             random: crate::random::Random::default(),
             byte_functions: HashMap::new(),
@@ -1488,8 +1490,10 @@ impl Lua {
                     }
                 }
             }
-            if let Some(&fixed) = self.api_closures.get(&id) {
-                return self.invoke_api(id, fixed, args);
+            if let Some(dispatch) = self.test_dispatch
+                && let Some(&fixed) = self.api_closures.get(&id)
+            {
+                return (dispatch.closure)(self, id, fixed, args);
             }
             if let Some(callback) = self.callbacks.get(&id) {
                 let values = match callback {
@@ -2266,7 +2270,10 @@ impl Lua {
         let first = at(&args, 0);
         let v = match name {
             "T.listcode" | "T.listk" | "T.limits" => self.inspect_prototype(name, first)?,
-            name if name.starts_with("T.") => return self.test_api(name, args),
+            name if name.starts_with("T.") => {
+                let dispatch = self.test_dispatch.ok_or("test API disabled")?;
+                return (dispatch.native)(self, name, args);
+            }
             "command message handler" => self.command_message(first)?,
             "warn" => return self.warn(&args),
             "print" => {

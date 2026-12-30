@@ -154,15 +154,22 @@ const char *lua_pushfstring(lua_State *L, const char *fmt, ...) {
 
 void luaL_where(lua_State *L, int level) {
     R("where", level, 0);
+    if (owner(L)->alloc!=luaL_alloc) (void)lua_tostring(L,-1);
 }
 
 void luaL_traceback(lua_State *L, lua_State *from, const char *msg, int level) {
     request(from, "traceback", level, msg != NULL, msg, msg ? strlen(msg) : 0);
-    if (L != from) {
+    if (owner(L)==owner(from)) {
+        /* Move the rooted value before exporting it. An allocation
+         * failure must use the destination's protected call, even when
+         * the inspected coroutine is suspended without a handler. */
+        lua_xmove(from,L,1);
+        if (owner(L)->alloc!=luaL_alloc) (void)lua_tostring(L,-1);
+    } else {
         size_t length;
         const char *s = lua_tolstring(from, -1, &length);
         lua_pop(from, 1);
-        /* The client retains string bytes for the lifetime of the state. */
+        /* The independent source state cannot sweep during this push. */
         lua_pushlstring(L, s, length);
     }
 }

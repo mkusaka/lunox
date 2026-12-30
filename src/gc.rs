@@ -30,7 +30,8 @@ fn guest_closure_layout() {
 
 // Short strings are interned by content. Equal long strings can be
 // distinct objects, but multiple references to one object share storage.
-// During this read-only census every byte slice stays rooted in a table.
+// Long strings need a live owner during the census. Unreferenced
+// exports are counted by length only, until the next host sweep.
 #[derive(Default)]
 struct StringCensus {
     short: BTreeSet<super::ByteKey>,
@@ -652,6 +653,12 @@ impl Lua {
                 // payload until the VM sends a release after collection.
                 #[cfg(feature = "c-host")]
                 if let Some(peer) = &self.peer {
+                    for (length, key) in peer.string_exports() {
+                        bytes += match key {
+                            Some(key) => strings.charge(key),
+                            None => string_bytes(length, true),
+                        };
+                    }
                     for (ptr, owned) in peer.external_layout() {
                         strings.external.insert(ptr);
                         bytes += super::host_lifetime::external_bytes(owned);

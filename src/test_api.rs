@@ -108,7 +108,21 @@ fn continuation_priorities_and_stack_boundaries() {
     assert_eq!(result_count(1, usize::MAX, -1, false), None);
 }
 
+// Register the diagnostic interpreter at its opt-in entry points. A
+// standalone interpreter should not need its instruction loop, fault
+// injection commands or test-state operations in the linked executable.
+pub(super) struct Dispatch {
+    pub(super) native: fn(&mut Lua, &str, Values) -> Result<Values>,
+    pub(super) closure: fn(&mut Lua, usize, bool, Values) -> Result<Values>,
+}
+
+static DISPATCH: Dispatch = Dispatch {
+    native: Lua::test_api,
+    closure: Lua::invoke_api,
+};
+
 pub(super) struct ApiContinuation {
+    resume_with: fn(Self, &mut Lua, Values) -> Result<Values>,
     #[cfg(feature = "c-host")]
     peer: Option<i64>,
     slots: ApiStack,
@@ -135,6 +149,7 @@ impl ApiContinuation {
             .map(|i| (i as i64, slots.get(i as i64)))
             .collect();
         Self {
+            resume_with: Self::resume_inner,
             slots,
             close,
             peer,
@@ -186,7 +201,11 @@ impl ApiContinuation {
         self.finish(lua, result.map(|()| vec![])).map(|_| ())
     }
 
-    pub(super) fn resume(mut self, lua: &mut Lua, mut values: Values) -> Result<Values> {
+    pub(super) fn resume(self, lua: &mut Lua, values: Values) -> Result<Values> {
+        (self.resume_with)(self, lua, values)
+    }
+
+    fn resume_inner(mut self, lua: &mut Lua, mut values: Values) -> Result<Values> {
         #[cfg(feature = "c-host")]
         if let Some(handle) = self.peer {
             let mut dispatch = 104;
@@ -299,6 +318,7 @@ impl Lua {
     /// Enable internal diagnostics and allocation fault injection for trusted tests.
     pub fn enable_test_api(&mut self) -> Result<()> {
         self.enable_test_inspection()?;
+        self.test_dispatch = Some(&DISPATCH);
         // ltests.h enables LUA_COMPAT_MATHLIB for the test interpreter.
         if let Table(math) = self.get(0, bytes("math")) {
             for name in [
@@ -423,6 +443,7 @@ impl Lua {
                 .map(|v| Rc::new(RefCell::new(v)))
                 .collect(),
         );
+        self.test_dispatch = Some(&DISPATCH);
         self.api_closures.insert(id, fixed);
         Ok(Function(id))
     }
@@ -488,6 +509,7 @@ impl Lua {
             if let Some(method) = self.metamethod(&value, "__close") {
                 let slots = std::mem::replace(s, ApiStack::new(b"", vec![])?);
                 let next = ApiContinuation {
+                    resume_with: ApiContinuation::resume_inner,
                     #[cfg(feature = "c-host")]
                     peer: None,
                     slots,
@@ -665,6 +687,7 @@ impl Lua {
                     self.threads.api_request = Some((
                         target,
                         Box::new(ApiContinuation {
+                            resume_with: ApiContinuation::resume_inner,
                             #[cfg(feature = "c-host")]
                             peer: None,
                             slots,
@@ -955,6 +978,26 @@ impl Lua {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_dispatch_is_local_and_survives_replacing_the_visible_table() -> Result<()> {
+        let mut vm = Lua::new();
+        vm.enable_test_inspection()?;
+        assert!(vm.test_dispatch.is_none());
+        vm.run(b"assert(T.testC == nil and type(T.limits()) == 'table')")?;
+        vm.enable_test_api()?;
+        vm.run(b"saved = T; f = T.makeCfunc('pushint 7; return 1')")?;
+        vm.enable_test_inspection()?;
+        vm.run(
+            br#"
+            collectgarbage()
+            assert(T.testC == nil and saved.testC("pushint 9; return 1") == 9)
+            assert(f() == 7)
+            "#,
+        )?;
+        assert!(Lua::new().test_dispatch.is_none());
+        Ok(())
+    }
 
     #[test]
     fn compatibility_math_is_opt_in() -> Result<()> {

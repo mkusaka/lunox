@@ -628,6 +628,49 @@ static void concat_quota(lua_State *L, Ledger *state) {
     lua_pop(L,1);
 }
 
+static const char trace_note[]="a long diagnostic to force allocation of a fresh traceback";
+
+static int traced_location(lua_State *L) {
+    if (lua_isthread(L,1)) luaL_traceback(L,lua_tothread(L,1),trace_note,0);
+    else if (lua_gettop(L)) luaL_traceback(L,L,trace_note,0);
+    else luaL_where(L,1);
+    return 1;
+}
+
+static void diagnostic_quota(lua_State *L, Ledger *state) {
+    assert(!lua_gettop(L));
+    lua_State *co=lua_newthread(L);
+    lua_pushinteger(co,433);
+    for (int mode=0; mode<3; ++mode) {
+        for (int retry=0; retry<=1; ++retry) {
+            if (!mode) {
+                const char code[]="local fn=...; local where=fn(); return where";
+                assert(!luaL_loadbuffer(L,code,sizeof(code)-1,
+                    "@long-source-location-with-a-distinct-name.lua"));
+            }
+            lua_pushcfunction(L,traced_location);
+            if (mode==1) lua_pushnil(L);
+            if (mode==2) lua_pushvalue(L,1);
+            state->reject_tag=retry ? 0 : LUA_TSTRING;
+            int status=lua_pcall(L,1,1,0);
+            state->reject_tag=0;
+            assert(lua_gettop(co)==1 && lua_tointeger(co,1)==433);
+            if (!retry) assert(status==LUA_ERRMEM);
+            else {
+                assert(status==LUA_OK);
+                state->reject=1;
+                const char *text=lua_tostring(L,-1);
+                assert(text);
+                if (!mode) assert(!strcmp(text,"long-source-location-with-a-distinct-name.lua:1: "));
+                else assert(!strncmp(text,trace_note,sizeof(trace_note)-1));
+                state->reject=0;
+            }
+            lua_pop(L,1);
+        }
+    }
+    lua_pop(L,1);
+}
+
 static void string_quota(lua_State *L, Ledger *state) {
     assert(!lua_gettop(L));
     char data[41];
@@ -1743,6 +1786,7 @@ static void alloc_test(void) {
     library_quotas(L, &state);
     string_quota(L, &state);
     concat_quota(L, &state);
+    diagnostic_quota(L, &state);
     cached_api_strings(L, &state);
     stack_quotas(L, &state);
     load_quotas(L, &state);

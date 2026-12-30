@@ -16,6 +16,7 @@ enum Identity {
 
 struct Export {
     id: i64,
+    length: usize,
     owners: HashMap<*const Vec<u8>, Weak<Vec<u8>>>,
 }
 
@@ -92,6 +93,7 @@ impl Copies {
                 self.last = next.ok_or("string id overflow")?;
                 let copy = entry.insert(Export {
                     id: self.last,
+                    length: bytes.len(),
                     owners: HashMap::new(),
                 });
                 (copy, bytes.as_ref().clone())
@@ -99,6 +101,22 @@ impl Copies {
         };
         copy.owners.insert(ptr, Rc::downgrade(bytes));
         Ok((copy.id, payload))
+    }
+
+    // Only the ID and length outlive a dead long string until sweep.
+    // Its old data pointer can already have been reused by another Vec.
+    pub(super) fn lengths(&self) -> impl Iterator<Item = (usize, Option<ByteKey>)> {
+        self.entries.iter().map(|(identity, export)| {
+            let key = match identity {
+                Identity::Short(bytes) => Some(ByteKey::Shared(Rc::new(bytes.clone()))),
+                Identity::Long(ptr) => export
+                    .owners
+                    .get(ptr)
+                    .and_then(Weak::upgrade)
+                    .map(ByteKey::Shared),
+            };
+            (export.length, key)
+        })
     }
 
     // The client drained the reply but could not allocate its copy.

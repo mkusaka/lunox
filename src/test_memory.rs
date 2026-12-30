@@ -223,6 +223,8 @@ impl Lua {
     fn fresh_test_state(&mut self) -> Result<Box<Lua>> {
         self.test_alloc(size_of::<Lua>())?;
         let mut state = Box::new(Lua::new());
+        // Independent states can preload T.openlib before publishing T.
+        state.test_dispatch = self.test_dispatch;
         state.test_heap_mut().limits = self.test_heap_mut().limits.clone();
         state.isolate_libraries();
         Ok(state)
