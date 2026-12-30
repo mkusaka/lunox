@@ -167,6 +167,12 @@ resume. The model assumes correct enumeration of the prefix and visible
 frame. Frame construction and the C write are tested separately against
 Lua 5.5.1.
 
+The Kani harness `host_random_state_roundtrips` in [random.rs](../src/random.rs)
+checks both conversions between four native words and 32 userdata bytes
+for arbitrary bit patterns. It checks word order separately. This covers
+serialization, leaving C pointer writes and the generator sequence to
+the differential tests.
+
 [host_stack.rs](host_stack.rs) checks explicit C API stack requests
 against the one-million-slot limit, including the private function
 position, 1.5× growth and byte accounting for five emergency slots. This
@@ -1113,6 +1119,22 @@ reads. The model assumes slice equality and map operations obey their
 standard contracts. Tests check bootstrap key uniqueness, lookup and
 iteration, first updates, collection, and storage accounting.
 
+Rebuilding the byte-key index after removing tombstones preserves every
+read and indexes exactly the live names. The insertion proof covers
+replacement, revival and appending a new sparse field, including
+compaction with an arbitrary hole hint. It checks the executable
+compaction threshold and pins the sparse branch of `Table::insert` to
+the model excerpt. An induction over finite histories covers
+lookup after removal, assignment, rebuilding and denied growth. A refusal
+may build the index but leaves the key sequence and values untouched in
+this model. A runtime test checks guest and physical capacity, cursor
+resumption and a successful retry after refusal on a full deferred table.
+The allocator and container implementations remain trust boundaries.
+The tracked C allocator comparison
+deletes and revives each native library field during iteration, checking
+the next pair with allocation enabled and then refused. It compares
+cursors within each VM because Lua leaves hash iteration order unspecified.
+
 The [migration proof](migration.rs) preserves every lookup, the count
 of live entries and the filtered sparse order after any prefix of a
 resize. A hole cannot shadow an earlier live key. The executable
@@ -1339,3 +1361,18 @@ allocator behavior, the request protocol or the VM's selection of sizes.
 The CBMC check uses symbolic LP64 sizes and a loop bound of six with
 unwinding assertions. Compiling the same file as C without `VERIFY_RESIZE`
 runs 20,000 deterministic combinations.
+
+## Hook masks and short-circuit branches
+
+`hook_flags` recognizes the call, return and line bits only before the
+first NUL, independently of repeated or unrelated bytes. The signed count
+reported by the API is independent of whether count events are enabled.
+The guest regression covers numeric masks, embedded zeros and conversion
+at signed 32-bit boundaries.
+
+The register theorem `branch::short_circuit` executes the TEST or TESTSET
+word with a patched jump followed by a fallback MOVE. It preserves all
+other registers and selects the original left or right value, including
+when either or both operands alias the destination. It assumes resolved
+local operands and the corresponding encoded words. It does not prove
+that every source expression uses this branch.

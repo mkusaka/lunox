@@ -121,3 +121,39 @@ whole compiler traversal remain outside the theorem. The regression
 `child_descriptors_use_first_capture_and_newest_local` exercises shadowing,
 transitive captures, a repeated reference and the environment through
 compilation, serialization and execution.
+
+## Runtime cell selection
+
+`materialize` composes the descriptor builder with the VM's
+`bind_slots`. If the register window contains all parent locals and
+the inherited slot list covers the completed capture list, binding
+succeeds. Every entry names the cell selected by lexical lookup.
+`shared` proves equal names share a cell even when references are
+repeated. The stand-alone kernel also rejects out-of-range slots and
+reports the first invalid source in descriptor order.
+
+The projection treats a slot as an allocation identity and relies on
+`Rc::clone` preserving that identity. The Rust test
+`closure_slots_preserve_identity_and_report_the_first_bad_source`
+checks pointer identity, mutation through aliases and both error
+classes. Allocation, reference counts and lifetimes are outside this
+proof.
+
+## Captured writes and reads
+
+`install_and_call` emits the CLOSURE word, decodes the destination and
+prototype and installs the function **after** binding the captured cells.
+[The closure body](fragments/exchange.rs) executes SETUPVAL from the
+parameter register, GETUPVAL into a fresh temporary and RETURN1. The
+updated heap agrees at every cell with installation followed by one
+assignment. A read through the written slot observes the argument.
+A read through the closure's destination otherwise observes the new
+function, including the self-reference of a local recursive definition.
+All other reads observe the old value. Both temporary registers are
+removed on return.
+
+`captured_write_and_read_match_proof_words` checks the three cases
+against the actual compiler and bytecode interpreter. The theorem
+takes a resolved one-argument child, an allocated function identity
+and a cell map. It excludes function allocation, table insertion,
+debug hooks and GC.

@@ -125,7 +125,7 @@ pub(super) closed spec fn relation_word(op:Seq<char>,a:u8,b:u8,jump:bool) -> u32
     }
 
 proof fn form_fields(t:u32,x:u8,y:u8,k:bool)
-    requires 57 <= t <= 60,
+    requires t < 128,
     ensures
         tag(form(t,x,y,k)) == t, a_of(form(t,x,y,k)) == x, b_of(form(t,x,y,k)) == y, c_of(form(t,x,y,k)) == 0,
         (form(t,x,y,k) & (1u32 << 15) != 0) == k,
@@ -369,5 +369,48 @@ fn compare_branch(r:&mut Frame,op:&str,swap:bool,reg:u8,n:i64,index:Option<u8>,j
             == (holds(ordered@,x,n) == jump));
     }
     step(r)
+}
+}
+
+verus! {
+// For a local left operand the compiler selects TEST when the result
+// already lives there, TESTSET otherwise. The fallback MOVE may read
+// either input, including the destination, which must still be untouched.
+fn short_circuit(r:&mut Frame,left:u8,right:u8,dest:u8,is_or:bool,
+                 test:u32,copy:u32,continuation:u32) -> (out:Result<()>)
+    requires
+        old(r).pc==old(r).code.len(), old(r).pc+4<=usize::MAX,
+        left<old(r).regs.len(),right<old(r).regs.len(),dest<old(r).regs.len(),
+        test==(if left==dest {form(66,dest,0,is_or)} else {form(67,dest,left,is_or)}),
+        copy==form(0,dest,right,false),
+    ensures
+        out.is_ok(), final(r).pc==old(r).pc+3, final(r).pc+1==final(r).code.len(),
+        final(r).code@[final(r).pc as int]==continuation,
+        final(r).constants@==old(r).constants@,
+        final(r).regs@==old(r).regs@.update(dest as int,
+            if live(old(r).regs@[left as int])==is_or {old(r).regs@[left as int]}
+            else {old(r).regs@[right as int]}),
+{
+    let pc=r.pc;
+    let skip=jump_word(pc+1,pc+3).unwrap();
+    r.code.push(test);
+    r.code.push(skip);
+    r.code.push(copy);
+    r.code.push(continuation);
+    let ghost before=r.regs@;
+    proof {
+        form_fields(66,dest,0,is_or);
+        form_fields(67,dest,left,is_or);
+        form_fields(0,dest,right,false);
+        assert(taken(test,before)==(live(before[left as int])==is_or));
+    }
+    step(r)?;
+    if r.pc==pc+2 {
+        assert(r.regs@==before);
+        step(r)?;
+    } else if left==dest {
+        assert(before.update(dest as int,before[left as int]) =~= before);
+    }
+    Ok(())
 }
 }

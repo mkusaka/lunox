@@ -11,10 +11,13 @@ from textwrap import dedent, indent
 
 ROOT = Path(__file__).resolve().parents[1]
 KERNELS = [
+    ("bytevm", "fragments/upvalues", "bind_slots"),
     ("codegen", "fragments/upvalues", "upvalue_slot"),
     ("codegen", "fragments/upvalues", "resolve_parent"),
     ("codegen", "fragments/upvalues", "child_upvalue"),
     ("debug", "hook_count", "count_event"),
+    ("debug", "hook_count", "hook_flags"),
+    ("storage", "deferred", "compact_sparse"),
     ("storage", "deferred", "field_candidate"),
     ("codegen", "fragments/sequence", "specialize_code"),
     ("codegen", "fragments/sequence", "short_returns_allowed"),
@@ -131,6 +134,20 @@ KERNELS = [
 def check(module, model, name):
     rust = (ROOT / "src" / f"{module}.rs").read_text(encoding="utf8")
     verus = (ROOT / "verification" / f"{model}.rs").read_text(encoding="utf8")
+    if name == "bind_slots":
+        clauses = """        while slots.len() < items.len()
+            invariant
+                slots.len()<=items.len(),
+                forall |j:int| 0<=j<slots.len() ==> valid(#[trigger] items@[j],registers@,inherited@),
+                forall |j:int| 0<=j<slots.len() ==> #[trigger] slots@[j]==bound(items@[j],registers@,inherited@),
+            decreases items.len()-slots.len(),
+        {"""
+        if verus.count(clauses) != 1:
+            raise ValueError("bind_slots annotations changed")
+        verus = verus.replace(clauses, "        while slots.len() < items.len() {")
+        call = "let upvalues = bind_slots(&proto.upvalues, &r.regs, &f.upvalues)?;"
+        if rust.count(call) != 1:
+            raise ValueError("closure binding inputs changed")
     if name == "upvalue_slot":
         clauses = """        while i < captured.len()
             invariant
@@ -195,6 +212,18 @@ def check(module, model, name):
         if verus.count(clauses) != 1:
             raise ValueError("capture_start annotations changed")
         verus = verus.replace(clauses, "        while n > 0 && index < scopes[n - 1].base {")
+    if name == "hook_flags":
+        clauses = """        while i < mask.len() && mask[i] != 0
+            invariant
+                i<=mask.len(),
+                (call || has(mask@,i as int,b'c'))==has(mask@,0,b'c'),
+                (ret || has(mask@,i as int,b'r'))==has(mask@,0,b'r'),
+                (line || has(mask@,i as int,b'l'))==has(mask@,0,b'l'),
+            decreases mask.len()-i,
+        {"""
+        if verus.count(clauses) != 1:
+            raise ValueError("hook mask annotations changed")
+        verus = verus.replace(clauses, "        while i < mask.len() && mask[i] != 0 {")
     if name == "weak_mode":
         clauses = """        while i < mode.len() && mode[i] != 0
             invariant
@@ -309,6 +338,15 @@ def check(module, model, name):
             if verus.count(stmt) != 1:
                 raise ValueError("select_prefix proof statement changed")
             verus = verus.replace(stmt + "\n", "")
+    if name == "compact_sparse":
+        marker = r"^    // BEGIN SPARSE INSERT\n(.*?)^    // END SPARSE INSERT$"
+        blocks = re.findall(marker, verus, re.M | re.S)
+        methods = re.findall(r"^    pub\(super\) fn insert\(.*?^    \}", rust, re.M | re.S)
+        if len(blocks) != 1 or len(methods) != 1:
+            raise ValueError("expected one sparse insertion and one model excerpt")
+        excerpt = "".join(line.removeprefix("    // ") for line in blocks[0].splitlines(True))
+        if not methods[0].endswith(indent(excerpt, " " * 8) + "    }"):
+            raise ValueError("review sparse compaction, insertion and revival against the model")
     if name == "migration_slot":
         marker = r"^// BEGIN MIGRATION\n(.*?)^// END MIGRATION$"
         blocks = re.findall(marker, verus, re.M | re.S)

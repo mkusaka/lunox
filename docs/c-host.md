@@ -109,8 +109,10 @@ and control flow through callbacks.
   `__index` and `__newindex`. Mixed preload and load requests run in
   library mask order. An empty selection creates the preload table
   without installing the loaded-module table or standard output.
-  Separate exports can share VM facilities such as the random number
-  generator and standard streams.
+  Each math opener creates separate random and seed closures sharing
+  one 32-byte userdata. Each pair owns an independent stream. Once its
+  address is exported, the adapter synchronizes the words on each call.
+  Separate IO exports still share standard streams.
 * The OS library offers UTC calendar functions
   and the adapter uses [virtual temporary files](virtual-files.md). Opening
   the OS library exposes `os.exit`, which **terminates the embedding process**

@@ -106,6 +106,8 @@ impl Lua {
         let template = table_id(self.get(catalog, Bytes(key.clone())))?;
         let table = self.copy_library(template)?;
         match key.as_slice() {
+            #[cfg(target_os = "linux")]
+            b"math" => self.install_random(table)?,
             b"string" => {
                 let mt = self.copy_library(string_mt)?;
                 self.checked_set(mt, Key::literal(b"__index"), Table(table))?;

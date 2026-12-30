@@ -66,3 +66,42 @@ verus! {
         (remaining,events)
     }
 }
+
+verus! {
+    spec fn has(s:Seq<u8>,i:int,b:u8) -> bool
+        decreases s.len()-i,
+    {
+        0<=i<s.len() && s[i]!=0 && (s[i]==b || has(s,i+1,b))
+    }
+
+    fn hook_flags(mask: &[u8]) -> (flags: u8)
+        ensures
+            flags <= 7,
+            flags == has(mask@,0,b'c') as int + 2*(has(mask@,0,b'r') as int)
+                + 4*(has(mask@,0,b'l') as int),
+    {
+        // START RUST
+        let mut call = false;
+        let mut ret = false;
+        let mut line = false;
+        let mut i = 0usize;
+        while i < mask.len() && mask[i] != 0
+            invariant
+                i<=mask.len(),
+                (call || has(mask@,i as int,b'c'))==has(mask@,0,b'c'),
+                (ret || has(mask@,i as int,b'r'))==has(mask@,0,b'r'),
+                (line || has(mask@,i as int,b'l'))==has(mask@,0,b'l'),
+            decreases mask.len()-i,
+        {
+            match mask[i] {
+                b'c' => call = true,
+                b'r' => ret = true,
+                b'l' => line = true,
+                _ => {}
+            }
+            i += 1;
+        }
+        (call as u8) + 2 * (ret as u8) + 4 * (line as u8)
+        // END RUST
+    }
+}

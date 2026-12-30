@@ -323,8 +323,9 @@ static void *constructor_alloc(lua_State *L,int tag,size_t bytes) {
 
 static int register_constructor(lua_State *L,int64_t id,int function,uint64_t layout[2]) {
     if (function) {
-        if (layout[0]>(SIZE_MAX-sizeof(FunctionAddress))/sizeof(void *)) return 0;
-        size_t bytes=sizeof(FunctionAddress)+(size_t)layout[0]*sizeof(void *);
+        size_t width=layout[1] ? 16 : sizeof(void *);
+        if (layout[0]>(SIZE_MAX-sizeof(FunctionAddress))/width) return 0;
+        size_t bytes=sizeof(FunctionAddress)+(size_t)layout[0]*width;
         FunctionAddress *fn=constructor_alloc(L,LUA_TFUNCTION,bytes);
         if (!fn) return 0;
         publish_function(L,id,fn,bytes,NULL);
@@ -496,6 +497,15 @@ static void drain_payload(lua_State *L,size_t remaining,int output) {
     }
 }
 
+static int64_t publish_userdata(lua_State *L,HostObject *obj,size_t bytes,size_t offset) {
+    lua_State *main=owner(L);
+    int64_t id=++main->next_object;
+    HostObject **head=&main->objects[id%256];
+    *obj=(HostObject){*head,id,bytes,offset};
+    *head=obj;
+    return id;
+}
+
 static int64_t exchange(lua_State *L, const char *op, int64_t a, int64_t b,
                         const char *data, size_t len, const char *name, const char *mode) {
     PendingResize pending={0};
@@ -574,6 +584,39 @@ retry_request:
         if (status == 0 && n && n <= UINT8_MAX && !strncmp(op,"db",2)) {
             L->data=small_metadata(L,(size_t)n);
             return value;
+        }
+        if (status == 121) {
+            unsigned char initial[32], reply[40]="rngready";
+            if (n!=32 || !transfer(L->fd,initial,32,0)) abort();
+            size_t offset=userdata_offset(0,_Alignof(HostAlign));
+            size_t bytes=userdata_bytes(0,_Alignof(HostAlign),32);
+            HostObject *obj=owner(L)->next_object==INT64_MAX ? NULL :
+                constructor_alloc(L,LUA_TUSERDATA,bytes);
+            int64_t id=0;
+            if (obj) {
+                id=publish_userdata(L,obj,bytes,offset);
+                memcpy((unsigned char *)obj+offset,initial,32);
+            }
+            memcpy(reply+16,&id,8);
+            if (!transfer(L->fd,reply,sizeof(reply),1)) abort();
+            continue;
+        }
+        if (status == 122 || status == 123 || (status==0 && n==32 && !strcmp(op,"udid"))) {
+            HostObject *obj=*object_slot(L,value);
+            if (obj->bytes<obj->offset || obj->bytes-obj->offset!=32) abort();
+            unsigned char *words=(unsigned char *)obj+obj->offset;
+            if (status==122) {
+                unsigned char reply[40]="rngdata";
+                int64_t size=32;
+                memcpy(reply+16,&value,8);
+                memcpy(reply+32,&size,8);
+                if (n || !transfer(L->fd,reply,sizeof(reply),1) ||
+                    !transfer(L->fd,words,32,1)) abort();
+            } else {
+                if (n!=32 || !transfer(L->fd,words,32,0)) abort();
+                if (!status) return value;
+            }
+            continue;
         }
         if (status == 117 || status == 118 || status == 119) {
             uint64_t layout[2];
@@ -827,7 +870,8 @@ static void push_field_key(lua_State *L,const char *key) {
  * the lifetime of a state, and subsequent changes to its globals. */
 static int invoke_native(lua_State *L,int index) {
     int args=lua_gettop(L);
-    R("native",index,0);
+    int results=(int)R("native",index,1);
+    if (results) return results;
     lua_insert(L,1);
     lua_call(L,args,LUA_MULTRET);
     return lua_gettop(L);
@@ -1300,10 +1344,7 @@ void *lua_newuserdatauv(lua_State *L,size_t size,int slots) {
     }
     HostObject *obj=retry_resize(L,NULL,LUA_TUSERDATA,bytes);
     if (!obj) client_oom(L);
-    int64_t id=++main->next_object;
-    HostObject **head=&main->objects[id%256];
-    *obj=(HostObject){*head,id,bytes,offset};
-    *head=obj;
+    int64_t id=publish_userdata(L,obj,bytes,offset);
     void *p=(unsigned char *)obj+offset;
     if (size) memset(p,0,size);
     request(L,"ud",size,slots,(const char *)&id,sizeof(id));

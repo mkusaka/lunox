@@ -64,7 +64,7 @@ pub(super) struct DebugState {
     pub(super) hook_token: i64,
     #[cfg(feature = "c-host")]
     pub(super) hook_mask: u8,
-    #[cfg(feature = "c-host")]
+    // The API reports the caller’s signed count even without MASKCOUNT.
     pub(super) hook_count: i32,
     mask: Vec<u8>,
     count: u32,
@@ -125,10 +125,12 @@ pub(super) struct SuspendedFrames {
 }
 
 impl DebugState {
-    #[cfg(feature = "c-host")]
-    pub(super) fn set_host_hook(&mut self, token: i64, mask: u8, count: i32) {
-        self.hook_token = if mask == 0 { 0 } else { token };
-        self.hook_mask = mask;
+    pub(super) fn set_host_hook(&mut self, _token: i64, mask: u8, count: i32) {
+        #[cfg(feature = "c-host")]
+        {
+            self.hook_token = if mask == 0 { 0 } else { _token };
+            self.hook_mask = mask;
+        }
         self.hook_count = count;
         self.mask = b"crl"
             .iter()
@@ -240,6 +242,23 @@ fn statement_line(
         }
     }
     None
+}
+
+fn hook_flags(mask: &[u8]) -> u8 {
+    let mut call = false;
+    let mut ret = false;
+    let mut line = false;
+    let mut i = 0usize;
+    while i < mask.len() && mask[i] != 0 {
+        match mask[i] {
+            b'c' => call = true,
+            b'r' => ret = true,
+            b'l' => line = true,
+            _ => {}
+        }
+        i += 1;
+    }
+    (call as u8) + 2 * (ret as u8) + 4 * (line as u8)
 }
 
 // Hook callbacks suppress recursive delivery, but their own instructions
@@ -971,6 +990,7 @@ impl Lua {
             }
             "debug.getregistry" => Value::Table(self.registry),
             "debug.sethook" | "debug.gethook" => {
+                let first=if matches!(args.first(),Some(Value::Thread(_))) {2} else {1};
                 let (id,args)=match args {
                     [Value::Thread(id),rest @ ..]=>(*id,rest),
                     _=>(self.threads.current,args),
@@ -980,22 +1000,35 @@ impl Lua {
                     let state=self.threads.debug_for(id,&mut self.debug_state);
                     if !state.hook_enabled { return Ok(vec![Value::Nil]); }
                     #[cfg(feature="c-host")]
-                    let (f,count)=(if state.hook_token>0 {bytes("external hook")} else {f},i64::from(state.hook_count));
-                    #[cfg(not(feature="c-host"))]
-                    let count=i64::from(state.count);
+                    let f=if state.hook_token>0 {bytes("external hook")} else {f};
+                    let count=i64::from(state.hook_count);
                     return Ok(vec![f,Value::bytes(state.mask.clone()),Value::Int(count)]);
                 }
                 let (f,mask,count)=match at(args,0) {
-                    Value::Nil=>(Value::Nil,Vec::new(),0),
-                    f @ (Value::Native(_) | Value::Function(_)) => {
-                        let Value::Bytes(mask) = at(args, 1) else { return Err("mask expected".into()); };
+                    Value::Nil=>(Value::Nil,0,0),
+                    f => {
+                        // luaL_checkstring runs before the callback type check.
+                        let flags=match args.get(1) {
+                            Some(Value::Bytes(mask)) => hook_flags(mask),
+                            Some(Value::Int(_) | Value::Float(_)) => 0,
+                            Some(other) => return Err(self.bad_argument(name,first+1,"string",other)),
+                            None => return Err(self.argument_error(name,first+1,"string expected, got no value")),
+                        };
+                        if !matches!(f,Value::Native(_) | Value::Function(_)) {
+                            return Err(self.bad_argument(name,first,"function",&f));
+                        }
                         let count=match args.get(2) {
                             None|Some(Value::Nil)=>0,
-                            Some(n)=>integer(n)? as i32,
+                            Some(n)=>integer(n).map_err(|reason| {
+                                if reason=="integer expected" {
+                                    self.bad_argument(name,first+2,"number",n)
+                                } else {
+                                    self.argument_error(name,first+2,&reason)
+                                }
+                            })? as i32,
                         };
-                        (f,b"crl".iter().copied().filter(|c| mask.contains(c)).collect(),count)
+                        (f,flags | if count>0 {8} else {0},count)
                     }
-                    _ => return Err("function expected".into()),
                 };
                 let hooks=match self.get(self.registry,bytes("_HOOKKEY")) {
                     Value::Table(t)=>t,
@@ -1009,18 +1042,7 @@ impl Lua {
                 };
                 self.set(hooks,Key::Thread(id),f);
                 let state=self.threads.debug_for(id,&mut self.debug_state);
-                #[cfg(feature="c-host")]
-                {
-                    let flags=b"crl".iter().enumerate().fold(if count>0 {8}else{0}, |bits,(i,c)| bits | (u8::from(mask.contains(c))<<i));
-                    state.hook_token=if flags==0 {0}else{-1};
-                    state.hook_count=count;
-                    state.hook_mask=flags;
-                }
-                let count=count.max(0) as u32;
-                state.count=count;
-                state.remaining=count;
-                state.hook_enabled=count!=0 || !mask.is_empty();
-                state.mask=mask;
+                state.set_host_hook(-1,mask,count);
                 return Ok(vec![]);
             }
             "debug.traceback" => self.traceback(args)?,

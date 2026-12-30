@@ -23,6 +23,7 @@ pub(super) struct Peer {
     allocation_error: std::rc::Weak<Vec<u8>>,
     external: Vec<(Handle, std::rc::Weak<Vec<u8>>, bool)>,
     copies: host_copies::Copies,
+    streams: std::collections::HashMap<i64, host_random::Stream>,
     thread_handles: std::collections::HashSet<usize>,
     identities: std::collections::BTreeMap<super::gc::Object, i64>,
     next_identity: i64,
@@ -76,6 +77,8 @@ mod host_copies;
 mod host_debug;
 #[path = "host_libraries.rs"]
 mod host_libraries;
+#[path = "host_random.rs"]
+mod host_random;
 const MAX: usize = 1_000_000;
 
 #[cfg(target_os = "linux")]
@@ -269,6 +272,7 @@ impl Lua {
             allocation_error: std::rc::Weak::new(),
             external: vec![],
             copies: Default::default(),
+            streams: Default::default(),
             thread_handles: Default::default(),
             // The client reserves these two addresses before publishing
             // the state. Keep the ordinals synchronized with init_roots.
@@ -315,6 +319,23 @@ impl Lua {
         send(0, 0, &[])
     }
     pub(super) fn host_callback(&mut self, handle: i64, id: usize, args: Values) -> Result<Values> {
+        if handle < 0 {
+            let name = *self
+                .peer
+                .as_ref()
+                .ok_or("no host")?
+                .natives
+                .get(count(!handle)?)
+                .ok_or("invalid host builtin")?;
+            let state = self
+                .callback_slots
+                .get(&id)
+                .and_then(|slots| slots.first())
+                .ok_or("missing random state")?
+                .borrow()
+                .clone();
+            return self.call_random(name, state, &args);
+        }
         let mut s = ApiStack::new(&[], vec![])?;
         if args.len() > MAX {
             return Err("stack overflow".into());
@@ -830,6 +851,7 @@ impl Lua {
                     send(114, id, &[])?;
                 }
                 for handle in peer.disposed.drain(..) {
+                    peer.streams.remove(&handle);
                     send(108, handle, &[])?;
                 }
             }
@@ -979,7 +1001,13 @@ impl Lua {
                 if let Userdata(id) = x
                     && let Some(obj) = self.peer.as_ref().and_then(|p| p.objects.get(&id))
                 {
-                    n = obj.0.wire(Kind::Userdata)
+                    n = obj.0.wire(Kind::Userdata);
+                    if let Some(stream) = self.peer.as_mut().unwrap().streams.get_mut(&n)
+                        && !stream.exposed
+                    {
+                        payload.extend_from_slice(&stream.rng.host_bytes());
+                        stream.exposed = true;
+                    }
                 }
             }
             "getuv" => {
@@ -1197,9 +1225,22 @@ impl Lua {
                     .natives
                     .get(count(a)?)
                     .ok_or("invalid builtin")?;
-                s.values.push(Native(name));
+                if b != 0
+                    && matches!(*name, "math.random" | "math.randomseed")
+                    && let Some(state) = s.upvalues.first()
+                {
+                    let state = state.borrow().clone();
+                    let results = self.call_random(name, state, &s.values)?;
+                    n = results.len() as i64;
+                    s.values.extend(results);
+                } else {
+                    s.values.push(Native(name));
+                }
             }
             "closure" => {
+                if a <= 0 {
+                    return Err("invalid C callback".into());
+                }
                 // Light C functions compare by address. The client interns that
                 // address locally. Reuse a live function with the same handle.
                 if b == 0

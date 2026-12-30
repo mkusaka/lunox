@@ -193,6 +193,11 @@ fn field_candidate(field: &[u8], target: &[u8]) -> bool {
     field.len() == target.len() && field.first() == target.first()
 }
 
+#[inline]
+fn compact_sparse(holes: usize, len: usize) -> bool {
+    holes > 16 && holes >= len / 2
+}
+
 impl Table {
     // Keep allocation limits and the host memory API in real Rust bytes.
     pub(super) fn guest_storage_bytes(&self) -> u128 {
@@ -703,8 +708,7 @@ impl Table {
         // Compact only for a new key. Reviving a deleted slot must
         // preserve its old iteration position. Outside this cold path
         // a single probe both finds and inserts the index entry.
-        if self.holes > 16 && self.holes >= self.sparse.len() / 2 && !self.index.contains_key(&key)
-        {
+        if compact_sparse(self.holes, self.sparse.len()) && !self.index.contains_key(&key) {
             self.index.clear();
             self.sparse.retain(|(_, v)| *v != Value::Nil);
             self.index.extend(
@@ -861,6 +865,81 @@ mod tests {
         table.prepare_with(Growth::List(3), |_, _| panic!("already reserved"))?;
         assert_eq!(table.get(&Key::Int(3)), Some(Value::Int(73)));
         assert_eq!(table.len(), 2);
+        Ok(())
+    }
+
+    #[test]
+    fn denied_deferred_rehash_keeps_deleted_cursor_until_retry() -> Result<()> {
+        let mut table = Table::new();
+        let names = ["a", "b", "c", "d", "e", "f", "g", "h"];
+        table.reserve_fields(names.len());
+        for (i, name) in names.iter().enumerate() {
+            table.install_field(name.as_bytes(), Value::Int(i as i64));
+        }
+        let cursor = Key::bytes(b"b".to_vec());
+        let new = Key::bytes(b"fresh".to_vec());
+        table.remove(&cursor);
+        assert!(table.index.is_empty());
+        let storage = (table.guest_storage_bytes(), table.storage_bytes());
+        let next = table.next(Some(cursor.clone()))?.unwrap();
+        let denied = table.prepare_with(Growth::Insert(&new), |array, hash| {
+            assert_eq!(array, 0);
+            assert!(hash >= names.len());
+            Err("denied".into())
+        });
+        assert_eq!(denied, Err("denied".into()));
+        assert_eq!(
+            storage,
+            (table.guest_storage_bytes(), table.storage_bytes())
+        );
+        assert_eq!(table.index.len(), names.len());
+        assert_eq!(table.len(), names.len() - 1);
+        assert!(table.next(Some(cursor.clone()))?.unwrap() == next);
+        assert_eq!(next.1, Value::Int(2));
+        assert!(table.get(&new).is_none());
+        table.prepare_insert(&new)?;
+        table.insert(new.clone(), Value::Int(90));
+        assert_eq!(table.len(), names.len());
+        assert_eq!(table.get(&new), Some(Value::Int(90)));
+        assert!(!table.index.contains_key(&cursor));
+        assert_eq!(table.holes, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn deferred_sparse_index_compacts_only_for_fresh_keys() -> Result<()> {
+        let fields = [
+            "a", "b", "c", "d", "e", "f", "g", "h", "i", "j", "k", "l", "m", "n", "o", "p", "q",
+            "r", "s", "t", "u", "v", "w", "x", "y", "z", "aa", "ab", "ac", "ad", "ae", "af", "ag",
+            "ah", "ai", "aj",
+        ];
+        let mut table = Table::new();
+        table.reserve_fields(fields.len());
+        for (i, field) in fields.iter().enumerate() {
+            table.install_field(field.as_bytes(), Value::Int(i as i64));
+        }
+        for field in &fields[..20] {
+            table.remove(&Key::bytes(field.as_bytes().to_vec()));
+        }
+        assert!(table.index.is_empty());
+        let first = Key::literal(b"a");
+        assert_eq!(table.next(Some(first.clone()))?.unwrap().1, Value::Int(20));
+        table.insert(first.clone(), Value::Int(100));
+        assert!(table.next(None)?.unwrap().0 == first);
+        assert_eq!(table.holes, 19);
+        assert_eq!(table.index.len(), fields.len());
+        table.insert(Key::literal(b"new"), Value::Int(200));
+        assert_eq!(table.holes, 0);
+        assert_eq!(table.index.len(), 18);
+        assert!(table.next(Some(Key::literal(b"b"))).is_err());
+        let expected = std::iter::once(100)
+            .chain(20..36)
+            .chain([200])
+            .map(Value::Int);
+        assert!(table.stored_entries().map(|(_, v)| v.clone()).eq(expected));
+        for (key, value) in table.stored_entries() {
+            assert_eq!(table.get(&key).as_ref(), Some(value));
+        }
         Ok(())
     }
 

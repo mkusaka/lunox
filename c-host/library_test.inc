@@ -134,6 +134,84 @@ static void external_keys(lua_State *L) {
     lua_gc(L,LUA_GCRESTART);
 }
 
+static void seed_stream(lua_State *L,int idx) {
+    lua_getfield(L,idx,"randomseed");
+    lua_pushinteger(L,42);lua_pushinteger(L,7);
+    lua_call(L,2,0);
+}
+static lua_Integer stream_word(lua_State *L,int idx) {
+    lua_getfield(L,idx,"random");lua_pushinteger(L,0);lua_call(L,1,1);
+    lua_Integer result=lua_tointeger(L,-1);lua_pop(L,1);
+    return result;
+}
+static void random_streams(lua_State *L) {
+    assert(!lua_gettop(L));
+    assert(luaopen_math(L)==1 && luaopen_math(L)==1);
+    seed_stream(L,1);seed_stream(L,2);
+    assert(stream_word(L,1)==stream_word(L,2));
+    lua_getfield(L,1,"random");
+    lua_getfield(L,1,"randomseed");
+    lua_getfield(L,2,"random");
+    assert(!lua_rawequal(L,3,5));
+    lua_CFunction random_fn=lua_tocfunction(L,3);
+    assert(random_fn && random_fn==lua_tocfunction(L,5));
+    assert(lua_topointer(L,3)!=lua_topointer(L,5));
+    assert(lua_getupvalue(L,3,1) && lua_getupvalue(L,4,1) && lua_getupvalue(L,5,1));
+    assert(lua_rawequal(L,6,7) && !lua_rawequal(L,6,8));
+    assert(lua_rawlen(L,6)==32);
+    unsigned char *state=lua_touserdata(L,6);
+    assert(state && state==lua_topointer(L,7));
+    /* Four native words after seeding with (42,7) and drawing once. */
+    const uint64_t words[]={UINT64_C(0x2e815453ab545682),
+        UINT64_C(0x5e43f31da50e585c),
+        UINT64_C(0x50755066ffd60029),
+        UINT64_C(0xeba04233e7b02dec)};
+    assert(!memcmp(state,words,sizeof(words)));
+    unsigned char snapshot[32];
+    memcpy(snapshot,state,32);
+    lua_Integer expected=stream_word(L,1);
+    assert(expected==stream_word(L,2) && memcmp(snapshot,state,32));
+    memcpy(state,snapshot,32);
+    assert(stream_word(L,1)==expected);
+    lua_pushvalue(L,6);
+    lua_pushcclosure(L,random_fn,1);
+    lua_pushinteger(L,0);
+    lua_call(L,1,1);
+    assert(lua_tointeger(L,-1)==stream_word(L,2));
+    lua_pop(L,1);
+    lua_pushvalue(L,8);
+    assert(lua_setupvalue(L,3,1));
+    assert(lua_getupvalue(L,3,1) && lua_rawequal(L,-1,8));
+    lua_pop(L,1);
+    memcpy(snapshot,state,32);
+    (void)stream_word(L,1);
+    assert(!memcmp(snapshot,state,32));
+    lua_settop(L,0);
+}
+
+static void random_quotas(void) {
+    Ledger ledger={0};
+    lua_State *L=lua_newstate(tracked_alloc,&ledger,1);
+    assert(L);
+    lua_gc(L,LUA_GCCOLLECT);
+    size_t baseline=ledger.userdata;
+    for (int i=0;i<2;i++) {
+        lua_pushcfunction(L,luaopen_math);
+        ledger.reject_tag=i==0 ? LUA_TUSERDATA : LUA_TFUNCTION;
+        int status=lua_pcall(L,0,1,0);
+        ledger.reject_tag=0;
+        assert(status==LUA_ERRMEM);
+        lua_pop(L,1);
+        lua_gc(L,LUA_GCCOLLECT);
+        assert(ledger.userdata==baseline);
+    }
+    random_streams(L);
+    lua_gc(L,LUA_GCCOLLECT);
+    assert(ledger.userdata==baseline);
+    lua_close(L);
+    assert(!ledger.live);
+}
+
 /* An ordinary alias can survive in a table even if only a different
  * occurrence has ever crossed the C boundary. */
 static void short_aliases(lua_State *L, Ledger *ledger) {
@@ -163,6 +241,7 @@ static void short_aliases(lua_State *L, Ledger *ledger) {
 }
 
 static void fresh_library_quotas(void) {
+    random_quotas();
     library_metatables();
     Ledger ledger={0};
     lua_State *L=lua_newstate(tracked_alloc,&ledger,1);

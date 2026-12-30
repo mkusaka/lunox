@@ -4,7 +4,7 @@ mod register_loop;
 
 use super::meta::Operation;
 use super::{Key, Lua, Rc, RefCell, Result, Slot, Value, Values, at, table_id, truth};
-use crate::chunk::{Constant, Proto, load_lua};
+use crate::chunk::{Constant, Proto, Upvalue, load_lua};
 use crate::opcode::{Instruction, Opcode};
 
 pub(super) enum ByteExit {
@@ -43,6 +43,25 @@ impl CloseStack {
 pub(super) struct ByteFn {
     pub(super) proto: Proto,
     pub(super) upvalues: Vec<Slot>,
+}
+
+fn bind_slots(
+    items: &[Upvalue],
+    registers: &[Slot],
+    inherited: &[Slot],
+) -> std::result::Result<Vec<Slot>, &'static str> {
+    let mut slots = Vec::with_capacity(items.len());
+    while slots.len() < items.len() {
+        let item = &items[slots.len()];
+        let i = usize::from(item.index);
+        let slot = if item.in_stack {
+            registers.get(i).ok_or("invalid register")?
+        } else {
+            inherited.get(i).ok_or("invalid upvalue")?
+        };
+        slots.push(slot.clone());
+    }
+    Ok(slots)
 }
 
 impl ByteFn {
@@ -1176,16 +1195,7 @@ impl Lua {
                 }
                 Opcode::Closure => {
                     let proto = p.protos.get(ins.bx()).ok_or("invalid prototype")?.clone();
-                    let mut upvalues = Vec::new();
-                    for item in &proto.upvalues {
-                        let index = usize::from(item.index);
-                        let value = if item.in_stack {
-                            r.reg(index)?
-                        } else {
-                            up(index)?
-                        };
-                        upvalues.push(value.clone());
-                    }
+                    let upvalues = bind_slots(&proto.upvalues, &r.regs, &f.upvalues)?;
                     let id = self.guest_function(None)?;
                     #[cfg(all(feature = "c-host", target_os = "linux"))]
                     if self.peer.is_some() {
@@ -1335,7 +1345,7 @@ impl Lua {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::chunk::{Upvalue, dump};
+    use crate::chunk::dump;
 
     #[test]
     fn fixed_frames_discard_surplus_roots_but_both_vararg_forms_keep_them() -> Result<()> {
@@ -1692,6 +1702,44 @@ mod tests {
         assert_eq!(vm.run_bytecode(&dump(&p, true)?)?, [Value::Int(42)]);
         assert_eq!(vm.take_output(), b"42\n");
         Ok(())
+    }
+
+    #[test]
+    fn closure_slots_preserve_identity_and_report_the_first_bad_source() {
+        let slot = || Rc::new(RefCell::new(Value::Nil));
+        let regs = [slot(), slot()];
+        let inherited = [regs[1].clone(), slot()];
+        let local = |index| Upvalue {
+            in_stack: true,
+            index,
+            kind: 0,
+        };
+        let outer = |index| Upvalue {
+            in_stack: false,
+            index,
+            kind: 0,
+        };
+        let items = [outer(0), local(1), outer(1), local(0), local(1)];
+        let slots = bind_slots(&items, &regs, &inherited).unwrap();
+        assert_eq!(slots.len(), items.len());
+        for (slot, expected) in
+            slots
+                .iter()
+                .zip([&regs[1], &regs[1], &inherited[1], &regs[0], &regs[1]])
+        {
+            assert!(Rc::ptr_eq(slot, expected));
+        }
+        *slots[0].borrow_mut() = Value::Int(42);
+        assert!(matches!(*slots[4].borrow(), Value::Int(42)));
+        assert!(matches!(*slots[2].borrow(), Value::Nil));
+        assert!(matches!(
+            bind_slots(&[local(1), outer(2), local(2)], &regs, &inherited),
+            Err("invalid upvalue")
+        ));
+        assert!(matches!(
+            bind_slots(&[outer(0), local(2), outer(2)], &regs, &inherited),
+            Err("invalid register")
+        ));
     }
 
     #[test]

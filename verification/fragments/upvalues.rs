@@ -192,4 +192,166 @@ fn child_closes(locals:&[(String,usize)],captured:&mut Vec<String>,outer:&HashSe
     }
     Some(closes)
 }
+
+// A Slot is the identity of an Rc<RefCell<_>>. Cloning a reference
+// preserves the identity, irrespective of the value inside its cell.
+type Slot = usize;
+
+spec fn valid(d:Upvalue,regs:Seq<Slot>,up:Seq<Slot>) -> bool {
+    d.index < if d.in_stack { regs.len() } else { up.len() }
+}
+
+spec fn bound(d:Upvalue,regs:Seq<Slot>,up:Seq<Slot>) -> Slot {
+    if d.in_stack { regs[d.index as int] } else { up[d.index as int] }
+}
+
+    fn bind_slots(
+        items: &[Upvalue],
+        registers: &[Slot],
+        inherited: &[Slot],
+    ) -> (out: std::result::Result<Vec<Slot>, &'static str>)
+        ensures
+            out.is_ok() == (forall |j:int| 0<=j<items.len() ==>
+                valid(#[trigger] items@[j],registers@,inherited@)),
+            out.is_ok() ==> out.unwrap().len()==items.len(),
+            out.is_ok() ==> forall |j:int| 0<=j<items.len() ==>
+                #[trigger] out.unwrap()@[j]==bound(items@[j],registers@,inherited@),
+            out.is_err() ==> exists |j:int| 0<=j<items.len()
+                && !valid(#[trigger] items@[j],registers@,inherited@)
+                && (forall |k:int| 0<=k<j ==> valid(#[trigger] items@[k],registers@,inherited@))
+                && out.unwrap_err()@ == if items@[j].in_stack {
+                    "invalid register"@
+                } else { "invalid upvalue"@ },
+    {
+        // START RUST
+        let mut slots = Vec::with_capacity(items.len());
+        while slots.len() < items.len()
+            invariant
+                slots.len()<=items.len(),
+                forall |j:int| 0<=j<slots.len() ==> valid(#[trigger] items@[j],registers@,inherited@),
+                forall |j:int| 0<=j<slots.len() ==> #[trigger] slots@[j]==bound(items@[j],registers@,inherited@),
+            decreases items.len()-slots.len(),
+        {
+            let item = &items[slots.len()];
+            let i = usize::from(item.index);
+            let slot = if item.in_stack {
+                registers.get(i).ok_or("invalid register")?
+            } else {
+                inherited.get(i).ok_or("invalid upvalue")?
+            };
+            slots.push(slot.clone());
+        }
+        Ok(slots)
+        // END RUST
+    }
+
+// The chosen cell is determined by the newest visible local or the first
+// capture in the parent's completed namespace, independently of payloads.
+spec fn lexical(locals:Seq<(String,usize)>,parent:Seq<String>,name:Seq<char>,
+                regs:Seq<Slot>,up:Seq<Slot>,slot:Slot) -> bool {
+    match lowering::lookup(locals,name,locals.len()) {
+        Some(reg) => reg<regs.len() && slot==regs[reg as int],
+        None => exists |j:int| 0<=j<up.len() && #[trigger] first(parent,name,j) && slot==up[j],
+    }
+}
+
+proof fn selected(locals:Seq<(String,usize)>,parent:Seq<String>,name:Seq<char>,
+                  regs:Seq<Slot>,up:Seq<Slot>,d:Upvalue)
+    requires selects(locals,parent,name,d), valid(d,regs,up),
+    ensures lexical(locals,parent,name,regs,up,bound(d,regs,up)),
+{
+    if !d.in_stack { assert(first(parent,name,d.index as int)); }
+}
+
+fn materialize(locals:&[(String,usize)],captured:&mut Vec<String>,outer:&HashSet<String>,
+               names:&[String],regs:&[Slot],up:&[Slot]) -> (out:Option<Vec<Slot>>)
+    requires
+        hash_set_inv(outer), names.len()<=255, old(captured).len()+names.len()<=256,
+        forall |j:int| 0<=j<locals.len() ==> locals@[j].1<regs.len(),
+        forall |j:int| 0<=j<names.len() ==>
+            available(locals@,old(captured)@,outer,#[trigger] names@[j]@),
+    ensures
+        up.len()>=final(captured).len() ==> out.is_some(),
+        out.is_some() ==> out.unwrap().len()==names.len(),
+        out.is_some() ==> forall |j:int| 0<=j<names.len() ==>
+            lexical(locals@,final(captured)@,names@[j]@,regs@,up@,#[trigger] out.unwrap()@[j]),
+{
+    let ds = descriptors(locals,captured,outer,names)?;
+    proof {
+        if up.len()>=captured.len() {
+            assert forall |j:int| 0<=j<ds.len() implies
+                valid(#[trigger] ds@[j],regs@,up@) by {
+                let name = names@[j]@;
+                assert(selects(locals@,captured@,name,ds@[j]));
+                lowering::newest(locals@,name,locals@.len());
+            }
+        }
+    }
+    let slots = bind_slots(&ds,regs,up).ok()?;
+    assert forall |j:int| 0<=j<names.len() implies
+        lexical(locals@,captured@,names@[j]@,regs@,up@,#[trigger] slots@[j]) by {
+        selected(locals@,captured@,names@[j]@,regs@,up@,ds@[j]);
+    }
+    Some(slots)
+}
+
+proof fn shared(locals:Seq<(String,usize)>,parent:Seq<String>,name:Seq<char>,
+                regs:Seq<Slot>,up:Seq<Slot>,x:Slot,y:Slot)
+    requires lexical(locals,parent,name,regs,up,x), lexical(locals,parent,name,regs,up,y),
+    ensures x==y,
+{
+    if lowering::lookup(locals,name,locals.len()).is_none() {
+        let a = choose |j:int| 0<=j<up.len() && #[trigger] first(parent,name,j) && x==up[j];
+        let b = choose |j:int| 0<=j<up.len() && #[trigger] first(parent,name,j) && y==up[j];
+        assert(a==b);
+    }
+}
+
+// CLOSURE first binds cell identities, then writes the new function into
+// its destination, which may itself be captured. Call with one argument.
+fn install_and_call(locals:&[(String,usize)],captured:&mut Vec<String>,outer:&HashSet<String>,
+                    names:&[String],regs:&[Slot],up:&[Slot],mut cells:Vec<crate::Value>,
+                    dest:u8,proto:usize,id:usize,arg:crate::Value,put:u8,get:u8)
+    -> (out:Option<(Vec<crate::Value>,crate::Value,Slot,Slot)>)
+    requires
+        hash_set_inv(outer), names.len()<=255, old(captured).len()+names.len()<=256,
+        forall |j:int| 0<=j<locals.len() ==> locals@[j].1<regs.len(),
+        forall |j:int| 0<=j<names.len() ==>
+            available(locals@,old(captured)@,outer,#[trigger] names@[j]@),
+        cells.len()+2<=usize::MAX, dest<regs.len(), proto<=131071,
+        put<names.len(),get<names.len(),
+        forall |j:int| 0<=j<regs.len() ==> #[trigger] regs@[j]<cells.len(),
+        forall |j:int| 0<=j<up.len() ==> #[trigger] up@[j]<cells.len(),
+    ensures
+        up.len()>=final(captured).len() ==> out.is_some(),
+        out.is_some() ==> ({
+            let (after,value,w,r) = out.unwrap();
+            let closure = crate::Value::Closure(id,proto);
+            let target = regs@[dest as int];
+            lexical(locals@,final(captured)@,names@[put as int]@,regs@,up@,w)
+            && lexical(locals@,final(captured)@,names@[get as int]@,regs@,up@,r)
+            && w<cells.len() && r<cells.len()
+            && after@==cells@.update(target as int,closure).update(w as int,arg)
+            && value==(if w==r { arg } else if r==target { closure } else { cells@[r as int] })
+            && (names@[put as int]@==names@[get as int]@ ==> value==arg)
+        }),
+{
+    let word = crate::loop_words::bx_word(79,dest,proto)?;
+    let slots = materialize(locals,captured,outer,names,regs,up)?;
+    let w = slots[put as usize];
+    let r = slots[get as usize];
+    proof {
+        if names@[put as int]@==names@[get as int]@ {
+            shared(locals@,captured@,names@[get as int]@,regs@,up@,w,r);
+        }
+        assert(w<cells.len() && r<cells.len());
+    }
+    let i = crate::Instruction(word);
+    cells.set(regs[i.a()],crate::Value::Closure(id,i.bx()));
+    let write = super::super::encode(10,0,put,0,false);
+    let read = super::super::encode(9,1,get,0,false);
+    let ret = super::super::encode(72,1,2,0,false);
+    let (after,value) = crate::bindings::exchange::invoke(cells,slots,arg,write,read,ret);
+    Some((after,value,w,r))
+}
 }

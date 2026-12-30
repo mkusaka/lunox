@@ -2114,6 +2114,42 @@ mod tests {
     }
 
     #[test]
+    fn captured_write_and_read_match_proof_words() -> Result<()> {
+        for (name, index, expected) in [
+            ("x", 0, "true\t41\n"),
+            ("y", 1, "true\t41\n"),
+            ("f", 1, "true\t41\n"),
+        ] {
+            let source = format!(
+                "local x,y=11,22
+                local function f(v) x=v; return {name} end
+                print(f(41)=={name},x)"
+            );
+            let p = compile_chunk(source.as_bytes(), b"=capture-return")?;
+            crate::validate::validate(&p)?;
+            let child = &p.protos[0];
+            assert_eq!(
+                child.code,
+                [
+                    Instruction::abc("SETUPVAL", 0, 0, 0, false)?.0,
+                    Instruction::abc("GETUPVAL", 1, index, 0, false)?.0,
+                    Instruction::abc("RETURN1", 1, 2, 0, false)?.0,
+                    Instruction::abc("RETURN0", 0, 1, 0, false)?.0,
+                ],
+                "{source}"
+            );
+            assert!(p.code.iter().any(|w| {
+                let i = Instruction(*w);
+                i.name() == Ok("CLOSURE") && i.a() == 2 && i.bx() == 0
+            }));
+            let mut vm = crate::Lua::new();
+            vm.run_bytecode(&crate::chunk::dump(&p, true)?)?;
+            assert_eq!(vm.take_output(), expected.as_bytes(), "{source}");
+        }
+        Ok(())
+    }
+
+    #[test]
     fn child_descriptors_use_first_capture_and_newest_local() -> Result<()> {
         let source = b"local a,b = 11,22
             local function f(x)

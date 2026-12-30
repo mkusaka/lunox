@@ -20,6 +20,22 @@ impl Default for Random {
 }
 
 impl Random {
+    #[cfg(any(feature = "c-host", kani))]
+    pub(crate) fn host_bytes(&self) -> [u8; 32] {
+        let mut bytes = [0; 32];
+        for (chunk, word) in bytes.as_chunks_mut::<8>().0.iter_mut().zip(self.0) {
+            chunk.copy_from_slice(&word.to_ne_bytes());
+        }
+        bytes
+    }
+
+    #[cfg(any(feature = "c-host", kani))]
+    pub(crate) fn from_host_bytes(bytes: [u8; 32]) -> Self {
+        Self(std::array::from_fn(|i| {
+            u64::from_ne_bytes(bytes.as_chunks::<8>().0[i])
+        }))
+    }
+
     fn seeded(first: i64, second: i64) -> Self {
         let mut stream = Self([first as u64, 255, second as u64, 0]);
         for _ in 0..16 {
@@ -73,6 +89,22 @@ impl Random {
             sample = self.word();
         }
         Ok(vec![Int(lower.wrapping_add((sample & mask) as i64))])
+    }
+}
+
+#[cfg(kani)]
+#[kani::proof]
+#[kani::unwind(10)]
+fn host_random_state_roundtrips() {
+    let words: [u64; 4] = kani::any();
+    let bytes: [u8; 32] = kani::any();
+    let state = Random(words).host_bytes();
+    let decoded = Random::from_host_bytes(state).0;
+    let encoded = Random::from_host_bytes(bytes).host_bytes();
+    for i in 0..4 {
+        assert_eq!(decoded[i], words[i]);
+        assert_eq!(encoded.as_chunks::<8>().0[i], bytes.as_chunks::<8>().0[i]);
+        assert_eq!(state.as_chunks::<8>().0[i], words[i].to_ne_bytes());
     }
 }
 

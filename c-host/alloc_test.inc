@@ -1569,6 +1569,63 @@ static void lua_thread_handles(lua_State *L, Ledger *state) {
     lua_pop(L, 1);
 }
 
+/* Lua does not prescribe a native library's hash traversal order. Save
+ * the next pair, delete the cursor, and verify that traversal resumes
+ * at that same pair. Reviving the existing slot must not grow the table. */
+static int native_cursor(lua_State *L) {
+    int count = 0;
+    lua_pushnil(L);
+    while (lua_next(L,1)) {
+        ++count;
+        assert(count <= 128 && lua_type(L,2)==LUA_TSTRING);
+        lua_pushvalue(L,2);
+        int more = lua_next(L,1);
+        lua_pushvalue(L,2);
+        lua_pushnil(L);
+        lua_rawset(L,1);
+        lua_pushvalue(L,2);
+        assert(lua_next(L,1)==more);
+        if (more) {
+            assert(lua_rawequal(L,4,6) && lua_rawequal(L,5,7));
+            lua_pop(L,2);
+        }
+        lua_pushvalue(L,2);
+        lua_pushvalue(L,3);
+        lua_rawset(L,1);
+        lua_pushvalue(L,2);
+        lua_rawget(L,1);
+        assert(lua_rawequal(L,3,-1));
+        lua_settop(L,2);
+    }
+    assert(count > 1 && lua_gettop(L)==1);
+    return 0;
+}
+
+static void native_cursor_quota(void) {
+    Ledger state = {0};
+    lua_State *L = lua_newstate(tracked_alloc,&state,73);
+    assert(L);
+    const lua_CFunction openers[] = {
+        luaopen_math, luaopen_string, luaopen_utf8, luaopen_table,
+        luaopen_debug, luaopen_coroutine, luaopen_io, luaopen_package
+    };
+    for (size_t i=0; i<sizeof(openers)/sizeof(*openers); ++i) {
+        lua_pushcfunction(L,openers[i]);
+        lua_call(L,0,1);
+        for (int reject=0; reject<=1; ++reject) {
+            lua_pushcfunction(L,native_cursor);
+            lua_pushvalue(L,1);
+            state.reject=reject;
+            assert(lua_pcall(L,1,0,0)==LUA_OK);
+            state.reject=0;
+        }
+        lua_pop(L,1);
+        lua_gc(L,LUA_GCCOLLECT);
+    }
+    lua_close(L);
+    assert(!state.live);
+}
+
 #include "library_test.inc"
 
 static int first_registry_ref(lua_State *L) {
@@ -1615,6 +1672,7 @@ static void startup_quota(void) {
 }
 
 static void alloc_test(void) {
+    native_cursor_quota();
     startup_quota();
     fresh_library_quotas();
     alternate_callers();
