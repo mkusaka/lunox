@@ -63,7 +63,33 @@ static void check_stack(void) {
     assert(stack_slots(bytes) == slots);
 }
 
+static void check_objects(void) {
+    size_t n = arbitrary_size(), len = arbitrary_size();
+    __CPROVER_assume(n <= UINT16_MAX);
+    uint16_t slots = (uint16_t)n;
+    size_t align = arbitrary_size();
+    __CPROVER_assume(align == 8 || align == 16);
+    size_t offset = userdata_offset(slots, align);
+    assert(offset % align == 0 && offset >= 32);
+    if (n) assert(offset == ((40 + align - 1) / align) * align + 16 * n);
+    else assert(offset == 32);
+    size_t bytes = userdata_bytes(slots, align, len);
+    assert((bytes == 0) == (len > (size_t)INT64_MAX - offset));
+    if (bytes) {
+        assert(bytes <= INT64_MAX && bytes >= offset);
+        assert(bytes - offset == len);
+    }
+    size_t copy = string_allocation(len);
+    assert((copy == 0) == (len >= (size_t)INT64_MAX - 48));
+    if (copy) {
+        assert(copy <= INT64_MAX && copy > len);
+        assert(copy - len == (len <= 40 ? 25 : 33));
+        assert(24 + copy_prefix(len) + len == copy - 1);
+    }
+}
+
 int main(void) {
+    check_objects();
     check_reader();
     check_catalog();
     check_decode();

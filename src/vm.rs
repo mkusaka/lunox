@@ -1169,7 +1169,15 @@ impl Lua {
                     let array = array - usize::from(open);
                     self.test_alloc(array * size_of::<Value>())?;
                     self.test_alloc(hash * size_of::<(Key, Value)>())?;
+                    #[cfg(all(feature = "c-host", target_os = "linux"))]
+                    if self.peer.is_some() {
+                        self.host_new_table(id, array, hash)?;
+                    }
                     self.tables[id].reserve(array, hash)?;
+                }
+                #[cfg(all(feature = "c-host", target_os = "linux"))]
+                if fields.is_empty() && self.peer.is_some() {
+                    self.host_new_table(id, 0, 0)?;
                 }
                 let mut seq = 1;
                 for (i, (key, e)) in fields.iter().enumerate() {
@@ -1230,7 +1238,16 @@ impl Lua {
                     body: body.clone(),
                     locals: env.locals.clone(),
                 }));
-                Value::Function(self.guest_function(closure)?)
+                let id = self.guest_function(closure)?;
+                #[cfg(all(feature = "c-host", target_os = "linux"))]
+                if self.peer.is_some() {
+                    let slots = self.functions[id]
+                        .as_ref()
+                        .and_then(|f| f.compile_frame().ok())
+                        .map_or(0, |frame| frame.upvalues.len());
+                    self.host_new_closure(id, slots)?;
+                }
+                Value::Function(id)
             }
             Expr::Call(..) | Expr::Method(..) => {
                 if let Expr::Call(target, args, line) = expr

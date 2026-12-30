@@ -21,6 +21,8 @@ typedef struct {
     size_t userdata_limit;
     size_t string_calls, string_bytes;
     int fail_string_once, single_hash;
+    int reject_tag;
+    size_t function_bytes;
 } Ledger;
 
 static void *tracked_alloc(void *ud, void *ptr, size_t old, size_t size) {
@@ -40,6 +42,8 @@ static void *tracked_alloc(void *ud, void *ptr, size_t old, size_t size) {
         }
         return NULL;
     }
+    if (!ptr && old==LUA_TFUNCTION) ledger->function_bytes=size;
+    if (!ptr && ledger->reject_tag && old==(size_t)ledger->reject_tag) return NULL;
     if (ledger->single_hash && ledger->hashes && size==HASH_BYTES) {
         ledger->denied = size;
         return NULL;
@@ -233,6 +237,56 @@ static int rejected_object(lua_State *L) {
     if (closure) lua_pushcclosure(L, rejected_object, 1);
     else lua_createtable(L, 4, 4);
     return 1;
+}
+
+typedef struct { size_t used; char bytes[1024]; } ConstructorChunk;
+static int save_constructor(lua_State *L,const void *p,size_t n,void *context) {
+    (void)L;
+    ConstructorChunk *chunk=context;
+    assert(n<=sizeof(chunk->bytes)-chunk->used);
+    if (n) memcpy(chunk->bytes+chunk->used,p,n);
+    chunk->used+=n;
+    return 0;
+}
+
+static void script_allocations(lua_State *L, Ledger *state) {
+    assert(!lua_gettop(L));
+    for (int closure=0; closure<=1; ++closure) {
+        const char *src=closure ? "local x=71 return function() return x end" : "return {71}";
+        assert(!luaL_loadstring(L,src));
+        ConstructorChunk chunk={0};
+        assert(!lua_dump(L,save_constructor,&chunk,1));
+        assert(!luaL_loadbufferx(L,chunk.bytes,chunk.used,"=constructor","b"));
+        for (int index=1; index<=2; ++index) {
+            lua_pushvalue(L,index);
+            state->reject_tag=closure ? LUA_TFUNCTION : LUA_TTABLE;
+            int status=lua_pcall(L,0,1,0);
+            state->reject_tag=0;
+            assert(status==LUA_ERRMEM);
+            lua_pop(L,1);
+            lua_pushvalue(L,index);
+            assert(!lua_pcall(L,0,1,0));
+            state->reject=1;
+            const void *p=lua_topointer(L,3);
+            assert(p && lua_topointer(L,3)==p);
+            state->reject=0;
+            lua_gc(L,LUA_GCCOLLECT);
+            assert(lua_topointer(L,3)==p);
+            if (closure) lua_call(L,0,1);
+            else {
+                lua_rawgeti(L,3,1);
+                lua_remove(L,3);
+            }
+            assert(lua_tointeger(L,3)==71);
+            lua_pop(L,1);
+        }
+        lua_settop(L,0);
+    }
+    for (int i=0; i<6; ++i) lua_pushinteger(L,i);
+    lua_pushcclosure(L,alloc_callback,6);
+    if (sizeof(void *)==8) assert(state->function_bytes==32+6*16);
+    lua_pop(L,1);
+    lua_gc(L,LUA_GCCOLLECT);
 }
 
 static void object_lifetimes(lua_State *L, Ledger *state) {
@@ -826,6 +880,7 @@ static void alloc_test(void) {
     lua_thread_handles(L, &state);
     dump_lifetimes(L, &state);
     object_lifetimes(L, &state);
+    script_allocations(L, &state);
     table_quotas(L, &state);
     weak_table_retry(L, &state);
     string_quota(L, &state);

@@ -120,15 +120,21 @@ flow through callbacks.
   guest finalizers, and is skipped during an active finalizer. An ordinary
   string export first drains its reply and discards the failed copy ID.
   Thread creation and other transport buffers have separate failure paths.
-  C-created tables and C closures with upvalues obtain stable addresses
-  from the custom allocator at creation. Lua-created tables and closures
-  acquire them on the first pointer query. For explicit `lua_createtable`
-  capacity hints, a custom allocator reserves Lua-sized hash and array
+  Table and closure constructors in source and bytecode obtain stable
+  C addresses before publishing their results. The client acknowledges
+  each constructor locally. If it cannot allocate after one local retry,
+  it releases partial reservations and reports a memory error to the VM.
+  This exchange cannot enter the collector while a constructor is pending.
+  C closures with upvalues reserve space for the captured slots.
+  For table constructors and explicit `lua_createtable` capacity hints,
+  a custom allocator reserves Lua-sized hash and array
   blocks before Rust commits storage. A refusal releases partial reservations
   and raises a memory error. Successful reservations last until sweep or
   close. They consume additional memory alongside Rust storage. The default
-  allocator skips these duplicate blocks. Later rehashes and tables created
-  by scripts still use the Rust allocator.
+  allocator skips these duplicate blocks. Later rehashes and objects
+  created internally by library functions still use the Rust allocator.
+  Objects without a constructor reservation can allocate on first pointer
+  lookup.
   The state has inline space for `LUA_MINSTACK` distinct C functions
   and as many light userdata pointers. Further distinct addresses may
   require catalog growth. Pushing a known address reuses its handle.

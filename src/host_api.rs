@@ -469,6 +469,49 @@ impl Lua {
         }
     }
 
+    // Constructors run inside an active guest frame. The C peer can
+    // allocate and acknowledge, but must never issue a nested VM request
+    // until this exchange completes. No Rust address crosses the channel.
+    #[cfg(target_os = "linux")]
+    fn host_register_object(&mut self, object: super::gc::Object, layout: [u64; 2]) -> Result<()> {
+        if !CHANNEL.with(|ch| ch.get().is_some()) {
+            return Ok(());
+        }
+        let status = match object {
+            super::gc::Object::Table(_) => 117,
+            super::gc::Object::Function(_) => 118,
+            super::gc::Object::Thread(_) => return Err("unexpected thread".into()),
+        };
+        let peer = self.peer.as_mut().ok_or("no host")?;
+        let wire = peer.identity(object)?;
+        let mut payload = [0; 16];
+        payload[..8].copy_from_slice(&layout[0].to_le_bytes());
+        payload[8..].copy_from_slice(&layout[1].to_le_bytes());
+        send(status, wire, &payload)?;
+        let (op, accepted, _, data) = receive().map_err(|e| e.to_string())?;
+        if op != "objectready" || !data.is_empty() || (accepted != 0 && accepted != wire) {
+            return Err("invalid object reply".into());
+        }
+        if accepted == 0 {
+            peer.identities.remove(&object);
+            let message = Rc::new(b"not enough memory".to_vec());
+            self.mark_allocation_error(&message);
+            return self.raise(Bytes(message)).map(|_| ());
+        }
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) fn host_new_table(&mut self, id: usize, array: usize, hash: usize) -> Result<()> {
+        let layout = super::storage::host_capacity(array, hash)?;
+        self.host_register_object(super::gc::Object::Table(id), layout)
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) fn host_new_closure(&mut self, id: usize, slots: usize) -> Result<()> {
+        self.host_register_object(super::gc::Object::Function(id), [slots as u64, 0])
+    }
+
     // In-process clients need a stable thread address and a copy of the
     // main state's extraspace before Lua can publish the new coroutine.
     #[cfg(target_os = "linux")]

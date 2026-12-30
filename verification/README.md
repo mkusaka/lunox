@@ -555,11 +555,13 @@ entries, preserving the ready order and the ordered stream of deferred
 key/value pairs, including duplicates. The checker compares `from_key`
 and `from_value` bodies with Rust and checks both enum definitions after
 erasing inline scalar payloads. Userdata shares the table arena while
-function and thread IDs keep their tags. This assumes the iterator
-supplies all live entries and key mark bits are accurate during table
-expansion. The model does not verify the
-physical iterator or the map used to store pending pairs. Arena bounds, bitmap allocation and the contents
-of the mark and free sets remain caller obligations.
+function and thread IDs keep their tags. `table_edges` filters nil
+array and sparse slots and checks the edge order against expansion of
+the combined sequence. A compact identity range contributes no edges
+in any weak mode. This assumes accurate snapshots of initialized slots
+and key mark bits. The model does not verify Rust iterator internals,
+the map used to store pending pairs, arena bounds, bitmap allocation
+or the contents of the mark and free sets.
 
 ## Loop optimizations and frame bounds
 
@@ -1059,9 +1061,13 @@ read theorem follows the runtime's array-first lookup. Kani connects
 prefix of the migration by the selected capacities when the histogram
 counts the input live slots correctly. `selected_reservation` discharges
 its capacity premise for the actual prefix selection result, provided
-each histogram prefix counts the corresponding live keys (including the
-pending insertion) and rounding never shrinks the sparse hint. This also
-covers no eligible prefix. Debug assertions check the final
+each populated histogram prefix counts the corresponding live keys
+(including the pending insertion) and rounding never shrinks the sparse
+hint. This also covers no eligible prefix. `histogram_from_buckets`
+derives the prefix precondition from individual bucket populations.
+It accounts for large sparse offsets intentionally excluded beyond
+the hint limit, assuming the limit is on a bucket boundary, each
+bucket width is representable, and individual counts are correct. Debug assertions check the final
 bounds and cardinalities. The checker also compares the migration loop
 with the commented excerpt in the model for review. This assumes successful reservation and
 abstract map and vector operations. The Rust iterator, histogram
@@ -1086,3 +1092,11 @@ short strings by byte identity and long strings by allocation identity.
 The model assumes accurate identity tokens and separate domains for short
 and long strings. It does not verify pointer provenance, set internals,
 source closure slot enumeration or the total returned to Lua by GC.
+
+For resolved Lua closures, `account` models the collector's additional
+40 bytes per newly encountered upvalue. Every pointer slot contributes
+to the closure cost, including repeated references. The history may
+already include the current chunk's environment and previous closures.
+A linear scan of identity tokens implements set membership in this
+model. The set implementation, lexical capture resolution and accuracy
+of the guest-size constants are assumptions.

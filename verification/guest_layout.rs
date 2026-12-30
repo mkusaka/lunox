@@ -108,4 +108,86 @@ proof fn distinct_long(src:Seq<StringRef>, a:StringRef, b:StringRef)
     assert(next.push(b).last()==b);
     assert(!seen(next).contains(identity(b)));
 }
+
+// Projection of the upvalue census. Tokens represent stable allocation
+// identity, not the binding's current value. The history may contain
+// duplicates, and the active environment may already be in the history.
+spec fn members(ids:Seq<u64>) -> Set<u64>
+    decreases ids.len(),
+{
+    if ids.len()==0 { Set::empty() }
+    else { members(ids.drop_last()).insert(ids.last()) }
+}
+
+spec fn extra(prior:Seq<u64>, slots:Seq<u64>) -> int
+    decreases slots.len(),
+{
+    if slots.len()==0 { 0 }
+    else {
+        let before=slots.drop_last();
+        extra(prior,before) + if members(prior+before).contains(slots.last()) {
+            0int
+        } else { 40int }
+    }
+}
+
+fn known(ids:&Vec<u64>, id:u64) -> (found:bool)
+    ensures found == members(ids@).contains(id),
+{
+    let mut i=ids.len();
+    assert(ids@.take(i as int) =~= ids@);
+    while i>0
+        invariant
+            i<=ids.len(),
+            members(ids@.take(i as int)).contains(id) == members(ids@).contains(id),
+        decreases i,
+    {
+        let ghost curr=ids@.take(i as int);
+        i-=1;
+        assert(curr.last()==ids@[i as int]);
+        assert(curr.drop_last() =~= ids@.take(i as int));
+        if ids[i]==id { return true; }
+    }
+    false
+}
+
+// Appending all references, even already known ones, simulates the
+// insert-result test against a set without modeling its tree structure.
+fn account(history:&mut Vec<u64>, slots:&[u64]) -> (size:u128)
+    requires old(history).len()+slots.len() <= usize::MAX, slots.len() <= u64::MAX,
+    ensures
+        final(history)@ == old(history)@+slots@,
+        size == closure_cost(false,slots.len()) + extra(old(history)@,slots@),
+{
+    let mut bytes=closure_bytes(false,slots.len());
+    let mut i=0usize;
+    assert(old(history)@+slots@.take(0) =~= old(history)@);
+    while i<slots.len()
+        invariant
+            i <= slots.len(), slots.len() <= u64::MAX,
+            old(history).len()+slots.len() <= usize::MAX,
+            history@ == old(history)@+slots@.take(i as int),
+            bytes == closure_cost(false,slots.len()) + extra(old(history)@,slots@.take(i as int)),
+            bytes <= closure_cost(false,slots.len()) + 40 * i,
+        decreases slots.len()-i,
+    {
+        let ghost curr=slots@.take(i+1);
+        assert(curr.last()==slots@[i as int]);
+        assert(curr.drop_last() =~= slots@.take(i as int));
+        assert(history@.push(curr.last()) =~= old(history)@+curr);
+        let id=slots[i];
+        if !known(history,id) { bytes+=40; }
+        history.push(id);
+        i+=1;
+    }
+    assert(slots@.take(i as int) =~= slots@);
+    bytes
+}
+
+proof fn second_reference(history:Seq<u64>, id:u64)
+    ensures extra(history.push(id),seq![id])==0,
+{
+    assert(history.push(id).last()==id);
+    assert(history.push(id)+seq![id].drop_last() =~= history.push(id));
+}
 }

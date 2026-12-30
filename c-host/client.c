@@ -54,6 +54,13 @@ typedef struct {
     Capacity capacity[2];  /* hash nodes, then split array */
 } ObjectAddress;
 
+/* Negative local IDs distinguish variable-size closure records. */
+typedef struct {
+    Identity identity;
+    size_t bytes;
+    lua_CFunction callback;
+} FunctionAddress;
+
 typedef struct Continuation {
     struct Continuation *next;
     int64_t handle, tid;
@@ -269,17 +276,14 @@ static Buffer **copy_slot(lua_State *L, int64_t id) {
     return slot;
 }
 
-/* A long ordinary Lua string stores its content pointer after the
- * common header. Short strings inline the bytes in that position. */
-static size_t copy_prefix(size_t len) {
-    return len > 40 ? sizeof(char *) : 0;
-}
+_Static_assert(sizeof(HostObject)==32 && (_Alignof(HostAlign)==8 || _Alignof(HostAlign)==16), "userdata layout");
+_Static_assert(sizeof(Buffer)==24 && sizeof(OwnedExternal)==48, "string layout");
 
 static void release_copy(lua_State *L, Buffer **slot) {
     Buffer *buf = *slot;
     if (!buf) abort();
     *slot = buf->next;
-    client_resize(L,buf,sizeof(*buf)+copy_prefix(buf->len)+buf->len+1,0);
+    client_resize(L,buf,string_allocation(buf->len),0);
 }
 
 /* Keep a stable address for lua_topointer. Objects created by C receive
@@ -287,7 +291,7 @@ static void release_copy(lua_State *L, Buffer **slot) {
 static Identity **identity_slot(lua_State *L, int64_t id) {
     if (id < 3) abort();
     Identity **slot=&owner(L)->identities[id % 256];
-    while (*slot && (*slot)->id != id) slot=&(*slot)->next;
+    while (*slot && (*slot)->id != id && (*slot)->id != -id) slot=&(*slot)->next;
     return slot;
 }
 
@@ -308,12 +312,61 @@ static void release_identity(lua_State *L, Identity **slot) {
     Identity *node=*slot;
     if (!node) return;  /* client allocation was rejected */
     *slot=node->next;
+    if (node->id<0) {
+        FunctionAddress *fn=(FunctionAddress *)node;
+        client_resize(L,fn,fn->bytes,0);
+        return;
+    }
     ObjectAddress *address=(ObjectAddress *)node;
     for (int i=0; i<2; ++i) {
         Capacity part=address->capacity[i];
         if (part.data) client_resize(L,part.data,part.bytes,0);
     }
     client_resize(L,address,sizeof(*address),0);
+}
+
+static void publish_function(lua_State *L,int64_t id,FunctionAddress *fn,size_t bytes,
+                             lua_CFunction callback) {
+    Identity **slot=identity_slot(L,id);
+    if (*slot) abort();
+    *fn=(FunctionAddress){{NULL,-id},bytes,callback};
+    *slot=&fn->identity;
+}
+
+/* Called while Rust waits for an acknowledgement. Only local operations
+ * are valid here. Do not use retry_resize, client_oom or any Lua call. */
+static void *constructor_alloc(lua_State *L,int tag,size_t bytes) {
+    void *p=client_resize(L,NULL,tag,bytes);
+    return p ? p : client_resize(L,NULL,tag,bytes);
+}
+
+static int register_constructor(lua_State *L,int64_t id,int function,uint64_t layout[2]) {
+    if (function) {
+        if (layout[0]>(SIZE_MAX-sizeof(FunctionAddress))/sizeof(void *)) return 0;
+        size_t bytes=sizeof(FunctionAddress)+(size_t)layout[0]*sizeof(void *);
+        FunctionAddress *fn=constructor_alloc(L,LUA_TFUNCTION,bytes);
+        if (!fn) return 0;
+        publish_function(L,id,fn,bytes,NULL);
+        return 1;
+    }
+    Identity **slot=identity_slot(L,id);
+    if (*slot) abort();
+    ObjectAddress *address=constructor_alloc(L,LUA_TTABLE,sizeof(*address));
+    if (!address) return 0;
+    *address=(ObjectAddress){.identity={NULL,id}};
+    *slot=&address->identity;
+    if (owner(L)->alloc!=luaL_alloc) {
+        for (int i=0; i<2; ++i) {
+            if (!layout[i]) continue;
+            void *part=layout[i]<=SIZE_MAX ? constructor_alloc(L,0,(size_t)layout[i]) : NULL;
+            if (!part) {
+                release_identity(L,slot);
+                return 0;
+            }
+            address->capacity[i]=(Capacity){part,(size_t)layout[i]};
+        }
+    }
+    return 1;
 }
 
 static void release(lua_State *L) {
@@ -507,6 +560,15 @@ retry_request:
             L->data=small_metadata(L,(size_t)n);
             return value;
         }
+        if (status == 117 || status == 118) {
+            uint64_t layout[2];
+            if (n!=sizeof(layout) || !transfer(L->fd,layout,sizeof(layout),0)) abort();
+            unsigned char reply[40]="objectready";
+            int64_t id=register_constructor(L,value,status==118,layout) ? value : 0;
+            memcpy(reply+16,&id,sizeof(id));
+            if (!transfer(L->fd,reply,sizeof(reply),1)) abort();
+            continue;
+        }
         if (status == 116 && !n) {
             /* Snapshot extraspace at creation. A rejected allocation must
              * return to the VM's protected call, never longjmp past it. */
@@ -551,7 +613,8 @@ retry_request:
         }
         if (n) {
             size_t prefix = ordinary ? copy_prefix((size_t)n) : 0;
-            size_t size = sizeof(Buffer)+prefix+(size_t)n+1;
+            size_t size = ordinary ? string_allocation((size_t)n) : sizeof(Buffer)+(size_t)n+1;
+            if (!size) abort();
             Buffer *buf = client_resize(L,NULL,ordinary ? LUA_TSTRING : 0,size);
             if (!buf) {
                 char discard[1024];
@@ -711,7 +774,7 @@ void lua_pushnumber(lua_State *L,lua_Number n) {
     int64_t bits; memcpy(&bits,&n,8); R("push",5,bits);
 }
 const char *lua_pushlstring(lua_State *L,const char *s,size_t n) {
-    if (n >= (size_t)LUA_MAXINTEGER-sizeof(OwnedExternal)) {
+    if (!string_allocation(n)) {
         lua_pushliteral(L,"memory allocation error: block too big");lua_error(L);
     }
     request(L,"push",4,0,s,n);
@@ -768,7 +831,13 @@ void lua_pushcclosure(lua_State *L,lua_CFunction fn,int n) {
         main->callbacks[main->count++]=fn;
     }
     int64_t id=R("closure",i+1,n);
-    if (n) identity(L,id,LUA_TFUNCTION);
+    if (n) {
+        if (n<0 || n>255) client_oom(L);
+        size_t bytes=sizeof(FunctionAddress)+(size_t)n*16;
+        FunctionAddress *closure=retry_resize(L,NULL,LUA_TFUNCTION,bytes);
+        if (!closure) client_oom(L);
+        publish_function(L,id,closure,bytes,fn);
+    }
 }
 lua_CFunction lua_tocfunction(lua_State *L,int i) {
     int64_t h=R("cfunc",i,0);
@@ -1168,14 +1237,11 @@ void *lua_newuserdatauv(lua_State *L,size_t size,int slots) {
     if (slots<0 || slots>65535 || main->next_object==INT64_MAX) {
         lua_pushliteral(L,"invalid userdata size");lua_error(L);
     }
-    const size_t align=_Alignof(HostAlign);
-    size_t offset=sizeof(HostObject)+(slots ? sizeof(void *) : 0);
-    offset=(offset+align-1)/align*align;
-    offset+=(size_t)slots*2*sizeof(lua_Integer);
-    if (size>(size_t)LUA_MAXINTEGER-offset) {
+    size_t offset=userdata_offset((uint16_t)slots,_Alignof(HostAlign));
+    size_t bytes=userdata_bytes((uint16_t)slots,_Alignof(HostAlign),size);
+    if (!bytes) {
         lua_pushliteral(L,"memory allocation error: block too big");lua_error(L);
     }
-    size_t bytes=offset+size;
     HostObject *obj=retry_resize(L,NULL,LUA_TUSERDATA,bytes);
     if (!obj) client_oom(L);
     int64_t id=++main->next_object;

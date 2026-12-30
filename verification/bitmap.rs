@@ -345,5 +345,91 @@ fn enumerate(mode:&[u8], es:&[Entry]) -> (out:(Vec<Object>,Vec<(Object,Object)>)
     assert(es@.take(i as int) =~= es@);
     (ready,wait)
 }
+
+// Storage order is initialized array positions followed by sparse
+// insertion order. Nil cells are holes in either representation.
+// An array key is always an inline integer, so its mark bit is unused.
+spec fn array_entries(a:Seq<Value>) -> Seq<Entry>
+    decreases a.len(),
+{
+    if a.len()==0 { Seq::empty() }
+    else {
+        let prior=array_entries(a.drop_last());
+        if a.last() is Nil { prior } else { prior.push((Key::Int,a.last(),false)) }
+    }
+}
+
+spec fn live_entry(e:Entry) -> bool { !(e.1 is Nil) }
+
+fn table_edges(mode:&[u8], a:&[Value], sparse:&[Entry]) -> (out:(Vec<Object>,Vec<(Object,Object)>))
+    requires a.len()+sparse.len() <= usize::MAX,
+    ensures ({
+        let stream=array_entries(a@)+sparse@.filter(|e:Entry| live_entry(e));
+        (out.0@,out.1@) == expand(stream,appears(mode@,0,b'k'),appears(mode@,0,b'v'))
+    }),
+{
+    let mut entries:Vec<Entry> = Vec::new();
+    let mut i=0usize;
+    while i<a.len()
+        invariant
+            i <= a.len(),
+            entries@ == array_entries(a@.take(i as int)),
+            entries.len() <= i,
+        decreases a.len()-i,
+    {
+        let ghost next=a@.take(i+1);
+        assert(next.last()==a@[i as int]);
+        assert(next.drop_last() =~= a@.take(i as int));
+        let value=a[i];
+        if !matches!(value,Value::Nil) {
+            entries.push((Key::Int,value,false));
+        }
+        i+=1;
+    }
+    assert(a@.take(i as int) =~= a@);
+    let mut j=0usize;
+    assert(sparse@.take(0) =~= Seq::<Entry>::empty());
+    proof { reveal(Seq::filter); }
+    while j<sparse.len()
+        invariant
+            j <= sparse.len(),
+            a.len()+sparse.len() <= usize::MAX,
+            entries.len() <= a.len()+j,
+            entries@ == array_entries(a@)
+                +sparse@.take(j as int).filter(|e:Entry| live_entry(e)),
+        decreases sparse.len()-j,
+    {
+        let ghost next=sparse@.take(j+1);
+        let ghost prior=sparse@.take(j as int).filter(|e:Entry| live_entry(e));
+        assert(next.last()==sparse@[j as int]);
+        assert(next.drop_last() =~= sparse@.take(j as int));
+        let entry=sparse[j];
+        proof { reveal(Seq::filter); }
+        if !matches!(entry.1,Value::Nil) {
+            assert((array_entries(a@)+prior).push(entry) =~= array_entries(a@)+prior.push(entry));
+            entries.push(entry);
+        }
+        j+=1;
+    }
+    assert(sparse@.take(j as int) =~= sparse@);
+    enumerate(mode,entries.as_slice())
+}
+
+// A compact identity range stores no entries. Appending any number of
+// implicit integer pairs would produce exactly the same edge streams.
+proof fn implicit_range(es:Seq<Entry>, n:nat, wk:bool, wv:bool)
+    ensures expand(es+Seq::new(n,|_:int| (Key::Int,Value::Int,false)),wk,wv)
+            == expand(es,wk,wv),
+    decreases n,
+{
+    if n==0 {
+        assert(es+Seq::new(n,|_:int| (Key::Int,Value::Int,false)) =~= es);
+    } else {
+        let last=es+Seq::new(n,|_:int| (Key::Int,Value::Int,false));
+        assert(last.last()==(Key::Int,Value::Int,false));
+        assert(last.drop_last() =~= es+Seq::new((n-1) as nat,|_:int| (Key::Int,Value::Int,false)));
+        implicit_range(es,(n-1) as nat,wk,wv);
+    }
+}
 }
 }

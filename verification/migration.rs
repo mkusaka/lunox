@@ -395,8 +395,8 @@ proof fn empty_window(src:Items)
 }
 
 spec fn corresponds(h:Seq<usize>, src:Items) -> bool {
-    forall |i:nat| i < h.len() ==>
-        prefix(h,i+1) == #[trigger] filled(src,width(i))
+    forall |i:nat| i < h.len() && h[i as int] != 0 ==>
+        #[trigger] filled(src,width(i)) == prefix(h,i+1)
 }
 
 proof fn prefix_partition(h:Seq<usize>, src:Items, total:usize, n:nat)
@@ -421,7 +421,7 @@ proof fn prefix_partition(h:Seq<usize>, src:Items, total:usize, n:nat)
     }
 }
 
-// No property of leaves in a hash table is needed here. The allocator
+// The hash implementation is abstract here. The allocator
 // only needs to reserve at least the requested number of sparse slots.
 proof fn selected_reservation(src: Items, pending:int, h:Seq<usize>, total:usize,
                               hint:usize, n:nat)
@@ -440,5 +440,80 @@ proof fn selected_reservation(src: Items, pending:int, h:Seq<usize>, total:usize
     let cap=largest(h,h.len(),total).0 as nat;
     prefix_partition(h,src.push((pending,Some(0))),total,h.len());
     reservation_covers_drain(src,pending,cap,hint as nat,n);
+}
+
+// Count live entries in one bucket. There is no bucket for offsets
+// beyond the hint limit, even when the machine word is much wider.
+spec fn window(n:nat, limit:nat) -> nat {
+    if n == 0 { 0 }
+    else if width((n-1) as nat) < limit { width((n-1) as nat) }
+    else { limit }
+}
+
+spec fn population(src:Items, i:nat, limit:nat) -> nat
+    decreases src.len(),
+{
+    if src.len()==0 { 0 }
+    else {
+        let (key,v)=src.last();
+        population(src.drop_last(),i,limit)
+            + if v.is_some() && window(i,limit) <= key < window(i+1,limit) {
+                1nat
+            } else { 0nat }
+    }
+}
+
+proof fn bucket_partition(src:Items, i:nat, limit:nat)
+    ensures
+        filled(src,window(i,limit)) + population(src,i,limit) == filled(src,window(i+1,limit)),
+        window(i,limit) == window(i+1,limit) ==> population(src,i,limit) == 0,
+    decreases src.len(),
+{
+    assert(window(i,limit) <= window(i+1,limit));
+    if src.len() != 0 {
+        bucket_partition(src.drop_last(),i,limit);
+    }
+}
+
+spec fn counted(h:Seq<usize>,src:Items,limit:nat) -> bool {
+    forall |i:nat| i < h.len() ==> #[trigger] population(src,i,limit) == h[i as int]
+}
+
+proof fn cumulative(h:Seq<usize>,src:Items,n:nat,limit:nat)
+    requires counted(h,src,limit), n <= h.len(),
+    ensures prefix(h,n) == filled(src,window(n,limit)),
+    decreases n,
+{
+    if n==0 {
+        empty_window(src);
+    } else {
+        let i=(n-1) as nat;
+        cumulative(h,src,i,limit);
+        bucket_partition(src,i,limit);
+        assert(population(src,i,limit) == h[i as int]);
+    }
+}
+
+// A hint limit at a bucket boundary (2^24 in the runtime) cannot
+// partially truncate the last populated bucket.
+proof fn histogram_from_buckets(h:Seq<usize>,src:Items,total:usize,limit:nat)
+    requires
+        counted(h,src,limit), live(src)==total,
+        forall |i:nat| i < h.len() ==> #[trigger] width(i) <= usize::MAX,
+        forall |i:nat| i < h.len() && #[trigger] width(i) > limit ==> window(i,limit)==limit,
+    ensures histogram(h,total), corresponds(h,src),
+{
+    assert forall |n:nat| n<=h.len() implies #[trigger] prefix(h,n) <= total by {
+        cumulative(h,src,n,limit);
+        partition(src,window(n,limit));
+    }
+    assert forall |i:nat| i<h.len() && h[i as int] != 0 implies
+        #[trigger] filled(src,width(i)) == prefix(h,i+1) by {
+        cumulative(h,src,i+1,limit);
+        bucket_partition(src,i,limit);
+        assert(population(src,i,limit) == h[i as int]);
+        assert(width(i)<=limit);
+        assert(window(i+1,limit)==width(i));
+    }
 }
 }

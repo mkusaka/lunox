@@ -38,4 +38,27 @@ static inline size_t stack_slots(size_t bytes) {
     return bytes / 16 - 5;
 }
 
+/* Default Linux LP64 layout, cross-checked against lobject.h.
+ * A zero byte count is a rejection, even an empty payload has a header. */
+static inline size_t userdata_offset(uint16_t slots, size_t align) {
+    if (!slots) return 32;
+    return (align == 16 ? 48 : 40) + (size_t)slots * 16;
+}
+
+static inline size_t userdata_bytes(uint16_t slots, size_t align, size_t len) {
+    size_t offset = userdata_offset(slots, align);
+    if (len > (size_t)INT64_MAX - offset) return 0;
+    return offset + len;
+}
+
+static inline size_t copy_prefix(size_t len) {
+    return len > 40 ? 8 : 0;
+}
+
+static inline size_t string_allocation(size_t len) {
+    /* Lua tests the full TString size even for inline storage. */
+    if (len >= (size_t)INT64_MAX - 48) return 0;
+    return 24 + copy_prefix(len) + len + 1;
+}
+
 #endif

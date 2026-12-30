@@ -141,3 +141,7 @@ jobs:
         run: python3 scripts/upstream.py
       - if: ${{ !cancelled() && matrix.suite == 'upstream' }}
         run: python3 scripts/full_suite.py --complete --native-dir target/reference/native
+      # Optional isolated variants. Keep the qualification binaries and
+      # matched timings intact and leave routine pushes at their normal cost.
+      - if: matrix.suite == 'upstream' && contains(github.event.head_commit.message, '[profile-cli]')
+        run: python3 scripts/profile_cli.py --tool cargo

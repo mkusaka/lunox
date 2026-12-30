@@ -981,6 +981,10 @@ impl Lua {
                     let id = self.guest_table()?;
                     self.test_alloc(array.saturating_mul(size_of::<Value>()))?;
                     self.test_alloc(hash.saturating_mul(size_of::<(Key, Value)>()))?;
+                    #[cfg(all(feature = "c-host", target_os = "linux"))]
+                    if self.peer.is_some() {
+                        self.host_new_table(id, array, hash)?;
+                    }
                     self.tables[id].reserve(array, hash)?;
                     r.write(a, Value::Table(id))?;
                 }
@@ -1172,6 +1176,10 @@ impl Lua {
                         upvalues.push(value.clone());
                     }
                     let id = self.guest_function(None)?;
+                    #[cfg(all(feature = "c-host", target_os = "linux"))]
+                    if self.peer.is_some() {
+                        self.host_new_closure(id, upvalues.len())?;
+                    }
                     self.byte_functions
                         .insert(id, Rc::new(ByteFn { proto, upvalues }));
                     r.write(a, Value::Function(id))?;
