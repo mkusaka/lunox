@@ -99,6 +99,108 @@ verus! {
         }
     }
 
+    #[derive(Clone, Copy)]
+    enum CallEndpoint {
+        Receiver,
+        Function(usize),
+        Native,
+        Missing,
+    }
+
+    spec fn remaining_redirect_target(path: Seq<CallEndpoint>, i: int) -> Option<usize>
+        decreases 16 - i,
+    {
+        if i < 0 || i > 15 || i >= path.len() {
+            None
+        } else {
+            match path[i] {
+                CallEndpoint::Function(id) => Some(id),
+                CallEndpoint::Receiver => remaining_redirect_target(path, i + 1),
+                _ => None,
+            }
+        }
+    }
+
+    // The path is the snapshot of successive raw __call lookups. Its
+    // first entry is the original target, before any redirects.
+    fn worker_redirect_target(path: &[CallEndpoint]) -> (target: Option<usize>)
+        ensures target == remaining_redirect_target(path@, 0),
+    {
+        let mut i = 0;
+        while i < path.len() && i <= 15
+            invariant
+                i <= 16,
+                remaining_redirect_target(path@, 0) == remaining_redirect_target(path@, i as int),
+            decreases 16 - i,
+        {
+            match path[i] {
+                CallEndpoint::Function(id) => return Some(id),
+                CallEndpoint::Native | CallEndpoint::Missing => return None,
+                CallEndpoint::Receiver => i += 1,
+            }
+        }
+        None
+    }
+
+    spec fn worker_limit_for_target(
+        target: Option<usize>, callback: Set<usize>, closures: Set<usize>,
+        peer: bool, room: bool, reentry: bool, lua_frame: bool, depth: usize, native: usize,
+    ) -> Option<usize> {
+        if !peer || !room {
+            None
+        } else if let Some(id) = target {
+            let is_callback = callback.contains(id);
+            let mixed = reentry && (closures.contains(id)
+                || (is_callback && depth >= NATIVE_LIMIT && lua_frame));
+            if mixed && native < NATIVE_LIMIT {
+                Some(MIXED_DEPTH)
+            } else if is_callback {
+                Some(NATIVE_LIMIT)
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    }
+
+    fn projected_redirect_limit(
+        path: &[CallEndpoint], vm_depth: usize, native_depth: usize, peer: bool,
+        callback: bool, closure: bool, frames: &[bool], bases: &[(usize, usize)],
+        current: usize, bounds: Option<(usize, usize)>, here: usize,
+        Ghost(callbacks): Ghost<Set<usize>>, Ghost(closures): Ghost<Set<usize>>,
+    ) -> (limit: Option<usize>)
+        requires
+            remaining_redirect_target(path@, 0).is_some() ==> {
+                let id = remaining_redirect_target(path@, 0).unwrap();
+                callback == callbacks.contains(id) && closure == closures.contains(id)
+            },
+        ensures limit == worker_limit_for_target(remaining_redirect_target(path@, 0),
+            callbacks, closures, peer, worker_admits(bounds, here),
+            reentered(bases@, current), lua_frame_exists(frames@), vm_depth, native_depth),
+    {
+        let target = worker_redirect_target(path);
+        host_worker_call_limit(vm_depth, native_depth, target.is_some(), peer,
+            callback, closure, frames, bases, current, bounds, here)
+    }
+
+    proof fn redirect_limits_preserve_classification(
+        path: Seq<CallEndpoint>, id: usize, callback: Set<usize>, closures: Set<usize>,
+        peer: bool, room: bool, reentry: bool, lua_frame: bool, depth: usize, native: usize,
+    )
+        requires remaining_redirect_target(path, 0) == Some(id),
+        ensures ({
+            let redirected = worker_limit_for_target(remaining_redirect_target(path, 0),
+                callback, closures, peer, room, reentry, lua_frame, depth, native);
+            let direct = worker_limit_for_target(Some(id),
+                callback, closures, peer, room, reentry, lua_frame, depth, native);
+            &&& redirected == direct
+            &&& redirected.is_some() ==> peer && room
+            &&& redirected == Some(MIXED_DEPTH) ==> reentry && native < NATIVE_LIMIT
+            &&& redirected == Some(NATIVE_LIMIT) ==> callback.contains(id)
+        }),
+    {}
+
     fn begin_guarded(depth: usize, limit: usize) -> (entered: Option<usize>)
         ensures
             entered.is_some() == (depth < limit),

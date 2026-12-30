@@ -469,6 +469,17 @@ numeric interval test, including unknown bounds, addresses outside the
 worker and machine limits. `admit_mixed_call` proves the Linux host VM
 admission rules. Calls starting below depth 64 do not require the worker
 guard. A positive C peer can use a VM limit of 200 if the guard passes.
+Worker admission classifies a non-function receiver through the bounded
+raw `__call` chain before applying the same limits as for a direct
+function. The projection reads at most 15 redirects and accepts only a
+resolved function identity. A native endpoint, a missing redirect, or an
+exhausted chain does not grant a worker extension. Equal resolved
+function identities give equal classifications under the same dispatch
+tables and stack snapshot. A worker extension still requires the
+physical room guard and the wider limit still requires native headroom.
+The source checker pins the raw lookups and redirect bound. The proof
+takes the lookup path and function classifications from the VM snapshot.
+
 A reentrant Lua closure can use a VM limit of 464 if the native depth
 is below 200 and the worker guard passes. A C peer can use that same
 additional VM limit at VM depth 200 or deeper if it is reentrant,
@@ -3154,6 +3165,29 @@ registration and truncation, and live local access. The projection
 assumes the original C frame still owns its index if present, that
 the API stack's slot ordering remains stable during the callback,
 and that the runtime collector honors the registered slot roots.
+
+C equality and ordered comparisons use the same shared operator cells.
+Invalid indices return zero. A preparation error leaves these cells
+untouched. A shared callback writes every cell back on either outcome,
+and a callback error propagates before the truth conversion. A successful
+value returns zero for nil or false and one for every other value.
+Neither return path removes comparison operands or pushes the result
+onto the C API stack. The checker pins opcode selection and the separate
+integer reply. The projection takes comparison preparation and callback
+outcomes as inputs.
+
+C indexed reads and writes use the same shared scope for metamethods.
+`index_arguments` checks the operand suffix before the callback. Integer
+keys come from the request, so integer reads consume no slots and
+integer writes consume only the value. Ordinary writes pass key then
+value, whereas the `setfield` wrapper appends its key after the value.
+After sharing, a successful read truncates the operands and appends a
+result. A successful write only truncates the operands. Callback errors
+leave all written-back slots in order. Preparation errors bypass the
+scope and retain the original operands, with the existing slow-set
+anchor appended when supplied. Raw access keeps its separate path.
+The model assumes the shared scope's cell identity and abstracts lookup,
+assignment and anchor selection.
 
 This slice assumes ordinary byte-string operands, disjoint register cells,
 a representable total length and no intervening hook or collection effect.

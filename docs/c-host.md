@@ -48,8 +48,10 @@ closures use heap frames. Each extra entry checks for at least 4 MiB of
 headroom. Mixed reentry has a separate VM frame limit so an API call can
 use both a Lua frame and a C callback while counting once toward the
 200-level native call limit. The comparison reaches Lua's overflow
-boundary after 199 alternating callbacks, or 99 with an extra Lua
-protected call in each iteration. The client supplies its own callback
+boundary after 199 alternating callbacks, including calls redirected
+through one or two callable tables. The same comparison runs on both
+fallback stack sizes. An extra protected Lua call in each iteration
+reduces that count to 99. The client supplies its own callback
 stack, so recursive C code still needs sufficient space on that thread.
 
 Both `coroutine.create` and `coroutine.wrap` allocate the C thread handle
@@ -701,6 +703,11 @@ and control flow through callbacks.
   strings from borrowed and owned external empties.
   Length and arithmetic callbacks share this view. Unary arithmetic
   also exposes the duplicate operand that Lua pushes before dispatch.
+  Comparison callbacks keep both operands on the stack and return a
+  separate truth value. During indexed access, integer keys occupy no
+  temporary slot. A field setter keeps its value below the string key,
+  while a table setter keeps the key below the value. The tests edit
+  a prefix slot, run a nested finalizer and check both return and error.
   The format APIs run the checkpoint after releasing
   their temporary buffer. In the allocation-refusal comparison,
   `lua_pushvfstring` returns NULL and `lua_pushfstring` raises a memory

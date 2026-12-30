@@ -2720,14 +2720,15 @@ impl Lua {
                         {
                             s.values.push(anchor);
                         }
-                        operation?.finish(self)?;
+                        self.host_finish_operator(s, operation?)?;
                     }
                     s.values.truncate(base);
                 } else {
                     let v = if op.starts_with("raw") {
                         self.get(table_id(table)?, key)
                     } else {
-                        self.lookup(table, key)?
+                        let operation = self.lookup_op(table, key)?;
+                        self.host_finish_operator(s, operation)?
                     };
                     n = kind(&v);
                     s.values.truncate(base);
@@ -2793,7 +2794,7 @@ impl Lua {
             }
             "eq" | "lt" | "le" => {
                 if s.valid(a) && s.valid(b) {
-                    n = i64::from(truth(&self.binary_op(
+                    let operation = self.prepare_binary(
                         match op {
                             "eq" => "==",
                             "lt" => "<",
@@ -2801,7 +2802,8 @@ impl Lua {
                         },
                         x,
                         s.get(b),
-                    )?))
+                    )?;
+                    n = i64::from(truth(&self.host_finish_operator(s, operation)?));
                 }
             }
             "arith" => {

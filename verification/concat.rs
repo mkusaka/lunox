@@ -872,6 +872,143 @@ fn shared_operator_exit(slots: &mut Vec<usize>, cells: &[usize], removed: usize,
     }
 }
 
+enum CompareValue {
+    Nil,
+    False,
+    Truthy,
+}
+
+enum CompareDispatch {
+    PrepareError(usize),
+    Ready(CompareValue),
+    Shared(Result<CompareValue, usize>),
+}
+
+spec fn compare_truth(value: CompareValue) -> i64 {
+    if matches!(value, CompareValue::Truthy) { 1 } else { 0 }
+}
+
+// Comparison returns its integer reply separately from the API stack.
+// Only a callback that visited the shared scope writes back its cells.
+fn finish_shared_compare(
+    slots: &mut Vec<usize>, cells: &[usize], left_valid: bool, right_valid: bool,
+    dispatch: CompareDispatch,
+) -> (reply: Result<i64, usize>)
+    requires old(slots)@.len() == cells@.len(),
+    ensures
+        final(slots)@.len() == old(slots)@.len(),
+        !(left_valid && right_valid) ==> reply == Ok(0) && final(slots)@ =~= old(slots)@,
+        left_valid && right_valid ==> match dispatch {
+            CompareDispatch::PrepareError(error) =>
+                reply == Err(error) && final(slots)@ =~= old(slots)@,
+            CompareDispatch::Ready(value) =>
+                reply == Ok(compare_truth(value)) && final(slots)@ =~= old(slots)@,
+            CompareDispatch::Shared(result) =>
+                final(slots)@ =~= cells@ && reply == match result {
+                    Ok(value) => Ok(compare_truth(value)),
+                    Err(error) => Err(error),
+                },
+        },
+{
+    if !(left_valid && right_valid) {
+        return Ok(0);
+    }
+    let value = match dispatch {
+        CompareDispatch::PrepareError(error) => return Err(error),
+        CompareDispatch::Ready(value) => value,
+        CompareDispatch::Shared(result) => {
+            operator_writeback(slots, cells);
+            match result {
+                Ok(value) => value,
+                Err(error) => return Err(error),
+            }
+        }
+    };
+    Ok(if matches!(value, CompareValue::Truthy) { 1 } else { 0 })
+}
+
+enum IndexKey {
+    StackValue(usize),
+    Integer(i64),
+}
+
+// The field wrapper appends the key above the value. Integer keys
+// arrive separately and do not contribute to the consumed suffix.
+fn index_arguments(slots: &[usize], set: bool, field: bool, integer: Option<i64>)
+    -> (out: (usize, IndexKey, Option<usize>))
+    requires
+        field ==> set && integer.is_none(),
+        (if set { 1nat } else { 0nat }) + (if integer.is_none() { 1nat } else { 0nat }) <= slots@.len(),
+    ensures ({
+        let end = slots@.len() as int;
+        &&& out.0 == end - (if set { 1int } else { 0int }) - (if integer.is_none() { 1int } else { 0int })
+        &&& out.1 == match integer {
+            Some(key) => IndexKey::Integer(key),
+            None => IndexKey::StackValue(slots@[if field { end - 1 } else { out.0 as int }]),
+        }
+        &&& out.2 == if set { Some(slots@[if field { end - 2 } else { end - 1 }]) } else { None }
+    }),
+{
+    let consumed = (if set { 1 } else { 0 }) + (if integer.is_none() { 1 } else { 0 });
+    let base = slots.len() - consumed;
+    let key = match integer {
+        Some(key) => IndexKey::Integer(key),
+        None => IndexKey::StackValue(slots[if field { slots.len() - 1 } else { base }]),
+    };
+    let value = if set {
+        Some(slots[if field { slots.len() - 2 } else { slots.len() - 1 }])
+    } else {
+        None
+    };
+    (base, key, value)
+}
+
+enum IndexOutcome {
+    Get(usize),
+    Set,
+    CallbackError(usize),
+    PrepareError(usize, Option<usize>),
+}
+
+fn index_operator_exit(
+    slots: &mut Vec<usize>, cells: &[usize], base: usize, outcome: IndexOutcome,
+) -> (reply: Result<(), usize>)
+    requires old(slots)@.len() == cells@.len(), base <= cells@.len(),
+        cells@.len() < usize::MAX,
+    ensures match outcome {
+        IndexOutcome::Get(value) => reply == Ok(())
+            && final(slots)@ =~= cells@.take(base as int).push(value),
+        IndexOutcome::Set => reply == Ok(()) && final(slots)@ =~= cells@.take(base as int),
+        IndexOutcome::CallbackError(error) => reply == Err(error) && final(slots)@ =~= cells@,
+        IndexOutcome::PrepareError(error, anchor) => reply == Err(error)
+            && final(slots)@ =~= match anchor {
+                Some(value) => old(slots)@.push(value),
+                None => old(slots)@,
+            },
+    },
+{
+    if let IndexOutcome::PrepareError(error, anchor) = outcome {
+        if let Some(value) = anchor {
+            slots.push(value);
+        }
+        return Err(error);
+    }
+    operator_writeback(slots, cells);
+    match outcome {
+        IndexOutcome::Get(value) => {
+            slots.truncate(base);
+            slots.push(value);
+            Ok(())
+        }
+        IndexOutcome::Set => {
+            slots.truncate(base);
+            Ok(())
+        }
+        IndexOutcome::CallbackError(error) => Err(error),
+        IndexOutcome::PrepareError(..) => unreachable!(),
+    }
+}
+
 // Unary arithmetic publishes both the original operand and its duplicate
 // before dispatch. Failure keeps both slots, including callback edits.
 fn duplicate_operator_operand(slots: &mut Vec<usize>)

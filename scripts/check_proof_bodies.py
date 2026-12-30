@@ -1847,6 +1847,66 @@ impl FailedCallback {
                 let value = self.host_finish_operator(s, operation)?;
                 s.values.push(value);
             }"""
+        host_index = """            "get" | "rawget" | "set" | "rawset" | "setfield" | "geti" | "rawgeti" | "seti"
+            | "rawseti" => {
+                // A failed lua_resume exposes the operands in their
+                // original order. Integer keys never occupy a stack slot.
+                let set = matches!(op, "set" | "rawset" | "setfield" | "seti" | "rawseti");
+                let integer_key = op.ends_with('i');
+                let consumed = usize::from(set) + usize::from(!integer_key);
+                let base = s
+                    .values
+                    .len()
+                    .checked_sub(consumed)
+                    .ok_or("stack underflow")?;
+                let key = if integer_key {
+                    Int(b)
+                } else if op == "setfield" {
+                    s.get(-1)
+                } else {
+                    s.values[base].clone()
+                };
+                let table = if a == 0 { self.host_globals() } else { x };
+                if set {
+                    let value = s.get(if op == "setfield" { -2 } else { -1 });
+                    if op.starts_with("raw") {
+                        self.raw_set(table_id(table)?, Key::writable(key)?, value, integer_key)?
+                    } else {
+                        let operation = self.assign_op(table.clone(), key, value);
+                        if operation.is_err()
+                            && let Some(anchor) = self.slow_set_anchor(&table)
+                        {
+                            s.values.push(anchor);
+                        }
+                        self.host_finish_operator(s, operation?)?;
+                    }
+                    s.values.truncate(base);
+                } else {
+                    let v = if op.starts_with("raw") {
+                        self.get(table_id(table)?, key)
+                    } else {
+                        let operation = self.lookup_op(table, key)?;
+                        self.host_finish_operator(s, operation)?
+                    };
+                    n = kind(&v);
+                    s.values.truncate(base);
+                    s.values.push(v);
+                }
+            }"""
+        host_compare = """            "eq" | "lt" | "le" => {
+                if s.valid(a) && s.valid(b) {
+                    let operation = self.prepare_binary(
+                        match op {
+                            "eq" => "==",
+                            "lt" => "<",
+                            _ => "<=",
+                        },
+                        x,
+                        s.get(b),
+                    )?;
+                    n = i64::from(truth(&self.host_finish_operator(s, operation)?));
+                }
+            }"""
         host_arithmetic = """            "arith" => {
                 let op = *[
                     "+", "-", "*", "%", "^", "/", "//", "&", "|", "~", "<<", ">>", "-", "~",
@@ -1879,7 +1939,7 @@ impl FailedCallback {
             }
         }
     }"""
-        if (any(host.count(block) != 1 for block in (host_callback, host_length, host_arithmetic))
+        if (any(host.count(block) != 1 for block in (host_callback, host_length, host_arithmetic, host_compare, host_index))
                 or meta.count(finish) != 1
                 or gc.count("self.slots.push(slot.clone());") != 1
                 or gc.count("for slot in &self.slots {\n            visit(&slot.borrow());") != 1
@@ -1892,6 +1952,38 @@ impl FailedCallback {
             Some(slot.borrow().clone())
         };""") != 1):
             raise ValueError("review C operator shared bindings, GC roots and writeback")
+        client = (ROOT / "c-host/client.c").read_text(encoding="utf8")
+        ops = (ROOT / "src/ops.rs").read_text(encoding="utf8")
+        if (client.count('int lua_compare(lua_State *L,int a,int b,int op) { return R(op==LUA_OPEQ?"eq":op==LUA_OPLT?"lt":"le",a,b); }') != 1
+                or ops.count("pub fn truth(v: &Value) -> bool {\n    !matches!(v, Nil | Bool(false))\n}") != 1
+                or host.count("let x = s.get(a);\n        let mut n = 0;\n        let mut payload = vec![];") != 1):
+            raise ValueError("review comparison selection, false default and truth conversion")
+        client_index = """int lua_getglobal(lua_State *L,const char *k) { push_field_key(L,k); return R("get",0,0); }
+void lua_setglobal(lua_State *L,const char *k) { push_field_key(L,k);R("setfield",0,0); }
+int lua_gettable(lua_State *L,int i) { return R("get",i,0); }
+int lua_rawget(lua_State *L,int i) { return R("rawget",i,0); }
+void lua_settable(lua_State *L,int i) { R("set",i,0); }
+void lua_rawset(lua_State *L,int i) { R("rawset",i,0); }
+int lua_getfield(lua_State *L,int i,const char *k) {
+    i=lua_absindex(L,i);push_field_key(L,k);return lua_gettable(L,i);
+}
+void lua_setfield(lua_State *L,int i,const char *k) {
+    i=lua_absindex(L,i);push_field_key(L,k);R("setfield",i,0);
+}
+int lua_geti(lua_State *L,int i,lua_Integer k) {
+    return R("geti",i,k);
+}
+int lua_rawgeti(lua_State *L,int i,lua_Integer k) {
+    return R("rawgeti",i,k);
+}
+void lua_seti(lua_State *L,int i,lua_Integer k) {
+    R("seti",i,k);
+}
+void lua_rawseti(lua_State *L,int i,lua_Integer k) {
+    R("rawseti",i,k);
+}"""
+        if client.count(client_index) != 1:
+            raise ValueError("review ABI field slot and integer wire key layout")
         tree = """            Expr::Concat(parts) => {
                 // Evaluate left to right before invoking any __concat
                 // handlers, then combine the values right to left.
@@ -5774,12 +5866,24 @@ fn charged_boundary(index: usize, base: Option<usize>) -> bool {
         worker_limit = """    #[cfg(all(feature = "c-host", target_os = "linux"))]
     #[cold]
     fn host_worker_call_limit(&self, target: &Value, here: usize) -> Option<usize> {
-        let Value::Function(id) = target else {
-            return None;
-        };
         if self.peer.is_none() || !host_api::worker_has_room(here) {
             return None;
         }
+        // A callable receiver can redirect to the same C callback as a
+        // direct call. Classify it without executing hooks or charging a
+        // native level for the redirect itself.
+        let resolved;
+        let id = match target {
+            Value::Function(id) => id,
+            Value::Native(_) => return None,
+            _ => {
+                resolved = self.check_call_chain(target).ok()?;
+                let Value::Function(id) = &resolved else {
+                    return None;
+                };
+                id
+            }
+        };
         let lua_closure = |id: &usize| {
             self.byte_functions.contains_key(id)
                 || self.functions.get(*id).is_some_and(Option::is_some)
@@ -5840,6 +5944,27 @@ fn charged_boundary(index: usize, base: Option<usize>) -> bool {
             return Ok((false, vec![Value::Bool(false), bytes("C stack overflow")]));
         }
         let original = self.debug_state.stack.len();"""
+        redirect_bound = """fn next_redirect(count: u8) -> Option<u8> {
+    if count >= 15 { None } else { Some(count + 1) }
+}"""
+        raw_redirect = """    pub(super) fn call_redirect(&self, value: &Value, redirects: &mut u8) -> Result<Value, String> {
+        let next = self
+            .metamethod(value, "__call")
+            .ok_or_else(|| self.typed_message(b"attempt to call a ", value, b" value"))?;
+        *redirects = next_redirect(*redirects).ok_or("'__call' chain too long")?;
+        Ok(next)
+    }"""
+        checked_chain = """    pub(super) fn check_call_chain(&self, value: &Value) -> Result<Value, String> {
+        let mut redirects = 0;
+        let mut receiver = self.call_redirect(value, &mut redirects)?;
+        while !matches!(receiver, Value::Function(_) | Value::Native(_)) {
+            receiver = self.call_redirect(&receiver, &mut redirects)?;
+        }
+        Ok(receiver)
+    }"""
+        diagnostics = (ROOT / "src/diagnostics.rs").read_text(encoding="utf8")
+        if any(diagnostics.count(block) != 1 for block in (redirect_bound, raw_redirect, checked_chain)):
+            raise ValueError("review bounded raw __call classification for worker admission")
         if (vm.count(deeper) != 1 or vm.count(depth_guard) != 1 or vm.count(worker_limit) != 1
                 or vm.count(native_cutoff) != 1 or coroutine.count(nested_cutoff) != 1
                 or vm.count("const NATIVE_LIMIT: usize = 200;") != 1 or rust.count(reentry) != 1
@@ -8118,7 +8243,7 @@ fn publish_integer(cell: &Slot, value: i64) {
                         {
                             s.values.push(anchor);
                         }
-                        operation?.finish(self)?;
+                        self.host_finish_operator(s, operation?)?;
                     }"""
         api = (ROOT / "src/host_api.rs").read_text(encoding="utf8")
         if rust.count(host) != 1 or rust.count(anchor) != 1 or api.count(direct) != 1:

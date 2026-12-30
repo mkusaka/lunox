@@ -5357,6 +5357,21 @@ static void check_mixed_peer_limit(lua_State *L) {
     assert(!strcmp(lua_tostring(L,-1),"C stack overflow"));
     lua_pop(L,1);
 
+    /* A __call redirect is still an ordinary call. Even a chain of
+       receivers reaches the same C callback without a native charge. */
+    for (int chain=1;chain<=2;++chain) {
+        assert(luaL_dostring(L,chain==1 ?
+            "local t=setmetatable({},{__call=mixed_peer}); function mixed_lua() t() end" :
+            "local a=setmetatable({},{__call=mixed_peer});"
+            "local t=setmetatable({},{__call=a}); function mixed_lua() t() end")==LUA_OK);
+        peer_steps=0;
+        lua_getglobal(L,"mixed_lua");
+        assert(lua_pcall(L,0,0,0)==LUA_ERRRUN);
+        assert(peer_steps==199 && lua_gettop(L)==top+1);
+        assert(!strcmp(lua_tostring(L,-1),"C stack overflow"));
+        lua_pop(L,1);
+    }
+
     peer_steps=0;
     assert(luaL_dostring(L,"function mixed_lua() pcall(mixed_peer) end")==LUA_OK);
     lua_getglobal(L,"mixed_lua");
@@ -9148,7 +9163,8 @@ static int operator_method(lua_State *L) {
     lua_Debug parent;
     int op=operator_slots.op;
     assert(L==operator_slots.thread && lua_gettop(L)==2 && lua_istable(L,1));
-    assert(op==LUA_OPADD ? lua_tointeger(L,2)==9 : lua_rawequal(L,1,2));
+    if (op<=-2) assert(lua_istable(L,2) && !lua_rawequal(L,1,2));
+    else assert(op==LUA_OPADD ? lua_tointeger(L,2)==9 : lua_rawequal(L,1,2));
     assert(lua_getstack(L,1,&parent));
     assert(lua_getlocal(L,&parent,1) && lua_tointeger(L,-1)==777);
     lua_pop(L,1);
@@ -9156,19 +9172,21 @@ static int operator_method(lua_State *L) {
     lua_pop(L,1);
     assert(lua_getlocal(L,&parent,3) && lua_rawequal(L,1,-1));
     lua_pop(L,1);
-    if (op>=0) {
+    if (op!=-1) {
         assert(lua_getlocal(L,&parent,4) && lua_rawequal(L,2,-1));
         lua_pop(L,1);
     }
-    assert(!lua_getlocal(L,&parent,op<0 ? 4 : 5));
+    assert(!lua_getlocal(L,&parent,op==-1 ? 4 : 5));
     lua_pushinteger(L,8);
     assert(lua_setlocal(L,&parent,2));
     assert(lua_gc(L,LUA_GCCOLLECT)==0 && operator_slots.finalized==1);
-    if (operator_slots.throwing) {
+    if (operator_slots.throwing==1) {
         lua_pushliteral(L,"operator error");
         return lua_error(L);
     }
-    lua_pushinteger(L,42);
+    if (operator_slots.throwing==2) lua_pushboolean(L,0);
+    else if (operator_slots.throwing==3) lua_pushnil(L);
+    else lua_pushinteger(L,op<=-2 ? 0 : 42);
     return 1;
 }
 
@@ -9179,9 +9197,22 @@ static int operator_outer(lua_State *L) {
     lua_newtable(L);
     lua_newtable(L);
     lua_pushcfunction(L,operator_method);
-    lua_setfield(L,-2,op<0 ? "__len" : op==LUA_OPUNM ? "__unm" : "__add");
+    lua_setfield(L,-2,op==-1 ? "__len" : op==-2 ? "__eq" : op==-3 ? "__lt" :
+        op==-4 ? "__le" : op==LUA_OPUNM ? "__unm" : "__add");
     lua_setmetatable(L,-2);
-    if (op<0) lua_len(L,3);
+    if (op<=-2) {
+        int compare=-op-2;
+        lua_newtable(L);
+        lua_getmetatable(L,3);
+        lua_setmetatable(L,4);
+        assert(lua_compare(L,3,5,compare)==0 && !operator_slots.finalized);
+        int equal=lua_compare(L,3,4,compare);
+        assert(equal==(operator_slots.throwing==0));
+        assert(lua_gettop(L)==4 && lua_tointeger(L,1)==777 && lua_tointeger(L,2)==8);
+        assert(lua_istable(L,3) && lua_istable(L,4));
+        return 0;
+    }
+    if (op==-1) lua_len(L,3);
     else {
         if (op==LUA_OPADD) lua_pushinteger(L,9);
         lua_arith(L,op);
@@ -9193,9 +9224,9 @@ static int operator_outer(lua_State *L) {
 }
 
 static void check_operator_slots(void) {
-    static const int ops[]={-1,LUA_OPUNM,LUA_OPADD};
+    static const int ops[]={-1,LUA_OPUNM,LUA_OPADD,-2,-3,-4};
     for (size_t i=0;i<sizeof(ops)/sizeof(*ops);++i) {
-        for (int throwing=0;throwing<=1;++throwing) {
+        for (int throwing=0;throwing<=(ops[i]<=-2 ? 3 : 1);++throwing) {
             operator_slots.op=ops[i];
             operator_slots.throwing=throwing;
             operator_slots.finalized=0;
@@ -9213,10 +9244,130 @@ static void check_operator_slots(void) {
             lua_pop(L,1);
             lua_pushcfunction(T,operator_outer);
             int n=-1;
+            assert(lua_resume(T,L,0,&n)==(throwing==1 ? LUA_ERRRUN : LUA_OK));
+            if (throwing==1) {
+                assert(lua_type(T,-1)==LUA_TSTRING);
+                assert(!strcmp(lua_tostring(T,-1),"operator error"));
+            } else assert(n==0);
+            assert(operator_slots.finalized==1);
+            lua_close(L);
+        }
+    }
+}
+
+enum TableSlotAPI { SLOT_GET, SLOT_GETI, SLOT_GETFIELD, SLOT_SET, SLOT_SETI, SLOT_SETFIELD };
+
+static void check_table_key(lua_State *L, int index) {
+    if (operator_slots.op==SLOT_GETI || operator_slots.op==SLOT_SETI)
+        assert(lua_isinteger(L,index) && lua_tointeger(L,index)==9);
+    else
+        assert(lua_type(L,index)==LUA_TSTRING && !strcmp(lua_tostring(L,index),"slot"));
+}
+
+static int table_slot_method(lua_State *L) {
+    lua_Debug caller;
+    int op=operator_slots.op;
+    int set=op>=SLOT_SET;
+    assert(L==operator_slots.thread && lua_gettop(L)==2+set && lua_istable(L,1));
+    check_table_key(L,2);
+    if (set) assert(lua_isinteger(L,3) && lua_tointeger(L,3)==42);
+
+    assert(lua_getstack(L,1,&caller));
+    assert(lua_getlocal(L,&caller,2) && lua_tointeger(L,-1)==7);
+    lua_pop(L,1);
+    assert(lua_getlocal(L,&caller,3) && lua_rawequal(L,-1,1));
+    lua_pop(L,1);
+
+    int key_slot=op==SLOT_SETFIELD ? 5 : op==SLOT_GETI || op==SLOT_SETI ? 0 : 4;
+    int value_slot=op==SLOT_SET ? 5 : set ? 4 : 0;
+    if (key_slot) {
+        assert(lua_getlocal(L,&caller,key_slot));
+        check_table_key(L,-1);
+        lua_pop(L,1);
+    }
+    if (value_slot) {
+        assert(lua_getlocal(L,&caller,value_slot) && lua_tointeger(L,-1)==42);
+        lua_pop(L,1);
+    }
+    int last=key_slot>value_slot ? key_slot : value_slot;
+    assert(!lua_getlocal(L,&caller,(last ? last : 3)+1));
+
+    lua_pushinteger(L,8);
+    assert(lua_setlocal(L,&caller,2));
+    assert(lua_gc(L,LUA_GCCOLLECT)==0 && operator_slots.finalized==1);
+    if (operator_slots.throwing) {
+        lua_pushliteral(L,"table slot error");
+        return lua_error(L);
+    }
+    lua_pushinteger(L,99);
+    return 1;
+}
+
+static int table_slot_outer(lua_State *L) {
+    int op=operator_slots.op;
+    lua_pushinteger(L,777);
+    lua_pushinteger(L,7);
+    lua_newtable(L);
+    lua_newtable(L);
+    lua_pushcfunction(L,table_slot_method);
+    lua_setfield(L,-2,op>=SLOT_SET ? "__newindex" : "__index");
+    lua_setmetatable(L,-2);
+    switch (op) {
+    case SLOT_GET:
+        lua_pushliteral(L,"slot");
+        assert(lua_gettable(L,3)==LUA_TNUMBER);
+        break;
+    case SLOT_GETI:
+        assert(lua_geti(L,3,9)==LUA_TNUMBER);
+        break;
+    case SLOT_GETFIELD:
+        assert(lua_getfield(L,3,"slot")==LUA_TNUMBER);
+        break;
+    case SLOT_SET:
+        lua_pushliteral(L,"slot");
+        lua_pushinteger(L,42);
+        lua_settable(L,3);
+        break;
+    case SLOT_SETI:
+        lua_pushinteger(L,42);
+        lua_seti(L,3,9);
+        break;
+    case SLOT_SETFIELD:
+        lua_pushinteger(L,42);
+        lua_setfield(L,3,"slot");
+        break;
+    default:
+        assert(0);
+    }
+    assert(lua_tointeger(L,1)==777 && lua_tointeger(L,2)==8 && lua_istable(L,3));
+    assert(lua_gettop(L)==(op>=SLOT_SET ? 3 : 4));
+    if (op<SLOT_SET) assert(lua_tointeger(L,4)==99);
+    return 0;
+}
+
+static void check_table_slots(void) {
+    for (int op=SLOT_GET;op<=SLOT_SETFIELD;++op) {
+        for (int throwing=0;throwing<=1;++throwing) {
+            operator_slots.op=op;
+            operator_slots.throwing=throwing;
+            operator_slots.finalized=0;
+            lua_State *L=luaL_newstate();
+            assert(L);
+            lua_gc(L,LUA_GCSTOP);
+            lua_State *T=lua_newthread(L);
+            operator_slots.thread=T;
+            lua_newtable(L);
+            lua_newtable(L);
+            lua_pushcfunction(L,operator_finalizer);
+            lua_setfield(L,-2,"__gc");
+            lua_setmetatable(L,-2);
+            lua_pop(L,1);
+            lua_pushcfunction(T,table_slot_outer);
+            int n=-1;
             assert(lua_resume(T,L,0,&n)==(throwing ? LUA_ERRRUN : LUA_OK));
             if (throwing) {
                 assert(lua_type(T,-1)==LUA_TSTRING);
-                assert(!strcmp(lua_tostring(T,-1),"operator error"));
+                assert(!strcmp(lua_tostring(T,-1),"table slot error"));
             } else assert(n==0);
             assert(operator_slots.finalized==1);
             lua_close(L);
@@ -9364,6 +9515,7 @@ static void alloc_test(void) {
     run_postallocation_checkpoint(POST_CONCAT,0);
     concat_reentry();
     check_operator_slots();
+    check_table_slots();
     for (int count=2;count<=3;++count)
         for (int converted=0;converted<=count;++converted)
             concat_failure_slots(count,converted);

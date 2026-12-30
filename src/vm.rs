@@ -2838,12 +2838,24 @@ impl Lua {
     #[cfg(all(feature = "c-host", target_os = "linux"))]
     #[cold]
     fn host_worker_call_limit(&self, target: &Value, here: usize) -> Option<usize> {
-        let Value::Function(id) = target else {
-            return None;
-        };
         if self.peer.is_none() || !host_api::worker_has_room(here) {
             return None;
         }
+        // A callable receiver can redirect to the same C callback as a
+        // direct call. Classify it without executing hooks or charging a
+        // native level for the redirect itself.
+        let resolved;
+        let id = match target {
+            Value::Function(id) => id,
+            Value::Native(_) => return None,
+            _ => {
+                resolved = self.check_call_chain(target).ok()?;
+                let Value::Function(id) = &resolved else {
+                    return None;
+                };
+                id
+            }
+        };
         let lua_closure = |id: &usize| {
             self.byte_functions.contains_key(id)
                 || self.functions.get(*id).is_some_and(Option::is_some)
