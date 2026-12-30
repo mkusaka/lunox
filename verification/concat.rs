@@ -1009,6 +1009,72 @@ fn index_operator_exit(
     }
 }
 
+spec fn gc_shares_caller(action: i64, finalizing: bool, caller_visible: bool, hook: bool) -> bool {
+    (action == 2 || action == 5) && !finalizing && caller_visible && !hook
+}
+
+// The C control call saves gc_top for every selector. Only collect and
+// step expose a visible non-hook caller's cells while control runs.
+fn gc_shared_caller_exit(
+    slots: &mut Vec<usize>, cells: &[usize], top: &mut Option<(usize, bool)>,
+    prefix: usize, action: i64, finalizing: bool, caller_visible: bool, hook: bool,
+    outcome: Result<i64, usize>,
+) -> (out: (bool, Option<(usize, bool)>, Result<i64, usize>))
+    requires old(slots)@.len() == cells@.len(),
+        prefix + 1 + old(slots)@.len() <= usize::MAX,
+    ensures
+        *final(top) == *old(top),
+        out.0 == (action == 5),
+        out.1 == Some(((prefix + 1 + old(slots)@.len()) as usize, true)),
+        out.2 == outcome,
+        final(slots)@ =~= if gc_shares_caller(action, finalizing, caller_visible, hook) {
+            cells@
+        } else {
+            old(slots)@
+        },
+{
+    let saved = *top;
+    *top = Some((prefix + 1 + slots.len(), true));
+    let plan = action == 5;
+    let observed = *top;
+    if (action == 2 || action == 5) && !finalizing && caller_visible && !hook {
+        operator_writeback(slots, cells);
+    }
+    *top = saved;
+    (plan, observed, outcome)
+}
+
+// An automatic checkpoint installs a non-explicit GC top, roots the
+// published stack for planning and then uses the common caller scope.
+fn automatic_gc_shared_exit(
+    slots: &mut Vec<usize>, cells: &[usize], top: &mut Option<(usize, bool)>,
+    root_count: &mut usize, prefix: usize, due: bool, caller_visible: bool, hook: bool,
+) -> (planned: Option<(usize, bool)>)
+    requires
+        old(slots)@.len() == cells@.len(),
+        prefix + 1 + old(slots)@.len() <= usize::MAX,
+        *old(root_count) + old(slots)@.len() <= usize::MAX,
+    ensures
+        *final(top) == *old(top), *final(root_count) == *old(root_count),
+        planned == if due { Some(((prefix + 1 + cells@.len()) as usize, false)) } else { None },
+        final(slots)@ =~= if due && caller_visible && !hook { cells@ } else { old(slots)@ },
+{
+    if !due {
+        return None;
+    }
+    let saved_top = *top;
+    let mark = *root_count;
+    *top = Some((prefix + 1 + slots.len(), false));
+    *root_count += slots.len();
+    let planned = *top;
+    if caller_visible && !hook {
+        operator_writeback(slots, cells);
+    }
+    *root_count = mark;
+    *top = saved_top;
+    planned
+}
+
 // Unary arithmetic publishes both the original operand and its duplicate
 // before dispatch. Failure keeps both slots, including callback edits.
 fn duplicate_operator_operand(slots: &mut Vec<usize>)

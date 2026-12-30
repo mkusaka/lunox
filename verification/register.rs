@@ -640,6 +640,29 @@ spec fn next_pc(w:u32, pc:int, regs:Seq<Value>, constants:Seq<Value>, code:Seq<u
     }
 }
 
+// NOT consumes one instruction and reads B before writing A, even
+// when the two operands designate the same register.
+fn execute_not(r: &mut Frame) -> (out: Result<()>)
+    requires
+        old(r).pc < old(r).code.len(),
+        tag(old(r).code@[old(r).pc as int]) == 51,
+        valid(old(r).code@[old(r).pc as int], old(r).regs@,
+            old(r).constants@, old(r).pc as int, old(r).code@),
+    ensures
+        out.is_ok(),
+        final(r).code@ == old(r).code@,
+        final(r).constants@ == old(r).constants@,
+        final(r).pc == old(r).pc + 1,
+        ({
+            let word = old(r).code@[old(r).pc as int];
+            final(r).regs@ == old(r).regs@.update(
+                a_of(word), Bool(!live(old(r).regs@[b_of(word)])),
+            )
+        }),
+{
+    step(r)
+}
+
 fn step(r:&mut Frame) -> (out:Result<()>)
     requires
         old(r).pc < old(r).code.len(),

@@ -1009,6 +1009,13 @@ directly with [bytevm.rs](../src/bytevm.rs).
 | 46–48 | MMBIN, MMBINI, MMBINK | Arithmetic suffixes consumed on success. Operand reconstruction and raw method selection are checked separately. Calls remain open |
 | 84 | EXTRAARG | Suffix consumed by LOADKX, NEWTABLE and extended SETLIST |
 
+The `execute_not` specialization connects the validated NOT wire word
+to one register update and one PC advance. It reads the source before
+overwriting the destination when A and B coincide. The checker follows
+the unary dispatch into its ready result, including the nil-or-false
+truth predicate and the register write. The scalar projection assumes
+distinct register indices have distinct live cells.
+
 ## Arithmetic and runtime models
 
 [`floor.rs`](floor.rs) verifies the signed `floor_pair` kernel from
@@ -3188,6 +3195,23 @@ scope and retain the original operands, with the existing slow-set
 anchor appended when supplied. Raw access keeps its separate path.
 The model assumes the shared scope's cell identity and abstracts lookup,
 assignment and anchor selection.
+
+Direct C GC collection and step reuse the same caller slot scope. A
+visible native caller outside a hook is eligible when collection is not
+already finalizing. Step planning remains before this scope. The shared
+scope writes finalizer edits back on either outcome. The request restores
+the saved GC top before propagating the control result. The model takes
+control and finalizer outcomes as inputs and assumes the registered roots
+are honored during collection.
+
+Automatic C allocation checkpoints share the same scope after planning
+the rooted stack with a non-explicit GC top. On an eligible caller,
+finalizer edits are written back before the outer root prefix and GC top
+are restored. The seven checked callers cover table commitment, allocation
+followup, userdata and external strings, thread creation, load entry and
+concatenation. Thread creation follows the checkpoint and load entry
+reads the final stack top afterward. The projection takes the due gate
+and finalizer edits as inputs.
 
 This slice assumes ordinary byte-string operands, disjoint register cells,
 a representable total length and no intervening hook or collection effect.

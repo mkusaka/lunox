@@ -1276,7 +1276,7 @@ verus! {
 //         // Check GC only after the C block is visible and rooted.
 //         let payload = size.saturating_add(slots * 16);
 //         if self.host_allocation_due(payload) {
-//             self.host_allocation_step(&s.values);
+//             self.host_allocation_step(s)?;
 //         }
 //     }
 // }
@@ -1308,7 +1308,8 @@ verus! {
 // }
 //
 // #[cfg(target_os = "linux")]
-// pub(super) fn host_allocation_step(&mut self, stack: &[Value]) {
+// pub(super) fn host_allocation_step(&mut self, caller: &mut ApiStack) -> Result<()> {
+//     let stack = &caller.values;
 //     let thread = self.threads.current;
 //     let peer = self.peer.as_mut().unwrap();
 //     let prefix = super::thread_prefix(&peer.call_bases, thread);
@@ -1316,9 +1317,15 @@ verus! {
 //     let mark = self.roots.mark();
 //     self.roots.values(stack);
 //     self.plan_host_step(stack);
-//     self.host_gc_step(0);
+//     // The finalizer can inspect and replace temporaries in the
+//     // allocating C frame, including the newly published result.
+//     let result = self.with_host_caller_slots(caller, |vm| {
+//         vm.host_gc_step(0);
+//         Ok(())
+//     });
 //     self.roots.restore(mark);
 //     self.peer.as_mut().unwrap().gc_top = previous;
+//     result
 // }
 // END allocation_checkpoint
 
@@ -1443,7 +1450,7 @@ verus! {
 //         self.tables[id].reserve(array, hash)?;
 //         #[cfg(target_os = "linux")]
 //         if self.host_allocation_due(bytes) {
-//             self.host_allocation_step(&s.values);
+//             self.host_allocation_step(s)?;
 //         }
 //         return Ok((0, payload));
 //     }
@@ -1468,7 +1475,7 @@ verus! {
 // #[cfg(target_os = "linux")]
 // "allocationgc" => {
 //     if self.host_allocation_due(0) {
-//         self.host_allocation_step(&s.values);
+//         self.host_allocation_step(s)?;
 //     }
 // }
 // END worker_table
@@ -1752,7 +1759,7 @@ verus! {
 //     s.values.push(Bytes(value));
 //     #[cfg(target_os = "linux")]
 //     if self.host_allocation_due(if b == 0 { 32 } else { 48 }) {
-//         self.host_allocation_step(&s.values);
+//         self.host_allocation_step(s)?;
 //     }
 // }
 // END external_worker_checkpoint
@@ -1951,7 +1958,7 @@ verus! {
 //     let value = if op == "newthread" {
 //         #[cfg(target_os = "linux")]
 //         if self.host_allocation_due(0) {
-//             self.host_allocation_step(&s.values);
+//             self.host_allocation_step(s)?;
 //         }
 //         self.api_thread(s, "newthread")?;
 //         self.collector.recent_slots.clear();
@@ -1973,7 +1980,7 @@ verus! {
 // "top" | "loadtop" => {
 //     #[cfg(target_os = "linux")]
 //     if op == "loadtop" && self.host_allocation_due(0) {
-//         self.host_allocation_step(&s.values);
+//         self.host_allocation_step(s)?;
 //     }
 //     n = s.top();
 // }
@@ -2194,7 +2201,7 @@ verus! {
 //     result?;
 //     #[cfg(target_os = "linux")]
 //     if count > 0 && self.host_allocation_due(0) {
-//         self.host_allocation_step(&s.values);
+//         self.host_allocation_step(s)?;
 //     }
 // }
 // END worker_concat_checkpoint

@@ -687,6 +687,10 @@ and control flow through callbacks.
   The comparison covers successful allocation, a transient refusal and
   permanent refusal for both number kinds and owned and borrowed strings.
   A finalizer can reenter C on these paths without recursively collecting.
+  During an explicit collection or step and during automatic allocation
+  checks, a finalizer can inspect and edit the calling C frame through
+  the debug API. Its edits survive the return to that frame. The tests
+  distinguish preallocation slots from a newly published result.
   The checkpoints for `lua_newthread` and `lua_load` run before creating a
   child or opening the parser. The comparison observes finalizer order
   before both the Lua reader and parser-anchor allocation, including

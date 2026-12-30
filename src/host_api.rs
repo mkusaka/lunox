@@ -2031,7 +2031,6 @@ impl Lua {
         Ok(())
     }
 
-    #[inline(never)]
     fn host_finish_operator(
         &mut self,
         s: &mut ApiStack,
@@ -2040,6 +2039,15 @@ impl Lua {
         if let super::meta::Operation::Ready(value) = operation {
             return Ok(value);
         }
+        self.with_host_caller_slots(s, |vm| operation.finish(vm))
+    }
+
+    #[inline(never)]
+    fn with_host_caller_slots<T>(
+        &mut self,
+        s: &mut ApiStack,
+        run: impl FnOnce(&mut Self) -> Result<T>,
+    ) -> Result<T> {
         let Some(index) = self
             .debug_state
             .locals
@@ -2056,7 +2064,7 @@ impl Lua {
         else {
             // The C main frame has no visible caller. A hook may run on
             // a Lua frame whose registers already have their own view.
-            return operation.finish(self);
+            return run(self);
         };
         let mark = self.roots.mark();
         let name = Rc::<str>::from("(C temporary)");
@@ -2072,7 +2080,7 @@ impl Lua {
         );
         let previous =
             std::mem::replace(&mut self.debug_state.locals[index].bindings, slots.clone());
-        let result = operation.finish(self);
+        let result = run(self);
         for (value, (_, slot)) in s.values.iter_mut().zip(slots.iter()) {
             *value = slot.borrow().clone();
         }
@@ -2262,7 +2270,7 @@ impl Lua {
                     self.tables[id].reserve(array, hash)?;
                     #[cfg(target_os = "linux")]
                     if self.host_allocation_due(bytes) {
-                        self.host_allocation_step(&s.values);
+                        self.host_allocation_step(s)?;
                     }
                     return Ok((0, payload));
                 }
@@ -2287,7 +2295,7 @@ impl Lua {
             #[cfg(target_os = "linux")]
             "allocationgc" => {
                 if self.host_allocation_due(0) {
-                    self.host_allocation_step(&s.values);
+                    self.host_allocation_step(s)?;
                 }
             }
             "ud" | "readud" => {
@@ -2326,7 +2334,7 @@ impl Lua {
                     // Check GC only after the C block is visible and rooted.
                     let payload = size.saturating_add(slots * 16);
                     if self.host_allocation_due(payload) {
-                        self.host_allocation_step(&s.values);
+                        self.host_allocation_step(s)?;
                     }
                 }
             }
@@ -2379,7 +2387,7 @@ impl Lua {
                 let value = if op == "newthread" {
                     #[cfg(target_os = "linux")]
                     if self.host_allocation_due(0) {
-                        self.host_allocation_step(&s.values);
+                        self.host_allocation_step(s)?;
                     }
                     self.api_thread(s, "newthread")?;
                     self.collector.recent_slots.clear();
@@ -2398,7 +2406,7 @@ impl Lua {
             "top" | "loadtop" => {
                 #[cfg(target_os = "linux")]
                 if op == "loadtop" && self.host_allocation_due(0) {
-                    self.host_allocation_step(&s.values);
+                    self.host_allocation_step(s)?;
                 }
                 n = s.top();
             }
@@ -2474,7 +2482,7 @@ impl Lua {
                 s.values.push(Bytes(value));
                 #[cfg(target_os = "linux")]
                 if self.host_allocation_due(if b == 0 { 32 } else { 48 }) {
-                    self.host_allocation_step(&s.values);
+                    self.host_allocation_step(s)?;
                 }
             }
             "cstring" => {
@@ -2843,7 +2851,7 @@ impl Lua {
                 result?;
                 #[cfg(target_os = "linux")]
                 if count > 0 && self.host_allocation_due(0) {
-                    self.host_allocation_step(&s.values);
+                    self.host_allocation_step(s)?;
                 }
             }
             "gc" => {
@@ -2853,7 +2861,11 @@ impl Lua {
                 if a == 5 {
                     self.plan_host_step(&s.values);
                 }
-                let result = self.host_control(op, a, b, data);
+                let result = if matches!(a, 2 | 5) && !self.finalizing() {
+                    self.with_host_caller_slots(s, |vm| vm.host_control(op, a, b, data))
+                } else {
+                    self.host_control(op, a, b, data)
+                };
                 self.peer.as_mut().unwrap().gc_top = previous;
                 n = result?;
             }

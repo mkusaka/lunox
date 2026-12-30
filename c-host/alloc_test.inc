@@ -8533,6 +8533,18 @@ static int automatic_finalizer(lua_State *L) {
     AutoFinalizer *probe=lua_touserdata(L,lua_upvalueindex(1));
     assert(lua_gettop(L)==1 && lua_istable(L,1));
     assert(probe->phase==1 && !probe->finalized);
+    lua_Debug caller;
+    assert(lua_getstack(L,1,&caller));
+    assert(lua_getlocal(L,&caller,1) && lua_touserdata(L,-1)==probe);
+    lua_pop(L,1);
+    assert(lua_getlocal(L,&caller,2));
+    int type=probe->allocation==AUTO_TABLE ? LUA_TTABLE :
+        probe->allocation==AUTO_USERDATA ? LUA_TUSERDATA : LUA_TSTRING;
+    assert(lua_type(L,-1)==type);
+    lua_pop(L,1);
+    assert(!lua_getlocal(L,&caller,3));
+    lua_pushinteger(L,8);
+    assert(lua_setlocal(L,&caller,1));
     ++probe->finalized;
     assert(lua_gc(L,LUA_GCISRUNNING)==-1);
     void *nested=lua_newuserdatauv(L,32,0);
@@ -8575,6 +8587,7 @@ static int allocate_while_collecting(lua_State *L) {
         assert(lua_tostring(L,-1)==text);
         free(source);
     }
+    assert(lua_tointeger(L,1)==8);
     probe->phase=2;
     lua_gc(L,LUA_GCSTOP);
     return 1;
@@ -8618,6 +8631,7 @@ typedef struct {
     Ledger ledger;
     StringAllocation allocation;
     int phase, finalized, disposed, fail;
+    lua_State *allocating;
 } StringFinalizer;
 
 static void *finalizer_string_alloc(void *ud,void *p,size_t old,size_t bytes) {
@@ -8643,6 +8657,16 @@ static int collected_string_finalizer(lua_State *L) {
     lua_getallocf(L,&ud);
     StringFinalizer *probe=ud;
     assert(probe->phase && !probe->finalized);
+    if (probe->allocating==L && (probe->allocation==CHECK_EXTERNAL || probe->allocation==CHECK_BORROWED)) {
+        lua_Debug caller;
+        assert(lua_getstack(L,1,&caller));
+        assert(lua_getlocal(L,&caller,1) && lua_tointeger(L,-1)==52743);
+        lua_pop(L,1);
+        assert(lua_getlocal(L,&caller,2) && lua_type(L,-1)==LUA_TSTRING);
+        lua_pop(L,1);
+        lua_pushinteger(L,8);
+        assert(lua_setlocal(L,&caller,1));
+    }
     ++probe->finalized;
     return 0;
 }
@@ -8668,6 +8692,8 @@ static int allocate_checked_string(lua_State *L) {
         assert(text && !strcmp(text,probe->allocation==CHECK_FLOAT ? "52743.25" : "52743"));
     }
     assert(probe->finalized==1);
+    if (probe->allocation==CHECK_EXTERNAL || probe->allocation==CHECK_BORROWED)
+        assert(lua_tointeger(L,1)==8);
     probe->phase=2;
     return 1;
 }
@@ -8690,7 +8716,9 @@ static void checked_string_allocation(StringAllocation allocation,int fail) {
     size_t string_calls=probe.ledger.string_calls;
     probe.fail=fail;
     int count=-1;
+    probe.allocating=T;
     int status=lua_resume(T,L,0,&count);
+    probe.allocating=NULL;
     probe.fail=0;
     assert(probe.ledger.denied==(size_t)fail);
     if (fail==2) {
@@ -8737,6 +8765,13 @@ static int before_checkpoint_finalizer(lua_State *L) {
     lua_getallocf(L,&ud);
     BeforeCheckpoint *probe=ud;
     assert(probe->active && !probe->finalized && !probe->attempts && !probe->reads);
+    lua_Debug caller;
+    assert(lua_getstack(L,1,&caller));
+    assert(lua_getlocal(L,&caller,1) && lua_tointeger(L,-1)==7);
+    lua_pop(L,1);
+    assert(!lua_getlocal(L,&caller,2));
+    lua_pushinteger(L,8);
+    assert(lua_setlocal(L,&caller,1));
     ++probe->finalized;
     return 0;
 }
@@ -8754,6 +8789,7 @@ static int allocate_after_checkpoint(lua_State *L) {
     void *ud;
     lua_getallocf(L,&ud);
     BeforeCheckpoint *probe=ud;
+    lua_pushinteger(L,7);
     probe->active=1;
     lua_gc(L,LUA_GCRESTART);
     if (probe->allocation==BEFORE_THREAD) {
@@ -8768,6 +8804,7 @@ static int allocate_after_checkpoint(lua_State *L) {
         assert(lua_type(L,-1)==(probe->fail ? LUA_TSTRING : LUA_TFUNCTION));
         lua_pop(L,1);
     }
+    assert(lua_tointeger(L,1)==8);
     assert(probe->finalized==1);
     return 0;
 }
@@ -8822,6 +8859,19 @@ static int after_checkpoint_finalizer(lua_State *L) {
     lua_getallocf(L,&ud);
     AfterCheckpoint *probe=ud;
     assert(!probe->scratch && !probe->finalized);
+    if (!probe->fail) {
+        lua_Debug caller;
+        assert(lua_getstack(L,1,&caller));
+        assert(lua_getlocal(L,&caller,1) && lua_tointeger(L,-1)==7);
+        lua_pop(L,1);
+        assert(lua_getlocal(L,&caller,2));
+        if (probe->allocation==POST_CLOSURE) assert(lua_iscfunction(L,-1));
+        else assert(lua_type(L,-1)==LUA_TSTRING);
+        lua_pop(L,1);
+        assert(!lua_getlocal(L,&caller,3));
+        lua_pushinteger(L,8);
+        assert(lua_setlocal(L,&caller,1));
+    }
     ++probe->finalized;
     return 0;
 }
@@ -8843,6 +8893,7 @@ static int allocate_before_postcheckpoint(lua_State *L) {
     void *ud;
     lua_getallocf(L,&ud);
     AfterCheckpoint *probe=ud;
+    if (!probe->fail) lua_pushinteger(L,7);
     if (probe->allocation==POST_CONCAT) {
         lua_pushlstring(L,probe->input,1u<<20);
         lua_pushliteral(L,"!");
@@ -8874,6 +8925,7 @@ static int allocate_before_postcheckpoint(lua_State *L) {
             assert(probe->finalized==1 && result && !memcmp(result,probe->input,(1u<<20)+1));
         }
     }
+    if (!probe->fail) assert(lua_tointeger(L,1)==8);
     return 0;
 }
 
@@ -9375,6 +9427,57 @@ static void check_table_slots(void) {
     }
 }
 
+static int edit_gc_caller(lua_State *L) {
+    lua_Debug caller;
+    assert(lua_getstack(L,1,&caller));
+    assert(lua_getlocal(L,&caller,1) && lua_rawequal(L,-1,lua_upvalueindex(1)));
+    lua_pop(L,1);
+    assert(lua_getlocal(L,&caller,2) && lua_tointeger(L,-1)==7);
+    lua_pop(L,1);
+    assert(!lua_getlocal(L,&caller,3));
+    lua_pushinteger(L,8);
+    assert(lua_setlocal(L,&caller,2));
+    return 0;
+}
+
+static int collect_with_live_slots(lua_State *L) {
+    int operation=lua_toboolean(L,1) ? LUA_GCSTEP : LUA_GCCOLLECT;
+    lua_pushinteger(L,7);
+    if (operation==LUA_GCCOLLECT) {
+        assert(lua_gc(L,operation)==0);
+    } else {
+        for (int i=0;i<100 && lua_tointeger(L,2)==7;++i)
+            assert(lua_gc(L,operation,(size_t)1024)>=0);
+    }
+    assert(lua_gettop(L)==2 && lua_tointeger(L,2)==8);
+    return 0;
+}
+
+static void check_gc_caller_slots(void) {
+    for (int step=0;step<=1;++step) {
+        for (int child=0;child<=1;++child) {
+            lua_State *L=luaL_newstate();
+            assert(L);
+            lua_gc(L,LUA_GCSTOP);
+            lua_State *T=child ? lua_newthread(L) : L;
+            lua_newtable(L);
+            lua_newtable(L);
+            lua_pushboolean(L,step);
+            lua_pushcclosure(L,edit_gc_caller,1);
+            lua_setfield(L,-2,"__gc");
+            lua_setmetatable(L,-2);
+            lua_pop(L,1);
+            lua_pushcfunction(T,collect_with_live_slots);
+            lua_pushboolean(T,step);
+            if (child) {
+                int n=-1;
+                assert(lua_resume(T,L,1,&n)==LUA_OK && n==0);
+            } else lua_call(T,1,0);
+            lua_close(L);
+        }
+    }
+}
+
 static void guest_finalizer_reservation(void) {
     FinalLedger log={0};
     lua_State *L=lua_newstate(guest_final_alloc,&log,1);
@@ -9516,6 +9619,7 @@ static void alloc_test(void) {
     concat_reentry();
     check_operator_slots();
     check_table_slots();
+    check_gc_caller_slots();
     for (int count=2;count<=3;++count)
         for (int converted=0;converted<=count;++converted)
             concat_failure_slots(count,converted);

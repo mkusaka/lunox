@@ -1763,8 +1763,7 @@ impl FailedCallback {
         }
         Ok(())
     }"""
-        host_callback = """    #[inline(never)]
-    fn host_finish_operator(
+        host_callback = """    fn host_finish_operator(
         &mut self,
         s: &mut ApiStack,
         operation: super::meta::Operation,
@@ -1772,6 +1771,15 @@ impl FailedCallback {
         if let super::meta::Operation::Ready(value) = operation {
             return Ok(value);
         }
+        self.with_host_caller_slots(s, |vm| operation.finish(vm))
+    }
+
+    #[inline(never)]
+    fn with_host_caller_slots<T>(
+        &mut self,
+        s: &mut ApiStack,
+        run: impl FnOnce(&mut Self) -> Result<T>,
+    ) -> Result<T> {
         let Some(index) = self
             .debug_state
             .locals
@@ -1788,7 +1796,7 @@ impl FailedCallback {
         else {
             // The C main frame has no visible caller. A hook may run on
             // a Lua frame whose registers already have their own view.
-            return operation.finish(self);
+            return run(self);
         };
         let mark = self.roots.mark();
         let name = Rc::<str>::from("(C temporary)");
@@ -1804,7 +1812,7 @@ impl FailedCallback {
         );
         let previous =
             std::mem::replace(&mut self.debug_state.locals[index].bindings, slots.clone());
-        let result = operation.finish(self);
+        let result = run(self);
         for (value, (_, slot)) in s.values.iter_mut().zip(slots.iter()) {
             *value = slot.borrow().clone();
         }
@@ -2178,10 +2186,31 @@ void lua_rawseti(lua_State *L,int i,lua_Integer k) {
                     return Ok(Value::Bool(self.host_gc_step(size)));
                 }"""
         api = (ROOT / "src/host_api.rs").read_text(encoding="utf8")
-        preplan = """                if a == 5 {
+        preplan = """            "gc" => {
+                let peer = self.peer.as_mut().unwrap();
+                let prefix = thread_prefix(&peer.call_bases, self.threads.current);
+                let previous = peer.gc_top.replace((prefix + 1 + s.values.len(), true));
+                if a == 5 {
                     self.plan_host_step(&s.values);
                 }
-                let result = self.host_control(op, a, b, data);"""
+                let result = if matches!(a, 2 | 5) && !self.finalizing() {
+                    self.with_host_caller_slots(s, |vm| vm.host_control(op, a, b, data))
+                } else {
+                    self.host_control(op, a, b, data)
+                };
+                self.peer.as_mut().unwrap().gc_top = previous;
+                n = result?;
+            }"""
+        control = (ROOT / "src/host_control.rs").read_text(encoding="utf8")
+        actions = """            let actions = [
+                "stop",
+                "restart",
+                "collect",
+                "count",
+                "count",
+                "step","""
+        if control.count(actions) != 1 or control.count("if self.finalizing() {\n            return Ok(-1);") != 1:
+            raise ValueError("review C collect and step selectors and finalization gate")
         if rust.count(dispatch) != 1 or api.count(preplan) != 1:
             raise ValueError("review Lua and C step entry planning")
     if name == "prototype_charge":
@@ -8767,6 +8796,107 @@ def check_register_fragment():
 
         if arm(source, 16) != arm(model, 8):
             raise ValueError(f"register proof: {name} dispatch mismatch")
+    unary_arm = """                Opcode::Unm | Opcode::Bnot | Opcode::Not | Opcode::Len => {
+                    let op = match name {
+                        Opcode::Unm => "-",
+                        Opcode::Bnot => "~",
+                        Opcode::Not => "not",
+                        _ => "#",
+                    };
+                    let operation = self
+                        .prepare_unary(op, r.read(b)?)
+                        .map_err(|err| self.register_error(r, b, err))?;
+                    if let Some(step) = r.evaluate_visible(
+                        operation,
+                        Destination::Register(a),
+                        &mut self.debug_state,
+                    )? {
+                        return Ok(step);
+                    }
+                }"""
+    prepare_unary = """    pub(super) fn prepare_unary(&self, op: &str, value: Value) -> Result<Operation> {
+        if matches!(
+            (op, &value),
+            ("#", Value::Bytes(_)) | ("-", Value::Int(_) | Value::Float(_))
+        ) || (op == "~" && integer_operand(&value))
+        {
+            return unary(op, value).map(Operation::Ready);
+        }
+        let event = match op {
+            "#" => "__len",
+            "-" => "__unm",
+            "~" => "__bnot",
+            _ => return unary(op, value).map(Operation::Ready),
+        };
+        if let Some(method) = self.metamethod(&value, event) {
+            return Ok(Operation::Call(
+                method,
+                vec![value.clone(), value],
+                &event[2..],
+            ));
+        }
+        match (op, value) {
+            ("#", Value::Table(id)) => Ok(Value::Int(self.len(id))),
+            ("-", Value::Bytes(_)) => Err("attempt to perform arithmetic on a string value".into()),
+            ("~", Value::Bytes(_)) => {
+                Err("attempt to perform bitwise operation on a string value".into())
+            }
+            (_, v @ (Value::Table(_) | Value::Userdata(_) | Value::UpvalueId(_))) => {
+                unary(op, v.clone()).map_err(|err| self.operand_message(err, &v))
+            }
+            (_, v) => unary(op, v),
+        }
+        .map(Operation::Ready)
+    }"""
+    ready_path = """    fn evaluate_visible(
+        &mut self,
+        op: Operation,
+        dest: Destination,
+        debug: &mut super::debug::DebugState,
+    ) -> Result<Option<Step>> {
+        if let Operation::Call(_, _, event) = &op {
+            // Metamethods run above the caller frame, except CONCAT
+            // which uses the current right edge of its shrinking run.
+            let pair = match (&dest, *event) {
+                (Destination::Register(left), "concat") => Some(*left),
+                _ => None,
+            };
+            let pc = self.pc.saturating_sub(1);
+            let limit = metamethod_limit(usize::from(self.function.proto.max_stack), pair);
+            if let Some(locals) = debug.locals.last_mut() {
+                locals.registers(&self.function, pc, &self.regs, self.varargs.as_ref(), limit);
+            }
+            debug.byte_line(self.function.clone(), pc);
+        }
+        self.evaluate(op, dest)
+    }
+
+    fn evaluate(&mut self, op: Operation, dest: Destination) -> Result<Option<Step>> {
+        match op {
+            Operation::Ready(v) => {
+                self.complete(dest, v)?;
+                Ok(None)
+            }
+            Operation::Call(f, args, event) => {
+                self.suspension.waiting = Some(dest);
+                Ok(Some(Step::Call(f, args, Some((event, "metamethod")))))
+            }
+        }
+    }"""
+    meta = (ROOT / "src/meta.rs").read_text(encoding="utf8")
+    ops = (ROOT / "src/ops.rs").read_text(encoding="utf8")
+    validate = (ROOT / "src/validate.rs").read_text(encoding="utf8")
+    if (source.count(unary_arm) != 1 or source.count(ready_path) != 1
+            or meta.count(prepare_unary) != 1
+            or source.count("Destination::Register(reg) => self.write(reg, value),") != 1
+            or source.count("self.reg(n)?.replace(v);") != 1
+            or source.count("Ok(self.reg(n)?.borrow().clone())") != 1
+            or source.count("let ins = r.fetch()?;") != 1
+            or ops.count('("not", v) => Ok(Bool(!truth(&v))),') != 1
+            or ops.count("!matches!(v, Nil | Bool(false))") != 1
+            or validate.count("Move | Unm | Bnot | Not | Len | Geti => {\n            reg(a)?;\n            reg(b)?;") != 1
+            or model.count("Opcode::Not => r.write(a,Bool(!truth(&r.read(b)?)))?,") != 1):
+        raise ValueError("review register NOT validation, truth conversion and ready result")
     print("register wire tags, operand methods and selected dispatch arms match")
 
 
@@ -8837,6 +8967,9 @@ def check_userdata_gc():
         if not any(source.count(indent(excerpt, " " * width)) == 1
                    for width in (0, 4, 8, 12, 16, 20)):
             raise ValueError(f"review automatic allocation GC protocol in {name}")
+    api = (ROOT / "src/host_api.rs").read_text(encoding="utf8")
+    if api.count("self.host_allocation_step(s)?;") != 7:
+        raise ValueError("review coverage of automatic GC shared caller entry points")
     print("automatic allocation and userdata GC excerpts match")
 
 

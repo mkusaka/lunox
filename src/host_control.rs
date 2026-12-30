@@ -81,7 +81,8 @@ impl Lua {
     }
 
     #[cfg(target_os = "linux")]
-    pub(super) fn host_allocation_step(&mut self, stack: &[Value]) {
+    pub(super) fn host_allocation_step(&mut self, caller: &mut ApiStack) -> Result<()> {
+        let stack = &caller.values;
         let thread = self.threads.current;
         let peer = self.peer.as_mut().unwrap();
         let prefix = super::thread_prefix(&peer.call_bases, thread);
@@ -89,9 +90,15 @@ impl Lua {
         let mark = self.roots.mark();
         self.roots.values(stack);
         self.plan_host_step(stack);
-        self.host_gc_step(0);
+        // The finalizer can inspect and replace temporaries in the
+        // allocating C frame, including the newly published result.
+        let result = self.with_host_caller_slots(caller, |vm| {
+            vm.host_gc_step(0);
+            Ok(())
+        });
         self.roots.restore(mark);
         self.peer.as_mut().unwrap().gc_top = previous;
+        result
     }
 
     // Each part is a synchronous callback. Keep the argument slots across
