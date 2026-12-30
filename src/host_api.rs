@@ -1078,6 +1078,8 @@ impl Lua {
             Ok((result, prefix))
         };
         let result = if s.values.is_empty() {
+            // All request operands have moved into the protected call.
+            self.roots.clear_host_stack(s);
             call(self, None)
         } else {
             self.with_host_slot_view(s, call)
@@ -2124,6 +2126,8 @@ impl Lua {
         else {
             // The C main frame has no visible caller. A hook may run on
             // a Lua frame whose registers already have their own view.
+            // Root just the remaining row after moving the operands.
+            self.roots.update_host_stack(s);
             return run(self, None);
         };
         let mark = self.roots.mark();
@@ -2335,6 +2339,8 @@ impl Lua {
             }
         };
         let result = if s.values.is_empty() {
+            // All request operands have moved into the protected call.
+            self.roots.clear_host_stack(s);
             call(self, None)
         } else {
             self.with_host_slot_view(s, call)

@@ -70,6 +70,35 @@ impl CloseStack {
         // END RUST
     }
 }
+// TBC selects both the live value and slot identity from A. The
+// registration gate commits neither vector on order or closability error.
+fn register_tbc_slot(
+    stack: &mut CloseStack, vm: &Lua, reg: usize, register_cells: &[Slot],
+    register_values: &[Value], name: &str,
+) -> (out: Result<()>)
+    requires
+        reg < register_cells@.len() == register_values@.len(),
+        old(stack).values.len() == old(stack).registers.len() < usize::MAX,
+    ensures ({
+        let value = register_values@[reg as int];
+        let cell = register_cells@[reg as int];
+        let regs = old(stack).registers@;
+        let cells = old(stack).values@;
+        &&& out == if !allowed(regs, reg) { Err(Reason::Order) }
+            else if active(value) && field_at(*vm, value, true).is_none() {
+                Err(Reason::NotClosable)
+            } else { Ok(()) }
+        &&& final(stack).registers@ == if out.is_ok() && active(value) {
+            regs.push(reg)
+        } else { regs }
+        &&& final(stack).values@ == if out.is_ok() && active(value) {
+            cells.push(cell)
+        } else { cells }
+    }),
+{
+    stack.add(vm, reg, &register_cells[reg], &register_values[reg], name)
+}
+
 }
 
 verus! {

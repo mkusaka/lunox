@@ -1850,6 +1850,8 @@ impl FailedCallback {
         else {
             // The C main frame has no visible caller. A hook may run on
             // a Lua frame whose registers already have their own view.
+            // Root just the remaining row after moving the operands.
+            self.roots.update_host_stack(s);
             return run(self, None);
         };
         let mark = self.roots.mark();
@@ -2206,6 +2208,8 @@ void lua_rawseti(lua_State *L,int i,lua_Integer k) {
             }
         };
         let result = if s.values.is_empty() {
+            // All request operands have moved into the protected call.
+            self.roots.clear_host_stack(s);
             call(self, None)
         } else {
             self.with_host_slot_view(s, call)
@@ -2247,11 +2251,20 @@ void lua_rawseti(lua_State *L,int i,lua_Integer k) {
         // A direct C callback takes ownership of its arguments once its
         // editable API stack is installed. Keep the function itself live.
         #[cfg(feature = "c-host")]
-        let callback = match &f {
-            Value::Function(id) if matches!(self.callbacks.get(id), Some(Callback::Peer(handle)) if *handle >= 0) => {
-                Some(self.roots.mark())
+        let callback = {
+            let peer = |id| matches!(self.callbacks.get(id), Some(Callback::Peer(h)) if *h >= 0);
+            match &f {
+                Value::Function(id) if peer(id) => Some(self.roots.mark()),
+                Value::Native(_) | Value::Function(_) => None,
+                // A callable receiver becomes argument one. The resolved
+                // callback occupies the function slot.
+                _ if self.peer.is_some()
+                    && matches!(self.check_call_chain(&f), Ok(Value::Function(id)) if peer(&id)) =>
+                {
+                    Some(mark)
+                }
+                _ => None,
             }
-            _ => None,
         };
         self.roots.values(&args);
         let retained = self.roots.mark();
@@ -2298,11 +2311,15 @@ void lua_rawseti(lua_State *L,int i,lua_Integer k) {
         if (threads.count("if let Some(values) = self.test_slots.get(&id) {\n            values.iter().for_each(&mut visit);") != 1
                 or gc.count(".trace(id, |v| queue.extend(Object::from_value(v)));") != 1):
             raise ValueError("review parked caller row collection roots")
+        resolve_receiver = """                    let target = self.call_redirect(&f, &mut redirects)?;
+                    args.insert(0, f);
+                    f = target;"""
         if (invoke.count(direct_retain) != 1
                 or host.count(direct_setup) != 1
                 or host.count(direct_handoff) != 1
                 or host.count(request_root) != 1
                 or host.index(direct_setup) >= host.index(direct_handoff)
+                or invoke.count(resolve_receiver) != 1
                 or host.count(direct_entry) != 1
                 or host.index(direct_entry) >= host.index(direct_setup)):
             raise ValueError("review direct callback request root handoff")
@@ -3020,6 +3037,8 @@ void lua_rawseti(lua_State *L,int i,lua_Integer k) {
             Ok((result, prefix))
         };
         let result = if s.values.is_empty() {
+            // All request operands have moved into the protected call.
+            self.roots.clear_host_stack(s);
             call(self, None)
         } else {
             self.with_host_slot_view(s, call)
@@ -9986,6 +10005,37 @@ fn primitive_math_with_mul(
             or validate.count(for_tail_validate) != 1
             or register_loop.count(for_acceleration_guard) != 1):
         raise ValueError("review scalar numeric FORPREP and FORLOOP dispatch")
+    tbc_dispatch = """                Opcode::Tbc => {
+                    let pc = (r.pc - 1) as u32;
+                    let name = p
+                        .debug
+                        .active_locals(pc)
+                        .nth(a)
+                        .and_then(|v| v.name.as_deref())
+                        .unwrap_or(b"?");
+                    let cell = r.regs.get(a).ok_or("invalid register")?;
+                    r.closers.add(
+                        self,
+                        a,
+                        cell,
+                        &cell.borrow(),
+                        &String::from_utf8_lossy(name),
+                    )?;
+                }"""
+    errnnil_dispatch = """                Opcode::Errnnil if r.read(a)? != Value::Nil => {
+                    return Err("global already defined".into());
+                }
+                Opcode::Errnnil => {}"""
+    errnnil_validate = """        Errnnil => {
+            reg(a)?;
+            if ins.bx() != 0 {
+                string(ins.bx() - 1)?;
+            }
+        }"""
+    if (source.count(tbc_dispatch) != 1 or source.count(errnnil_dispatch) != 1
+            or validate.count(errnnil_validate) != 1
+            or validate.count("Loadi | Loadf | Loadfalse | Loadtrue | Tbc => reg(a)?,") != 1):
+        raise ValueError("review register close admission and non-nil error dispatch")
     print("register wire tags, operand methods and selected dispatch arms match")
 
 

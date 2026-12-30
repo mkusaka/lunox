@@ -829,6 +829,27 @@ fn execute_integer_for(r: &mut Frame) -> (out: Result<()>)
     step(r)
 }
 
+// ERRNNIL also admits a non-nil operand on the wire. That operand
+// fails after fetching the instruction, without overwriting registers.
+fn execute_errnnil(r: &mut Frame) -> (out: Result<()>)
+    requires
+        old(r).pc < old(r).code.len(),
+        tag(old(r).code@[old(r).pc as int]) == 82,
+        0 <= a_of(old(r).code@[old(r).pc as int]) < old(r).regs@.len(),
+    ensures
+        final(r).code@ == old(r).code@,
+        final(r).constants@ == old(r).constants@,
+        final(r).regs@ == old(r).regs@,
+        final(r).pc == old(r).pc + 1,
+        out.is_ok() == (old(r).regs@[a_of(old(r).code@[old(r).pc as int])] == Nil),
+{
+    let ins = r.fetch()?;
+    if r.read(ins.a())? != Nil {
+        return Err(());
+    }
+    Ok(())
+}
+
 fn step(r:&mut Frame) -> (out:Result<()>)
     requires
         old(r).pc < old(r).code.len(),

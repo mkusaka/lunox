@@ -2819,11 +2819,20 @@ impl Lua {
         // A direct C callback takes ownership of its arguments once its
         // editable API stack is installed. Keep the function itself live.
         #[cfg(feature = "c-host")]
-        let callback = match &f {
-            Value::Function(id) if matches!(self.callbacks.get(id), Some(Callback::Peer(handle)) if *handle >= 0) => {
-                Some(self.roots.mark())
+        let callback = {
+            let peer = |id| matches!(self.callbacks.get(id), Some(Callback::Peer(h)) if *h >= 0);
+            match &f {
+                Value::Function(id) if peer(id) => Some(self.roots.mark()),
+                Value::Native(_) | Value::Function(_) => None,
+                // A callable receiver becomes argument one. The resolved
+                // callback occupies the function slot.
+                _ if self.peer.is_some()
+                    && matches!(self.check_call_chain(&f), Ok(Value::Function(id)) if peer(&id)) =>
+                {
+                    Some(mark)
+                }
+                _ => None,
             }
-            _ => None,
         };
         self.roots.values(&args);
         let retained = self.roots.mark();

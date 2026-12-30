@@ -1489,6 +1489,8 @@ verus! {
 //     }
 // };
 // let result = if s.values.is_empty() {
+//     // All request operands have moved into the protected call.
+//     self.roots.clear_host_stack(s);
 //     call(self, None)
 // } else {
 //     self.with_host_slot_view(s, call)

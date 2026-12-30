@@ -1063,6 +1063,15 @@ can bypass acceleration. This projection assumes an admitted
 instruction, all-integer controls, a nonzero initial step and that
 FORPREP does not accelerate, for example when a budget is set.
 
+ERRNNIL fetches one word and either continues for nil or raises the
+non-nil declaration error without changing any register. TBC reads
+the cell and value at A and passes both to close registration. The
+registration model admits only increasing close positions, skips nil
+and false, preserves the old lists on rejection, and saves the same
+cell identity on success. The checker follows runtime validation,
+dispatch, and the raw close-method gate. Diagnostics and execution
+of the eventual closer remain outside this slice.
+
 ## Arithmetic and runtime models
 
 [`floor.rs`](floor.rs) verifies the signed `floor_pair` kernel from
@@ -3343,6 +3352,15 @@ operations. The projection preserves the enclosing root prefix and
 selects the live row rather than the original argument snapshot.
 It assumes the transport wait has no guest checkpoint and other
 owners independently retain any aliased arguments.
+
+For a direct function in the scoped entry, the retained mark follows
+the initial function root. The callback handoff roots that function
+again, so both entries remain until the scope is restored. For a
+receiver resolving through `__call`, the mark precedes the receiver
+root. Handoff then leaves one root for the resolved callback, and
+each redirect prepends its receiver to the live API argument row.
+Both synchronous call forms clear the original request snapshot even
+when the prefix is empty and no shared slot view is installed.
 
 For a cross-thread request, both thread identities are rooted and
 the caller's current row becomes its parked thread row. The stale

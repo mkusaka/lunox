@@ -10002,6 +10002,62 @@ static void check_live_prefix_release(void) {
     }
 }
 
+static int drop_call_operands(lua_State *L) {
+    LivePrefixRelease *probe=lua_touserdata(L,lua_upvalueindex(1));
+    assert(lua_gettop(L)==1+probe->route);
+    assert(lua_gc(L,LUA_GCCOLLECT)==0 && !probe->disposed);
+    lua_settop(L,0);
+    assert(lua_gc(L,LUA_GCCOLLECT)==0 && probe->disposed==1);
+    return 0;
+}
+
+static void call_with_operands(lua_State *L, LivePrefixRelease *probe) {
+    int prefix=lua_gettop(L);
+    if (probe->route) {
+        lua_newtable(L);
+        lua_newtable(L);
+    }
+    lua_pushlightuserdata(L,probe);
+    lua_pushcclosure(L,drop_call_operands,1);
+    if (probe->route) {
+        lua_setfield(L,-2,"__call");
+        lua_setmetatable(L,-2);
+    }
+    lua_newtable(L);
+    lua_newtable(L);
+    lua_pushlightuserdata(L,probe);
+    lua_pushcclosure(L,dispose_live_table,1);
+    lua_setfield(L,-2,"__gc");
+    lua_setmetatable(L,-2);
+    lua_call(L,1,0);
+    assert(lua_gettop(L)==prefix && (!prefix || lua_tointeger(L,1)==42));
+}
+
+static int pass_call_operands(lua_State *L) {
+    call_with_operands(L,lua_touserdata(L,lua_upvalueindex(1)));
+    return 0;
+}
+
+static void check_call_operand_release(void) {
+    for (int prefix=0;prefix<=1;++prefix) {
+        for (int callable=0;callable<=1;++callable) {
+            LivePrefixRelease probe={callable,0,0};
+            lua_State *L=luaL_newstate();
+            assert(L);
+            lua_pushlightuserdata(L,&probe);
+            lua_pushcclosure(L,pass_call_operands,1);
+            if (prefix) lua_pushinteger(L,42);
+            lua_call(L,prefix,0);
+            assert(probe.disposed==1);
+            probe.disposed=0;
+            if (prefix) lua_pushinteger(L,42);
+            call_with_operands(L,&probe);
+            lua_close(L);
+            assert(probe.disposed==1);
+        }
+    }
+}
+
 static void replace_yield_handler_slot(lua_State *L, int index) {
     lua_Debug caller;
     assert(lua_getstack(L,2,&caller));
@@ -10293,6 +10349,7 @@ static void alloc_test(void) {
     check_yield_call_slots();
     check_yield_external_prefix();
     check_live_prefix_release();
+    check_call_operand_release();
     check_yield_live_handler();
     check_cross_thread_prefix();
     check_sync_live_handler();

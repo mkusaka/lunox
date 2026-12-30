@@ -1497,10 +1497,9 @@ proof fn rebuild_after_root_mark(
 
 // The caller's root prefix is owned by an enclosing scope. Only roots
 // added after its mark are subject to the handoff or final rollback.
-spec fn peer_argument_root_scope(
-    caller: Seq<usize>, function: usize, arguments: Seq<usize>, direct: bool,
-) -> Seq<usize> {
-    if direct { caller.push(function) } else { caller.push(function) + arguments }
+spec fn scoped_callback_mark(caller: Seq<usize>, callback: usize, through_receiver: bool)
+    -> Seq<usize> {
+    if through_receiver { caller } else { caller.push(callback) }
 }
 
 fn handoff_direct_callback_roots(
@@ -1516,18 +1515,45 @@ fn handoff_direct_callback_roots(
 // The worker has no guest checkpoint at the transport wait. Reentrant
 // request scopes trace the row currently installed, not its entry copy.
 proof fn direct_request_uses_live_row(
-    caller: Seq<usize>, callback: usize, arguments: Seq<usize>,
-    row: Seq<usize>, upvalues: Seq<usize>, thread: usize,
+    caller: Seq<usize>, callback: usize, receiver: usize, arguments: Seq<usize>,
+    row: Seq<usize>, upvalues: Seq<usize>, thread: usize, through_receiver: bool,
 )
     ensures ({
-        let before = peer_argument_root_scope(caller, callback, arguments, false);
-        let retained = peer_argument_root_scope(caller, callback, arguments, true);
-        let request = retained.push(thread) + row + upvalues;
-        &&& before.take((caller.len() + 1) as int) =~= retained
-        &&& retained.take(caller.len() as int) =~= caller
-        &&& request.subrange((retained.len() + 1) as int,
-            (retained.len() + 1 + row.len()) as int) =~= row
-        &&& request.take(retained.len() as int) =~= retained
+        let original_target = if through_receiver { receiver } else { callback };
+        let before = caller.push(original_target) + arguments;
+        let mark = scoped_callback_mark(caller, callback, through_receiver);
+        let after_handoff = mark.push(callback);
+        let request = after_handoff.push(thread) + row + upvalues;
+        &&& before.take(mark.len() as int) =~= mark
+        &&& after_handoff =~= if through_receiver {
+            caller.push(callback)
+        } else {
+            caller.push(callback).push(callback)
+        }
+        &&& request.subrange((after_handoff.len() + 1) as int,
+            (after_handoff.len() + 1 + row.len()) as int) =~= row
+        &&& request.take(after_handoff.len() as int) =~= after_handoff
+    }),
+{}
+
+// Empty prefixes bypass the slot view, but the request's original
+// snapshot still covers operands that have moved into the callee.
+proof fn clear_empty_callback_prefix(
+    rows: Seq<(usize, Seq<usize>)>, stack: usize, caller_prefix: Seq<usize>,
+    receiver: usize, arguments: Seq<usize>,
+)
+    requires caller_prefix.len() == 0,
+    ensures ({
+        let updated = replace_host_stack_roots(rows, stack, Seq::empty());
+        let redirected_arguments = seq![receiver] + arguments;
+        &&& updated.len() == rows.len()
+        &&& forall|i: int| 0 <= i < rows.len() ==> {
+            let row = #[trigger] updated[i];
+            if rows[i].0 == stack { row == (stack, Seq::<usize>::empty()) }
+            else { row == rows[i] }
+        }
+        &&& redirected_arguments[0] == receiver
+        &&& redirected_arguments.drop_first() =~= arguments
     }),
 {}
 
