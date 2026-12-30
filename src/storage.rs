@@ -753,6 +753,9 @@ impl Table {
         reserve(&mut fresh, capacity, sparse)?;
         fresh.newindex_unknown = self.newindex_unknown;
         let index = fresh.index.get_mut().expect("reserved index");
+        debug_assert!(fresh.array.capacity() >= capacity);
+        debug_assert!(fresh.sparse.capacity() >= sparse);
+        debug_assert!(index.capacity() >= sparse);
         self.materialize();
         for (k, v) in self
             .array
@@ -772,6 +775,8 @@ impl Table {
                 }
                 fresh.array[i] = v;
             } else {
+                debug_assert!(fresh.sparse.len() < sparse);
+                debug_assert!(index.len() < index.capacity());
                 index.insert(k.clone(), fresh.sparse.len());
                 fresh.sparse.push((k, v));
             }
@@ -780,6 +785,13 @@ impl Table {
         debug_assert!(fresh.array.len() <= capacity);
         debug_assert!(fresh.sparse.len() <= sparse);
         debug_assert_eq!(fresh.sparse.len(), index.len());
+        debug_assert!(
+            fresh
+                .sparse
+                .iter()
+                .enumerate()
+                .all(|(i, (key, _))| index.get(key) == Some(&i))
+        );
         debug_assert_eq!(fresh.live, self.live);
         *self = fresh;
         Ok(())

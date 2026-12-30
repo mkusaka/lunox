@@ -231,11 +231,11 @@ and control flow through callbacks.
   and expose an unbuffered `luaL_Stream` via `fopencookie` without a
   descriptor. No host path is resolved. A missing workspace input
   reports the caller-supplied name and ENOENT. Like `io.open`, guest
-  `loadfile` and `dofile` use the bytes up to the first NUL for workspace
-  lookups and diagnostics. Missing files return a nil and an error string
-  from `loadfile`. The same error is raised by `dofile`.
-  A write to a read-only
-  handle reports EBADF and a zero byte count on its first nonempty
+  `loadfile`, `dofile`, `os.remove` and `os.rename` use the bytes up to the
+  first NUL for workspace lookups and diagnostics. For a missing file,
+  `loadfile` returns nil and an error string. The same error is raised by
+  `dofile`. A write to a read-only handle reports EBADF and a zero byte
+  count on its first nonempty
   argument. Empty writes still return the file. Keep the userdata rooted while
   using the stream on the state owner thread. Close it through Lua or
   its `closef`.

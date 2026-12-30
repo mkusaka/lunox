@@ -2897,9 +2897,20 @@ checks that mapping separately. The source checker pins the pending,
 sparse and array input loops. Debug assertions check the final
 bounds and cardinalities. The checker also compares the migration loop
 with the commented excerpt in the model for review. This assumes successful reservation and
-abstract map and vector operations. The iterator order, branch that skips the array histogram when no
-new dense key is present, and allocator internals remain outside
-the proof.
+abstract map and vector operations.
+
+When the histogram is skipped, `retained_reservation` uses the old
+array capacity. An enumerated array contributes no sparse entries,
+and each live sparse entry contributes at most one. Every drain prefix
+therefore leaves room for the pending key in both the sparse vector
+and its index. This uses the hole count invariant and a rounded hint
+at least as large as the live sparse count plus one. The proof allows
+independent excess capacity in the array, vector and map. The checker
+pins the reservation and iterator order. Debug builds check the actual
+capacities before moving entries, index headroom before each insertion,
+and every resulting key-to-position mapping. Iterator semantics, key
+identity, successful allocation and the standard library implementation
+of the map are assumptions.
 
 `chunk_read_fields_and_padding` checks every machine-word cursor, field
 width and slice length against a wider sum, the minimal 4-byte alignment
@@ -3261,8 +3272,13 @@ the extras. Beyond the caller's ordinary slots, `hidden_offset` and
 `relocated_slot` prove the split into original function, cleared
 parameters and extras, including the upper cutoff. `relocated_alias`
 shows that a positive position in the extra region and the matching
-negative callee position resolve to the same slot. This assumes the
-supplied caller limit and adjacent hidden frame. The Rust implementation
+negative callee position resolve to the same slot. `caller_alias`
+computes the caller boundary from active declarations and registers
+after choosing the active or saved stack. With adjacent linked levels,
+it proves that ordinary lookup misses, while the relocated suffix
+selects exactly the negative callee address. `write_caller_extra`
+shows that a positive write changes only that address. This assumes
+the supplied register limit, fixed count and prefix identities. The Rust implementation
 materializes the discarded prefix only on a write and traces its edited
 values for active and suspended stacks. The vararg-replace fixture
 checks edits in both directions across collection and resumption.

@@ -124,6 +124,8 @@ spec fn write_slot(a: Seq<Option<int>>, k: int, v: Option<int>) -> Seq<Option<in
 //     }
 //     fresh.array[i] = v;
 // } else {
+//     debug_assert!(fresh.sparse.len() < sparse);
+//     debug_assert!(index.len() < index.capacity());
 //     index.insert(k.clone(), fresh.sparse.len());
 //     fresh.sparse.push((k, v));
 // }
@@ -216,6 +218,39 @@ proof fn table_read_after_drain(src: Items, cap: nat, q: int)
     preserves(src,cap,q);
 }
 
+// The no-histogram branch retains the original array capacity. Its
+// enumerated keys are offsets, including the slots containing nil.
+spec fn enumerated(a: Items) -> bool {
+    forall |i:int| 0 <= i < a.len() ==> #[trigger] a[i].0 == i
+}
+
+// The sparse suffix can include promoted keys and holes. Each live
+// entry adds at most one sparse slot, independent of its identity.
+proof fn retained_sparse_bound(a: Items, s: Items, cap: nat)
+    requires enumerated(a), a.len() <= cap,
+    ensures drain(a+s,cap).sparse.len() <= live(s),
+    decreases s.len(), a.len(),
+{
+    if s.len() > 0 {
+        let prior = s.drop_last();
+        retained_sparse_bound(a,prior,cap);
+        assert((a+s).drop_last() =~= a+prior);
+        assert((a+s).last() == s.last());
+    } else {
+        assert(a+s =~= a);
+        if a.len() > 0 {
+            let prev = a.drop_last();
+            assert forall |i:int| 0 <= i < prev.len() implies #[trigger] prev[i].0 == i by {
+                assert(prev[i] == a[i]);
+            }
+            retained_sparse_bound(prev,s,cap);
+            assert(prev+s =~= prev);
+            assert(a.last() == a[a.len()-1]);
+            assert(a.last().0 == a.len()-1);
+        }
+    }
+}
+
 // Sum of all histogram bins through the selected prefix (including
 // the pending insertion). The runtime bin test is checked by Kani.
 spec fn filled(src: Items, cap: nat) -> nat
@@ -254,6 +289,29 @@ proof fn room(src: Items, cap: nat, hint: nat, prefix: nat)
         assert(src.drop_last().take(prefix as int) =~= src.take(prefix as int));
         room(src.drop_last(),cap,hint,prefix);
     }
+}
+
+// Actual capacities can exceed the requested hints independently.
+// Keep space for one pending hash insertion even if it lands in the array.
+proof fn retained_reservation(a: Items, s: Items, cap: nat, holes: nat,
+                              hint: nat, array_room: nat, slot_room: nat,
+                              index_room: nat, n: nat)
+    requires
+        enumerated(a), a.len() <= cap,
+        live(s) + holes == s.len(),
+        hint + holes >= s.len() + 1,
+        cap <= array_room, hint <= slot_room, hint <= index_room,
+        n <= (a+s).len(),
+    ensures ({
+        let d = drain((a+s).take(n as int),cap);
+        &&& d.array.len() <= array_room
+        &&& d.sparse.len() < hint
+        &&& d.sparse.len() < slot_room
+        &&& d.sparse.len() < index_room
+    }),
+{
+    retained_sparse_bound(a,s,cap);
+    room(a+s,cap,live(s),n);
 }
 
 proof fn reservation_covers_drain(src: Items, pending: int, cap: nat, hint: nat, prefix: nat)

@@ -481,11 +481,13 @@ def check(module, model, name):
         const LOW: u64 = (1u64 << OUT) | (1u64 << ERR);
         const { assert!(OUT != ERR) };
         Self {
-            order: vec![OUT, ERR],
+            order: Cow::Borrowed(&[OUT, ERR]),
             low: LOW,
             ..Self::default()
         }"""
         if (gc.count(registration) != 1
+                or gc.count("self.finalizers.order.to_mut().push(id);") != 1
+                or gc.count("if !self.quiet_stream_shutdown(&pending) {\n            self.finalize(pending.into_owned());") != 1
                 or rust.count("finalizers: gc::Finalizers::standard_streams(),") != 1):
             raise ValueError("review initial stream finalizer order and membership")
         if (rust.count(streams) != 1 or rust.count(init) != 1 or rust.count(read) != 1
@@ -2683,9 +2685,15 @@ impl HostStrings {
             } else {
                 self.collector.old.clear();
             }
-            self.finalizers.order.retain(|&id| {
-                pend_finalizer(id, marked.contains(&Object::Table(id)), &mut finalizing)
-            });
+            let unchanged = matches!(
+                &self.finalizers.order,
+                Cow::Borrowed(ids) if ids.iter().all(|&id| marked.contains(&Object::Table(id)))
+            );
+            if !unchanged {
+                self.finalizers.order.to_mut().retain(|&id| {
+                    pend_finalizer(id, marked.contains(&Object::Table(id)), &mut finalizing)
+                });
+            }
             if finalizing.is_empty() {
                 break;
             }
@@ -5539,6 +5547,23 @@ let method = method?;
 """
         if rust.count(histogram) != 1:
             raise ValueError("review sparse, pending and array histogram inputs")
+        reservation = """        let mut fresh = Self::new();
+        reserve(&mut fresh, capacity, sparse)?;
+        fresh.newindex_unknown = self.newindex_unknown;
+        let index = fresh.index.get_mut().expect("reserved index");
+        debug_assert!(fresh.array.capacity() >= capacity);
+        debug_assert!(fresh.sparse.capacity() >= sparse);
+        debug_assert!(index.capacity() >= sparse);
+        self.materialize();
+        for (k, v) in self
+            .array
+            .drain(..)
+            .enumerate()
+            .map(|(i, v)| (Key::Int(growth::slot_key(i)), v))
+            .chain(self.sparse.drain(..))
+"""
+        if rust.count(reservation) != 1:
+            raise ValueError("review physical capacity and drain order in retained_reservation")
         signature = "fn record_bucket(counts: &mut [usize], slot: usize)"
         start = rust.index(signature)
         body = rust[start:].split("\n}", 1)[0].split("{\n", 1)[1]

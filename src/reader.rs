@@ -754,12 +754,11 @@ impl Cursor {
         if let (Ok(pos), Ok(n)) = (usize::try_from(target), i64::try_from(target)) {
             self.position = pos;
             Ok(vec![Value::Int(n)])
+        } else if cfg!(target_os = "linux") {
+            // Match EINVAL from the native stream without moving the cursor.
+            Ok(io_failure(std::io::Error::from_raw_os_error(22)))
         } else {
-            Ok(vec![
-                Value::Nil,
-                bytes("invalid seek position"),
-                Value::Int(22),
-            ])
+            Ok(failure("invalid seek position", 22))
         }
     }
 }
@@ -1314,14 +1313,7 @@ impl Lua {
     }
 
     fn open_file(&mut self, path: Vec<u8>, mode: &[u8], _raise: bool) -> Result<Values> {
-        #[cfg(feature = "c-host")]
-        let path = if self.peer.is_some() {
-            let mut path = path;
-            path.truncate(crate::stdlib::option_name(&path).len());
-            path
-        } else {
-            path
-        };
+        let path = self.workspace_path(path);
         // io.open reserves its userdata before checking the mode or path.
         // In particular, denial must never truncate an existing file.
         let reserved = self.reserve_host_file()?;
@@ -1546,17 +1538,33 @@ impl Lua {
             handle.borrow_mut().as_mut().ok_or("closed file")?.writable = true;
             return Ok(vec![file]);
         }
-        let path = filename(args.first())?;
-        let status = if name == "reader.rename" {
+        let rename = name == "reader.rename";
+        let function = if rename { "rename" } else { "remove" };
+        let path = self.workspace_path(self.io_string(function, 1, args.first())?);
+        let status = if rename {
+            let target = self.workspace_path(self.io_string(function, 2, args.get(1))?);
             writer(FileChange::Rename {
                 from: &path,
-                to: &filename(args.get(1))?,
+                to: &target,
             })
         } else {
             writer(FileChange::Remove(&path))
         };
         Ok(match status {
             Ok(()) => vec![Value::Bool(true)],
+            #[cfg(feature = "c-host")]
+            Err(e) if self.peer.is_some() && e == "no such file" => {
+                // luaL_fileresult receives the name for remove, but
+                // rename passes NULL and reports only the errno text.
+                let mut values = io_failure(std::io::Error::from_raw_os_error(2));
+                if !rename {
+                    let mut detail = path;
+                    detail.extend_from_slice(b": ");
+                    detail.extend_from_slice(&render(&values[1]));
+                    values[1] = Value::bytes(detail);
+                }
+                values
+            }
             Err(e) => failure(&e, 2),
         })
     }
@@ -2071,11 +2079,17 @@ impl Lua {
             }
             return Ok(failure(&err, 13));
         }
-        // Another handle may have flushed bytes after this reader reached EOF.
-        if !cursor.writable
-            && self.readers.writer.is_some()
+        // Another handle may have flushed bytes since our last read.
+        // Before seeking, the flush above published this cursor's pending data.
+        // Refresh writable workspace files too, including a+ and w+.
+        // Never issue an extra read against a custom Rust FileLoader.
+        let refresh = !cursor.writable
             && (name == "reader.seek"
-                || (name == "reader.read" && cursor.position >= cursor.data.len()))
+                || (name == "reader.read" && cursor.position >= cursor.data.len()));
+        #[cfg(feature = "c-host")]
+        let refresh = refresh || (self.peer.is_some() && name == "reader.seek");
+        if refresh
+            && self.readers.writer.is_some()
             && let Some(path) = &cursor.path
             && let Some(read) = self.file_loader.as_ref()
             && let Ok(latest) = read(Some(path))
@@ -2368,6 +2382,10 @@ mod tests {
             assert(f:seek("cur",-1) and f:read(5)=="ast")
             assert(f:seek("set",0)==0 and f:read(1)==" ")
             assert(f:seek("set",-1)==nil)
+            for _,origin in ipairs{"set","cur","end"} do
+                local pos,message,code=f:seek(origin,math.mininteger)
+                assert(pos==nil and type(message)=="string" and code==22 and f:seek()==1)
+            end
             assert(io.close(f) and io.type(f)=="closed file")
             assert(not pcall(f.close,f) and not pcall(f.read,f))
         "#,

@@ -30,6 +30,29 @@ const USAGE: &str = "Usage: lunox [options] [script [args...]]
   --        stop option processing
   -         read the script from stdin";
 
+// io::stdout and io::stderr are zero-sized function items. Box the
+// factory for the shared process stream so installing a sink needs
+// neither a heap allocation nor an eager handle initialization.
+struct StandardStream<F>(F);
+
+impl<F, W> Write for StandardStream<F>
+where
+    F: Fn() -> W,
+    W: Write,
+{
+    fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+        (self.0)().write(data)
+    }
+
+    fn write_all(&mut self, data: &[u8]) -> io::Result<()> {
+        (self.0)().write_all(data)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        (self.0)().flush()
+    }
+}
+
 fn execute(
     lua: &mut Lua,
     text: &[u8],
@@ -487,8 +510,8 @@ fn run() -> Result<ExitCode, String> {
     if files {
         lua.set_debug_console(io::BufReader::with_capacity(1, io::stdin()), io::stderr());
     }
-    lua.set_print_sink(io::stdout());
-    lua.set_stderr(io::stderr());
+    lua.set_print_sink(StandardStream(io::stdout));
+    lua.set_stderr(StandardStream(io::stderr));
     lua.set_warning_handler(|message| {
         let mut err = io::stderr().lock();
         let _ = err
@@ -640,6 +663,13 @@ mod tests {
         assert!(Rc::ptr_eq(&inputs.payloads[1], &visible[3]));
         assert_eq!(Rc::strong_count(&visible[0]), 1);
         assert_eq!(Rc::strong_count(&visible[2]), 1);
+    }
+
+    #[test]
+    fn standard_stream_sinks_need_no_box_storage() {
+        use super::{StandardStream, io};
+        assert_eq!(std::mem::size_of_val(&StandardStream(io::stdout)), 0);
+        assert_eq!(std::mem::size_of_val(&StandardStream(io::stderr)), 0);
     }
 
     #[test]

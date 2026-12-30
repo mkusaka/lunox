@@ -649,7 +649,7 @@ impl Parser<'_> {
     }
 
     fn eat(&mut self, symbol: &'static str) -> bool {
-        if self.peek() == &Token::Sym(symbol) {
+        if matches!(self.peek(), Token::Sym(found) if *found == symbol) {
             self.take();
             true
         } else {
@@ -1675,23 +1675,32 @@ impl Parser<'_> {
 
     fn suffix(&mut self, mut base: Expr, saved: usize) -> Parsed<Expr> {
         loop {
-            if self.eat(".") {
-                base = self.field(base)?;
-            } else if self.eat("[") {
-                let index = self.expr(0)?;
-                self.expect("]")?;
-                base = Expr::Index(Box::new(base), Box::new(index));
-            } else if self.eat(":") {
-                let name = self.name()?;
-                let line = self.token_lines[self.position];
-                base = Expr::Method(Box::new(base), name, self.arguments(2)?, line);
-            } else if matches!(self.peek(), Token::Sym("(" | "{") | Token::Bytes(_)) {
-                let line = self.token_lines[self.position];
-                base = Expr::Call(Box::new(base), self.arguments(1)?, line);
-            } else {
-                self.nesting = saved;
-                return Ok(base);
-            }
+            base = match self.peek() {
+                Token::Sym(".") => {
+                    self.take();
+                    self.field(base)?
+                }
+                Token::Sym("[") => {
+                    self.take();
+                    let index = self.expr(0)?;
+                    self.expect("]")?;
+                    Expr::Index(Box::new(base), Box::new(index))
+                }
+                Token::Sym(":") => {
+                    self.take();
+                    let name = self.name()?;
+                    let line = self.token_lines[self.position];
+                    Expr::Method(Box::new(base), name, self.arguments(2)?, line)
+                }
+                Token::Sym("(" | "{") | Token::Bytes(_) => {
+                    let line = self.token_lines[self.position];
+                    Expr::Call(Box::new(base), self.arguments(1)?, line)
+                }
+                _ => {
+                    self.nesting = saved;
+                    return Ok(base);
+                }
+            };
             self.enter()?;
         }
     }
@@ -1718,25 +1727,33 @@ impl Parser<'_> {
     // Other lists have no prefix. Lua commits each preceding expression
     // after consuming the comma, and the last scalar after matching ')'.
     fn register_exprs(&mut self, prefix: usize, closing: Option<u32>) -> Parsed<Vec<Expr>> {
-        let mut values = vec![self.with_expression_slots(prefix, |p| p.expr(0))?];
+        let mut value = self.with_expression_slots(prefix, |p| p.expr(0))?;
+        let mut values = Vec::new();
         loop {
             let end = self.position;
             let more = self.eat(",");
             if !more && let Some(line) = closing {
                 self.close(")", "(", line)?;
             }
-            let slots = prefix + values.len();
+            let slots = prefix + values.len() + 1;
             if self.register_overflow(slots) {
-                let position = match values.last() {
-                    Some(Expr::Vararg) if !more => end,
+                let position = match value {
+                    Expr::Vararg if !more => end,
                     _ => self.position,
                 };
                 return Err(self.limit_error(position, "registers", 255));
             }
+            // A single expression gets an exact allocation. Once a
+            // comma is seen, start with the ordinary growing Vec and
+            // avoid relocating a one-element allocation immediately.
+            if !more && values.is_empty() {
+                return Ok(vec![value]);
+            }
+            values.push(value);
             if !more {
                 return Ok(values);
             }
-            values.push(self.with_expression_slots(slots, |p| p.expr(0))?);
+            value = self.with_expression_slots(slots, |p| p.expr(0))?;
         }
     }
 
@@ -1858,6 +1875,26 @@ mod tests {
                 format!("chunk:{message}")
             );
         }
+    }
+
+    #[test]
+    fn mixed_suffixes_and_open_lists_keep_argument_order() -> Parsed<()> {
+        let source = br#"local obj = {}
+function obj:chain(a, b, c)
+  assert(self == obj)
+  return function(t)
+    return function(s) return s, a, b, c, t[1] end
+  end
+end
+local w,x,y,z,q = ({item = {obj}}).item[1]:chain(3,4,5){8}"ok"
+assert(w == "ok" and x == 3 and y == 4 and z == 5 and q == 8)
+local function echo(...) return ... end
+x,y,z = 1, echo(2,3)
+assert(x == 1 and y == 2 and z == 3)"#;
+        crate::Lua::new().run(source)?;
+        let proto = crate::codegen::compile_chunk(source, b"=suffix")?;
+        crate::Lua::new().run_bytecode(&crate::chunk::dump(&proto, false)?)?;
+        Ok(())
     }
 
     #[test]

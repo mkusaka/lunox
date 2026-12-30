@@ -1991,15 +1991,54 @@ static void file_option_bytes(void) {
         "assert(not ok and reason==msg)\n"
         "local temp=os.tmpname()\n"
         "local writer=assert(io.open(temp,\"w\"))\n"
+        "local pos,err,code=writer:seek('set',-1)\n"
+        "assert(not pos and err=='Invalid argument' and code==22 and writer:seek()==0)\n"
         "assert(writer:write(\"return 16\") and writer:close())\n"
         "assert(assert(loadfile(temp..\"\\0ignored\"))()==16)\n"
         "assert(dofile(temp..\"\\0ignored\")==16)\n"
-        "assert(os.remove(temp))\n"
+        "assert(os.rename(temp..\"\\0suffix\",temp..\"\\0target\"))\n"
+        "assert(os.remove(temp..\"\\0ignored\"))\n"
+        "local ok,msg,code=os.remove(temp..\"\\0ignored\")\n"
+        "assert(not ok and code==2 and msg==temp..\": No such file or directory\")\n"
+        "ok,msg,code=os.rename(temp,temp)\n"
+        "assert(not ok and code==2 and msg==\"No such file or directory\")\n"
+        "ok,msg=pcall(os.rename,temp,false)\n"
+        "assert(not ok and msg:find(\"#2 to 'os.rename' (string expected, got boolean)\",1,true))\n"
+        "ok,msg=pcall(os.remove)\n"
+        "assert(not ok and msg:find(\"#1 to 'os.remove' (string expected, got no value)\",1,true))\n"
+    )==LUA_OK);
+    lua_close(L);
+}
+
+static void file_workspace_seeks(void) {
+    lua_State *L=luaL_newstate();
+    assert(L);
+    luaL_openlibs(L);
+    assert(luaL_dostring(L,
+        "local name=os.tmpname()\n"
+        "for _,mode in ipairs{\"r\",\"r+\",\"w+\",\"a+\"} do\n"
+        "    local seed=assert(io.open(name,\"w\"))\n"
+        "    assert(seed:write(\"abc\") and seed:close())\n"
+        "    local a=assert(io.open(name,mode))\n"
+        "    local b=assert(io.open(name,\"a+\"))\n"
+        "    local len=mode==\"w+\" and 0 or 3\n"
+        "    assert(a:seek(\"end\")==len)\n"
+        "    assert(b:write(\"xyz\") and b:flush())\n"
+        "    assert(a:seek(\"end\")==len+3)\n"
+        "    assert(a:seek(\"end\",-2)==len+1 and a:read(\"a\")==\"yz\")\n"
+        "    assert(b:close())\n"
+        "    local c=assert(io.open(name,\"w\"))\n"
+        "    assert(c:write(\"A\") and c:close())\n"
+        "    assert(a:seek(\"end\")==1 and a:seek(\"set\")==0 and a:read(\"a\")==\"A\")\n"
+        "    assert(a:close())\n"
+        "end\n"
+        "assert(os.remove(name))\n"
     )==LUA_OK);
     lua_close(L);
 }
 
 static void fresh_library_quotas(void) {
+    file_workspace_seeks();
     file_option_bytes();
     closure_quotas();
     package_reentry();

@@ -561,3 +561,81 @@ verus! {
         (parent,child)
     }
 }
+
+verus! {
+// The next younger frame has repositioned its function. A positive
+// caller position after the original fixed parameters denotes the
+// very same address as the corresponding negative callee position.
+spec fn adjacent_extra(stack:Seq<Frame>,level:i64,raw:i64,callee:i64,negative:i64,fixed:u8)
+    -> bool
+{
+    let depth=signed(level);
+    let j=stack.len()-1-depth;
+    let parent=stack[j];
+    let child=stack[j+1];
+    let names=prefix_names(parent.entries@,parent.pc);
+    let live=size(names.len(),parent.limit as nat,parent.regs@.len());
+    &&& 1<=depth<stack.len()
+    &&& signed(callee)==depth-1
+    &&& (child.flags & 1)!=0
+    &&& 1<=-signed(negative)<=child.extra.len()
+    &&& signed(raw)==live+fixed+1-signed(negative)
+}
+
+fn caller_alias(active:&[Frame],saved:&[Frame],same:bool,level:i64,raw:i64,
+                callee:i64,negative:i64,fixed:u8,prefix:&[Slot]) -> (slot:Slot)
+    requires
+        prefix.len()==fixed+1,
+        adjacent_extra(if same {active@} else {saved@},level,raw,callee,negative,fixed),
+    ensures
+        address(active@,saved@,same,level,raw)==Some(None),
+        address(active@,saved@,same,callee,negative)==Some(Some(slot)),
+{
+    let stack=if same {active} else {saved};
+    let depth=indices::debug_integer(level);
+    let n=indices::debug_integer(raw);
+    assert(depth==signed(level) && n==signed(raw));
+    assert(1<=depth<stack.len());
+    let j=stack.len()-1-depth as usize;
+    let parent=&stack[j];
+    let child=&stack[j+1];
+    let names=active_prefix(&parent.entries,parent.pc);
+    let bindings=materialize(names,parent.pc,&parent.regs,parent.limit);
+    assert(bindings.len()==size(prefix_names(parent.entries@,parent.pc).len(),
+                                parent.limit as nat,parent.regs@.len()));
+    assert(bindings.len()<n);
+    let ordinary=resolve(active,saved,same,level,raw);
+    assert(ordinary==Some(None));
+    let index=(n-1) as usize;
+    let (caller,inner)=relocated_alias(index,bindings.len(),fixed,prefix,&child.extra,
+                                    &child.entries,child.pc,&child.regs,child.limit,negative);
+    assert(stack.len()-1-signed(callee)==j+1);
+    let direct=resolve(active,saved,same,callee,negative);
+    assert(direct==Some(inner));
+    caller.unwrap()
+}
+
+// Mutate through the caller and observe via the callee. Reversing the
+// write uses replace above with the same address. Aliases elsewhere in
+// the heap are allowed.
+fn write_caller_extra(active:&[Frame],saved:&[Frame],same:bool,level:i64,raw:i64,
+                      callee:i64,negative:i64,fixed:u8,prefix:&[Slot],heap:&mut [u64],value:u64)
+    -> (slot:Slot)
+    requires
+        prefix.len()==fixed+1,
+        adjacent_extra(if same {active@} else {saved@},level,raw,callee,negative,fixed),
+        forall |i:usize| address(active@,saved@,same,callee,negative)==Some(Some(i))
+            ==> i<old(heap).len(),
+    ensures
+        address(active@,saved@,same,callee,negative)==Some(Some(slot)),
+        slot<final(heap).len(), final(heap).len()==old(heap).len(),
+        final(heap)@[slot as int]==value,
+        forall |i:int| 0<=i<final(heap).len() && i!=slot ==>
+            #[trigger] final(heap)@[i]==old(heap)@[i],
+{
+    let slot=caller_alias(active,saved,same,level,raw,callee,negative,fixed,prefix);
+    assert(slot<heap.len());
+    heap[slot]=value;
+    slot
+}
+}

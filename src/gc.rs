@@ -1,5 +1,6 @@
 //! Atomic graph tracing and incremental sweep from live VM roots.
 use super::{Builtin, Env, Key, Lua, Slot, TableSlot, Value, Varargs};
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
 
@@ -1061,7 +1062,9 @@ impl Collector {
 pub(super) struct Finalizers {
     // Pending batches are popped before newly separated objects.
     deferred: Vec<usize>,
-    order: Vec<usize>,
+    // The two standard streams start in a shared immutable order.
+    // Give this VM its own list when registration or separation changes it.
+    order: Cow<'static, [usize]>,
     // Streams and small guest heaps fit in one word. Higher IDs stay
     // sparse, even when the arena has millions of ordinary tables.
     low: u64,
@@ -1088,7 +1091,7 @@ impl Finalizers {
         const LOW: u64 = (1u64 << OUT) | (1u64 << ERR);
         const { assert!(OUT != ERR) };
         Self {
-            order: vec![OUT, ERR],
+            order: Cow::Borrowed(&[OUT, ERR]),
             low: LOW,
             ..Self::default()
         }
@@ -1169,7 +1172,7 @@ impl Lua {
             || self.tables[mt].contains_key(&Key::literal(b"__gc")))
             && self.finalizers.set_registered(id, true)
         {
-            self.finalizers.order.push(id);
+            self.finalizers.order.to_mut().push(id);
         }
     }
 
@@ -1280,7 +1283,7 @@ impl Lua {
         self.exit_request = None;
         let pending = std::mem::take(&mut self.finalizers.order);
         if !self.quiet_stream_shutdown(&pending) {
-            self.finalize(pending);
+            self.finalize(pending.into_owned());
         }
         (self.take_output(), self.take_exit_request())
     }
@@ -2069,9 +2072,15 @@ impl Lua {
             }
             // Queue all unreachable finalizable objects together. A strong
             // link from one pending object to another cannot postpone it.
-            self.finalizers.order.retain(|&id| {
-                pend_finalizer(id, marked.contains(&Object::Table(id)), &mut finalizing)
-            });
+            let unchanged = matches!(
+                &self.finalizers.order,
+                Cow::Borrowed(ids) if ids.iter().all(|&id| marked.contains(&Object::Table(id)))
+            );
+            if !unchanged {
+                self.finalizers.order.to_mut().retain(|&id| {
+                    pend_finalizer(id, marked.contains(&Object::Table(id)), &mut finalizing)
+                });
+            }
             if finalizing.is_empty() {
                 break;
             }
@@ -2588,12 +2597,31 @@ mod tests {
     }
 
     #[test]
+    fn stream_order_stays_shared_until_registration_changes() -> super::super::Result<()> {
+        let mut vm = Lua::new_command();
+        let other = Lua::new();
+        let order = other.finalizers.order.as_ref();
+        assert!(matches!(other.finalizers.order, Cow::Borrowed(_)));
+        assert!(matches!(vm.finalizers.order, Cow::Borrowed(_)));
+        vm.run(b"collectgarbage()")?;
+        assert!(matches!(vm.finalizers.order, Cow::Borrowed(_)));
+        assert_eq!(vm.finalizers.order.as_ref(), order);
+        vm.run(b"resource = setmetatable({}, {__gc=function() print('close') end})")?;
+        assert!(matches!(vm.finalizers.order, Cow::Owned(_)));
+        assert_eq!(vm.finalizers.order.len(), order.len() + 1);
+        assert!(vm.finalizers.order.starts_with(order));
+        assert_eq!(vm.close(), b"close\n");
+        assert!(other.close().is_empty());
+        Ok(())
+    }
+
+    #[test]
     fn unopened_streams_register_and_recheck_replaced_handlers() -> super::super::Result<()> {
         let mut vm = Lua::new_command();
         let mt = vm.readers.file_metatable.unwrap();
         assert!(vm.unopened_file_metatable(mt));
         assert_eq!(
-            vm.finalizers.order,
+            vm.finalizers.order.as_ref(),
             [vm.stdout_id, vm.readers.stderr_id.unwrap()]
         );
         assert!(vm.quiet_stream_shutdown(&vm.finalizers.order));

@@ -84,6 +84,18 @@ impl Lua {
         });
     }
 
+    // The C-host workspace models C string filenames. Rust reader
+    // and writer callbacks receive every byte, including embedded NULs.
+    pub(super) fn workspace_path(&self, path: Vec<u8>) -> Vec<u8> {
+        #[cfg(feature = "c-host")]
+        if self.peer.is_some() {
+            let mut path = path;
+            path.truncate(crate::stdlib::option_name(&path).len());
+            return path;
+        }
+        path
+    }
+
     pub(super) fn dofile_chunk(&mut self, args: Values) -> Result<Value> {
         let loaded = self.file_chunk("dofile", args)?;
         match at(&loaded, 0) {
@@ -120,18 +132,11 @@ impl Lua {
         let reader = self.file_loader.as_ref().ok_or("file loading disabled")?;
         let mut args = args.into_iter();
         let filename = match args.next() {
-            Some(Value::Bytes(path)) => Some(std::rc::Rc::unwrap_or_clone(path)),
+            Some(Value::Bytes(path)) => {
+                Some(self.workspace_path(std::rc::Rc::unwrap_or_clone(path)))
+            }
             _ => None,
         };
-        // Only the C-host workspace models C string filenames. A Rust
-        // FileLoader receives the original bytes, including embedded NULs.
-        #[cfg(feature = "c-host")]
-        let filename = filename.map(|mut path| {
-            if self.peer.is_some() {
-                path.truncate(crate::stdlib::option_name(&path).len());
-            }
-            path
-        });
         let mode = args.next().unwrap_or(Value::Nil);
         let data = match reader(filename.as_deref()) {
             Ok(data) if self.input_fits(data.len()) => data,
