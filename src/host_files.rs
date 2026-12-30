@@ -347,7 +347,24 @@ impl Lua {
         if text.len() <= FILE_BLOCK || !CHANNEL.with(|ch| ch.get().is_some()) {
             return self.host_buffer_string(value, args, None);
         }
-        let count = i64::try_from(text.len()).map_err(|_| "resulting string too large")?;
+        self.host_boxed_result(text.len(), Some(text), args, promoting)
+    }
+
+    pub(in crate::vm) fn host_scratch_buffer(&mut self, size: usize, args: &[Value]) -> Result<()> {
+        if size <= FILE_BLOCK || !CHANNEL.with(|ch| ch.get().is_some()) {
+            return Ok(());
+        }
+        self.host_boxed_result(size, None, args, None)
+    }
+
+    fn host_boxed_result(
+        &mut self,
+        size: usize,
+        text: Option<&Rc<Vec<u8>>>,
+        args: &[Value],
+        promoting: Option<Value>,
+    ) -> Result<()> {
+        let count = i64::try_from(size).map_err(|_| "resulting string too large")?;
         let tid = i64::try_from(self.threads.current).map_err(|_| "invalid result thread")?;
         let mut stack = ApiStack::new(&[], args.to_vec())?;
         stack.registry = Table(self.registry);
@@ -356,7 +373,12 @@ impl Lua {
             name: "readbox",
             received: None,
         };
-        send(Reply::BeginResult, count, &tid.to_le_bytes())?;
+        let request = if text.is_some() {
+            Reply::BeginResult
+        } else {
+            Reply::ScratchResult
+        };
+        send(request, count, &tid.to_le_bytes())?;
         self.host_run(&mut stack, vec![], Some(&mut reply))?;
         let status = match reply.received {
             Some((code, 0, data)) if data.is_empty() => code,
@@ -376,6 +398,9 @@ impl Lua {
             stack.values.insert(index, operand);
         }
         let status = if status == 1 {
+            // ScratchResult has already dropped the payload. Its header
+            // follows the same userdata lifetime as a published box.
+            let Some(text) = text else { return Ok(()) };
             send(Reply::PublishRead, count, text)?;
             let owner = Self::read_box_status()?;
             if owner > 0 {

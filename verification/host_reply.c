@@ -28,7 +28,7 @@ static int shape(int64_t tag, int64_t value, int64_t length, uint64_t limit) {
     if (tag == 202) return value >= 0 && value <= 8 && length == 8;
     if (tag == 205) return !length || (value == 1024 && length == 1024);
     if (tag == 204) return value == length;
-    if (tag == 219) return length==8 && value>=1025 && (__int128)value+1<=limit;
+    if (tag == 219 || tag == 221) return length==8 && value>=1025 && (__int128)value+1<=limit;
     if (tag == 217) return length==8 && value>=21 && value<=1000000;
     if (tag == 215 || tag == 218 || tag == 220) return !length && value>=0;
     if (tag == 216) return !length && value>=0 && value<=1;
@@ -197,7 +197,7 @@ int main(void) {
         }
         if (tag == LX_PRINT) assert(value ? length==sizeof(int64_t[2]) : !length);
         if (tag == LX_WRITE_STRING) assert(-value>0 && length==sizeof(int64_t[2]));
-        if (tag == LX_BEGIN_RESULT) {
+        if (tag == LX_BEGIN_RESULT || tag == LX_SCRATCH_RESULT) {
             assert(length==sizeof(int64_t) && value>LUNOX_FILE_BLOCK);
             size_t count=(size_t)value;
             assert(count+1<=limit);

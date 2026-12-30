@@ -290,6 +290,10 @@ static void reject_read_box(lua_State *L) {
 }
 
 int main(void) {
+    assert(reply_frame_fits(LX_SCRATCH_RESULT,1025,8,0,LUNOX_PAYLOAD_LIMIT));
+    assert(!reply_frame_fits(LX_SCRATCH_RESULT,1024,8,0,LUNOX_PAYLOAD_LIMIT));
+    assert(!reply_frame_fits(LX_SCRATCH_RESULT,1025,0,0,LUNOX_PAYLOAD_LIMIT));
+    assert(!reply_frame_fits(LX_SCRATCH_RESULT,INT64_MAX,8,0,LUNOX_PAYLOAD_LIMIT));
     assert(reply_frame_fits(LX_BEGIN_RESULT,1025,8,0,LUNOX_PAYLOAD_LIMIT));
     assert(!reply_frame_fits(LX_BEGIN_RESULT,1024,8,0,LUNOX_PAYLOAD_LIMIT));
     assert(!reply_frame_fits(LX_BEGIN_RESULT,1025,0,0,LUNOX_PAYLOAD_LIMIT));

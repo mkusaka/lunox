@@ -2,6 +2,8 @@
 //! the userdata handle to share it across closures made by the caller.
 use super::*;
 
+pub(super) type IteratorFn = Box<dyn Fn(&mut Values) -> Result<Values>>;
+
 pub(super) const NAME: &str = "string.gmatch iterator";
 
 impl Lua {
@@ -46,8 +48,12 @@ impl Lua {
             })?;
             return Err(message);
         }
-        let iterator =
-            crate::pattern::gmatch(source.clone(), pattern.clone(), start, self.pattern_work);
+        let iterator = crate::pattern::gmatch_with_prefix(
+            source.clone(),
+            pattern.clone(),
+            start,
+            self.pattern_work,
+        );
         self.peer
             .as_mut()
             .unwrap()
@@ -65,7 +71,7 @@ impl Lua {
         Ok(Some(vec![Function(id)]))
     }
 
-    pub(super) fn call_gmatch(&mut self, state: Value) -> Result<Values> {
+    pub(super) fn call_gmatch(&mut self, state: Value, args: &[Value]) -> Result<Values> {
         let Userdata(id) = state else {
             return Err("pattern state expected".into());
         };
@@ -76,11 +82,8 @@ impl Lua {
             .get(&handle.wire(Kind::Userdata))
             .ok_or("invalid pattern state")?;
         // Advance before exporting, including when a capture is refused.
-        let values = iterator(&[])?;
-        #[cfg(target_os = "linux")]
-        for value in &values {
-            self.host_string_result(value)?;
-        }
-        Ok(values)
+        let mut prefix = Vec::new();
+        let result = iterator(&mut prefix);
+        self.capture_result(args, result, prefix)
     }
 }

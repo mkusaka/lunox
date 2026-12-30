@@ -480,8 +480,15 @@ and control flow through callbacks.
   leaves the box without that character.
   For `table.concat`, an element that crosses the limit similarly
   stays on the stack. A separator crossing the limit leaves no element.
-  `table.concat`, `utf8.char`, `string.dump`, `string.format` and
-  `string.pack` use one reservation
+  For changed `string.gsub` results, a position capture or a value
+  returned by a replacement table or function can occupy that slot.
+  Literal template bytes are copied directly without an operand.
+  When no replacement changes the subject, `string.gsub` returns the
+  original string. The client reserves and releases a large temporary
+  buffer for the scanned prefix in one exchange, without shrinking it
+  or allocating a new string. A limit or anchor may shorten this prefix.
+  `table.concat`, `utf8.char`, `string.dump`, `string.format`, `string.gsub`
+  and `string.pack` use one reservation
   based on the final byte count. Lua can grow its buffer in several
   stages, so the size and timing of allocator calls can differ. The
   dump writer records the first index of each distinct saved string

@@ -1,6 +1,6 @@
 //! Opt-in clock and calendar functions. The portable local timezone is UTC.
 //! The C locale is fixed and no process or environment access is provided.
-use super::{Key, Lua, Result, Value, Values, at, bytes, render};
+use super::{Key, Lua, Result, Value, Values, at, bytes};
 use crate::stdlib::{integer, option_name};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
@@ -133,7 +133,13 @@ impl Date {
         vm.assign(id, Key::literal(b"isdst"), Value::Bool(false))
     }
 
-    fn format(&self, mut format: &[u8], utc: bool) -> Result<Vec<u8>> {
+    // On failure checkoption quotes the entire remaining conversion
+    // as a C string, starting immediately after the offending percent.
+    fn format<'a>(
+        &self,
+        mut format: &'a [u8],
+        utc: bool,
+    ) -> std::result::Result<Vec<u8>, &'a [u8]> {
         let Self {
             year: y,
             month: m,
@@ -165,9 +171,8 @@ impl Date {
                 out.push(byte);
                 continue;
             }
-            let (&first, tail) = format
-                .split_first()
-                .ok_or("invalid conversion specifier in date format")?;
+            let conversion = format;
+            let (&first, tail) = format.split_first().ok_or(conversion)?;
             let mut code = first;
             format = tail;
             if matches!(code, b'E' | b'O') {
@@ -176,11 +181,9 @@ impl Date {
                 } else {
                     b"deHImMSuUVwWy"
                 };
-                let (&next, tail) = format
-                    .split_first()
-                    .ok_or("invalid conversion specifier in date format")?;
+                let (&next, tail) = format.split_first().ok_or(conversion)?;
                 if !valid.contains(&next) {
-                    return Err("invalid conversion specifier in date format".into());
+                    return Err(conversion);
                 }
                 format = tail;
                 code = next;
@@ -224,7 +227,7 @@ impl Date {
                 b'Y' => y.to_string(),
                 b'z' => "+0000".into(),
                 b'Z' => if utc { "GMT" } else { "UTC" }.into(),
-                _ => return Err("invalid conversion specifier in date format".into()),
+                _ => return Err(conversion),
             };
             out.extend_from_slice(field.as_bytes());
         }
@@ -311,24 +314,58 @@ impl Lua {
         }
     }
 
-    fn time_from_table(&mut self, id: usize) -> Result<i64> {
-        let mut field = |key: &str, default: Option<i64>, delta: i64| -> Result<i64> {
-            let value = self.lookup(Value::Table(id), bytes(key))?;
-            if value == Value::Nil {
-                return default.ok_or_else(|| format!("field '{key}' missing in date table"));
-            }
-            let n = integer(&value).map_err(|_| format!("field '{key}' is not an integer"))?;
-            let bound = i32::try_from(n.saturating_sub(delta))
-                .map_err(|_| format!("field '{key}' is out-of-bound"))?;
-            Ok(i64::from(bound) + delta)
-        };
-        let year = field("year", None, 1900)?;
-        let month = field("month", None, 1)? - 1;
-        let day = field("day", None, 0)?;
-        let hour = field("hour", Some(12), 0)?;
-        let min = field("min", Some(0), 0)?;
-        let sec = field("sec", Some(0), 0)?;
-        let dst = self.lookup(Value::Table(id), bytes("isdst"))?;
+    #[cold]
+    fn calendar_failure(&mut self, _args: Values, message: String) -> Result<Values> {
+        #[cfg(all(feature = "c-host", target_os = "linux"))]
+        if self.peer.is_some() {
+            return self.host_located_error(_args, message.into_bytes());
+        }
+        Err(self.caller_location(message))
+    }
+
+    fn calendar_field(&mut self, id: usize, name: &str) -> Result<Value> {
+        let key = bytes(name);
+        #[cfg(all(feature = "c-host", target_os = "linux"))]
+        self.host_error_part(&key, || vec![Value::Table(id)])?;
+        self.lookup(Value::Table(id), key)
+    }
+
+    fn time_from_table(&mut self, id: usize) -> Result<Values> {
+        // os.time truncates its stack to the table before the first
+        // lookup. Field errors retain the fetched value, even nil.
+        let mut parts = [0; 6];
+        for (slot, (key, default, delta)) in parts.iter_mut().zip([
+            ("year", None, 1900),
+            ("month", None, 1),
+            ("day", None, 0),
+            ("hour", Some(12), 0),
+            ("min", Some(0), 0),
+            ("sec", Some(0), 0),
+        ]) {
+            let value = self.calendar_field(id, key)?;
+            let reason = if value == Value::Nil {
+                if let Some(default) = default {
+                    *slot = default;
+                    continue;
+                }
+                "missing in date table"
+            } else if let Ok(n) = integer(&value) {
+                if i32::try_from(n.saturating_sub(delta)).is_ok() {
+                    *slot = n;
+                    continue;
+                }
+                "is out-of-bound"
+            } else {
+                "is not an integer"
+            };
+            return self.calendar_failure(
+                vec![Value::Table(id), value],
+                format!("field '{key}' {reason}"),
+            );
+        }
+        let [year, month, day, hour, min, sec] = parts;
+        let month = month - 1;
+        let dst = self.calendar_field(id, "isdst")?;
         let year = year + month.div_euclid(12);
         let days = january(year)
             + month_lengths(year)[..month.rem_euclid(12) as usize]
@@ -337,14 +374,32 @@ impl Lua {
             + day
             - 1;
         let time = days * DAY + (hour - i64::from(super::truth(&dst))) * 3600 + min * 60 + sec;
-        Date::from_time(time)?.write_table(self, id)?;
+        let Ok(date) = Date::from_time(time) else {
+            return self.calendar_failure(vec![Value::Table(id)], RANGE.into());
+        };
+        date.write_table(self, id)?;
         if time == -1 {
-            return Err(RANGE.into());
+            return self.calendar_failure(vec![Value::Table(id)], RANGE.into());
         }
-        Ok(time)
+        Ok(vec![Value::Int(time)])
     }
 
-    pub(super) fn os_library(&mut self, name: &str, args: &[Value]) -> Result<Values> {
+    #[cold]
+    fn invalid_date_format(&mut self, _args: Values, detail: Vec<u8>) -> Result<Values> {
+        let (body, _loaded) = self.argument_parts("os.date", 1, &detail);
+        #[cfg(all(feature = "c-host", target_os = "linux"))]
+        if self.peer.is_some() {
+            let mut slots = _args;
+            slots.push(self.host_buffer_marker()?);
+            let description = Value::bytes(detail);
+            self.host_error_part(&description, || slots.clone())?;
+            slots.push(description);
+            return self.host_argument_frame(slots, None, body, _loaded);
+        }
+        Err(self.caller_location(self.debug_state.argument_text(body)))
+    }
+
+    pub(super) fn os_library(&mut self, name: &str, mut args: Values) -> Result<Values> {
         let start = self.clock_origin.ok_or("time library disabled")?;
         let value = match name {
             "os.clock" => Value::Float(start.elapsed().as_secs_f64()),
@@ -352,7 +407,10 @@ impl Lua {
                 let status = match args.first() {
                     None | Some(Value::Nil | Value::Bool(true)) => 0,
                     Some(Value::Bool(false)) => 1,
-                    Some(code) => integer(code)?,
+                    Some(code) => match integer(code) {
+                        Ok(status) => status,
+                        Err(reason) => return self.base_integer_error(name, args, 1, &reason),
+                    },
                 };
                 // A new shutdown starts without an error object. If a
                 // closer fails, outer frames inherit its pending value.
@@ -363,28 +421,45 @@ impl Lua {
                 });
                 return Err("guest requested exit".into());
             }
-            "os.time" => match at(args, 0) {
+            "os.time" => match at(&args, 0) {
                 Value::Nil => Value::Int(now()?),
-                Value::Table(id) => Value::Int(self.time_from_table(id)?),
-                _ => return Err("table expected".into()),
+                Value::Table(id) => return self.time_from_table(id),
+                _ => return self.base_argument(name, args, 1, Some("table")),
             },
             "os.difftime" => {
-                let end = integer(&at(args, 0))?;
-                let begin = integer(&at(args, 1))?;
+                let end = match integer(&at(&args, 0)) {
+                    Ok(value) => value,
+                    Err(reason) => return self.base_integer_error(name, args, 1, &reason),
+                };
+                let begin = match integer(&at(&args, 1)) {
+                    Ok(value) => value,
+                    Err(reason) => return self.base_integer_error(name, args, 2, &reason),
+                };
                 Value::Float((i128::from(end) - i128::from(begin)) as f64)
             }
             "os.date" => {
-                let fmt = match at(args, 0) {
-                    Value::Nil => b"%c".to_vec(),
-                    Value::Bytes(s) => std::rc::Rc::unwrap_or_clone(s),
-                    n @ (Value::Int(_) | Value::Float(_)) => render(&n),
-                    _ => return Err("date format must be a string".into()),
+                // A numeric format is replaced on the stack before the
+                // timestamp is checked. A numeric time keeps its type.
+                if self.argument_string(&mut args, 0)?.is_none()
+                    && !matches!(args.first(), None | Some(Value::Nil))
+                {
+                    return self.base_argument(name, args, 1, Some("string"));
+                }
+                let timestamp = match args.get(1) {
+                    None | Some(Value::Nil) => now()?,
+                    Some(t) => match integer(t) {
+                        Ok(value) => value,
+                        Err(reason) => return self.base_integer_error(name, args, 2, &reason),
+                    },
                 };
-                let timestamp = match at(args, 1) {
-                    Value::Nil => now()?,
-                    t => integer(&t)?,
+                let fmt = match args.first() {
+                    Some(Value::Bytes(s)) => s.as_slice(),
+                    _ => b"%c",
                 };
-                let date = Date::from_time(timestamp)?;
+                let Ok(date) = Date::from_time(timestamp) else {
+                    let reason = "date result cannot be represented in this installation";
+                    return self.calendar_failure(args, reason.into());
+                };
                 let utc = fmt.starts_with(b"!");
                 let format = &fmt[usize::from(utc)..];
                 // Lua compares the table selector as a C string. Ordinary
@@ -399,26 +474,48 @@ impl Lua {
                     date.write_table(self, id)?;
                     Value::Table(id)
                 } else {
-                    Value::bytes(date.format(format, utc)?)
+                    let text = match date.format(format, utc) {
+                        Ok(bytes) => Value::bytes(bytes),
+                        Err(conversion) => {
+                            let detail = [
+                                b"invalid conversion specifier '%".as_slice(),
+                                option_name(conversion),
+                                b"'",
+                            ]
+                            .concat();
+                            return self.invalid_date_format(args, detail);
+                        }
+                    };
+                    #[cfg(all(feature = "c-host", target_os = "linux"))]
+                    self.host_fixed_buffer(&text, &args)?;
+                    text
                 }
             }
             "os.setlocale" => {
-                match args.get(1) {
-                    None | Some(Value::Nil) => (),
-                    Some(Value::Bytes(cat))
-                        if matches!(
-                            option_name(cat),
-                            b"all" | b"collate" | b"ctype" | b"monetary" | b"numeric" | b"time"
-                        ) => {}
-                    _ => return Err("invalid locale category".into()),
-                }
-                match args.first() {
-                    None | Some(Value::Nil) => bytes("C"),
-                    Some(Value::Bytes(s)) if matches!(option_name(s), b"C" | b"POSIX" | b"") => {
-                        bytes("C")
+                for index in 0..2 {
+                    if self.argument_string(&mut args, index)?.is_none()
+                        && !matches!(args.get(index), None | Some(Value::Nil))
+                    {
+                        return self.base_argument(name, args, index + 1, Some("string"));
                     }
-                    Some(Value::Bytes(_) | Value::Int(_) | Value::Float(_)) => Value::Nil,
-                    _ => return Err("locale must be a string".into()),
+                }
+                if let Some(Value::Bytes(cat)) = args.get(1)
+                    && !matches!(
+                        option_name(cat),
+                        b"all" | b"collate" | b"ctype" | b"monetary" | b"numeric" | b"time"
+                    )
+                {
+                    return self.invalid_option(name, args, 2);
+                }
+                if let Some(Value::Bytes(s)) = args.first()
+                    && !matches!(option_name(s), b"C" | b"POSIX" | b"")
+                {
+                    Value::Nil
+                } else {
+                    let locale = bytes("C");
+                    #[cfg(all(feature = "c-host", target_os = "linux"))]
+                    self.host_error_part(&locale, || args)?;
+                    locale
                 }
             }
             _ => return Err("unsupported os function".into()),

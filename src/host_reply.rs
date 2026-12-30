@@ -83,4 +83,6 @@ pub(crate) enum Reply {
     BeginResult = 219,
     #[cfg(target_os = "linux")]
     ResetStack = 220,
+    #[cfg(target_os = "linux")]
+    ScratchResult = 221,
 }

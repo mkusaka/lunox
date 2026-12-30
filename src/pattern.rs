@@ -137,9 +137,6 @@ impl Matcher<'_> {
         'scan: loop {
             self.spend(1)?;
             let Some(&b) = p.get(i) else {
-                if captures.iter().any(|c| matches!(c, Capture::Open(_))) {
-                    return Err("unfinished capture".into());
-                }
                 return Ok(Some(Hit {
                     start,
                     end: at,
@@ -316,10 +313,6 @@ impl Hit {
             .ok_or_else(|| format!("invalid capture index %{index}"))
     }
 
-    fn results(&self, s: &[u8], find: bool) -> Result<Vec<Value>> {
-        self.results_with_prefix(s, find, &mut Vec::new(), false)
-    }
-
     fn results_with_prefix(
         &self,
         s: &[u8],
@@ -453,11 +446,21 @@ pub(crate) fn gmatch(
     start: usize,
     work: usize,
 ) -> impl Fn(&[Value]) -> Result<Vec<Value>> {
+    let next = gmatch_with_prefix(source, pattern, start, work);
+    move |_| next(&mut Vec::new())
+}
+
+pub(crate) fn gmatch_with_prefix(
+    source: impl AsRef<Vec<u8>>,
+    pattern: impl AsRef<Vec<u8>>,
+    start: usize,
+    work: usize,
+) -> impl Fn(&mut Vec<Value>) -> Result<Vec<Value>> {
     use std::cell::Cell;
 
     let cursor = Cell::new(Some(start));
     let last_end = Cell::new(None);
-    move |_: &[Value]| {
+    move |prefix: &mut Vec<Value>| {
         let source = source.as_ref();
         let pattern = pattern.as_ref();
         let Some(from) = cursor.get() else {
@@ -474,10 +477,11 @@ pub(crate) fn gmatch(
             if let Some(hit) = matcher.attempt(pos)?
                 && last_end.get() != Some(hit.end)
             {
-                let values = hit.results(source, false)?;
+                // gmatch commits the cursor before pushing captures.
+                // Retrying after an unfinished capture must make progress.
                 cursor.set(Some(hit.end));
                 last_end.set(Some(hit.end));
-                return Ok(values);
+                return hit.results_with_prefix(source, false, prefix, false);
             }
         }
         cursor.set(None);
@@ -498,6 +502,7 @@ pub(crate) fn gsub_shared(
     work: usize,
 ) -> Result<Vec<Value>> {
     gsub_template(s, p, replacement, limit, work, || Ok(()), |_, _, _| Ok(()))
+        .map(|(values, _)| values)
 }
 
 // A numeric template becomes a Lua string only at the first match.
@@ -510,7 +515,7 @@ pub(crate) fn gsub_template(
     work: usize,
     on_first: impl FnOnce() -> Result<()>,
     mut position: impl FnMut(usize, usize, &[u8]) -> Result<()>,
-) -> Result<Vec<Value>> {
+) -> Result<(Vec<Value>, usize)> {
     let mut first = Some(on_first);
     substitute(&s, p, limit, replacement.len(), work, |hit, output| {
         if let Some(publish) = first.take() {
@@ -530,14 +535,14 @@ pub(crate) fn gsub_shared_with(
     work: usize,
     first_only: bool,
     failed: &mut Option<Vec<Value>>,
-    mut replace: impl FnMut(Vec<Value>) -> Result<Value>,
-) -> Result<Vec<Value>> {
+    mut replace: impl FnMut(Vec<Value>, usize) -> Result<Value>,
+) -> Result<(Vec<Value>, usize)> {
     substitute(&s, p, limit, 0, work, |hit, output| {
         let mut prefix = Vec::new();
         let captures = hit
             .results_with_prefix(&s, false, &mut prefix, first_only)
             .inspect_err(|_| *failed = Some(prefix))?;
-        let result = replace(captures)?;
+        let result = replace(captures, output.len())?;
         match result {
             Nil | Value::Bool(false) => {
                 extend(output, &s[hit.start..hit.end])?;
@@ -561,7 +566,7 @@ fn substitute(
     template_cost: usize,
     work: usize,
     mut write_match: impl FnMut(&Hit, &mut Vec<u8>) -> Result<bool>,
-) -> Result<Vec<Value>> {
+) -> Result<(Vec<Value>, usize)> {
     let anchored = p.starts_with(b"^");
     let mut matcher = Matcher {
         source: s,
@@ -593,13 +598,15 @@ fn substitute(
             break;
         }
     }
-    let value = if changed {
+    // An unchanged subject returns by identity. Only bytes scanned
+    // before the limit or anchor stopped us occupied the scratch buffer.
+    let (value, discarded) = if changed {
         extend(&mut output, &s[pos..])?;
-        Value::bytes(output)
+        (Value::bytes(output), 0)
     } else {
-        Bytes(s.clone())
+        (Bytes(s.clone()), output.len())
     };
-    Ok(vec![value, Int(count as i64)])
+    Ok((vec![value, Int(count as i64)], discarded))
 }
 
 #[cfg(test)]

@@ -31,28 +31,11 @@ impl Lua {
             let mut prefix = Vec::new();
             let result =
                 crate::stdlib::string_with_prefix(name, &args, self.pattern_work, &mut prefix);
-            // Both a complete match and an unfinished capture publish
-            // all preceding captures in order. A denied string interrupts
-            // that sequence before any later capture can raise.
-            #[cfg(all(feature = "c-host", target_os = "linux"))]
-            if self.peer.as_ref().is_some_and(|p| p.custom_allocator) {
-                let pushed = result.as_ref().unwrap_or(&prefix);
-                for (i, capture) in pushed.iter().enumerate() {
-                    self.host_error_part(capture, || {
-                        args.iter().chain(&pushed[..i]).cloned().collect()
-                    })?;
-                }
-            }
-            return match result {
-                Ok(values) => Ok(values),
-                Err(message) => {
-                    args.extend(prefix);
-                    self.pattern_error(&args, false, None, message)
-                }
-            };
+            return self.capture_result(&args, result, prefix);
         }
         // Validate the replacement after the count. Keep a numeric
         // replacement unchanged until a match actually uses it.
+        let mut promoting = None;
         let results = match args.get(2) {
             Some(
                 Value::Table(_)
@@ -60,9 +43,9 @@ impl Lua {
                 | Value::Native(_)
                 | Value::Int(_)
                 | Value::Float(_),
-            ) => self.gsub(&mut args)?,
+            ) => self.gsub(&mut args, &mut promoting)?,
             #[cfg(all(feature = "c-host", target_os = "linux"))]
-            Some(Value::Bytes(_)) if self.peer.is_some() => self.gsub(&mut args)?,
+            Some(Value::Bytes(_)) if self.peer.is_some() => self.gsub(&mut args, &mut promoting)?,
             Some(Value::Bytes(_)) => match crate::stdlib::string(name, &args, self.pattern_work) {
                 Ok(values) => values,
                 Err(message) => return self.pattern_error(&args, true, None, message),
@@ -73,9 +56,33 @@ impl Lua {
         if let Some(value @ Value::Bytes(text)) = results.first()
             && !matches!(&args[0],Value::Bytes(original) if std::rc::Rc::ptr_eq(original,text))
         {
-            self.host_buffer_string(value, &args, None)?;
+            self.host_result_buffer(value, &args, promoting)?;
         }
         Ok(results)
+    }
+
+    pub(super) fn capture_result(
+        &mut self,
+        args: &[Value],
+        result: Result<Values>,
+        prefix: Values,
+    ) -> Result<Values> {
+        // Both a complete match and an unfinished capture publish
+        // all preceding captures in order. A denied string interrupts
+        // that sequence before any later capture can raise.
+        #[cfg(all(feature = "c-host", target_os = "linux"))]
+        if self.peer.as_ref().is_some_and(|p| p.custom_allocator) {
+            let pushed = result.as_ref().unwrap_or(&prefix);
+            for (i, capture) in pushed.iter().enumerate() {
+                self.host_error_part(capture, || {
+                    args.iter().chain(&pushed[..i]).cloned().collect()
+                })?;
+            }
+        }
+        match result {
+            Ok(values) => Ok(values),
+            Err(message) => self.pattern_error(args, false, prefix, message),
+        }
     }
 
     // Pattern errors come from luaL_error. A replacement callback
@@ -147,7 +154,20 @@ impl Lua {
         Ok(())
     }
 
-    fn gsub(&mut self, slots: &mut [Value]) -> Result<Values> {
+    fn gsub_result(
+        &mut self,
+        outcome: Result<(Values, usize)>,
+        _slots: &[Value],
+    ) -> Result<Values> {
+        let (values, _discarded) = outcome?;
+        #[cfg(all(feature = "c-host", target_os = "linux"))]
+        if _discarded != 0 {
+            self.host_scratch_buffer(_discarded, _slots)?;
+        }
+        Ok(values)
+    }
+
+    fn gsub(&mut self, slots: &mut [Value], _promoting: &mut Option<Value>) -> Result<Values> {
         let mut args = slots.iter().cloned();
         let source = shared_arg(args.next())?;
         let pattern = shared_arg(args.next())?;
@@ -168,21 +188,26 @@ impl Lua {
                 limit,
                 self.pattern_work,
                 || Ok(()),
-                |_, position, bytes| {
+                |offset, position, bytes| {
                     // A position capture is pushed as an integer, then
                     // converted in place by luaL_addvalue. A refusal
                     // precedes any later malformed template directive.
-                    if self.peer.as_ref().is_some_and(|p| p.custom_allocator) {
+                    let crosses = offset <= 1024 && offset + bytes.len() > 1024;
+                    if crosses || self.peer.as_ref().is_some_and(|p| p.custom_allocator) {
                         let text = Value::bytes(bytes.to_vec());
                         self.host_buffer_string(&text, slots, Some(Value::Int(position as i64)))
                             .inspect_err(|_| refused = true)?;
+                        if crosses {
+                            self.roots.value(&text);
+                            *_promoting = Some(text);
+                        }
                     }
                     Ok(())
                 },
             );
             return match outcome {
                 Err(message) if !refused => self.pattern_error(slots, true, None, message),
-                other => other,
+                other => self.gsub_result(other, slots),
             };
         }
         if matches!(replacement, Value::Int(_) | Value::Float(_)) {
@@ -210,7 +235,7 @@ impl Lua {
                 Err(message) if !matched || matches!(slots[2], Value::Bytes(_)) => {
                     self.pattern_error(slots, true, None, message)
                 }
-                other => other,
+                other => self.gsub_result(other, slots),
             };
         }
         let mut in_callback = false;
@@ -224,7 +249,7 @@ impl Lua {
             self.pattern_work,
             table,
             &mut failed,
-            |captures| {
+            |captures, _offset| {
                 in_callback = true;
                 self.tick()?;
                 let result = if table {
@@ -239,13 +264,22 @@ impl Lua {
                     values.into_iter().next().unwrap_or(Value::Nil)
                 };
                 #[cfg(all(feature = "c-host", target_os = "linux"))]
-                if matches!(result, Value::Int(_) | Value::Float(_))
-                    && self.peer.as_ref().is_some_and(|p| p.custom_allocator)
+                let result =
+                    if matches!(result, Value::Int(_) | Value::Float(_)) && self.peer.is_some() {
+                        let text = Value::bytes(crate::ops::render(&result));
+                        self.host_buffer_string(&text, slots, Some(result))?;
+                        text
+                    } else {
+                        result
+                    };
+                #[cfg(all(feature = "c-host", target_os = "linux"))]
+                if self.peer.is_some()
+                    && let Value::Bytes(text) = &result
+                    && _offset <= 1024
+                    && _offset + text.len() > 1024
                 {
-                    let text = Value::bytes(crate::ops::render(&result));
-                    self.host_buffer_string(&text, slots, Some(result))?;
-                    in_callback = false;
-                    return Ok(text);
+                    self.roots.value(&result);
+                    *_promoting = Some(result.clone());
                 }
                 in_callback = false;
                 if !matches!(
@@ -273,7 +307,7 @@ impl Lua {
                 }
                 self.pattern_error(slots, true, rejected, message)
             }
-            other => other,
+            other => self.gsub_result(other, slots),
         }
     }
 
@@ -402,6 +436,9 @@ mod tests {
             assert(string.gmatch("a^b", "^.")() == "^b")
             assert(string.gmatch("1234", ".", -2)() == "3")
             assert(string.gmatch("a", ".", 3)() == nil)
+            local broken=string.gmatch("abcd","(ab)(")
+            assert(not pcall(broken))
+            assert(broken()==nil)
             local malformed = string.gmatch("abc", "[")
             assert(not pcall(malformed))
             assert(string.gmatch(123, "%d+")() == "123")

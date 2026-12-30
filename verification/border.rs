@@ -42,4 +42,88 @@ verus! {
         }
         lo
     }
+
+    // Count only positive integer keys in the potential search range.
+    // Non-integer keys can increase live but cannot increase this count.
+    spec fn occupied(keys: Seq<bool>, end: int) -> nat
+        decreases end,
+    {
+        if end <= 0 { 0 } else {
+            occupied(keys, end - 1) + if keys[end] { 1nat } else { 0nat }
+        }
+    }
+
+    #[derive(Clone, Copy)]
+    enum Key { Int(i64) }
+    struct Table { live: usize, keys: Vec<bool> }
+
+    impl Table {
+        fn len(&self) -> (n: usize)
+            ensures n == self.live,
+        {
+            self.live
+        }
+
+        fn contains_key(&self, key: &Key) -> (hit: bool)
+            requires match *key { Key::Int(i) => 0 < i < self.keys.len() },
+            ensures match *key { Key::Int(i) => hit == self.keys@[i as int] },
+        {
+            match key {
+                Key::Int(i) => self.keys[*i as usize],
+            }
+        }
+    }
+
+    // The search derives its own missing index. At each successful
+    // downward probe, removing the last key preserves the strict deficit.
+    fn sparse_border(table: &Table) -> (n: i64)
+        requires
+            table.live < i64::MAX,
+            table.live + 1 < table.keys.len(),
+            occupied(table.keys@, table.live + 1) <= table.live,
+        ensures
+            0 <= n <= table.live,
+            n == 0 || table.keys@[n as int],
+            !table.keys@[n + 1],
+    {
+        // START RUST
+        let mut lo = 0;
+        let mut hi = table.len() as i64 + 1;
+        // A sparse table can have a value at live_count + 1. Walk down
+        // to a guaranteed hole before searching for a border.
+        while table.contains_key(&Key::Int(hi))
+            invariant
+                1 <= hi <= table.live + 1,
+                table.live < i64::MAX,
+                table.live + 1 < table.keys.len(),
+                occupied(table.keys@, hi as int) < hi,
+                lo == 0,
+            decreases hi,
+        {
+            proof {
+                assert(occupied(table.keys@, hi as int)
+                    == occupied(table.keys@, hi - 1) + 1);
+                assert(hi > 1);
+            }
+            hi -= 1;
+        }
+        while hi - lo > 1
+            invariant
+                0 <= lo < hi <= table.live + 1,
+                table.live < i64::MAX,
+                table.live + 1 < table.keys.len(),
+                lo == 0 || table.keys@[lo as int],
+                !table.keys@[hi as int],
+            decreases hi - lo,
+        {
+            let mid = lo + (hi - lo) / 2;
+            if table.contains_key(&Key::Int(mid)) {
+                lo = mid;
+            } else {
+                hi = mid;
+            }
+        }
+        lo
+        // END RUST
+    }
 }

@@ -224,7 +224,7 @@ pub(super) struct Frame {
     pub(super) exposed_error: Option<std::cell::Cell<usize>>,
     varargs: Option<super::locals::Extra>,
     suspension: Suspension,
-    concat: Option<(usize, usize)>,
+    concat: Option<(u16, u16)>,
     closers: CloseStack,
     // A yielding __close may suspend either CLOSE or RETURN. The latter
     // keeps the original result count across all handler calls. The
@@ -252,6 +252,9 @@ struct Spill {
     // A borrowed vararg list or a caller's temporary snapshot may have
     // a long run of nil slots before its first actual value.
     holes: usize,
+    // Unlike holes, these nils are physically present in an adopted
+    // tail. Truncation can shorten the known run. Any overwrite drops it.
+    known_nils: usize,
 }
 
 fn split_holes(len: usize, holes: usize) -> (usize, usize) {
@@ -267,6 +270,21 @@ fn hole_prefix(tail: &[Value]) -> usize {
         n += 1;
     }
     n
+}
+
+fn snapshot_holes(tail: &[Value], known: usize) -> usize {
+    if known == 0 {
+        hole_prefix(tail)
+    } else if tail.len() < 256 {
+        0
+    } else {
+        known.min(tail.len())
+    }
+}
+
+fn scalar_prefix(tail: &[Value]) -> Option<usize> {
+    let holes = hole_prefix(tail);
+    tail[holes..].iter().all(scalar).then_some(holes)
 }
 
 // Both lengths partition one existing argument slice.
@@ -333,6 +351,7 @@ impl Spill {
     }
 
     fn overwrite(&mut self, tail: &[Value], holes: usize) {
+        self.known_nils = 0;
         if self.len() > tail.len() {
             self.expand();
             self.buffer[self.prefix..][..tail.len()].clone_from_slice(tail);
@@ -886,7 +905,7 @@ impl Frame {
                 Spill::default()
             } else {
                 let tail = &self.spill.tail()[..end - self.regs.len()];
-                let holes = hole_prefix(tail);
+                let holes = snapshot_holes(tail, self.spill.known_nils);
                 if holes <= tail.len() / 2 {
                     return self.range(begin, end);
                 }
@@ -894,6 +913,7 @@ impl Frame {
                     buffer: tail[holes..].to_vec(),
                     prefix: 0,
                     holes,
+                    known_nils: 0,
                 }
             };
             let mut values = std::mem::replace(&mut self.spill, saved).buffer;
@@ -920,6 +940,11 @@ impl Frame {
         }
     }
 
+    fn save_concat(&mut self, start: usize, end: usize) -> Result<()> {
+        self.concat = Some(concat_window(start, end).ok_or("invalid concat window")?);
+        Ok(())
+    }
+
     fn end(&mut self, start: usize, count: usize) -> Result<usize> {
         result_end(&mut self.top, start, count).ok_or_else(|| "missing open result list".into())
     }
@@ -928,7 +953,7 @@ impl Frame {
         let old = self.spill.len();
         if count == 0
             && let Some(fixed) = adopt_prefix(start, vals.len(), self.regs.len(), old)
-            && vals[fixed..].iter().all(scalar)
+            && let Some(known_nils) = scalar_prefix(&vals[fixed..])
         {
             let end = open_top(start, vals.len()).ok_or("open result overflow")?;
             for (cell, value) in self.regs[start..].iter().zip(&mut vals) {
@@ -940,6 +965,7 @@ impl Frame {
                 buffer: vals,
                 prefix: fixed,
                 holes: 0,
+                known_nils,
             };
             return Ok(());
         }
@@ -981,6 +1007,16 @@ impl Frame {
             self.write(start + i, at(vals, i))?;
         }
         Ok(())
+    }
+}
+
+// Both operands are byte-sized. Even before checking maxstacksize
+// the initial end is at most 510. Every continuation shrinks the window.
+fn concat_window(start: usize, end: usize) -> Option<(u16, u16)> {
+    if start < end && end - start >= 2 && end <= u16::MAX as usize {
+        Some((start as u16, end as u16))
+    } else {
+        None
     }
 }
 
@@ -1291,6 +1327,7 @@ impl Lua {
                 CloseAction::Continue => {}
             }
             if let Some((start, end)) = r.concat.take() {
+                let (start, end) = (usize::from(start), usize::from(end));
                 if end - start > 2
                     && let Some((first, value)) = self.concat_run(start, end, |i| r.read(i))?
                 {
@@ -1299,13 +1336,13 @@ impl Lua {
                     }
                     r.write(first, value)?;
                     if first > start {
-                        r.concat = Some((start, first + 1));
+                        r.save_concat(start, first + 1)?;
                     }
                     continue;
                 }
                 let (left, right, more) = concat_pair(start, end);
                 if more {
-                    r.concat = Some((start, right));
+                    r.save_concat(start, right)?;
                 }
                 let lhs = r.read(left)?;
                 let bad = match lhs {
@@ -1499,7 +1536,7 @@ impl Lua {
                     if b < 2 {
                         return Err("missing concat operands".into());
                     }
-                    r.concat = Some((a, a + b));
+                    r.save_concat(a, a + b)?;
                 }
                 Opcode::Jmp => r.jump(ins.sj())?,
                 Opcode::Test | Opcode::Testset => {
@@ -1991,6 +2028,60 @@ mod tests {
         frame.store_owned(10, 0, vec![Value::Nil, Value::Table(9)])?;
         assert!(frame.spill.tail().is_empty());
         assert_eq!(frame.read(11)?, Value::Table(9));
+        Ok(())
+    }
+
+    #[test]
+    fn pending_concat_fits_every_instruction_and_its_reductions() {
+        const {
+            // The pending range and the sparse nil hint together take no
+            // more frame space than the former full-width range alone.
+            assert!(
+                size_of::<Option<(u16, u16)>>() + size_of::<usize>()
+                    <= size_of::<Option<(usize, usize)>>()
+            );
+        }
+        for a in 0..=u8::MAX {
+            for b in 2..=u8::MAX {
+                let start = usize::from(a);
+                let end = start + usize::from(b);
+                let (lo, hi) = concat_window(start, end).unwrap();
+                assert_eq!((usize::from(lo), usize::from(hi)), (start, end));
+                let (_, right, more) = concat_pair(start, end);
+                assert_eq!(concat_window(start, right).is_some(), more);
+            }
+        }
+        assert_eq!(concat_window(4, 3), None);
+        assert_eq!(concat_window(0, usize::MAX), None);
+    }
+
+    #[test]
+    fn adopted_nil_runs_survive_clipping_but_not_overwrites() -> Result<()> {
+        let proto = Proto {
+            max_stack: 3,
+            ..Proto::default()
+        };
+        let mut frame = Frame::new(Rc::new(ByteFn::loaded(proto, Value::Nil)), vec![])?;
+        let mut values = vec![Value::Nil; 1024];
+        values[1023] = Value::Int(90);
+        frame.store_owned(1, 0, values.clone())?;
+        assert_eq!(frame.spill.known_nils, 1021);
+        frame.spill.truncate(300);
+        let clipped = frame.transfer_range(1, 303, false)?;
+        assert_eq!(clipped, values[..302]);
+        assert_eq!(frame.spill.holes, 300);
+
+        frame.store_owned(1, 0, values)?;
+        frame.store_results(1, 0, &[Value::Nil, Value::Nil, Value::Bool(false)])?;
+        assert_eq!(frame.spill.known_nils, 0);
+        let expected = frame.range(1, 1025)?;
+        assert_eq!(expected[2], Value::Bool(false));
+        assert_eq!(frame.transfer_range(1, 1025, false)?, expected);
+        assert_eq!(frame.range(1, 1025)?, expected);
+
+        let mut rooted = vec![Value::Nil; 1024];
+        rooted[1023] = Value::Table(8);
+        assert_eq!(scalar_prefix(&rooted), None);
         Ok(())
     }
 

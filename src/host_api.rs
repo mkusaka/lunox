@@ -59,7 +59,7 @@ pub(super) struct Peer {
     pub(super) custom_allocator: bool,
     pub(super) extra_string_kib: u32,
     streams: std::collections::HashMap<i64, host_random::Stream>,
-    patterns: std::collections::HashMap<i64, super::ScalarCallback>,
+    patterns: std::collections::HashMap<i64, host_gmatch::IteratorFn>,
     thread_handles: std::collections::HashSet<usize>,
     gc_top: Option<usize>,
     stack_bytes: std::collections::HashMap<usize, (usize, usize)>,
@@ -673,7 +673,7 @@ impl Lua {
             }
             let state = state.borrow().clone();
             if pattern {
-                return self.call_gmatch(state);
+                return self.call_gmatch(state, &args);
             }
             // Captured random closures run here without a host_finish
             // round trip. Both append results above all input arguments.
@@ -1031,9 +1031,7 @@ impl Lua {
                     | "math.type"
                     | "io.type"
                     | "coroutine.status"
-                    | "os.setlocale"
                     | "debug.traceback"
-                    | "os.date"
                     | "reader.getenv"
                     | "reader.tmpname"
                     | "package.loadlib"
@@ -2100,7 +2098,7 @@ impl Lua {
                     } else {
                         let state = s.upvalues.get(2).ok_or("missing pattern state")?;
                         let state = state.borrow().clone();
-                        self.call_gmatch(state)?
+                        self.call_gmatch(state, &s.values)?
                     };
                     // Zero already requests ordinary builtin dispatch.
                     n = if results.is_empty() {

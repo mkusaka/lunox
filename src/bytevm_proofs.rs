@@ -4,6 +4,19 @@ use super::{Instruction, Opcode, primitive_integer, result_end, split_range};
 use crate::validate::branch_target;
 
 #[kani::proof]
+fn pending_concat_round_trips_exactly() {
+    let start = kani::any::<usize>();
+    let end = kani::any::<usize>();
+    let saved = super::concat_window(start, end);
+    let valid = start as u128 + 2 <= end as u128 && end <= u16::MAX as usize;
+    assert_eq!(saved.is_some(), valid);
+    if let Some((a, b)) = saved {
+        assert_eq!(usize::from(a), start);
+        assert_eq!(usize::from(b), end);
+    }
+}
+
+#[kani::proof]
 fn open_result_top_is_consumed_only_once() {
     let saved = kani::any::<bool>().then_some(kani::any::<usize>());
     let mut top = saved;

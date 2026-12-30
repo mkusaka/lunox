@@ -11,6 +11,7 @@ from textwrap import dedent, indent
 
 ROOT = Path(__file__).resolve().parents[1]
 KERNELS = [
+    ("vm", "border", "sparse_border"),
     ("debug", "debug_indices", "debug_integer"),
     ("debug", "info_options", "info_extent"),
     ("debug", "frame_lookup", "frame_index"),
@@ -84,6 +85,7 @@ KERNELS = [
     ("codegen", "fragments/sequence", "specialize_return"),
     ("opcode", "fragments/abc", "abc_bits"),
     ("bytevm", "fragments/arguments", "hole_prefix"),
+    ("bytevm", "fragments/arguments", "snapshot_holes"),
     ("bytevm", "fragments/arguments", "argument_gap"),
     ("vm", "fragments/continuation", "at"),
     ("bytevm", "fragments/continuation", "pause_hook"),
@@ -157,6 +159,7 @@ KERNELS = [
     ("chunk", "varint", "extend_group"),
     ("chunk", "varint", "read_groups"),
     ("io", "varint", "decimal_step"),
+    ("integer_body", "host_resume", "batch_products"),
     ("integer_body", "host_resume", "resume_index"),
     ("lowering", "fragments/lowering", "ending_binding"),
     ("lowering", "fragments/lowering", "local_slot"),
@@ -171,6 +174,7 @@ KERNELS = [
     ("host_copies", "copies", "owner_alive"),
     ("host_copies", "copies", "retain_copy"),
     ("bytevm", "fragments/constructor", "list_key"),
+    ("bytevm", "concat", "concat_window"),
     ("bytevm", "concat", "concat_pair"),
     ("bytevm", "concat", "fetch_word"),
     ("gc", "concat", "charge"),
@@ -291,6 +295,15 @@ KERNELS = [
 def check(module, model, name):
     rust = (ROOT / "src" / f"{module}.rs").read_text(encoding="utf8")
     verus = (ROOT / "verification" / f"{model}.rs").read_text(encoding="utf8")
+    if name == "batch_products":
+        branch = """    if matches!(op, Op::Mul) {
+        assert!(op.commutative());
+        assert!(batch_products(acc, operand, value, op.eval(operand, acc)));
+    } else if op.commutative() {
+        assert_eq!(value, op.eval(operand, acc));
+    }"""
+        if rust.count(branch) != 1:
+            raise ValueError("review both multiplication orders in the one-step Kani proof")
     if name in ("identifier_len", "literal_run"):
         # Strip only the exact loop annotations. All executed bytes, including
         # both early returns, must still match the implementation.
@@ -775,6 +788,7 @@ def check(module, model, name):
         }
     }"""
         overwrite = """    fn overwrite(&mut self, tail: &[Value], holes: usize) {
+        self.known_nils = 0;
         if self.len() > tail.len() {
             self.expand();
             self.buffer[self.prefix..][..tail.len()].clone_from_slice(tail);
@@ -813,6 +827,13 @@ def check(module, model, name):
         if (rust.count(tail) != 1 or
                 any(bytevm.count(s) != 1 for s in (view, expand, overwrite, spill, dispatch))):
             raise ValueError("review open select guards, projection and expanded retry")
+    if name == "concat_window":
+        save = """    fn save_concat(&mut self, start: usize, end: usize) -> Result<()> {
+        self.concat = Some(concat_window(start, end).ok_or("invalid concat window")?);
+        Ok(())
+    }"""
+        if rust.count(save) != 1 or rust.count("concat: Option<(u16, u16)>,") != 1:
+            raise ValueError("review pending concat bounds and storage")
     if name == "concat_pair":
         meta = (ROOT / "src/meta.rs").read_text(encoding="utf8")
         vm = (ROOT / "src/vm.rs").read_text(encoding="utf8")
@@ -876,6 +897,7 @@ def check(module, model, name):
         Ok(Some((start, value)))
     }"""
         registers = """            if let Some((start, end)) = r.concat.take() {
+                let (start, end) = (usize::from(start), usize::from(end));
                 if end - start > 2
                     && let Some((first, value)) = self.concat_run(start, end, |i| r.read(i))?
                 {
@@ -884,13 +906,13 @@ def check(module, model, name):
                     }
                     r.write(first, value)?;
                     if first > start {
-                        r.concat = Some((start, first + 1));
+                        r.save_concat(start, first + 1)?;
                     }
                     continue;
                 }
                 let (left, right, more) = concat_pair(start, end);
                 if more {
-                    r.concat = Some((start, right));
+                    r.save_concat(start, right)?;
                 }
                 let lhs = r.read(left)?;
                 let bad = match lhs {
@@ -939,7 +961,7 @@ def check(module, model, name):
                     if b < 2 {
                         return Err("missing concat operands".into());
                     }
-                    r.concat = Some((a, a + b));
+                    r.save_concat(a, a + b)?;
                 }"""
         read_write = """    fn reg(&self, n: usize) -> Result<&Slot> {
         self.regs.get(n).ok_or_else(|| "invalid register".into())
@@ -1188,6 +1210,41 @@ def check(module, model, name):
         ):
             if source.count(edge) != 1:
                 raise ValueError("review lexical and decoded prototype identities")
+    if name == "sparse_border":
+        # Remove exactly the two checked annotations, including the
+        # cardinality descent. Do not rewrite either membership query.
+        for annotation in ("""            invariant
+                1 <= hi <= table.live + 1,
+                table.live < i64::MAX,
+                table.live + 1 < table.keys.len(),
+                occupied(table.keys@, hi as int) < hi,
+                lo == 0,
+            decreases hi,
+        {
+            proof {
+                assert(occupied(table.keys@, hi as int)
+                    == occupied(table.keys@, hi - 1) + 1);
+                assert(hi > 1);
+            }""", """            invariant
+                0 <= lo < hi <= table.live + 1,
+                table.live < i64::MAX,
+                table.live + 1 < table.keys.len(),
+                lo == 0 || table.keys@[lo as int],
+                !table.keys@[hi as int],
+            decreases hi - lo,
+        {"""):
+            if verus.count(annotation) != 1:
+                raise ValueError("review sparse table invariants")
+            verus = verus.replace("\n" + annotation, " {")
+        dispatch = """    fn len(&self, id: usize) -> i64 {
+        let table: &Table = &self.tables[id];
+        if let Some(n) = table.contiguous_len() {
+            return n;
+        }
+        sparse_border(table)
+    }"""
+        if rust.count(dispatch) != 1:
+            raise ValueError("review table length fast path and border call")
     if name == "advance_work":
         vm = (ROOT / "src/vm.rs").read_text(encoding="utf8")
         recent = """    fn allocate_guest_slot(&mut self) -> Result<usize> {
@@ -3350,6 +3407,16 @@ impl HostStrings {
         codegen = (ROOT / "src/codegen.rs").read_text(encoding="utf8")
         if rust.count(call) != 1 or rust.count(typed) != 1 or codegen.count(emit) != 1:
             raise ValueError("ABC mnemonic lookup or encoder changed")
+    if name == "snapshot_holes":
+        scan = """fn scalar_prefix(tail: &[Value]) -> Option<usize> {
+    let holes = hole_prefix(tail);
+    tail[holes..].iter().all(scalar).then_some(holes)
+}"""
+        if (rust.count(scan) != 1
+                or rust.count("&& let Some(known_nils) = scalar_prefix(&vals[fixed..])") != 1
+                or rust.count("let holes = snapshot_holes(tail, self.spill.known_nils);") != 1
+                or rust.partition("mod tests {")[0].count("known_nils") != 6):
+            raise ValueError("review cached nil run adoption, clipping and invalidation")
     if name == "hole_prefix":
         clauses = """        while n < tail.len() && matches!(tail[n], Value::Nil)
             invariant n <= tail.len(),

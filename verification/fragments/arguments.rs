@@ -38,6 +38,71 @@ verus! {
         // END RUST
     }
 
+    // A zero hint requests a fresh scan. A retained hint can extend
+    // beyond the clipped range, but cannot hide its first non-nil value.
+    fn snapshot_holes(tail: &[Value], known: usize) -> (out: usize)
+        requires
+            forall |j:int| 0 <= j < known && j < tail.len() ==> #[trigger] tail@[j] == Value::Nil,
+            0 < known < tail.len() ==> tail@[known as int] != Value::Nil,
+        ensures
+            out <= tail.len(),
+            tail.len() < 256 ==> out == 0,
+            forall |j:int| 0 <= j < out ==> #[trigger] tail@[j] == Value::Nil,
+            tail.len() >= 256 && out < tail.len() ==> tail@[out as int] != Value::Nil,
+    {
+        // START RUST
+        if known == 0 {
+            hole_prefix(tail)
+        } else if tail.len() < 256 {
+            0
+        } else {
+            known.min(tail.len())
+        }
+        // END RUST
+    }
+
+    fn clipped_prefix(tail: &[Value], used: usize) -> (out: usize)
+        requires used <= tail.len(),
+        ensures
+            out <= used,
+            used < 256 ==> out == 0,
+            forall |j:int| 0 <= j < out ==> #[trigger] tail@[j] == Value::Nil,
+            used >= 256 && out < used ==> tail@[out as int] != Value::Nil,
+    {
+        let known = hole_prefix(tail);
+        let visible = vstd::slice::slice_subrange(tail, 0, used);
+        proof {
+            assert forall |j:int| 0 <= j < known && j < visible.len()
+                implies #[trigger] visible@[j] == Value::Nil by {
+                assert(visible@[j] == tail@[j]);
+            }
+            if 0 < known < used {
+                assert(visible@[known as int] == tail@[known as int]);
+            }
+        }
+        let n = snapshot_holes(visible, known);
+        proof {
+            assert forall |j:int| 0 <= j < n implies #[trigger] tail@[j] == Value::Nil by {
+                assert(visible@[j] == tail@[j]);
+            }
+            if n < used { assert(visible@[n as int] == tail@[n as int]); }
+        }
+        n
+    }
+
+    proof fn scalar_suffix(tail:Seq<Value>,holes:nat,scalar:spec_fn(Value)->bool)
+        requires
+            holes <= tail.len(), scalar(Value::Nil),
+            forall |i:int| 0 <= i < holes ==> #[trigger] tail[i] == Value::Nil,
+            forall |i:int| holes <= i < tail.len() ==> scalar(#[trigger] tail[i]),
+        ensures
+            forall |i:int| 0 <= i < tail.len() ==> scalar(#[trigger] tail[i]),
+    {
+        assert forall |i:int| 0 <= i < tail.len() implies scalar(#[trigger] tail[i]) by {
+            if i < holes { assert(tail[i] == Value::Nil); }
+        }
+    }
+
 spec fn cleared(args:Seq<Value>,fixed:int) -> Seq<Value> {
     Seq::new(args.len(), |j:int| if j < fixed { Value::Nil } else { args[j] })
 }

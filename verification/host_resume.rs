@@ -50,6 +50,18 @@ verus! {
         }
     }
 
+    // The one-step batch harness supplies both products independently.
+    fn batch_products(x: i64, y: i64, forward: i64, reverse: i64) -> (ok: bool)
+        ensures
+            ok == (forward == x.wrapping_mul(y) && reverse == y.wrapping_mul(x)),
+            ok ==> forward == reverse,
+    {
+        assert(x.wrapping_mul(y) == y.wrapping_mul(x)) by(bit_vector);
+        // START RUST
+        forward == x.wrapping_mul(y) && reverse == y.wrapping_mul(x)
+        // END RUST
+    }
+
     fn resume_index(initial: i64, step: i64, total: u64, left: u64) -> (result: i64)
         requires left <= total,
         ensures result as int % modulus() == advance(initial as int, step as int, total-left),

@@ -3,6 +3,40 @@
 use vstd::prelude::*;
 
 verus! {
+    fn concat_window(start: usize, end: usize) -> (out: Option<(u16, u16)>)
+        ensures
+            out.is_some() == (start + 2 <= end <= u16::MAX),
+            out.is_some() ==> out.unwrap().0 == start && out.unwrap().1 == end,
+    {
+        // START RUST
+        if start < end && end - start >= 2 && end <= u16::MAX as usize {
+            Some((start as u16, end as u16))
+        } else {
+            None
+        }
+        // END RUST
+    }
+
+    // A primitive run leaves one result at first. Its next window, or
+    // that of a pair reduction, is a strict subrange of the current one.
+    fn resume_concat(a: u8, b: u8, end: usize, first: usize)
+        requires b >= 2, a + 2 <= end <= a + b, a <= first < end - 1,
+    {
+        let base = a as usize;
+        let limit = base + b as usize;
+        let initial = concat_window(base, limit);
+        assert(initial.is_some());
+        if first > base {
+            let grouped = concat_window(base, first + 1);
+            assert(grouped.is_some());
+        }
+        let (_, right, more) = concat_pair(base, end);
+        if more {
+            let pair = concat_window(base, right);
+            assert(pair.is_some());
+        }
+    }
+
     fn concat_pair(start: usize, end: usize) -> (out: (usize, usize, bool))
         requires start + 2 <= end,
         ensures out.0 + 2 == end, out.1 + 1 == end, start <= out.0,

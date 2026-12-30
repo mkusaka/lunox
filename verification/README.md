@@ -896,10 +896,16 @@ Verus counts across units therefore counts these checks twice.
 
 Run `verus --crate-type lib verification/border.rs` for the table length
 search model. It proves that the returned integer is zero or present, and
-its successor is absent, even with holes. The caller provides a witness
-that at least one key in 1..=upper is missing. The runtime uses one more
-than the number of live keys for this bound. The model does not prove
-storage bookkeeping or the refinement from hash lookups to a boolean slice.
+its successor is absent, even with holes. The original `border` lemma takes a missing key as a witness.
+The implementation proof `sparse_border` instead requires that the
+number of occupied positive keys through `live + 1` is at most the live
+count. Each successful downward probe preserves a strict deficit of
+occupied keys, so the search stops above zero. The second loop narrows
+a present-or-zero lower bound and a missing upper bound until adjacent.
+The body checker compares the signed search with the Rust helper and
+checks its call after the contiguous-array shortcut. It assumes faithful
+membership snapshots, a correct live count and room for the upper bound
+in an i64. The shortcut and concrete hash storage are separate obligations.
 
 Run `verus --crate-type lib verification/loops.rs` for integer FORPREP.
 The increasing and decreasing lemmas prove that the last value selected by
@@ -1739,8 +1745,14 @@ It does not establish metatable guards or concrete storage correctness.
 Three further Kani harnesses in `src/integer_body.rs` check iteration
 conservation across the full unsigned residual range, one step of
 `run_batch` and a nine-term sum. The one-step check compares the result
-with `Source::eval` and verifies the next operand and termination. It
-does not execute the destination write. The checks leave AST selection
+with `Source::eval` and verifies the next operand and termination. For
+commutative operators it also checks evaluation with swapped arguments.
+For multiplication, Kani checks both evaluation orders against their
+respective wrapping products. Verus proves in [host_resume.rs](host_resume.rs)
+that the checked `batch_products` predicate implies equality of those
+results for all signed 64-bit operands. The source checker compares the
+predicate and checks the call site. The harness does not execute the
+destination write. The checks leave AST selection
 and the effects of asynchronous process signals open.
 
 ## String transform batches
@@ -2094,6 +2106,14 @@ register count fits in a machine word. A source guard tracks the bulk
 resize and append in `materialize_spill`. The projection uses a loop
 instead. Buffer ownership, slot borrowing and scalar eligibility are
 outside these proofs.
+
+[arguments.rs](fragments/arguments.rs) checks the leading nil count
+saved while accepting an owned scalar spill. A clipped range retains the
+same count up to its new length, subject to the short-list threshold.
+The checked helper falls back to a fresh scan for a zero hint. The source
+guard pins the reset on overwrite, adoption and use on transfer.
+Scalar eligibility of the suffix suffices because all skipped entries
+are nil. The proof assumes the actual scalar predicate accepts nil.
 
 A separate [validator harness](../src/validate_proofs.rs) compares the
 consumer and producer offsets returned by `top_flow` to the wire bits of
@@ -2546,6 +2566,13 @@ callbacks. The seeded differential tests compare overlapping layers,
 false values and both extremes of the signed index range.
 
 ## Byte-string concatenation
+
+A pending CONCAT saves its start and exclusive end in two 16-bit
+integers. The initial operands are bytes, so their sum is at most 510.
+The checked `concat_window` helper preserves each bound exactly and
+rejects invalid or unrepresentable windows. `resume_concat` checks the
+initial window, a grouped suffix and the pairwise continuation. A Kani
+harness also checks the encoding for arbitrary machine-size offsets.
 
 [concat.rs](concat.rs) verifies the right-to-left register reduction for
 CONCAT on two or more byte strings. For any valid starting window the

@@ -1331,22 +1331,7 @@ verus! {
     //     if let Some(n) = table.contiguous_len() {
     //         return n;
     //     }
-    //     let mut lo = 0;
-    //     let mut hi = table.len() as i64 + 1;
-    //     // A sparse table can have a value at live_count + 1. Walk down
-    //     // to a guaranteed hole before searching for a border.
-    //     while table.contains_key(&Key::Int(hi)) {
-    //         hi -= 1;
-    //     }
-    //     while hi - lo > 1 {
-    //         let mid = lo + (hi - lo) / 2;
-    //         if table.contains_key(&Key::Int(mid)) {
-    //             lo = mid;
-    //         } else {
-    //             hi = mid;
-    //         }
-    //     }
-    //     lo
+    //     sparse_border(table)
     // }
     // END BORDER
 

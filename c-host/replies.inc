@@ -51,4 +51,5 @@ enum LunoxReply {
     LX_SEARCH_PATH = 218,
     LX_BEGIN_RESULT = 219,
     LX_RESET_STACK = 220,
+    LX_SCRATCH_RESULT = 221,
 };

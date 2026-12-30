@@ -1005,16 +1005,25 @@ retry_request:
             continue;
         }
         if (status == LX_BEGIN_READ || status == LX_PUBLISH_READ ||
-            status == LX_GROW_READ || status == LX_BEGIN_RESULT) {
+            status == LX_GROW_READ || status == LX_BEGIN_RESULT ||
+            status == LX_SCRATCH_RESULT) {
             unsigned char reply[40]="readbox";
             /* reply_frame_fits bounds the optional first inline block. */
             int64_t result;
-            if (status==LX_BEGIN_RESULT) {
+            if (status==LX_BEGIN_RESULT || status==LX_SCRATCH_RESULT) {
                 int64_t tid;
                 if (!transfer(L->fd,&tid,sizeof(tid),0) || tid<0) abort();
                 lua_State *active=try_thread_state(L,tid);
                 result=active ? begin_result(active,&read_box,value) : 0;
-                result_box=result==1;
+                /* No substitution changed the subject. Close the box
+                 * before replying, without creating an external string
+                 * or transferring any ownership to a later command. */
+                if (result==1 && status==LX_SCRATCH_RESULT) {
+                    ReadBox *discard=read_box;
+                    read_box=NULL;
+                    drop_read(active,discard);
+                }
+                result_box=result==1 && status==LX_BEGIN_RESULT;
                 read_used=0;
             } else if (status==LX_BEGIN_READ) {
                 result=begin_read(L,&read_box,value);

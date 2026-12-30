@@ -580,6 +580,25 @@ fn dispatch_preserves_root_membership_across_transfers_and_retries() {
     assert!(!reuse);
 }
 
+fn sparse_border(table: &Table) -> i64 {
+    let mut lo = 0;
+    let mut hi = table.len() as i64 + 1;
+    // A sparse table can have a value at live_count + 1. Walk down
+    // to a guaranteed hole before searching for a border.
+    while table.contains_key(&Key::Int(hi)) {
+        hi -= 1;
+    }
+    while hi - lo > 1 {
+        let mid = lo + (hi - lo) / 2;
+        if table.contains_key(&Key::Int(mid)) {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    lo
+}
+
 fn at(values: &[Value], i: usize) -> Value {
     values.get(i).cloned().unwrap_or(Value::Nil)
 }
@@ -1195,22 +1214,7 @@ impl Lua {
         if let Some(n) = table.contiguous_len() {
             return n;
         }
-        let mut lo = 0;
-        let mut hi = table.len() as i64 + 1;
-        // A sparse table can have a value at live_count + 1. Walk down
-        // to a guaranteed hole before searching for a border.
-        while table.contains_key(&Key::Int(hi)) {
-            hi -= 1;
-        }
-        while hi - lo > 1 {
-            let mid = lo + (hi - lo) / 2;
-            if table.contains_key(&Key::Int(mid)) {
-                lo = mid;
-            } else {
-                hi = mid;
-            }
-        }
-        lo
+        sparse_border(table)
     }
 
     // Locals stay in a register until the operation reads them. A direct
@@ -1473,15 +1477,16 @@ impl Lua {
         }
         if matches!(expr, Expr::Vararg) {
             self.tick()?;
-            return match &env.varargs {
-                Varargs::None => Err("unexpected '...'".into()),
-                Varargs::Hidden(v) => Ok(locals::with_extra(v.as_ref(), |args| at(args, 0))),
-                Varargs::Named(id) => {
-                    let value = at(&self.expand_varargs(*id, Some(1))?, 0);
-                    self.roots.value(&value);
-                    Ok(value)
-                }
+            // The debugger can replace a hidden vararg while a later
+            // operand is evaluated. Keep the selected object alive even
+            // if the original list no longer references it.
+            let value = match &env.varargs {
+                Varargs::None => return Err("unexpected '...'".into()),
+                Varargs::Hidden(v) => locals::with_extra(v.as_ref(), |args| at(args, 0)),
+                Varargs::Named(id) => at(&self.expand_varargs(*id, Some(1))?, 0),
             };
+            self.roots.value(&value);
+            return Ok(value);
         }
         if matches!(expr, Expr::Call(..) | Expr::Method(..)) {
             // Every result remains rooted until the enclosing expression
@@ -3861,7 +3866,7 @@ impl Lua {
                     self.native_searcher(module, name == "package.root_searcher")
                 };
             }
-            name if name.starts_with("os.") => return self.os_library(name, &args),
+            name if name.starts_with("os.") => return self.os_library(name, args),
             name if name.starts_with("reader.") => return self.read_io(name, &args),
             "debug.debug" => return self.debug_console(),
             name if name.starts_with("debug.") => return self.debug_library(name, &args),
@@ -4499,6 +4504,35 @@ print(temps())
     }
 
     #[test]
+    fn sparse_border_handles_holes_and_tombstones() {
+        for mask in 0..4096u32 {
+            let mut table = Table::new();
+            for i in (1..=12).rev() {
+                table.insert(Key::Int(i), Value::Int(i));
+            }
+            for i in 1..=12 {
+                if mask & (1 << (i - 1)) == 0 {
+                    table.remove(&Key::Int(i));
+                }
+            }
+            for extras in [false, true] {
+                if extras {
+                    table.insert(Key::Int(-1), Value::Bool(true));
+                    table.insert(Key::Int(i64::MAX), Value::Bool(true));
+                    table.insert(Key::literal(b"field"), Value::Bool(true));
+                }
+                let n = sparse_border(&table);
+                assert!((0..=12).contains(&n));
+                assert!(n == 0 || mask & (1 << (n - 1)) != 0);
+                assert_eq!(mask & (1 << n), 0);
+                if let Some(fast) = table.contiguous_len() {
+                    assert_eq!(n, fast);
+                }
+            }
+        }
+    }
+
+    #[test]
     fn native_directory_candidates_require_complete_key_equality() {
         for id in Builtin::Math.id()..=Builtin::Utf8.id() {
             let module = library(id).unwrap();
@@ -4970,6 +5004,17 @@ print(temps())
         Lua::new().run(source)?;
         let proto = crate::codegen::compile_chunk(source, b"=list")?;
         Lua::new().run_bytecode(&crate::chunk::dump(&proto, false)?)?;
+        Ok(())
+    }
+
+    #[test]
+    fn selected_vararg_survives_debug_replacement_and_collection() -> Result<()> {
+        let source = include_bytes!("../tests/lua/vararg-root.lua");
+        Lua::new().run(source)?;
+        let proto = crate::codegen::compile_chunk(source, b"=vararg-root")?;
+        for strip in [false, true] {
+            Lua::new().run_bytecode(&crate::chunk::dump(&proto, strip)?)?;
+        }
         Ok(())
     }
 

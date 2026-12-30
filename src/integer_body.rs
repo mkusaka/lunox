@@ -607,6 +607,13 @@ fn batch_conserves_all_iterations() {
     }
 }
 
+// Kani checks both actual results with operands in their execution
+// order. Verus proves that this predicate implies direct equality.
+#[cfg(kani)]
+fn batch_products(x: i64, y: i64, forward: i64, reverse: i64) -> bool {
+    forward == x.wrapping_mul(y) && reverse == y.wrapping_mul(x)
+}
+
 // A one-iteration tail with arbitrary register state. Together with the
 // separate modular-operation harness, this checks both inputs, the output
 // and the next operand, for induction-variable and invariant inputs.
@@ -628,7 +635,10 @@ fn batch_single_step_matches_store() {
     let (value, next, tail) = run_batch(&op, acc, operand, delta, 0);
     let source = Source::Binary(Input::Constant(acc), op, Input::Index);
     assert_eq!(value, source.eval(operand));
-    if op.commutative() {
+    if matches!(op, Op::Mul) {
+        assert!(op.commutative());
+        assert!(batch_products(acc, operand, value, op.eval(operand, acc)));
+    } else if op.commutative() {
         assert_eq!(value, op.eval(operand, acc));
     }
     assert_eq!(next, (i128::from(operand) + i128::from(delta)) as i64);
