@@ -753,6 +753,9 @@ fn host_window(values:&mut Vec<Vec<u8>>,numeric:&mut Vec<bool>,
             assert forall |i:int| base<=i<values.len() implies
                 (#[trigger] strings@[i] && !flags@[i]) by {
                 if i<first {
+                    assert(base<=i<end);
+                    assert(ordinary(old_strings,old_flags,base as int,end as int));
+                    ordinary_at(old_strings,old_flags,base as int,end as int,i);
                     assert(old_strings[i] && !old_flags[i]);
                 } else {
                     assert(i==first);
@@ -764,4 +767,11 @@ fn host_window(values:&mut Vec<Vec<u8>>,numeric:&mut Vec<bool>,
     assert(values@[base as int]@==target);
     true
 }
+}
+
+verus! {
+proof fn ordinary_at(strings:Seq<bool>,flags:Seq<bool>,base:int,end:int,i:int)
+    requires ordinary(strings,flags,base,end), 0<=base<=i<end, end<=strings.len(), end<=flags.len(),
+    ensures strings[i], !flags[i],
+{assert(strings[i]);}
 }

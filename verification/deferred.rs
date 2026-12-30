@@ -2502,7 +2502,7 @@ verus! {
     // With no physical slots, a nonzero live count represents 1..=run.
     proof fn implicit_border(t:RangeTable)
         requires range_ready(t),0<t.run<i64::MAX,
-        ensures range_get(t,t.run).is_some(),range_get(t,t.run+1).is_none(),
+        ensures range_get(t,t.run as int).is_some(),range_get(t,t.run as int+1).is_none(),
     {}
 
     spec fn range_emits(t:RangeTable,lo:int,hi:int,k:int,v:int) -> bool {
