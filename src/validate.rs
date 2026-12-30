@@ -72,10 +72,10 @@ fn check_proto(p: &Proto, depth: usize) -> Result<()> {
                 format!("instruction {pc}: {err}")
             }
         })?;
-        let fallthrough = check_op(p, pc).map_err(|err| format!("instruction {pc}: {err}"))?;
+        check_op(p, pc).map_err(|err| format!("instruction {pc}: {err}"))?;
         let width = instruction_width(&p.code, pc)
             .ok_or_else(|| format!("instruction {pc}: invalid instruction width"))?;
-        if fallthrough && pc + width >= p.code.len() {
+        if needs_successor(word.0) && pc + width >= p.code.len() {
             return Err(format!("instruction {pc}: missing fallthrough instruction"));
         }
         pc += width;
@@ -261,8 +261,12 @@ fn instruction_width(code: &[u32], pc: usize) -> Option<usize> {
     if next & 127 == suffix { Some(2) } else { None }
 }
 
-// Return whether this operation requires a fallthrough instruction.
-fn check_op(p: &Proto, pc: usize) -> Result<bool> {
+// JMP, TAILCALL and the three return forms can end the code array.
+fn needs_successor(word: u32) -> bool {
+    !matches!(word & 127, 56 | 69..=72)
+}
+
+fn check_op(p: &Proto, pc: usize) -> Result<()> {
     let ins = Instruction(p.code[pc]);
     use Opcode::*;
     let name = ins.opcode()?;
@@ -317,20 +321,20 @@ fn check_op(p: &Proto, pc: usize) -> Result<bool> {
         }
     }
     match name {
-        Return0 => return Ok(false),
+        Return0 => return Ok(()),
         Return1 => {
             reg(a)?;
-            return Ok(false);
+            return Ok(());
         }
         Return => {
             // Both an empty fixed return and an open result list can start
             // one past the last fixed register.
             span(a, b.saturating_sub(1))?;
-            return Ok(false);
+            return Ok(());
         }
         Jmp => {
             target(&p.code, next, ins.sj())?;
-            return Ok(false);
+            return Ok(());
         }
         Move | Unm | Bnot | Not | Len | Geti => {
             reg(a)?;
@@ -455,7 +459,7 @@ fn check_op(p: &Proto, pc: usize) -> Result<bool> {
         Call | Tailcall => {
             span(a, b.max(1))?;
             if name == Tailcall {
-                return Ok(false);
+                return Ok(());
             }
             span(a, c.saturating_sub(1))?;
         }
@@ -522,7 +526,7 @@ fn check_op(p: &Proto, pc: usize) -> Result<bool> {
             }
         }
     }
-    Ok(true)
+    Ok(())
 }
 
 #[cfg(kani)]

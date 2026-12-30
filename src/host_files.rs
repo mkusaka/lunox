@@ -3,6 +3,27 @@
 use super::*;
 
 impl Lua {
+    pub(in crate::vm) fn temporary_operation(id: i64, op: i64, value: i64) -> Result<i64> {
+        let mut payload = [0; 16];
+        payload[..8].copy_from_slice(&op.to_le_bytes());
+        payload[8..].copy_from_slice(&value.to_le_bytes());
+        send(206, id, &payload)?;
+        Self::temporary_result()
+    }
+
+    pub(in crate::vm) fn temporary_write(id: i64, data: &[u8]) -> Result<i64> {
+        send(207, id, data)?;
+        Self::temporary_result()
+    }
+
+    fn temporary_result() -> Result<i64> {
+        let (op, result, _, data) = receive().map_err(|e| e.to_string())?;
+        if op != "temporary" || result < -4095 || !data.is_empty() {
+            return Err("invalid temporary file reply".into());
+        }
+        Ok(result)
+    }
+
     fn read_box_reply(&mut self) -> Result<i64> {
         let (op, raw, _, data) = receive().map_err(|e| e.to_string())?;
         if op != "readbox" || !data.is_empty() {

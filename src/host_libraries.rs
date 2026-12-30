@@ -132,19 +132,32 @@ impl Lua {
 
     #[cfg(target_os = "linux")]
     pub(in super::super) fn allocate_host_stream(&mut self, id: usize, role: i64) -> Result<()> {
+        if self.prepare_host_stream(id, role)?.is_some() {
+            return Err("unexpected stream refusal".into());
+        }
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(in super::super) fn prepare_host_stream(
+        &mut self,
+        id: usize,
+        role: i64,
+    ) -> Result<Option<i64>> {
         send(127, role, &[])?;
         let (op, raw, size, data) = receive().map_err(|e| e.to_string())?;
         if op != "streamready"
-            || raw < 0
+            || (raw < 0 && (role != 4 || raw < -4095))
             || size != std::mem::size_of::<[usize; 2]>() as i64
             || !data.is_empty()
         {
             return Err("invalid stream reply".into());
         }
+        if raw < 0 {
+            return Ok(Some(raw));
+        }
         let Some(handle) = Handle::new(raw) else {
-            let msg = Rc::new(b"not enough memory".to_vec());
-            self.mark_allocation_error(&msg);
-            return self.raise(Bytes(msg)).map(|_| ());
+            return self.host_quota_error().map(|_| None);
         };
         self.peer
             .as_mut()
@@ -152,10 +165,10 @@ impl Lua {
             .objects
             .insert(id, (handle, size as usize, 0));
 
-        if role == 3 {
+        if role >= 3 {
             self.peer.as_mut().unwrap().files.insert(raw, id);
         }
-        Ok(())
+        Ok(None)
     }
 
     #[cfg(target_os = "linux")]

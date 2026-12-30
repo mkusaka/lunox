@@ -231,8 +231,9 @@ fn stdin_reply_fits(request: i64, count: usize) -> bool {
     }
 }
 
-pub(super) fn read_stdin(request: i64) -> std::io::Result<Vec<u8>> {
-    send(126, request, &[]).map_err(std::io::Error::other)?;
+pub(super) fn read_stream(stream: i64, request: i64) -> std::io::Result<Vec<u8>> {
+    let id = stream.to_le_bytes();
+    send(126, request, if stream == 0 { &[] } else { &id }).map_err(std::io::Error::other)?;
     let (op, error, _, chunk) = receive()?;
     if op != "stdin" || !stdin_reply_fits(request, chunk.len()) {
         return Err(std::io::Error::other("invalid input reply"));

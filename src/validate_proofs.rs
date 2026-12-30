@@ -159,3 +159,15 @@ fn instruction_pair_length_matches_wire_tags() {
     let expected = required.filter(|&op| second.opcode() == Ok(op)).map(|_| 2);
     assert_eq!(instruction_width(&[word.0, second.0], 0), expected);
 }
+
+#[kani::proof]
+fn fallthrough_matches_decoded_control_flow() {
+    let word = Instruction(kani::any());
+    use Opcode::*;
+    if let Ok(op) = word.opcode() {
+        assert_eq!(
+            needs_successor(word.0),
+            !matches!(op, Jmp | Tailcall | Return | Return0 | Return1)
+        );
+    }
+}

@@ -1,5 +1,9 @@
 /* The host and the VM must observe one shared standard input position. */
+#define _POSIX_C_SOURCE 200809L
 #include <assert.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <unistd.h>
 #include <stdio.h>
 #include <string.h>
 #ifdef __GLIBC__
@@ -83,6 +87,47 @@ static void line_closures(lua_State *L) {
     run(L,"assert(source:close()); source=nil");
 }
 
+static int temporary_descriptor(lua_State *L) {
+    run(L,"fdfile=assert(io.tmpfile()); assert(fdfile:setvbuf('no')); return fdfile");
+    luaL_Stream *s=luaL_checkudata(L,-1,LUA_FILEHANDLE);
+    int fd=fileno(s->f);
+    assert(fd>=0);
+    lua_pop(L,1);
+    return fd;
+}
+
+static void check_closed(int fd) {
+    errno=0;
+    assert(fcntl(fd,F_GETFD)==-1 && errno==EBADF);
+}
+
+static void descriptor_lifetimes(lua_State *L) {
+    int fd=temporary_descriptor(L);
+    assert(write(fd,"abc",3)==3);
+    run(L,"assert(fdfile:seek('set')==0); assert(fdfile:read(2)=='ab')");
+    assert(lseek(fd,0,SEEK_CUR)==2);
+    char c;
+    assert(read(fd,&c,1)==1 && c=='c');
+    run(L,"assert(fdfile:seek('end')==3); assert(fdfile:write('!')); assert(fdfile:flush())");
+    assert(pread(fd,&c,1,3)==1 && c=='!');
+    assert(lseek(fd,1,SEEK_SET)==1);
+    run(L,"assert(fdfile:read(1)=='b')");
+    lua_State *other=luaL_newstate();
+    assert(other);
+    luaL_openlibs(other);
+    int second=temporary_descriptor(other);
+    assert(fd!=second && lseek(second,0,SEEK_END)==0);
+    lua_close(other);
+    check_closed(second);
+    run(L,"fdline=fdfile:lines(1); fdfile=nil; collectgarbage()");
+    assert(fcntl(fd,F_GETFD)>=0);
+    run(L,"assert(fdline()=='c'); fdline=nil; collectgarbage(); collectgarbage()");
+    check_closed(fd);
+    fd=temporary_descriptor(L);
+    run(L,"assert(fdfile:close())");
+    check_closed(fd);
+}
+
 static void virtual_streams(lua_State *L) {
     run(L,"local t=assert(io.tmpfile()); t:write('abc'); t:seek('set'); "
           "assert(t:read(1025)=='abc' and t:read(2048)==nil); t:close()");
@@ -115,10 +160,32 @@ static void virtual_streams(lua_State *L) {
           "do local f=assert(io.tmpfile()) end; collectgarbage(); tmp=assert(io.tmpfile())");
 }
 
-int main(void) {
+/* The adapter bounds guest file data. A native descriptor remains under
+ * the embedding application's control. Exercise both sides separately. */
+static void descriptor_limits(lua_State *L) {
+    int fd=temporary_descriptor(L);
+    const off_t limit=64*1024*1024;
+    run(L,"assert(fdfile:seek('set',64*1024*1024)); "
+          "local ok,_,err=fdfile:write('x'); assert(not ok and err==27)");
+    assert(lseek(fd,0,SEEK_END)==0);
+    assert(ftruncate(fd,limit+1)==0);
+    run(L,"assert(fdfile:seek('set')==0); "
+          "local ok,_,err=fdfile:read(1); assert(not ok and err==27)");
+    assert(lseek(fd,0,SEEK_CUR)==0);
+    assert(ftruncate(fd,0)==0);
+    run(L,"assert(fdfile:write('ok')); assert(fdfile:close())");
+    check_closed(fd);
+}
+
+int main(int argc,char **argv) {
     lua_State *L=luaL_newstate();
     assert(L);
     luaL_openlibs(L);
+    if (argc==2 && !strcmp(argv[1],"limits")) {
+        descriptor_limits(L);
+        lua_close(L);
+        return 0;
+    }
     line_boundaries(L);
     run(L,"return io.stderr");
     check_description(L);
@@ -138,6 +205,7 @@ int main(void) {
     assert(!file->closef);
     lua_pop(L,1);
     line_closures(L);
+    descriptor_lifetimes(L);
     virtual_streams(L);
     assert(getc(stdin)=='!');
     run(L,

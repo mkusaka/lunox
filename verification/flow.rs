@@ -346,20 +346,36 @@ fn scan_raw(code:&Vec<u32>,widths:&Vec<usize>) -> (ok:bool)
     true
 }
 
+    fn needs_successor(word: u32) -> (out: bool)
+        ensures out==(tag(word)!=56 && !(69<=tag(word)<=72)),
+    {
+        // START RUST
+        !matches!(word & 127, 56 | 69..=72)
+        // END RUST
+    }
+
+spec fn sequential(code:Seq<u32>,i:int) -> bool {
+    let op=tag(code[i]);
+    op!=56 && !(69<=op<=72) ==> i+(if wide(code[i]) { 2int } else { 1int })<code.len()
+}
+
 // Success of the remaining operand checks can only restrict admission.
 // This model materializes local decisions for the proof. The runtime
 // computes widths only at PCs that the scanner actually visits.
 fn checked_scan(code:&Vec<u32>,operands:&Vec<bool>) -> (ok:bool)
     requires operands.len()==code.len(),
-    ensures ok ==> admitted(code@,code.len() as int) && shaped(code@)
+    ensures ok ==> code.len()>0 && admitted(code@,code.len() as int) && shaped(code@)
+        && (forall |i:int| 0<=i<code.len() && !suffix(code@[i]) ==> #[trigger] sequential(code@,i))
         && (forall |i:int| 0<=i<code.len() ==> #[trigger] safe_edges(code@,i))
         && (forall |i:int| 0<=i<code.len() && !suffix(code@[i]) ==> #[trigger] operands@[i]),
 {
+    if code.len()==0 { return false; }
     let mut widths:Vec<usize>=Vec::new();
     let mut i=0usize;
     while i<code.len()
         invariant
             operands.len()==code.len(), widths.len()==i, i<=code.len(),
+            forall |j:int| 0<=j<i && #[trigger] widths@[j]>0 ==> sequential(code@,j),
             forall |j:int| 0<=j<i ==> #[trigger] safe_edges(code@,j),
             forall |j:int| 0<=j<i ==> #[trigger] checked(code@,widths@,j),
             forall |j:int| 0<=j<i && #[trigger] widths@[j]>0 ==> operands@[j],
@@ -369,6 +385,8 @@ fn checked_scan(code:&Vec<u32>,operands:&Vec<bool>) -> (ok:bool)
         let width=if operands[i] {
             instruction_width(code.as_slice(),i).unwrap_or(0)
         } else { 0 };
+        if width>0 && needs_successor(code[i]) && width>=code.len()-i { return false; }
+        assert(width>0 ==> sequential(code@,i as int));
         let ghost prior=widths@;
         widths.push(width);
         assert forall |j:int| 0<=j<=i implies #[trigger] checked(code@,widths@,j) by {
@@ -378,6 +396,8 @@ fn checked_scan(code:&Vec<u32>,operands:&Vec<bool>) -> (ok:bool)
     }
     let result=scan_raw(code,&widths);
     if result {
+        assert forall |j:int| 0<=j<code.len() && !suffix(code@[j]) implies
+            #[trigger] sequential(code@,j) by { assert(widths@[j]>0); }
         assert forall |j:int| 0<=j<code.len() && !suffix(code@[j]) implies
             #[trigger] operands@[j] by { assert(widths@[j]>0); }
     }
@@ -665,6 +685,8 @@ use prototype::Node;
 
 verus! {
 spec fn body_ok(p:&Node) -> bool {
+    &&& p.code.len()>0
+    &&& forall |i:int| 0<=i<p.code.len() && !suffix(p.code@[i]) ==> #[trigger] sequential(p.code@,i)
     &&& admitted(p.code@,p.code.len() as int)
     &&& shaped(p.code@)
     &&& forall |i:int| 0<=i<p.code.len() ==> #[trigger] safe_edges(p.code@,i)
@@ -741,7 +763,6 @@ verus! {
 // hypothesis about the contents of a branch destination.
 spec fn follows_word(code:Seq<u32>,path:Seq<(usize,usize)>,i:int) -> bool {
     let pc=path[i].0 as int;
-    &&& pc<code.len()
     &&& output(code[pc]).is_some() ==> output(code[pc]).unwrap()+path[i].1<=usize::MAX
     &&& if i==0 { pc==0 } else {
         let prev=path[i-1].0 as int;
@@ -749,6 +770,46 @@ spec fn follows_word(code:Seq<u32>,path:Seq<(usize,usize)>,i:int) -> bool {
         let can_continue=op!=6 && !(56<=op<=67) && !(69<=op<=72) && op!=75;
         (can_continue && pc==prev+(if wide(code[prev]) { 2int } else { 1int }))
             || transfers(code,prev,pc)
+    }
+}
+
+// Induct on the executed prefix. Neither in-bounds PCs nor avoidance
+// of auxiliary words is part of the input transition relation.
+proof fn trace_prefix(node:&Node,path:Seq<(usize,usize)>,n:nat)
+    requires
+        body_ok(node), n<=path.len(),
+        forall |i:int| 0<=i<path.len() ==> #[trigger] follows_word(node.code@,path,i),
+    ensures
+        forall |i:int| 0<=i<n ==> #[trigger] permitted(node.code@,path,i)
+            && !suffix(node.code@[path[i].0 as int]),
+    decreases n,
+{
+    if n==0 { return; }
+    trace_prefix(node,path,(n-1) as nat);
+    let k=n-1;
+    let code=node.code@;
+    let pc=path[k].0 as int;
+    assert(follows_word(code,path,k));
+    if k>0 {
+        let prev=path[k-1].0 as int;
+        assert(permitted(code,path,k-1));
+        assert(safe_edges(code,prev));
+        if transfers(code,prev,pc) {
+            assert(entry(code[pc]));
+        } else {
+            assert(sequential(code,prev));
+            assert(pc<code.len());
+            if wide(code[prev]) { assert(paired(code,prev+1)); }
+            assert(paired(code,pc));
+        }
+    } else {
+        assert(paired(code,0));
+    }
+    assert(!suffix(code[pc]));
+    assert(permitted(code,path,k));
+    assert forall |i:int| 0<=i<n implies #[trigger] permitted(node.code@,path,i)
+        && !suffix(node.code@[path[i].0 as int]) by {
+        if i<k { assert(permitted(node.code@,path,i)); } else { assert(i==k); }
     }
 }
 
@@ -779,16 +840,7 @@ fn nested_trace(root:&Node,indices:&[usize],trace:&Vec<(usize,usize)>)
     assert(indices@.skip(i as int).len()==0);
     assert(descendant(root,indices@)==Some(node));
     let ghost code=node.code@;
-    assert forall |k:int| 0<=k<trace.len() implies #[trigger] permitted(code,trace@,k) by {
-        assert(follows_word(code,trace@,k));
-        if k>0 {
-            assert(follows_word(code,trace@,k-1));
-            let prev=trace@[k-1].0 as int;
-            assert(safe_edges(code,prev));
-            let pc=trace@[k].0 as int;
-            if transfers(code,prev,pc) { assert(entry(code[pc])); }
-        }
-    }
+    proof { trace_prefix(node,trace@,trace.len() as nat); }
     run_tops(&node.code,trace);
 }
 }

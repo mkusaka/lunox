@@ -1,6 +1,6 @@
-//! Read the embedding process's standard stream via bounded C requests.
+//! Read the embedding process's input stream via bounded C requests.
 //! One byte of lookahead suffices for read(0) and the number scanner.
-use super::super::host_api::read_stdin;
+use super::super::host_api::read_stream;
 use super::{Format, NumberCursor, Result, Value};
 use std::io;
 
@@ -16,10 +16,10 @@ fn pushback(byte: u8) -> i64 {
     -2 - byte as i64
 }
 
-fn number() -> io::Result<Value> {
+fn number(stream: i64) -> io::Result<Value> {
     let mut token = Vec::new();
     let mut result = Value::Nil;
-    while let Some(&byte) = read_stdin(1)?.first() {
+    while let Some(&byte) = read_stream(stream, 1)?.first() {
         if token.is_empty() && (byte.is_ascii_whitespace() || byte == 11) {
             continue;
         }
@@ -30,7 +30,7 @@ fn number() -> io::Result<Value> {
         };
         result = cursor.number();
         if cursor.position < token.len() {
-            read_stdin(pushback(byte))?;
+            read_stream(stream, pushback(byte))?;
             break;
         }
     }
@@ -38,11 +38,12 @@ fn number() -> io::Result<Value> {
 }
 
 pub(super) fn one(
+    stream: i64,
     format: &Format,
     mut reserve: impl FnMut(usize) -> Result<()>,
 ) -> Result<io::Result<Value>> {
     if matches!(format, Format::Number) {
-        return Ok(number());
+        return Ok(number(stream));
     }
     let mut bytes = Vec::new();
     loop {
@@ -55,7 +56,7 @@ pub(super) fn one(
             Format::Count(n) => input_count(*n, bytes.len()).ok_or("invalid input count")?,
             Format::Number => unreachable!(),
         };
-        let chunk = match read_stdin(request) {
+        let chunk = match read_stream(stream, request) {
             Ok(bytes) => bytes,
             Err(error) => return Ok(Err(error)),
         };

@@ -120,12 +120,20 @@ and control flow through callbacks.
   Reopening the library shares the underlying standard descriptors.
   Standard input reads share the host cursor. A read can block waiting
   for input. It requests at most 1024 bytes per transfer and preserves
-  the next byte after numeric conversion. Virtual files, including those
-  from `io.tmpfile`, expose an unbuffered `luaL_Stream` via Linux
-  `fopencookie`. Reads, writes and seeks use the same cursor from C and Lua.
-  Keep the userdata rooted while using the stream on the state owner
-  thread. Close it through Lua or its `closef`. There is no underlying
-  file descriptor for `fileno` or access to ambient filesystem paths.
+  the next byte after numeric conversion.
+  On Linux `io.tmpfile` uses an anonymous `memfd_create` descriptor
+  with close-on-exec. Lua and C read, write, seek and flush the same
+  `FILE*`. Observe the usual stdio synchronization rules when mixing
+  descriptor and stream operations. The descriptor closes with the file,
+  including at collection or state shutdown. A retained iterator keeps
+  the file alive. A guest write past the 64 MiB bound fails before
+  writing. If native code extends the file past that limit, guest reads
+  fail until the file is shortened. Direct descriptor calls from native
+  code are outside the guest quota. Named workspace files remain virtual
+  and expose an unbuffered `luaL_Stream` via `fopencookie` without a
+  descriptor. No host path is resolved. Keep the userdata rooted while
+  using the stream on the state owner thread. Close it through Lua or
+  its `closef`.
   The [CBMC harness](../verification/host_bounds.c) checks reply sizes
   against C read buffers and progress of successful writes.
   Line iterators expose their file, format count, auto-close flag and
@@ -138,7 +146,7 @@ and control flow through callbacks.
   checks the split bounds given the last newline index. A custom allocator
   can refuse `io.open` before the path is opened or truncated.
 * The OS library offers UTC calendar functions
-  and the adapter uses [virtual temporary files](virtual-files.md). Opening
+  and uses the [virtual workspace](virtual-files.md) for named files. Opening
   the OS library exposes `os.exit`, which **terminates the embedding process**
   even under `lua_pcall`. A truthy second argument requests state closure
   first. The Rust embedding API handles exit requests separately.

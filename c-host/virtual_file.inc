@@ -7,7 +7,7 @@ typedef struct VirtualFile {
     int64_t id;
     luaL_Stream *view;
     FILE *file;
-    int detaching;
+    int detaching,temporary;
 } VirtualFile;
 
 /* The VM handles these operations before normal request dispatch. Under
@@ -68,6 +68,18 @@ static int file_close(void *cookie) {
 static int file_closef(lua_State *L) {
     luaL_Stream *view=luaL_checkudata(L,1,LUA_FILEHANDLE);
     if (!view->f) return luaL_error(L,"attempt to use a closed file");
+    for (VirtualFile *f=owner(L)->virtual_files; f; f=f->next) {
+        if (f->view==view && f->temporary) {
+            int result=fclose(f->file), error=errno;
+            f->file=NULL;
+            view->f=NULL;
+            view->closef=NULL;
+            if (file_exchange(f,"vclose",0,NULL,0,NULL)<0)
+                return luaL_fileresult(L,0,NULL);
+            errno=error;
+            return luaL_fileresult(L,result==0,NULL);
+        }
+    }
     return luaL_fileresult(L,fclose(view->f)==0,NULL);
 }
 
@@ -81,21 +93,72 @@ static void detach_file(lua_State *L,int64_t id) {
     *slot=f->next;
     f->detaching=1;
     if (f->file) fclose(f->file);
+    f->view->f=NULL;
+    f->view->closef=NULL;
     client_resize(L,f,sizeof(*f),0);
 }
 
-static int attach_file(lua_State *L,int64_t id,luaL_Stream *view) {
+static int attach_file(lua_State *L,int64_t id,luaL_Stream *view,int temporary) {
     VirtualFile *f=constructor_alloc(L,0,sizeof(*f));
     if (!f) return 0;
     lua_State *main=owner(L);
-    *f=(VirtualFile){main->virtual_files,main,id,view,NULL,0};
+    *f=(VirtualFile){main->virtual_files,main,id,view,NULL,0,temporary};
     main->virtual_files=f;
-    cookie_io_functions_t io={file_read,file_write,file_seek,file_close};
-    f->file=fopencookie(f,"r+",io);
-    if (!f->file || setvbuf(f->file,NULL,_IONBF,0)) {
+    if (temporary) {
+        /* A pathless, state-local descriptor. Using stdio directly lets
+         * unchanged plugins mix Lua calls with fileno, read and lseek. */
+        int fd=memfd_create("lunox",MFD_CLOEXEC);
+        if (fd>=0) f->file=fdopen(fd,"w+b");
+        if (!f->file) {
+            int error=errno ? errno : EIO;
+            if (fd>=0) close(fd);
+            detach_file(L,id);
+            return -error;
+        }
+    } else {
+        cookie_io_functions_t io={file_read,file_write,file_seek,file_close};
+        f->file=fopencookie(f,"r+",io);
+    }
+    if (!f->file || (!temporary && setvbuf(f->file,NULL,_IONBF,0))) {
         detach_file(L,id);
         return 0;
     }
     *view=(luaL_Stream){f->file,file_closef};
     return 1;
+}
+
+/* Never dispatch a nested operation on a cookie while Rust is waiting. */
+static FILE *temporary_stream(lua_State *L,int64_t id) {
+    for (VirtualFile *f=owner(L)->virtual_files; f; f=f->next) {
+        if (f->id==id && f->temporary && f->file) return f->file;
+    }
+    abort();
+}
+
+static void temporary_reply(lua_State *L,int64_t id,int write,size_t len) {
+    FILE *file=temporary_stream(L,id);
+    int64_t result=0;
+    errno=0;
+    if (write) result=-drain_payload(L,len,file);
+    else {
+        int64_t op[2];
+        if (len!=sizeof(op) || !transfer(L->fd,op,len,0)) abort();
+        if (op[0]>=0 && op[0]<=2) {
+            int modes[]={SEEK_SET,SEEK_CUR,SEEK_END};
+            if (fseeko(file,(off_t)op[1],modes[op[0]])) result=-1;
+            else result=ftello(file);
+        } else if (op[0]==3) result=fflush(file) ? -1 : 0;
+        else if (op[0]==4) result=ftello(file);
+        else if (op[0]==5) {
+            struct stat info;
+            result=fstat(fileno(file),&info) ? -1 : info.st_size;
+        } else if (op[0]>=6 && op[0]<=8) {
+            int modes[]={_IONBF,_IOFBF,_IOLBF};
+            result=setvbuf(file,NULL,modes[op[0]-6],(size_t)op[1]) ? -1 : 0;
+        } else abort();
+        if (result<0) result=-(errno ? errno : EIO);
+    }
+    unsigned char reply[40]="temporary";
+    memcpy(reply+16,&result,8);
+    if (!transfer(L->fd,reply,sizeof(reply),1)) abort();
 }

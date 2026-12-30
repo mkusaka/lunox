@@ -101,6 +101,10 @@ The projected `validate_tree` composes descriptor and body checks on
 every descendant. `nested_trace` follows any existing child index path
 and applies the top proof to that exact code slice. The path must exist
 and the trace must follow the numeric offsets encoded in the words.
+The induction over executed prefixes derives PC bounds and excludes
+auxiliary words at each step, including after a backward jump. It uses
+the source-checked `needs_successor` to exclude a final fallthrough.
+Kani checks this classification against the decoded opcode over all words.
 The model calls the Rust `target` kernel for both test outcomes,
 forward and backward loop transfers, skips and direct jumps. It derives
 the target-entry property before applying `run_tops`. These checks assume

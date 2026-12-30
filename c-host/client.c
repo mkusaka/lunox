@@ -10,6 +10,8 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
 #include <unistd.h>
 #include <lua.h>
 #include <lauxlib.h>
@@ -519,28 +521,28 @@ static int drain_payload(lua_State *L,size_t remaining,FILE *output) {
 /* Read at most the requested bytes. Negative commands encode a line
  * chunk (-1) or a single ungetc for number lookahead (-2 through -257).
  * A zero command peeks without consuming the next byte. */
-static void input_reply(lua_State *L,int64_t command) {
+static void input_reply(lua_State *L,int64_t command,FILE *input) {
     unsigned char data[1024],reply[40]="stdin";
     int64_t count=0,error=0;
     if (command < -257 || command > 1024) abort();
-    clearerr(stdin);
+    clearerr(input);
     if (command < -1) {
-        if (ungetc((int)(-2-command),stdin)==EOF) error=EIO;
+        if (ungetc((int)(-2-command),input)==EOF) error=EIO;
     } else if (command==-1) {
         while (count<1024) {
-            int byte=getc(stdin);
+            int byte=getc(input);
             if (byte==EOF) break;
             data[count++]=(unsigned char)byte;
             if (byte=='\n') break;
         }
     } else if (!command) {
-        int byte=getc(stdin);
+        int byte=getc(input);
         if (byte!=EOF) {
-            if (ungetc(byte,stdin)==EOF) error=EIO;
+            if (ungetc(byte,input)==EOF) error=EIO;
             data[count++]=(unsigned char)byte;
         }
-    } else count=(int64_t)fread(data,1,(size_t)command,stdin);
-    if (ferror(stdin)) error=errno ? errno : EIO;
+    } else count=(int64_t)fread(data,1,(size_t)command,input);
+    if (ferror(input)) error=errno ? errno : EIO;
     memcpy(reply+16,&error,8);
     memcpy(reply+32,&count,8);
     if (!transfer(L->fd,reply,sizeof(reply),1) ||
@@ -647,8 +649,10 @@ retry_request:
             L->data=small_metadata(L,(size_t)n);
             return value;
         }
-        if (status == 126 && !n) {
-            input_reply(L,value);
+        if (status == 126) {
+            int64_t id=0;
+            if (n && (n!=8 || !transfer(L->fd,&id,8,0) || id<=0)) abort();
+            input_reply(L,value,id ? temporary_stream(L,id) : stdin);
             continue;
         }
         if (status >= 203 && status <= 205) {
@@ -660,6 +664,10 @@ retry_request:
             else result=finish_read(L,&read_box,(size_t)n);
             memcpy(reply+16,&result,8);
             if (!transfer(L->fd,reply,sizeof(reply),1)) abort();
+            continue;
+        }
+        if (status == 206 || status == 207) {
+            temporary_reply(L,value,status==207,(size_t)n);
             continue;
         }
         if (status == 201 || status == 202) {
@@ -689,7 +697,7 @@ retry_request:
             continue;
         }
         if (status == 127) {
-            if (n || value<0 || value>3) abort();
+            if (n || value<0 || value>4) abort();
             unsigned char reply[40]="streamready";
             int64_t id=0, size=sizeof(luaL_Stream);
             size_t offset=userdata_offset(0,_Alignof(HostAlign));
@@ -699,10 +707,11 @@ retry_request:
             if (obj) {
                 id=publish_userdata(L,obj,bytes,offset);
                 luaL_Stream *stream=(luaL_Stream *)((unsigned char *)obj+offset);
-                if (value==3) {
-                    if (!attach_file(L,id,stream)) {
+                if (value>=3) {
+                    int result=attach_file(L,id,stream,value==4);
+                    if (result<=0) {
                         dispose_object(L,object_slot(L,id));
-                        id=0;
+                        id=result;
                     }
                 } else {
                     stream->f=value==0 ? stdin : value==1 ? stdout : stderr;

@@ -20,6 +20,7 @@ for name in compare extra threads streams; do
         timeout 30 "$out/reference" <"$out/input" >"$out/$name.expected" 2>"$out/err.expected"
         timeout 30 "$out/candidate" <"$out/input" >"$out/$name.actual" 2>"$out/err.actual"
         diff -u "$out/err.expected" "$out/err.actual"
+        timeout 15 "$out/candidate" limits
     else
         timeout 30 "$out/reference" >"$out/$name.expected"
         timeout 30 "$out/candidate" >"$out/$name.actual"

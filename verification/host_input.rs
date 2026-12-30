@@ -47,6 +47,21 @@ verus! {
         // END RUST
     }
 
+    fn write_end(start: usize, pending: usize, len: usize, limit: usize) -> (end: Option<usize>)
+        ensures
+            end.is_some() == (start + pending + len <= limit),
+            end.is_some() ==> end.unwrap() == start + pending + len,
+            end.is_some() ==> start <= end.unwrap() <= limit,
+    {
+        // START RUST
+        if start > limit || pending > limit - start || len > limit - start - pending {
+            None
+        } else {
+            Some(start + pending + len)
+        }
+        // END RUST
+    }
+
     fn line_tail(length: usize, newline: Option<usize>, capacity: usize) -> (tail: usize)
         requires newline.is_some() ==> newline.unwrap() < length,
         ensures

@@ -71,6 +71,7 @@ KERNELS = [
     ("host_api", "host_stack", "thread_baseline"),
     ("host_api", "host_stack", "replace_stack"),
     ("host_api", "host_stack", "stack_target"),
+    ("reader", "host_input", "write_end"),
     ("reader", "host_input", "line_tail"),
     ("host_input", "host_input", "input_count"),
     ("host_input", "host_input", "pushback"),
@@ -117,6 +118,7 @@ KERNELS = [
     ("validate", "prototype", "valid_descriptor"),
     ("validate", "prototype", "valid_captures"),
     ("validate", "flow", "instruction_width"),
+    ("validate", "flow", "needs_successor"),
     ("validate", "flow", "top_flow"),
     ("validate", "flow", "advance_top"),
     ("validate", "flow", "check_entry"),
@@ -192,10 +194,10 @@ def check(module, model, name):
                 format!("instruction {pc}: {err}")
             }
         })?;
-        let fallthrough = check_op(p, pc).map_err(|err| format!("instruction {pc}: {err}"))?;
+        check_op(p, pc).map_err(|err| format!("instruction {pc}: {err}"))?;
         let width = instruction_width(&p.code, pc)
             .ok_or_else(|| format!("instruction {pc}: invalid instruction width"))?;
-        if fallthrough && pc + width >= p.code.len() {
+        if needs_successor(word.0) && pc + width >= p.code.len() {
             return Err(format!("instruction {pc}: missing fallthrough instruction"));
         }
         pc += width;
