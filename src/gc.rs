@@ -461,6 +461,23 @@ enum Mode {
     Incremental,
 }
 
+#[cfg(feature = "c-host")]
+#[derive(Default)]
+struct HostCycle {
+    costs: Vec<usize>,
+    cursor: usize,
+    sweep_steps: usize,
+}
+
+#[cfg(feature = "c-host")]
+fn advance_work(costs: &[usize], mut cursor: usize, mut budget: usize) -> (usize, usize) {
+    while cursor < costs.len() && budget != 0 {
+        budget = budget.saturating_sub(costs[cursor]);
+        cursor += 1;
+    }
+    (cursor, budget)
+}
+
 pub(super) struct Collector {
     observations: Option<Box<observation::Observations>>,
     mode: Mode,
@@ -476,6 +493,8 @@ pub(super) struct Collector {
     // if no object needs sweeping. Some(0) means immediately due.
     #[cfg(feature = "c-host")]
     after_atomic: Option<u64>,
+    #[cfg(feature = "c-host")]
+    cycle: HostCycle,
     pause: usize,
     stepmul: usize,
     stepsize: usize,
@@ -520,6 +539,8 @@ impl Default for Collector {
             debt: 0,
             #[cfg(feature = "c-host")]
             after_atomic: None,
+            #[cfg(feature = "c-host")]
+            cycle: HostCycle::default(),
             pause: 250,
             stepmul: 200,
             stepsize: 9600,
@@ -950,6 +971,7 @@ impl Lua {
                     #[cfg(feature = "c-host")]
                     {
                         self.collector.after_atomic = None;
+                        self.collector.cycle = HostCycle::default();
                     }
                 }
                 return Ok(super::bytes(match previous {
@@ -1059,6 +1081,7 @@ impl Lua {
         #[cfg(feature = "c-host")]
         {
             self.collector.after_atomic = None;
+            self.collector.cycle = HostCycle::default();
         }
         if let Some(obs) = &mut self.collector.observations {
             obs.reset()
@@ -1067,6 +1090,39 @@ impl Lua {
         self.collector.debt = 0;
         self.mark_live(true);
         self.sweep(usize::MAX);
+    }
+
+    // Charge the registry before the main thread and visit directly
+    // rooted tables in reverse stack order. Retain costs only. The real
+    // tracing pass must use current roots after intervening guest writes.
+    #[cfg(feature = "c-host")]
+    pub(super) fn plan_host_step(&mut self, stack: &[Value], prefix: usize) {
+        if self.collector.mode != Mode::Incremental
+            || self.collector.after_atomic.is_some()
+            || !self.collector.work.is_empty()
+        {
+            return;
+        }
+        let costs = &mut self.collector.cycle.costs;
+        costs.clear();
+        costs.extend([
+            1,
+            self.tables[self.registry].traversal_work(),
+            self.tables[0].traversal_work(),
+            prefix + stack.len() + 2,
+        ]);
+        let mut visited = BTreeSet::new();
+        for value in stack {
+            if let Value::Table(id) = value
+                && *id != 0
+                && *id != self.registry
+                && visited.insert(*id)
+            {
+                costs.push(self.tables[*id].traversal_work());
+            }
+        }
+        costs[4..].reverse();
+        costs.push(1); // enter atomic
     }
 
     // A host charge advances the next checkpoint, not the work quota.
@@ -1092,13 +1148,29 @@ impl Lua {
             return true;
         }
         c.debt = 0;
-        if c.after_atomic.is_none() && c.work.is_empty() {
+        if !c.cycle.costs.is_empty() || (c.after_atomic.is_none() && c.work.is_empty()) {
             c.after_atomic = Some(c.stepsize as u64);
+            let (next, left) = advance_work(&c.cycle.costs, c.cycle.cursor, work);
+            c.cycle.cursor = next;
+            if left == 0 {
+                return false;
+            }
+            // Each sweep list costs at least one batch and a transition.
+            // Finish the sweep before reporting a pause, even if there
+            // are no unreachable objects in the Rust arena.
+            let roots = c.cycle.costs.len().saturating_sub(5);
+            c.cycle = HostCycle::default();
             self.mark_live(false);
+            let ordinary = (2 + roots + self.collector.work.len()).div_ceil(20);
+            self.collector.cycle.sweep_steps = ordinary + 6;
             return false;
         }
+        let batches = work.div_ceil(20);
+        let remaining = c.cycle.sweep_steps;
+        c.cycle.sweep_steps = remaining.saturating_sub(batches);
+        let at_pause = work > remaining.saturating_mul(20);
         self.sweep(work);
-        let done = self.collector.work.is_empty();
+        let done = at_pause && self.collector.work.is_empty();
         self.collector.after_atomic = (!done).then_some(self.collector.stepsize as u64);
         done
     }
@@ -1107,6 +1179,7 @@ impl Lua {
         #[cfg(feature = "c-host")]
         {
             self.collector.after_atomic = None;
+            self.collector.cycle = HostCycle::default();
         }
         if self.collector.mode == Mode::Incremental
             && (self.collector.stepsize == 0 || self.collector.stepmul == 0)

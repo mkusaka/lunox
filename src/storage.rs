@@ -242,6 +242,12 @@ fn fast_placement(
 
 impl Table {
     // Keep allocation limits and the host memory API in real Rust bytes.
+    #[cfg(feature = "c-host")]
+    pub(super) fn traversal_work(&self) -> usize {
+        // The dummy hash node counts as one even on an array-only table.
+        1 + self.array.capacity() + 2 * self.sparse.capacity().max(1)
+    }
+
     pub(super) fn guest_storage_bytes(&self) -> u128 {
         guest_storage(self.array.capacity(), self.sparse.capacity())
     }

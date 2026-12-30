@@ -218,7 +218,38 @@ static void nested_warning(void *ud, const char *msg, int more) {
     }
 }
 
+static int forced_cycle(lua_State *L) {
+    for (int n=1;n<=32;++n)
+        if (lua_gc(L,LUA_GCSTEP,(size_t)0)) return n;
+    return 0;
+}
+
+static void small_collector_steps(void) {
+    /* Lua 5.5.1 LP64. Each row covers the pause, re-entry from the
+     * previous pause, and one additional gray array on the stack. */
+    static const int cases[][3]={
+        {1,1,1},{8,12,13},{16,11,12},{40,10,11},{56,9,10},
+        {96,5,6},{192,4,5},{400,3,4},{800,2,2}
+    };
+    for (size_t i=0;i<sizeof(cases)/sizeof(*cases);++i) {
+        lua_State *L=luaL_newstate();
+        assert(L);
+        lua_gc(L,LUA_GCINC);
+        lua_gc(L,LUA_GCSTOP);
+        lua_gc(L,LUA_GCPARAM,LUA_GCPSTEPSIZE,cases[i][0]);
+        lua_gc(L,LUA_GCCOLLECT);
+        assert(forced_cycle(L)==cases[i][1]);
+        assert(forced_cycle(L)==cases[i][1]);
+        lua_createtable(L,100,0);
+        lua_gc(L,LUA_GCCOLLECT);
+        assert(forced_cycle(L)==cases[i][2]);
+        assert(lua_istable(L,-1) && !lua_gc(L,LUA_GCISRUNNING));
+        lua_close(L);
+    }
+}
+
 static void collector_steps(void) {
+    small_collector_steps();
     lua_State *L=luaL_newstate();
     assert(L);
     assert(lua_gc(L,LUA_GCINC)==LUA_GCINC);

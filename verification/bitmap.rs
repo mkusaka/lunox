@@ -2710,6 +2710,56 @@ fn sweep_after_drain(
     (work,left)
 }
 
+    // A cost can exceed the remaining budget. Use mathematical sums
+    // here so the specification does not overflow even for a full slice.
+    spec fn work_sum(costs: Seq<usize>, start: int, end: int) -> int
+        decreases end-start,
+    {
+        if end<=start { 0 }
+        else { work_sum(costs,start,end-1) + costs[end-1] }
+    }
+
+    fn advance_work(costs: &[usize], mut cursor: usize, mut budget: usize) -> (out: (usize, usize))
+        ensures
+            cursor <= out.0,
+            out.0 == cursor || out.0 <= costs.len(),
+            out.0 > cursor <==> cursor < costs.len() && budget != 0,
+            out.0 < costs.len() ==> out.1 == 0,
+            out.1 <= budget,
+            ({
+                let spent = work_sum(costs@,cursor as int,out.0 as int);
+                out.1 == if spent >= budget { 0int } else { budget-spent }
+            }),
+            forall |i:int| cursor <= i < out.0 ==>
+                #[trigger] work_sum(costs@,cursor as int,i) < budget,
+    {
+        let ghost start = cursor;
+        let ghost initial = budget;
+        // START RUST
+        while cursor < costs.len() && budget != 0
+            invariant
+                start <= cursor,
+                cursor == start || cursor <= costs.len(),
+                budget <= initial,
+                cursor == start ==> budget == initial,
+                cursor > start ==> initial > 0 && start < costs.len(),
+                ({
+                    let spent = work_sum(costs@,start as int,cursor as int);
+                    budget == if spent >= initial { 0int } else { initial-spent }
+                }),
+                forall |i:int| start <= i < cursor ==>
+                    #[trigger] work_sum(costs@,start as int,i) < initial,
+            decreases costs.len()-cursor,
+        {
+            assert(work_sum(costs@,start as int,cursor+1)
+                == work_sum(costs@,start as int,cursor as int) + costs@[cursor as int]);
+            budget = budget.saturating_sub(costs[cursor]);
+            cursor += 1;
+        }
+        (cursor, budget)
+        // END RUST
+    }
+
     // Between atomic marking and sweep explicit requests consume a
     // byte credit. Nonpositive requests force progress, including
     // size_t inputs that become negative in the signed Lua counter.
@@ -2739,13 +2789,31 @@ fn sweep_after_drain(
         }
     }
 
+    // For positive quota this is div_ceil(20) without any addition
+    // before division. At exact exhaustion another step is required.
+    fn sweep_batches(quota:usize, remaining:usize) -> (out:(usize,bool))
+        requires quota>0,
+        ensures
+            out.0<=remaining,
+            remaining>0 ==> out.0<remaining,
+            out.1==(quota>remaining*20),
+            out.1 ==> out.0==0,
+            remaining==0 ==> out.1,
+    {
+        let batches=(quota-1)/20+1;
+        assert((batches-1)*20<quota<=batches*20);
+        let next=remaining.saturating_sub(batches);
+        let at_pause=quota>remaining.saturating_mul(20);
+        (next,at_pause)
+    }
+
     // Repeated explicit host calls after the atomic phase. Only the
     // initial call has outstanding debt. No new guest allocation or
     // parameter change occurs between these requests.
     fn host_to_pause(
         work:&mut Vec<Object>,tables:&mut Vec<usize>,functions:&mut Vec<usize>,
         sizes:&[usize],f:usize,stepsize:usize,stepmul:usize,request:i64,
-        initial_credit:u64,initial_debt:u64,Ghost(live):Ghost<ISet<int>>,
+        initial_credit:u64,initial_debt:u64,initial_batches:usize,Ghost(live):Ghost<ISet<int>>,
     )
         requires
             (stepsize/8)*stepmul>=100,
@@ -2763,13 +2831,14 @@ fn sweep_after_drain(
         let quota=scaled/100;
         let mut credit=initial_credit;
         let mut debt=initial_debt;
+        let mut remaining=initial_batches;
         loop
             invariant
                 quota>0,
                 work_partition(sizes.len(),f,live,work@,tables@,functions@),
                 free_ok(sizes.len(),false,live,tables@),
                 free_ok(f,true,live,functions@),
-            decreases work.len(),credit,
+            decreases work.len(),remaining,credit,
         {
             let left=step_credit(credit,debt,request);
             debt=0;
@@ -2778,12 +2847,96 @@ fn sweep_after_drain(
                 credit=left;
             } else {
                 let ghost count=work@.len();
+                let ghost previous=remaining;
+                let (next,at_pause)=sweep_batches(quota,remaining);
+                remaining=next;
                 sweep_slice(work,tables,functions,sizes,f,quota,Ghost(live));
-                if work.len()==0 { return; }
-                assert(work.len()<count);
+                if at_pause && work.len()==0 { return; }
+                assert(work.len()<count || (work.len()==count && remaining<previous));
                 credit=stepsize as u64;
             }
         }
+    }
+
+    // Follow a fresh, positive-quota traversal plan up to the real
+    // mark. A slice spending its final unit at the last entry still
+    // returns false. Only a subsequent positive remainder enters atomic.
+    fn host_plan(costs:&[usize], quota:usize, refill:u64, request:i64,
+                 candidates:usize) -> (out:(usize,usize))
+        requires
+            quota>0,
+            costs.len()+candidates+2<=usize::MAX,
+        ensures
+            out.0==costs.len(),
+            ({
+                let roots=if costs.len()>5 {costs.len()-5} else {0int};
+                let units=2+roots+candidates;
+                &&& out.1>=7
+                &&& (out.1-7)*20<units<=(out.1-6)*20
+            }),
+    {
+        let mut cursor=0usize;
+        let mut credit=0u64;
+        loop
+            invariant
+                quota>0,
+                cursor<=costs.len(),
+                costs.len()+candidates+2<=usize::MAX,
+            decreases costs.len()-cursor,credit,
+        {
+            let left=step_credit(credit,0,request);
+            if left>0 {
+                assert(left<credit);
+                credit=left;
+            } else {
+                let (next,balance)=advance_work(costs,cursor,quota);
+                if cursor==costs.len() {
+                    assert(next==cursor);
+                    assert(work_sum(costs@,cursor as int,next as int)==0);
+                    assert(balance==quota);
+                }
+                if balance>0 {
+                    assert(next==costs.len());
+                    let roots=costs.len().saturating_sub(5);
+                    let units=2+roots+candidates;
+                    let ordinary=(units-1)/20+1;
+                    assert((ordinary-1)*20<units<=ordinary*20);
+                    return (next,ordinary+6);
+                }
+                assert(next>cursor);
+                cursor=next;
+                credit=refill;
+            }
+        }
+    }
+
+    // The vectors supplied here are the output of mark_live at the
+    // atomic boundary, never a stale snapshot from plan construction.
+    fn planned_host_to_pause(
+        costs:&[usize],work:&mut Vec<Object>,tables:&mut Vec<usize>,functions:&mut Vec<usize>,
+        sizes:&[usize],f:usize,stepsize:usize,stepmul:usize,request:i64,
+        Ghost(live):Ghost<ISet<int>>,
+    )
+        requires
+            (stepsize/8)*stepmul>=100,
+            costs.len()+old(work).len()+2<=usize::MAX,
+            work_partition(sizes.len(),f,live,old(work)@,old(tables)@,old(functions)@),
+            free_ok(sizes.len(),false,live,old(tables)@),
+            free_ok(f,true,live,old(functions)@),
+        ensures
+            final(work).len()==0,
+            reclaimed(sizes.len(),f,live,final(tables)@,final(functions)@),
+            free_ok(sizes.len(),false,live,final(tables)@),
+            free_ok(f,true,live,final(functions)@),
+    {
+        let scaled=(stepsize/8).saturating_mul(stepmul);
+        assert(scaled>=100);
+        let quota=scaled/100;
+        let refill=stepsize as u64;
+        let (cursor,batches)=host_plan(costs,quota,refill,request,work.len());
+        assert(cursor==costs.len());
+        host_to_pause(work,tables,functions,sizes,f,stepsize,stepmul,request,
+                      refill,0,batches,Ghost(live));
     }
 }
 

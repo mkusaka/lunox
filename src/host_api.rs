@@ -2168,6 +2168,9 @@ impl Lua {
                 let peer = self.peer.as_mut().unwrap();
                 let prefix = thread_prefix(&peer.call_bases, self.threads.current);
                 let previous = peer.gc_top.replace(prefix + 1 + s.values.len());
+                if a == 5 {
+                    self.plan_host_step(&s.values, prefix);
+                }
                 let result = self.host_control(op, a, b, data);
                 self.peer.as_mut().unwrap().gc_top = previous;
                 n = result?;

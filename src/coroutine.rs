@@ -839,8 +839,12 @@ impl Lua {
                             None
                         };
                         #[cfg(feature = "c-host")]
-                        let capture = matches!(target, Value::Native("error" | "assert"))
-                            && self.threads.peer_failure.is_some()
+                        // A wrapper is a C closure. Its original error and the
+                        // result of closing the child can occupy distinct slots.
+                        let capture = matches!(
+                            target,
+                            Value::Native("error" | "assert") | Value::Function(_)
+                        ) && self.threads.peer_failure.is_some()
                             && protected_boundary(stack).is_none();
                         #[cfg(feature = "c-host")]
                         if capture {
@@ -1511,9 +1515,15 @@ impl Lua {
         args: Values,
         wrapper: Option<&[super::Slot]>,
     ) -> Result<Values> {
+        #[cfg(all(feature = "c-host", target_os = "linux"))]
+        let prior = self.host_refusal_status(id);
         match self.library_resume(id, args, wrapper) {
             Ok(values) => Ok(values),
             Err(error) => {
+                #[cfg(all(feature = "c-host", target_os = "linux"))]
+                if let Some(status) = prior {
+                    self.reserve_refusal(id, status, &error)?;
+                }
                 // Lua never prefixes an allocator failure with a location.
                 // Keep the identity so a closer can still replace the error.
                 let memory_error = match self.threads.states.get(&id) {
@@ -1522,7 +1532,10 @@ impl Lua {
                     }
                     _ => None,
                 };
-                let error = if matches!(self.threads.states.get(&id), Some(State::Failed(..))) {
+                let failed = matches!(self.threads.states.get(&id), Some(State::Failed(..)));
+                #[cfg(all(feature = "c-host", target_os = "linux"))]
+                let original = (failed && self.peer.is_some()).then(|| error.clone());
+                let error = if failed {
                     // auxwrap moves the failed result to the caller before
                     // asking the child to run its pending close methods.
                     self.library_close(id, std::slice::from_ref(&error), wrapper)?
@@ -1530,10 +1543,14 @@ impl Lua {
                 } else {
                     error
                 };
+                let memory = matches!(&error, Value::Bytes(s)
+                    if memory_error.as_ref().is_some_and(|v| Rc::ptr_eq(v, s)));
+                #[cfg(all(feature = "c-host", target_os = "linux"))]
+                if self.peer.is_some() {
+                    return self.host_wrapper_error(original, error, memory);
+                }
                 if let Value::Bytes(message) = &error
-                    && !memory_error
-                        .as_ref()
-                        .is_some_and(|v| Rc::ptr_eq(v, message))
+                    && !memory
                     && let Some(mut prefix) = self.error_location(1)
                 {
                     prefix.extend_from_slice(message);
@@ -1565,11 +1582,12 @@ impl Lua {
             "coroutine.yield" => {
                 // Raise a native error object so a stripped Lua caller
                 // cannot add a synthetic source location to this diagnostic.
-                return self.raise(bytes(if current == 0 {
+                let error = self.generated_diagnostic(if current == 0 {
                     "attempt to yield from outside a coroutine"
                 } else {
                     "attempt to yield across a C-call boundary"
-                }));
+                });
+                return self.raise(error);
             }
             "coroutine.create" | "coroutine.wrap" => {
                 let target = args.into_iter().next();
@@ -1637,11 +1655,7 @@ impl Lua {
             "coroutine.resume" => {
                 args.remove(0);
                 #[cfg(all(feature = "c-host", target_os = "linux"))]
-                let prior = self
-                    .peer
-                    .as_ref()
-                    .filter(|peer| peer.custom_allocator)
-                    .map(|_| self.threads.host_lua_status(id));
+                let prior = self.host_refusal_status(id);
                 match self.library_resume(id, args, None) {
                     Ok(mut values) => {
                         values.insert(0, Value::Bool(true));
@@ -1649,18 +1663,20 @@ impl Lua {
                     }
                     Err(error) => {
                         #[cfg(all(feature = "c-host", target_os = "linux"))]
-                        if let Some(status) = prior
-                            && status != "suspended"
-                        {
+                        if let Some(status) = prior {
                             self.reserve_refusal(id, status, &error)?;
                         }
                         Ok(vec![Value::Bool(false), error])
                     }
                 }
             }
-            "coroutine.close" => match self.library_close(id, &args, None)? {
-                Some(error) => Ok(vec![Value::Bool(false), error]),
-                None => Ok(vec![Value::Bool(true)]),
+            "coroutine.close" => match self.library_close(id, &args, None) {
+                Ok(Some(error)) => Ok(vec![Value::Bool(false), error]),
+                Ok(None) => Ok(vec![Value::Bool(true)]),
+                Err(message) if message.starts_with("cannot close ") => {
+                    Err(self.caller_location(message))
+                }
+                Err(message) => Err(message),
             },
             _ => Err("unknown coroutine operation".into()),
         }
@@ -2310,8 +2326,15 @@ impl Lua {
         prefix: impl FnOnce() -> Values,
     ) -> Result<()> {
         let result = self.host_string_result(text);
-        if result.is_err()
-            && let Some(failure) = &mut self.threads.peer_failure
+        if result.is_err() {
+            self.host_error_frame(prefix)?;
+        }
+        result
+    }
+
+    #[cfg(target_os = "linux")]
+    fn host_error_frame(&mut self, prefix: impl FnOnce() -> Values) -> Result<()> {
+        if let Some(failure) = &mut self.threads.peer_failure
             && failure.id == self.threads.current
             && failure.base_error_depth == Some(self.depth)
             && failure.deferred.is_empty()
@@ -2321,7 +2344,45 @@ impl Lua {
                 .deferred
                 .push(super::test_api::ApiContinuation::peer(slots, vec![], None));
         }
-        result
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    fn host_refusal_status(&self, id: usize) -> Option<&'static str> {
+        self.peer
+            .as_ref()
+            .filter(|peer| peer.custom_allocator)
+            .map(|_| self.threads.host_lua_status(id))
+            .filter(|status| *status != "suspended")
+    }
+
+    #[cfg(target_os = "linux")]
+    fn host_wrapper_error(
+        &mut self,
+        original: Option<Value>,
+        mut error: Value,
+        memory: bool,
+    ) -> Result<Values> {
+        // auxresume has transferred the original error. If closing the
+        // child was necessary, its final error follows in a second slot.
+        let slots = |tail: Values| original.iter().cloned().chain(tail).collect();
+        if let Value::Bytes(message) = &error
+            && !memory
+            && !self.host_allocation_error(&error)
+        {
+            let location = self.error_location(1);
+            let text = Value::bytes(location.clone().unwrap_or_default());
+            self.host_error_part(&text, || slots(vec![error.clone()]))?;
+            if let Some(mut prefix) = location {
+                prefix.extend_from_slice(message);
+                let decorated = Value::bytes(prefix);
+                self.host_error_part(&decorated, || slots(vec![text, error.clone()]))?;
+                error = decorated;
+            }
+        }
+        self.host_error_frame(|| slots(vec![error.clone()]))?;
+        self.host_thrown_value(&error);
+        self.raise(error)
     }
 
     pub(super) fn host_nested_call(
@@ -2448,6 +2509,29 @@ impl Lua {
         outcome
     }
 
+    fn begin_refusal_reset(&mut self, id: usize, memory: Value) {
+        if let Some(State::Failed(_, error, kind)) = self.threads.states.get_mut(&id) {
+            *error = memory;
+            *kind = Failure::Memory;
+        } else {
+            self.threads
+                .states
+                .insert(id, State::Failed(vec![], memory, Failure::Memory));
+        }
+    }
+
+    fn finish_refusal_reset(&mut self, id: usize, error: &Value) {
+        self.host_thrown_value(error);
+        let (saved, kind) = if self.host_allocation_error(error) {
+            (error.clone(), Failure::Memory)
+        } else {
+            (Value::Nil, Failure::Exposed)
+        };
+        self.threads
+            .states
+            .insert(id, State::Failed(vec![], saved, kind));
+    }
+
     // The refusal string is built before the child's protected body.
     // A failed reservation therefore escapes to the caller. A dead child
     // has no active protection and is reset by luaD_throw first.
@@ -2458,26 +2542,11 @@ impl Lua {
             && status == "dead"
             && let Some(memory) = self.pending_error.take()
         {
-            if let Some(State::Failed(_, error, kind)) = self.threads.states.get_mut(&id) {
-                *error = memory.clone();
-                *kind = Failure::Memory;
-            } else {
-                self.threads
-                    .states
-                    .insert(id, State::Failed(vec![], memory.clone(), Failure::Memory));
-            }
+            self.begin_refusal_reset(id, memory.clone());
             let error = self
                 .library_close(id, &[Value::Thread(id)], None)?
                 .unwrap_or(memory);
-            self.host_thrown_value(&error);
-            let (saved, kind) = if self.host_allocation_error(&error) {
-                (error.clone(), Failure::Memory)
-            } else {
-                (Value::Nil, Failure::Exposed)
-            };
-            self.threads
-                .states
-                .insert(id, State::Failed(vec![], saved, kind));
+            self.finish_refusal_reset(id, &error);
             self.host_slots(id).push(error.clone());
             self.pending_error = Some(error);
         }
@@ -2504,18 +2573,33 @@ impl Lua {
         let main = id == 0 && self.depth == 0;
         let state = self.threads.states.get(&id);
         let needs_body = matches!(state, None | Some(State::New(Value::Nil) | State::Dead));
-        let refusal =
-            if (!main && id == self.threads.current) || matches!(state, Some(State::Active)) {
-                Some("cannot resume non-suspended coroutine")
-            } else if matches!(state, Some(State::Failed(..))) || (needs_body && slots.is_empty()) {
-                Some("cannot resume dead coroutine")
-            } else {
-                None
-            };
+        let active =
+            (!main && id == self.threads.current) || self.threads.host_lua_status(id) == "normal";
+        let refusal = if active {
+            Some("cannot resume non-suspended coroutine")
+        } else if matches!(state, Some(State::Failed(..))) || (needs_body && slots.is_empty()) {
+            Some("cannot resume dead coroutine")
+        } else {
+            None
+        };
         if let Some(message) = refusal {
-            slots.push(bytes(message));
+            let diagnostic = self.generated_diagnostic(message);
+            let status = if !self.host_allocation_error(&diagnostic) {
+                slots.push(diagnostic);
+                2
+            } else if active {
+                slots.push(diagnostic);
+                -4
+            } else {
+                // No protected body has started. Reset before rethrowing
+                // on main, allowing a closer to replace the memory error.
+                self.begin_refusal_reset(id, diagnostic);
+                self.host_reset(id, slots, closing, false)?;
+                self.finish_refusal_reset(id, slots.last().ok_or("missing reset error")?);
+                -self.host_status(id)
+            };
             let count = resume_count(false, false, slots.len(), 0).unwrap();
-            return Ok((2, count.to_le_bytes().to_vec()));
+            return Ok((status, count.to_le_bytes().to_vec()));
         }
         if needs_body && let Some(body) = slots.pop() {
             self.threads.states.insert(id, State::New(body));

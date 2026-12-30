@@ -2237,6 +2237,154 @@ static void resume_refusal_quota(void) {
     }
 }
 
+static lua_State *refusal_child;
+static int refusal_count, refusal_returned, refusal_closed;
+static int refusal_closer(lua_State *L) {
+    assert(!strcmp(lua_tostring(L,2),"not enough memory"));
+    ++refusal_closed;
+    lua_pushinteger(L,418);
+    return lua_error(L);
+}
+static int refusal_failure(lua_State *L) {
+    lua_newtable(L);
+    lua_newtable(L);
+    lua_pushcfunction(L,refusal_closer);
+    lua_setfield(L,-2,"__close");
+    lua_setmetatable(L,-2);
+    lua_toclose(L,1);
+    lua_pushboolean(L,0);
+    return lua_error(L);
+}
+static int denied_resume_callback(lua_State *L) {
+    void *ud;
+    lua_getallocf(L,&ud);
+    ((Ledger *)ud)->reject_tag=LUA_TSTRING;
+    lua_resume(refusal_child ? refusal_child : L,L,0,&refusal_count);
+    refusal_returned=1;
+    return 0;
+}
+static void direct_refusal_quota(void) {
+    for (int mode=0;mode<4;++mode) {
+        Ledger state={0};
+        lua_State *L=lua_newstate(diagnostic_alloc,&state,1);
+        assert(L);
+        refusal_count=77;
+        refusal_closed=refusal_returned=0;
+        refusal_child=mode==1 ? NULL : lua_newthread(L);
+        if (mode>=2) {
+            if (mode==2) lua_pushinteger(refusal_child,42);
+            else lua_pushcfunction(refusal_child,refusal_failure);
+            int n;
+            assert(lua_resume(refusal_child,L,0,&n)==LUA_ERRRUN && !refusal_closed);
+        }
+        lua_pushcfunction(L,denied_resume_callback);
+        int status=lua_pcall(L,0,0,0);
+        state.reject_tag=0;
+        assert(status==(mode==3 ? LUA_ERRRUN : LUA_ERRMEM));
+        assert(state.denied==2 && !refusal_returned && refusal_count==77);
+        assert(refusal_closed==(mode==3));
+        if (mode==3) assert(lua_tointeger(L,-1)==418);
+        else assert(!strcmp(lua_tostring(L,-1),"not enough memory"));
+        if (refusal_child) {
+            assert(lua_status(refusal_child)==status && lua_gettop(refusal_child)==1);
+            if (mode==3) assert(lua_tointeger(refusal_child,1)==418);
+            else assert(!strcmp(lua_tostring(refusal_child,1),"not enough memory"));
+            assert(lua_closethread(refusal_child,L)==status);
+            assert(lua_status(refusal_child)==LUA_OK && refusal_closed==(mode==3));
+        }
+        lua_close(L);
+        assert(!state.live);
+    }
+}
+
+static void wrapped_error_quota(void) {
+    for (int mode=0;mode<8;++mode) {
+        Ledger state={0};
+        lua_State *L=lua_newstate(diagnostic_alloc,&state,1);
+        assert(L);
+        luaL_openselectedlibs(L,LUA_GLIBK|LUA_COLIBK,0);
+        const char *chunk=
+            mode==1 ? "w=coroutine.wrap(function() error(42,0) end)" :
+            mode==2 ? "w=coroutine.wrap(function() error('not enough memory',0) end)" :
+            mode==3 ? "w=coroutine.wrap(function() end);w()" :
+            mode==7 ? "w=coroutine.wrap(function() local a <close> =setmetatable({},"
+                      "{__close=function() error('not enough memory',0) end});"
+                      "error('bad',0) end)" :
+                      "w=coroutine.wrap(function() error('bad',0) end)";
+        assert(!luaL_dostring(L,chunk));
+        if (mode==4 || mode==5) lua_pushliteral(L,"w:1: ");
+        if (mode==5) lua_pushliteral(L,"w:1: bad");
+        if (mode==6) lua_getglobal(L,"w");
+        else assert(!luaL_loadbuffer(L,"w()",3,"=w"));
+        lua_State *t=L;
+        if (mode!=3) {
+            t=lua_newthread(L);
+            lua_insert(L,-2);
+            lua_xmove(L,t,1);
+        }
+        int n=1;
+        state.reject_tag=LUA_TSTRING;
+        int status=t==L ? lua_pcall(L,0,0,0) : lua_resume(t,L,0,&n);
+        state.reject_tag=0;
+        int denied=mode==0 || mode==3 || mode==4 || mode==6;
+        assert(state.denied==(denied ? 2u : 0u));
+        assert(status==(mode==1 || mode==5 ? LUA_ERRRUN : LUA_ERRMEM));
+        assert(n==lua_gettop(t) && n==(mode==3 ? 1 : mode==4 ? 4 : 3));
+        if (mode==1) {
+            for (int i=1;i<=3;++i) assert(lua_tointeger(t,i)==42);
+        } else {
+            const char *memory="not enough memory";
+            assert(!strcmp(lua_tostring(t,-1),mode==5 ? "w:1: bad" : memory));
+            if (mode!=3) {
+                assert(!strcmp(lua_tostring(t,1),mode==2 ? memory : "bad"));
+                if (mode==4) assert(!strcmp(lua_tostring(t,2),"w:1: "));
+                if (denied) assert(!strcmp(lua_tostring(t,-2),"bad"));
+                else assert(lua_rawequal(t,-2,-1));
+            }
+        }
+        lua_close(L);
+        assert(!state.live);
+    }
+}
+
+static int denied_yield(lua_State *L) {
+    return lua_yield(L,0);
+}
+
+static void coroutine_diagnostics(void) {
+    static const char *const cases[][2]={
+        {"coroutine.yield()","attempt to yield from outside a coroutine"},
+        {"cy()","attempt to yield from outside a coroutine"},
+        {"coroutine.close()","w:1: cannot close main thread"},
+        {"coroutine.resume(2)","w:1: bad argument #1 to 'resume' (thread expected, got number)"},
+        {"coroutine.close(2)","w:1: bad argument #1 to 'close' (thread expected, got number)"},
+        {"coroutine.create(2)","w:1: bad argument #1 to 'create' (function expected, got number)"},
+        {"coroutine.wrap(2)","w:1: bad argument #1 to 'wrap' (function expected, got number)"},
+        {"coroutine.status()","w:1: bad argument #1 to 'status' (thread expected, got no value)"},
+        {"coroutine.isyieldable(nil)","w:1: bad argument #1 to 'isyieldable' (thread expected, got nil)"}
+    };
+    for (size_t i=0;i<sizeof(cases)/sizeof(*cases);++i) {
+        Ledger state={0};
+        lua_State *L=lua_newstate(diagnostic_alloc,&state,1);
+        assert(L);
+        luaL_openselectedlibs(L,LUA_GLIBK|LUA_COLIBK,0);
+        lua_pushcfunction(L,denied_yield);
+        lua_setglobal(L,"cy");
+        assert(!luaL_loadbuffer(L,cases[i][0],strlen(cases[i][0]),"=w"));
+        lua_pushvalue(L,1);
+        state.reject_tag=LUA_TSTRING;
+        int status=lua_pcall(L,0,0,0);
+        state.reject_tag=0;
+        assert(status==LUA_ERRMEM && state.denied==2);
+        assert(!strcmp(lua_tostring(L,-1),"not enough memory"));
+        lua_pop(L,1);
+        assert(lua_pcall(L,0,0,0)==LUA_ERRRUN);
+        assert(!strcmp(lua_tostring(L,-1),cases[i][1]));
+        lua_close(L);
+        assert(!state.live);
+    }
+}
+
 static int main_resume_events;
 
 static void main_resume_hook(lua_State *L, lua_Debug *ar) {
@@ -4369,6 +4517,9 @@ static void alloc_test(void) {
     base_fault_quota();
     native_name_quota();
     resume_refusal_quota();
+    direct_refusal_quota();
+    wrapped_error_quota();
+    coroutine_diagnostics();
     native_error_frames();
     preserved_operands(L);
     deferred_metamethods();

@@ -30,6 +30,7 @@ KERNELS = [
     ("storage", "deferred", "fast_placement"),
     ("diagnostics", "fragments/retry", "next_handler_depth"),
     ("bytevm", "fragments/live_close", "rebind_closers"),
+    ("symbols", "writer", "writes_register"),
     ("symbols", "writer", "writer_step"),
     ("bytevm", "writer", "blame_register"),
     ("diagnostics", "redirect", "argument_position"),
@@ -189,6 +190,7 @@ KERNELS = [
     ("gc", "frame", "parked_suffix"),
     ("gc", "frame", "slot_prefix"),
     ("gc", "frame", "root_slots"),
+    ("gc", "bitmap", "advance_work"),
     ("gc", "bitmap", "step_credit"),
     ("coroutine", "bitmap", "forget_wrapper"),
     ("gc", "generations", "finish_mark"),
@@ -336,9 +338,15 @@ def check(module, model, name):
             if (value==LUA_ERRMEM && L->handler) longjmp(*L->handler,4);
             return lua_error(L);
         }"""
-        jump = "case 4: cancel_continuations(L,checkpoint); result=-5; break;"
+        jump = """        case 1: cancel_continuations(L,checkpoint); break;
+        case 4: cancel_continuations(L,checkpoint); result=-5; break;"""
+        direct = """int lua_error(lua_State *L) {
+    if(L->handler) longjmp(*L->handler,1);"""
+        default = "volatile int result = -1;"
         if (host.count(wire) != 1 or host.count(send_error) != 1 or host.index(wire) >= host.index(send_error)
-                or client.count(diagnostic) != 1 or client.count(jump) != 1):
+                or client.count(diagnostic) != 1 or client.count(jump) != 1
+                or client.count(direct) != 1 or client.count(default) != 1
+                or client.index(default) >= client.index(jump)):
             raise ValueError("review temporary memory error transport and jump result")
         classify = """        let allocation_failed = results == -5;
         let outcome = if results < 0 {
@@ -459,6 +467,14 @@ def check(module, model, name):
 }"""
         if (ROOT / "src/locals.rs").read_text(encoding="utf8").count(detachment) != 1:
             raise ValueError("review detached binding and close marker order")
+    if name == "writes_register":
+        opcode = (ROOT / "src/opcode.rs").read_text(encoding="utf8")
+        names = re.findall(r'^    (\w+) => "[A-Z0-9]+",$', opcode, re.M)
+        model, = re.findall(r"enum Opcode \{([^}]+)\}", verus)
+        if len(names) != 85 or names != re.findall(r"\w+", model):
+            raise ValueError("review register writer opcode list")
+        if rust.count("let writes = writes_register(op, ins.a(), ins.b(), reg);") != 1:
+            raise ValueError("review register writer operands")
     if name == "number_step":
         for variant in ("Numeral", "NumberStep"):
             declaration, = re.findall(rf"^enum {variant} \{{.*?^\}}$", rust, re.S | re.M)
@@ -842,6 +858,7 @@ def check(module, model, name):
         #[cfg(feature = "c-host")]
         {
             self.collector.after_atomic = None;
+            self.collector.cycle = HostCycle::default();
         }
         if self.collector.mode == Mode::Incremental
             && (self.collector.stepsize == 0 || self.collector.stepmul == 0)
@@ -859,6 +876,28 @@ def check(module, model, name):
     }"""
         if rust.count(gc_step) != 1:
             raise ValueError("review ordinary step dispatch and sweep budget")
+    if name == "advance_work":
+        annotated = """        while cursor < costs.len() && budget != 0
+            invariant
+                start <= cursor,
+                cursor == start || cursor <= costs.len(),
+                budget <= initial,
+                cursor == start ==> budget == initial,
+                cursor > start ==> initial > 0 && start < costs.len(),
+                ({
+                    let spent = work_sum(costs@,start as int,cursor as int);
+                    budget == if spent >= initial { 0int } else { initial-spent }
+                }),
+                forall |i:int| start <= i < cursor ==>
+                    #[trigger] work_sum(costs@,start as int,i) < initial,
+            decreases costs.len()-cursor,
+        {
+            assert(work_sum(costs@,start as int,cursor+1)
+                == work_sum(costs@,start as int,cursor as int) + costs@[cursor as int]);
+"""
+        if verus.count(annotated) != 1:
+            raise ValueError("review work prefix annotations")
+        verus = verus.replace(annotated, "        while cursor < costs.len() && budget != 0 {\n")
     if name == "step_credit":
         host = """    fn host_gc_step(&mut self, size: i64) -> bool {
         if self.collector.mode == Mode::Generational {
@@ -880,13 +919,29 @@ def check(module, model, name):
             return true;
         }
         c.debt = 0;
-        if c.after_atomic.is_none() && c.work.is_empty() {
+        if !c.cycle.costs.is_empty() || (c.after_atomic.is_none() && c.work.is_empty()) {
             c.after_atomic = Some(c.stepsize as u64);
+            let (next, left) = advance_work(&c.cycle.costs, c.cycle.cursor, work);
+            c.cycle.cursor = next;
+            if left == 0 {
+                return false;
+            }
+            // Each sweep list costs at least one batch and a transition.
+            // Finish the sweep before reporting a pause, even if there
+            // are no unreachable objects in the Rust arena.
+            let roots = c.cycle.costs.len().saturating_sub(5);
+            c.cycle = HostCycle::default();
             self.mark_live(false);
+            let ordinary = (2 + roots + self.collector.work.len()).div_ceil(20);
+            self.collector.cycle.sweep_steps = ordinary + 6;
             return false;
         }
+        let batches = work.div_ceil(20);
+        let remaining = c.cycle.sweep_steps;
+        c.cycle.sweep_steps = remaining.saturating_sub(batches);
+        let at_pause = work > remaining.saturating_mul(20);
         self.sweep(work);
-        let done = self.collector.work.is_empty();
+        let done = at_pause && self.collector.work.is_empty();
         self.collector.after_atomic = (!done).then_some(self.collector.stepsize as u64);
         done
     }"""
@@ -1885,6 +1940,57 @@ def check(module, model, name):
                 raise ValueError(f"review close registration diagnostic in {name}")
             rust = rust.replace(diagnostic, "Reason::" + reason)
     if name == "close_arguments":
+        coroutine = (ROOT / "src/coroutine.rs").read_text(encoding="utf8")
+        select_base = """    fn take_base_closers(&mut self) -> Values {
+        let id = self.threads.current;
+        let Some(markers) = self.peer.as_mut().and_then(|peer| peer.closing.remove(&id)) else {
+            return vec![];
+        };
+        if markers.is_empty() {
+            return vec![];
+        }
+        let prefix = self.threads.peer_prefix.get(&id);
+        let slots = prefix.or_else(|| self.threads.test_slots.get(&id));
+        let base: Values = markers
+            .into_iter()
+            .filter_map(|index| slots?.get(index.checked_sub(1)?).cloned())
+            .collect();
+        self.roots.values(&base);
+        if prefix.is_none() {
+            self.threads.test_slots.remove(&id);
+        }
+        base
+    }"""
+        finish_close = """    fn finish_close(&mut self, mut stack: Stack, mut outcome: Result<()>) -> Result<()> {
+        self.detach_failed_region(&mut stack, 0);
+        self.threads.self_close = None;
+        #[cfg(feature = "c-host")]
+        let base = self.take_base_closers();
+        // Reset discards the suspended call chain before running any
+        // cleanup. The activated stack still roots the resources.
+        while !self.debug_state.stack.is_empty() {
+            self.debug_state.pop();
+        }
+        for activation in stack.into_iter().rev() {
+            if let Activation::Api(frame) = activation {
+                outcome = frame.close(self, outcome);
+            } else if let Activation::Lua(frame) = activation {
+                outcome = frame.close(self, outcome);
+                if self.threads.closing_self() {
+                    self.threads.self_close = None;
+                    self.pending_error = None;
+                    outcome = Ok(());
+                }
+            }
+        }
+        #[cfg(feature = "c-host")]
+        if !base.is_empty() {
+            outcome = self.unwind(base, outcome);
+        }
+        outcome
+    }"""
+        if coroutine.count(select_base) != 1 or coroutine.count(finish_close) != 1:
+            raise ValueError("review base marker selection and activation close order")
         bytevm = (ROOT / "src/bytevm.rs").read_text(encoding="utf8")
         ordinary = """        let object = error.filter(|_| !clean_exit).map(|msg| {
             let object = pending.cloned().unwrap_or_else(|| bytes(msg));
@@ -1926,7 +2032,7 @@ def check(module, model, name):
         coroutine = (ROOT / "src/coroutine.rs").read_text(encoding="utf8")
         meta = (ROOT / "src/meta.rs").read_text(encoding="utf8")
         if (coroutine.count('let method = self.metamethod(&value, "__close");') != 1
-                or meta.count('let mt = self.raw_metatable(v)?;\n        self.tables[mt].get(&Key::literal(field.as_bytes()))') != 1):
+                or meta.count('let mt = self.raw_metatable(v)?;\n        self.tables[mt].get_name(field.as_bytes())') != 1):
             raise ValueError("review protected close raw metatable lookup")
     if name == "error_argument":
         coroutine = (ROOT / "src/coroutine.rs").read_text(encoding="utf8")
@@ -2588,6 +2694,7 @@ let method = method?;
             ("BYTE HASH", byte_key, r"^    (?:pub\(super\) )?fn hash<H: Hasher>\(.*?^    \}"),
             ("RETAIN", rust, r"^    (?:pub\(super\) )?fn retain\(.*?^    \}"),
             ("LOOKUP", meta, r"^    (?:pub\(super\) )?fn lookup_op\(.*?^    \}"),
+            ("LOOKUP CHAIN", meta, r"^    (?:pub\(super\) )?fn lookup_chain\(.*?^    \}"),
             ("ASSIGN", meta, r"^    (?:pub\(super\) )?fn assign_op\(.*?^    \}"),
             ("RAW SET", meta, r"^    pub\(super\) fn raw_set\(.*?^    \}"),
             ("ASSIGN SLOT", meta, r"^    (?:pub\(super\) )?fn assign_slot\(.*?^    \}"),

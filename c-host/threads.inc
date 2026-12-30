@@ -14,10 +14,25 @@ void lua_xmove(lua_State *from,lua_State *to,int n) {
     if (owner(from)!=owner(to) || n<0) abort();
     request(from,"xmove",n,to->tid,NULL,0);
 }
+static void reset_stack(lua_State *L);
 int lua_resume(lua_State *L,lua_State *from,int nargs,int *nresults) {
     if(from && owner(from)!=owner(L)) abort();
     int status=(int)R("resume",nargs,0);
     if (L->resume_count==-1 && status==LUA_ERRRUN) return status;
+    if (L->resume_count==-1 && (status==-LUA_ERRMEM || status==-LUA_ERRRUN)) {
+        /* A refused diagnostic was thrown outside the resumed body. */
+        lua_State *target=L;
+        if (!L->handler) {
+            reset_stack(L);
+            if (L!=owner(L) && owner(L)->handler) {
+                target=owner(L);
+                lua_pushvalue(L,-1);
+                lua_xmove(L,target,1);
+            }
+        }
+        if (status==-LUA_ERRMEM && target->handler) longjmp(*target->handler,4);
+        return lua_error(target);
+    }
     if (L->resume_count<0 || L->resume_count>INT_MAX) abort();
     *nresults=(int)L->resume_count;
     return status;
@@ -25,6 +40,10 @@ int lua_resume(lua_State *L,lua_State *from,int nargs,int *nresults) {
 int lua_closethread(lua_State *L,lua_State *from) {
     if(from && owner(from)!=owner(L)) abort();
     int status=(int)R("reset",0,0);
+    reset_stack(L);
+    return status;
+}
+static void reset_stack(lua_State *L) {
     cancel_continuations(L,0);
     L->stack.base_limit=0;
     L->callback_growth=0;
@@ -38,13 +57,15 @@ int lua_closethread(lua_State *L,lua_State *from) {
             R("stackbytes",bytes,0);
         }
     }
-    return status;
 }
 int lua_yieldk(lua_State *L,int n,lua_KContext ctx,lua_KFunction k) {
 
-    if(!L->handler || !lua_isyieldable(L))
-        return luaL_error(L, L->tid ? "attempt to yield across a C-call boundary"
-                                    : "attempt to yield from outside a coroutine");
+    if(!L->handler || !lua_isyieldable(L)) {
+        /* luaD_throw reports a C boundary without the Lua caller's location. */
+        lua_pushstring(L,L->tid ? "attempt to yield across a C-call boundary"
+                                : "attempt to yield from outside a coroutine");
+        return lua_error(L);
+    }
     /* A line or count hook returns to the interrupted instruction. It
      * cannot supply results or install a continuation of its own. */
     if (L->yieldable_hook) {

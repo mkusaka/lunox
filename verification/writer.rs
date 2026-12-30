@@ -5,6 +5,85 @@ use vstd::prelude::*;
 verus! {
     type Event=(Option<usize>,bool);
 
+    #[derive(Clone,Copy,PartialEq,Eq,Structural)]
+    enum Opcode {
+        Move, Loadi, Loadf, Loadk, Loadkx, Loadfalse, Lfalseskip, Loadtrue, Loadnil,
+        Getupval, Setupval, Gettabup, Gettable, Geti, Getfield, Settabup, Settable, Seti,
+        Setfield, Newtable, SelfOp, Addi, Addk, Subk, Mulk, Modk, Powk, Divk, Idivk, Bandk,
+        Bork, Bxork, Shli, Shri, Add, Sub, Mul, Mod, Pow, Div, Idiv, Band, Bor, Bxor, Shl,
+        Shr, Mmbin, Mmbini, Mmbink, Unm, Bnot, Not, Len, Concat, Close, Tbc, Jmp, Eq, Lt, Le,
+        Eqk, Eqi, Lti, Lei, Gti, Gei, Test, Testset, Call, Tailcall, Return, Return0,
+        Return1, Forloop, Forprep, Tforprep, Tforcall, Tforloop, Setlist, Closure, Vararg,
+        Getvarg, Errnnil, Varargprep, Extraarg
+    }
+
+    // Specify writes using Lua's positive set of A-mode instructions,
+    // independently of the runtime's exclusion list. Ranges are mathematical.
+    fn writes_register(op: Opcode, a: usize, b: usize, reg: usize) -> (out: bool)
+        ensures
+            out == match op {
+                Opcode::Loadnil => a <= reg && reg <= a as int + b as int,
+                Opcode::Tforcall => a as int + 2 <= reg,
+                Opcode::Call | Opcode::Tailcall => a <= reg,
+                Opcode::Move | Opcode::Loadi | Opcode::Loadf | Opcode::Loadk | Opcode::Loadkx |
+                Opcode::Loadfalse | Opcode::Lfalseskip | Opcode::Loadtrue | Opcode::Getupval |
+                Opcode::Gettabup | Opcode::Gettable | Opcode::Geti | Opcode::Getfield |
+                Opcode::Newtable | Opcode::SelfOp | Opcode::Addi | Opcode::Addk | Opcode::Subk |
+                Opcode::Mulk | Opcode::Modk | Opcode::Powk | Opcode::Divk | Opcode::Idivk |
+                Opcode::Bandk | Opcode::Bork | Opcode::Bxork | Opcode::Shli | Opcode::Shri |
+                Opcode::Add | Opcode::Sub | Opcode::Mul | Opcode::Mod | Opcode::Pow | Opcode::Div |
+                Opcode::Idiv | Opcode::Band | Opcode::Bor | Opcode::Bxor | Opcode::Shl | Opcode::Shr |
+                Opcode::Unm | Opcode::Bnot | Opcode::Not | Opcode::Len | Opcode::Concat |
+                Opcode::Testset | Opcode::Forloop | Opcode::Forprep | Opcode::Tforloop |
+                Opcode::Closure | Opcode::Vararg | Opcode::Getvarg => a == reg,
+                _ => false,
+            },
+    {
+        // START RUST
+        // EXTRAARG after a table constructor often encodes a zero
+        // payload. It does not write R0, nor do stores or test opcodes
+        // with a coincidentally matching A field.
+        if reg < a {
+            return false;
+        }
+        match op {
+            Opcode::Loadnil => reg - a <= b,
+            Opcode::Tforcall => reg - a >= 2,
+            Opcode::Call | Opcode::Tailcall => true,
+            Opcode::Jmp
+            | Opcode::Setupval
+            | Opcode::Settabup
+            | Opcode::Settable
+            | Opcode::Seti
+            | Opcode::Setfield
+            | Opcode::Mmbin
+            | Opcode::Mmbini
+            | Opcode::Mmbink
+            | Opcode::Close
+            | Opcode::Tbc
+            | Opcode::Eq
+            | Opcode::Lt
+            | Opcode::Le
+            | Opcode::Eqk
+            | Opcode::Eqi
+            | Opcode::Lti
+            | Opcode::Lei
+            | Opcode::Gti
+            | Opcode::Gei
+            | Opcode::Test
+            | Opcode::Return
+            | Opcode::Return0
+            | Opcode::Return1
+            | Opcode::Tforprep
+            | Opcode::Setlist
+            | Opcode::Errnnil
+            | Opcode::Varargprep
+            | Opcode::Extraarg => false,
+            _ => a == reg,
+        }
+        // END RUST
+    }
+
     fn writer_step(
         state: (usize, Option<usize>),
         pos: usize,

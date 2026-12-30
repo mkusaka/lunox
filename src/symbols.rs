@@ -2,7 +2,7 @@
 //! the order of the debug records active at the instruction in question.
 use crate::{
     chunk::{Constant, Proto},
-    opcode::Instruction,
+    opcode::{Instruction, Opcode},
 };
 
 fn field(p: &Proto, k: usize) -> Option<&[u8]> {
@@ -14,9 +14,9 @@ fn field(p: &Proto, k: usize) -> Option<&[u8]> {
 
 pub(super) fn call_site(p: &Proto, pc: usize) -> Option<(&[u8], &'static str)> {
     let call = Instruction(*p.code.get(pc)?);
-    match call.name().ok()? {
-        "TFORCALL" => return Some((b"for iterator", "for iterator")),
-        "CALL" | "TAILCALL" => {}
+    match call.opcode().ok()? {
+        Opcode::Tforcall => return Some((b"for iterator", "for iterator")),
+        Opcode::Call | Opcode::Tailcall => {}
         _ => return None,
     }
     register(p, pc, call.a())
@@ -43,31 +43,63 @@ fn writer_step(
     (barrier, writer)
 }
 
+fn writes_register(op: Opcode, a: usize, b: usize, reg: usize) -> bool {
+    // EXTRAARG after a table constructor often encodes a zero
+    // payload. It does not write R0, nor do stores or test opcodes
+    // with a coincidentally matching A field.
+    if reg < a {
+        return false;
+    }
+    match op {
+        Opcode::Loadnil => reg - a <= b,
+        Opcode::Tforcall => reg - a >= 2,
+        Opcode::Call | Opcode::Tailcall => true,
+        Opcode::Jmp
+        | Opcode::Setupval
+        | Opcode::Settabup
+        | Opcode::Settable
+        | Opcode::Seti
+        | Opcode::Setfield
+        | Opcode::Mmbin
+        | Opcode::Mmbini
+        | Opcode::Mmbink
+        | Opcode::Close
+        | Opcode::Tbc
+        | Opcode::Eq
+        | Opcode::Lt
+        | Opcode::Le
+        | Opcode::Eqk
+        | Opcode::Eqi
+        | Opcode::Lti
+        | Opcode::Lei
+        | Opcode::Gti
+        | Opcode::Gei
+        | Opcode::Test
+        | Opcode::Return
+        | Opcode::Return0
+        | Opcode::Return1
+        | Opcode::Tforprep
+        | Opcode::Setlist
+        | Opcode::Errnnil
+        | Opcode::Varargprep
+        | Opcode::Extraarg => false,
+        _ => a == reg,
+    }
+}
+
 fn definition(p: &Proto, mut stop: usize, reg: usize) -> Option<usize> {
     if matches!(
-        Instruction(*p.code.get(stop)?).name().ok()?,
-        "MMBIN" | "MMBINI" | "MMBINK"
+        Instruction(*p.code.get(stop)?).opcode().ok()?,
+        Opcode::Mmbin | Opcode::Mmbini | Opcode::Mmbink
     ) {
         stop = stop.checked_sub(1)?;
     }
     let mut state = (0, None);
     for (pos, &word) in p.code[..stop].iter().enumerate() {
         let ins = Instruction(word);
-        let op = ins.name().ok()?;
-        // EXTRAARG after a table constructor often encodes a zero
-        // payload. It does not write R0, nor do stores or test opcodes
-        // with a coincidentally matching A field.
-        let writes = match op {
-            "LOADNIL" => (ins.a()..=ins.a() + ins.b()).contains(&reg),
-            "TFORCALL" => reg >= ins.a() + 2,
-            "CALL" | "TAILCALL" => reg >= ins.a(),
-            "JMP" | "SETUPVAL" | "SETTABUP" | "SETTABLE" | "SETI" | "SETFIELD" | "MMBIN"
-            | "MMBINI" | "MMBINK" | "CLOSE" | "TBC" | "EQ" | "LT" | "LE" | "EQK" | "EQI"
-            | "LTI" | "LEI" | "GTI" | "GEI" | "TEST" | "RETURN" | "RETURN0" | "RETURN1"
-            | "TFORPREP" | "SETLIST" | "ERRNNIL" | "VARARGPREP" | "EXTRAARG" => false,
-            _ => ins.a() == reg,
-        };
-        let jump = if op == "JMP" {
+        let op = ins.opcode().ok()?;
+        let writes = writes_register(op, ins.a(), ins.b(), reg);
+        let jump = if op == Opcode::Jmp {
             crate::validate::branch_target(pos + 1, ins.sj(), p.code.len())
         } else {
             None
@@ -108,17 +140,17 @@ fn origin(p: &Proto, mut pc: usize, mut reg: usize) -> Option<Origin<'_>> {
         }
         let pos = definition(p, pc, reg)?;
         let ins = Instruction(p.code[pos]);
-        return Some(match ins.name().ok()? {
-            "MOVE" if ins.b() < reg => {
+        return Some(match ins.opcode().ok()? {
+            Opcode::Move if ins.b() < reg => {
                 reg = ins.b();
                 pc = pos;
                 continue;
             }
-            "GETUPVAL" => Origin::Name(upvalue(p, ins.b()), "upvalue"),
-            "LOADK" => Origin::Name(field(p, ins.bx())?, "constant"),
-            "LOADKX" => {
+            Opcode::Getupval => Origin::Name(upvalue(p, ins.b()), "upvalue"),
+            Opcode::Loadk => Origin::Name(field(p, ins.bx())?, "constant"),
+            Opcode::Loadkx => {
                 let key = Instruction(*p.code.get(pos + 1)?);
-                if key.name().ok()? != "EXTRAARG" {
+                if key.opcode().ok()? != Opcode::Extraarg {
                     return None;
                 }
                 Origin::Name(field(p, key.ax())?, "constant")
@@ -133,18 +165,18 @@ pub(super) fn register(p: &Proto, pc: usize, reg: usize) -> Option<(&[u8], &'sta
         Origin::Name(name, kind) => return Some((name, kind)),
         Origin::Operation(pos, ins) => (pos, ins),
     };
-    let op = ins.name().ok()?;
+    let op = ins.opcode().ok()?;
     let key = match op {
-        "GETTABUP" | "GETFIELD" => field(p, ins.c())?,
-        "SELF" => return Some((field(p, ins.c())?, "method")),
-        "GETI" => return Some((b"integer index", "field")),
-        "GETTABLE" | "GETVARG" => match origin(p, pos, ins.c()) {
+        Opcode::Gettabup | Opcode::Getfield => field(p, ins.c())?,
+        Opcode::SelfOp => return Some((field(p, ins.c())?, "method")),
+        Opcode::Geti => return Some((b"integer index", "field")),
+        Opcode::Gettable | Opcode::Getvarg => match origin(p, pos, ins.c()) {
             Some(Origin::Name(key, "constant")) => key,
             _ => b"?",
         },
         _ => return None,
     };
-    let environment = if op == "GETTABUP" {
+    let environment = if op == Opcode::Gettabup {
         upvalue(p, ins.b()) == b"_ENV"
     } else {
         matches!(
@@ -153,6 +185,36 @@ pub(super) fn register(p: &Proto, pc: usize, reg: usize) -> Option<(&[u8], &'sta
         )
     };
     Some((key, if environment { "global" } else { "field" }))
+}
+
+#[test]
+fn writer_modes_match_lua_551() -> Result<(), String> {
+    // testAMode in wire order, with findsetreg's four special cases.
+    assert_eq!(crate::opcode::NAMES.len(), 85);
+    for tag in 0..85 {
+        let op = Instruction(tag).opcode()?;
+        for a in [0, 1, 253, 255] {
+            for b in [0, 1, 255] {
+                for reg in [0, 1, 2, 3, 252, 253, 254, 255, 256, 257, 508, 510, 511] {
+                    let expected = match tag {
+                        8 => (a..=a + b).contains(&reg),
+                        68 | 69 => reg >= a,
+                        76 => reg >= a + 2,
+                        0..=7 | 9 | 11..=14 | 19..=45 | 49..=53 | 67 | 73 | 74 | 77 | 79..=81 => {
+                            reg == a
+                        }
+                        _ => false,
+                    };
+                    assert_eq!(
+                        writes_register(op, a, b, reg),
+                        expected,
+                        "{op:?} {a} {b} {reg}"
+                    );
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 #[test]

@@ -169,13 +169,13 @@ impl Lua {
 
     pub(super) fn metamethod(&self, v: &Value, field: &'static str) -> Option<Value> {
         let mt = self.raw_metatable(v)?;
-        self.tables[mt].get(&Key::literal(field.as_bytes()))
+        self.tables[mt].get_name(field.as_bytes())
     }
 
     pub(super) fn metatable_of(&self, value: &Value) -> Value {
         match self.raw_metatable(value) {
-            Some(mt) => self
-                .metamethod(value, "__metatable")
+            Some(mt) => self.tables[mt]
+                .get_name(b"__metatable")
                 .unwrap_or(Value::Table(mt)),
             None => Value::Nil,
         }
@@ -230,30 +230,44 @@ impl Lua {
         self.lookup_op(base, key)?.finish(self)
     }
 
-    pub(super) fn lookup_op(&self, mut base: Value, key: Value) -> Result<Operation> {
+    pub(super) fn lookup_op(&self, base: Value, key: Value) -> Result<Operation> {
+        // Normalize once for all raw probes. The handler still receives
+        // the original value, including nil, NaN and negative zero.
+        let slot = Key::new(key.clone());
+        self.lookup_chain(
+            base,
+            |id| slot.as_ref().and_then(|k| self.tables[id].get(k)),
+            || key,
+        )
+    }
+
+    pub(super) fn lookup_chain(
+        &self,
+        mut base: Value,
+        probe: impl Fn(usize) -> Option<Value>,
+        key: impl FnOnce() -> Value,
+    ) -> Result<Operation> {
         for _ in 0..2000 {
-            if let Value::Table(id) = base {
-                let raw = self.get(id, key.clone());
-                if raw != Value::Nil {
-                    return Ok(Operation::Ready(raw));
-                }
+            if let Value::Table(id) = base
+                && let Some(raw) = probe(id)
+            {
+                return Ok(Operation::Ready(raw));
             }
             match self.metamethod(&base, "__index") {
                 None if matches!(base, Value::Table(_)) => return Ok(Operation::Ready(Value::Nil)),
                 None => return Err(index_error(&base)),
                 Some(f @ (Value::Function(_) | Value::Native(_))) => {
-                    return Ok(Operation::Call(f, vec![base, key], "index"));
+                    return Ok(Operation::Call(f, vec![base, key()], "index"));
                 }
                 Some(other) => base = other,
             }
         }
         // Each redirect ends with a raw lookup. The final one can
         // still hit, but cannot start another metamethod dispatch.
-        if let Value::Table(id) = base {
-            let raw = self.get(id, key);
-            if raw != Value::Nil {
-                return Ok(Operation::Ready(raw));
-            }
+        if let Value::Table(id) = base
+            && let Some(raw) = probe(id)
+        {
+            return Ok(Operation::Ready(raw));
         }
         Err("'__index' chain too long; possible loop".into())
     }
@@ -306,13 +320,24 @@ impl Lua {
                 self.set(id, slot?, value);
                 return Ok(Operation::Ready(Value::Nil));
             }
-            match self.metamethod(&base, "__newindex") {
+            // An absent handler stays absent until a mutation invalidates
+            // the cache. Keep the same raw metatable for the cache update.
+            let metatable = self.raw_metatable(&base);
+            let handler = metatable.and_then(|mt| {
+                let table = &self.tables[mt];
+                if table.newindex_unknown {
+                    table.get_name(b"__newindex")
+                } else {
+                    None
+                }
+            });
+            match handler {
                 None => {
                     let Value::Table(id) = base else {
                         return Err(index_error(&base));
                     };
                     let mut cached = true;
-                    if let Some(&mt) = self.metatables.get(&id) {
+                    if let Some(mt) = metatable {
                         cached = !self.tables[mt].newindex_unknown;
                         self.tables[mt].newindex_unknown = false;
                     }
@@ -651,6 +676,100 @@ mod tests {
             assert(tostring(obj)=='test')
         "#,
         )?;
+        Ok(())
+    }
+
+    #[test]
+    fn redirected_reads_preserve_the_handler_key() -> Result<()> {
+        Lua::new().run(
+            br#"
+            local function check()
+                local target = {[0]='zero', [1]='one'}
+                local mt = {__index=target}
+                local proxy = setmetatable({}, mt)
+                local outer = setmetatable({}, {__index=proxy})
+                assert(outer[-0.0]=='zero' and outer[1.0]=='one')
+                local saved
+                local function fallback(t,k)
+                    assert(t==target)
+                    saved=k
+                    return true
+                end
+                setmetatable(target, {__index=fallback})
+                target[0],target[1]=nil,nil
+                assert(outer[-0.0] and math.type(saved)=='float' and 1/saved==-math.huge)
+                assert(outer[1.0] and math.type(saved)=='float')
+                assert(outer[nil] and saved==nil)
+                assert(outer[0/0] and saved~=saved)
+                local key='x\0'..string.rep('x',50)
+                assert(outer[key] and saved==key)
+                mt.__index=nil
+                assert(outer[key]==nil)
+                mt.__index={[key]=false}
+                assert(outer[key]==false)
+            end
+            check()
+            assert(load(string.dump(check)))()
+        "#,
+        )?;
+        Ok(())
+    }
+
+    #[test]
+    fn negative_cache_tracks_shared_handler_revival() -> Result<()> {
+        Lua::new().run(
+            br#"
+            local function check()
+                local mt={}
+                local a,b=setmetatable({},mt),setmetatable({},mt)
+                a.first=1
+                b.second=2
+                assert(a.first==1 and b.second==2)
+                local sink={}
+                mt.__newindex=sink
+                a.changed=3
+                b.changed=4
+                assert(rawget(a,'changed')==nil and rawget(b,'changed')==nil)
+                assert(sink.changed==4)
+                mt.__newindex=nil
+                a.third=5
+                for i=1,50 do mt[i]=i end
+                rawset(mt,'__newindex',function(t,k,v) sink[t]=v end)
+                b.third=6
+                assert(a.third==5 and b.third==nil and sink[b]==6)
+                rawset(mt,'__newindex',nil)
+                b.third=7
+                mt.__newindex=false
+                assert(not pcall(function() a.other=8 end) and b.third==7)
+                mt.__newindex=mt
+                mt.missing=9
+                a.other=10
+                assert(mt.other==10 and a.other==nil)
+            end
+            check()
+            assert(load(string.dump(check)))()
+        "#,
+        )?;
+        Ok(())
+    }
+
+    #[test]
+    fn raw_redirects_do_not_materialize_callback_keys() -> Result<()> {
+        let mut vm = Lua::new();
+        let source = vm.alloc();
+        let meta = vm.alloc();
+        let target = vm.alloc();
+        vm.install_metatable(source, meta);
+        vm.set(meta, Key::literal(b"__index"), Value::Table(target));
+        vm.set(target, Key::literal(b"flag"), Value::Bool(false));
+        for (name, expected) in [("flag", Value::Bool(false)), ("missing", Value::Nil)] {
+            let result = vm.lookup_chain(
+                Value::Table(source),
+                |id| vm.tables[id].get_name(name.as_bytes()),
+                || panic!("raw lookup does not call guest code"),
+            )?;
+            assert_eq!(result.finish(&mut vm)?, expected);
+        }
         Ok(())
     }
 

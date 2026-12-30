@@ -1446,34 +1446,50 @@ verus! {
         deferred_read(t.sparse,Key::Bytes(name));
     }
     // BEGIN LOOKUP
-    // pub(super) fn lookup_op(&self, mut base: Value, key: Value) -> Result<Operation> {
+    // pub(super) fn lookup_op(&self, base: Value, key: Value) -> Result<Operation> {
+    //     // Normalize once for all raw probes. The handler still receives
+    //     // the original value, including nil, NaN and negative zero.
+    //     let slot = Key::new(key.clone());
+    //     self.lookup_chain(
+    //         base,
+    //         |id| slot.as_ref().and_then(|k| self.tables[id].get(k)),
+    //         || key,
+    //     )
+    // }
+    // END LOOKUP
+
+    // BEGIN LOOKUP CHAIN
+    // pub(super) fn lookup_chain(
+    //     &self,
+    //     mut base: Value,
+    //     probe: impl Fn(usize) -> Option<Value>,
+    //     key: impl FnOnce() -> Value,
+    // ) -> Result<Operation> {
     //     for _ in 0..2000 {
-    //         if let Value::Table(id) = base {
-    //             let raw = self.get(id, key.clone());
-    //             if raw != Value::Nil {
-    //                 return Ok(Operation::Ready(raw));
-    //             }
+    //         if let Value::Table(id) = base
+    //             && let Some(raw) = probe(id)
+    //         {
+    //             return Ok(Operation::Ready(raw));
     //         }
     //         match self.metamethod(&base, "__index") {
     //             None if matches!(base, Value::Table(_)) => return Ok(Operation::Ready(Value::Nil)),
     //             None => return Err(index_error(&base)),
     //             Some(f @ (Value::Function(_) | Value::Native(_))) => {
-    //                 return Ok(Operation::Call(f, vec![base, key], "index"));
+    //                 return Ok(Operation::Call(f, vec![base, key()], "index"));
     //             }
     //             Some(other) => base = other,
     //         }
     //     }
     //     // Each redirect ends with a raw lookup. The final one can
     //     // still hit, but cannot start another metamethod dispatch.
-    //     if let Value::Table(id) = base {
-    //         let raw = self.get(id, key);
-    //         if raw != Value::Nil {
-    //             return Ok(Operation::Ready(raw));
-    //         }
+    //     if let Value::Table(id) = base
+    //         && let Some(raw) = probe(id)
+    //     {
+    //         return Ok(Operation::Ready(raw));
     //     }
     //     Err("'__index' chain too long; possible loop".into())
     // }
-    // END LOOKUP
+    // END LOOKUP CHAIN
 
     // BEGIN ASSIGN
     // pub(super) fn assign_op(&mut self, base: Value, key: Value, value: Value) -> Result<Operation> {
@@ -1514,13 +1530,24 @@ verus! {
     //             self.set(id, slot?, value);
     //             return Ok(Operation::Ready(Value::Nil));
     //         }
-    //         match self.metamethod(&base, "__newindex") {
+    //         // An absent handler stays absent until a mutation invalidates
+    //         // the cache. Keep the same raw metatable for the cache update.
+    //         let metatable = self.raw_metatable(&base);
+    //         let handler = metatable.and_then(|mt| {
+    //             let table = &self.tables[mt];
+    //             if table.newindex_unknown {
+    //                 table.get_name(b"__newindex")
+    //             } else {
+    //                 None
+    //             }
+    //         });
+    //         match handler {
     //             None => {
     //                 let Value::Table(id) = base else {
     //                     return Err(index_error(&base));
     //                 };
     //                 let mut cached = true;
-    //                 if let Some(&mt) = self.metatables.get(&id) {
+    //                 if let Some(mt) = metatable {
     //                     cached = !self.tables[mt].newindex_unknown;
     //                     self.tables[mt].newindex_unknown = false;
     //                 }
@@ -1564,15 +1591,13 @@ verus! {
 
     // BEGIN IDENTIFIER
     // fn lookup_identifier(&self, base: Value, name: &str) -> Result<meta::Operation> {
-    //     if let Value::Table(id) = base {
-    //         let raw = self.get_literal(id, name.as_bytes());
-    //         if raw != Value::Nil || !self.metatables.contains_key(&id) {
-    //             return Ok(meta::Operation::Ready(raw));
-    //         }
-    //     }
-    //     // A metamethod may retain its key or suspend. Give it ordinary
-    //     // owned bytes and preserve the full __index chain limit.
-    //     self.lookup_op(base, bytes(name))
+    //     // Redirects can keep borrowing the name. Only a guest callback
+    //     // can retain its key or suspend with it on the stack.
+    //     self.lookup_chain(
+    //         base,
+    //         |id| self.tables[id].get_name(name.as_bytes()),
+    //         || bytes(name),
+    //     )
     // }
     // END IDENTIFIER
 
@@ -1783,6 +1808,25 @@ verus! {
         cache_sound(Cached {table:blank(),unknown:false},name,ops);
     }
 
+    // A negative hit skips the raw table read. Otherwise the borrowed
+    // name probe above must return the current handler after any updates.
+    spec fn cached_read(t:Cached,name:Seq<u8>) -> Option<int> {
+        if t.unknown { read(t.table.sparse.values,name_slot(t.table,name)) }
+        else { None }
+    }
+
+    proof fn cached_dispatch(t:Cached,name:Seq<u8>,ops:Seq<CacheOp>)
+        requires safe_cache(t,name),
+        ensures ({
+            let after=tracked(t,name,ops);
+            cached_read(after,name)==get(after.table,Key::Bytes(name))
+        }),
+    {
+        cache_sound(t,name,ops);
+        let after=tracked(t,name,ops);
+        borrowed_read(after.table,name);
+    }
+
     // A target is a table or another value with its two raw handlers.
     // Method selection does not execute guest code. The original key
     // identity is separate from its optional normalized storage slot.
@@ -1990,6 +2034,34 @@ verus! {
                 ==Reply::Read(read(t.sparse.values,name_slot(t,name))),
     {
         borrowed_read(t,name);
+    }
+
+    // An identifier can stay borrowed across all redirects, including
+    // the last permitted raw probe. Only an actual call receives a key.
+    proof fn forwarded_identifier(heap:Targets,id:int,q:Query,n:nat,t:Mixed,name:Seq<u8>)
+        requires
+            q.access is Read,q.slot==Some(Key::Bytes(name)),
+            n<=2000,forwarded(heap,id,q,n),
+            heap(receiver(heap,id,q,n)).table==Some(t),coherent(t),
+            read(t.sparse.values,name_slot(t,name)).is_some(),
+        ensures
+            resolve(heap,id,q,2000)==Reply::Read(read(t.sparse.values,name_slot(t,name))),
+    {
+        borrowed_read(t,name);
+        assert(raw(heap(receiver(heap,id,q,n)),q).is_some());
+        if n==2000 { last_read(heap,id,q); }
+        else { first_terminal(heap,id,q,n,2000); }
+    }
+
+    proof fn forwarded_callback(heap:Targets,id:int,q:Query,n:nat,f:int)
+        requires
+            q.access is Read,n<2000,forwarded(heap,id,q,n),
+            raw(heap(receiver(heap,id,q,n)),q).is_none(),
+            heap(receiver(heap,id,q,n)).index==Handler::Callable(f),
+        ensures
+            resolve(heap,id,q,2000)==Reply::Invoke(f,receiver(heap,id,q,n),q.original,q.access),
+    {
+        first_terminal(heap,id,q,n,2000);
     }
 
     // BEGIN BYTE VIEW

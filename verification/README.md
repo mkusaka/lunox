@@ -238,7 +238,11 @@ even if another failed thread holds that identity. The source checker
 pins the request status, client jump and callback result. A self-reset retains just frames with close work.
 `expose_callback` swaps the innermost frame with the supplied base,
 preserves the other frames and appends the error result before counting.
-The model assumes the thread and protection boundary have matched.
+`callback_result` composes these steps for an innermost callback.
+A direct throw keeps the top slot even with a memory marker, whereas
+a reported memory failure contributes only the final error value.
+The model assumes the thread and protection boundary have matched,
+a handler is installed and no intervening operation edits the frame.
 A separate sequence model verifies that exposing
 the callback frame and yielded suffix keeps the caller prefix separate,
 preserves root membership and splits edited slots from new arguments on
@@ -1241,13 +1245,36 @@ sequence. A budget at least that large gives exact final free membership.
 For smaller budgets, the returned worklist and free lists satisfy the
 same partition required for another slice or an intervening allocation.
 
+The source-matched `advance_work` consumes a consecutive prefix from
+the supplied cursor. It advances exactly when budget and entries remain,
+including over zero-cost entries. Every earlier prefix costs strictly
+less than the initial budget. The returned budget is its saturated
+remainder against the mathematical sum, even when that sum exceeds
+`usize::MAX`. An exhausted or out-of-range cursor stays unchanged.
+
 `host_to_pause` checks repeated incremental C-host requests after the
 atomic phase, with fixed parameters, positive work quota and no new
 allocation or debt. It uses the source-matched `step_credit` and the
-budgeted sweep model. A call either consumes credit, shortens the
-pending worklist, or reaches the pause with exact free-list membership.
+budgeted sweep model. The batch projection uses positive quota rounded
+up in groups of twenty. A pause requires strict excess over the remaining
+batch cost and an empty worklist. A call consumes credit, shortens
+the worklist, reduces remaining batches or reaches a pause with exact
+free-list membership. This allows any initial batch count, including an
+empty worklist with outstanding transition costs.
 The proof allows positive, zero and negative signed requests. It excludes
 the generational and zero-quota full-collection branches.
+
+`planned_host_to_pause` starts at the first traversal cost. Positive
+refill credit can delay a slice, but every such call strictly reduces it.
+A slice advances the cursor or enters atomic with a positive remainder.
+Exact exhaustion at the last entry therefore requires another slice.
+The model rounds up the two fixed items, planned root count and actual
+mark candidates together in groups of twenty, then adds six transition
+batches. It passes this count and the reset credit to `host_to_pause`.
+It assumes the supplied partition is the result of the atomic mark,
+a representable total item count and no intervening allocation. It
+does not derive liveness from the cost plan or prove the cost of each
+object matches Lua.
 
 ## Loop optimizations and frame bounds
 
@@ -2547,6 +2574,14 @@ replaces it, including when the new error is nil. The `last_failure`
 lemma characterizes the carried error for every prefix and the initial
 error when every callback succeeded. The source checker tracks the
 reverse traversal and restoration of the pending value.
+
+For thread reset, `base_trace` first selects the peer prefix when present,
+even if empty, or the editable row otherwise. An absent row is modeled
+as empty. The executable projection of `take_base_closers` preserves the
+order and multiplicity of valid one-based indices and skips zero and
+out-of-range indices. Its result feeds `unwind_trace` with the error left
+after the activation frames close. The checker pins selection, root
+publication before row removal and dispatch after the activation loop.
 
 This is a projection of completed unwinds. It takes any handler effects
 as part of the supplied error reports and assumes stable error identity

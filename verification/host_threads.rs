@@ -97,6 +97,33 @@ verus! {
         let count=resume_count(true,false,base.len(),base.len());
         (base,count)
     }
+
+    // A direct lua_error always takes jump 1. A failed request can
+    // instead take jump 4, even with the same token on top. Model one
+    // innermost callback with a handler installed and no intervening edits.
+    fn callback_result(mut base:Vec<u64>,error:u64,direct:bool,memory:bool)
+        -> (out:(Vec<u64>,Option<i64>))
+        requires base.len()+2<=usize::MAX,
+        ensures ({
+            let visible=if !direct && memory {base@.push(error)}
+                else {base@.push(error).push(error)};
+            &&& out.0@==visible
+            &&& out.1.is_some()==(visible.len()<=i32::MAX)
+            &&& (out.1.is_some() ==> out.1.unwrap()==visible.len())
+        }),
+    {
+        let status=if memory {4i64} else {0i64};
+        let jump=if !direct && status==4 {4i64} else {1i64};
+        let result=if jump==4 {-5i64} else {-1i64};
+        let ghost previous=base@;
+        base.push(error);
+        let mut deferred=Vec::new();
+        retain_callback(&mut deferred,base,result,false,false);
+        assert(deferred.len()==1);
+        assert(previous.push(error).drop_last() =~= previous);
+        assert(deferred@[0]@==if !direct && memory {previous} else {previous.push(error)});
+        expose_callback(deferred.as_mut_slice(),Vec::new(),error)
+    }
 }
 
 // Project API values to opaque identities. Each suspended caller retains

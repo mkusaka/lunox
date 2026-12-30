@@ -972,15 +972,13 @@ impl Lua {
     }
 
     fn lookup_identifier(&self, base: Value, name: &str) -> Result<meta::Operation> {
-        if let Value::Table(id) = base {
-            let raw = self.get_literal(id, name.as_bytes());
-            if raw != Value::Nil || !self.metatables.contains_key(&id) {
-                return Ok(meta::Operation::Ready(raw));
-            }
-        }
-        // A metamethod may retain its key or suspend. Give it ordinary
-        // owned bytes and preserve the full __index chain limit.
-        self.lookup_op(base, bytes(name))
+        // Redirects can keep borrowing the name. Only a guest callback
+        // can retain its key or suspend with it on the stack.
+        self.lookup_chain(
+            base,
+            |id| self.tables[id].get_name(name.as_bytes()),
+            || bytes(name),
+        )
     }
 
     fn get(&self, id: usize, key: Value) -> Value {
@@ -3630,6 +3628,38 @@ print(temps())
         "#;
         Lua::new().run(code)?;
         let proto = crate::codegen::compile_chunk(code, b"=identifiers")?;
+        Lua::new().run_bytecode(&crate::chunk::dump(&proto, false)?)?;
+        Ok(())
+    }
+
+    #[test]
+    fn borrowed_identifiers_follow_the_final_raw_receiver() -> Result<()> {
+        let code = br#"
+            local function check()
+                local remembered, owner
+                local final = setmetatable({flag=false}, {__index=function(t, name)
+                    remembered,owner=name,t
+                    return function(self) return self end
+                end})
+                local middle = setmetatable({}, {__index=final})
+                local proxy = setmetatable({}, {__index=middle})
+                local verify=assert
+                do
+                    local _ENV=proxy
+                    verify(flag==false and remembered==nil)
+                    verify(remote(proxy)==proxy and owner==final and remembered=='remote')
+                end
+                assert(proxy:forward()==proxy)
+                collectgarbage()
+                assert(remembered=='forward' and owner==final)
+                middle.forward=function() return 42 end
+                assert(proxy:forward()==42)
+            end
+            check()
+            assert(load(string.dump(check)))()
+        "#;
+        Lua::new().run(code)?;
+        let proto = crate::codegen::compile_chunk(code, b"=redirected")?;
         Lua::new().run_bytecode(&crate::chunk::dump(&proto, false)?)?;
         Ok(())
     }

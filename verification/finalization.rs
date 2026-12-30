@@ -557,5 +557,64 @@ fn unwind_trace(values:&[Value], reports:&[Option<Value>], initial:Option<Value>
     }
     (trace,pending)
 }
+
+// Prefix presence takes priority even when its length is zero.
+// An absent backing row has the same selection as an empty row.
+spec fn marked_base(slots:Seq<Value>, markers:Seq<usize>, n:int) -> Seq<Value>
+    decreases n
+{
+    if n<=0 { Seq::empty() }
+    else {
+        let prev=marked_base(slots,markers,n-1);
+        let key=markers[n-1];
+        if 1<=key<=slots.len() { prev.push(slots[key-1]) } else { prev }
+    }
 }
 
+fn collect_base(slots:&[Value], markers:&[usize]) -> (base:Values)
+    ensures
+        base.len()<=markers.len(),
+        base@==marked_base(slots@,markers@,markers.len() as int),
+{
+    let mut base=Vec::new();
+    let mut i=0usize;
+    while i<markers.len()
+        invariant
+            i<=markers.len(), base.len()<=i,
+            base@==marked_base(slots@,markers@,i as int),
+        decreases markers.len()-i
+    {
+        let key=markers[i];
+        if let Some(index)=key.checked_sub(1) {
+            if index<slots.len() { base.push(slots[index]); }
+        }
+        assert(base@==marked_base(slots@,markers@,i+1));
+        i+=1;
+    }
+    base
+}
+
+// Entry to the base unwind follows all activation closes, so initial
+// is the incoming error at that boundary and not necessarily at reset.
+fn base_trace(has_prefix:bool, prefix:&[Value], row:&[Value], markers:&[usize],
+              reports:&[Option<Value>], initial:Option<Value>)
+    -> (out:(Vec<Values>,Option<Value>))
+    requires reports.len()==marked_base(if has_prefix {prefix@} else {row@},
+                                      markers@,markers.len() as int).len(),
+    ensures ({
+        let selected=marked_base(if has_prefix {prefix@} else {row@},
+                                 markers@,markers.len() as int);
+        &&& out.0.len()==selected.len()
+        &&& out.1==carried(initial,reports@,reports.len() as int)
+        &&& forall |i:int| 0<=i<selected.len() ==> (#[trigger] out.0@[i])@ ==
+            match carried(initial,reports@,i) {
+                Some(e)=>seq![selected[selected.len()-1-i],e],
+                None=>seq![selected[selected.len()-1-i]],
+            }
+    }),
+{
+    let slots=if has_prefix {prefix} else {row};
+    let base=collect_base(slots,markers);
+    unwind_trace(base.as_slice(),reports,initial)
+}
+}
