@@ -1170,6 +1170,15 @@ impl Lua {
                 Err("not enough memory".into())
             }
         });
+        self.host_finish_resize(approved, result)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn host_finish_resize(
+        &mut self,
+        approved: Option<(i64, bool)>,
+        result: Result<()>,
+    ) -> Result<()> {
         match approved {
             None => (),
             Some((_, false)) => return self.host_quota_error(),
@@ -1188,6 +1197,41 @@ impl Lua {
     pub(super) fn host_new_table(&mut self, id: usize, array: usize, hash: usize) -> Result<()> {
         let layout = super::storage::host_capacity(array, hash)?;
         self.host_register_object(super::gc::Object::Table(id), layout)
+    }
+
+    // lua_createtable publishes the empty table after the header
+    // allocation and before the initial array or hash reservation.
+    // A failed resize leaves that first identity available for inspection.
+    #[cfg(target_os = "linux")]
+    pub(super) fn host_create_table(
+        &mut self,
+        id: usize,
+        array: usize,
+        hash: usize,
+        args: &[Value],
+    ) -> Result<()> {
+        if let Err(message) = self.host_new_table(id, 0, 0) {
+            self.host_error_frame(|| args.to_vec())?;
+            return Err(message);
+        }
+        if array == 0 && hash == 0 {
+            return Ok(());
+        }
+        let layout = super::storage::host_capacity(array, hash)?;
+        let wire = self
+            .peer
+            .as_ref()
+            .and_then(|p| p.identities.get(&super::gc::Object::Table(id)))
+            .copied();
+        let Some(wire) = wire else {
+            return self.tables[id].reserve(array, hash);
+        };
+        if !Self::host_approve(Reply::BeginResize, wire, layout)? {
+            self.host_error_frame(|| args.iter().cloned().chain([Table(id)]).collect())?;
+            return self.host_quota_error();
+        }
+        let result = self.tables[id].reserve(array, hash);
+        self.host_finish_resize(Some((wire, true)), result)
     }
 
     #[cfg(target_os = "linux")]

@@ -4354,10 +4354,33 @@ fn sweep_after_drain(
                 mt:None,mode:Vec::new(),range:false,entries}
     }
 
-    spec fn thread_prefix(new:Option<(Value,usize)>) -> Seq<(Value,usize)> {
-        match new {
-            Some(cell) if !(cell.0 is Nil)=>seq![cell],
+    // Presence of the resume prefix is separate from its length. Only
+    // a suspended direct API callback exposes the saved debug function.
+    #[derive(Clone,Copy)]
+    enum SavedThread {
+        New((Value,usize)),
+        Suspended(bool,bool,Option<(Value,usize)>),
+        Other,
+    }
+
+    spec fn thread_prefix(state:SavedThread) -> Seq<(Value,usize)> {
+        match state {
+            SavedThread::New(cell) if !(cell.0 is Nil)=>seq![cell],
+            SavedThread::Suspended(true,true,Some(cell))=>seq![cell],
             _=>Seq::empty(),
+        }
+    }
+
+    fn saved_body(state:SavedThread) -> (out:Option<(Value,usize)>)
+        ensures match out {
+            Some(cell)=>thread_prefix(state)==seq![cell],
+            None=>thread_prefix(state)==Seq::<(Value,usize)>::empty(),
+        },
+    {
+        match state {
+            SavedThread::New(cell) if !matches!(cell.0,Value::Nil)=>Some(cell),
+            SavedThread::Suspended(present,direct,body) if present && direct=>body,
+            _=>None,
         }
     }
 
@@ -4378,15 +4401,26 @@ fn sweep_after_drain(
         // END RUST
     }
 
+    spec fn has_suspended_parent(state:SavedThread) -> bool {
+        match state {
+            SavedThread::Suspended(true,true,Some(_))=>true,
+            _=>false,
+        }
+    }
+
+    // The flattened caller row contains the functions and readable
+    // register prefixes strictly below the direct callback. Its own
+    // mutable arguments are supplied separately through the public row.
     fn thread_snapshot(t:usize,f:usize,id:usize,base:Vec<(Value,usize)>,
-                       new:Option<(Value,usize)>,
+                       state:SavedThread,mut callers:Vec<(Value,usize)>,
                        mut api:Vec<(Value,usize)>) -> (row:HostRow)
         requires
             id>0,t+f+id<=usize::MAX,
-            base.len()+api.len()+thread_prefix(new).len()+2<=usize::MAX,
-            capture_ok(t,f,base@+thread_prefix(new)+api@),
+            base.len()+api.len()+callers.len()+thread_prefix(state).len()+2<=usize::MAX,
+            callers.len()==0 || has_suspended_parent(state),
+            capture_ok(t,f,base@+callers@+thread_prefix(state)+api@),
         ensures ({
-            let cells=base@+thread_prefix(new)+api@;
+            let cells=base@+callers@+thread_prefix(state)+api@;
             &&& row.id==t+f+id-1
             &&& gray_decode(t,f,row.id)==Object::Thread(id)
             &&& row.array==0 && row.nodes==0 && row.mt.is_none() && !row.range
@@ -4398,17 +4432,21 @@ fn sweep_after_drain(
         }),
     {
         let token=gray_token(t,f,Some(Object::Thread(id)),0).unwrap();
-        let ghost before=base@;
+        let ghost before=base@+callers@;
+        let body=saved_body(state);
+        let width=if body.is_some() {1usize} else {0usize};
+        assert(width==thread_prefix(state).len());
+        let charge=host_thread_charge(0,base.len(),callers.len()+width,api.len());
         let mut cells=base;
-        if let Some(cell)=new {
-            if !matches!(cell.0,Value::Nil) { cells.push(cell); }
-        }
-        assert(cells@ =~= before+thread_prefix(new));
-        let ghost expected=before+thread_prefix(new)+api@;
+        cells.append(&mut callers);
+        assert(cells@==before);
+        if let Some(cell)=body { cells.push(cell); }
+        assert(cells@ =~= before+thread_prefix(state));
+        let ghost expected=before+thread_prefix(state)+api@;
         cells.append(&mut api);
         assert(cells@==expected);
         let entries=strong_entries(t,f,cells.as_slice());
-        let charge=host_thread_charge(0,0,0,cells.len());
+        assert(charge==cells.len()+2);
         HostRow{id:token,array:0,nodes:0,units:Some(charge-1),
                 mt:None,mode:Vec::new(),range:false,entries}
     }

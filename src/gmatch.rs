@@ -394,6 +394,31 @@ mod tests {
     }
 
     #[test]
+    fn only_consumed_captures_must_be_closed() -> Result<()> {
+        Lua::new().run(
+            br#"
+            -- A replacement table only reads the first capture. A callback
+            -- consumes every capture before entering its body.
+            local subject, pattern = "abcd", "(ab)("
+            local out, count = subject:gsub(pattern, {ab = "Z"})
+            assert(out == "Zcd" and count == 1)
+            local called = false
+            local ok, why = pcall(string.gsub, subject, pattern, function()
+                called = true
+            end)
+            assert(not ok and not called and why:find("unfinished capture", 1, true))
+            assert(subject:gsub(pattern, "Z") == "Zcd")
+            assert(subject:gsub(pattern, "<%1>") == "<ab>cd")
+            assert(subject:gsub(pattern, "<%0>") == "<ab>cd")
+            assert(not pcall(string.gsub, subject, pattern, "%2"))
+            assert(not pcall(string.match, subject, pattern))
+            assert(not pcall(string.find, subject, pattern))
+        "#,
+        )?;
+        Ok(())
+    }
+
+    #[test]
     fn substitution_propagates_errors_and_allows_nested_matches() -> Result<()> {
         Lua::new().run(
             br#"

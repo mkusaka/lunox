@@ -971,7 +971,44 @@ static void suspended_collector_steps(void) {
     }
 }
 
+static void suspended_lua_collector_steps(void) {
+    /* One-unit steps separate discovery of the suspended Lua closure
+     * and its prototype from each table held below the yielding call. */
+    static const char *const scripts[]={
+        "return pause(...)",
+        "local x=pause(...) return x+1",
+        "local a,b,c={},{},{} local x=pause(...) return x,a,b,c"
+    };
+    static const int cases[][4]={
+        /* script, retained tables, args, calls */
+        {0,0,0,17},{1,0,2,17},{1,3,0,20},{2,0,0,20},{2,3,2,23}
+    };
+    for (size_t i=0;i<sizeof(cases)/sizeof(*cases);++i) {
+        const int *c=cases[i];
+        const char *s=scripts[c[0]];
+        lua_State *L=luaL_newstate();
+        assert(L);
+        lua_gc(L,LUA_GCINC);
+        lua_gc(L,LUA_GCSTOP);
+        lua_gc(L,LUA_GCPARAM,LUA_GCPSTEPMUL,100);
+        lua_State *T=lua_newthread(L);
+        for (int j=0;j<c[1];++j) lua_createtable(T,j*3,0);
+        lua_pushcfunction(L,park_gc_callback);
+        lua_setglobal(L,"pause");
+        assert(!luaL_loadbuffer(T,s,strlen(s),"=test"));
+        for (int j=0;j<c[2];++j) lua_pushinteger(T,33);
+        int n=0;
+        assert(lua_resume(T,L,c[2],&n)==LUA_YIELD && n==c[2]);
+        lua_gc(L,LUA_GCPARAM,LUA_GCPSTEPSIZE,8);
+        lua_gc(L,LUA_GCCOLLECT);
+        assert(forced_cycle(L)==c[3]);
+        assert(lua_status(T)==LUA_YIELD && lua_gettop(T)==2*c[2]);
+        lua_close(L);
+    }
+}
+
 static void collector_steps(void) {
+    suspended_lua_collector_steps();
     suspended_collector_steps();
     resumed_collector_steps();
     active_collector_steps();

@@ -6004,7 +6004,54 @@ static void partial_replacements(void) {
     }
 }
 
+static void date_table_slots(void) {
+    static const char *calls[]={
+        "os.date('!*t',0)",
+        "os.date('!*t',0,'year')",
+        "os.date('!*t',0,'year','month','day','hour','min','sec')",
+        "os.date('!*t',0,'year','month','day','hour','min','sec','yday','wday')",
+        "os.date('!*t',0,'year','month','day','hour','min','sec','yday','wday','isdst')",
+        "os.time({year=1970,month=1,day=1,hour=0,min=0,sec=0,isdst=false},47)"
+    };
+    static const int inputs[]={2,3,8,10,11,0};
+    for (int mode=0;mode<9;++mode) {
+        int i=mode<6 ? mode : mode==8 ? 5 : 0;
+        Ledger state={0};
+        lua_State *L=lua_newstate(diagnostic_alloc,&state,1);
+        assert(L);
+        luaL_openselectedlibs(L,LUA_GLIBK|LUA_OSLIBK,0);
+        lua_State *t=lua_newthread(L);
+        assert(!luaL_loadbuffer(t,calls[i],strlen(calls[i]),"=w"));
+        if (mode<6) state.reject_tag=LUA_TSTRING;
+        else if (mode==6) state.reject_tag=LUA_TTABLE;
+        else state.deny_part=16*24+8;
+        int n,status=lua_resume(t,L,0,&n);
+        state.reject_tag=state.deny_part=0;
+        if (mode==4) assert(status==LUA_OK && !n && !state.denied);
+        else {
+            assert(status==LUA_ERRMEM && !strcmp(lua_tostring(t,n),"not enough memory"));
+            if (mode<6) {
+                assert(state.denied==2 && n==inputs[i]+3 && lua_istable(t,n-2));
+                if (mode==3) assert(lua_isboolean(t,n-1) && !lua_toboolean(t,n-1));
+                else assert(lua_tointeger(t,n-1)==(mode==0 ? 1970 : 1));
+            } else if (mode==6) assert(n==3);
+            else if (mode==7) {
+                assert(n==4 && lua_istable(t,3));
+                lua_pushnil(t);assert(!lua_next(t,3));
+                lua_pushinteger(t,19);lua_setfield(t,3,"ok");
+                assert(lua_getfield(t,3,"ok")==LUA_TNUMBER && lua_tointeger(t,-1)==19);
+            } else {
+                assert(n==5 && lua_istable(t,1) && lua_rawequal(t,1,4));
+                assert(lua_isinteger(t,2) && !strcmp(lua_tostring(t,3),"wday"));
+            }
+        }
+        lua_close(L);
+        assert(!state.live);
+    }
+}
+
 static void time_field_slots(void) {
+    date_table_slots();
     static const struct {const char *args,*message;int field,denied;} cases[]={
         {"{},47","field 'year' missing in date table",LUA_TNIL,2},
         {"{year=true},47","field 'year' is not an integer",LUA_TBOOLEAN,3},

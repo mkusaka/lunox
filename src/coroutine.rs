@@ -384,16 +384,42 @@ impl Threads {
     // below the resumed function and the function itself remain hidden.
     // An unstarted coroutine may still hold its body outside the API row.
     #[cfg(feature = "c-host")]
-    pub(super) fn host_step_row(&self, id: usize) -> (&[Value], Option<&Value>, &[Value]) {
-        let body = match self.states.get(&id) {
-            Some(State::New(value)) if !matches!(value, Value::Nil) => Some(value),
-            Some(State::Suspended(_)) if self.visible_callback(id) => {
-                self.debug.get(&id).and_then(|debug| debug.stack.last())
+    pub(super) fn host_step_row(
+        &self,
+        id: usize,
+        mut visit: impl FnMut(&Value),
+    ) -> (usize, usize, usize) {
+        let prefix = self.host_prefix(id);
+        prefix.iter().for_each(&mut visit);
+        let mut active = 0;
+        match self.states.get(&id) {
+            Some(State::New(value)) if !matches!(value, Value::Nil) => {
+                visit(value);
+                active = 1;
             }
-            _ => None,
-        };
+            Some(State::Suspended(_)) if self.visible_callback(id) => {
+                if let Some(debug) = self.debug.get(&id) {
+                    for (i, function) in debug.stack.iter().enumerate() {
+                        visit(function);
+                        active += 1;
+                        // Only the innermost callback exposes its slots
+                        // in the editable API row below.
+                        if i + 1 < debug.stack.len()
+                            && let Some(frame) = debug.locals.get(i)
+                        {
+                            frame.visit_host_slots(function, |value| {
+                                visit(value);
+                                active += 1;
+                            });
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
         let row = self.test_slots.get(&id).map_or(&[][..], Vec::as_slice);
-        (self.host_prefix(id), body, row)
+        row.iter().for_each(visit);
+        (prefix.len(), active, row.len())
     }
 
     pub(super) fn trace(&self, id: usize, mut visit: impl FnMut(&Value)) {

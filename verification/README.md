@@ -1554,16 +1554,22 @@ values. The snapshot depends on the supplied parked main row and
 capture widths. It does not reconstruct unrelated suspended frames.
 
 `thread_snapshot` projects a child thread to an ordered strong row.
-The pre-resume prefix precedes the function slot and public API slots.
+The pre-resume prefix precedes suspended caller slots, the saved function
+and public API slots. Each caller contributes its function followed by
+`visit_host_slots` in stack order. The innermost callback contributes its
+function and the editable API row, so its arguments occur once.
 A dormant body or the saved function of a directly yielded C callback
 occupies that slot. After a dormant body moves to the public stack, a
-nil placeholder contributes nothing. The checker also pins the test
-for a visible direct callback.
-The charge is two units plus the resulting length. Both callbacks and
+nil placeholder contributes nothing. `saved_body` distinguishes an
+empty but present pre-resume prefix from an absent one and requires
+both a direct callback and its saved function for a suspended slot.
+The checker pins the visibility test. `host_thread_charge` takes the
+prefix length, caller and function width, and public API length separately.
+The combined charge is two units plus the resulting length. Both callbacks and
 threads use `strong_entries` to preserve edge and byte occurrence order.
 The checker pins the body and API lookup in `host_step_row`. This
-projection takes the current row and representable token bounds as
-inputs and does not describe suspended Lua registers.
+projection takes the flattened caller slots and representable token
+bounds as inputs. It does not establish completeness of the debug view.
 
 `host_transcript` replays a sequence of table snapshots. The next ID
 must match the top of the pending stack. The initial graph must drain
@@ -2249,6 +2255,11 @@ a populated lower bound (or zero) and a missing upper bound without
 assuming monotonicity. The checker pins `Lua::len` and the borrowed
 byte-key query, and requires stored keys to have static lifetime.
 A border need not be unique for tables with holes.
+For the same traces, `trace_prefix_bound` establishes the cardinality
+precondition of the executable sparse search by removing each observed
+integer key once. The source check compares the two count definitions.
+This link assumes the membership observations agree with the mixed
+representation. It does not verify the underlying hash table.
 
 For every deterministic projection of normalized keys, filtering by
 hash before comparing keys preserves the reference lookup, even if
@@ -2510,6 +2521,16 @@ identity. A completed copy restores the exact caller roots, even if both
 callbacks produced arbitrary additional object identities. The model
 abstracts the callbacks as appending temporary objects and assumes
 allocation succeeds. It uses the ordinary `sequence_write` branch.
+
+The same file proves `evaluated_call` for any number of operands.
+If each collectable operand already occurs among the evaluation roots,
+scanning them again leaves membership unchanged. Restoring the expression
+mark removes arbitrary call temporaries in either implementation. The
+checker pins the source call entry, method and vararg rooting sites.
+The lemma assumes the operand coverage established by expression
+evaluation. Hook substitutions and retries still use the dispatch scan.
+`tests/lua/evaluated-call.lua` exercises a fresh receiver, a method
+returned by a metamethod, and a sparse open list under collection.
 
 For failed writes before callback dispatch, the checker pins the Linux
 sequence branch, the nonraw C API branch and the shared anchor walk.

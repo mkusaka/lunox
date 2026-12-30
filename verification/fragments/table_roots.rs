@@ -47,6 +47,42 @@ impl Roots {
     }
 }
 
+// A source call's scalar selections and open list have already been
+// evaluated. The projection to object IDs drops primitive values.
+// Extra roots are allowed, e.g. discarded siblings of a selected result.
+proof fn evaluated_call(
+    prefix:Seq<u64>, evaluated:Seq<u64>, operands:Seq<u64>, temporary:Seq<u64>, id:u64,
+)
+    requires
+        forall |i:int| 0<=i<operands.len() ==> evaluated.contains(#[trigger] operands[i]),
+    ensures
+        (prefix+evaluated+operands).contains(id) == (prefix+evaluated).contains(id),
+        (prefix+evaluated+temporary).take(prefix.len() as int) == prefix,
+        (prefix+evaluated+operands+temporary).take(prefix.len() as int) == prefix,
+{
+    let live=prefix+evaluated;
+    let scanned=live+operands;
+    if scanned.contains(id) {
+        let i=choose |i:int| 0<=i<scanned.len() && scanned[i]==id;
+        if i<live.len() {
+            assert(live[i]==id);
+        } else {
+            assert(operands[i-live.len()]==id);
+            assert(evaluated.contains(id));
+            let j=choose |j:int| 0<=j<evaluated.len() && evaluated[j]==id;
+            assert(live[prefix.len()+j]==id);
+        }
+        assert(live.contains(id));
+    }
+    if live.contains(id) {
+        let i=choose |i:int| 0<=i<live.len() && live[i]==id;
+        assert(scanned[i]==id);
+        assert(scanned.contains(id));
+    }
+    assert((live+temporary).take(prefix.len() as int) =~= prefix);
+    assert((scanned+temporary).take(prefix.len() as int) =~= prefix);
+}
+
 struct Sequence {
     roots:Roots,
     result:Value,

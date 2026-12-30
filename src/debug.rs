@@ -1027,7 +1027,7 @@ impl Lua {
     }
 
     fn dispatch_entry(&mut self, f: Value, mut args: Values) -> Result<Values> {
-        // invoke_named already rooted this native and its arguments. With
+        // The caller rooted this native and its arguments. With
         // no entry hook they cannot change before the first dispatch, and
         // a native needs neither __call redirection nor the tail-call loop.
         if !self.debug_state.hook_enabled {

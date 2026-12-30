@@ -1349,6 +1349,58 @@ verus! {
         get(t,Key::Int(i as i64)).is_some()
     }
 
+    spec fn prefix_occupied(keys: Seq<bool>, end: int) -> nat
+        decreases end,
+    {
+        if end <= 0 { 0 } else {
+            prefix_occupied(keys, end - 1) + if keys[end] { 1nat } else { 0nat }
+        }
+    }
+
+    // Each present integer key contributes exactly once. Removing it
+    // leaves every earlier observation unchanged, including tombstones.
+    proof fn prefix_bound(t:Mixed,keys:Seq<bool>,n:int)
+        requires
+            coherent(t),0<=n<=i64::MAX,n<keys.len(),
+            forall|i:int| 1<=i<=n ==> #[trigger] keys[i]==stored(t,i),
+        ensures prefix_occupied(keys,n)<=live(t),
+        decreases n,
+    {
+        if n==0 {
+            count_bounds(t.array);
+            count_bounds(t.sparse.values);
+        } else {
+            let k=Key::Int(n as i64);
+            let prev=modify(t,k,None,0);
+            mixed_write(t,k,None,0,k);
+            assert forall|i:int| 1<=i<n implies #[trigger] keys[i]==stored(prev,i) by {
+                assert(keys[i]==stored(t,i));
+                assert(Key::Int(i as i64)!=k);
+                mixed_write(t,k,None,0,Key::Int(i as i64));
+            }
+            prefix_bound(prev,keys,n-1);
+            count_modify(t,k,None,0);
+            assert(keys[n]==stored(t,n));
+            assert(prefix_occupied(keys,n)==prefix_occupied(keys,n-1)
+                + if keys[n] { 1nat } else { 0nat });
+        }
+    }
+
+    proof fn trace_prefix_bound(t:Mixed,ops:Seq<Update>,keys:Seq<bool>)
+        requires
+            coherent(t),tally(t,ops)<i64::MAX,tally(t,ops)+1<keys.len(),
+            forall|i:int| 1<=i<=tally(t,ops)+1 ==>
+                #[trigger] keys[i]==stored(replay(t,ops),i),
+        ensures prefix_occupied(keys,tally(t,ops)+1)<=tally(t,ops),
+    {
+        let out=replay(t,ops);
+        mixed_trace(t,ops,Key::Bool(false));
+        count_trace(t,ops);
+        count_bounds(out.array);
+        count_bounds(out.sparse.values);
+        prefix_bound(out,keys,tally(t,ops)+1);
+    }
+
     proof fn run_bound(t:Mixed,n:int)
         requires
             coherent(t),0<=n<=i64::MAX,

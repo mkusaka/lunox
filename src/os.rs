@@ -117,20 +117,49 @@ impl Date {
         })
     }
 
-    fn write_table(&self, vm: &mut Lua, id: usize) -> Result<()> {
-        for (name, n) in [
-            ("year", self.year),
-            ("month", self.month),
-            ("day", self.day),
-            ("hour", self.hour),
-            ("min", self.min),
-            ("sec", self.sec),
-            ("wday", self.weekday + 1),
-            ("yday", self.yday),
+    fn write_table(&self, vm: &mut Lua, id: usize, _args: &[Value]) -> Result<()> {
+        for (name, value) in [
+            ("year", Value::Int(self.year)),
+            ("month", Value::Int(self.month)),
+            ("day", Value::Int(self.day)),
+            ("hour", Value::Int(self.hour)),
+            ("min", Value::Int(self.min)),
+            ("sec", Value::Int(self.sec)),
+            ("yday", Value::Int(self.yday)),
+            ("wday", Value::Int(self.weekday + 1)),
+            ("isdst", Value::Bool(false)),
         ] {
-            vm.assign(id, Key::bytes(name.as_bytes().to_vec()), Value::Int(n))?;
+            #[cfg(all(feature = "c-host", target_os = "linux"))]
+            if vm.peer.is_some() {
+                // lua_setfield pushes its key only after interning it.
+                // A slow insertion also anchors the final destination.
+                let table = Value::Table(id);
+                let key = bytes(name);
+                vm.host_error_part(&key, || {
+                    _args
+                        .iter()
+                        .cloned()
+                        .chain([table.clone(), value.clone()])
+                        .collect()
+                })?;
+                let operation = vm.assign_op(table.clone(), key.clone(), value.clone());
+                if operation.is_err()
+                    && let Some(anchor) = vm.slow_set_anchor(&table)
+                {
+                    vm.host_error_frame(|| {
+                        _args
+                            .iter()
+                            .cloned()
+                            .chain([table, value, key, anchor])
+                            .collect()
+                    })?;
+                }
+                operation?.finish(vm)?;
+                continue;
+            }
+            vm.assign(id, Key::bytes(name.as_bytes().to_vec()), value)?;
         }
-        vm.assign(id, Key::literal(b"isdst"), Value::Bool(false))
+        Ok(())
     }
 
     // On failure checkoption quotes the entire remaining conversion
@@ -377,7 +406,7 @@ impl Lua {
         let Ok(date) = Date::from_time(time) else {
             return self.calendar_failure(vec![Value::Table(id)], RANGE.into());
         };
-        date.write_table(self, id)?;
+        date.write_table(self, id, &[])?;
         if time == -1 {
             return self.calendar_failure(vec![Value::Table(id)], RANGE.into());
         }
@@ -468,10 +497,9 @@ impl Lua {
                     let id = self.guest_table()?;
                     #[cfg(all(feature = "c-host", target_os = "linux"))]
                     if self.peer.is_some() {
-                        self.host_new_table(id, 0, 9)?;
-                        self.tables[id].reserve(0, 9)?;
+                        self.host_create_table(id, 0, 9, &args)?;
                     }
-                    date.write_table(self, id)?;
+                    date.write_table(self, id, &args)?;
                     Value::Table(id)
                 } else {
                     let text = match date.format(format, utc) {

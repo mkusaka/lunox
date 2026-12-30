@@ -1211,19 +1211,26 @@ def check(module, model, name):
             if source.count(edge) != 1:
                 raise ValueError("review lexical and decoded prototype identities")
     if name == "sparse_border":
+        def prefix_model(unit):
+            text = (ROOT / f"verification/{unit}.rs").read_text()
+            start = text.index("    spec fn prefix_occupied(")
+            return text[start:text.index("\n    }", start) + 6]
+
+        if prefix_model("border") != prefix_model("deferred"):
+            raise ValueError("trace and executable border count definitions differ")
         # Remove exactly the two checked annotations, including the
         # cardinality descent. Do not rewrite either membership query.
         for annotation in ("""            invariant
                 1 <= hi <= table.live + 1,
                 table.live < i64::MAX,
                 table.live + 1 < table.keys.len(),
-                occupied(table.keys@, hi as int) < hi,
+                prefix_occupied(table.keys@, hi as int) < hi,
                 lo == 0,
             decreases hi,
         {
             proof {
-                assert(occupied(table.keys@, hi as int)
-                    == occupied(table.keys@, hi - 1) + 1);
+                assert(prefix_occupied(table.keys@, hi as int)
+                    == prefix_occupied(table.keys@, hi - 1) + 1);
                 assert(hi > 1);
             }""", """            invariant
                 0 <= lo < hi <= table.live + 1,
@@ -1315,16 +1322,42 @@ def check(module, model, name):
         if any(locals_source.count(part) != 1 for part in (host_slots, source_hidden, register_hidden)):
             raise ValueError("review active register limits and readable lexical bindings")
         coroutine = (ROOT / "src/coroutine.rs").read_text(encoding="utf8")
-        thread_row = """    pub(super) fn host_step_row(&self, id: usize) -> (&[Value], Option<&Value>, &[Value]) {
-        let body = match self.states.get(&id) {
-            Some(State::New(value)) if !matches!(value, Value::Nil) => Some(value),
-            Some(State::Suspended(_)) if self.visible_callback(id) => {
-                self.debug.get(&id).and_then(|debug| debug.stack.last())
+        thread_row = """    pub(super) fn host_step_row(
+        &self,
+        id: usize,
+        mut visit: impl FnMut(&Value),
+    ) -> (usize, usize, usize) {
+        let prefix = self.host_prefix(id);
+        prefix.iter().for_each(&mut visit);
+        let mut active = 0;
+        match self.states.get(&id) {
+            Some(State::New(value)) if !matches!(value, Value::Nil) => {
+                visit(value);
+                active = 1;
             }
-            _ => None,
-        };
+            Some(State::Suspended(_)) if self.visible_callback(id) => {
+                if let Some(debug) = self.debug.get(&id) {
+                    for (i, function) in debug.stack.iter().enumerate() {
+                        visit(function);
+                        active += 1;
+                        // Only the innermost callback exposes its slots
+                        // in the editable API row below.
+                        if i + 1 < debug.stack.len()
+                            && let Some(frame) = debug.locals.get(i)
+                        {
+                            frame.visit_host_slots(function, |value| {
+                                visit(value);
+                                active += 1;
+                            });
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
         let row = self.test_slots.get(&id).map_or(&[][..], Vec::as_slice);
-        (self.host_prefix(id), body, row)
+        row.iter().for_each(visit);
+        (prefix.len(), active, row.len())
     }"""
         resume_row = """    pub(super) fn host_prefix(&self, id: usize) -> &[Value] {
         self.peer_prefix.get(&id).map_or(&[], Vec::as_slice)
@@ -1468,16 +1501,10 @@ impl HostStrings {
                 charge,
                 std::mem::take(&mut cycle.stack_objects),
             ));
-            let (prefix, body, row) = self.threads.host_step_row(0);
-            cycle.thread_work = Some(host_thread_charge(
-                0,
-                prefix.len(),
-                usize::from(body.is_some()),
-                row.len(),
-            ));
-            for value in prefix.iter().chain(body).chain(row) {
-                remember(cycle, value);
-            }
+            let (base, frames, api) = self
+                .threads
+                .host_step_row(0, |value| remember(cycle, value));
+            cycle.thread_work = Some(host_thread_charge(0, base, frames, api));
         }
     }
 
@@ -1594,20 +1621,14 @@ impl HostStrings {
                         }
                         continue;
                     }
-                    let (prefix, body, row) = self.threads.host_step_row(id);
-                    left = left.saturating_sub(host_thread_charge(
-                        0,
-                        prefix.len(),
-                        usize::from(body.is_some()),
-                        row.len(),
-                    ));
-                    for value in prefix.iter().chain(body).chain(row) {
+                    let (base, frames, api) = self.threads.host_step_row(id, |value| {
                         if let Value::Bytes(bytes) = value {
                             cycle.strings.record(super::ByteKey::Shared(bytes.clone()));
                         } else if let Some(child) = Object::from_value(value) {
                             enqueue(child);
                         }
-                    }
+                    });
+                    left = left.saturating_sub(host_thread_charge(0, base, frames, api));
                     continue;
                 }
             };
@@ -4750,6 +4771,34 @@ let method = method?;
         rust = rust.replace("fn restore(&mut self, mark: Mark) {",
                             "fn restore(&mut self, mark: Mark) -> () {")
     if name == "value":
+        # The source expression boundary retains the original operands.
+        # Host calls and protected handlers still need invoke_scoped.
+        vm = (ROOT / "src/vm.rs").read_text(encoding="utf8")
+        entry = vm[vm.index("    fn eval_call("):vm.index("    fn call(")]
+        one = vm[vm.index("    fn one("):vm.index("    fn eval(")]
+        evaluation = vm[vm.index("    fn eval("):vm.index("    fn eval_scoped")]
+        selected = """            let value = match &env.varargs {
+                Varargs::None => return Err("unexpected '...'".into()),
+                Varargs::Hidden(v) => locals::with_extra(v.as_ref(), |args| at(args, 0)),
+                Varargs::Named(id) => at(&self.expand_varargs(*id, Some(1))?, 0),
+            };
+            self.roots.value(&value);
+            return Ok(value);"""
+        if (vm.count(".invoke_evaluated(") != 2 or vm.count(".eval_call(") != 2
+                or selected not in one or "self.roots.restore(" in entry
+                or "self.roots.values(&values);\n        Ok(values)" not in evaluation
+                or any(fragment not in entry for fragment in (
+                    "let f = self.one(env, target)?;",
+                    "let index = self.one(env, index)?;",
+                    "argv.extend(self.eval(env, &Expr::Vararg)?);",
+                    "self.invoke_evaluated(f, argv, call_symbol(env, expr))",
+                    "self.invoke_evaluated(f, args, call_symbol(env, expr))",
+                    "let call = (self.one(env, f)?, self.list(env, args)?);",
+                    "let recv = self.one(env, base)?;",
+                    "self.roots.value(&f);\n                let argv = self.argument_list(env, args, Some(recv))?;",
+                    "self.guarded(|vm| vm.debug_call(f, args, name, false))",
+                ))):
+            raise ValueError("review source call operand root coverage")
         rust = rust.replace("fn value(&mut self, value: &Value) {",
                             "fn value(&mut self, value: &Value) -> () {")
     if name in ("partition", "sort_range"):

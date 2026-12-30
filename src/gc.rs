@@ -1591,16 +1591,10 @@ impl Lua {
                 charge,
                 std::mem::take(&mut cycle.stack_objects),
             ));
-            let (prefix, body, row) = self.threads.host_step_row(0);
-            cycle.thread_work = Some(host_thread_charge(
-                0,
-                prefix.len(),
-                usize::from(body.is_some()),
-                row.len(),
-            ));
-            for value in prefix.iter().chain(body).chain(row) {
-                remember(cycle, value);
-            }
+            let (base, frames, api) = self
+                .threads
+                .host_step_row(0, |value| remember(cycle, value));
+            cycle.thread_work = Some(host_thread_charge(0, base, frames, api));
         }
     }
 
@@ -1717,20 +1711,14 @@ impl Lua {
                         }
                         continue;
                     }
-                    let (prefix, body, row) = self.threads.host_step_row(id);
-                    left = left.saturating_sub(host_thread_charge(
-                        0,
-                        prefix.len(),
-                        usize::from(body.is_some()),
-                        row.len(),
-                    ));
-                    for value in prefix.iter().chain(body).chain(row) {
+                    let (base, frames, api) = self.threads.host_step_row(id, |value| {
                         if let Value::Bytes(bytes) = value {
                             cycle.strings.record(super::ByteKey::Shared(bytes.clone()));
                         } else if let Some(child) = Object::from_value(value) {
                             enqueue(child);
                         }
-                    }
+                    });
+                    left = left.saturating_sub(host_thread_charge(0, base, frames, api));
                     continue;
                 }
             };

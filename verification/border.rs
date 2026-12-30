@@ -45,11 +45,11 @@ verus! {
 
     // Count only positive integer keys in the potential search range.
     // Non-integer keys can increase live but cannot increase this count.
-    spec fn occupied(keys: Seq<bool>, end: int) -> nat
+    spec fn prefix_occupied(keys: Seq<bool>, end: int) -> nat
         decreases end,
     {
         if end <= 0 { 0 } else {
-            occupied(keys, end - 1) + if keys[end] { 1nat } else { 0nat }
+            prefix_occupied(keys, end - 1) + if keys[end] { 1nat } else { 0nat }
         }
     }
 
@@ -80,7 +80,7 @@ verus! {
         requires
             table.live < i64::MAX,
             table.live + 1 < table.keys.len(),
-            occupied(table.keys@, table.live + 1) <= table.live,
+            prefix_occupied(table.keys@, table.live + 1) <= table.live,
         ensures
             0 <= n <= table.live,
             n == 0 || table.keys@[n as int],
@@ -96,13 +96,13 @@ verus! {
                 1 <= hi <= table.live + 1,
                 table.live < i64::MAX,
                 table.live + 1 < table.keys.len(),
-                occupied(table.keys@, hi as int) < hi,
+                prefix_occupied(table.keys@, hi as int) < hi,
                 lo == 0,
             decreases hi,
         {
             proof {
-                assert(occupied(table.keys@, hi as int)
-                    == occupied(table.keys@, hi - 1) + 1);
+                assert(prefix_occupied(table.keys@, hi as int)
+                    == prefix_occupied(table.keys@, hi - 1) + 1);
                 assert(hi > 1);
             }
             hi -= 1;

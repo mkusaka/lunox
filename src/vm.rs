@@ -1843,10 +1843,25 @@ impl Lua {
             self.debug_state.source_line(*line);
             self.check_callable(&f)
                 .map_err(|err| self.context_at(err, env, target, Some(*line)))?;
-            return self.invoke_scoped(f, argv, call_symbol(env, expr), false);
+            return self.invoke_evaluated(f, argv, call_symbol(env, expr));
         }
         let (f, args) = self.prepare_call(env, expr)?;
-        self.invoke_scoped(f, args, call_symbol(env, expr), false)
+        self.invoke_evaluated(f, args, call_symbol(env, expr))
+    }
+
+    // Only eval_call may use this entry. Its enclosing eval_scoped
+    // retains every result of one and eval, plus the resolved method.
+    // Do not scan a potentially large open argument list a second time.
+    fn invoke_evaluated(
+        &mut self,
+        f: Value,
+        args: Values,
+        name: Option<(&[u8], &'static str)>,
+    ) -> Result<Values> {
+        self.check_exit()?;
+        let result = self.guarded(|vm| vm.debug_call(f, args, name, false));
+        self.check_exit()?;
+        result
     }
 
     // Evaluate the receiver and arguments in the caller's lexical scope
@@ -1973,7 +1988,7 @@ impl Lua {
         let mark = self.roots.mark();
         loop {
             self.roots.restore(mark);
-            // invoke_named retains the original values for this entire call.
+            // The caller retains the original values for this entire call.
             // A transfer hook can replace them. __call and tail calls must
             // also root their own target and argument list on every retry.
             if need_dispatch_scan(&mut already_rooted) {
@@ -5012,6 +5027,17 @@ print(temps())
         let source = include_bytes!("../tests/lua/vararg-root.lua");
         Lua::new().run(source)?;
         let proto = crate::codegen::compile_chunk(source, b"=vararg-root")?;
+        for strip in [false, true] {
+            Lua::new().run_bytecode(&crate::chunk::dump(&proto, strip)?)?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn evaluated_call_roots_cover_receiver_and_open_list() -> Result<()> {
+        let source = include_bytes!("../tests/lua/evaluated-call.lua");
+        Lua::new().run(source)?;
+        let proto = crate::codegen::compile_chunk(source, b"=evaluated-call")?;
         for strip in [false, true] {
             Lua::new().run_bytecode(&crate::chunk::dump(&proto, strip)?)?;
         }
