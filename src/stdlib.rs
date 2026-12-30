@@ -268,6 +268,61 @@ fn decomposition_nan(x: f64) -> Option<f64> {
     }
 }
 
+// Leave at least 54 downward steps for the last multiplication. A
+// preliminary product that rounds to at most the least normal value
+// then finishes at signed zero, even if it rounded upward.
+fn ldexp_step(remaining: i32) -> i32 {
+    if remaining < -1022 {
+        -969
+    } else if remaining > 1023 {
+        1023
+    } else {
+        remaining
+    }
+}
+
+// All factors are normal powers of two. Construct the biased exponent
+// directly, without an integer power loop or reciprocal.
+fn scale_bits(step: i32) -> u64 {
+    ((step + 1023) as u64) << 52
+}
+
+#[cfg(kani)]
+#[kani::proof]
+fn scale_factors_are_normal_and_exact() {
+    let exponent = kani::any::<i64>();
+    let n = (exponent as std::ffi::c_int).clamp(-4096, 4096);
+    let step = ldexp_step(n);
+    let bits = scale_bits(step);
+    assert!((1..=2046).contains(&(bits >> 52)));
+    assert_eq!(bits & ((1_u64 << 52) - 1), 0);
+    assert_eq!((bits >> 52) as i32 - 1023, step);
+    assert_eq!(n, (exponent as u32 as i32).clamp(-4096, 4096));
+}
+
+#[test]
+fn ldexp_preserves_full_exponent_range() {
+    for n in -4096..=4096 {
+        let mut rest = n;
+        let mut count = 0;
+        while rest != 0 {
+            let step = ldexp_step(rest);
+            assert_eq!(scale_bits(step), 2_f64.powi(step).to_bits());
+            rest -= step;
+            if n < 0 && rest != 0 {
+                assert!(rest <= -54);
+            }
+            count += 1;
+            assert!(count <= 5);
+        }
+        assert_eq!(
+            ldexp(1.0, i64::from(n)),
+            ldexp(1.0, (1_i64 << 32) + i64::from(n))
+        );
+        assert_eq!(ldexp(-0.0, i64::from(n)).to_bits(), (-0.0_f64).to_bits());
+    }
+}
+
 fn ldexp(mut x: f64, exponent: i64) -> f64 {
     if let Some(nan) = decomposition_nan(x) {
         return nan;
@@ -276,12 +331,8 @@ fn ldexp(mut x: f64, exponent: i64) -> f64 {
     // above 4096 already forces overflow or underflow for finite x != 0.
     let mut n = (exponent as std::ffi::c_int).clamp(-4096, 4096);
     while n != 0 {
-        // Leave at least 54 downward steps for the last multiplication.
-        // If a preliminary factor makes x subnormal, even rounding it up
-        // to the least normal value cannot prevent eventual signed zero.
-        // All nonzero results therefore round at most once.
-        let step = if n < -1022 { -969 } else { n.min(1023) };
-        x *= 2_f64.powi(step);
+        let step = ldexp_step(n);
+        x *= f64::from_bits(scale_bits(step));
         n -= step;
     }
     x

@@ -317,6 +317,7 @@ KERNELS = [
     ("stdlib", "radix", "radix_step"),
     ("stdlib", "radix", "radix_integer"),
     ("stdlib", "loops", "number_space"),
+    ("stdlib", "loops", "ldexp_step"),
     ("stdlib", "loops", "numeric_span"),
     ("lexer", "loops", "signed_digit"),
     ("lexer", "hexadecimal", "exponent_digits"),
@@ -2147,6 +2148,27 @@ impl FailedCallback {
             }
         }
     }"""
+        debug_groups = """    pub(super) fn trace_protected(&self, mut visit: impl FnMut(&Value)) {
+        // Between the call hook and parameter binding the handoff owns
+        // this value. Afterwards only the live slot should keep it alive.
+        if let Some((_, value)) = &self.hook_vararg {
+            visit(value);
+        }
+        for (_, value) in &self.operands {
+            visit(value);
+        }
+        for (function, frame) in self.stack.iter().zip(&self.locals) {
+            frame.trace_original(&mut visit);
+            if matches!(function, Value::Native("pcall" | "xpcall")) {
+                for (_, slot) in frame.bindings.iter() {
+                    visit(&slot.borrow());
+                }
+            }
+        }
+    }"""
+        debugger = (ROOT / "src/debug.rs").read_text(encoding="utf8")
+        if debugger.count(debug_groups) != 1:
+            raise ValueError("review debugger roots and protected call snapshots")
         source_hidden = """        self.hidden_fixed = match env.varargs {
             Varargs::Hidden(_) => {
                 u8::try_from(env.captured.as_ref().map_or(0, |f| f.params.len())).ok()
@@ -5766,6 +5788,16 @@ let method = method?;
             raise ValueError("review explicit-base routing and digit recurrence")
         verus = verus.replace(step, """        while i < bytes.len() {
             value = radix_step(value, base, bytes[i])?;""")
+    if name == "ldexp_step":
+        schedule = """    let mut n = (exponent as std::ffi::c_int).clamp(-4096, 4096);
+    while n != 0 {
+        let step = ldexp_step(n);
+        x *= f64::from_bits(scale_bits(step));
+        n -= step;
+    }
+    x"""
+        if rust.count(schedule) != 1:
+            raise ValueError("review the ldexp exponent schedule and scale_bits")
     if name == "numeric_span":
         # Only annotations may differ inside the two trimming scans.
         for annotation in (

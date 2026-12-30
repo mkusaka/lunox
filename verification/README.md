@@ -1236,6 +1236,15 @@ capture slice. An unowned frame visits the entire slice. The owner supplies
 the current captures through its function row. This assumes the supplied slices represent each borrowed
 slot at traversal time and the graph rows describe those slots.
 
+`read_debug` constructs the debug portion of both traces. Active
+functions precede the protected roots. On a parked thread the functions
+come last. The protected roots include the optional hook handoff,
+staged operands in order across all depths, original hidden argument
+prefixes and the bindings of pcall and xpcall. The frame traversal stops
+at the shorter of the function and binding rows. This uses the supplied
+classification of protected functions and snapshots of borrowed cells.
+The source guard checks the shared visitor and both calling sites.
+
 `seed_stack` projects exported and explicit roots, flattened extras,
 live slots, pending errors and debug values. It adds globals, primitive
 metatables, the main thread, stdout, reader roots, registry, modules and
@@ -4030,3 +4039,16 @@ The checker compares both pushes, the depth limit and the retry loop.
 This model assumes each optional match consumes one byte, fresh
 captures enter one level and every saved flag describes its quantifier.
 It does not prove search completeness or the work budget.
+
+### Binary scaling
+
+`scale_schedule` checks that the loop following C integer conversion
+and clamping terminates and consumes the exact requested exponent.
+Every factor is in the normal binary64 range. A nonfinal downward
+step leaves at least 54 bits of downward scaling. Even a product
+rounded up to the least normal value will end below the half-unit
+threshold for the smallest subnormal. Kani checks that the Rust factor
+has the expected biased exponent, zero sign and zero fraction. These
+checks assume binary64 multiplication with round-to-nearest, ties-to-even.
+The integer rounding oracle and Lua comparisons cover numerical results
+separately. Signaling NaN behavior depends on the host platform.

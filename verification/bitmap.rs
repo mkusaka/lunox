@@ -1514,16 +1514,106 @@ proof fn saved_activation(h:Heap,arena:ISet<int>,seen:Set<Object>,thread:usize,
     }
 }
 
+// Both the running stack and a parked thread retain the hook handoff,
+// all staged source operands and the previously abandoned function and
+// fixed slots if edited. Only protected native calls add their bindings.
+struct DebugCells {
+    original:Vec<Value>,
+    bindings:Vec<Value>,
+    protected:bool,
+}
+
+struct DebugRows {
+    functions:Vec<Value>,
+    frames:Vec<DebugCells>,
+    hook:Option<Value>,
+    operands:Vec<(usize,Value)>,
+}
+
+spec fn operand_prefix(base:Seq<Value>,rows:Seq<(usize,Value)>,depth:Option<usize>,n:int)
+    -> Seq<Value>
+    decreases n
+{
+    if n<=0 {base} else {
+        let prior=operand_prefix(base,rows,depth,n-1);
+        if depth.is_none() || depth==Some(rows[n-1].0) {prior.push(rows[n-1].1)}
+        else {prior}
+    }
+}
+
+fn read_operands(out:&mut Vec<Value>,rows:&[(usize,Value)],depth:Option<usize>)
+    ensures final(out)@==operand_prefix(old(out)@,rows@,depth,rows.len() as int),
+{
+    let ghost base=out@;
+    let mut i=0usize;
+    while i<rows.len()
+        invariant i<=rows.len(),out@==operand_prefix(base,rows@,depth,i as int),
+        decreases rows.len()-i
+    {
+        let (owner,value)=rows[i];
+        if depth.is_none() || depth==Some(owner) {out.push(value);}
+        assert(out@==operand_prefix(base,rows@,depth,i+1));
+        i+=1;
+    }
+}
+
+spec fn debug_groups(base:Seq<Value>,frames:Seq<DebugCells>,n:int) -> Seq<Value>
+    decreases n
+{
+    if n<=0 {base} else {
+        let before=debug_groups(base,frames,n-1)+frames[n-1].original@;
+        if frames[n-1].protected { before+frames[n-1].bindings@ } else {before}
+    }
+}
+
+spec fn debug_values(d:&DebugRows,active:bool) -> Seq<Value> {
+    let first=if active {d.functions@} else {Seq::empty()};
+    let hook=if let Some(v)=d.hook {first.push(v)} else {first};
+    let base=operand_prefix(hook,d.operands@,None,d.operands.len() as int);
+    let count=if d.frames.len()<d.functions.len() {d.frames.len()} else {d.functions.len()};
+    let all=debug_groups(base,d.frames@,count as int);
+    if active {all} else {all+d.functions@}
+}
+
+fn read_debug(d:&DebugRows,active:bool) -> (out:Vec<Value>)
+    ensures out@==debug_values(d,active),
+{
+    let mut out=Vec::new();
+    if active {
+        append_frame_group(&mut out,d.functions.as_slice());
+        assert(Seq::<Value>::empty()+d.functions@ =~= d.functions@);
+    }
+    if let Some(value)=d.hook {out.push(value);}
+    read_operands(&mut out,d.operands.as_slice(),None);
+    let ghost base=out@;
+    let count=d.frames.len().min(d.functions.len());
+    let mut i=0usize;
+    while i<count
+        invariant
+            i<=count<=d.frames.len(),
+            out@==debug_groups(base,d.frames@,i as int),
+        decreases count-i
+    {
+        let frame=&d.frames[i];
+        append_frame_group(&mut out,frame.original.as_slice());
+        if frame.protected {append_frame_group(&mut out,frame.bindings.as_slice());}
+        assert(out@==debug_groups(base,d.frames@,i+1));
+        i+=1;
+    }
+    if !active {append_frame_group(&mut out,d.functions.as_slice());}
+    out
+}
+
 // The failed-thread error precedes that stream. New threads visit only
 // the entry function after their peer, callback, test and debug slots.
-fn scan_thread(id:usize,peer:&[Value],test:&[Value],bindings:&[Value],debug:&[Value],
+fn scan_thread(id:usize,peer:&[Value],test:&[Value],bindings:&[Value],debug:&DebugRows,
                failed:Option<usize>,calls:&[Value],closers:&[ActivationView],
                state:ThreadState,frames:&[ActivationView],Ghost(h):Ghost<Heap>,
                Ghost(m):Ghost<ISet<int>>) -> (out:Vec<Object>)
     requires strong_row(h,Object::Thread(id),
-        thread_slots(peer@+callback_slots(id,failed,calls@,closers@)+test@+bindings@+debug@,state,stack_values(frames@))),
+        thread_slots(peer@+callback_slots(id,failed,calls@,closers@)+test@+bindings@+debug_values(debug,false),state,stack_values(frames@))),
     ensures
-        out@==slot_objects(thread_slots(peer@+callback_slots(id,failed,calls@,closers@)+test@+bindings@+debug@,state,stack_values(frames@))),
+        out@==slot_objects(thread_slots(peer@+callback_slots(id,failed,calls@,closers@)+test@+bindings@+debug_values(debug,false),state,stack_values(frames@))),
         gc_graph::scan(h,m,object_code(),Object::Thread(id),out@,Seq::empty()),
 {
     let mut out=Vec::new();
@@ -1541,8 +1631,9 @@ fn scan_thread(id:usize,peer:&[Value],test:&[Value],bindings:&[Value],debug:&[Va
     assert(peer@+Seq::<Value>::empty() =~= peer@);
     append_slots(&mut out,test,Ghost(peer@+callback_slots(id,failed,calls@,closers@)));
     append_slots(&mut out,bindings,Ghost(peer@+callback_slots(id,failed,calls@,closers@)+test@));
-    append_slots(&mut out,debug,Ghost(peer@+callback_slots(id,failed,calls@,closers@)+test@+bindings@));
-    let ghost prefix=peer@+callback_slots(id,failed,calls@,closers@)+test@+bindings@+debug@;
+    let pending_debug=read_debug(debug,false);
+    append_slots(&mut out,pending_debug.as_slice(),Ghost(peer@+callback_slots(id,failed,calls@,closers@)+test@+bindings@));
+    let ghost prefix=peer@+callback_slots(id,failed,calls@,closers@)+test@+bindings@+debug_values(debug,false);
     match state {
         ThreadState::Inactive => {}
         ThreadState::New(f) => append_slot(&mut out,&f,Ghost(prefix)),
@@ -1627,7 +1718,7 @@ struct RootSnapshot<'a> {
     extras:&'a [Value],
     slots:&'a [Value],
     error:Option<Value>,
-    debug:&'a [Value],
+    debug:&'a DebugRows,
     primitive:&'a [usize],
     stdout:usize,
     readers:ReaderRoots,
@@ -1652,7 +1743,7 @@ spec fn error_objects(error:Option<Value>) -> Seq<Object> {
 
 spec fn before_readers(r:&RootSnapshot) -> Seq<Object> {
     let active=r.exported@+r.explicit@+slot_objects(r.extras@)+slot_objects(r.slots@)
-        +error_objects(r.error)+slot_objects(r.debug@);
+        +error_objects(r.error)+slot_objects(debug_values(r.debug,true));
     let globals=active.push(Object::Table(0))+table_objects(r.primitive@);
     globals.push(Object::Thread(0)).push(Object::Table(r.stdout))
 }
@@ -1815,7 +1906,8 @@ fn seed_stack(r:&RootSnapshot,Ghost(h):Ghost<Heap>) -> (out:Vec<Object>)
     put_values(&mut out,r.extras);
     put_values(&mut out,r.slots);
     put_error(&mut out,r.error);
-    put_values(&mut out,r.debug);
+    let active_debug=read_debug(r.debug,true);
+    put_values(&mut out,active_debug.as_slice());
     out.push(Object::Table(0));
     put_tables(&mut out,r.primitive);
     out.push(Object::Thread(0));

@@ -503,4 +503,48 @@ verus! {
         }
         (lo,hi,neg,Some(decimal_limit(start,digits,neg,step)))
     }
+
+    fn ldexp_step(remaining: i32) -> (step: i32)
+        ensures
+            -1022 <= step <= 1023,
+            0 < remaining ==> 0 < step <= remaining,
+            remaining < 0 ==> remaining <= step < 0,
+            remaining < 0 && remaining != step ==> remaining-step <= -54,
+            step != remaining ==> step == -969 || step == 1023,
+    {
+        // START RUST
+        if remaining < -1022 {
+            -969
+        } else if remaining > 1023 {
+            1023
+        } else {
+            remaining
+        }
+        // END RUST
+    }
+
+    // Sum the exponents consumed by the Rust loop. If a product
+    // becomes subnormal before the end, even the smallest normal
+    // exponent -1022 has at least 54 further downward steps.
+    fn scale_schedule(n:i32) -> (sum:i32)
+        requires -4096 <= n <= 4096,
+        ensures sum == n,
+    {
+        let mut sum = 0i32;
+        let mut rest = n;
+        while rest != 0
+            invariant
+                -4096 <= n <= 4096,
+                sum + rest == n,
+                n < 0 ==> n <= rest <= 0,
+                n >= 0 ==> 0 <= rest <= n,
+                n < 0 && sum != 0 && rest != 0 ==> -1022 + rest < -1075,
+            decreases if rest >= 0 { rest as int } else { -(rest as int) },
+        {
+            let step = ldexp_step(rest);
+            sum += step;
+            rest -= step;
+        }
+        sum
+    }
 }
