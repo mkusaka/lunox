@@ -11,6 +11,7 @@ from textwrap import dedent, indent
 
 ROOT = Path(__file__).resolve().parents[1]
 KERNELS = [
+    ("debug", "host_entries", "short_span"),
     ("source_labels", "host_entries", "label_row"),
     ("vm", "border", "sparse_border"),
     ("debug", "debug_indices", "debug_integer"),
@@ -1674,7 +1675,7 @@ impl FailedCallback {
             }
         }
     }"""),
-            ((ROOT / "src/chunk.rs").read_text(), """    fn string(&mut self) -> Result<Option<Vec<u8>>> {
+            ((ROOT / "src/chunk.rs").read_text(), """    fn string(&mut self) -> WireResult<Option<Vec<u8>>> {
         let track = self.owners.is_some();
         let Some(entry) = self.wire_string()? else {
             return Ok(None);
@@ -2958,6 +2959,39 @@ impl HostStrings {
                 or package.count("let data = self.require_slot(at(&found, 1));") != 1
                 or package.count("let loaded = || frame.loaded.borrow().clone();") != 1):
             raise ValueError("review require's live slots and scoped buffer exchange")
+    if name == "short_span":
+        scan = r"""        while end < n && end < 45 && source[end] != b'\n'
+            invariant
+                n==source.len(),end<=n,end<=45,
+                forall |j:int| 0<=j<end ==> #[trigger] source@[j]!=10,
+            decreases n-end,
+        {"""
+        render = r"""pub(super) fn short_source(source: &[u8]) -> Vec<u8> {
+    let (start, end, dots) = short_span(source);
+    let text = &source[start..end];
+    let mut result = if start != 0 {
+        if dots {
+            [b"...", text].concat()
+        } else {
+            text.to_vec()
+        }
+    } else {
+        let mut result = b"[string \"".to_vec();
+        result.extend_from_slice(text);
+        if dots {
+            result.extend_from_slice(b"...");
+        }
+        result.extend_from_slice(b"\"]");
+        result
+    };
+    // A dumped prototype carries an explicit byte length. An embedded
+    // zero ends the C result, after selecting the path suffix or line.
+    result.truncate(crate::stdlib::option_name(&result).len());
+    result
+}"""
+        if verus.count(scan) != 1 or rust.count(render) != 1:
+            raise ValueError("review chunk identifier scan, suffix and C truncation")
+        verus = verus.replace(scan, r"""        while end < n && end < 45 && source[end] != b'\n' {""")
     if name == "label_row":
         debug = (ROOT / "src/debug.rs").read_text()
         api = (ROOT / "src/host_debug.rs").read_text()
@@ -3390,7 +3424,7 @@ impl HostStrings {
             }
             return Ok(vec![Value::Nil]);
         };
-        if let Some(v) = replacement {
+        let value = if let Some(v) = replacement {
             slot.replace(v);"""
         if locals_rs.count(bindings) != 1 or locals_rs.count(address) != 1:
             raise ValueError("review debugger binding materialization and slot access")
@@ -4320,7 +4354,7 @@ impl HostStrings {
             self.ends.push(self.data.len() as u32 | mark);
         }
     }""",
-            """    fn string(&mut self, value: Option<&'a [u8]>) -> Result<()> {
+            """    fn string(&mut self, value: Option<&'a [u8]>) -> WireResult<()> {
         let Some(s) = value else {
             self.byte(0);
             self.byte(0);
@@ -5423,11 +5457,16 @@ let method = method?;
         let Thread(id) = slot.borrow().clone() else {
             return Err("thread expected".into());
         };
+        if let Some(caller) = caller {
+            self.transfer_resume(id, caller);
+        }
         self.resume_wrapped_from(id, args, Some(cells))"""
         active = """        self.roots.value(&Value::Thread(id));
         self.activate_stack(&mut stack);
         let depth = self.threads.yield_depth.replace(self.depth + 1);"""
         if (host.count("self.capture_native(function, WRAP_ENTRY, Thread(thread))") != 1
+                or host.count("self.call_host_wrapper(&slots, args, Some(caller))") != 1
+                or host.count("self.call_host_wrapper(&s.upvalues, s.values.clone(), None)?") != 1
                 or host.count(wrapper) != 1 or host.count(enter) != 1 or rust.count(active) != 1
                 or rust.count("return self.host_wrapper(function, thread);") != 1):
             raise ValueError("review native wrapper registration and active thread roots")
@@ -5473,6 +5512,39 @@ let method = method?;
                 }"""
         control = (ROOT / "src/host_control.rs").read_text(encoding="utf8")
         reply = "Float(v) => super::super::gc::count_result(v, a == 4),"
+        visitor = """    // Both the C string lifetime pass and the guest census need
+    // the current contents of cells, including parked activations.
+    pub(super) fn visit_frame_values(&self, mut visit: impl FnMut(&Value)) {
+        self.roots.visit_values(&mut visit);
+        self.threads.visit_values(&mut visit);
+        for f in self.byte_functions.values() {
+            for slot in &f.upvalues {
+                visit(&slot.borrow());
+            }
+        }
+        for closure in self.functions.iter().flatten() {
+            for slot in closure.locals.values() {
+                visit(&slot.borrow());
+            }
+        }
+        for slot in self.callback_slots.values().flatten() {
+            visit(&slot.borrow());
+        }
+        if let Some(error) = &self.pending_error {
+            visit(error);
+        }
+    }"""
+        occurrence = """                self.visit_frame_values(|value| {
+                    if let Value::Bytes(text) = value
+                        && !fixed_host_string(text)
+                    {
+                        bytes += strings.charge(super::ByteKey::Shared(text.clone()));
+                    }
+                });"""
+        lifetime_scan = (ROOT / "src/host_strings.rs").read_text(encoding="utf8")
+        if (gc.count(visitor) != 1 or gc.count(occurrence) != 1
+                or lifetime_scan.count("vm.visit_frame_values(value);") != 1):
+            raise ValueError("review shared frame and captured string scan")
         if (gc.count(strings) != 1 or gc.count("return Ok(Value::Float(guest_kib(bytes)));") != 1
                 or control.count(reply) != 1):
             raise ValueError("review table string occurrences and count conversion")
@@ -5744,6 +5816,24 @@ let method = method?;
     print(f"{name} matches")
 
 
+def check_calendar():
+    rust = (ROOT / "src/os.rs").read_text(encoding="utf8")
+    model = (ROOT / "verification/calendar.smt2").read_text(encoding="utf8")
+    for name in ("DAY", "january", "month_lengths", "display_year", "from_time",
+                 "week", "field_limits", "checked_field", "constructor",
+                 "week_fields", "century"):
+        quoted = re.findall(rf"^; BEGIN {name}\n(.*?)^; END {name}$", model, re.M | re.S)
+        if len(quoted) != 1 or not quoted[0].strip():
+            raise ValueError(f"expected one calendar arithmetic excerpt for {name}")
+        lines = quoted[0].splitlines()
+        if any(line != ";" and not line.startswith("; ") for line in lines):
+            raise ValueError(f"unexpected SMT command in calendar excerpt for {name}")
+        excerpt = "\n".join(line[2:] for line in lines)
+        if rust.count(f"\n{excerpt}\n") != 1:
+            raise ValueError(f"review the calendar arithmetic projection for {name}")
+    print("Gregorian and ISO week arithmetic excerpts match")
+
+
 def check_math_order():
     rust = (ROOT / "src/vm.rs").read_text(encoding="utf8")
     model = (ROOT / "verification/math_order.rs").read_text(encoding="utf8")
@@ -5936,6 +6026,7 @@ def check_register_fragment():
 
 
 if __name__ == "__main__":
+    check_calendar()
     check_loaded_name()
     check_math_order()
     check_handler_frames()

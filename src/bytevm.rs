@@ -785,6 +785,8 @@ impl Frame {
             Value::Native("pcall" | "xpcall" | "coroutine.resume") => true,
             _ => false,
         };
+        #[cfg(feature = "c-host")]
+        let eligible = eligible || matches!(target, Value::Function(id) if vm.is_host_wrapper(*id));
         eligible
             && self
                 .regs

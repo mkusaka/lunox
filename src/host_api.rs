@@ -630,14 +630,29 @@ impl Lua {
         Ok(())
     }
 
+    // Only the standard wrapper consumes these operands. Its thread
+    // is resolved from the live cell after the call hook, not here.
+    pub(super) fn is_host_wrapper(&self, function: usize) -> bool {
+        matches!(self.callbacks.get(&function), Some(Callback::Peer(handle))
+            if *handle < 0 && self.native_id(WRAP_ENTRY) == Ok(*handle))
+    }
+
     // lua_setupvalue can redirect a wrapper before or after a yield.
     // A native clone owns different cells, even when it resumes the same
     // thread. Resolve the thread once, as luaB_auxwrap does on entry.
-    fn call_host_wrapper(&mut self, cells: &[super::Slot], args: Values) -> Result<Values> {
+    fn call_host_wrapper(
+        &mut self,
+        cells: &[super::Slot],
+        args: Values,
+        caller: Option<super::gc::Mark>,
+    ) -> Result<Values> {
         let slot = cells.first().ok_or("missing wrapped coroutine")?;
         let Thread(id) = slot.borrow().clone() else {
             return Err("thread expected".into());
         };
+        if let Some(caller) = caller {
+            self.transfer_resume(id, caller);
+        }
         self.resume_wrapped_from(id, args, Some(cells))
     }
 
@@ -658,7 +673,13 @@ impl Lua {
         self.grow_host_stack(id, target)
     }
 
-    pub(super) fn host_callback(&mut self, handle: i64, id: usize, args: Values) -> Result<Values> {
+    pub(super) fn host_callback(
+        &mut self,
+        handle: i64,
+        id: usize,
+        args: Values,
+        caller: super::gc::Mark,
+    ) -> Result<Values> {
         if handle < 0 {
             let name = *self
                 .peer
@@ -674,7 +695,7 @@ impl Lua {
                     .ok_or("missing closure cells")?
                     .clone();
                 return if name == WRAP_ENTRY {
-                    self.call_host_wrapper(&slots, args)
+                    self.call_host_wrapper(&slots, args, Some(caller))
                 } else {
                     self.call_lines(&slots, args.first())
                 };
@@ -2183,7 +2204,7 @@ impl Lua {
                         let cell = s.upvalues.first().ok_or("missing package state")?;
                         self.call_package(name, cell, &s.values)?
                     } else if *name == WRAP_ENTRY {
-                        self.call_host_wrapper(&s.upvalues, s.values.clone())?
+                        self.call_host_wrapper(&s.upvalues, s.values.clone(), None)?
                     } else if *name == host_lines::NAME {
                         self.call_lines(&s.upvalues, s.values.first())?
                     } else {

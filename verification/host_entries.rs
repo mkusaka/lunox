@@ -159,6 +159,47 @@ verus! {
         }),
     {}
 
+    fn short_span(source: &[u8]) -> (out: (usize, usize, bool))
+        ensures ({
+            let n=source.len();
+            let (a,b,dots)=out;
+            &&& a<=b<=n
+            &&& b-a+(if dots {3int} else {0int})+(if a==0 {11int} else {0int})<=59
+            &&& if n>0 && source@[0]==61 {
+                a==1 && b==(if n<60 {n as int} else {60int}) && !dots
+            } else if n>0 && source@[0]==64 {
+                b==n && dots==(n>60) && a==(if dots {n-56} else {1int})
+            } else {
+                &&& a==0 && b<=45 && dots==(b<n || b==45)
+                &&& b<n && b<45 ==> source@[b as int]==10
+                &&& forall |j:int| 0<=j<b ==> #[trigger] source@[j]!=10
+            }
+        }),
+    {
+        // START RUST
+        let n = source.len();
+        if !source.is_empty() && source[0] == b'=' {
+            return (1, n.min(60), false);
+        }
+        if !source.is_empty() && source[0] == b'@' {
+            if n > 60 {
+                return (n - 56, n, true);
+            }
+            return (1, n, false);
+        }
+        let mut end = 0;
+        while end < n && end < 45 && source[end] != b'\n'
+            invariant
+                n==source.len(),end<=n,end<=45,
+                forall |j:int| 0<=j<end ==> #[trigger] source@[j]!=10,
+            decreases n-end,
+        {
+            end += 1;
+        }
+        (0, end, end < n || end == 45)
+        // END RUST
+    }
+
     fn object_reply(wire: i64, accepted: i64, ready: bool, empty: bool) -> (out: Option<bool>)
         ensures
             (out == Some(true)) == (ready && empty && accepted == wire && wire != 0),

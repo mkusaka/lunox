@@ -171,27 +171,10 @@ pub(super) fn trace(vm: &Lua, visit: &mut Visit<'_>) {
         }
         source(&closure.body, &mut trace_text);
     }
-    let mut value = |v: &Value| {
+    let value = |v: &Value| {
         if let Value::Bytes(text) = v {
             visit(text, Some(Rc::as_ptr(text)));
         }
     };
-    vm.roots.visit_values(&mut value);
-    vm.threads.visit_values(&mut value);
-    for f in vm.byte_functions.values() {
-        for slot in &f.upvalues {
-            value(&slot.borrow());
-        }
-    }
-    for closure in vm.functions.iter().flatten() {
-        for slot in closure.locals.values() {
-            value(&slot.borrow());
-        }
-    }
-    for slot in vm.callback_slots.values().flatten() {
-        value(&slot.borrow());
-    }
-    if let Some(error) = &vm.pending_error {
-        value(error);
-    }
+    vm.visit_frame_values(value);
 }

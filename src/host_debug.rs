@@ -265,13 +265,14 @@ pub(super) fn step(
             }
             let write = op == "dbsetup";
             let args = [s.get(a), Int(b), if write { s.get(-1) } else { Nil }];
-            let result = vm.debug_library(
+            let result = vm.debug_query(
                 if write {
                     "debug.setupvalue"
                 } else {
                     "debug.getupvalue"
                 },
                 &args,
+                false,
             )?;
             if write && matches!(result.first(), Some(Bytes(_))) {
                 s.pop()?;

@@ -5,6 +5,9 @@ use std::collections::HashMap;
 use std::rc::Rc;
 
 type Result<T> = std::result::Result<T, String>;
+// Readers and writers report fixed reasons. In particular, incomplete probes
+// should not allocate an error string for every callback.
+type WireResult<T> = std::result::Result<T, &'static str>;
 
 // LUAI_MAXSHORTLEN in the standard Lua 5.5.1 build.
 pub(crate) const MAX_SHORT_STRING: usize = 40;
@@ -133,21 +136,21 @@ pub(crate) fn load_error(label: &[u8], reason: &str) -> Vec<u8> {
     [name, b": bad binary format (", reason.as_bytes(), b")"].concat()
 }
 
-fn validate(p: &Proto) -> Result<()> {
+fn validate(p: &Proto) -> WireResult<()> {
     if p.max_stack < p.num_params || p.upvalues.len() > 255 {
-        return Err("invalid function descriptor".into());
+        return Err("invalid function descriptor");
     }
     if p.code
         .iter()
         .any(|op| (op & 127) as usize >= crate::opcode::NAMES.len())
     {
-        return Err("invalid Lua 5.5 opcode".into());
+        return Err("invalid Lua 5.5 opcode");
     }
     if !p.debug.line_deltas.is_empty() && p.debug.line_deltas.len() != p.code.len() {
-        return Err("wrong number of line deltas".into());
+        return Err("wrong number of line deltas");
     }
     if !p.debug.upvalue_names.is_empty() && p.debug.upvalue_names.len() != p.upvalues.len() {
-        return Err("wrong number of upvalue names".into());
+        return Err("wrong number of upvalue names");
     }
     if p.debug
         .locals
@@ -158,7 +161,7 @@ fn validate(p: &Proto) -> Result<()> {
             .iter()
             .any(|&(pc, _)| pc as usize >= p.code.len())
     {
-        return Err("invalid debug program counter".into());
+        return Err("invalid debug program counter");
     }
     Ok(())
 }
@@ -313,10 +316,10 @@ fn group(value: u64, shift: u32) -> u8 {
 }
 
 impl<'a> Reader<'a> {
-    fn take(&mut self, n: usize) -> Result<&'a [u8]> {
+    fn take(&mut self, n: usize) -> WireResult<&'a [u8]> {
         let Some(end) = field_end(self.pos, n, self.data.len()) else {
             self.needed = self.pos.saturating_add(n);
-            return Err("truncated chunk".into());
+            return Err("truncated chunk");
         };
         let bytes = &self.data[self.pos..end];
         self.pos = end;
@@ -326,31 +329,29 @@ impl<'a> Reader<'a> {
     // In fixed mode these blocks must each be contiguous. A reader
     // can supply the whole block in the next call only when no byte of
     // it has been consumed. Decoded objects still own their storage.
-    fn block(&mut self, n: usize) -> Result<&'a [u8]> {
+    fn block(&mut self, n: usize) -> WireResult<&'a [u8]> {
         if self.mode != BufferMode::Ordinary
             && split_block(self.pos, n, self.data.len(), self.mode == BufferMode::Fixed)
         {
-            return Err("truncated fixed buffer".into());
+            return Err("truncated fixed buffer");
         }
         self.take(n)
     }
 
-    fn fixed<const N: usize>(&mut self) -> Result<[u8; N]> {
-        self.take(N)?
-            .try_into()
-            .map_err(|_| "truncated value".into())
+    fn fixed<const N: usize>(&mut self) -> WireResult<[u8; N]> {
+        self.take(N)?.try_into().map_err(|_| "truncated value")
     }
 
-    fn byte(&mut self) -> Result<u8> {
+    fn byte(&mut self) -> WireResult<u8> {
         Ok(self.fixed::<1>()?[0])
     }
 
-    fn align(&mut self) -> Result<()> {
+    fn align(&mut self) -> WireResult<()> {
         self.take((4 - self.pos % 4) % 4)?;
         Ok(())
     }
 
-    fn var(&mut self) -> Result<u64> {
+    fn var(&mut self) -> WireResult<u64> {
         // Lua accepts redundant leading zero groups. Consume one byte
         // on every step, bounded by the chunk's input limit.
         let (value, end) = read_groups(self.data, self.pos).map_err(|overflow| {
@@ -364,12 +365,12 @@ impl<'a> Reader<'a> {
         Ok(value)
     }
 
-    fn int(&mut self) -> Result<u32> {
+    fn int(&mut self) -> WireResult<u32> {
         let n = i32::try_from(self.var()?).map_err(|_| "integer out of range")?;
         Ok(n as u32)
     }
 
-    fn count(&mut self) -> Result<usize> {
+    fn count(&mut self) -> WireResult<usize> {
         let count = self.int()? as usize;
         self.remaining_entries = self
             .remaining_entries
@@ -377,12 +378,12 @@ impl<'a> Reader<'a> {
             .ok_or("too many entries")?;
         if self.mode == BufferMode::Ordinary && count > self.data.len() - self.pos {
             self.needed = self.pos + count;
-            return Err("truncated vector".into());
+            return Err("truncated vector");
         }
         Ok(count)
     }
 
-    fn string(&mut self) -> Result<Option<Vec<u8>>> {
+    fn string(&mut self) -> WireResult<Option<Vec<u8>>> {
         let track = self.owners.is_some();
         let Some(entry) = self.wire_string()? else {
             return Ok(None);
@@ -400,7 +401,7 @@ impl<'a> Reader<'a> {
         Ok(Some(bytes))
     }
 
-    fn shared_string(&mut self) -> Result<Option<Rc<Vec<u8>>>> {
+    fn shared_string(&mut self) -> WireResult<Option<Rc<Vec<u8>>>> {
         Ok(self.wire_string()?.map(|entry| {
             let raw = entry.raw;
             entry
@@ -410,7 +411,7 @@ impl<'a> Reader<'a> {
         }))
     }
 
-    fn wire_string(&mut self) -> Result<Option<&mut WireString<'a>>> {
+    fn wire_string(&mut self) -> WireResult<Option<&mut WireString<'a>>> {
         let len = usize::try_from(self.var()?).map_err(|_| "string size overflow")?;
         let entry = if len == 0 {
             let id = usize::try_from(self.var()?).map_err(|_| "invalid string index")?;
@@ -426,7 +427,7 @@ impl<'a> Reader<'a> {
             };
             let (terminator, raw) = data.split_last().ok_or("missing string terminator")?;
             if self.exact && *terminator != 0 {
-                return Err("missing string terminator".into());
+                return Err("missing string terminator");
             }
             self.strings.insert(raw)
         };
@@ -435,7 +436,7 @@ impl<'a> Reader<'a> {
         Ok(Some(entry))
     }
 
-    fn constant(&mut self) -> Result<Constant> {
+    fn constant(&mut self) -> WireResult<Constant> {
         Ok(match self.byte()? {
             0 => Constant::Nil,
             1 => Constant::Bool(false),
@@ -446,13 +447,13 @@ impl<'a> Reader<'a> {
             }
             19 => Constant::Float(f64::from_le_bytes(self.fixed()?)),
             4 | 20 => Constant::Bytes(self.shared_string()?.ok_or("null string constant")?),
-            _ => return Err("invalid constant tag".into()),
+            _ => return Err("invalid constant tag"),
         })
     }
 
-    fn proto(&mut self, depth: usize) -> Result<Proto> {
+    fn proto(&mut self, depth: usize) -> WireResult<Proto> {
         if depth > MAX_DEPTH {
-            return Err("function nesting limit".into());
+            return Err("function nesting limit");
         }
         let mut p = Proto {
             line_defined: self.int()?,
@@ -477,13 +478,13 @@ impl<'a> Reader<'a> {
         }
         let nu = self.count()?;
         if nu > 255 {
-            return Err("too many upvalues".into());
+            return Err("too many upvalues");
         }
         p.upvalues.reserve_exact(nu);
         for _ in 0..nu {
             let [location, index, kind] = self.fixed()?;
             if location > 1 {
-                return Err("invalid upvalue location".into());
+                return Err("invalid upvalue location");
             }
             p.upvalues.push(Upvalue {
                 in_stack: location == 1,
@@ -532,7 +533,7 @@ impl<'a> Reader<'a> {
             .checked_sub(names)
             .ok_or("too many entries")?;
         if names != 0 && names != p.upvalues.len() {
-            return Err("wrong number of upvalue names".into());
+            return Err("wrong number of upvalue names");
         }
         p.debug.upvalue_names.reserve_exact(names);
         for _ in 0..names {
@@ -545,21 +546,21 @@ impl<'a> Reader<'a> {
 
 /// Decode exactly one standard Lua 5.5 chunk. Trailing data is rejected.
 pub fn load(data: &[u8]) -> Result<Proto> {
-    decode(data, true, BufferMode::Ordinary, None, None, None)
+    decode(data, true, BufferMode::Ordinary, None, None, None).map_err(str::to_owned)
 }
 
 // lua_load stops at the end of the first prototype. The VM validates
 // all decoded instructions separately before evaluating that prototype.
 #[cfg(test)]
 pub(crate) fn load_lua(data: &[u8]) -> Result<Proto> {
-    decode(data, false, BufferMode::Ordinary, None, None, None)
+    decode(data, false, BufferMode::Ordinary, None, None, None).map_err(str::to_owned)
 }
 
 pub(crate) type FixedLiterals = Vec<(usize, Rc<Vec<u8>>)>;
 
 #[cfg(all(test, feature = "c-host"))]
 pub(crate) fn load_fixed(data: &[u8], literals: &mut FixedLiterals) -> Result<Proto> {
-    decode(data, false, BufferMode::Fixed, Some(literals), None, None)
+    decode(data, false, BufferMode::Fixed, Some(literals), None, None).map_err(str::to_owned)
 }
 
 // Stop a fixed reader at the first complete prototype, at a malformed
@@ -568,7 +569,7 @@ pub(crate) fn load_fixed(data: &[u8], literals: &mut FixedLiterals) -> Result<Pr
 pub(crate) fn fixed_needs_more(data: &[u8]) -> bool {
     matches!(
         decode(data, false, BufferMode::Probe, None, None, None),
-        Err(ref e) if e == "truncated chunk"
+        Err("truncated chunk")
     )
 }
 
@@ -585,9 +586,7 @@ pub(crate) fn binary_threshold(data: &[u8]) -> usize {
         Some(&mut needed),
         None,
     ) {
-        Err(e) if matches!(e.as_str(), "truncated chunk" | "truncated vector") => {
-            needed.min(MAX_BYTES + 1)
-        }
+        Err("truncated chunk" | "truncated vector") => needed.min(MAX_BYTES + 1),
         _ => 0,
     }
 }
@@ -613,12 +612,12 @@ fn decode(
     literals: Option<&mut FixedLiterals>,
     threshold: Option<&mut usize>,
     owners: Option<&mut NameOwners>,
-) -> Result<Proto> {
+) -> WireResult<Proto> {
     if data.len() > MAX_BYTES {
-        return Err("chunk too large".into());
+        return Err("chunk too large");
     }
     if !data.starts_with(HEADER) {
-        return Err(header_error(data, exact).into());
+        return Err(header_error(data, exact));
     }
     let mut reader = Reader {
         owners: owners.as_ref().map(|_| NameOwners::new()),
@@ -638,7 +637,7 @@ fn decode(
     }
     let proto = proto?;
     if usize::from(n) != proto.upvalues.len() || (exact && reader.pos != data.len()) {
-        return Err("inconsistent chunk".into());
+        return Err("inconsistent chunk");
     }
     if let (Some(out), Some(names)) = (owners, reader.owners) {
         *out = names;
@@ -665,13 +664,12 @@ fn decode(
 struct StringIds<'a> {
     small: [&'a [u8]; 12],
     used: usize,
-    map: HashMap<&'a [u8], u64>,
+    map: Option<HashMap<&'a [u8], u64>>,
 }
 
 impl<'a> StringIds<'a> {
     fn remember(&mut self, bytes: &'a [u8]) -> Option<u64> {
-        use std::collections::hash_map::Entry;
-        if self.map.is_empty() {
+        if self.map.is_none() {
             if let Some(i) = self.small[..self.used].iter().position(|s| *s == bytes) {
                 return Some(string_field(i));
             }
@@ -680,13 +678,25 @@ impl<'a> StringIds<'a> {
                 self.used += 1;
                 return None;
             }
-            self.map.reserve(self.used + 1);
-            for (i, &s) in self.small.iter().enumerate() {
-                self.map.insert(s, string_field(i));
-            }
         }
-        let next = string_field(self.map.len());
-        match self.map.entry(bytes) {
+        self.indexed(bytes)
+    }
+
+    // The first overflow creates and seeds the index. Keep migration
+    // and hashing outside the writer path for small prototypes.
+    #[inline(never)]
+    fn indexed(&mut self, bytes: &'a [u8]) -> Option<u64> {
+        use std::collections::hash_map::Entry;
+        let map = self.map.get_or_insert_with(|| {
+            debug_assert_eq!(self.used, self.small.len());
+            let mut map = HashMap::with_capacity(self.used + 1);
+            for (i, &s) in self.small.iter().enumerate() {
+                map.insert(s, string_field(i));
+            }
+            map
+        });
+        let next = string_field(map.len());
+        match map.entry(bytes) {
             Entry::Occupied(e) => Some(*e.get()),
             Entry::Vacant(e) => {
                 e.insert(next);
@@ -723,6 +733,7 @@ impl<'a, const FRAMED: bool> Writer<'a, FRAMED> {
         self.end(false);
     }
 
+    #[inline]
     fn var(&mut self, value: u64) {
         // Small counts and string references are one complete writer
         // block, just like a single tag. Larger values still end once.
@@ -730,21 +741,26 @@ impl<'a, const FRAMED: bool> Writer<'a, FRAMED> {
             self.byte(value as u8);
             return;
         }
+        self.multibyte(value);
+    }
+
+    #[inline(never)]
+    fn multibyte(&mut self, value: u64) {
         for shift in (0..group_count(value)).rev() {
             self.data.push(group(value, shift));
         }
         self.end(false);
     }
 
-    fn int(&mut self, n: u32) -> Result<()> {
+    fn int(&mut self, n: u32) -> WireResult<()> {
         if n > i32::MAX as u32 {
-            return Err("integer out of range".into());
+            return Err("integer out of range");
         }
         self.var(n.into());
         Ok(())
     }
 
-    fn count(&mut self, n: usize) -> Result<()> {
+    fn count(&mut self, n: usize) -> WireResult<()> {
         self.remaining_entries = self
             .remaining_entries
             .checked_sub(n)
@@ -761,7 +777,7 @@ impl<'a, const FRAMED: bool> Writer<'a, FRAMED> {
         }
     }
 
-    fn string(&mut self, value: Option<&'a [u8]>) -> Result<()> {
+    fn string(&mut self, value: Option<&'a [u8]>) -> WireResult<()> {
         let Some(s) = value else {
             self.byte(0);
             self.byte(0);
@@ -781,7 +797,7 @@ impl<'a, const FRAMED: bool> Writer<'a, FRAMED> {
         Ok(())
     }
 
-    fn constant(&mut self, constant: &'a Constant) -> Result<()> {
+    fn constant(&mut self, constant: &'a Constant) -> WireResult<()> {
         match constant {
             Constant::Nil => self.byte(0),
             Constant::Bool(flag) => self.byte(if *flag { 17 } else { 1 }),
@@ -802,9 +818,9 @@ impl<'a, const FRAMED: bool> Writer<'a, FRAMED> {
         Ok(())
     }
 
-    fn proto(&mut self, p: &'a Proto, depth: usize) -> Result<()> {
+    fn proto(&mut self, p: &'a Proto, depth: usize) -> WireResult<()> {
         if depth > MAX_DEPTH {
-            return Err("function nesting limit".into());
+            return Err("function nesting limit");
         }
         validate(p)?;
         self.int(p.line_defined)?;
@@ -1062,6 +1078,7 @@ mod tests {
         let mut ids = StringIds::default();
         for (i, bytes) in names.iter().enumerate() {
             assert_eq!(ids.remember(bytes), None);
+            assert_eq!(ids.map.is_some(), i >= ids.small.len());
             for (j, prior) in names[..=i].iter().enumerate() {
                 assert_eq!(ids.remember(prior), Some(j as u64 + 1));
             }
@@ -1251,6 +1268,24 @@ mod tests {
             start = end;
         }
         assert_eq!(start, HEADER.len());
+    }
+
+    #[test]
+    fn binary_probes_keep_exact_and_streaming_errors_distinct() -> Result<()> {
+        assert_eq!(
+            load(&HEADER[..1]).unwrap_err(),
+            "truncated Lua chunk header"
+        );
+        assert_eq!(load_lua(&HEADER[..1]).unwrap_err(), "truncated chunk");
+        let mut bytes = dump(&fixture(), false)?;
+        bytes.push(0);
+        assert_eq!(load(&bytes).unwrap_err(), "inconsistent chunk");
+        assert_eq!(load_lua(&bytes)?, fixture());
+        let first = HEADER.len() + 1;
+        bytes.splice(first..first, [255; 16]);
+        assert_eq!(load(&bytes).unwrap_err(), "varint overflow");
+        assert_eq!(binary_threshold(&bytes), 0);
+        Ok(())
     }
 
     #[test]

@@ -2261,7 +2261,7 @@ impl Lua {
                 let values = match callback {
                     Callback::Rust(call) => call(&args)?,
                     #[cfg(feature = "c-host")]
-                    Callback::Peer(handle) => return self.host_callback(*handle, id, args),
+                    Callback::Peer(handle) => return self.host_callback(*handle, id, args, caller),
                 };
                 if values.iter().any(|v| {
                     matches!(

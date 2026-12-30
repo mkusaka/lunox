@@ -45,6 +45,29 @@ fn prototype_bytes(counts: [usize; 7], fixed: bool) -> u128 {
 }
 
 impl Lua {
+    // Both the C string lifetime pass and the guest census need
+    // the current contents of cells, including parked activations.
+    pub(super) fn visit_frame_values(&self, mut visit: impl FnMut(&Value)) {
+        self.roots.visit_values(&mut visit);
+        self.threads.visit_values(&mut visit);
+        for f in self.byte_functions.values() {
+            for slot in &f.upvalues {
+                visit(&slot.borrow());
+            }
+        }
+        for closure in self.functions.iter().flatten() {
+            for slot in closure.locals.values() {
+                visit(&slot.borrow());
+            }
+        }
+        for slot in self.callback_slots.values().flatten() {
+            visit(&slot.borrow());
+        }
+        if let Some(error) = &self.pending_error {
+            visit(error);
+        }
+    }
+
     fn guest_prototype_bytes(&self, strings: &mut StringCensus) -> u128 {
         let mut seen = BTreeSet::<ProtoKey>::new();
         let mut bytes = 0;
@@ -314,7 +337,6 @@ fn root_slots(slots: &mut Vec<Slot>, base: usize, regs: &[Slot], captures: &[Slo
 }
 
 impl Roots {
-    #[cfg(feature = "c-host")]
     pub(super) fn visit_values(&self, mut visit: impl FnMut(&Value)) {
         for slot in &self.slots {
             visit(&slot.borrow());
@@ -1351,6 +1373,13 @@ impl Lua {
                         }
                     }
                 }
+                self.visit_frame_values(|value| {
+                    if let Value::Bytes(text) = value
+                        && !fixed_host_string(text)
+                    {
+                        bytes += strings.charge(super::ByteKey::Shared(text.clone()));
+                    }
+                });
                 return Ok(Value::Float(guest_kib(bytes)));
             }
             b"stop" => self.gc_paused = true,

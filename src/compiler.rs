@@ -950,6 +950,12 @@ impl Parser<'_> {
 
     fn variable(&mut self, assignment: bool, function: bool) -> Parsed<Expr> {
         let name = self.name()?;
+        // Before any declaration there is only the implicit _ENV.
+        // A named global and _ENV itself capture the same outer cell.
+        if self.bindings.is_empty() {
+            self.check_capture("_ENV")?;
+            return Ok(Expr::Var(name));
+        }
         let (global, kind) = self.resolve(&name)?;
         let vararg_env = global && self.check_environment(&name)?;
         let direct = if function {
@@ -1003,16 +1009,20 @@ impl Parser<'_> {
             return Ok(Stmt::Do(Vec::new()));
         }
         let mut names = Vec::new();
-        let mut bindings = Vec::new();
-        loop {
+        // Keep the final binding outside the prefix vector. A single
+        // declaration needs no temporary binding allocation, and none
+        // of these names is visible in its own initializer.
+        let mut prefix = Vec::new();
+        let last = loop {
             let name = self.name()?;
             let constant = self.global_attribute(default)? == Attribute::Const;
-            bindings.push(Binding::Global(name.clone(), constant));
+            let binding = Binding::Global(name.clone(), constant);
             names.push(name);
             if !self.eat(",") {
-                break;
+                break binding;
             }
-        }
+            prefix.push(binding);
+        };
         // A declaration's initializer is in the outer lexical scope.
         let stmt = if self.eat("=") {
             self.check_environment(&names[0])?;
@@ -1021,7 +1031,8 @@ impl Parser<'_> {
         } else {
             Stmt::Do(Vec::new())
         };
-        self.bindings.extend(bindings);
+        self.bindings.extend(prefix);
+        self.bindings.push(last);
         Ok(stmt)
     }
 
@@ -1227,8 +1238,11 @@ impl Parser<'_> {
         let default = self.attribute(Attribute::Mutable)?;
         let mut close = None;
         let mut names = Vec::new();
-        let mut bindings = Vec::new();
-        loop {
+        // Keep the final binding outside the prefix vector. A single
+        // declaration needs no temporary binding allocation, and none
+        // of these names is visible in its own initializer.
+        let mut prefix = Vec::new();
+        let mut last = loop {
             let name = self.name()?;
             let attr = self.attribute(default)?;
             if attr == Attribute::Close && close.replace(names.len()).is_some() {
@@ -1239,12 +1253,13 @@ impl Parser<'_> {
                 Attribute::Const if self.peek() == &Token::Sym("=") => LocalKind::Foldable,
                 _ => LocalKind::ReadOnly,
             };
-            bindings.push(Binding::Local(name.clone(), kind));
+            let binding = Binding::Local(name.clone(), kind);
             names.push(name);
             if !self.eat(",") {
-                break;
+                break binding;
             }
-        }
+            prefix.push(binding);
+        };
         let mut values = if self.eat("=") {
             self.exprs()?
         } else {
@@ -1252,7 +1267,7 @@ impl Parser<'_> {
         };
         // Only the final declaration can be a compile-time constant. Leave
         // _ENV materialized because global references implicitly capture it.
-        if let Some(Binding::Local(name, kind @ LocalKind::Foldable)) = bindings.last_mut() {
+        if let Binding::Local(name, kind @ LocalKind::Foldable) = &mut last {
             *kind = if names.len() != values.len() || name == "_ENV" {
                 LocalKind::ReadOnly
             } else {
@@ -1274,7 +1289,8 @@ impl Parser<'_> {
             }
         }
         self.check_locals(names.len(), self.position)?;
-        self.bindings.extend(bindings);
+        self.bindings.extend(prefix);
+        self.bindings.push(last);
         Ok(match close {
             Some(index) => Stmt::CloseLocal(names, values, index),
             None => Stmt::Local(names, values),
@@ -1978,6 +1994,28 @@ mod tests {
             end
             "#,
         )?;
+        Ok(())
+    }
+
+    #[test]
+    fn declarations_keep_the_outer_environment_until_binding() -> Parsed<()> {
+        let code = br#"
+            local factory = function()
+              return function() return _ENV, print end
+            end
+            local t, f = factory()()
+            assert(t == _ENV and f == print)
+            local a = 18
+            local a, b <const> = a + 1, 23
+            assert(a + b == 42)
+            do
+                global assert; global x, y = a, b
+                assert(x == 19 and y == 23)
+            end
+        "#;
+        crate::Lua::new().run(code)?;
+        let proto = crate::codegen::compile_chunk(code, b"=bindings")?;
+        crate::Lua::new().run_bytecode(&crate::chunk::dump(&proto, true)?)?;
         Ok(())
     }
 

@@ -415,6 +415,44 @@ impl DebugState {
         self.locals.pop();
     }
 
+    // Register bindings use Rust text for the ordinary lexical view.
+    // Keep arbitrary Lua byte names observable without adding a second
+    // label table to every frame.
+    pub(super) fn register_name<'a>(
+        &'a self,
+        functions: &'a super::HashMap<usize, super::Rc<super::bytevm::ByteFn>>,
+        level: usize,
+        index: usize,
+    ) -> Option<&'a [u8]> {
+        let site = self.sites.iter().rev().nth(level)?;
+        if let Position::Byte(function, pc) = &site.position {
+            return function
+                .proto
+                .debug
+                .locals
+                .iter()
+                .filter(|v| (v.start_pc..v.end_pc).contains(&(*pc as u32)))
+                .nth(index)?
+                .name
+                .as_deref();
+        }
+        // A call hook temporarily replaces the bytecode position with
+        // the entry line and exposes the incoming parameter transfer.
+        let (base, count) = self.locals.iter().rev().nth(level)?.transfer;
+        let offset = index.checked_sub(base.checked_sub(1)?)?;
+        if offset > count {
+            return None;
+        }
+        let Value::Function(id) = self.stack.iter().rev().nth(level)? else {
+            return None;
+        };
+        let proto = &functions.get(id)?.proto;
+        if offset == count && proto.flags & 3 == 0 {
+            return None;
+        }
+        proto.debug.locals.get(offset)?.name.as_deref()
+    }
+
     pub(super) fn source_line(&mut self, line: u32) {
         if let Some(top) = self.sites.last_mut() {
             top.position = Position::Line(i64::from(line));
@@ -1691,13 +1729,59 @@ impl Lua {
         self.debug_query(name, args, true)
     }
 
+    // The C library pushes local and upvalue names via lua_pushstring.
+    // Resolve a materialized frame name back to its scanner or decoder
+    // owner before selecting the cache row. The source label is separate.
+    fn identifier_owner(
+        &self,
+        args: &[Value],
+        label: &std::rc::Rc<Vec<u8>>,
+    ) -> Option<std::rc::Rc<Vec<u8>>> {
+        let (state, args) = match args {
+            [Value::Thread(id), args @ ..] if *id != self.threads.current => {
+                (self.threads.saved_debug(*id)?, args)
+            }
+            [Value::Thread(_), args @ ..] => (&self.debug_state, args),
+            _ => (&self.debug_state, args),
+        };
+        let target = match args.first()? {
+            f @ Value::Function(_) => f,
+            level => {
+                let index = frame_index(state.stack.len(), debug_integer(integer(level).ok()?))?;
+                state.stack.get(index)?
+            }
+        };
+        let closure = match target {
+            Value::Function(id) => {
+                if let Some(f) = self.byte_functions.get(id) {
+                    let source = f
+                        .proto
+                        .source
+                        .as_ref()
+                        .is_some_and(|s| s.len() > crate::chunk::MAX_SHORT_STRING);
+                    return f
+                        .origin
+                        .names
+                        .iter()
+                        .skip(usize::from(source))
+                        .find(|s| *s == label)
+                        .cloned();
+                }
+                self.functions.get(*id)?.as_ref()?
+            }
+            Value::Nil => state.root_chunk.as_ref()?,
+            _ => return None,
+        };
+        closure.identifiers.as_ref()?.get(label).cloned()
+    }
+
     pub(super) fn debug_query(
         &mut self,
         name: &str,
         args: &[Value],
         publish: bool,
     ) -> Result<Values> {
-        self.debug_entry(name, args, publish).map_err(|message| {
+        let mut values = self.debug_entry(name, args, publish).map_err(|message| {
             // luaL_argerror reports the library caller. Propagated
             // error objects and allocator failures retain their identity.
             if self.pending_error.is_some() || message == "not enough memory" {
@@ -1705,7 +1789,19 @@ impl Lua {
             } else {
                 self.caller_location(message)
             }
-        })
+        })?;
+        if publish
+            && matches!(
+                name,
+                "debug.getlocal" | "debug.setlocal" | "debug.getupvalue" | "debug.setupvalue"
+            )
+            && let Some(Value::Bytes(label)) = values.first_mut()
+            && (label.len() > crate::chunk::MAX_SHORT_STRING || label.contains(&0))
+        {
+            let owner = self.identifier_owner(args, label);
+            *label = self.source_labels.intern(owner.as_ref().unwrap_or(label));
+        }
+        Ok(values)
     }
 
     fn debug_entry(&mut self, name: &str, args: &[Value], publish: bool) -> Result<Values> {
@@ -2022,23 +2118,46 @@ pub(super) fn statement_location(env: &super::Env, line: Option<u32>) -> Option<
     Some(prefix)
 }
 
-pub(super) fn short_source(source: &[u8]) -> Vec<u8> {
-    let source = source.split(|&b| b == 0).next().unwrap_or_default();
-    match source {
-        [b'=', literal @ ..] => literal[..literal.len().min(59)].to_vec(),
-        [b'@', path @ ..] if path.len() > 59 => [b"...", &path[path.len() - 56..]].concat(),
-        [b'@', path @ ..] => path.to_vec(),
-        _ => {
-            let first = source.split(|&b| b == b'\n').next().unwrap_or_default();
-            let mut result = b"[string \"".to_vec();
-            result.extend_from_slice(&first[..first.len().min(45)]);
-            if first.len() != source.len() || source.len() >= 45 {
-                result.extend_from_slice(b"...");
-            }
-            result.extend_from_slice(b"\"]");
-            result
-        }
+fn short_span(source: &[u8]) -> (usize, usize, bool) {
+    let n = source.len();
+    if !source.is_empty() && source[0] == b'=' {
+        return (1, n.min(60), false);
     }
+    if !source.is_empty() && source[0] == b'@' {
+        if n > 60 {
+            return (n - 56, n, true);
+        }
+        return (1, n, false);
+    }
+    let mut end = 0;
+    while end < n && end < 45 && source[end] != b'\n' {
+        end += 1;
+    }
+    (0, end, end < n || end == 45)
+}
+
+pub(super) fn short_source(source: &[u8]) -> Vec<u8> {
+    let (start, end, dots) = short_span(source);
+    let text = &source[start..end];
+    let mut result = if start != 0 {
+        if dots {
+            [b"...", text].concat()
+        } else {
+            text.to_vec()
+        }
+    } else {
+        let mut result = b"[string \"".to_vec();
+        result.extend_from_slice(text);
+        if dots {
+            result.extend_from_slice(b"...");
+        }
+        result.extend_from_slice(b"\"]");
+        result
+    };
+    // A dumped prototype carries an explicit byte length. An embedded
+    // zero ends the C result, after selecting the path suffix or line.
+    result.truncate(crate::stdlib::option_name(&result).len());
+    result
 }
 
 #[test]

@@ -3585,6 +3585,32 @@ the two map updates for a present or absent outer slot. It assumes
 successful binding and storage, and leaves the contents of the cells
 to the separate heap model.
 
+### Gregorian calendar arithmetic
+
+The Verus job runs Z3 on [calendar.smt2](calendar.smt2). Twenty
+counterexample queries model the integer calculations in
+[os.rs](../src/os.rs). They establish the January epoch, leap rule,
+400-year shift, the year estimate and its one-step correction for signed
+64-bit timestamps. The month loop preserves a positive remaining day
+and terminates within the twelve entries. Its independent month offsets
+use a closed form with a February correction. The constructor checks
+include signed month carry, out-of-range days and clock fields, and
+intermediate arithmetic bounds for accepted input fields.
+
+The ISO query compares the Thursday rule with the Monday of the week
+containing January 4, assuming a valid ordinal in a Gregorian year.
+The additional queries check field admission after the year and month
+offsets, unique year and month selection, the signed year limits, and
+recomposition of the timestamp from the calendar and clock fields.
+They also check the first Sunday and Monday rules for week numbers,
+the 53-week ISO year criterion, the 12-hour clock, signed narrowing
+for GNU display and the two-digit year residue. The model does not cover platform formatting, callback behavior or the
+Rust compiler. The formulas are a manual projection. The source checker
+compares the reviewed year, month, timestamp and week arithmetic with
+the corresponding Rust excerpts stored as SMT comments. Unit tests
+independently exercise the Rust implementation across a 400-year
+cycle spanning year zero and at shifted month boundaries.
+
 ### Finalizer reservation arithmetic
 
 The Verus job also runs Z3 on [finalizer_reservation.smt2](finalizer_reservation.smt2).
@@ -3639,6 +3665,13 @@ Each slot's comparison token describes equality for this lookup only.
 The proof takes the low address bits, sampled weak liveness, slot bytes
 and owner identities as inputs. The source checker pins the weak
 upgrades, NUL-prefix call and replacement order.
+`short_span` proves valid slice bounds for the three chunk identifier
+forms. It chooses at most 59 literal bytes, a full path or its last
+56 bytes with a leading ellipsis, or the first line up to 45 bytes.
+The wrapper and any ellipsis fit the 59-byte payload of a 60-byte
+buffer. The source check pins the rendering and subsequent NUL scan.
+Binary chunk tests include a zero before the retained path suffix.
+
 For `debug.getinfo` the full source uses a fresh long string on each
 Lua publication. The temporary table used by C `lua_getinfo` borrows
 the source of an interpreted closure instead. The `short_src` field
@@ -3646,5 +3679,26 @@ uses a stack buffer and the same two-slot cache as load labels for
 lengths over 40. Addresses and collisions are implementation-dependent,
 so reuse across call depths is not guaranteed. The regression compares
 the identities of retained full source strings at lengths 40 through 257.
+Lua getters and setters for locals and upvalues use the same cache
+after resolving the function or stack frame and the retained identifier
+owner. Only the returned name is converted to a C string. C debug
+requests bypass publication. When a materialized local contains a Unicode replacement character,
+`register_name` checks the active bytecode name or call-hook parameter
+against its text projection before publishing the original bytes.
+For materialized frames the owner lookup
+uses the name bytes, so distinct entries with identical bytes in
+handcrafted chunks may select the same owner. The ownership projection
+does not prove frame materialization or arbitrary byte decoding.
 `prototype-count.lua` retains the original argument and both functions
 to distinguish the initial copy from a cache hit.
+
+The guest string census and host lifetime pass share
+`Lua::visit_frame_values`. The pass reads current root slots and extras,
+saved threads, bytecode and source upvalues, native captures and the
+pending error. It uses the same short-content and long-owner sets as
+prototype and table accounting. The source check pins that walk and
+the charge sites. The per-occurrence proofs assume the supplied
+sequence. They do not prove that every live temporary is materialized
+or that a register dies at the same point as in the C interpreter.
+`frame-string-count.lua` covers growth and last-reference release for
+one lexical string with two aliases at 40, 41, 64 and 257 bytes.

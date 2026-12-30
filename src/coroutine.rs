@@ -333,7 +333,6 @@ impl Threads {
         id == 0 || self.states.contains_key(&id)
     }
 
-    #[cfg(feature = "c-host")]
     pub(super) fn visit_values(&self, mut visit: impl FnMut(&Value)) {
         self.trace(0, &mut visit);
         for &id in self.states.keys() {
@@ -1807,12 +1806,10 @@ impl Lua {
     // auxresume moves the arguments off the parent. The child call
     // or return hook roots its transfer slots, then Frame::new or
     // Frame::accept installs them before executing another instruction.
-    // Keep the original roots for host and continuation entries.
+    // The adapter parks the independent C caller frame in
+    // host_coroutine_caller. A Lua caller moves its operands even when
+    // a peer is connected. C entries do not supply a transfer mark.
     pub(super) fn transfer_resume(&mut self, id: usize, caller: super::gc::Mark) {
-        #[cfg(feature = "c-host")]
-        if self.peer.is_some() {
-            return;
-        }
         let direct = match self.threads.states.get(&id) {
             Some(State::New(Value::Function(f))) => {
                 self.byte_functions.contains_key(f)

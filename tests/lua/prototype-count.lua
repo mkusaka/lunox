@@ -86,3 +86,59 @@ for _,width in ipairs{40,41,64,257} do
         assert(same == (width <= 40))
     end
 end
+
+-- A decoded chunk may contain zero bytes in the stored source. The
+-- abbreviated file name uses the full length before C-string conversion.
+for _,prefix in ipairs{"", "@", "="} do
+    for _,width in ipairs{11,59,60,61,73} do
+        local label = prefix .. string.rep("q", width)
+        local raw = dump(assert(load("", label)))
+        local replacement = prefix .. "xy\0" .. string.rep("z", width - 3)
+        local patched, count = raw:gsub(label, function() return replacement end)
+        assert(count == 1)
+        local info = debug.getinfo(assert(load(patched)), "S")
+        local want = "xy"
+        if prefix == "" then
+            want = '[string "xy'
+        elseif prefix == "@" and width > 59 then
+            want = "..." .. string.rep("z", 56)
+        end
+        assert(info.source == replacement and info.short_src == want)
+    end
+end
+
+-- The scanner and decoder retain the same owner for a captured name
+-- and an equal parameter. Keep all returned names live before formatting.
+for _,width in ipairs{40,41,64,127} do
+    local name = string.rep("x", width)
+    local text = "local "..name.."=4 return function() return "..name
+        .." end,function("..name..") return "..name.." end"
+    local root = assert(load(text, "=names"))
+    for _,fn in ipairs{root, assert(load(dump(root)))} do
+        local a, b = fn()
+        local up = debug.getupvalue(a, 1)
+        local written = debug.setupvalue(a, 1, 5)
+        local param = debug.getlocal(b, 1)
+        local again = debug.getlocal(b, 1)
+        assert(a() == 5 and param == name and up == name)
+        local id = string.format("%p", up)
+        assert(id == string.format("%p", written))
+        assert(id == string.format("%p", param))
+        assert(id == string.format("%p", again))
+    end
+end
+
+-- Register locals may have names that cannot be represented as UTF-8.
+-- Reads and writes expose the same prefix as a function query.
+do
+    local raw = dump(assert(load("return function(zzz) local a=debug.getlocal(1,1) "
+        .."local b=debug.setlocal(1,1,22) return a,b,zzz end", "=binary"))())
+    for _,name in ipairs{"x\255Q", "\255\254x", "x\0Z", "A\194\162", "\239\191\189"} do
+        local changed, count = raw:gsub("zzz", function() return name end)
+        assert(count == 1)
+        local fn = assert(load(changed, "=test", "b", _ENV))
+        local want = name == "x\0Z" and "x" or name
+        local a, b, value = fn(17)
+        assert(debug.getlocal(fn, 1) == want and a == want and b == want and value == 22)
+    end
+end

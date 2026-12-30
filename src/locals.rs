@@ -584,11 +584,27 @@ impl Lua {
             }
             return Ok(vec![Value::Nil]);
         };
-        if let Some(v) = replacement {
+        let value = if let Some(v) = replacement {
             slot.replace(v);
-            return Ok(vec![bytes(name)]);
-        }
-        Ok(vec![bytes(name), slot.borrow().clone()])
+            None
+        } else {
+            Some(slot.borrow().clone())
+        };
+        let label = if name.contains('\u{fffd}') {
+            let text = name.clone();
+            match state.register_name(&self.byte_functions, level, index) {
+                Some(raw) if String::from_utf8_lossy(raw) == text.as_ref() => {
+                    Value::bytes(raw.to_vec())
+                }
+                _ => bytes(&text),
+            }
+        } else {
+            bytes(name)
+        };
+        Ok(match value {
+            Some(value) => vec![label, value],
+            None => vec![label],
+        })
     }
 }
 

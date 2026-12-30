@@ -40,6 +40,8 @@ jobs:
           unzip -q verus.zip
           ./verus-x86-linux/z3 -smt2 verification/finalizer_reservation.smt2 > "$RUNNER_TEMP/reservations"
           diff -u <(printf 'unsat\n%.0s' {1..4}) "$RUNNER_TEMP/reservations"
+          ./verus-x86-linux/z3 -smt2 verification/calendar.smt2 > "$RUNNER_TEMP/calendar"
+          diff -u <(printf 'unsat\n%.0s' {1..20}) "$RUNNER_TEMP/calendar"
           python3 scripts/check_proof_bodies.py
           status=0
           for unit in verification/*.rs; do
