@@ -1,16 +1,15 @@
-/* All tokens returned by the worker are interned locally by request().
- * No host pointer is serialized. A token names a stack position only
- * while the corresponding activation is alive. */
+/* The private field of lua_Debug is an opaque Linux ABI token.
+ * A one-based position names a frame while that activation is live.
+ * Never dereference it. lua_getstack must not call the Lua allocator. */
 static int64_t frame_id(const lua_Debug *ar) {
-    int64_t id = 0;
-    if (ar && ar->i_ci) memcpy(&id, ar->i_ci, sizeof(id));
-    return id;
+    return ar ? (int64_t)(uintptr_t)ar->i_ci : 0;
 }
 
 int lua_getstack(lua_State *L, int level, lua_Debug *ar) {
-    if (level < 0 || !R("dbstack",level,0)) return 0;
-    if (L->length != sizeof(int64_t)) abort();
-    ar->i_ci = (struct CallInfo *)(void *)L->data;
+    if (level < 0) return 0;
+    int64_t id = R("dbstack",level,0);
+    if (!id) return 0;
+    ar->i_ci = (struct CallInfo *)(uintptr_t)id;
     return 1;
 }
 
@@ -78,7 +77,7 @@ const char *lua_setupvalue(lua_State *L, int i, int n) {
     return R("dbsetup",i,n) ? L->data : NULL;
 }
 void *lua_upvalueid(lua_State *L, int i, int n) {
-    return R("dbid",i,n) ? (void *)(L->data+1) : NULL;
+    return upvalue_address(L,R("dbid",i,n));
 }
 void lua_upvaluejoin(lua_State *L, int i, int n, int j, int m) {
     int32_t pair[]={n,m};

@@ -28,6 +28,11 @@ pub(super) fn round_slots(needed: usize, deleted: bool) -> Option<usize> {
     needed.checked_add(extra)?.checked_next_power_of_two()
 }
 
+/// First power-of-two prefix containing this zero-based offset.
+pub(super) fn bucket(i: usize) -> usize {
+    (usize::BITS - i.leading_zeros()) as usize
+}
+
 /// A candidate prefix must add at least one key and be at least one-third
 /// full. Return the required number of entries outside the chosen prefix.
 pub(super) fn sparse_remainder(
@@ -45,6 +50,17 @@ pub(super) fn sparse_remainder(
 #[cfg(kani)]
 mod proofs {
     use super::*;
+
+    #[kani::proof]
+    fn histogram_bucket_matches_every_candidate_capacity() {
+        let i: usize = kani::any();
+        let bit: u32 = kani::any();
+        kani::assume(i < MAX_HINT && bit < usize::BITS);
+        let bin = bucket(i);
+        assert!(bin < usize::BITS as usize);
+        assert_eq!(bin <= bit as usize, i < (1usize << bit));
+        assert_eq!(bin == 0, i == 0);
+    }
 
     #[kani::proof]
     fn implicit_table_keys_round_trip() {

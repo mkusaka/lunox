@@ -214,10 +214,13 @@ lua_State *lua_newstate(lua_Alloc f, void *ud, unsigned seed) {
     L->pointers = box->initial_pointers;
     L->callback_capacity = L->pointer_capacity = INITIAL_HANDLES;
     L->main = L;
+    L->debug_pool = &box->debug_pool;
     memcpy(L->memory_error, "not enough memory", sizeof(L->memory_error));
     L->strings = box->strings;
     L->copies = box->copies;
     L->identities = box->identities;
+    L->spare_upvalues = box->initial_upvalues;
+    L->remaining_upvalues = INITIAL_HANDLES;
     L->external = box->external;
     lua_setallocf(L,f,ud);
     L->seed = seed;

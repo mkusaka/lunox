@@ -21,6 +21,7 @@ class Report(unittest.TestCase):
 
         for key in ("in-process-abi", "vm-refinement"):
             self.review["checks"][key]["open"] = []
+        self.review["checks"]["matched-dynamic"].update(revision=self.sha, run_id=202, run_attempt=1)
         self.review["checks"]["matched-dynamic"]["rounds"] = {
             mode: [dict.fromkeys(("startup", "sum", "table", "calls", "strings"), 1.2)
                    for _ in range(3)] for mode in ("source", "registers")
@@ -52,7 +53,12 @@ class Report(unittest.TestCase):
                 decisions[key]["open"] = remaining
                 self.assertEqual(self.failures(), [key])
             decisions[key]["open"] = []
-        rows = decisions["matched-dynamic"]["rounds"]["registers"]
+        perf = decisions["matched-dynamic"]
+        for key, bad in (("revision", "f" * 40), ("run_id", 101), ("run_attempt", 2)):
+            old, perf[key] = perf[key], bad
+            self.assertEqual(self.failures(), ["matched-dynamic"])
+            perf[key] = old
+        rows = perf["rounds"]["registers"]
         rows[0]["startup"] = 0.9
         self.assertEqual(self.failures(), [])
         rows[1]["startup"] = 1

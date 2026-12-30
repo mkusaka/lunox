@@ -137,6 +137,7 @@ impl<'a> WireStrings<'a> {
 }
 
 struct Reader<'a> {
+    exact: bool,
     data: &'a [u8],
     pos: usize,
     strings: WireStrings<'a>,
@@ -144,10 +145,81 @@ struct Reader<'a> {
     remaining_entries: usize,
 }
 
+// Both definitions and references charge the full decoded string length.
+fn string_budget(remaining: usize, len: usize) -> Option<usize> {
+    remaining.checked_sub(len)
+}
+
+// Literal payloads include a terminator, and string indices are one-based.
+// The input is either a budgeted length or an index into allocated storage.
+fn string_field(n: usize) -> u64 {
+    n as u64 + 1
+}
+
+fn field_end(pos: usize, width: usize, len: usize) -> Option<usize> {
+    if pos <= len && width <= len - pos {
+        Some(pos + width)
+    } else {
+        None
+    }
+}
+
+fn name_count(exact: bool, marker: usize, captures: usize) -> usize {
+    if exact || marker == 0 {
+        marker
+    } else {
+        captures
+    }
+}
+
+fn extend_group(value: u64, byte: u8) -> Option<u64> {
+    if value > u64::MAX >> 7 {
+        None
+    } else {
+        Some(value * 128 + (byte & 127) as u64)
+    }
+}
+
+// Error flag distinguishes overflow from incomplete input.
+fn read_groups(data: &[u8], start: usize) -> std::result::Result<(u64, usize), bool> {
+    let mut pos = start;
+    let mut value = 0u64;
+    while pos < data.len() {
+        let byte = data[pos];
+        pos += 1;
+        match extend_group(value, byte) {
+            Some(next) => value = next,
+            None => return Err(true),
+        }
+        if byte < 128 {
+            return Ok((value, pos));
+        }
+    }
+    Err(false)
+}
+
+fn integer_code(value: i64) -> u64 {
+    ((value << 1) ^ (value >> 63)) as u64
+}
+
+fn signed_value(bits: u64) -> i64 {
+    ((bits >> 1) as i64) ^ -((bits & 1) as i64)
+}
+
+fn group_count(value: u64) -> u32 {
+    (64 - value.leading_zeros()).max(1).div_ceil(7)
+}
+
+fn group(value: u64, shift: u32) -> u8 {
+    let byte = ((value >> (7 * shift)) & 127) as u8;
+    if shift == 0 { byte } else { byte | 128 }
+}
+
 impl<'a> Reader<'a> {
     fn take(&mut self, n: usize) -> Result<&'a [u8]> {
-        let bytes = self.data[self.pos..].get(..n).ok_or("truncated chunk")?;
-        self.pos += n;
+        let end = field_end(self.pos, n, self.data.len()).ok_or("truncated chunk")?;
+        let bytes = &self.data[self.pos..end];
+        self.pos = end;
         Ok(bytes)
     }
 
@@ -167,15 +239,17 @@ impl<'a> Reader<'a> {
     }
 
     fn var(&mut self) -> Result<u64> {
-        let mut value = 0_u64;
-        for _ in 0..10 {
-            let b = self.byte()?;
-            value = value.checked_mul(128).ok_or("varint overflow")? | u64::from(b & 127);
-            if b < 128 {
-                return Ok(value);
+        // Lua accepts redundant leading zero groups. Consume one byte
+        // on every step, bounded by the chunk's input limit.
+        let (value, end) = read_groups(self.data, self.pos).map_err(|overflow| {
+            if overflow {
+                "varint overflow"
+            } else {
+                "truncated chunk"
             }
-        }
-        Err("overlong varint".into())
+        })?;
+        self.pos = end;
+        Ok(value)
     }
 
     fn int(&mut self) -> Result<u32> {
@@ -219,13 +293,14 @@ impl<'a> Reader<'a> {
             self.strings.get_mut(id - 1).ok_or("unknown string index")?
         } else {
             let data = self.take(len)?;
-            let raw = data.strip_suffix(&[0]).ok_or("missing string terminator")?;
+            let (terminator, raw) = data.split_last().ok_or("missing string terminator")?;
+            if self.exact && *terminator != 0 {
+                return Err("missing string terminator".into());
+            }
             self.strings.insert(raw)
         };
-        self.remaining_bytes = self
-            .remaining_bytes
-            .checked_sub(entry.raw.len())
-            .ok_or("string budget exceeded")?;
+        self.remaining_bytes =
+            string_budget(self.remaining_bytes, entry.raw.len()).ok_or("string budget exceeded")?;
         Ok(Some(entry))
     }
 
@@ -236,7 +311,7 @@ impl<'a> Reader<'a> {
             17 => Constant::Bool(true),
             3 => {
                 let bits = self.var()?;
-                Constant::Int(((bits >> 1) as i64) ^ -((bits & 1) as i64))
+                Constant::Int(signed_value(bits))
             }
             19 => Constant::Float(f64::from_le_bytes(self.fixed()?)),
             4 | 20 => Constant::Bytes(self.shared_string()?.ok_or("null string constant")?),
@@ -308,7 +383,18 @@ impl<'a> Reader<'a> {
                 end_pc: self.int()?,
             });
         }
-        for _ in 0..self.count()? {
+        // loadDebug uses a nonzero marker to read exactly one name
+        // per upvalue. Charge the actual number of strings.
+        let marker = self.int()? as usize;
+        let names = name_count(self.exact, marker, p.upvalues.len());
+        self.remaining_entries = self
+            .remaining_entries
+            .checked_sub(names)
+            .ok_or("too many entries")?;
+        if names != 0 && names != p.upvalues.len() {
+            return Err("wrong number of upvalue names".into());
+        }
+        for _ in 0..names {
             p.debug.upvalue_names.push(self.string()?);
         }
         validate(&p)?;
@@ -318,6 +404,16 @@ impl<'a> Reader<'a> {
 
 /// Decode exactly one standard Lua 5.5 chunk. Trailing data is rejected.
 pub fn load(data: &[u8]) -> Result<Proto> {
+    decode(data, true)
+}
+
+// lua_load stops at the end of the first prototype. The VM validates
+// all decoded instructions separately before evaluating that prototype.
+pub(crate) fn load_lua(data: &[u8]) -> Result<Proto> {
+    decode(data, false)
+}
+
+fn decode(data: &[u8], exact: bool) -> Result<Proto> {
     if data.len() > MAX_BYTES {
         return Err("chunk too large".into());
     }
@@ -328,6 +424,7 @@ pub fn load(data: &[u8]) -> Result<Proto> {
         return Err("unsupported Lua chunk header".into());
     }
     let mut reader = Reader {
+        exact,
         data,
         pos: HEADER.len(),
         strings: WireStrings::default(),
@@ -336,7 +433,7 @@ pub fn load(data: &[u8]) -> Result<Proto> {
     };
     let n = reader.byte()?;
     let proto = reader.proto(0)?;
-    if usize::from(n) != proto.upvalues.len() || reader.pos != data.len() {
+    if usize::from(n) != proto.upvalues.len() || (exact && reader.pos != data.len()) {
         return Err("inconsistent chunk".into());
     }
     Ok(proto)
@@ -356,7 +453,7 @@ impl<'a> StringIds<'a> {
         use std::collections::hash_map::Entry;
         if self.map.is_empty() {
             if let Some(i) = self.small[..self.used].iter().position(|s| *s == bytes) {
-                return Some(i as u64 + 1);
+                return Some(string_field(i));
             }
             if self.used < self.small.len() {
                 self.small[self.used] = bytes;
@@ -365,10 +462,10 @@ impl<'a> StringIds<'a> {
             }
             self.map.reserve(self.used + 1);
             for (i, &s) in self.small.iter().enumerate() {
-                self.map.insert(s, i as u64 + 1);
+                self.map.insert(s, string_field(i));
             }
         }
-        let next = self.map.len() as u64 + 1;
+        let next = string_field(self.map.len());
         match self.map.entry(bytes) {
             Entry::Occupied(e) => Some(*e.get()),
             Entry::Vacant(e) => {
@@ -389,10 +486,8 @@ struct Writer<'a> {
 
 impl<'a> Writer<'a> {
     fn var(&mut self, value: u64) {
-        let groups = (64 - value.leading_zeros()).max(1).div_ceil(7);
-        for shift in (0..groups).rev() {
-            let byte = ((value >> (7 * shift)) & 127) as u8;
-            self.data.push(if shift == 0 { byte } else { byte | 128 });
+        for shift in (0..group_count(value)).rev() {
+            self.data.push(group(value, shift));
         }
     }
 
@@ -422,15 +517,13 @@ impl<'a> Writer<'a> {
             self.data.extend_from_slice(&[0, 0]);
             return Ok(());
         };
-        self.remaining_bytes = self
-            .remaining_bytes
-            .checked_sub(s.len())
-            .ok_or("string budget exceeded")?;
+        self.remaining_bytes =
+            string_budget(self.remaining_bytes, s.len()).ok_or("string budget exceeded")?;
         if let Some(id) = self.strings.remember(s) {
             self.data.push(0);
             self.var(id);
         } else {
-            self.var(s.len() as u64 + 1);
+            self.var(string_field(s.len()));
             self.data.extend_from_slice(s);
             self.data.push(0);
         }
@@ -443,7 +536,7 @@ impl<'a> Writer<'a> {
             Constant::Bool(flag) => self.data.push(if *flag { 17 } else { 1 }),
             Constant::Int(value) => {
                 self.data.push(3);
-                self.var(((value << 1) ^ (value >> 63)) as u64);
+                self.var(integer_code(*value));
             }
             Constant::Float(value) => {
                 self.data.push(19);
@@ -663,6 +756,49 @@ mod tests {
     }
 
     #[test]
+    fn padded_groups_and_overflow() -> Result<()> {
+        let p = fixture();
+        let mut bytes = dump(&p, false)?;
+        let first = HEADER.len() + 1;
+        // Keep all instruction alignment unchanged.
+        bytes.splice(first..first, [128; 16]);
+        assert_eq!(load(&bytes)?, p);
+        bytes[first] = 129;
+        assert!(load(&bytes).is_err());
+        bytes[first] = 128;
+        bytes.truncate(first + 16);
+        assert!(load(&bytes).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn lua_load_leaves_suffix_and_uses_a_presence_marker() -> Result<()> {
+        let p = Proto {
+            max_stack: 2,
+            code: vec![71],
+            upvalues: vec![Upvalue::default()],
+            debug: DebugInfo {
+                upvalue_names: vec![Some(b"uv".to_vec())],
+                ..DebugInfo::default()
+            },
+            ..Proto::default()
+        };
+        let mut bytes = dump(&p, false)?;
+        let end = bytes.len();
+        assert_eq!(&bytes[end - 5..], &[1, 3, b'u', b'v', 0]);
+        for (offset, value) in [(5, 9), (1, 1)] {
+            let mut altered = bytes.clone();
+            altered[end - offset] = value;
+            assert_eq!(load_lua(&altered)?, p);
+            assert!(load(&altered).is_err());
+        }
+        bytes.extend_from_slice(b"not a second prototype");
+        assert_eq!(load_lua(&bytes)?, p);
+        assert!(load(&bytes).is_err());
+        Ok(())
+    }
+
+    #[test]
     fn incomplete_chunks_and_unknown_opcodes_are_rejected() -> Result<()> {
         let mut p = fixture();
         let bytes = dump(&p, false)?;
@@ -672,5 +808,83 @@ mod tests {
         p.code[0] = 127;
         assert!(dump(&p, false).is_err());
         Ok(())
+    }
+}
+
+#[cfg(kani)]
+mod proofs {
+    use super::*;
+
+    #[kani::proof]
+    fn chunk_read_fields_and_padding() {
+        let pos: usize = kani::any();
+        let width: usize = kani::any();
+        let len: usize = kani::any();
+        let wide = pos as u128 + width as u128;
+        let end = field_end(pos, width, len);
+        assert_eq!(end.is_some(), wide <= len as u128);
+        if let Some(n) = end {
+            assert!(pos <= n && n <= len && n - pos == width);
+        }
+        let pad = (4 - pos % 4) % 4;
+        if let Some(n) = field_end(pos, pad, len) {
+            assert_eq!(n % 4, 0);
+            assert!(n - pos < 4);
+        }
+        let marker: usize = kani::any();
+        let n = name_count(false, marker, len);
+        assert_eq!(n, if marker != 0 { len } else { 0 });
+        assert_eq!(name_count(true, marker, len), marker);
+    }
+
+    #[kani::proof]
+    fn chunk_integer_matches_lua() {
+        let x: i64 = kani::any();
+        let bits = integer_code(x);
+        let expected = if x >= 0 {
+            2 * (x as u64)
+        } else {
+            2 * !(x as u64) + 1
+        };
+        assert_eq!(bits, expected);
+        assert_eq!(signed_value(bits), x);
+        let wire: u64 = kani::any();
+        let magnitude = (wire >> 1) as i64;
+        assert_eq!(
+            signed_value(wire),
+            if wire & 1 != 0 { !magnitude } else { magnitude }
+        );
+        assert_eq!(integer_code(signed_value(wire)), wire);
+    }
+
+    #[kani::proof]
+    fn chunk_varint_step_matches_lua() {
+        let x: u64 = kani::any();
+        let b: u8 = kani::any();
+        let step = extend_group(x, b);
+        if x > (u64::MAX >> 7) {
+            assert!(step.is_none());
+        } else {
+            assert_eq!(step, Some((x << 7) | (u64::from(b) & 127)));
+        }
+    }
+
+    #[kani::proof]
+    #[kani::unwind(11)]
+    fn chunk_varint_canonical_roundtrip() {
+        let value: u64 = kani::any();
+        let n = group_count(value);
+        assert!((1..=10).contains(&n));
+        let mut decoded = 0;
+        let mut remaining = value;
+        for i in 0..n {
+            let byte = group(value, i);
+            assert_eq!(byte & 127, (remaining & 127) as u8);
+            assert_eq!(byte >= 128, i != 0);
+            remaining >>= 7;
+            assert_eq!(remaining == 0, i + 1 == n);
+            decoded = extend_group(decoded, group(value, n - 1 - i)).unwrap();
+        }
+        assert_eq!(decoded, value);
     }
 }

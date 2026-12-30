@@ -93,6 +93,37 @@ fn guest_storage_matches_split_array_and_hash_layout() {
     }
 }
 
+#[cfg(any(feature = "c-host", kani))]
+fn capacity_blocks(array: usize, slots: usize) -> [u64; 2] {
+    [
+        guest_storage(0, slots) as u64,
+        guest_storage(array, 0) as u64,
+    ]
+}
+
+#[cfg(kani)]
+#[kani::proof]
+fn capacity_blocks_fit_and_sum_to_guest_storage() {
+    let array: usize = kani::any();
+    let slots: usize = kani::any();
+    kani::assume(array <= growth::MAX_HINT);
+    kani::assume(slots <= growth::MAX_HINT - array);
+    let [hash, values] = capacity_blocks(array, slots);
+    assert!(hash <= u64::from(u32::MAX) && values <= u64::from(u32::MAX));
+    assert_eq!(hash == 0, slots == 0);
+    assert_eq!(values == 0, array == 0);
+    assert_eq!(u128::from(hash + values), guest_storage(array, slots));
+}
+
+// A custom C allocator approves both Lua-layout requests before the
+// Rust VM reserves backing capacity. Use the same slot rounding and
+// accounting as normal table growth and collectgarbage("count").
+#[cfg(feature = "c-host")]
+pub(super) fn host_capacity(array: usize, hash: usize) -> Result<[u64; 2]> {
+    let slots = growth::initial_hash(array, hash).ok_or("table overflow")?;
+    Ok(capacity_blocks(array, slots))
+}
+
 impl Table {
     // Keep allocation limits and the host memory API in real Rust bytes.
     pub(super) fn guest_storage_bytes(&self) -> u128 {
@@ -125,6 +156,35 @@ impl Table {
 
     pub(super) fn new() -> Self {
         Self::default()
+    }
+
+    // Only for static, unique field lists during bootstrap. The array and
+    // deletion paths are impossible here. Keep ordinary table storage so
+    // the very first hook or callback can iterate, replace and delete names.
+    pub(super) fn install_natives(&mut self, prefix: usize, names: &[&'static str]) {
+        let start = self.sparse.len();
+        self.sparse.extend(names.iter().map(|&name| {
+            (
+                Key::literal(&name.as_bytes()[prefix..]),
+                Value::Native(name),
+            )
+        }));
+        self.index.extend(
+            self.sparse[start..]
+                .iter()
+                .enumerate()
+                .map(|(i, (key, _))| (key.clone(), start + i)),
+        );
+        self.live += names.len();
+        debug_assert_eq!(self.index.len(), self.sparse.len());
+    }
+
+    // Match the capacities reached by repeated string insertion, without
+    // reallocating the sparse vector and rehashing its first few entries.
+    pub(super) fn reserve_fields(&mut self, count: usize) {
+        debug_assert!(self.sparse.is_empty());
+        self.sparse.reserve_exact(count.max(4).next_power_of_two());
+        self.index.reserve(count);
     }
 
     pub(super) fn reserve(&mut self, array: usize, hash: usize) -> Result<()> {
@@ -187,7 +247,7 @@ impl Table {
         let mut counts = [0usize; usize::BITS as usize];
         let mut record = |k: &Key| {
             if let Some(i) = Self::offset(k).filter(|&i| i < growth::MAX_HINT) {
-                counts[(usize::BITS - i.leading_zeros()) as usize] += 1;
+                counts[growth::bucket(i)] += 1;
             }
         };
         record(key);
@@ -201,7 +261,7 @@ impl Table {
         if counts.iter().any(|&n| n != 0) {
             for (i, v) in self.array.iter().enumerate() {
                 if *v != Value::Nil && i < growth::MAX_HINT {
-                    counts[(usize::BITS - i.leading_zeros()) as usize] += 1;
+                    counts[growth::bucket(i)] += 1;
                 }
             }
             capacity = 0;
@@ -265,6 +325,10 @@ impl Table {
             }
             fresh.live += 1;
         }
+        debug_assert!(fresh.array.len() <= capacity);
+        debug_assert!(fresh.sparse.len() <= sparse);
+        debug_assert_eq!(fresh.sparse.len(), fresh.index.len());
+        debug_assert_eq!(fresh.live, self.live);
         *self = fresh;
         Ok(())
     }

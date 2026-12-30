@@ -187,6 +187,20 @@ fn kind(v: &Value) -> i64 {
         Thread(_) => 8,
     }
 }
+// Include the private function position. A request that exactly reaches
+// stack_last triggers growth. Lua grows by half unless more is needed.
+fn stack_target(top: usize, n: usize, capacity: usize) -> Option<usize> {
+    if top >= MAX || n >= MAX - top || capacity > MAX {
+        return None;
+    }
+    let needed = top + 1 + n;
+    if needed < capacity {
+        Some(capacity)
+    } else {
+        Some((capacity + capacity / 2).min(MAX).max(needed))
+    }
+}
+
 fn count(n: i64) -> Result<usize> {
     usize::try_from(n)
         .ok()
@@ -722,11 +736,22 @@ impl Lua {
                 }
             }
             "library" => s.values.push(self.peer_library(Value::bytes(data))?),
-            "createtable" => {
+            "createtable" | "tablelayout" | "tablecommit" => {
                 let array = usize::try_from(a).map_err(|_| "negative array size")?;
                 let hash = usize::try_from(b).map_err(|_| "negative hash size")?;
+                if op == "tablecommit" {
+                    let id = table_id(s.get(-1))?;
+                    self.tables[id].reserve(array, hash)?;
+                    return Ok((0, payload));
+                }
                 let id = self.guest_table()?;
-                self.tables[id].reserve(array, hash)?;
+                if op == "tablelayout" {
+                    for size in super::storage::host_capacity(array, hash)? {
+                        payload.extend_from_slice(&size.to_le_bytes());
+                    }
+                } else {
+                    self.tables[id].reserve(array, hash)?;
+                }
                 s.values.push(Table(id));
                 let peer = self.peer.as_mut().ok_or("no host")?;
                 n = peer.identity(super::gc::Object::Table(id))?;
@@ -810,6 +835,21 @@ impl Lua {
             }
             "xin" => s.values.append(&mut self.peer.as_mut().unwrap().transfer),
             "top" => n = s.top(),
+            "checkstack" => {
+                let (Ok(extra), Ok(capacity)) = (usize::try_from(a), usize::try_from(b)) else {
+                    return Ok((0, payload));
+                };
+                let Some(target) = stack_target(s.values.len(), extra, capacity) else {
+                    return Ok((0, payload));
+                };
+                // A positive capacity requests preflight for a custom C
+                // allocator. Commit only after it has approved the growth.
+                n = if capacity > 0 && target > capacity {
+                    target as i64
+                } else {
+                    i64::from(s.values.try_reserve_exact(extra).is_ok())
+                };
+            }
             "toclose" | "closeslot" => {
                 let slot = count(if a < 0 { s.top() + 1 + a } else { a })?;
                 if slot == 0 || slot > s.values.len() {

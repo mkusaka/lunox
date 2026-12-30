@@ -65,3 +65,25 @@ fn negating_fast_immediates_preserves_the_original_operand() {
         assert!(b as i128 - 127 == input);
     }
 }
+
+// The literal table must not merge signed zero, distinct NaN payloads
+// or integers and floats whose mathematical values happen to agree.
+#[kani::proof]
+fn scalar_literal_keys_preserve_type_and_payload() {
+    let bits: u64 = kani::any();
+    let integer: i64 = kani::any();
+    let boolean: bool = kani::any();
+    assert!(matches!(
+        Literal::from(&Constant::Float(f64::from_bits(bits))),
+        Literal::Float(value) if value == bits
+    ));
+    assert!(matches!(
+        Literal::from(&Constant::Int(integer)),
+        Literal::Int(value) if value == integer
+    ));
+    assert!(matches!(
+        Literal::from(&Constant::Bool(boolean)),
+        Literal::Bool(value) if value == boolean
+    ));
+    assert!(matches!(Literal::from(&Constant::Nil), Literal::Nil));
+}

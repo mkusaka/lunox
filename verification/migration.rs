@@ -106,4 +106,162 @@ proof fn preserves(src: Items, cap: nat, k: Key)
         reveal(Seq::filter);
     }
 }
+
+// Layout used by Table::migrate after reservation. A hash insertion stores
+// the pre-push length in the index. The array grows only as far as the
+// highest migrated offset and leaves intermediate positions empty.
+struct Layout {
+    array: Seq<Option<int>>,
+    sparse: Items,
+    index: Map<Key,int>,
+    live: nat,
+}
+
+spec fn write_slot(a: Seq<Option<int>>, k: int, v: Option<int>) -> Seq<Option<int>> {
+    if k < a.len() { a.update(k,v) }
+    else { a + Seq::new((k - a.len()) as nat, |_:int| None) + seq![v] }
+}
+
+spec fn drain(src: Items, cap: nat) -> Layout
+    decreases src.len(),
+{
+    if src.len() == 0 {
+        Layout { array: seq![], sparse: seq![], index: Map::empty(), live: 0 }
+    } else {
+        let d = drain(src.drop_last(),cap);
+        let (k,v) = src.last();
+        if v.is_none() { d }
+        else if dense(k,cap) {
+            Layout { array: write_slot(d.array,k,v), live: d.live+1, ..d }
+        } else {
+            Layout { sparse: d.sparse.push((k,v)), index: d.index.insert(k,d.sparse.len() as int),
+                live: d.live+1, ..d }
+        }
+    }
+}
+
+spec fn array_read(a: Seq<Option<int>>, k: int) -> Option<int> {
+    if 0 <= k < a.len() { a[k] } else { None }
+}
+
+spec fn indexed(d: Layout, k: int) -> Option<int> {
+    if d.index.dom().contains(k) { d.sparse[d.index[k]].1 } else { None }
+}
+
+proof fn resize(a: Seq<Option<int>>, k: int, v: Option<int>, q: int)
+    requires 0 <= k,
+    ensures
+        write_slot(a,k,v).len() == if k < a.len() { a.len() as int } else { k+1 },
+        array_read(write_slot(a,k,v),q) == if q == k { v } else { array_read(a,q) },
+{
+    if k >= a.len() {
+        let pad = Seq::new((k - a.len()) as nat, |_:int| Option::<int>::None);
+        let head = a + pad;
+        assert(write_slot(a,k,v) == head + seq![v]);
+        if a.len() <= q < k {
+            assert(head[q] == pad[q - a.len()]);
+        }
+    }
+}
+
+proof fn layout_refines(src: Items, cap: nat, q: int)
+    ensures ({
+        let d = drain(src,cap);
+        let model = migrate(src,cap);
+        &&& d.array.len() <= cap
+        &&& d.live == model.count
+        &&& d.sparse == model.hash
+        &&& array_read(d.array,q) == if model.slots.dom().contains(q) { Some(model.slots[q]) } else { None }
+        &&& (d.index.dom().contains(q) ==> (
+            !dense(q,cap) && 0 <= d.index[q] < d.sparse.len() && d.sparse[d.index[q]].0 == q))
+        &&& indexed(d,q) == lookup(d.sparse,q)
+    }),
+    decreases src.len(),
+{
+    if src.len() != 0 {
+        let prior = src.drop_last();
+        let d = drain(prior,cap);
+        let (k,v) = src.last();
+        layout_refines(prior,cap,q);
+        if v.is_some() {
+            if dense(k,cap) {
+                resize(d.array,k,v,q);
+            } else {
+                let s = d.sparse.push((k,v));
+                assert(s.drop_last() =~= d.sparse);
+                assert(s.last() == (k,v));
+                if k != q && d.index.dom().contains(q) {
+                    assert(s[d.index[q]] == d.sparse[d.index[q]]);
+                }
+            }
+        }
+    }
+}
+
+proof fn table_read_after_drain(src: Items, cap: nat, q: int)
+    ensures ({
+        let d = drain(src,cap);
+        &&& d.live == live(src)
+        &&& (if 0 <= q < d.array.len() { d.array[q] } else { indexed(d,q) }) == lookup(src,q)
+    }),
+{
+    layout_refines(src,cap,q);
+    preserves(src,cap,q);
+}
+
+// Sum of all histogram bins through the selected prefix (including
+// the pending insertion). The runtime bin test is checked by Kani.
+spec fn filled(src: Items, cap: nat) -> nat
+    decreases src.len(),
+{
+    if src.len() == 0 { 0 }
+    else {
+        filled(src.drop_last(),cap)
+        + if src.last().1.is_some() && dense(src.last().0,cap) { 1nat } else { 0nat }
+    }
+}
+
+proof fn partition(src: Items, cap: nat)
+    ensures drain(src,cap).sparse.len() + filled(src,cap) == live(src),
+    decreases src.len(),
+{
+    if src.len() != 0 { partition(src.drop_last(),cap); }
+}
+
+// After successful exact reservation, no live sparse entry can force
+// another growth while the original table is being drained. For each
+// prefix bound both the slot vector and the number of index insertions.
+proof fn room(src: Items, cap: nat, hint: nat, prefix: nat)
+    requires
+        prefix <= src.len(),
+        drain(src,cap).sparse.len() <= hint,
+    ensures
+        drain(src.take(prefix as int),cap).sparse.len() <= hint,
+        drain(src.take(prefix as int),cap).array.len() <= cap,
+    decreases src.len(),
+{
+    layout_refines(src.take(prefix as int),cap,0);
+    if prefix == src.len() {
+        assert(src.take(prefix as int) =~= src);
+    } else {
+        assert(src.drop_last().take(prefix as int) =~= src.take(prefix as int));
+        room(src.drop_last(),cap,hint,prefix);
+    }
+}
+
+proof fn reservation_covers_drain(src: Items, pending: int, cap: nat, hint: nat, prefix: nat)
+    requires
+        prefix <= src.len(),
+        hint + filled(src.push((pending,Some(0))),cap) >= live(src)+1,
+    ensures
+        drain(src.take(prefix as int),cap).sparse.len() <= hint,
+        drain(src.take(prefix as int),cap).array.len() <= cap,
+        hint + filled(src,cap) >= live(src) + if dense(pending,cap) { 0int } else { 1int },
+{
+    let all = src.push((pending,Some(0)));
+    assert(all.drop_last() =~= src);
+    assert(all.last() == (pending,Some(0)));
+    partition(src,cap);
+    room(src,cap,hint,prefix);
+}
 }

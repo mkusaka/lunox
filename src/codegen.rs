@@ -281,11 +281,7 @@ impl Generator<'_> {
     }
 
     fn local(&self, name: &str) -> Option<usize> {
-        self.locals
-            .iter()
-            .rev()
-            .find(|(s, _)| s == name)
-            .map(|v| v.1)
+        lowering::local_slot(&self.locals, name)
     }
 
     // Upvalue indices follow first use, including references from children.
@@ -293,7 +289,7 @@ impl Generator<'_> {
         if let Some(i) = self.captured.iter().position(|n| n == name) {
             return Some(i);
         }
-        if !self.outer.contains(name) {
+        if name != "_ENV" && !self.outer.contains(name) {
             return None;
         }
         self.captured.push(name.to_owned());
@@ -353,6 +349,47 @@ impl Generator<'_> {
         info: &FunctionLines,
         dest: usize,
     ) -> Result<()> {
+        let outer = self
+            .outer
+            .iter()
+            .chain(&self.captured)
+            .chain(self.locals.iter().map(|(name, _)| name))
+            .filter(|name| name.as_str() != "_ENV")
+            .cloned()
+            .collect();
+        let proto = Self::child_proto(
+            params,
+            variadic,
+            body,
+            info,
+            self.proto.source.clone(),
+            outer,
+            |name| {
+                if let Some(reg) = self.local(name) {
+                    Ok((true, reg))
+                } else {
+                    Ok((
+                        false,
+                        self.upvalue(name).ok_or("unresolved parent upvalue")?,
+                    ))
+                }
+            },
+        )?;
+        let index = self.proto.protos.len();
+        self.proto.protos.push(proto);
+        self.proto.code.push(bx("CLOSURE", dest, index)?);
+        Ok(())
+    }
+
+    fn child_proto(
+        params: &[String],
+        variadic: Option<&str>,
+        body: &Block,
+        info: &FunctionLines,
+        source: Option<Vec<u8>>,
+        outer: std::collections::HashSet<String>,
+        mut resolve: impl FnMut(&str) -> Result<(bool, usize)>,
+    ) -> Result<Proto> {
         let indexed = variadic.filter(|n| crate::vararg::indexed_only(n, body));
         let mut child = Generator {
             literals: Default::default(),
@@ -363,11 +400,7 @@ impl Generator<'_> {
             previous_line: info.first,
             labels: Vec::new(),
             proto: Proto {
-                source: self
-                    .proto
-                    .source
-                    .clone()
-                    .or_else(|| info.source.as_deref().cloned()),
+                source: source.or_else(|| info.source.as_deref().cloned()),
                 line_defined: info.first,
                 last_line_defined: info.last,
                 num_params: byte(params.len())?,
@@ -390,13 +423,7 @@ impl Generator<'_> {
             exits: Vec::new(),
             inside_closing_scope: false,
             captured: Vec::new(),
-            outer: self
-                .outer
-                .iter()
-                .chain(&self.captured)
-                .chain(self.locals.iter().map(|(name, _)| name))
-                .cloned()
-                .collect(),
+            outer,
         };
         // Fixed parameters are visible at PC zero to debug.getlocal(f,n).
         // The vararg table is bound only once VARARGPREP has executed.
@@ -419,14 +446,7 @@ impl Generator<'_> {
         child.specialize_returns()?;
         byte(child.captured.len())?;
         for name in &child.captured {
-            let (in_stack, index) = if let Some(reg) = self.local(name) {
-                (true, reg)
-            } else {
-                (
-                    false,
-                    self.upvalue(name).ok_or("unresolved parent upvalue")?,
-                )
-            };
+            let (in_stack, index) = resolve(name)?;
             child.proto.upvalues.push(Upvalue {
                 in_stack,
                 index: byte(index)?,
@@ -434,10 +454,7 @@ impl Generator<'_> {
             });
         }
         child.finish_debug();
-        let index = self.proto.protos.len();
-        self.proto.protos.push(child.proto);
-        self.proto.code.push(bx("CLOSURE", dest, index)?);
-        Ok(())
+        Ok(child.proto)
     }
 
     fn comparison(
@@ -1609,24 +1626,13 @@ impl Generator<'_> {
         } else {
             return Ok(false);
         };
-        if let Constant::Int(i) = value {
-            let fast = match (op, flip) {
-                ("+", _) => Some(("ADDI", false)),
-                ("-", false) => Some(("ADDI", true)),
-                ("<<", true) => Some(("SHLI", false)),
-                ("<<", false) => Some(("SHRI", true)),
-                (">>", false) => Some(("SHRI", false)),
-                _ => None,
-            };
-            if let Some((opcode, negate)) = fast
-                && let Some((imm, original)) = immediate_pair(i, negate)
-            {
-                let mut next = dest;
-                let reg = self.operand(operand, &mut next)?;
-                self.emit(opcode, dest, reg, imm)?;
-                self.emit_k("MMBINI", reg, original, event, flip)?;
-                return Ok(true);
-            }
+        if let Constant::Int(i) = value
+            && let Some(encoded) = lowering::immediate(event, flip, i)
+        {
+            let mut next = dest;
+            let reg = self.operand(operand, &mut next)?;
+            lowering::emit_immediate(&mut self.proto.code, encoded, byte(dest)?, byte(reg)?);
+            return Ok(true);
         }
         let opcode = match op {
             "+" => "ADDK",
@@ -1707,11 +1713,10 @@ impl Generator<'_> {
                 self.register_math(event, dest, lhs, rhs)?;
             }
             Expr::Int(n) if *op == "+" => {
-                let Some((encoded, _)) = immediate_pair(*n, false) else {
+                let Some(encoded) = lowering::immediate(event, false, *n) else {
                     return Ok(false);
                 };
-                self.emit("ADDI", dest, lhs, encoded)?;
-                self.emit("MMBINI", lhs, encoded, event)?;
+                lowering::emit_immediate(&mut self.proto.code, encoded, byte(dest)?, byte(lhs)?);
             }
             _ => return Ok(false),
         }
@@ -1782,25 +1787,41 @@ fn main_generator(lines: Option<&[u32]>, source: Option<Vec<u8>>) -> Generator<'
     }
 }
 
-// The synthetic parent of a dumped closure contributes only the ordered
-// local bindings and _ENV. Borrow the original function body and debug
-// records instead of cloning the entire syntax tree into a return statement.
+fn capture_position(names: &[&str], name: &str) -> Option<(bool, usize)> {
+    if name == "_ENV" {
+        return Some((false, 0));
+    }
+    let mut n = names.len();
+    while n != 0 {
+        n -= 1;
+        if names[n] == name {
+            return Some((true, n));
+        }
+    }
+    None
+}
+
+// A standalone closure sees the sorted lexical bindings as synthetic
+// parent registers and _ENV as parent upvalue zero. No parent bytecode,
+// debug slots, or live upvalues are needed to serialize its prototype.
 pub(crate) fn lower_closure(
-    names: &[String],
+    names: &[&str],
     params: &[String],
     variadic: Option<&str>,
     body: &Block,
     info: &FunctionLines,
 ) -> Result<Proto> {
-    let mut parent = main_generator(None, None);
-    parent.local_declaration(names, &[], None)?;
-    parent.register(parent.top)?;
-    parent.closure(params, variadic, body, info, parent.top)?;
-    parent
-        .proto
-        .protos
-        .pop()
-        .ok_or("missing function prototype".into())
+    // Preserve the old synthetic CLOSURE destination check.
+    frame_size(2, names.len()).ok_or("bytecode operand overflow")?;
+    Generator::child_proto(
+        params,
+        variadic,
+        body,
+        info,
+        None,
+        names.iter().map(|name| (*name).to_owned()).collect(),
+        |name| capture_position(names, name).ok_or_else(|| "missing captured local".into()),
+    )
 }
 
 pub(crate) fn lower(
@@ -1835,6 +1856,9 @@ mod tests {
             "return function() return 42 end",
             "return function(x, ...) return n+x, base, ... end",
             "return function(y) return function(x) return n+x+y, other end end",
+            "return function(_ENV) return function() return n, other end end",
+            "return function() local _ENV = {} return function() return n, other end end",
+            "return function() return function() return function() return base+n, other end end end",
         ];
         for source in sources {
             let (block, _) = crate::compiler::parse(source.as_bytes())?;
@@ -1844,11 +1868,14 @@ mod tests {
             let [Expr::Function(params, variadic, body, info)] = exprs.as_slice() else {
                 return Err("expected closure".into());
             };
-            for names in [vec![], vec!["base".to_owned(), "n".to_owned()]] {
+            for names in [vec![], vec!["base", "n"]] {
                 let actual = lower_closure(&names, params, variadic.as_deref(), body, info)?;
                 let mut parent = Vec::new();
                 if !names.is_empty() {
-                    parent.push(Stmt::Local(names, vec![]));
+                    parent.push(Stmt::Local(
+                        names.into_iter().map(str::to_owned).collect(),
+                        vec![],
+                    ));
                 }
                 parent.extend_from_slice(&block);
                 let expected = generate(&parent)?.protos.remove(0);

@@ -273,25 +273,44 @@ impl<'a> Store<'a> {
     }
 }
 
+#[cfg(feature = "c-host")]
+fn resume_index(initial: i64, step: i64, total: u64, left: u64) -> i64 {
+    initial.wrapping_add(step.wrapping_mul((total - left) as i64))
+}
+
+// When a host installs a hook mid-loop, return to the scalar path at
+// the first unfinished visit. Reconstruct the induction variable from
+// the residual count so invariant operands need no extra accumulator.
+#[inline]
+fn poll(vm: &mut Lua, _control: &mut Control, _left: u64) -> super::Result<bool> {
+    vm.tick()?;
+    #[cfg(feature = "c-host")]
+    if vm.debug_state.hook_enabled {
+        let (Value::Int(x), Value::Int(step), Value::Int(count)) =
+            (&mut _control.index, &_control.step, &mut _control.counter)
+        else {
+            unreachable!("integer loop checked before first store")
+        };
+        *x = resume_index(*x, *step, *count as u64, _left);
+        *count = _left as i64;
+        return Ok(true);
+    }
+    Ok(false)
+}
+
 pub(super) fn execute(
     vm: &mut Lua,
     env: &Env,
     name: &str,
     body: &[Stmt],
-    control: &Control,
+    control: &mut Control,
 ) -> super::Result<bool> {
-    // This plan consumes a borrowed control without writing it back.
-    // An asynchronous hook must be able to resume the scalar loop.
-    #[cfg(feature = "c-host")]
-    if vm.peer.is_some() {
-        return Ok(false);
-    }
-    let (Value::Int(mut x), Value::Int(step), Value::Int(count)) =
-        (control.index.clone(), &control.step, &control.counter)
+    let (Value::Int(initial), Value::Int(delta), Value::Int(count)) =
+        (&control.index, &control.step, &control.counter)
     else {
         return Ok(false);
     };
-    let mut remaining = *count as u64;
+    let (mut x, step, mut remaining) = (*initial, *delta, *count as u64);
     if remaining < 8 || body.is_empty() {
         return Ok(false);
     }
@@ -312,12 +331,14 @@ pub(super) fn execute(
             update: None,
         },
     ] = stores.as_slice()
-        && *step == 1
+        && step == 1
     {
         while let Some((n, next, tail)) = identity_batch(x, remaining) {
             vm.tables[*id].store_identity_run(x, n)?;
             (x, remaining) = (next, tail);
-            vm.tick()?;
+            if poll(vm, control, remaining)? {
+                return Ok(false);
+            }
         }
         vm.tables[*id].store_integer(x, x)?;
         return Ok(true);
@@ -340,9 +361,11 @@ pub(super) fn execute(
             let last = x.wrapping_add(step.wrapping_mul((steps - 1) as i64));
             dest.replace(Value::Int(input.read(last)));
             let Some(next) = tail else { return Ok(true) };
-            x = last.wrapping_add(*step);
+            x = last.wrapping_add(step);
             remaining = next;
-            vm.tick()?;
+            if poll(vm, control, remaining)? {
+                return Ok(false);
+            }
         }
     }
     // A single self-update has no other readers. Keep its running value
@@ -363,11 +386,7 @@ pub(super) fn execute(
         // Only the induction variable advances. Constants and distinct
         // local slots keep the same value through this single assignment.
         let mut operand = rhs.read(x);
-        let delta = if matches!(rhs, Input::Index) {
-            *step
-        } else {
-            0
-        };
+        let delta = if matches!(rhs, Input::Index) { step } else { 0 };
         loop {
             // Publish completed iterations before polling so a protected
             // interrupt observes the same writes as the ordinary evaluator.
@@ -377,7 +396,9 @@ pub(super) fn execute(
                 return Ok(true);
             };
             (acc, operand, remaining) = (value, next_operand, next);
-            vm.tick()?;
+            if poll(vm, control, remaining)? {
+                return Ok(false);
+            }
         }
     }
     loop {
@@ -388,10 +409,10 @@ pub(super) fn execute(
             return Ok(true);
         }
         remaining -= 1;
-        if remaining.is_multiple_of(1024) {
-            vm.tick()?;
+        if remaining.is_multiple_of(1024) && poll(vm, control, remaining)? {
+            return Ok(false);
         }
-        x = x.wrapping_add(*step);
+        x = x.wrapping_add(step);
     }
 }
 

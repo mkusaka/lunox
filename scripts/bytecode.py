@@ -90,6 +90,13 @@ def run_case(cwd, name, program):
         require_equal(encoded, reference, "binary round trip")
         output = invoke(cwd, LUA, "-E", "-", data=encoded)
         require_equal(output, expected, "Lua execution after round trip")
+        # Skip the standard header and top-level upvalue byte. A
+        # multiple of four extra groups preserves instruction alignment.
+        padded = reference[:41] + b"\x80" * 16 + reference[41:]
+        require_equal(invoke(cwd, LUA, "-E", "-", data=padded), expected,
+                      "Lua zero-padded line number")
+        require_equal(invoke(cwd, CODEC, data=padded), reference,
+                      "canonicalize padded line number")
         if name in VM_CASES:
             output = invoke(cwd, CODEC, "--run", data=reference)
             require_equal(output, expected, "Lunox execution of luac output")

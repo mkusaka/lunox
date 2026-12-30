@@ -1536,7 +1536,7 @@ impl Lua {
     }
     pub(super) fn host_reset(&mut self, id: usize, slots: &mut Values) -> Result<i64> {
         let err = self.close_thread(id)?;
-        slots.clear();
+        *slots = Vec::new();
         if let Some(e) = err {
             slots.push(e);
             Ok(2)

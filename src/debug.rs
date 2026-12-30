@@ -11,6 +11,16 @@ pub(super) struct UpvalueIds {
     next: u64,
 }
 
+// The C client represents ordinary light userdata by negative signed
+// handles. Keep generated upvalue identities in the positive half.
+fn next_upvalue(current: u64) -> Option<u64> {
+    if current < i64::MAX as u64 {
+        Some(current + 1)
+    } else {
+        None
+    }
+}
+
 impl UpvalueIds {
     // Never return a host address. Weak handles do not keep captured values
     // alive and expired identities are not recycled.
@@ -20,7 +30,7 @@ impl UpvalueIds {
         if let Some((_, id)) = self.entries.iter().find(|(s, _)| s.ptr_eq(&key)) {
             return Ok(Value::UpvalueId(*id));
         }
-        self.next = self.next.checked_add(1).ok_or("upvalue identity limit")?;
+        self.next = next_upvalue(self.next).ok_or("upvalue identity limit")?;
         self.entries.push((key, self.next));
         Ok(Value::UpvalueId(self.next))
     }

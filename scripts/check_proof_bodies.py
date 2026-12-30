@@ -11,6 +11,21 @@ from textwrap import dedent, indent
 
 ROOT = Path(__file__).resolve().parents[1]
 KERNELS = [
+    ("host_api", "host_stack", "stack_target"),
+    ("chunk", "fragments/constants", "string_budget"),
+    ("chunk", "fragments/constants", "string_field"),
+    ("debug", "host_upvalues", "next_upvalue"),
+    ("codegen", "fragments/constants", "constant_words"),
+    ("codegen", "fragments/constants", "short_constant"),
+    ("codegen", "fragments/constants", "frame_size"),
+    ("codegen", "fragments/lowering", "immediate_pair"),
+    ("lowering", "fragments/lowering", "immediate"),
+    ("lowering", "fragments/lowering", "emit_immediate"),
+    ("chunk", "varint", "extend_group"),
+    ("chunk", "varint", "read_groups"),
+    ("integer_body", "host_resume", "resume_index"),
+    ("lowering", "fragments/lowering", "local_slot"),
+    ("codegen", "fragments/lowering", "capture_position"),
     ("lowering", "fragments/lowering", "emit_register"),
     ("storage", "migration", "migration_slot"),
     ("storage", "migration", "guest_storage"),
@@ -68,6 +83,55 @@ KERNELS = [
 def check(module, model, name):
     rust = (ROOT / "src" / f"{module}.rs").read_text(encoding="utf8")
     verus = (ROOT / "verification" / f"{model}.rs").read_text(encoding="utf8")
+    if name == "read_groups":
+        clauses = """        while pos < data.len()
+            invariant
+                start <= pos <= data.len(),
+                parse(data@, start as int, 0) == parse(data@, pos as int, value as int),
+            decreases data.len() - pos,
+        {"""
+        if verus.count(clauses) != 1:
+            raise ValueError("read_groups loop annotations changed")
+        verus = verus.replace(clauses, "        while pos < data.len() {")
+    if name == "emit_immediate":
+        # Rust elides the unit return type. Verus names the result.
+        rust = re.sub(r"^(pub\(super\) fn emit_immediate\(.*\)) \{$",
+                      r"\1 -> () {", rust, flags=re.M)
+        record = r"^pub\(super\) struct Immediate \{\n.*?^\}$"
+        definitions = re.findall(record, rust, re.M | re.S)
+        if len(definitions) != 1 or definitions != re.findall(record, verus, re.M | re.S):
+            raise ValueError("Immediate fields mismatch")
+    if name == "capture_position":
+        clauses = """        while n != 0
+            invariant
+                n <= names.len(),
+                name@!="_ENV"@,
+                forall |env:Seq<(String,usize)>| #[trigger] projected(names@,env)
+                    ==> lookup(env,name@,n as nat)==lookup(env,name@,names@.len()),
+            decreases n,
+        {"""
+        if verus.count(clauses) != 1:
+            raise ValueError("capture_position loop annotations changed")
+        verus = verus.replace(clauses, "        while n != 0 {")
+    if name == "local_slot":
+        # Ignore only the exact proof clauses between the condition and
+        # opening brace. Keep both loop control and loop body in the check.
+        clauses = """        while n != 0
+            invariant
+                n <= locals.len(),
+                lookup(locals@, name@, n as nat) == lookup(locals@, name@, locals@.len()),
+            decreases n,
+        {"""
+        if verus.count(clauses) != 1:
+            raise ValueError("local_slot loop annotations changed")
+        verus = verus.replace(clauses, "        while n != 0 {")
+    if model == "host_stack":
+        for source in (rust, verus):
+            if source.count("const MAX: usize = 1_000_000;") != 1:
+                raise ValueError("host stack maximum changed")
+    if name == "string_field":
+        if rust.count("small: [&'a [u8]; 12],") != 1:
+            raise ValueError("chunk inline string capacity changed")
     if model == "bitmap":
         objects = (ROOT / "src/gc.rs").read_text(encoding="utf8")
         enum = r"^pub\(super\) enum Object \{\n.*?^\}$"
@@ -118,6 +182,10 @@ def check_register_fragment():
     if (len(names) != 85 or names[46:49] != ["Mmbin", "Mmbini", "Mmbink"]
             or names[84] != "Extraarg"):
         raise ValueError("opcode list changed")
+    constants = (ROOT / "verification/fragments/constants.rs").read_text(encoding="utf8")
+    wire = re.findall(r"(\w+) = (\d+)", constants.split("enum Wire {", 1)[-1].split("}", 1)[0])
+    if wire != [(names[tag], str(tag)) for tag in (3, 4, 84)]:
+        raise ValueError("constant load proof wire projection changed")
     # Each variant must occur exactly once in the decoder contract and
     # once in its executable body, at the same wire discriminant.
     variants = re.findall(r"enum Opcode \{([^}]+)\}", model)

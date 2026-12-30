@@ -4,7 +4,7 @@ mod register_loop;
 
 use super::meta::Operation;
 use super::{Key, Lua, Rc, RefCell, Result, Slot, Value, Values, at, table_id, truth};
-use crate::chunk::{Constant, Proto, load};
+use crate::chunk::{Constant, Proto, load_lua};
 use crate::opcode::{Instruction, Opcode};
 
 pub(super) enum ByteExit {
@@ -699,7 +699,7 @@ impl Lua {
     }
 
     pub(super) fn run_bytecode_values(&mut self, data: &[u8], args: Values) -> Result<Values> {
-        let proto = load(data)?;
+        let proto = load_lua(data)?;
         crate::validate::validate(&proto)?;
         let label = proto.source.clone().map(Rc::new);
         let previous = std::mem::replace(&mut self.debug_state.root_source, label);

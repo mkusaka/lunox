@@ -80,6 +80,7 @@ const STRING_ARITHMETIC: [(&str, &str); 8] = [
 impl Lua {
     pub(super) fn init_string_metatable(&mut self) {
         let mt = self.alloc();
+        self.tables[mt].reserve_fields(9);
         self.set(mt, Key::literal(b"__index"), self.get_literal(0, b"string"));
         for (event, _) in STRING_ARITHMETIC {
             self.set(mt, Key::literal(event.as_bytes()), Value::Native(event));

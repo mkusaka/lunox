@@ -90,11 +90,19 @@ def assemble(sha, ci, extended, review):
     require("in-process-abi", "test", "verify (upstream)")
     require("vm-refinement", "test", "verify (kani)", "verify (verus)")
     require("benchmarks matched-dynamic", "verify (upstream)")
+    upstream = next(j for j in extended["jobs"] if j["name"] == "verify (upstream)")
     for key in ("in-process-abi", "vm-refinement", "matched-dynamic"):
         decision = decisions.get(key)
         field = "rounds" if key == "matched-dynamic" else "open"
         if isinstance(decision, dict):
             checks[key][field] = decision.get(field)
+            if key == "matched-dynamic" and (
+                decision.get("revision") != sha or any(
+                    type(decision.get(k)) is not int or decision[k] != upstream[k]
+                    for k in ("run_id", "run_attempt")
+                )
+            ):
+                checks[key]["passed"] = False
         if (key == "matched-dynamic" and not gate["faster"](checks[key].get(field))
                 or key != "matched-dynamic" and checks[key].get(field) != []):
             checks[key]["passed"] = False

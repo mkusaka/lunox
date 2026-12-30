@@ -7,6 +7,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 import bench
+import matched
 
 
 def run_bench(sample, *args):
@@ -67,6 +68,14 @@ class Benchmark(unittest.TestCase):
         self.assertTrue(rows[0].endswith(",reference_cpu_ms,lunox_cpu_ms"))
         self.assertEqual(rows[1], "single,2.0000,4.0000,0.500,7.0000,11.0000")
         self.assertEqual(rows[2], "geometric mean speedup: 0.500")
+
+    def test_matched_evidence_uses_consecutive_pairs(self):
+        with patch.object(bench, "main", side_effect=range(6)) as run, redirect_stdout(io.StringIO()):
+            result = matched.measure()
+        self.assertEqual(result, {"source": [0, 2, 4], "registers": [1, 3, 5]})
+        args = ["--samples", "21", "--cpu"]
+        self.assertEqual([call.args[0] for call in run.call_args_list],
+                         [args, [*args, "--registers"]] * 3)
 
     def test_path_modes_share_bodies_and_unwrapped_oracle(self):
         names = ["identity", "literal", "duplicate", "increment", "nested",

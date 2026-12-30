@@ -11,6 +11,7 @@ impl Lua {
 
     pub(super) fn open_io(&mut self) {
         let module = self.alloc();
+        self.tables[module].reserve_fields(6);
         let stdout = self.alloc();
         self.stdout_id = stdout;
         let stderr = self.alloc();

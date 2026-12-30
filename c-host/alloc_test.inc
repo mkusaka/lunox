@@ -6,7 +6,17 @@ typedef union {
     max_align_t align;
     struct { size_t size; int userdata, string, thread; };
 } Allocation;
-typedef struct { size_t live; int reject; size_t userdata; size_t limit; size_t strings, threads; int reject_threads; } Ledger;
+enum {
+    ARRAY_BYTES = 4096 * 9 + 4,
+    HASH_BYTES = 256 * 24 + 8
+};
+typedef struct {
+    size_t live;
+    int reject;
+    size_t userdata, limit, strings, threads;
+    size_t arrays, hashes, denied;
+    int reject_threads;
+} Ledger;
 
 static void *tracked_alloc(void *ud, void *ptr, size_t old, size_t size) {
     Ledger *ledger = ud;
@@ -16,6 +26,8 @@ static void *tracked_alloc(void *ud, void *ptr, size_t old, size_t size) {
         if (block) {
             assert(ledger->live);
             --ledger->live;
+            if (old == ARRAY_BYTES) --ledger->arrays;
+            if (old == HASH_BYTES) --ledger->hashes;
             if (block->userdata) --ledger->userdata;
             if (block->string) --ledger->strings;
             if (block->thread) --ledger->threads;
@@ -23,8 +35,11 @@ static void *tracked_alloc(void *ud, void *ptr, size_t old, size_t size) {
         }
         return NULL;
     }
+    if (ledger->limit && size > ledger->limit) {
+        ledger->denied = size;
+        return NULL;
+    }
     if (!ptr && old == LUA_TTHREAD && ledger->reject_threads) return NULL;
-    if (ledger->limit && size > ledger->limit) return NULL;
     if (ledger->reject || size > SIZE_MAX-sizeof(Allocation)) return NULL;
     int fresh = !ptr;
     Allocation *p = realloc(block, sizeof(Allocation)+size);
@@ -38,6 +53,10 @@ static void *tracked_alloc(void *ud, void *ptr, size_t old, size_t size) {
         p->thread = old == LUA_TTHREAD;
         if (p->thread) ++ledger->threads;
     }
+    if (!fresh && old == ARRAY_BYTES) --ledger->arrays;
+    if (!fresh && old == HASH_BYTES) --ledger->hashes;
+    if (size == ARRAY_BYTES) ++ledger->arrays;
+    if (size == HASH_BYTES) ++ledger->hashes;
     p->size = size;
     return p+1;
 }
@@ -57,6 +76,12 @@ static int scalar_handles(lua_State *L) {
     Ledger *state = ud;
     static char keys[5 * LUA_MINSTACK];
     state->reject = 1;
+    lua_Debug ar;
+    assert(lua_getstack(L, 0, &ar));
+    assert(lua_getinfo(L, "Slu", &ar));
+    assert(!strcmp(ar.what, "C") && !strcmp(ar.source, "=[C]"));
+    assert(ar.currentline == -1 && ar.linedefined == -1);
+    assert(lua_getstack(L, 0, &ar) && !lua_getstack(L, -1, &ar));
     lua_pushcfunction(L, alloc_callback);
     assert(lua_tocfunction(L, 1) == alloc_callback);
     const void *first = lua_topointer(L, 1);
@@ -134,6 +159,43 @@ static void dump_lifetimes(lua_State *L, Ledger *state) {
         assert(state->live <= before);
     }
     lua_settop(L, 0);
+}
+
+static int large_table(lua_State *L) {
+    void *ud = NULL;
+    lua_getallocf(L, &ud);
+    Ledger *state=ud;
+    state->limit=(size_t)lua_tointeger(L,1);
+    lua_createtable(L,4096,129);
+    return 1;
+}
+
+static void table_quotas(lua_State *L, Ledger *state) {
+    assert(!lua_gettop(L));
+    for (int array=0; array<2; ++array) {
+        lua_pushcfunction(L,large_table);
+        lua_pushinteger(L,array ? HASH_BYTES : HASH_BYTES-1);
+        state->denied=0;
+        int status=lua_pcall(L,1,1,0);
+        state->limit=0;
+        assert(status==LUA_ERRMEM);
+        assert(state->denied==(array ? ARRAY_BYTES : HASH_BYTES));
+        lua_pop(L,1);
+        lua_gc(L,LUA_GCCOLLECT);
+        assert(!state->arrays && !state->hashes);
+    }
+    lua_pushcfunction(L,large_table);
+    lua_pushinteger(L,ARRAY_BYTES);
+    assert(lua_pcall(L,1,1,0)==LUA_OK);
+    state->limit=0;
+    lua_pushinteger(L,42);
+    lua_rawseti(L,-2,4096);
+    lua_gc(L,LUA_GCCOLLECT);
+    assert(state->arrays==1 && state->hashes==1);
+    assert(lua_rawgeti(L,-1,4096)==LUA_TNUMBER && lua_tointeger(L,-1)==42);
+    lua_pop(L,2);
+    lua_gc(L,LUA_GCCOLLECT);
+    assert(!state->arrays && !state->hashes);
 }
 
 static int rejected_object(lua_State *L) {
@@ -449,6 +511,30 @@ static void *close_other_state(void *ud, void *ptr, size_t old, size_t size) {
     return NULL;
 }
 
+static void stack_quotas(lua_State *L, Ledger *state) {
+    lua_State *t=lua_newthread(L);
+    lua_pushinteger(t,31);
+    state->reject=1;
+    assert(lua_checkstack(t,1));
+    assert(!lua_checkstack(t,4096));
+    assert(!lua_checkstack(t,1000000));
+    assert(lua_gettop(t)==1 && lua_tointeger(t,1)==31);
+    state->reject=0;
+    assert(lua_checkstack(t,4096));
+    state->reject=1;
+    assert(lua_checkstack(t,4095));
+    assert(!lua_checkstack(t,8192));
+    state->reject=0;
+    assert(lua_gettop(t)==1 && lua_tointeger(t,1)==31);
+    assert(lua_checkstack(t,8192));
+    assert(!lua_closethread(t,L));
+    state->reject=1;
+    assert(!lua_checkstack(t,8192));
+    state->reject=0;
+    lua_pop(L,1);
+    lua_gc(L,LUA_GCCOLLECT);
+}
+
 static int check_snapshot(lua_State *L) {
     const unsigned char *space = lua_getextraspace(L);
     for (size_t i=0; i<LUA_EXTRASPACE; ++i) assert(space[i] == 0x3a);
@@ -509,12 +595,36 @@ static void alloc_test(void) {
 
     lua_pushcfunction(L, scalar_handles);
     assert(lua_pcall(L, 0, 0, 0) == LUA_OK);
+    /* Grow past the inline upvalue catalog. Keep all closures live
+     * while checking address identity after an allocator switch. */
+    assert(lua_checkstack(L, 2 * LUA_MINSTACK + 1));
+    void *slots[2 * LUA_MINSTACK];
+    for (int i=0; i<2 * LUA_MINSTACK; ++i) {
+        lua_pushinteger(L, i);
+        lua_pushcclosure(L, alloc_callback, 1);
+        slots[i]=lua_upvalueid(L, -1, 1);
+        assert(slots[i]);
+        for (int j=0; j<i; ++j) assert(slots[i]!=slots[j]);
+    }
+    state.reject=1;
+    for (int i=0; i<2 * LUA_MINSTACK; ++i) {
+        assert(lua_upvalueid(L, i+1, 1)==slots[i]);
+        lua_pushlightuserdata(L, slots[i]);
+        assert(lua_touserdata(L, -1)==slots[i]);
+        lua_pop(L, 1);
+    }
+    state.reject=0;
+    lua_settop(L, 0);
+    lua_gc(L, LUA_GCCOLLECT);
+
     allocation_lifetimes(L, &state);
     thread_lifetimes(L, &state);
     unreachable_threads(L, &state);
     lua_thread_handles(L, &state);
     dump_lifetimes(L, &state);
     object_lifetimes(L, &state);
+    table_quotas(L, &state);
+    stack_quotas(L, &state);
     lua_pushcfunction(L, ordinary_strings);
     int ordinary = lua_pcall(L, 0, 0, 0);
     state.reject = 0;

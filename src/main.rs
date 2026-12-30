@@ -155,7 +155,6 @@ fn run() -> Result<ExitCode, String> {
     {
         return limit::supervise(spec, &argv[2..]);
     }
-    let args: Vec<Vec<u8>> = argv.iter().map(|s| s.as_encoded_bytes().to_vec()).collect();
     let mut index = 1;
     enum Command<'a> {
         Eval(&'a [u8]),
@@ -174,8 +173,9 @@ fn run() -> Result<ExitCode, String> {
     let mut native_host = None;
     let mut pattern_work = None;
     let mut host_flags = Vec::new();
-    while let Some(option) = args.get(index) {
-        match option.as_slice() {
+    while let Some(option) = argv.get(index) {
+        let option = option.as_encoded_bytes();
+        match option {
             b"--" => {
                 literal = true;
                 index += 1;
@@ -184,7 +184,7 @@ fn run() -> Result<ExitCode, String> {
             b"-" => break,
             b"--allow-files" | b"--temp-files" | b"--allow-env" | b"--allow-writes" => {
                 host_flags.push(index);
-                match option.as_slice() {
+                match option {
                     b"--allow-files" => files = true,
                     b"--temp-files" => temp_files = true,
                     b"--allow-env" => allow_env = true,
@@ -224,8 +224,9 @@ fn run() -> Result<ExitCode, String> {
             b"-W" => commands.push(Command::Warnings),
             b"-l" => {
                 index += 1;
-                let module = args
+                let module = argv
                     .get(index)
+                    .map(|arg| arg.as_encoded_bytes())
                     .filter(|arg| !arg.starts_with(b"-"))
                     .ok_or("missing argument for -l ('-l' needs argument)")?;
                 commands.push(Command::Module(module));
@@ -233,8 +234,9 @@ fn run() -> Result<ExitCode, String> {
             [b'-', b'l', module @ ..] => commands.push(Command::Module(module)),
             b"-e" => {
                 index += 1;
-                let code = args
+                let code = argv
                     .get(index)
+                    .map(|arg| arg.as_encoded_bytes())
                     .filter(|arg| !arg.starts_with(b"-"))
                     .ok_or("missing argument for -e ('-e' needs argument)")?;
                 commands.push(Command::Eval(code));
@@ -262,7 +264,7 @@ fn run() -> Result<ExitCode, String> {
         return Err("--native-host requires --allow-files".into());
     }
     let has_eval = commands.iter().any(|cmd| matches!(cmd, Command::Eval(_)));
-    if index == args.len() && !has_eval && !version && io::stdin().is_terminal() {
+    if index == argv.len() && !has_eval && !version && io::stdin().is_terminal() {
         interactive = true;
     }
     if version || interactive {
@@ -301,28 +303,18 @@ fn run() -> Result<ExitCode, String> {
         lua.enable_native_host(host)?;
     }
     // Keep host-only settings (including executable paths) out of guest argv.
-    let script_index = if index < args.len() {
+    let script_index = if index < argv.len() {
         index - host_flags.len()
     } else {
         0
     };
-    if host_flags.is_empty() {
-        lua.set_args(&args, script_index);
-    } else {
-        let mut flags = host_flags.into_iter().peekable();
-        let visible: Vec<_> = args
-            .iter()
-            .enumerate()
-            .filter_map(|(i, arg)| {
-                if flags.next_if_eq(&i).is_some() {
-                    None
-                } else {
-                    Some(arg.clone())
-                }
-            })
-            .collect();
-        lua.set_args(&visible, script_index);
-    }
+    let mut flags = host_flags.into_iter().peekable();
+    let visible = argv
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| flags.next_if_eq(i).is_none())
+        .map(|(_, arg)| arg.as_encoded_bytes());
+    lua.set_arg_bytes(visible, script_index);
     let status = (|| -> Result<(), String> {
         let implicit_stdin = !has_eval && !version && !interactive;
         if allow_env && !ignore_env {
@@ -346,26 +338,26 @@ fn run() -> Result<ExitCode, String> {
                 }
             }
         }
-        if index < args.len() || implicit_stdin {
-            let mut bytes = Vec::new();
-            let mut name = b"=stdin".to_vec();
-            if let Some(path) = argv.get(index) {
-                if !literal && path.as_os_str() == std::ffi::OsStr::new("-") {
-                    io::stdin()
-                        .read_to_end(&mut bytes)
-                        .map_err(|e| e.to_string())?;
-                } else {
-                    name = vec![b'@'];
-                    let basename = std::path::Path::new(path).file_name().unwrap_or_default();
-                    name.extend_from_slice(basename.as_encoded_bytes());
-                    bytes = std::fs::read(path).map_err(|e| {
-                        format!("cannot read script {}: {e}", basename.to_string_lossy())
-                    })?;
-                }
+        if index < argv.len() || implicit_stdin {
+            let mut filename = Vec::new();
+            let path = argv
+                .get(index)
+                .filter(|p| literal || p.as_os_str() != std::ffi::OsStr::new("-"));
+            let (bytes, name) = if let Some(path) = path {
+                let basename = std::path::Path::new(path).file_name().unwrap_or_default();
+                filename.push(b'@');
+                filename.extend_from_slice(basename.as_encoded_bytes());
+                let bytes = std::fs::read(path).map_err(|e| {
+                    format!("cannot read script {}: {e}", basename.to_string_lossy())
+                })?;
+                (bytes, filename.as_slice())
             } else {
+                let mut bytes = Vec::with_capacity(256);
                 io::stdin()
+                    .lock()
                     .read_to_end(&mut bytes)
                     .map_err(|e| e.to_string())?;
+                (bytes, b"=stdin".as_slice())
             };
             if !interactive {
                 lua.mark_final_script();
@@ -375,7 +367,7 @@ fn run() -> Result<ExitCode, String> {
                 lunox::compiler::script_body(&bytes),
                 true,
                 false,
-                &name,
+                name,
             )?;
         }
         if interactive {

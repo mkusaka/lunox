@@ -675,7 +675,9 @@ impl Lua {
     // debug.setmetatable replaces it on every currently open stream.
     pub(super) fn create_file_metatable(&mut self) -> usize {
         let mt = self.alloc();
+        self.tables[mt].reserve_fields(5);
         let methods = self.alloc();
+        self.tables[methods].reserve_fields(7);
         self.set(mt, Key::literal(b"__index"), Value::Table(methods));
         self.set(mt, Key::literal(b"__name"), bytes("FILE*"));
         for (key, name) in [

@@ -167,8 +167,10 @@ impl Lua {
 impl Lua {
     pub(super) fn open_package(&mut self) {
         let package = self.alloc();
+        self.tables[package].reserve_fields(7);
         let preload = self.alloc();
         let loaded = self.alloc();
+        self.tables[loaded].reserve_fields(9);
         let searchers = self.alloc();
         self.set(0, Key::literal(b"package"), Value::Table(package));
         self.set(0, Key::literal(b"require"), Value::Native("require"));

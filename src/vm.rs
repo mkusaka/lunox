@@ -397,101 +397,114 @@ impl Lua {
     fn init(&mut self) {
         // Hints only. Preserve insertion order and let new libraries grow.
         self.tables[0].reserve(0, 40).expect("small global table");
-        let mut recent = None;
         self.tables[0].insert(Key::literal(b"_G"), Value::Table(0));
         self.tables[0].insert(Key::literal(b"_VERSION"), bytes("Lua 5.5"));
-        for &name in [
-            "math.random",
-            "math.randomseed",
-            "debug.debug",
-            "debug.getlocal",
-            "debug.setlocal",
-            "debug.getmetatable",
-            "debug.setmetatable",
-            "debug.getinfo",
-            "debug.traceback",
-            "debug.getregistry",
-            "debug.gethook",
-            "debug.sethook",
-            "debug.getupvalue",
-            "debug.setupvalue",
-            "debug.upvalueid",
-            "debug.getuservalue",
-            "debug.setuservalue",
-            "debug.upvaluejoin",
-            "string.gmatch",
-            "string.dump",
-            "coroutine.create",
-            "coroutine.wrap",
-            "coroutine.running",
-            "coroutine.isyieldable",
-            "coroutine.resume",
-            "coroutine.yield",
-            "coroutine.close",
-            "coroutine.status",
-            "warn",
-            "print",
-            "tostring",
-            "assert",
-            "error",
-            "pcall",
-            "xpcall",
-            "load",
-            "collectgarbage",
-            "select",
-            "next",
-            "pairs",
-            "ipairs",
+        // Bind each library in one pass. Keep the global and per-library
+        // iteration orders independent of the hash builder and preserve
+        // the original allocation order for registry and metatable IDs.
+        macro_rules! library {
+            ($module:literal, $hint:literal, $($field:literal),+ $(,)?) => {{
+                let id = self.alloc();
+                self.tables[id].reserve(0, $hint).expect("small library table");
+                self.tables[0].insert(Key::literal($module.as_bytes()), Value::Table(id));
+                self.tables[id].install_natives($module.len() + 1, &[$(concat!($module, ".", $field)),+]);
+            }};
+        }
+        library!(
+            "math",
+            32,
+            "random",
+            "randomseed",
+            "abs",
+            "acos",
+            "asin",
+            "atan",
+            "ceil",
+            "cos",
+            "deg",
+            "exp",
+            "floor",
+            "fmod",
+            "frexp",
+            "ldexp",
+            "log",
+            "max",
+            "min",
+            "modf",
+            "rad",
+            "sin",
+            "sqrt",
+            "tan",
+            "tointeger",
+            "type",
+            "ult"
+        );
+        library!(
+            "debug",
+            16,
+            "debug",
+            "getlocal",
+            "setlocal",
             "getmetatable",
             "setmetatable",
-            "rawequal",
-            "rawlen",
-            "rawget",
-            "rawset",
-            "table.insert",
-            "table.remove",
-            "table.concat",
-            "table.unpack",
-            "table.pack",
-            "table.move",
-            "table.sort",
-            "table.create",
-        ]
-        .iter()
-        .chain(crate::stdlib::BUILTINS)
-        {
-            let (id, field) = if let Some((module, field)) = name.split_once('.') {
-                // Most consecutive entries belong to the same library.
-                // No guest code can rebind it while the VM is being built.
-                let id = if let Some((_, id)) = recent.filter(|(last, _)| *last == module) {
-                    id
-                } else {
-                    let key = Key::literal(module.as_bytes());
-                    let id = if let Some(Value::Table(id)) = self.tables[0].get(&key) {
-                        id
-                    } else {
-                        let id = self.alloc();
-                        let hint = match module {
-                            "math" => 32,
-                            "string" | "debug" => 16,
-                            _ => 8,
-                        };
-                        self.tables[id]
-                            .reserve(0, hint)
-                            .expect("small library table");
-                        self.tables[0].insert(key, Value::Table(id));
-                        id
-                    };
-                    recent = Some((module, id));
-                    id
-                };
-                (id, field)
-            } else {
-                (0, name)
-            };
-            self.tables[id].insert(Key::literal(field.as_bytes()), Value::Native(name));
-        }
-        if let Value::Table(utf8) = self.get(0, bytes("utf8")) {
+            "getinfo",
+            "traceback",
+            "getregistry",
+            "gethook",
+            "sethook",
+            "getupvalue",
+            "setupvalue",
+            "upvalueid",
+            "getuservalue",
+            "setuservalue",
+            "upvaluejoin"
+        );
+        library!(
+            "string", 16, "gmatch", "dump", "byte", "char", "pack", "unpack", "packsize", "format",
+            "find", "match", "gsub", "len", "lower", "rep", "reverse", "sub", "upper"
+        );
+        library!(
+            "coroutine",
+            8,
+            "create",
+            "wrap",
+            "running",
+            "isyieldable",
+            "resume",
+            "yield",
+            "close",
+            "status"
+        );
+        self.tables[0].install_natives(
+            0,
+            &[
+                "warn",
+                "print",
+                "tostring",
+                "assert",
+                "error",
+                "pcall",
+                "xpcall",
+                "load",
+                "collectgarbage",
+                "select",
+                "next",
+                "pairs",
+                "ipairs",
+                "getmetatable",
+                "setmetatable",
+                "rawequal",
+                "rawlen",
+                "rawget",
+                "rawset",
+            ],
+        );
+        library!(
+            "table", 8, "insert", "remove", "concat", "unpack", "pack", "move", "sort", "create"
+        );
+        self.tables[0].install_natives(0, &["type", "tonumber"]);
+        library!("utf8", 8, "char", "codes", "codepoint", "len", "offset");
+        if let Value::Table(utf8) = self.get_literal(0, b"utf8") {
             let pattern = b"[\0-\x7f\xc2-\xfd][\x80-\xbf]*";
             self.set(
                 utf8,
@@ -539,12 +552,18 @@ impl Lua {
 
     /// Set the global arg table. The script name occupies index zero.
     pub fn set_args(&mut self, args: &[Vec<u8>], script_index: usize) {
+        self.set_arg_bytes(args.iter().map(Vec::as_slice), script_index);
+    }
+
+    /// Install borrowed arguments without an intermediate copy of argv.
+    #[doc(hidden)]
+    pub fn set_arg_bytes<'a>(&mut self, args: impl Iterator<Item = &'a [u8]>, script_index: usize) {
         let id = self.alloc();
-        for (index, arg) in args.iter().enumerate() {
+        for (index, arg) in args.enumerate() {
             self.set(
                 id,
                 Key::Int((index as i64).wrapping_sub(script_index as i64)),
-                Value::bytes(arg.clone()),
+                Value::bytes(arg.to_vec()),
             );
         }
         self.set(0, Key::literal(b"arg"), Value::Table(id));
@@ -1916,7 +1935,7 @@ impl Lua {
                     && !self.collector.due()
                     && self.depth < 16
                     && !self.test_limits_active()
-                    && integer_body::execute(self, env, name, body, &control)?
+                    && integer_body::execute(self, env, name, body, &mut control)?
                 {
                     return Ok(Flow::Continue);
                 }
@@ -2122,7 +2141,7 @@ impl Lua {
         }
         self.test_alloc(data.len())?;
         let id = if binary_chunk {
-            let proto = match crate::chunk::load(data).and_then(|p| {
+            let proto = match crate::chunk::load_lua(data).and_then(|p| {
                 crate::validate::validate(&p)?;
                 Ok(p)
             }) {
@@ -2527,6 +2546,89 @@ mod warnings;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bootstrap_preserves_scalar_storage_and_guest_accounting() -> Result<()> {
+        let vm = Lua::new();
+        for (id, table) in vm.tables.iter().enumerate() {
+            let mut scalar = Table::new();
+            // Original library reservations before bulk registration.
+            let hint = match id {
+                0 => 40,
+                1 => 32,
+                2 | 3 => 16,
+                4..=6 => 8,
+                _ => 0,
+            };
+            scalar.reserve(0, hint)?;
+            for (key, value) in table.stored_entries() {
+                scalar.insert(key, value.clone());
+            }
+            assert_eq!(table.len(), scalar.len(), "table {id}");
+            assert_eq!(
+                table.guest_storage_bytes(),
+                scalar.guest_storage_bytes(),
+                "table {id}"
+            );
+            assert_eq!(table.storage_bytes(), scalar.storage_bytes(), "table {id}");
+            assert!(scalar.stored_entries().eq(table.stored_entries()));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn startup_names_preserve_iteration_lookup_and_per_state_updates() -> Result<()> {
+        let mut lua = Lua::new();
+        let groups = [
+            (b"math".as_slice(), 29),
+            (b"debug", 16),
+            (b"string", 17),
+            (b"coroutine", 8),
+            (b"table", 8),
+            (b"utf8", 6),
+        ];
+        for (module, count) in groups {
+            let Value::Table(id) = lua.get_literal(0, module) else {
+                panic!("missing library")
+            };
+            let table = &lua.tables[id];
+            assert_eq!(table.len(), count);
+            let mut key = None;
+            let mut visited = 0;
+            while let Some((field, value)) = table.next(key)? {
+                let Key::Bytes(name) = &field else {
+                    panic!("non-string library key")
+                };
+                if let Value::Native(full) = value {
+                    let (prefix, suffix) = full.split_once('.').unwrap();
+                    assert_eq!(prefix.as_bytes(), module);
+                    assert_eq!(suffix.as_bytes(), name.as_slice());
+                }
+                let owned = Key::bytes(name.as_slice().to_vec());
+                assert_eq!(table.get(&owned), Some(value));
+                key = Some(owned);
+                visited += 1;
+                assert!(visited <= count);
+            }
+            assert_eq!(visited, count);
+        }
+        let result = lua.run(
+            br#"
+            local after = next(string, "gmatch")
+            local upper = string.upper
+            string.gmatch = nil
+            string.upper = false
+            assert(package.loaded.string.upper == false)
+            return after, next(string, "gmatch") == after, upper("ok")
+        "#,
+        )?;
+        assert_eq!(result, [bytes("dump"), Value::Bool(true), bytes("OK")]);
+        assert_eq!(
+            Lua::new().run(br#"return string.upper("ok")"#)?,
+            [bytes("OK")]
+        );
+        Ok(())
+    }
 
     #[test]
     fn return_adjustment_and_shadowing() -> Result<()> {

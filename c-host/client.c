@@ -30,10 +30,20 @@ typedef struct Buffer {
 
 typedef struct { void *data; size_t size; } HostObject;
 
+typedef struct {
+    void *data;
+    size_t bytes;
+} Capacity;
+
 typedef struct Identity {
     struct Identity *next;
     int64_t id;
 } Identity;
+
+typedef struct {
+    Identity identity;
+    Capacity capacity[2];  /* hash nodes, then split array */
+} ObjectAddress;
 
 typedef struct Continuation {
     struct Continuation *next;
@@ -52,6 +62,11 @@ typedef struct {
     lua_Hook hook;
     int mask, count;
 } HookSlot;
+
+typedef struct {
+    size_t used;
+    unsigned char bytes[1024];
+} DebugPool;
 
 struct lua_State {
     lua_State *main;
@@ -83,9 +98,14 @@ struct lua_State {
     int64_t continuation, next_handle;
     Continuation *pending;
     jmp_buf *handler;
+    DebugPool *debug_pool;
     Buffer **strings;
     Buffer **copies;
+    Capacity stack;
+    uint64_t table_layout[2];
     Identity **identities;
+    Identity *upvalues, *spare_upvalues;
+    size_t remaining_upvalues;
     Buffer *scratch;
     Buffer *dump;
     HostObject *objects;
@@ -109,9 +129,11 @@ typedef struct {
     lua_Hook initial_hooks[INITIAL_HOOKS];
     lua_CFunction initial_callbacks[INITIAL_HANDLES];
     void *initial_pointers[INITIAL_HANDLES];
+    DebugPool debug_pool;
     Buffer *strings[256];
     Buffer *copies[256];
     Identity *identities[256];
+    Identity initial_upvalues[INITIAL_HANDLES];
     struct External *external[256];
 } StateBox;
 
@@ -208,6 +230,13 @@ static void cancel_continuations(lua_State *L, int64_t after) {
     }
 }
 
+static void release_stack(lua_State *L) {
+    if (L->stack.data) {
+        client_resize(L,L->stack.data,L->stack.bytes,0);
+        L->stack=(Capacity){0};
+    }
+}
+
 static void release_thread(lua_State *L, int64_t id) {
     if (id <= 0 || id == L->tid) abort();
     lua_State **link = &owner(L)->next_thread;
@@ -217,6 +246,7 @@ static void release_thread(lua_State *L, int64_t id) {
     lua_State *thread = *link;
     *link = thread->next_thread;
     cancel_continuations(thread,0);
+    release_stack(thread);
     client_resize(L,lua_getextraspace(thread),sizeof(ThreadBox),0);
 }
 
@@ -248,10 +278,10 @@ static Identity **identity_slot(lua_State *L, int64_t id) {
 static Identity *identity(lua_State *L, int64_t id, int tag) {
     Identity **slot=identity_slot(L,id);
     if (!*slot) {
-        Identity *node=client_resize(L,NULL,tag,sizeof(*node));
-        if (!node) client_oom(L);
-        *node=(Identity){NULL,id};
-        *slot=node;
+        ObjectAddress *address=client_resize(L,NULL,tag,sizeof(*address));
+        if (!address) client_oom(L);
+        *address=(ObjectAddress){.identity={NULL,id}};
+        *slot=&address->identity;
     }
     return *slot;
 }
@@ -260,7 +290,12 @@ static void release_identity(lua_State *L, Identity **slot) {
     Identity *node=*slot;
     if (!node) return;  /* client allocation was rejected */
     *slot=node->next;
-    client_resize(L,node,sizeof(*node),0);
+    ObjectAddress *address=(ObjectAddress *)node;
+    for (int i=0; i<2; ++i) {
+        Capacity part=address->capacity[i];
+        if (part.data) client_resize(L,part.data,part.bytes,0);
+    }
+    client_resize(L,address,sizeof(*address),0);
 }
 
 static void release(lua_State *L) {
@@ -281,6 +316,11 @@ static void release(lua_State *L) {
         client_resize(L,L->scratch,sizeof(Buffer)+L->scratch->len,0);
         L->scratch=next;
     }
+    while (L->upvalues) {
+        Identity *node=L->upvalues;
+        L->upvalues=node->next;
+        if (node->id<0) client_resize(L,node,sizeof(*node),0);
+    }
     if (L->hook_capacity > INITIAL_HOOKS)
         client_resize(L,L->hooks,L->hook_capacity*sizeof(*L->hooks),0);
     if (L->callback_capacity > INITIAL_HANDLES)
@@ -294,8 +334,10 @@ static void release(lua_State *L) {
     while (L->next_thread) {
         lua_State *t = L->next_thread;
         L->next_thread = t->next_thread;
+        release_stack(t);
         client_resize(L,lua_getextraspace(t),sizeof(ThreadBox),0);
     }
+    release_stack(L);
     client_resize(L,lua_getextraspace(L),sizeof(StateBox),0);
 }
 
@@ -361,6 +403,40 @@ static void warning_reply(lua_State *L, const char *message, int more) {
     if (!transfer(L->fd, reply, sizeof(reply), 1)) abort();
 }
 
+/* Small names and C frame descriptors must survive later
+ * API calls. Intern records as [length, data, NUL] inside the main state.
+ * If the pool fills, consult the overflow catalog before allocating. */
+static const char *small_metadata(lua_State *L, size_t n) {
+    unsigned char data[UINT8_MAX];
+    if (!transfer(L->fd,data,n,0)) abort();
+    DebugPool *pool=owner(L)->debug_pool;
+    for (size_t i=0; i<pool->used; i+=pool->bytes[i]+2) {
+        if (pool->bytes[i]==n && !memcmp(pool->bytes+i+1,data,n))
+            return (const char *)pool->bytes+i+1;
+    }
+    if (sizeof(pool->bytes)-pool->used>=n+2) {
+        unsigned char *p=pool->bytes+pool->used;
+        p[0]=(unsigned char)n;
+        memcpy(p+1,data,n);
+        p[n+1]=0;
+        pool->used+=n+2;
+        return (const char *)p+1;
+    }
+    unsigned bucket=string_bucket(L,(const char *)data,n);
+    Buffer **head=&owner(L)->strings[bucket];
+    for (Buffer *it=*head; it; it=it->next) {
+        if (it->len==n && !memcmp(it->bytes,data,n)) return it->bytes;
+    }
+    Buffer *buf=client_resize(L,NULL,0,sizeof(Buffer)+n+1);
+    if (!buf) client_oom(L);
+    memcpy(buf->bytes,data,n);
+    buf->bytes[n]=0;
+    buf->len=n;
+    buf->next=*head;
+    *head=buf;
+    return buf->bytes;
+}
+
 static int64_t request(lua_State *L, const char *op, int64_t a, int64_t b,
                        const char *data, size_t len) {
     unsigned char header[40] = {0};
@@ -401,8 +477,16 @@ static int64_t request(lua_State *L, const char *op, int64_t a, int64_t b,
             L->data=L->numeral;
             return value;
         }
+        if (status == 0 && n==sizeof(L->table_layout) && !strcmp(op,"tablelayout")) {
+            if (!transfer(L->fd,L->table_layout,sizeof(L->table_layout),0)) abort();
+            return value;
+        }
         if (status == 0 && !strcmp(op,"resume")) {
             if (n!=8 || !transfer(L->fd,&L->resume_count,8,0)) abort();
+            return value;
+        }
+        if (status == 0 && n && n <= UINT8_MAX && !strncmp(op,"db",2)) {
+            L->data=small_metadata(L,(size_t)n);
             return value;
         }
         if (status == 116 && !n) {
@@ -541,7 +625,21 @@ void lua_settop(lua_State *L,int i) { R("resize",i,0); }
 void lua_toclose(lua_State *L,int i) { R("toclose",i,0); }
 void lua_closeslot(lua_State *L,int i) { R("closeslot",i,0); }
 int lua_absindex(lua_State *L,int i) { return i>0 || i<=LUA_REGISTRYINDEX ? i : lua_gettop(L)+i+1; }
-int lua_checkstack(lua_State *L,int n) { return n>=0 && n<=1000000-lua_gettop(L); }
+int lua_checkstack(lua_State *L,int n) {
+    if (n<0) return 0;
+    /* Default Lua 5.5 layout, including the five emergency slots. */
+    enum { SLOT_BYTES=16, EXTRA=5 };
+    if (owner(L)->alloc!=luaL_alloc) {
+        size_t capacity=L->stack.data ? L->stack.bytes/SLOT_BYTES-EXTRA : 2*LUA_MINSTACK;
+        int64_t target=R("checkstack",n,capacity);
+        if (target<=1) return (int)target;
+        size_t bytes=((size_t)target+EXTRA)*SLOT_BYTES;
+        void *data=client_resize(L,L->stack.data,L->stack.bytes,bytes);
+        if (!data) return 0;
+        L->stack=(Capacity){data,bytes};
+    }
+    return (int)R("checkstack",n,0);
+}
 void lua_rotate(lua_State *L,int i,int n) { R("rotate",i,n); }
 void lua_copy(lua_State *L,int a,int b) { R("copy",a,b); }
 void lua_pushvalue(lua_State *L,int i) {
@@ -677,8 +775,28 @@ void lua_rawseti(lua_State *L,int i,lua_Integer k) {
     i=lua_absindex(L,i);lua_pushinteger(L,k);lua_insert(L,-2);lua_rawset(L,i);
 }
 void lua_createtable(lua_State *L,int narr,int nrec) {
-    int64_t id=R("createtable",narr>0 ? narr : 0,nrec>0 ? nrec : 0);
-    identity(L,id,LUA_TTABLE);
+    if (narr<0) narr=0;
+    if (nrec<0) nrec=0;
+    if ((!narr && !nrec) || owner(L)->alloc==luaL_alloc) {
+        identity(L,R("createtable",narr,nrec),LUA_TTABLE);
+        return;
+    }
+    /* Custom allocators may impose both per-request and live-byte
+     * quotas. Hold the two reservations until the table is swept. They
+     * are separate from Rust storage and never accessed by the worker. */
+    int64_t id=R("tablelayout",narr,nrec);
+    ObjectAddress *address=(ObjectAddress *)identity(L,id,LUA_TTABLE);
+    for (int i=0; i<2; ++i) {
+        uint64_t bytes=L->table_layout[i];
+        if (!bytes) continue;
+        void *part=bytes<=SIZE_MAX ? client_resize(L,NULL,0,(size_t)bytes) : NULL;
+        if (!part) {
+            release_identity(L,identity_slot(L,id));
+            client_oom(L);
+        }
+        address->capacity[i]=(Capacity){part,(size_t)bytes};
+    }
+    R("tablecommit",narr,nrec);
 }
 int lua_getmetatable(lua_State *L,int i) { return R("getmt",i,0); }
 int lua_setmetatable(lua_State *L,int i) { return R("setmt",i,0); }
@@ -828,10 +946,38 @@ const char *luaL_checklstring(lua_State *L,int i,size_t *n) {
     return s;
 }
 
+/* Upvalue IDs must round-trip through both the C and debug library
+ * interfaces. Keep the address stable even after the closure is dropped,
+ * as its light-userdata value can still be a table key. A negative stored
+ * ID marks a separately allocated node. Wire IDs are always positive. */
+static void *upvalue_address(lua_State *L, int64_t id) {
+    if (!id) return NULL;
+    lua_State *main=owner(L);
+    for (Identity *node=main->upvalues; node; node=node->next)
+        if (node->id==id || node->id==-id) return node;
+    Identity *node;
+    if (main->remaining_upvalues) {
+        node=&main->spare_upvalues[--main->remaining_upvalues];
+    } else {
+        node=client_resize(L,NULL,0,sizeof(*node));
+        if (!node) client_oom(L);
+        id=-id;
+    }
+    *node=(Identity){main->upvalues,id};
+    main->upvalues=node;
+    return node;
+}
+
 /* Pointer identity stays in this address space. */
 void lua_pushlightuserdata(lua_State *L,void *p) {
     lua_State *main=owner(L);
     size_t i=0;
+    for (Identity *node=main->upvalues; node; node=node->next) {
+        if (node==p) {
+            R("push",2,node->id<0 ? -node->id : node->id);
+            return;
+        }
+    }
     while (i<main->npointers && main->pointers[i]!=p) ++i;
     if (i==main->npointers) {
         if (i==main->pointer_capacity) {
@@ -842,15 +988,17 @@ void lua_pushlightuserdata(lua_State *L,void *p) {
         }
         main->pointers[main->npointers++]=p;
     }
-    R("push",2,i+1);
+    R("push",2,-(int64_t)(i+1));
 }
 void *lua_touserdata(lua_State *L,int i) {
     if(lua_type(L,i)==LUA_TUSERDATA) {
         size_t id=R("udid",i,0);
         return id && id<=owner(L)->nobjects ? owner(L)->objects[id-1].data : NULL;
     }
-    size_t h=R("ptr",i,0);
-    return h && h<=owner(L)->npointers ? owner(L)->pointers[h-1] : NULL;
+    int64_t h=R("ptr",i,0);
+    if (h>=0) return upvalue_address(L,h);
+    uint64_t index=-(h+1);
+    return index<owner(L)->npointers ? owner(L)->pointers[index] : NULL;
 }
 int lua_rawgetp(lua_State *L,int i,const void *key) {
     i=lua_absindex(L,i); lua_pushlightuserdata(L,(void*)key); return lua_rawget(L,i);

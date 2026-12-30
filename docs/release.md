@@ -190,7 +190,11 @@ corresponding check. Do not commit private reviewer notes or raw job logs.
 | upstream-policy | Regression cases and decisions for every observed upstream discrepancy |
 
 Both `open` arrays must be present and empty to qualify. Preserve open
-items when evidence is incomplete. The `matched-dynamic` decision needs
+items when evidence is incomplete. Copy the complete JSON after `Matched dynamic evidence` in the upstream
+job into the `matched-dynamic` decision and add an `evidence` link.
+The join verifies its revision, run ID and attempt. CI records unrounded
+speedups and warns on a miss so later checks still run. Qualification
+rejects that result. The `matched-dynamic` decision needs
 a `rounds` object with `source` and `registers` arrays. Each contains the
 three consecutive matched rounds in log order as objects mapping
 `startup`, `sum`, `table`, `calls` and `strings` to the reported numeric

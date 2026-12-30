@@ -238,29 +238,43 @@ spec fn shaped(code:Seq<u32>) -> bool {
     forall |i:int| 0<=i<code.len() ==> #[trigger] paired(code,i)
 }
 
-// widths contains the consumed count returned by the structural
-// validator at instruction starts. Its suffix entries are irrelevant.
+// One local contract for check_op. Zero denotes an error. No condition
+// on the word before a successful start is assumed. The proof below
+// derives the global uniqueness of suffix ownership during the scan.
+spec fn checked(code:Seq<u32>,widths:Seq<usize>,i:int) -> bool {
+    widths[i]==0 || (
+        !suffix(code[i]) &&
+        if wide(code[i]) {
+            widths[i]==2 && i+1<code.len() && suffix(code[i+1])
+        } else {
+            widths[i]==1
+        }
+    )
+}
+
+spec fn starts_ok(code:Seq<u32>,widths:Seq<usize>) -> bool {
+    forall |i:int| 0<=i<code.len() && !suffix(code[i]) ==> #[trigger] widths[i]>0
+}
+
 fn scan_raw(code:&Vec<u32>,widths:&Vec<usize>) -> (ok:bool)
     requires
-        shaped(code@), widths.len()==code.len(),
-        forall |i:int| 0<=i<code.len() && !suffix(code@[i]) ==>
-            #[trigger] widths@[i]==if wide(code@[i]) { 2usize } else { 1usize },
-    ensures ok==admitted(code@,code.len() as int),
+        widths.len()==code.len(),
+        forall |i:int| 0<=i<code.len() ==> #[trigger] checked(code@,widths@,i),
+    ensures ok==(admitted(code@,code.len() as int) && shaped(code@) && starts_ok(code@,widths@)),
 {
     let mut pc=0usize;
     let mut pending=None;
     while pc<code.len()
         invariant
-            shaped(code@), widths.len()==code.len(),
-            forall |j:int| 0<=j<code.len() && !suffix(code@[j]) ==>
-                #[trigger] widths@[j]==if wide(code@[j]) { 2usize } else { 1usize },
+            widths.len()==code.len(),
+            forall |j:int| 0<=j<code.len() ==> #[trigger] checked(code@,widths@,j),
             pc<=code.len(), admitted(code@,pc as int),
             pc>0 ==> !wide(code@[pc-1]),
+            forall |j:int| 0<=j<pc ==> #[trigger] paired(code@,j),
+            forall |j:int| 0<=j<pc && !suffix(code@[j]) ==> #[trigger] widths@[j]>0,
             pending==prior(code@,pc as int),
         decreases code.len()-pc,
     {
-        assert(paired(code@,pc as int));
-        assert(!suffix(code@[pc as int]));
         let word=Instruction(code[pc]);
         let Ok(next)=advance_top(pending,word) else {
             assert(!linked(code@,pc as int));
@@ -268,11 +282,21 @@ fn scan_raw(code:&Vec<u32>,widths:&Vec<usize>) -> (ok:bool)
         };
         assert(linked(code@,pc as int));
         let width=widths[pc];
+        if width==0 {
+            proof {
+                if suffix(code@[pc as int]) {
+                    assert(!paired(code@,pc as int));
+                }
+            }
+            return false;
+        }
+        assert(checked(code@,widths@,pc as int));
+        assert(paired(code@,pc as int));
         if width==2 {
             assert(wide(word.0));
             assert(next.is_none());
-            assert(paired(code@,pc+1));
             assert(suffix(code@[pc+1]));
+            assert(paired(code@,pc+1));
             assert(linked(code@,pc+1));
             assert(!wide(code@[pc+1]));
         }

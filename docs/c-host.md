@@ -98,8 +98,13 @@ of child processes. UBSan instruments the C facade and consumers.
   and hash seed. The client owns userdata payloads and external strings.
   C-created tables and C closures with upvalues obtain stable addresses
   from the custom allocator at creation. Lua-created tables and closures
-  acquire them on the first pointer query. Table capacity hints reserve
-  storage in Rust, so a C allocator quota cannot bound that reservation.
+  acquire them on the first pointer query. For explicit `lua_createtable`
+  capacity hints, a custom allocator reserves Lua-sized hash and array
+  blocks before Rust commits storage. A refusal releases partial reservations
+  and raises a memory error. Successful reservations last until sweep or
+  close. They consume additional memory alongside Rust storage. The default
+  allocator skips these duplicate blocks. Later rehashes and tables created
+  by scripts still use the Rust allocator.
   The state has inline space for `LUA_MINSTACK` distinct C functions
   and as many light userdata pointers. Further distinct addresses may
   require catalog growth. Pushing a known address reuses its handle.
@@ -115,7 +120,11 @@ of child processes. UBSan instruments the C facade and consumers.
   A raw C pointer is not a GC root. Unreachable coroutines release their
   C handles and suspended continuations on sweep. Debug metadata may
   remain until close. The C allocator does not bound total process memory.
-* Respect stack preconditions and the one-million-slot ceiling. Unprotected
+* Respect stack preconditions and the one-million-slot ceiling.
+  `lua_checkstack` reserves Rust slots and counts the private function
+  position. With a custom allocator, explicit growth also reserves
+  Lua-sized stack space until reset, sweep or close. This does not account
+  for hidden frames on the Rust stack. Unprotected
   errors invoke the panic function and abort if it returns. A protected
   callback can return `LUA_ERRMEM` after the client allocator refuses
   a request. Transport failure and process-wide exhaustion can still

@@ -62,11 +62,13 @@ composes skip or paired jump with target admission. The loop proof
 derives both post-fetch destinations from `loop_matches` for a matched
 header and tail with an in-bounds exit, including an empty body.
 
-`scan_raw` proves that advancing by validated instruction widths while
-skipping suffixes produces the same open-list acceptance as scanning
-every raw word. It assumes widths and suffix positions from structural
-validation, including extended SETLIST and NEWTABLE. The proof checks
-that a skipped suffix cannot hide or produce a pending top.
+`scan_raw` assumes a local contract for each successful `check_op`:
+it starts outside a suffix, reports the encoded width and, for a
+two-word instruction, has an in-bounds suffix. A zero width models
+rejection. The proof derives global suffix ownership and shows that
+skipping suffixes preserves open-list acceptance over all raw words.
+This covers extended SETLIST and NEWTABLE without assuming that any
+other instruction passes the structural validator.
 
 The same unit verifies `run_tops` for arbitrary finite traces of raw PCs.
 No visited PC can be an arithmetic or EXTRAARG suffix. Edges may fall
@@ -111,6 +113,21 @@ acquisition and release preserve exclusive ownership. A writer starting
 from idle has a free slot in the snapshot. When both notifiers are
 quiescent, an undrained update implies a pending flag. The model does
 not verify C compilation or refinement, signal delivery or fairness.
+
+[host_resume.rs](host_resume.rs) proves by induction that the production
+`resume_index` kernel reconstructs the next signed wrapping loop index
+at interruption for every u64 residual distance. It does not establish
+when a host interrupt is delivered.
+
+[host_upvalues.rs](host_upvalues.rs) checks that `next_upvalue` issues
+positive IDs disjoint from negative C handles. Both representations
+round trip through signed and unsigned conversion. The C catalog and
+pointer lifetimes remain outside these results.
+
+[host_stack.rs](host_stack.rs) checks explicit C API stack requests
+against the one-million-slot limit, including the private function
+position, 1.5× growth and byte accounting for five emergency slots. This
+does not account for hidden Rust frames.
 
 ## Register transition simulation
 
@@ -597,16 +614,66 @@ constants and of every previous code word. Each assignment reads the
 current register values before the store, allowing both aliasing and
 dependencies across statements. The proof requires valid indices,
 integer operands, nonzero divisors and representable code length. It
-starts after name and register resolution. Parsing, operator selection,
-float results, metamethod execution and refinement of the surrounding
-production dispatch remain open.
+starts with resolved assignments. For one named assignment, `named` also
+uses the production `local_slot` loop to resolve all three identifiers.
+The checker removes its exact invariant and termination clauses. The
+proof finds the newest matching declaration or reports absence for any
+active binding stack. Construction of that stack, parsing, operator
+selection, float results, metamethod execution and refinement of the
+surrounding production dispatch remain open.
 
 
-The four Kani harnesses in `src/codegen_proofs.rs` call production helpers
+For standalone closure serialization, the source-checked
+`capture_position` resolves the environment to parent upvalue zero.
+For every other identifier it agrees with the same lexical lookup
+on a synthetic parent whose non-environment names occupy successive
+registers. This assumes the same binding order and excludes cloning,
+sorting and hash table construction. Codegen regression tests compare
+serialized child prototypes byte for byte with those generated inside
+a real parent, including nested closures and shadowing of `_ENV`.
+
+The same unit proves the production immediate selection and emission
+functions for all signed integers, event numbers and operand orders.
+`compile_literal` executes the emitted ADDI, SHLI or SHRI and proves
+the source result for addition, subtraction, left shift and right shift
+when representable. For subtraction and right-hand constant left shifts,
+the fast instruction uses a negated argument. Its MMBINI retains the
+original value, event and argument order. This includes rejecting 128
+when negation is required and accepting it otherwise for supported forms.
+
+[Indexed loads](fragments/constants.rs) also checks the production
+`frame_size`, `short_constant` and `constant_words` bodies. The verifier
+proves exact acceptance bounds and minimal frame growth. It executes
+one emitted LOADK or LOADKX plus EXTRAARG against an existing constant
+pool and proves the destination receives the indexed value, all other
+registers, the previous word stream and constants are preserved, and the
+PC ends just after the encoding. A finite-map interning model proves
+that each literal retains the slot assigned at first occurrence after
+arbitrary further insertions. The inverse mapping holds for every occupied
+slot. Given a runtime pool and index representing this map, loading an
+interned integer produces the original value. Actual HashMap operations,
+byte-string hashing and conversion of the whole runtime pool remain open.
+
+The same generic interning invariant applies to the chunk string table.
+The model migrates all 12 inline entries on the next miss and proves
+the one-based index of every prior string survives. For any finite
+stream of optional byte strings, decoding the generated tokens returns
+the original stream. This distinguishes a missing string, the empty
+string and arbitrary embedded zeroes. The verifier checks the production
+`string_field` and `string_budget` arithmetic and proves repeated
+references consume the full decoded length. The checked token model
+requires the budget below u64::MAX and the starting slot count plus
+stream length at most u64::MAX. Token boundaries, allocation, actual
+hash operations, cursor composition and malformed noncanonical inputs
+remain outside this round trip.
+
+The five Kani harnesses in `src/codegen_proofs.rs` call production helpers
 from `src/compiler.rs` and `src/codegen.rs`. They are included by
 `cargo kani --lib --no-default-features`. Each obligation quantifies over
 the full Rust input types on the selected target.
 
+- Scalar literal keys preserve the variant and payload, including signed
+  zero and arbitrary binary64 bit patterns.
 - Constant indices through 255 fit an inline operand. For a valid register
   (0 through 254), a constant load uses LOADK through index 131071, then
   LOADKX followed by EXTRAARG through index 33554431. The check decodes
@@ -622,7 +689,7 @@ the full Rust input types on the selected target.
   biased byte representation. The check includes negation, for which 128
   is a valid input operand but −128 cannot be encoded.
 
-These checks assume a supplied constant index. They do not prove interning,
+The Kani encoding checks assume a supplied constant index. They do not prove interning,
 pool membership, the classification of locals, register lifetimes across
 instructions, or equivalence of the chosen arithmetic and metamethod
 operations. The Rust boundary tests run separately from the verifier.
@@ -922,3 +989,42 @@ the runtime `concat_pair` body used to choose the operands, destination
 and continuation. The proof uses vectors for strings and assumes successful
 allocation. The actual reference-counted representation, conversion of
 numbers, hooks, collection, yielding and `__concat` are outside this model.
+
+## Chunk integer encoding
+
+Three Kani harnesses in `src/chunk.rs` compare the production scalar
+functions to the signed mapping and MSB-first groups in Lua 5.5.1
+`ldump.c` and `lundump.c`. They check every 64-bit signed value and
+unsigned wire value in both directions, every accumulator/byte pair
+(including overflow), and canonical round trips in at most ten groups.
+The decoder can consume redundant leading zero groups until the bounded
+input ends. The step theorem applies to each group, including padding.
+`scripts/bytecode.py` tests padded line fields against reference Lua.
+This does not establish equivalence of complete prototype trees.
+
+Verus checks the production `read_groups` loop against a recursive
+mathematical parser over arbitrary finite byte slices and valid starting
+positions. This includes termination, cursor bounds, first overflow,
+truncation and the end of the first complete field. The body checker
+compares the step and loop after removing only the proof annotations.
+
+### Physical migration model
+
+`layout_refines` checks the array length, nil padding, pre-push sparse
+index, live count and indexed reads after any finite drain. The resulting
+read theorem follows the runtime's array-first lookup. Kani connects
+`bucket` to every candidate prefix for offsets below the hint limit.
+`reservation_covers_drain` includes the pending key and bounds every
+prefix of the migration by the selected capacities when the histogram
+counts the input live slots correctly. Debug assertions check the final
+bounds and cardinalities. This assumes successful reservation and
+abstract map and vector operations. The Rust iterator, histogram
+accumulation and standard-library allocation internals remain outside
+the proof.
+
+`chunk_read_fields_and_padding` checks every machine-word cursor, field
+width and slice length against a wider sum, the minimal 4-byte alignment
+and the two upvalue name count policies. The standalone `chunk::load`
+codec requires exact framing. The VM follows Lua's stream behavior for
+trailing bytes, the nonzero debug name marker and the spare byte after
+a string. It still validates the decoded prototype before execution.

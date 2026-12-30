@@ -131,7 +131,7 @@ pub(super) fn step(
     b: i64,
     data: Vec<u8>,
 ) -> Result<(i64, Vec<u8>)> {
-    let mut out = vec![];
+    let out = vec![];
     let n = match op {
         "dbinvokehook" => {
             let event = ["call", "return", "line", "count", "tail call"]
@@ -158,8 +158,7 @@ pub(super) fn step(
             else {
                 return Ok((0, out));
             };
-            out.extend_from_slice(&(token as i64).to_le_bytes());
-            1
+            token as i64
         }
         "dbinfo" => {
             let target = if a == 0 {
@@ -256,9 +255,7 @@ pub(super) fn step(
         "dbid" => {
             let result = vm.debug_library("debug.upvalueid", &[s.get(a), Int(b)])?;
             if let Some(UpvalueId(id)) = result.first() {
-                out.push(b'U');
-                out.extend_from_slice(&id.to_le_bytes());
-                1
+                *id as i64
             } else {
                 0
             }

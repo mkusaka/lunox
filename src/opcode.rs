@@ -253,6 +253,9 @@ mod tests {
             }
         }
         assert!(Instruction(127).name().is_err());
+        for bad in ["", "MOVE ", "loadi", "LOADKX\0", "Ω", "MMBINX"] {
+            assert!(Instruction::abc(bad, 0, 0, 0, false).is_err());
+        }
     }
 }
 

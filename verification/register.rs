@@ -1006,3 +1006,10 @@ mod floor;
 
 #[path = "fragments/lowering.rs"]
 mod lowering;
+
+#[path = "fragments/constants.rs"]
+mod constants;
+
+mod opcode {
+    pub(crate) use super::constants::Wire as Opcode;
+}

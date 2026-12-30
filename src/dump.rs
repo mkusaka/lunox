@@ -15,36 +15,29 @@ impl Lua {
             .and_then(Option::as_ref)
             .ok_or("unable to dump given function")?;
 
-        closure.compile_frame()?.dump(strip).map(Value::bytes)
+        let (proto, _) = closure.lower_frame()?;
+        crate::chunk::dump(&proto, strip).map(Value::bytes)
     }
 }
 
 impl Closure {
-    pub(super) fn compile_frame(&self) -> Result<ByteFn> {
+    fn lower_frame(&self) -> Result<(crate::chunk::Proto, Vec<&str>)> {
         if self.lines.first == 0 {
             let proto = crate::codegen::lower(
                 &self.body,
                 Some(&self.lines.statements),
                 self.lines.source.as_deref().cloned(),
             )?;
-            let env = self
-                .locals
-                .get("_ENV")
-                .ok_or("missing environment")?
-                .clone();
-            return Ok(ByteFn {
-                proto,
-                upvalues: vec![env],
-            });
+            if !self.locals.contains_key("_ENV") {
+                return Err("missing environment".into());
+            }
+            return Ok((proto, Vec::new()));
         }
-        // Recreate the lexical names in a synthetic parent so that codegen
-        // distinguishes captured locals from globals. The parent is discarded.
-        // _ENV is already the generator's first upvalue.
         let mut names: Vec<_> = self
             .locals
             .keys()
-            .filter(|name| name.as_str() != "_ENV")
-            .cloned()
+            .map(String::as_str)
+            .filter(|name| *name != "_ENV")
             .collect();
         names.sort_unstable();
         let proto = crate::codegen::lower_closure(
@@ -55,13 +48,17 @@ impl Closure {
             &self.lines,
         )?;
         crate::validate::validate(&proto)?;
+        Ok((proto, names))
+    }
+
+    pub(super) fn compile_frame(&self) -> Result<ByteFn> {
+        let (proto, names) = self.lower_frame()?;
         let mut upvalues = Vec::with_capacity(proto.upvalues.len());
         for capture in &proto.upvalues {
-            let name = if capture.in_stack {
-                names
+            let name = if self.lines.first != 0 && capture.in_stack {
+                *names
                     .get(usize::from(capture.index))
                     .ok_or("missing captured local")?
-                    .as_str()
             } else {
                 "_ENV"
             };
@@ -80,6 +77,33 @@ impl Closure {
 mod tests {
     use super::*;
     use crate::compiler::{Expr, Stmt};
+
+    #[test]
+    fn serialized_closures_match_live_frames_without_copying_bindings() -> Result<()> {
+        let mut vm = Lua::new();
+        for source in [
+            "local z,a=1,2 return function() return z,a,print end",
+            "local x=3 return function(_ENV) return function() return x,print end end",
+            "return function() return function() return print end end",
+            "return assert(load('return print'))",
+        ] {
+            let values = vm.run(source.as_bytes())?;
+            let [Value::Function(id)] = values.as_slice() else {
+                return Err("expected closure".into());
+            };
+            let closure = vm.functions[*id].as_ref().unwrap();
+            let live = closure.compile_frame()?;
+            for (cell, name) in live.upvalues.iter().zip(&live.proto.debug.upvalue_names) {
+                let key = std::str::from_utf8(name.as_ref().unwrap()).unwrap();
+                assert!(std::rc::Rc::ptr_eq(cell, &closure.locals[key]));
+            }
+            for strip in [false, true] {
+                let bytes = vm.dump_function(Value::Function(*id), strip)?;
+                assert_eq!(bytes, Value::bytes(live.dump(strip)?));
+            }
+        }
+        Ok(())
+    }
 
     #[test]
     fn dump_and_reload_source_and_bytecode_functions() -> Result<()> {

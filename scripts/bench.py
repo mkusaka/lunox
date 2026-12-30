@@ -67,7 +67,7 @@ def sample(exe, source):
     return (time.perf_counter_ns() - start) / 1e6, result.stdout
 
 
-def main():
+def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--samples", type=int, default=11)
     parser.add_argument(
@@ -82,7 +82,7 @@ def main():
                         help="also report child process CPU time on POSIX systems")
     parser.add_argument("--lunox", type=Path, default=Path("target/release/lunox"))
     parser.add_argument("--lua", type=Path, default=Path("target/reference/lua-5.5.1/src/lua"))
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
     if args.cpu:
         try:
             child_cpu_ms()
@@ -121,6 +121,7 @@ def main():
             row += "".join(f",{statistics.median(ts):.4f}" for ts in cpu_times)
         print(row)
     print(f"geometric mean speedup: {math.prod(ratios)**(1/len(ratios)):.3f}")
+    return dict(zip(cases, ratios, strict=True))
 
 
 if __name__ == "__main__":

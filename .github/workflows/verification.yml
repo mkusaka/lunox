@@ -110,10 +110,7 @@ jobs:
           }
           diff -u <(needed "$src/lua") <(needed target/release/lunox)
           python3 scripts/compat.py
-          for round in 1 2 3; do
-            echo "Matched dynamic dependencies, round $round"
-            bench_pair
-          done
+          python3 scripts/matched.py
           python3 scripts/bench.py --samples 21 --paths --cpu
           python3 scripts/bench.py --samples 21 --paths --cpu --registers
           # Keep the ordinary release results above, then exercise the

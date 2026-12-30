@@ -105,6 +105,18 @@ for a in (-17, -1, 0, 1, 17):
         CASES[f"div-{a}-{b}"] = f"local a,b={a},{b}; print(a//b,a%b,(a//b)*b+a%b)"
 
 
+CASES["load-binary-suffix"] = """
+local x = 3
+local function f() return x end
+local b = string.dump(f)
+assert(b:sub(-4) == string.char(1,2,120,0))
+for _,bytes in ipairs{b.."tail", b:sub(1,-5)..string.char(7,2,120,0),
+                      b:sub(1,-2).."!"} do
+  local g = assert(load(bytes, "binary", "b", 42))
+  print(g(), debug.getupvalue(g,1))
+end
+"""
+
 for script in sorted((ROOT / "tests" / "lua").glob("*.lua")):
     CASES[f"script-{script.stem}"] = script.read_text(encoding="utf8")
 

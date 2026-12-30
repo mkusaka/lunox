@@ -19,6 +19,7 @@ int lua_closethread(lua_State *L,lua_State *from) {
     if(from && owner(from)!=owner(L)) abort();
     int status=(int)R("reset",0,0);
     cancel_continuations(L,0);
+    release_stack(L);
     return status;
 }
 int lua_yieldk(lua_State *L,int n,lua_KContext ctx,lua_KFunction k) {
