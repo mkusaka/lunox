@@ -6309,6 +6309,9 @@ let method = method?;
                 or numeric.count("decimal_integer(unsigned.as_bytes(), negative)") != 1):
             raise ValueError("decimal integer conversion routing changed")
     if name == "migration_slot":
+        checked_total = '        let total = self.live.checked_add(1).ok_or("table overflow")?;'
+        if rust.count("\n" + checked_total + "\n") != 1:
+            raise ValueError("review the representable live total for table migration")
         histogram = """        let mut counts = [0usize; usize::BITS as usize];
         let mut record = |k: &Key| {
             if let Some(i) = Self::offset(k).filter(|&i| i < growth::MAX_HINT) {
@@ -6382,6 +6385,76 @@ let method = method?;
     }"""
         if rust.count(lookup) != 1:
             raise ValueError("review original and migrated array-first lookup")
+        padding = """    fn pad_array(&mut self, size: usize) {
+        while self.array.len() < size {
+            let key = Key::Int(growth::slot_key(self.array.len()));
+            let v = if let Some(slot) = self.sparse_slot(&key) {
+                let v = std::mem::replace(&mut self.sparse[slot].1, Value::Nil);
+                self.holes += usize::from(v != Value::Nil);
+                v
+            } else {
+                Value::Nil
+            };
+            self.array.push(v);
+        }
+    }"""
+        index_update = """        if compact_sparse(self.holes, self.sparse.len()) && !index.contains_key(&key) {
+            index.clear();
+            self.sparse.retain(|(_, v)| *v != Value::Nil);
+            index.extend(
+                self.sparse
+                    .iter()
+                    .enumerate()
+                    .map(|(i, (k, _))| (k.clone(), i)),
+            );
+            self.holes = 0;
+        }
+        let i = *index.entry(key.clone()).or_insert(self.sparse.len());
+        if i == self.sparse.len() {
+            self.newindex_unknown = true;
+            self.sparse.push((key, value));
+            self.live += 1;
+        } else {
+            if self.sparse[i].1 == Value::Nil {
+                self.newindex_unknown = true;
+                self.live += 1;
+                self.holes -= 1;
+            }
+            self.sparse[i].1 = value;
+        }"""
+        if any(rust.count(block) != 1 for block in (padding, index_update)):
+            raise ValueError("review sparse insertion, compaction and promotion invariants")
+        ensure_index = """    fn ensure_index(&mut self) {
+        self.index_mut();
+        let index = self.index.get_mut().expect("initialized index");
+        if !self.sparse.is_empty() && index.is_empty() {
+            index.extend(
+                self.sparse
+                    .iter()
+                    .enumerate()
+                    .map(|(i, (key, _))| (key.clone(), i)),
+            );
+            debug_assert_eq!(index.len(), self.sparse.len());
+        }
+    }"""
+        retain = """    pub(super) fn retain(&mut self, mut keep: impl FnMut(&Key, &Value) -> bool) {
+        self.materialize();
+        for (i, value) in self.array.iter_mut().enumerate() {
+            if *value != Value::Nil && !keep(&Key::Int(growth::slot_key(i)), value) {
+                self.live -= 1;
+                *value = Value::Nil;
+            }
+        }
+        for (key, value) in &mut self.sparse {
+            if *value != Value::Nil && !keep(key, value) {
+                self.holes += 1;
+                self.live -= 1;
+                *value = Value::Nil;
+            }
+        }
+    }"""
+        if any(rust.count(block) != 1 for block in (ensure_index, retain)):
+            raise ValueError("review bootstrap indexing and retain invariants")
         range_condition = """    pub(super) fn is_range(&self) -> bool {
         self.live != 0 && self.array.is_empty() && self.sparse.is_empty()
     }"""
@@ -7772,6 +7845,7 @@ def check_handler_frames():
     for module, signature in (
         ("traceback", "pub(in crate::vm) fn restore_handler_frames"),
         ("coroutine", "fn finish_require_trace"),
+        ("host_api", "pub(super) fn host_callback"),
         ("debug", "pub(super) fn nested_base_throw"),
         ("debug", "pub(super) fn sole_base_throw"),
         ("vm", "fn retain_loader_closers"),

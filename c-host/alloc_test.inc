@@ -5285,18 +5285,23 @@ static void immediate_recovery(void) {
     }
 }
 
+static void check_peer_continuations(lua_State *L,int protect) {
+    peer_protected=protect;
+    lua_State *t=protect ? lua_newthread(L) : L;
+    lua_State *from=protect ? L : NULL;
+    peer_chain=2;
+    lua_pushcfunction(t,peer_limit_layer);
+    int n=-1;
+    assert(lua_resume(t,from,0,&n)==LUA_YIELD && n==0);
+    assert(lua_resume(t,from,0,&n)==LUA_OK && n==0);
+}
+
 static void native_depth_limits(void) {
-    for (peer_protected=0;peer_protected<2;++peer_protected) {
+    for (int protect=0;protect<2;++protect) {
         lua_State *L=luaL_newstate();
         assert(L);
         check_peer_limit(L,199);
-        lua_State *t=peer_protected ? lua_newthread(L) : L;
-        lua_State *from=peer_protected ? L : NULL;
-        peer_chain=2;
-        lua_pushcfunction(t,peer_limit_layer);
-        int n=-1;
-        assert(lua_resume(t,from,0,&n)==LUA_YIELD && n==0);
-        assert(lua_resume(t,from,0,&n)==LUA_OK && n==0);
+        check_peer_continuations(L,protect);
         lua_close(L);
     }
 }

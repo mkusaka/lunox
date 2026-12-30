@@ -2769,12 +2769,15 @@ impl Lua {
             .threads
             .peer_failure
             .as_ref()
-            .is_some_and(|frame| frame.require_peer)
-            && self
-                .debug_state
-                .failed
-                .as_ref()
-                .is_some_and(|trace| trace.len() == 1);
+            .is_some_and(|frame| frame.require_peer);
+        // resume_target restores the peer from failed_calls. Keep the Lua
+        // loaders and intervening require frames in the handler trace.
+        if peer
+            && let Some(trace) = &mut self.debug_state.failed
+            && trace.len() > 1
+        {
+            trace.remove(0);
+        }
         if failed
             && !self.threads.closing_self()
             && self.threads.peer_failure.as_ref().is_some_and(|frame| {

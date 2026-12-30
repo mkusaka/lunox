@@ -18,8 +18,10 @@ for name in compare extra threads streams; do
     cc "${flags[@]}" "$out/$name.o" "$src/liblua.a" -lm -ldl -o "$out/reference"
     cc "${flags[@]}" "$out/$name.o" -L"$out" -llunox-host -Wl,-rpath,'$ORIGIN' -o "$out/candidate"
     if [[ $name == compare ]]; then
-        timeout 15 "$out/reference" fallback-limit
-        timeout 15 "$out/candidate" fallback-limit
+        for fallback in fallback-limit fallback-limit-small; do
+            timeout 15 "$out/reference" "$fallback"
+            timeout 15 "$out/candidate" "$fallback"
+        done
     fi
     if [[ $name == streams ]]; then
         timeout 30 "$out/reference" <"$out/input" >"$out/$name.expected" 2>"$out/err.expected"

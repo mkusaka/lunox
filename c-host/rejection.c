@@ -304,7 +304,7 @@ static int refuse_worker(pthread_t *thread, const pthread_attr_t *attr,
     size_t size;
     assert(thread && entry==vm_entry && arg);
     assert(!pthread_attr_getstacksize(attr,&size));
-    assert(size==((worker_attempts ? 8u : 32u)<<20));
+    assert(worker_attempts<3 && size==((32u<<20)>>worker_attempts));
     return ++worker_attempts<=worker_refusals ? EAGAIN : 0;
 }
 
@@ -319,24 +319,25 @@ static void worker_retries(void) {
     pthread_t thread;
     Startup startup;
     assert(!pthread_attr_init(&attr));
-    for (worker_refusals=0;worker_refusals<=2;++worker_refusals) {
+    for (worker_refusals=0;worker_refusals<=3;++worker_refusals) {
         worker_attempts=0;
         int err=create_worker(&thread,&attr,&startup,refuse_worker);
-        assert(err==(worker_refusals==2 ? EAGAIN : 0));
-        assert(worker_attempts==(worker_refusals ? 2 : 1));
+        assert(err==(worker_refusals==3 ? EAGAIN : 0));
+        assert(worker_attempts==(worker_refusals==3 ? 3 : worker_refusals+1));
     }
-    worker_attempts=0;
-    worker_refusals=1;
     startup.state=NULL;
-    assert(!create_worker(&thread,&attr,&startup,fallback_worker));
-    assert(worker_attempts==2);
-    assert(!pthread_join(thread,NULL));
+    for (worker_refusals=1;worker_refusals<=2;++worker_refusals) {
+        worker_attempts=0;
+        assert(!create_worker(&thread,&attr,&startup,fallback_worker));
+        assert(worker_attempts==worker_refusals+1);
+        assert(!pthread_join(thread,NULL));
+    }
     pthread_attr_destroy(&attr);
 }
 
 int main(void) {
     worker_retries();
-    for (uintptr_t size=8u<<20;size<=32u<<20;size*=4) {
+    for (uintptr_t size=8u<<20;size<=32u<<20;size*=2) {
         uintptr_t base=UINTPTR_MAX-size;
         assert(worker_interval(base,size,UINTPTR_MAX-1));
         assert(!worker_interval(base,size,UINTPTR_MAX));

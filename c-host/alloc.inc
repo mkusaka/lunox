@@ -240,12 +240,12 @@ static void *vm_entry(void *arg) {
 typedef int (*SpawnWorker)(pthread_t *,const pthread_attr_t *,void *(*)(void *),void *);
 
 static int create_worker(pthread_t *thread, pthread_attr_t *attr, Startup *s, SpawnWorker spawn) {
-    int err=pthread_attr_setstacksize(attr,32u<<20);
-    if (!err) err=spawn(thread,attr,vm_entry,s);
-    if (!err) return 0;
-    /* A tighter address-space limit can still support the original worker. */
-    err=pthread_attr_setstacksize(attr,8u<<20);
-    return err ? err : spawn(thread,attr,vm_entry,s);
+    /* Preserve as much headroom as the process can reserve. */
+    for (size_t bytes=32u<<20;; bytes/=2) {
+        int err=pthread_attr_setstacksize(attr,bytes);
+        if (!err) err=spawn(thread,attr,vm_entry,s);
+        if (!err || bytes==(8u<<20)) return err;
+    }
 }
 
 static int start_vm(lua_State *L) {

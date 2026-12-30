@@ -1739,6 +1739,68 @@ static void package_nested_closers(void) {
     lua_close(L);
 }
 
+/* A C callee owns the innermost close slot. The enclosing Lua
+ * loaders keep their own editable locals until the coroutine resets. */
+static int loader_fail(lua_State *L) {
+    lua_toclose(L,1);
+    return lua_error(L);
+}
+
+static void package_nested_peer(void) {
+    lua_State *L=luaL_newstate();
+    assert(L);
+    luaL_openlibs(L);
+    lua_register(L,"loader_fail",loader_fail);
+    assert(luaL_dostring(L,
+        "local function test(mode,caught)\n"
+        "    local seen,marker={},{}\n"
+        "    local function record(name)\n"
+        "        return setmetatable({name=name},{__close=function(self,e)\n"
+        "            seen[#seen+1]=self.name..(e==marker and '!' or e==nil and '-' or '?')\n"
+        "        end})\n"
+        "    end\n"
+        "    local function make(record,marker,caught)\n"
+        "        return function(name,data)\n"
+        "            local guard <close> = record(name)\n"
+        "            if name=='inner' then loader_fail(record('peer'),marker) end\n"
+        "            if caught then\n"
+        "                local ok,err=pcall(require,'inner')\n"
+        "                assert(not ok and err==marker)\n"
+        "                return err\n"
+        "            end\n"
+        "            return require('inner')\n"
+        "        end\n"
+        "    end\n"
+        "    if mode~='source' then make=assert(load(string.dump(make,mode=='strip'))) end\n"
+        "    local loader=make(record,marker,caught)\n"
+        "    package.searchers={function(n) return loader,n..'!' end}\n"
+        "    local co=coroutine.create(require)\n"
+        "    local ok,e=coroutine.resume(co,'outer')\n"
+        "    assert(ok==caught and e==marker)\n"
+        "    if not caught then\n"
+        "        assert(#seen==0,table.concat(seen,','))\n"
+        "        for _,level in ipairs{1,3} do\n"
+        "            local key,value=debug.getlocal(co,level,3)\n"
+        "            assert(key and value.name==(level==1 and 'inner' or 'outer'))\n"
+        "            assert(debug.setlocal(co,level,3,record(value.name..'*'))==key)\n"
+        "        end\n"
+        "    else\n"
+        "        assert(table.concat(seen,',')=='peer!,inner!,outer-',table.concat(seen,','))\n"
+        "    end\n"
+        "    collectgarbage('collect')\n"
+        "    local closed,err=coroutine.close(co)\n"
+        "    assert(closed==caught and (caught and err==nil or err==marker))\n"
+        "    local want=caught and 'peer!,inner!,outer-' or 'peer!,inner*!,outer*!'\n"
+        "    assert(table.concat(seen,',')==want,table.concat(seen,','))\n"
+        "    package.loaded.outer=nil\n"
+        "end\n"
+        "for _,mode in ipairs{'source','debug','strip'} do\n"
+        "    test(mode,false)\n"
+        "    test(mode,true)\n"
+        "end\n")==LUA_OK);
+    lua_close(L);
+}
+
 static void package_loader_callbacks(void) {
     lua_State *L=luaL_newstate();
     assert(L);
@@ -2396,6 +2458,7 @@ static void fresh_library_quotas(void) {
     package_peer_failure();
     package_loader_callbacks();
     package_nested_closers();
+    package_nested_peer();
     package_lua_frame();
     resume_binary_type();
     resume_call_limit();

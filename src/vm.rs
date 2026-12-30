@@ -3144,10 +3144,16 @@ impl Lua {
             && self.debug_state.failed.is_some()
             && (self.pending_error.is_none()
                 || self.debug_state.sole_base_throw()
-                || self.debug_state.nested_base_throw())
+                || self.debug_state.nested_base_throw()
+                || self
+                    .threads
+                    .peer_failure
+                    .as_ref()
+                    .is_some_and(|f| f.require_peer))
             && !self.threads.closing_self()
             && self.threads.peer_failure.as_ref().is_some_and(|failure| {
-                failure.id == self.threads.current && failure.deferred.is_empty()
+                failure.id == self.threads.current
+                    && (failure.deferred.is_empty() || failure.require_peer)
             })
         {
             self.debug_state

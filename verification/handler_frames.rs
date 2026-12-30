@@ -122,55 +122,128 @@ verus! {
         }
     }
 
-    // A failed host primitive can publish the captured throw only if the
-    // current thread owns the first unprotected failure. The input flags
-    // represent the real callback, error and reset states at return.
+    // Source classifications for the alternating require/Lua-loader
+    // segment between the retained base and the C callback.
+    spec fn loader_row(row: (bool, bool), offset: int) -> bool {
+        if offset % 2 == 0 { row.0 } else { row.1 }
+    }
+
+    fn enter_nested_peer(
+        rows: &[(bool, bool)], retry: bool, empty_trace: bool, owner: bool,
+        deferred: bool, depth: usize, unprotected: &mut usize,
+    ) -> (saved: Option<usize>)
+        ensures
+            saved.is_some() == (
+                rows@.len() > 1 && retry && empty_trace && owner && !deferred
+                && forall |i:int| 0 <= i < rows@.len() ==> loader_row(#[trigger] rows@[i], i)
+            ),
+            saved.is_some() ==> saved.unwrap() == *old(unprotected) && *final(unprotected) == depth,
+            saved.is_none() ==> *final(unprotected) == *old(unprotected),
+    {
+        if rows.len() <= 1 || !retry || !empty_trace || !owner || deferred {
+            return None;
+        }
+        let mut i = 0;
+        while i < rows.len()
+            invariant
+                i <= rows@.len(), rows@.len() > 1, retry, empty_trace, owner, !deferred,
+                *unprotected == *old(unprotected),
+                forall |j:int| 0 <= j < i ==> loader_row(#[trigger] rows@[j], j),
+            decreases rows.len() - i,
+        {
+            let row = rows[i];
+            if !(if i % 2 == 0 { row.0 } else { row.1 }) {
+                assert(!loader_row(rows@[i as int], i as int));
+                return None;
+            }
+            i += 1;
+        }
+        let previous = *unprotected;
+        *unprotected = depth;
+        Some(previous)
+    }
+
+    fn leave_nested_peer(
+        saved: Option<usize>, failed: bool, deferred: bool, has_failed_calls: bool,
+        unprotected: &mut usize, require_peer: &mut bool,
+    )
+        ensures
+            *final(unprotected) == if saved.is_some() { saved.unwrap() } else { *old(unprotected) },
+            *final(require_peer) == (
+                *old(require_peer) || (saved.is_some() && failed && deferred && has_failed_calls)
+            ),
+    {
+        if let Some(previous) = saved {
+            *unprotected = previous;
+            if failed && deferred && has_failed_calls {
+                *require_peer = true;
+            }
+        }
+    }
+
+    spec fn loader_trace(trace: Seq<Option<Frame>>, peer: bool) -> Seq<Option<Frame>> {
+        if peer && trace.len() > 1 { trace.skip(1) } else { trace }
+    }
+
+    // The peer callback's own failed chain is reattached separately.
+    // Keep the direct require activation, or remove just the first
+    // callee when the trace also holds nested Lua/require activations.
     fn publish_loader(live:&mut Vec<Frame>,trace:&mut Vec<Option<Frame>>,overflow:bool,
                       failed:bool,pending:bool,resetting:bool,owner:bool,deferred:bool,
                       base_throw:bool,registers:bool,peer:bool,slots:bool) -> (ok:bool)
         requires old(live).len()+old(trace).len()<=usize::MAX,
-        ensures
-            ok == (failed && !resetting && owner &&
-                   ((peer && old(trace).len()==1)
+        ensures ({
+            let rows = loader_trace(old(trace)@, peer);
+            &&& ok == (failed && !resetting && owner
+                && (peer
                     || (!deferred && ((pending && base_throw && old(trace).len()>1)
                         || (!pending && ((registers && old(trace).len()==2)
-                            || (slots && old(trace).len()>1)))))) &&
-                   restorable(old(trace)@,overflow)),
-            ok ==> extension(old(live)@,old(trace)@,final(live)@),
-            ok ==> final(live).len()>old(live).len(),
-            ok && deferred ==> peer && old(trace).len()==1 && final(live).len()==old(live).len()+1,
-            ok && !peer ==> final(live).len()>=old(live).len()+2,
-            !ok ==> final(live)@==old(live)@,
-            final(trace).len()==0,
+                            || (slots && old(trace).len()>1))))))
+                && restorable(rows,overflow) && rows.len()>0)
+            &&& ok ==> extension(old(live)@,rows,final(live)@)
+            &&& ok && deferred ==> peer
+            &&& ok && peer && old(trace).len()==1 ==> final(live).len()==old(live).len()+1
+            &&& ok && peer && old(trace).len()>1 ==>
+                final(live).len()==old(live).len()+old(trace).len()-1
+            &&& ok && !peer ==> final(live).len()>=old(live).len()+2
+            &&& !ok ==> final(live)@==old(live)@
+            &&& final(trace).len()==0
+        }),
     {
         let base=live.len();
         let direct=(registers && !pending && trace.len()==2)
             || (!pending && slots && trace.len()>1);
         let thrown=pending && base_throw && trace.len()>1;
-        let callback=peer && trace.len()==1;
-        if failed && !resetting && owner && (callback || ((direct || thrown) && !deferred)) {
+        if peer && trace.len()>1 {
+            trace.remove(0);
+        }
+        assert(trace@ == loader_trace(old(trace)@, peer));
+        if failed && !resetting && owner && (peer || ((direct || thrown) && !deferred)) {
             let _=expose(live,trace,overflow);
         }
         trace.clear();
         live.len()>base
     }
 
-    // A native searcher leaves a single parent activation in the
-    // debugger trace. The failed C chain is reattached separately,
-    // with the innermost C callback at level zero and no duplication.
+    // Failed C calls supply the innermost debugger levels. At every
+    // remaining level the row is the original Lua/require suffix, in
+    // order. Direct C searchers still retain the single require row.
     proof fn restored_peer(before:Seq<Frame>,trace:Seq<Option<Frame>>,parent:Seq<Frame>,
                            failures:Seq<Frame>,level:int)
         requires
-            extension(before,trace,parent), trace.len()==1, failures.len()>0,
-            0<=level<=failures.len(),
+            extension(before,loader_trace(trace,true),parent),
+            trace.len()>0, failures.len()>0,
+            0<=level<failures.len()+loader_trace(trace,true).len(),
         ensures ({
+            let rows=loader_trace(trace,true);
             let after=parent+Seq::new(failures.len(),|i:int| failures[failures.len()-1-i]);
             let index=after.len()-1-level;
-            &&& after.len()==before.len()+1+failures.len()
+            let retained=level-failures.len() + if trace.len()>1 { 1int } else { 0int };
+            &&& after.len()==before.len()+rows.len()+failures.len()
             &&& after.take(before.len() as int)==before
             &&& 0<=index<after.len()
             &&& level<failures.len() ==> after[index]==failures[level]
-            &&& level==failures.len() ==> Some(after[index])==trace[0]
+            &&& level>=failures.len() ==> Some(after[index])==trace[retained]
         }),
     {
         let frames=Seq::new(failures.len(),|i:int| failures[failures.len()-1-i]);
@@ -186,7 +259,7 @@ verus! {
             assert(frames[index-parent.len()]==failures[level]);
         } else {
             assert(after[index]==parent[index]);
-            assert(Some(parent[index])==trace[0]);
+            assert(Some(parent[index])==loader_trace(trace,true)[level-failures.len()]);
         }
     }
 
@@ -338,12 +411,15 @@ verus! {
 //         .threads
 //         .peer_failure
 //         .as_ref()
-//         .is_some_and(|frame| frame.require_peer)
-//         && self
-//             .debug_state
-//             .failed
-//             .as_ref()
-//             .is_some_and(|trace| trace.len() == 1);
+//         .is_some_and(|frame| frame.require_peer);
+//     // resume_target restores the peer from failed_calls. Keep the Lua
+//     // loaders and intervening require frames in the handler trace.
+//     if peer
+//         && let Some(trace) = &mut self.debug_state.failed
+//         && trace.len() > 1
+//     {
+//         trace.remove(0);
+//     }
 //     if failed
 //         && !self.threads.closing_self()
 //         && self.threads.peer_failure.as_ref().is_some_and(|frame| {
@@ -452,10 +528,16 @@ verus! {
 //         && self.debug_state.failed.is_some()
 //         && (self.pending_error.is_none()
 //             || self.debug_state.sole_base_throw()
-//             || self.debug_state.nested_base_throw())
+//             || self.debug_state.nested_base_throw()
+//             || self
+//                 .threads
+//                 .peer_failure
+//                 .as_ref()
+//                 .is_some_and(|f| f.require_peer))
 //         && !self.threads.closing_self()
 //         && self.threads.peer_failure.as_ref().is_some_and(|failure| {
-//             failure.id == self.threads.current && failure.deferred.is_empty()
+//             failure.id == self.threads.current
+//                 && (failure.deferred.is_empty() || failure.require_peer)
 //         })
 //     {
 //         self.debug_state
@@ -464,3 +546,125 @@ verus! {
 //     }
 // }
 // END retain_loader_closers
+
+// BEGIN host_callback
+// pub(super) fn host_callback(
+//     &mut self,
+//     handle: i64,
+//     id: usize,
+//     args: Values,
+//     caller: super::gc::Mark,
+// ) -> Result<Values> {
+//     if handle < 0 {
+//         let name = *self
+//             .peer
+//             .as_ref()
+//             .ok_or("no host")?
+//             .natives
+//             .get(count(!handle)?)
+//             .ok_or("invalid host builtin")?;
+//         if matches!(name, host_lines::NAME | WRAP_ENTRY) {
+//             let slots = self
+//                 .callback_slots
+//                 .get(&id)
+//                 .ok_or("missing closure cells")?
+//                 .clone();
+//             return if name == WRAP_ENTRY {
+//                 self.call_host_wrapper(&slots, args, Some(caller))
+//             } else {
+//                 self.call_lines(&slots, args.first())
+//             };
+//         }
+//         let pattern = name == host_gmatch::NAME;
+//         let state = self
+//             .callback_slots
+//             .get(&id)
+//             .and_then(|slots| slots.get(if pattern { 2 } else { 0 }))
+//             .ok_or("missing builtin state")?;
+//         if host_libraries::package_entry(name) {
+//             let cell = state.clone();
+//             return self.call_package(name, &cell, &args);
+//         }
+//         let state = state.borrow().clone();
+//         if pattern {
+//             return self.call_gmatch(state, &args);
+//         }
+//         // Captured random closures run here without a host_finish
+//         // round trip. Both append results above all input arguments.
+//         let results = self.call_random(name, state, &args)?;
+//         if self.debug_state.hook_mask & 2 != 0
+//             && !self.debug_state.busy
+//             && self.debug_state.stack.last() == Some(&Function(id))
+//             && let Some(frame) = self.debug_state.locals.last_mut()
+//         {
+//             let temporary: Rc<str> = Rc::from("(C temporary)");
+//             let slots = Rc::make_mut(&mut frame.bindings);
+//             slots.clear();
+//             slots.extend(
+//                 args.into_iter()
+//                     .map(|value| (temporary.clone(), Rc::new(RefCell::new(value)))),
+//             );
+//         }
+//         return Ok(results);
+//     }
+//     let mut s = ApiStack::new(&[], vec![])?;
+//     if args.len() > MAX {
+//         return Err("stack overflow".into());
+//     }
+//     // Direct requests park a function position in call_bases. A
+//     // fresh resume checked its complete base before moving arguments.
+//     #[cfg(target_os = "linux")]
+//     {
+//         let thread = self.threads.current;
+//         let prefix = thread_prefix(&self.peer.as_ref().unwrap().call_bases, thread);
+//         if prefix != 0 && !self.callback_space(thread, prefix, args.len())? {
+//             self.host_quota_error()?;
+//         }
+//     }
+//     s.values = args;
+//     s.registry = Table(self.registry);
+//     s.upvalues = self.callback_slots[&id].clone();
+//     send(
+//         Reply::Call,
+//         handle,
+//         &(self.threads.current as i64).to_le_bytes(),
+//     )?;
+//     // A resumed require can enter a Lua loader, another require and
+//     // finally a C callback. Only cross unprotected loader frames.
+//     let depth = self.debug_state.stack.len().saturating_sub(1);
+//     let saved = if !self.debug_state.stack.is_empty()
+//         && let Some(base) = self.debug_state.require_base
+//         && depth > base + 1
+//         && self.debug_state.retry_depth == Some(self.native_depth)
+//         && self.debug_state.failed.as_ref().is_some_and(Vec::is_empty)
+//         && self.debug_state.stack[base..depth]
+//             .iter()
+//             .enumerate()
+//             .all(|(i, f)| {
+//                 if i % 2 == 0 {
+//                     self.host_require_target(f)
+//                 } else {
+//                     matches!(f, Function(id) if self.byte_functions.contains_key(id)
+//                     || self.functions.get(*id).is_some_and(Option::is_some))
+//                 }
+//             })
+//         && let Some(failure) = &mut self.threads.peer_failure
+//         && failure.id == self.threads.current
+//         && failure.deferred.is_empty()
+//     {
+//         Some(std::mem::replace(&mut failure.unprotected, depth))
+//     } else {
+//         None
+//     };
+//     let result = self.host_callback_session(&mut s, vec![]);
+//     if let Some(previous) = saved
+//         && let Some(failure) = &mut self.threads.peer_failure
+//     {
+//         failure.unprotected = previous;
+//         if result.is_err() && !failure.deferred.is_empty() && !failure.failed_calls.is_empty() {
+//             failure.require_peer = true;
+//         }
+//     }
+//     result
+// }
+// END host_callback

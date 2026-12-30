@@ -3160,8 +3160,11 @@ and sparse entries first, skips the array when those counts are all zero,
 and otherwise includes the array and calls the source-checked prefix
 selector. It proves the selected capacities cover every physical drain
 prefix even though the drain visits entries in a different order. The
-projection assumes correct entry and bucket snapshots and representable
-tallies. The source checker pins the pending, sparse and array input loops.
+projection assumes correct entry and bucket snapshots and that the
+checked total includes every live entry and the pending key. Each
+increment is bounded by that total, including when nil entries remain
+after the last increment. The source checker pins the total and the
+pending, sparse and array input loops.
 Debug assertions check the final bounds and cardinalities. The checker also
 compares the migration loop with its excerpt in the model. The drain
 proof assumes successful reservation and abstract map and vector operations.
@@ -3182,10 +3185,31 @@ each live sparse entry back to its own position, which establishes
 distinct live keys together with array enumeration and the absence of
 live sparse entries inside the array. For every drain prefix, the array,
 sparse vector and index fit independently in their reserved capacities.
+Before any sparse insertion, both the vector and index have a free slot,
+and the index contains exactly as many entries as the sparse vector.
 For the final layout, every key retains its value and every sparse
 position maps back to itself. The proof assumes successful reservation,
 monotone rounding and a valid source index snapshot. The checker pins the
 growth route from rounding through the call to physical migration.
+
+For a materialized indexed table, the update lemmas preserve the same
+index invariant after an array overwrite, a sparse overwrite or
+tombstone, insertion of a fresh sparse key, compaction, and dense
+promotion over any finite padding range. Promotion clears an old sparse
+value before expanding the array. The index retains its tombstone so
+the cursor survives. Compaction derives the new index from live entries
+in order. The checker pins the sparse write and padding paths, and the
+existing insert and remove excerpts cover the array routing. These
+proofs begin with valid projected storage and abstract normalized key
+equality and container operations.
+
+`ensure_bootstrap_index` proves that enumerating an unindexed sparse list
+establishes the same index invariant when bootstrap keys are distinct
+and no live sparse key overlaps an array slot. The proof covers existing
+tombstones. `indexed_retain` leaves the index and every slot position
+unchanged, clearing only the values rejected by the supplied decisions.
+The checker pins `ensure_index` and both `retain` loops. The proof treats
+the caller's bootstrap uniqueness and the callback decisions as inputs.
 
 When the histogram is skipped, `retained_reservation` uses the old
 array capacity. An enumerated array contributes no sparse entries,
@@ -3548,9 +3572,15 @@ a rendered-only position and the emergency stack-overflow route stay
 unchanged. The guard checks the runtime transfer against its model
 excerpt. For unprotected `require`, `math.min` and `math.max` calls the model checks the decision
 to restore a nested `error` or `assert` trace, a direct Lua register
-failure or the parent of a failed native callback. The native branch
-reattaches the C callbacks in reverse order with exactly one parent
-row below them. It proves that every level
+failure or the parents of a failed native callback. A direct peer
+keeps the single require row. A nested peer drops only the C callee
+already represented by the separate failure chain and retains every
+remaining Lua and require row. The peer entry proof checks the alternating
+require and Lua-loader path, thread ownership and retry state. Its exit
+restores the unprotected depth and records the peer when both deferred
+slots and failed C calls exist. The checker compares the host callback,
+closer capture and failure publication paths with their excerpts.
+The model proves that every level
 between the throwing frame and the original callers maps to the captured
 row at that level, and exactly those rows are in the additional range
 visited by `Threads::trace`. For promoted buffers the proof also models

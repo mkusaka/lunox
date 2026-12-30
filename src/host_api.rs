@@ -769,7 +769,43 @@ impl Lua {
             handle,
             &(self.threads.current as i64).to_le_bytes(),
         )?;
-        self.host_callback_session(&mut s, vec![])
+        // A resumed require can enter a Lua loader, another require and
+        // finally a C callback. Only cross unprotected loader frames.
+        let depth = self.debug_state.stack.len().saturating_sub(1);
+        let saved = if !self.debug_state.stack.is_empty()
+            && let Some(base) = self.debug_state.require_base
+            && depth > base + 1
+            && self.debug_state.retry_depth == Some(self.native_depth)
+            && self.debug_state.failed.as_ref().is_some_and(Vec::is_empty)
+            && self.debug_state.stack[base..depth]
+                .iter()
+                .enumerate()
+                .all(|(i, f)| {
+                    if i % 2 == 0 {
+                        self.host_require_target(f)
+                    } else {
+                        matches!(f, Function(id) if self.byte_functions.contains_key(id)
+                        || self.functions.get(*id).is_some_and(Option::is_some))
+                    }
+                })
+            && let Some(failure) = &mut self.threads.peer_failure
+            && failure.id == self.threads.current
+            && failure.deferred.is_empty()
+        {
+            Some(std::mem::replace(&mut failure.unprotected, depth))
+        } else {
+            None
+        };
+        let result = self.host_callback_session(&mut s, vec![]);
+        if let Some(previous) = saved
+            && let Some(failure) = &mut self.threads.peer_failure
+        {
+            failure.unprotected = previous;
+            if result.is_err() && !failure.deferred.is_empty() && !failure.failed_calls.is_empty() {
+                failure.require_peer = true;
+            }
+        }
+        result
     }
     pub(super) fn host_allocation_error(&self, error: &Value) -> bool {
         matches!(error, Bytes(s) if self.peer.as_ref().is_some_and(|peer| {
