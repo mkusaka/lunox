@@ -194,8 +194,14 @@ when a host interrupt is delivered.
 
 [host_upvalues.rs](host_upvalues.rs) checks that `next_upvalue` issues
 positive IDs disjoint from negative C handles. Both representations
-round trip through signed and unsigned conversion. The C catalog and
-pointer lifetimes remain outside these results.
+round trip through signed and unsigned conversion. The Rust weak-entry
+model proves stable filtering by liveness and preservation of the
+one-to-one address-to-token mapping. A known live cell keeps its ID
+even at exhaustion. New cells get a strictly increasing token or report
+exhaustion. The checker guards the weak lookup and update order. The
+model assumes a valid initial catalog, stable cell identities, a live
+target and a representable insertion. Weak pointer and C catalog
+lifetimes remain outside these results.
 
 [host_threads.rs](host_threads.rs) verifies the production `resume_count`
 helper. Refused entries return the sentinel that preserves the caller's
@@ -286,7 +292,12 @@ also cover the shared C growth and index arithmetic with CBMC in
 the two -1 sentinels for source reuse and absent mode. `load_splits`
 rejects other negative values, overflow and oversized suffixes. The
 accepted boundaries reconstruct the original bytes from the source,
-name and mode slices, including empty fields. The corresponding
+name and mode slices, including empty fields. The executable `decode`
+projection calls this helper and models both vector splits by taking
+byte slices. It proves exact content for each returned field and
+distinguishes a present empty string from either omitted field. The
+source check guards the split order and alias fallback. Allocation
+and the subsequent Lua parser are outside this proof. The corresponding
 [CBMC harness](host_bounds.c) checks aggregate wire lengths on the C
 side.
 

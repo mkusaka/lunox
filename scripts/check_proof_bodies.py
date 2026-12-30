@@ -322,6 +322,20 @@ def check(module, model, name):
 """
         if rust.count(scan) != 1:
             raise ValueError("review validator PC advance and open-list scan")
+    if name == "load_splits":
+        parts = """                    let (label, flags) = load_splits(data.len(), a, b)?;
+                    let mode = if b < 0 {
+                        Nil
+                    } else {
+                        Value::bytes(data.split_off(flags))
+                    };
+                    let name = (a >= 0).then(|| Value::bytes(data.split_off(label)));
+                    let source = Value::bytes(data);
+                    let name = name.unwrap_or_else(|| source.clone());
+                    (source, name, mode)
+                };"""
+        if rust.count(parts) != 1:
+            raise ValueError("review loadbuffer mode, name and source ownership")
     if name == "select_offset":
         bytevm = (ROOT / "src/bytevm.rs").read_text(encoding="utf8")
         tail = """    fn select_tail(&self, index: &Value, len: usize, tail: &[Value]) -> Option<Values> {
@@ -1091,6 +1105,17 @@ def check(module, model, name):
                 or rust.count("if library && level == 0 && thread.is_none_or(|id| id == self.threads.current)") != 1
                 or rust.count("if !temporary(index, raw.len(), write, thread.is_some())") != 1):
             raise ValueError("review level-zero debug-library argument selection")
+    if name == "next_upvalue":
+        catalog = """        let key = std::rc::Rc::downgrade(slot);
+        self.entries.retain(|(s, _)| s.strong_count() > 0);
+        if let Some((_, id)) = self.entries.iter().find(|(s, _)| s.ptr_eq(&key)) {
+            return Ok(Value::UpvalueId(*id));
+        }
+        self.next = next_upvalue(self.next).ok_or("upvalue identity limit")?;
+        self.entries.push((key, self.next));
+        Ok(Value::UpvalueId(self.next))"""
+        if rust.count(catalog) != 1:
+            raise ValueError("review upvalue ID liveness filter and token reuse")
     if name == "upvalue_replacement":
         access = """            "debug.getupvalue" | "debug.setupvalue" => {
                 let replacement = if name == "debug.setupvalue" {

@@ -1,6 +1,6 @@
 /* Large Lua reads reserve a luaL_Buffer box before consuming the file.
- * No Lua APIs are callable until the current request returns. The only
- * intervening messages are growth requests and standard input transfers. */
+ * Nested calls on a caller stream have their own exchange and box.
+ * The current exchange owns this one through publication or rejection. */
 typedef struct ReadBox {
     HostObject header;
     Capacity buffer;

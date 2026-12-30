@@ -307,6 +307,26 @@ static ssize_t inspect_write(void *cookie,const char *data,size_t length) {
 static ssize_t inspect_read(void *cookie,char *data,size_t length) {
     InspectIO *state=cookie;
     lua_State *L=state->L;
+    if (state->mode==2) {
+        int top=lua_gettop(L);
+        assert(top==(state->position ? 5 : 4));
+        assert(lua_type(L,-1)==LUA_TLIGHTUSERDATA);
+        luaL_Buffer *buffer=lua_touserdata(L,-1);
+        assert(buffer && buffer->L==L && buffer->b==buffer->init.b);
+        assert(buffer->size==LUAL_BUFFERSIZE && !buffer->n);
+        assert(lua_touserdata(L,3)==state->view);
+        if (state->position) assert(!strcmp(lua_tostring(L,4),"x"));
+        lua_pushlightuserdata(L,buffer);
+        assert(lua_rawequal(L,-1,-2));
+        lua_pop(L,1);
+        lua_getglobal(L,"stdio_tick");
+        assert(lua_pcall(L,0,0,0)==LUA_ERRRUN);
+        lua_pop(L,1);
+        assert(lua_gettop(L)==top && lua_touserdata(L,-1)==buffer);
+        if (!length || state->position>=3) return 0;
+        *data="xy\n"[state->position++];
+        return 1;
+    }
     if (state->mode==0) {
         assert(lua_gettop(L)==(state->position<2 ? 3 : 4));
         assert(!strcmp(lua_tostring(L,1),"n") && !strcmp(lua_tostring(L,2),"n"));
@@ -345,6 +365,10 @@ static void inspect_io(lua_State *L) {
     state.mode=1;
     run(L,"local iter=io.input():lines('n'); assert(iter('control')==9)");
     assert(state.position==5);
+    state.mode=2;
+    state.position=0;
+    run(L,"local a,b=io.read(1,'l'); assert(a=='x' and b=='y')");
+    assert(state.position==3);
     assert(luaopen_io(L)==1);
     lua_pop(L,1);
     assert(!fclose(cookie));

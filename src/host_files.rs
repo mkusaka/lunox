@@ -47,7 +47,8 @@ impl Lua {
             return Err("oversized file block".into());
         }
         let mut response = FileReply {
-            name: if matches!(request, Reply::Input) {
+            marker: matches!(request, Reply::BufferedInput),
+            name: if matches!(request, Reply::Input | Reply::BufferedInput) {
                 "stdin"
             } else {
                 "temporary"
@@ -66,10 +67,19 @@ impl Lua {
         raw: i64,
         stack: &mut ApiStack,
         request: i64,
+        buffered: bool,
     ) -> std::io::Result<Vec<u8>> {
-        let (error, _, data) = self
-            .file_exchange(stack, Reply::Input, request, &(-raw).to_le_bytes())
-            .map_err(std::io::Error::other)?;
+        let top = stack.values.len();
+        let kind = if buffered {
+            Reply::BufferedInput
+        } else {
+            Reply::Input
+        };
+        let response = self.file_exchange(stack, kind, request, &(-raw).to_le_bytes());
+        // A callback may have observed the C buffer's light-userdata
+        // placeholder. Drop its slot before adding the result or unwinding.
+        stack.values.truncate(top);
+        let (error, _, data) = response.map_err(std::io::Error::other)?;
         input_result(request, error, data)
     }
 

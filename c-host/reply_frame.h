@@ -36,6 +36,7 @@ static inline int reply_frame_fits(int64_t status, int64_t value, int64_t n,
     case LX_NEW_THREAD: return n == 0 && value > 0;
     case LX_STRING_COPY: return 1;  /* includes the first empty string */
     case LX_NEW_PATTERN: return n == 0 && value == 576;
+    case LX_BUFFERED_INPUT: return n == 8 && (value == -1 || (value > 0 && value <= 1024));
     case LX_INPUT: return value >= -257 && value <= 1024 && (n == 0 || n == 1 || n == 8);
     case LX_NEW_STREAM: return n == 0 && value >= 0 && value < 5;
     case LX_DISPLAY: return n == 1;

@@ -199,8 +199,11 @@ and control flow through callbacks.
   callback support. During native I/O a callback sees the receiver on a
   method call and the appended registry file on a default-stream call.
   A line iterator preserves its first control argument and closure slots.
-  Earlier read results remain visible during later conversions. Internal
-  auxiliary buffer placeholders are not exposed.
+  Earlier read results remain visible during later conversions. Inside
+  a descriptorless native read callback the inline `luaL_Buffer` is a
+  light-userdata stack slot. Its address is valid only during the read.
+  A rejected pointer-catalog extension raises before consuming input.
+  The userdata box for larger reads remains private to the adapter.
   The process stream used by `print` must remain
   non-reentrant.
   The [CBMC harness](../verification/host_bounds.c) checks reply sizes

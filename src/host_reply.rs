@@ -64,4 +64,6 @@ pub(crate) enum Reply {
     CloseFile = 209,
     #[cfg(target_os = "linux")]
     FileOperation = 210,
+    #[cfg(target_os = "linux")]
+    BufferedInput = 211,
 }

@@ -71,3 +71,34 @@ proof fn layout(data:Seq<u8>,name:i64,mode:i64,a:usize,b:usize)
     assert(data.take(a as int)+data.subrange(a as int,b as int)+data.skip(b as int) =~= data);
 }
 }
+
+verus! {
+// Project Vec::split_off to byte slices, preserving the distinction
+// between an omitted field and a present, empty byte string.
+fn decode<'a>(data:&'a [u8],name:i64,mode:i64)
+    -> (r:Result<(&'a [u8],&'a [u8],Option<&'a [u8]>),&'static str>)
+    ensures
+        r.is_ok()==(-1<=name && -1<=mode && extent(name)+extent(mode)<=data.len()),
+        r.is_ok() ==> ({
+            let (source,label,flags)=r.unwrap();
+            let n=source.len() as int;
+            &&& n+extent(name)+extent(mode)==data.len()
+            &&& source@==data@.take(n)
+            &&& label@==if name<0 {source@} else {data@.subrange(n,n+name)}
+            &&& flags.is_none()==(mode<0)
+            &&& flags.is_some() ==> flags.unwrap()@==data@.skip(n+extent(name))
+        }),
+{
+    let (a,b)=load_splits(data.len(),name,mode)?;
+    let flags=if mode<0 {None}
+              else {Some(vstd::slice::slice_subrange(data,b,data.len()))};
+    let before=if mode<0 {data} else {vstd::slice::slice_subrange(data,0,b)};
+    assert(before@ =~= data@.take(b as int));
+    let label=if name>=0 {Some(vstd::slice::slice_subrange(before,a,b))} else {None};
+    let source=if name<0 {before} else {vstd::slice::slice_subrange(before,0,a)};
+    assert(source@ =~= data@.take(a as int));
+    if name>=0 {assert(label.unwrap()@ =~= data@.subrange(a as int,b as int));}
+    if mode>=0 {assert(flags.unwrap()@ =~= data@.skip(b as int));}
+    Ok((source,label.unwrap_or(source),flags))
+}
+}

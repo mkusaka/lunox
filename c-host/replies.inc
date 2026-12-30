@@ -41,4 +41,5 @@ enum LunoxReply {
     LX_FILE_STATE = 208,
     LX_CLOSE_FILE = 209,
     LX_FILE_OPERATION = 210,
+    LX_BUFFERED_INPUT = 211,
 };

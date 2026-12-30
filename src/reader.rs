@@ -1495,12 +1495,19 @@ impl Lua {
                             stack.values.push(value.clone());
                         }
                         let vm = vm.ok_or("no host")?;
-                        host_input::read_field(
+                        let buffered = !matches!(format, Format::Number | Format::Count(0));
+                        let result = host_input::read_field(
                             vm,
                             &format,
                             |vm, used| vm.host_read_chunk(used, capacity),
-                            |vm, request| vm.caller_input(raw, &mut stack, request),
-                        )
+                            |vm, request| vm.caller_input(raw, &mut stack, request, buffered),
+                        )?;
+                        // Negative one is reserved for catalog rejection.
+                        // Real device errors have positive errno values.
+                        if matches!(&result,Err(err) if err.raw_os_error()==Some(-1)) {
+                            vm.host_quota_error()?;
+                        }
+                        Ok(result)
                     },
                 );
             }

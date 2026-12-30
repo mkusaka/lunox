@@ -189,10 +189,41 @@ static void rehash(lua_State *L) {
     assert(live==before);
 }
 
+/* Fail light-userdata catalog growth before crossing into libc. The
+ * worker must receive one complete reply and the stream stays untouched. */
+static void reject_marker(lua_State *L) {
+    static unsigned char keys[INITIAL_HANDLES];
+    size_t before=live,n=shared(L)->npointers;
+    assert(shared(L)->pointer_capacity==INITIAL_HANDLES);
+    for (size_t i=n;i<INITIAL_HANDLES;i++) assert(try_pointer_handle(L,&keys[i])<0);
+    int pair[2];
+    assert(!socketpair(AF_UNIX,SOCK_STREAM,0,pair));
+    lua_State view={.main=L,.fd=pair[0]};
+    char text[]="abc";
+    FILE *f=fmemopen(text,3,"r");
+    assert(f);
+    deny=2*INITIAL_HANDLES*sizeof(uintptr_t);
+    input_reply(&view,1,f,1);
+    deny=0;
+    char name[16];
+    int64_t result[3];
+    assert(transfer(pair[1],name,sizeof(name),0));
+    assert(transfer(pair[1],result,sizeof(result),0));
+    assert(!strcmp(name,"stdin") && result[0]==-1 && !result[1] && !result[2]);
+    assert(ftell(f)==0 && getc(f)=='a');
+    assert(!fclose(f) && !close(pair[0]) && !close(pair[1]));
+    assert(shared(L)->npointers==INITIAL_HANDLES && live==before);
+    shared(L)->npointers=n;
+}
+
 int main(void) {
     assert(reply_frame_fits(LX_STRING_COPY,1,0,0,LUNOX_PAYLOAD_LIMIT));
     assert(reply_frame_fits(LX_FIXED_LITERAL,0,8,0,LUNOX_PAYLOAD_LIMIT));
     assert(!reply_frame_fits(LX_FIXED_LITERAL,0,16,0,LUNOX_PAYLOAD_LIMIT));
+    assert(reply_frame_fits(LX_BUFFERED_INPUT,-1,8,0,LUNOX_PAYLOAD_LIMIT));
+    assert(reply_frame_fits(LX_BUFFERED_INPUT,1024,8,0,LUNOX_PAYLOAD_LIMIT));
+    assert(!reply_frame_fits(LX_BUFFERED_INPUT,0,8,0,LUNOX_PAYLOAD_LIMIT));
+    assert(!reply_frame_fits(LX_BUFFERED_INPUT,1,0,0,LUNOX_PAYLOAD_LIMIT));
     assert(reply_frame_fits(LX_FILE_OPERATION,0,16,0,LUNOX_PAYLOAD_LIMIT));
     assert(!reply_frame_fits(LX_FILE_OPERATION,0,8,0,LUNOX_PAYLOAD_LIMIT));
     assert(!reply_frame_fits(LX_DONE,0,0,1,LUNOX_PAYLOAD_LIMIT));
@@ -208,6 +239,7 @@ int main(void) {
     fail_step=0;
     lua_State *L=lua_newstate(tracked,NULL,1);
     assert(L);
+    reject_marker(L);
     for (int i=1; i<=2; ++i) {
         size_t initial=live;
         fail_step=attempts+i;

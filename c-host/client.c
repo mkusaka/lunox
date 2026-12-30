@@ -562,14 +562,35 @@ static void drain_payload(lua_State *L,size_t remaining,FILE *output) {
     drain_counted(L,remaining,output,&written);
 }
 
+static int64_t try_pointer_handle(lua_State *L,void *p);
+
 /* Read at most the requested bytes. Negative commands encode a line
  * chunk (-1) or a single ungetc for number lookahead (-2 through -257).
  * A zero command peeks without consuming the next byte. */
-static void input_reply(lua_State *L,int64_t command,FILE *input) {
-    unsigned char data[1024],reply[40]="stdin";
+static void input_reply(lua_State *L,int64_t command,FILE *input,int buffered) {
+    luaL_Buffer buffer;
+    unsigned char *data=(unsigned char *)buffer.init.b,reply[40]="stdin";
     int64_t count=0,error=0;
     if (command < -257 || command > 1024) abort();
+    /* A descriptorless caller stream can run C code inside libc. Publish
+     * the actual inline buffer only until its read returns. No Lua API
+     * error can escape into fread if the pointer catalog is full. */
+    if (buffered && fileno(input)<0) {
+        buffer.L=L;
+        buffer.b=buffer.init.b;
+        buffer.size=sizeof(buffer.init.b);
+        buffer.n=0;
+        int64_t id=try_pointer_handle(L,&buffer);
+        if (!id) {
+            error=-1;
+            goto done;
+        }
+        unsigned char marker[40]="readmarker";
+        memcpy(marker+16,&id,8);
+        if (!transfer(L->fd,marker,sizeof(marker),1)) abort();
+    }
     clearerr(input);
+    errno=0;
     if (command < -1) {
         if (ungetc((int)(-2-command),input)==EOF) error=EIO;
     } else if (command==-1) {
@@ -587,6 +608,7 @@ static void input_reply(lua_State *L,int64_t command,FILE *input) {
         }
     } else count=(int64_t)fread(data,1,(size_t)command,input);
     if (ferror(input)) error=errno ? errno : EIO;
+done:
     memcpy(reply+16,&error,8);
     memcpy(reply+32,&count,8);
     if (!transfer(L->fd,reply,sizeof(reply),1) ||
@@ -716,7 +738,7 @@ retry_request:
             foreign_reply(L,value);
             continue;
         }
-        if (status == LX_INPUT) {
+        if (status == LX_INPUT || status == LX_BUFFERED_INPUT) {
             FILE *stream=stdin;
             if (n==1) {
                 unsigned char role;
@@ -725,9 +747,10 @@ retry_request:
             } else if (n) {
                 int64_t id;
                 if (n!=8 || !transfer(L->fd,&id,8,0) || !id) abort();
+                if (status==LX_BUFFERED_INPUT && id>=0) abort();
                 stream=temporary_stream(L,id);
             }
-            input_reply(L,value,stream);
+            input_reply(L,value,stream,status==LX_BUFFERED_INPUT && !read_box);
             continue;
         }
         if (status == LX_FIXED_LITERAL) {
@@ -1565,26 +1588,31 @@ static void pointer_reply(lua_State *L,int64_t id,unsigned tag) {
 }
 
 /* Pointer identity stays in this address space. */
-void lua_pushlightuserdata(lua_State *L,void *p) {
+static int64_t try_pointer_handle(lua_State *L,void *p) {
     lua_State *main=owner(L);
     size_t i=0;
     for (Identity *node=shared(main)->upvalues; node; node=node->next) {
         if (node==p) {
-            R("push",2,node->id<0 ? -node->id : node->id);
-            return;
+            return node->id<0 ? -node->id : node->id;
         }
     }
     while (i<shared(main)->npointers && shared(main)->pointers[i]!=(uintptr_t)p) ++i;
     if (i==shared(main)->npointers) {
         if (i==shared(main)->pointer_capacity) {
             uintptr_t *ptrs=grow_catalog(L,shared(main)->pointers,i,INITIAL_HANDLES,sizeof(*ptrs));
-            if (!ptrs) client_oom(L);
+            if (!ptrs) return 0;
             shared(main)->pointers=ptrs;
             shared(main)->pointer_capacity=2*i;
         }
         shared(main)->pointers[shared(main)->npointers++]=(uintptr_t)p;
     }
-    R("push",2,pointer_handle(i));
+    return pointer_handle(i);
+}
+
+void lua_pushlightuserdata(lua_State *L,void *p) {
+    int64_t handle=try_pointer_handle(L,p);
+    if (!handle) client_oom(L);
+    R("push",2,handle);
 }
 void *lua_touserdata(lua_State *L,int i) {
     if(lua_type(L,i)==LUA_TUSERDATA) {

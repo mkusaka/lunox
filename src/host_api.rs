@@ -25,6 +25,8 @@ mod host_files;
 // the result of the interrupted stdio operation.
 struct FileReply {
     name: &'static str,
+    #[cfg(target_os = "linux")]
+    marker: bool,
     received: Option<(i64, i64, Vec<u8>)>,
 }
 
@@ -921,7 +923,7 @@ impl Lua {
     }
 
     #[cfg(target_os = "linux")]
-    fn host_quota_error(&mut self) -> Result<()> {
+    pub(super) fn host_quota_error(&mut self) -> Result<()> {
         let message = Rc::new(b"not enough memory".to_vec());
         self.mark_allocation_error(&message);
         self.raise(Bytes(message)).map(|_| ())
@@ -1017,6 +1019,18 @@ impl Lua {
         let mut other = ApiStack::new(&[], vec![])?;
         loop {
             let (mut op, mut a, mut b, mut data) = receive().map_err(|e| e.to_string())?;
+            #[cfg(target_os = "linux")]
+            if let Some(waiting) = file.as_deref_mut()
+                && waiting.marker
+                && op == "readmarker"
+                && a < 0
+                && b == 0
+                && data.is_empty()
+            {
+                waiting.marker = false;
+                s.values.push(UpvalueId(a as u64));
+                continue;
+            }
             if let Some(waiting) = file.as_deref_mut()
                 && op == waiting.name
             {
