@@ -179,19 +179,33 @@ fn check_integer_step<const STEP: i64>(start: i64, end: i64) {
     }
 }
 
+// Verify each constant divisor in a separate SAT instance. Keep the same
+// step set in the endpoint regression and the independent Kani jobs.
 #[cfg(any(test, kani))]
-fn check_integer_bounds(start: i64, end: i64) {
-    check_integer_step::<1>(start, end);
-    check_integer_step::<-1>(start, end);
-    check_integer_step::<2>(start, end);
-    check_integer_step::<-2>(start, end);
-    check_integer_step::<{ i64::MIN }>(start, end);
+macro_rules! integer_steps {
+    ($($name:ident => $step:expr),+ $(,)?) => {
+        #[cfg(test)]
+        fn check_integer_bounds(start: i64, end: i64) {
+            $(check_integer_step::<{ $step }>(start, end);)+
+        }
+
+        $(
+            #[cfg(kani)]
+            #[kani::proof]
+            fn $name() {
+                check_integer_step::<{ $step }>(kani::any(), kani::any());
+            }
+        )+
+    };
 }
 
-#[cfg(kani)]
-#[kani::proof]
-fn integer_preparation_and_first_advance() {
-    check_integer_bounds(kani::any(), kani::any());
+#[cfg(any(test, kani))]
+integer_steps! {
+    prepare_and_advance_unit => 1,
+    prepare_and_advance_negative_unit => -1,
+    prepare_and_advance_pair => 2,
+    prepare_and_advance_negative_pair => -2,
+    prepare_and_advance_minimum => i64::MIN,
 }
 
 #[test]
