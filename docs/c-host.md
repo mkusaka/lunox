@@ -547,7 +547,7 @@ and control flow through callbacks.
   Once the close methods finish, self-close and the Lua library's
   `coroutine.close` reset the same C backing stack as `lua_closethread`.
   A refused shrink keeps the previous allocation and capacity. The
-  callback's private unwind signal never becomes a guest string.
+  private self-close signal incurs no guest diagnostic allocation.
   A failed `error` or `assert` retains the thrown value, plus the
   original text when Lua adds a source location.
   Pending closers in those frames run on reset and

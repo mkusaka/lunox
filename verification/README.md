@@ -309,6 +309,15 @@ two-byte spans that fit. The prefix and suffix exclude both marker
 bytes and leave room for the separators on either side of the inserted
 default. This assumes the caller found the first marker in a stable
 copy and does not prove memory allocation or environment lookup.
+A stack reset after a self-close or library close carries a nonnegative
+thread ID and an empty payload. The same CBMC harness includes the
+production [reset operation](../c-host/reset_stack.inc). It checks
+ordering of continuation cancellation and stack resize, clearing
+the callback and base limits, and the resulting capacity. With an
+existing backing block the allocator can refuse, resize in place or
+move to a new address. Refusal preserves both pointer and capacity.
+Success commits the 416-byte base allocation. The allocator and
+continuation cancellation are modeled calls.
 A begin-result request
 carries one 64-bit thread word. Its result must exceed the inline
 1024-byte block and leave room for a terminator under the payload

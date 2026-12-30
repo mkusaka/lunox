@@ -417,7 +417,7 @@ static void send_context(lua_State *L,int64_t tid) {
     shared(main)->peer_custom=(int)custom;
 }
 
-static size_t reset_stack_size(lua_State *L);
+#include "reset_stack.inc"
 static int dispatch_hook(lua_State *L, int64_t handle);
 static int foreign_close(lua_State *,int64_t);
 

@@ -40,7 +40,64 @@ static int shape(int64_t tag, int64_t value, int64_t length, uint64_t limit) {
     return 0;
 }
 
+/* Use the production reset operation with an opaque backing block.
+ * Allocator results are refusal, in-place resize and relocation. */
+#define LUA_MINSTACK 20
+typedef struct {
+    struct { void *data; uint32_t bytes, base_limit; } stack;
+    unsigned char callback_growth;
+    unsigned char cancelled, resized, choice;
+    unsigned char prior, replacement;
+} lua_State;
+
+static void cancel_continuations(lua_State *L, int64_t after) {
+    assert(!after && !L->cancelled && !L->resized);
+    L->cancelled=1;
+}
+
+static void *client_resize(lua_State *L, void *ptr, size_t old, size_t bytes) {
+    assert(ptr==&L->prior && old==L->stack.bytes && bytes==416);
+    assert(L->cancelled && !L->resized);
+    assert(!L->stack.base_limit && !L->callback_growth);
+    L->resized=1;
+    if (!L->choice) return NULL;
+    return L->choice==1 ? ptr : &L->replacement;
+}
+
+#include "../c-host/reset_stack.inc"
+
+static void check_reset(void) {
+    lua_State state={0};
+    unsigned char present;
+    uint32_t slots;
+    __CPROVER_havoc_object(&slots);
+    __CPROVER_assume(21<=slots && slots<=1000000);
+    __CPROVER_havoc_object(&present);
+    unsigned char choice, growth;
+    uint32_t base;
+    __CPROVER_havoc_object(&choice);
+    __CPROVER_havoc_object(&growth);
+    __CPROVER_havoc_object(&base);
+    state.choice=choice;
+    state.callback_growth=growth;
+    state.stack.base_limit=base;
+    uint32_t old=present ? (uint32_t)stack_bytes(slots) : 0;
+    void *prior=present ? &state.prior : NULL;
+    state.stack.bytes=old;
+    state.stack.data=prior;
+    size_t result=reset_stack_size(&state);
+    assert(state.cancelled && !state.stack.base_limit && !state.callback_growth);
+    assert(state.resized==!!present);
+    if (present && state.choice) {
+        assert(result==416 && state.stack.bytes==result);
+        assert(state.stack.data==(state.choice==1 ? prior : &state.replacement));
+    } else {
+        assert(!result && state.stack.bytes==old && state.stack.data==prior);
+    }
+}
+
 int main(void) {
+    check_reset();
     size_t path,position;
     __CPROVER_havoc_object(&path);
     __CPROVER_havoc_object(&position);
