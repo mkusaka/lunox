@@ -210,7 +210,7 @@ pub(crate) fn parse_runtime(
         limit: if allow_deep { 104 } else { 48 },
         deep: false,
         main_scope: FunctionScope::default(),
-        scopes: Vec::new(),
+        scopes: FunctionScopes::default(),
         source: name.clone(),
         tokens: tokens.into_iter(),
         token_lines,
@@ -565,6 +565,65 @@ fn capture_route(scopes: &[FunctionScope], binding: Option<usize>) -> (usize, us
     }
 }
 
+// Sibling functions reuse one scope without a heap allocation. Nested
+// definitions promote the outer scope with its pending captures intact,
+// retaining the vector for subsequent siblings. Capture routing always
+// sees a contiguous slice in lexical order.
+enum FunctionScopes {
+    Inline(Option<FunctionScope>),
+    Nested(Vec<FunctionScope>),
+}
+
+impl Default for FunctionScopes {
+    fn default() -> Self {
+        Self::Inline(None)
+    }
+}
+
+impl std::ops::Deref for FunctionScopes {
+    type Target = [FunctionScope];
+
+    fn deref(&self) -> &Self::Target {
+        match self {
+            Self::Inline(scope) => scope.as_slice(),
+            Self::Nested(scopes) => scopes,
+        }
+    }
+}
+
+impl std::ops::DerefMut for FunctionScopes {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        match self {
+            Self::Inline(scope) => scope.as_mut_slice(),
+            Self::Nested(scopes) => scopes,
+        }
+    }
+}
+
+impl FunctionScopes {
+    fn push(&mut self, scope: FunctionScope) {
+        match self {
+            Self::Inline(first) => {
+                if let Some(outer) = first.take() {
+                    let mut scopes = Vec::new();
+                    scopes.extend([outer, scope]);
+                    *self = Self::Nested(scopes);
+                } else {
+                    *first = Some(scope);
+                }
+            }
+            Self::Nested(scopes) => scopes.push(scope),
+        }
+    }
+
+    fn pop(&mut self) -> Option<FunctionScope> {
+        match self {
+            Self::Inline(scope) => scope.take(),
+            Self::Nested(scopes) => scopes.pop(),
+        }
+    }
+}
+
 // Keep short source chunks out of the hash table. Promote all prior
 // entries together so nested prototypes always reuse the same Rc.
 #[derive(Default)]
@@ -623,7 +682,7 @@ struct Parser<'a> {
     limit: usize,
     deep: bool,
     main_scope: FunctionScope,
-    scopes: Vec<FunctionScope>,
+    scopes: FunctionScopes,
     input: &'a [u8],
     source: Option<Rc<Vec<u8>>>,
     token_lines: &'a [u32],
@@ -2339,6 +2398,45 @@ assert(x == 1 and y == 2 and z == 3)"#;
             "chunk:2: too many local variables (limit is 200) in function at line 1 near 'end'"
         );
         Ok(())
+    }
+
+    #[test]
+    fn function_scopes_promote_in_order_without_losing_pending_captures() {
+        let mut scopes = FunctionScopes::default();
+        assert!(scopes.is_empty());
+        for base in [1, 2] {
+            scopes.push(FunctionScope {
+                base,
+                ..Default::default()
+            });
+            assert!(matches!(scopes, FunctionScopes::Inline(_)));
+            assert_eq!(scopes.pop().unwrap().base, base);
+        }
+        scopes.push(FunctionScope {
+            base: 2,
+            ..Default::default()
+        });
+        scopes[0].captured.insert(68);
+        scopes.push(FunctionScope {
+            base: 4,
+            ..Default::default()
+        });
+        assert_eq!(capture_route(&scopes, Some(3)), (1, 4));
+        let (start, id) = capture_route(&scopes, Some(1));
+        for scope in &mut scopes[start..] {
+            scope.captured.insert(id);
+        }
+        assert_eq!(
+            scopes.pop().unwrap().captured.indices().collect::<Vec<_>>(),
+            [2]
+        );
+        assert_eq!(
+            scopes.pop().unwrap().captured.indices().collect::<Vec<_>>(),
+            [2, 68]
+        );
+        assert!(scopes.is_empty());
+        scopes.push(FunctionScope::default());
+        assert_eq!(scopes[0].captured.len(), 0);
     }
 
     #[test]

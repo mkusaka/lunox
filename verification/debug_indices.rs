@@ -791,6 +791,32 @@ proof fn nested_operand_order(rows:Seq<(usize,Slot)>,d:usize,
     assert(args.take(args.len() as int) =~= args);
     assert(left.take(left.len() as int) =~= left);
 }
+
+// A computed key can itself run a nested call. Its saved table follows
+// the pending constructor registers, after the enclosing arguments.
+proof fn indexed_call_order(rows:Seq<(usize,Slot)>,d:usize,
+                            args:Seq<Slot>,fields:Seq<Slot>,table:Slot,i:int)
+    ensures ({
+        let outer=publish_operands(rows,d,args,args.len() as int);
+        let pending=publish_operands(outer,d,fields,fields.len() as int);
+        let nested=publish_operands(pending,d,seq![table],1);
+        let prior=staged(rows,d,rows.len() as int);
+        let view=staged(nested,d,nested.len() as int);
+        &&& view==prior+args+fields+seq![table]
+        &&& view[prior.len() as int+args.len()+fields.len()]==table
+        &&& 0<=i<args.len() ==> view[prior.len()+i]==args[i]
+        &&& 0<=i<fields.len() ==> view[prior.len()+args.len()+i]==fields[i]
+        &&& nested.take(pending.len() as int)==pending
+        &&& pending.take(outer.len() as int)==outer
+        &&& outer.take(rows.len() as int)==rows
+    }),
+{
+    nested_operand_order(rows,d,args,fields,i);
+    let outer=publish_operands(rows,d,args,args.len() as int);
+    let pending=publish_operands(outer,d,fields,fields.len() as int);
+    operand_order(pending,d,seq![table],1,d);
+    assert(seq![table].take(1) =~= seq![table]);
+}
 }
 
 verus! {
@@ -862,5 +888,40 @@ fn nested_failure(mut bindings:Vec<Slot>,first:&[(usize,Slot)],later:&[(usize,Sl
     preserve_operands(&mut bindings,&mut captured,first,depth);
     preserve_operands(&mut bindings,&mut captured,later,depth);
     bindings
+}
+}
+
+verus! {
+// Collapse parentheses and unary wrappers. Edges select either side
+// of a binary or indexed expression, chain steps, CONCAT operands and
+// constructor keys and values. A nested function body contributes no
+// edge: creating the closure does not execute its body.
+spec fn call_scan(edges:Set<(int,int)>,calls:Set<int>,node:int,depth:int) -> bool
+    decreases depth
+{
+    depth<=0 || calls.contains(node) || (exists|child:int|
+        #[trigger] edges.contains((node,child)) && call_scan(edges,calls,child,depth-1))
+}
+
+// An arbitrary path to an explicit call cannot be missed, even when
+// the remaining path is longer than the lookahead budget.
+proof fn explicit_call_visible(edges:Set<(int,int)>,calls:Set<int>,path:Seq<int>,i:int,depth:int)
+    requires
+        0<=i<path.len(),0<=depth,
+        calls.contains(path.last()),
+        forall|j:int| 0<=j<path.len()-1 ==> #[trigger] edges.contains((path[j],path[j+1])),
+    ensures call_scan(edges,calls,path[i],depth),
+    decreases depth,
+{
+    if depth>0 {
+        if i==path.len()-1 {
+            assert(path.last()==path[i]);
+        } else {
+            assert(edges.contains((path[i],path[i+1])));
+            explicit_call_visible(edges,calls,path,i+1,depth-1);
+            assert(exists|child:int| #[trigger] edges.contains((path[i],child))
+                && call_scan(edges,calls,child,depth-1));
+        }
+    }
 }
 }

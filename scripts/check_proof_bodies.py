@@ -2087,11 +2087,24 @@ impl FailedCallback {
         dispatch = """    fn len(&self, id: usize) -> i64 {
         let table: &Table = &self.tables[id];
         if let Some(n) = table.contiguous_len() {
+            table.remember_length(n);
+            return n;
+        }
+        let n = table.array_border();
+        table.remember_length(n);
+        if (0..i64::MAX).contains(&n)
+            && (n == 0 || table.contains_key(&Key::Int(n)))
+            && !table.contains_key(&Key::Int(n + 1))
+        {
             return n;
         }
         sparse_border(table)
     }"""
-        if rust.count(dispatch) != 1:
+        storage = (ROOT / "src/storage.rs").read_text()
+        remember = """    pub(super) fn remember_length(&self, n: i64) {
+        self.length_hint.set(n as u32);
+    }"""
+        if rust.count(dispatch) != 1 or storage.count(remember) != 1:
             raise ValueError("review table length fast path and border call")
     if name == "advance_work":
         vm = (ROOT / "src/vm.rs").read_text(encoding="utf8")
@@ -6621,27 +6634,40 @@ let method = method?;
     }
 
     fn argument_call(expr: &Expr) -> bool {
-        match expr {
-            Expr::Table(fields) => Self::constructor_call(fields),
-            Expr::Concat(parts) => parts.iter().any(Self::direct_argument),
-            Expr::Binary(_, left, right, _) => {
-                Self::direct_argument(left) || Self::direct_argument(right)
-            }
-            _ => Self::direct_argument(expr),
-        }
+        Self::may_call(expr, 4)
     }
 
     fn constructor_call(fields: &[(Option<Expr>, Expr)]) -> bool {
+        Self::fields_call(fields, 4)
+    }
+
+    fn fields_call(fields: &[(Option<Expr>, Expr)], depth: u8) -> bool {
         fields.iter().any(|(key, value)| {
-            key.as_ref().is_some_and(Self::direct_argument) || Self::direct_argument(value)
+            key.as_ref().is_some_and(|k| Self::may_call(k, depth)) || Self::may_call(value, depth)
         })
     }
 
-    fn direct_argument(mut expr: &Expr) -> bool {
+    // Bound repeated inspection of a deeply nested expression. Beyond
+    // the lookahead we keep the prefix visible unconditionally.
+    fn may_call(mut expr: &Expr, depth: u8) -> bool {
         while let Expr::Paren(inner) | Expr::Unary(_, inner) = expr {
             expr = inner;
         }
-        matches!(expr, Expr::Call(..) | Expr::Method(..))
+        let Some(next) = depth.checked_sub(1) else {
+            return true;
+        };
+        match expr {
+            Expr::Call(..) | Expr::Method(..) => true,
+            Expr::Table(fields) => Self::fields_call(fields, next),
+            Expr::Concat(parts) => parts.iter().any(|part| Self::may_call(part, next)),
+            Expr::Binary(_, a, b, _) | Expr::Index(a, b) => {
+                Self::may_call(a, next) || Self::may_call(b, next)
+            }
+            Expr::Chain(first, steps) => {
+                Self::may_call(first, next) || steps.iter().any(|(_, e)| Self::may_call(e, next))
+            }
+            _ => false,
+        }
     }
 
     fn scalar_argument(
@@ -6778,6 +6804,21 @@ let method = method?;
         }
         Ok(table)
     }"""
+        indexed_operand = """            Expr::Index(base, key) => {
+                let mark = self.roots.mark();
+                let mut table = self.operand(env, base, true)?;
+                let k = match &mut table {
+                    Operand::Saved(value) => {
+                        self.scalar_argument(env, key, Some(value), &mut [], mark)?
+                    }
+                    _ => self.one(env, key)?,
+                };
+                self.lookup_op(table.read(self, env), k)
+                    .map_err(|err| self.context(err, env, base))?
+                    .finish(self)?
+            }"""
+        if vm.count(indexed_operand) != 1:
+            raise ValueError("review saved operand across computed table key")
         if (vm.count(constructor) != 1
                 or vm.count("if (hash != 0 && (array != 0 || open)) || Self::constructor_call(fields) {") != 1
                 or vm.count("return self.constructor_fields(env, fields, Value::Table(id), base, open);") != 1):

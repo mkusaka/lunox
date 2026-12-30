@@ -1329,6 +1329,15 @@ verus! {
     // fn len(&self, id: usize) -> i64 {
     //     let table: &Table = &self.tables[id];
     //     if let Some(n) = table.contiguous_len() {
+    //         table.remember_length(n);
+    //         return n;
+    //     }
+    //     let n = table.array_border();
+    //     table.remember_length(n);
+    //     if (0..i64::MAX).contains(&n)
+    //         && (n == 0 || table.contains_key(&Key::Int(n)))
+    //         && !table.contains_key(&Key::Int(n + 1))
+    //     {
     //         return n;
     //     }
     //     sparse_border(table)
@@ -1604,6 +1613,24 @@ verus! {
         count_bounds(out.sparse.values);
         gap_exists(out,live(out)+1);
         binary_border(out,0,gap(out,live(out)+1));
+    }
+
+    // A holey array can have a border above the live count. The
+    // guarded preference is sound even for an arbitrary proposed hint.
+    spec fn hinted_length(t:Mixed,n:int) -> int {
+        if 0<=n<i64::MAX && (n==0 || stored(t,n)) && !stored(t,n+1) { n }
+        else { raw_len(t) }
+    }
+
+    proof fn trace_hinted_border(t:Mixed,ops:Seq<Update>,candidate:int)
+        requires coherent(t),tally(t,ops)<i64::MAX,
+        ensures ({
+            let out=replay(t,ops);
+            let n=hinted_length(out,candidate);
+            0<=n<i64::MAX && (n==0 || stored(out,n)) && !stored(out,n+1)
+        }),
+    {
+        trace_border(t,ops);
     }
 
     // A borrowed key probes only the sparse side, before or after

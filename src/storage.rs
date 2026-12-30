@@ -2,7 +2,7 @@
 //! index and an iteration vector. Deleted keys are retained until insertion,
 //! so clearing the current field during next/pairs remains well-defined.
 use super::{HashMap, Key, KeyRef, Result, Value};
-use std::cell::OnceCell;
+use std::cell::{Cell, OnceCell};
 
 #[path = "table_growth.rs"]
 mod growth;
@@ -23,6 +23,9 @@ pub(super) struct Table {
     // Only trusted bootstrap hints can be delayed. Guest reservations
     // remain fallible and are completed before any entry is moved.
     index_hint: u8,
+    // Lua resets the array length hint on every successful resize,
+    // including hash-only resizes. MAX_HINT fits in these four bytes.
+    length_hint: Cell<u32>,
     holes: usize,
     live: usize,
     // The negative __newindex cache belongs to the metatable itself.
@@ -503,6 +506,7 @@ impl Table {
         debug_assert!(self.sparse.iter().all(|(k, _)| matches!(k, Key::Bytes(_))));
         debug_assert!(!values.contains(&Value::Nil));
         self.array.extend(values);
+        self.reset_length_hint();
         self.live += N;
     }
 
@@ -634,6 +638,7 @@ impl Table {
         self.index_mut()
             .try_reserve(hash)
             .map_err(|_| "table overflow")?;
+        self.reset_length_hint();
         Ok(())
     }
 
@@ -685,12 +690,14 @@ impl Table {
             let mut empty = Vec::new();
             if empty.try_reserve_exact(target).is_ok() {
                 self.array = empty;
+                self.reset_length_hint();
                 return Ok(());
             }
-            return self
-                .array
+            self.array
                 .try_reserve_exact(target)
-                .map_err(|_| "not enough memory".into());
+                .map_err(|_| "not enough memory")?;
+            self.reset_length_hint();
+            return Ok(());
         }
         self.materialize();
         let dense = offset == Some(self.array.len())
@@ -700,10 +707,11 @@ impl Table {
         if dense {
             let target = growth::round_slots(total, false).ok_or("table overflow")?;
             approve(target, self.sparse.capacity())?;
-            return self
-                .array
+            self.array
                 .try_reserve_exact(target - self.live)
-                .map_err(|_| "not enough memory".into());
+                .map_err(|_| "not enough memory")?;
+            self.reset_length_hint();
+            return Ok(());
         }
         let mut counts = [0usize; usize::BITS as usize];
         let mut record = |k: &Key| {
@@ -737,6 +745,7 @@ impl Table {
             self.sparse
                 .try_reserve_exact(sparse - self.sparse.len())
                 .map_err(|_| "not enough memory")?;
+            self.reset_length_hint();
             return Ok(());
         }
         self.migrate(capacity, sparse, Self::reserve)
@@ -826,6 +835,7 @@ impl Table {
                 .try_reserve_exact(size - self.array.len())
                 .map_err(|_| "not enough memory")?;
             self.pad_array(size);
+            self.reset_length_hint();
         }
         Ok(())
     }
@@ -876,6 +886,62 @@ impl Table {
     }
     pub(super) fn len(&self) -> usize {
         self.live
+    }
+
+    fn reset_length_hint(&self) {
+        self.length_hint.set((self.array.capacity() / 2) as u32);
+    }
+
+    pub(super) fn remember_length(&self, n: i64) {
+        self.length_hint.set(n as u32);
+    }
+
+    // A hint affects which border we prefer when there are holes. It
+    // never establishes membership. If the array ends in a populated
+    // slot the caller must still check its successor in the hash part.
+    pub(super) fn array_border(&self) -> i64 {
+        let size = self.array.capacity() as i64;
+        if size == 0 {
+            return 0;
+        }
+        let present = |i| self.contains_key(&Key::Int(i));
+        let mut limit = i64::from(self.length_hint.get()).clamp(1, size);
+        let (mut lo, mut hi);
+        if present(limit) {
+            for _ in 0..4 {
+                if limit == size {
+                    return size;
+                }
+                limit += 1;
+                if !present(limit) {
+                    return limit - 1;
+                }
+            }
+            if present(size) {
+                return size;
+            }
+            (lo, hi) = (limit, size);
+        } else {
+            for _ in 0..4 {
+                if limit == 1 {
+                    return 0;
+                }
+                limit -= 1;
+                if present(limit) {
+                    return limit;
+                }
+            }
+            (lo, hi) = (0, limit);
+        }
+        while hi - lo > 1 {
+            let mid = lo + (hi - lo) / 2;
+            if present(mid) {
+                lo = mid;
+            } else {
+                hi = mid;
+            }
+        }
+        lo
     }
 
     // A complete array has a unique border if no positive integer can

@@ -1003,7 +1003,8 @@ count. Each successful downward probe preserves a strict deficit of
 occupied keys, so the search stops above zero. The second loop narrows
 a present-or-zero lower bound and a missing upper bound until adjacent.
 The body checker compares the signed search with the Rust helper and
-checks its call after the contiguous-array shortcut. It assumes faithful
+checks its fallback call after the contiguous-array shortcut and
+the guarded hint. It assumes faithful
 membership snapshots, a correct live count and room for the upper bound
 in an i64. The shortcut and concrete hash storage are separate obligations.
 
@@ -2463,7 +2464,14 @@ operations. They do not prove allocator internals or callback reentry.
 Tests cover growth and shrinkage.
 
 For a trace whose final live count fits below `i64::MAX`, `trace_border`
-proves a Lua border for raw table length. Removing the end of a populated
+proves a Lua border for the sparse fallback. `trace_hinted_border`
+extends this to an arbitrary candidate from the array search. The
+guard checks both adjacent keys before trusting a candidate. A valid
+border can exceed the live count, so only the fallback has the tighter
+bound. This proves border validity independently of the hint, leaving
+the choice among valid borders to differential tests.
+
+Removing the end of a populated
 prefix inductively bounds its length by the live count. This guarantees
 a positive hole at or below the initial probe. Binary search maintains
 a populated lower bound (or zero) and a missing upper bound without
@@ -2824,6 +2832,16 @@ left operands of a concatenation. The second suffix starts immediately
 after the first and pops independently. The concat-run fixture checks
 that nested writes change both a literal left operand and a run of
 earlier operands inside a call.
+`indexed_call_order` adds the temporary table used by a computed
+index after a constructor's pending fields and the enclosing call's
+prefix. Only copied operands require this extra slot. Direct local
+tables remain live in their own bindings. The source evaluator scans
+up to four levels for explicit calls before conservatively retaining
+the prefix. `explicit_call_visible` proves that a path to an explicit
+call in the projected expression graph cannot be missed, including paths
+longer than the lookahead. Parentheses and unary wrappers are collapsed.
+This assumes the supplied child edges and prefix selection. It does not
+model implicit metamethod calls.
 `argument_position` filters these slots by frame depth in order.
 `preserve_operands` appends the current depth's operands to the
 binding row at the first failed protected transfer. `nested_failure`

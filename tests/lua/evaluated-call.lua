@@ -204,3 +204,26 @@ do
     run(binary)
 end
 ]=], "=initializer-edits"))()
+
+-- Nested constructors share the caller's register order. A temporary
+-- indexed table stays live while its computed key runs.
+do
+    local function outer(a,b) return a,b end
+    local function items() return {1,2} end
+    local function leaf()
+        local function read(i) return select(2, debug.getlocal(3,i)) end
+        assert(read(1)==outer and read(2)==30)
+        assert(type(read(3))=="table" and read(4)==11)
+        assert(type(read(5))=="table" and read(6)==22)
+        assert(read(7)[2]==2)
+        assert(debug.setlocal(2,2,40))
+        assert(debug.setlocal(2,4,12))
+        assert(debug.setlocal(2,6,23))
+        assert(debug.setlocal(2,7,{1,42}))
+        collectgarbage()
+        return 2
+    end
+    local function run() return outer(30,{11,{22,items()[leaf()]}}) end
+    local a,t=run()
+    assert(a==40 and t[1]==12 and t[2][1]==23 and t[2][2]==42)
+end
