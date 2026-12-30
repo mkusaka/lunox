@@ -380,12 +380,39 @@ pub(super) struct Collector {
     minors: usize,
     work: Vec<Object>,
     debt: usize,
+    // An explicit incremental step stops after the atomic phase, even
+    // if no object needs sweeping. Some(0) means immediately due.
+    #[cfg(feature = "c-host")]
+    after_atomic: Option<u64>,
     pause: usize,
     stepmul: usize,
     stepsize: usize,
     minormul: usize,
     majorminor: usize,
     minormajor: usize,
+}
+
+#[cfg(any(feature = "c-host", kani))]
+fn step_credit(remaining: u64, charged: u64, size: i64) -> u64 {
+    if size <= 0 {
+        return 0;
+    }
+    let credit = remaining.saturating_sub(charged);
+    credit.saturating_sub(size as u64)
+}
+
+#[cfg(kani)]
+#[kani::proof]
+fn signed_step_request() {
+    let remaining = kani::any::<u64>();
+    let charged = kani::any::<u64>();
+    let request = kani::any::<i64>();
+    let left = step_credit(remaining, charged, request);
+    let total = charged as u128 + request.unsigned_abs() as u128;
+    assert_eq!(left == 0, request <= 0 || total >= remaining as u128);
+    if left != 0 {
+        assert_eq!(left as u128 + total, remaining as u128);
+    }
 }
 
 impl Default for Collector {
@@ -399,6 +426,8 @@ impl Default for Collector {
             minors: 0,
             work: Vec::new(),
             debt: 0,
+            #[cfg(feature = "c-host")]
+            after_atomic: None,
             pause: 250,
             stepmul: 200,
             stepsize: 9600,
@@ -697,13 +726,23 @@ impl Lua {
                 return Ok(Value::Float(bytes as f64 / 1024.0));
             }
             b"stop" => self.gc_paused = true,
-            b"restart" => self.gc_paused = false,
+            b"restart" => {
+                self.gc_paused = false;
+                #[cfg(feature = "c-host")]
+                if let Some(credit) = &mut self.collector.after_atomic {
+                    *credit = 0;
+                }
+            }
             b"collect" => self.collect_live(),
             b"step" => {
                 let size = match args.get(1) {
                     None | Some(Value::Nil) => 0,
                     Some(n) => crate::stdlib::integer(n)?,
                 };
+                #[cfg(feature = "c-host")]
+                if self.peer.is_some() {
+                    return Ok(Value::Bool(self.host_gc_step(size)));
+                }
                 return Ok(Value::Bool(self.gc_step(size)));
             }
             b"param" => return self.collector.param(args),
@@ -719,6 +758,10 @@ impl Lua {
                     self.collector.old.clear();
                     self.collector.major = true;
                     self.collector.mode = mode;
+                    #[cfg(feature = "c-host")]
+                    {
+                        self.collector.after_atomic = None;
+                    }
                 }
                 return Ok(super::bytes(match previous {
                     Mode::Generational => "generational",
@@ -820,6 +863,10 @@ impl Lua {
     }
 
     fn collect_live(&mut self) {
+        #[cfg(feature = "c-host")]
+        {
+            self.collector.after_atomic = None;
+        }
         if let Some(obs) = &mut self.collector.observations {
             obs.reset()
         }
@@ -829,7 +876,45 @@ impl Lua {
         self.sweep(usize::MAX);
     }
 
+    // A host charge advances the next checkpoint, not the work quota.
+    // Lua signals a pause only after the sweep, never at a minor step.
+    #[cfg(feature = "c-host")]
+    fn host_gc_step(&mut self, size: i64) -> bool {
+        if self.collector.mode == Mode::Generational {
+            self.gc_step(0);
+            return false;
+        }
+        let c = &mut self.collector;
+        if let Some(credit) = c.after_atomic {
+            let left = step_credit(credit, c.debt as u64, size);
+            c.debt = 0;
+            if left > 0 {
+                c.after_atomic = Some(left);
+                return false;
+            }
+        }
+        let work = (c.stepsize / 8).saturating_mul(c.stepmul) / 100;
+        if work == 0 {
+            self.collect_live();
+            return true;
+        }
+        c.debt = 0;
+        if c.after_atomic.is_none() && c.work.is_empty() {
+            c.after_atomic = Some(c.stepsize as u64);
+            self.mark_live(false);
+            return false;
+        }
+        self.sweep(work);
+        let done = self.collector.work.is_empty();
+        self.collector.after_atomic = (!done).then_some(self.collector.stepsize as u64);
+        done
+    }
+
     fn gc_step(&mut self, size: i64) -> bool {
+        #[cfg(feature = "c-host")]
+        {
+            self.collector.after_atomic = None;
+        }
         if self.collector.mode == Mode::Incremental
             && (self.collector.stepsize == 0 || self.collector.stepmul == 0)
         {

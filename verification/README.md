@@ -748,9 +748,13 @@ registration order, including duplicates, given the shared partition and
 correct liveness flags. Clearing weak values can also drop a strong key
 from an already visited table. `after_clearing` proves that changes to
 visited rows are immaterial because duplicate pops do not scan them.
+`atomic_pass` combines those results. It consumes the scheduler's shared
+partition and the `finalizer_stack` projection, then uses the actual
+post-clearing scan trace. Both traversals supply `marked_exact`, and
+the second preserves the pending index and every prior mark. The source
+checker pins selection, early exit, clearing and requeue order.
 This assumes that clearing weak values preserves the graph of
-strong and ephemeron edges on unvisited rows, the second stack encodes exactly
-the unmarked registered objects, the initial stack
+strong and ephemeron edges on unvisited rows, the initial stack
 encodes the roots and each first visit enumerates the graph's outgoing
 and deferred edges. It does not establish those hypotheses for the full
 VM or cover iterator internals,
@@ -765,7 +769,7 @@ or function outside the exclusions. Threads have no slot. The proof
 uses the supplied exclusions. `sweep_from_mark` constructs them from
 separate table and function free lists and a marked-set snapshot. It
 selects the dense path for more than 512 free slots. Given the
-`gc_graph::marked_exact` postcondition of `drained_pass`, its candidates
+`gc_graph::marked_exact` from either pass, its candidates
 are precisely the non-free table and function IDs outside the live set.
 The checker pins both production branches. This assumes in-range
 snapshots and accurate membership of the marked iterator. It does not

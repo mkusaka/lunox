@@ -55,6 +55,20 @@ void run_vm(void (*ready)(uintptr_t,int), uintptr_t token,
             assert(!words[0] && words[1]==1 && !words[2]);
             continue;
         }
+        if (!strcmp(op,"display")) {
+            int64_t id=words[0];
+            unsigned char tag=LUA_TTABLE;
+            int64_t plan[]={129,id,1};
+            assert(transfer(fd,plan,sizeof(plan),1) && transfer(fd,&tag,1,1));
+            assert(transfer(fd,op,sizeof(op),0) && transfer(fd,words,sizeof(words),0));
+            assert(!strcmp(op,"pointertext") && words[0]==id && !words[1]);
+            assert(words[2]>=0 && words[2]<64);
+            int64_t done[]={0,0,words[2]};
+            char text[64];
+            assert(transfer(fd,text,(size_t)words[2],0));
+            assert(transfer(fd,done,sizeof(done),1) && transfer(fd,text,(size_t)words[2],1));
+            continue;
+        }
         if (!strcmp(op,"cursor")) {
             int64_t plan[]={125,576,0};
             assert(transfer(fd,plan,sizeof(plan),1));
@@ -165,6 +179,16 @@ int main(void) {
     memcpy(roots,L->identities,sizeof(roots));
     rehash(L);
     size_t before=live;
+    deny=sizeof(ObjectAddress);
+    request(L,"display",17,0,NULL,0);
+    assert(!L->length && live==before && !*identity_slot(L,17));
+    deny=0;
+    request(L,"display",17,0,NULL,0);
+    char text[64];
+    snprintf(text,sizeof(text),"%p",(void *)identity(L,17,LUA_TTABLE));
+    assert(L->length && !strcmp(text,L->data));
+    release_identity(L,identity_slot(L,17));
+    before=live;
     deny=userdata_bytes(0,_Alignof(HostAlign),576);
     assert(!request(L,"cursor",0,0,NULL,0) && live==before);
     deny=0;

@@ -118,6 +118,7 @@ KERNELS = [
     ("validate", "frame", "register_span"),
     ("gc", "frame", "slot_prefix"),
     ("gc", "frame", "root_slots"),
+    ("gc", "string_batch", "step_credit"),
     ("gc", "string_batch", "charge_count"),
     ("gc", "frame", "mark"),
     ("gc", "frame", "frame"),
@@ -250,6 +251,22 @@ def check(module, model, name):
         code = re.sub(r"(?m)^ *//[^\n]*\n", "", rust)
         if code.count(wiring) != 1:
             raise ValueError("collector root, pop or object edge dispatch changed")
+        atomic = """            self.finalizers.order.retain(|&id| {
+                pend_finalizer(id, marked.contains(&Object::Table(id)), &mut finalizing)
+            });
+            if finalizing.is_empty() {
+                break;
+            }
+            for &(id, weak_values) in &weak_tables {
+                if weak_values {
+                    self.tables[id].retain(|_, v| {
+                        edges::endpoint_live(Object::from_value(v), |o| marked.contains(&o))
+                    });
+                }
+            }
+            queue.extend(finalizing.iter().copied().map(Object::Table));"""
+        if code.count(atomic) != 1:
+            raise ValueError("finalizer batch, weak clearing or mark restart changed")
         complement = """        let tables = self.tables.len();
         let functions = self.functions.len();
         if self.free_tables.len() + self.free_functions.len() > 512 {

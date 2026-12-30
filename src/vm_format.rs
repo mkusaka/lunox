@@ -12,8 +12,18 @@ impl Lua {
             }
             _ => return Err("string expected".into()),
         };
-        let output =
-            crate::stdlib::format::apply_with(template, &args[1..], |v| self.stringify(v))?;
+        let output = crate::stdlib::format::apply_converting(template, &args[1..], |kind, v| {
+            if kind != b'p' {
+                return self.stringify(v);
+            }
+            #[cfg(all(feature = "c-host", target_os = "linux"))]
+            if self.peer.is_some()
+                && let Some(text) = self.host_pointer(v)?
+            {
+                return Ok(text);
+            }
+            Ok(crate::stdlib::format::opaque_pointer(v))
+        })?;
         Ok(vec![Value::bytes(output)])
     }
 }

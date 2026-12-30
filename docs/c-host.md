@@ -173,7 +173,13 @@ and control flow through callbacks.
   Substitutions charge for captures passed to a function or used as a
   table key and for a new result. An unchanged `string.gsub` result keeps
   its original string. `tostring` also preserves a string supplied by its
-  caller or a metamethod and charges for newly rendered values.
+  caller or a metamethod and charges for newly rendered values. For
+  object labels the client formats the same address as `luaL_tolstring`.
+  The `%p` conversion in `string.format` uses the same object address as
+  `lua_topointer`, including ordinary and external strings. Lua formats
+  null pointers as `(null)` for this conversion. The standalone VM keeps
+  opaque IDs. Only printable text returns to the worker. Avoid showing
+  those diagnostic strings to untrusted audiences.
   A `string.gmatch` iterator exposes its source, pattern and 576-byte
   state as three upvalues on 64-bit Linux. A C closure made from that
   function and those upvalues shares the cursor. Captures are charged
@@ -238,6 +244,11 @@ and control flow through callbacks.
   A raw C pointer is not a GC root. Unreachable coroutines release their
   C handles and suspended continuations on sweep. Debug metadata may
   remain until close. The C allocator does not bound total process memory.
+* A new C state starts in incremental mode. Explicit incremental steps
+  account for byte requests between atomic marking and sweep. A zero or
+  negative signed request forces work. The user stop flag survives a step.
+  Marking still visits a whole graph at once. Allocation charges, pause
+  lengths and large-graph sweep work can differ from the reference.
 * Respect stack preconditions and the one-million-slot ceiling.
   `lua_checkstack` reserves Rust slots and counts the private function
   position. On LP64 the guest count includes 216 bytes per child state

@@ -169,15 +169,21 @@ impl Lua {
         }
     }
 
-    fn default_text(&self, v: &Value) -> Vec<u8> {
+    fn default_text(&mut self, v: &Value) -> Result<Vec<u8>> {
+        #[cfg(all(feature = "c-host", target_os = "linux"))]
+        if self.peer.is_some()
+            && let Some(text) = self.host_display(v)?
+        {
+            return Ok(text);
+        }
         if let (Value::Table(id) | Value::Userdata(id), Some(Value::Bytes(name))) =
             (v, self.metamethod(v, "__name"))
         {
             let mut name = std::rc::Rc::unwrap_or_clone(name);
             name.extend_from_slice(format!(": {id:#x}").as_bytes());
-            name
+            Ok(name)
         } else {
-            render(v)
+            Ok(render(v))
         }
     }
 
@@ -187,13 +193,13 @@ impl Lua {
         let bytes = if let Some(method) = self.metamethod(&v, "__tostring") {
             match self.call(method, vec![v])?.into_iter().next() {
                 Some(text @ Value::Bytes(_)) => return Ok(text),
-                Some(n @ (Value::Int(_) | Value::Float(_))) => render(&n),
+                Some(n @ (Value::Int(_) | Value::Float(_))) => self.default_text(&n)?,
                 _ => return Err("'__tostring' must return a string".into()),
             }
         } else if matches!(v, Value::Bytes(_)) {
             return Ok(v);
         } else {
-            self.default_text(&v)
+            self.default_text(&v)?
         };
         let result = Value::bytes(bytes);
         #[cfg(all(feature = "c-host", target_os = "linux"))]

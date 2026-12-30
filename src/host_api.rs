@@ -110,6 +110,8 @@ mod host_control;
 mod host_copies;
 #[path = "host_debug.rs"]
 mod host_debug;
+#[path = "host_display.rs"]
+mod host_display;
 #[path = "host_gmatch.rs"]
 mod host_gmatch;
 #[path = "host_libraries.rs"]
@@ -302,6 +304,8 @@ impl Lua {
     /// Do not multiplex other input or output on these streams.
     pub fn serve_c_host() -> Result<()> {
         let mut vm = Self::new();
+        // Only the standalone CLI explicitly selects generational GC.
+        vm.control_gc(&[bytes("incremental")])?;
         let mut s = ApiStack::new(&[], vec![])?;
         s.registry = Table(vm.registry);
         // luaL_newstate starts with empty globals. Keep library objects rooted
@@ -713,18 +717,30 @@ impl Lua {
 
     #[cfg(target_os = "linux")]
     pub(super) fn host_string_result(&mut self, value: &Value) -> Result<()> {
-        let (Some(peer), Bytes(text)) = (&mut self.peer, value) else {
-            return Ok(());
-        };
-        if !peer.custom_allocator || peer.is_external(text) {
-            return Ok(());
+        if let (Some(peer), Bytes(text)) = (&self.peer, value)
+            && peer.custom_allocator
+        {
+            self.host_string_handle(text)?;
+        }
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    fn host_string_handle(&mut self, text: &Rc<Vec<u8>>) -> Result<i64> {
+        let peer = self.peer.as_mut().ok_or("no host")?;
+        if let Some((handle, _, _)) = peer
+            .external
+            .iter()
+            .find(|(_, weak, _)| weak.as_ptr() == Rc::as_ptr(text))
+        {
+            return Ok(handle.wire(Kind::External));
         }
         let (wire, payload) = peer.copies.expose(text)?;
         if !payload.is_empty() && !Self::host_reserve(124, wire, &payload)? {
             peer.copies.forget(wire);
-            return self.host_quota_error();
+            self.host_quota_error()?;
         }
-        Ok(())
+        Ok(wire)
     }
 
     #[cfg(target_os = "linux")]
@@ -1373,24 +1389,7 @@ impl Lua {
                         || matches!(x,Function(id) if self.callbacks.contains_key(&id)),
                 )
             }
-            "cfunc" => {
-                // Positive handles are client callbacks. Negative handles
-                // identify VM builtins by name even if a global is replaced.
-                if let Native(name) = x {
-                    let index = self
-                        .peer
-                        .as_ref()
-                        .ok_or("no host")?
-                        .natives
-                        .binary_search(&name)
-                        .map_err(|_| "unknown builtin")?;
-                    n = -(index as i64 + 1);
-                } else if let Function(id) = x
-                    && let Some(Callback::Peer(h)) = self.callbacks.get(&id)
-                {
-                    n = *h
-                }
-            }
+            "cfunc" => n = self.host_cfunction(&x)?,
             "native" => {
                 let name = self
                     .peer

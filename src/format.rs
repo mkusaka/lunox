@@ -156,36 +156,13 @@ impl<'a> Spec<'a> {
     fn value(
         &self,
         value: &Value,
-        stringify: &mut impl FnMut(&Value) -> Result<Vec<u8>, String>,
+        convert: &mut impl FnMut(u8, &Value) -> Result<Vec<u8>, String>,
     ) -> Result<Vec<u8>, String> {
         Ok(match self.kind {
             b'q' => return quoted(value),
-            b'p' => {
-                // Hash opaque identities with a per-process random key. No host
-                // address is exposed. Lua interns strings of at most 40 bytes.
-                use std::hash::{BuildHasher, RandomState};
-                use std::sync::LazyLock;
-                static HASHER: LazyLock<RandomState> = LazyLock::new(RandomState::new);
-                let tag = std::mem::discriminant(value);
-                let id = match value {
-                    Value::Nil | Value::Bool(_) | Value::Int(_) | Value::Float(_) => {
-                        return Ok(self.padded("", b"(null)", false));
-                    }
-                    Value::Bytes(data) if data.len() > 40 => {
-                        HASHER.hash_one((tag, std::rc::Rc::as_ptr(data)))
-                    }
-                    Value::Bytes(data) => HASHER.hash_one((tag, data)),
-                    Value::Userdata(i)
-                    | Value::Table(i)
-                    | Value::Thread(i)
-                    | Value::Function(i) => HASHER.hash_one((tag, i)),
-                    Value::Native(name) => HASHER.hash_one((tag, name)),
-                    Value::UpvalueId(id) => HASHER.hash_one((tag, id)),
-                };
-                self.padded("", format!("{id:#x}").as_bytes(), false)
-            }
+            b'p' => self.padded("", &convert(self.kind, value)?, false),
             b's' => {
-                let mut s = stringify(value)?;
+                let mut s = convert(self.kind, value)?;
                 if (self.width != 0 || self.precision.is_some() || !self.flags.is_empty())
                     && s.contains(&0)
                 {
@@ -312,14 +289,50 @@ fn quoted(value: &Value) -> Result<Vec<u8>, String> {
     }
 }
 
+pub(crate) fn opaque_pointer(value: &Value) -> Vec<u8> {
+    // Hash opaque identities with a per-process random key. No host
+    // address is exposed. Lua interns strings of at most 40 bytes.
+    use std::hash::{BuildHasher, RandomState};
+    use std::sync::LazyLock;
+    static HASHER: LazyLock<RandomState> = LazyLock::new(RandomState::new);
+    let tag = std::mem::discriminant(value);
+    let id = match value {
+        Value::Nil | Value::Bool(_) | Value::Int(_) | Value::Float(_) => {
+            return b"(null)".to_vec();
+        }
+        Value::Bytes(data) if data.len() > 40 => {
+            let address = std::rc::Rc::as_ptr(data);
+            HASHER.hash_one((tag, address))
+        }
+        Value::Bytes(data) => HASHER.hash_one((tag, data)),
+        Value::Userdata(i) | Value::Table(i) | Value::Thread(i) | Value::Function(i) => {
+            HASHER.hash_one((tag, i))
+        }
+        Value::Native(name) => HASHER.hash_one((tag, name)),
+        Value::UpvalueId(id) => HASHER.hash_one((tag, id)),
+    };
+    format!("{id:#x}").into_bytes()
+}
+
 pub(super) fn apply(template: &[u8], args: &[Value]) -> Result<Vec<u8>, String> {
     apply_with(template, args, |value| Ok(render(value)))
 }
 
 pub(crate) fn apply_with(
-    mut template: &[u8],
+    template: &[u8],
     args: &[Value],
     mut stringify: impl FnMut(&Value) -> Result<Vec<u8>, String>,
+) -> Result<Vec<u8>, String> {
+    apply_converting(template, args, |kind, value| match kind {
+        b'p' => Ok(opaque_pointer(value)),
+        _ => stringify(value),
+    })
+}
+
+pub(crate) fn apply_converting(
+    mut template: &[u8],
+    args: &[Value],
+    mut convert: impl FnMut(u8, &Value) -> Result<Vec<u8>, String>,
 ) -> Result<Vec<u8>, String> {
     let mut out = Vec::new();
     let mut values = args.iter();
@@ -333,7 +346,7 @@ pub(crate) fn apply_with(
         } else {
             let spec = Spec::parse(&mut template)?;
             let arg = values.next().ok_or("no value for format argument")?;
-            let value = spec.value(arg, &mut stringify)?;
+            let value = spec.value(arg, &mut convert)?;
             if value.len() > OUTPUT_LIMIT - out.len() {
                 return Err("formatted string too large".into());
             }

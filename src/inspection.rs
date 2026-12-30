@@ -1,9 +1,14 @@
 //! Opt-in prototype inspection following the table layouts in Lua 5.5 ltests.c.
 //! This is intentionally a subset of the test library, not a C API emulator.
-use super::{Key, Lua, Result, Value};
+use super::{Key, Lua, Result, Value, Values, at, test_api::Dispatch};
 use crate::chunk::{Constant, Proto};
 use crate::opcode::{Instruction, NAMES};
 use std::rc::Rc;
+
+static INSPECTION: Dispatch = Dispatch {
+    native: Lua::inspection_api,
+    closure: None,
+};
 
 impl Lua {
     /// Install a test-only global `T` with `listcode`, `listk`, and `limits`.
@@ -23,7 +28,18 @@ impl Lua {
             );
         }
         self.set(0, Key::bytes(b"T".to_vec()), Value::Table(table));
+        // Saved test functions and closures remain callable after replacing T.
+        self.test_dispatch.get_or_insert(&INSPECTION);
         Ok(())
+    }
+
+    fn inspection_api(&mut self, name: &str, args: Values) -> Result<Values> {
+        match name {
+            "T.listcode" | "T.listk" | "T.limits" => {
+                Ok(vec![self.inspect_prototype(name, at(&args, 0))?])
+            }
+            _ => Err("test API disabled".into()),
+        }
     }
 
     pub(super) fn inspect_prototype(&mut self, name: &str, arg: Value) -> Result<Value> {

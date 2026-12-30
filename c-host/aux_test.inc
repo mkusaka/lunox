@@ -60,7 +60,32 @@ static void nested_warning(void *ud, const char *msg, int more) {
     }
 }
 
+static void collector_steps(void) {
+    lua_State *L=luaL_newstate();
+    assert(L);
+    assert(lua_gc(L,LUA_GCINC)==LUA_GCINC);
+    for (int stopped=0;stopped<=1;stopped++) {
+        if (stopped) lua_gc(L,LUA_GCSTOP);
+        lua_gc(L,LUA_GCCOLLECT);
+        assert(!lua_gc(L,LUA_GCSTEP,(size_t)1));
+        int size=lua_gc(L,LUA_GCPARAM,LUA_GCPSTEPSIZE,-1);
+        assert(size==9600);
+        assert(!lua_gc(L,LUA_GCSTEP,(size_t)size-1));
+        assert(lua_gc(L,LUA_GCSTEP,(size_t)1));
+        assert(!lua_gc(L,LUA_GCSTEP,(size_t)-1));
+        assert(lua_gc(L,LUA_GCSTEP,(size_t)0));
+        assert(lua_gc(L,LUA_GCISRUNNING)==!stopped);
+    }
+    assert(lua_gc(L,LUA_GCGEN)==LUA_GCINC);
+    assert(!lua_gc(L,LUA_GCSTEP,(size_t)0));
+    assert(lua_gc(L,LUA_GCINC)==LUA_GCGEN);
+    lua_gc(L,LUA_GCPARAM,LUA_GCPSTEPMUL,0);
+    assert(lua_gc(L,LUA_GCSTEP,(size_t)0));
+    lua_close(L);
+}
+
 static void aux_controls(lua_State *L) {
+    collector_steps();
     lua_setwarnf(L, nested_warning, L);
     assert(!luaL_dostring(L, "warn('outer', 17); assert(warning_result == 42); "
         "warning_result=nil; local ok,err=pcall(warn,'raise'); "

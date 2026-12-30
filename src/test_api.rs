@@ -111,14 +111,16 @@ fn continuation_priorities_and_stack_boundaries() {
 // Register the diagnostic interpreter at its opt-in entry points. A
 // standalone interpreter should not need its instruction loop, fault
 // injection commands or test-state operations in the linked executable.
+type ClosureHandler = fn(&mut Lua, usize, bool, Values) -> Result<Values>;
+
 pub(super) struct Dispatch {
     pub(super) native: fn(&mut Lua, &str, Values) -> Result<Values>,
-    pub(super) closure: fn(&mut Lua, usize, bool, Values) -> Result<Values>,
+    pub(super) closure: Option<ClosureHandler>,
 }
 
 static DISPATCH: Dispatch = Dispatch {
     native: Lua::test_api,
-    closure: Lua::invoke_api,
+    closure: Some(Lua::invoke_api),
 };
 
 pub(super) struct ApiContinuation {
@@ -386,6 +388,7 @@ impl Lua {
     pub(super) fn test_api(&mut self, name: &str, args: Values) -> Result<Values> {
         let first = at(&args, 0);
         Ok(vec![match name {
+            "T.listcode" | "T.listk" | "T.limits" => self.inspect_prototype(name, first)?,
             "T.d2s" => Value::bytes(as_float(&first)?.to_ne_bytes().to_vec()),
             "T.s2d" => {
                 let Bytes(b) = first else {
@@ -981,8 +984,11 @@ mod tests {
     #[test]
     fn test_dispatch_is_local_and_survives_replacing_the_visible_table() -> Result<()> {
         let mut vm = Lua::new();
-        vm.enable_test_inspection()?;
         assert!(vm.test_dispatch.is_none());
+        vm.enable_test_inspection()?;
+        assert!(vm.test_dispatch.is_some_and(|d| d.closure.is_none()));
+        let program = Value::bytes(b"return 0".to_vec());
+        assert!(vm.native("T.testC", vec![program]).is_err());
         vm.run(b"assert(T.testC == nil and type(T.limits()) == 'table')")?;
         vm.enable_test_api()?;
         vm.run(b"saved = T; f = T.makeCfunc('pushint 7; return 1')")?;
@@ -991,7 +997,7 @@ mod tests {
             br#"
             collectgarbage()
             assert(T.testC == nil and saved.testC("pushint 9; return 1") == 9)
-            assert(f() == 7)
+            assert(f() == 7 and T.limits().NUM_OPCODES == saved.limits().NUM_OPCODES)
             "#,
         )?;
         assert!(Lua::new().test_dispatch.is_none());

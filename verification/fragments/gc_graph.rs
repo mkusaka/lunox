@@ -35,6 +35,10 @@ verus! {
         forall |k:K| #[trigger] seen.contains(k)==live.contains(code(k))
     }
 
+    pub open spec fn tables<K>(table:spec_fn(usize)->K,indices:Seq<usize>) -> Seq<K> {
+        Seq::new(indices.len(),|i:int| table(indices[i]))
+    }
+
     pub open spec fn pair_ids<K>(code:spec_fn(K)->int,pairs:Seq<(K,K)>) -> Seq<(int,int)>
         decreases pairs.len(),
     {

@@ -1860,6 +1860,68 @@ static void pattern_quota(lua_State *L,Ledger *state) {
     assert(state->userdata==baseline);
 }
 
+static void check_pointer_format(lua_State *L,int index) {
+    const void *address=lua_topointer(L,index);
+    char raw[64],expected[160];
+    if (address) snprintf(raw,sizeof(raw),"%p",address);
+    else strcpy(raw,"(null)");
+    snprintf(expected,sizeof(expected),"[%24s][%-24s]",raw,raw);
+    lua_getglobal(L,"string");
+    lua_getfield(L,-1,"format");
+    lua_pushliteral(L,"[%24p][%-24p]");
+    lua_pushvalue(L,index);
+    lua_pushvalue(L,index);
+    lua_call(L,3,1);
+    assert(!strcmp(lua_tostring(L,-1),expected));
+    lua_pop(L,2);
+}
+
+static void display_identity(lua_State *L) {
+    static int key;
+    assert(!lua_gettop(L) && lua_checkstack(L,40));
+    lua_newtable(L);
+    lua_newtable(L);
+    lua_pushliteral(L,"Record");
+    lua_setfield(L,-2,"__name");
+    lua_setmetatable(L,1);
+    lua_newuserdatauv(L,3,0);
+    lua_pushlightuserdata(L,&key);
+    lua_pushlightuserdata(L,NULL);
+    lua_pushthread(L);
+    lua_newthread(L);
+    lua_pushcfunction(L,alloc_callback);
+    lua_pushinteger(L,7);
+    lua_pushcclosure(L,alloc_callback,1);
+    lua_pushlightuserdata(L,lua_upvalueid(L,-1,1));
+    lua_getglobal(L,"type");
+    assert(!luaL_loadstring(L,"return 42"));
+    int top=lua_gettop(L);
+    for (int i=1;i<=top;i++) {
+        lua_getglobal(L,"tostring");
+        lua_pushvalue(L,i);
+        lua_call(L,1,1);
+        const char *guest=lua_tostring(L,-1);
+        const char *client=luaL_tolstring(L,i,NULL);
+        assert(guest && client && !strcmp(guest,client));
+        if (i==1) assert(!strncmp(guest,"Record: ",8));
+        lua_pop(L,2);
+        check_pointer_format(L,i);
+    }
+    lua_settop(L,0);
+    static const char bytes[]="abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ";
+    lua_pushliteral(L,"");
+    lua_pushliteral(L,"not enough memory");
+    lua_pushliteral(L,"short");
+    lua_pushlstring(L,bytes,sizeof(bytes)-1);
+    lua_pushexternalstring(L,bytes,sizeof(bytes)-1,NULL,NULL);
+    lua_pushexternalstring(L,bytes,sizeof(bytes)-1,NULL,NULL);
+    lua_pushboolean(L,1);
+    lua_pushnil(L);
+    lua_pushinteger(L,37);
+    for (int i=1;i<=lua_gettop(L);i++) check_pointer_format(L,i);
+    lua_settop(L,0);
+}
+
 static void borrowed_text(lua_State *L,Ledger *state) {
     static const char bytes[]="preserve a borrowed external string through conversion";
     const char *original=lua_pushexternalstring(L,bytes,sizeof(bytes)-1,NULL,NULL);
@@ -1891,6 +1953,7 @@ static void native_string_quota(void) {
     lua_State *L=lua_newstate(tracked_alloc,&state,1);
     assert(L);
     luaL_openselectedlibs(L,LUA_GLIBK|LUA_STRLIBK|LUA_TABLIBK,0);
+    display_identity(L);
     pattern_quota(L,&state);
     borrowed_text(L,&state);
     static const struct { int result; size_t len; const char *source; } scripts[]={

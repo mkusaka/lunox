@@ -1274,6 +1274,7 @@ verus! {
             let h2=augmented(h,batch(registered,reach(h,n)));
             &&& a.marked==reach(h,n)
             &&& b.marked==reach(h2,k)
+            &&& indexed(h2,b.marked,b.pending)
             &&& registered.subset_of(b.marked)
             &&& a.marked.subset_of(b.marked)
             &&& forall |i:K| #[trigger] b.seen.contains(i)==reach(h2,k).contains(code(i))
@@ -1310,14 +1311,11 @@ verus! {
 #[path = "fragments/finalizer_batch.rs"]
 mod finalizer_batch;
 use finalizer_batch::partition;
+use gc_graph::tables;
 
 verus! {
     // Map the scheduler's usize table indices into the same identity
     // namespace as the stack. No assumption that registrations are unique.
-    spec fn tables<K>(table:spec_fn(usize)->K,indices:Seq<usize>) -> Seq<K> {
-        Seq::new(indices.len(),|i:int| table(indices[i]))
-    }
-
     proof fn scheduled_batch<K>(code:spec_fn(K)->int,table:spec_fn(usize)->K,
         indices:Seq<usize>,live:Seq<bool>,m:ISet<int>,n:nat,x:int)
         requires
@@ -1410,5 +1408,57 @@ verus! {
             }
             assert(pop_scan(h,code,v,end));
         }
+    }
+}
+
+// Consume the scheduler's actual partition postcondition and the trace
+// of scans on the heap after weak-value clearing. Neither exact membership
+// of the second stack nor preservation of every visited row is assumed.
+verus! {
+    proof fn atomic_pass<K>(
+        h:Heap,post:Heap,code:spec_fn(K)->int,table:spec_fn(usize)->K,
+        roots:Seq<K>,first:Seq<Visit<K>>,a:Snapshot<K>,registered:ISet<int>,
+        indices:Seq<usize>,live:Seq<bool>,selected:Seq<usize>,start:Snapshot<K>,
+        second:Seq<Visit<K>>,b:Snapshot<K>,n:nat,j:nat,
+    )
+        requires
+            forall |k:K,r:K| #![trigger code(k),code(r)] code(k)==code(r) ==> k==r,
+            gc_graph::seeded(h,code,roots),
+            pass_trace(h,code,roots,first,a), a.stack.len()==0,
+            reach(h,n+1)==reach(h,n),
+            indices.len()==live.len(),
+            forall |i:int| 0<=i<indices.len() ==> #[trigger] live[i]==
+                a.marked.contains(code(table(indices[i]))),
+            forall |x:int| #[trigger] registered.contains(x)==ids(code,tables(table,indices)).contains(x),
+            selected==partition(indices,live,indices.len(),false),
+            start.stack==tables(table,selected),
+            start.seen==a.seen, start.wait==a.wait,
+            start.marked==a.marked, start.pending==a.pending,
+            unvisited_rows(h,post,code,start.seen),
+            resumed_trace(post,code,start,second,b), b.stack.len()==0,
+            ({
+                let h2=augmented(h,batch(registered,a.marked));
+                reach(h2,j+1)==reach(h2,j)
+            }),
+        ensures ({
+            let h2=augmented(h,batch(registered,reach(h,n)));
+            &&& gc_graph::marked_exact(code,a.seen,reach(h,n))
+            &&& gc_graph::marked_exact(code,b.seen,reach(h2,j))
+            &&& a.seen.subset_of(b.seen)
+            &&& registered.subset_of(b.marked)
+            &&& indexed(h2,b.marked,b.pending)
+        }),
+    {
+        drained_pass(h,code,roots,first,a,n);
+        let extra=batch(registered,a.marked);
+        let h2=augmented(h,extra);
+        assert(indices.take(indices.len() as int) =~= indices);
+        assert forall |x:int| #[trigger] ids(code,start.stack).contains(x)==extra.contains(x) by {
+            scheduled_batch(code,table,indices,live,a.marked,indices.len(),x);
+            assert(registered.contains(x)==ids(code,tables(table,indices)).contains(x));
+        }
+        assert(unvisited_rows(h2,post,code,start.seen));
+        after_clearing(h2,post,code,start,second,b);
+        atomic_trace(h,code,roots,registered,first,a,start,second,b,n,j);
     }
 }

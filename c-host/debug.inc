@@ -95,15 +95,7 @@ const void *lua_topointer(lua_State *L, int i) {
     switch (tag) {
         case LUA_TLIGHTUSERDATA: case LUA_TUSERDATA: return lua_touserdata(L,i);
         case LUA_TTHREAD: return lua_tothread(L,i);
-        case LUA_TSTRING: {
-            /* lua_topointer identifies the object, not its byte storage.
-             * Distinct external strings can borrow the same byte array. */
-            int64_t id=R("tostring",i,0);
-            if (id==INT64_MIN) return owner(L)->memory_error;
-            if (id<0) return *external_slot(L,-id);
-            if (id==1) return owner(L)->copies;
-            return *copy_slot(L,id);
-        }
+        case LUA_TSTRING: return string_identity(L,R("tostring",i,0));
         case LUA_TTABLE: case LUA_TFUNCTION: {
             int64_t id=R("dbptr",i,0);
             if (id==2) return (const void *)(uintptr_t)lua_tocfunction(L,i);

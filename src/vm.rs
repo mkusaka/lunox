@@ -1520,10 +1520,10 @@ impl Lua {
                     }
                 }
             }
-            if let Some(dispatch) = self.test_dispatch
+            if let Some(invoke) = self.test_dispatch.and_then(|dispatch| dispatch.closure)
                 && let Some(&fixed) = self.api_closures.get(&id)
             {
-                return (dispatch.closure)(self, id, fixed, args);
+                return invoke(self, id, fixed, args);
             }
             if let Some(callback) = self.callbacks.get(&id) {
                 let values = match callback {
@@ -2330,7 +2330,6 @@ impl Lua {
     fn native_library(&mut self, name: &str, mut args: Values) -> Result<Values> {
         let first = at(&args, 0);
         let v = match name {
-            "T.listcode" | "T.listk" | "T.limits" => self.inspect_prototype(name, first)?,
             name if name.starts_with("T.") => {
                 let dispatch = self.test_dispatch.ok_or("test API disabled")?;
                 return (dispatch.native)(self, name, args);

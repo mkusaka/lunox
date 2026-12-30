@@ -568,6 +568,8 @@ static int64_t publish_userdata(lua_State *L,HostObject *obj,size_t bytes,size_t
 
 #include "virtual_file.inc"
 
+static void pointer_reply(lua_State *L,int64_t id,unsigned tag);
+
 static int64_t exchange(lua_State *L, const char *op, int64_t a, int64_t b,
                         const char *data, size_t len, const char *name, const char *mode) {
     PendingResize pending={0};
@@ -688,6 +690,12 @@ retry_request:
             memcpy(reply+16,&id,8);
             memcpy(reply+24,&size,8);
             if (!transfer(L->fd,reply,sizeof(reply),1)) abort();
+            continue;
+        }
+        if (status == 129) {
+            unsigned char tag;
+            if (n!=1 || !transfer(L->fd,&tag,1,0)) abort();
+            pointer_reply(L,value,tag);
             continue;
         }
         if (status == 125) {
@@ -1063,13 +1071,15 @@ void lua_pushcclosure(lua_State *L,lua_CFunction fn,int n) {
         publish_function(L,id,closure,bytes,fn);
     }
 }
-lua_CFunction lua_tocfunction(lua_State *L,int i) {
-    int64_t h=R("cfunc",i,0);
+static lua_CFunction callback_address(lua_State *L,int64_t h) {
     if (h<0) {
         uint64_t index=pointer_index(h);
         return index<sizeof(natives)/sizeof(*natives) ? natives[index] : NULL;
     }
     return h && (uint64_t)h<=owner(L)->count ? owner(L)->callbacks[h-1] : NULL;
+}
+lua_CFunction lua_tocfunction(lua_State *L,int i) {
+    return callback_address(L,R("cfunc",i,0));
 }
 int lua_iscfunction(lua_State *L,int i) { return R("isc",i,0); }
 int lua_getglobal(lua_State *L,const char *k) { push_field_key(L,k); return R("get",0,0); }
@@ -1272,7 +1282,7 @@ const char *luaL_checklstring(lua_State *L,int i,size_t *n) {
  * interfaces. Keep the address stable even after the closure is dropped,
  * as its light-userdata value can still be a table key. A negative stored
  * ID marks a separately allocated node. Wire IDs are always positive. */
-static void *upvalue_address(lua_State *L, int64_t id) {
+static void *try_upvalue_address(lua_State *L, int64_t id) {
     if (!id) return NULL;
     lua_State *main=owner(L);
     for (Identity *node=main->upvalues; node; node=node->next)
@@ -1282,12 +1292,80 @@ static void *upvalue_address(lua_State *L, int64_t id) {
         node=&main->spare_upvalues[--main->remaining_upvalues];
     } else {
         node=client_resize(L,NULL,0,sizeof(*node));
-        if (!node) client_oom(L);
+        if (!node) return NULL;
         id=-id;
     }
     *node=(Identity){main->upvalues,id};
     main->upvalues=node;
     return node;
+}
+
+static void *upvalue_address(lua_State *L,int64_t id) {
+    void *p=try_upvalue_address(L,id);
+    if (!p && id) client_oom(L);
+    return p;
+}
+
+/* An external string identifies its wrapper, even if a different
+ * wrapper borrows the exact same bytes. */
+static void *string_identity(lua_State *L,int64_t id) {
+    if (id==INT64_MIN) return owner(L)->memory_error;
+    if (id<0) return *external_slot(L,-id);
+    if (id==1) return owner(L)->copies;
+    return *copy_slot(L,id);
+}
+
+/* The guest is still formatting text. Resolve handles locally without
+ * entering a new request and return only the printable suffix. */
+static void pointer_reply(lua_State *L,int64_t id,unsigned tag) {
+    void *p=NULL;
+    int ok=1;
+    switch (tag) {
+    case LUA_TSTRING: p=string_identity(L,id);break;
+    case LUA_TLIGHTUSERDATA:
+        if (id<0) {
+            uint64_t i=pointer_index(id);
+            if (i>=owner(L)->npointers) abort();
+            p=(void *)owner(L)->pointers[i];
+        } else if (id) {
+            p=try_upvalue_address(L,id);
+            ok=p!=NULL;
+        }
+        break;
+    case LUA_TTABLE:
+    case LUA_TFUNCTION: {
+        Identity **slot=identity_slot(L,id);
+        if (!*slot) {
+            ObjectAddress *obj=constructor_alloc(L,(int)tag,sizeof(*obj));
+            if (!obj) { ok=0;break; }
+            *obj=(ObjectAddress){.identity={NULL,id}};
+            *slot=&obj->identity;
+        }
+        p=*slot;
+        break;
+    }
+    case LUA_TUSERDATA:
+        if (id) {
+            HostObject *obj=*object_slot(L,id);
+            p=(unsigned char *)obj+(obj->offset ? obj->offset : sizeof(*obj));
+        }
+        break;
+    case LUA_TTHREAD:
+        p=try_thread_state(L,id);
+        ok=p!=NULL;
+        break;
+    case 9: p=(void *)(uintptr_t)callback_address(L,id);break;
+    default: abort();
+    }
+    char text[64];
+    int n=ok ? snprintf(text,sizeof(text),"%p",p) : 0;
+    if (n<0 || (size_t)n>=sizeof(text)) abort();
+    unsigned char reply[40]="pointertext";
+    int64_t len=n, null_pointer=ok && p==NULL;
+    memcpy(reply+16,&id,8);
+    memcpy(reply+24,&null_pointer,8);
+    memcpy(reply+32,&len,8);
+    if (!transfer(L->fd,reply,sizeof(reply),1) || !transfer(L->fd,text,(size_t)n,1)) abort();
 }
 
 /* Pointer identity stays in this address space. */

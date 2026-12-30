@@ -1549,5 +1549,20 @@ fn sweep_from_mark(t:usize,f:usize,tables:&[usize],functions:&[usize],marks:&[Ob
     }
     out
 }
+
+// Project scheduler indices to the exact stack consumed by atomic_pass.
+spec fn table_constructor() -> spec_fn(usize)->Object {
+    |id:usize| Object::Table(id)
+}
+
+fn finalizer_stack(ids:&[usize]) -> (out:Vec<Object>)
+    ensures out@==gc_graph::tables(table_constructor(),ids@),
+{
+    let mut out=Vec::new();
+    put_tables(&mut out,ids);
+    assert(Seq::<Object>::empty()+table_objects(ids@) =~= table_objects(ids@));
+    assert(table_objects(ids@) =~= gc_graph::tables(table_constructor(),ids@));
+    out
+}
 }
 }
