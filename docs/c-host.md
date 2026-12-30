@@ -38,6 +38,9 @@ frame. A private Unix socket pair carries synchronous stack operations.
 The startup callback passes ownership of a descriptor to C. No worker
 executable, child process or standard stream is used for this channel.
 Closing the state joins its thread. Lua coroutines share that thread.
+Both `coroutine.create` and `coroutine.wrap` allocate the C thread handle
+and copy the main state's extraspace during creation. If the client
+allocator rejects this handle, the creating call raises a memory error.
 The standalone `c_host` example remains a separate protocol driver for
 testing.
 

@@ -1041,12 +1041,17 @@ impl Lua {
                 self.threads.next = self.threads.next.checked_add(1).ok_or("too many threads")?;
                 let id = self.threads.next;
                 let result = if name == "coroutine.wrap" {
-                    let f = self.guest_function(None)?;
-                    self.threads.wrappers.insert(f, id);
-                    Value::Function(f)
+                    Value::Function(self.guest_function(None)?)
                 } else {
                     Value::Thread(id)
                 };
+                #[cfg(all(feature = "c-host", target_os = "linux"))]
+                if self.peer.is_some() {
+                    self.host_register_thread(id)?;
+                }
+                if let Value::Function(f) = result {
+                    self.threads.wrappers.insert(f, id);
+                }
                 self.threads.states.insert(id, State::New(target));
                 #[cfg(feature = "c-host")]
                 if self.debug_state.hook_token != 0 {

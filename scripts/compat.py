@@ -25,6 +25,15 @@ for _,a in ipairs{0,1,2,31,32,1000} do
  for _,h in ipairs{0,1,2,3,4,5,7,8,9,16,100} do probe(a,h) end
 end
     """,
+    "gc-closure-delta": """
+      local t=table.create(32,0)
+      collectgarbage("collect")
+      collectgarbage("stop")
+      local before=collectgarbage("count")
+      for i=1,32 do t[i]=function(x) return x end end
+      local after=collectgarbage("count")
+      print(#t,after-before,t[1]~=t[32])
+    """,
     "gc-table-delta": """
       collectgarbage("collect")
       collectgarbage("stop")

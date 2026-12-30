@@ -1,7 +1,7 @@
 //! Operand reconstruction at the arithmetic-helper boundary. The frame
 //! supplied here is the current one, including any intervening hook writes.
 use super::{Address, Entry, last_write, lookup, raw};
-use crate::{Frame,Instruction,Value,Result,a_of,b_of,c_of,tag};
+use crate::{Frame,Instruction,Opcode,Value,Result,a_of,b_of,c_of,tag};
 use vstd::prelude::*;
 
 verus! {
@@ -32,19 +32,37 @@ spec fn plan(w:u32, regs:Seq<Value>, constants:Seq<Value>) -> Result<Plan> {
     }
 }
 
+    fn arithmetic_operands(r: &Frame, helper: Instruction) -> (out: Result<(Value, Value)>)
+        requires 46 <= tag(helper.0) <= 48, 6 <= c_of(helper.0) <= 17,
+        ensures plan(helper.0,r.regs@,r.constants@) == match out {
+            Ok((x,y)) => Ok(((c_of(helper.0)-6) as usize,x,y)),
+            Err(_) => Err(()),
+        },
+    {
+        // START RUST
+        let x = r.read(helper.a())?;
+        let opcode = helper.opcode()?;
+        let y = match opcode {
+            Opcode::Mmbini => Value::Int(helper.sb()),
+            Opcode::Mmbink => r.constant(helper.b())?,
+            _ => r.read(helper.b())?,
+        };
+        if helper.k() && opcode != Opcode::Mmbin {
+            Ok((y, x))
+        } else {
+            Ok((x, y))
+        }
+        // END RUST
+    }
+
 fn prepare(r:&Frame, helper:Instruction) -> (out:Result<Plan>)
     requires 46 <= tag(helper.0) <= 48,
     ensures out == plan(helper.0,r.regs@,r.constants@),
 {
     let event = helper.c().checked_sub(6).ok_or(())?;
     if event >= 12 { return Err(()); }
-    let x = r.read(helper.a())?;
-    let y = match helper.0 & 127 {
-        47 => Value::Int(helper.sb()),
-        48 => r.constant(helper.b())?,
-        _ => r.read(helper.b())?,
-    };
-    if helper.0 & 127 != 46 && helper.k() { Ok((event,y,x)) } else { Ok((event,x,y)) }
+    let (x,y) = arithmetic_operands(r,helper)?;
+    Ok((event,x,y))
 }
 
 // The two-register helper always uses A then B, for either K bit.

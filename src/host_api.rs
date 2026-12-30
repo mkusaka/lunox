@@ -287,6 +287,13 @@ impl Lua {
             2
         }
     }
+    fn mark_allocation_error(&mut self, message: &Rc<Vec<u8>>) {
+        self.peer.as_mut().unwrap().allocation_error = Rc::downgrade(message);
+        // Lua skips the message handler on a memory error.
+        if let Some(handler) = &mut self.close_handler {
+            handler.transformed = true;
+        }
+    }
     fn host_finish(
         &mut self,
         s: &mut ApiStack,
@@ -306,11 +313,7 @@ impl Lua {
                 .iter()
                 .any(|(_, s)| s.as_ptr() == Rc::as_ptr(&message))
         {
-            self.peer.as_mut().unwrap().allocation_error = Rc::downgrade(&message);
-            // Lua skips the message handler on a memory error.
-            if let Some(handler) = &mut self.close_handler {
-                handler.transformed = true;
-            }
+            self.mark_allocation_error(&message);
         }
         let outcome = if results < 0 {
             self.raise(s.get(-1))
@@ -450,6 +453,28 @@ impl Lua {
                 state.set_host_hook(handle, fields[0], count);
             }
         }
+    }
+
+    // In-process clients need a stable thread address and a copy of the
+    // main state's extraspace before Lua can publish the new coroutine.
+    #[cfg(target_os = "linux")]
+    pub(super) fn host_register_thread(&mut self, id: usize) -> Result<()> {
+        if !CHANNEL.with(|ch| ch.get().is_some()) {
+            return Ok(());
+        }
+        let wire = i64::try_from(id).map_err(|_| "too many threads")?;
+        send(116, wire, &[])?;
+        let (op, accepted, _, data) = receive().map_err(|e| e.to_string())?;
+        if op != "threadready" || !data.is_empty() || (accepted != 0 && accepted != wire) {
+            return Err("invalid thread reply".into());
+        }
+        if accepted == 0 {
+            let message = Rc::new(b"not enough memory".to_vec());
+            self.mark_allocation_error(&message);
+            return self.raise(Bytes(message)).map(|_| ());
+        }
+        self.peer.as_mut().unwrap().thread_handles.insert(id);
+        Ok(())
     }
 
     fn host_session(&mut self, s: &mut ApiStack) -> Result<Values> {

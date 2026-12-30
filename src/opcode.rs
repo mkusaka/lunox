@@ -9,6 +9,15 @@ macro_rules! opcodes {
 
         const OPCODES: &[Opcode] = &[$(Opcode::$op),+];
         pub const NAMES: &[&str] = &[$($name),+];
+
+        // Code generation calls this for each emitted instruction. Generate
+        // the inverse mapping from the same list as the wire decoder.
+        fn mnemonic(name: &str) -> Option<Opcode> {
+            match name {
+                $($name => Some(Opcode::$op),)+
+                _ => None,
+            }
+        }
     };
 }
 
@@ -208,10 +217,7 @@ impl Instruction {
     }
 
     pub fn abc(name: &str, a: u8, b: u8, c: u8, k: bool) -> Result<Self, String> {
-        let op = NAMES
-            .iter()
-            .position(|s| *s == name)
-            .ok_or("unknown opcode")?;
+        let op = mnemonic(name).ok_or("unknown opcode")?;
         // Bits 0..7 are the opcode, 7..15 are A and bit 15 is k.
         let low = op as u8 + (a << 7);
         let high = (a >> 1) + (u8::from(k) << 7);
@@ -222,6 +228,16 @@ impl Instruction {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mnemonic_lookup_is_exact_and_preserves_wire_numbers() {
+        for (tag, &name) in NAMES.iter().enumerate() {
+            assert_eq!(mnemonic(name).map(|op| op as usize), Some(tag));
+            assert_eq!(mnemonic(&name.to_ascii_lowercase()), None);
+            assert_eq!(mnemonic(&format!("{name}\0")), None);
+        }
+        assert_eq!(mnemonic(""), None);
+    }
 
     #[test]
     fn every_opcode_round_trips() {

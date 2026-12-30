@@ -6,7 +6,7 @@ typedef union {
     max_align_t align;
     struct { size_t size; int userdata, string, thread; };
 } Allocation;
-typedef struct { size_t live; int reject; size_t userdata; size_t limit; size_t strings, threads; } Ledger;
+typedef struct { size_t live; int reject; size_t userdata; size_t limit; size_t strings, threads; int reject_threads; } Ledger;
 
 static void *tracked_alloc(void *ud, void *ptr, size_t old, size_t size) {
     Ledger *ledger = ud;
@@ -23,6 +23,7 @@ static void *tracked_alloc(void *ud, void *ptr, size_t old, size_t size) {
         }
         return NULL;
     }
+    if (!ptr && old == LUA_TTHREAD && ledger->reject_threads) return NULL;
     if (ledger->limit && size > ledger->limit) return NULL;
     if (ledger->reject || size > SIZE_MAX-sizeof(Allocation)) return NULL;
     int fresh = !ptr;
@@ -448,6 +449,48 @@ static void *close_other_state(void *ud, void *ptr, size_t old, size_t size) {
     return NULL;
 }
 
+static int check_snapshot(lua_State *L) {
+    const unsigned char *space = lua_getextraspace(L);
+    for (size_t i=0; i<LUA_EXTRASPACE; ++i) assert(space[i] == 0x3a);
+    return 0;
+}
+
+static void lua_thread_handles(lua_State *L, Ledger *state) {
+    assert(!lua_gettop(L));
+    luaL_requiref(L, LUA_COLIBNAME, luaopen_coroutine, 1);
+    lua_gc(L, LUA_GCCOLLECT);
+    size_t baseline = state->threads;
+    for (int wrap=0; wrap<=1; ++wrap) {
+        const char *name = wrap ? "wrap" : "create";
+        lua_getfield(L, 1, name);
+        lua_pushcfunction(L, check_snapshot);
+        state->reject_threads = 1;
+        int status = lua_pcall(L, 1, 1, 0);
+        state->reject_threads = 0;
+        assert(status == LUA_ERRMEM && state->threads == baseline);
+        lua_pop(L, 1);
+
+        memset(lua_getextraspace(L), 0x3a, LUA_EXTRASPACE);
+        lua_getfield(L, 1, name);
+        lua_pushcfunction(L, check_snapshot);
+        assert(lua_pcall(L, 1, 1, 0) == LUA_OK);
+        memset(lua_getextraspace(L), 0x7c, LUA_EXTRASPACE);
+        assert(state->threads == baseline+1);
+        if (wrap) {
+            assert(lua_pcall(L, 0, 0, 0) == LUA_OK);
+        } else {
+            lua_State *t = lua_tothread(L, -1);
+            assert(t && t != L);
+            check_snapshot(t);
+            lua_pop(L, 1);
+        }
+        lua_gc(L, LUA_GCCOLLECT);
+        lua_gc(L, LUA_GCCOLLECT);
+        assert(state->threads == baseline);
+    }
+    lua_pop(L, 1);
+}
+
 static void alloc_test(void) {
     Ledger state = {.reject=1}, strings = {0};
     unsigned seed = luaL_makeseed(NULL);
@@ -469,6 +512,7 @@ static void alloc_test(void) {
     allocation_lifetimes(L, &state);
     thread_lifetimes(L, &state);
     unreachable_threads(L, &state);
+    lua_thread_handles(L, &state);
     dump_lifetimes(L, &state);
     object_lifetimes(L, &state);
     lua_pushcfunction(L, ordinary_strings);

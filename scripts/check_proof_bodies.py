@@ -46,6 +46,7 @@ KERNELS = [
     ("bytevm", "flow", "paired_jump"),
     ("validate", "frame", "register_span"),
     ("bytevm", "register", "primitive_integer"),
+    ("bytevm", "fragments/fallback", "arithmetic_operands"),
     ("ops", "register", "shift"),
     ("string_call", "string_batch", "transform_batch"),
     ("string_call", "string_batch", "transform_needed"),

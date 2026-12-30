@@ -98,15 +98,48 @@ fn validate(p: &Proto) -> Result<()> {
 // Debug strings are copied straight to their owning Vec. A constant
 // needs an Rc only on its first use, even when a debug string introduced
 // that backreference in a different prototype.
+#[derive(Default)]
 struct WireString<'a> {
     raw: &'a [u8],
     shared: Option<Rc<Vec<u8>>>,
 }
 
+// Keep the first IDs in the reader across all nested prototypes. Later
+// IDs use a separate vector so growing it never relocates the prefix.
+#[derive(Default)]
+struct WireStrings<'a> {
+    prefix: [WireString<'a>; 12],
+    used: usize,
+    rest: Vec<WireString<'a>>,
+}
+
+impl<'a> WireStrings<'a> {
+    fn insert(&mut self, raw: &'a [u8]) -> &mut WireString<'a> {
+        if self.used < self.prefix.len() {
+            let entry = &mut self.prefix[self.used];
+            self.used += 1;
+            entry.raw = raw;
+            entry
+        } else {
+            let index = self.rest.len();
+            self.rest.push(WireString { raw, shared: None });
+            &mut self.rest[index]
+        }
+    }
+
+    fn get_mut(&mut self, index: usize) -> Option<&mut WireString<'a>> {
+        if index < self.prefix.len() {
+            self.prefix[..self.used].get_mut(index)
+        } else {
+            self.rest.get_mut(index - self.prefix.len())
+        }
+    }
+}
+
 struct Reader<'a> {
     data: &'a [u8],
     pos: usize,
-    strings: Vec<WireString<'a>>,
+    strings: WireStrings<'a>,
     remaining_bytes: usize,
     remaining_entries: usize,
 }
@@ -178,20 +211,17 @@ impl<'a> Reader<'a> {
 
     fn wire_string(&mut self) -> Result<Option<&mut WireString<'a>>> {
         let len = usize::try_from(self.var()?).map_err(|_| "string size overflow")?;
-        let index = if len == 0 {
+        let entry = if len == 0 {
             let id = usize::try_from(self.var()?).map_err(|_| "invalid string index")?;
             if id == 0 {
                 return Ok(None);
             }
-            id - 1
+            self.strings.get_mut(id - 1).ok_or("unknown string index")?
         } else {
             let data = self.take(len)?;
             let raw = data.strip_suffix(&[0]).ok_or("missing string terminator")?;
-            let id = self.strings.len();
-            self.strings.push(WireString { raw, shared: None });
-            id
+            self.strings.insert(raw)
         };
-        let entry = self.strings.get_mut(index).ok_or("unknown string index")?;
         self.remaining_bytes = self
             .remaining_bytes
             .checked_sub(entry.raw.len())
@@ -232,7 +262,11 @@ impl<'a> Reader<'a> {
         // entry budget bounds n by MAX_ENTRIES even for truncated input.
         let (words, _) = self.take(n * 4)?.as_chunks::<4>();
         p.code = words.iter().copied().map(u32::from_le_bytes).collect();
-        for _ in 0..self.count()? {
+        // Cap speculative reservations for malformed counts. Small vectors
+        // can avoid reallocations without trusting the entire wire length.
+        let constants = self.count()?;
+        p.constants.reserve_exact(constants.min(16));
+        for _ in 0..constants {
             p.constants.push(self.constant()?);
         }
         let nu = self.count()?;
@@ -265,7 +299,9 @@ impl<'a> Reader<'a> {
                 p.debug.absolute_lines.push((pc, line));
             }
         }
-        for _ in 0..self.count()? {
+        let locals = self.count()?;
+        p.debug.locals.reserve_exact(locals.min(16));
+        for _ in 0..locals {
             p.debug.locals.push(Local {
                 name: self.string()?,
                 start_pc: self.int()?,
@@ -294,7 +330,7 @@ pub fn load(data: &[u8]) -> Result<Proto> {
     let mut reader = Reader {
         data,
         pos: HEADER.len(),
-        strings: Vec::new(),
+        strings: WireStrings::default(),
         remaining_bytes: MAX_BYTES,
         remaining_entries: MAX_ENTRIES,
     };
@@ -599,6 +635,18 @@ mod tests {
         assert!(Rc::ptr_eq(x, y));
         assert_eq!(blob, dump(&decoded, false)?);
         Ok(())
+    }
+
+    #[test]
+    fn string_backreferences_cannot_address_unpopulated_slots() {
+        let mut ids = WireStrings::default();
+        for i in 0..30 {
+            assert!(ids.get_mut(i).is_none());
+            ids.insert(b"");
+            assert_eq!(ids.get_mut(i).unwrap().raw, b"");
+            assert!(ids.get_mut(i + 1).is_none());
+            assert!(ids.get_mut(usize::MAX).is_none());
+        }
     }
 
     #[test]

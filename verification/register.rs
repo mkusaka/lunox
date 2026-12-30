@@ -14,7 +14,8 @@ enum Opcode { Move, Loadi, Loadf, Loadk, Loadkx, Loadfalse, Lfalseskip, Loadtrue
               Addi, Addk, Subk, Mulk, Modk, Idivk, Add, Sub, Mul, Mod, Idiv,
               Bandk, Bork, Bxork, Shli, Shri, Band, Bor, Bxor, Shl, Shr,
               Eq, Lt, Le, Eqk, Eqi, Lti, Lei, Gti, Gei,
-              Loadnil, Unm, Bnot, Not, Len, Close, Tbc, Forloop, Forprep, Tforprep }
+              Loadnil, Unm, Bnot, Not, Len, Close, Tbc, Forloop, Forprep, Tforprep,
+              Mmbin, Mmbini, Mmbink }
 
 #[derive(Clone,Copy)]
 struct Instruction(u32);
@@ -139,6 +140,9 @@ impl Instruction {
             63 => Ok(Opcode::Lei),
             64 => Ok(Opcode::Gti),
             65 => Ok(Opcode::Gei),
+            46 => Ok(Opcode::Mmbin),
+            47 => Ok(Opcode::Mmbini),
+            48 => Ok(Opcode::Mmbink),
             8 => Ok(Opcode::Loadnil),
             49 => Ok(Opcode::Unm),
             50 => Ok(Opcode::Bnot),
@@ -196,6 +200,9 @@ impl Instruction {
             63 => Ok(Opcode::Lei),
             64 => Ok(Opcode::Gti),
             65 => Ok(Opcode::Gei),
+            46 => Ok(Opcode::Mmbin),
+            47 => Ok(Opcode::Mmbini),
+            48 => Ok(Opcode::Mmbink),
             8 => Ok(Opcode::Loadnil),
             49 => Ok(Opcode::Unm),
             50 => Ok(Opcode::Bnot),
@@ -651,6 +658,7 @@ fn step(r:&mut Frame) -> (out:Result<()>)
     assert((name == Opcode::Loadtrue) == (tag(ins.0) == 7));
     assert(tag(ins.0) == 6 ==> r.pc + 1 < r.code.len());
     match name {
+        Opcode::Mmbin | Opcode::Mmbini | Opcode::Mmbink => return Err(()),
         Opcode::Jmp => r.jump(ins.sj())?,
         Opcode::Loadnil => clear(r,a,b)?,
         Opcode::Tbc => {

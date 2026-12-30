@@ -130,14 +130,14 @@ static void send_hook_updates(lua_State *L);
 
 /* Handles are stable while the Lua thread is reachable. Child handles
  * borrow the socket, allocator and all cross-thread object identities. */
-static lua_State *thread_state(lua_State *L, int64_t tid) {
+static lua_State *try_thread_state(lua_State *L, int64_t tid) {
     lua_State *main = owner(L);
     if (!tid) return main;
     if (tid < 0) return NULL;
     for (lua_State *t=main->next_thread; t; t=t->next_thread)
         if (t->tid == tid) return t;
     ThreadBox *box = client_resize(L,NULL,LUA_TTHREAD,sizeof(*box));
-    if (!box) client_oom(L);
+    if (!box) return NULL;
     memset(box,0,sizeof(*box));
     memcpy(box->extra,lua_getextraspace(main),LUA_EXTRASPACE);
     lua_State *t = &box->state;
@@ -147,6 +147,12 @@ static lua_State *thread_state(lua_State *L, int64_t tid) {
     t->tid = tid;
     t->next_thread = main->next_thread;
     main->next_thread = t;
+    return t;
+}
+
+static lua_State *thread_state(lua_State *L, int64_t tid) {
+    lua_State *t=try_thread_state(L,tid);
+    if (!t && tid>=0) client_oom(L);
     return t;
 }
 
@@ -398,6 +404,16 @@ static int64_t request(lua_State *L, const char *op, int64_t a, int64_t b,
         if (status == 0 && !strcmp(op,"resume")) {
             if (n!=8 || !transfer(L->fd,&L->resume_count,8,0)) abort();
             return value;
+        }
+        if (status == 116 && !n) {
+            /* Snapshot extraspace at creation. A rejected allocation must
+             * return to the VM's protected call, never longjmp past it. */
+            if (value<=0) abort();
+            unsigned char reply[40]="threadready";
+            int64_t id=try_thread_state(L,value) ? value : 0;
+            memcpy(reply+16,&id,sizeof(id));
+            if (!transfer(L->fd,reply,sizeof(reply),1)) abort();
+            continue;
         }
         if (status == 115 && !n) {
             send_hook_updates(L);

@@ -2,6 +2,27 @@
 use super::{Env, Key, Lua, Slot, Value, Varargs};
 use std::collections::{BTreeMap, BTreeSet};
 
+// Lua 5.5.1 default 64-bit layout. A light C function is a value,
+// while a C closure embeds TValue slots and a Lua closure stores pointers.
+fn closure_bytes(c_function: bool, slots: usize) -> u128 {
+    if c_function && slots == 0 {
+        return 0;
+    }
+    32 + slots as u128 * if c_function { 16 } else { 8 }
+}
+
+#[cfg(kani)]
+#[kani::proof]
+fn guest_closure_layout() {
+    let n = usize::from(kani::any::<u8>());
+    assert_eq!(closure_bytes(false, n), (4 + n as u128) * 8);
+    if n == 0 {
+        assert_eq!(closure_bytes(true, n), 0);
+    } else {
+        assert_eq!(closure_bytes(true, n), (2 + n as u128) * 16);
+    }
+}
+
 #[derive(Clone, Copy, Eq, PartialEq, Ord, PartialOrd)]
 pub(super) enum Object {
     Table(usize),
@@ -379,11 +400,19 @@ impl Lua {
         };
         match action {
             // Use the guest ABI layout for tables. Other objects remain
-            // estimates, excluding callbacks and shared code.
+            // estimates, excluding shared code and upvalue cells.
             b"count" => {
                 let mut bytes = (self.tables.len() - self.free_tables.len()) as u128 * 48;
-                bytes += (self.functions.len() - self.free_functions.len()) as u128
-                    * size_of::<Option<super::Rc<super::Closure>>>() as u128;
+                // Source closures retain a lexical environment, not a list
+                // of captured slots. Avoid running codegen during a GC query.
+                let source = self.functions.iter().flatten().count();
+                bytes += source as u128 * closure_bytes(false, 0);
+                for function in self.byte_functions.values() {
+                    bytes += closure_bytes(false, function.upvalues.len());
+                }
+                for slots in self.callback_slots.values() {
+                    bytes += closure_bytes(true, slots.len());
+                }
                 if self.test_heap.is_some() {
                     bytes += (0..self.tables.len())
                         .filter_map(|id| self.test_userdata_len(id))

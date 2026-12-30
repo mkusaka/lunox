@@ -307,3 +307,14 @@ rounding boundaries. Kani checks split tag/value storage calculations.
 The reference build checks the layout constants against the C headers.
 String and closure storage, the timing of reclamation, plus stack and
 code allocations still prevent equality of absolute memory readings.
+
+### Closure memory reports
+
+The guest count includes the 32-byte Lua closure header, eight bytes
+per register closure upvalue pointer and sixteen bytes per embedded
+C closure slot. A light C function has no separate allocation. The
+reference build checks both offsets and slot widths. The differential
+case allocates 32 distinct capture-free functions in a preallocated table.
+Source closures still charge only the header because the interpreter
+stores the surrounding environment. Shared upvalue cells and prototype
+storage remain unaccounted for. These figures do not set host limits.

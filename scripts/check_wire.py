@@ -16,7 +16,9 @@ def check(src):
     values = {"NUM_OPCODES": 85, "POS_k": 15, "OFFSET_sC": 127,
               "OFFSET_sBx": 65535, "OFFSET_sJ": 16777215, "sizeof(Instruction)": 4}
     values.update({"sizeof(Table)": 48, "sizeof(Node)": 24, "sizeof(Value)": 8,
-                   "sizeof(unsigned)": 4, "sizeof(Node *)": 8})
+                   "sizeof(unsigned)": 4, "sizeof(Node *)": 8,
+                   "offsetof(LClosure, upvals)": 32, "sizeof(UpVal *)": 8,
+                   "offsetof(CClosure, upvalue)": 32, "sizeof(TValue)": 16})
     for field, (start, size) in LAYOUT.items():
         values["POS_" + field] = start
         values["SIZE_" + field] = size
@@ -31,7 +33,7 @@ def check(src):
         if name != ("SELF" if variant == "SelfOp" else variant.upper()) or "OP_" + name in values:
             raise ValueError(line)
         values["OP_" + name] = index
-    unit = '#include "lobject.h"\n#include "lopcodes.h"\n' + "".join(
+    unit = '#include <stddef.h>\n#include "lobject.h"\n#include "lopcodes.h"\n' + "".join(
         f'_Static_assert({field} == {value}, "{field}");\n'
         for field, value in values.items())
     subprocess.run(["cc", "-std=c11", "-I", src, "-x", "c", "-fsyntax-only", "-"],

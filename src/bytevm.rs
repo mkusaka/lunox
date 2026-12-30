@@ -264,6 +264,21 @@ fn fetch_arithmetic(code: &[u32], pc: &mut usize) -> Result<Instruction> {
     Ok(helper)
 }
 
+fn arithmetic_operands(r: &Frame, helper: Instruction) -> Result<(Value, Value)> {
+    let x = r.read(helper.a())?;
+    let opcode = helper.opcode()?;
+    let y = match opcode {
+        Opcode::Mmbini => Value::Int(helper.sb()),
+        Opcode::Mmbink => r.constant(helper.b())?,
+        _ => r.read(helper.b())?,
+    };
+    if helper.k() && opcode != Opcode::Mmbin {
+        Ok((y, x))
+    } else {
+        Ok((x, y))
+    }
+}
+
 fn fetch_extra(code: &[u32], pc: &mut usize) -> Result<usize> {
     let word = fetch_word(code, pc).ok_or("missing instruction")?;
     if word.opcode()? != Opcode::Extraarg {
@@ -755,17 +770,8 @@ impl Lua {
             .checked_sub(6)
             .and_then(|i| original.get(i))
             .ok_or("invalid binary metamethod")?;
-        let x = r.read(helper.a())?;
-        let y = match helper.opcode()? {
-            Opcode::Mmbini => Value::Int(helper.sb()),
-            Opcode::Mmbink => r.constant(helper.b())?,
-            _ => r.read(helper.b())?,
-        };
-        if helper.k() && helper.opcode()? != Opcode::Mmbin {
-            self.prepare_binary_fallback(event, y, x)
-        } else {
-            self.prepare_binary_fallback(event, x, y)
-        }
+        let (left, right) = arithmetic_operands(r, helper)?;
+        self.prepare_binary_fallback(event, left, right)
     }
 
     fn step_frame_inner(&mut self, r: &mut Frame) -> Result<Step> {

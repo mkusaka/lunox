@@ -187,8 +187,8 @@ regardless of K. MMBINI and MMBINK reverse operands when K is set.
 The proof also checks restoration of the original signed operand when
 ADDI encodes subtraction or SHRI encodes left shift, assuming the
 pairing and negation conditions checked in
-[validate.rs](../src/validate.rs). The source checker compares the event
-list order and offset with [bytevm.rs](../src/bytevm.rs), plus the
+[validate.rs](../src/validate.rs). The source checker compares the complete
+`arithmetic_operands` kernel, the event list order and offset with [bytevm.rs](../src/bytevm.rs), plus the
 operator-to-method mapping and operand priority in [meta.rs](../src/meta.rs).
 
 `select_method` composes those reconstructed operands with raw lookup in
