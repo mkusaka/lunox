@@ -150,6 +150,8 @@ enum State {
 pub(super) struct FailedCallback {
     pub(super) id: usize,
     pub(super) unprotected: usize,
+    // These parents stayed in the debug stack across the yield.
+    pub(super) resume_prefix: usize,
     base_error_depth: Option<usize>,
     pub(super) failed_calls: Values,
     pub(super) require_frame: Option<Box<Frame>>,
@@ -1120,7 +1122,27 @@ impl Lua {
                             return Err("missing API frame".into());
                         };
                         self.roots.values(&values);
-                        let mut out = self.guarded(|vm| continuation.resume(vm, values))?;
+                        #[cfg(feature = "c-host")]
+                        let saved_prefix = if let Some(failure) = &mut self.threads.peer_failure
+                            && protected_boundary(stack).is_none()
+                        {
+                            let prefix = self.debug_state.stack.len().saturating_sub(1);
+                            Some((
+                                std::mem::replace(&mut failure.unprotected, prefix),
+                                std::mem::replace(&mut failure.resume_prefix, prefix),
+                            ))
+                        } else {
+                            None
+                        };
+                        let out = self.guarded(|vm| continuation.resume(vm, values));
+                        #[cfg(feature = "c-host")]
+                        if let Some((depth, prefix)) = saved_prefix
+                            && let Some(failure) = &mut self.threads.peer_failure
+                        {
+                            failure.unprotected = depth;
+                            failure.resume_prefix = prefix;
+                        }
+                        let mut out = out?;
                         if std::mem::take(&mut self.debug_state.native_yield) {
                             action = match self.park_api(stack, out)? {
                                 Ok(next) => next,

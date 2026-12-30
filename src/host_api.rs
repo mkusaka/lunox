@@ -846,7 +846,7 @@ impl Lua {
                     // slot are not caller temporaries.
                     s.values.pop();
                 }
-                if failure.unprotected != 0
+                if failure.unprotected != failure.resume_prefix
                     && let Some(function) = self.debug_state.stack.last()
                 {
                     failure.failed_calls.push(function.clone());
@@ -863,6 +863,12 @@ impl Lua {
         if closing.is_empty() {
             return outcome;
         }
+        // Keep the returning callback's record busy until its last
+        // implicit closer completes, including across nested yields.
+        let returning = has_record && results >= 0;
+        if returning {
+            send(Reply::RetainFrame, self.threads.current as i64, &[])?;
+        }
         // Preserve the return list even if a closer calls the collector.
         let mark = self.roots.mark();
         self.roots.values(&s.values);
@@ -872,6 +878,9 @@ impl Lua {
             .collect();
         let result = self.finish_api(s, values, outcome);
         self.roots.restore(mark);
+        if returning {
+            super::test_api::ApiContinuation::finish_held(self)?;
+        }
         // lua_close runs all remaining close methods and discards errors.
         if result.is_err() && self.debug_state.stack.is_empty() {
             self.pending_error = None;

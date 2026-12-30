@@ -4975,6 +4975,95 @@ static int prepare_two_records(lua_State *L) {
     return 0;
 }
 
+static int returning_fault, returning_mode, returning_calls;
+static const void *returning_object;
+
+static int returning_close_done(lua_State *L,int status,lua_KContext ctx) {
+    assert(status==LUA_YIELD && ctx==42);
+    ++returning_calls;
+    if (returning_fault) {
+        lua_pushinteger(L,99);
+        return lua_error(L);
+    }
+    return 0;
+}
+
+static int returning_body(lua_State *L);
+
+static int returning_close(lua_State *L) {
+    ++returning_calls;
+    if (returning_mode==2 && returning_calls==1) return returning_body(L);
+    return lua_yieldk(L,0,42,returning_close_done);
+}
+
+static int returning_body(lua_State *L) {
+    lua_newtable(L);
+    returning_object=lua_topointer(L,-1);
+    lua_newtable(L);
+    lua_pushcfunction(L,returning_close);
+    lua_setfield(L,-2,"__close");
+    lua_setmetatable(L,-2);
+    lua_toclose(L,-1);
+    return 0;
+}
+
+static int returning_recover(lua_State *L,int status,lua_KContext ctx) {
+    assert(status==(returning_fault ? LUA_ERRRUN : LUA_YIELD) && ctx==42);
+    if (returning_fault) assert(lua_tointeger(L,-1)==99);
+    ++returning_calls;
+    return 0;
+}
+
+static int returning_protected(lua_State *L) {
+    lua_pushcfunction(L,returning_body);
+    lua_pcallk(L,0,0,0,42,returning_recover);
+    abort();
+}
+
+static void implicit_return_records(void) {
+    if (sizeof(void *)!=8 || LUA_EXTRASPACE!=8) return;
+    /* Each returning callback and the final yielding closer own a record.
+     * The nested case retains a second table and metatable as well. */
+    static const size_t paused[]={248,312,496};
+    for (int child=0;child<2;++child)
+    for (returning_mode=0;returning_mode<3;++returning_mode)
+    for (returning_fault=0;returning_fault<2;++returning_fault) {
+        lua_State *L=luaL_newstate();
+        assert(L);
+        lua_gc(L,LUA_GCSTOP);
+        lua_State *t=child ? lua_newthread(L) : L;
+        lua_State *from=child ? L : NULL;
+        size_t before=reported_bytes(L);
+        for (int round=0;round<3;++round) {
+            returning_calls=0;
+            int n=-1;
+            lua_pushcfunction(t,returning_mode ? returning_protected : returning_body);
+            assert(lua_resume(t,from,0,&n)==LUA_YIELD && n==0);
+            assert(returning_calls==1+(returning_mode==2));
+            lua_gc(L,LUA_GCCOLLECT);
+            assert(reported_bytes(L)==before+paused[returning_mode]);
+            int status=lua_resume(t,from,0,&n);
+            assert(returning_calls==2+returning_mode);
+            lua_gc(L,LUA_GCCOLLECT);
+            if (!returning_mode && returning_fault) {
+                assert(status==LUA_ERRRUN && n==3 && lua_gettop(t)==3);
+                assert(lua_topointer(t,1)==returning_object);
+                assert(lua_tointeger(t,2)==99 && lua_tointeger(t,3)==99);
+                assert(reported_bytes(L)==before+paused[0]);
+                assert(lua_closethread(t,from)==LUA_ERRRUN);
+                assert(lua_status(t)==LUA_OK && lua_tointeger(t,-1)==99);
+                lua_gc(L,LUA_GCCOLLECT);
+                assert(reported_bytes(L)==before-304+64);
+                break;
+            }
+            assert(status==LUA_OK && !n && !lua_gettop(t));
+            size_t kept=returning_mode>returning_fault ? 128 : 64;
+            assert(reported_bytes(L)==before+kept);
+        }
+        lua_close(L);
+    }
+}
+
 static void bare_yield_records(void) {
     if (sizeof(void *)!=8 || LUA_EXTRASPACE!=8) return;
     for (int child=0;child<2;++child) {
@@ -8060,6 +8149,7 @@ static void alloc_test(void) {
     parked_frame_pressure();
     parked_frame_faults();
     bare_yield_records();
+    implicit_return_records();
     protected_record_counts();
     self_stack_counts();
     self_stack_errors();

@@ -463,14 +463,16 @@ harness passes each surviving list to the production reservation routine
 with success or refusal of either allocation. It checks list order, the
 exact charge including any partial pair, and reuse of existing spares,
 assuming a valid acyclic list and an allocator that returns normally.
-Each record in the live prefix may be executing or suspended. The list
+Each record in the live prefix may be executing, suspended with a
+continuation or held pending a return or failure. The list
 harness preserves the exact handler and signed handle of each survivor
-for every parking mask. To avoid a nested list search per symbolic
+for every pair of parking and retention masks. To avoid a nested list search per symbolic
 record, `check_owner` separately proves the handoff for every positive
 handle. Parking a matching head and clearing the departing scope gives
 the negative handle and null handler used by the sweep. Unparking this
 state releases exactly that head, with or without a linked successor.
-The native matrix also unparks every suspended survivor in place.
+The native matrix also unparks every suspended survivor in place,
+clears all retained markers and checks that only active handlers remain busy.
 A further check uses two ordered positive handles and distinct callback scopes.
 It verifies that resuming the child preserves its parent and cancelling
 newer continuations keeps the checkpoint alive. It checks the saved
@@ -478,7 +480,14 @@ payload and selection of a separate reply buffer while suspended.
 The two-record check also models successive failures of a child and
 its caller. Neither failed record can be acquired as a continuation,
 even across cancellation at the initial checkpoint. Reset makes both
-records reusable. Plain yields use the same marker. Releasing a
+records reusable. Plain yields and ordinary C returns awaiting implicit
+close methods use the same marker. A suspended return transfers its
+marker to the next closer. Completion or protected unwinding releases
+the marker. The checker pins the transfer and the saved debug prefix
+for unprotected continuation failures. The C tests check main and child
+threads with one or two returning callbacks inside a protected
+call or a direct resume. They inspect the error slots, original table
+identity and record charges after collection and reset. Releasing a
 completed return removes only the innermost marker and refuses to
 skip a still-active callback. This assumes an ordered live prefix and
 one retention notification per deferred native record.

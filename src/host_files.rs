@@ -555,13 +555,13 @@ impl Lua {
         args: &[Value],
         size: usize,
         operand: Option<Value>,
-    ) -> Result<()> {
+    ) -> Result<usize> {
         let count = i64::try_from(size).map_err(|_| "format too large")?;
         let (mut slots, status) = if let Some((boxed, id)) = active.as_ref() {
             send(Reply::GrowFormat, count, &id.to_le_bytes())?;
             let status = Self::read_box_status()?;
             if status > count {
-                return Ok(());
+                return Ok(status as usize);
             }
             let mut slots = args.to_vec();
             slots.push(boxed.clone());
@@ -582,7 +582,7 @@ impl Lua {
                     .wire(Kind::Userdata);
                 self.roots.value(boxed);
                 *active = Some((boxed.clone(), raw));
-                return Ok(());
+                return Ok(status as usize);
             }
             (stack.values, status)
         };
@@ -593,7 +593,51 @@ impl Lua {
             }
             slots.insert(index, text);
         }
-        self.host_buffer_failure(slots, args.len(), status == -1, status)
+        self.host_buffer_failure(slots, args.len(), status == -1, status)?;
+        Err("missing format buffer".into())
+    }
+
+    // A replacement callback observed a promoted box. Complete exactly
+    // that reservation, even on an unchanged result or a thrown value.
+    pub(in crate::vm) fn finish_substitution(
+        &mut self,
+        (boxed, id): (Value, i64),
+        args: &[Value],
+        prefix: &[u8],
+        outcome: Result<(Values, usize)>,
+    ) -> Result<Values> {
+        if let Ok((values, 0)) = &outcome {
+            let Some(value @ Bytes(text)) = values.first() else {
+                return Err("missing substitution result".into());
+            };
+            send(Reply::EndFormat, id, text)?;
+            let status = Self::read_box_status()?;
+            if status <= 0 {
+                let mut stack = args.to_vec();
+                stack.push(boxed);
+                self.host_buffer_failure(stack, args.len(), true, status)?;
+                return Err("missing substitution string".into());
+            }
+            self.own_buffer(text, status)?;
+            self.roots.value(value);
+        } else {
+            send(Reply::ScratchFormat, id, prefix)?;
+            if Self::read_box_status()? != 1 {
+                return Err("invalid substitution cancellation".into());
+            }
+        }
+        match outcome {
+            Ok((mut values, discarded)) => {
+                if discarded != 0 {
+                    // lua_pushvalue(L, 1) observes a replacement made via debug.setlocal.
+                    values[0].clone_from(&args[0]);
+                }
+                self.close_result_box(boxed, args, Some(&mut values), discarded != 0)?;
+                Ok(values)
+            }
+            Err(message) if self.host_format_marker(args.len(), &boxed) => Err(message),
+            Err(message) => self.unwind(vec![boxed], Err(message)),
+        }
     }
 
     pub(in crate::vm) fn host_format_publish(

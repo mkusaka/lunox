@@ -618,7 +618,7 @@ def check(module, model, name):
                 or client.count(direct) != 1 or client.count(default) != 1
                 or client.index(default) >= client.index(jump)):
             raise ValueError("review temporary memory error transport and jump result")
-        owned = """    if (frame && (result==-1 || result==-5)) {
+        owned = """    if (frame && (result>=0 || result==-1 || result==-5)) {
         int64_t has_record=1;
         memcpy(header+24,&has_record,8);
     }"""
@@ -643,17 +643,50 @@ def check(module, model, name):
         resume = """        if let Some((Some(_), next)) = &mut lua.threads.api_request
             && next.returning.is_some()
         {
-            next.resume_with = Self::return_bare;
+            next.resume_with = Self::return_held;
             next.held = true;
         } else {
             lua.host_release_frame()?;
         }"""
+        capture_prefix = """                        #[cfg(feature = "c-host")]
+                        let saved_prefix = if let Some(failure) = &mut self.threads.peer_failure
+                            && protected_boundary(stack).is_none()
+                        {
+                            let prefix = self.debug_state.stack.len().saturating_sub(1);
+                            Some((
+                                std::mem::replace(&mut failure.unprotected, prefix),
+                                std::mem::replace(&mut failure.resume_prefix, prefix),
+                            ))
+                        } else {
+                            None
+                        };
+                        let out = self.guarded(|vm| continuation.resume(vm, values));
+                        #[cfg(feature = "c-host")]
+                        if let Some((depth, prefix)) = saved_prefix
+                            && let Some(failure) = &mut self.threads.peer_failure
+                        {
+                            failure.unprotected = depth;
+                            failure.resume_prefix = prefix;
+                        }
+                        let mut out = out?;"""
+        hold_return = """        let returning = has_record && results >= 0;
+        if returning {
+            send(Reply::RetainFrame, self.threads.current as i64, &[])?;
+        }"""
+        finish_return = """        let result = self.finish_api(s, values, outcome);
+        self.roots.restore(mark);
+        if returning {
+            super::test_api::ApiContinuation::finish_held(self)?;
+        }"""
         if (client.count("int64_t value = result==-2 && frame ? -6 : result;") != 1
+                or rust.count(capture_prefix) != 1 or host.count(hold_return) != 1
+                or host.count(finish_return) != 1 or host.index(hold_return) >= host.index(finish_return)
+                or api.count("Self::finish_held(lua)?;") != 1
                 or host.count(bare) != 1 or api.count(resume) != 1
                 or rust.count(".unwind(self, Err(message))") != 1
                 or api.count("lua.host_release_frame()?;") != 2
                 or host.count("send(Reply::ReleaseFrame, self.threads.current as i64, &[])") != 1):
-            raise ValueError("review bare callback suspension and return")
+            raise ValueError("review resumed callback errors and implicit close ownership")
         resume_error = """                if (frame) frame->handler=L->handler;
                 recover_frames(L,resuming);
                 result=k.resume(L,resuming,k.ctx);"""
@@ -691,7 +724,7 @@ def check(module, model, name):
                     // slot are not caller temporaries.
                     s.values.pop();
                 }
-                if failure.unprotected != 0
+                if failure.unprotected != failure.resume_prefix
                     && let Some(function) = self.debug_state.stack.last()
                 {
                     failure.failed_calls.push(function.clone());

@@ -1151,6 +1151,68 @@ static void partial_substitution_close(void) {
     lua_close(L);
 }
 
+static void live_substitution_close(void) {
+    lua_State *L=luaL_newstate();
+    assert(L);
+    luaL_openlibs(L);
+    assert(!luaL_dostring(L,
+        "local base=string.rep('X',1025)\n"
+        "local grow=string.rep('Y',1900)\n"
+        "local subject=base..'aa'\n"
+        "local mt=debug.getregistry()['_UBOX*']\n"
+        "local old=mt.__close\n"
+        "local token,outer,inner={},nil,nil\n"
+        "local closed={}\n"
+        "mt.__close=function(box,e)\n"
+        " closed[#closed+1]={box,e}\n"
+        " old(box,e)\n"
+        "end\n"
+        "local calls=0\n"
+        "local answer,total=string.gsub(subject,'a',function()\n"
+        " calls=calls+1\n"
+        " local tag,box=debug.getlocal(2,4)\n"
+        " assert(tag=='(C temporary)' and getmetatable(box)==mt)\n"
+        " if calls==1 then\n"
+        "  outer=box\n"
+        "  local copy,n=string.gsub(base..'b','b',function()\n"
+        "   local _,nested=debug.getlocal(2,4)\n"
+        "   assert(nested~=outer and getmetatable(nested)==mt)\n"
+        "   inner=nested\n"
+        "   collectgarbage()\n"
+        "   return false\n"
+        "  end)\n"
+        "  assert(copy==base..'b' and n==1 and #closed==1 and closed[1][1]==inner)\n"
+        "  return grow\n"
+        " end\n"
+        " assert(box==outer)\n"
+        " return '!'\n"
+        "end)\n"
+        "assert(calls==2 and answer==base..grow..'!' and total==2)\n"
+        "assert(#closed==2 and closed[2][1]==outer)\n"
+        "local ok,e=pcall(string.gsub,subject,'a',function()\n"
+        " local _,box=debug.getlocal(2,4)\n"
+        " outer=box\n"
+        " error(token,0)\n"
+        "end)\n"
+        "assert(not ok and e==token and #closed==3)\n"
+        "assert(closed[3][1]==outer and closed[3][2]==token)\n"
+        "local edits=0\n"
+        "local replacement=setmetatable({}, {__close=function(_,err)\n"
+        " assert(err==token)\n"
+        " edits=edits+1\n"
+        "end})\n"
+        "local map=setmetatable({},{__index=function()\n"
+        " assert(debug.setlocal(2,4,replacement)=='(C temporary)')\n"
+        " collectgarbage()\n"
+        " error(token,0)\n"
+        "end})\n"
+        "ok,e=pcall(string.gsub,subject,'a',map)\n"
+        "assert(not ok and e==token and edits==1 and #closed==3)\n"
+        "mt.__close=old\n"
+    ));
+    lua_close(L);
+}
+
 static void partial_pack_close(void) {
     for (int edit=0;edit<2;edit++) {
         lua_State *L=luaL_newstate();
@@ -1830,6 +1892,7 @@ static void fresh_library_quotas(void) {
     format_callback_slots();
     partial_format_close();
     partial_substitution_close();
+    live_substitution_close();
     partial_pack_close();
     substitution_box_slots();
     substitution_box_close();

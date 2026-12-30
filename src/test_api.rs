@@ -193,26 +193,32 @@ impl ApiContinuation {
     #[cfg(feature = "c-host")]
     pub(super) fn bare_yield(slots: ApiStack, closing: Vec<usize>) -> Self {
         Self {
-            resume_with: Self::return_bare,
+            resume_with: Self::return_held,
             held: true,
             ..Self::peer(slots, closing, None)
         }
     }
 
     #[cfg(feature = "c-host")]
-    fn return_bare(self, lua: &mut Lua, values: Values) -> Result<Values> {
+    fn return_held(self, lua: &mut Lua, values: Values) -> Result<Values> {
         let result = self.resume_inner(lua, values);
+        Self::finish_held(lua)?;
+        result
+    }
+
+    #[cfg(feature = "c-host")]
+    pub(super) fn finish_held(lua: &mut Lua) -> Result<()> {
         // An implicit closer can suspend this return again. Keep its
         // owner live across the entire sequence of closing calls.
         if let Some((Some(_), next)) = &mut lua.threads.api_request
             && next.returning.is_some()
         {
-            next.resume_with = Self::return_bare;
+            next.resume_with = Self::return_held;
             next.held = true;
         } else {
             lua.host_release_frame()?;
         }
-        result
+        Ok(())
     }
 
     #[cfg(feature = "c-host")]

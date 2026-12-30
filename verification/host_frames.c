@@ -36,7 +36,7 @@ static void request(lua_State *L, const char *op, int64_t bytes, int64_t b,
 }
 enum { LUA_YIELD=1 };
 #include "../c-host/shrink_frames.inc"
-static void check(unsigned n, unsigned active, unsigned parked) {
+static void check(unsigned n, unsigned active, unsigned parked, unsigned held) {
     jmp_buf handler;
     lua_State state={n ? pool : NULL};
     attempts=0;
@@ -47,7 +47,8 @@ static void check(unsigned n, unsigned active, unsigned parked) {
          * arbitrary parking masks symbolic through both list operations. */
         int saved=i<active && (parked & (1u<<i));
         pool[i].handler=i<active && !saved ? &handler : NULL;
-        pool[i].callback=saved ? -(int64_t)(i+1) : (int64_t)(i+1);
+        int64_t marker=(held & (1u<<i)) ? INT64_MIN : -(int64_t)(i+1);
+        pool[i].callback=saved ? marker : (int64_t)(i+1);
         assert(frame_busy(&pool[i])==(i<active));
         pool[i].next=i+1<n ? &pool[i+1] : NULL;
     }
@@ -73,7 +74,9 @@ static void check(unsigned n, unsigned active, unsigned parked) {
             assert(next==&pool[i]);
             if (i<active && (parked & (1u<<i))) {
                 /* Exactly the input of the second half of check_owner. */
-                assert(!pool[i].handler && pool[i].callback==-(int64_t)(i+1));
+                assert(!pool[i].handler);
+                if (held & (1u<<i)) assert(pool[i].callback==INT64_MIN);
+                else assert(pool[i].callback==-(int64_t)(i+1));
                 assert(frame_busy(&pool[i]));
             } else {
                 assert(pool[i].handler==(i<active ? &handler : NULL));
@@ -90,9 +93,13 @@ static void check(unsigned n, unsigned active, unsigned parked) {
 #ifndef VERIFY_FRAMES
     /* Also exercise the complete composition on every finite fixture. */
     for (unsigned i=0;i<active;++i) {
-        if (parked & (1u<<i)) {
+        if ((parked & ~held) & (1u<<i)) {
             assert(unpark_frame(&pool[i],i+1)==&pool[i] && !frame_busy(&pool[i]));
         }
+    }
+    reset_records(state.frames);
+    for (unsigned i=0;i<active;++i) {
+        assert(frame_busy(&pool[i])==!(parked & (1u<<i)));
     }
 #endif
 }
@@ -113,6 +120,11 @@ static void check_owner(int64_t handle,int linked) {
     record=unpark_frame(&owner,handle);
     assert(record==&owner && !frame_busy(&owner));
     assert(owner.next==tail && !owner.callback && neighbor.callback==-handle);
+    assert(retain_record(&owner));
+    assert(frame_busy(&owner) && !owner.handler && owner.callback==INT64_MIN);
+    assert(release_record(&owner)==!linked);
+    reset_records(&owner);
+    assert(!frame_busy(&owner) && neighbor.callback==-handle);
 }
 static int resume_callback(lua_State *L,int status,lua_KContext ctx) {
     (void)L; (void)ctx;
@@ -187,9 +199,10 @@ int main(void) {
     _Static_assert(FRAME_COUNT <= 6 && ACTIVE_COUNT <= FRAME_COUNT, "invalid prefix");
     __CPROVER_havoc_object(&fail_at);
     __CPROVER_assume(fail_at<=2);
-    unsigned parked;
+    unsigned parked,held;
     __CPROVER_havoc_object(&parked);
-    check(FRAME_COUNT, ACTIVE_COUNT, parked);
+    __CPROVER_havoc_object(&held);
+    check(FRAME_COUNT, ACTIVE_COUNT, parked, held);
 #if FRAME_COUNT==0
     int linked;
     int64_t handle;
@@ -208,7 +221,10 @@ int main(void) {
         for (unsigned n=0;n<=6;n++)
             for (unsigned active=0;active<=n;active++)
                 for (unsigned parked=0;parked<(1u<<active);parked++)
-                    check(n,active,parked);
+                    for (unsigned held=parked;;held=(held-1)&parked) {
+                        check(n,active,parked,held);
+                        if (!held) break;
+                    }
     check_owner(1,0);
     check_owner(INT64_MAX,1);
     check_nested(1,INT64_MAX);

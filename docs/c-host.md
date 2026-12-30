@@ -491,6 +491,10 @@ and control flow through callbacks.
   When no replacement changes the subject, `string.gsub` returns the
   original string. The client reserves a large temporary buffer for
   the scanned prefix without shrinking it or allocating a new string.
+  Before entering a replacement callback with a promoted prefix, the
+  worker reserves the box and exposes its editable stack slot. The same
+  userdata survives growth and nested replacements. An unchanged result
+  or thrown value leaves the scanned bytes available to its closer.
   A limit or anchor may shorten this prefix. A promoted buffer runs
   the registered `__close` method before returning. For an unchanged
   subject the box still owns the scanned bytes. After publication of
@@ -506,7 +510,7 @@ and control flow through callbacks.
   During conversion, `debug.getlocal` can inspect the current placeholder
   or buffer. Changing that slot redirects the closer. Nested formatters
   retain separate storage handles, including across collections.
-  `table.concat`, `utf8.char`, `string.dump`, `string.gsub` and
+  `table.concat`, `utf8.char`, `string.dump`, template-only `string.gsub` and
   `string.pack` use one reservation based on the final byte count.
   `os.date` also accounts for its last 250-byte conversion window.
   Lua can grow these buffers in several stages, so the size and timing

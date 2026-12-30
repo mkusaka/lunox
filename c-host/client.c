@@ -534,7 +534,7 @@ static void invoke(lua_State *L, int64_t handle, int resuming) {
     /* A hook has no call record of its own. */
     int64_t value = result==-2 && frame ? -6 : result;
     memcpy(header+16,&value,8);
-    if (frame && (result==-1 || result==-5)) {
+    if (frame && (result>=0 || result==-1 || result==-5)) {
         int64_t has_record=1;
         memcpy(header+24,&has_record,8);
     }
@@ -1033,13 +1033,21 @@ retry_request:
             if (!transfer(L->fd,reply,sizeof(reply),1)) abort();
             continue;
         }
-        if (status==LX_OPEN_FORMAT || status==LX_GROW_FORMAT || status==LX_END_FORMAT) {
+        if (status==LX_OPEN_FORMAT || status==LX_GROW_FORMAT ||
+            status==LX_END_FORMAT || status==LX_SCRATCH_FORMAT) {
             unsigned char reply[40]="readbox";
             int64_t result=0;
-            if (status==LX_END_FORMAT) {
+            if (status==LX_END_FORMAT || status==LX_SCRATCH_FORMAT) {
                 ReadBox *box=active_format(L,format_ids,format_depth,value);
                 --format_depth;
-                if (n) result=publish_box(L,&box,(size_t)n,1);
+                if (status==LX_SCRATCH_FORMAT) {
+                    /* Unchanged or failed substitution. The payload
+                     * stays mutable and belongs to the pending closer. */
+                    if ((uint64_t)n>box->buffer.bytes ||
+                        !transfer(L->fd,box->buffer.data,(size_t)n,0)) abort();
+                    box->header.offset=0;
+                    result=1;
+                } else if (n) result=publish_box(L,&box,(size_t)n,1);
                 else {
                     /* Conversion failed. Ordinary closing or thread reset
                      * now owns the still-allocated mutable bytes. */

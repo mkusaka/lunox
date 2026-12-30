@@ -199,6 +199,37 @@ impl Lua {
         Ok(values)
     }
 
+    // Keep the actual callback slots editable while the raw reservation
+    // handle stays private. A replacement of the last slot redirects
+    // only the closer, even if the replacement itself triggers a GC.
+    #[cfg(all(feature = "c-host", target_os = "linux"))]
+    fn substitution_callback(
+        &mut self,
+        args: &mut [Value],
+        boxed: &mut Value,
+        live: &mut Option<(usize, super::locals::Bindings)>,
+        call: impl FnOnce(&mut Self) -> Result<Value>,
+    ) -> Result<Value> {
+        // Reuse the cells and their GC roots across every match.
+        if live.is_none() {
+            let Some(frame) = self.debug_state.locals.last() else {
+                return call(self);
+            };
+            let base = frame.bindings.len();
+            self.debug_state
+                .retain_native(args.iter().cloned().chain([boxed.clone()]));
+            let frame = self.debug_state.locals.last().unwrap();
+            frame.root_for_hook(&mut self.roots);
+            *live = Some((base, frame.bindings.clone()));
+        }
+        let (base, cells) = live.as_ref().unwrap();
+        let outcome = call(self);
+        for (value, (_, cell)) in args.iter_mut().chain([boxed]).zip(&cells[*base..]) {
+            *value = cell.borrow().clone();
+        }
+        outcome
+    }
+
     fn gsub(&mut self, slots: &mut [Value], _promoting: &mut Option<Value>) -> Result<Values> {
         let mut args = slots.iter().cloned();
         let source = shared_arg(args.next())?;
@@ -273,6 +304,12 @@ impl Lua {
                 other => self.gsub_result(other, slots, _promoting),
             };
         }
+        #[cfg(all(feature = "c-host", target_os = "linux"))]
+        let mut active = None;
+        #[cfg(all(feature = "c-host", target_os = "linux"))]
+        let mut capacity = 1024;
+        #[cfg(all(feature = "c-host", target_os = "linux"))]
+        let mut live = None;
         let mut in_callback = false;
         let mut rejected = Vec::new();
         let table = matches!(replacement, Value::Table(_));
@@ -286,18 +323,38 @@ impl Lua {
             &mut failed,
             |captures, _offset| {
                 in_callback = true;
+                #[cfg(all(feature = "c-host", target_os = "linux"))]
+                if self.peer.is_some() && _offset > capacity {
+                    capacity =
+                        self.host_format_reserve(&mut active, slots, _offset, _promoting.take())?;
+                }
                 self.tick()?;
-                let result = if table {
-                    let key = captures.into_iter().next().ok_or("missing match")?;
-                    #[cfg(all(feature = "c-host", target_os = "linux"))]
-                    self.host_buffer_string(&key, slots, None)?;
-                    self.lookup(replacement.clone(), key)?
+                let target = slots[2].clone();
+                #[cfg(all(feature = "c-host", target_os = "linux"))]
+                if table {
+                    if let Some(key) = captures.first() {
+                        self.host_buffer_string(key, slots, None)?;
+                    }
                 } else {
-                    #[cfg(all(feature = "c-host", target_os = "linux"))]
-                    self.host_capture_args(slots, &replacement, &captures)?;
-                    let values = self.call(replacement.clone(), captures)?;
-                    values.into_iter().next().unwrap_or(Value::Nil)
+                    self.host_capture_args(slots, &target, &captures)?;
+                }
+                let call = |vm: &mut Self| -> Result<Value> {
+                    if table {
+                        let key = captures.into_iter().next().ok_or("missing match")?;
+                        vm.lookup(target, key)
+                    } else {
+                        let values = vm.call(target, captures)?;
+                        Ok(values.into_iter().next().unwrap_or(Value::Nil))
+                    }
                 };
+                #[cfg(all(feature = "c-host", target_os = "linux"))]
+                let result = if let Some((boxed, _)) = &mut active {
+                    self.substitution_callback(slots, boxed, &mut live, call)?
+                } else {
+                    call(self)?
+                };
+                #[cfg(not(all(feature = "c-host", target_os = "linux")))]
+                let result = call(self)?;
                 #[cfg(all(feature = "c-host", target_os = "linux"))]
                 let result =
                     if matches!(result, Value::Int(_) | Value::Float(_)) && self.peer.is_some() {
@@ -330,6 +387,46 @@ impl Lua {
                 Ok(result)
             },
         );
+        #[cfg(all(feature = "c-host", target_os = "linux"))]
+        if let Some((base, cells)) = live {
+            drop(cells);
+            if let Some(frame) = self.debug_state.locals.last_mut() {
+                std::rc::Rc::make_mut(&mut frame.bindings).truncate(base);
+            }
+        }
+        #[cfg(all(feature = "c-host", target_os = "linux"))]
+        if active.is_some() {
+            // Only a changed result moves out the prefix vector. A
+            // failed conversion or unchanged result still owns it.
+            let size = match &outcome {
+                Ok((values, 0)) => match values.first() {
+                    Some(Value::Bytes(text)) => text.len(),
+                    _ => unreachable!(),
+                },
+                _ => buffer.prefix.len(),
+            };
+            if size > capacity {
+                self.host_format_reserve(&mut active, slots, size, None)?;
+            }
+            if let Some(active) = active {
+                let outcome = match outcome {
+                    Err(message) if !in_callback => {
+                        let mut args = slots.to_vec();
+                        args.push(active.0.clone());
+                        if let Some(captures) = failed
+                            && !table
+                        {
+                            rejected.push(replacement);
+                            rejected.extend(captures);
+                        }
+                        self.pattern_error(&args, false, rejected, message)
+                            .map(|v| (v, 0))
+                    }
+                    other => other,
+                };
+                return self.finish_substitution(active, slots, &buffer.prefix, outcome);
+            }
+        }
         match outcome {
             Err(message) if !in_callback => {
                 if let Some(captures) = failed

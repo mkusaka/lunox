@@ -93,4 +93,6 @@ pub(crate) enum Reply {
     GrowFormat = 225,
     #[cfg(target_os = "linux")]
     EndFormat = 226,
+    #[cfg(target_os = "linux")]
+    ScratchFormat = 227,
 }

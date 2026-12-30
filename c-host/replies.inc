@@ -57,4 +57,5 @@ enum LunoxReply {
     LX_OPEN_FORMAT = 224,
     LX_GROW_FORMAT = 225,
     LX_END_FORMAT = 226,
+    LX_SCRATCH_FORMAT = 227,
 };
