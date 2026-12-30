@@ -1417,6 +1417,59 @@ static void substitution_box_close(void) {
     lua_close(L);
 }
 
+/* Keep the exact order independent of a potentially lossy cast. */
+static void comparison_boundaries(void) {
+    enum { LESS=-1, EQUAL=0, GREATER=1, UNORDERED=2 };
+    static const struct {
+        lua_Integer i;
+        lua_Number f;
+        int order, exact;
+        lua_Integer converted;
+    } pairs[]={
+        {0, -0.0, EQUAL, 1, 0},
+        {0, 0x1p-1074, LESS, 0, 0},
+        {0, -0x1p-1074, GREATER, 0, 0},
+        {4503599627370495LL, 0x1.fffffffffffffp51, LESS, 0, 0},
+        {-4503599627370495LL, -0x1.fffffffffffffp51, GREATER, 0, 0},
+        {9007199254740992LL, 0x1p53, EQUAL, 1, 9007199254740992LL},
+        {9007199254740993LL, 0x1p53, GREATER, 1, 9007199254740992LL},
+        {-9007199254740993LL, -0x1p53, LESS, 1, -9007199254740992LL},
+        {LUA_MAXINTEGER, 0x1.fffffffffffffp62, GREATER, 1, LUA_MAXINTEGER-1023},
+        {LUA_MAXINTEGER, 0x1p63, LESS, 0, 0},
+        {LUA_MININTEGER, -0x1p63, EQUAL, 1, LUA_MININTEGER},
+        {LUA_MININTEGER+1, -0x1p63, GREATER, 1, LUA_MININTEGER},
+        {LUA_MININTEGER, -0x1.0000000000001p63, GREATER, 0, 0},
+        {LUA_MAXINTEGER, INFINITY, LESS, 0, 0},
+        {LUA_MININTEGER, -INFINITY, GREATER, 0, 0},
+        {0, NAN, UNORDERED, 0, 0}
+    };
+    lua_State *L=luaL_newstate();
+    assert(L);
+    for (size_t k=0;k<sizeof pairs/sizeof pairs[0];++k) {
+        lua_pushinteger(L,pairs[k].i);
+        lua_pushnumber(L,pairs[k].f);
+        for (int reverse=0;reverse<2;++reverse) {
+            int a=reverse?-1:1, b=reverse?1:-1;
+            int lt=pairs[k].order==(reverse?GREATER:LESS);
+            int eq=pairs[k].order==EQUAL;
+            assert(lua_compare(L,a,b,LUA_OPLT)==lt);
+            assert(lua_compare(L,a,b,LUA_OPLE)==(lt || eq));
+            assert(lua_compare(L,a,b,LUA_OPEQ)==eq);
+            assert(lua_rawequal(L,a,b)==eq);
+            int exact;
+            assert(lua_tointegerx(L,-1,&exact)==pairs[k].converted);
+            assert(exact==pairs[k].exact);
+        }
+        assert(lua_gettop(L)==2 && lua_isinteger(L,1) && !lua_isinteger(L,-1));
+        assert(lua_tointeger(L,1)==pairs[k].i);
+        lua_Number number=lua_tonumber(L,-1);
+        assert(isnan(pairs[k].f)?isnan(number):number==pairs[k].f);
+        if (number==0) assert(signbit(number));
+        lua_pop(L,2);
+    }
+    lua_close(L);
+}
+
 /* A failed comparison yield leaves the caller resumable. Inspect the
  * later legal yield and the final return through the public C stack. */
 static void comparison_status(void) {
@@ -2296,6 +2349,7 @@ static void fresh_library_quotas(void) {
     partial_pack_close();
     substitution_box_slots();
     substitution_box_close();
+    comparison_boundaries();
     comparison_status();
     math_comparison_slots();
     package_peer_failure();

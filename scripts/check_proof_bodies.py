@@ -7317,6 +7317,30 @@ def check_calendar():
     print("Gregorian and ISO week arithmetic excerpts match")
 
 
+def check_decimal_roundtrip():
+    # These are the calls at which the numerical contract assumes a
+    # nearest decimal result and a nearest binary64 parser, respectively.
+    source = (ROOT / "src/format.rs").read_text(encoding="utf8")
+    stdlib = (ROOT / "src/stdlib.rs").read_text(encoding="utf8")
+    for text, snippet in (
+        (source, """    let general = matches!(kind, b'g' | b'G');
+    let places = if general {
+        precision.saturating_sub(1)
+    } else {
+        precision
+    };"""),
+        (source, 'let exp = format!("{n:.places$e}");'),
+        (source, """        if general && (-4..=places as i32).contains(&power) {
+            let count = (places as i32 - power) as usize;
+            format!("{n:.count$}")"""),
+        (source, 'for form in [b"%.16e".as_slice(), b"%#.17g"]'),
+        (source, 'for form in [b"%.15e".as_slice(), b"%#.16g"]'),
+        (stdlib, 'Token::Float(unsigned.parse().ok()?)'),
+    ):
+        if text.count(snippet) != 1:
+            raise ValueError("review decimal round-trip assumptions")
+
+
 def check_hex_format():
     source = (ROOT / "src/format.rs").read_text(encoding="utf8")
     model = (ROOT / "verification/hex_format.smt2").read_text(encoding="utf8")
@@ -7707,6 +7731,7 @@ def check_register_fragment():
 if __name__ == "__main__":
     check_calendar()
     check_loaded_name()
+    check_decimal_roundtrip()
     check_hex_format()
     check_math_order()
     check_handler_frames()

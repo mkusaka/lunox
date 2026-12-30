@@ -2677,6 +2677,30 @@ The source checker tracks the paths connecting these kernels. The Verus
 argument does not model arbitrary Rust string splitting or the decimal
 floating-point fallback in `str::parse`.
 
+## Seventeen-digit decimal round trips
+
+[decimal_roundtrip.smt2](decimal_roundtrip.smt2) proves the numerical
+contract of `%.16e` and `%#.17g` for finite nonzero magnitudes. The
+alternate form keeps a decimal point so whole values still use the
+floating-point parser. For biased exponent field `f`, measure values
+in units of `B = 2^(max(f, 1) - 1075)`. The input magnitude `X` becomes
+its integer significand `m = X/B`. The lower gap can shrink to half a
+unit at normal powers of two. The upper gap uses a virtual successor
+at 2¹⁰²⁴ to account for overflow.
+
+The four checks bound both gaps below by `m / 2^53`, place a nearest
+17-digit result strictly between the two binary rounding midpoints,
+show that 16 digits can lose the successor of 1, and check a second
+rounding on a coarser decimal grid after a carry. The decimal quantum
+in these units is `q = 10^(floor(log10(X)) - 16) / B`, chosen before
+rounding. The first decimal error is at most `q/2`.
+
+The proof assumes nearest rounding by Rust's formatting and parsing
+routines and the ordinary positional interpretation of decimal text.
+The source checker tracks the calls and precision selection. Runtime
+tests round-trip selected significands for every finite exponent field,
+including signed zero, and reproduce the 16-digit collision.
+
 ## Hexadecimal floating-point output
 
 [hex_format.smt2](hex_format.smt2) checks the unsigned significand and

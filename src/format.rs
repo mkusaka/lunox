@@ -584,6 +584,37 @@ mod tests {
     }
 
     #[test]
+    fn seventeen_decimal_digits_recover_each_binary64_exponent() -> Result<(), String> {
+        // Retain the decimal point in %g so that even whole values go
+        // through the floating-point parser, including negative zero.
+        for field in 0..=2046_u64 {
+            for fraction in [0, 1, (1_u64 << 52) - 1] {
+                let bits = (field << 52) | fraction;
+                let sign = u64::from(fraction == 1 || bits == 0) << 63;
+                let input = Float(f64::from_bits(bits | sign));
+                for form in [b"%.16e".as_slice(), b"%#.17g"] {
+                    let text = apply(form, std::slice::from_ref(&input))?;
+                    let Some(Float(value)) = crate::stdlib::numeric(&Value::bytes(text)) else {
+                        panic!("failed to reparse {input:?} with {form:?}");
+                    };
+                    assert_eq!(value.to_bits(), bits | sign, "{input:?} with {form:?}");
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn sixteen_decimal_digits_can_merge_adjacent_values() -> Result<(), String> {
+        let next = f64::from_bits(1.0_f64.to_bits() + 1);
+        for form in [b"%.15e".as_slice(), b"%#.16g"] {
+            let text = apply(form, &[Float(next)])?;
+            assert_eq!(text, apply(form, &[Float(1.0)])?);
+        }
+        Ok(())
+    }
+
+    #[test]
     fn hex_float_round_trip() -> Result<(), String> {
         // The implicit leading bit is one for normal numbers. At precision
         // zero it decides the tie independently of the biased exponent.
