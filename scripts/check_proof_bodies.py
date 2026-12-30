@@ -632,9 +632,18 @@ def check(module, model, name):
             low: LOW,
             ..Self::default()
         }"""
+        shutdown = """        if self.quiet_stream_shutdown(&self.finalizers.order) {
+            return (self.take_output(), None);
+        }
+        self.shutdown()"""
+        dispatch = """        self.exit_request = None;
+        let pending = std::mem::take(&mut self.finalizers.order);
+        self.finalize(pending.into_owned());
+        (self.take_output(), self.take_exit_request())"""
         if (gc.count(registration) != 1
                 or gc.count("self.finalizers.order.to_mut().push(id);") != 1
-                or gc.count("if !self.quiet_stream_shutdown(&pending) {\n            self.finalize(pending.into_owned());") != 1
+                or gc.count(shutdown) != 1
+                or gc.count(dispatch) != 1
                 or rust.count("finalizers: gc::Finalizers::standard_streams(),") != 1):
             raise ValueError("review initial stream finalizer order and membership")
         if (rust.count(streams) != 1 or rust.count(init) != 1 or rust.count(read) != 1

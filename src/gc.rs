@@ -1326,18 +1326,20 @@ impl Lua {
     /// The embedding process remains in control of termination.
     #[inline]
     pub fn close_with_exit(mut self) -> (Vec<u8>, Option<super::ExitRequest>) {
+        if self.quiet_stream_shutdown(&self.finalizers.order) {
+            return (self.take_output(), None);
+        }
         self.shutdown()
     }
 
     // Keep the public operation consuming, but let the dispatcher borrow
     // the existing state in place until its ordinary destructor runs.
+    #[cold]
     #[inline(never)]
     fn shutdown(&mut self) -> (Vec<u8>, Option<super::ExitRequest>) {
         self.exit_request = None;
         let pending = std::mem::take(&mut self.finalizers.order);
-        if !self.quiet_stream_shutdown(&pending) {
-            self.finalize(pending.into_owned());
-        }
+        self.finalize(pending.into_owned());
         (self.take_output(), self.take_exit_request())
     }
 
