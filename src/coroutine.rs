@@ -1300,6 +1300,23 @@ impl Lua {
                             self.debug_state.failed = Some(Vec::new());
                             self.debug_state.retry_depth = Some(self.native_depth);
                         }
+                        // Named Lua calls on the heap charge native depth even
+                        // though they introduce no protection boundary. Keep
+                        // the base throw inspectable across just those calls.
+                        #[cfg(all(feature = "c-host", target_os = "linux"))]
+                        let bridge_depth = if matches!(target, Value::Native("error" | "assert"))
+                            && self.debug_state.bridge_entry.is_some()
+                            && let Some(depth) = self.debug_state.retry_depth
+                            && depth < self.native_depth
+                            && stack.iter().all(|entry| matches!(entry, Activation::Lua(_)))
+                            && stack.iter().filter(|entry| {
+                                matches!(entry, Activation::Lua(f) if f.native_dispatch)
+                            }).count() == self.native_depth - depth
+                        {
+                            self.debug_state.retry_depth.replace(self.native_depth)
+                        } else {
+                            None
+                        };
                         // An unprotected native entry has not pushed its
                         // own function yet. A continuation below already has.
                         #[cfg(feature = "c-host")]
@@ -1344,6 +1361,10 @@ impl Lua {
                             && let Some(failure) = &mut self.threads.peer_failure
                         {
                             failure.replace_prefix(saved);
+                        }
+                        #[cfg(all(feature = "c-host", target_os = "linux"))]
+                        if let Some(depth) = bridge_depth {
+                            self.debug_state.retry_depth = Some(depth);
                         }
                         #[cfg(feature = "c-host")]
                         let restored =

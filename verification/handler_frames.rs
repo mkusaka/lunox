@@ -2393,3 +2393,542 @@ verus! {
 //     self.mark_live(true);
 // }
 // END gc_exposed_atomic_probe
+
+verus! {
+    enum HeapHookParent {
+        Lua,
+        ProtectedLua,
+        Pairs,
+        Forward,
+        Base,
+        Other,
+    }
+
+    spec fn can_trace_heap(parent: HeapHookParent) -> bool {
+        parent is Lua || parent is ProtectedLua || parent is Pairs || parent is Forward
+    }
+
+    // A row is the identity of the corresponding function/site/locals
+    // triple. Hook edits can change that row's contents, so they are
+    // deliberately not part of its identity.
+    type HookRow = u64;
+    type HookSlot = (usize, HookRow);
+
+    spec fn hook_slots(
+        slots: Seq<HookSlot>, rows: Seq<HookRow>, caller: Seq<HookRow>,
+    ) -> bool {
+        &&& rows.len() == caller.len() + slots.len()
+        &&& rows.take(caller.len() as int) == caller
+        &&& forall |i:int| 0 <= i < slots.len() ==>
+            #[trigger] slots[i].0 > 0 && rows[caller.len() + i] == slots[i].1
+        &&& forall |i:int,j:int| 0 <= i < j < slots.len() ==>
+            #[trigger] slots[i].0 < #[trigger] slots[j].0
+    }
+
+    spec fn hooks_fit_heap(slots: Seq<HookSlot>, heap_depth: int) -> bool {
+        slots.len() == 0 || slots.last().0 < heap_depth
+    }
+
+    // The resumable path publishes its normal debugger row without a
+    // synchronous ledger entry. An empty synchronous heap is already
+    // represented by the enclosing dispatcher.
+    fn trace_heap_slots(
+        slots: &mut Vec<HookSlot>, rows: &mut Vec<HookRow>,
+        parent: HeapHookParent, depth: usize, resumable: bool, enabled: bool, busy: bool,
+        row: HookRow, Ghost(caller): Ghost<Seq<HookRow>>,
+    ) -> (publish: bool)
+        requires
+            hook_slots(old(slots)@, old(rows)@, caller),
+            !resumable && enabled && !busy && can_trace_heap(parent) ==> ({
+                &&& depth > 0 && old(rows)@.len() < usize::MAX
+                &&& hooks_fit_heap(old(slots)@, depth as int)
+            }),
+        ensures
+            hook_slots(final(slots)@, final(rows)@, caller),
+            publish == (resumable || (enabled && !busy && can_trace_heap(parent))),
+            ({
+                let synchronous = !resumable && publish;
+                &&& final(slots)@ == if synchronous { old(slots)@.push((depth, row)) } else { old(slots)@ }
+                &&& final(rows)@ == if synchronous { old(rows)@.push(row) } else { old(rows)@ }
+                &&& (synchronous ==> hooks_fit_heap(final(slots)@, depth + 1))
+            }),
+    {
+        if resumable {
+            return true;
+        }
+        if !enabled || busy || !matches!(
+            parent, HeapHookParent::Lua | HeapHookParent::ProtectedLua
+                | HeapHookParent::Pairs | HeapHookParent::Forward
+        ) {
+            return false;
+        }
+        let ghost before = slots@;
+        slots.push((depth, row));
+        rows.push(row);
+        proof {
+            assert(rows@.take(caller.len() as int) =~= caller);
+            assert forall |i:int,j:int| 0 <= i < j < slots@.len() implies
+                #[trigger] slots@[i].0 < #[trigger] slots@[j].0 by {
+                if j == before.len() && i != j - 1 {
+                    assert(before[i].0 < before[j - 1].0);
+                }
+            }
+        }
+        true
+    }
+
+    fn pop_heap_slot(
+        slots: &mut Vec<HookSlot>, rows: &mut Vec<HookRow>, Ghost(caller): Ghost<Seq<HookRow>>,
+    )
+        requires hook_slots(old(slots)@, old(rows)@, caller), old(slots)@.len() > 0,
+        ensures
+            hook_slots(final(slots)@, final(rows)@, caller),
+            final(slots)@ == old(slots)@.drop_last(),
+            final(rows)@ == old(rows)@.drop_last(),
+    {
+        slots.pop();
+        rows.pop();
+        assert(rows@.take(caller.len() as int) =~= caller);
+    }
+
+    // A completed tracked return pops its ownership record even if
+    // the hook disabled itself. A failing hook leaves the record for
+    // the recovery loop or the wrapper cleanup. Returning a tail call
+    // skips the return hook and supplies ok=true for the pop.
+    fn traced_heap_return(
+        slots: &mut Vec<HookSlot>, rows: &mut Vec<HookRow>, depth: usize, ok: bool,
+        Ghost(caller): Ghost<Seq<HookRow>>,
+    ) -> (matched: bool)
+        requires
+            hook_slots(old(slots)@, old(rows)@, caller),
+            hooks_fit_heap(old(slots)@, depth + 1),
+        ensures
+            hook_slots(final(slots)@, final(rows)@, caller),
+            matched == (old(slots)@.len() > 0 && old(slots)@.last().0 == depth),
+            ok ==> hooks_fit_heap(final(slots)@, depth as int),
+            if matched && ok {
+                &&& final(slots)@ == old(slots)@.drop_last()
+                &&& final(rows)@ == old(rows)@.drop_last()
+            } else {
+                &&& final(slots)@ == old(slots)@
+                &&& final(rows)@ == old(rows)@
+            },
+    {
+        let matched = match slots.last() {
+            Some(slot) => slot.0 == depth,
+            None => false,
+        };
+        if matched && ok {
+            let ghost before = slots@;
+            pop_heap_slot(slots, rows, Ghost(caller));
+            proof {
+                if slots@.len() > 0 {
+                    assert(slots@.last() == before[before.len() - 2]);
+                    assert(before[before.len() - 2].0 < before.last().0);
+                }
+            }
+        }
+        matched
+    }
+
+    // Recovery visits the failing debug slots only after the message
+    // handler, then removes the suffix above the protected activation
+    // before running closers. The protected row survives to its return.
+    fn recover_heap_slots(
+        slots: &mut Vec<HookSlot>, rows: &mut Vec<HookRow>, index: usize,
+        Ghost(caller): Ghost<Seq<HookRow>>,
+    )
+        requires hook_slots(old(slots)@, old(rows)@, caller),
+        ensures
+            hook_slots(final(slots)@, final(rows)@, caller),
+            hooks_fit_heap(final(slots)@, index + 1),
+            final(slots)@ == old(slots)@.take(final(slots)@.len() as int),
+            final(rows)@ == old(rows)@.take(final(rows)@.len() as int),
+            forall |i:int| 0 <= i < old(slots)@.len() ==>
+                (i < final(slots)@.len()) == (#[trigger] old(slots)@[i].0 <= index),
+    {
+        let ghost before = slots@;
+        let ghost initial_rows = rows@;
+        loop
+            invariant
+                hook_slots(slots@, rows@, caller),
+                before == old(slots)@, initial_rows == old(rows)@,
+                slots@.len() <= before.len(), rows@.len() <= initial_rows.len(),
+                slots@ == before.take(slots@.len() as int),
+                rows@ == initial_rows.take(rows@.len() as int),
+                forall |i:int| slots@.len() <= i < before.len() ==>
+                    #[trigger] before[i].0 > index,
+            decreases slots@.len(),
+        {
+            match slots.last() {
+                Some(slot) if slot.0 > index => {
+                    let ghost depth = slot.0;
+                    assert(before[slots@.len() - 1].0 == depth);
+                    pop_heap_slot(slots, rows, Ghost(caller));
+                    assert(slots@ =~= before.take(slots@.len() as int));
+                    assert(rows@ =~= initial_rows.take(rows@.len() as int));
+                },
+                _ => {
+                    proof {
+                        assert forall |i:int| 0 <= i < slots@.len() implies #[trigger] before[i].0 <= index by {
+                            if i < slots@.len() - 1 {
+                                assert(slots@[i].0 < slots@.last().0);
+                            }
+                        }
+                    }
+                    assert(slots@ == old(slots)@.take(slots@.len() as int));
+                    assert(rows@ == old(rows)@.take(rows@.len() as int));
+                    assert forall |i:int| 0 <= i < old(slots)@.len() implies
+                        (i < slots@.len()) == (#[trigger] old(slots)@[i].0 <= index) by {};
+                    return;
+                },
+            }
+        }
+    }
+
+    // A terminal return/error discards every synchronous debug record
+    // still owned by this dispatch. A resumable dispatch starts with
+    // an empty synchronous ledger and uses its separate restore path.
+    fn finish_heap_slots(
+        slots: &mut Vec<HookSlot>, rows: &mut Vec<HookRow>, Ghost(caller): Ghost<Seq<HookRow>>,
+    )
+        requires hook_slots(old(slots)@, old(rows)@, caller),
+        ensures final(slots)@.len() == 0, final(rows)@ == caller,
+    {
+        while slots.len() > 0
+            invariant hook_slots(slots@, rows@, caller),
+            decreases slots@.len(),
+        {
+            pop_heap_slot(slots, rows, Ghost(caller));
+        }
+        assert(rows@.take(caller.len() as int) =~= rows@);
+    }
+}
+
+// BEGIN heap_hook_entry_guard
+// fn trace_heap_entry(&self, stack: &[Activation], traced: &mut Vec<usize>) -> bool {
+//     if self.threads.yield_depth == Some(self.depth + 1) {
+//         return true;
+//     }
+//     if !self.debug_state.hook_enabled
+//         || self.debug_state.busy
+//         || !matches!(
+//             stack.last(),
+//             Some(
+//                 Activation::Lua(_)
+//                     | Activation::Protected(_, None)
+//                     | Activation::Pairs
+//                     | Activation::Forward
+//             )
+//         )
+//     {
+//         return false;
+//     }
+//     traced.push(stack.len());
+//     true
+// }
+// END heap_hook_entry_guard
+
+// BEGIN heap_hook_dofile_entry
+// ByteExit::TailCall(Value::Native("dofile"), mut args) => {
+//     if self.trace_heap_entry(stack, traced) {
+//         self.debug_state.push(Value::Native("dofile"));
+//         self.transfer_hook("call", &mut args)?;
+//     }
+//     // This resumable entry skips call_named. Capture a
+//     // rejected filename at the current depth instead.
+//     #[cfg(feature = "c-host")]
+//     let capture = self.threads.peer_failure.is_some()
+//         && self.debug_state.require_base.is_none()
+//         && protected_boundary(stack).is_none();
+//     #[cfg(feature = "c-host")]
+//     if capture {
+//         self.threads.peer_failure.as_mut().unwrap().base_error_depth =
+//             Some(self.depth);
+//     }
+//     let result = self.dofile_chunk(args);
+//     #[cfg(feature = "c-host")]
+//     if capture {
+//         self.threads.peer_failure.as_mut().unwrap().base_error_depth = None;
+//     }
+//     let target = result?;
+//     stack.push(Activation::Forward);
+//     action = ByteExit::TailCall(target, vec![]);
+//     continue;
+// }
+// END heap_hook_dofile_entry
+
+// BEGIN heap_hook_pairs_entry
+// ByteExit::TailCall(Value::Native("pairs"), mut args) if !args.is_empty() => {
+//     if self.trace_heap_entry(stack, traced) {
+//         self.debug_state.push(Value::Native("pairs"));
+//         self.transfer_hook("call", &mut args)?;
+//         if self.debug_state.return_slots() {
+//             self.debug_state.retain_native(args.iter().cloned());
+//         }
+//     }
+//     stack.push(Activation::Pairs);
+//     let value = args.first().ok_or("pairs expects a value")?;
+//     if let Some(method) = self.metamethod(value, "__pairs") {
+//         action = ByteExit::TailCall(method, vec![value.clone()]);
+//     } else {
+//         action = ByteExit::Return(vec![
+//             Value::Native("next"),
+//             value.clone(),
+//             Value::Nil,
+//             Value::Nil,
+//         ]);
+//     }
+//     continue;
+// }
+// END heap_hook_pairs_entry
+
+// BEGIN heap_hook_protected_entry
+// if self.trace_heap_entry(stack, traced) {
+//     self.debug_state.push(Value::Native(name));
+//     self.transfer_hook("call", &mut args)?;
+//     if name == "xpcall" {
+//         self.debug_state.retain_native(args.iter().take(2).cloned());
+//     }
+// }
+// // A call hook may have replaced the message handler.
+// if name == "xpcall" && !Self::valid_protection(name, &args) {
+//     return self
+//         .base_argument(name, args, 2, Some("function"))
+//         .map(Stop::Return);
+// }
+// END heap_hook_protected_entry
+
+// BEGIN heap_hook_protected_immediate
+// if stack.len() == limit {
+//     let message = if recovering {
+//         "error in error handling"
+//     } else {
+//         STACK_OVERFLOW
+//     };
+//     let error = match handler {
+//         Some(handler) => self.with_overflow_stack(stack, |vm| {
+//             vm.apply_handler(handler, message)
+//         }),
+//         None => bytes(message),
+//     };
+//     self.native_depth -= 1;
+//     let mut values = vec![Value::Bool(false), error];
+//     let traced_return = traced.last() == Some(&stack.len());
+//     if self.threads.yield_depth == Some(self.depth + 1) || traced_return {
+//         self.transfer_hook("return", &mut values)?;
+//         self.debug_state.pop();
+//         if traced_return {
+//             traced.pop();
+//         }
+//     }
+//     action = ByteExit::Return(values);
+//     continue;
+// }
+// END heap_hook_protected_immediate
+
+// BEGIN heap_hook_lua_entry
+// if let Some(f) = f {
+//     if self.trace_heap_entry(stack, traced) {
+//         self.debug_state.push(target.clone());
+//         self.debug_state.set_call_name(name.take());
+//         if let Some(locals) = self.debug_state.locals.last_mut() {
+//             locals.redirects = redirects;
+//             locals.tail_call = tail;
+//         }
+//         self.transfer_hook(if tail { "tail call" } else { "call" }, &mut args)?;
+//     }
+// END heap_hook_lua_entry
+
+// BEGIN heap_hook_native_return
+// Some(Activation::Pairs | Activation::Forward | Activation::Protected(_, _)) => {
+//     match stack.pop() {
+//         Some(Activation::Pairs) => values.resize(4, Value::Nil),
+//         Some(Activation::Protected(_, base)) => {
+//             if self.native_depth > native_floor
+//                 && charged_boundary(stack.len(), base)
+//             {
+//                 self.native_depth -= 1;
+//             }
+//             values.insert(0, Value::Bool(true));
+//             if base.is_some() {
+//                 action = ByteExit::Return(values);
+//                 continue;
+//             }
+//         }
+//         _ => {}
+//     }
+//     let traced_return = traced.last() == Some(&stack.len());
+//     if self.threads.yield_depth == Some(self.depth + 1) || traced_return {
+//         self.transfer_hook("return", &mut values)?;
+//         self.debug_state.pop();
+//         if traced_return {
+//             traced.pop();
+//         }
+//     }
+//     action = ByteExit::Return(values);
+//     continue;
+// }
+// END heap_hook_native_return
+
+// BEGIN heap_hook_lua_return
+// if traced.last() == Some(&stack.len()) {
+//     if let ByteExit::Return(values) = &mut exit {
+//         self.transfer_hook("return", values)?;
+//     }
+//     self.debug_state.pop();
+//     traced.pop();
+// } else if self.debug_state.return_slots()
+//     && self.threads.yield_depth != Some(self.depth + 1)
+//     && let ByteExit::Return(values) = &mut exit
+// {
+//     self.heap_return_hook(stack, &frame, values)?;
+// }
+// frame.close(self, Ok(exit))?
+// END heap_hook_lua_return
+
+// BEGIN heap_hook_fallback_return
+// fn heap_return_hook(
+//     &mut self,
+//     stack: &[Activation],
+//     frame: &Frame,
+//     values: &mut Values,
+// ) -> Result<()> {
+//     let Some((owner, (func, pc))) = frame.owner.zip(frame.last_instruction()) else {
+//         return Ok(());
+//     };
+//     if stack.is_empty() || !stack.iter().all(|a| {
+//         matches!(a, Activation::Lua(f) if f.owner.is_some() && f.last_instruction().is_some())
+//     }) {
+//         return Ok(());
+//     }
+//     let Some(current) = self.debug_state.locals.last_mut() else {
+//         return Ok(());
+//     };
+//     let returning = std::mem::take(current);
+//     for (i, activation) in stack.iter().enumerate() {
+//         let Activation::Lua(parent) = activation else {
+//             unreachable!()
+//         };
+//         if i != 0 {
+//             self.debug_state
+//                 .push(Value::Function(parent.owner.unwrap()));
+//         }
+//         let (f, pos) = parent.last_instruction().unwrap();
+//         self.debug_state.byte_line(f, pos);
+//         *self.debug_state.locals.last_mut().unwrap() = parent.failed_locals(pos);
+//     }
+//     self.debug_state.push(Value::Function(owner));
+//     self.debug_state.byte_line(func, pc);
+//     *self.debug_state.locals.last_mut().unwrap() = returning;
+//     let result = self.transfer_hook("return", values);
+//     for _ in stack {
+//         self.debug_state.pop();
+//     }
+//     result
+// }
+// END heap_hook_fallback_return
+
+// BEGIN heap_hook_finish
+// fn resume_protected(
+//     &mut self,
+//     stack: &mut Stack,
+//     action: ByteExit,
+//     native_floor: usize,
+//     coroutine_resume: bool,
+// ) -> Result<Stop> {
+//     // Preserve traced callers across inner pcall recovery. Unwind
+//     // only the slots owned by this synchronous dispatch at exit.
+//     let mut traced = Vec::new();
+//     let result = self.resume_traced(stack, action, native_floor, coroutine_resume, &mut traced);
+//     for _ in traced {
+//         self.debug_state.pop();
+//     }
+//     result
+// }
+// END heap_hook_finish
+
+// BEGIN heap_hook_protected_recovery
+// let Some((index, base)) = protected_boundary(stack) else {
+//     return Err(message);
+// };
+// // xpcall inspects the failing frames before unwinding. A
+// // successful __close resumes an already transformed error.
+// #[cfg(feature = "c-host")]
+// let resumed_error = resumed_error
+//     || self
+//         .pending_error
+//         .as_ref()
+//         .is_some_and(|e| self.host_allocation_error(e));
+// if let Some(handler) = recovery_handler(&stack[index], resumed_error) {
+//     // API protection has no Lua xpcall frame of its own.
+//     let (handler, slot) = handler.resolve();
+//     let slot = slot.or_else(|| {
+//         if base.is_none() && self.threads.yield_depth == Some(self.depth + 1) {
+//             self.debug_state.handler_slot()
+//         } else {
+//             None
+//         }
+//     });
+//     let outer = self.native_depth;
+//     if !coroutine_resume {
+//         self.native_depth += normal_close_depth(stack);
+//     }
+//     self.pending_error = Some(self.retry_handler(handler, slot, &message));
+//     self.native_depth = outer;
+// }
+// // lua_resume catches the throw outside the native calls. The
+// // message handler saw the failing depth, while recovery runs
+// // from the resumer's saved level, even without an earlier yield.
+// if coroutine_resume {
+//     self.native_depth = native_floor;
+// } else {
+//     for entry in &mut stack[index + 1..] {
+//         if let Activation::Lua(frame) = entry
+//             && std::mem::take(&mut frame.native_dispatch)
+//             && self.native_depth > native_floor
+//         {
+//             self.native_depth -= 1;
+//         }
+//     }
+// }
+// // Keep the register frames for pending closers, but remove
+// // failed activations from the debugger before entering __close.
+// while traced.last().is_some_and(|slot| *slot > index) {
+//     traced.pop();
+//     self.debug_state.pop();
+// }
+// if let Some(depth) = base {
+//     while self.debug_state.stack.len() > depth {
+//         self.debug_state.pop()
+//     }
+// } else if self.threads.yield_depth == Some(self.depth + 1) {
+//     drop(self.debug_state.suspend_failed());
+// }
+// self.detach_failed_region(stack, index + 1);
+// END heap_hook_protected_recovery
+
+// BEGIN heap_hook_row_push
+// pub(super) fn push(&mut self, f: Value) {
+//     self.stack.push(f);
+//     self.sites.push(CallSite::default());
+//     let bindings = self.initial_bindings(0);
+//     self.locals.push(super::locals::Locals::empty(bindings));
+// }
+// END heap_hook_row_push
+
+// BEGIN heap_hook_row_pop
+// pub(super) fn pop(&mut self) {
+//     // A failed dispatch may have stopped before binding the table.
+//     if self.hook_vararg.is_some() {
+//         let _ = self.take_hook_vararg();
+//     }
+//     self.stack.pop();
+//     #[cfg(feature = "c-host")]
+//     if self.require_base == Some(self.stack.len()) {
+//         self.require_base = None;
+//     }
+//     self.sites.pop();
+//     self.locals.pop();
+// }
+// END heap_hook_row_pop

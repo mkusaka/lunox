@@ -217,7 +217,9 @@ and control flow through callbacks.
   including protected failures and editing every pending guard before
   resetting the coroutine. Deep unprotected loader errors retain the
   heap frames above their native callers. Explicit errors retain the
-  editable close slots with the native error frame.
+  editable close slots with the native error frame. This also covers
+  an error inside a Lua index method and a failed assertion inside
+  a length method called by the index method.
   For a non-callable local, the diagnostic
   follows the actual arguments, including an open result list.
   On Linux the loader bridge restores the overlap between

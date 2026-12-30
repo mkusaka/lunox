@@ -5027,3 +5027,18 @@ remains queued. An earlier scan or another strong reference can
 therefore retain the object in that cycle. Source checks cover
 selection of the exposed activation, API top updates, the shared-cell
 write and the transition from pre-atomic traversal to atomic marking.
+
+The synchronous heap hook ledger keeps a stack-depth marker for each
+additional debug row. A normal return consumes the matching marker
+and row even if a hook disabled itself. A failed return hook leaves
+the pair for protected recovery or terminal cleanup. The message
+handler still sees the failing rows, then recovery removes only
+markers above the protected boundary before entering close methods.
+Terminal cleanup preserves the caller's debug row prefix. The source
+checks cover Lua, protected-call, dofile and pairs entry, return
+dispatch, recovery order and parallel function/site/local push and
+pop. The model assumes nested tracked entries increase in heap
+depth, callbacks balance any temporary rows they own, and the
+separate coroutine or host-base cleanup does not remove tracked
+synchronous rows already handled by the ledger. It tracks row
+identity rather than values a hook may edit.

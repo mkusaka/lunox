@@ -9331,6 +9331,19 @@ def check_handler_frames():
         ("bytevm", "require_bridge_park"),
         ("coroutine", "require_bridge_heap_guard"),
         ("coroutine", "require_bridge_heap_save"),
+        ("coroutine", "heap_hook_entry_guard"),
+        ("coroutine", "heap_hook_dofile_entry"),
+        ("coroutine", "heap_hook_pairs_entry"),
+        ("coroutine", "heap_hook_protected_entry"),
+        ("coroutine", "heap_hook_protected_immediate"),
+        ("coroutine", "heap_hook_lua_entry"),
+        ("coroutine", "heap_hook_native_return"),
+        ("coroutine", "heap_hook_lua_return"),
+        ("coroutine", "heap_hook_fallback_return"),
+        ("coroutine", "heap_hook_finish"),
+        ("coroutine", "heap_hook_protected_recovery"),
+        ("debug", "heap_hook_row_push"),
+        ("debug", "heap_hook_row_pop"),
         ("coroutine", "heap_boundary_fresh_stack"),
         ("coroutine", "heap_boundary_push_lua"),
         ("coroutine", "heap_boundary_step_lua"),
@@ -9403,6 +9416,9 @@ def check_handler_frames():
     ):
         if (ROOT / f"src/{module}.rs").read_text().count(branch) != 1:
             raise ValueError("review nested loader ownership on error")
+    coroutine = (ROOT / "src/coroutine.rs").read_text(encoding="utf8")
+    if coroutine.count("self.trace_heap_entry(stack, traced)") != 4:
+        raise ValueError("review synchronous heap hook entry and debug slot ownership")
     print("handler activation transfer matches")
 
 
