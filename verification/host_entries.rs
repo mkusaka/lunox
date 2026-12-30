@@ -3,6 +3,87 @@
 use vstd::prelude::*;
 
 verus! {
+    // C's point2uint discards high bits before the remainder.
+    fn label_row(address: u32) -> (i: usize)
+        ensures i < 53, i == (address as int) % 53,
+    {
+        // START RUST
+        (address as usize) % 53
+        // END RUST
+    }
+
+    // Store a content token and an owner identity per weak handle.
+    // Liveness is sampled independently at the next access.
+    type LabelSlot=Option<(u64,u64)>;
+    type LabelPair=(LabelSlot,LabelSlot);
+
+    spec fn label_hit(slot:LabelSlot,alive:bool,key:u64) -> Option<u64> {
+        match slot {
+            Some((k,id)) if alive && k==key=>Some(id),
+            _=>None,
+        }
+    }
+
+    spec fn label_access(row:LabelPair,live:(bool,bool),key:u64,new_id:u64)
+        -> (LabelPair,u64,bool)
+    {
+        match label_hit(row.0,live.0,key) {
+            Some(id)=>(row,id,true),
+            None=>match label_hit(row.1,live.1,key) {
+                Some(id)=>(row,id,true),
+                None=>((Some((key,new_id)),row.0),new_id,false),
+            }
+        }
+    }
+
+    fn cache_label(rows:&mut Vec<LabelPair>,address:u32,live:(bool,bool),key:u64,new_id:u64)
+        -> (out:(u64,bool))
+        requires old(rows).len()==53,
+        ensures ({
+            let i=(address as int)%53;
+            let next=label_access(old(rows)@[i],live,key,new_id);
+            &&& out==(next.1,next.2)
+            &&& final(rows)@==old(rows)@.update(i,next.0)
+            &&& out.1 ==> final(rows)@==old(rows)@
+            &&& !out.1 ==> out.0==new_id && final(rows)@[i].1==old(rows)@[i].0
+        }),
+    {
+        let i=label_row(address);
+        let row=rows[i];
+        if let Some((k,id))=row.0 {
+            if live.0 && k==key {
+                assert(rows@.update(i as int,row) =~= rows@);
+                return (id,true);
+            }
+        }
+        if let Some((k,id))=row.1 {
+            if live.1 && k==key {
+                assert(rows@.update(i as int,row) =~= rows@);
+                return (id,true);
+            }
+        }
+        rows.set(i,(Some((key,new_id)),row.0));
+        (new_id,false)
+    }
+
+    // Two live owners share a row. Looking up the older one must
+    // leave it in the eviction slot when a third distinct label arrives.
+    proof fn label_eviction(a:u64,b:u64,c:u64,x:u64,y:u64,z:u64)
+        requires a!=b,a!=c,b!=c,
+        ensures ({
+            let live=(true,true);
+            let first=label_access((None,None),live,a,x);
+            let second=label_access(first.0,live,b,y);
+            let hit=label_access(second.0,live,a,z);
+            let miss=label_access(hit.0,live,c,z);
+            &&& hit==(second.0,x,true)
+            &&& miss==((Some((c,z)),Some((b,y))),z,false)
+            &&& !label_access(miss.0,live,a,x).2
+            &&& label_access(miss.0,(false,true),b,x)==(miss.0,y,true)
+            &&& !label_access(miss.0,(false,true),c,x).2
+        }),
+    {}
+
     fn object_reply(wire: i64, accepted: i64, ready: bool, empty: bool) -> (out: Option<bool>)
         ensures
             (out == Some(true)) == (ready && empty && accepted == wire && wire != 0),

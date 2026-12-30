@@ -1208,7 +1208,7 @@ impl Lua {
         // a native needs neither __call redirection nor the tail-call loop.
         if !self.debug_state.hook_enabled {
             return match f {
-                Value::Native(name) => self.native(name, args),
+                Value::Native(name) => self.native_at(name, args, Some(&caller)),
                 _ => self.dispatch(f, args, true, 0, caller),
             };
         }

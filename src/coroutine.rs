@@ -864,6 +864,14 @@ impl Lua {
                             .base_argument(name, args, 2, Some("function"))
                             .map(Stop::Return);
                     }
+                    // The protected frame retains its own handler. The
+                    // callee takes the remaining operands, just as for CALL.
+                    if !tail
+                        && redirects == 0
+                        && let Some(Activation::Lua(caller)) = stack.last()
+                    {
+                        caller.release_arguments(self, &Value::Native(name), &args);
+                    }
                     let mut args = args.into_iter();
                     let target = args.next().ok_or("function expected")?;
                     let handler = if name == "xpcall" { args.next() } else { None };
@@ -1048,7 +1056,24 @@ impl Lua {
                             self.debug_state.failed = Some(Vec::new());
                             self.debug_state.retry_depth = Some(self.native_depth);
                         }
-                        let result = self.call_named(target.clone(), args, name.take());
+                        let result = if !tail
+                            && redirects == 0
+                            && name.is_none()
+                            && matches!(
+                                target,
+                                Value::Native("coroutine.resume") | Value::Function(_)
+                            )
+                            && let Some(Activation::Lua(caller)) = stack.last()
+                            && caller.release_arguments(self, &target, &args)
+                        {
+                            let outcome = self.invoke_transferred(target.clone(), args);
+                            if let Ok(values) = &outcome {
+                                self.roots.values(values);
+                            }
+                            outcome
+                        } else {
+                            self.call_named(target.clone(), args, name.take())
+                        };
                         #[cfg(feature = "c-host")]
                         let restored =
                             trace_nested && self.finish_require_trace(result.is_err(), stack);
@@ -1748,6 +1773,31 @@ impl Lua {
                 args.last().cloned().unwrap_or(Value::Nil),
             ],
         })
+    }
+
+    // auxresume moves the arguments off the parent. The child call
+    // or return hook roots its transfer slots, then Frame::new or
+    // Frame::accept installs them before executing another instruction.
+    // Keep the original roots for host and continuation entries.
+    pub(super) fn transfer_resume(&mut self, id: usize, caller: super::gc::Mark) {
+        #[cfg(feature = "c-host")]
+        if self.peer.is_some() {
+            return;
+        }
+        let direct = match self.threads.states.get(&id) {
+            Some(State::New(Value::Function(f))) => {
+                self.byte_functions.contains_key(f)
+                    || self.functions.get(*f).is_some_and(Option::is_some)
+            }
+            Some(State::Suspended(stack)) => {
+                matches!(stack.last(), Some(Activation::Lua(frame)) if !frame.paused_hook())
+            }
+            _ => false,
+        };
+        if direct {
+            self.roots.restore(caller);
+            self.roots.value(&Value::Thread(id));
+        }
     }
 
     fn library_resume(

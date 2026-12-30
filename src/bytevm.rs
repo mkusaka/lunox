@@ -138,16 +138,22 @@ impl ByteFn {
         crate::chunk::dump_live(&self.proto, strip)
     }
 
+    #[cfg(test)]
     pub(super) fn loaded(proto: Proto, env: Value) -> Self {
         Self::with_names(proto, env, &crate::chunk::NameOwners::new())
     }
 
     pub(super) fn with_names(proto: Proto, env: Value, names: &crate::chunk::NameOwners) -> Self {
+        let origin = crate::codegen::Origin::decoded(&proto, names);
+        Self::with_origin(proto, env, origin)
+    }
+
+    pub(super) fn with_origin(proto: Proto, env: Value, origin: crate::codegen::Origin) -> Self {
         let upvalues = (0..proto.upvalues.len())
             .map(|i| slot(if i == 0 { env.clone() } else { Value::Nil }))
             .collect();
         Self {
-            origin: crate::codegen::Origin::decoded(&proto, names),
+            origin,
             proto,
             upvalues,
         }
@@ -737,9 +743,13 @@ impl Frame {
     // caller exposes only registers below A to the debugger. Preserve
     // cells with any other owner, including a captured register.
     pub(super) fn release_arguments(&self, vm: &Lua, target: &Value, args: &[Value]) -> bool {
-        let Value::Function(id) = target else {
-            return false;
-        };
+        match target {
+            Value::Function(_) => {}
+            Value::Native(name @ ("pcall" | "xpcall")) if Lua::valid_protection(name, args) => {}
+            Value::Native("coroutine.resume") if matches!(args.first(), Some(Value::Thread(_))) => {
+            }
+            _ => return false,
+        }
         let (Some(mark), Some(Destination::Results(a, _))) = (self.mark, &self.suspension.waiting)
         else {
             return false;
@@ -756,7 +766,7 @@ impl Frame {
             }
             // Scalar-only calls never need a second function lookup or
             // instruction decode. Validate once, before the first write.
-            if !moved && !self.direct_lua_call(vm, *a, *id) {
+            if !moved && !self.direct_lua_call(vm, *a, target) {
                 return false;
             }
             cell.replace(Value::Nil);
@@ -765,12 +775,21 @@ impl Frame {
         moved
     }
 
-    fn direct_lua_call(&self, vm: &Lua, a: usize, id: usize) -> bool {
-        self.regs
-            .get(a)
-            .is_some_and(|cell| matches!(*cell.borrow(), Value::Function(current) if current == id))
-            && (vm.byte_functions.contains_key(&id)
-                || vm.functions.get(id).is_some_and(Option::is_some))
+    fn direct_lua_call(&self, vm: &Lua, a: usize, target: &Value) -> bool {
+        let eligible = match target {
+            Value::Function(id) => {
+                vm.byte_functions.contains_key(id)
+                    || vm.functions.get(*id).is_some_and(Option::is_some)
+                    || vm.threads.wrapper(*id).is_some()
+            }
+            Value::Native("pcall" | "xpcall" | "coroutine.resume") => true,
+            _ => false,
+        };
+        eligible
+            && self
+                .regs
+                .get(a)
+                .is_some_and(|cell| &*cell.borrow() == target)
             && self
                 .pc
                 .checked_sub(1)
@@ -1148,6 +1167,8 @@ impl Lua {
         self.run_bytecode_values(data, args.iter().cloned().map(Value::bytes).collect())
     }
 
+    // Keep binary loading and validation out of the text entry frame.
+    #[inline(never)]
     pub(super) fn run_bytecode_values(&mut self, data: &[u8], args: Values) -> Result<Values> {
         let (proto, names) = crate::chunk::executable(data, None)?;
         crate::validate::validate(&proto)?;
@@ -1224,6 +1245,10 @@ impl Lua {
         if name.is_some() || !frame.release_arguments(self, &callee, &args) {
             return self.invoke_named(callee, args, name);
         }
+        self.invoke_transferred(callee, args)
+    }
+
+    pub(super) fn invoke_transferred(&mut self, callee: Value, args: Values) -> Result<Values> {
         // No callback or collection between clearing the caller's
         // private cells and rooting the transfer.
         let caller = self.roots.mark();

@@ -89,6 +89,11 @@ pub struct FunctionLines {
     pub captures: Rc<Vec<String>>,
 }
 
+// Long identifiers share the scanner's literal owners, including those
+// used later by nested function prototypes. Most loads need no side table.
+pub(crate) type Identifiers = Option<Rc<HashSet<Rc<Vec<u8>>>>>;
+type ParsedChunk = (Block, (FunctionLines, Identifiers), bool, usize);
+
 pub(crate) fn parse(source: &[u8]) -> Parsed<(Block, FunctionLines)> {
     parse_named(source, None, false)
 }
@@ -98,7 +103,7 @@ pub(crate) fn parse_named(
     name: Option<Rc<Vec<u8>>>,
     reserve_global: bool,
 ) -> Parsed<(Block, FunctionLines)> {
-    parse_bounded(source, name, false, reserve_global).map(|(body, lines, _, _)| (body, lines))
+    parse_bounded(source, name, false, reserve_global).map(|(body, (lines, _), _, _)| (body, lines))
 }
 
 // Each non-EOF token consumes at least one byte. On a short source with
@@ -130,7 +135,7 @@ pub(crate) fn parse_bounded(
     name: Option<Rc<Vec<u8>>>,
     allow_deep: bool,
     reserve_global: bool,
-) -> Parsed<(Block, FunctionLines, bool, usize)> {
+) -> Parsed<ParsedChunk> {
     let mut lines;
     let (mut tokens, token_lines) = if let Some(shared) = short_lines(source) {
         let tokens = crate::lexer::lex(source)?;
@@ -168,6 +173,7 @@ pub(crate) fn parse_bounded(
         vararg: true,
         labels: None,
         literals: LiteralPool::default(),
+        identifiers: None,
         pending: Vec::new(),
         bindings: Vec::new(),
     };
@@ -183,14 +189,17 @@ pub(crate) fn parse_bounded(
         .unwrap_or(1);
     Ok((
         block,
-        FunctionLines {
-            source: name,
-            return_line,
-            statements: Rc::new(parser.lines),
-            first: 0,
-            last: 0,
-            captures: Rc::default(),
-        },
+        (
+            FunctionLines {
+                source: name,
+                return_line,
+                statements: Rc::new(parser.lines),
+                first: 0,
+                last: 0,
+                captures: Rc::default(),
+            },
+            parser.identifiers,
+        ),
         parser.deep,
         #[cfg(feature = "c-host")]
         parser.functions,
@@ -453,6 +462,7 @@ struct Parser<'a> {
     bindings: Vec<Binding>,
     labels: Option<HashMap<String, VisibleLabel>>,
     literals: LiteralPool,
+    identifiers: Identifiers,
     pending: Vec<(String, usize, u32)>,
 }
 
@@ -616,7 +626,13 @@ impl Parser<'_> {
 
     fn name(&mut self) -> Parsed<String> {
         match self.take() {
-            Token::Name(s) => Ok(s),
+            Token::Name(s) => {
+                if s.len() > crate::chunk::MAX_SHORT_STRING {
+                    let owner = self.literals.intern(s.as_bytes().to_vec());
+                    Rc::make_mut(self.identifiers.get_or_insert_with(Rc::default)).insert(owner);
+                }
+                Ok(s)
+            }
             _ => Err(self.previous_error("<name> expected")),
         }
     }

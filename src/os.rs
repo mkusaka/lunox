@@ -71,6 +71,17 @@ fn month_lengths(year: i64) -> [i64; 12] {
     ]
 }
 
+// GNU strftime forms a signed 32-bit calendar year from tm_year.
+// The date table and %y instead keep the original year. Narrow only
+// at the two display boundaries, never during timestamp arithmetic.
+fn display_year(year: i64) -> i64 {
+    if cfg!(all(target_os = "linux", target_env = "gnu")) {
+        i64::from(year as i32)
+    } else {
+        year
+    }
+}
+
 struct Date {
     year: i64,
     month: i64,
@@ -117,7 +128,7 @@ impl Date {
         })
     }
 
-    fn write_table(&self, vm: &mut Lua, id: usize, _args: &[Value]) -> Result<()> {
+    fn write_table(&self, vm: &mut Lua, table: &mut Value, _args: &[Value]) -> Result<()> {
         for (name, value) in [
             ("year", Value::Int(self.year)),
             ("month", Value::Int(self.month)),
@@ -129,12 +140,10 @@ impl Date {
             ("wday", Value::Int(self.weekday + 1)),
             ("isdst", Value::Bool(false)),
         ] {
+            let key = bytes(name);
             #[cfg(all(feature = "c-host", target_os = "linux"))]
             if vm.peer.is_some() {
                 // lua_setfield pushes its key only after interning it.
-                // A slow insertion also anchors the final destination.
-                let table = Value::Table(id);
-                let key = bytes(name);
                 vm.host_error_part(&key, || {
                     _args
                         .iter()
@@ -142,22 +151,22 @@ impl Date {
                         .chain([table.clone(), value.clone()])
                         .collect()
                 })?;
-                let operation = vm.assign_op(table.clone(), key.clone(), value.clone());
-                if operation.is_err()
-                    && let Some(anchor) = vm.slow_set_anchor(&table)
-                {
-                    vm.host_error_frame(|| {
-                        _args
-                            .iter()
-                            .cloned()
-                            .chain([table, value, key, anchor])
-                            .collect()
-                    })?;
-                }
-                operation?.finish(vm)?;
-                continue;
             }
-            vm.assign(id, Key::bytes(name.as_bytes().to_vec()), value)?;
+            let operation = vm.assign_op(table.clone(), key.clone(), value.clone());
+            #[cfg(all(feature = "c-host", target_os = "linux"))]
+            if vm.peer.is_some()
+                && operation.is_err()
+                && let Some(anchor) = vm.slow_set_anchor(table)
+            {
+                vm.host_error_frame(|| {
+                    _args
+                        .iter()
+                        .cloned()
+                        .chain([table.clone(), value.clone(), key.clone(), anchor])
+                        .collect()
+                })?;
+            }
+            vm.calendar_operation(table, key, Some(value), operation?)?;
         }
         Ok(())
     }
@@ -170,7 +179,7 @@ impl Date {
         utc: bool,
     ) -> std::result::Result<(Vec<u8>, usize), &'a [u8]> {
         let Self {
-            year: y,
+            year,
             month: m,
             day: d,
             hour: h,
@@ -184,6 +193,7 @@ impl Date {
         let hour = (h + 11) % 12 + 1;
         let period = if h < 12 { "AM" } else { "PM" };
         let monday = (w + 6) % 7;
+        let y = display_year(year);
         // The Thursday of the ISO week determines its year and week number.
         let thursday = january(y) + j - 1 + 3 - monday;
         let iso = if thursday < january(y) {
@@ -193,6 +203,8 @@ impl Date {
         } else {
             y
         };
+        let week = (thursday - january(iso)) / 7 + 1;
+        let iso = display_year(iso);
         let mut out = Vec::new();
         let mut reserve = 0;
         while let Some((&byte, tail)) = format.split_first() {
@@ -235,7 +247,7 @@ impl Date {
                 b'C' => y.div_euclid(100).to_string(),
                 b'd' => format!("{d:02}"),
                 b'e' => format!("{d:2}"),
-                b'D' | b'x' => format!("{m:02}/{d:02}/{:02}", y.rem_euclid(100)),
+                b'D' | b'x' => format!("{m:02}/{d:02}/{:02}", year.rem_euclid(100)),
                 b'F' => format!("{y}-{m:02}-{d:02}"),
                 b'g' => format!("{:02}", iso.rem_euclid(100)),
                 b'G' => iso.to_string(),
@@ -254,9 +266,9 @@ impl Date {
                 b'u' => (monday + 1).to_string(),
                 b'w' => w.to_string(),
                 b'U' => format!("{:02}", (j + 6 - w) / 7),
-                b'V' => format!("{:02}", (thursday - january(iso)) / 7 + 1),
+                b'V' => format!("{week:02}"),
                 b'W' => format!("{:02}", (j + 6 - monday) / 7),
-                b'y' => format!("{:02}", y.rem_euclid(100)),
+                b'y' => format!("{:02}", year.rem_euclid(100)),
                 b'Y' => y.to_string(),
                 b'z' => "+0000".into(),
                 b'Z' => if utc { "GMT" } else { "UTC" }.into(),
@@ -356,16 +368,51 @@ impl Lua {
         Err(self.caller_location(message))
     }
 
-    fn calendar_field(&mut self, id: usize, name: &str) -> Result<Value> {
+    // A slow getfield leaves its key in the caller. A slow setfield
+    // also keeps the value below the key. Only the table survives the
+    // operation, and debug.setlocal can redirect subsequent accesses.
+    fn calendar_operation(
+        &mut self,
+        table: &mut Value,
+        key: Value,
+        value: Option<Value>,
+        operation: super::meta::Operation,
+    ) -> Result<Value> {
+        // The caller is the OS library, so debug.getinfo sees no Lua
+        // indexing instruction from which to infer a metamethod name.
+        let (function, args) = match operation {
+            super::meta::Operation::Ready(result) => return Ok(result),
+            super::meta::Operation::Call(function, args, _) => (function, args),
+        };
+        let Some(frame) = self.debug_state.locals.last() else {
+            return Ok(at(&self.native_subcall(function, args)?, 0));
+        };
+        let base = frame.bindings.len();
+        self.debug_state
+            .retain_native(std::iter::once(table.clone()).chain(value).chain([key]));
+        let frame = self.debug_state.locals.last().unwrap();
+        frame.root_for_hook(&mut self.roots);
+        let target = frame.bindings[base].1.clone();
+        let result = at(&self.native_subcall(function, args)?, 0);
+        *table = target.borrow().clone();
+        if let Some(frame) = self.debug_state.locals.last_mut() {
+            std::rc::Rc::make_mut(&mut frame.bindings).truncate(base);
+        }
+        Ok(result)
+    }
+
+    fn calendar_field(&mut self, table: &mut Value, name: &str) -> Result<Value> {
         let key = bytes(name);
         #[cfg(all(feature = "c-host", target_os = "linux"))]
-        self.host_error_part(&key, || vec![Value::Table(id)])?;
-        self.lookup(Value::Table(id), key)
+        self.host_error_part(&key, || vec![table.clone()])?;
+        let operation = self.lookup_op(table.clone(), key.clone())?;
+        self.calendar_operation(table, key, None, operation)
     }
 
     fn time_from_table(&mut self, id: usize) -> Result<Values> {
         // os.time truncates its stack to the table before the first
         // lookup. Field errors retain the fetched value, even nil.
+        let mut table = Value::Table(id);
         let mut parts = [0; 6];
         for (slot, (key, default, delta)) in parts.iter_mut().zip([
             ("year", None, 1900),
@@ -375,7 +422,7 @@ impl Lua {
             ("min", Some(0), 0),
             ("sec", Some(0), 0),
         ]) {
-            let value = self.calendar_field(id, key)?;
+            let value = self.calendar_field(&mut table, key)?;
             let reason = if value == Value::Nil {
                 if let Some(default) = default {
                     *slot = default;
@@ -391,14 +438,11 @@ impl Lua {
             } else {
                 "is not an integer"
             };
-            return self.calendar_failure(
-                vec![Value::Table(id), value],
-                format!("field '{key}' {reason}"),
-            );
+            return self.calendar_failure(vec![table, value], format!("field '{key}' {reason}"));
         }
         let [year, month, day, hour, min, sec] = parts;
         let month = month - 1;
-        let dst = self.calendar_field(id, "isdst")?;
+        let dst = self.calendar_field(&mut table, "isdst")?;
         let year = year + month.div_euclid(12);
         let days = january(year)
             + month_lengths(year)[..month.rem_euclid(12) as usize]
@@ -408,11 +452,14 @@ impl Lua {
             - 1;
         let time = days * DAY + (hour - i64::from(super::truth(&dst))) * 3600 + min * 60 + sec;
         let Ok(date) = Date::from_time(time) else {
-            return self.calendar_failure(vec![Value::Table(id)], RANGE.into());
+            return self.calendar_failure(vec![table], RANGE.into());
         };
-        date.write_table(self, id, &[])?;
+        date.write_table(self, &mut table, &[])?;
         if time == -1 {
-            return self.calendar_failure(vec![Value::Table(id)], RANGE.into());
+            return self.calendar_failure(vec![table], RANGE.into());
+        }
+        if self.debug_state.return_slots() {
+            self.debug_state.retain_native(std::iter::once(table));
         }
         Ok(vec![Value::Int(time)])
     }
@@ -503,8 +550,9 @@ impl Lua {
                     if self.peer.is_some() {
                         self.host_create_table(id, 0, 9, &args)?;
                     }
-                    date.write_table(self, id, &args)?;
-                    Value::Table(id)
+                    let mut table = Value::Table(id);
+                    date.write_table(self, &mut table, &args)?;
+                    table
                 } else {
                     let (text, _reserve) = match date.format(format, utc) {
                         Ok((bytes, reserve)) => (Value::bytes(bytes), reserve),
@@ -546,12 +594,15 @@ impl Lua {
                 } else {
                     let locale = bytes("C");
                     #[cfg(all(feature = "c-host", target_os = "linux"))]
-                    self.host_error_part(&locale, || args)?;
+                    self.host_error_part(&locale, || args.clone())?;
                     locale
                 }
             }
             _ => return Err("unsupported os function".into()),
         };
+        if self.debug_state.return_slots() {
+            self.debug_state.retain_native(args.into_iter());
+        }
         Ok(vec![value])
     }
 }
@@ -645,6 +696,33 @@ mod tests {
             assert(os.date("!*t", t).year == last.year)
             assert(not pcall(os.date, "%Y", t+1))
             assert(not pcall(os.date, "%Y", 2^60))
+            "#,
+        )?;
+        Ok(())
+    }
+
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    #[test]
+    fn gnu_calendar_year_and_iso_year_cross_independently() -> Result<()> {
+        let mut vm = Lua::new();
+        vm.enable_os();
+        vm.run(
+            br#"
+            local function check(y,m,d,expected)
+                local t = os.time{year=y, month=m, day=d}
+                local fields = os.date("!*t",t)
+                assert(fields.year == y and os.time(fields) == t)
+                assert(os.date("!%F|%C|%y|%G|%g|%V|%j",t) == expected)
+            end
+            check(2147483647,12,31,"2147483647-12-31|21474836|47|-2147483648|52|01|365")
+            check(2147483648,1,1,"-2147483648-01-01|-21474837|48|-2147483648|52|01|001")
+            check(2147483701,1,1,"-2147483595-01-01|-21474836|01|-2147483596|04|53|001")
+            check(2147483800,12,31,"-2147483496-12-31|-21474835|00|-2147483496|04|53|365")
+            check(2147485547,12,31,"-2147481749-12-31|-21474818|47|-2147481748|52|01|365")
+            local leap = os.time{year=2147483648,month=2,day=29}
+            assert(os.date("!%EY %EC %Oy %D %Ex",leap) ==
+                   "-2147483648 -21474837 48 02/29/48 02/29/48")
+            assert(os.date("!%c",leap) == "Sat Feb 29 12:00:00 -2147483648")
             "#,
         )?;
         Ok(())

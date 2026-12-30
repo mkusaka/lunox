@@ -11,6 +11,7 @@ from textwrap import dedent, indent
 
 ROOT = Path(__file__).resolve().parents[1]
 KERNELS = [
+    ("source_labels", "host_entries", "label_row"),
     ("vm", "border", "sparse_border"),
     ("debug", "debug_indices", "debug_integer"),
     ("debug", "info_options", "info_extent"),
@@ -1489,7 +1490,49 @@ def check(module, model, name):
                     .collect()
             },"""),
             (codegen, ".filter(|s| s.len() > crate::chunk::MAX_SHORT_STRING)"),
-            (dump, ".filter(|s| s.len() > crate::chunk::MAX_SHORT_STRING)"),
+            (dump, "lowered.into_source(&self.lines, &self.identifiers);"),
+            (compiler, """    fn name(&mut self) -> Parsed<String> {
+        match self.take() {
+            Token::Name(s) => {
+                if s.len() > crate::chunk::MAX_SHORT_STRING {
+                    let owner = self.literals.intern(s.as_bytes().to_vec());
+                    Rc::make_mut(self.identifiers.get_or_insert_with(Rc::default)).insert(owner);
+                }
+                Ok(s)
+            }
+            _ => Err(self.previous_error("<name> expected")),
+        }
+    }"""),
+            (vm, "identifiers: env.captured.as_ref().and_then(|c| c.identifiers.clone()),"),
+            (vm, "let (proto, origin) = lowered.into_source(&lines, &identifiers);"),
+            (vm, "let function = bytevm::ByteFn::with_origin(proto, env, origin);"),
+            (codegen, """    fn bind_identifiers(&mut self, proto: &mut Proto, ids: &HashSet<std::rc::Rc<Vec<u8>>>) {
+        for item in &mut proto.constants {
+            if let Constant::Bytes(bytes) = item
+                && bytes.len() > MAX_SHORT_STRING
+                && let Some(owner) = ids.get(bytes.as_ref())
+            {
+                *bytes = owner.clone();
+            }
+        }
+        for name in Self::names(proto).skip(usize::from(proto.source.is_some())) {
+            if name.len() > MAX_SHORT_STRING {
+                self.names.push(
+                    ids.get(name)
+                        .cloned()
+                        .unwrap_or_else(|| std::rc::Rc::new(name.clone())),
+                );
+            }
+        }
+        if let Some(children) = &mut self.children {
+            for (child, body) in std::rc::Rc::make_mut(children)
+                .iter_mut()
+                .zip(&mut proto.protos)
+            {
+                child.bind_identifiers(body, ids);
+            }
+        }
+    }"""),
             ((ROOT / "src/chunk.rs").read_text(), """    fn string(&mut self) -> Result<Option<Vec<u8>>> {
         let track = self.owners.is_some();
         let Some(entry) = self.wire_string()? else {
@@ -1507,15 +1550,15 @@ def check(module, model, name):
         }
         Ok(Some(bytes))
     }"""),
-            (codegen, "children: Origin::share(lowered.children),"),
-            (codegen, "children: Self::share("),
+            (codegen, "Origin::source(info, lowered.children)"),
+            (codegen, "children: Self::share(children),"),
             (codegen, "(!children.is_empty()).then(|| std::rc::Rc::new(children))"),
             (codegen, "self.children.as_deref().map_or(&[], Vec::as_slice)"),
             (codegen, ".map(|child| Self::decoded(child, owners))"),
             (codegen, "self.proto.protos.push(lowered.proto);"),
-            (dump, "key: self.lines.statements.clone(),"),
-            (dump, "children: crate::codegen::Origin::share(lowered.children),"),
-            (bytevm, "origin: crate::codegen::Origin::decoded(&proto, names),"),
+            (codegen, "let mut origin = Origin::source(info, self.children);"),
+            (codegen, "origin.bind_identifiers(&mut self.proto, ids);"),
+            (bytevm, "let origin = crate::codegen::Origin::decoded(&proto, names);"),
             (bytevm, "origin: f.origin.children()[ins.bx()].clone(),"),
         ):
             if source.count(edge) != 1:
@@ -2774,6 +2817,38 @@ impl HostStrings {
                 or package.count("let data = self.require_slot(at(&found, 1));") != 1
                 or package.count("let loaded = || frame.loaded.borrow().clone();") != 1):
             raise ValueError("review require's live slots and scoped buffer exchange")
+    if name == "label_row":
+        cache = """impl Labels {
+    pub(super) fn intern(&mut self, name: &Rc<Vec<u8>>) -> Rc<Vec<u8>> {
+        let visible = crate::stdlib::option_name(name);
+        if visible.len() <= crate::chunk::MAX_SHORT_STRING {
+            // The short-string census already compares by content.
+            return if visible.len() == name.len() {
+                name.clone()
+            } else {
+                Rc::new(visible.to_vec())
+            };
+        }
+        let rows = self
+            .0
+            .get_or_insert_with(|| Box::new(std::array::from_fn(|_| Row::default())));
+        let row = &mut rows[label_row(name.as_ptr().addr() as u32)];
+        for entry in row.iter() {
+            if let Some(cached) = entry.upgrade()
+                && cached.as_slice() == visible
+            {
+                return cached;
+            }
+        }
+        // luaS_newlstr owns the source separately from load's argument.
+        let source = Rc::new(visible.to_vec());
+        row[1] = std::mem::replace(&mut row[0], Rc::downgrade(&source));
+        source
+    }
+}"""
+        if (rust.count(cache) != 1 or rust.count("const ROWS: usize = 53;") != 1
+                or rust.count("type Row = [Weak<Vec<u8>>; 2];") != 1):
+            raise ValueError("review source labels, weak hits and row replacement")
     if name == "object_reply":
         client = (ROOT / "c-host/client.c").read_text()
         if (rust.count('object_reply(wire, accepted, op == "objectready", data.is_empty())') != 1
@@ -5340,13 +5415,23 @@ let method = method?;
                 or bytevm.count(".enumerate().skip(first).take(args.len())") != 1
                 or bytevm.count("let first = *a + 1;") != 1
                 or bytevm.count("|| !vm.roots.temporary(mark, i, cell)\n            {\n                continue;") != 1
-                or bytevm.count("if !moved && !self.direct_lua_call(vm, *a, *id) {\n                return false;\n            }\n            cell.replace(Value::Nil);") != 1
+                or bytevm.count("if !moved && !self.direct_lua_call(vm, *a, target) {\n                return false;\n            }\n            cell.replace(Value::Nil);") != 1
                 or bytevm.count("if name.is_some() || !frame.release_arguments(self, &callee, &args)") != 1
-                or coroutine.count("caller.release_arguments(self, &target, &args);") != 1):
+                or bytevm.count("self.invoke_transferred(callee, args)") != 1
+                or coroutine.count("caller.release_arguments(self, &Value::Native(name), &args);") != 1
+                or coroutine.count("caller.release_arguments(self, &target, &args);") != 1
+                or coroutine.count("&& caller.release_arguments(self, &target, &args)") != 1
+                or coroutine.count("self.invoke_transferred(target.clone(), args)") != 1
+                or coroutine.count("self.roots.restore(caller);\n            self.roots.value(&Value::Thread(id));") != 1):
             raise ValueError("review direct callee argument handoff and private register ownership")
         # The source expression boundary retains the original operands.
         # Host calls and protected handlers still need invoke_scoped.
         vm = (ROOT / "src/vm.rs").read_text(encoding="utf8")
+        if (vm.count("self.roots.restore(*caller);\n                    let result = self.invoke_transferred(first, arguments);") != 1
+                or vm.count("self.debug_state.retain_native(args.iter().take(2).cloned());") != 1
+                or vm.count("self.transfer_resume(") != 2
+                or vm.count("self.native_at(name, args, Some(&caller))") != 1):
+            raise ValueError("review protected argument handoff and xpcall slots")
         entry = vm[vm.index("    fn eval_call("):vm.index("    fn call(")]
         one = vm[vm.index("    fn one("):vm.index("    fn eval(")]
         evaluation = vm[vm.index("    fn eval("):vm.index("    fn eval_scoped")]

@@ -131,7 +131,7 @@ impl Closure {
 
     pub(super) fn compile_frame(&self) -> Result<ByteFn> {
         let (lowered, names) = self.lower_frame()?;
-        let proto = lowered.proto;
+        let (proto, origin) = lowered.into_source(&self.lines, &self.identifiers);
         let mut upvalues = Vec::with_capacity(proto.upvalues.len());
         for capture in &proto.upvalues {
             let name = if self.lines.first != 0 && capture.in_stack {
@@ -151,17 +151,7 @@ impl Closure {
         Ok(ByteFn {
             proto,
             upvalues,
-            origin: crate::codegen::Origin {
-                key: self.lines.statements.clone(),
-                names: self
-                    .lines
-                    .source
-                    .iter()
-                    .filter(|s| s.len() > crate::chunk::MAX_SHORT_STRING)
-                    .cloned()
-                    .collect(),
-                children: crate::codegen::Origin::share(lowered.children),
-            },
+            origin,
         })
     }
 }

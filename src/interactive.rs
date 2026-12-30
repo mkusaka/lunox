@@ -13,10 +13,7 @@ impl Lua {
     /// Evaluate a script using the current Lua arg table after startup
     /// commands. Unlike argv, these values need not be byte strings.
     pub fn run_command_script(&mut self, data: &[u8], label: &[u8]) -> Result<Values> {
-        let mark = self.roots.mark();
-        let args = self.command_args();
-        self.roots.restore(mark);
-        let args = match args {
+        let args = match self.command_args() {
             Ok(values) => values,
             Err(err) => {
                 let message = self.command_error(err);
@@ -36,6 +33,21 @@ impl Lua {
     }
 
     fn command_args(&mut self) -> Result<Values> {
+        // Read the current table after startup commands. A raw hit
+        // with no length handler cannot run guest code or collect.
+        if let Some(Value::Table(id)) = self.lookup_field(0, b"arg")
+            && self.table_metatable(id).is_none()
+        {
+            return self.raw_arguments(id, self.len(id));
+        }
+        let mark = self.roots.mark();
+        let result = self.hooked_command_args();
+        self.roots.restore(mark);
+        result
+    }
+
+    #[cold]
+    fn hooked_command_args(&mut self) -> Result<Values> {
         // Lua resolves the global and its length through metamethods,
         // then reads each argument with raw integer indexing.
         let Value::Table(id) = self.command_global("arg")? else {
@@ -49,6 +61,10 @@ impl Lua {
         } else {
             self.len(id)
         };
+        self.raw_arguments(id, n)
+    }
+
+    fn raw_arguments(&self, id: usize, n: i64) -> Result<Values> {
         // The script and call bookkeeping also need space on Lua's stack.
         const MAX_STACK: i64 = 1_000_000;
         if !(0..=MAX_STACK - 3).contains(&n) {
@@ -238,6 +254,23 @@ mod tests {
         assert_eq!(lua.run_command_script(b"return ...", b"=args")?, expected);
         assert_eq!(lua.repl_prompt(false)?, b"_PROMPT");
         assert_eq!(lua.repl_prompt(true)?, b"_PROMPT2");
+        Ok(())
+    }
+
+    #[test]
+    fn direct_arguments_observe_current_contents_and_replacement() -> Result<()> {
+        let mut lua = Lua::new_command();
+        lua.set_arg_bytes([b"lua".as_slice(), b"-", b"old"].into_iter(), 1);
+        assert_eq!(lua.command_args()?, [bytes("old")]);
+        lua.run(b"arg[1]='changed'; arg[2]=false; arg[3]=3")?;
+        assert_eq!(
+            lua.run_command_script(b"return ...", b"=args")?,
+            [bytes("changed"), Value::Bool(false), Value::Int(3)]
+        );
+        lua.run(b"arg = {}")?;
+        assert!(lua.command_args()?.is_empty());
+        lua.run(b"arg = 0")?;
+        assert_eq!(lua.command_args().unwrap_err(), "'arg' is not a table");
         Ok(())
     }
 

@@ -1662,9 +1662,16 @@ a previously seen payload incurs no additional charge. A long name
 without a retained owner uses `ProtoVisit::Name` and is charged by length.
 `project_names` proves the position in the owner list equals the smaller
 of the preceding long-name count and the number of supplied owners.
-Short names never advance it. A source-only owner list may run out
-before local names. The checker pins the source, upvalue and debug
-local order alongside the decoded long-string registration.
+Short names never advance it. `source_owners` constructs this list from
+the per-parse identifier table. It skips short names, uses the supplied
+source label at position zero when present, and looks up each remaining
+long name by its content token. `source_alias` proves that a retained
+identifier sharing a literal's payload adds no charge when that payload
+has already been counted or the owner is external. The table is modeled
+as a sequence indexed by content tokens. Correct lookup tokens, fresh
+fallback owners and ownership of source labels are inputs. The source
+check pins scanner interning, nested capture inheritance, source and
+decoded name order, and owner substitution in the lowered constants.
 
 `charge_record` appends one header, its string constants and the
 projected names to a supplied visit prefix. It runs the same census over
@@ -3588,3 +3595,17 @@ an empty match and costs no string bytes. The source guard anchors the
 result loop and the two offsets published first by `find`. The model
 assumes successful value allocation. Matching, backtracking, template
 parsing, GC and host allocation failures remain separate obligations.
+
+The source-name cache uses the low 32 address bits as its key.
+`host_entries::label_row` checks the remainder and bounds of the row
+for every such key. `cache_label` checks a long label against both
+slots in the selected row. It returns the first live matching owner and
+leaves the row unchanged on a hit. A miss moves the first slot into the
+second, installs the fresh owner and preserves all other rows.
+`label_eviction` proves a second-slot hit leaves the older owner next
+for eviction, and a dead first slot does not hide a live second slot.
+The proof takes the low address bits, visible content equality, sampled
+weak liveness and fresh owner identities as inputs. The source checker
+pins the weak upgrades, NUL-prefix call and replacement order.
+`prototype-count.lua` retains the original argument and both functions
+to distinguish the initial copy from a cache hit.

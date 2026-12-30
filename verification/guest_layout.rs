@@ -683,6 +683,84 @@ proof fn shared_debug_name(before:ProtoState,n:usize,key:u64,data:u64,id:u64,ext
     }
 }
 
+// A name at slot zero may be the source label, whose cache is
+// independent of the lexer. The fallback row supplies that label and
+// identities of any synthetic names missing from the scanner's pool.
+spec fn source_owner(names:Seq<DebugName>,label:bool,pool:Seq<Option<NameOwner>>,
+                     fallback:Seq<NameOwner>,j:int) -> NameOwner {
+    let key=names[j].1 as int;
+    if (label && j==0) || key>=pool.len() {fallback[j]}
+    else {match pool[key] {Some(pair)=>pair,None=>fallback[j]}}
+}
+
+spec fn bound_name(names:Seq<DebugName>,owners:Seq<NameOwner>,label:bool,
+                   pool:Seq<Option<NameOwner>>,fallback:Seq<NameOwner>,j:int) -> bool {
+    let slot=long_prefix(names,j);
+    &&& 0<=slot<owners.len()
+    &&& owners[slot]==source_owner(names,label,pool,fallback,j)
+}
+
+fn source_owners(names:&[DebugName],label:bool,pool:&[Option<NameOwner>],fallback:&[NameOwner])
+    -> (out:Vec<NameOwner>)
+    requires
+        names.len()==fallback.len(),usize::MAX<=u64::MAX,
+    ensures
+        out.len()==long_prefix(names@,names.len() as int),
+        forall |j:int| 0<=j<names.len() && names@[j].0>40 ==>
+            #[trigger] bound_name(names@,out@,label,pool@,fallback@,j),
+{
+    let mut owners=Vec::new();
+    let mut i=0usize;
+    while i<names.len()
+        invariant
+            i<=names.len(),names.len()==fallback.len(),usize::MAX<=u64::MAX,
+            owners.len()==long_prefix(names@,i as int),owners.len()<=i,
+            forall |j:int| 0<=j<i && names@[j].0>40 ==>
+                #[trigger] bound_name(names@,owners@,label,pool@,fallback@,j),
+        decreases names.len()-i
+    {
+        let ghost prior=owners@;
+        let (len,key,_)=names[i];
+        if len>40 {
+            let owner=if (label && i==0) || key>=pool.len() as u64 {
+                fallback[i]
+            } else {
+                match pool[key as usize] {Some(pair)=>pair,None=>fallback[i]}
+            };
+            assert(owner==source_owner(names@,label,pool@,fallback@,i as int));
+            owners.push(owner);
+        }
+        assert(long_prefix(names@,i+1)==prior.len()+(if len>40 {1int} else {0int}));
+        assert forall |j:int| 0<=j<i+1 && names@[j].0>40 implies
+            #[trigger] bound_name(names@,owners@,label,pool@,fallback@,j) by {
+            if j<i {
+                assert(bound_name(names@,prior,label,pool@,fallback@,j));
+                assert(owners@[long_prefix(names@,j)]==prior[long_prefix(names@,j)]);
+            }
+        }
+        i+=1;
+    }
+    owners
+}
+
+proof fn source_alias(names:Seq<DebugName>,owners:Seq<NameOwner>,label:bool,
+                      pool:Seq<Option<NameOwner>>,fallback:Seq<NameOwner>,j:int,
+                      data:u64,id:u64,before:ProtoState,ext:Set<u64>)
+    requires
+        0<=j<names.len(),names[j].0>40,!label || j!=0,
+        names[j].1<pool.len(),pool[names[j].1 as int]==Some((data,id)),
+        bound_name(names,owners,label,pool,fallback,j),
+        before.1,ext.contains(id) || seen(before.2).contains((false,data)),
+    ensures ({
+        let item=name_item(names,owners,j);
+        &&& item==ProtoVisit::Constant(((names[j].0,names[j].1,data),Some(id)),false)
+        &&& proto_step(before,item,ext).3==before.3
+    }),
+{
+    assert(source_owner(names,label,pool,fallback,j)==(data,id));
+    shared_debug_name(before,names[j].0,names[j].1,data,id,ext);
+}
+
 spec fn proto_walk(src:Seq<ProtoVisit>,n:int,h:Seq<StringRef>,ext:Set<u64>) -> ProtoState
     decreases n
 {

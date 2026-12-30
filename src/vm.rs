@@ -140,6 +140,8 @@ mod integer_body;
 mod interactive;
 #[path = "scope.rs"]
 mod scope;
+#[path = "source_labels.rs"]
+mod source_labels;
 #[path = "storage.rs"]
 mod storage;
 #[path = "string_call.rs"]
@@ -474,6 +476,7 @@ impl Env {
 
 #[derive(Clone)]
 struct Closure {
+    identifiers: crate::compiler::Identifiers,
     lines: crate::compiler::FunctionLines,
     indexed_only: bool,
     params: Vec<String>,
@@ -775,6 +778,7 @@ pub struct Lua {
     threads: coroutine::Threads,
     readers: reader::Readers,
     debug_state: debug::DebugState,
+    source_labels: source_labels::Labels,
     upvalue_ids: debug::UpvalueIds,
     file_loader: Option<files::FileLoader>,
     output_limit: Option<usize>,
@@ -854,6 +858,7 @@ impl Lua {
             threads: Default::default(),
             readers: Default::default(),
             debug_state: Default::default(),
+            source_labels: Default::default(),
             upvalue_ids: Default::default(),
             file_loader: None,
             output_limit: None,
@@ -1023,16 +1028,19 @@ impl Lua {
 
     fn run_source_values(&mut self, source: &[u8], args: Values, name: &[u8]) -> Result<Values> {
         let label = Rc::new(name.to_vec());
-        let (body, lines) =
-            crate::compiler::parse_named(source, Some(label.clone()), self.test_heap.is_some())
-                .map_err(|message| {
-                    if self.command_diagnostics && name != b"=?" {
-                        String::from_utf8_lossy(&Self::parse_diagnostic(name, &message))
-                            .into_owned()
-                    } else {
-                        message
-                    }
-                })?;
+        let (body, (lines, identifiers), _, _) = crate::compiler::parse_bounded(
+            source,
+            Some(label.clone()),
+            false,
+            self.test_heap.is_some(),
+        )
+        .map_err(|message| {
+            if self.command_diagnostics && name != b"=?" {
+                String::from_utf8_lossy(&Self::parse_diagnostic(name, &message)).into_owned()
+            } else {
+                message
+            }
+        })?;
         let mut env = Env {
             statement: 0,
             closing: false,
@@ -1044,6 +1052,7 @@ impl Lua {
         };
         let previous = self.debug_state.root_source.replace(label);
         let chunk = Rc::new(Closure {
+            identifiers,
             lines,
             body,
             params: Vec::new(),
@@ -1819,6 +1828,7 @@ impl Lua {
             }
             Expr::Function(params, variadic, body, lines) => {
                 let closure = Some(Rc::new(Closure {
+                    identifiers: env.captured.as_ref().and_then(|c| c.identifiers.clone()),
                     lines: lines.clone(),
                     indexed_only: variadic
                         .as_deref()
@@ -2159,7 +2169,7 @@ impl Lua {
                 *frame = f.clone();
             }
             let id = match f {
-                Value::Native(name) => return self.native(name, args),
+                Value::Native(name) => return self.native_at(name, args, Some(&caller)),
                 Value::Function(id) => id,
                 _ => {
                     let target = self.call_redirect(&f, &mut redirects)?;
@@ -2181,6 +2191,7 @@ impl Lua {
                 self.transfer_hook("tail call", &mut args)?;
             }
             if let Some(thread) = self.threads.wrapper(id) {
+                self.transfer_resume(thread, caller);
                 return self.resume_wrapped(thread, args);
             }
             if self.depth >= 20
@@ -3387,9 +3398,9 @@ impl Lua {
             id
         } else {
             let label = match args.get(1) {
-                Some(Value::Bytes(s)) => s.clone(),
+                Some(Value::Bytes(s)) => self.source_labels.intern(s),
                 _ => match args.first() {
-                    Some(Value::Bytes(s)) => s.clone(),
+                    Some(Value::Bytes(s)) => self.source_labels.intern(s),
                     _ => Rc::new(b"=(load)".to_vec()),
                 },
             };
@@ -3405,30 +3416,32 @@ impl Lua {
             {
                 self.collector.parser_tables = self.collector.parser_tables.saturating_add(*count);
             }
-            let (body, lines) = match parsed {
-                Ok((body, lines, false, _)) => (body, lines),
-                Ok((body, lines, true, _)) => {
-                    let proto = crate::codegen::lower(
+            let (body, (lines, identifiers)) = match parsed {
+                Ok((body, info, false, _)) => (body, info),
+                Ok((body, (lines, identifiers), true, _)) => {
+                    let lowered = crate::codegen::lower_main(
                         &body,
                         Some(&lines.statements),
                         Some((*label).clone()),
                     )
                     .and_then(|p| {
-                        crate::validate::validate(&p)?;
+                        crate::validate::validate(&p.proto)?;
                         Ok(p)
                     });
-                    let proto = match proto {
-                        Ok(proto) => proto,
+                    let lowered = match lowered {
+                        Ok(lowered) => lowered,
                         Err(message) => return diagnostic(self, message.into_bytes()),
                     };
                     let id = self.guest_function(None)?;
-                    self.byte_functions
-                        .insert(id, Rc::new(bytevm::ByteFn::loaded(proto, env)));
+                    let (proto, origin) = lowered.into_source(&lines, &identifiers);
+                    let function = bytevm::ByteFn::with_origin(proto, env, origin);
+                    self.byte_functions.insert(id, Rc::new(function));
                     return Ok(vec![Value::Function(id)]);
                 }
                 Err(msg) => return diagnostic(self, Self::parse_diagnostic(&label, &msg)),
             };
             self.guest_function(Some(Rc::new(Closure {
+                identifiers,
                 lines,
                 indexed_only: false,
                 params: Vec::new(),
@@ -3443,8 +3456,14 @@ impl Lua {
     // Direct entries, redirected calls and C builtins share one result
     // boundary. A fast entry must not bypass the host allocator.
     #[inline]
+    #[cfg(any(feature = "c-host", test))]
     fn native(&mut self, name: &str, args: Values) -> Result<Values> {
-        let results = self.native_inner(name, args)?;
+        self.native_at(name, args, None)
+    }
+
+    #[inline]
+    fn native_at(&mut self, name: &str, args: Values, caller: Option<&gc::Mark>) -> Result<Values> {
+        let results = self.native_inner(name, args, caller)?;
         #[cfg(all(feature = "c-host", target_os = "linux"))]
         self.host_native_result(name, &results)?;
         Ok(results)
@@ -3453,7 +3472,12 @@ impl Lua {
     // Route by the resolved native identity, never its alias in the
     // caller. Loaders, sinks and module functions can use the original
     // argument vector without the base library's first-operand clone.
-    fn native_inner(&mut self, name: &str, args: Values) -> Result<Values> {
+    fn native_inner(
+        &mut self,
+        name: &str,
+        args: Values,
+        caller: Option<&gc::Mark>,
+    ) -> Result<Values> {
         match name {
             "print" => self.print_values(&args),
             "warn" => self.warn(&args),
@@ -3465,9 +3489,14 @@ impl Lua {
             "collectgarbage" => self.native_gc(args),
             "assert" if args.first().is_some_and(truth) => Ok(args),
             name if name.starts_with("__") || name.as_bytes().contains(&b'.') => {
+                if name == "coroutine.resume"
+                    && let (Some(caller), Some(Value::Thread(id))) = (caller, args.first())
+                {
+                    self.transfer_resume(*id, *caller);
+                }
                 self.native_library(name, args)
             }
-            _ => self.native_base(name, args),
+            _ => self.native_base(name, args, caller),
         }
     }
 
@@ -3875,7 +3904,12 @@ impl Lua {
     }
 
     #[inline(never)]
-    fn native_base(&mut self, name: &str, mut args: Values) -> Result<Values> {
+    fn native_base(
+        &mut self,
+        name: &str,
+        mut args: Values,
+        caller: Option<&gc::Mark>,
+    ) -> Result<Values> {
         let first = at(&args, 0);
         let v = match name {
             "command message handler" => self.command_message(first)?,
@@ -3990,7 +4024,20 @@ impl Lua {
                 let active = handler.map(|function| self.active_handler(function, true));
                 // An inner pcall must mask an outer xpcall as well.
                 let previous = std::mem::replace(&mut self.close_handler, active);
-                let outcome = self.call(first, arguments.collect());
+                // A protected Lua call consumes its arguments. xpcall's
+                // retained slots are traced independently by trace_protected.
+                // Direct host calls have no such native frame.
+                let arguments = arguments.collect();
+                let outcome = if let Some(caller) = caller {
+                    self.roots.restore(*caller);
+                    let result = self.invoke_transferred(first, arguments);
+                    if let Ok(values) = &result {
+                        self.roots.values(values);
+                    }
+                    result
+                } else {
+                    self.call(first, arguments)
+                };
                 let handler = std::mem::replace(&mut self.close_handler, previous);
                 // The protected native frame is live until its message
                 // handler finishes, including any recursive attempts.

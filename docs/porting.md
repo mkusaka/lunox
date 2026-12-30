@@ -98,11 +98,12 @@ variables and exit codes. Run `python3 scripts/hooks.py` to compare hook
 traces on identical C-generated chunks. Different compilers can select
 different numbers of instructions from the same source.
 
-The calendar implementation keeps the mathematical year for large
-timestamps. On the Linux reference host, libc rendered the positive year
-2147485547 as a negative year with some strftime directives despite
-returning the positive year in the date table. This platform-dependent
-overflow is not treated as portable Lua behavior.
+Calendar tables and timestamps preserve the mathematical year. On GNU
+Linux, `os.date` follows glibc's signed 32-bit year for full-year and
+century formatting and for ISO week calculations. Thus 2147483648 appears
+as -2147483648 in `%Y`, while `%y` still gives 48. The ISO year can cross
+that boundary on December 31 of the preceding year. Other targets use
+the mathematical year for formatting as well.
 
 The seeded property runner adds 2,500 hexadecimal inputs to 500 general
 programs by default. It compares exact packed floating-point bytes after

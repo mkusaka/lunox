@@ -428,6 +428,65 @@ pub(crate) struct Lowered {
     pub children: Vec<Origin>,
 }
 
+impl Lowered {
+    pub(crate) fn into_source(
+        mut self,
+        info: &FunctionLines,
+        identifiers: &crate::compiler::Identifiers,
+    ) -> (Proto, Origin) {
+        let mut origin = Origin::source(info, self.children);
+        if let Some(ids) = identifiers {
+            origin.bind_identifiers(&mut self.proto, ids);
+        }
+        (self.proto, origin)
+    }
+}
+
+impl Origin {
+    fn source(info: &FunctionLines, children: Vec<Self>) -> Self {
+        Self {
+            key: info.statements.clone(),
+            names: info
+                .source
+                .iter()
+                .filter(|s| s.len() > crate::chunk::MAX_SHORT_STRING)
+                .cloned()
+                .collect(),
+            children: Self::share(children),
+        }
+    }
+
+    // The label, if long, already occupies the first slot. Only the
+    // scanner's identifiers and literals share an ownership domain.
+    fn bind_identifiers(&mut self, proto: &mut Proto, ids: &HashSet<std::rc::Rc<Vec<u8>>>) {
+        for item in &mut proto.constants {
+            if let Constant::Bytes(bytes) = item
+                && bytes.len() > MAX_SHORT_STRING
+                && let Some(owner) = ids.get(bytes.as_ref())
+            {
+                *bytes = owner.clone();
+            }
+        }
+        for name in Self::names(proto).skip(usize::from(proto.source.is_some())) {
+            if name.len() > MAX_SHORT_STRING {
+                self.names.push(
+                    ids.get(name)
+                        .cloned()
+                        .unwrap_or_else(|| std::rc::Rc::new(name.clone())),
+                );
+            }
+        }
+        if let Some(children) = &mut self.children {
+            for (child, body) in std::rc::Rc::make_mut(children)
+                .iter_mut()
+                .zip(&mut proto.protos)
+            {
+                child.bind_identifiers(body, ids);
+            }
+        }
+    }
+}
+
 struct Generator<'a> {
     children: Vec<Origin>,
     literals: std::collections::HashMap<Literal, usize>,
@@ -616,16 +675,7 @@ impl Generator<'_> {
             },
         )?;
         let index = self.proto.protos.len();
-        self.children.push(Origin {
-            key: info.statements.clone(),
-            names: info
-                .source
-                .iter()
-                .filter(|s| s.len() > crate::chunk::MAX_SHORT_STRING)
-                .cloned()
-                .collect(),
-            children: Origin::share(lowered.children),
-        });
+        self.children.push(Origin::source(info, lowered.children));
         self.proto.protos.push(lowered.proto);
         self.proto
             .code
@@ -2174,6 +2224,52 @@ mod verification;
 mod tests {
     use super::*;
     use crate::compiler::compile;
+
+    #[test]
+    fn source_identifiers_share_one_scanner_owner() -> Result<()> {
+        use std::rc::Rc;
+        for n in [40, 41, 257] {
+            let name = "z".repeat(n);
+            let label = Rc::new(name.as_bytes().to_vec());
+            let text =
+                format!("local {name} = '{name}' return function() return {name}, '{name}' end");
+            let mut prior = None;
+            for _ in 0..2 {
+                let (body, (lines, ids), _, _) = crate::compiler::parse_bounded(
+                    text.as_bytes(),
+                    Some(label.clone()),
+                    false,
+                    false,
+                )?;
+                let lowered = lower_main(&body, Some(&lines.statements), Some((*label).clone()))?;
+                let (proto, root) = lowered.into_source(&lines, &ids);
+                let child = &root.children()[0];
+                if n == 40 {
+                    assert!(ids.is_none());
+                    assert!(root.names.is_empty() && child.names.is_empty());
+                    continue;
+                }
+                assert_eq!(root.names.len(), 2);
+                assert_eq!(child.names.len(), 2);
+                let owner = &root.names[1];
+                assert!(Rc::ptr_eq(&root.names[0], &label));
+                assert!(Rc::ptr_eq(&child.names[0], &label));
+                assert!(!Rc::ptr_eq(owner, &label));
+                assert!(Rc::ptr_eq(owner, &child.names[1]));
+                for p in [&proto, &proto.protos[0]] {
+                    assert!(
+                        p.constants
+                            .iter()
+                            .any(|c| matches!(c, Constant::Bytes(s) if Rc::ptr_eq(owner, s)))
+                    );
+                }
+                if let Some(previous) = prior.replace(owner.clone()) {
+                    assert!(!Rc::ptr_eq(owner, &previous));
+                }
+            }
+        }
+        Ok(())
+    }
 
     #[test]
     fn closing_register_suffixes_moves_only_their_names() {
