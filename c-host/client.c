@@ -509,6 +509,7 @@ static void invoke(lua_State *L, int64_t handle, int resuming) {
                 frame=unpark_frame(L->frames,handle);
                 Continuation k=take_k(L,handle,frame);
                 if (frame) frame->handler=L->handler;
+                recover_frames(L,resuming);
                 result=k.resume(L,resuming,k.ctx);
             } else result=callback_at(L,frame->callback-1)(L);
             break;
@@ -530,8 +531,13 @@ static void invoke(lua_State *L, int64_t handle, int resuming) {
     unsigned char *header=frame_reply(frame,local);
     memset(header,0,40);
     memcpy(header,"finish",6);
-    int64_t value = result;
+    /* A hook has no call record of its own. */
+    int64_t value = result==-2 && frame ? -6 : result;
     memcpy(header+16,&value,8);
+    if (frame && (result==-1 || result==-5)) {
+        int64_t has_record=1;
+        memcpy(header+24,&has_record,8);
+    }
     if(result==-2 || result==-3) memcpy(header+24,&L->yield_count,8);
     if(result==-3) {
         int64_t len=8;
@@ -1010,21 +1016,24 @@ retry_request:
             unsigned char reply[40]="readbox";
             /* reply_frame_fits bounds the optional first inline block. */
             int64_t result;
-            if (status==LX_BEGIN_RESULT || status==LX_SCRATCH_RESULT) {
+            if (status==LX_BEGIN_RESULT) {
                 int64_t tid;
                 if (!transfer(L->fd,&tid,sizeof(tid),0) || tid<0) abort();
                 lua_State *active=try_thread_state(L,tid);
                 result=active ? begin_result(active,&read_box,value) : 0;
-                /* No substitution changed the subject. Close the box
-                 * before replying, without creating an external string
-                 * or transferring any ownership to a later command. */
-                if (result==1 && status==LX_SCRATCH_RESULT) {
-                    ReadBox *discard=read_box;
-                    read_box=NULL;
-                    drop_read(active,discard);
-                }
-                result_box=result==1 && status==LX_BEGIN_RESULT;
+                result_box=result==1;
                 read_used=0;
+            } else if (status==LX_SCRATCH_RESULT) {
+                /* The scanned bytes belong to the registered userdata.
+                 * A replacement closer can retain them or release them
+                 * through close_buffer, just like a luaL_Buffer. */
+                if (!result_box || !read_box || !read_box->header.id ||
+                    (uint64_t)n>=read_box->buffer.bytes ||
+                    !transfer(L->fd,read_box->buffer.data,(size_t)n,0)) abort();
+                read_box->header.offset=0;
+                read_box=NULL;
+                result_box=0;
+                result=1;
             } else if (status==LX_BEGIN_READ) {
                 result=begin_read(L,&read_box,value);
                 read_used=0;
@@ -1060,6 +1069,13 @@ retry_request:
             int64_t actual=t ? t->stack.bytes : 0;
             memcpy(reply+16,&actual,8);
             if (!transfer(L->fd,reply,sizeof(reply),1)) abort();
+            continue;
+        }
+        if (status == LX_RETAIN_FRAME || status == LX_RELEASE_FRAME) {
+            lua_State *t=try_thread_state(L,value);
+            if (!t) abort();
+            int ok=status==LX_RETAIN_FRAME ? retain_record(t->frames) : release_record(t->frames);
+            if (!ok) abort();
             continue;
         }
         if (status == LX_RESET_STACK) {
@@ -1778,7 +1794,9 @@ static int call_client(lua_State *L,int nargs,int results,int err,
     return status;
 }
 int lua_pcallk(lua_State *L,int nargs,int results,int err,lua_KContext ctx,lua_KFunction k) {
-    return call_client(L,nargs,results,err,ctx,k,"pcallk");
+    int status=call_client(L,nargs,results,err,ctx,k,"pcallk");
+    recover_frames(L,status);
+    return status;
 }
 void lua_callk(lua_State *L,int nargs,int results,lua_KContext ctx,lua_KFunction k) {
     int status = call_client(L,nargs,results,0,ctx,k,"callk");

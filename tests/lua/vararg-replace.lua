@@ -1,0 +1,94 @@
+local function edited(...values)
+    local saved = values
+    assert(debug.setlocal(1, 1, {41, 42, n=2}))
+    local a, b = ...
+    do
+        local values = "shadow"
+        assert(values == "shadow" and (...) == 41)
+    end
+    return saved[1], values[1], a, b, ...
+end
+local a, b, c, d, e, f = edited(5, 6)
+assert(a == 5 and b == 41 and c == 41 and d == 42 and e == 41 and f == 42)
+
+local function suspended(...values)
+    local saved = values
+    coroutine.yield()
+    return saved[1], values[1], ...
+end
+local co = coroutine.create(suspended)
+assert(coroutine.resume(co, 7, 8))
+assert(debug.setlocal(co, 1, 1, {21, 22, n=2}))
+collectgarbage()
+local ok, original, current, x, y = coroutine.resume(co)
+assert(ok and original == 7 and current == 21 and x == 21 and y == 22)
+
+local function malformed(replacement, ...values)
+    local saved = values
+    debug.setlocal(1, 2, replacement)
+    return saved, ...
+end
+for _, replacement in ipairs({{}, {n=-1}, {n=0.5}, {n=1073741824}, setmetatable({}, {__index={n=2}})}) do
+    local success, message = pcall(malformed, replacement, 5)
+    assert(not success and message:match("vararg table has no proper 'n'$"))
+end
+
+local function scalar(replacement, ...values)
+    local saved = values
+    debug.setlocal(1, 2, replacement)
+    return saved[1], (...)
+end
+local first, second = scalar({33, n=1073741823}, 9)
+assert(first == 9 and second == 33)
+assert(not pcall(scalar, {n=1073741824}, 1))
+
+local function weak(...values)
+    local w = setmetatable({values}, {__mode="v"})
+    debug.setlocal(1, 1, {n=1, 64})
+    collectgarbage()
+    collectgarbage()
+    return w[1] == nil, values[1], ...
+end
+local released, visible, expanded = weak(5, 6)
+assert(released and visible == 64 and expanded == 64)
+
+-- A suspended named-arg frame must release both the replaced table
+-- and values that used to be in its argument list.
+local function wait(...values)
+    local w = setmetatable({values, values[1]}, {__mode="v"})
+    coroutine.yield(w)
+    return values[1], ...
+end
+local function check_wait(fn)
+    local co = coroutine.create(fn)
+    local ok, w = coroutine.resume(co, {})
+    assert(ok and w[1] and w[2])
+    assert(debug.setlocal(co, 1, 1, {45, 46, n=2}))
+    collectgarbage()
+    collectgarbage()
+    assert(w[1] == nil and w[2] == nil)
+    local resumed, shown, a, b = coroutine.resume(co)
+    assert(resumed and shown == 45 and a == 45 and b == 46)
+end
+check_wait(wait)
+
+-- The call-hook replacement must survive until entry, but must not
+-- remain a root after another replacement in the function body.
+local function after_hook(...values)
+    collectgarbage()
+    assert(values[1] == 33 and (...) == 33)
+    local w = setmetatable({values}, {__mode="v"})
+    debug.setlocal(1, 1, {n=1, 64})
+    collectgarbage()
+    collectgarbage()
+    return w[1] == nil, values[1], ...
+end
+debug.sethook(function()
+    if debug.getinfo(2, "f").func == after_hook then
+        assert(debug.setlocal(2, 1, {n=1, 33}))
+        debug.sethook()
+        collectgarbage()
+    end
+end, "c")
+local released, visible, expanded = after_hook(5, 6)
+assert(released and visible == 64 and expanded == 64)

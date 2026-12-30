@@ -72,6 +72,10 @@ impl Lua {
             args.pop();
             self.host_fixed_buffer(&value, &args)?;
         }
+        if self.debug_state.return_slots() {
+            // The separator remains below the result after buffer removal.
+            self.debug_state.retain_native(args.into_iter());
+        }
         Ok(vec![value])
     }
 

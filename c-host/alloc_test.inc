@@ -4847,6 +4847,202 @@ static void parked_frame_pressure(void) {
     }
 }
 
+static int fail_after_resume(lua_State *L,int status,lua_KContext ctx) {
+    assert(status==LUA_YIELD && ctx==42);
+    lua_pushcfunction(L,counted_entry);
+    lua_call(L,0,0);
+    lua_pushinteger(L,99);
+    return lua_error(L);
+}
+
+static int pause_before_failure(lua_State *L) {
+    return lua_yieldk(L,0,42,fail_after_resume);
+}
+
+static int catch_resumed_failure(lua_State *L,int status,lua_KContext ctx) {
+    assert(status==LUA_ERRRUN && ctx==INT64_MAX && lua_tointeger(L,-1)==99);
+    return lua_yieldk(L,1,42,fail_after_resume);
+}
+
+static int protect_resumed_call(lua_State *L) {
+    lua_pushcfunction(L,pause_before_failure);
+    lua_pcallk(L,0,1,0,INT64_MAX,catch_resumed_failure);
+    abort();
+}
+
+/* A caught error releases the failed callback. An unprotected error
+ * keeps it until reset, even across a full collection. */
+static void parked_frame_faults(void) {
+    if (sizeof(void *)!=8 || LUA_EXTRASPACE!=8) return;
+    for (int child=0;child<2;++child) {
+        for (int caught=0;caught<2;++caught) {
+            lua_State *L=luaL_newstate();
+            assert(L);
+            lua_gc(L,LUA_GCSTOP);
+            lua_State *t=child ? lua_newthread(L) : L;
+            lua_State *from=child ? L : NULL;
+            size_t before=reported_bytes(L);
+            lua_pushcfunction(t,caught ? protect_resumed_call : pause_before_failure);
+            int n=-1;
+            assert(lua_resume(t,from,0,&n)==LUA_YIELD && n==0);
+            lua_gc(L,LUA_GCCOLLECT);
+            assert(reported_bytes(L)==before+(caught ? 128 : 64));
+            if (caught) {
+                assert(lua_resume(t,from,0,&n)==LUA_YIELD && n==1);
+                assert(lua_tointeger(t,-1)==99);
+                lua_pop(t,1);
+                lua_gc(L,LUA_GCCOLLECT);
+                assert(reported_bytes(L)==before+128);
+            }
+            assert(lua_resume(t,from,0,&n)==LUA_ERRRUN && n==2);
+            assert(lua_status(t)==LUA_ERRRUN && lua_tointeger(t,-1)==99);
+            lua_gc(L,LUA_GCCOLLECT);
+            assert(reported_bytes(L)==before+128);
+            assert(lua_closethread(t,from)==LUA_ERRRUN);
+            assert(lua_status(t)==LUA_OK && lua_tointeger(t,-1)==99);
+            lua_gc(L,LUA_GCCOLLECT);
+            assert(reported_bytes(L)==before-304+64);
+            lua_close(L);
+        }
+    }
+}
+
+static int pause_without_continuation(lua_State *L) {
+    lua_pushinteger(L,198);
+    lua_pushinteger(L,23);
+    return lua_yield(L,1);
+}
+
+static int recover_then_pause(lua_State *L,int status,lua_KContext ctx) {
+    assert(status==LUA_ERRRUN && ctx==42 && lua_tointeger(L,-1)==99);
+    return pause_without_continuation(L);
+}
+
+static int protect_then_pause(lua_State *L) {
+    lua_pushcfunction(L,pause_before_failure);
+    lua_pcallk(L,0,1,0,42,recover_then_pause);
+    abort();
+}
+
+static int prepare_two_records(lua_State *L) {
+    lua_pushcfunction(L,counted_entry);
+    lua_call(L,0,0);
+    return 0;
+}
+
+static void bare_yield_records(void) {
+    if (sizeof(void *)!=8 || LUA_EXTRASPACE!=8) return;
+    for (int child=0;child<2;++child) {
+        for (int caught=0;caught<2;++caught) {
+            for (int reset=0;reset<2;++reset) {
+                lua_State *L=luaL_newstate();
+                assert(L);
+                lua_gc(L,LUA_GCSTOP);
+                lua_State *t=child ? lua_newthread(L) : L;
+                lua_State *from=child ? L : NULL;
+                size_t before=reported_bytes(L);
+                lua_pushcfunction(t,prepare_two_records);
+                lua_call(t,0,0);
+                assert(reported_bytes(L)==before+128);
+                lua_pushcfunction(t,caught ? protect_then_pause : pause_without_continuation);
+                int n=-1;
+                if (caught) assert(lua_resume(t,from,0,&n)==LUA_YIELD && n==0);
+                assert(lua_resume(t,from,0,&n)==LUA_YIELD && n==1);
+                assert(lua_tointeger(t,-1)==23);
+                lua_gc(L,LUA_GCCOLLECT);
+                assert(reported_bytes(L)==before+128);
+                if (reset) {
+                    assert(lua_closethread(t,from)==LUA_OK);
+                    before-=304;
+                } else {
+                    /* A plain return forwards only the new arguments. */
+                    lua_settop(t,0);
+                    lua_pushinteger(t,100);
+                    lua_pushinteger(t,200);
+                    assert(lua_resume(t,from,2,&n)==LUA_OK && n==2);
+                    assert(lua_tointeger(t,-2)==100 && lua_tointeger(t,-1)==200);
+                }
+                lua_gc(L,LUA_GCCOLLECT);
+                assert(reported_bytes(L)==before+64);
+                lua_close(L);
+            }
+        }
+    }
+}
+
+static int recovery_depth, recovery_fault, recovery_count;
+static size_t recovery_bytes;
+
+static int prime_records(lua_State *L) {
+    if (--recovery_depth>0) {
+        lua_pushcfunction(L,prime_records);
+        lua_call(L,0,0);
+    }
+    return 0;
+}
+
+static int recovery_leaf(lua_State *L) {
+    if (!recovery_fault) return 0;
+    lua_pushinteger(L,99);
+    return lua_error(L);
+}
+
+static int inspect_recovery(lua_State *L,int status,lua_KContext ctx) {
+    assert(status==LUA_ERRRUN && ctx==42 && lua_tointeger(L,-1)==99);
+    ++recovery_count;
+    recovery_bytes=reported_bytes(L);
+    return 0;
+}
+
+static int continuation_recovery(lua_State *L) {
+    lua_pushcfunction(L,recovery_leaf);
+    int status=lua_pcallk(L,0,0,0,42,inspect_recovery);
+    assert(status==LUA_OK && !recovery_fault);
+    recovery_bytes=reported_bytes(L);
+    return 0;
+}
+
+/* A direct protected call recovers at depth zero. After a nonlocal
+ * transfer the recovery callback itself occupies the first record. */
+static void protected_record_counts(void) {
+    if (sizeof(void *)!=8 || LUA_EXTRASPACE!=8) return;
+    for (int child=0;child<2;++child) {
+        for (int via_k=0;via_k<2;++via_k) {
+            for (recovery_fault=0;recovery_fault<2;++recovery_fault) {
+                for (int n=2;n<=6;++n) {
+                    lua_State *L=luaL_newstate();
+                    assert(L);
+                    lua_gc(L,LUA_GCSTOP);
+                    lua_State *t=child ? lua_newthread(L) : L;
+                    size_t before=reported_bytes(L);
+                    recovery_depth=n;
+                    recovery_count=0;
+                    lua_pushcfunction(t,prime_records);
+                    lua_call(t,0,0);
+                    assert(reported_bytes(L)==before+64*n);
+                    if (via_k) {
+                        int produced=-1;
+                        lua_pushcfunction(t,continuation_recovery);
+                        assert(lua_resume(t,child ? L : NULL,0,&produced)==LUA_OK);
+                        assert(!produced && recovery_count==recovery_fault);
+                    } else {
+                        lua_pushcfunction(t,recovery_leaf);
+                        int status=lua_pcall(t,0,0,0);
+                        assert(status==(recovery_fault ? LUA_ERRRUN : LUA_OK));
+                        recovery_bytes=reported_bytes(L);
+                    }
+                    size_t kept=recovery_fault ? via_k+(n-via_k+1)/2 : n;
+                    assert(recovery_bytes==before+64*kept);
+                    assert(reported_bytes(L)==recovery_bytes);
+                    lua_gc(L,LUA_GCCOLLECT);
+                    assert(reported_bytes(L)==before+64*((kept+1)/2));
+                    lua_close(L);
+                }
+            }
+        }
+    }
+}
+
 /* A direct main-thread resume or reset creates a state record, but
  * neither allocates a second thread header or initial stack. */
 static void main_thread_counts(void) {
@@ -7655,6 +7851,9 @@ static void alloc_test(void) {
     nested_stack_counts();
     parked_frame_counts();
     parked_frame_pressure();
+    parked_frame_faults();
+    bare_yield_records();
+    protected_record_counts();
     self_stack_counts();
     self_stack_errors();
     library_stack_reset();

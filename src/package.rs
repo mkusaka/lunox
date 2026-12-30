@@ -504,7 +504,8 @@ impl Lua {
                     && self.debug_state.failed.is_some()
                     && !self.threads.closing_self()
                     && self.threads.peer_failure.as_ref().is_some_and(|failure| {
-                        failure.id == self.threads.current && failure.deferred.is_empty()
+                        failure.id == self.threads.current
+                            && (failure.deferred.is_empty() || failure.require_peer)
                     })
                 {
                     self.debug_state.require_closers.push(frame.marker);
@@ -532,7 +533,7 @@ impl Lua {
             }
             #[cfg(all(feature = "c-host", target_os = "linux"))]
             let rejected = self.rejected_searcher(&searcher);
-            let found = self.call(searcher, vec![name.clone()]);
+            let found = self.native_subcall(searcher, vec![name.clone()]);
             #[cfg(all(feature = "c-host", target_os = "linux"))]
             if let Err(message) = &found
                 && let Some(chain) = rejected
@@ -566,7 +567,7 @@ impl Lua {
                     // Drop the cell borrows before callbacks. The loader may
                     // change its caller's slots independently of its arguments.
                     let args = vec![frame.argument.borrow().clone(), data.borrow().clone()];
-                    let result = self.call(func, args)?;
+                    let result = self.native_subcall(func, args)?;
                     let value = at(&result, 0);
                     let loaded = || frame.loaded.borrow().clone();
                     if value != Value::Nil {

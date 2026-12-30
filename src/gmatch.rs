@@ -52,11 +52,24 @@ impl Lua {
             },
             _ => return self.base_argument(name, args, 3, Some("string/function/table")),
         };
-        #[cfg(all(feature = "c-host", target_os = "linux"))]
-        if let Some(value @ Value::Bytes(text)) = results.first()
-            && !matches!(&args[0],Value::Bytes(original) if std::rc::Rc::ptr_eq(original,text))
+        if self.debug_state.return_slots()
+            && self
+                .debug_state
+                .locals
+                .last()
+                .is_some_and(|frame| frame.bindings.is_empty())
         {
-            self.host_result_buffer(value, &args, promoting)?;
+            // A promoted host box has already exposed its real slots.
+            // An unchanged inline buffer keeps the light placeholder.
+            let marker = if matches!((&args[0], results.first()),
+                (Value::Bytes(a), Some(Value::Bytes(b))) if std::rc::Rc::ptr_eq(a, b))
+            {
+                Some(self.host_buffer_marker()?)
+            } else {
+                None
+            };
+            self.debug_state
+                .retain_native(args.into_iter().chain(marker));
         }
         Ok(results)
     }
@@ -110,7 +123,6 @@ impl Lua {
     // luaL_buffinit leaves a light-userdata placeholder on the stack.
     // Reuse the stable light identity catalog for a failed inline
     // buffer. Neither the worker nor the client exposes a stack address.
-    #[cfg(all(feature = "c-host", target_os = "linux"))]
     pub(super) fn host_buffer_marker(&mut self) -> Result<Value> {
         self.upvalue_ids.get(&super::Slot::new(Value::Nil.into()))
     }
@@ -158,11 +170,12 @@ impl Lua {
         &mut self,
         outcome: Result<(Values, usize)>,
         _slots: &[Value],
+        _promoting: &mut Option<Value>,
     ) -> Result<Values> {
         let (values, _discarded) = outcome?;
         #[cfg(all(feature = "c-host", target_os = "linux"))]
-        if _discarded != 0 {
-            self.host_scratch_buffer(_discarded, _slots)?;
+        if self.peer.is_some() {
+            return self.host_substitution(values, _discarded, _slots, _promoting.take());
         }
         Ok(values)
     }
@@ -207,7 +220,7 @@ impl Lua {
             );
             return match outcome {
                 Err(message) if !refused => self.pattern_error(slots, true, None, message),
-                other => self.gsub_result(other, slots),
+                other => self.gsub_result(other, slots, _promoting),
             };
         }
         if matches!(replacement, Value::Int(_) | Value::Float(_)) {
@@ -235,7 +248,7 @@ impl Lua {
                 Err(message) if !matched || matches!(slots[2], Value::Bytes(_)) => {
                     self.pattern_error(slots, true, None, message)
                 }
-                other => self.gsub_result(other, slots),
+                other => self.gsub_result(other, slots, _promoting),
             };
         }
         let mut in_callback = false;
@@ -307,7 +320,7 @@ impl Lua {
                 }
                 self.pattern_error(slots, true, rejected, message)
             }
-            other => self.gsub_result(other, slots),
+            other => self.gsub_result(other, slots, _promoting),
         }
     }
 

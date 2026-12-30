@@ -28,9 +28,12 @@ static int shape(int64_t tag, int64_t value, int64_t length, uint64_t limit) {
     if (tag == 202) return value >= 0 && value <= 8 && length == 8;
     if (tag == 205) return !length || (value == 1024 && length == 1024);
     if (tag == 204) return value == length;
-    if (tag == 219 || tag == 221) return length==8 && value>=1025 && (__int128)value+1<=limit;
+    if (tag == 219 || tag == 221) {
+        return length==(tag==219 ? 8 : value) && value>=1025 && (__int128)value+1<=limit;
+    }
     if (tag == 217) return length==8 && value>=21 && value<=1000000;
-    if (tag == 215 || tag == 218 || tag == 220) return !length && value>=0;
+    if (tag == 215 || tag == 218 || tag == 220 || tag == 222 || tag == 223)
+        return !length && value>=0;
     if (tag == 216) return !length && value>=0 && value<=1;
     if (tag == 214) return (!value && !length) || (value && length==16);
     if (tag == 213) return value > INT64_MIN && value <= -1 && length == 16;
@@ -47,12 +50,17 @@ typedef struct {
     struct { void *data; uint32_t bytes, base_limit; } stack;
     unsigned char callback_growth;
     unsigned char cancelled, resized, choice;
+    void *frames;
     unsigned char prior, replacement;
 } lua_State;
 
 static void cancel_continuations(lua_State *L, int64_t after) {
     assert(!after && !L->cancelled && !L->resized);
     L->cancelled=1;
+}
+
+static void reset_records(void *frames) {
+    assert(!frames);
 }
 
 static void *client_resize(lua_State *L, void *ptr, size_t old, size_t bytes) {
@@ -198,7 +206,9 @@ int main(void) {
         if (tag == LX_PRINT) assert(value ? length==sizeof(int64_t[2]) : !length);
         if (tag == LX_WRITE_STRING) assert(-value>0 && length==sizeof(int64_t[2]));
         if (tag == LX_BEGIN_RESULT || tag == LX_SCRATCH_RESULT) {
-            assert(length==sizeof(int64_t) && value>LUNOX_FILE_BLOCK);
+            assert(value>LUNOX_FILE_BLOCK);
+            if (tag==LX_SCRATCH_RESULT) assert(length==value);
+            else assert(length==sizeof(int64_t));
             size_t count=(size_t)value;
             assert(count+1<=limit);
             if (limit<=INT64_MAX) {

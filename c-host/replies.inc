@@ -52,4 +52,6 @@ enum LunoxReply {
     LX_BEGIN_RESULT = 219,
     LX_RESET_STACK = 220,
     LX_SCRATCH_RESULT = 221,
+    LX_RETAIN_FRAME = 222,
+    LX_RELEASE_FRAME = 223,
 };

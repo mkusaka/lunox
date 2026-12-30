@@ -177,6 +177,58 @@ verus! {
         callback_target(base,nargs,capacity)
     }
 
+    struct PrefixRows {
+        peer_prefix:std::collections::HashMap<usize,Vec<u64>>,
+    }
+
+    spec fn visible(rows:&PrefixRows,id:usize) -> nat {
+        if rows.peer_prefix@.dom().contains(id) {
+            rows.peer_prefix@[id].len() as nat
+        } else { 0 }
+    }
+
+    impl PrefixRows {
+        fn resumed_prefix(&self, id: usize) -> (out: usize)
+            requires
+                vstd::std_specs::hash::hash_map_inv(&self.peer_prefix),
+                visible(self,id)<usize::MAX,
+            ensures out==visible(self,id)+1,
+        {
+            broadcast use {vstd::std_specs::hash::group_hash_axioms,vstd::laws_eq::group_laws_eq};
+            // START RUST
+            match self.peer_prefix.get(&id) {
+                Some(row) => row.len() + 1,
+                None => 1,
+            }
+            // END RUST
+        }
+    }
+
+    // A resumed callback publishes its hidden function position before
+    // a direct nested call. This includes the case of zero earlier rows.
+    fn resumed_call(rows:&PrefixRows,bases:&mut Vec<(usize,usize)>,id:usize,
+                    slots:usize,nargs:usize,capacity:usize) -> (out:Option<usize>)
+        requires
+            vstd::std_specs::hash::hash_map_inv(&rows.peer_prefix),
+            nargs+2<=slots,visible(rows,id)+1+slots<=MAX,21<=capacity<MAX,
+            old(bases).len()<usize::MAX,
+        ensures
+            final(bases)@==old(bases)@,
+            out.is_some()==(visible(rows,id)+slots+21<=MAX),
+            out.is_some() ==> (out.unwrap()>capacity)==(visible(rows,id)+slots+21>=capacity),
+    {
+        let caller=rows.resumed_prefix(id);
+        let at=bases.len();
+        bases.push((id,caller));
+        let active=thread_prefix(bases.as_slice(),id);
+        assert(bases@[at as int]==(id,caller));
+        assert(active==caller);
+        let result=direct_entry(active,slots,nargs,capacity);
+        bases.pop();
+        assert(bases@ =~= old(bases)@);
+        result
+    }
+
     // The allocator's refusal leaves both the caller's stack prefix and
     // the unentered function visible. Only the diagnostic is appended.
     proof fn rejected_entry(before:Seq<int>, nargs:int, message:int)

@@ -56,10 +56,38 @@ static inline CallFrame *parked_frame(CallFrame *frame,int64_t handle) {
     return frame;
 }
 
+/* INT64_MIN cannot be the negative of a positive wire handle.
+ * An unprotected failure or a yield without a continuation keeps the
+ * record attached after the callback's C handler has unwound. */
+static inline int retain_record(CallFrame *frame) {
+    while (frame && frame_busy(frame)) frame=frame->next;
+    if (!frame) return 0;
+    frame->callback=INT64_MIN;
+    return 1;
+}
+
+/* Implicit closers can themselves yield. Complete innermost first. */
+static inline int release_record(CallFrame *frame) {
+    CallFrame *last=NULL;
+    while (frame && frame_busy(frame)) {
+        last=frame;
+        frame=frame->next;
+    }
+    if (!last || last->callback!=INT64_MIN) return 0;
+    last->callback=0;
+    return 1;
+}
+
+static inline void reset_records(CallFrame *frame) {
+    for (;frame;frame=frame->next) {
+        if (frame->callback==INT64_MIN) frame->callback=0;
+    }
+}
+
 static inline void cancel_frames(CallFrame *frame,int64_t after) {
     if (after<0) return;
     for (;frame;frame=frame->next) {
-        if (frame->callback < -after) frame->callback=0;
+        if (frame->callback!=INT64_MIN && frame->callback < -after) frame->callback=0;
     }
 }
 

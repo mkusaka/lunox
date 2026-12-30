@@ -422,10 +422,9 @@ impl Roots {
         }
         self.slots
             .extend(env.bindings.iter().map(|(_, s)| s.clone()));
-        match &env.varargs {
-            Varargs::Named(id) => self.objects.push(Object::Table(*id)),
-            Varargs::Hidden(Some(args)) => self.extra(args),
-            Varargs::None | Varargs::Hidden(None) => {}
+        // Named varargs share the live parameter slot rooted above.
+        if let Varargs::Hidden(Some(args)) = &env.varargs {
+            self.extra(args);
         }
     }
 }
@@ -1916,6 +1915,8 @@ impl Lua {
         }
         queue.extend(self.pending_error.as_ref().and_then(Object::from_value));
         queue.extend(self.debug_state.stack.iter().filter_map(Object::from_value));
+        self.debug_state
+            .trace_protected(|value| queue.extend(Object::from_value(value)));
         queue.push(Object::Table(0));
         queue.extend(
             self.primitive_metatables

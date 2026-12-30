@@ -284,6 +284,98 @@ static void aux_native_transfers(lua_State *L) {
     lua_pop(L, 1);
 }
 
+/* A binary conversion edits the consumed argument in place. Prefix
+   edits must not replace the return values, while result edits must. */
+static int aux_binary_phase;
+
+static void aux_binary_hook(lua_State *L, lua_Debug *ar) {
+    assert(lua_getinfo(L, "Sr", ar));
+    if (strcmp(ar->what, "C")) return;
+    const int phase = aux_binary_phase++;
+    assert(phase < 3 && ar->event == LUA_HOOKRET);
+    assert(ar->ftransfer == (phase ? 3 : 5));
+    assert(ar->ntransfer == (phase ? 2 : 1));
+    assert(lua_gettop(L) == (phase ? 4 : 5));
+    if (!phase) {
+        assert(lua_type(L, 3) == LUA_TSTRING && !strcmp(lua_tostring(L, 3), "12"));
+        assert(lua_isnil(L, 4) && !strcmp(lua_tostring(L, 5), "A12"));
+    } else if (phase == 1) {
+        assert(lua_type(L, 2) == LUA_TSTRING && !strcmp(lua_tostring(L, 2), "123"));
+        assert(lua_tointeger(L, 3) == 49 && lua_tointeger(L, 4) == 2);
+    } else {
+        assert(lua_tointeger(L, 1) == -2 && lua_tointeger(L, 2) == 5);
+        assert(lua_tointeger(L, 3) == 6 && lua_tointeger(L, 4) == 7);
+    }
+    lua_Debug frame;
+    assert(lua_getstack(L, 0, &frame));
+    lua_pushnil(L);
+    assert(lua_setlocal(L, &frame, 1));
+    lua_pushinteger(L, 90 + phase);
+    assert(lua_setlocal(L, &frame, ar->ftransfer));
+}
+
+static void aux_binary_transfers(lua_State *L) {
+    const char src[] = "local p=string.pack('Bc2',65,12); "
+                       "local a,b=string.unpack('B',123); "
+                       "return p,a,b,select(-2,5,6,7)";
+    assert(luaL_loadbuffer(L, src, sizeof(src)-1, "=binary") == LUA_OK);
+    aux_binary_phase = 0;
+    lua_sethook(L, aux_binary_hook, LUA_MASKRET, 0);
+    assert(lua_pcall(L, 0, 5, 0) == LUA_OK);
+    lua_sethook(L, NULL, 0, 0);
+    assert(aux_binary_phase == 3);
+    assert(lua_tointeger(L, -5) == 90 && lua_tointeger(L, -4) == 91);
+    assert(lua_tointeger(L, -3) == 2 && lua_tointeger(L, -2) == 92);
+    assert(lua_tointeger(L, -1) == 7);
+    lua_pop(L, 5);
+}
+
+/* A C target can replace protected-call temporaries. The message
+   handler index and the success cell remain live through collection. */
+static int aux_edited_handler(lua_State *L) {
+    assert(lua_tointeger(L, 1) == 18);
+    lua_pushinteger(L, 81);
+    return 1;
+}
+
+static int aux_edit_protected(lua_State *L) {
+    int pos = (int)lua_tointeger(L, 1);
+    lua_Debug caller;
+    assert(lua_getstack(L, 1, &caller));
+    const char *label = lua_getlocal(L, &caller, pos);
+    assert(label && !strcmp(label, "(C temporary)") && lua_toboolean(L, -1));
+    lua_pop(L, 1);
+    if (lua_toboolean(L, 2)) {
+        lua_pushcfunction(L, aux_edited_handler);
+        assert(lua_setlocal(L, &caller, 2));
+        lua_gc(L, LUA_GCCOLLECT);
+        lua_pushinteger(L, 18);
+        return lua_error(L);
+    }
+    lua_createtable(L, 1, 0);
+    lua_pushinteger(L, pos);
+    lua_rawseti(L, -2, 1);
+    assert(lua_setlocal(L, &caller, pos));
+    lua_gc(L, LUA_GCCOLLECT);
+    lua_pushinteger(L, 33);
+    return 1;
+}
+
+static void aux_protected_slots(lua_State *L) {
+    const char src[] = "local f=...; local a,b=pcall(f,1); "
+                       "local c,d=xpcall(f,tostring,3); "
+                       "local e,g=xpcall(f,tostring,3,true); "
+                       "return a[1],b,c[1],d,e,g";
+    assert(luaL_loadbuffer(L, src, sizeof(src)-1, "=protected") == LUA_OK);
+    lua_pushcfunction(L, aux_edit_protected);
+    assert(lua_pcall(L, 1, 6, 0) == LUA_OK);
+    assert(lua_tointeger(L, -6) == 1 && lua_tointeger(L, -5) == 33);
+    assert(lua_tointeger(L, -4) == 3 && lua_tointeger(L, -3) == 33);
+    assert(lua_isboolean(L, -2) && !lua_toboolean(L, -2));
+    assert(lua_tointeger(L, -1) == 81);
+    lua_pop(L, 6);
+}
+
 static int aux_vararg_phase;
 
 static void aux_vararg_hook(lua_State *L, lua_Debug *ar) {
@@ -1401,6 +1493,8 @@ static void aux_test(lua_State *L) {
     aux_tail_calls(L);
     aux_tail_hooks(L);
     aux_native_transfers(L);
+    aux_binary_transfers(L);
+    aux_protected_slots(L);
     aux_vararg_transfers(L);
     lua_register(L, "aux_badtype", aux_badtype);
     lua_register(L, "aux_failure", aux_failure);

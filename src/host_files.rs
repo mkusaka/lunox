@@ -358,14 +358,69 @@ impl Lua {
         if size <= FILE_BLOCK || !CHANNEL.with(|ch| ch.get().is_some()) {
             return self.host_buffer_string(value, args, None);
         }
-        self.host_boxed_result(size, Some(text), args, promoting)
+        self.host_boxed_result(size, Some(text), args, promoting, None)
     }
 
-    pub(in crate::vm) fn host_scratch_buffer(&mut self, size: usize, args: &[Value]) -> Result<()> {
+    pub(in crate::vm) fn host_substitution(
+        &mut self,
+        mut values: Values,
+        discarded: usize,
+        args: &[Value],
+        promoting: Option<Value>,
+    ) -> Result<Values> {
+        let Some(value @ Bytes(text)) = values.first() else {
+            return Err("missing substitution result".into());
+        };
+        let unchanged = matches!(args.first(), Some(Bytes(source)) if Rc::ptr_eq(source, text));
+        let size = if unchanged { discarded } else { text.len() };
         if size <= FILE_BLOCK || !CHANNEL.with(|ch| ch.get().is_some()) {
-            return Ok(());
+            if !unchanged {
+                self.host_buffer_string(value, args, None)?;
+            }
+        } else {
+            let text = (!unchanged).then(|| text.clone());
+            self.host_boxed_result(size, text.as_ref(), args, promoting, Some(&mut values))?;
         }
-        self.host_boxed_result(size, None, args, None)
+        Ok(values)
+    }
+
+    // A changed substitution calls lua_closeslot with only the new
+    // string above the box. An unchanged substitution returns through
+    // a pending close with both results already on its caller's stack.
+    fn close_result_box(
+        &mut self,
+        boxed: Value,
+        args: &[Value],
+        substitution: Option<&mut [Value]>,
+        unchanged: bool,
+    ) -> Result<()> {
+        let Some(values) = substitution else {
+            return self.unwind(vec![boxed], Ok(()));
+        };
+        let Some(frame) = self.debug_state.locals.last() else {
+            return self.unwind(vec![boxed], Ok(()));
+        };
+        let base = frame.bindings.len();
+        let first = base + args.len() + 1;
+        let visible = if unchanged { values.len() } else { 1 };
+        self.debug_state.retain_native(
+            args.iter()
+                .cloned()
+                .chain([boxed.clone()])
+                .chain(values[..visible].iter().cloned()),
+        );
+        let frame = self.debug_state.locals.last().unwrap();
+        frame.root_for_hook(&mut self.roots);
+        let slots = frame.bindings.clone();
+        self.unwind(vec![boxed], Ok(()))?;
+        for (value, (_, slot)) in values.iter_mut().zip(&slots[first..]) {
+            *value = slot.borrow().clone();
+        }
+        drop(slots);
+        if let Some(frame) = self.debug_state.locals.last_mut() {
+            Rc::make_mut(&mut frame.bindings).truncate(base + args.len() + usize::from(unchanged));
+        }
+        Ok(())
     }
 
     fn host_boxed_result(
@@ -374,6 +429,7 @@ impl Lua {
         text: Option<&Rc<Vec<u8>>>,
         args: &[Value],
         promoting: Option<Value>,
+        substitution: Option<&mut [Value]>,
     ) -> Result<()> {
         let count = i64::try_from(size).map_err(|_| "resulting string too large")?;
         let tid = i64::try_from(self.threads.current).map_err(|_| "invalid result thread")?;
@@ -384,12 +440,18 @@ impl Lua {
             name: "readbox",
             received: None,
         };
-        let request = if text.is_some() {
-            Reply::BeginResult
+        // No replacement changed the subject, so every discarded byte
+        // is the matching byte of its original prefix. Validate this
+        // before reserving a box or entering any nested host operation.
+        let scratch = if text.is_none() {
+            let Some(Bytes(source)) = args.first() else {
+                return Err("missing substitution subject".into());
+            };
+            Some(source.get(..size).ok_or("invalid substitution prefix")?)
         } else {
-            Reply::ScratchResult
+            None
         };
-        send(request, count, &tid.to_le_bytes())?;
+        send(Reply::BeginResult, count, &tid.to_le_bytes())?;
         self.host_run(&mut stack, vec![], Some(&mut reply))?;
         let status = match reply.received {
             Some((code, 0, data)) if data.is_empty() => code,
@@ -409,15 +471,28 @@ impl Lua {
             stack.values.insert(index, operand);
         }
         let status = if status == 1 {
-            // ScratchResult has already dropped the payload. Its header
-            // follows the same userdata lifetime as a published box.
-            let Some(text) = text else { return Ok(()) };
+            let Some(boxed @ Userdata(_)) = stack.values.get(args.len()).cloned() else {
+                return Err("missing result box".into());
+            };
+            if let Some(prefix) = scratch {
+                // Detach the active exchange before __close can reenter
+                // gsub. The registered userdata owns these mutable bytes.
+                send(Reply::ScratchResult, count, prefix)?;
+                if Self::read_box_status()? != 1 {
+                    return Err("invalid scratch buffer reply".into());
+                }
+                return self.close_result_box(boxed, args, substitution, true);
+            }
+            let text = text.ok_or("missing buffer result")?;
             // A formatter can request more scratch space than it writes.
             // Transfer and shrink to the actual text length.
             send(Reply::PublishRead, text.len() as i64, text)?;
             let owner = Self::read_box_status()?;
             if owner > 0 {
-                return self.own_buffer(text, owner);
+                self.own_buffer(text, owner)?;
+                // Publication transferred ownership to the string. The
+                // registered box is empty but its closer can be replaced.
+                return self.close_result_box(boxed, args, substitution, false);
             }
             owner
         } else {

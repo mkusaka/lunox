@@ -85,4 +85,6 @@ pub(crate) enum Reply {
     ResetStack = 220,
     #[cfg(target_os = "linux")]
     ScratchResult = 221,
+    RetainFrame = 222,
+    ReleaseFrame = 223,
 }

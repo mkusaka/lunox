@@ -617,21 +617,13 @@ fn batch_products(x: i64, y: i64, forward: i64, reverse: i64) -> bool {
 // A one-iteration tail with arbitrary register state. Together with the
 // separate modular-operation harness, this checks both inputs, the output
 // and the next operand, for induction-variable and invariant inputs.
+// Specialize before bit-blasting so the solver never has to recover
+// commutativity from a symbolic multiplexer over six different operations.
 #[cfg(kani)]
-#[kani::proof]
-#[kani::unwind(2)]
-fn batch_single_step_matches_store() {
+fn check_single_step(op: Op) {
     let acc = kani::any::<i64>();
     let operand = kani::any::<i64>();
     let delta = kani::any::<i64>();
-    let op = match kani::any::<u8>() {
-        0 => Op::Add,
-        1 => Op::Sub,
-        2 => Op::Mul,
-        3 => Op::And,
-        4 => Op::Or,
-        _ => Op::Xor,
-    };
     let (value, next, tail) = run_batch(&op, acc, operand, delta, 0);
     let source = Source::Binary(Input::Constant(acc), op, Input::Index);
     assert_eq!(value, source.eval(operand));
@@ -643,6 +635,29 @@ fn batch_single_step_matches_store() {
     }
     assert_eq!(next, (i128::from(operand) + i128::from(delta)) as i64);
     assert!(tail.is_none());
+}
+
+#[cfg(kani)]
+macro_rules! single_steps {
+    ($($name:ident => $op:ident),+ $(,)?) => {
+        $(
+            #[kani::proof]
+            #[kani::unwind(2)]
+            fn $name() {
+                check_single_step(Op::$op);
+            }
+        )+
+    };
+}
+
+#[cfg(kani)]
+single_steps! {
+    batch_store_add => Add,
+    batch_store_sub => Sub,
+    batch_store_mul => Mul,
+    batch_store_and => And,
+    batch_store_or => Or,
+    batch_store_xor => Xor,
 }
 
 // The smallest loop admitted by execute runs nine iterations. Its widened

@@ -2743,6 +2743,11 @@ verus! {
     //     if v != Value::Nil {
     //         return Ok(vec![index, v]);
     //     }
+    //     // End of iteration returns only nil. The incremented
+    //     // index is still visible just before that result.
+    //     if self.debug_state.return_slots() {
+    //         self.debug_state.retain_native(std::iter::once(index));
+    //     }
     //     Value::Nil
     // }
     // END LUA IPAIRSAUX

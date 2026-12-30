@@ -431,3 +431,85 @@ fn for_conversion_precedence() {
     };
     assert_eq!(result.err(), expected);
 }
+
+// Compare FORPREP against the IEEE encoding order independently of
+// floating-point comparisons. Unlike FORLOOP, the entry test only skips
+// on a strict order, so an unordered bound permits the initial body.
+#[cfg(any(test, kani))]
+fn check_float_entry(start: u64, end: u64, step: u64) {
+    const SIGN: u64 = 1 << 63;
+    const INF: u64 = f64::INFINITY.to_bits();
+    fn key(bits: u64) -> u64 {
+        let mag = bits & !SIGN;
+        if bits & SIGN == 0 {
+            SIGN + mag
+        } else {
+            SIGN - mag
+        }
+    }
+    let prepared = Control::prepare(
+        Float(f64::from_bits(start)),
+        Float(f64::from_bits(end)),
+        Float(f64::from_bits(step)),
+    );
+    if step & !SIGN == 0 {
+        assert_eq!(
+            prepared.err(),
+            Some(crate::ops::ForError::Message("'for' step is zero"))
+        );
+        return;
+    }
+    let ordered = start & !SIGN <= INF && end & !SIGN <= INF;
+    let skip = if step <= INF {
+        key(end) < key(start)
+    } else {
+        key(start) < key(end)
+    };
+    let result = prepared.unwrap();
+    if ordered && skip {
+        assert!(result.is_none());
+        return;
+    }
+    let Some(Control {
+        counter: Float(bound),
+        step: Float(delta),
+        index: Float(index),
+    }) = result
+    else {
+        panic!("missing floating-point control triple");
+    };
+    assert_eq!(
+        [index.to_bits(), bound.to_bits(), delta.to_bits()],
+        [start, end, step]
+    );
+}
+
+#[cfg(kani)]
+#[kani::proof]
+fn binary64_entry_preserves_control_slots() {
+    check_float_entry(kani::any(), kani::any(), kani::any());
+}
+
+#[test]
+fn float_entry_boundaries() {
+    let edges = [
+        0,
+        1,
+        1 << 63,
+        (1 << 63) | 1,
+        f64::MIN.to_bits(),
+        f64::MAX.to_bits(),
+        f64::INFINITY.to_bits(),
+        f64::NEG_INFINITY.to_bits(),
+        f64::NAN.to_bits(),
+        f64::INFINITY.to_bits() + 1,
+        u64::MAX,
+    ];
+    for x in edges {
+        for y in edges {
+            for z in edges {
+                check_float_entry(x, y, z);
+            }
+        }
+    }
+}

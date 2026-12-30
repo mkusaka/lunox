@@ -681,6 +681,9 @@ impl Lua {
         let len = self.sequence_length(&target, &args)?;
         match name {
             "table.sort" => {
+                if self.debug_state.hook_enabled {
+                    self.debug_state.sort_prefix(&args, len);
+                }
                 if len < 2 {
                     return Ok(Vec::new());
                 }

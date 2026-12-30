@@ -1,5 +1,6 @@
 static size_t reset_stack_size(lua_State *L) {
     cancel_continuations(L,0);
+    reset_records(L->frames);
     L->stack.base_limit=0;
     L->callback_growth=0;
     /* Reset to the base frame. On a refused shrink keep the previous

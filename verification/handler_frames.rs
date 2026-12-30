@@ -122,6 +122,121 @@ verus! {
         }
     }
 
+    // A failed host primitive can publish the captured throw only if the
+    // current thread owns the first unprotected failure. The input flags
+    // represent the real callback, error and reset states at return.
+    fn publish_loader(live:&mut Vec<Frame>,trace:&mut Vec<Option<Frame>>,overflow:bool,
+                      failed:bool,pending:bool,resetting:bool,owner:bool,deferred:bool,
+                      base_throw:bool,registers:bool,peer:bool) -> (ok:bool)
+        requires old(live).len()+old(trace).len()<=usize::MAX,
+        ensures
+            ok == (failed && !resetting && owner &&
+                   ((peer && old(trace).len()==1)
+                    || (!deferred && ((pending && base_throw && old(trace).len()>1)
+                        || (!pending && registers && old(trace).len()==2)))) &&
+                   restorable(old(trace)@,overflow)),
+            ok ==> extension(old(live)@,old(trace)@,final(live)@),
+            ok ==> final(live).len()>old(live).len(),
+            ok && deferred ==> peer && old(trace).len()==1 && final(live).len()==old(live).len()+1,
+            ok && !peer ==> final(live).len()>=old(live).len()+2,
+            !ok ==> final(live)@==old(live)@,
+            final(trace).len()==0,
+    {
+        let base=live.len();
+        let direct=registers && !pending && trace.len()==2;
+        let thrown=pending && base_throw && trace.len()>1;
+        let callback=peer && trace.len()==1;
+        if failed && !resetting && owner && (callback || ((direct || thrown) && !deferred)) {
+            let _=expose(live,trace,overflow);
+        }
+        trace.clear();
+        live.len()>base
+    }
+
+    // A native searcher leaves a single parent activation in the
+    // debugger trace. The failed C chain is reattached separately,
+    // with the innermost C callback at level zero and no duplication.
+    proof fn restored_peer(before:Seq<Frame>,trace:Seq<Option<Frame>>,parent:Seq<Frame>,
+                           failures:Seq<Frame>,level:int)
+        requires
+            extension(before,trace,parent), trace.len()==1, failures.len()>0,
+            0<=level<=failures.len(),
+        ensures ({
+            let after=parent+Seq::new(failures.len(),|i:int| failures[failures.len()-1-i]);
+            let index=after.len()-1-level;
+            &&& after.len()==before.len()+1+failures.len()
+            &&& after.take(before.len() as int)==before
+            &&& 0<=index<after.len()
+            &&& level<failures.len() ==> after[index]==failures[level]
+            &&& level==failures.len() ==> Some(after[index])==trace[0]
+        }),
+    {
+        let frames=Seq::new(failures.len(),|i:int| failures[failures.len()-1-i]);
+        let after=parent+frames;
+        let index=after.len()-1-level;
+        assert(after.take(before.len() as int) =~= before) by {
+            assert forall |j:int| 0<=j<before.len() implies #[trigger] after[j]==before[j] by {
+                assert(after[j]==parent[j]);
+            }
+        }
+        if level<failures.len() {
+            assert(after[index]==frames[index-parent.len()]);
+            assert(frames[index-parent.len()]==failures[level]);
+        } else {
+            assert(after[index]==parent[index]);
+            assert(Some(parent[index])==trace[0]);
+        }
+    }
+
+    // The first captured row is the innermost throw. Every other row,
+    // including require itself, falls in the exact additional range
+    // visited by Threads::trace. No pre-existing frame is in that range.
+    proof fn caller_range(before:Seq<Frame>,trace:Seq<Option<Frame>>,
+                          live:Seq<Frame>,level:int)
+        requires
+            extension(before,trace,live), trace.len()>1,
+            0<=level<live.len(),
+        ensures ({
+            let index=live.len()-1-level;
+            &&& 0<=index<live.len()
+            &&& (before.len()<=index<live.len()-1) == (1<=level<trace.len())
+            &&& level<trace.len() ==> Some(live[index])==trace[level]
+            &&& level>=trace.len() ==> index<before.len() && live[index]==before[index]
+            &&& level==trace.len()-1 ==> index==before.len()
+        }),
+    {
+        let index=live.len()-1-level;
+        assert(0<=index<live.len());
+        if index<before.len() {
+            assert(live[index]==before[index]);
+        } else {
+            assert(Some(live[index])==trace[live.len()-1-index]);
+        }
+    }
+
+    // Each promoted buffer consumes the current slot, even after a
+    // debug write. Captured indices arrive innermost first. Reversing
+    // that list and popping from the end preserves exactly that order.
+    proof fn close_marker(captured:Seq<int>,slots:Seq<usize>,
+                          edited:int,replacement:usize,step:int)
+        requires
+            0<=step<captured.len(),
+            0<=captured[step]<slots.len(),
+            0<=edited<slots.len(),
+        ensures ({
+            let pending=Seq::new(captured.len(),|i:int| captured[captured.len()-1-i]);
+            let current=slots.update(edited,replacement);
+            let index=pending.len()-1-step;
+            &&& 0<=index<pending.len()
+            &&& pending[index]==captured[step]
+            &&& current[pending[index]]==
+                    (if captured[step]==edited {replacement} else {slots[captured[step]]})
+        }),
+    {
+        let pending=Seq::new(captured.len(),|i:int| captured[captured.len()-1-i]);
+        assert(pending[pending.len()-1-step]==captured[step]);
+    }
+
     // Once handler and any recursive attempts return, popping to the
     // original base cannot remove or reorder a protected caller.
     proof fn cleanup(before:Seq<Frame>,trace:Seq<Option<Frame>>,active:Seq<Frame>,
@@ -158,3 +273,129 @@ verus! {
 //     }
 // }
 // END restore_handler_frames
+
+// BEGIN finish_require_trace
+// fn finish_require_trace(&mut self, failed: bool, stack: &mut Stack) -> bool {
+//     let base = self.debug_state.stack.len();
+//     let registers = self
+//         .threads
+//         .peer_failure
+//         .as_mut()
+//         .and_then(|failure| failure.require_frame.take());
+//     let direct = registers.is_some()
+//         && self.pending_error.is_none()
+//         && self
+//             .debug_state
+//             .failed
+//             .as_ref()
+//             .is_some_and(|trace| trace.len() == 2);
+//     let thrown = self.pending_error.is_some() && self.debug_state.nested_base_throw();
+//     let peer = self
+//         .threads
+//         .peer_failure
+//         .as_ref()
+//         .is_some_and(|frame| frame.require_peer)
+//         && self
+//             .debug_state
+//             .failed
+//             .as_ref()
+//             .is_some_and(|trace| trace.len() == 1);
+//     if failed
+//         && !self.threads.closing_self()
+//         && self.threads.peer_failure.as_ref().is_some_and(|frame| {
+//             frame.id == self.threads.current
+//                 && (peer || ((direct || thrown) && frame.deferred.is_empty()))
+//         })
+//     {
+//         self.restore_handler_frames();
+//     }
+//     self.debug_state.failed = None;
+//     self.debug_state.retry_depth = None;
+//     if self.debug_state.stack.len() > base {
+//         // Both Lua and C loader resources sit above require's
+//         // buffer and below the innermost error temporaries.
+//         #[cfg(target_os = "linux")]
+//         if (registers.is_some() || peer) && !self.debug_state.require_closers.is_empty() {
+//             self.debug_state.require_close_depth = Some(stack.len());
+//         }
+//         if let Some(frame) = registers {
+//             stack.push(Activation::Lua(frame));
+//         }
+//         if direct {
+//             self.debug_state.require_prefix = None;
+//         }
+//         self.debug_state.require_base = Some(base);
+//         true
+//     } else {
+//         self.debug_state.require_base = None;
+//         self.debug_state.require_prefix = None;
+//         false
+//     }
+// }
+// END finish_require_trace
+
+// BEGIN nested_base_throw
+// pub(super) fn nested_base_throw(&self) -> bool {
+//     self.failed.as_ref().is_some_and(|trace| {
+//         trace.len() > 1
+//             && matches!(
+//                 trace[0].activation.as_deref().map(|frame| &frame.function),
+//                 Some(Value::Native("error" | "assert"))
+//             )
+//     })
+// }
+// END nested_base_throw
+
+// BEGIN sole_base_throw
+// pub(super) fn sole_base_throw(&self) -> bool {
+//     self.failed.as_ref().is_some_and(|trace| {
+//         trace.len() == 1
+//             && matches!(
+//                 trace[0].activation.as_deref().map(|frame| &frame.function),
+//                 Some(Value::Native("error" | "assert"))
+//             )
+//     })
+// }
+// END sole_base_throw
+
+// BEGIN native_subcall
+// fn native_subcall(&mut self, target: Value, args: Values) -> Result<Values> {
+//     // Both require and the ordering primitives call guest code without
+//     // a protection boundary. Only a directly failing C callback can
+//     // expose its stack above the original unprotected native.
+//     let outer = if let Value::Function(id) = &target
+//         && matches!(self.callbacks.get(id), Some(Callback::Peer(h)) if *h > 0)
+//         && let Some(base) = self.debug_state.require_base
+//         && self.debug_state.stack.len().checked_sub(1) == Some(base)
+//         && self.debug_state.retry_depth == Some(self.native_depth)
+//         && self.debug_state.failed.as_ref().is_some_and(Vec::is_empty)
+//         && let Some(failure) = &mut self.threads.peer_failure
+//         && failure.id == self.threads.current
+//         && failure.deferred.is_empty()
+//     {
+//         Some(std::mem::replace(
+//             &mut failure.unprotected,
+//             self.debug_state.stack.len(),
+//         ))
+//     } else {
+//         None
+//     };
+//     let result = self.call(target, args);
+//     if let Some(depth) = outer
+//         && let Some(failure) = &mut self.threads.peer_failure
+//     {
+//         failure.unprotected = depth;
+//         if result.is_err()
+//             && !failure.failed_calls.is_empty()
+//             && !failure.deferred.is_empty()
+//             && let Some(trace) = &mut self.debug_state.failed
+//         {
+//             // resume_target restores those C frames from failed_calls.
+//             // Keep only the caller itself in the handler's capture.
+//             trace.clear();
+//             failure.require_peer = true;
+//         }
+//     }
+//     result
+// }
+// END native_subcall

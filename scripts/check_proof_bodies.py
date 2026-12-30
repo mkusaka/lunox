@@ -72,6 +72,8 @@ KERNELS = [
     ("debug", "hook_count", "set_host_hook"),
     ("debug", "hook_count", "count_event"),
     ("debug", "hook_count", "hook_top"),
+    ("debug", "hook_count", "take_named"),
+    ("debug", "hook_count", "transfer_status"),
     ("locals", "hook_count", "edit_local"),
     ("locals", "hook_count", "hook_gap"),
     ("locals", "hook_count", "hook_cell"),
@@ -122,6 +124,7 @@ KERNELS = [
     ("host_api", "host_stack", "thread_prefix"),
     ("host_api", "host_stack", "caller_slots"),
     ("host_api", "host_stack", "callback_target"),
+    ("coroutine", "host_stack", "resumed_prefix"),
     ("host_api", "host_stack", "frame_target"),
     ("host_api", "host_stack", "reserve_stack"),
     ("host_files", "host_input", "read_binding"),
@@ -181,6 +184,8 @@ KERNELS = [
     ("gc", "concat", "charge"),
     ("validate", "concat", "register_span"),
     ("vm", "selection", "select_offset"),
+    ("vm", "selection", "vararg_count"),
+    ("vm", "selection", "selector_prefix"),
     ("vm", "assignment", "assignment_conflict"),
     ("codegen", "assignment", "rewrite_conflict"),
     ("codegen", "assignment", "frame_size"),
@@ -290,12 +295,57 @@ KERNELS = [
     ("lexer", "loops", "decimal_integer"),
     ("numeric_loop", "loops", "integer_remaining"),
     ("numeric_loop", "loops", "integer_next"),
+    ("pattern", "pattern_capture", "capture_at"),
+    ("pattern", "pattern_capture", "capture_count"),
+    ("pattern", "pattern_capture", "pattern_position"),
+    ("pattern", "pattern_capture", "capture_remaining"),
 ]
 
 
 def check(module, model, name):
     rust = (ROOT / "src" / f"{module}.rs").read_text(encoding="utf8")
     verus = (ROOT / "verification" / f"{model}.rs").read_text(encoding="utf8")
+    if name == "capture_at":
+        projection = """    fn capture(&self, index: usize) -> Result<Capture> {
+        capture_at(self, index).ok_or_else(|| format!("invalid capture index %{index}"))
+    }
+
+    fn results_with_prefix(
+        &self,
+        s: &[u8],
+        find: bool,
+        result: &mut Vec<Value>,
+        first_only: bool,
+    ) -> Result<Vec<Value>> {
+        if find {
+            result.push(Int(pattern_position(self.start)));
+            result.push(Int(self.end as i64));
+        }
+        let mut remaining = MAX_OUTPUT;
+        // A replacement table uses just the first capture as its key.
+        // Any unfinished capture after it must stay unobserved.
+        let count = capture_count(self.captures.len(), find, first_only);
+        for i in 1..=count {
+            result.push(match self.capture(i)? {
+                Capture::Position(at) => Int(pattern_position(at)),
+                Capture::Span(a, b) => {
+                    remaining =
+                        capture_remaining(remaining, a, b).ok_or("pattern result too large")?;
+                    Value::bytes(s[a..b].to_vec())
+                }
+                Capture::Open(_) => return Err("unfinished capture".into()),
+            });
+        }
+        Ok(std::mem::take(result))
+    }
+
+"""
+        if rust.count(projection) != 1:
+            raise ValueError("review pattern capture publication order and prefix errors")
+        start = rust.index("#[derive(Clone, Copy)]\nenum Capture {")
+        end = rust.index("enum Retry {", start)
+        if dedent(verus[verus.index("    #[derive(Clone, Copy)]"):verus.index("    spec fn selected(")]) != rust[start:end]:
+            raise ValueError("review pattern capture representation")
     if name == "batch_products":
         branch = """    if matches!(op, Op::Mul) {
         assert!(op.commutative());
@@ -559,6 +609,52 @@ def check(module, model, name):
                 or client.count(direct) != 1 or client.count(default) != 1
                 or client.index(default) >= client.index(jump)):
             raise ValueError("review temporary memory error transport and jump result")
+        owned = """    if (frame && (result==-1 || result==-5)) {
+        int64_t has_record=1;
+        memcpy(header+24,&has_record,8);
+    }"""
+        confirm = """        if (status == LX_RETAIN_FRAME || status == LX_RELEASE_FRAME) {
+            lua_State *t=try_thread_state(L,value);
+            if (!t) abort();
+            int ok=status==LX_RETAIN_FRAME ? retain_record(t->frames) : release_record(t->frames);
+            if (!ok) abort();
+            continue;
+        }"""
+        if (client.count(owned) != 1 or client.count(confirm) != 1
+                or host.count("self.host_finish(s, a, closing, b == 1)") != 1
+                or host.count("self.host_finish(s, -1, closing, false)") != 1):
+            raise ValueError("review deferred native record ownership")
+        bare = """                        let continuation = if a == -6 {
+                            send(Reply::RetainFrame, self.threads.current as i64, &[])?;
+                            super::test_api::ApiContinuation::bare_yield(slots, closing)
+                        } else {
+                            super::test_api::ApiContinuation::peer(slots, closing, handle)
+                        };"""
+        api = (ROOT / "src/test_api.rs").read_text(encoding="utf8")
+        resume = """        if let Some((Some(_), next)) = &mut lua.threads.api_request
+            && next.returning.is_some()
+        {
+            next.resume_with = Self::return_bare;
+            next.held = true;
+        } else {
+            lua.host_release_frame()?;
+        }"""
+        if (client.count("int64_t value = result==-2 && frame ? -6 : result;") != 1
+                or host.count(bare) != 1 or api.count(resume) != 1
+                or rust.count(".unwind(self, Err(message))") != 1
+                or api.count("lua.host_release_frame()?;") != 2
+                or host.count("send(Reply::ReleaseFrame, self.threads.current as i64, &[])") != 1):
+            raise ValueError("review bare callback suspension and return")
+        resume_error = """                if (frame) frame->handler=L->handler;
+                recover_frames(L,resuming);
+                result=k.resume(L,resuming,k.ctx);"""
+        call_error = """    int status=call_client(L,nargs,results,err,ctx,k,"pcallk");
+    recover_frames(L,status);
+    return status;"""
+        if (client.count(resume_error) != 1 or client.count(call_error) != 1
+                or client.count("recover_frames(") != 2
+                or client.count("if(status==LUA_YIELD) longjmp(*L->handler,3);") != 1):
+            raise ValueError("review protected recovery shrink order")
         classify = """        let allocation_failed = results == -5;
         let outcome = if results < 0 {
             let error = s.get(-1);
@@ -576,6 +672,11 @@ def check(module, model, name):
             // bypasses every protection boundary and discards that stack.
             let expose = !resetting && failure.deferred.is_empty();
             if !resetting {
+                if has_record {
+                    // Commit only unprotected errors. A pcall can recover and
+                    // immediately reuse the record of its failed callee.
+                    send(Reply::RetainFrame, failure.id as i64, &[])?;
+                }
                 if !expose || allocation_failed {
                     // The forwarded callee error and client_oom's own
                     // slot are not caller temporaries.
@@ -599,7 +700,6 @@ def check(module, model, name):
                     && let Some(inner) = frame.deferred.first_mut()
                 {
                     inner.swap_peer_slots(&mut slots);"""
-        api = (ROOT / "src/test_api.rs").read_text(encoding="utf8")
         exchange = "std::mem::swap(&mut self.slots.values, slots);"
         if (host.count(classify) != 1 or host.count(defer) != 1 or host.index(classify) >= host.index(defer)
                 or rust.count(expose) != 1 or api.count(exchange) != 1):
@@ -818,6 +918,31 @@ def check(module, model, name):
                 };"""
         if rust.count(parts) != 1:
             raise ValueError("review loadbuffer mode, name and source ownership")
+    if name == "vararg_count":
+        compact = "".join(rust.split())
+        uses = (
+            'env.bind(name,value);letslot=env.locals.get(name).ok_or("missingvarargbinding")?;'
+            'env.varargs=Varargs::Named(slot.clone());',
+            'Varargs::Named(slot)=>at(&self.expand_varargs(slot.borrow().clone(),Some(1))',
+            'Varargs::Named(slot)=>vm.expand_varargs(slot.borrow().clone(),None)',
+            'letid=table_id(value)?;letcount=matchself.get_literal(id,b"n"){'
+            'Value::Int(n)=>vararg_count(n,wanted),_=>None,}',
+            'Ok((1..=count).map(|i|self.get(id,Value::Int(iasi64))).collect())',
+        )
+        gc = "".join((ROOT / "src/gc.rs").read_text().split())
+        regs = "".join((ROOT / "src/bytevm.rs").read_text().split())
+        if (any(compact.count(edge) != 1 for edge in uses)
+                or gc.count("self.slots.extend(env.bindings.iter().map(|(_,s)|s.clone()));") != 1
+                or regs.count("self.expand_varargs(r.read(b)?,c.checked_sub(1))") != 1):
+            raise ValueError("review live named vararg slots, roots and raw reads")
+    if name == "selector_prefix":
+        split = """                let Some(start) = selector_prefix(i, args.len()) else {
+                    return self.base_failure(name, args, 1, None, "index out of range");
+                };
+                return Ok(args.split_off(start));"""
+        debug = (ROOT / "src/debug.rs").read_text(encoding="utf8")
+        if rust.count(split) != 1 or debug.count("super::selector_prefix(i, n).unwrap_or(0)") != 1:
+            raise ValueError("review select result split and return-hook offset")
     if name == "select_offset":
         bytevm = (ROOT / "src/bytevm.rs").read_text(encoding="utf8")
         tail = """    fn select_tail(&self, index: &Value, len: usize, tail: &[Value]) -> Option<Values> {
@@ -1993,6 +2118,8 @@ impl HostStrings {
         }
         queue.extend(self.pending_error.as_ref().and_then(Object::from_value));
         queue.extend(self.debug_state.stack.iter().filter_map(Object::from_value));
+        self.debug_state
+            .trace_protected(|value| queue.extend(Object::from_value(value)));
         queue.push(Object::Table(0));
         queue.extend(
             self.primitive_metatables
@@ -2270,6 +2397,9 @@ impl HostStrings {
             && failure.id == id
         {
             failure.failed_calls.iter().for_each(&mut visit);
+            if let Some(frame) = &failure.require_frame {
+                frame.trace(&mut visit);
+            }
             for frame in &failure.deferred {
                 frame.trace(&mut visit);
             }
@@ -2295,6 +2425,7 @@ impl HostStrings {
                     frame.trace_caller(&mut visit);
                 }
             }
+            debug.trace_protected(&mut visit);
             for value in &debug.stack {
                 visit(value);
             }
@@ -2834,6 +2965,19 @@ impl HostStrings {
         let Some(frame) = state.locals.iter_mut().rev().nth(level) else {
             return Err(self.argument_error(function, first, "level out of range"));
         };
+        if frame.transfer.0 == 0
+            && n > 0
+            && frame.bindings.len() == index
+            && matches!(
+                (state.stack.iter().rev().nth(level), index),
+                (Some(Value::Native("pcall")), 0) | (Some(Value::Native("xpcall")), 2)
+            )
+        {
+            Rc::make_mut(&mut frame.bindings).push((
+                Rc::from("(C temporary)"),
+                Rc::new(RefCell::new(Value::Bool(true))),
+            ));
+        }
         frame.materialize();"""
         varargs = "self.extra = extra.filter(|_| function.proto.flags & 1 != 0).cloned();"
         if (coroutine.count(select_state) != 1 or locals_rs.count(frame) != 1
@@ -3088,14 +3232,28 @@ impl HostStrings {
             self.debug_state.pop();
         }
         #[cfg(all(feature = "c-host", target_os = "linux"))]
-        if !self.debug_state.require_closers.is_empty() {
-            // Failure capture encounters nested require frames innermost
-            // first. unwind consumes from the opposite end.
-            let mut markers = std::mem::take(&mut self.debug_state.require_closers);
-            markers.reverse();
-            outcome = self.unwind(markers, outcome);
+        let mut markers = std::mem::take(&mut self.debug_state.require_closers);
+        #[cfg(all(feature = "c-host", target_os = "linux"))]
+        let boundary = self
+            .debug_state
+            .require_close_depth
+            .take()
+            .unwrap_or(stack.len());
+        #[cfg(all(feature = "c-host", target_os = "linux"))]
+        for marker in &markers {
+            self.roots.slot(marker);
         }
-        for activation in stack.into_iter().rev() {
+        loop {
+            #[cfg(all(feature = "c-host", target_os = "linux"))]
+            if !markers.is_empty() && stack.len() == boundary {
+                // Capture encounters nested buffers innermost first,
+                // while unwind consumes its input from the opposite end.
+                markers.reverse();
+                outcome = self.unwind(std::mem::take(&mut markers), outcome);
+            }
+            let Some(activation) = stack.pop() else {
+                break;
+            };
             if let Activation::Api(frame) = activation {
                 outcome = frame.close(self, outcome);
             } else if let Activation::Lua(frame) = activation {
@@ -3122,7 +3280,8 @@ impl HostStrings {
                     && self.debug_state.failed.is_some()
                     && !self.threads.closing_self()
                     && self.threads.peer_failure.as_ref().is_some_and(|failure| {
-                        failure.id == self.threads.current && failure.deferred.is_empty()
+                        failure.id == self.threads.current
+                            && (failure.deferred.is_empty() || failure.require_peer)
                     })
                 {
                     self.debug_state.require_closers.push(frame.marker);
@@ -3222,8 +3381,8 @@ impl HostStrings {
             (bytevm, "self.failed_normal_close(message);"),
             (vm, "if outcome.is_ok() && shutdown.is_none() {\n                        self.failed_normal_close(&msg);"),
             (vm, "let transformed = self.transform_close_error(message, true);\n        record_close_success(&mut self.close_handler, transformed);"),
-            (vm, "self.native_depth += usize::from(normal);\n                self.pending_error = Some(self.apply_handler(function, message));\n                self.native_depth = outer;"),
-            (rust, "self.native_depth += normal_close_depth(stack);\n                self.pending_error = Some(self.apply_handler(handler, &message));\n                self.native_depth = outer;"),
+            (vm, "self.native_depth += usize::from(normal);\n                self.pending_error = Some(self.retry_handler(function, slot, message));\n                self.native_depth = outer;"),
+            (rust, "self.native_depth += normal_close_depth(stack);\n                self.pending_error = Some(self.retry_handler(handler, slot, &message));\n                self.native_depth = outer;"),
         ):
             if source.count(text) != 1:
                 raise ValueError("review native close depth or transformation timing")
@@ -3381,6 +3540,41 @@ impl HostStrings {
         }"""
         if rust.count(expansion) != 1 or rust.count("window.expand(") != 1:
             raise ValueError("review on-demand source register projection")
+    if name == "transfer_status":
+        order = (
+            "let success = self.debug_state.pop_success(name);",
+            "saved_status = transfer_status(status, success);",
+            "if let Some(success) = saved_status {",
+            "append(success);",
+            "append(at(values, 1));",
+            "frame.transfer = (base + 1, count);",
+        )
+        body = rust.split("fn transfer_values(", 1)[1].split("fn peer_entry(", 1)[0]
+        if any(body.count(step) != 1 for step in order) or tuple(sorted(order, key=body.index)) != order:
+            raise ValueError("review protected status and error prefix")
+    if name == "take_named":
+        consume = "take_named(&mut self.hook_vararg, self.stack.len())"
+        store = "self.debug_state.hook_vararg = Some((self.debug_state.stack.len(), value));"
+        if rust.count(consume) != 1 or rust.count(store) != 1:
+            raise ValueError("review hook vararg table ownership")
+        for caller in ("vm", "bytevm"):
+            code = (ROOT / f"src/{caller}.rs").read_text()
+            if code.count("match self.debug_state.take_hook_vararg()") != 1:
+                raise ValueError("review named vararg handoff to execution")
+        pending = """        if let Some((_, value)) = &self.hook_vararg {
+            visit(value);
+        }"""
+        publish = """            let value = slot.borrow().clone();
+            self.debug_state.hook_vararg = Some((self.debug_state.stack.len(), value));"""
+        bytevm = (ROOT / "src/bytevm.rs").read_text()
+        retirement = """                        if let Some(args) = r.varargs.take() {
+                            *args.borrow_mut() = Vec::new();
+                        }"""
+        dispatch = bytevm.split("Opcode::Varargprep => {", 1)[1].split("Opcode::Getvarg =>", 1)[0]
+        if (rust.count(pending) != 1 or rust.count(publish) != 1
+                or dispatch.count(retirement) != 1 or dispatch.count("r.write(fixed, value)?;") != 1
+                or dispatch.index(retirement) < dispatch.index("r.write(fixed, value)?;")):
+            raise ValueError("review pending table root and named argument retirement")
     if name == "hook_top":
         order = (
             "let base = slots.len();",
@@ -3605,7 +3799,23 @@ impl HostStrings {
         if verus.count(clauses) != 1:
             raise ValueError("thread prefix loop annotations changed")
         verus = verus.replace(clauses, "        while i > 0 {")
-    if model == "host_stack":
+    if model == "host_stack" and name == "resumed_prefix":
+        host = (ROOT / "src/host_api.rs").read_text(encoding="utf8")
+        scope = """        if !matches!(&self.threads.peer_failure, Some(f) if f.id == id)
+            || thread_prefix(&peer.call_bases, id) != 0
+        {
+            return self.host_run(s, closing, None);
+        }
+        peer.call_bases.push((id, self.threads.resumed_prefix(id)));
+        let outcome = self.host_run(s, closing, None);
+        self.peer.as_mut().unwrap().call_bases.pop();
+        outcome"""
+        if (host.count(scope) != 1 or host.count("self.host_callback_session(") != 2):
+            raise ValueError("review resumed callback prefix publication")
+        rust = rust.replace("pub(super) fn resumed_prefix(", "fn resumed_prefix(")
+        # This method is one scope deeper inside the stack model.
+        verus = re.sub(r"^    ", "", verus, flags=re.M)
+    if model == "host_stack" and name != "resumed_prefix":
         for source in (rust, verus):
             if source.count("const MAX: usize = 1_000_000;") != 1:
                 raise ValueError("host stack maximum changed")
@@ -3938,6 +4148,9 @@ impl HostStrings {
             self.debug_state.failed = Some(Vec::new());
         }
         self.roots.value(&handler);
+        if let Some(cell) = &slot {
+            self.roots.slot(cell);
+        }
         let mut current = initial;
         while let Some((depth, overflow)) = next_handler_depth(current) {
             current = depth;
@@ -3951,7 +4164,11 @@ impl HostStrings {
             }
             let before = self.debug_state.stack.len();
             let retry = self.debug_state.retry_depth.replace(depth);
-            let attempt = self.invoke_scoped(handler.clone(), vec![error], None, true);
+            let target = match &slot {
+                Some(cell) => cell.borrow().clone(),
+                None => handler.clone(),
+            };
+            let attempt = self.invoke_scoped(target, vec![error], None, true);
             self.debug_state.retry_depth = retry;
             match attempt {
                 Ok(results) => {
@@ -4878,7 +5095,12 @@ let method = method?;
         selected = """            let value = match &env.varargs {
                 Varargs::None => return Err("unexpected '...'".into()),
                 Varargs::Hidden(v) => locals::with_extra(v.as_ref(), |args| at(args, 0)),
-                Varargs::Named(id) => at(&self.expand_varargs(*id, Some(1))?, 0),
+                Varargs::Named(slot) => at(
+                    &self
+                        .expand_varargs(slot.borrow().clone(), Some(1))
+                        .map_err(|err| self.context(err, env, expr))?,
+                    0,
+                ),
             };
             self.roots.value(&value);
             return Ok(value);"""
@@ -4959,7 +5181,7 @@ let method = method?;
             raise ValueError("review failed sequence write anchors and retained operands")
         rust = rust.replace(host, "")
     if name in ("sort_get", "sort_swap", "partition", "sort_range", "identity",
-                "host_lua_status", "test_count", "has_thread", "is_yieldable", "enter", "leave", "switch",
+                "host_lua_status", "test_count", "has_thread", "resumed_prefix", "is_yieldable", "enter", "leave", "switch",
                 "value", "sequence_read", "sequence_write", "copy_index",
                 "close_metamethod", "protected_error", "set_host_hook", "frame", "mark", "restore", "finish_mark", "batch", "pop_from", "pause_hook", "take_destination",
                 "threshold", "due", "charges_until_due", "forget_wrapper", "truncate", "accept", "complete", "evaluate"):
@@ -4988,16 +5210,42 @@ let method = method?;
     print(f"{name} matches")
 
 
-def check_handler_frames():
-    rust = (ROOT / "src/traceback.rs").read_text(encoding="utf8")
-    model = (ROOT / "verification/handler_frames.rs").read_text(encoding="utf8")
-    code = re.findall(r"^    pub\(in crate::vm\) fn restore_handler_frames\(.*?^    \}$", rust, re.M | re.S)
-    projection = re.findall(r"^// BEGIN restore_handler_frames\n(.*?)^// END restore_handler_frames$", model, re.M | re.S)
-    if len(code) != 1 or len(projection) != 1:
-        raise ValueError("expected one handler frame restoration excerpt")
-    excerpt = "\n".join(line.removeprefix("// ") for line in projection[0].splitlines())
+def check_math_order():
+    rust = (ROOT / "src/vm.rs").read_text(encoding="utf8")
+    model = (ROOT / "verification/math_order.rs").read_text(encoding="utf8")
+    code = re.findall(r"^    fn math_extreme\(.*?^    \}$", rust, re.M | re.S)
+    block = re.findall(r"^// BEGIN math_extreme\n(.*?)^// END math_extreme$", model, re.M | re.S)
+    if len(code) != 1 or len(block) != 1:
+        raise ValueError("expected one ordering primitive and one reviewed excerpt")
+    excerpt = "\n".join(line.removeprefix("// ") for line in block[0].splitlines())
     if dedent(code[0]) != excerpt:
-        raise ValueError("review handler frame ordering, slot roots and cleanup boundary")
+        raise ValueError("review operand order, slot lifetime and winner selection")
+    print("ordering primitive matches")
+
+
+def check_handler_frames():
+    model = (ROOT / "verification/handler_frames.rs").read_text(encoding="utf8")
+    for module, signature in (
+        ("traceback", "pub(in crate::vm) fn restore_handler_frames"),
+        ("coroutine", "fn finish_require_trace"),
+        ("debug", "pub(super) fn nested_base_throw"),
+        ("debug", "pub(super) fn sole_base_throw"),
+        ("vm", "fn native_subcall"),
+    ):
+        rust = (ROOT / f"src/{module}.rs").read_text(encoding="utf8")
+        name = signature.split()[-1]
+        pattern = rf"^    {re.escape(signature)}\(.*?^    \}}$"
+        code = re.findall(pattern, rust, re.M | re.S)
+        if name == "native_subcall":
+            host = '    #[cfg(feature = "c-host")]\n'
+            code = [body for body in code if host + body in rust]
+        block = rf"^// BEGIN {name}\n(.*?)^// END {name}$"
+        projection = re.findall(block, model, re.M | re.S)
+        if len(code) != 1 or len(projection) != 1:
+            raise ValueError(f"expected one handler frame restoration excerpt for {name}")
+        excerpt = "\n".join(line.removeprefix("// ") for line in projection[0].splitlines())
+        if dedent(code[0]) != excerpt:
+            raise ValueError(f"review handler frame ordering, slot roots and cleanup in {name}")
     print("handler activation transfer matches")
 
 
@@ -5155,6 +5403,7 @@ def check_register_fragment():
 
 if __name__ == "__main__":
     check_loaded_name()
+    check_math_order()
     check_handler_frames()
     check_register_fragment()
     for entry in KERNELS:

@@ -1133,6 +1133,32 @@ impl Lua {
         let mut frame = Frame::new(f, args)?;
         frame.owner = owner;
         let result = self.run_frame(&mut frame);
+        #[cfg(feature = "c-host")]
+        if result.is_err()
+            && self.direct_loader_frame()
+            && owner.is_some()
+            && ((self.pending_error.is_none()
+                && self.debug_state.failed.as_ref().is_some_and(Vec::is_empty))
+                || (self.pending_error.is_some()
+                    && !frame.closers.values.is_empty()
+                    && self.debug_state.sole_base_throw()))
+            && !frame.normal_close()
+            && !self.threads.closing_self()
+            && let Some(failure) = &mut self.threads.peer_failure
+            && failure.id == self.threads.current
+            && failure.deferred.is_empty()
+        {
+            // The error belongs to this Lua frame. Transfer the registers
+            // without carrying a root mark into another activation.
+            if self.pending_error.is_some() {
+                frame.release_error_argument();
+            }
+            if let Some(mark) = frame.mark.take() {
+                self.roots.restore(mark);
+            }
+            failure.require_frame = Some(Box::new(frame));
+            return result;
+        }
         if let Err(message) = &result
             && frame.normal_close()
         {
@@ -1668,6 +1694,12 @@ impl Lua {
                             }
                         };
                         r.write(fixed, value)?;
+                        // The named table now owns these arguments. Drop
+                        // the original list only after packing succeeds,
+                        // including references in the active root snapshot.
+                        if let Some(args) = r.varargs.take() {
+                            *args.borrow_mut() = Vec::new();
+                        }
                     }
                 }
                 Opcode::Getvarg => {
@@ -1687,8 +1719,9 @@ impl Lua {
                     }
                 }
                 Opcode::Vararg => {
-                    let id = table_id(r.read(b)?)?;
-                    let vals = self.expand_varargs(id, c.checked_sub(1))?;
+                    let vals = self
+                        .expand_varargs(r.read(b)?, c.checked_sub(1))
+                        .map_err(|err| self.instruction_error(r, err))?;
                     r.store_owned(a, c, vals)?;
                     if c == 0 {
                         r.refresh(self);

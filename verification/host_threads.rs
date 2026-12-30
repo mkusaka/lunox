@@ -417,6 +417,130 @@ verus! {
         }
     }
 
+    // The depth saved just before the first declaration at a label
+    // initially includes every registered marker.
+    proof fn save_checkpoint(pos:Seq<int>, base:int, cut:int)
+        requires close_indices(pos,base,cut),
+        ensures cursor(pos,cut,pos.len() as int),
+    {}
+
+    // A nested rewind cannot invalidate an older saved depth.
+    proof fn retain_earlier(pos:Seq<int>, old:int, old_depth:int, cut:int, depth:int)
+        requires cursor(pos,old,old_depth), cursor(pos,cut,depth), old<=cut,
+        ensures old_depth<=depth, cursor(pos.take(depth),old,old_depth),
+    {
+        if old_depth>depth {
+            assert(pos[depth]<old);
+            assert(pos[depth]>=cut);
+        }
+        let kept=pos.take(depth);
+        assert forall |k:int| 0<=k<kept.len() implies
+            ((#[trigger] kept[k]<old)==(k<old_depth)) by {
+            assert(kept[k]==pos[k]);
+        }
+    }
+
+    // At a backward goto the first undone binding is exactly the first
+    // saved program counter at or beyond the target. Ordered records
+    // and the partition predicate determine one split, even when several
+    // names share the same declaration.
+    proof fn split_point(pcs:Seq<int>, target:int, n:int, m:int)
+        requires 0<=n<=pcs.len(), 0<=m<=pcs.len(),
+            forall |k:int| 0<=k<pcs.len() ==> ((#[trigger] pcs[k]<target)==(k<n)),
+            forall |k:int| 0<=k<pcs.len() ==> ((#[trigger] pcs[k]<target)==(k<m)),
+        ensures n==m,
+    {
+        if n<m { assert(pcs[n]<target); }
+        if m<n { assert(pcs[m]<target); }
+    }
+
+    // The caller has one record for each binding created after the first
+    // label. Model the library partition_point contract on the ordered PCs.
+    spec fn pc_order(pcs:Seq<int>) -> bool {
+        forall |i:int,j:int| 0<=i<j<pcs.len() ==> #[trigger] pcs[i]<=#[trigger] pcs[j]
+    }
+
+    // The lower-bound search keeps a classified prefix and suffix.
+    // This also covers an empty table and a target beyond the last label.
+    proof fn partition_exists(pcs:Seq<int>, target:int, lo:int, hi:int) -> (n:int)
+        requires pc_order(pcs), 0<=lo<=hi<=pcs.len(),
+            forall |i:int| 0<=i<lo ==> #[trigger] pcs[i]<target,
+            forall |i:int| hi<=i<pcs.len() ==> #[trigger] pcs[i]>=target,
+        ensures lo<=n<=hi,
+            forall |i:int| 0<=i<pcs.len() ==> ((#[trigger] pcs[i]<target)==(i<n)),
+        decreases hi-lo,
+    {
+        if lo==hi {
+            assert forall |i:int| 0<=i<pcs.len() implies
+                ((#[trigger] pcs[i]<target)==(i<lo)) by {}
+            lo
+        } else {
+            let mid=lo+(hi-lo)/2;
+            assert(lo<=mid<hi);
+            if pcs[mid]<target {
+                assert forall |i:int| 0<=i<mid+1 implies #[trigger] pcs[i]<target by {
+                    if i<mid { assert(pcs[i]<=pcs[mid]); }
+                }
+                partition_exists(pcs,target,mid+1,hi)
+            } else {
+                assert forall |i:int| mid<=i<pcs.len() implies #[trigger] pcs[i]>=target by {
+                    if i>mid { assert(pcs[mid]<=pcs[i]); }
+                }
+                partition_exists(pcs,target,lo,mid)
+            }
+        }
+    }
+
+
+    proof fn append_pc(pcs:Seq<int>, pc:int)
+        requires pc_order(pcs), pcs.len()>0 ==> pcs.last()<=pc,
+        ensures pc_order(pcs.push(pc)),
+    {
+        let next=pcs.push(pc);
+        assert forall |i:int,j:int| 0<=i<j<next.len() implies
+            #[trigger] next[i]<=#[trigger] next[j] by {
+            assert(next[i]==pcs[i]);
+            if j==pcs.len() {
+                if i<pcs.len()-1 { assert(pcs[i]<=pcs[pcs.len()-1]); }
+            } else { assert(next[j]==pcs[j]); }
+        }
+    }
+
+    proof fn jump_binding_cut(pcs:Seq<int>, pos:Seq<int>, depths:Seq<int>,
+                              ids:Seq<int>, first:int, base:int, target:int, at:int)
+        requires pc_order(pcs), 0<=base<=first, ids.len()==first+pcs.len(),
+            ids.no_duplicates(), close_indices(pos,base,ids.len() as int),
+            depths.len()==pcs.len(),
+            forall |i:int| 0<=i<pcs.len() ==> cursor(pos,first+i,#[trigger] depths[i]),
+            0<=at<pcs.len(),
+            forall |i:int| 0<=i<pcs.len() ==> ((#[trigger] pcs[i]<target)==(i<at)),
+        ensures ({
+            let cut=ids.len()-(pcs.len()-at);
+            let d=depths[at];
+            &&& cut==first+at
+            &&& base<=cut<=ids.len()
+            &&& close_indices(pos.skip(d),cut,ids.len() as int)
+            &&& close_indices(pos.take(d),base,cut)
+            &&& ids.take(cut).no_duplicates()
+            &&& pc_order(pcs.take(at))
+            &&& forall |i:int| 0<=i<at ==>
+                 (pcs[i]<target && cursor(pos.take(d),first+i,#[trigger] depths[i]))
+        }),
+    {
+        let d=depths[at];
+        assert(cursor(pos,first+at,d));
+        split_markers(ids,pos,base,first+at,d);
+        let kept=pcs.take(at);
+        assert forall |i:int,j:int| 0<=i<j<kept.len() implies
+            #[trigger] kept[i]<=#[trigger] kept[j] by {
+            assert(pcs[i]<=pcs[j]);
+        }
+        assert forall |i:int| 0<=i<at implies
+            (pcs[i]<target && cursor(pos.take(d),first+i,#[trigger] depths[i])) by {
+            retain_earlier(pos,first+i,depths[i],first+at,d);
+        }
+    }
+
     proof fn detach_start(pos: Seq<int>, base: int, end: int)
         requires close_indices(pos,base,end),
         ensures cursor(pos,base,0),

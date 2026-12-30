@@ -499,6 +499,19 @@ impl Lua {
         let Some(frame) = state.locals.iter_mut().rev().nth(level) else {
             return Err(self.argument_error(function, first, "level out of range"));
         };
+        if frame.transfer.0 == 0
+            && n > 0
+            && frame.bindings.len() == index
+            && matches!(
+                (state.stack.iter().rev().nth(level), index),
+                (Some(Value::Native("pcall")), 0) | (Some(Value::Native("xpcall")), 2)
+            )
+        {
+            Rc::make_mut(&mut frame.bindings).push((
+                Rc::from("(C temporary)"),
+                Rc::new(RefCell::new(Value::Bool(true))),
+            ));
+        }
         frame.materialize();
         if n < 0 {
             let Some(extra) = &frame.extra else {

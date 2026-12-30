@@ -42,6 +42,14 @@ three closers with two yields each. The middle closer fails. The test
 checks object identity through collections, exact xpcall invocation
 counts and the final replacement. The same script passes Lua 5.5.1.
 
+In [bitmap.rs](bitmap.rs), `saved_activation` locates a suspended
+error or protected handler in the activation stream, even with duplicate
+values and arbitrary frames above it. For a marked suspended or failed
+thread, the corresponding heap object occurs in the emitted row and in
+the completed mark set. This assumes a matching strong-edge snapshot
+and the collector's completed-mark invariant. The proof does not assume
+a separate argument copy retains the object.
+
 The recursive `nested_calls` model covers any representable finite
 nest of protected closers above a caller prefix. Each level pushes its
 own handler and suspended message. After deeper calls have changed the

@@ -119,6 +119,8 @@ pub(super) struct DebugState {
     pub(super) require_prefix: Option<Value>,
     #[cfg(all(feature = "c-host", target_os = "linux"))]
     pub(super) require_closers: Vec<super::Slot>,
+    #[cfg(all(feature = "c-host", target_os = "linux"))]
+    pub(super) require_close_depth: Option<usize>,
     pub(super) hook_window: Option<super::locals::HookWindow>,
     // A mutable named vararg table is prepared before its entry hook.
     // Carry its identity into binding, even if the hook disables itself.
@@ -374,6 +376,17 @@ impl DebugState {
     }
 
     #[cfg(feature = "c-host")]
+    pub(super) fn sole_base_throw(&self) -> bool {
+        self.failed.as_ref().is_some_and(|trace| {
+            trace.len() == 1
+                && matches!(
+                    trace[0].activation.as_deref().map(|frame| &frame.function),
+                    Some(Value::Native("error" | "assert"))
+                )
+        })
+    }
+
+    #[cfg(feature = "c-host")]
     pub(super) fn nested_base_throw(&self) -> bool {
         self.failed.as_ref().is_some_and(|trace| {
             trace.len() > 1
@@ -385,11 +398,7 @@ impl DebugState {
     }
 
     pub(super) fn take_hook_vararg(&mut self) -> Option<Value> {
-        if self.hook_vararg.as_ref()?.0 == self.stack.len() {
-            self.hook_vararg.take().map(|(_, table)| table)
-        } else {
-            None
-        }
+        take_named(&mut self.hook_vararg, self.stack.len())
     }
 
     pub(super) fn pop(&mut self) {
@@ -493,6 +502,27 @@ fn hook_flags(mask: &[u8]) -> u8 {
     (call as u8) + 2 * (ret as u8) + 4 * (line as u8)
 }
 
+// A debugger can write false into a successful status cell. Consult
+// the original outcome before exposing the edited value to a hook.
+fn transfer_status(status: &mut Value, success: Value) -> Option<Value> {
+    if matches!(status, Value::Bool(false)) {
+        Some(success)
+    } else {
+        *status = success;
+        None
+    }
+}
+
+fn take_named(pending: &mut Option<(usize, Value)>, depth: usize) -> Option<Value> {
+    match pending.take() {
+        Some((owner, value)) if owner == depth => Some(value),
+        other => {
+            *pending = other;
+            None
+        }
+    }
+}
+
 fn hook_top(live: usize, registers: usize, args: usize, fixed: bool) -> usize {
     let protected = if fixed && args > registers {
         args
@@ -517,6 +547,73 @@ fn count_event(remaining: &mut u32, period: u32, busy: bool) -> bool {
 }
 
 impl DebugState {
+    // A successful pcall returns its live status cell. On failure that
+    // cell stays below the new false/error pair. Until first inspection
+    // it is implicitly true and requires no stack allocation.
+    pub(super) fn pop_success(&mut self, name: &str) -> Value {
+        let length = if name == "xpcall" { 3 } else { 1 };
+        if let Some(frame) = self.locals.last_mut()
+            && frame.bindings.len() == length
+            && let Some((_, slot)) = std::rc::Rc::make_mut(&mut frame.bindings).pop()
+        {
+            return slot.borrow().clone();
+        }
+        Value::Bool(true)
+    }
+
+    // The active error function is a stack index, so a debugger can
+    // replace it after entry, including while the target is suspended.
+    pub(super) fn handler_slot(&self) -> Option<Slot> {
+        for (function, frame) in self.stack.iter().zip(&self.locals).rev() {
+            match function {
+                Value::Native("pcall") => break,
+                Value::Native("xpcall") => {
+                    return frame.bindings.get(1).map(|(_, slot)| slot.clone());
+                }
+                _ => {}
+            }
+        }
+        None
+    }
+
+    pub(super) fn trace_protected(&self, mut visit: impl FnMut(&Value)) {
+        // Between the call hook and parameter binding the handoff owns
+        // this value. Afterwards only the live slot should keep it alive.
+        if let Some((_, value)) = &self.hook_vararg {
+            visit(value);
+        }
+        for (function, frame) in self.stack.iter().zip(&self.locals) {
+            if matches!(function, Value::Native("pcall" | "xpcall")) {
+                for (_, slot) in frame.bindings.iter() {
+                    visit(&slot.borrow());
+                }
+            }
+        }
+    }
+
+    pub(super) fn return_slots(&self) -> bool {
+        self.hook_enabled && !self.busy && self.mask.contains(&b'r')
+    }
+
+    pub(super) fn retain_native(&mut self, values: impl Iterator<Item = Value>) {
+        use std::{cell::RefCell, rc::Rc};
+        if let Some(frame) = self.locals.last_mut() {
+            let slots = Rc::make_mut(&mut frame.bindings);
+            for value in values {
+                slots.push((Rc::from("(C temporary)"), Rc::new(RefCell::new(value))));
+            }
+        }
+    }
+
+    // sort checks the length before it truncates or supplies a comparator.
+    // The length may come from __len, so never evaluate it a second time.
+    pub(super) fn sort_prefix(&mut self, args: &[Value], len: i64) {
+        if self.return_slots() {
+            let count = if len < 2 { args.len() } else { 2 };
+            self.retain_native((0..count).map(|i| at(args, i)));
+        }
+    }
+
     pub(super) fn counting_callback(&self) -> bool {
         self.busy && self.count != 0
     }
@@ -806,6 +903,15 @@ impl Lua {
     fn transfer_values(&mut self, event: &str, values: &mut Values) -> Result<bool> {
         use std::{cell::RefCell, rc::Rc};
         let returning = event == "return";
+        let mut saved_status = None;
+        if returning
+            && let Some(Value::Native(name @ ("pcall" | "xpcall"))) =
+                self.debug_state.stack.last().cloned()
+            && let Some(status) = values.first_mut()
+        {
+            let success = self.debug_state.pop_success(name);
+            saved_status = transfer_status(status, success);
+        }
         let flag = if returning { b'r' } else { b'c' };
         if self.debug_state.busy || !self.debug_state.mask.contains(&flag) {
             return Ok(false);
@@ -904,20 +1010,25 @@ impl Lua {
         let registers = frame.hook_registers();
         frame.materialize();
         let slots = Rc::make_mut(&mut frame.bindings);
+        let retained = slots.len();
         // Protected calls preserve slots for the message handler and
         // failed call's status. Transfer indexes are one-based.
-        let prefix = match (returning, self.debug_state.stack.last()) {
-            (true, Some(Value::Native(name @ ("pcall" | "xpcall")))) => {
-                2 * (usize::from(*name == "xpcall")
-                    + usize::from(values.first() == Some(&Value::Bool(false))))
+        if returning {
+            let missing = slots.is_empty();
+            let mut append = |v| slots.push((Rc::from(temporary), Rc::new(RefCell::new(v))));
+            match self.debug_state.stack.last() {
+                Some(Value::Native("pcall" | "xpcall")) => {
+                    if let Some(success) = saved_status {
+                        append(success);
+                        append(at(values, 1));
+                    }
+                }
+                Some(Value::Native("pairs" | "dofile")) if missing => append(Value::Nil),
+                _ => {}
             }
-            (true, Some(Value::Native("pairs" | "dofile"))) => 1,
-            _ => 0,
-        };
-        for _ in 0..prefix {
-            slots.push((Rc::from(temporary), Rc::new(RefCell::new(Value::Nil))));
         }
         let base = slots.len();
+        let prefix = base - retained;
         frame.transfer = (base + 1, count);
         for i in 0..count {
             slots.push((
@@ -999,7 +1110,6 @@ impl Lua {
             && let Some((_, slot)) = vararg_slot
         {
             let value = slot.borrow().clone();
-            self.roots.value(&value);
             self.debug_state.hook_vararg = Some((self.debug_state.stack.len(), value));
         }
         result.map(|_| true)
@@ -1026,6 +1136,67 @@ impl Lua {
         Ok((target, redirects))
     }
 
+    // The return hook sees the stack left by the native, including
+    // arguments converted in place by luaL_checklstring.
+    fn native_prefix(&mut self, name: &str, args: &[Value]) {
+        let n = args.len();
+        let mut suffix = None;
+        let count = match name {
+            "math.floor" | "math.ceil" | "math.modf"
+                if matches!(args.first(), Some(Value::Int(_))) =>
+            {
+                0
+            }
+            "tonumber" if matches!(args.first(), Some(Value::Int(_) | Value::Float(_))) => 0,
+            "next" | "rawget" => 1,
+            "table.insert" => n.saturating_sub(1),
+            "select" if !matches!(args.first(), Some(Value::Bytes(s)) if s.first() == Some(&b'#')) =>
+            {
+                let Some(i) = args.first().and_then(|v| integer(v).ok()) else {
+                    return;
+                };
+                super::selector_prefix(i, n).unwrap_or(0)
+            }
+            "getmetatable" => {
+                if let Some(v) = args.first()
+                    && self.metamethod(v, "__metatable").is_some()
+                {
+                    suffix = self.raw_metatable(v).map(Value::Table);
+                }
+                n
+            }
+            "type" | "tonumber" | "tostring" | "rawlen" | "rawequal" | "pairs" | "ipairs"
+            | "ipairsaux" | "select" | "print" | "table.unpack" | "table.move" | "table.concat"
+            | "table.remove" | "string.byte" | "string.char" | "string.len" | "string.reverse"
+            | "string.rep" | "string.lower" | "string.upper" | "string.sub" | "string.find"
+            | "string.match" | "string.format" | "string.packsize" | "string.unpack"
+            | "utf8.len" | "utf8.offset" | "utf8.codepoint" | "utf8.codes"
+            | "utf8.codes.strict" | "utf8.codes.lax" | "utf8.char" => n,
+            _ if name.starts_with("math.") => n,
+            _ => return,
+        };
+        let retained = args.iter().take(count).enumerate().map(|(i, v)| {
+            let string = match i {
+                0 => {
+                    (name.starts_with("string.") && name != "string.char")
+                        || (name.starts_with("utf8.") && name != "utf8.char")
+                }
+                1 => matches!(
+                    name,
+                    "string.find" | "string.match" | "string.unpack" | "table.concat"
+                ),
+                2 => name == "string.rep",
+                _ => false,
+            };
+            if string && matches!(v, Value::Int(_) | Value::Float(_)) {
+                Value::bytes(render(v))
+            } else {
+                v.clone()
+            }
+        });
+        self.debug_state.retain_native(retained.chain(suffix));
+    }
+
     fn dispatch_entry(&mut self, f: Value, mut args: Values) -> Result<Values> {
         // The caller rooted this native and its arguments. With
         // no entry hook they cannot change before the first dispatch, and
@@ -1043,21 +1214,10 @@ impl Lua {
                 (f, 0)
             };
         let exposed = self.transfer_values("call", &mut args)?;
-        // Push-only native functions leave their arguments below the
-        // results. Integer floor, ceil and modf reuse the first slot.
-        if !self.debug_state.busy
-            && self.debug_state.mask.contains(&b'r')
+        if self.debug_state.return_slots()
             && let Value::Native(name) = f
-            && (matches!(name, "type" | "table.unpack") || name.starts_with("math."))
-            && !(matches!(name, "math.floor" | "math.ceil" | "math.modf")
-                && matches!(args.first(), Some(Value::Int(_))))
-            && let Some(frame) = self.debug_state.locals.last_mut()
         {
-            use std::{cell::RefCell, rc::Rc};
-            let slots = Rc::make_mut(&mut frame.bindings);
-            for v in &args {
-                slots.push((Rc::from("(C temporary)"), Rc::new(RefCell::new(v.clone()))));
-            }
+            self.native_prefix(name, &args);
         }
         // The string arithmetic library leaves the original arguments
         // below its result. UNM consumes only the second conversion.

@@ -302,15 +302,35 @@ fn extend(out: &mut Vec<u8>, value: &[u8]) -> Result<()> {
     Ok(())
 }
 
+fn capture_at(hit: &Hit, index: usize) -> Option<Capture> {
+    if index == 0 || (index == 1 && hit.captures.is_empty()) {
+        Some(Capture::Span(hit.start, hit.end))
+    } else if index <= hit.captures.len() {
+        Some(hit.captures[index - 1])
+    } else {
+        None
+    }
+}
+
+fn capture_count(len: usize, find: bool, first_only: bool) -> usize {
+    if first_only || (len == 0 && !find) {
+        1
+    } else {
+        len
+    }
+}
+
+fn pattern_position(at: usize) -> i64 {
+    at as i64 + 1
+}
+
+fn capture_remaining(remaining: usize, start: usize, end: usize) -> Option<usize> {
+    remaining.checked_sub(end - start)
+}
+
 impl Hit {
     fn capture(&self, index: usize) -> Result<Capture> {
-        if index == 0 || (index == 1 && self.captures.is_empty()) {
-            return Ok(Capture::Span(self.start, self.end));
-        }
-        self.captures
-            .get(index - 1)
-            .copied()
-            .ok_or_else(|| format!("invalid capture index %{index}"))
+        capture_at(self, index).ok_or_else(|| format!("invalid capture index %{index}"))
     }
 
     fn results_with_prefix(
@@ -321,24 +341,19 @@ impl Hit {
         first_only: bool,
     ) -> Result<Vec<Value>> {
         if find {
-            result.push(Int(self.start as i64 + 1));
+            result.push(Int(pattern_position(self.start)));
             result.push(Int(self.end as i64));
         }
         let mut remaining = MAX_OUTPUT;
         // A replacement table uses just the first capture as its key.
         // Any unfinished capture after it must stay unobserved.
-        let count = if first_only {
-            1
-        } else {
-            self.captures.len().max(usize::from(!find))
-        };
+        let count = capture_count(self.captures.len(), find, first_only);
         for i in 1..=count {
             result.push(match self.capture(i)? {
-                Capture::Position(at) => Int(at as i64 + 1),
+                Capture::Position(at) => Int(pattern_position(at)),
                 Capture::Span(a, b) => {
-                    remaining = remaining
-                        .checked_sub(b - a)
-                        .ok_or("pattern result too large")?;
+                    remaining =
+                        capture_remaining(remaining, a, b).ok_or("pattern result too large")?;
                     Value::bytes(s[a..b].to_vec())
                 }
                 Capture::Open(_) => return Err("unfinished capture".into()),
@@ -644,6 +659,59 @@ mod tests {
             search(b"foo.*", b".*", 0, true, true, MAX_WORK)?,
             vec![Int(4), Int(5)]
         );
+        Ok(())
+    }
+
+    #[test]
+    fn whole_match_alias_and_empty_position() {
+        let mut hit = Hit {
+            start: 2,
+            end: 2,
+            captures: vec![],
+        };
+        for i in [0, 1] {
+            assert!(matches!(capture_at(&hit, i), Some(Capture::Span(2, 2))));
+        }
+        assert!(capture_at(&hit, usize::MAX).is_none());
+        assert_eq!(capture_count(0, true, false), 0);
+        assert_eq!(capture_count(0, false, false), 1);
+        hit.captures.push(Capture::Position(2));
+        assert!(matches!(capture_at(&hit, 0), Some(Capture::Span(2, 2))));
+        assert!(matches!(capture_at(&hit, 1), Some(Capture::Position(2))));
+        assert!(capture_at(&hit, 2).is_none());
+        assert_eq!(pattern_position(2), 3);
+        assert_eq!(capture_remaining(0, 2, 2), Some(0));
+        assert_eq!(capture_remaining(0, 1, 2), None);
+    }
+
+    #[test]
+    fn unfinished_captures_fail_only_when_read() -> Result<()> {
+        let pattern = b"(ab)(";
+        assert_eq!(
+            gsub(b"abcd", pattern, b"%1:%0", 1)?,
+            vec![Value::bytes(b"ab:abcd".to_vec()), Int(1)]
+        );
+        assert_eq!(
+            gsub(b"abcd", pattern, b"%2", 1).unwrap_err(),
+            "unfinished capture"
+        );
+        let mut prefix = Vec::new();
+        let found = search_with_prefix(b"abcd", pattern, 0, true, false, MAX_WORK, &mut prefix);
+        assert_eq!(found.unwrap_err(), "unfinished capture");
+        assert_eq!(prefix, vec![Int(1), Int(2), Value::bytes(b"ab".to_vec())]);
+
+        let next = gmatch_with_prefix(
+            Rc::new(b"abab".to_vec()),
+            Rc::new(pattern.to_vec()),
+            0,
+            MAX_WORK,
+        );
+        for _ in 0..2 {
+            prefix.clear();
+            assert_eq!(next(&mut prefix).unwrap_err(), "unfinished capture");
+            assert_eq!(prefix, vec![Value::bytes(b"ab".to_vec())]);
+        }
+        assert!(next(&mut Vec::new())?.is_empty());
         Ok(())
     }
 

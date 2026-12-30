@@ -363,3 +363,109 @@ verus! {
         }
     }
 }
+
+// A mutable vararg table may be edited or replaced by its call hook.
+// Both executors must consume that same identity, at most once.
+mod named_hook {
+use vstd::prelude::*;
+verus! {
+    type Value=u64;
+
+    fn take_named(pending: &mut Option<(usize, Value)>, depth: usize) -> (out: Option<Value>)
+        ensures
+            match *old(pending) {
+                Some((owner,value)) if owner==depth =>
+                    out==Some(value) && final(pending).is_none(),
+                _ => out.is_none() && *final(pending)==*old(pending),
+            },
+    {
+        // START RUST
+        match pending.take() {
+            Some((owner, value)) if owner == depth => Some(value),
+            other => {
+                *pending = other;
+                None
+            }
+        }
+        // END RUST
+    }
+
+    fn handoff(owner:usize,value:Value,others:&[usize]) -> (result:Option<Value>)
+        requires forall |i:int| 0<=i<others.len() ==> #[trigger] others@[i]!=owner,
+        ensures result==Some(value),
+    {
+        let mut pending=Some((owner,value));
+        let mut i=0usize;
+        while i<others.len()
+            invariant
+                i<=others.len(), pending==Some((owner,value)),
+                forall |j:int| 0<=j<others.len() ==> #[trigger] others@[j]!=owner,
+            decreases others.len()-i,
+        {
+            let missed=take_named(&mut pending,others[i]);
+            assert(missed.is_none());
+            i+=1;
+        }
+        let result=take_named(&mut pending,owner);
+        let duplicate=take_named(&mut pending,owner);
+        assert(duplicate.is_none());
+        result
+    }
+}
+}
+
+// Status edits are independent of the actual success/failure decision.
+// Value::Other is an opaque token including nil, numbers and identities.
+mod status_transfer {
+use vstd::prelude::*;
+verus! {
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Value { Bool(bool), Other(u64) }
+
+    fn transfer_status(status: &mut Value, success: Value) -> (out: Option<Value>)
+        ensures
+            *old(status) == Value::Bool(false) ==> *final(status) == Value::Bool(false) && out == Some(success),
+            *old(status) != Value::Bool(false) ==> *final(status) == success && out.is_none(),
+    {
+        // START RUST
+        if matches!(status, Value::Bool(false)) {
+            Some(success)
+        } else {
+            *status = success;
+            None
+        }
+        // END RUST
+    }
+
+    // Start with the protected call's actual status and an arbitrary
+    // debugger replacement. Failures append the saved status and error
+    // below a fresh false/error transfer. Success uses the edited slot.
+    fn finish(extended: bool, target: Value, handler: Value, replacement: Value,
+              failed: bool, payload: Value) -> (out: (Vec<Value>, usize))
+        ensures
+            out.1 == (if extended {2int} else {0int}) + (if failed {2int} else {0int}),
+            out.0.len() == out.1 + 2,
+            extended ==> out.0@[0] == target && out.0@[1] == handler,
+            out.0@[if extended {2int} else {0int}] == replacement,
+            out.0@[out.1 as int + 1] == payload,
+            failed ==> out.0@[out.1 as int] == Value::Bool(false)
+                       && out.0@[out.1 as int - 1] == payload,
+            !failed ==> out.0@[out.1 as int] == replacement,
+    {
+        let mut slots = Vec::new();
+        if extended {
+            slots.push(target);
+            slots.push(handler);
+        }
+        let mut status = Value::Bool(!failed);
+        if let Some(saved) = transfer_status(&mut status, replacement) {
+            slots.push(saved);
+            slots.push(payload);
+        }
+        let base = slots.len();
+        slots.push(status);
+        slots.push(payload);
+        (slots, base)
+    }
+}
+}

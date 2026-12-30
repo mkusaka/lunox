@@ -127,6 +127,8 @@ pub(super) struct ApiContinuation {
     resume_with: fn(Self, &mut Lua, Values) -> Result<Values>,
     #[cfg(feature = "c-host")]
     peer: Option<i64>,
+    #[cfg(feature = "c-host")]
+    held: bool,
     slots: ApiStack,
     close: Vec<(i64, Value)>,
     // Preserve the original return values across every implicit closer.
@@ -178,6 +180,7 @@ impl ApiContinuation {
             slots,
             close,
             peer,
+            held: false,
             returning: None,
             context: None,
             protected: false,
@@ -185,6 +188,31 @@ impl ApiContinuation {
             suspended: false,
             direct: true,
         }
+    }
+
+    #[cfg(feature = "c-host")]
+    pub(super) fn bare_yield(slots: ApiStack, closing: Vec<usize>) -> Self {
+        Self {
+            resume_with: Self::return_bare,
+            held: true,
+            ..Self::peer(slots, closing, None)
+        }
+    }
+
+    #[cfg(feature = "c-host")]
+    fn return_bare(self, lua: &mut Lua, values: Values) -> Result<Values> {
+        let result = self.resume_inner(lua, values);
+        // An implicit closer can suspend this return again. Keep its
+        // owner live across the entire sequence of closing calls.
+        if let Some((Some(_), next)) = &mut lua.threads.api_request
+            && next.returning.is_some()
+        {
+            next.resume_with = Self::return_bare;
+            next.held = true;
+        } else {
+            lua.host_release_frame()?;
+        }
+        result
     }
 
     #[cfg(feature = "c-host")]
@@ -238,6 +266,19 @@ impl ApiContinuation {
         self.into_active(lua)
             .finish(lua, result.map(|()| vec![]))
             .map(|_| ())
+    }
+
+    // A protected caller can recover from a failing implicit closer.
+    // A reset instead discards every record after all closers complete.
+    pub(super) fn unwind(self, lua: &mut Lua, cause: Result<()>) -> Result<()> {
+        #[cfg(feature = "c-host")]
+        let held = self.held;
+        let result = self.close(lua, cause);
+        #[cfg(feature = "c-host")]
+        if held {
+            lua.host_release_frame()?;
+        }
+        result
     }
 
     pub(super) fn resume(self, lua: &mut Lua, values: Values) -> Result<Values> {
@@ -553,6 +594,8 @@ impl Lua {
                     resume_with: ApiContinuation::resume_inner,
                     #[cfg(feature = "c-host")]
                     peer: None,
+                    #[cfg(feature = "c-host")]
+                    held: false,
                     slots,
                     close,
                     returning: Some(result?),
@@ -731,6 +774,8 @@ impl Lua {
                             resume_with: ApiContinuation::resume_inner,
                             #[cfg(feature = "c-host")]
                             peer: None,
+                            #[cfg(feature = "c-host")]
+                            held: false,
                             slots,
                             close: std::mem::take(close),
                             returning: None,

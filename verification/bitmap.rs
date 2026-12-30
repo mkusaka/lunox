@@ -1441,6 +1441,79 @@ spec fn callback_slots(id:usize,failed:Option<usize>,calls:Seq<Value>,closers:Se
     if failed==Some(id) { calls+stack_values(closers) } else { Seq::empty() }
 }
 
+// Find the specific activation even when a scalar prefix produces no
+// object IDs, multiple activations carry equal values, or a callback has
+// pushed new frames above its caller.
+proof fn saved_position(frames:Seq<ActivationView>,i:int,v:Value)
+    requires
+        0<=i<frames.len(),
+        activation_values(&frames[i])==seq![v],
+    ensures ({
+        let at=stack_values(frames.take(i)).len() as int;
+        &&& at<stack_values(frames).len()
+        &&& stack_values(frames)[at]==v
+    }),
+    decreases frames.len(),
+{
+    let rest=frames.drop_last();
+    if i==frames.len()-1 {
+        assert(frames.take(i) =~= rest);
+        assert(frames.last()==frames[i]);
+    } else {
+        assert(rest[i]==frames[i]);
+        assert(rest.take(i) =~= frames.take(i));
+        saved_position(rest,i,v);
+    }
+}
+
+proof fn position_carries(xs:Seq<Value>,at:int,obj:Object)
+    requires 0<=at<xs.len(),value_object(xs[at])==Some(obj),
+    ensures carries(xs,obj),
+    decreases xs.len(),
+{
+    if at==xs.len()-1 {
+        assert(xs.last()==xs[at]);
+    } else {
+        assert(xs.drop_last()[at]==xs[at]);
+        position_carries(xs.drop_last(),at,obj);
+    }
+}
+
+// __close can drop its error argument, leaving the saved activation as
+// the only edge. The handler is retained by its own protected marker.
+proof fn saved_activation(h:Heap,arena:ISet<int>,seen:Set<Object>,thread:usize,
+                          prefix:Seq<Value>,frames:Seq<ActivationView>,state:ThreadState,
+                          i:int,v:Value,obj:Object)
+    requires
+        gc_graph::completed(h,arena,object_code(),seen),
+        seen.contains(Object::Thread(thread)),
+        (state is Suspended) || (state is Failed),
+        strong_row(h,Object::Thread(thread),thread_slots(prefix,state,stack_values(frames))),
+        0<=i<frames.len(),
+        frames[i]==ActivationView::Closing(v) || frames[i]==ActivationView::Protected(Some(v)),
+        value_object(v)==Some(obj),
+    ensures
+        seen.contains(obj),
+        slot_objects(thread_slots(prefix,state,stack_values(frames))).contains(obj),
+{
+    let slots=thread_slots(prefix,state,stack_values(frames));
+    saved_position(frames,i,v);
+    let at=stack_values(frames.take(i)).len() as int;
+    let offset=if state is Failed {prefix.len() as int+1} else {prefix.len() as int};
+    assert(slots[offset+at]==v);
+    position_carries(slots,offset+at,obj);
+    slot_member(slots,obj);
+    decode_identity(obj);
+    let source=label(Object::Thread(thread));
+    let target=label(obj);
+    assert(h.edges.contains((source,target)));
+    assert(gc_graph::reachable(h).contains(source));
+    if !gc_graph::reachable(h).contains(target) {
+        gc_graph::separate(h,target);
+        assert(false);
+    }
+}
+
 // The failed-thread error precedes that stream. New threads visit only
 // the entry function after their peer, callback, test and debug slots.
 fn scan_thread(id:usize,peer:&[Value],test:&[Value],bindings:&[Value],debug:&[Value],

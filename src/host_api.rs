@@ -773,6 +773,7 @@ impl Lua {
         s: &mut ApiStack,
         results: i64,
         closing: Vec<usize>,
+        has_record: bool,
     ) -> Result<Values> {
         // Lua 5.5.1 lua_error treats its interned memory message specially.
         // External strings are never interned, even for the same bytes.
@@ -824,6 +825,11 @@ impl Lua {
             // bypasses every protection boundary and discards that stack.
             let expose = !resetting && failure.deferred.is_empty();
             if !resetting {
+                if has_record {
+                    // Commit only unprotected errors. A pcall can recover and
+                    // immediately reuse the record of its failed callee.
+                    send(Reply::RetainFrame, failure.id as i64, &[])?;
+                }
                 if !expose || allocation_failed {
                     // The forwarded callee error and client_oom's own
                     // slot are not caller temporaries.
@@ -862,6 +868,10 @@ impl Lua {
         }
         result
     }
+    pub(super) fn host_release_frame(&self) -> Result<()> {
+        send(Reply::ReleaseFrame, self.threads.current as i64, &[])
+    }
+
     pub(super) fn host_continue(
         &mut self,
         s: &mut ApiStack,
@@ -872,7 +882,7 @@ impl Lua {
     ) -> Result<Values> {
         if s.values.len().saturating_add(args.len()) > MAX {
             s.values.push(bytes("stack overflow"));
-            return self.host_finish(s, -1, closing);
+            return self.host_finish(s, -1, closing, false);
         }
         s.values.extend(args);
         send(
@@ -1413,7 +1423,7 @@ impl Lua {
                 continue;
             }
             if op == "finish" {
-                if matches!(a, -2 | -3) {
+                if matches!(a, -2 | -3 | -6) {
                     let handle = if a == -3 {
                         let handle = i64::from_le_bytes(
                             data.try_into().map_err(|_| "invalid continuation")?,
@@ -1441,8 +1451,12 @@ impl Lua {
                     let values = self.test_yield(values, &s.values)?;
                     if !self.debug_state.busy {
                         let slots = std::mem::replace(s, ApiStack::new(&[], vec![])?);
-                        let continuation =
-                            super::test_api::ApiContinuation::peer(slots, closing, handle);
+                        let continuation = if a == -6 {
+                            send(Reply::RetainFrame, self.threads.current as i64, &[])?;
+                            super::test_api::ApiContinuation::bare_yield(slots, closing)
+                        } else {
+                            super::test_api::ApiContinuation::peer(slots, closing, handle)
+                        };
                         self.threads.api_request = Some((None, Box::new(continuation)));
                     }
                     return Ok(values);
@@ -1453,7 +1467,7 @@ impl Lua {
                     self.host_reset(0, &mut s.values, &mut closing, true)?;
                     return Ok(vec![]);
                 }
-                return self.host_finish(s, a, closing);
+                return self.host_finish(s, a, closing, b == 1);
             }
             let mark = self.roots.mark();
             // Hold the request target across reentrant calls and GC.

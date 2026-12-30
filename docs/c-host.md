@@ -484,9 +484,15 @@ and control flow through callbacks.
   returned by a replacement table or function can occupy that slot.
   Literal template bytes are copied directly without an operand.
   When no replacement changes the subject, `string.gsub` returns the
-  original string. The client reserves and releases a large temporary
-  buffer for the scanned prefix in one exchange, without shrinking it
-  or allocating a new string. A limit or anchor may shorten this prefix.
+  original string. The client reserves a large temporary buffer for
+  the scanned prefix without shrinking it or allocating a new string.
+  A limit or anchor may shorten this prefix. A promoted buffer runs
+  the registered `__close` method before returning. For an unchanged
+  subject the box still owns the scanned bytes. After publication of
+  a new string the box is empty. A replacement closer can raise an
+  error or delegate to the original method in either case. The closer
+  can edit both pending results for an unchanged substitution. For a
+  changed substitution only the new string is present until close ends.
   `table.concat`, `utf8.char`, `string.dump`, `string.format`, `string.gsub`
   and `string.pack` use one reservation
   based on the final byte count and any larger formatting requirement.
@@ -554,8 +560,19 @@ and control flow through callbacks.
   for the return header on ordinary calls. A callback can therefore
   yield after its allocator starts refusing new allocations. Host
   boundaries without a call record still use a separate allocation.
+  A plain yield also keeps its record. The worker releases it after
+  the return and any suspended closing calls complete, or at reset.
+  It forwards only the new resume arguments without invoking a
+  synthetic C continuation.
+  A failed callback reports whether it owned a call record. When the
+  worker defers that frame for an unprotected failure, the client keeps
+  its record until reset. A protected caller can reuse the record once
+  it has caught the error.
   An explicit full collection visits each surviving thread, keeps
   its first unused record and frees every second unused record.
+  A protected error applies this same reduction to the current
+  thread before returning from `lua_pcall` or invoking its recovery
+  continuation. Successful and yielding calls keep the spare records.
   When an explicit C collection reaches pending finalizers, the client
   first shrinks unused main-stack space from earlier callbacks, then
   reserves two spare call records and at least 40 free stack slots.
@@ -642,6 +659,13 @@ and control flow through callbacks.
   a later field or character fails. Failed calls to `math.random`
   consume the initial draw even if allocating the diagnostic fails.
   Rejected explicit seeds leave the stream unchanged.
+  When `math.min` or `math.max` calls `__lt`, the caller's C temporaries
+  are writable. Each later pair reads the current arguments and the
+  selected slot supplies the result. A native comparison has no Lua
+  instruction naming the metamethod. A direct C comparator that throws
+  on an unprotected resume keeps its operands and pending close slots.
+  If a later pair has incompatible primitive types, the ordering
+  function owns the error and exposes the edited arguments.
   A `coroutine.wrap` closure keeps the original error below the result
   of closing the child. It reserves the location and decorated message
   separately and skips decoration for memory errors from either stage.

@@ -152,6 +152,8 @@ pub(super) struct FailedCallback {
     pub(super) unprotected: usize,
     base_error_depth: Option<usize>,
     pub(super) failed_calls: Values,
+    pub(super) require_frame: Option<Box<Frame>>,
+    pub(super) require_peer: bool,
     pub(super) deferred: Vec<super::test_api::ApiContinuation>,
 }
 
@@ -294,7 +296,10 @@ impl Threads {
     // a function position below its arguments until it returns.
     #[cfg(feature = "c-host")]
     pub(super) fn resumed_prefix(&self, id: usize) -> usize {
-        self.peer_prefix.get(&id).map_or(1, |row| row.len() + 1)
+        match self.peer_prefix.get(&id) {
+            Some(row) => row.len() + 1,
+            None => 1,
+        }
     }
 
     #[cfg(feature = "c-host")]
@@ -448,6 +453,9 @@ impl Threads {
             && failure.id == id
         {
             failure.failed_calls.iter().for_each(&mut visit);
+            if let Some(frame) = &failure.require_frame {
+                frame.trace(&mut visit);
+            }
             for frame in &failure.deferred {
                 frame.trace(&mut visit);
             }
@@ -475,6 +483,7 @@ impl Threads {
                     frame.trace_caller(&mut visit);
                 }
             }
+            debug.trace_protected(&mut visit);
             for value in &debug.stack {
                 visit(value);
             }
@@ -797,6 +806,9 @@ impl Lua {
                     if self.threads.yield_depth == Some(self.depth + 1) {
                         self.debug_state.push(Value::Native("pairs"));
                         self.transfer_hook("call", &mut args)?;
+                        if self.debug_state.return_slots() {
+                            self.debug_state.retain_native(args.iter().cloned());
+                        }
                     }
                     stack.push(Activation::Pairs);
                     let value = args.first().ok_or("pairs expects a value")?;
@@ -826,6 +838,9 @@ impl Lua {
                     if self.threads.yield_depth == Some(self.depth + 1) {
                         self.debug_state.push(Value::Native(name));
                         self.transfer_hook("call", &mut args)?;
+                        if name == "xpcall" {
+                            self.debug_state.retain_native(args.iter().take(2).cloned());
+                        }
                     }
                     // A call hook may have replaced the message handler.
                     if name == "xpcall" && !Self::valid_protection(name, &args) {
@@ -950,10 +965,12 @@ impl Lua {
                             && matches!(args.first(), Some(Value::Function(_) | Value::Native(_)));
                         let saved = if reader {
                             stack.iter().rev().find_map(|activation| {
-                                let Activation::Protected(handler, _) = activation else {
+                                let Activation::Protected(handler, base) = activation else {
                                     return None;
                                 };
-                                let active = handler.clone().map(|f| self.active_handler(f));
+                                let lua = base.is_none()
+                                    && self.threads.yield_depth == Some(self.depth + 1);
+                                let active = handler.clone().map(|f| self.active_handler(f, lua));
                                 Some(std::mem::replace(&mut self.close_handler, active))
                             })
                         } else {
@@ -1009,7 +1026,8 @@ impl Lua {
                         }
                         let result = self.call_named(target.clone(), args, name.take());
                         #[cfg(feature = "c-host")]
-                        let restored = trace_nested && self.finish_require_trace(result.is_err());
+                        let restored =
+                            trace_nested && self.finish_require_trace(result.is_err(), stack);
                         #[cfg(not(feature = "c-host"))]
                         let restored = false;
                         #[cfg(feature = "c-host")]
@@ -1185,9 +1203,15 @@ impl Lua {
                     .as_ref()
                     .is_some_and(|e| self.host_allocation_error(e));
             if let Some(handler) = recovery_handler(&stack[index], resumed_error) {
+                // API protection has no Lua xpcall frame of its own.
+                let slot = if base.is_none() && self.threads.yield_depth == Some(self.depth + 1) {
+                    self.debug_state.handler_slot()
+                } else {
+                    None
+                };
                 let outer = self.native_depth;
                 self.native_depth += normal_close_depth(stack);
-                self.pending_error = Some(self.apply_handler(handler, &message));
+                self.pending_error = Some(self.retry_handler(handler, slot, &message));
                 self.native_depth = outer;
             }
             // Keep the register frames for pending closers, but remove
@@ -1215,7 +1239,7 @@ impl Lua {
                 if matches!(stack.last(), Some(Activation::Api(_))) {
                     if let Some(Activation::Api(frame)) = stack.pop() {
                         message = frame
-                            .close(self, Err(message))
+                            .unwind(self, Err(message))
                             .err()
                             .ok_or("missing coroutine error")?;
                     }
@@ -1434,14 +1458,28 @@ impl Lua {
             self.debug_state.pop();
         }
         #[cfg(all(feature = "c-host", target_os = "linux"))]
-        if !self.debug_state.require_closers.is_empty() {
-            // Failure capture encounters nested require frames innermost
-            // first. unwind consumes from the opposite end.
-            let mut markers = std::mem::take(&mut self.debug_state.require_closers);
-            markers.reverse();
-            outcome = self.unwind(markers, outcome);
+        let mut markers = std::mem::take(&mut self.debug_state.require_closers);
+        #[cfg(all(feature = "c-host", target_os = "linux"))]
+        let boundary = self
+            .debug_state
+            .require_close_depth
+            .take()
+            .unwrap_or(stack.len());
+        #[cfg(all(feature = "c-host", target_os = "linux"))]
+        for marker in &markers {
+            self.roots.slot(marker);
         }
-        for activation in stack.into_iter().rev() {
+        loop {
+            #[cfg(all(feature = "c-host", target_os = "linux"))]
+            if !markers.is_empty() && stack.len() == boundary {
+                // Capture encounters nested buffers innermost first,
+                // while unwind consumes its input from the opposite end.
+                markers.reverse();
+                outcome = self.unwind(std::mem::take(&mut markers), outcome);
+            }
+            let Some(activation) = stack.pop() else {
+                break;
+            };
             if let Activation::Api(frame) = activation {
                 outcome = frame.close(self, outcome);
             } else if let Activation::Lua(frame) = activation {
@@ -2513,23 +2551,63 @@ fn resume_count(entered: bool, yielded: bool, top: usize, n: usize) -> Option<i6
 
 #[cfg(feature = "c-host")]
 impl Lua {
-    fn finish_require_trace(&mut self, failed: bool) -> bool {
+    pub(super) fn direct_loader_frame(&self) -> bool {
+        self.debug_state.require_base.is_some_and(|base| {
+            self.debug_state.stack.len().checked_sub(2) == Some(base)
+                && self.debug_state.retry_depth == Some(self.native_depth)
+                && self.debug_state.failed.is_some()
+        })
+    }
+
+    fn finish_require_trace(&mut self, failed: bool, stack: &mut Stack) -> bool {
         let base = self.debug_state.stack.len();
-        if failed
-            && self.pending_error.is_some()
-            && !self.threads.closing_self()
+        let registers = self
+            .threads
+            .peer_failure
+            .as_mut()
+            .and_then(|failure| failure.require_frame.take());
+        let direct = registers.is_some()
+            && self.pending_error.is_none()
             && self
-                .threads
-                .peer_failure
+                .debug_state
+                .failed
                 .as_ref()
-                .is_some_and(|frame| frame.id == self.threads.current && frame.deferred.is_empty())
-            && self.debug_state.nested_base_throw()
+                .is_some_and(|trace| trace.len() == 2);
+        let thrown = self.pending_error.is_some() && self.debug_state.nested_base_throw();
+        let peer = self
+            .threads
+            .peer_failure
+            .as_ref()
+            .is_some_and(|frame| frame.require_peer)
+            && self
+                .debug_state
+                .failed
+                .as_ref()
+                .is_some_and(|trace| trace.len() == 1);
+        if failed
+            && !self.threads.closing_self()
+            && self.threads.peer_failure.as_ref().is_some_and(|frame| {
+                frame.id == self.threads.current
+                    && (peer || ((direct || thrown) && frame.deferred.is_empty()))
+            })
         {
             self.restore_handler_frames();
         }
         self.debug_state.failed = None;
         self.debug_state.retry_depth = None;
         if self.debug_state.stack.len() > base {
+            // Both Lua and C loader resources sit above require's
+            // buffer and below the innermost error temporaries.
+            #[cfg(target_os = "linux")]
+            if (registers.is_some() || peer) && !self.debug_state.require_closers.is_empty() {
+                self.debug_state.require_close_depth = Some(stack.len());
+            }
+            if let Some(frame) = registers {
+                stack.push(Activation::Lua(frame));
+            }
+            if direct {
+                self.debug_state.require_prefix = None;
+            }
             self.debug_state.require_base = Some(base);
             true
         } else {

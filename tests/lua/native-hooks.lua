@@ -49,10 +49,91 @@ local function native_slots()
     assert(check(table.unpack, 4, 2, t, nil, 2, 99)[2] == 21)
     check(table.unpack, 3, 0, t, 1, 0)
     check(table.unpack, 1, 0, {})
+    assert(check(rawequal, 2, 1, t, t)[1])
+    assert(check(rawlen, 2, 1, t, false)[1] == 2)
+    assert(check(rawget, 1, 1, t, 1, 7)[1] == 42)
+    assert(check(next, 1, 2, t, nil)[1] == 1)
+    assert(check(ipairs, 1, 3, t)[2] == t)
+    assert(check(pairs, 3, 4, t, 7, false)[2] == t)
+    local custom = setmetatable({}, {__pairs=function() return 1,2,3,4 end})
+    assert(check(pairs, 2, 4, custom, true)[4] == 4)
+    local step = ipairs(t)
+    assert(check(step, 2, 2, t, 0)[2] == 42)
+    assert(check(getmetatable, 1, 1, t)[1] == nil)
+    assert(check(tonumber, 0, 1, 42, nil, true)[1] == 42)
+    assert(check(tonumber, 2, 1, "24", 16)[1] == 36)
+    assert(check(tostring, 2, 1, 42, true)[1] == "42")
+    assert(check(select, 3, 1, "#", 1, 2)[1] == 2)
+    assert(check(select, 2, 2, 2, 1, 2, 3)[1] == 2)
+    assert(check(select, 3, 1, -1, 1, 2, 3)[1] == 3)
+    check(select, 4, 0, 8, 1, 2, 3)
+    assert(check(table.concat, 2, 1, t, "/")[1] == "42/21")
+    check(table.sort, 2, 0, t)
+    check(table.sort, 2, 0, t, nil, 8)
+    check(table.sort, 1, 0, {})
+    check(table.sort, 3, 0, {1}, nil, 8)
+    check(table.insert, 1, 0, t, 6)
+    check(table.insert, 2, 0, t, 2, 5)
+    assert(check(table.remove, 2, 1, t, 2)[1] == 5)
+    assert(check(table.move, 4, 1, t, 1, 2, 2)[1] == t)
+    assert(check(string.find, 3, 2, "ab", "b", 1)[2] == 2)
+    assert(check(string.match, 2, 1, "ab", "b")[1] == "b")
+    assert(check(string.gsub, 3, 2, "ab", "b", "z")[1] == "az")
+    assert(check(string.format, 2, 1, "%s", 42)[1] == "42")
+    assert(check(string.byte, 3, 2, "AB", 1, 2)[2] == 66)
+    assert(check(string.char, 2, 1, 65, 66)[1] == "AB")
+    assert(check(string.packsize, 2, 1, "B", true)[1] == 1)
+    assert(check(string.pack, 3, 1, "B", 65)[1] == "A")
+    assert(check(string.unpack, 2, 2, "B", "A")[1] == 65)
+    assert(check(utf8.len, 1, 1, "a")[1] == 1)
+    assert(check(utf8.char, 1, 1, 65)[1] == "A")
+    assert(check(utf8.codes, 1, 3, "abc")[2] == "abc")
 end
 native_slots()
 assert(load(string.dump(native_slots)))()
 assert(load(string.dump(native_slots, true)))()
+-- luaL_checklstring changes only the consumed fields. Padding, alignment
+-- directives and surplus values must not convert a neighboring argument.
+local function converted(fn, expected, ...)
+    local hit = false
+    debug.sethook(function()
+        local info = debug.getinfo(2, "fr")
+        if info.func ~= fn then return end
+        hit = true
+        assert(info.ftransfer == expected.n + 1)
+        for i = 1, expected.n do
+            local name, value = debug.getlocal(2, i)
+            assert(name == "(C temporary)" and value == expected[i])
+        end
+    end, "r")
+    local output = fn(...)
+    debug.sethook()
+    assert(hit)
+    return output
+end
+assert(converted(string.len, table.pack("42"), 42) == 2)
+assert(converted(utf8.len, table.pack("42"), 42) == 2)
+assert(converted(utf8.offset, table.pack("42", 2), 42, 2) == 2)
+assert(converted(utf8.codepoint, table.pack("42"), 42) == 52)
+for _, lax in ipairs({false, true}) do
+    local step = utf8.codes("A", lax)
+    assert(converted(step, table.pack("42", 0), 42, 0) == 1)
+    assert(converted(step, table.pack("42", 2), 42, 2) == nil)
+end
+local empty = {}
+assert(converted(ipairs(empty), table.pack(empty, 0, 1), empty, 0) == nil)
+assert(converted(string.rep, table.pack("3", 2, "4"), 3, 2, 4) == "343")
+assert(converted(string.match, table.pack("123", "2"), 123, 2) == "2")
+assert(converted(string.gsub, table.pack("123", "2", "4"), 123, 2, 4) == "143")
+local strings = {"a", "b"}
+assert(converted(table.concat, table.pack(strings, "1"), strings, 1) == "a1b")
+local protected = {__metatable=false}
+local subject = setmetatable({}, protected)
+assert(converted(getmetatable, table.pack(subject, protected), subject) == false)
+local fmt = "<xXhBc2s1z"
+local packed = converted(string.pack, table.pack(fmt, 65, "12", "-7", "3", 66, nil), fmt, 65, 12, -7, 3, 66)
+assert(packed == "\0A12\2-73\0")
+assert(converted(string.unpack, table.pack("B", "123"), "B", 123) == 49)
 -- Inspect a register frame, including its protected area after an open
 -- return. Replacing the hook dispatcher's table must not edit arguments.
 local function inspect_registers(binary)

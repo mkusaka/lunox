@@ -34,6 +34,7 @@ static void request(lua_State *L, const char *op, int64_t bytes, int64_t b,
     assert(op[0]=='f' && !b && !data && !len && !reported);
     reported=bytes;
 }
+enum { LUA_YIELD=1 };
 #include "../c-host/shrink_frames.inc"
 static void check(unsigned n, unsigned active, unsigned parked) {
     jmp_buf handler;
@@ -50,7 +51,10 @@ static void check(unsigned n, unsigned active, unsigned parked) {
         }
         pool[i].next=i+1<n ? &pool[i+1] : NULL;
     }
-    shrink_frames(&state);
+    recover_frames(&state,0);
+    recover_frames(&state,LUA_YIELD);
+    assert(!reported && state.frames==(n ? pool : NULL));
+    recover_frames(&state,2);
     unsigned retained=active+(n-active+1)/2;
     assert(reported==(retained==n ? 0 : retained*64));
     size_t total;
@@ -127,6 +131,27 @@ static void check_nested(int64_t first, int64_t second) {
     assert(parked_frame(&parent,first)==&parent);
     assert(!frame_busy(&child));
     cancel_frames(&parent,0);
+    assert(!frame_busy(&parent));
+    parent.handler=&a;
+    assert(retain_record(&parent));
+    assert(frame_busy(&child) && child.callback==INT64_MIN);
+    assert(!retain_record(&parent));
+    parent.handler=NULL;
+    cancel_frames(&parent,0);
+    assert(retain_record(&parent));
+    assert(frame_busy(&parent) && frame_busy(&child));
+    assert(!parked_frame(&parent,first) && !parked_frame(&parent,second));
+    assert(release_record(&parent));
+    assert(!frame_busy(&child) && frame_busy(&parent));
+    assert(retain_record(&parent));
+    reset_records(&parent);
+    assert(!frame_busy(&child));
+    assert(!release_record(&parent));
+    assert(retain_record(&parent));
+    parent.next->handler=&b;
+    assert(!release_record(&parent));
+    parent.next->handler=NULL;
+    assert(release_record(&parent));
     assert(!frame_busy(&parent));
 }
 

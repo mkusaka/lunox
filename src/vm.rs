@@ -386,7 +386,7 @@ enum Varargs {
     #[default]
     None,
     Hidden(Option<locals::Extra>),
-    Named(usize),
+    Named(Slot),
 }
 
 #[derive(Clone, Default)]
@@ -607,6 +607,18 @@ fn bytes(s: &str) -> Value {
     Value::bytes(s.as_bytes().to_vec())
 }
 
+// Lua validates the raw n field before limiting the number of reads.
+fn vararg_count(n: i64, wanted: Option<usize>) -> Option<usize> {
+    let count = usize::try_from(n).ok()?;
+    if count > i32::MAX as usize / 2 {
+        return None;
+    }
+    match wanted {
+        Some(limit) if limit < count => Some(limit),
+        _ => Some(count),
+    }
+}
+
 fn table_id(value: Value) -> Result<usize> {
     match value {
         Value::Table(id) => Ok(id),
@@ -625,10 +637,19 @@ fn select_offset(index: i64, len: usize, available: usize) -> Option<usize> {
     available.checked_sub(count)
 }
 
+// select returns a suffix of all slots following the selector. The
+// selector itself remains visible as the first native temporary.
+fn selector_prefix(index: i64, argc: usize) -> Option<usize> {
+    let len = argc.checked_sub(1)?;
+    let start = select_offset(index, len, len)?;
+    Some(start + 1)
+}
+
 // The innermost ordinary xpcall owns its handler until every protected
 // scope has closed. Resumable frames use their own activation stack.
 struct CloseHandler {
     function: Value,
+    slot: Option<Slot>,
     thread: usize,
     depth: usize,
     finalizing: bool,
@@ -1419,12 +1440,13 @@ impl Lua {
 
     // Named varargs are mutable tables. Expansion uses raw integer lookup
     // and the current n field, independent of shadowing and metamethods.
-    fn expand_varargs(&self, id: usize, wanted: Option<usize>) -> Result<Values> {
-        let n = match self.get_literal(id, b"n") {
-            Value::Int(n) if (0..=i64::from(i32::MAX / 2)).contains(&n) => n as usize,
-            _ => return Err("vararg table has no proper 'n'".into()),
-        };
-        let count = wanted.map_or(n, |limit| n.min(limit));
+    fn expand_varargs(&self, value: Value, wanted: Option<usize>) -> Result<Values> {
+        let id = table_id(value)?;
+        let count = match self.get_literal(id, b"n") {
+            Value::Int(n) => vararg_count(n, wanted),
+            _ => None,
+        }
+        .ok_or("vararg table has no proper 'n'")?;
         if count > 1_000_000 {
             return Err("too many varargs to expand".into());
         }
@@ -1483,7 +1505,12 @@ impl Lua {
             let value = match &env.varargs {
                 Varargs::None => return Err("unexpected '...'".into()),
                 Varargs::Hidden(v) => locals::with_extra(v.as_ref(), |args| at(args, 0)),
-                Varargs::Named(id) => at(&self.expand_varargs(*id, Some(1))?, 0),
+                Varargs::Named(slot) => at(
+                    &self
+                        .expand_varargs(slot.borrow().clone(), Some(1))
+                        .map_err(|err| self.context(err, env, expr))?,
+                    0,
+                ),
             };
             self.roots.value(&value);
             return Ok(value);
@@ -1508,7 +1535,9 @@ impl Lua {
             Expr::Vararg => match &env.varargs {
                 Varargs::None => Err("unexpected '...'".into()),
                 Varargs::Hidden(v) => Ok(locals::with_extra(v.as_ref(), <[Value]>::to_vec)),
-                Varargs::Named(id) => vm.expand_varargs(*id, None),
+                Varargs::Named(slot) => vm
+                    .expand_varargs(slot.borrow().clone(), None)
+                    .map_err(|err| vm.context(err, env, expr)),
             },
             _ => vm.eval_scalar(env, expr).map(|v| vec![v]),
         })?;
@@ -1902,6 +1931,52 @@ impl Lua {
         self.call_named(f, args, None)
     }
 
+    #[cfg(not(feature = "c-host"))]
+    fn native_subcall(&mut self, target: Value, args: Values) -> Result<Values> {
+        self.call(target, args)
+    }
+
+    #[cfg(feature = "c-host")]
+    fn native_subcall(&mut self, target: Value, args: Values) -> Result<Values> {
+        // Both require and the ordering primitives call guest code without
+        // a protection boundary. Only a directly failing C callback can
+        // expose its stack above the original unprotected native.
+        let outer = if let Value::Function(id) = &target
+            && matches!(self.callbacks.get(id), Some(Callback::Peer(h)) if *h > 0)
+            && let Some(base) = self.debug_state.require_base
+            && self.debug_state.stack.len().checked_sub(1) == Some(base)
+            && self.debug_state.retry_depth == Some(self.native_depth)
+            && self.debug_state.failed.as_ref().is_some_and(Vec::is_empty)
+            && let Some(failure) = &mut self.threads.peer_failure
+            && failure.id == self.threads.current
+            && failure.deferred.is_empty()
+        {
+            Some(std::mem::replace(
+                &mut failure.unprotected,
+                self.debug_state.stack.len(),
+            ))
+        } else {
+            None
+        };
+        let result = self.call(target, args);
+        if let Some(depth) = outer
+            && let Some(failure) = &mut self.threads.peer_failure
+        {
+            failure.unprotected = depth;
+            if result.is_err()
+                && !failure.failed_calls.is_empty()
+                && !failure.deferred.is_empty()
+                && let Some(trace) = &mut self.debug_state.failed
+            {
+                // resume_target restores those C frames from failed_calls.
+                // Keep only the caller itself in the handler's capture.
+                trace.clear();
+                failure.require_peer = true;
+            }
+        }
+        result
+    }
+
     fn call_named(
         &mut self,
         f: Value,
@@ -2043,6 +2118,16 @@ impl Lua {
             {
                 executable = Some(Rc::new(closure.compile_frame()?));
             }
+            // A resumed require can expose the loader's registers even
+            // when the source closure did not start as bytecode. Select
+            // the representation before entry so effects occur only once.
+            #[cfg(feature = "c-host")]
+            if executable.is_none()
+                && self.direct_loader_frame()
+                && let Some(Some(closure)) = self.functions.get(id)
+            {
+                executable = closure.compile_frame().ok().map(Rc::new);
+            }
             if let Some(proto) = executable {
                 let stripped =
                     proto.proto.source.is_none() && proto.proto.debug.line_deltas.is_empty();
@@ -2134,10 +2219,11 @@ impl Lua {
                         Some(value) => value,
                         None => at(&self.table_lib("table.pack", extra)?, 0),
                     };
-                    if let Value::Table(id) = value {
-                        env.varargs = Varargs::Named(id);
-                    }
+                    // Expansion follows this parameter cell even after a
+                    // debugger write or a same-name lexical shadow.
                     env.bind(name, value);
+                    let slot = env.locals.get(name).ok_or("missing vararg binding")?;
+                    env.varargs = Varargs::Named(slot.clone());
                 }
             }
             match self.block_from(&mut env, &closure.body, 0)? {
@@ -2242,9 +2328,14 @@ impl Lua {
         self.unwind(closers, outcome)
     }
 
-    fn active_handler(&self, function: Value) -> CloseHandler {
+    fn active_handler(&self, function: Value, lua: bool) -> CloseHandler {
         CloseHandler {
             function,
+            slot: if lua {
+                self.debug_state.handler_slot()
+            } else {
+                None
+            },
             thread: self.threads.current,
             depth: self.native_depth,
             finalizing: self.finalizing(),
@@ -2276,9 +2367,10 @@ impl Lua {
             CloseDecision::Bypass => false,
             CloseDecision::Reuse => true,
             CloseDecision::Transform(function) => {
+                let slot = self.close_handler.as_ref().and_then(|h| h.slot.clone());
                 let outer = self.native_depth;
                 self.native_depth += usize::from(normal);
-                self.pending_error = Some(self.apply_handler(function, message));
+                self.pending_error = Some(self.retry_handler(function, slot, message));
                 self.native_depth = outer;
                 true
             }
@@ -3364,6 +3456,7 @@ impl Lua {
         if args.is_empty() {
             return self.base_argument(name, args, 1, None);
         }
+        let mut live: Option<locals::Bindings> = None;
         let mut best = 0;
         for i in 1..args.len() {
             let (left, right) = if name == "math.max" {
@@ -3371,21 +3464,66 @@ impl Lua {
             } else {
                 (i, best)
             };
-            let operation = match self.prepare_binary("<", args[left].clone(), args[right].clone())
-            {
-                Ok(operation) => operation,
-                Err(message) => return self.primitive_failure(args, message),
+            let (a, b) = if let Some(slots) = &live {
+                (
+                    slots[left].1.borrow().clone(),
+                    slots[right].1.borrow().clone(),
+                )
+            } else {
+                (args[left].clone(), args[right].clone())
             };
-            // A failed __lt owns its own error frame. A successful one
-            // consumes its temporary results before the next comparison.
-            let mark = self.roots.mark();
-            let result = self.finish_binary("<", operation)?;
-            self.roots.restore(mark);
-            if truth(&result) {
+            let operation = match self.prepare_binary("<", a, b) {
+                Ok(operation) => operation,
+                Err(message) => {
+                    let values = live.map_or(args, |slots| {
+                        slots
+                            .iter()
+                            .map(|(_, slot)| slot.borrow().clone())
+                            .collect()
+                    });
+                    return self.primitive_failure(values, message);
+                }
+            };
+            // Only __lt can run a debugger while the winner is undecided.
+            // Reuse any return hook prefix and keep replacement cells live
+            // through nested collections, comparisons and the final copy.
+            if live.is_none() && matches!(operation, meta::Operation::Call(..)) {
+                if self
+                    .debug_state
+                    .locals
+                    .last()
+                    .is_some_and(|frame| frame.bindings.is_empty())
+                {
+                    self.debug_state.retain_native(args.iter().cloned());
+                }
+                if let Some(frame) = self.debug_state.locals.last()
+                    && frame.bindings.len() == args.len()
+                {
+                    frame.root_for_hook(&mut self.roots);
+                    live = Some(frame.bindings.clone());
+                }
+            }
+            let better = match operation {
+                meta::Operation::Ready(value) => truth(&value),
+                meta::Operation::Call(target, operands, _) => {
+                    // Only the first result is tested. Drop the temporary
+                    // roots before comparing the next pair.
+                    let mark = self.roots.mark();
+                    // A native caller has no LT instruction to name __lt.
+                    let values = self.native_subcall(target, operands)?;
+                    self.roots.restore(mark);
+                    values.first().is_some_and(truth)
+                }
+            };
+            if better {
                 best = i;
             }
         }
-        Ok(vec![args[best].clone()])
+        let winner = live.map_or_else(
+            || args[best].clone(),
+            |slots| slots[best].1.borrow().clone(),
+        );
+        Ok(vec![winner])
     }
 
     // Format only after the generator has committed its state. A failed
@@ -3744,6 +3882,9 @@ impl Lua {
                         self.base_argument(name, args, 1, None)
                     };
                 }
+                if name == "xpcall" {
+                    self.debug_state.retain_native(args.iter().take(2).cloned());
+                }
                 let mut arguments = args.into_iter().skip(1);
                 let handler = if name == "xpcall" {
                     arguments.next()
@@ -3756,7 +3897,7 @@ impl Lua {
                 let previous_trace = self.debug_state.failed.take();
                 self.debug_state.failed = handler.as_ref().map(|_| Vec::new());
                 self.native_depth += 1;
-                let active = handler.map(|function| self.active_handler(function));
+                let active = handler.map(|function| self.active_handler(function, true));
                 // An inner pcall must mask an outer xpcall as well.
                 let previous = std::mem::replace(&mut self.close_handler, active);
                 let outcome = self.call(first, arguments.collect());
@@ -3768,15 +3909,21 @@ impl Lua {
                         Err(msg)
                     }
                     Err(msg) => {
+                        let slot = handler.as_ref().and_then(|h| h.slot.clone());
                         let handled = if let Some(f) = finish_close_error(handler) {
-                            self.apply_handler(f, &msg)
+                            self.retry_handler(f, slot, &msg)
                         } else {
                             self.take_protected_error(&msg)
                         };
                         Ok(vec![Value::Bool(false), handled])
                     }
                     Ok(mut values) => {
-                        values.insert(0, Value::Bool(true));
+                        let success = if self.debug_state.hook_enabled {
+                            Value::Bool(true)
+                        } else {
+                            self.debug_state.pop_success(name)
+                        };
+                        values.insert(0, success);
                         Ok(values)
                     }
                 };
@@ -3793,11 +3940,10 @@ impl Lua {
                     Ok(index) => index,
                     Err(reason) => return self.base_integer_error(name, args, 1, &reason),
                 };
-                let start = if i < 0 { n + i } else { i.min(n) };
-                if start < 1 {
+                let Some(start) = selector_prefix(i, args.len()) else {
                     return self.base_failure(name, args, 1, None, "index out of range");
-                }
-                return Ok(args.split_off(start as usize));
+                };
+                return Ok(args.split_off(start));
             }
             "pairs" => {
                 if let Some(method) = self.metamethod(&first, "__pairs") {
@@ -3822,6 +3968,11 @@ impl Lua {
                 };
                 if v != Value::Nil {
                     return Ok(vec![index, v]);
+                }
+                // End of iteration returns only nil. The incremented
+                // index is still visible just before that result.
+                if self.debug_state.return_slots() {
+                    self.debug_state.retain_native(std::iter::once(index));
                 }
                 Value::Nil
             }
@@ -4197,6 +4348,7 @@ print(temps())
         for context in 0..32 {
             let mut handler = Some(CloseHandler {
                 function: Value::Function(7),
+                slot: None,
                 thread: 1,
                 depth: 1,
                 finalizing: false,
@@ -5030,6 +5182,35 @@ print(temps())
         for strip in [false, true] {
             Lua::new().run_bytecode(&crate::chunk::dump(&proto, strip)?)?;
         }
+        Ok(())
+    }
+
+    #[test]
+    fn named_vararg_expansion_follows_debug_writes() -> Result<()> {
+        let source = include_bytes!("../tests/lua/vararg-replace.lua");
+        Lua::new().run(source)?;
+        let proto = crate::codegen::compile_chunk(source, b"=vararg-replace")?;
+        for strip in [false, true] {
+            Lua::new().run_bytecode(&crate::chunk::dump(&proto, strip)?)?;
+        }
+
+        // The reference VM assumes a table here. Reject a broken
+        // debugger invariant without dereferencing the previous table.
+        Lua::new().run(
+            br#"
+            local function f(value, ...values)
+                local saved = values
+                debug.setlocal(1, 2, value)
+                return saved, ...
+            end
+            for _, call in ipairs({f, assert(load(string.dump(f))), assert(load(string.dump(f, true)))}) do
+                for _, value in ipairs({false, 42, "no table"}) do
+                    local ok, err = pcall(call, value, 1)
+                    assert(not ok and err:match("table expected$"))
+                end
+            end
+            "#,
+        )?;
         Ok(())
     }
 

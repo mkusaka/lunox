@@ -432,6 +432,12 @@ base, arguments and memory error when a fresh resume cannot grow.
 The tests cover direct and resumed callbacks with and without a
 prefix and allocation refusal. This does not count hidden register
 frames or verify the foreign allocator.
+The checked `resumed_prefix` method counts the dormant function slot
+and pre-resume arguments below the callback. `resumed_call` pushes the
+result on the caller stack, finds it even over an older entry for the
+same thread, computes the exact nested growth boundary and restores
+the old stack. Its caller must provide a valid wire call and balanced
+nested requests.
 The same file checks the executable prefix calculation shared by C return
 and yield. The sequence proof relates a saved prefix to the resumed
 arguments and one-based result slots. The C hook test removes the
@@ -449,7 +455,10 @@ record charges fit a nonnegative signed wire value. The projection
 keeps the stack and record charges separate across stack replacement.
 [host_frames.c](host_frames.c) checks the actual shrink routine with
 up to six records, including every possible active prefix. It checks
-which records survive, the reported size and single releases. The same
+which records survive, the reported size and single releases. The
+production recovery helper keeps the entire list on success or yield,
+then runs this sweep on a protected error. The source guard anchors
+the synchronous return and the error continuation paths. The same
 harness passes each surviving list to the production reservation routine
 with success or refusal of either allocation. It checks list order, the
 exact charge including any partial pair, and reuse of existing spares,
@@ -459,6 +468,13 @@ check uses two ordered positive handles and distinct callback scopes.
 It verifies that resuming the child preserves its parent and cancelling
 newer continuations keeps the checkpoint alive. It checks the saved
 payload and selection of a separate reply buffer while suspended.
+The two-record check also models successive failures of a child and
+its caller. Neither failed record can be acquired as a continuation,
+even across cancellation at the initial checkpoint. Reset makes both
+records reusable. Plain yields use the same marker. Releasing a
+completed return removes only the innermost marker and refuses to
+skip a still-active callback. This assumes an ordered live prefix and
+one retention notification per deferred native record.
 Control transfers and hidden Rust frames remain outside these bounds.
 The [C host checks](../docs/c-host.md)
 also cover the shared C growth and index arithmetic with CBMC in
@@ -2177,6 +2193,18 @@ complete list, success requires a nonzero index and a requested suffix
 that fits in that tail. The returned offset exposes exactly those
 values. Positive indices beyond the end select an empty suffix. Zero,
 out-of-range negative indices and unavailable prefixes require fallback.
+For named varargs, `vararg_count` checks the Lua 5.5 integer range
+before truncating the raw reads to the requested width. Every one-based
+index is within the declared count. Source checks tie both evaluators
+to the live parameter slot and raw table lookup, including the lexical
+binding root. These checks do not prove `Rc` identity, GC scheduling,
+the table implementation or allocation success.
+On the full native frame, `selector_prefix` includes the selector itself
+in the retained slot count. For every signed index and frame length it
+rejects zero, missing selectors and overly negative indices. Otherwise
+the preserved prefix and requested suffix partition the complete frame.
+Both the return hook and the actual result split use this offset. The
+proof assumes successful integer conversion and excludes count queries.
 For eligible integer calls, `select_spill` combines the checked `split_holes`
 and `select_offset` helpers. It first tries the stored values below the
 open top, then retries with the nil prefix restored when needed. On
@@ -2417,6 +2445,15 @@ and routing sites. Lexical token boundaries, trimming, floating-point
 fallback and the dispatch of FORPREP are separate obligations.
 
 ## Binary64 loop limits
+
+For all-float FORPREP the Kani harness `binary64_entry_preserves_control_slots`
+takes three independent bit patterns. Its oracle compares sign-adjusted
+integer keys, identifying the two zero encodings and treating unordered
+bounds separately. It checks rejection of both zero steps, strict entry
+tests and preservation of all three payloads on entry. The
+[Lua fixture](../tests/lua/float-entry.lua) exercises 1,331 boundary
+triples and exits on the first iteration. This does not cover numeric
+string conversion or termination of an arbitrary loop.
 
 Kani checks every binary64 bit pattern and both directions of integer
 loops in [numeric_loop.rs](../src/numeric_loop.rs). The independent
@@ -2834,6 +2871,18 @@ hook cells is compared directly. The model assumes in-range cell
 identities and the already selected frame and does not model borrowing
 or allocation failure.
 
+The source-matched protected status step distinguishes failure from a
+successful call whose editable success flag became false. A two-result
+assembly model checks the returned flag and payload plus the separate
+saved cells for failed calls with and without an error handler. This
+assumes that the debugger selected and preserved the correct cell.
+
+The source-matched named-vararg handoff preserves a pending value
+through any sequence of lookups at other depths. The owner receives
+the edited identity once. A second lookup finds nothing. The guard
+checks that both execution paths use this handoff. The model assumes
+the entry hook has already selected the value at the recorded depth.
+
 The same file checks the production counter transition.
 Within each segment of fixed period, delivery occurs at multiples of the
 period outside a callback. Callback instructions still decrement and reset
@@ -2909,6 +2958,21 @@ allocator and does not cover arbitrary chain lengths or Rust reachability.
 
 ## Debug-library integer arguments
 
+The [ordering model](math_order.rs) verifies the integer comparison loop
+for arbitrary nonempty vectors. It proves that the earliest equal minimum
+or maximum wins. Induction over a sequence of changing windows extends
+that result when each comparison reflects the current integer ranks and
+each edit preserves their relative order against the newly chosen slot
+within the scanned prefix. Unvisited slots can change arbitrarily. A
+two-slot counterexample covers a callback that creates a new tie after
+choosing the later slot. A separate transition checks both operand orders when
+callbacks may rewrite any argument. The first return value alone chooses
+the winner, whose current slot supplies the result. Primitive errors
+preserve the live arguments and callback failures retain their own slots.
+The model assumes a fixed caller arity, Lua truthiness and the supplied
+comparison outcomes. It does not impose a total order on metamethods.
+The source guard pins the complete reviewed `math_extreme` body.
+
 The [protected activation model](handler_frames.rs) checks the order
 of frame identities restored for an error handler and recovery of the
 protected caller prefix after nested attempts. The retry composition
@@ -2916,13 +2980,32 @@ places all children of a failed handler above that handler and preserves
 the earlier failure block below it. Mixed traces containing
 a rendered-only position and the emergency stack-overflow route stay
 unchanged. The guard checks the runtime transfer against its model
-excerpt. The model also verifies that a finalizer batch starts with
+excerpt. For unprotected `require`, `math.min` and `math.max` calls the model checks the decision
+to restore a nested `error` or `assert` trace, a direct Lua register
+failure or the parent of a failed native callback. The native branch
+reattaches the C callbacks in reverse order with exactly one parent
+row below them. It proves that every level
+between the throwing frame and the original callers maps to the captured
+row at that level, and exactly those rows are in the additional range
+visited by `Threads::trace`. For promoted buffers the proof also models
+reversing the captured slot list before unwinding and checks that a
+changed slot supplies the value observed on close. The decision assumes
+the failure, thread ownership, throw and reset flags reflect the
+active invocation.
+The model also verifies that a finalizer batch starts with
 an empty failure trace, insertion point and overflow site, then restores
 all three for arbitrary callback writes. The guard checks the corresponding
 save and restore blocks. The projection assumes a valid snapshot and
 rooted live slots.
 It does not prove capture completeness, GC reachability, or the
 availability of every failed activation during overflow.
+
+When ordinary Lua `xpcall` recovery starts, the runtime keeps the
+original handler slot rooted and reads it again before each attempt.
+The debug library can replace that function between attempts.
+`protected-status.lua` checks this with nested calls, suspended
+threads and forced collections. The retry proof takes callback replies
+as inputs. Selection of the live slot is covered by the tests.
 
 The [frame lookup proof](frame_lookup.rs) relates Lua's reversed levels
 to one-based C frame tokens, including a nested invocation with a changed
@@ -3332,9 +3415,13 @@ identities and strictly increasing marker positions. Further declarations
 preserve a saved cursor. At a backward jump the split at that cursor gives
 valid marker ranges for the retained prefix and leaving suffix. See
 [backward-close.lua](../tests/lua/backward-close.lua) for shadowing across
-repeated jumps. The proofs assume that dispatch chooses the matching
-checkpoint. Deriving that choice from arbitrary control flow, allocation
-failure and dynamic borrow checks remain open.
+repeated jumps. The ordered-PC model assumes one checkpoint per binding after
+the first label and the standard partition contract for the target PC.
+It checks uniqueness of the split, the suffix length used to rewind,
+and preservation of every earlier checkpoint's marker depth. Appending
+a PC at least as large as its predecessor preserves the ordering. Deriving
+those input invariants from arbitrary control flow, allocation failure
+and dynamic borrow checks remain open.
 
 ### Finalizer reservation arithmetic
 
@@ -3356,3 +3443,20 @@ the same input bounds for every choice of allocator outcomes. A nonempty
 spare list stays nonempty. While it has more than two entries it strictly
 decreases, and after a partial success at most one new frame is needed on
 the next successful attempt. This does not imply eventual allocation.
+
+### Pattern capture selection
+
+[pattern_capture.rs](pattern_capture.rs) checks the production capture lookup,
+count, one-based position and budget helpers. Index zero names the entire
+match. Index one also names the match when no explicit capture exists.
+Other unavailable indices return no value. A replacement table reads just
+one key, even when a later capture is unfinished.
+
+Given a hit with valid bounds and a subject shorter than i64::MAX, the
+publication model proves the number of completed capture reads and exact
+remaining string budget. If it stops early, the next capture is unfinished
+or would exceed that budget. A position past the last byte is valid for
+an empty match and costs no string bytes. The source guard anchors the
+result loop and the two offsets published first by `find`. The model
+assumes successful value allocation. Matching, backtracking, template
+parsing, GC and host allocation failures remain separate obligations.

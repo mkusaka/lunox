@@ -945,6 +945,411 @@ static void package_buffer_failure(void) {
     lua_close(L);
 }
 
+static int failing_native_entry(lua_State *L) {
+    assert(lua_getglobal(L,"native_marker")==LUA_TTABLE);
+    lua_toclose(L,-1);
+    lua_pushinteger(L,57);
+    lua_pushliteral(L,"native error");
+    return lua_error(L);
+}
+
+static void native_comparison_failure(void) {
+    for (int maximum=0;maximum<2;maximum++) {
+        lua_State *L=luaL_newstate();
+        assert(L);
+        luaL_openlibs(L);
+        lua_pushcfunction(L,failing_native_entry);
+        lua_setglobal(L,"fail");
+        lua_State *T=lua_newthread(L);
+        assert(luaL_dostring(T,
+            "order=''; native_marker=setmetatable({},{__close=function(_,e) "
+            "assert(e=='native error'); order=order..'x' end}); "
+            "local mt={__lt=fail}; a=setmetatable({},mt); b=setmetatable({},mt); "
+            "return math.min,math.max,a,b"
+        )==LUA_OK);
+        lua_remove(T,maximum ? 1 : 2);
+        int n=0;
+        assert(lua_resume(T,L,2,&n)==LUA_ERRRUN);
+        assert(n==6 && n==lua_gettop(T) && lua_rawequal(T,-1,-2));
+        assert(lua_istable(T,3) && lua_tointeger(T,4)==57);
+        assert(!strcmp(lua_tostring(T,-1),"native error"));
+        lua_gc(L,LUA_GCCOLLECT);
+        lua_Debug ar;
+        assert(lua_getstack(T,0,&ar) && lua_getinfo(T,"f",&ar));
+        assert(lua_tocfunction(T,-1)==failing_native_entry);
+        lua_pop(T,1);
+        assert(lua_getstack(T,1,&ar));
+        for (int i=1;i<=2;i++) {
+            assert(!strcmp(lua_getlocal(T,&ar,i),"(C temporary)"));
+            assert(lua_rawequal(T,-1,maximum ? i : 3-i));
+            lua_pop(T,1);
+        }
+        assert(luaL_dostring(L,"assert(order=='')")==LUA_OK);
+        assert(lua_closethread(T,L)==LUA_ERRRUN);
+        assert(luaL_dostring(L,
+            "assert(order=='x'); local ok,e=pcall(math.min,a,b); "
+            "assert(not ok and e=='native error' and order=='xx')"
+        )==LUA_OK);
+        lua_close(L);
+    }
+}
+
+/* If the second pair has no ordering metamethod, the primitive itself
+ * owns the error and exposes any writes made during the first pair. */
+static void edited_comparison_failure(void) {
+    for (int maximum=0;maximum<2;maximum++) {
+        lua_State *L=luaL_newstate();
+        assert(L);
+        luaL_openlibs(L);
+        lua_State *T=lua_newthread(L);
+        assert(luaL_dostring(T,
+            "calls=0; local mt={__lt=function() calls=calls+1; "
+            "assert(debug.setlocal(2,2,false)); assert(debug.setlocal(2,3,9)); "
+            "collectgarbage(); return true,false end}; "
+            "return math.min,math.max,setmetatable({},mt),{},{}"
+        )==LUA_OK);
+        lua_remove(T,maximum ? 1 : 2);
+        int n=0;
+        assert(lua_resume(T,L,3,&n)==LUA_ERRRUN);
+        assert(n==5 && lua_gettop(T)==5 && lua_rawequal(T,4,5));
+        assert(lua_istable(T,1) && lua_isboolean(T,2) && !lua_toboolean(T,2));
+        assert(lua_isinteger(T,3) && lua_tointeger(T,3)==9);
+        const char *expected=maximum ? "attempt to compare boolean with number"
+                                     : "attempt to compare number with boolean";
+        assert(!strcmp(lua_tostring(T,5),expected));
+        assert(lua_closethread(T,L)==LUA_ERRRUN);
+        assert(luaL_dostring(L,"assert(calls==1)")==LUA_OK);
+        lua_close(L);
+    }
+}
+
+static void substitution_box_slots(void) {
+    lua_State *L=luaL_newstate();
+    assert(L);
+    luaL_openlibs(L);
+    assert(!luaL_dostring(L,
+        "local text=string.rep('X',2048)\n"
+        "local changed=string.rep('Y',#text)\n"
+        "local mt=assert(debug.getregistry()['_UBOX*'])\n"
+        "local close=mt.__close\n"
+        "local seen,calls,returns=nil,0,0\n"
+        "mt.__close=function(x,e)\n"
+        " calls=calls+1\n"
+        " assert(e==nil and select(2,debug.getlocal(2,4))==x)\n"
+        " seen=x\n"
+        " local _,result=debug.getlocal(2,5)\n"
+        " assert(result==(calls==1 and text or changed))\n"
+        " assert(debug.setlocal(2,5,{calls})=='(C temporary)')\n"
+        " assert((debug.setlocal(2,6,19)~=nil)==(calls==1))\n"
+        " assert(debug.setlocal(2,1,'edited')=='(C temporary)')\n"
+        " collectgarbage()\n"
+        " close(x,e)\n"
+        "end\n"
+        "debug.sethook(function()\n"
+        " local info=debug.getinfo(2,'fr')\n"
+        " if info.func==string.gsub then\n"
+        "  returns=returns+1\n"
+        "  assert(select(2,debug.getlocal(2,1))=='edited')\n"
+        "  assert(info.ftransfer==(returns==1 and 5 or 4) and info.ntransfer==2)\n"
+        "  if returns==1 then assert(select(2,debug.getlocal(2,4))==seen) end\n"
+        "  assert(select(2,debug.getlocal(2,info.ftransfer))[1]==returns)\n"
+        " end\n"
+        "end,'r')\n"
+        "local s,n=string.gsub(text,'z','')\n"
+        "assert(s[1]==1 and n==19)\n"
+        "local v,k=string.gsub(text,'X','Y')\n"
+        "debug.sethook()\n"
+        "mt.__close=close\n"
+        "assert(v[1]==2 and k==#text and calls==2 and returns==2)\n"));
+    lua_close(L);
+}
+
+static void substitution_box_close(void) {
+    lua_State *L=luaL_newstate();
+    assert(L);
+    luaL_openlibs(L);
+    assert(!luaL_dostring(L,
+        "local text=string.rep('X',2048)\n"
+        "local mt=assert(debug.getregistry()['_UBOX*'],'box')\n"
+        "local close=assert(mt.__close)\n"
+        "local calls=0\n"
+        "mt.__close=function(x,e)\n"
+        " calls=calls+1\n"
+        " assert(e==nil and getmetatable(x)==mt)\n"
+        " local info=debug.getinfo(2,'f')\n"
+        " assert(info.func==string.gsub,'owner')\n"
+        " collectgarbage()\n"
+        " return close(x,e)\n"
+        "end\n"
+        "local s,n=string.gsub(text,'z','')\n"
+        "assert(s==text and n==0)\n"
+        "assert(calls==1,'close count '..calls)\n"
+        "local r,m=string.gsub(text,'^z','')\n"
+        "assert(r==text and m==0 and calls==1,'short prefix')\n"
+        "local changed,count=string.gsub(text,'X','Y')\n"
+        "assert(#changed==#text and count==#text and calls==2,'publish')\n"
+        "local token={}\n"
+        "mt.__close=function(x,e)\n"
+        " close(x,e)\n"
+        " error(token,0)\n"
+        "end\n"
+        "local ok,err=pcall(string.gsub,text,'z','')\n"
+        "mt.__close=close\n"
+        "assert(not ok and err==token,'close throw')\n"));
+    lua_close(L);
+}
+
+static void math_comparison_slots(void) {
+    lua_State *L=luaL_newstate();
+    assert(L);
+    luaL_openlibs(L);
+    assert(!luaL_dostring(L,
+        "local x=setmetatable({},{__lt=function()\n"
+        " local info=debug.getinfo(1,'n')\n"
+        " assert(info.name=='lt' and info.namewhat=='metamethod'); return true\n"
+        "end}); assert(x<x)\n"
+        "for _,hook in ipairs({false,true}) do\n"
+        "for _,f in ipairs({math.min,math.max}) do\n"
+        " local mt={}\n"
+        " local a,b,c=setmetatable({1},mt),setmetatable({2},mt),setmetatable({3},mt)\n"
+        " local count=0\n"
+        " function mt.__lt(x,y)\n"
+        "  count=count+1\n"
+        "  local info=debug.getinfo(1,'n')\n"
+        "  assert(info.name==nil and info.namewhat=='')\n"
+        "  local tag,left=debug.getlocal(2,1)\n"
+        "  assert(tag=='(C temporary)' and left==a,'lhs')\n"
+        "  if count==1 then\n"
+        "   assert(debug.setlocal(2,2,setmetatable({20},mt))==tag)\n"
+        "   assert(debug.setlocal(2,3,setmetatable({30},mt))==tag)\n"
+        "   collectgarbage()\n"
+        "   return true\n"
+        "  end\n"
+        "  assert(count==2 and x[1]==(f==math.min and 30 or 20) and y[1]==(f==math.min and 20 or 30),'order')\n"
+        "  assert(debug.setlocal(2,2,{42})==tag)\n"
+        "  collectgarbage();return false\n"
+        " end\n"
+        " local hooks=0\n"
+        " if hook then\n"
+        "  debug.sethook(function()\n"
+        "   local info=debug.getinfo(2,'fr')\n"
+        "   if info.func==f then\n"
+        "    hooks=hooks+1\n"
+        "    assert(info.ftransfer==4 and info.ntransfer==1,'range')\n"
+        "    local _,slot=debug.getlocal(2,2)\n"
+        "    local _,result=debug.getlocal(2,4)\n"
+        "    assert(slot[1]==42 and result==slot,'retained')\n"
+        "   end\n"
+        "  end,'r')\n"
+        " end\n"
+        " local answer=f(a,b,c)\n"
+        " if hook then debug.sethook(); assert(hooks==1,'hook') end\n"
+        " assert(count==2 and answer[1]==42,'chosen')\n"
+        "end\n"
+        "end\n"
+        "for _,extreme in ipairs({math.min,math.max}) do\n"
+        " for _,kind in ipairs({'throw','index'}) do\n"
+        "  local effects=0\n"
+        "  local mt={}\n"
+        "  local a=setmetatable({1},mt)\n"
+        "  local b=setmetatable({2},mt)\n"
+        "  mt.__lt=function(left,right)\n"
+        "   effects=effects+1\n"
+        "   if kind=='throw' then error('comparison',0) end\n"
+        "   local missing=nil\n"
+        "   return missing.field\n"
+        "  end\n"
+        "  local co=coroutine.create(extreme)\n"
+        "  local ok,msg=coroutine.resume(co,a,b)\n"
+        "  assert(not ok and effects==1)\n"
+        "  if kind=='throw' then assert(msg=='comparison') else assert(msg:find('attempt to index',1,true)) end\n"
+        "  local level=kind=='throw' and 1 or 0\n"
+        "  assert(debug.getinfo(co,level,'f').func==mt.__lt,kind..' owner')\n"
+        "  local l,r=a,b\n"
+        "  if extreme==math.min then l,r=b,a end\n"
+        "  assert(select(2,debug.getlocal(co,level,1))==l,kind..' left')\n"
+        "  assert(select(2,debug.getlocal(co,level,2))==r,kind..' right')\n"
+        "  assert(debug.getinfo(co,level+1,'f').func==extreme,kind..' caller')\n"
+        "  assert(select(2,debug.getlocal(co,level+1,1))==a,kind..' original')\n"
+        "  local closed,e=coroutine.close(co)\n"
+        "  assert(not closed and e==msg and effects==1)\n"
+        " end\n"
+        "end\n"));
+    lua_close(L);
+}
+
+/* A native searcher and a native loader own distinct argument layouts.
+ * On failure their pending slots close before the caller's buffer. */
+static void package_peer_failure(void) {
+    for (int loader=0;loader<2;loader++) {
+        lua_State *L=luaL_newstate();
+        assert(L);
+        luaL_openlibs(L);
+        lua_pushcfunction(L,failing_native_entry);
+        lua_setglobal(L,"fail");
+        lua_pushboolean(L,loader);
+        lua_setglobal(L,"loader");
+        assert(luaL_dostring(L,
+            "order=''; native_marker=setmetatable({},{__close=function(_,e) "
+            "assert(e=='native error'); order=order..'peer' end}); "
+            "package.searchers={fail}; if loader then "
+            "local reason=string.rep('!',1400); "
+            "package.searchers={function() return reason end,function() "
+            "local _,box=debug.getlocal(2,4); local mt=getmetatable(box); local old=mt.__close; "
+            "mt.__close=function(obj,e) if obj==box then assert(e=='native error'); "
+            "order=order..'box'; mt.__close=old end; return old(obj,e) end; "
+            "return fail,19 end} end"
+        )==LUA_OK);
+        lua_State *T=lua_newthread(L);
+        lua_getglobal(T,"require");
+        lua_pushliteral(T,"mod");
+        int n=0;
+        assert(lua_resume(T,L,1,&n)==LUA_ERRRUN);
+        assert(n==5+loader && n==lua_gettop(T) && lua_rawequal(T,-1,-2));
+        assert(!strcmp(lua_tostring(T,-1),"native error") && !strcmp(lua_tostring(T,1),"mod"));
+        if (loader) assert(lua_tointeger(T,2)==19);
+        assert(lua_istable(T,-4) && lua_tointeger(T,-3)==57);
+        lua_gc(L,LUA_GCCOLLECT);
+        lua_Debug ar;
+        assert(lua_getstack(T,0,&ar) && lua_getinfo(T,"f",&ar));
+        assert(lua_tocfunction(T,-1)==failing_native_entry);
+        lua_pop(T,1);
+        assert(lua_getstack(T,1,&ar));
+        assert(!strcmp(lua_getlocal(T,&ar,1),"(C temporary)"));
+        assert(!strcmp(lua_tostring(T,-1),"mod"));
+        lua_pop(T,1);
+        assert(luaL_dostring(L,"assert(order=='')")==LUA_OK);
+        assert(lua_closethread(T,L)==LUA_ERRRUN);
+        assert(luaL_dostring(L,
+            "local expected=loader and 'peerbox' or 'peer'; assert(order==expected); "
+            "order=''; local ok,e=pcall(require,'again'); "
+            "assert(not ok and e=='native error' and order==expected)"
+        )==LUA_OK);
+        lua_close(L);
+    }
+}
+
+static void package_loader_callbacks(void) {
+    lua_State *L=luaL_newstate();
+    assert(L);
+    luaL_openlibs(L);
+    assert(luaL_dostring(L,
+        "for _,mode in ipairs({'source','debug','strip'}) do\n"
+        " local loader=function(name,data) local x=nil; return x.bad end\n"
+        " if mode~='source' then loader=assert(load(string.dump(loader,mode=='strip'))) end\n"
+        " package.searchers={function()return loader,53 end}\n"
+        " local co=coroutine.create(require)\n"
+        " local calls,returns=0,0\n"
+        " debug.sethook(co,function(event)\n"
+        "  local info=debug.getinfo(2,'fuSr')\n"
+        "  if info.func==loader then\n"
+        "   if event=='call' then\n"
+        "    calls=calls+1\n"
+        "    assert(info.what=='Lua' and info.nparams==2,mode..' params')\n"
+        "    assert(info.ftransfer==1 and info.ntransfer==2,mode..' transfer')\n"
+        "    assert(select(2,debug.getlocal(2,1))=='module',mode..' arg1')\n"
+        "    assert(select(2,debug.getlocal(2,2))==53,mode..' arg2')\n"
+        "    assert(debug.setlocal(2,1,'changed'))\n"
+        "    assert(debug.setlocal(2,2,66))\n"
+        "   elseif event=='return' then returns=returns+1 end\n"
+        "  end\n"
+        " end,'cr')\n"
+        " local ok,err=coroutine.resume(co,'module')\n"
+        " assert(not ok and err:find('attempt to index',1,true),tostring(err))\n"
+        " assert(calls==1 and returns==0, mode..' count')\n"
+        " assert(debug.getinfo(co,0,'f').func==loader,mode..' owner')\n"
+        " assert(select(2,debug.getlocal(co,0,1))=='changed',mode..' slot1')\n"
+        " assert(select(2,debug.getlocal(co,0,2))==66,mode..' slot2')\n"
+        " assert(select(2,debug.getlocal(co,1,1))=='module',mode..' outer')\n"
+        " assert(not coroutine.close(co))\n"
+        "end\n"
+    )==LUA_OK);
+    assert(luaL_dostring(L,
+        "local order=''\n"
+        "local function loadmod()\n"
+        " local a <close> = setmetatable({},{__close=function(_,e) order=order..'a'..e end})\n"
+        " local b <close> = setmetatable({},{__close=function(_,e) order=order..'b'..e; error('y',0) end})\n"
+        " error('x',0)\n"
+        "end\n"
+        "local reason=string.rep('!',1400)\n"
+        "package.searchers={function() return reason end,function()\n"
+        " local _,box=debug.getlocal(2,4)\n"
+        " local mt=getmetatable(box)\n"
+        " local old=mt.__close\n"
+        " mt.__close=function(obj,e) if obj==box then order=order..'c'..e end; return old(obj,e) end\n"
+        " return loadmod\n"
+        "end}\n"
+        "local co=coroutine.create(require)\n"
+        "local ok,e=coroutine.resume(co,'module')\n"
+        "assert(not ok and e=='x',tostring(e))\n"
+        "assert(order=='','early close '..order)\n"
+        "collectgarbage()\n"
+        "local closed,why=coroutine.close(co)\n"
+        "assert(not closed and why=='y',tostring(why))\n"
+        "assert(order=='bxaycy',order)\n"
+    )==LUA_OK);
+    lua_close(L);
+}
+
+/* A direct failed Lua searcher or loader exposes its own registers.
+ * The diagnostic follows them, including its operand name when present. */
+static void package_lua_frame(void) {
+    const char *setup[]={
+        "package.searchers={function() return function() return 2+nil end end}",
+        "local f=assert(load(string.dump(function() return 2+nil end,true))); "
+        "package.searchers={function() return f end}",
+        "calls=0; package.searchers={function(name) calls=calls+1; local x=nil; return x.foo end}"
+    };
+    for (int test=0;test<3;test++) {
+        lua_State *L=luaL_newstate();
+        assert(L);
+        luaL_openlibs(L);
+        assert(luaL_dostring(L,setup[test])==LUA_OK);
+        lua_State *T=lua_newthread(L);
+        lua_getglobal(T,"require");
+        lua_pushliteral(T,"probe");
+        int n=0;
+        assert(lua_resume(T,L,1,&n)==LUA_ERRRUN);
+        assert(n==(test==2 ? 6 : 4) && n==lua_gettop(T) && lua_rawequal(T,-1,-2));
+        assert(lua_isnil(T,2));
+        if (test==2) {
+            assert(!strcmp(lua_tostring(T,1),"probe") && lua_isnil(T,3));
+            assert(!strcmp(lua_tostring(T,4)," (local 'x')"));
+            assert(lua_getglobal(L,"calls")==LUA_TNUMBER && lua_tointeger(L,-1)==1);
+            lua_pop(L,1);
+            lua_Debug ar;
+            assert(lua_getstack(T,0,&ar));
+            lua_newtable(T);
+            assert(!strcmp(lua_setlocal(T,&ar,2),"x"));
+            lua_gc(L,LUA_GCCOLLECT);
+            assert(lua_istable(T,2));
+        } else {
+            assert(lua_isnil(T,1));
+            assert(strstr(lua_tostring(T,-1),"attempt to perform arithmetic on a nil value"));
+            if (test==1) assert(!strncmp(lua_tostring(T,-1),"?:?: ",5));
+        }
+        lua_Debug ar;
+        assert(lua_getstack(T,1,&ar));
+        assert(!strcmp(lua_getlocal(T,&ar,1),"(C temporary)"));
+        assert(!strcmp(lua_tostring(T,-1),"probe"));
+        lua_pop(T,1);
+        assert(lua_closethread(T,L)==LUA_ERRRUN);
+        lua_close(L);
+    }
+    lua_State *L=luaL_newstate();
+    assert(L);
+    luaL_openlibs(L);
+    assert(luaL_dostring(L,
+        "local n=0; package.searchers={function() return function() "
+        "local guard <close> = setmetatable({},{__close=function(_,e) "
+        "assert(type(e)=='string'); n=n+1 end}); return 2+nil end end}; "
+        "assert(not pcall(require,'protected') and n==1); "
+        "package.searchers={function() return function() return n+7 end end}; "
+        "assert(coroutine.wrap(require)('ok')==8)"
+    )==LUA_OK);
+    lua_close(L);
+}
+
 static void resume_binary_type(void) {
     static const char expected[]="attempt to call a raw\xffname value";
     lua_State *L=luaL_newstate();
@@ -1255,6 +1660,14 @@ static void fresh_library_quotas(void) {
     package_failures();
     package_nested_failure();
     package_buffer_failure();
+    native_comparison_failure();
+    edited_comparison_failure();
+    substitution_box_slots();
+    substitution_box_close();
+    math_comparison_slots();
+    package_peer_failure();
+    package_loader_callbacks();
+    package_lua_frame();
     resume_binary_type();
     resume_call_limit();
     package_bad_searcher();

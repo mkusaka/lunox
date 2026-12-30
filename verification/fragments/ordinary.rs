@@ -3,8 +3,12 @@ use super::{Value,Failure,Report,latest};
 use vstd::prelude::*;
 
 verus! {
+// Identity of an optional debugger cell. Handler replies are inputs.
+type Slot = u64;
+
 struct CloseHandler {
     function: Value,
+    slot: Option<Slot>,
     thread: usize,
     depth: usize,
     finalizing: bool,
@@ -189,7 +193,7 @@ pub(super) fn agree(stack:&mut super::CloseStack,handler:Value,depth:usize,threa
         }),
 {
     let mut prefix=Vec::new();
-    let owner=CloseHandler{function:handler,thread,depth,finalizing,transformed:false};
+    let owner=CloseHandler{function:handler,slot:None,thread,depth,finalizing,transformed:false};
     let events=ordinary(owner,initial,reports);
     let (calls,result)=super::unwind(&mut prefix,stack,Some(handler),None,initial,reports)?;
     assert(events@[reports.len() as int].1==result);

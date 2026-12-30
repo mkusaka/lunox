@@ -6,6 +6,35 @@ mod open_results;
 use open_results::{Slot,expanded,visible};
 
 verus! {
+// Lua 5.5 getnumargs validates the raw integer independently of wanted.
+    fn vararg_count(n: i64, wanted: Option<usize>) -> (out: Option<usize>)
+        ensures
+            out.is_some() <==> 0 <= n <= 1073741823,
+            out.is_some() ==> out.unwrap() <= n,
+            out.is_some() ==> out.unwrap() == match wanted {
+                Some(limit) if limit < n => limit as int,
+                _ => n as int,
+            },
+    {
+        // START RUST
+        let count = usize::try_from(n).ok()?;
+        if count > i32::MAX as usize / 2 {
+            return None;
+        }
+        match wanted {
+            Some(limit) if limit < count => Some(limit),
+            _ => Some(count),
+        }
+        // END RUST
+    }
+
+// Every raw integer probe is representable and within the declared count.
+proof fn vararg_index(n:i64, count:usize, i:usize)
+    requires count <= n <= 1073741823, i < count,
+    ensures 1 <= i+1 <= n, i+1 <= i64::MAX,
+{
+}
+
 spec fn requested(index:i64,len:nat) -> int {
     if index < 0 { -index }
     else if index > len { 0 }
@@ -25,6 +54,23 @@ spec fn requested(index:i64,len:nat) -> int {
             1.. => len.saturating_sub(usize::try_from(index - 1).unwrap_or(usize::MAX)),
         };
         available.checked_sub(count)
+        // END RUST
+    }
+
+// A full call includes the selector itself. The prefix survives the
+// split and is visible below the results through a native return hook.
+    fn selector_prefix(index: i64, argc: usize) -> (out: Option<usize>)
+        ensures
+            out.is_some() <==> argc > 0 && index != 0 && index > -(argc as int),
+            out.is_some() ==> 1 <= out.unwrap() <= argc,
+            out.is_some() ==> out.unwrap() + requested(index, (argc-1) as nat) == argc,
+            out.is_some() ==> out.unwrap() == if index < 0 {argc+index}
+                else if index < argc {index as int} else {argc as int},
+    {
+        // START RUST
+        let len = argc.checked_sub(1)?;
+        let start = select_offset(index, len, len)?;
+        Some(start + 1)
         // END RUST
     }
 

@@ -151,9 +151,18 @@ impl Lua {
         }
     }
 
-    // Errors in a message handler invoke the same handler again. Model
-    // Lua's 200 native frames and final overflow report iteratively.
     pub(super) fn apply_handler(&mut self, handler: Value, message: &str) -> Value {
+        self.retry_handler(handler, None, message)
+    }
+
+    // Keep the original protected frame's cell across nested attempts.
+    // A debugger can replace its contents while a handler is running.
+    pub(super) fn retry_handler(
+        &mut self,
+        handler: Value,
+        slot: Option<super::Slot>,
+        message: &str,
+    ) -> Value {
         let previous = self.threads.overflow_handler;
         // Explicit error objects can have the same text as a VM overflow.
         if self.pending_error.is_none() && message == super::coroutine::STACK_OVERFLOW {
@@ -182,6 +191,9 @@ impl Lua {
             self.debug_state.failed = Some(Vec::new());
         }
         self.roots.value(&handler);
+        if let Some(cell) = &slot {
+            self.roots.slot(cell);
+        }
         let mut current = initial;
         while let Some((depth, overflow)) = next_handler_depth(current) {
             current = depth;
@@ -195,7 +207,11 @@ impl Lua {
             }
             let before = self.debug_state.stack.len();
             let retry = self.debug_state.retry_depth.replace(depth);
-            let attempt = self.invoke_scoped(handler.clone(), vec![error], None, true);
+            let target = match &slot {
+                Some(cell) => cell.borrow().clone(),
+                None => handler.clone(),
+            };
+            let attempt = self.invoke_scoped(target, vec![error], None, true);
             self.debug_state.retry_depth = retry;
             match attempt {
                 Ok(results) => {

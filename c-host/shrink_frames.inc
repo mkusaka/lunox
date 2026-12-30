@@ -20,6 +20,12 @@ static void shrink_frames(lua_State *L) {
     if (count) request(L,"framebytes",count*sizeof(CallFrame),0,NULL,0);
 }
 
+/* Lua shrinks the unused CallInfo suffix when recovering a protected
+ * error. A resumed error bypasses the ordinary lua_pcallk return. */
+static void recover_frames(lua_State *L,int status) {
+    if (status>LUA_YIELD) shrink_frames(L);
+}
+
 /* luaD_checkminstack keeps a partially acquired pair after failure.
  * The worker needs the committed size on either outcome. */
 static int reserve_frames(lua_State *L,size_t *total) {
