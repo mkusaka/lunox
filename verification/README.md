@@ -1097,6 +1097,25 @@ at lowering time and that the interned index names the right
 constant. Constant propagation, large-immediate arithmetic
 fallbacks, and actual metamethod execution remain separate.
 
+The local integer condition refinement follows the source compiler's
+priority: use a signed-byte immediate when possible, otherwise use
+a short pool operand for equality or inequality. It checks swapped
+source operand order, the inequality polarity bit, and the patched
+JMP displacement. The generated pair jumps over the body when the
+source comparison is false and falls through when it is true, with no
+register writes. The checker follows the compiler's comparison,
+conditional body and patching paths. A resolved local, legal jump
+target and matching interned index are inputs. Scratch-register
+fallbacks, float operands, and metamethod comparisons are outside
+this optimized slice.
+
+A captured variable compared with a short-index string literal
+lowers to GETUPVAL followed by EQK. The proof checks both instruction
+fields and the paired JMP, and shows that only the upvalue scratch
+slot is written. No instruction materializes the literal in a slot.
+Text values are projected by byte content, and the proof takes the
+captured slot and matching constant index from compiler resolution.
+
 ## Arithmetic and runtime models
 
 [`floor.rs`](floor.rs) verifies the signed `floor_pair` kernel from
@@ -4889,3 +4908,10 @@ has the expected biased exponent, zero sign and zero fraction. These
 checks assume binary64 multiplication with round-to-nearest, ties-to-even.
 The integer rounding oracle and Lua comparisons cover numerical results
 separately. Signaling NaN behavior depends on the host platform.
+
+For a fixed-argument Lua call inside a nested C loader, the
+`restore_bridge_window` projection copies the overlapping child registers
+above the function slot and preserves all other caller cells. The checker
+pins the runtime guard and the copy loop. The proof assumes distinct
+register cells, a matching owner and a normal return before result
+placement. It does not cover hook edits, varargs or tail-call reuse.

@@ -192,6 +192,11 @@ fn boolean_expression(r:&mut Frame,op:&str,a:u8,b:u8,dest:u8,continuation:u32) -
 }
 
 verus! {
+pub(super) open spec fn ordered_op(op: Seq<char>, swap: bool) -> Seq<char> {
+    if !swap { op } else if op == "<"@ { ">"@ } else if op == "<="@ { ">="@ }
+    else if op == ">"@ { "<"@ } else if op == ">="@ { "<="@ } else { op }
+}
+
 proof fn ordered(op:Seq<char>,out:Seq<char>,swap:bool,x:i64,y:i64)
     requires known(op),
         out == if !swap { op } else if op=="<"@ { ">"@ } else if op=="<="@ { ">="@ }
@@ -214,7 +219,7 @@ proof fn ordered(op:Seq<char>,out:Seq<char>,swap:bool,x:i64,y:i64)
 
     pub(super) fn comparison_order(op: &str, swap: bool) -> (out: &str)
         requires known(op@),
-        ensures known(out@),
+        ensures known(out@), out@ == ordered_op(op@, swap),
             (op@=="=="@ || op@=="~="@) ==> out@ == op@,
             forall |x:i64,y:i64| #[trigger] holds(out@,x,y) ==
                 if swap { holds(op@,y,x) } else { holds(op@,x,y) },
@@ -347,6 +352,19 @@ fn compare_branch(r:&mut Frame,op:&str,swap:bool,reg:u8,n:i64,index:Option<u8>,j
         out.is_ok(), final(r).regs@ == old(r).regs@,
         final(r).constants@ == old(r).constants@,
         ({
+            let pc = old(r).pc as int;
+            let w = final(r).code@[pc];
+            let branch = final(r).code@[pc + 1];
+            &&& final(r).code@ == old(r).code@.update(pc, w).update(pc + 1, branch)
+            &&& tag(branch) == 56 && pc + 2 + delta(branch) == target
+            &&& a_of(w) == reg && c_of(w) == 0
+            &&& (w & (1u32 << 15) != 0) == ((op@ == "~="@) != jump)
+            &&& match index {
+                None => tag(w) == small_tag(ordered_op(op@, swap)) && b_of(w) - 127 == n,
+                Some(i) => tag(w) == 60 && b_of(w) == i,
+            }
+        }),
+        ({
             let x = old(r).regs@[reg as int]->Int_0;
             let value = if swap { holds(op@,n,x) } else { holds(op@,x,n) };
             final(r).pc == if value == jump { target as int } else { old(r).pc+2 }
@@ -370,6 +388,88 @@ fn compare_branch(r:&mut Frame,op:&str,swap:bool,reg:u8,n:i64,index:Option<u8>,j
     }
     step(r)
 }
+
+// A source if-condition branches on false. The immediate path wins
+// even when the same integer has an existing short pool entry.
+fn lower_local_integer_condition(
+    r: &mut Frame, op: &str, swap: bool, reg: u8, n: i64, pool_index: u8, skip: usize,
+) -> (out: Result<()>)
+    requires
+        known(op@), old(r).pc + 2 < old(r).code.len(), skip < old(r).code.len(),
+        -16777215 <= skip - old(r).pc - 2 <= 16777216,
+        reg < old(r).regs@.len(), old(r).regs@[reg as int] is Int,
+        !(-127 <= n <= 128) ==> (op@ == "=="@ || op@ == "~="@)
+            && pool_index < old(r).constants@.len()
+            && old(r).constants@[pool_index as int] == Value::Int(n),
+    ensures
+        out.is_ok(), final(r).regs@ == old(r).regs@,
+        final(r).constants@ == old(r).constants@,
+        ({
+            let pc = old(r).pc as int;
+            let w = final(r).code@[pc];
+            let branch = final(r).code@[pc + 1];
+            let x = old(r).regs@[reg as int]->Int_0;
+            let value = if swap { holds(op@, n, x) } else { holds(op@, x, n) };
+            &&& final(r).pc == if value { pc + 2 } else { skip as int }
+            &&& final(r).code@ == old(r).code@.update(pc, w).update(pc + 1, branch)
+            &&& tag(branch) == 56 && pc + 2 + delta(branch) == skip
+            &&& a_of(w) == reg && c_of(w) == 0
+            &&& (w & (1u32 << 15) != 0) == (op@ == "~="@)
+            &&& if -127 <= n <= 128 {
+                tag(w) == small_tag(ordered_op(op@, swap)) && b_of(w) - 127 == n
+            } else {
+                tag(w) == 60 && b_of(w) == pool_index
+            }
+        }),
+{
+    let index = if -127 <= n && n <= 128 { None } else { Some(pool_index) };
+    compare_branch(r, op, swap, reg, n, index, false, skip)
+}
+
+// GETUPVAL loads the current captured value into scratch. EQK reads
+// the literal directly from the pool, so no second temporary is written.
+fn upvalue_string_branch(
+    r: &mut Frame, upvalues: &[Value], id: u8, scratch: u8, key: u8,
+    op: &str, jump_on_true: bool, target: usize,
+) -> (out: Result<()>)
+    requires
+        op@ == "=="@ || op@ == "~="@,
+        id < upvalues@.len(), scratch < old(r).regs@.len(), key < old(r).constants@.len(),
+        old(r).constants@[key as int] is Text,
+        old(r).pc + 3 < old(r).code.len(), target < old(r).code.len(),
+        -16777215 <= target - old(r).pc - 3 <= 16777216,
+    ensures
+        out.is_ok(),
+        final(r).regs@ == old(r).regs@.update(scratch as int, upvalues@[id as int]),
+        final(r).constants@ == old(r).constants@,
+        ({
+            let pc = old(r).pc as int;
+            let load = final(r).code@[pc];
+            let test = final(r).code@[pc + 1];
+            let jump = final(r).code@[pc + 2];
+            let equal = upvalues@[id as int] == old(r).constants@[key as int];
+            let value = if op@ == "~="@ { !equal } else { equal };
+            &&& tag(load) == 9 && a_of(load) == scratch && b_of(load) == id
+            &&& tag(test) == 60 && a_of(test) == scratch && b_of(test) == key
+            &&& (test & (1u32 << 15) != 0) == ((op@ == "~="@) != jump_on_true)
+            &&& tag(jump) == 56 && pc + 3 + delta(jump) == target
+            &&& final(r).pc == if value == jump_on_true { target as int } else { pc + 3 }
+        }),
+{
+    let pc = r.pc;
+    r.code[pc] = abc::encode(9, scratch, id, 0, false);
+    r.code[pc + 1] = compare_pool(op, scratch, key, jump_on_true).unwrap();
+    r.code[pc + 2] = jump_word(pc + 2, target).unwrap();
+    let load = r.fetch()?;
+    r.write(load.a(), upvalues[load.b()])?;
+    let compare = r.fetch()?;
+    if (r.read(compare.a())? == r.constant(compare.b())?) == compare.k() {
+        r.next_jump()
+    } else {
+        r.jump(1)
+    }
+}
+
 }
 
 verus! {

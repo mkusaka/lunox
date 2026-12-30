@@ -820,6 +820,23 @@ impl Generator<'_> {
         let (reg, literal, swap) = match (left, right) {
             (Expr::Var(x), lit) if self.local(x).is_some() => (self.local(x), lit, false),
             (lit, Expr::Var(y)) if self.local(y).is_some() => (self.local(y), lit, true),
+            (Expr::Var(name), Expr::Bytes(text)) | (Expr::Bytes(text), Expr::Var(name))
+                if matches!(op, "==" | "~=") =>
+            {
+                let Some(upvalue) = self.upvalue(name) else {
+                    return Ok(false);
+                };
+                let index = self.constant(Constant::Bytes(text.clone()));
+                if !short_constant(index) {
+                    return Ok(false);
+                }
+                self.register(scratch)?;
+                self.emit(Op::Getupval, scratch, upvalue, 0)?;
+                let word = lowering::compare_pool(op, byte(scratch)?, byte(index)?, jump_on_true)
+                    .ok_or("invalid constant comparison")?;
+                self.proto.code.push(word);
+                return Ok(true);
+            }
             _ => return Ok(false),
         };
         let a = reg.ok_or("missing comparison local")?;
@@ -2464,6 +2481,48 @@ mod tests {
                 }
             }
         }
+        Ok(())
+    }
+
+    #[test]
+    fn string_comparisons_against_upvalues_use_pool_operands() -> Result<()> {
+        let proto = compile_chunk(
+            br#"
+                local function make(kind)
+                    return function()
+                        if kind == 'index' then return true end
+                        if 'explicit' ~= kind then return false end
+                        return nil
+                    end
+                end
+                return make
+            "#,
+            b"=upvalue-string-comparison",
+        )?;
+        let nested = &proto.protos[0].protos[0];
+        let mut strings = Vec::new();
+        for pair in nested.code.windows(2) {
+            let load = Instruction(pair[0]);
+            let compare = Instruction(pair[1]);
+            if compare.name()? == "EQK" {
+                assert_eq!(load.name()?, "GETUPVAL");
+                assert_eq!(compare.a(), load.a());
+                let Constant::Bytes(text) = &nested.constants[compare.b()] else {
+                    panic!("expected a string comparison operand");
+                };
+                strings.push((text.as_slice(), compare.k()));
+            }
+        }
+        assert_eq!(
+            strings,
+            vec![(b"index".as_slice(), false), (b"explicit".as_slice(), true)]
+        );
+        assert!(
+            !nested
+                .code
+                .iter()
+                .any(|&word| matches!(Instruction(word).opcode(), Ok(Op::Loadk | Op::Loadkx)))
+        );
         Ok(())
     }
 

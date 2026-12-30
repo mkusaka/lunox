@@ -455,6 +455,32 @@ impl Locals {
         }
     }
 
+    // Lua reuses the slots above CALL's function for a fixed-argument
+    // callee. The result transfer only overwrites its requested suffix.
+    #[cfg(all(feature = "c-host", target_os = "linux"))]
+    pub(super) fn restore_call_window(&self, owner: usize, child: &[Slot]) {
+        use crate::opcode::{Instruction, Opcode};
+        let Some(view) = &self.view else { return };
+        let Some(&word) = view.function.proto.code.get(view.pc) else {
+            return;
+        };
+        let ins = Instruction(word);
+        let a = ins.a();
+        if !matches!(ins.opcode(), Ok(Opcode::Call))
+            || a != view.limit
+            || !view
+                .regs
+                .get(a)
+                .is_some_and(|cell| matches!(*cell.borrow(), Value::Function(id) if id == owner))
+        {
+            return;
+        }
+        for (dst, src) in view.regs[a + 1..].iter().zip(child) {
+            let value = src.borrow().clone();
+            dst.replace(value);
+        }
+    }
+
     pub(super) fn hook_registers(&self) -> Option<Rc<Vec<Slot>>> {
         self.view.as_ref().map(|view| view.regs.clone())
     }

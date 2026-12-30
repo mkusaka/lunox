@@ -1265,6 +1265,16 @@ impl Lua {
         frame.owner = owner;
         let result = self.run_frame(&mut frame);
         #[cfg(all(feature = "c-host", target_os = "linux"))]
+        if matches!(result, Ok(ByteExit::Return(_)))
+            && self.bridge_entry()
+            && !self.debug_state.hook_enabled
+            && frame.function.proto.flags & 1 == 0
+            && let Some(owner) = owner
+            && let [.., caller, _] = self.debug_state.locals.as_slice()
+        {
+            caller.restore_call_window(owner, &frame.regs);
+        }
+        #[cfg(all(feature = "c-host", target_os = "linux"))]
         if result.is_err()
             && self.bridge_entry()
             && self.pending_error.is_none()

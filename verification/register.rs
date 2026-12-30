@@ -1171,6 +1171,33 @@ fn execute(r:&mut Frame, fuel:usize) -> (out:Result<()>)
         // END RUST
     }
 
+// Fixed Lua calls in a C loader bridge share stack positions. The
+// ordinary result transfer overwrites only its destination interval.
+fn restore_bridge_window(parent: &mut Vec<Value>, child: &Vec<Value>, a: usize)
+    requires a < old(parent).len(),
+    ensures
+        final(parent).len() == old(parent).len(),
+        forall |j:int| 0 <= j < old(parent).len() ==>
+            #[trigger] final(parent)@[j] == if a < j <= a + child.len() {
+                child@[j - a - 1]
+            } else { old(parent)@[j] },
+{
+    let mut i = a + 1;
+    while i < parent.len() && i - a - 1 < child.len()
+        invariant
+            a < i <= parent.len(),
+            parent.len() == old(parent).len(),
+            i - a - 1 <= child.len(),
+            forall |j:int| 0 <= j < parent.len() ==> #[trigger] parent@[j] ==
+                if a < j < i { child@[j - a - 1] } else { old(parent)@[j] },
+        decreases parent.len() - i,
+    {
+        let value = child[i - a - 1];
+        parent.set(i, value);
+        i += 1;
+    }
+}
+
 spec fn fixed_return(w:u32,n:int) -> bool {
     match tag(w) {
         70 => c_of(w)==0 && b_of(w)>0 && a_of(w)+b_of(w)-1 <= n,

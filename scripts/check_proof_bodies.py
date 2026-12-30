@@ -9360,6 +9360,42 @@ def check_register_fragment():
     source = (ROOT / "src/bytevm.rs").read_text(encoding="utf8")
     opcode = (ROOT / "src/opcode.rs").read_text(encoding="utf8")
     model = (ROOT / "verification/register.rs").read_text(encoding="utf8")
+    bridge_return = """        let result = self.run_frame(&mut frame);
+        #[cfg(all(feature = "c-host", target_os = "linux"))]
+        if matches!(result, Ok(ByteExit::Return(_)))
+            && self.bridge_entry()
+            && !self.debug_state.hook_enabled
+            && frame.function.proto.flags & 1 == 0
+            && let Some(owner) = owner
+            && let [.., caller, _] = self.debug_state.locals.as_slice()
+        {
+            caller.restore_call_window(owner, &frame.regs);
+        }"""
+    bridge_window = """    pub(super) fn restore_call_window(&self, owner: usize, child: &[Slot]) {
+        use crate::opcode::{Instruction, Opcode};
+        let Some(view) = &self.view else { return };
+        let Some(&word) = view.function.proto.code.get(view.pc) else {
+            return;
+        };
+        let ins = Instruction(word);
+        let a = ins.a();
+        if !matches!(ins.opcode(), Ok(Opcode::Call))
+            || a != view.limit
+            || !view
+                .regs
+                .get(a)
+                .is_some_and(|cell| matches!(*cell.borrow(), Value::Function(id) if id == owner))
+        {
+            return;
+        }
+        for (dst, src) in view.regs[a + 1..].iter().zip(child) {
+            let value = src.borrow().clone();
+            dst.replace(value);
+        }
+    }"""
+    if (source.count(bridge_return) != 1
+            or (ROOT / "src/locals.rs").read_text(encoding="utf8").count(bridge_window) != 1):
+        raise ValueError("review fixed loader call register window restoration")
     # Both interpreters must fetch the current slots, including hook edits.
     ast = (ROOT / "src/vm.rs").read_text(encoding="utf8")
     slots = """control = crate::numeric_loop::Control::from_slots([
@@ -10347,6 +10383,128 @@ fn primitive_math_with_mul(
             or codegen.count(integer_local_math) != 1
             or codegen.count(integer_binary_choice) != 1):
         raise ValueError("review integer literal pool selection and local immediate arithmetic lowering")
+    condition_lowering = """    fn comparison(
+        &mut self,
+        op: &str,
+        left: &Expr,
+        right: &Expr,
+        jump_on_true: bool,
+        scratch: usize,
+    ) -> Result<bool> {
+        if !matches!(op, "==" | "~=" | "<" | ">" | "<=" | ">=") {
+            return Ok(false);
+        }
+        let (reg, literal, swap) = match (left, right) {
+            (Expr::Var(x), lit) if self.local(x).is_some() => (self.local(x), lit, false),
+            (lit, Expr::Var(y)) if self.local(y).is_some() => (self.local(y), lit, true),
+            (Expr::Var(name), Expr::Bytes(text)) | (Expr::Bytes(text), Expr::Var(name))
+                if matches!(op, "==" | "~=") =>
+            {
+                let Some(upvalue) = self.upvalue(name) else {
+                    return Ok(false);
+                };
+                let index = self.constant(Constant::Bytes(text.clone()));
+                if !short_constant(index) {
+                    return Ok(false);
+                }
+                self.register(scratch)?;
+                self.emit(Op::Getupval, scratch, upvalue, 0)?;
+                let word = lowering::compare_pool(op, byte(scratch)?, byte(index)?, jump_on_true)
+                    .ok_or("invalid constant comparison")?;
+                self.proto.code.push(word);
+                return Ok(true);
+            }
+            _ => return Ok(false),
+        };
+        let a = reg.ok_or("missing comparison local")?;
+        let op = lowering::comparison_order(op, swap);
+        let constant = match literal {
+            Expr::Bytes(s) => Constant::Bytes(s.clone()),
+            Expr::Nil => Constant::Nil,
+            Expr::Bool(b) => Constant::Bool(*b),
+            _ => match Self::folded_number(literal) {
+                Some(k) => k,
+                None => return Ok(false),
+            },
+        };
+        let immediate = match constant {
+            Constant::Int(i) if (-127..=128).contains(&i) => Some((i, false)),
+            Constant::Float(n) if (-127.0..=128.0).contains(&n) && n.fract() == 0.0 => {
+                Some((n as i64, true))
+            }
+            _ => None,
+        };
+        if let Some((n, float)) = immediate {
+            let word = lowering::compare_small(op, byte(a)?, n, float, jump_on_true)
+                .ok_or("invalid immediate comparison")?;
+            self.proto.code.push(word);
+        } else if matches!(op, "==" | "~=")
+            && let index = self.constant(constant)
+            && short_constant(index)
+        {
+            let word = lowering::compare_pool(op, byte(a)?, byte(index)?, jump_on_true)
+                .ok_or("invalid constant comparison")?;
+            self.proto.code.push(word);
+        } else {
+            let b = scratch;
+            self.expr(literal, b)?;
+            let word = lowering::relation(op, byte(a)?, byte(b)?, jump_on_true)
+                .ok_or("unknown comparison operator")?;
+            self.proto.code.push(word);
+        }
+        Ok(true)
+    }
+
+    fn condition(&mut self, expr: &Expr) -> Result<usize> {
+        if let Expr::Binary(op, lhs, rhs, None) = expr
+            && self.comparison(op, lhs, rhs, false, self.top)?
+        {
+            return self.reserve_jump();
+        }
+        let mut next = self.top;
+        let reg = self.operand(expr, &mut next)?;
+        self.emit(Op::Test, reg, 0, 0)?;
+        self.reserve_jump()
+    }"""
+    condition_if = """    fn conditional(&mut self, branches: &[(Expr, Block)], fallback: &Block) -> Result<()> {
+        let mut ends = Vec::new();
+        for (index, (condition, body)) in branches.iter().enumerate() {
+            let skip = self.condition(condition)?;
+            self.scope(body)?;
+            if index + 1 < branches.len() || !fallback.is_empty() {
+                ends.push(self.reserve_jump()?);
+            }
+            self.patch(skip)?;
+        }
+        self.scope(fallback)?;
+        for end in ends {
+            self.patch(end)?;
+        }
+        Ok(())
+    }"""
+    condition_patch = """    fn reserve_jump(&mut self) -> Result<usize> {
+        let pc = self.proto.code.len();
+        self.emit(Op::Jmp, 0, 0, 0)?;
+        Ok(pc)
+    }
+
+    fn patch(&mut self, pc: usize) -> Result<()> {
+        self.proto.code[pc] = jump(pc, self.proto.code.len())?;
+        Ok(())
+    }"""
+    condition_jump = """fn jump(from: usize, to: usize) -> Result<u32> {
+    lowering::jump_word(from, to).ok_or_else(|| "jump out of range".into())
+}"""
+    comparison_upvalue = """                Opcode::Getupval => {
+                    let value = self.live_upvalue(r, b)?.borrow().clone();
+                    r.write(a, value)?;
+                }"""
+    if (codegen.count(condition_lowering) != 1 or source.count(comparison_upvalue) != 1
+            or codegen.count(condition_if) != 1
+            or codegen.count(condition_patch) != 1
+            or codegen.count(condition_jump) != 1
+            or codegen.count("fn short_constant(index: usize) -> bool {\n    u8::try_from(index).is_ok()") != 1):
+        raise ValueError("review source comparison selection and patched conditional jump")
     print("register wire tags, operand methods and selected dispatch arms match")
 
 
