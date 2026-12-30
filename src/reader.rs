@@ -678,29 +678,38 @@ fn temporary_error(code: i64) -> Values {
 }
 
 #[cfg(all(feature = "c-host", target_os = "linux"))]
-fn host_buffering(args: &[Value]) -> Result<(i64, usize)> {
-    let (size, line) = buffer_mode(args)?;
-    let mode = if line {
-        2
-    } else if crate::stdlib::option_name(&filename(args.first())?) == b"no" {
-        0
-    } else {
-        1
+fn host_buffer_size(size: Option<i64>) -> i64 {
+    match size {
+        Some(n) => n,
+        None => 1024,
+    }
+}
+
+#[cfg(all(feature = "c-host", target_os = "linux"))]
+fn host_buffering(args: &[Value]) -> Result<(i64, i64)> {
+    let (mode, size) = buffer_options(args)?;
+    // Preserve every Lua integer bit. The client converts to LP64 size_t.
+    Ok((mode, host_buffer_size(size)))
+}
+
+fn buffer_options(args: &[Value]) -> Result<(i64, Option<i64>)> {
+    let mode = match crate::stdlib::option_name(&filename(args.first())?) {
+        b"no" => 0,
+        b"full" => 1,
+        b"line" => 2,
+        _ => return Err("invalid buffer mode".into()),
+    };
+    let size = match args.get(1) {
+        None | Some(Value::Nil) => None,
+        Some(n) => Some(integer(n)?),
     };
     Ok((mode, size))
 }
 
 fn buffer_mode(args: &[Value]) -> Result<(usize, bool)> {
-    let mode = filename(args.first())?;
-    let mode = crate::stdlib::option_name(&mode);
-    if !matches!(mode, b"no" | b"line" | b"full") {
-        return Err("invalid buffer mode".into());
-    }
-    let size = match args.get(1) {
-        None | Some(Value::Nil) => 8192,
-        Some(n) => usize::try_from(integer(n)?).map_err(|_| "invalid buffer size")?,
-    };
-    Ok((if mode == b"no" { 0 } else { size }, mode == b"line"))
+    let (mode, size) = buffer_options(args)?;
+    let size = usize::try_from(size.unwrap_or(8192)).map_err(|_| "invalid buffer size")?;
+    Ok((if mode == 0 { 0 } else { size }, mode == 2))
 }
 
 fn filename(arg: Option<&Value>) -> Result<Vec<u8>> {
@@ -1376,7 +1385,7 @@ impl Lua {
             "reader.flush" => (3, 0),
             "reader.setvbuf" => {
                 let (mode, size) = host_buffering(fields)?;
-                (6 + mode, size as i64)
+                (6 + mode, size)
             }
             _ => return Err("unsupported file operation".into()),
         };
@@ -1705,7 +1714,7 @@ impl Lua {
                 "reader.read" => Some((5, 0)),
                 "reader.setvbuf" => {
                     let (mode, size) = host_buffering(args)?;
-                    Some((6 + mode, size as i64))
+                    Some((6 + mode, size))
                 }
                 _ => None,
             };
@@ -1906,6 +1915,16 @@ mod tests {
     fn c_options_stop_at_nul() -> Result<()> {
         assert_eq!(buffer_mode(&[bytes("no\0full")])?, (0, false));
         assert_eq!(buffer_mode(&[bytes("line\0no")])?, (8192, true));
+        assert!(buffer_mode(&[bytes("full"), Value::Int(-1)]).is_err());
+        #[cfg(all(feature = "c-host", target_os = "linux"))]
+        {
+            assert_eq!(host_buffering(&[bytes("line")])?, (2, 1024));
+            assert_eq!(host_buffering(&[bytes("full"), Value::Int(-1)])?, (1, -1));
+            assert_eq!(
+                host_buffering(&[bytes("no"), Value::Int(i64::MIN)])?,
+                (0, i64::MIN)
+            );
+        }
         let mut vm = Lua::new();
         vm.set_file_loader(input);
         vm.run(

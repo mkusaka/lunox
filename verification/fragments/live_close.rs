@@ -166,3 +166,6 @@ pub(super) fn project(stack:&mut CloseStack,current:&[Slot],heaps:&[Vec<Value>])
     Some(CloseStack{registers,values})
 }
 }
+
+#[path = "detach.rs"]
+mod detach;

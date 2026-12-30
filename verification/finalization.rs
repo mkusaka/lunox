@@ -320,3 +320,6 @@ mod protected;
 
 #[path = "fragments/live_close.rs"]
 mod live_close;
+
+#[path = "fragments/shutdown.rs"]
+mod shutdown;

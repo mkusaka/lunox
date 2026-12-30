@@ -3256,6 +3256,35 @@ mod tests {
             debug.upvaluejoin(read[1], 1, read[2], 1)
             assert(debug.setupvalue(read[1], 1, 42) == "value")
             assert(read[2]() == 42 and value == 42)
+
+            local function run()
+                local log, saved, n, value = "", {}, 0, 7
+                local mt = {__close=function(self)
+                    log = log..self.id
+                end}
+                local function resource(id) return setmetatable({id=id},mt) end
+                do
+                    local outer <close> = resource("a")
+                    ::again::
+                    n = n + 1
+                    assert(value==7)
+                    local value, value, p <close> = 0, value+n, resource(n)
+                    assert(value==7+n)
+                    local skipped <close> = false
+                    saved[n] = function() return value, p.id end
+                    local value <close> = resource("x")
+                    local absent <close> = nil
+                    if n<4 then goto again end
+                end
+                assert(log=="x1x2x3x4a", log)
+                collectgarbage()
+                for i=1,4 do
+                    local v,id = saved[i]()
+                    assert(v==7+i and id==i)
+                end
+            end
+            run()
+            coroutine.wrap(run)()
         "#;
         Lua::new().run(code)?;
         let proto = crate::codegen::compile_chunk(code, b"=scopes")?;

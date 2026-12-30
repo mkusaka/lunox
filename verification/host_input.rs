@@ -107,6 +107,30 @@ verus! {
         // END RUST
     }
 
+    fn host_buffer_size(size: Option<i64>) -> (wire: i64)
+        ensures
+            size.is_none() ==> wire == 1024,
+            size.is_some() ==> wire == size.unwrap(),
+            size.is_some() ==> (wire as u64) == (size.unwrap() as u64),
+    {
+        // START RUST
+        match size {
+            Some(n) => n,
+            None => 1024,
+        }
+        // END RUST
+    }
+
+    proof fn lp64_size_bits(wire: i64)
+        ensures
+            ((wire as u64) as i64) == wire,
+            wire < 0 ==> (wire as u64) > (i64::MAX as u64),
+            wire >= 0 ==> (wire as u64) <= (i64::MAX as u64),
+    {
+        assert(((wire as u64) as i64) == wire) by(bit_vector);
+        assert((wire < 0) == ((wire as u64) > (i64::MAX as u64))) by(bit_vector);
+    }
+
     fn standard_operation(role: i64, action: i64) -> (wire: Option<i64>)
         ensures
             wire.is_some() == ((0 <= role <= 2 && 0 <= action <= 2)

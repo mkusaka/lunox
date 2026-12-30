@@ -702,3 +702,28 @@ fn pattern_work_is_per_invocation_and_requires_a_positive_limit() -> io::Result<
     }
     Ok(())
 }
+
+#[test]
+fn clean_exit_omits_the_error_until_a_closer_fails() -> io::Result<()> {
+    let source = r##"
+        local function resource(name)
+            return setmetatable({}, {__close = function(...)
+                print(name, select("#", ...), tostring(select(2, ...) or nil))
+                if name == "inner" then error("replacement", 0) end
+            end})
+        end
+        do local a <close> = resource("ordinary") end
+        pcall(function() local a <close> = resource("failed") error(nil) end)
+        local outer <close> = resource("outer")
+        local inner <close> = resource("inner")
+        os.exit(23, true)
+    "##;
+    let output = invoke(&["-E", "-e", source], b"")?;
+    assert_eq!(output.status.code(), Some(23));
+    assert!(output.stderr.is_empty());
+    assert_eq!(
+        output.stdout,
+        b"ordinary\t1\tnil\nfailed\t2\t<no error object>\ninner\t1\tnil\nouter\t2\treplacement\n"
+    );
+    Ok(())
+}

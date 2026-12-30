@@ -22,6 +22,7 @@
 #if LUA_VERSION_NUM != 505 || __BYTE_ORDER__ != __ORDER_LITTLE_ENDIAN__
 #error "Requires Lua 5.5 and little endian"
 #endif
+_Static_assert(LUAL_BUFFERSIZE==1024 && sizeof(size_t)==8,"LP64 Lua I/O layout");
 _Static_assert(sizeof(lua_Number)==8 && sizeof(lua_Integer)==8,"64-bit Lua required");
 
 const char lua_ident[] = "$LuaVersion: " LUA_COPYRIGHT " $$LuaAuthors: " LUA_AUTHORS " $";

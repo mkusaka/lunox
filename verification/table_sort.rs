@@ -309,3 +309,6 @@ verus! {
         }
     }
 }
+
+#[path = "fragments/table_scans.rs"]
+mod table_scans;

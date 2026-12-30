@@ -200,12 +200,14 @@ impl SpillBuffer {
     }
 
     fn truncate(&mut self, len: usize) -> (out: ())
-        requires valid_spill(old(self)), len<=contents(old(self)).len(),
+        requires valid_spill(old(self)),
         ensures
             valid_spill(final(self)),
             final(self).prefix==old(self).prefix,
             final(self).holes==(if len<old(self).holes {len} else {old(self).holes}),
-            final(self).buffer.len()==old(self).prefix+len-final(self).holes,
+            final(self).buffer.len()==old(self).prefix+
+                (if len<contents(old(self)).len() {len as int} else {contents(old(self)).len() as int})
+                -final(self).holes,
             forall |i:int| 0<=i<final(self).buffer.len() ==>
                 #[trigger] final(self).buffer@[i]==old(self).buffer@[i],
     {
@@ -220,9 +222,9 @@ impl SpillBuffer {
 }
 
 fn clip(spill:&mut SpillBuffer,len:usize)
-    requires valid_spill(old(spill)), len<=contents(old(spill)).len(),
+    requires valid_spill(old(spill)),
     ensures valid_spill(final(spill)),
-        contents(final(spill))==contents(old(spill)).take(len as int),
+        contents(final(spill))==contents(old(spill)).take(if len<contents(old(spill)).len() {len as int} else {contents(old(spill)).len() as int}),
         final(spill).buffer@.take(final(spill).prefix as int)==
             old(spill).buffer@.take(old(spill).prefix as int),
 {
@@ -231,6 +233,8 @@ fn clip(spill:&mut SpillBuffer,len:usize)
     let ghost before=spill.buffer@;
     let ghost holes=spill.holes as int;
     spill.truncate(len);
+    let ghost len=if len<prior.len() {len as int} else {prior.len() as int};
+    assert(contents(spill).len()==len);
     assert(spill.buffer@.take(prefix) =~= before.take(prefix));
     assert forall |i:int| 0<=i<len implies #[trigger] contents(spill)[i]==prior[i] by {
         if i<holes {
@@ -242,5 +246,61 @@ fn clip(spill:&mut SpillBuffer,len:usize)
         }
     }
     assert(contents(spill) =~= prior.take(len as int));
+}
+}
+
+verus! {
+// Project register cells to their live values at hook entry. Rebuild
+// the exact extent with two nil runs surrounding the retained tail.
+fn expose(regs:&mut Vec<Slot>,spill:&mut SpillBuffer,len:usize,extent:usize)
+    requires valid_spill(old(spill)),
+        contents(old(spill)).len()<=extent,
+        old(regs).len()+extent<=usize::MAX,
+    ensures
+        final(regs).len()==old(regs).len()+extent,
+        final(regs)@.take(old(regs).len() as int)==old(regs)@,
+        forall |j:int| 0<=j<extent ==> #[trigger] final(regs)@[old(regs).len()+j]
+            == if j<len && j<contents(old(spill)).len() {contents(old(spill))[j]} else {None},
+{
+    let ghost prior=contents(spill);
+    clip(spill,len);
+    let base=regs.len();
+    let end=base+extent;
+    let mut pos=0usize;
+    while regs.len()<end
+        invariant
+            base==old(regs).len(), end==base+extent,
+            regs.len()==base+pos, pos<=extent, valid_spill(spill),
+            contents(spill).len()<=extent,
+            contents(spill)==prior.take(if len<prior.len() {len as int} else {prior.len() as int}),
+            regs@.take(base as int)==old(regs)@,
+            forall |j:int| 0<=j<pos ==> #[trigger] regs@[base+j]
+                == if j<len && j<prior.len() {prior[j]} else {None},
+        decreases end-regs.len(),
+    {
+        let mut slot=None;
+        if pos>=spill.holes {
+            let tail=spill.tail();
+            let i=pos-spill.holes;
+            assert(contents(spill).len()==spill.holes+tail.len());
+            if i<tail.len() {
+                slot=tail[i];
+                assert(slot==contents(spill)[pos as int]);
+            }
+        }
+        proof {
+            if pos<spill.holes {assert(contents(spill)[pos as int]==None);}
+            if pos<len && pos<prior.len() {
+                assert(pos<contents(spill).len());
+                assert(slot==contents(spill)[pos as int]);
+                assert(contents(spill)[pos as int]==prior[pos as int]);
+            } else {assert(slot==None);}
+        }
+        assert(slot==if pos<len && pos<prior.len() {prior[pos as int]} else {None});
+        let ghost before=regs@;
+        regs.push(slot);
+        assert(regs@.take(base as int) =~= before.take(base as int));
+        pos+=1;
+    }
 }
 }

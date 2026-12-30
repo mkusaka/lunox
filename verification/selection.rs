@@ -281,3 +281,46 @@ proof fn truncate_visible(s:Spill,used:nat,extent:nat)
     }
 }
 }
+
+verus! {
+// Compose the producer, open CALL and the hook-visible caller view.
+// The old high-water mark may exceed both old and new logical lengths.
+proof fn call_after_write(regs:Seq<Slot>,s:Spill,values:Seq<Slot>,extent:nat,
+                          begin:nat,start:nat,holes:nat)
+    requires
+        layout(s), payload(s).len()<=extent,
+        begin<=start<=regs.len(), start+values.len()>regs.len(),
+        holes<=start+values.len()-regs.len(),
+        forall |j:int| 0<=j<holes ==> #[trigger] values[regs.len()-start+j]==None,
+    ensures ({
+        let fixed=regs.len()-start;
+        let newregs=regs.take(start as int)+values.take(fixed);
+        let tail=values.skip(fixed);
+        let next=overwrite(s,tail,holes);
+        let used=tail.len();
+        let high=if used>extent {used} else {extent};
+        let argv=(newregs+payload(next)).subrange(begin as int,(start+values.len()) as int);
+        let frame=newregs+inspect(clipped(next,used),high);
+        &&& argv==regs.subrange(begin as int,start as int)+values
+        &&& frame==regs.take(begin as int)+argv+Seq::new((high-used) as nat,|i:int| None::<u64>)
+    }),
+{
+    receive_prefix(regs,s,values,begin,start,holes);
+    let fixed=regs.len()-start;
+    let tail=values.skip(fixed);
+    let next=overwrite(s,tail,holes);
+    let used=tail.len();
+    let high=if used>extent {used} else {extent};
+    assert forall |j:int| 0<=j<holes implies #[trigger] tail[j]==None by {
+        assert(values[regs.len()-start+j]==None);
+    }
+    write_snapshot(s,tail,holes);
+    truncate_visible(next,used,high);
+    let visible=inspect(clipped(next,used),high);
+    let nils=Seq::new((high-used) as nat,|i:int| None::<u64>);
+    assert(visible =~= tail+nils);
+    let newregs=regs.take(start as int)+values.take(fixed);
+    assert(newregs+tail =~= regs.take(begin as int)+(regs.subrange(begin as int,start as int)+values));
+    assert(newregs+visible =~= (newregs+tail)+nils);
+}
+}

@@ -237,7 +237,10 @@ corresponding 1024-byte C block accumulator, including short writes.
 The same Verus file checks encoding and recovery of standard
 stream and operation pairs for writes, buffer modes and seeks, reserving
 seek command 9 for stdin flush. The [reply harness](host_reply.c) checks
-the stream index and mode range derived from accepted headers. The [CBMC harness](host_bounds.c) checks C decoding, including
+the stream index and mode range derived from accepted headers. The
+native buffer request defaults to 1024 bytes. The LP64 bit-vector proof
+checks that converting a supplied signed size to an unsigned word
+preserves the original bit pattern, including for negative arguments. The [CBMC harness](host_bounds.c) checks C decoding, including
 rejection of every other signed command outside 0–9. These checks
 assume correctly framed messages. Actual C I/O, redirected descriptors
 and the number parser are covered by the shared cursor test.
@@ -421,6 +424,11 @@ The `truncate_visible` theorem follows the next CALL boundary. For an
 arbitrary earlier high-water mark, restoring a debug view exposes the
 retained prefix and nils throughout the discarded suffix. It includes a
 cut inside the compressed nil run and a cut beyond the stored tail.
+`call_after_write` composes both results for an open CALL following a
+scalar overwrite. The argument vector equals the intervening registers
+followed by the producer's entire list. The caller view consists of the
+untouched prefix, those arguments and nil padding to the wider extent.
+It assumes no hook mutation between the write and CALL.
 
 [arguments.rs](fragments/arguments.rs) verifies the production
 `abc_bits` encoder for every seven-bit opcode and all operand bytes,
@@ -1346,10 +1354,17 @@ reconstructs the original list. The compacted nil prefix proof assumes
 that all removed values were nil and shows that reconstruction preserves
 each visible slot, including when the requested end falls inside the
 nil run. `clip` calls the source-checked `Spill::truncate` body on a
-slot projection. For a valid requested end, it preserves the vacant
+slot projection. For any machine-sized end, it preserves the vacant
 register prefix and keeps exactly the logical prefix below the new top,
-even if no stored payload remains. Buffer ownership, slot borrowing and
-scalar eligibility are outside these proofs.
+even if no stored payload remains. An end beyond the stored range leaves
+the entire payload intact. The executable projection `expose` calls
+`clip`, then reconstructs every debug slot up to the previous extent.
+It proves that the live register prefix is unchanged and that every
+discarded slot reads as nil, for any valid extent whose sum with the
+register count fits in a machine word. A source guard tracks the bulk
+resize and append in `materialize_spill`. The projection uses a loop
+instead. Buffer ownership, slot borrowing and scalar eligibility are
+outside these proofs.
 
 A separate [validator harness](../src/validate_proofs.rs) compares the
 consumer and producer offsets returned by `top_flow` to the wire bits of
@@ -1673,6 +1688,16 @@ range calculations for all valid array sizes and seeds. The recursive
 half contains at most half the elements and the iterative half shrinks.
 The shorter-half bound rules out more than 30 nested sort frames for
 every length accepted by the library, excluding callback reentry.
+The [executable scan proof](fragments/table_scans.rs) checks each index
+access, the interior split on success, and termination of the partition
+and recursive control flow for arbitrary comparator answers. For a
+dense array with ordinary writes and callbacks that leave its elements
+unchanged, the source-checked swaps also preserve the multiplicity of
+every payload, including on comparator errors. In the unrestricted mode
+a callback can change every element. Only the fixed logical index
+bounds and control flow are checked in that case. The model abstracts
+roots and supplies arbitrary seeds in place of platform randomness.
+Individual callbacks must return or raise errors.
 A separate induction proves partition bounds, termination, sortedness
 and preservation of every payload multiplicity for a pure model with
 a fixed integer rank per item. It permits equal ranks and arbitrary

@@ -129,8 +129,17 @@ at or above the boundary points at its corresponding current register.
 `observe` composes this with reverse draining and projects each cell
 through the heap snapshot at its own callback. These snapshots may
 differ arbitrarily, subject to address validity. Static close traces
-project the cell to its value at dispatch. The proof abstracts over
-reference counting, register detachment, debugger writes and collection.
+project the cell to its value at dispatch.
+
+[Register detachment](fragments/detach.rs) models fresh cells as
+appends to an addressable heap. On successful allocation the model
+copies every value in the detached suffix and leaves the prior heap and
+register prefix intact. Composition with the checked rebind loop
+preserves the identity shared by each closer and its register. A write
+to a new cell affects no other register and preserves every prior
+address, including those still held by closures. The checker guards
+the slot constructor and the CLOSE arm. Reference counting, physical
+allocation, debugger target selection and collection remain abstract.
 
 ### Reentrant message handlers
 
@@ -254,9 +263,18 @@ The production `close_arguments` helper is shared by source execution,
 bytecode dispatch and suspended error recovery. It distinguishes an
 absent second argument from an explicit nil. The Verus pending traces
 pass exactly one value on ordinary close. The protected trace passes
-the resource and current error. A closing state can supply nil as a
-second argument. The runtime regression also checks the vararg count
-inside methods that observe debugger changes to their live resource.
+the resource and current error. The runtime regression checks the vararg
+count inside methods that observe debugger changes to their live resource.
+
+The [shutdown trace](fragments/shutdown.rs) covers main-thread
+`os.exit(status, true)` without a nested exit. An initially clean
+shutdown passes only the receiver until a closer fails. Later calls
+receive the latest failure as a second argument. An explicit nil
+failure uses Lua's missing-error diagnostic. The trace assumes the
+reports contain the explicit error or fallback message, and the checker
+guards the runtime's clean-exit and fallback decisions. The CLI
+regression distinguishes ordinary close, `error(nil)`, clean shutdown
+and a subsequent failure during the same shutdown.
 
 ### Callable replacement chains
 
@@ -312,3 +330,12 @@ count, CLOSE emission and the evaluator's logging and restoration sites.
 The proof uses the lower-bound contract of partition_point and models
 the flattened block. It excludes parsing, statement side effects and
 execution of callback bodies.
+
+[Binding restoration](fragments/shadow.rs) composes that same cut and
+close order with pointwise lookup of an arbitrary name after successful
+unwind. It models the environment as cell identities. Multiple names in
+one declaration see the same pre-statement map, even when a name is
+repeated. Reverse replay of the removed suffix restores exactly the last
+binding before the target or the ambient binding if none exists. The
+argument allows aliases and mutations to cell contents. A failed unwind
+leaves the block before replay and is outside this postcondition.

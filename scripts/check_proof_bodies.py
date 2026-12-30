@@ -89,6 +89,7 @@ KERNELS = [
     ("reader", "host_input", "line_tail"),
     ("reader", "host_input", "standard_operation"),
     ("reader", "host_input", "stream_pair"),
+    ("reader", "host_input", "host_buffer_size"),
     ("reader", "host_input", "write_progress"),
     ("host_input", "host_input", "input_count"),
     ("host_input", "host_input", "pushback"),
@@ -183,6 +184,10 @@ KERNELS = [
     ("table", "fragments/table_roots", "copy_index"),
     ("table", "table_sort", "sort_pivot"),
     ("table", "table_sort", "sort_halves"),
+    ("table", "fragments/table_scans", "sort_get"),
+    ("table", "fragments/table_scans", "sort_swap"),
+    ("table", "fragments/table_scans", "partition"),
+    ("table", "fragments/table_scans", "sort_range"),
     ("ops", "floor", "floor_pair"),
     ("gc", "guest_layout", "closure_bytes"),
     ("gc", "guest_layout", "string_bytes"),
@@ -922,6 +927,26 @@ def check(module, model, name):
         if verus.count(clauses) != 1:
             raise ValueError("rebind_closers loop annotations changed")
         verus = verus.replace(clauses, "        while i != 0 {")
+        allocate = """fn slot(v: Value) -> Slot {
+    Rc::new(RefCell::new(v))
+}"""
+        detach = """                Opcode::Close => {
+                    for cell in Rc::make_mut(&mut r.regs)
+                        .get_mut(a..)
+                        .ok_or("invalid close register")?
+                    {
+                        let v = cell.borrow().clone();
+                        *cell = slot(v);
+                    }
+                    // CLOSE detached the captured cells. Debugger writes
+                    // now address the new register cells, as do later closes.
+                    rebind_closers(&r.closers.registers, &mut r.closers.values, &r.regs, a)
+                        .ok_or("invalid close register")?;
+                    r.closing = Some((a, None));
+                    r.refresh(self);
+                }"""
+        if rust.count(allocate) != 1 or rust.count(detach) != 1:
+            raise ValueError("review fresh CLOSE slot allocation and rebind ordering")
         for call in ("rebind_closers(&r.closers.registers, &mut r.closers.values, &r.regs, a)",
                      "self.closers.pop_from(0).map(|cell| cell.borrow().clone())",
                      "CloseAction::Call(cell) => {\n                    let value = cell.borrow().clone();",
@@ -1023,7 +1048,21 @@ def check(module, model, name):
                 outcome.as_ref().err().map(String::as_str),
                 pending.as_ref(),
             );"""
+        shutdown = """                if !request.close || self.threads.current != 0 {
+                    break;
+                }
+                shutdown = self.exit_request.take();
+                clean_exit = self.pending_error.is_none();"""
+        fallback = """                    if shutdown.is_some()
+                        && self.exit_request.is_none()
+                        && self.pending_error.is_none()
+                    {
+                        self.pending_error = Some(bytes(&msg));
+                    }
+                    clean_exit = false;
+                    outcome = Err(msg);"""
         if (rust.count(ordinary) != 1 or rust.count(transfer) != 1
+                or rust.count(shutdown) != 1 or rust.count(fallback) != 1
                 or bytevm.count("super::close_arguments(value, None)") != 1):
             raise ValueError("review normal and protected close argument arity")
     if name == "close_metamethod":
@@ -1676,6 +1715,19 @@ def check(module, model, name):
         if release.count(table) != 1 or release.count(function) != 1:
             raise ValueError("review cleanup before free list publication")
     if name == "truncate":
+        restore_slots = """    fn materialize_spill(&mut self) {
+        if self.spill_extent != 0 {
+            let regs = Rc::make_mut(&mut self.regs);
+            let end = regs.len() + self.spill_extent;
+            let spill = std::mem::take(&mut self.spill);
+            regs.resize_with(regs.len() + spill.holes, || slot(Value::Nil));
+            regs.extend(spill.buffer.into_iter().skip(spill.prefix).map(slot));
+            regs.resize_with(end, || slot(Value::Nil));
+            self.spill_extent = 0;
+        }
+    }"""
+        if rust.count(restore_slots) != 1:
+            raise ValueError("review spill extent and hook visibility after CALL")
         rust = rust.replace("fn truncate(&mut self, len: usize) {",
                             "fn truncate(&mut self, len: usize) -> () {")
     if name == "restore":
@@ -1684,7 +1736,21 @@ def check(module, model, name):
     if name == "value":
         rust = rust.replace("fn value(&mut self, value: &Value) {",
                             "fn value(&mut self, value: &Value) -> () {")
-    if name in ("value", "sequence_read", "copy_index",
+    if name in ("partition", "sort_range"):
+        # Keep the loops and all executable statements. Only proof
+        # annotations and the source of the fresh pivot seed differ.
+        verus, loops = re.subn(
+            r"(?m)(loop|while lo < hi)\n +invariant [^\n]+\n +decreases [^\n]+\n +\{",
+            r"\1 {", verus)
+        if loops != 4:
+            raise ValueError("review table.sort loop invariants")
+        verus = verus.replace("            let ghost previous = i;\n", "")
+        if name == "sort_range":
+            rust = rust.replace("        use std::hash::{BuildHasher, RandomState};\n", "")
+            rust = rust.replace("seed = RandomState::new().hash_one(0_u64) as u32;",
+                                "seed = self.next_seed();")
+    if name in ("sort_get", "sort_swap", "partition", "sort_range",
+                "value", "sequence_read", "copy_index",
                 "close_metamethod", "protected_error", "set_host_hook", "frame", "mark", "restore", "finish_mark", "batch", "pop_from", "pause_hook", "take_destination",
                 "threshold", "due", "charges_until_due", "forget_wrapper", "truncate", "accept", "complete", "evaluate"):
         methods = re.findall(rf"^    (?:pub\(super\) )?fn {name}\(.*?^    \}}$", rust, re.M | re.S)

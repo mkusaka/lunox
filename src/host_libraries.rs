@@ -114,12 +114,12 @@ impl Lua {
         &mut self,
         role: i64,
         mode: i64,
-        size: usize,
+        size: i64,
     ) -> std::io::Result<()> {
         send(
             Reply::BufferStream,
             stream_pair(role, mode).ok_or_else(|| std::io::Error::other("invalid buffer mode"))?,
-            &(size as u64).to_le_bytes(),
+            &size.to_le_bytes(),
         )
         .map_err(std::io::Error::other)?;
         Self::stream_result(0, &mut 0)

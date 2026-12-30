@@ -30,7 +30,9 @@ static void check_description(lua_State *L) {
 }
 
 static void line_boundaries(lua_State *L) {
-    run(L,"assert(io.stdout:setvbuf('line'))");
+    run(L,"local f=assert(io.tmpfile()); assert(f:setvbuf('no',math.mininteger)); "
+          "assert(f:write('ok')); assert(f:close()); "
+          "assert(io.stdout:setvbuf('line',-1))");
 #ifdef __GLIBC__
     assert(__flbf(stdout));
 #endif
