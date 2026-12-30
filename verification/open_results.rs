@@ -5,7 +5,7 @@
 use vstd::prelude::*;
 
 verus! {
-spec fn eligible(start:usize,count:usize,registers:usize,old_len:usize) -> bool {
+pub open spec fn eligible(start:usize,count:usize,registers:usize,old_len:usize) -> bool {
     start<=registers && start+count>registers && start+count>=registers+old_len
 }
 
@@ -113,14 +113,17 @@ fn recover(regs:&Vec<Slot>,begin:usize,end:usize,buf:&mut Vec<Slot>,prefix:usize
 
 // A full open return with no intervening writes reconstructs the
 // original list pointwise, even with an empty register prefix.
-fn roundtrip(regs:&mut Vec<Slot>,start:usize,buf:&mut Vec<Slot>,previous:usize)
+pub fn roundtrip(regs:&mut Vec<Slot>,start:usize,buf:&mut Vec<Slot>,previous:usize)
     requires
         eligible(start,old(buf).len(),old(regs).len(),previous),
         start+old(buf).len()<=usize::MAX,
     ensures final(buf)@==old(buf)@,
+        final(regs)@.take(start as int)==old(regs)@.take(start as int),
+        final(regs)@.skip(start as int)==old(buf)@.take(old(regs).len()-start),
 {
     let end=start+buf.len();
     let fixed=store(regs,start,buf,previous);
+    assert(regs@.take(start as int) =~= old(regs)@.take(start as int));
     assert(regs@.skip(start as int) =~= old(buf)@.take(fixed as int));
     assert(buf@.subrange(fixed as int,end-start) =~= old(buf)@.skip(fixed as int));
     recover(regs,start,end,buf,fixed);

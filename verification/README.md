@@ -371,6 +371,15 @@ destination. Result vectors, callee resolution, hook writes, debug stack
 visibility, physical spill storage, unwinding and GC are outside this
 theorem.
 
+For a validated open CALL or native TAILCALL followed by a matching
+open RETURN, `spilled_return` connects the selected PC, logical top
+and returned range to the storage proof in `open_results.rs`. When
+the incoming list fills the remaining registers and replaces the
+entire active spill, the round trip preserves all value identities,
+including nils and repetitions, and leaves earlier registers intact.
+This assumes disjoint slots, a representable top, reuse eligibility
+and no intervening mutation. Shorter overwrites need separate reasoning.
+
 [arguments.rs](fragments/arguments.rs) verifies the production
 `abc_bits` encoder for every seven-bit opcode and all operand bytes,
 including both values of K. Its `emit_forward` theorem generates and

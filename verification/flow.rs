@@ -1120,3 +1120,44 @@ fn drive_tops(node:&Node,events:&[(bool,usize)])
     run_tops(&node.code,&path);
 }
 }
+
+#[path = "open_results.rs"]
+mod open_results;
+
+// A matching trailing RETURN may reuse the callee's result allocation
+// when the list exceeds the register window. The eligible path neither
+// pads nor truncates the list, including nils and repeated identities.
+verus! {
+fn spilled_return(node:&Node,start:usize,regs:&mut Vec<open_results::Slot>,
+                  values:&mut Vec<open_results::Slot>,prior_len:usize)
+    requires
+        body_ok(node),start<node.code.len(),
+        ({
+            let c=node.code@;
+            let w=c[start as int];
+            let a=base(w);
+            &&& tag(w)==69 || (tag(w)==68 && ((w>>24)&255u32)==0)
+            &&& open_return(c,start+1,a)
+            &&& open_results::eligible(a as usize,old(values).len(),old(regs).len(),prior_len)
+            &&& a+old(values).len()<=usize::MAX
+        }),
+    ensures
+        final(values)@==old(values)@,
+        ({
+            let a=base(node.code@[start as int]);
+            &&& final(regs)@.take(a)==old(regs)@.take(a)
+            &&& final(regs)@.skip(a)==old(values)@.take(old(regs).len()-a)
+        }),
+{
+    let next=dispatch_pc(node,start,true).unwrap();
+    assert(next==start+1);
+    let w=Instruction(node.code[start]);
+    let ret=Instruction(node.code[next]);
+    let a=w.a();
+    let mut top=Some(open_top(a,values.len()).unwrap());
+    let end=result_end(&mut top,ret.a(),ret.b()).unwrap();
+    assert(end==a+values.len());
+    assert(top.is_none());
+    open_results::roundtrip(regs,a,values,prior_len);
+}
+}
