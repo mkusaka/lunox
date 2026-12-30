@@ -17,6 +17,54 @@ enum Activation {
 
 type Stack = Vec<Activation>;
 
+fn protected_boundary(stack: &[Activation]) -> Option<(usize, Option<usize>)> {
+    let mut i = stack.len();
+    while i != 0 {
+        i -= 1;
+        if let Activation::Protected(_, base) = &stack[i] {
+            return Some((i, *base));
+        }
+    }
+    None
+}
+
+fn recovery_handler(frame: &Activation, resumed: bool) -> Option<Value> {
+    if resumed {
+        return None;
+    }
+    match frame {
+        Activation::Protected(handler, _) => handler.clone(),
+        _ => None,
+    }
+}
+
+fn suspend_closer(
+    stack: &mut Stack,
+    method: Option<Value>,
+    value: Value,
+    error: Value,
+    message: String,
+) -> ByteExit {
+    stack.push(Activation::Closing(error.clone(), message));
+    ByteExit::TailCall(method.unwrap_or(Value::Nil), vec![value, error])
+}
+
+fn resume_closer(
+    stack: &mut Stack,
+    pending: &mut Option<Value>,
+    resumed: &mut bool,
+) -> Option<String> {
+    if !matches!(stack.last(), Some(Activation::Closing(..))) {
+        return None;
+    }
+    let Activation::Closing(error, message) = stack.pop()? else {
+        return None;
+    };
+    *resumed = true;
+    *pending = Some(error);
+    Some(message)
+}
+
 /// Diagnostics keep an empty allocation for subsequent deep calls. Never
 /// retain an activation (and thus never extend a guest object's lifetime).
 #[derive(Default)]
@@ -514,9 +562,12 @@ impl Lua {
                     if redirects >= 15 {
                         return Err("'__call' chain too long".into());
                     }
-                    let method = self
-                        .metamethod(&target, "__call")
-                        .ok_or("attempt to call a non-function value")?;
+                    let method = self.metamethod(&target, "__call").ok_or_else(|| {
+                        format!(
+                            "attempt to call a {} value",
+                            crate::stdlib::type_name(&target)
+                        )
+                    })?;
                     args.insert(0, target);
                     redirects += 1;
                     action = ByteExit::TailCall(method, args);
@@ -643,12 +694,10 @@ impl Lua {
                         action = ByteExit::Return(values);
                         continue;
                     }
-                    Some(Activation::Closing(error, message)) => {
-                        *resumed_error = true;
-                        self.pending_error = Some(error.clone());
-                        let original = std::mem::take(message);
-                        stack.pop();
-                        return Err(original);
+                    Some(Activation::Closing(..)) => {
+                        let message = resume_closer(stack, &mut self.pending_error, resumed_error)
+                            .ok_or("missing close continuation")?;
+                        return Err(message);
                     }
                     None => return Ok(Stop::Return(values)),
                 },
@@ -705,16 +754,7 @@ impl Lua {
             if self.threads.closing_self() {
                 return Err(message);
             }
-            let Some((index, base)) =
-                stack
-                    .iter()
-                    .enumerate()
-                    .rev()
-                    .find_map(|(i, frame)| match frame {
-                        Activation::Protected(_, base) => Some((i, *base)),
-                        _ => None,
-                    })
-            else {
+            let Some((index, base)) = protected_boundary(stack) else {
                 return Err(message);
             };
             // xpcall inspects the failing frames before unwinding. A
@@ -725,8 +765,8 @@ impl Lua {
                     .pending_error
                     .as_ref()
                     .is_some_and(|e| self.host_allocation_error(e));
-            if !resumed_error && let Activation::Protected(Some(handler), _) = &stack[index] {
-                self.pending_error = Some(self.apply_handler(handler.clone(), &message));
+            if let Some(handler) = recovery_handler(&stack[index], resumed_error) {
+                self.pending_error = Some(self.apply_handler(handler, &message));
             }
             // Keep the register frames for pending closers, but remove
             // failed activations from the debugger before entering __close.
@@ -741,15 +781,12 @@ impl Lua {
                 if let Some(Activation::Lua(frame)) = stack.last_mut()
                     && let Some(value) = frame.next_closer()
                 {
-                    let Some(method) = self.metamethod(&value, "__close") else {
-                        message = "attempt to call a nil value (metamethod 'close')".into();
-                        self.pending_error = None;
-                        continue;
-                    };
+                    // A deleted method still attempts a call. Dispatch
+                    // nil through __call or raise a fresh protected error.
+                    let method = self.metamethod(&value, "__close");
                     let error = self.take_protected_error(&message);
                     self.roots.value(&error);
-                    stack.push(Activation::Closing(error.clone(), message));
-                    action = ByteExit::TailCall(method, vec![value, error]);
+                    action = suspend_closer(stack, method, value, error, message);
                     continue 'resume;
                 }
                 if matches!(stack.last(), Some(Activation::Api(_))) {
@@ -1464,6 +1501,157 @@ fn close_can_suspend_during_return_and_protected_error() -> Result<()> {
         assert(not ok and n==42)
     "#,
     )?;
+    Ok(())
+}
+
+#[test]
+fn repeated_close_yields_transform_only_the_replacement_error() -> Result<()> {
+    Lua::new().run(
+        br#"
+        local original, replacement={}, {}
+        local n=0
+        local function transform(e)
+            n=n+1
+            return {source=e, n=n}
+        end
+        local function resource(name, fail)
+            return setmetatable({}, {__close=function(_,e)
+                coroutine.yield(name,e)
+                collectgarbage()
+                coroutine.yield(name,e)
+                if fail then error(replacement,0) end
+            end})
+        end
+        local co=coroutine.wrap(function()
+            return xpcall(function()
+                local a <close> = resource('a')
+                local b <close> = resource('b',true)
+                local c <close> = resource('c')
+                error(original,0)
+            end,transform)
+        end)
+        local first, second
+        for _,label in ipairs{'c','c','b','b','a','a'} do
+            local actual,e=co()
+            assert(label==actual)
+            if label=='a' then
+                second=second or e
+                assert(e==second and e.source==replacement and e.n==2 and n==2)
+            else
+                first=first or e
+                assert(e==first and e.source==original and e.n==1 and n==1)
+            end
+            collectgarbage()
+        end
+        local ok,e=co()
+        assert(not ok and e==second and n==2)
+    "#,
+    )?;
+    Ok(())
+}
+
+#[test]
+fn failed_close_discards_the_return_and_unwinds_outer_resources_once() -> Result<()> {
+    let source = br#"
+        for _,returning in ipairs{false,true} do
+            local fault={}
+            local handled={}
+            local calls=0
+            local function transform(e)
+                calls=calls+1
+                assert(e==fault)
+                return handled
+            end
+            local function closer(name)
+                return setmetatable({}, {__close=function(_,e)
+                    coroutine.yield(name,e)
+                    if name=="middle" then error(fault,0) end
+                    return "ignored"
+                end})
+            end
+            local function test()
+                local a <close> = closer("outer")
+                do
+                    local b <close> = closer("middle")
+                    local c <close> = closer("inner")
+                    if returning then return 11,nil,33 end
+                end
+                error("unexpected fallthrough")
+            end
+            local co=coroutine.wrap(function() return xpcall(test,transform) end)
+            local name,e=co()
+            assert(name=="inner" and e==nil and calls==0)
+            name,e=co()
+            assert(name=="middle" and e==nil and calls==0)
+            collectgarbage()
+            name,e=co()
+            assert(name=="outer" and e==handled and calls==1)
+            local result=table.pack(co())
+            assert(result.n==2 and result[1]==false and result[2]==handled and calls==1)
+        end
+    "#;
+    Lua::new().run(source)?;
+    let p = crate::codegen::compile_chunk(source, b"=interrupted-close")?;
+    crate::validate::validate(&p)?;
+    Lua::new().run_bytecode(&crate::chunk::dump(&p, true)?)?;
+    Ok(())
+}
+
+#[test]
+fn removed_close_method_dispatches_nil_or_raises_a_new_error() -> Result<()> {
+    let source = br#"
+        for _,wrap in ipairs{false,true} do
+            for _,fail in ipairs{false,true} do
+                for _,callable in ipairs{false,true} do
+                    local count,calls=0,0
+                    local original,replacement={},{}
+                    local marker={__close=function() end}
+                    local inner=setmetatable({},marker)
+                    local function handler(e)
+                        count=count+1
+                        if e==original then return original end
+                        if fail then
+                            assert(e=="attempt to call a nil value")
+                        else
+                            assert(e:find("attempt to call a nil value (metamethod 'close')",1,true))
+                        end
+                        return replacement
+                    end
+                    if callable then
+                        debug.setmetatable(nil,{__call=function(self,v,e)
+                            assert(self==nil and v==inner)
+                            calls=calls+1
+                            assert(e==(fail and original or nil))
+                        end})
+                    end
+                    local seen
+                    local function test()
+                        local outer <close> = setmetatable({}, {__close=function(_,e) seen=e end})
+                        local x <close> = inner
+                        marker.__close=nil
+                        if fail then error(original,0) end
+                        return 42
+                    end
+                    local function go() return xpcall(test,handler) end
+                    local ok,e
+                    if wrap then ok,e=coroutine.wrap(go)() else ok,e=go() end
+                    if callable then
+                        debug.setmetatable(nil,nil)
+                        assert(calls==1 and count==(fail and 1 or 0))
+                        assert(ok==not fail and e==(fail and original or 42))
+                        assert(seen==(fail and original or nil))
+                    else
+                        assert(not ok and e==replacement and seen==replacement)
+                        assert(count==(fail and 2 or 1))
+                    end
+                end
+            end
+        end
+    "#;
+    Lua::new().run(source)?;
+    let p = crate::codegen::compile_chunk(source, b"=removed-close")?;
+    crate::validate::validate(&p)?;
+    Lua::new().run_bytecode(&crate::chunk::dump(&p, true)?)?;
     Ok(())
 }
 

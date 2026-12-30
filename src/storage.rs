@@ -811,7 +811,7 @@ impl Table {
                 Some(key) => {
                     Self::offset(&key)
                         .filter(|&i| i < self.live)
-                        .ok_or("invalid key to next")?
+                        .ok_or("invalid key to 'next'")?
                         + 1
                 }
             };
@@ -828,7 +828,7 @@ impl Table {
                 } else {
                     (
                         self.array.len(),
-                        self.sparse_slot(&k).ok_or("invalid key to next")? + 1,
+                        self.sparse_slot(&k).ok_or("invalid key to 'next'")? + 1,
                     )
                 }
             }
@@ -872,6 +872,58 @@ mod tests {
         table.prepare_with(Growth::List(3), |_, _| panic!("already reserved"))?;
         assert_eq!(table.get(&Key::Int(3)), Some(Value::Int(73)));
         assert_eq!(table.len(), 2);
+        Ok(())
+    }
+
+    #[test]
+    fn mixed_keys_survive_padding_and_migration() -> Result<()> {
+        let mut table = Table::new();
+        table.reserve_fields(16);
+        table.install_field(b"3", Value::Int(100));
+        let keys = [
+            Value::Float(3.0),
+            Value::Float(-0.0),
+            Value::Float(f64::INFINITY),
+            Value::Float(f64::NEG_INFINITY),
+            Value::Float(3.5),
+            Value::Bool(true),
+            Value::Table(3),
+            Value::Userdata(3),
+            Value::Function(3),
+            Value::Thread(3),
+            Value::UpvalueId(3),
+            Value::Native("print"),
+        ]
+        .map(|v| Key::new(v).unwrap());
+        for (i, key) in keys.iter().enumerate() {
+            assert!(table.get(key).is_none());
+            table.insert(key.clone(), Value::Int(i as i64));
+        }
+        assert!(table.array.is_empty());
+        table.prepare_with(Growth::List(8), |_, _| Ok(()))?;
+        table.insert(Key::Int(5), Value::Int(55));
+        assert_eq!(table.array[2], Value::Int(0));
+        assert_eq!(table.holes, 1);
+        for capacity in [2, 12, 0, 3] {
+            table.migrate(capacity, 32, Table::reserve)?;
+            assert_eq!(table.holes, 0);
+            assert_eq!(table.len(), keys.len() + 2);
+            assert_eq!(table.get(&Key::literal(b"3")), Some(Value::Int(100)));
+            assert_eq!(table.get(&Key::Int(5)), Some(Value::Int(55)));
+            assert_eq!(table.get(&Key::Int(0)), Some(Value::Int(1)));
+            for (i, key) in keys.iter().enumerate() {
+                assert_eq!(table.get(key), Some(Value::Int(i as i64)));
+            }
+            for _ in 0..2 {
+                table.remove(&Key::Int(3));
+                assert!(table.get(&keys[0]).is_none());
+                assert_eq!(table.holes, usize::from(capacity < 3));
+                assert_eq!(table.len(), keys.len() + 1);
+            }
+            table.insert(keys[0].clone(), Value::Int(0));
+            assert_eq!(table.holes, 0);
+            assert_eq!(table.len(), keys.len() + 2);
+        }
         Ok(())
     }
 

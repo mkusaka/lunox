@@ -18,6 +18,38 @@ struct CloseStack {
     values: Values,
 }
 
+type PendingClose = Option<(usize, Option<Values>)>;
+
+enum CloseAction {
+    Continue,
+    Call(Value),
+    Return(Values),
+}
+
+// Materializing a scalar spill refreshes roots before invoking the closer.
+// Keep the independent return list visible during that refresh, even if
+// the method replaces the temporary registers through the debug API.
+#[inline]
+fn advance_close(closers: &mut CloseStack, pending: &mut PendingClose) -> CloseAction {
+    let Some((level, _)) = pending.as_ref() else {
+        return CloseAction::Continue;
+    };
+    if let Some(value) = closers.pop_from(*level) {
+        return CloseAction::Call(value);
+    }
+    match pending.take() {
+        Some((_, Some(values))) => CloseAction::Return(values),
+        _ => CloseAction::Continue,
+    }
+}
+
+fn pending_results(pending: &PendingClose) -> &[Value] {
+    match pending {
+        Some((_, Some(values))) => values.as_slice(),
+        _ => &[],
+    }
+}
+
 impl CloseStack {
     fn add(&mut self, vm: &Lua, reg: usize, value: Value, name: &str) -> Result<()> {
         if self.registers.last().is_some_and(|&last| last >= reg) {
@@ -134,7 +166,7 @@ pub(super) struct Frame {
     closers: CloseStack,
     // A yielding __close may suspend either CLOSE or RETURN. The latter
     // must retain the original result list across all handler calls.
-    closing: Option<(usize, Option<Values>)>,
+    closing: PendingClose,
     mark: Option<super::gc::Mark>,
     regs: Rc<Vec<Slot>>,
     pc: usize,
@@ -419,9 +451,7 @@ impl Frame {
             vm.roots.extra(extra);
         }
         vm.roots.values(&self.closers.values);
-        if let Some((_, Some(values))) = &self.closing {
-            vm.roots.values(values);
-        }
+        vm.roots.values(pending_results(&self.closing));
     }
 
     pub(super) fn trace(&self, visit: &mut impl FnMut(&Value)) {
@@ -431,9 +461,7 @@ impl Frame {
         for cell in self.regs.iter().chain(&self.function.upvalues) {
             visit(&cell.borrow());
         }
-        if let Some((_, Some(values))) = &self.closing {
-            values.iter().for_each(&mut *visit);
-        }
+        pending_results(&self.closing).iter().for_each(&mut *visit);
         if let Some(extra) = &self.varargs {
             extra.borrow().iter().for_each(&mut *visit);
         }
@@ -798,14 +826,22 @@ impl Lua {
 
     pub(super) fn step_frame(&mut self, r: &mut Frame) -> Result<Step> {
         self.step_frame_inner(r).map_err(|err| {
-            if self.pending_error.is_none() && err.starts_with("attempt to ") && r.pc > 0 {
-                self.debug_state.byte_line(r.function.clone(), r.pc - 1);
-                if let Some(prefix) = self.error_location(0) {
-                    return format!("{}{err}", String::from_utf8_lossy(&prefix));
-                }
+            if err.starts_with("attempt to ") {
+                self.instruction_error(r, err)
+            } else {
+                err
             }
-            err
         })
+    }
+
+    fn instruction_error(&mut self, r: &Frame, err: String) -> String {
+        if self.pending_error.is_none() && r.pc > 0 {
+            self.debug_state.byte_line(r.function.clone(), r.pc - 1);
+            if let Some(prefix) = self.error_location(0) {
+                return format!("{}{err}", String::from_utf8_lossy(&prefix));
+            }
+        }
+        err
     }
 
     fn arithmetic_helper(&mut self, r: &Frame, helper: Instruction) -> Result<Operation> {
@@ -848,8 +884,8 @@ impl Lua {
                 self.tick()?;
                 self.gc_checkpoint();
             }
-            if let Some((level, results)) = r.closing.take() {
-                if let Some(value) = r.closers.pop_from(level) {
+            match advance_close(&mut r.closers, &mut r.closing) {
+                CloseAction::Call(value) => {
                     if r.spill_extent != 0 {
                         r.materialize_spill();
                         r.refresh(self);
@@ -862,10 +898,10 @@ impl Lua {
                         locals.registers(&f, pc, &r.regs, extra, r.regs.len());
                     }
                     self.debug_state.byte_line(f.clone(), pc);
-                    let handler = self
-                        .metamethod(&value, "__close")
-                        .ok_or("attempt to call a nil value (metamethod 'close')")?;
-                    r.closing = Some((level, results));
+                    let Some(handler) = self.close_metamethod(&value) else {
+                        r.closing = None;
+                        return Err("attempt to call a nil value (metamethod 'close')".into());
+                    };
                     r.suspension.waiting = Some(Destination::Discard);
                     return Ok(Step::Call(
                         handler,
@@ -873,9 +909,8 @@ impl Lua {
                         Some(("close", "metamethod")),
                     ));
                 }
-                if let Some(values) = results {
-                    return Ok(Step::End(ByteExit::Return(values)));
-                }
+                CloseAction::Return(values) => return Ok(Step::End(ByteExit::Return(values))),
+                CloseAction::Continue => {}
             }
             if let Some((start, end)) = r.concat.take() {
                 let (left, right, more) = concat_pair(start, end);
@@ -988,15 +1023,16 @@ impl Lua {
                         _ => r.constant(b)?,
                     };
                     let val = if ins.k() { r.constant(c)? } else { r.read(c)? };
-                    let operation = self
-                        .assign_op(base, Key::new(key).ok_or("invalid table key")?, val)
-                        .map_err(|err| {
-                            if name == Opcode::Settabup {
-                                err
-                            } else {
-                                super::symbols::index_error(p, r.pc - 1, a, err)
-                            }
-                        })?;
+                    let operation = self.assign_op(base, key, val).map_err(|err| {
+                        if matches!(err.as_str(), "table index is nil" | "table index is NaN") {
+                            return self.instruction_error(r, err);
+                        }
+                        if name == Opcode::Settabup {
+                            err
+                        } else {
+                            super::symbols::index_error(p, r.pc - 1, a, err)
+                        }
+                    })?;
                     if let Some(step) = r.evaluate(operation, Destination::Discard)? {
                         return Ok(step);
                     }
@@ -1643,6 +1679,38 @@ mod tests {
                 args.into_iter().map(Value::bytes).collect::<Vec<_>>()
             );
         }
+        Ok(())
+    }
+
+    #[test]
+    fn pending_return_remains_rooted_when_a_closer_changes_temporaries() -> Result<()> {
+        let mut vm = Lua::new();
+        let resource = vm
+            .run(b"return setmetatable({},{__close=function() end})")?
+            .remove(0);
+        let proto = Proto {
+            max_stack: 2,
+            code: vec![
+                abc("TBC", 0, 0, 0)?,
+                Instruction::abc("RETURN", 1, 0, 0, true)?.0,
+            ],
+            ..Proto::default()
+        };
+        let mut frame = Frame::new(Rc::new(ByteFn::loaded(proto, Value::Nil)), vec![])?;
+        frame.write(0, resource)?;
+        let id = vm.alloc();
+        vm.set(id, Key::Int(1), Value::Int(42));
+        let original = vec![Value::Table(id), Value::Nil, Value::Int(7)];
+        frame.store_results(1, 0, &original)?;
+        assert!(frame.spill_extent > 0);
+        assert!(matches!(vm.step_frame(&mut frame)?, Step::Call(..)));
+        assert_eq!(frame.spill_extent, 0);
+        // A debug callback can replace a temporary while the method runs.
+        frame.write(1, Value::Nil)?;
+        vm.emergency_collection();
+        assert_eq!(vm.get(id, Value::Int(1)), Value::Int(42));
+        frame.accept(vec![Value::Bool(true)])?;
+        assert!(matches!(vm.step_frame(&mut frame)?,Step::End(ByteExit::Return(v)) if v==original));
         Ok(())
     }
 

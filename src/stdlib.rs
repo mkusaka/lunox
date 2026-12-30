@@ -62,7 +62,7 @@ pub(crate) fn numeric(value: &Value) -> Option<Value> {
 }
 
 pub(crate) fn exact_int(n: f64) -> Option<i64> {
-    (n.fract() == 0.0 && (i64::MIN as f64..-(i64::MIN as f64)).contains(&n)).then_some(n as i64)
+    ((i64::MIN as f64..-(i64::MIN as f64)).contains(&n) && n.fract() == 0.0).then_some(n as i64)
 }
 
 pub(crate) fn integer(value: &Value) -> Result<i64, String> {

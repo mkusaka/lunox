@@ -1,0 +1,72 @@
+use super::{Key, Value};
+
+// Classify raw binary64 bits independently of fract() and the range
+// conversion. Subnormal values are non-integral except for signed zero.
+#[kani::proof]
+fn binary64_key_domains() {
+    let raw = kani::any::<u64>();
+    let n = f64::from_bits(raw);
+    let exponent = (raw >> 52) & 0x7ff;
+    let fraction = raw & ((1u64 << 52) - 1);
+    let nan = exponent == 0x7ff && fraction != 0;
+    let integer = (raw << 1) == 0
+        || raw == 0xc3e0_0000_0000_0000
+        || ((1023..1086).contains(&exponent)
+            && (exponent >= 1075 || fraction & ((1u64 << (1075 - exponent)) - 1) == 0));
+    let key = Key::new(Value::Float(n));
+    match Key::cursor(Value::Float(n)) {
+        Some(Key::Float(bits)) => assert!(!nan && !integer && bits == raw),
+        None => assert!(nan || integer),
+        _ => unreachable!(),
+    }
+    assert_eq!(key.is_none(), nan);
+    assert_eq!(matches!(key, Some(Key::Int(_))), integer);
+    match key {
+        Some(Key::Int(i)) => {
+            // A float round trip alone cannot distinguish adjacent
+            // integers above 2^53. Recover the exact unsigned magnitude.
+            let significand = fraction | (1u64 << 52);
+            let magnitude = if raw << 1 == 0 {
+                0
+            } else if exponent >= 1075 {
+                significand << (exponent - 1075)
+            } else {
+                significand >> (1075 - exponent)
+            };
+            assert!(i.unsigned_abs() == magnitude);
+            assert!((i < 0) == (raw >> 63 != 0 && magnitude != 0));
+            assert!(matches!(Key::cursor(Value::Int(i)), Some(Key::Int(v)) if i == v));
+        }
+        Some(Key::Float(bits)) => assert!(bits == raw),
+        None => assert!(nan),
+        _ => unreachable!(),
+    }
+}
+
+// References with the same numeric identifier in separate namespaces
+// must remain distinct. Exercise both directions of the actual adapter.
+#[kani::proof]
+#[kani::unwind(8)]
+fn nonnumeric_keys_keep_their_namespace() {
+    macro_rules! roundtrip {
+        ($variant:ident, $payload:ident) => {{
+            let Some(key @ Key::$variant(stored)) = Key::new(Value::$variant($payload)) else {
+                unreachable!()
+            };
+            assert!(stored == $payload);
+            assert!(matches!(key.value(), Value::$variant(out) if out == $payload));
+        }};
+    }
+    let id = kani::any::<usize>();
+    let light = kani::any::<u64>();
+    let flag = kani::any::<bool>();
+    let native = if flag { "print" } else { "next" };
+    assert!(Key::new(Value::Nil).is_none());
+    roundtrip!(Table, id);
+    roundtrip!(Userdata, id);
+    roundtrip!(Function, id);
+    roundtrip!(Thread, id);
+    roundtrip!(Bool, flag);
+    roundtrip!(UpvalueId, light);
+    roundtrip!(Native, native);
+}

@@ -1,0 +1,98 @@
+# Error recovery across yielding close methods
+
+[The protected error proof](fragments/protected.rs) runs as part of
+[finalization.rs](finalization.rs). The source checker compares the
+executable bodies of four helpers with [coroutine.rs](../src/coroutine.rs).
+
+- The reverse boundary search finds the innermost protected activation,
+  retaining its debug base. If it fails, no protection is present.
+- The recovery handler is selected for fresh errors at an xpcall frame.
+  A successful close resumes a previously handled error and bypasses
+  the handler. The VM also suppresses handling for host allocation
+  errors, whose classification is outside this proof.
+- Suspension pushes the exact error object and message and supplies
+  the resource and error to the method in that order.
+- Resumption consumes exactly one matching activation, overwrites any
+  transient pending error and restores the original message. An empty
+  stack or a different activation is unchanged. A nested pair restores
+  both errors in reverse order.
+
+## Trace and limits
+
+`unwind` starts at a protected boundary above an arbitrary prefix.
+It uses the production closer stack pop and the four protected helpers.
+For any finite list of resources and callback reports it proves that
+every resource is passed to its method once in reverse order. Every
+method receives the latest error. Success preserves the previous
+transformation. Failure replaces the error and selects the active
+handler again if present. At the end, the original stack prefix is
+intact and the resulting error is that of the most recent failure,
+or the initial error when every closer succeeded.
+
+The model projects values to identity tokens. Callback reports specify
+success or a new error and its handler output. It assumes that suspended
+callbacks eventually return or fail and
+nested execution leaves the saved activation reachable. It does not
+verify the handler's computation, scheduler, debugger or GC, lookup of
+callable metamethods, thread self-close, or C-host exits.
+
+The Rust regression
+`repeated_close_yields_transform_only_the_replacement_error` runs
+three closers with two yields each. The middle closer fails. The test
+checks object identity through collections, exact xpcall invocation
+counts and the final replacement. The same script passes Lua 5.5.1.
+
+## Ordinary CLOSE and RETURN
+
+[The pending return proof](fragments/pending.rs) checks
+`advance_close` and `pending_results` against the bytecode VM. Every
+successful close consumes one eligible resource in reverse order,
+retaining the original result list across each callback. The next
+advance after completion cannot replay the return. CLOSE retains the
+outer registrations below its level. RETURN drains the entire list.
+
+While a method runs, the projected root slice equals the original
+result list. The concrete frame passes this slice to both active root
+refresh and suspended tracing. This matters when the VM materializes a
+scalar spill. Removing the list from the frame before refresh can leave
+the original objects rooted only by mutable registers.
+
+The regression
+`pending_return_remains_rooted_when_a_closer_changes_temporaries`
+replaces a temporary after the spill is materialized, forces collection
+and checks both the table contents and the resumed result list. The
+proof covers the root inputs and successful close transitions. It
+assumes callback completion preserves the frame's private pending list.
+It excludes the collector's subsequent graph traversal.
+
+## Failure while closing a normal scope
+
+`interrupted` composes ordinary closing with protected unwinding. A
+chosen eligible registration fails after all newer methods succeed.
+The failed registration is already consumed. The proof follows the
+remaining methods in reverse order, including registrations below the
+original CLOSE level, and establishes exact coverage of the initial
+stack across both traces. Recovery produces the most recent error
+instead of the pending result list.
+
+The regression
+`failed_close_discards_the_return_and_unwinds_outer_resources_once`
+checks explicit CLOSE and RETURN with a yielding failed method,
+collection and an outer resource. The test runs both source and
+serialized bytecode. The same script passes Lua 5.5.1.
+
+## Removing a close method after registration
+
+Lua looks up the method again at close time. If it was removed, the
+protected dispatcher attempts to call nil, retaining the saved error
+and both arguments. The proof checks that the dispatched target is nil
+when the method is absent. Runtime call resolution then looks for
+`__call` on nil. A failed call raises a fresh error, allowing xpcall
+to handle the replacement.
+
+`removed_close_method_dispatches_nil_or_raises_a_new_error` exercises
+all eight combinations of ordinary or coroutine execution, normal
+return or failure, and callable or non-callable nil. It checks the
+handler count and the error observed by the outer resource through
+source execution and serialized bytecode. The same script passes
+Lua 5.5.1.

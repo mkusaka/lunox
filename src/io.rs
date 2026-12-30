@@ -120,8 +120,19 @@ impl Lua {
         if name == "io.output" {
             return Ok(vec![self.default_stream(true, args.first())?]);
         }
+        let output = self.readers.output;
+        #[cfg(feature = "c-host")]
+        let output =
+            if !self.readers.host_streams.is_empty() && matches!(name, "io.write" | "io.flush") {
+                match self.default_stream(true, None)? {
+                    Value::Userdata(id) => Some(id),
+                    _ => return Err("default output file is closed".into()),
+                }
+            } else {
+                output
+            };
         if matches!(name, "io.write" | "io.flush")
-            && let Some(id) = self.readers.output
+            && let Some(id) = output
         {
             let file = Value::Userdata(id);
             if self.readers.file_type(&file) == Some("closed file") {
@@ -139,18 +150,22 @@ impl Lua {
             );
         }
         let mut destination = stdout.clone();
+        let mut external = false;
         let args = if name.starts_with("io.file.") {
-            if args.first() != Some(&stdout)
-                && !matches!(args.first(), Some(Value::Userdata(id)) if self.readers.stderr_id==Some(*id))
-            {
+            let Some(Value::Userdata(id)) = args.first() else {
+                return Err("file expected".into());
+            };
+            #[cfg(feature = "c-host")]
+            let id = self.readers.host_streams.get(id).unwrap_or(id);
+            if *id != self.stdout_id && self.readers.stderr_id != Some(*id) {
                 return Err("file expected".into());
             }
+            external = *id != self.stdout_id;
             destination = args[0].clone();
             &args[1..]
         } else {
             args
         };
-        let external = destination != stdout && self.stderr.is_some();
         let failed = |err: std::io::Error| {
             crate::writer::failure(&err.to_string(), i64::from(err.raw_os_error().unwrap_or(5)))
         };
@@ -162,6 +177,12 @@ impl Lua {
                 None => return Err("value expected".into()),
             },
             "io.flush" | "io.file.flush" => {
+                #[cfg(feature = "c-host")]
+                if !self.readers.host_streams.is_empty()
+                    && let Err(err) = self.host_write_stream(external, true, &[])
+                {
+                    return Ok(failed(err));
+                }
                 if external
                     && let Some(stream) = self.stderr.as_mut()
                     && let Err(err) = stream.flush()
@@ -182,6 +203,13 @@ impl Lua {
                         }
                         _ => return Err(self.bad_argument(name, index + 1, "string", arg)),
                     };
+                    #[cfg(feature = "c-host")]
+                    if !self.readers.host_streams.is_empty() {
+                        if let Err(err) = self.host_write_stream(external, false, data) {
+                            return Ok(failed(err));
+                        }
+                        continue;
+                    }
                     if external && let Some(stream) = self.stderr.as_mut() {
                         if let Err(err) = stream.write_all(data) {
                             return Ok(failed(err));

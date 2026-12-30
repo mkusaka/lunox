@@ -506,7 +506,7 @@ impl Lua {
             && result.is_ok()
             && let Some((_, value)) = close.pop()
         {
-            if let Some(method) = self.metamethod(&value, "__close") {
+            if let Some(method) = self.close_metamethod(&value) {
                 let slots = std::mem::replace(s, ApiStack::new(b"", vec![])?);
                 let next = ApiContinuation {
                     resume_with: ApiContinuation::resume_inner,
@@ -952,11 +952,10 @@ impl Lua {
                     };
                     let raw = cmd.starts_with("raw");
                     if set {
-                        let k = Key::new(key).ok_or("invalid key")?;
                         if raw {
-                            self.checked_set(table_id(base)?, k, v)?
+                            self.checked_set(table_id(base)?, Key::writable(key)?, v)?
                         } else {
-                            self.assign_value(base, k, v)?
+                            self.assign_op(base, key, v)?.finish(self)?;
                         }
                         continue;
                     }

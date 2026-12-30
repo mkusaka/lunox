@@ -668,12 +668,11 @@ verus! {
         ensures ({
             let u=code(stack.last());
             let fresh=!m.contains(u);
-            let remaining=if fresh { p.remove(u) } else { p };
             let q=discovered(m,ids(code,stack));
             let after=if fresh { ids(code,next)+ready } else { ids(code,next) };
             &&& out==Some((stack.last(),fresh))
-            &&& forall |k:K| #[trigger] reflects(code,k,m.insert(u),
-                remaining,visited,left)
+            &&& fresh ==> (forall |k:K| #[trigger] reflects(code,k,m.insert(u),p.remove(u),visited,left))
+            &&& !fresh ==> (forall |k:K| #[trigger] reflects(code,k,m.insert(u),p,visited,left))
             &&& progress(h,(true,m,q,p),seq![(u,list)])==
                 (true,m.insert(u),discovered(m.insert(u),after),
                  if fresh { consume(p,u,list) } else { p })
@@ -682,13 +681,17 @@ verus! {
         let top=stack.last();
         let u=code(top);
         let fresh=!m.contains(u);
-        let remaining=if fresh { p.remove(u) } else { p };
         let xs=ids(code,stack);
         assert(reflects(code,top,m,p,seen,wait));
         assert(xs.last()==u);
         assert(ids(code,stack.drop_last()) =~= xs.drop_last());
-        assert forall |k:K| #[trigger] reflects(code,k,m.insert(u),
-            remaining,visited,left) by {
+        assert forall |k:K| #[trigger] reflects(code,k,m.insert(u),p.remove(u),visited,left)
+            || !fresh by {
+            assert(reflects(code,k,m,p,seen,wait));
+            if k!=top { assert(code(k)!=u); }
+        }
+        assert forall |k:K| #[trigger] reflects(code,k,m.insert(u),p,visited,left)
+            || fresh by {
             assert(reflects(code,k,m,p,seen,wait));
             if k!=top { assert(code(k)!=u); }
         }
@@ -705,7 +708,7 @@ verus! {
 }
 
 // A record gives the pre-insertion map and the key and value in a Wait
-// event. Model entry(k).or_default().push(v) by the new bucket's content,
+// event. Model defer_value by the new bucket's content,
 // leaving its capacity and the map's internal node representation free.
 verus! {
     type WaitTrace<K> = Seq<(Map<K,Vec<K>>,K,K)>;
@@ -721,9 +724,7 @@ verus! {
         else {
             let (prior,key,value)=steps.last();
             &&& wait_steps(start,steps.drop_last(),prior)
-            &&& end.contains_key(key)
-            &&& end==prior.insert(key,end[key])
-            &&& end[key]@==values_for(prior,key).push(value)
+            &&& queue_step::deferred(prior,key,value,end)
         }
     }
 
@@ -794,6 +795,8 @@ verus! {
                 assert(ids(code,end[k]@) =~= ids(code,old_values).push(code(value)));
             } else {
                 assert(code(key)!=code(k));
+                assert(end.remove(key).contains_key(k)==prior.remove(key).contains_key(k));
+                if prior.contains_key(k) { assert(end.remove(key)[k]==prior.remove(key)[k]); }
                 assert(bucket(after,code(k))==bucket(before,code(k)));
             }
         }
@@ -1214,6 +1217,198 @@ verus! {
         drained_is_least(h,work_view(code,end),n);
         assert forall |k:K| #[trigger] end.seen.contains(k)==reach(h,n).contains(code(k)) by {
             assert(reflects(code,k,end.marked,end.pending,end.seen,end.wait));
+        }
+    }
+}
+
+// The second traversal starts with exactly the first pass's visited set
+// and waiting map, including keys which were not ordinary roots.
+verus! {
+    spec fn resumed_trace<K>(h:Heap,code:spec_fn(K)->int,start:Snapshot<K>,
+                             steps:Seq<Visit<K>>,end:Snapshot<K>) -> bool
+        decreases steps.len(),
+    {
+        if steps.len()==0 { start==end }
+        else {
+            &&& resumed_trace(h,code,start,steps.drop_last(),steps.last().before)
+            &&& pop_scan(h,code,steps.last(),end)
+        }
+    }
+
+    proof fn resumed_invariant<K>(h:Heap,code:spec_fn(K)->int,start:Snapshot<K>,
+                                  steps:Seq<Visit<K>>,end:Snapshot<K>,closed:ISet<int>)
+        requires
+            forall |k:K,j:K| #![trigger code(k),code(j)] code(k)==code(j) ==> k==j,
+            round(h,closed)==closed,
+            aligned(code,start),
+            invariant_at(h,work_view(code,start),closed),
+            resumed_trace(h,code,start,steps,end),
+        ensures aligned(code,end), invariant_at(h,work_view(code,end),closed),
+        decreases steps.len(),
+    {
+        if steps.len()>0 {
+            resumed_invariant(h,code,start,steps.drop_last(),steps.last().before,closed);
+            preserve_scan(h,code,steps.last(),end,closed);
+        }
+    }
+
+    proof fn atomic_trace<K>(h:Heap,code:spec_fn(K)->int,roots:Seq<K>,registered:ISet<int>,
+        first:Seq<Visit<K>>,a:Snapshot<K>,start:Snapshot<K>,second:Seq<Visit<K>>,b:Snapshot<K>,
+        n:nat,k:nat)
+        requires
+            forall |i:K,j:K| #![trigger code(i),code(j)] code(i)==code(j) ==> i==j,
+            gc_graph::seeded(h,code,roots),
+            pass_trace(h,code,roots,first,a),
+            a.stack.len()==0, reach(h,n+1)==reach(h,n),
+            start.seen==a.seen, start.wait==a.wait,
+            start.marked==a.marked, start.pending==a.pending,
+            forall |x:int| #[trigger] ids(code,start.stack).contains(x)
+                ==batch(registered,a.marked).contains(x),
+            ({
+                let h2=augmented(h,batch(registered,a.marked));
+                &&& resumed_trace(h2,code,start,second,b)
+                &&& b.stack.len()==0
+                &&& reach(h2,k+1)==reach(h2,k)
+            }),
+        ensures ({
+            let h2=augmented(h,batch(registered,reach(h,n)));
+            &&& a.marked==reach(h,n)
+            &&& b.marked==reach(h2,k)
+            &&& registered.subset_of(b.marked)
+            &&& a.marked.subset_of(b.marked)
+            &&& forall |i:K| #[trigger] b.seen.contains(i)==reach(h2,k).contains(code(i))
+        }),
+    {
+        keeps_roots(h,n);
+        pass_invariant(h,code,roots,first,a,reach(h,n));
+        assert(ids(code,a.stack) =~= Seq::<int>::empty());
+        empty_stack(a.marked,a.pending);
+        drained_is_least(h,work_view(code,a),n);
+        let extra=batch(registered,a.marked);
+        let h2=augmented(h,extra);
+        keeps_roots(h2,k);
+        assert(h.roots.subset_of(reach(h2,k)));
+        assert(extra.subset_of(reach(h2,k)));
+        assert(round(h,reach(h2,k)) =~= round(h2,reach(h2,k)));
+        bounded(h,n,reach(h2,k));
+        restart(h,work_view(code,a),extra,reach(h2,k));
+        assert(discovered(start.marked,ids(code,start.stack)) =~= a.marked.union(extra));
+        assert(work_view(code,start)==resume(work_view(code,a),extra));
+        resumed_invariant(h2,code,start,second,b,reach(h2,k));
+        assert(ids(code,b.stack) =~= Seq::<int>::empty());
+        empty_stack(b.marked,b.pending);
+        drained_is_least(h2,work_view(code,b),k);
+        assert forall |x:int| registered.contains(x) implies b.marked.contains(x) by {
+            if !a.marked.contains(x) { assert(extra.contains(x)); }
+        }
+        assert forall |i:K| #[trigger] b.seen.contains(i)==reach(h2,k).contains(code(i)) by {
+            assert(reflects(code,i,b.marked,b.pending,b.seen,b.wait));
+        }
+    }
+}
+
+#[path = "fragments/finalizer_batch.rs"]
+mod finalizer_batch;
+use finalizer_batch::partition;
+
+verus! {
+    // Map the scheduler's usize table indices into the same identity
+    // namespace as the stack. No assumption that registrations are unique.
+    spec fn tables<K>(table:spec_fn(usize)->K,indices:Seq<usize>) -> Seq<K> {
+        Seq::new(indices.len(),|i:int| table(indices[i]))
+    }
+
+    proof fn scheduled_batch<K>(code:spec_fn(K)->int,table:spec_fn(usize)->K,
+        indices:Seq<usize>,live:Seq<bool>,m:ISet<int>,n:nat,x:int)
+        requires
+            n<=indices.len(),live.len()==indices.len(),
+            forall |i:int| 0<=i<indices.len() ==> #[trigger] live[i]==m.contains(code(table(indices[i]))),
+        ensures ({
+            let pending=partition(indices,live,n,false);
+            ids(code,tables(table,pending)).contains(x)==
+                (ids(code,tables(table,indices.take(n as int))).contains(x) && !m.contains(x))
+        }),
+        decreases n,
+    {
+        if n>0 {
+            let j=(n-1) as nat;
+            scheduled_batch(code,table,indices,live,m,j,x);
+            let v=code(table(indices[j as int]));
+            let prior=ids(code,tables(table,indices.take(j as int)));
+            let full=ids(code,tables(table,indices.take(n as int)));
+            assert(full =~= prior.push(v));
+            push_membership(prior,v,x);
+            let old=partition(indices,live,j,false);
+            let pending=partition(indices,live,n,false);
+            if !live[j as int] {
+                let prev=ids(code,tables(table,old));
+                assert(ids(code,tables(table,pending)) =~= prev.push(v));
+                push_membership(prev,v,x);
+            }
+        }
+    }
+}
+
+// Clearing weak values can delete a strong key from an already-scanned
+// table. The traversal does not read that row again, even if a cycle
+// puts the same table back on the stack during resurrection.
+verus! {
+    spec fn unvisited_rows<K>(h:Heap,post:Heap,code:spec_fn(K)->int,visited:Set<K>) -> bool {
+        forall |o:K| #![trigger code(o)] !visited.contains(o) ==> {
+            let u=code(o);
+            &&& forall |x:int| #[trigger] post.edges.contains((u,x))==h.edges.contains((u,x))
+            &&& forall |x:int,y:int| #[trigger] post.weak_keys.contains((u,x,y))==
+                h.weak_keys.contains((u,x,y))
+        }
+    }
+
+    proof fn unchanged_scan<K>(h:Heap,post:Heap,code:spec_fn(K)->int,visited:Set<K>,
+                               o:K,m:ISet<int>,ready:Seq<K>,pairs:Seq<(K,K)>)
+        requires
+            unvisited_rows(h,post,code,visited), !visited.contains(o),
+            gc_graph::scan(post,m,code,o,ready,pairs),
+        ensures gc_graph::scan(h,m,code,o,ready,pairs),
+    {
+        let u=code(o);
+        let list=gc_graph::pair_ids(code,pairs);
+        assert forall |k:int,v:int| #[trigger] list.contains((k,v)) ==
+            (h.weak_keys.contains((u,k,v)) && !m.contains(k) && k!=u) by {
+            assert(post.weak_keys.contains((u,k,v))==h.weak_keys.contains((u,k,v)));
+        }
+        assert forall |x:int| #[trigger] ids(code,ready).contains(x)==outgoing(h,m,u,x) by {
+            assert(post.edges.contains((u,x))==h.edges.contains((u,x)));
+            if outgoing(post,m,u,x) && !post.edges.contains((u,x)) {
+                let k=choose |k:int| post.weak_keys.contains((u,k,x)) && m.insert(u).contains(k);
+                assert(h.weak_keys.contains((u,k,x)));
+            }
+            if outgoing(h,m,u,x) && !h.edges.contains((u,x)) {
+                let k=choose |k:int| h.weak_keys.contains((u,k,x)) && m.insert(u).contains(k);
+                assert(post.weak_keys.contains((u,k,x)));
+            }
+        }
+    }
+
+    proof fn after_clearing<K>(h:Heap,post:Heap,code:spec_fn(K)->int,start:Snapshot<K>,
+                               steps:Seq<Visit<K>>,end:Snapshot<K>)
+        requires
+            unvisited_rows(h,post,code,start.seen),
+            resumed_trace(post,code,start,steps,end),
+        ensures
+            start.seen.subset_of(end.seen),
+            resumed_trace(h,code,start,steps,end),
+        decreases steps.len(),
+    {
+        if steps.len()>0 {
+            let v=steps.last();
+            let s=v.before;
+            after_clearing(h,post,code,start,steps.drop_last(),s);
+            let o=s.stack.last();
+            assert(end.seen==s.seen.insert(o));
+            if v.fresh {
+                assert(!s.seen.contains(o));
+                unchanged_scan(h,post,code,start.seen,o,s.marked,v.ready,wait_pairs(v.deferred));
+            }
+            assert(pop_scan(h,code,v,end));
         }
     }
 }

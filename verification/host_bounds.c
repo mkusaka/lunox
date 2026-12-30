@@ -150,7 +150,31 @@ static void check_strings(void) {
     }
 }
 
+static void check_file_reply(void) {
+    size_t len=arbitrary_size();
+    int64_t requested=(int64_t)file_chunk(len);
+    int64_t result=arbitrary_handle(), payload=arbitrary_handle();
+    assert(requested>=0 && requested<=65536 && (size_t)requested<=len);
+    assert(file_reply_fits(0,arbitrary_handle(),result,payload)==(payload==0));
+    if (file_reply_fits(1,requested,result,payload)) {
+        assert(payload>=0 && (size_t)payload<=len);
+        assert(result<=0 ? payload==0 : payload==result && result<=requested);
+    }
+    if (result>0 && result<=requested) assert(file_reply_fits(1,requested,result,result));
+    if (result<=0) assert(file_reply_fits(1,requested,result,0));
+}
+
+static void check_file_write(void) {
+    size_t len=arbitrary_size(), used=arbitrary_size();
+    __CPROVER_assume(used<len && len<=INT64_MAX);
+    size_t chunk=file_chunk(len-used);
+    assert(chunk && chunk<=65536 && used+chunk<=len);
+    assert((int64_t)(used+chunk)>(int64_t)used);
+}
+
 int main(void) {
+    check_file_reply();
+    check_file_write();
     check_strings();
     check_reader();
     check_workspace_sizes();

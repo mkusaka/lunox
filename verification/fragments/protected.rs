@@ -1,0 +1,278 @@
+//! Protected coroutine unwinding. Error values and handler identities are
+//! opaque. Unrelated frames neither catch errors nor own a close message.
+use super::{CloseStack,Value};
+use vstd::prelude::*;
+
+verus! {
+enum Activation {
+    Other,
+    Protected(Option<Value>,Option<usize>),
+    Closing(Value,String),
+}
+type Stack=Vec<Activation>;
+enum ByteExit { TailCall(Value,Vec<Value>) }
+
+spec fn boundary(stack:Seq<Activation>,n:nat) -> Option<(usize,Option<usize>)>
+    decreases n,
+{
+    if n==0 || n>stack.len() { None }
+    else if let Activation::Protected(_,base)=stack[n-1] {
+        Some(((n-1) as usize,base))
+    } else { boundary(stack,(n-1) as nat) }
+}
+
+    fn protected_boundary(stack: &[Activation]) -> (out: Option<(usize, Option<usize>)>)
+        ensures out==boundary(stack@,stack@.len()),
+    {
+        // START RUST
+        let mut i = stack.len();
+        while i != 0
+            invariant
+                i<=stack.len(),
+                boundary(stack@,i as nat)==boundary(stack@,stack@.len()),
+            decreases i,
+        {
+            i -= 1;
+            if let Activation::Protected(_, base) = &stack[i] {
+                return Some((i, *base));
+            }
+        }
+        None
+        // END RUST
+    }
+
+    fn recovery_handler(frame: &Activation, resumed: bool) -> (out: Option<Value>)
+        ensures out == match *frame {
+            Activation::Protected(handler,_) if !resumed => handler,
+            _ => None,
+        },
+    {
+        // START RUST
+        if resumed {
+            return None;
+        }
+        match frame {
+            Activation::Protected(handler, _) => handler.clone(),
+            _ => None,
+        }
+        // END RUST
+    }
+
+spec fn target(method:Option<Value>) -> Value {
+    match method {Some(f)=>f,None=>Value::Nil}
+}
+
+    fn suspend_closer(
+        stack: &mut Stack,
+        method: Option<Value>,
+        value: Value,
+        error: Value,
+        message: String,
+    ) -> (out: ByteExit)
+        requires old(stack).len()<usize::MAX,
+        ensures
+            final(stack)@==old(stack)@.push(Activation::Closing(error,message)),
+            out->TailCall_0==target(method), out->TailCall_1@==seq![value,error],
+    {
+        // START RUST
+        stack.push(Activation::Closing(error.clone(), message));
+        ByteExit::TailCall(method.unwrap_or(Value::Nil), vec![value, error])
+        // END RUST
+    }
+
+    fn resume_closer(
+        stack: &mut Stack,
+        pending: &mut Option<Value>,
+        resumed: &mut bool,
+    ) -> (out: Option<String>)
+        ensures ({
+            let s=old(stack)@;
+            if s.len()>0 && s.last() is Closing {
+                &&& out==Some(s.last()->Closing_1)
+                &&& final(stack)@==s.drop_last()
+                &&& *final(pending)==Some(s.last()->Closing_0)
+                &&& *final(resumed)
+            } else {
+                &&& out.is_none() && final(stack)@==s
+                &&& *final(pending)==*old(pending) && *final(resumed)==*old(resumed)
+            }
+        }),
+    {
+        // START RUST
+        if !matches!(stack.last(), Some(Activation::Closing(..))) {
+            return None;
+        }
+        let Activation::Closing(error, message) = stack.pop()? else {
+            return None;
+        };
+        *resumed = true;
+        *pending = Some(error);
+        Some(message)
+        // END RUST
+    }
+}
+
+verus! {
+proof fn nearest(stack:Seq<Activation>,n:nat)
+    requires n<=stack.len()<=usize::MAX,
+    ensures match boundary(stack,n) {
+        None => forall |j:int| 0<=j<n ==> !(stack[j] is Protected),
+        Some((i,base)) => i<n && stack[i as int] is Protected
+            && stack[i as int]->Protected_1==base
+            && (forall |j:int| i<j<n ==> !(stack[j] is Protected)),
+    },
+    decreases n,
+{
+    if n>0 && !(stack[n-1] is Protected) { nearest(stack,(n-1) as nat); }
+}
+
+proof fn append(s:Seq<Activation>,f:Activation,n:nat)
+    requires n<=s.len(),
+    ensures boundary(s.push(f),n)==boundary(s,n),
+    decreases n,
+{
+    if n>0 && !(s[n-1] is Protected) { append(s,f,(n-1) as nat); }
+}
+
+// Return from a nested closer. Its saved error can be distinct from the
+// suspended outer one. Consume both in LIFO order without reapplying the
+// protected handler or overwriting the message of the older activation.
+fn nested(stack:&mut Stack,first:Value,second:Value,a:String,b:String,pending:&mut Option<Value>)
+    -> (out:Option<(String,String)>)
+    requires old(stack).len()+2<=usize::MAX,
+    ensures out==Some((b,a)), *final(pending)==Some(first), final(stack)@==old(stack)@,
+{
+    suspend_closer(stack,Some(Value::Token(0)),Value::Token(1),first,a);
+    suspend_closer(stack,Some(Value::Token(0)),Value::Token(1),second,b);
+    let mut resumed=false;
+    let inner=resume_closer(stack,pending,&mut resumed)?;
+    assert(resumed && *pending==Some(second));
+    resumed=false;
+    let outer=resume_closer(stack,pending,&mut resumed)?;
+    assert(resumed);
+    Some((inner,outer))
+}
+
+#[derive(Clone,Copy)]
+struct Failure {
+    raw:Value,
+    handled:Value,
+}
+
+#[derive(Clone,Copy)]
+struct Report {
+    method:Option<Value>,
+    replacement:Option<Failure>,
+}
+
+struct Call {
+    method:Value,
+    value:Value,
+    error:Value,
+    handler:Option<Value>,
+}
+
+spec fn chosen(error:Failure,handler:Option<Value>) -> Value {
+    if handler.is_some() {error.handled} else {error.raw}
+}
+
+spec fn latest(initial:Failure,reports:Seq<Report>,n:nat) -> Failure
+    decreases n,
+{
+    if n==0 { initial }
+    else if reports[n-1].replacement.is_some() { reports[n-1].replacement.unwrap() }
+    else { latest(initial,reports,(n-1) as nat) }
+}
+
+spec fn ordered(calls:Seq<Call>,items:Seq<Value>,reports:Seq<Report>,initial:Failure,handler:Option<Value>) -> bool {
+    forall |j:int| 0<=j<calls.len() ==> (
+        #[trigger] calls[j].method==target(reports[j].method)
+        && calls[j].value==items[items.len()-1-j]
+        && calls[j].error==chosen(latest(initial,reports,j as nat),handler)
+        && calls[j].handler==(if reports[j].replacement.is_some() {handler} else {None}))
+}
+
+// The stack prefix can contain other protected or suspended calls.
+// A successful close resumes the saved error even if nested calls
+// changed the current pending slot. A fresh error starts recovery again.
+fn unwind(prefix:&mut Stack,closers:&mut CloseStack,handler:Option<Value>,base:Option<usize>,
+          initial:Failure,reports:&Vec<Report>) -> (out:Option<(Vec<Call>,Value)>)
+    requires
+        old(prefix).len()+2<=usize::MAX,
+        old(closers).values.len()==reports.len()==old(closers).registers.len(),
+    ensures
+        final(prefix)@==old(prefix)@,
+        final(closers).values.len()==0 && final(closers).registers.len()==0,
+        out.is_some(), out.unwrap().0.len()==reports.len(),
+        ordered(out.unwrap().0@,old(closers).values@,reports@,initial,handler),
+        out.unwrap().1==chosen(latest(initial,reports@,reports@.len()),handler),
+{
+    let marker=Activation::Protected(handler,base);
+    let index=prefix.len();
+    prefix.push(marker);
+    let mut current=chosen_exec(initial,recovery_handler(&prefix[index],false));
+    let mut calls=Vec::new();
+    let ghost items=closers.values@;
+    while calls.len()<reports.len()
+        invariant
+            prefix@==old(prefix)@.push(Activation::Protected(handler,base)),
+            index==old(prefix).len(), index+2<=usize::MAX,
+            calls.len()<=reports.len()==items.len(),
+            items==old(closers).values@,
+            closers.values.len()==closers.registers.len()==reports.len()-calls.len(),
+            closers.values@==items.take(closers.values.len() as int),
+            ordered(calls@,items,reports@,initial,handler),
+            current==chosen(latest(initial,reports@,calls@.len()),handler),
+        decreases reports.len()-calls.len(),
+    {
+        let i=calls.len();
+        let report=reports[i];
+        let resource=closers.pop_from(0)?;
+        assert(resource==items[items.len()-1-i]);
+        assert(closers.values@ =~= items.take(closers.values.len() as int));
+        let ghost saved=prefix@;
+        let request=suspend_closer(prefix,report.method,resource,current,String::new());
+        let ByteExit::TailCall(method,args)=request;
+        let mut resumed=false;
+        let mut pending=None;
+        match report.replacement {
+            None => {
+                resume_closer(prefix,&mut pending,&mut resumed)?;
+            }
+            Some(_) => {
+                // The failed callback was above the original boundary.
+                proof { append(saved,prefix@.last(),saved.len()); }
+                assert(boundary(prefix@,prefix@.len())==Some((index,base)));
+                prefix.pop();
+            }
+        }
+        let (at,_)=protected_boundary(prefix)?;
+        assert(at==index);
+        let apply=recovery_handler(&prefix[at],resumed);
+        current=match report.replacement {
+            None => pending?,
+            Some(error) => chosen_exec(error,apply),
+        };
+        let ghost prior=calls@;
+        calls.push(Call{method,value:args[0],error:args[1],handler:apply});
+        assert forall |j:int| 0<=j<calls.len() implies (
+            #[trigger] calls@[j].method==target(reports@[j].method)
+            && calls@[j].value==items[items.len()-1-j]
+            && calls@[j].error==chosen(latest(initial,reports@,j as nat),handler)
+            && calls@[j].handler==(if reports@[j].replacement.is_some() {handler} else {None})) by {
+            if j<i { assert(prior[j].method==target(reports@[j].method)); }
+        }
+    }
+    prefix.pop();
+    Some((calls,current))
+}
+
+fn chosen_exec(error:Failure,handler:Option<Value>) -> (out:Value)
+    ensures out==chosen(error,handler),
+{
+    if handler.is_some() { error.handled } else { error.raw }
+}
+}
+
+#[path = "pending.rs"]
+mod pending;

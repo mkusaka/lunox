@@ -113,7 +113,20 @@ and control flow through callbacks.
   Each math opener creates separate random and seed closures sharing
   one 32-byte userdata. Each pair owns an independent stream. Once its
   address is exported, the adapter synchronizes the words on each call.
-  Separate IO exports still share standard streams.
+  Each IO opener publishes fresh `luaL_Stream` userdata and the
+  registry's `FILE*`, `_IO_input` and `_IO_output` entries. Standard
+  output and error writes and flushes go to the matching C streams.
+  Reopening the library shares the underlying standard descriptors.
+  Standard input reads share the host cursor. A read can block waiting
+  for input. It requests at most 1024 bytes per transfer and preserves
+  the next byte after numeric conversion. Virtual files, including those
+  from `io.tmpfile`, expose an unbuffered `luaL_Stream` via Linux
+  `fopencookie`. Reads, writes and seeks use the same cursor from C and Lua.
+  Keep the userdata rooted while using the stream on the state owner
+  thread. Close it through Lua or its `closef`. There is no underlying
+  file descriptor for `fileno` or access to ambient filesystem paths.
+  The [CBMC harness](../verification/host_bounds.c) checks reply sizes
+  against C read buffers and progress of successful writes.
 * The OS library offers UTC calendar functions
   and the adapter uses [virtual temporary files](virtual-files.md). Opening
   the OS library exposes `os.exit`, which **terminates the embedding process**

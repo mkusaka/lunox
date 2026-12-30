@@ -244,6 +244,15 @@ impl Roots {
     }
 }
 
+#[inline]
+fn defer_value<K: Copy + Ord>(pending: &mut BTreeMap<K, Vec<K>>, key: K, value: K) {
+    if let Some(values) = pending.get_mut(&key) {
+        values.push(value);
+    } else {
+        pending.insert(key, vec![value]);
+    }
+}
+
 // Only a first visit wakes the values waiting on this key.
 #[inline]
 fn pop_mark<K: Copy + Ord>(
@@ -916,7 +925,7 @@ impl Lua {
                             match target {
                                 edges::Target::Skip => {}
                                 edges::Target::Ready(v) => queue.push(v),
-                                edges::Target::Wait(k, v) => pending.entry(k).or_default().push(v),
+                                edges::Target::Wait(k, v) => defer_value(&mut pending, k, v),
                             }
                         }
                     }

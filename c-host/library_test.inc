@@ -240,6 +240,80 @@ static void short_aliases(lua_State *L, Ledger *ledger) {
     }
 }
 
+static void standard_descriptors(lua_State *L) {
+    const char *names[]={"stdin","stdout","stderr"};
+    const char *keys[]={"_IO_input","_IO_output"};
+    FILE *channels[]={stdin,stdout,stderr};
+    assert(!lua_gettop(L));
+    assert(luaopen_io(L)==1);
+    for (int i=0;i<3;i++) {
+        assert(lua_getfield(L,1,names[i])==LUA_TUSERDATA);
+        assert(lua_rawlen(L,-1)==sizeof(luaL_Stream));
+        luaL_Stream *stream=luaL_checkudata(L,-1,LUA_FILEHANDLE);
+        assert(stream && stream->f==channels[i] && stream->closef);
+        assert(lua_topointer(L,-1)==stream);
+        if (i<2) {
+            assert(lua_getfield(L,LUA_REGISTRYINDEX,keys[i])==LUA_TUSERDATA);
+            assert(lua_rawequal(L,-1,-2));
+            lua_pop(L,1);
+        }
+        lua_pushcfunction(L,stream->closef);
+        lua_pushvalue(L,-2);
+        lua_call(L,1,2);
+        assert(lua_isnil(L,-2) && !strcmp(lua_tostring(L,-1),"cannot close standard file"));
+        lua_pop(L,3);
+    }
+    assert(luaopen_io(L)==1);
+    for (int i=0;i<3;i++) {
+        lua_getfield(L,1,names[i]);
+        lua_getfield(L,2,names[i]);
+        assert(!lua_rawequal(L,-1,-2));
+        lua_pop(L,2);
+    }
+    lua_setglobal(L,"second");
+    lua_setglobal(L,"first");
+    luaL_openselectedlibs(L,LUA_GLIBK,0);
+    assert(!luaL_dostring(L,
+        "assert(first.input()==second.stdin and first.output()==second.stdout);"
+        "assert(first.output(first.stderr)==first.stderr);"
+        "assert(second.write('')==first.stderr and second.type(first.stdout)=='file');"
+        "assert(second.input(first.stdin)==first.stdin)"));
+    lua_getglobal(L,"first");
+    lua_getfield(L,-1,"stderr");
+    lua_getfield(L,LUA_REGISTRYINDEX,"_IO_output");
+    assert(lua_rawequal(L,-1,-2));
+    lua_settop(L,0);
+}
+
+static void io_quotas(void) {
+    Ledger ledger={0};
+    lua_State *L=lua_newstate(tracked_alloc,&ledger,1);
+    assert(L);
+    lua_pushcfunction(L,luaopen_io);
+    ledger.reject_tag=LUA_TUSERDATA;
+    int status=lua_pcall(L,0,1,0);
+    ledger.reject_tag=0;
+    assert(status==LUA_ERRMEM);
+    lua_pop(L,1);
+    standard_descriptors(L);
+    lua_getglobal(L,"first");
+    lua_getfield(L,1,"tmpfile");
+    ledger.reject_tag=LUA_TUSERDATA;
+    status=lua_pcall(L,0,1,0);
+    ledger.reject_tag=0;
+    assert(status==LUA_ERRMEM);
+    lua_pop(L,1);
+    lua_getfield(L,1,"tmpfile");
+    assert(lua_pcall(L,0,1,0)==LUA_OK);
+    luaL_Stream *stream=luaL_checkudata(L,-1,LUA_FILEHANDLE);
+    assert(stream && stream->f && stream->closef);
+    lua_settop(L,0);
+    lua_gc(L,LUA_GCCOLLECT);
+    lua_gc(L,LUA_GCCOLLECT);
+    lua_close(L);
+    assert(!ledger.live);
+}
+
 static void prototype_aliases(lua_State *L, Ledger *ledger) {
     for (int binary=0; binary<=1; ++binary) {
         assert(!luaL_loadstring(L,"return function() return 'nested\\0constant' end"));
@@ -320,6 +394,7 @@ static void stack_counts(lua_State *L, Ledger *ledger) {
 }
 
 static void fresh_library_quotas(void) {
+    io_quotas();
     lua_State *ordinary=luaL_newstate();
     assert(ordinary);
     lua_gc(ordinary,LUA_GCCOLLECT);

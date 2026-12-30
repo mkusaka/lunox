@@ -14,9 +14,17 @@ use std::{
 };
 
 use super::test_memory::LIBRARIES;
+#[cfg(target_os = "linux")]
+#[path = "host_files.rs"]
+mod host_files;
+
 pub(super) struct Peer {
+    #[cfg(target_os = "linux")]
+    files: std::collections::HashMap<i64, usize>,
     catalog: usize,
     string_mt: usize,
+    #[cfg(target_os = "linux")]
+    file_methods: usize,
     natives: Vec<&'static str>,
     transfer: Values,
     // Keep the raised object distinct from a message handler's result.
@@ -203,6 +211,30 @@ fn send(status: i64, value: i64, data: &[u8]) -> Result<()> {
     write_reply(std::io::stdout().lock(), status, value, data)
 }
 
+fn stdin_reply_fits(request: i64, count: usize) -> bool {
+    match request {
+        -257..=-2 => count == 0,
+        -1 => count <= 1024,
+        0 => count <= 1,
+        1..=1024 => count <= request as usize,
+        _ => false,
+    }
+}
+
+pub(super) fn read_stdin(request: i64) -> std::io::Result<Vec<u8>> {
+    send(126, request, &[]).map_err(std::io::Error::other)?;
+    let (op, error, _, chunk) = receive()?;
+    if op != "stdin" || !stdin_reply_fits(request, chunk.len()) {
+        return Err(std::io::Error::other("invalid input reply"));
+    }
+    if error != 0 {
+        return Err(std::io::Error::from_raw_os_error(
+            i32::try_from(error).unwrap_or(5),
+        ));
+    }
+    Ok(chunk)
+}
+
 fn write_reply(mut out: impl Write, status: i64, value: i64, data: &[u8]) -> Result<()> {
     let mut write = || -> std::io::Result<()> {
         for w in [status, value, data.len() as i64] {
@@ -299,16 +331,37 @@ impl Lua {
             .ok_or("missing string metatable")?;
         vm.roots.value(&Table(string_mt));
         vm.set_raw_metatable(&bytes(""), None);
+        #[cfg(target_os = "linux")]
+        let file_methods = {
+            let mt = vm
+                .raw_metatable(&Userdata(vm.stdout_id))
+                .ok_or("missing file metatable")?;
+            let methods = table_id(vm.get_literal(mt, b"__index"))?;
+            vm.roots.value(&Table(methods));
+            if CHANNEL.with(|ch| ch.get().is_some()) {
+                // The bootstrap streams are internal routing targets.
+                // Only the handles published by luaopen_io run guest finalizers.
+                let io = table_id(vm.get_literal(0, b"io"))?;
+                for key in [b"stdin".as_slice(), b"stdout", b"stderr"] {
+                    vm.set_raw_metatable(&vm.get_literal(io, key), None);
+                }
+            }
+            methods
+        };
         let saved = vm.alloc();
         vm.peer = Some(Box::new(Peer {
             catalog: saved,
             string_mt,
+            #[cfg(target_os = "linux")]
+            file_methods,
             natives,
             transfer: vec![],
             allocation_error: std::rc::Weak::new(),
             external: vec![],
             copies: Default::default(),
             custom_allocator: false,
+            #[cfg(target_os = "linux")]
+            files: Default::default(),
             streams: Default::default(),
             patterns: Default::default(),
             thread_handles: Default::default(),
@@ -778,6 +831,14 @@ impl Lua {
                 id = usize::try_from(a).map_err(|_| "bad thread")?;
                 (op, a, b, data) = receive().map_err(|e| e.to_string())?;
             }
+            // stdio callbacks run under a FILE lock. No guest callbacks,
+            // GC, hook delivery, or Lua errors may cross this boundary.
+            #[cfg(target_os = "linux")]
+            if matches!(op.as_str(), "vread" | "vwrite" | "vseek" | "vclose") {
+                let (result, payload) = self.host_file(&op, a, b, data);
+                send(0, result, &payload)?;
+                continue;
+            }
             if op == "finish" {
                 if matches!(a, -2 | -3) {
                     let handle = if a == -3 {
@@ -960,6 +1021,8 @@ impl Lua {
                     send(114, id, &[])?;
                 }
                 for handle in peer.disposed.drain(..) {
+                    #[cfg(target_os = "linux")]
+                    peer.files.remove(&handle);
                     peer.streams.remove(&handle);
                     send(108, handle, &[])?;
                 }
@@ -1475,16 +1538,10 @@ impl Lua {
                 let key = s.pop()?;
                 let table = if a == 0 { self.host_globals() } else { x };
                 if set {
-                    let error = if key == Nil {
-                        "table index is nil"
-                    } else {
-                        "table index is NaN"
-                    };
-                    let key = Key::new(key).ok_or(error)?;
                     if op == "rawset" {
-                        self.checked_set(table_id(table)?, key, value)?
+                        self.checked_set(table_id(table)?, Key::writable(key)?, value)?
                     } else {
-                        self.assign_value(table, key, value)?
+                        self.assign_op(table, key, value)?.finish(self)?;
                     }
                 } else {
                     let v = if op == "rawget" {

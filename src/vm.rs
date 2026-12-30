@@ -47,6 +47,10 @@ enum KeyRef<'a> {
     UpvalueId(u64),
 }
 
+#[cfg(kani)]
+#[path = "key_proofs.rs"]
+mod key_proofs;
+
 impl Value {
     /// Construct an immutable Lua byte string. Clones share its storage.
     pub fn bytes(data: Vec<u8>) -> Self {
@@ -71,12 +75,10 @@ impl Key {
         Some(match v {
             Value::Nil => return None,
             Value::Float(x) if x.is_nan() => return None,
-            Value::Float(x)
-                if x.fract() == 0.0 && (i64::MIN as f64..-(i64::MIN as f64)).contains(&x) =>
-            {
-                Self::Int(x as i64)
-            }
-            Value::Float(x) => Self::Float(x.to_bits()),
+            Value::Float(x) => match crate::stdlib::exact_int(x) {
+                Some(i) => Self::Int(i),
+                None => Self::Float(x.to_bits()),
+            },
             Value::Bool(x) => Self::Bool(x),
             Value::Int(x) => Self::Int(x),
             Value::Bytes(x) => Self::shared(x),
@@ -87,6 +89,22 @@ impl Key {
             Value::Native(x) => Self::Native(x),
             Value::UpvalueId(x) => Self::UpvalueId(x),
         })
+    }
+
+    // next resumes from a stored key, without the float-to-integer
+    // coercion performed by ordinary reads and writes (Lua findindex).
+    fn cursor(value: Value) -> Option<Self> {
+        let float = matches!(value, Value::Float(_));
+        Self::new(value).filter(|k| !float || matches!(k, Self::Float(_)))
+    }
+
+    fn writable(value: Value) -> std::result::Result<Self, &'static str> {
+        let error = if matches!(value, Value::Nil) {
+            "table index is nil"
+        } else {
+            "table index is NaN"
+        };
+        Self::new(value).ok_or(error)
     }
 
     fn value(&self) -> Value {
@@ -882,8 +900,7 @@ impl Lua {
                 }
                 Target::Field(base, key) => {
                     let value = self.one(env, rhs)?;
-                    let key = Key::new(key.read()).ok_or("invalid table key")?;
-                    self.assign_op(base.read(), key, value)
+                    self.assign_op(base.read(), key.read(), value)
                         .map_err(|err| match target {
                             Expr::Index(base, _) => self.context(err, env, base),
                             _ => err,
@@ -917,8 +934,7 @@ impl Lua {
                     slot.replace(value);
                 }
                 Target::Field(base, key) => {
-                    let key = Key::new(key.read()).ok_or("invalid table key")?;
-                    self.assign_op(base.read(), key, value)
+                    self.assign_op(base.read(), key.read(), value)
                         .map_err(|err| match &targets[i] {
                             Expr::Index(base, _) => self.context(err, env, base),
                             _ => err,
@@ -1216,7 +1232,8 @@ impl Lua {
                     if let Some(k) = key {
                         let key = self.operand(env, k, false)?;
                         let v = self.one(env, e)?;
-                        let k = Key::new(key.read()).ok_or("invalid table key")?;
+                        let k = Key::writable(key.read())
+                            .map_err(|err| self.context(err.into(), env, k))?;
                         self.checked_set(id, k, v)?;
                     } else {
                         let vals = if i + 1 == fields.len() {
@@ -1607,6 +1624,13 @@ impl Lua {
         }
     }
 
+    // Registration requires an actual __close field. The field can
+    // disappear before dispatch, when even nil may have a __call.
+    fn close_metamethod(&self, value: &Value) -> Option<Value> {
+        self.metamethod(value, "__close")
+            .or_else(|| self.metamethod(&Value::Nil, "__call").map(|_| Value::Nil))
+    }
+
     fn register_close(&self, closers: &mut Values, name: &str, value: Value) -> Result<()> {
         if truth(&value) {
             if self.metamethod(&value, "__close").is_none() {
@@ -1688,7 +1712,7 @@ impl Lua {
             // A close method may itself run pcall. Keep the original error
             // out of the VM's pending slot until this invocation finishes.
             let pending = self.pending_error.take();
-            let result = match self.metamethod(&value, "__close") {
+            let result = match self.close_metamethod(&value) {
                 Some(method) => {
                     let mut args = vec![value];
                     if clean_exit {
@@ -1722,6 +1746,7 @@ impl Lua {
                     }
                     result
                 }
+                None if outcome.is_err() => Err("attempt to call a nil value".into()),
                 None => Err("attempt to call a nil value (metamethod 'close')".into()),
             };
             match result {
@@ -2473,7 +2498,7 @@ impl Lua {
                 let pair = tab.next(if key == Value::Nil {
                     None
                 } else {
-                    Some(Key::new(key).ok_or("invalid key to next")?)
+                    Some(Key::cursor(key).ok_or("invalid key to 'next'")?)
                 })?;
                 if let Some((k, v)) = pair {
                     return Ok(vec![k.value(), v]);
@@ -2483,7 +2508,7 @@ impl Lua {
             "rawget" => self.get(table_id(first)?, at(&args, 1)),
             "rawset" => {
                 let id = table_id(first)?;
-                let key = Key::new(at(&args, 1)).ok_or("invalid table key")?;
+                let key = Key::writable(at(&args, 1))?;
                 self.checked_set(id, key, at(&args, 2))?;
                 Value::Table(id)
             }

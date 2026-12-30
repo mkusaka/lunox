@@ -149,6 +149,7 @@ static void release_box(lua_State *L,HostObject *obj) {
 
 static void dispose_object(lua_State *L, HostObject **slot) {
     HostObject *obj=*slot;
+    detach_file(L,obj->id);
     *slot=obj->next;
     release_box(L,obj);
     client_resize(L,obj,obj->bytes,0);

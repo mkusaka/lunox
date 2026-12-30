@@ -98,4 +98,16 @@ static inline size_t string_allocation(size_t len) {
     return 24 + copy_prefix(len) + len + 1;
 }
 
+/* A cookie read may receive a short reply. All other operations
+ * reply with an integer only, even when the seek position is large. */
+static inline int file_reply_fits(int output,int64_t requested,
+                                  int64_t result,int64_t payload) {
+    if (!output || result<=0) return payload==0;
+    return payload==result && payload<=requested && requested<=65536;
+}
+
+static inline size_t file_chunk(size_t remaining) {
+    return remaining>65536 ? 65536 : remaining;
+}
+
 #endif

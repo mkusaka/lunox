@@ -11,12 +11,19 @@ fi
 bash scripts/build-host.sh
 cc "${flags[@]}" -pthread c-host/rejection.c -o "$out/rejection"
 timeout 15 "$out/rejection"
-for name in compare extra threads; do
+printf '! 25 0x1.8p+2%%tail\n%02048d\nvia lines\n%01026da\0b' 0 1 >"$out/input"
+for name in compare extra threads streams; do
     cc "${flags[@]}" -c "c-host/$name.c" -o "$out/$name.o"
     cc "${flags[@]}" "$out/$name.o" "$src/liblua.a" -lm -ldl -o "$out/reference"
     cc "${flags[@]}" "$out/$name.o" -L"$out" -llunox-host -Wl,-rpath,'$ORIGIN' -o "$out/candidate"
-    timeout 30 "$out/reference" >"$out/$name.expected"
-    timeout 30 "$out/candidate" >"$out/$name.actual"
+    if [[ $name == streams ]]; then
+        timeout 30 "$out/reference" <"$out/input" >"$out/$name.expected" 2>"$out/err.expected"
+        timeout 30 "$out/candidate" <"$out/input" >"$out/$name.actual" 2>"$out/err.actual"
+        diff -u "$out/err.expected" "$out/err.actual"
+    else
+        timeout 30 "$out/reference" >"$out/$name.expected"
+        timeout 30 "$out/candidate" >"$out/$name.actual"
+    fi
     diff -u "$out/$name.expected" "$out/$name.actual"
     cat "$out/$name.actual"
     if [[ $name == extra ]]; then
@@ -53,7 +60,7 @@ awk -v RS=';' '
     /extern const char lua_ident\[\]/ { print "lua_ident" }
 ' "$out/public.i" | sort -u >"$out/declared"
 nm -D --defined-only "$out/liblunox-host.so" | awk '{print $NF}' | sort -u >"$out/exported"
-nm -u "$out"/{compare,extra,threads}.o |
+nm -u "$out"/{compare,extra,threads,streams}.o |
     awk '$1 == "U" && $2 ~ /^lua/ {print $2}' | sort -u >"$out/imported"
 diff -u "$out/declared" "$out/exported"
 diff -u "$out/declared" "$out/imported"

@@ -230,20 +230,35 @@ impl Lua {
     }
 
     pub(super) fn assign_value(&mut self, base: Value, key: Key, value: Value) -> Result<()> {
-        self.assign_op(base, key, value)?.finish(self).map(|_| ())
+        self.assign_slot(base, Ok(key), None, value)?
+            .finish(self)
+            .map(|_| ())
     }
 
-    pub(super) fn assign_op(
+    // Lua normalizes integral numbers only for storage. A missing key
+    // reaches __newindex unchanged, even for nil, NaN and signed zero.
+    pub(super) fn assign_op(&mut self, base: Value, key: Value, value: Value) -> Result<Operation> {
+        let number = match key {
+            Value::Float(x) => Some(x),
+            _ => None,
+        };
+        self.assign_slot(base, Key::writable(key), number, value)
+    }
+
+    fn assign_slot(
         &mut self,
         mut base: Value,
-        key: Key,
+        slot: std::result::Result<Key, &'static str>,
+        number: Option<f64>,
         value: Value,
     ) -> Result<Operation> {
         for _ in 0..2000 {
             if let Value::Table(id) = base
-                && self.tables[id].contains_key(&key)
+                && slot
+                    .as_ref()
+                    .is_ok_and(|key| self.tables[id].contains_key(key))
             {
-                self.set(id, key, value);
+                self.set(id, slot?, value);
                 return Ok(Operation::Ready(Value::Nil));
             }
             match self.metamethod(&base, "__newindex") {
@@ -251,15 +266,15 @@ impl Lua {
                     let Value::Table(id) = base else {
                         return Err(index_error(&base));
                     };
-                    self.checked_set(id, key, value)?;
+                    self.checked_set(id, slot?, value)?;
                     return Ok(Operation::Ready(Value::Nil));
                 }
                 Some(f @ (Value::Function(_) | Value::Native(_))) => {
-                    return Ok(Operation::Call(
-                        f,
-                        vec![base, key.value(), value],
-                        "newindex",
-                    ));
+                    let key = match number {
+                        Some(x) => Value::Float(x),
+                        None => slot.as_ref().map_or(Value::Nil, Key::value),
+                    };
+                    return Ok(Operation::Call(f, vec![base, key, value], "newindex"));
                 }
                 Some(other) => base = other,
             }

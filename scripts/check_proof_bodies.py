@@ -11,6 +11,15 @@ from textwrap import dedent, indent
 
 ROOT = Path(__file__).resolve().parents[1]
 KERNELS = [
+    ("bytevm", "fragments/pending", "advance_close"),
+    ("bytevm", "fragments/pending", "pending_results"),
+    ("coroutine", "fragments/protected", "protected_boundary"),
+    ("coroutine", "fragments/protected", "recovery_handler"),
+    ("coroutine", "fragments/protected", "suspend_closer"),
+    ("coroutine", "fragments/protected", "resume_closer"),
+    ("codegen", "fragments/environment", "add_name"),
+    ("codegen", "fragments/environment", "copy_outer"),
+    ("codegen", "fragments/environment", "child_environment"),
     ("bytevm", "fragments/upvalues", "bind_slots"),
     ("codegen", "fragments/upvalues", "upvalue_slot"),
     ("codegen", "fragments/upvalues", "resolve_parent"),
@@ -43,6 +52,7 @@ KERNELS = [
     ("lowering", "fragments/branch", "compare_pool"),
     ("compiler", "captures", "capture_start"),
     ("gc", "queue", "pop_mark"),
+    ("gc", "queue", "defer_value"),
     ("gc", "captures", "cell_cost"),
     ("lowering", "fragments/branch", "jump_word"),
     ("lowering", "fragments/branch", "relation"),
@@ -52,6 +62,9 @@ KERNELS = [
     ("host_api", "host_stack", "thread_baseline"),
     ("host_api", "host_stack", "replace_stack"),
     ("host_api", "host_stack", "stack_target"),
+    ("host_input", "host_input", "input_count"),
+    ("host_input", "host_input", "pushback"),
+    ("host_api", "host_input", "stdin_reply_fits"),
     ("coroutine", "host_threads", "resume_count"),
     ("chunk", "fragments/constants", "string_budget"),
     ("chunk", "fragments/constants", "string_field"),
@@ -206,7 +219,7 @@ def check(module, model, name):
                             match target {
                                 edges::Target::Skip => {}
                                 edges::Target::Ready(v) => queue.push(v),
-                                edges::Target::Wait(k, v) => pending.entry(k).or_default().push(v),
+                                edges::Target::Wait(k, v) => defer_value(&mut pending, k, v),
                             }
                         }
                     }
@@ -326,6 +339,75 @@ def check(module, model, name):
         call = "let upvalues = bind_slots(&proto.upvalues, &r.regs, &f.upvalues)?;"
         if rust.count(call) != 1:
             raise ValueError("closure binding inputs changed")
+    if name == "add_name":
+        rust = rust.replace("fn add_name(names: &mut HashSet<String>, name: &str) {",
+                            "fn add_name(names: &mut HashSet<String>, name: &str) -> () {")
+        verus = verus.replace("        let ghost k = key;\n", "")
+        # The proof after insertion reasons about the pre-move string.
+        verus, n = re.subn(r"^        proof \{\n(?:(?!^        \}).)*?^        \}\n",
+                           "", verus, flags=re.M | re.S)
+        if n != 1:
+            raise ValueError("add_name post-insertion proof changed")
+    if name == "copy_outer":
+        clauses = """        loop
+            invariant
+                hash_set_inv(&out),
+                !found(&out,"_ENV"@),
+                forall |n:Seq<char>| n!="_ENV"@ ==> found(names,n)==(found(&out,n)||seen(it.remaining(),n)),
+            decreases it.remaining().len(),
+        {"""
+        if verus.count(clauses) != 1:
+            raise ValueError("copy_outer annotations changed")
+        verus = verus.replace(clauses, "        loop {")
+        for stmt in ("        proof { covers(names,it.remaining()); }",
+                     "            let ghost before = it.remaining();",
+                     "                assert(before.len()==0);",
+                     "            assert(before =~= seq![name]+it.remaining());"):
+            if verus.count(stmt) != 1:
+                raise ValueError("copy_outer iterator proof changed")
+            verus = verus.replace(stmt + "\n", "")
+    if name == "child_environment":
+        loops = ("""        while i < captures.len()
+            invariant hash_set_inv(&out), i<=captures.len(),
+                forall |n:Seq<char>| found(&out,n)==(n!="_ENV"@ && (found(outer,n)
+                    || prefix_captured(captures@,i as int,n))),
+            decreases captures.len()-i,
+        {""", """        while j < locals.len()
+            invariant hash_set_inv(&out), j<=locals.len(),
+                forall |n:Seq<char>| found(&out,n)==(n!="_ENV"@ && (found(outer,n)
+                    || prefix_captured(captures@,captures.len() as int,n)
+                    || prefix_local(locals@,j as int,n))),
+            decreases locals.len()-j,
+        {""")
+        for loop in loops:
+            if verus.count(loop) != 1:
+                raise ValueError("child_environment annotations changed")
+            verus = verus.replace(loop, loop.splitlines()[0] + " {")
+    if name == "advance_close":
+        for call in ("match advance_close(&mut r.closers, &mut r.closing)",
+                     "vm.roots.values(pending_results(&self.closing));",
+                     "pending_results(&self.closing).iter().for_each(&mut *visit);"):
+            if rust.count(call) != 1:
+                raise ValueError("pending return dispatch or roots changed")
+        if "r.closing.take()" in rust:
+            raise ValueError("pending return moved outside verified close transition")
+    if name == "protected_boundary":
+        clauses = """        while i != 0
+            invariant
+                i<=stack.len(),
+                boundary(stack@,i as nat)==boundary(stack@,stack@.len()),
+            decreases i,
+        {"""
+        if verus.count(clauses) != 1:
+            raise ValueError("protected boundary annotations changed")
+        verus = verus.replace(clauses, "        while i != 0 {")
+        for call in ("protected_boundary(stack) else {",
+                     "recovery_handler(&stack[index], resumed_error)",
+                     "suspend_closer(stack, method, value, error, message)",
+                     "resume_closer(stack, &mut self.pending_error, resumed_error)",
+                     "self.host_allocation_error(e)"):
+            if call not in rust:
+                raise ValueError("protected unwind inputs changed")
     if name == "upvalue_slot":
         clauses = """        while i < captured.len()
             invariant
@@ -516,6 +598,31 @@ def check(module, model, name):
             if verus.count(stmt) != 1:
                 raise ValueError("select_prefix proof statement changed")
             verus = verus.replace(stmt + "\n", "")
+    if name == "field_candidate":
+        vm = (ROOT / "src/vm.rs").read_text()
+        if "type Key = KeyRef<'static>;" not in vm:
+            raise ValueError("stored table keys must own or borrow static bytes")
+        actual = re.findall(r"^enum KeyRef<'a> \{(.*?)^\}", vm, re.M | re.S)
+        model = re.findall(r"^    enum Key \{(.*?)^    \}", verus, re.M | re.S)
+        if len(actual) != 1 or len(model) != 1:
+            raise ValueError("expected one runtime and one modeled key enum")
+        schema = actual[0].replace("Bytes(byte_key::ByteKey<'a>)", "Bytes(Seq<u8>)")
+        schema = schema.replace("Native(&'static str)", "Native(Seq<u8>)")
+        if dedent(schema) != dedent(model[0]):
+            raise ValueError("review deferred lookup and normalized key domains")
+        for label, pattern in (
+            ("ARRAY PADDING", r"^    fn pad_array\(.*?^    \}"),
+            ("DENSE INSERT", r"^    pub\(super\) fn insert\(.*?(?=^        self.ensure_index\(\);)"),
+            ("REMOVE", r"^    pub\(super\) fn remove\(.*?^    \}"),
+        ):
+            marker = rf"^    // BEGIN {label}\n(.*?)^    // END {label}$"
+            blocks = re.findall(marker, verus, re.M | re.S)
+            methods = re.findall(pattern, rust, re.M | re.S)
+            if len(blocks) != 1 or len(methods) != 1:
+                raise ValueError(f"{label} needs one runtime body and one model excerpt")
+            excerpt = "\n".join(line.removeprefix("    // ") for line in blocks[0].splitlines())
+            if dedent(methods[0]).rstrip() != excerpt:
+                raise ValueError(f"review {label} against the mixed key model")
     if name == "compact_sparse":
         marker = r"^    // BEGIN SPARSE INSERT\n(.*?)^    // END SPARSE INSERT$"
         blocks = re.findall(marker, verus, re.M | re.S)
@@ -587,6 +694,8 @@ def check(module, model, name):
     if name == "set_host_hook":
         signature = "fn set_host_hook(&mut self, token: i64, mask: u8, count: i32)"
         rust = rust.replace("pub(super) " + signature + " {", signature + " -> () {")
+    if name == "defer_value":
+        rust = rust.replace("key: K, value: K) {", "key: K, value: K) -> () {")
     if name == "restore":
         rust = rust.replace("fn restore(&mut self, mark: Mark) {",
                             "fn restore(&mut self, mark: Mark) -> () {")
@@ -598,7 +707,7 @@ def check(module, model, name):
         rust = dedent(methods[0])
     # The last return arrow on the signature line belongs to the kernel.
     # A callback parameter such as FnOnce(Object) -> bool also has one.
-    signature_name = re.escape(name + ("<K: Copy + Ord>" if name == "pop_mark" else ""))
+    signature_name = re.escape(name + ("<K: Copy + Ord>" if name in ("pop_mark", "defer_value") else ""))
     signatures = re.findall(rf"^((?:pub\((?:super|crate)\) )?fn {signature_name}\(.*?\) -> )((?:(?!\) -> )[^\n])+?) \{{\n(.*?)^\}}$", rust, re.M | re.S)
     if len(signatures) != 1:
         raise ValueError(f"{name} expected exactly one Rust function")

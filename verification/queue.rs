@@ -37,3 +37,40 @@ verus! {
         // END RUST
     }
 }
+
+verus! {
+    fn defer_value<K: Copy + Ord>(pending: &mut BTreeMap<K, Vec<K>>, key: K, value: K) -> (out: ())
+        requires
+            obeys_cmp::<K>(),
+            obeys_cmp_concrete_eq::<K>(),
+            borrowed_key_ordering_matches::<K, K>(),
+            btree_map_inv(old(pending)),
+        ensures
+            final(pending)@.contains_key(key),
+            final(pending)@[key]@ ==
+                (if old(pending)@.contains_key(key) {old(pending)@[key]@}
+                 else {Seq::<K>::empty()}).push(value),
+            final(pending)@.remove(key)==old(pending)@.remove(key),
+    {
+        // START RUST
+        if let Some(values) = pending.get_mut(&key) {
+            values.push(value);
+        } else {
+            pending.insert(key, vec![value]);
+        }
+        // END RUST
+    }
+}
+
+// Package the three executable postconditions for the trace simulation.
+verus! {
+    proof fn insertion_contract<K>(before:Map<K,Vec<K>>,key:K,value:K,after:Map<K,Vec<K>>)
+        requires
+            after.contains_key(key),
+            after[key]@ == (if before.contains_key(key) {before[key]@}
+                            else {Seq::<K>::empty()}).push(value),
+            after.remove(key)==before.remove(key),
+        ensures queue_step::deferred(before,key,value,after),
+    {
+    }
+}

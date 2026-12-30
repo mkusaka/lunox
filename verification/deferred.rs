@@ -1,4 +1,4 @@
-//! Bootstrap sparse keys before and after building the hash index.
+//! Normalized sparse keys before and after building the hash index.
 //! A deleted value retains its literal key until the next insertion.
 use vstd::prelude::*;
 
@@ -17,8 +17,32 @@ verus! {
         // END RUST
     }
 
-    type Fields = Seq<Seq<u8>>;
-    type Index = Map<Seq<u8>, int>;
+    // Key::new canonicalizes a numeric input before table selection.
+    // Float is the residual bit-pattern domain. Integer aliases use Int.
+    enum Key {
+        Bool(bool),
+        Int(i64),
+        Float(u64),
+        Bytes(Seq<u8>),
+        Table(usize),
+        Userdata(usize),
+        Function(usize),
+        Thread(usize),
+        Native(Seq<u8>),
+        UpvalueId(u64),
+    }
+
+    // Before first indexing the only stored keys are literal byte strings.
+    // Other key classes participate in the reference scan after insertion.
+    spec fn could_match(k: Key, q: Key) -> bool {
+        match (k,q) {
+            (Key::Bytes(a),Key::Bytes(b)) => candidate(a,b),
+            _ => true,
+        }
+    }
+
+    type Fields = Seq<Key>;
+    type Index = Map<Key, int>;
 
     spec fn unique(fields: Fields) -> bool {
         forall|i: int, j: int| 0 <= i < j < fields.len() ==>
@@ -27,14 +51,14 @@ verus! {
 
     // Iterator::position keeps the earliest match, whereas inserting
     // enumerated keys into a map would retain the last duplicate.
-    spec fn scan(fields: Fields, name: Seq<u8>) -> Option<int>
+    spec fn scan(fields: Fields, name: Key) -> Option<int>
         decreases fields.len(),
     {
         if fields.len() == 0 {
             None
         } else {
             let earlier = scan(fields.drop_last(), name);
-            if earlier.is_none() && candidate(fields.last(), name) && fields.last() == name {
+            if earlier.is_none() && could_match(fields.last(), name) && fields.last() == name {
                 Some(fields.len() - 1)
             } else {
                 earlier
@@ -52,11 +76,11 @@ verus! {
         }
     }
 
-    spec fn find(index: Index, name: Seq<u8>) -> Option<int> {
+    spec fn find(index: Index, name: Key) -> Option<int> {
         if index.contains_key(name) { Some(index[name]) } else { None }
     }
 
-    proof fn index_refines_scan(fields: Fields, name: Seq<u8>)
+    proof fn index_refines_scan(fields: Fields, name: Key)
         requires unique(fields),
         ensures
             find(build(fields), name) == scan(fields, name),
@@ -77,7 +101,7 @@ verus! {
                 assert(fields[i] == name);
                 assert(fields[i] != fields[fields.len()-1]);
             } else if fields.last() == name {
-                assert(candidate(fields.last(), name));
+                assert(could_match(fields.last(), name));
             } else {
                 assert forall|j: int| 0 <= j < fields.len() implies fields[j] != name by {
                     if j < prev.len() { assert(prev[j] != name); }
@@ -88,7 +112,7 @@ verus! {
 
     // One static installation step extends both views with exactly the
     // same slot. No duplicate field may be passed to a bulk installer.
-    proof fn install(fields: Fields, key: Seq<u8>, query: Seq<u8>)
+    proof fn install(fields: Fields, key: Key, query: Key)
         requires
             unique(fields),
             !build(fields).contains_key(key),
@@ -121,7 +145,7 @@ verus! {
         }
     }
 
-    proof fn remove_and_resume(fields: Fields, values: Seq<Option<int>>, key: Seq<u8>, query: Seq<u8>)
+    proof fn remove_and_resume(fields: Fields, values: Seq<Option<int>>, key: Key, query: Key)
         requires
             unique(fields),
             values.len() == fields.len(),
@@ -142,8 +166,8 @@ verus! {
         }
     }
 
-    // Rebuild a sparse byte-key index after retain removes tombstones.
-    // No byte key is routed to the integer array during migration.
+    // Rebuild a sparse index after retain removes tombstones. For
+    // migration, apply this to entries routed to the sparse region.
     type Values = Seq<Option<int>>;
 
     spec fn compact(keys: Fields, values: Values) -> (Fields, Values)
@@ -158,7 +182,7 @@ verus! {
         }
     }
 
-    spec fn value(keys: Fields, values: Values, key: Seq<u8>) -> Option<int> {
+    spec fn value(keys: Fields, values: Values, key: Key) -> Option<int> {
         read(values, find(build(keys), key))
     }
 
@@ -180,7 +204,7 @@ verus! {
         }
     }
 
-    proof fn appended_value(keys: Fields, values: Values, key: Seq<u8>, item:Option<int>, query:Seq<u8>)
+    proof fn appended_value(keys: Fields, values: Values, key: Key, item:Option<int>, query:Key)
         requires
             keys.len()==values.len(), unique(keys),
             !build(keys).contains_key(key),
@@ -193,7 +217,7 @@ verus! {
         index_refines_scan(keys.push(key),query);
     }
 
-    proof fn rehash(keys: Fields, values: Values, query: Seq<u8>)
+    proof fn rehash(keys: Fields, values: Values, query: Key)
         requires
             keys.len()==values.len(), unique(keys),
         ensures
@@ -236,7 +260,7 @@ verus! {
         // END RUST
     }
 
-    spec fn put(keys:Fields, values:Values, holes:nat, key:Seq<u8>, v:int) -> (Fields, Values) {
+    spec fn put(keys:Fields, values:Values, holes:nat, key:Key, v:int) -> (Fields, Values) {
         if build(keys).contains_key(key) {
             (keys, values.update(build(keys)[key], Some(v)))
         } else {
@@ -280,7 +304,7 @@ verus! {
 
     // Table::insert may compact only for a previously absent key.
     // The hole hint need not be exact for these semantic properties.
-    proof fn insertion(keys:Fields, values:Values, holes:nat, key:Seq<u8>, v:int, query:Seq<u8>)
+    proof fn insertion(keys:Fields, values:Values, holes:nat, key:Key, v:int, query:Key)
         requires
             unique(keys), keys.len()==values.len(),
         ensures
@@ -318,19 +342,34 @@ verus! {
     // before insertion even when the density threshold would not fire.
     enum Change {
         Denied,
-        Remove(Seq<u8>),
-        Store(Seq<u8>,int,nat),
+        Remove(Key),
+        Store(Key,int,nat),
         Rebuild,
     }
     struct State { keys: Fields, values: Values, indexed: bool }
 
     spec fn valid(s:State) -> bool {
         unique(s.keys) && s.keys.len() == s.values.len()
+            && (s.indexed || forall|i:int| 0 <= i < s.keys.len() ==> s.keys[i] is Bytes)
     }
 
-    spec fn observe(s:State, query:Seq<u8>) -> Option<int> {
+    spec fn observe(s:State, query:Key) -> Option<int> {
         if s.indexed { value(s.keys,s.values,query) }
-        else { read(s.values,scan(s.keys,query)) }
+        else if query is Bytes { read(s.values,scan(s.keys,query)) }
+        else { None }
+    }
+
+    proof fn deferred_read(s:State, q:Key)
+        requires valid(s),
+        ensures observe(s,q) == value(s.keys,s.values,q),
+    {
+        index_refines_scan(s.keys,q);
+        if !s.indexed && !(q is Bytes) {
+            if let Some(i) = scan(s.keys,q) {
+                assert(s.keys[i] is Bytes);
+                assert(s.keys[i] == q);
+            }
+        }
     }
 
     spec fn step(s:State,c:Change) -> State {
@@ -352,7 +391,7 @@ verus! {
         }
     }
 
-    spec fn reference(old:Option<int>,c:Change,q:Seq<u8>) -> Option<int> {
+    spec fn reference(old:Option<int>,c:Change,q:Key) -> Option<int> {
         match c {
             Change::Remove(k) => if k==q { None } else { old },
             Change::Store(k,v,_) => if k==q { Some(v) } else { old },
@@ -360,13 +399,14 @@ verus! {
         }
     }
 
-    proof fn preserves(s:State,c:Change,q:Seq<u8>)
+    proof fn preserves(s:State,c:Change,q:Key)
         requires valid(s),
         ensures
             valid(step(s,c)),
             observe(step(s,c),q)==reference(observe(s,q),c,q),
             c is Denied ==> step(s,c).keys == s.keys && step(s,c).values == s.values,
     {
+        deferred_read(s,q);
         index_refines_scan(s.keys,q);
         match c {
             Change::Denied => {},
@@ -378,6 +418,8 @@ verus! {
             Change::Store(k,v,h) => { insertion(s.keys,s.values,h,k,v,q); },
             Change::Rebuild => { rehash(s.keys,s.values,q); },
         }
+        assert(valid(step(s,c)));
+        deferred_read(step(s,c),q);
     }
 
     spec fn run(s:State, changes:Seq<Change>) -> State
@@ -387,14 +429,14 @@ verus! {
         else { step(run(s,changes.drop_last()),changes.last()) }
     }
 
-    spec fn expected(old:Option<int>,changes:Seq<Change>,q:Seq<u8>) -> Option<int>
+    spec fn expected(old:Option<int>,changes:Seq<Change>,q:Key) -> Option<int>
         decreases changes.len(),
     {
         if changes.len()==0 { old }
         else { reference(expected(old,changes.drop_last(),q),changes.last(),q) }
     }
 
-    proof fn trace(s:State,changes:Seq<Change>,q:Seq<u8>)
+    proof fn trace(s:State,changes:Seq<Change>,q:Key)
         requires valid(s),
         ensures
             valid(run(s,changes)),
@@ -404,6 +446,722 @@ verus! {
         if changes.len()>0 {
             trace(s,changes.drop_last(),q);
             preserves(run(s,changes.drop_last()),changes.last(),q);
+        }
+    }
+
+    // Materialized tables use a dense prefix, followed by sparse storage.
+    // A moved key may retain a tombstone but must have no live duplicate.
+    struct Mixed { array: Values, sparse: State }
+
+    spec fn offset(k:Key) -> int {
+        match k { Key::Int(i) => i as int - 1, _ => -1 }
+    }
+
+    spec fn dense(t:Mixed,k:Key) -> bool {
+        0 <= offset(k) < t.array.len()
+    }
+
+    spec fn coherent(t:Mixed) -> bool {
+        valid(t.sparse) && forall |k:Key| #[trigger] dense(t,k) ==> observe(t.sparse,k).is_none()
+    }
+
+    spec fn get(t:Mixed,k:Key) -> Option<int> {
+        if dense(t,k) { t.array[offset(k)] } else { observe(t.sparse,k) }
+    }
+
+    spec fn modify(t:Mixed,k:Key,v:Option<int>,h:nat) -> Mixed {
+        if dense(t,k) {
+            Mixed { array:t.array.update(offset(k),v), ..t }
+        } else {
+            let op = match v { Some(x) => Change::Store(k,x,h), None => Change::Remove(k) };
+            Mixed { sparse:step(t.sparse,op), ..t }
+        }
+    }
+
+    proof fn mixed_write(t:Mixed,k:Key,v:Option<int>,h:nat,q:Key)
+        requires coherent(t),
+        ensures
+            coherent(modify(t,k,v,h)),
+            get(modify(t,k,v,h),q)==if q==k { v } else { get(t,q) },
+    {
+        let next = modify(t,k,v,h);
+        if dense(t,k) {
+            if offset(k)==offset(q) {
+                assert(k is Int && q is Int);
+                assert(k==q);
+            }
+            assert forall|j:Key| #[trigger] dense(next,j) implies observe(next.sparse,j).is_none() by {
+                assert(dense(t,j));
+            }
+        } else {
+            let op = match v { Some(x) => Change::Store(k,x,h), None => Change::Remove(k) };
+            preserves(t.sparse,op,q);
+            assert forall|j:Key| #[trigger] dense(next,j) implies observe(next.sparse,j).is_none() by {
+                preserves(t.sparse,op,j);
+                assert(dense(t,j));
+                assert(j!=k);
+            }
+        }
+    }
+
+    spec fn pad(t:Mixed) -> Mixed {
+        let k = Key::Int((t.array.len()+1) as i64);
+        Mixed {
+            array:t.array.push(observe(t.sparse,k)),
+            sparse:step(t.sparse,Change::Remove(k)),
+        }
+    }
+
+    proof fn move_to_dense(t:Mixed,q:Key)
+        requires coherent(t), t.array.len()<i64::MAX,
+        ensures coherent(pad(t)), get(pad(t),q)==get(t,q),
+    {
+        let k = Key::Int((t.array.len()+1) as i64);
+        assert(offset(k)==t.array.len());
+        preserves(t.sparse,Change::Remove(k),q);
+        assert forall|j:Key| #[trigger] dense(pad(t),j) implies observe(pad(t).sparse,j).is_none() by {
+            preserves(t.sparse,Change::Remove(k),j);
+            if offset(j)==offset(k) { assert(j is Int); assert(j==k); }
+            else { assert(dense(t,j)); }
+        }
+        if offset(q)==offset(k) { assert(q is Int); assert(q==k); }
+    }
+
+    // BEGIN ARRAY PADDING
+    // fn pad_array(&mut self, size: usize) {
+    //     while self.array.len() < size {
+    //         let key = Key::Int(growth::slot_key(self.array.len()));
+    //         let v = if let Some(slot) = self.sparse_slot(&key) {
+    //             let v = std::mem::replace(&mut self.sparse[slot].1, Value::Nil);
+    //             self.holes += usize::from(v != Value::Nil);
+    //             v
+    //         } else {
+    //             Value::Nil
+    //         };
+    //         self.array.push(v);
+    //     }
+    // }
+    // END ARRAY PADDING
+
+    spec fn grow(t:Mixed, count:nat) -> Mixed
+        decreases count,
+    {
+        if count==0 { t } else { pad(grow(t,(count-1) as nat)) }
+    }
+
+    proof fn pad_prefix(t:Mixed,count:nat,q:Key)
+        requires coherent(t), t.array.len()+count<=i64::MAX,
+        ensures
+            coherent(grow(t,count)),
+            grow(t,count).array.len()==t.array.len()+count,
+            get(grow(t,count),q)==get(t,q),
+        decreases count,
+    {
+        if count>0 {
+            pad_prefix(t,(count-1) as nat,q);
+            move_to_dense(grow(t,(count-1) as nat),q);
+        }
+    }
+
+    // Copy one live entry to a freshly allocated table. A dense write
+    // extends the prefix through that offset. No earlier sparse entry
+    // can be in that prefix, so padding inserts nil at every gap.
+    spec fn routed(t:Mixed,cap:nat) -> bool {
+        coherent(t) && t.array.len()<=cap && cap<=i64::MAX &&
+            forall|j:Key| 0<=offset(j)<cap ==> #[trigger] observe(t.sparse,j).is_none()
+    }
+
+    spec fn blank() -> Mixed {
+        Mixed { array:Seq::empty(), sparse:State {
+            keys:Seq::empty(), values:Seq::empty(), indexed:true,
+        }}
+    }
+
+    proof fn fresh(cap:nat,q:Key)
+        requires cap<=i64::MAX,
+        ensures routed(blank(),cap),get(blank(),q).is_none(),
+    {
+        assert forall|j:Key| #[trigger] observe(blank().sparse,j).is_none() by {
+            index_refines_scan(blank().sparse.keys,j);
+        }
+    }
+
+    spec fn copy_slot(t:Mixed,cap:nat,k:Key,v:Option<int>) -> Mixed {
+        if v.is_none() { t } else {
+            let next = if t.array.len()<=offset(k)<cap {
+                grow(t,(offset(k)+1-t.array.len()) as nat)
+            } else { t };
+            modify(next,k,v,0)
+        }
+    }
+
+    proof fn grow_routed(t:Mixed,cap:nat,n:nat,q:Key)
+        requires routed(t,cap),t.array.len()+n<=cap,
+        ensures
+            routed(grow(t,n),cap),grow(t,n).array.len()==t.array.len()+n,
+            get(grow(t,n),q)==get(t,q),
+        decreases n,
+    {
+        pad_prefix(t,n,q);
+        if n>0 {
+            grow_routed(t,cap,(n-1) as nat,q);
+            let prev = grow(t,(n-1) as nat);
+            let k = Key::Int((prev.array.len()+1) as i64);
+            assert forall|j:Key| 0<=offset(j)<cap implies
+                #[trigger] observe(pad(prev).sparse,j).is_none() by {
+                preserves(prev.sparse,Change::Remove(k),j);
+            }
+        }
+    }
+
+    proof fn transfer(t:Mixed,cap:nat,k:Key,v:Option<int>,q:Key)
+        requires routed(t,cap),
+        ensures
+            routed(copy_slot(t,cap,k,v),cap),
+            get(copy_slot(t,cap,k,v),q)==if q==k && v.is_some() { v } else { get(t,q) },
+    {
+        if let Some(x) = v {
+            let next = if t.array.len()<=offset(k)<cap {
+                grow_routed(t,cap,(offset(k)+1-t.array.len()) as nat,q);
+                grow(t,(offset(k)+1-t.array.len()) as nat)
+            } else { t };
+            mixed_write(next,k,v,0,q);
+            assert forall|j:Key| 0<=offset(j)<cap implies
+                #[trigger] observe(modify(next,k,v,0).sparse,j).is_none() by {
+                if !dense(next,k) {
+                    assert(j!=k);
+                    preserves(next.sparse,Change::Store(k,x,0),j);
+                }
+            }
+        }
+    }
+
+    spec fn drain_array(a:Values,cap:nat) -> Mixed
+        decreases a.len(),
+    {
+        if a.len()==0 { blank() } else {
+            copy_slot(drain_array(a.drop_last(),cap),cap,Key::Int(a.len() as i64),a.last())
+        }
+    }
+
+    spec fn at_slot(a:Values,q:Key) -> Option<int> {
+        if 0<=offset(q)<a.len() { a[offset(q)] } else { None }
+    }
+
+    proof fn array_transfer(a:Values,cap:nat,q:Key)
+        requires cap<=i64::MAX,a.len()<=i64::MAX,
+        ensures
+            routed(drain_array(a,cap),cap),
+            get(drain_array(a,cap),q)==at_slot(a,q),
+        decreases a.len(),
+    {
+        if a.len()==0 { fresh(cap,q); }
+        else {
+            let prev = a.drop_last();
+            let k = Key::Int(a.len() as i64);
+            array_transfer(prev,cap,q);
+            transfer(drain_array(prev,cap),cap,k,a.last(),q);
+            assert(offset(k)==a.len()-1);
+            if offset(q)==offset(k) {
+                assert(q is Int);
+                assert(q==k);
+            } else if 0<=offset(q)<a.len() {
+                assert(prev[offset(q)]==a[offset(q)]);
+            }
+        }
+    }
+
+    spec fn drain_sparse(t:Mixed,cap:nat,keys:Fields,vs:Values) -> Mixed
+        recommends keys.len()==vs.len()
+        decreases keys.len(),
+    {
+        if keys.len()==0 { t } else {
+            copy_slot(drain_sparse(t,cap,keys.drop_last(),vs.drop_last()),cap,keys.last(),vs.last())
+        }
+    }
+
+    proof fn sparse_transfer(t:Mixed,cap:nat,keys:Fields,vs:Values,q:Key)
+        requires routed(t,cap),unique(keys),keys.len()==vs.len(),
+        ensures
+            routed(drain_sparse(t,cap,keys,vs),cap),
+            get(drain_sparse(t,cap,keys,vs),q)==if value(keys,vs,q).is_some() {
+                value(keys,vs,q)
+            } else { get(t,q) },
+        decreases keys.len(),
+    {
+        if keys.len()>0 {
+            prefix(keys);
+            let prev = keys.drop_last();
+            let prior = vs.drop_last();
+            sparse_transfer(t,cap,prev,prior,q);
+            transfer(drain_sparse(t,cap,prev,prior),cap,keys.last(),vs.last(),q);
+            index_refines_scan(prev,q);
+            if q==keys.last() {
+                if let Some(i) = scan(prev,q) {
+                    assert(keys[i]==q);
+                    assert(keys[i]!=keys[keys.len()-1]);
+                }
+                assert(value(prev,prior,q).is_none());
+                assert(value(keys,vs,q)==vs.last());
+            } else {
+                if let Some(i) = scan(prev,q) { assert(prior[i]==vs[i]); }
+                assert(value(keys,vs,q)==value(prev,prior,q));
+            }
+        }
+    }
+
+    // Table::migrate drains the array before the sparse storage. A nil
+    // sparse tombstone can share a key with a live dense value. It must
+    // not erase an entry that the first drain has already installed.
+    spec fn resize_table(t:Mixed,cap:nat) -> Mixed {
+        drain_sparse(drain_array(t.array,cap),cap,t.sparse.keys,t.sparse.values)
+    }
+
+    proof fn migrated(t:Mixed,cap:nat,q:Key)
+        requires coherent(t),cap<=i64::MAX,t.array.len()<=i64::MAX,
+        ensures
+            routed(resize_table(t,cap),cap),
+            get(resize_table(t,cap),q)==get(t,q),
+    {
+        array_transfer(t.array,cap,q);
+        sparse_transfer(drain_array(t.array,cap),cap,t.sparse.keys,t.sparse.values,q);
+        deferred_read(t.sparse,q);
+        if dense(t,q) { assert(observe(t.sparse,q).is_none()); }
+    }
+
+    // BEGIN DENSE INSERT
+    // pub(super) fn insert(&mut self, key: Key, value: Value) {
+    //     if value == Value::Nil {
+    //         self.remove(&key);
+    //         return;
+    //     }
+    //     if self.is_range() {
+    //         if let (Key::Int(k), Value::Int(v)) = (&key, &value)
+    //             && k == v
+    //             && growth::array_offset(*k) == Some(self.live)
+    //             && self.live < self.array.capacity()
+    //         {
+    //             self.live += 1;
+    //             return;
+    //         }
+    //         self.materialize();
+    //     }
+    //     if let Some(i) = Self::offset(&key) {
+    //         if i > self.array.len() && i < self.array.capacity() {
+    //             self.pad_array(i);
+    //         }
+    //         if let Some(slot) = self.array.get_mut(i) {
+    //             self.live += usize::from(*slot == Value::Nil);
+    //             *slot = value;
+    //             return;
+    //         }
+    //         if i == self.array.len()
+    //             && (i < self.array.capacity() || self.sparse.len() == self.sparse.capacity())
+    //         {
+    //             // An out-of-order index may have been stored in the sparse part.
+    //             if !self.sparse.is_empty() {
+    //                 self.remove(&key);
+    //             }
+    //             self.array.push(value);
+    //             self.live += 1;
+    //             return;
+    //         }
+    //     }
+    // END DENSE INSERT
+    // BEGIN REMOVE
+    // pub(super) fn remove(&mut self, key: &Key) {
+    //     if self.is_range() && !self.contains_key(key) {
+    //         return;
+    //     }
+    //     self.materialize();
+    //     let slot = if let Some(slot) = Self::offset(key).and_then(|i| self.array.get_mut(i)) {
+    //         slot
+    //     } else if let Some(i) = self.sparse_slot(key) {
+    //         let slot = &mut self.sparse[i].1;
+    //         self.holes += usize::from(*slot != Value::Nil);
+    //         slot
+    //     } else {
+    //         return;
+    //     };
+    //     self.live -= usize::from(*slot != Value::Nil);
+    //     *slot = Value::Nil;
+    // }
+    // END REMOVE
+
+    // Arbitrary physical capacities account for vector rounding. The
+    // sparse vector may be full even if it contains tombstones.
+    spec fn prepare_write(t:Mixed,k:Key,v:Option<int>,capacity:nat,full:bool) -> Mixed {
+        if v.is_some() && t.array.len()<=offset(k) &&
+           (offset(k)<capacity || (offset(k)==t.array.len() && full)) {
+            grow(t,(offset(k)+1-t.array.len()) as nat)
+        } else { t }
+    }
+
+    // At the append boundary, moving any old sparse value first and
+    // immediately overwriting it equals removing it and pushing directly.
+    proof fn append_refines(t:Mixed,k:Key,x:int,h:nat)
+        requires coherent(t),offset(k)==t.array.len(),
+        ensures
+            modify(pad(t),k,Some(x),h)==(Mixed {
+                array:t.array.push(Some(x)), sparse:step(t.sparse,Change::Remove(k)),
+            }),
+    {
+        assert(k is Int);
+        assert(k==Key::Int((t.array.len()+1) as i64));
+        assert(dense(pad(t),k));
+        assert(pad(t).array.update(offset(k),Some(x)) =~= t.array.push(Some(x)));
+    }
+
+    proof fn prepared(t:Mixed,k:Key,v:Option<int>,capacity:nat,full:bool,q:Key)
+        requires coherent(t),
+        ensures
+            coherent(prepare_write(t,k,v,capacity,full)),
+            get(prepare_write(t,k,v,capacity,full),q)==get(t,q),
+    {
+        if v.is_some() && t.array.len()<=offset(k) &&
+           (offset(k)<capacity || (offset(k)==t.array.len() && full)) {
+            assert(k is Int);
+            pad_prefix(t,(offset(k)+1-t.array.len()) as nat,q);
+        }
+    }
+
+    // Count sparse tombstones separately from empty dense positions.
+    spec fn present(v:Option<int>) -> int { if v.is_some() { 1 } else { 0 } }
+
+    spec fn occupied(vs:Values) -> int
+        decreases vs.len(),
+    {
+        if vs.len()==0 { 0 } else { occupied(vs.drop_last())+present(vs.last()) }
+    }
+
+    spec fn live(t:Mixed) -> int { occupied(t.array)+occupied(t.sparse.values) }
+    spec fn holes(s:State) -> int { s.values.len()-occupied(s.values) }
+
+    proof fn count_bounds(vs:Values)
+        ensures 0<=occupied(vs)<=vs.len(),
+        decreases vs.len(),
+    {
+        if vs.len()>0 { count_bounds(vs.drop_last()); }
+    }
+
+    proof fn count_push(vs:Values,v:Option<int>)
+        ensures occupied(vs.push(v))==occupied(vs)+present(v),
+    {
+        assert(vs.push(v).drop_last() =~= vs);
+    }
+
+    proof fn count_set(vs:Values,i:int,v:Option<int>)
+        requires 0<=i<vs.len(),
+        ensures occupied(vs.update(i,v))==occupied(vs)-present(vs[i])+present(v),
+        decreases vs.len(),
+    {
+        if i==vs.len()-1 {
+            assert(vs.update(i,v).drop_last() =~= vs.drop_last());
+        } else {
+            assert(vs.update(i,v).drop_last() =~= vs.drop_last().update(i,v));
+            count_set(vs.drop_last(),i,v);
+        }
+    }
+
+    proof fn count_compact(keys:Fields,vs:Values)
+        requires keys.len()==vs.len(),
+        ensures
+            occupied(compact(keys,vs).1)==occupied(vs),
+            compact(keys,vs).1.len()==occupied(vs),
+        decreases keys.len(),
+    {
+        if keys.len()>0 {
+            count_compact(keys.drop_last(),vs.drop_last());
+            if vs.last().is_some() {
+                count_push(compact(keys.drop_last(),vs.drop_last()).1,vs.last());
+            }
+        }
+    }
+
+    proof fn count_remove(s:State,k:Key)
+        requires valid(s),
+        ensures
+            occupied(step(s,Change::Remove(k)).values)==occupied(s.values)-present(observe(s,k)),
+            holes(step(s,Change::Remove(k)))==holes(s)+present(observe(s,k)),
+            present(observe(s,k))<=occupied(s.values),
+    {
+        deferred_read(s,k);
+        index_refines_scan(s.keys,k);
+        if build(s.keys).contains_key(k) {
+            count_set(s.values,build(s.keys)[k],None);
+        }
+        count_bounds(step(s,Change::Remove(k)).values);
+    }
+
+    proof fn count_store(s:State,k:Key,v:int,h:nat)
+        requires valid(s),
+        ensures
+            occupied(step(s,Change::Store(k,v,h)).values)==occupied(s.values)+1-present(observe(s,k)),
+            holes(step(s,Change::Store(k,v,h)))==if build(s.keys).contains_key(k) {
+                holes(s)-1+present(observe(s,k))
+            } else if needs_compaction(h,s.keys.len()) { 0 } else { holes(s) },
+            build(s.keys).contains_key(k) && observe(s,k).is_none() ==> holes(s)>0,
+    {
+        deferred_read(s,k);
+        index_refines_scan(s.keys,k);
+        if build(s.keys).contains_key(k) {
+            count_set(s.values,build(s.keys)[k],Some(v));
+        } else if needs_compaction(h,s.keys.len()) {
+            count_compact(s.keys,s.values);
+            count_push(compact(s.keys,s.values).1,Some(v));
+        } else { count_push(s.values,Some(v)); }
+        count_bounds(step(s,Change::Store(k,v,h)).values);
+    }
+
+    proof fn count_modify(t:Mixed,k:Key,v:Option<int>,h:nat)
+        requires coherent(t),
+        ensures live(modify(t,k,v,h))==live(t)-present(get(t,k))+present(v),
+    {
+        if dense(t,k) {
+            count_set(t.array,offset(k),v);
+        } else if let Some(x)=v {
+            count_store(t.sparse,k,x,h);
+        } else { count_remove(t.sparse,k); }
+    }
+
+    proof fn count_growth(t:Mixed,n:nat)
+        requires coherent(t),t.array.len()+n<=i64::MAX,
+        ensures live(grow(t,n))==live(t),
+        decreases n,
+    {
+        if n>0 {
+            count_growth(t,(n-1) as nat);
+            let prev = grow(t,(n-1) as nat);
+            let k = Key::Int((prev.array.len()+1) as i64);
+            pad_prefix(t,(n-1) as nat,k);
+            count_remove(prev.sparse,k);
+            count_push(prev.array,observe(prev.sparse,k));
+        }
+    }
+
+    proof fn clean_growth(t:Mixed,cap:nat,n:nat)
+        requires routed(t,cap),t.array.len()+n<=cap,holes(t.sparse)==0,
+        ensures holes(grow(t,n).sparse)==0,
+        decreases n,
+    {
+        if n>0 {
+            clean_growth(t,cap,(n-1) as nat);
+            let prev = grow(t,(n-1) as nat);
+            let k = Key::Int((prev.array.len()+1) as i64);
+            grow_routed(t,cap,(n-1) as nat,k);
+            assert(offset(k)==prev.array.len());
+            assert(observe(prev.sparse,k).is_none());
+            count_remove(prev.sparse,k);
+        }
+    }
+
+    proof fn count_transfer(t:Mixed,cap:nat,k:Key,v:Option<int>)
+        requires routed(t,cap),holes(t.sparse)==0,v.is_some() ==> get(t,k).is_none(),
+        ensures
+            live(copy_slot(t,cap,k,v))==live(t)+present(v),
+            holes(copy_slot(t,cap,k,v).sparse)==0,
+    {
+        if let Some(x)=v {
+            let next = if t.array.len()<=offset(k)<cap {
+                let n = (offset(k)+1-t.array.len()) as nat;
+                grow_routed(t,cap,n,k);
+                count_growth(t,n);
+                clean_growth(t,cap,n);
+                grow(t,n)
+            } else { t };
+            count_modify(next,k,v,0);
+            if !dense(next,k) { count_store(next.sparse,k,x,0); }
+        }
+    }
+
+    proof fn count_array(a:Values,cap:nat)
+        requires cap<=i64::MAX,a.len()<=i64::MAX,
+        ensures
+            live(drain_array(a,cap))==occupied(a),
+            holes(drain_array(a,cap).sparse)==0,
+        decreases a.len(),
+    {
+        if a.len()>0 {
+            let k=Key::Int(a.len() as i64);
+            let prev=a.drop_last();
+            count_array(prev,cap);
+            array_transfer(prev,cap,k);
+            count_transfer(drain_array(prev,cap),cap,k,a.last());
+        }
+    }
+
+    spec fn disjoint(t:Mixed,keys:Fields,vs:Values) -> bool {
+        forall|q:Key| #[trigger] value(keys,vs,q).is_some() ==> get(t,q).is_none()
+    }
+
+    proof fn count_sparse(t:Mixed,cap:nat,keys:Fields,vs:Values)
+        requires
+            routed(t,cap),holes(t.sparse)==0,unique(keys),keys.len()==vs.len(),
+            disjoint(t,keys,vs),
+        ensures
+            live(drain_sparse(t,cap,keys,vs))==live(t)+occupied(vs),
+            holes(drain_sparse(t,cap,keys,vs).sparse)==0,
+        decreases keys.len(),
+    {
+        if keys.len()>0 {
+            prefix(keys);
+            let prev=keys.drop_last();
+            let prior=vs.drop_last();
+            let k=keys.last();
+            let out=drain_sparse(t,cap,prev,prior);
+            assert forall|q:Key| #[trigger] value(prev,prior,q).is_some() implies
+                get(t,q).is_none() by {
+                assert(q!=k);
+                index_refines_scan(prev,q);
+                if let Some(i)=scan(prev,q) { assert(vs[i]==prior[i]); }
+                assert(value(keys,vs,q)==value(prev,prior,q));
+            }
+            count_sparse(t,cap,prev,prior);
+            sparse_transfer(t,cap,prev,prior,k);
+            assert(value(prev,prior,k).is_none());
+            assert(value(keys,vs,k)==vs.last());
+            count_transfer(out,cap,k,vs.last());
+        }
+    }
+
+    proof fn count_resize(t:Mixed,cap:nat)
+        requires coherent(t),cap<=i64::MAX,t.array.len()<=i64::MAX,
+        ensures live(resize_table(t,cap))==live(t),holes(resize_table(t,cap).sparse)==0,
+    {
+        let a=drain_array(t.array,cap);
+        let s=t.sparse;
+        count_array(t.array,cap);
+        array_transfer(t.array,cap,Key::Bool(false));
+        assert forall|q:Key| #[trigger] value(s.keys,s.values,q).is_some() implies
+            get(a,q).is_none() by {
+            deferred_read(s,q);
+            if dense(t,q) { assert(observe(s,q).is_none()); }
+            array_transfer(t.array,cap,q);
+        }
+        count_sparse(a,cap,s.keys,s.values);
+    }
+
+    // Interleave arbitrary writes, deletions, prefix growth and rehash.
+    // A growth request is represented by its absolute prefix length.
+    enum Update { Write(Key,Option<int>,nat,nat,bool), Grow(u64), Resize(u64), Refused }
+
+    spec fn advance(t:Mixed,op:Update) -> Mixed {
+        match op {
+            Update::Write(k,v,h,cap,full) => modify(prepare_write(t,k,v,cap,full),k,v,h),
+            Update::Refused => Mixed { sparse:step(t.sparse,Change::Denied), ..t },
+            Update::Resize(cap) => if cap<=i64::MAX && t.array.len()<=i64::MAX {
+                resize_table(t,cap as nat)
+            } else { t },
+            Update::Grow(n) => if t.array.len() < n <= i64::MAX {
+                grow(t,(n-t.array.len()) as nat)
+            } else { t },
+        }
+    }
+
+    spec fn replay(t:Mixed,ops:Seq<Update>) -> Mixed
+        decreases ops.len(),
+    {
+        if ops.len()==0 { t } else { advance(replay(t,ops.drop_last()),ops.last()) }
+    }
+
+    spec fn last_write(old:Option<int>,ops:Seq<Update>,q:Key) -> Option<int>
+        decreases ops.len(),
+    {
+        if ops.len()==0 { old } else {
+            match ops.last() {
+                Update::Write(k,v,_,_,_) if k==q => v,
+                _ => last_write(old,ops.drop_last(),q),
+            }
+        }
+    }
+
+    proof fn mixed_trace(t:Mixed,ops:Seq<Update>,q:Key)
+        requires coherent(t),
+        ensures
+            coherent(replay(t,ops)),
+            get(replay(t,ops),q)==last_write(get(t,q),ops,q),
+        decreases ops.len(),
+    {
+        if ops.len()>0 {
+            mixed_trace(t,ops.drop_last(),q);
+            let prev = replay(t,ops.drop_last());
+            match ops.last() {
+                Update::Write(k,v,h,cap,full) => {
+                    prepared(prev,k,v,cap,full,q);
+                    mixed_write(prepare_write(prev,k,v,cap,full),k,v,h,q);
+                }
+                Update::Refused => {
+                    let next = step(prev.sparse,Change::Denied);
+                    preserves(prev.sparse,Change::Denied,q);
+                    assert forall|k:Key| #[trigger] dense(advance(prev,ops.last()),k) implies
+                        observe(next,k).is_none() by {
+                        assert(dense(prev,k));
+                        preserves(prev.sparse,Change::Denied,k);
+                    }
+                }
+                Update::Resize(cap) => {
+                    if cap<=i64::MAX && prev.array.len()<=i64::MAX {
+                        migrated(prev,cap as nat,q);
+                    }
+                }
+                Update::Grow(n) => {
+                    if prev.array.len() < n <= i64::MAX {
+                        pad_prefix(prev,(n-prev.array.len()) as nat,q);
+                    }
+                }
+            }
+        }
+    }
+
+    // Compare the physical count after a trace against an independent
+    // counter driven by the original table and each key's last write.
+    spec fn tally(t:Mixed,ops:Seq<Update>) -> int
+        decreases ops.len(),
+    {
+        if ops.len()==0 { live(t) } else {
+            let prev=ops.drop_last();
+            let count=tally(t,prev);
+            match ops.last() {
+                Update::Write(k,v,_,_,_) =>
+                    count-present(last_write(get(t,k),prev,k))+present(v),
+                _ => count,
+            }
+        }
+    }
+
+    proof fn count_trace(t:Mixed,ops:Seq<Update>)
+        requires coherent(t),
+        ensures live(replay(t,ops))==tally(t,ops),
+        decreases ops.len(),
+    {
+        if ops.len()>0 {
+            let prefix=ops.drop_last();
+            let prev=replay(t,prefix);
+            count_trace(t,prefix);
+            mixed_trace(t,prefix,Key::Bool(false));
+            match ops.last() {
+                Update::Write(k,v,h,cap,full) => {
+                    mixed_trace(t,prefix,k);
+                    prepared(prev,k,v,cap,full,k);
+                    if v.is_some() && prev.array.len()<=offset(k) &&
+                       (offset(k)<cap || (offset(k)==prev.array.len() && full)) {
+                        assert(k is Int);
+                        count_growth(prev,(offset(k)+1-prev.array.len()) as nat);
+                    }
+                    count_modify(prepare_write(prev,k,v,cap,full),k,v,h);
+                }
+                Update::Refused => {},
+                Update::Resize(cap) => {
+                    if cap<=i64::MAX && prev.array.len()<=i64::MAX {
+                        count_resize(prev,cap as nat);
+                    }
+                }
+                Update::Grow(n) => {
+                    if prev.array.len() < n <= i64::MAX {
+                        count_growth(prev,(n-prev.array.len()) as nat);
+                    }
+                }
+            }
         }
     }
 }

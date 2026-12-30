@@ -18,6 +18,46 @@ fn byte(n: usize) -> Result<u8> {
     n.try_into().map_err(|_| "bytecode operand overflow".into())
 }
 
+// Name membership is separate from lexical register order. In particular,
+// _ENV is always resolvable and needs no entry in the outer set.
+fn add_name(names: &mut HashSet<String>, name: &str) {
+    if name == "_ENV" {
+        return;
+    }
+    let key = name.to_owned();
+    names.insert(key);
+}
+
+fn copy_outer(names: &HashSet<String>) -> HashSet<String> {
+    let mut out = HashSet::new();
+    let mut it = names.iter();
+    loop {
+        let Some(name) = it.next() else {
+            return out;
+        };
+        add_name(&mut out, name.as_str());
+    }
+}
+
+fn child_environment(
+    outer: &HashSet<String>,
+    captures: &[String],
+    locals: &[(String, usize)],
+) -> HashSet<String> {
+    let mut out = copy_outer(outer);
+    let mut i = 0usize;
+    while i < captures.len() {
+        add_name(&mut out, captures[i].as_str());
+        i += 1;
+    }
+    let mut j = 0usize;
+    while j < locals.len() {
+        add_name(&mut out, locals[j].0.as_str());
+        j += 1;
+    }
+    out
+}
+
 // Preserve first-use order, including transitive captures from children.
 fn upvalue_slot(captured: &mut Vec<String>, outer: &HashSet<String>, name: &str) -> Option<usize> {
     let mut i = 0;
@@ -421,14 +461,7 @@ impl Generator<'_> {
         info: &FunctionLines,
         dest: usize,
     ) -> Result<()> {
-        let outer = self
-            .outer
-            .iter()
-            .chain(&self.captured)
-            .chain(self.locals.iter().map(|(name, _)| name))
-            .filter(|name| name.as_str() != "_ENV")
-            .cloned()
-            .collect();
+        let outer = child_environment(&self.outer, &self.captured, &self.locals);
         let proto = Self::child_proto(
             params,
             variadic,
@@ -2156,6 +2189,30 @@ mod tests {
             assert_eq!(vm.take_output(), b"true\t41\n", "{source}");
         }
         Ok(())
+    }
+
+    #[test]
+    fn child_environment_unions_names_except_the_implicit_environment() {
+        let outer = HashSet::from(["a".to_owned(), "_ENV".to_owned(), "b".to_owned()]);
+        let captures = ["b".to_owned(), "c".to_owned(), "_ENV".to_owned()];
+        let locals = [
+            ("a".to_owned(), 0),
+            ("d".to_owned(), 1),
+            ("d".to_owned(), 2),
+            ("_ENV".to_owned(), 3),
+        ];
+        let child = child_environment(&outer, &captures, &locals);
+        assert_eq!(
+            child,
+            HashSet::from([
+                "a".to_owned(),
+                "b".to_owned(),
+                "c".to_owned(),
+                "d".to_owned()
+            ])
+        );
+        assert!(outer.contains("_ENV"));
+        assert!(child_environment(&HashSet::new(), &[], &[]).is_empty());
     }
 
     #[test]

@@ -139,7 +139,10 @@ impl Usage {
 
 #[derive(Default)]
 pub(super) struct Readers {
-    file_metatable: Option<usize>,
+    pub(super) file_metatable: Option<usize>,
+    // Public luaL_Stream handles refer to the existing VM channels.
+    #[cfg(feature = "c-host")]
+    pub(super) host_streams: HashMap<usize, usize>,
     usage: Rc<Usage>,
     handles: HashMap<usize, Handle>,
     stdin: Option<Handle>,
@@ -216,6 +219,8 @@ impl Readers {
     }
 
     pub(super) fn remove(&mut self, id: usize) {
+        #[cfg(feature = "c-host")]
+        self.host_streams.remove(&id);
         // The in-memory output stream may have been replaced by io.output
         // without an explicit close. Publish any pending bytes on collection.
         if let Some(handle) = self.handles.remove(&id)
@@ -235,6 +240,10 @@ impl Readers {
         let Value::Userdata(id) = value else {
             return None;
         };
+        #[cfg(feature = "c-host")]
+        if self.host_streams.contains_key(id) {
+            return Some("file");
+        }
         if self.stdin_id == Some(*id) || self.stderr_id == Some(*id) {
             return Some("file");
         }
@@ -245,6 +254,10 @@ impl Readers {
         })
     }
 }
+
+#[cfg(feature = "c-host")]
+#[path = "host_input.rs"]
+mod host_input;
 
 enum Format {
     Count(usize),
@@ -280,6 +293,8 @@ enum Sink {
 }
 
 struct Cursor {
+    #[cfg(feature = "c-host")]
+    host_input: bool,
     usage: Rc<Usage>,
     pipe: Option<Pipe>,
     sink: Option<Sink>,
@@ -309,6 +324,8 @@ impl Cursor {
         usage.handles.set(usage.handles.get() + 1);
         usage.bytes.set(usage.bytes.get() + data.len());
         Ok(Rc::new(RefCell::new(Some(Self {
+            #[cfg(feature = "c-host")]
+            host_input: false,
             usage: usage.clone(),
             data,
             position: 0,
@@ -352,6 +369,10 @@ impl Cursor {
     }
 
     fn read(&mut self, formats: &[Format]) -> Values {
+        #[cfg(feature = "c-host")]
+        if self.host_input {
+            return host_input::read(formats);
+        }
         let mut results = Vec::new();
         for format in formats {
             let rest = self.data.get(self.position..).unwrap_or_default();
@@ -383,6 +404,23 @@ impl Cursor {
         results
     }
 
+    fn number(&mut self) -> Value {
+        let mut cursor = NumberCursor {
+            data: &self.data,
+            position: self.position,
+        };
+        let value = cursor.number();
+        self.position = cursor.position;
+        value
+    }
+}
+
+struct NumberCursor<'a> {
+    data: &'a [u8],
+    position: usize,
+}
+
+impl NumberCursor<'_> {
     fn consume(&mut self, test: impl Fn(u8) -> bool) -> bool {
         if self.data.get(self.position).is_some_and(|&b| test(b)) {
             self.position += 1;
@@ -438,7 +476,9 @@ impl Cursor {
         }
         numeric(&Value::bytes(self.data[start..self.position].to_vec())).unwrap_or(Value::Nil)
     }
+}
 
+impl Cursor {
     fn seek(&mut self, args: &[Value]) -> Result<Values> {
         let base = match args.first() {
             None | Some(Value::Nil) => self.position,
@@ -786,6 +826,10 @@ impl Lua {
             .readers
             .file_metatable
             .ok_or("file library unavailable")?;
+        #[cfg(all(feature = "c-host", target_os = "linux"))]
+        if !self.readers.host_streams.is_empty() {
+            self.allocate_host_stream(id, 3)?;
+        }
         self.install_metatable(id, mt);
         let handle = Cursor::handle(data, &self.readers.usage)?;
         self.readers.handles.insert(id, handle.clone());
@@ -818,6 +862,8 @@ impl Lua {
         .chain(args.iter().cloned())
         .map(|value| Rc::new(RefCell::new(value)))
         .collect();
+        #[cfg(all(feature = "c-host", target_os = "linux"))]
+        let raw = self.host_file_handle(&file);
         self.callback_slots.insert(id, slots);
         self.callbacks.insert(
             id,
@@ -831,6 +877,10 @@ impl Lua {
                 if values.first() == Some(&Value::Nil) {
                     if auto {
                         *file = None;
+                        #[cfg(all(feature = "c-host", target_os = "linux"))]
+                        if let Some(raw) = raw {
+                            Self::close_host_file(raw)?;
+                        }
                     }
                     return Ok(Vec::new());
                 }
@@ -922,6 +972,12 @@ impl Lua {
     }
 
     pub(super) fn default_stream(&mut self, output: bool, arg: Option<&Value>) -> Result<Value> {
+        #[cfg(feature = "c-host")]
+        let field: &[u8] = if output { b"_IO_output" } else { b"_IO_input" };
+        #[cfg(feature = "c-host")]
+        if !self.readers.host_streams.is_empty() && matches!(arg, None | Some(Value::Nil)) {
+            return self.lookup(Value::Table(self.registry), Key::literal(field).value());
+        }
         let default = if output {
             self.stdout_id
         } else {
@@ -977,6 +1033,11 @@ impl Lua {
                 *id
             }
         };
+        #[cfg(feature = "c-host")]
+        if !self.readers.host_streams.is_empty() {
+            self.assign(self.registry, Key::literal(field), Value::Userdata(id))?;
+            return Ok(Value::Userdata(id));
+        }
         if output {
             self.readers.output = (id != default).then_some(id);
         } else {
@@ -1028,6 +1089,19 @@ impl Lua {
     }
 
     pub(super) fn read_io(&mut self, name: &str, args: &[Value]) -> Result<Values> {
+        let result = self.read_io_inner(name, args);
+        #[cfg(all(feature = "c-host", target_os = "linux"))]
+        if matches!(name, "reader.close" | "reader.finish")
+            && let Some(value) = args.first()
+            && let Some(raw) = self.host_file_handle(value)
+            && self.readers.file_type(value) == Some("closed file")
+        {
+            Self::close_host_file(raw)?;
+        }
+        result
+    }
+
+    pub(super) fn read_io_inner(&mut self, name: &str, args: &[Value]) -> Result<Values> {
         match name {
             "reader.execute" | "reader.popen" => return self.command(name, args),
             "reader.getenv" => {
@@ -1106,8 +1180,12 @@ impl Lua {
         if !self.has_file_metatable(value) {
             return Err("file expected".into());
         }
+        #[cfg(feature = "c-host")]
+        let channel = *self.readers.host_streams.get(id).unwrap_or(id);
+        #[cfg(not(feature = "c-host"))]
+        let channel = *id;
         let (stdin, stdout) = standard_stream(
-            *id,
+            channel,
             self.stdout_id,
             self.readers.stdin_id,
             self.readers.stderr_id,
@@ -1145,7 +1223,12 @@ impl Lua {
         let handle = if stdin {
             if self.readers.stdin.is_none() {
                 let reader = self.file_loader.as_ref().ok_or("file loading disabled")?;
-                self.readers.stdin = Some(Cursor::handle(reader(None)?, &self.readers.usage)?);
+                let input = Cursor::handle(reader(None)?, &self.readers.usage)?;
+                #[cfg(feature = "c-host")]
+                if !self.readers.host_streams.is_empty() {
+                    input.borrow_mut().as_mut().unwrap().host_input = true;
+                }
+                self.readers.stdin = Some(input);
             }
             self.readers.stdin.clone().ok_or("closed input")?
         } else {

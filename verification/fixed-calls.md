@@ -175,3 +175,19 @@ sequence that prepares this window. The theorem assumes environment
 membership, available names, a representable frame and a single
 resolved child. It excludes dynamic callable metamethods, varargs,
 yield and dispatch to other functions.
+
+## Constructing the child environment
+
+[The environment proof](fragments/environment.rs) checks the three
+production helper bodies that build the child's visible names. The
+result is the union of the parent's outer names, prior captures and
+locals, with `_ENV` omitted because it is always resolvable. The proof
+uses the Verus hash set and iterator contracts, including borrowed
+string equality, duplicate insertions and iteration independent of
+hash bucket order. It assumes a valid initial parent set.
+
+`from_names` constructs this set internally. A name available to
+the parent's resolver is visible in the child, including a local
+shadowing an existing capture. The proof still starts with parent
+bindings and two source identifiers. It does not derive those bindings
+from a parsed Lua program.

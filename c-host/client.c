@@ -5,6 +5,7 @@
 #include <setjmp.h>
 #include <pthread.h>
 #include <stdint.h>
+#include <stdio.h>
 #include <stdatomic.h>
 #include <stdlib.h>
 #include <string.h>
@@ -60,6 +61,7 @@ typedef struct {
 } DebugPool;
 
 struct lua_State {
+    struct VirtualFile *virtual_files;
     lua_State *main;
     lua_State *next_thread;
     int64_t tid;
@@ -141,6 +143,7 @@ static void send_hook_updates(lua_State *L);
 static void release_copy(lua_State *L,Buffer **slot);
 static void release_identity(lua_State *L,Identity **slot);
 #define LUNOX_PAYLOAD_LIMIT ((size_t)PTRDIFF_MAX - sizeof(Buffer) - 1)
+static void detach_file(lua_State *,int64_t);
 #include "alloc.inc"
 
 /* Handles are stable while the Lua thread is reachable. Child handles
@@ -502,14 +505,56 @@ static const char *small_metadata(lua_State *L, size_t n) {
     return buf->bytes;
 }
 
-static void drain_payload(lua_State *L,size_t remaining,int output) {
+static int drain_payload(lua_State *L,size_t remaining,FILE *output) {
     char discard[1024];
+    int error=0;
     while (remaining) {
         size_t part=remaining<sizeof(discard) ? remaining : sizeof(discard);
         if (!transfer(L->fd,discard,part,0)) abort();
-        if (output) fwrite(discard,1,part,stdout);
+        if (output && !error && fwrite(discard,1,part,output)!=part)
+            error=errno ? errno : EIO;
         remaining-=part;
     }
+    return error;
+}
+
+/* Read at most the requested bytes. Negative commands encode a line
+ * chunk (-1) or a single ungetc for number lookahead (-2 through -257).
+ * A zero command peeks without consuming the next byte. */
+static void input_reply(lua_State *L,int64_t command) {
+    unsigned char data[1024],reply[40]="stdin";
+    int64_t count=0,error=0;
+    if (command < -257 || command > 1024) abort();
+    clearerr(stdin);
+    if (command < -1) {
+        if (ungetc((int)(-2-command),stdin)==EOF) error=EIO;
+    } else if (command==-1) {
+        while (count<1024) {
+            int byte=getc(stdin);
+            if (byte==EOF) break;
+            data[count++]=(unsigned char)byte;
+            if (byte=='\n') break;
+        }
+    } else if (!command) {
+        int byte=getc(stdin);
+        if (byte!=EOF) {
+            if (ungetc(byte,stdin)==EOF) error=EIO;
+            data[count++]=(unsigned char)byte;
+        }
+    } else count=(int64_t)fread(data,1,(size_t)command,stdin);
+    if (ferror(stdin)) error=errno ? errno : EIO;
+    memcpy(reply+16,&error,8);
+    memcpy(reply+32,&count,8);
+    if (!transfer(L->fd,reply,sizeof(reply),1) ||
+        (count && !transfer(L->fd,data,(size_t)count,1))) abort();
+}
+
+static int standard_noclose(lua_State *L) {
+    luaL_Stream *stream=luaL_checkudata(L,1,LUA_FILEHANDLE);
+    stream->closef=standard_noclose;
+    lua_pushnil(L);
+    lua_pushliteral(L,"cannot close standard file");
+    return 2;
 }
 
 static int64_t publish_userdata(lua_State *L,HostObject *obj,size_t bytes,size_t offset) {
@@ -520,6 +565,8 @@ static int64_t publish_userdata(lua_State *L,HostObject *obj,size_t bytes,size_t
     *head=obj;
     return id;
 }
+
+#include "virtual_file.inc"
 
 static int64_t exchange(lua_State *L, const char *op, int64_t a, int64_t b,
                         const char *data, size_t len, const char *name, const char *mode) {
@@ -597,6 +644,51 @@ retry_request:
         if (status == 0 && n && n <= UINT8_MAX && !strncmp(op,"db",2)) {
             L->data=small_metadata(L,(size_t)n);
             return value;
+        }
+        if (status == 126 && !n) {
+            input_reply(L,value);
+            continue;
+        }
+        if (status == 201) {
+            if (value<0 || value>3) abort();
+            FILE *stream=(value & 1) ? stderr : stdout;
+            int64_t error=drain_payload(L,(size_t)n,stream);
+            if (!error && (value & 2) && fflush(stream))
+                error=errno ? errno : EIO;
+            unsigned char reply[40]="streamdone";
+            memcpy(reply+16,&error,8);
+            if (!transfer(L->fd,reply,sizeof(reply),1)) abort();
+            continue;
+        }
+        if (status == 128 && !n) {
+            detach_file(L,value);
+            continue;
+        }
+        if (status == 127) {
+            if (n || value<0 || value>3) abort();
+            unsigned char reply[40]="streamready";
+            int64_t id=0, size=sizeof(luaL_Stream);
+            size_t offset=userdata_offset(0,_Alignof(HostAlign));
+            size_t bytes=userdata_bytes(0,_Alignof(HostAlign),sizeof(luaL_Stream));
+            HostObject *obj=owner(L)->next_object==INT64_MAX ? NULL :
+                constructor_alloc(L,LUA_TUSERDATA,bytes);
+            if (obj) {
+                id=publish_userdata(L,obj,bytes,offset);
+                luaL_Stream *stream=(luaL_Stream *)((unsigned char *)obj+offset);
+                if (value==3) {
+                    if (!attach_file(L,id,stream)) {
+                        dispose_object(L,object_slot(L,id));
+                        id=0;
+                    }
+                } else {
+                    stream->f=value==0 ? stdin : value==1 ? stdout : stderr;
+                    stream->closef=standard_noclose;
+                }
+            }
+            memcpy(reply+16,&id,8);
+            memcpy(reply+24,&size,8);
+            if (!transfer(L->fd,reply,sizeof(reply),1)) abort();
+            continue;
         }
         if (status == 125) {
             if (n || value!=576) abort();
@@ -727,7 +819,7 @@ retry_request:
             if (!size) abort();
             Buffer *buf = client_resize(L,NULL,ordinary ? LUA_TSTRING : 0,size);
             if (!buf) {
-                drain_payload(L,(size_t)n,status==101);
+                drain_payload(L,(size_t)n,status==101 ? stdout : NULL);
                 if (status == 103) warning_reply(L,NULL,0);
                 if (status == 101 || status == 103) continue;
                 if (ordinary) {

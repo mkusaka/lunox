@@ -3,6 +3,10 @@
 //! Callback effects other than those reports are not modeled here.
 use vstd::prelude::*;
 
+#[path = "fragments/finalizer_batch.rs"]
+mod finalizer_batch;
+use finalizer_batch::partition;
+
 verus! {
     fn pend_finalizer(id: usize, live: bool, pending: &mut Vec<usize>) -> (keep: bool)
         requires old(pending).len()<usize::MAX,
@@ -28,16 +32,6 @@ verus! {
         prior
         // END RUST
     }
-
-spec fn partition(ids:Seq<usize>,live:Seq<bool>,n:nat,keep:bool) -> Seq<usize>
-    decreases n,
-{
-    if n==0 { Seq::empty() }
-    else {
-        let prefix=partition(ids,live,(n-1) as nat,keep);
-        if live[n-1]==keep { prefix.push(ids[n-1]) } else { prefix }
-    }
-}
 
 fn schedule(ids:&Vec<usize>,live:&Vec<bool>) -> (out:(Vec<usize>,Vec<usize>))
     requires ids.len()==live.len(),
@@ -132,7 +126,8 @@ fn dispatch(ids:&Vec<usize>,reports:&Vec<Report>,active:&mut bool,
 }
 
 verus! {
-type Value = u64;
+#[derive(Clone,Copy,Structural,PartialEq,Eq)]
+enum Value { Nil, Token(u64) }
 struct CloseStack {
     registers:Vec<usize>,
     values:Vec<Value>,
@@ -299,3 +294,6 @@ fn quiet_snapshot(ids:&Vec<usize>,mts:&Vec<Option<usize>>,std:Standard,
     true
 }
 }
+
+#[path = "fragments/protected.rs"]
+mod protected;

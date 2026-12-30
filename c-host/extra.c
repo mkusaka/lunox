@@ -28,6 +28,78 @@ static int invalid_raw_key(lua_State *L) {
     return 0;
 }
 
+static int intercepted;
+
+static int observe_key(lua_State *L) {
+    assert(lua_gettop(L)==3 && lua_istable(L,1));
+    ++intercepted;
+    assert(lua_tointeger(L,3)==intercepted);
+    if (intercepted==1) {
+        assert(lua_isnil(L,2));
+    } else {
+        assert(lua_type(L,2)==LUA_TNUMBER && !lua_isinteger(L,2));
+        lua_Number n=lua_tonumber(L,2);
+        if (intercepted==2) assert(isnan(n));
+        if (intercepted==3) assert(n==0 && signbit(n));
+        if (intercepted==4) assert(n==1);
+    }
+    return 0;
+}
+
+/* A number can retrieve an integer slot without being its cursor.
+ * lua_next calls findindex without integral conversion. */
+static int float_cursor(lua_State *L) {
+    lua_createtable(L, 1, 1);
+    lua_pushboolean(L, 1);
+    lua_rawseti(L, -2, 1);
+    lua_pushboolean(L, 1);
+    lua_rawseti(L, -2, 0);
+    lua_pushvalue(L, 1);
+    lua_next(L, -2);
+    return 0;
+}
+
+static void check_cursors(lua_State *L) {
+    const lua_Number invalid[] = {1.0, -0.0, NAN};
+    for (size_t i = 0; i < sizeof invalid / sizeof *invalid; ++i) {
+        lua_pushcfunction(L, float_cursor);
+        lua_pushnumber(L, invalid[i]);
+        assert(lua_pcall(L, 1, 0, 0) == LUA_ERRRUN);
+        assert(!strcmp(lua_tostring(L, -1), "invalid key to 'next'"));
+        lua_pop(L, 1);
+    }
+    lua_pushcfunction(L, float_cursor);
+    lua_pushinteger(L, 1);
+    assert(lua_pcall(L, 1, 0, 0) == LUA_OK);
+}
+
+static void assignment_keys(lua_State *L) {
+    lua_newtable(L);
+    lua_newtable(L);
+    lua_pushcfunction(L,observe_key);
+    lua_setfield(L,-2,"__newindex");
+    lua_setmetatable(L,-2);
+    for (int i=1; i<=4; ++i) {
+        if (i==1) lua_pushnil(L);
+        else lua_pushnumber(L,i==2 ? NAN : i==3 ? -0.0 : 1.0);
+        lua_pushinteger(L,i);
+        lua_settable(L,-3);
+    }
+    /* A raw write creates an integer slot. An equal float must update it
+     * directly, without another metamethod callback. */
+    lua_pushnumber(L,1.0);
+    lua_pushinteger(L,5);
+    lua_rawset(L,-3);
+    lua_pushnumber(L,1.0);
+    lua_pushinteger(L,6);
+    lua_settable(L,-3);
+    lua_pushnil(L);
+    assert(lua_next(L,-2) && lua_isinteger(L,-2));
+    assert(lua_tointeger(L,-2)==1 && lua_tointeger(L,-1)==6);
+    assert(intercepted==4);
+    lua_pop(L,3);
+}
+
 static void raw_operations(lua_State *L) {
     lua_newtable(L);
     lua_pushinteger(L, 7);
@@ -152,6 +224,8 @@ int main(int argc, char **argv) {
         return 1;
     }
     raw_operations(L);
+    assignment_keys(L);
+    check_cursors(L);
     replacement_globals(L);
     signed_nan(L);
     assert(lua_gettop(L) == 0);

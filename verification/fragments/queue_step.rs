@@ -18,4 +18,12 @@ verus! {
             &&& next==(if fresh && wait.contains_key(u) { rest+wait[u]@ } else { rest })
         }
     }
+
+    pub open spec fn deferred<K>(before:Map<K,Vec<K>>, key:K, value:K,
+                                 after:Map<K,Vec<K>>) -> bool {
+        &&& after.contains_key(key)
+        &&& after[key]@ == (if before.contains_key(key) { before[key]@ }
+                            else { Seq::<K>::empty() }).push(value)
+        &&& after.remove(key)==before.remove(key)
+    }
 }

@@ -174,6 +174,12 @@ for arbitrary bit patterns. It checks word order separately. This covers
 serialization, leaving C pointer writes and the generator sequence to
 the differential tests.
 
+[host_input.rs](host_input.rs) checks bounded requests, exact lookahead
+encoding and reply lengths for every wire command. The count-read proof
+shows that a nonempty accepted chunk advances without exceeding the
+requested length. The model assumes correctly framed messages. Standard
+C I/O and the number parser are covered by the shared cursor test.
+
 [host_stack.rs](host_stack.rs) checks explicit C API stack requests
 against the one-million-slot limit, including the private function
 position, 1.5× growth and byte accounting for five emergency slots.
@@ -728,14 +734,26 @@ gives the graph's `progress` step. It assumes injective object identities
 and matching marked membership and waiting buckets before the pop. It
 establishes that correspondence immediately after waking the key.
 `waiting_after_scan` extends it over an arbitrary sequence of deferred
-insertions, retaining order and duplicates in every bucket. It assumes
-each map update has the semantics of `entry(k).or_default().push(v)`.
+insertions, retaining order and duplicates in every bucket. The Rust
+`defer_value` kernel in `queue.rs` proves insertion into a new bucket
+and append into an existing one. Its postconditions imply the shared
+`deferred` relation consumed by every step of `wait_steps`.
 For a complete trace of these operations, `drained_pass` relates the
 final runtime set view to graph reachability for every object identity
-once the graph reaches a fixed point. It assumes that the initial stack
+once the graph reaches a fixed point. `atomic_trace` then proves that a
+second traversal retaining the concrete visited set and waiting map
+reaches exactly the closure augmented with the batch of pending
+finalizers. `scheduled_batch` proves the stack membership condition for any
+registration order, including duplicates, given the shared partition and
+correct liveness flags. Clearing weak values can also drop a strong key
+from an already visited table. `after_clearing` proves that changes to
+visited rows are immaterial because duplicate pops do not scan them.
+This assumes that clearing weak values preserves the graph of
+strong and ephemeron edges on unvisited rows, the second stack encodes exactly
+the unmarked registered objects, the initial stack
 encodes the roots and each first visit enumerates the graph's outgoing
 and deferred edges. It does not establish those hypotheses for the full
-VM, verify the library entry operation, or cover iterator internals,
+VM or cover iterator internals,
 arena bounds, bitmap allocation or the sweep into free sets.
 
 `sweep_work` checks both ways of constructing the sweep candidates from
@@ -1171,9 +1189,21 @@ visibility, GC reachability or equivalence of this shortcut to a call.
 
 ## Table layout and migration
 
+[Key normalization](../src/key_proofs.rs) checks the actual Rust conversion
+with Kani for an arbitrary binary64 bit pattern. A separate exponent and
+significand calculation determines whether an integer key is required
+and reconstructs its exact sign and magnitude, including signed zero
+and the minimum integer. NaNs yield no key. Residual floats preserve
+their bits. The same harness checks that an integral float cannot
+resume iteration from an integer slot, consistent with Lua's
+`findindex`. A second harness checks round trips for booleans, reference
+IDs, light userdata and two representative native names, and rejection
+of nil. The model schema is checked against the runtime key enum.
+
 The [deferred index proof](deferred.rs) compares a left-to-right
 lookup with a map populated in insertion order for any list of unique
-byte keys. The executable length and first-byte filter is checked
+normalized keys. An unindexed bootstrap table initially contains only
+byte strings. The executable length and first-byte filter is checked
 against [storage.rs](../src/storage.rs). It cannot reject equal names.
 Appending a fresh field preserves all previous lookups. Removing a value
 keeps its slot available to resume iteration and does not affect other
@@ -1181,8 +1211,8 @@ reads. The model assumes slice equality and map operations obey their
 standard contracts. Tests check bootstrap key uniqueness, lookup and
 iteration, first updates, collection, and storage accounting.
 
-Rebuilding the byte-key index after removing tombstones preserves every
-read and indexes exactly the live names. The insertion proof covers
+Rebuilding the sparse index after removing tombstones preserves every
+read and indexes exactly the live keys. The insertion proof covers
 replacement, revival and appending a new sparse field, including
 compaction with an arbitrary hole hint. It checks the executable
 compaction threshold and pins the sparse branch of `Table::insert` to
@@ -1191,6 +1221,25 @@ lookup after removal, assignment, rebuilding and denied growth. A refusal
 may build the index but leaves the key sequence and values untouched in
 this model. A runtime test checks guest and physical capacity, cursor
 resumption and a successful retry after refusal on a full deferred table.
+For a materialized dense prefix without duplicate live sparse keys,
+the model proves read-after-write and deletion for every normalized
+key and preservation of all reads when moving the next integer slot
+into the prefix. Induction extends this result to finite histories of
+writes, deletion, prefix growth, rehash and refused reservations.
+The dense path models the actual capacity separately from the sparse
+full flag, and checks that removing an old sparse slot before appending
+equals promotion followed by overwrite. The rehash model drains the
+array before the sparse vector. It proves that sparse tombstones cannot
+erase a newly installed dense value, every live key is routed to the
+new capacity, and all queries retain their values. The live count
+after any trace equals a counter driven by the last write to each key.
+Sparse deletion creates a hole only at a formerly live slot, revival
+cannot underflow the hole count, and every rehash leaves zero holes.
+The checker pins
+padding, dense insertion and removal to reviewed excerpts. These
+results concern materialized tables and abstract successful storage
+operations. They do not prove allocator internals or callback reentry.
+Tests cover growth and shrinkage.
 The allocator and container implementations remain trust boundaries.
 The tracked C allocator comparison
 deletes and revives each native library field during iteration, checking

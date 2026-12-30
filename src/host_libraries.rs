@@ -91,6 +91,99 @@ impl Lua {
         Ok(Table(globals))
     }
 
+    pub(in super::super) fn host_write_stream(
+        &mut self,
+        stderr: bool,
+        flush: bool,
+        data: &[u8],
+    ) -> std::io::Result<()> {
+        // Keep print output ahead of explicitly flushed or redirected I/O.
+        if !self.output.is_empty() {
+            send(101, 0, &self.take_output()).map_err(std::io::Error::other)?;
+        }
+        let command = i64::from(stderr) + 2 * i64::from(flush);
+        send(201, command, data).map_err(std::io::Error::other)?;
+        let (op, error, _, reply) = receive()?;
+        if op != "streamdone" || !reply.is_empty() {
+            return Err(std::io::Error::other("invalid stream reply"));
+        }
+        if error != 0 {
+            return Err(std::io::Error::from_raw_os_error(
+                i32::try_from(error).unwrap_or(5),
+            ));
+        }
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(in super::super) fn allocate_host_stream(&mut self, id: usize, role: i64) -> Result<()> {
+        send(127, role, &[])?;
+        let (op, raw, size, data) = receive().map_err(|e| e.to_string())?;
+        if op != "streamready"
+            || raw < 0
+            || size != std::mem::size_of::<[usize; 2]>() as i64
+            || !data.is_empty()
+        {
+            return Err("invalid stream reply".into());
+        }
+        let Some(handle) = Handle::new(raw) else {
+            let msg = Rc::new(b"not enough memory".to_vec());
+            self.mark_allocation_error(&msg);
+            return self.raise(Bytes(msg)).map(|_| ());
+        };
+        self.peer
+            .as_mut()
+            .unwrap()
+            .objects
+            .insert(id, (handle, size as usize, 0));
+
+        if role == 3 {
+            self.peer.as_mut().unwrap().files.insert(raw, id);
+        }
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    fn install_streams(&mut self, table: usize) -> Result<()> {
+        let template = self.peer.as_ref().ok_or("no host")?.file_methods;
+        let mt = if let Table(id) = self.lookup(Table(self.registry), bytes("FILE*"))? {
+            id
+        } else {
+            let id = self.library_table(5)?;
+            self.assign(id, Key::literal(b"__name"), bytes("FILE*"))?;
+            self.assign(self.registry, Key::literal(b"FILE*"), Table(id))?;
+            id
+        };
+        self.readers.file_metatable = Some(mt);
+        for (key, name) in [
+            ("__gc", "reader.finish"),
+            ("__close", "reader.finish"),
+            ("__tostring", "reader.describe"),
+        ] {
+            self.assign(mt, Key::literal(key.as_bytes()), Native(name))?;
+        }
+        let methods = self.copy_library(template)?;
+        self.assign(mt, Key::literal(b"__index"), Table(methods))?;
+        for (role, key, field) in [
+            (0, "stdin", Some("_IO_input")),
+            (1, "stdout", Some("_IO_output")),
+            (2, "stderr", None),
+        ] {
+            let Userdata(target) = self.get_literal(table, key.as_bytes()) else {
+                return Err("missing standard stream".into());
+            };
+            let id = self.guest_table()?;
+            self.allocate_host_stream(id, role)?;
+            self.readers.host_streams.insert(id, target);
+            self.install_metatable(id, mt);
+            self.checked_set(table, Key::literal(key.as_bytes()), Userdata(id))?;
+            if let Some(field) = field {
+                self.assign(self.registry, Key::literal(field.as_bytes()), Userdata(id))?;
+            }
+        }
+        Ok(())
+    }
+
     pub(super) fn peer_library(&mut self, name: Value) -> Result<Value> {
         let Bytes(key) = name else {
             return Err("library name expected".into());
@@ -128,6 +221,14 @@ impl Lua {
                     Key::literal(b"require"),
                     Native("require"),
                 )?;
+            }
+            #[cfg(target_os = "linux")]
+            b"io" if CHANNEL.with(|ch| ch.get().is_some()) => {
+                let mark = self.roots.mark();
+                self.roots.value(&Table(table));
+                let result = self.install_streams(table);
+                self.roots.restore(mark);
+                result?;
             }
             b"io" => {
                 self.assign(

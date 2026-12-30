@@ -360,12 +360,11 @@ fn install_and_call(locals:&[(String,usize)],captured:&mut Vec<String>,outer:&Ha
 // Resolve both source names in first-use order. No capture indices,
 // descriptor lists, closure body words or returned values are inputs.
 fn from_names(locals:&[(String,usize)],captured:&mut Vec<String>,outer:&HashSet<String>,
-              child_outer:&HashSet<String>,write:&str,read:&str,regs:&[Slot],up:&[Slot],
+              write:&str,read:&str,regs:&[Slot],up:&[Slot],
               cells:Vec<crate::Value>,dest:u8,proto:usize,id:usize,arg:crate::Value,base:u8)
     -> (out:Option<(Vec<crate::Value>,crate::Value,Slot,Slot)>)
     requires
-        hash_set_inv(outer), hash_set_inv(child_outer), old(captured).len()<=254,
-        visible(child_outer,write@), visible(child_outer,read@),
+        hash_set_inv(outer), old(captured).len()<=254,
         available(locals@,old(captured)@,outer,write@),
         available(locals@,old(captured)@,outer,read@),
         forall |j:int| 0<=j<locals.len() ==> locals@[j].1<regs.len(),
@@ -386,10 +385,11 @@ fn from_names(locals:&[(String,usize)],captured:&mut Vec<String>,outer:&HashSet<
             && (write@==read@ ==> value==arg)
         }),
 {
+    let child_outer=environment::prepare(outer,captured,locals);
     let mut names = Vec::new();
-    let put = upvalue_slot(&mut names,child_outer,write)?;
+    let put = upvalue_slot(&mut names,&child_outer,write)?;
     assert(put==0 && names.len()==1 && names@[0]@==write@);
-    let get = upvalue_slot(&mut names,child_outer,read)?;
+    let get = upvalue_slot(&mut names,&child_outer,read)?;
     assert(names@[0]@==write@ && names@[get as int]@==read@);
     assert(get==if write@==read@ { 0usize } else { 1usize });
     assert forall |j:int| 0<=j<names.len() implies
@@ -400,3 +400,6 @@ fn from_names(locals:&[(String,usize)],captured:&mut Vec<String>,outer:&HashSet<
                      put as u8,get as u8,base)
 }
 }
+
+#[path = "environment.rs"]
+mod environment;

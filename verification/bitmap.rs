@@ -1201,7 +1201,7 @@ fn put_tables(out:&mut Vec<Object>,xs:&[usize])
     let mut i=0usize;
     assert(before+tables.take(0) =~= before);
     while i<xs.len()
-        invariant i<=xs.len(), out@==before+tables.take(i as int),
+        invariant i<=xs.len(), tables==table_objects(xs@), out@==before+tables.take(i as int),
         decreases xs.len()-i,
     {
         assert(tables[i as int]==Object::Table(xs@[i as int]));
