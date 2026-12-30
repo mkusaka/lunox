@@ -336,6 +336,16 @@ static void worker_retries(void) {
 
 int main(void) {
     worker_retries();
+    for (uintptr_t size=8u<<20;size<=32u<<20;size*=4) {
+        uintptr_t base=UINTPTR_MAX-size;
+        assert(worker_interval(base,size,UINTPTR_MAX-1));
+        assert(!worker_interval(base,size,UINTPTR_MAX));
+        assert(!worker_interval(base+1,size,UINTPTR_MAX-1));
+        assert(!worker_interval(base,size,base+size/2));
+        assert(worker_interval(base,size,base+size/2+1));
+    }
+    assert(!worker_interval(0,8u<<20,7000000));
+    assert(!worker_interval(1,(8u<<20)-1,7000000));
     assert(reply_frame_fits(LX_OPEN_FORMAT,1025,8,0,LUNOX_PAYLOAD_LIMIT));
     assert(!reply_frame_fits(LX_OPEN_FORMAT,1024,8,0,LUNOX_PAYLOAD_LIMIT));
     assert(!reply_frame_fits(LX_OPEN_FORMAT,1025,7,0,LUNOX_PAYLOAD_LIMIT));

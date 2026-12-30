@@ -1012,6 +1012,37 @@ mod tests {
     }
 
     #[test]
+    fn hexadecimal_text_at_every_exponent() {
+        // Express each input in units of the local binary64 spacing.
+        // The hexadecimal fraction then straddles exactly half a unit.
+        let check = |field: u64, fraction: u64| {
+            let scale = field.max(1) as i64 - 1075;
+            let head = (u64::from(field != 0) << 52) | fraction;
+            let lower = (field << 52) | fraction;
+            for (tail, expected) in [
+                ("7ffffffffffffffff", lower),
+                ("8", lower + (lower & 1)),
+                ("80000000000000001", lower + 1),
+            ] {
+                let raw = format!("{head:x}.{tail}p{scale}");
+                let Some(Float(value)) = super::hex_number(&raw) else {
+                    panic!("failed to parse 0x{raw}");
+                };
+                assert_eq!(value.to_bits(), expected, "0x{raw}");
+            }
+        };
+        for field in 0..=2046 {
+            check(field, 0);
+            check(field, 1);
+            // The last finite value rounds up to infinity at the tie.
+            check(field, (1 << 52) - 1);
+        }
+        for bit in 1..=51 {
+            check(0, 1 << bit);
+        }
+    }
+
+    #[test]
     fn hexadecimal_mantissa_grammar() {
         let alphabet = b"0aF.g+";
         for len in 0..=4 {

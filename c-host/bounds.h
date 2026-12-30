@@ -5,6 +5,12 @@ enum { HOST_BUCKETS=8 };
 #include <stddef.h>
 #include <stdint.h>
 
+/* Admission also requires a fresh Rust headroom check on each deep call. */
+static inline int worker_interval(uintptr_t low, size_t size, uintptr_t here) {
+    return low && size >= (8u<<20) && size <= UINTPTR_MAX-low
+        && here > low+size/2 && here < low+size;
+}
+
 /* Positive chunks only. Zero reports rejection, including overflow. */
 static inline size_t reader_capacity(size_t used, size_t len, size_t capacity, size_t limit) {
     if (len > limit - used) return 0;

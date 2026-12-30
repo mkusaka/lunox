@@ -226,9 +226,8 @@ static void *vm_entry(void *arg) {
     if (!pthread_getattr_np(pthread_self(),&attr)) {
         void *base;
         size_t size;
-        if (!pthread_attr_getstack(&attr,&base,&size) && size>=(8u<<20)
-                && size<=UINTPTR_MAX-(uintptr_t)base
-                && here>(uintptr_t)base+size/2 && here<(uintptr_t)base+size) {
+        if (!pthread_attr_getstack(&attr,&base,&size)
+                && worker_interval((uintptr_t)base,size,here)) {
             low=(uintptr_t)base;
             high=low+size;
         }

@@ -5266,9 +5266,8 @@ fn charged_boundary(index: usize, base: Option<usize>) -> bool {
         let result = self.guarded_to(limit, |vm| {
             vm.debug_call(f, args, name, retain_failure, retained)
         });"""
-        bounds = """        if (!pthread_attr_getstack(&attr,&base,&size) && size>=(8u<<20)
-                && size<=UINTPTR_MAX-(uintptr_t)base
-                && here>(uintptr_t)base+size/2 && here<(uintptr_t)base+size) {
+        bounds = """        if (!pthread_attr_getstack(&attr,&base,&size)
+                && worker_interval((uintptr_t)base,size,here)) {
             low=(uintptr_t)base;
             high=low+size;
         }"""

@@ -42,8 +42,7 @@ The VM requests a 32 MiB stack reservation, retrying with 8 MiB if the
 larger request fails. Direct C callbacks can cross the usual 64-level
 interpreter recursion guard only on a measured downward-growing
 worker stack of at least 8 MiB. Each extra entry checks for at least
-4 MiB of headroom
-and counts mixed calls toward the 200-level limit. Fallback workers can
+4 MiB of headroom and counts mixed calls toward the 200-level limit. Fallback workers can
 report a stack overflow earlier. The client supplies its own callback
 stack, so recursive C code still needs sufficient space on that thread.
 

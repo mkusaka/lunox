@@ -16,6 +16,20 @@ static int64_t arbitrary_handle(void) {
     return value;
 }
 
+static void check_worker_interval(void) {
+    uintptr_t low = arbitrary_size(), here = arbitrary_size();
+    size_t size = arbitrary_size();
+    int accepted = worker_interval(low, size, here);
+    /* Express containment by a displacement so this specification
+     * never relies on wrapping the high address. */
+    assert(accepted == (low != 0 && size >= 8388608 && low <= UINTPTR_MAX-size
+            && here > low && here-low > size/2 && here-low < size));
+    if (accepted) {
+        assert(here-low > 4194304);
+        assert(here < low+size);
+    }
+}
+
 static void check_reader(void) {
     size_t used = arbitrary_size(), len = arbitrary_size();
     size_t capacity = arbitrary_size(), limit = arbitrary_size();
@@ -287,6 +301,7 @@ int main(void) {
     check_file_write();
     check_strings();
     check_reader();
+    check_worker_interval();
     check_workspace_sizes();
     check_buffer_offset();
     check_fixed_offset();
