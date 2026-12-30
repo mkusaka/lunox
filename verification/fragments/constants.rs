@@ -112,6 +112,15 @@ fn load_index(r:&mut Frame,dest:usize,index:usize) -> (out:Result<()>)
         final(r).pc == final(r).code.len(),
         final(r).pc == old(r).pc + (if index < 131072 { 1int } else { 2int }),
         final(r).code@.take(old(r).pc as int) == old(r).code@,
+        ({
+            let word = final(r).code@[old(r).pc as int];
+            &&& a_of(word) == dest
+            &&& if index < 131072 { tag(word) == 3 && bx_of(word) == index } else {
+                let extra = final(r).code@[old(r).pc + 1];
+                tag(word) == 4 && bx_of(word) == 0 && tag(extra) == 84
+                    && delta(extra) + 16777215 == index
+            }
+        }),
 {
     let (load, extra) = constant_words(dest,index).unwrap();
     r.code.push(load.0);
@@ -120,6 +129,46 @@ fn load_index(r:&mut Frame,dest:usize,index:usize) -> (out:Result<()>)
     }
     assert(r.code@.take(old(r).pc as int) =~= old(r).code@);
     step(r)
+}
+
+pub(super) open spec fn integer_load_words(n: i64, index: usize) -> int {
+    if -65535 <= n <= 65536 || index < 131072 { 1 } else { 2 }
+}
+
+pub(super) fn lower_integer_literal(r: &mut Frame, dest: u8, n: i64, index: usize)
+    -> (out: Result<()>)
+    requires
+        old(r).pc == old(r).code.len(), old(r).pc + 2 <= usize::MAX,
+        dest < 255, dest < old(r).regs@.len(),
+        !(-65535 <= n <= 65536) ==> index < 33554432
+            && index < old(r).constants@.len() && old(r).constants@[index as int] == Value::Int(n),
+    ensures
+        out.is_ok(), final(r).pc == final(r).code.len(),
+        final(r).pc == old(r).pc + integer_load_words(n, index),
+        final(r).constants@ == old(r).constants@,
+        final(r).regs@ == old(r).regs@.update(dest as int, Value::Int(n)),
+        final(r).code@.take(old(r).pc as int) =~= old(r).code@,
+        ({
+            let word = final(r).code@[old(r).pc as int];
+            &&& a_of(word) == dest
+            &&& if -65535 <= n <= 65536 {
+                tag(word) == 1 && bx_of(word) == n + 65535
+            } else if index < 131072 {
+                tag(word) == 3 && bx_of(word) == index
+            } else {
+                let extra = final(r).code@[old(r).pc + 1];
+                tag(word) == 4 && bx_of(word) == 0
+                    && tag(extra) == 84 && delta(extra) + 16777215 == index
+            }
+        }),
+{
+    if -65535 <= n && n <= 65536 {
+        let word = loop_words::bx_word(1, dest, (n + 65535) as usize).unwrap();
+        r.code.push(word);
+        step(r)
+    } else {
+        load_index(r, dest as usize, index)
+    }
 }
 
 // Model HashMap::entry by exact key equality. Float keys contain the

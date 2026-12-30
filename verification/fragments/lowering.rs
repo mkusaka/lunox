@@ -398,7 +398,7 @@ proof fn negate(x:i64,v:i64)
     assert(0i64.wrapping_sub((-v) as i64) == v) by(bit_vector);
 }
 
-spec fn literal(event:usize,flip:bool,x:i64,v:i64) -> Value {
+pub(super) open spec fn literal(event:usize,flip:bool,x:i64,v:i64) -> Value {
     Value::Int(match event {
         6 => x.wrapping_add(v),
         7 => x.wrapping_sub(v),
@@ -407,16 +407,23 @@ spec fn literal(event:usize,flip:bool,x:i64,v:i64) -> Value {
     })
 }
 
-fn compile_literal(r:&mut Frame,event:usize,flip:bool,v:i64,dest:u8,reg:u8) -> (out:Result<()>)
+pub(super) fn compile_literal(r:&mut Frame,event:usize,flip:bool,v:i64,dest:u8,reg:u8) -> (out:Result<()>)
     requires
         old(r).pc == old(r).code.len(), old(r).pc+2 <= usize::MAX,
         dest < old(r).regs.len(), reg < old(r).regs.len(), old(r).regs@[reg as int] is Int,
         encodable(event,flip,v),
     ensures
-        out.is_ok(), final(r).pc == old(r).pc+2,
+        out.is_ok(), final(r).pc == old(r).pc+2, final(r).pc == final(r).code.len(),
         final(r).constants@ == old(r).constants@,
         final(r).regs@ == old(r).regs@.update(dest as int,
             literal(event,flip,old(r).regs@[reg as int]->Int_0,v)),
+        final(r).code@.take(old(r).pc as int) =~= old(r).code@,
+        ({
+            let w = final(r).code@[old(r).pc as int];
+            &&& tag(w) == if event <= 7 { 21u32 } else if flip { 32u32 } else { 33u32 }
+            &&& a_of(w) == dest && b_of(w) == reg
+            &&& c_of(w) == if event == 7 || (event == 16 && !flip) { 127-v } else { v+127 }
+        }),
         ({
             let m = final(r).code@[old(r).pc+1];
             tag(m) == 47 && a_of(m) == reg && b_of(m)-127 == v && c_of(m) == event

@@ -10114,6 +10114,239 @@ fn primitive_math_with_mul(
             or validate.count(errnnil_validate) != 1
             or validate.count("Loadi | Loadf | Loadfalse | Loadtrue | Tbc => reg(a)?,") != 1):
         raise ValueError("review register close admission and non-nil error dispatch")
+    scalar_emit = """    fn emit(&mut self, op: Op, a: usize, b: usize, c: usize) -> Result<()> {
+        self.emit_k(op, a, b, c, false)
+    }
+
+    fn emit_k(&mut self, op: Op, a: usize, b: usize, c: usize, k: bool) -> Result<()> {
+        self.proto
+            .code
+            .push(Instruction::abc_op(op, byte(a)?, byte(b)?, byte(c)?, k).0);
+        Ok(())
+    }"""
+    scalar_operand = """    fn operand(&mut self, expr: &Expr, next: &mut usize) -> Result<usize> {
+        if let Expr::Var(name) = expr.fallthrough_operand()
+            && let Some(reg) = self.local(name)
+        {
+            return Ok(reg);
+        }
+        let reg = *next;
+        self.expr(expr, reg)?;
+        *next += 1;
+        Ok(reg)
+    }"""
+    scalar_truth = """    fn literal_truth(expr: &Expr) -> Option<bool> {
+        match expr {
+            Expr::Nil => Some(false),
+            Expr::Bool(b) => Some(*b),
+            Expr::Int(_) | Expr::Float(_) | Expr::Bytes(_) => Some(true),
+            Expr::Paren(inner) => Self::literal_truth(inner),
+            Expr::Unary("not", inner) => Some(!Self::literal_truth(inner)?),
+            _ => None,
+        }
+    }"""
+    scalar_not = """    fn logical_not(&mut self, expr: &Expr, dest: usize) -> Result<()> {
+        if let Some(b) = Self::literal_truth(expr) {
+            return self.emit(if b { Op::Loadfalse } else { Op::Loadtrue }, dest, 0, 0);
+        }
+        match expr.unparen() {
+            Expr::Binary(op @ ("and" | "or"), left, right, None) => {
+                self.logical_not(left, dest)?;
+                self.emit_k(Op::Test, dest, 0, 0, *op == "and")?;
+                let skip = self.reserve_jump()?;
+                self.logical_not(right, dest)?;
+                self.patch(skip)
+            }
+            Expr::Unary("not", inner)
+                if matches!(
+                    inner.unparen(),
+                    Expr::Binary("==" | "~=" | "<" | "<=" | ">" | ">=", ..)
+                ) =>
+            {
+                self.expr(inner, dest)
+            }
+            _ => {
+                let mut next = dest;
+                let source = self.operand(expr, &mut next)?;
+                self.emit(Op::Not, dest, source, 0)
+            }
+        }
+    }"""
+    scalar_literals = """        self.register(dest)?;
+        if matches!(expr, Expr::Unary(..) | Expr::Binary(..) | Expr::Chain(..))
+            && let Some(n) = Self::folded_number(expr)
+        {
+            return self.load(dest, n);
+        }
+        match expr {
+            Expr::Nil => self.emit(Op::Loadnil, dest, 0, 0),
+            Expr::Bool(b) => self.emit(if *b { Op::Loadtrue } else { Op::Loadfalse }, dest, 0, 0),"""
+    abc_constructor = """    pub(crate) fn abc_op(op: Opcode, a: u8, b: u8, c: u8, k: bool) -> Self {
+        Self(abc_bits(op as u8, a, b, c, k))
+    }"""
+    compiler = (ROOT / "src/compiler.rs").read_text(encoding="utf8")
+    numeric_fold_gate = """    pub(crate) fn numeric_constant(&self) -> Option<crate::Value> {
+        use crate::Value::{Float, Int};
+        let result = match self {
+            Self::Int(i) => return Some(Int(*i)),
+            Self::Float(n) => return Some(Float(*n)),
+            Self::Paren(inner) => return inner.numeric_constant(),
+            Self::Unary(op @ ("-" | "~"), value) => {
+                crate::ops::unary(op, value.numeric_constant()?).ok()?
+            }
+            Self::Binary(op, left, right, _) => {
+                return Self::fold_step(op, left.numeric_constant()?, right);
+            }
+            Self::Chain(first, steps) => {
+                let mut value = first.numeric_constant()?;
+                for (op, right) in steps {
+                    value = Self::fold_step(op, value, right)?;
+                }
+                return Some(value);
+            }
+            _ => return None,
+        };
+        Self::fold_result(result)
+    }"""
+    if (compiler.count(numeric_fold_gate) != 1 or codegen.count(scalar_emit) != 1
+            or codegen.count(scalar_operand) != 1
+            or codegen.count(scalar_truth) != 1
+            or codegen.count(scalar_not) != 1
+            or codegen.count(scalar_literals) != 1
+            or opcode.count(abc_constructor) != 1
+            or codegen.count('Expr::Unary("not", value) => self.logical_not(value, dest),') != 1):
+        raise ValueError("review source literal and resolved-local NOT lowering")
+    integer_load = """    fn load(&mut self, dest: usize, value: Constant) -> Result<()> {
+        // Lua's signed Bx operand is biased by 65535. Avoid inserting
+        // small numeric literals into the function's constant table.
+        let immediate = match &value {
+            Constant::Int(n) if (-65_535..=65_536).contains(n) => {
+                Some((crate::opcode::Opcode::Loadi, *n))
+            }
+            Constant::Float(n)
+                if (-65_535.0..=65_536.0).contains(n)
+                    && n.fract() == 0.0
+                    && n.to_bits() != (-0.0f64).to_bits() =>
+            {
+                Some((crate::opcode::Opcode::Loadf, *n as i64))
+            }
+            _ => None,
+        };
+        if let Some((name, n)) = immediate {
+            self.proto.code.push(bx(name, dest, (n + 65_535) as usize)?);
+            return Ok(());
+        }
+        let index = self.constant(value);
+        self.load_index(dest, index)
+    }
+
+    fn load_index(&mut self, dest: usize, index: usize) -> Result<()> {
+        let (load, extra) = constant_words(dest, index).ok_or(if dest >= 255 {
+            "bytecode operand overflow"
+        } else {
+            "too many constants"
+        })?;
+        self.proto.code.push(load.0);
+        if let Some(extra) = extra {
+            self.proto.code.push(extra.0);
+        }
+        Ok(())
+    }"""
+    integer_bx = """fn bx(op: crate::opcode::Opcode, dest: usize, index: usize) -> Result<u32> {
+    if index > 131_071 {
+        return Err("bytecode index out of range".into());
+    }
+    lowering::bx_word(op as u32, byte(dest)?, index)
+        .ok_or_else(|| "bytecode index out of range".into())"""
+    integer_constant_math = """    fn constant_math(
+        &mut self,
+        op: &str,
+        event: usize,
+        left: &Expr,
+        right: &Expr,
+        dest: usize,
+    ) -> Result<bool> {
+        let (operand, value, flip) = if let Some(n) = Self::folded_number(right) {
+            (left, n, false)
+        } else if matches!(op, "+" | "*" | "&" | "|" | "~" | "<<")
+            && let Some(n) = Self::folded_number(left)
+        {
+            (right, n, true)
+        } else {
+            return Ok(false);
+        };
+        if let Constant::Int(i) = value
+            && let Some(encoded) = lowering::immediate(event, flip, i)
+        {
+            let mut next = dest;
+            let reg = self.operand(operand, &mut next)?;
+            lowering::emit_immediate(&mut self.proto.code, encoded, byte(dest)?, byte(reg)?);
+            return Ok(true);
+        }
+        let Some(event) = lowering::indexed_event(event, flip, matches!(value, Constant::Int(_)))
+        else {
+            return Ok(false);
+        };
+        let index = self.constant(value);
+        if !short_constant(index) {
+            return Ok(false);
+        }
+        let mut next = dest;
+        let reg = self.operand(operand, &mut next)?;
+        let (word, helper) =
+            lowering::indexed_pair(event, flip, byte(dest)?, byte(reg)?, byte(index)?);
+        self.proto.code.push(word);
+        self.proto.code.push(helper);
+        Ok(true)
+    }"""
+    integer_local_math = """    fn local_math(&mut self, expr: &Expr, dest: usize) -> Result<bool> {
+        let Expr::Binary(op, left, right, None) = expr else {
+            return Ok(false);
+        };
+        let Some(event) = Self::arithmetic(op) else {
+            return Ok(false);
+        };
+        let local = |value: &Expr| match value.unparen() {
+            Expr::Var(name) => self.local(name),
+            _ => None,
+        };
+        match (local(left), local(right)) {
+            (Some(lhs), Some(rhs)) => {
+                self.register_math(event, dest, lhs, rhs)?;
+                Ok(true)
+            }
+            // constant_math emits only when the other operand folds to
+            // a number. The remaining input is already a local, so no
+            // temporary can overwrite the destination before MMBIN*.
+            (Some(_), None) | (None, Some(_)) => self.constant_math(op, event, left, right, dest),
+            (None, None) => Ok(false),
+        }
+    }"""
+    integer_binary_choice = """            Expr::Binary(op, left, right, span) => {
+                if span.is_none() && self.comparison(op, left, right, true, dest)? {
+                    self.proto.code.extend(lowering::boolean_words(byte(dest)?));
+                    return Ok(());
+                }
+                if self.local_math(expr, dest)? {
+                    return Ok(());
+                }
+                if span.is_none()
+                    && let Some(event) = Self::arithmetic(op)
+                {
+                    if self.constant_math(op, event, left, right, dest)? {
+                        return Ok(());
+                    }
+                    let mut next = dest;
+                    let lhs = self.operand(left, &mut next)?;
+                    let rhs = self.operand(right, &mut next)?;
+                    return self.register_math(event, dest, lhs, rhs);
+                }"""
+    if (codegen.count(integer_load) != 1
+            or codegen.count(integer_bx) != 1
+            or codegen.count(integer_constant_math) != 1
+            or codegen.count(integer_local_math) != 1
+            or codegen.count(integer_binary_choice) != 1):
+        raise ValueError("review integer literal pool selection and local immediate arithmetic lowering")
     print("register wire tags, operand methods and selected dispatch arms match")
 
 

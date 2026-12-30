@@ -1072,6 +1072,31 @@ cell identity on success. The checker follows runtime validation,
 dispatch, and the raw close-method gate. Diagnostics and execution
 of the eventual closer remain outside this slice.
 
+The `lower_and_execute_scalar` refinement assembles the compiler's
+single word for nil, boolean literals, NOT of a scalar literal, or NOT
+of an already-resolved local. It checks the ABC fields and then feeds
+that word to the same modeled register dispatch. The result equals
+the source expression's value, even when the local and destination
+are the same register. The checker pins literal truth folding, local
+operand selection, instruction emission and the ABC constructor.
+The projection starts from the compiler's expression classification
+and a valid one-byte register assignment. Parser and name resolution,
+NOT of arbitrary expressions, short-circuit De Morgan lowering, and
+double-NOT comparison rewriting remain separate obligations.
+
+The integer initialization and immediate addition refinement first
+lowers an integer literal to LOADI in its biased signed range, or to
+LOADK or LOADKX using a supplied interned index outside that range.
+It then lowers addition of a signed-byte literal to a resolved
+integer local as ADDI with its MMBINI suffix, including the original
+operand-order flag. The model executes both fragments, checks
+wrapping addition and proves the combined PC advance. The checker
+follows the compiler's load, local and immediate selection branches.
+The projection assumes the expression still has a resolved local
+at lowering time and that the interned index names the right
+constant. Constant propagation, large-immediate arithmetic
+fallbacks, and actual metamethod execution remain separate.
+
 ## Arithmetic and runtime models
 
 [`floor.rs`](floor.rs) verifies the signed `floor_pair` kernel from

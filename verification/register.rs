@@ -850,6 +850,110 @@ fn execute_errnnil(r: &mut Frame) -> (out: Result<()>)
     Ok(())
 }
 
+#[derive(Clone, Copy)]
+enum ScalarLowering {
+    Nil,
+    Boolean(bool),
+    NotLiteral(Value),
+    NotLocal(u8),
+}
+
+spec fn scalar_source_value(expr: ScalarLowering, regs: Seq<Value>) -> Value {
+    match expr {
+        ScalarLowering::Nil => Nil,
+        ScalarLowering::Boolean(value) => Bool(value),
+        ScalarLowering::NotLiteral(value) => Bool(!live(value)),
+        ScalarLowering::NotLocal(source) => Bool(!live(regs[source as int])),
+    }
+}
+
+spec fn scalar_emission(expr: ScalarLowering) -> (u8, u8) {
+    match expr {
+        ScalarLowering::Nil => (8, 0),
+        ScalarLowering::Boolean(value) => (if value { 7 } else { 5 }, 0),
+        ScalarLowering::NotLiteral(value) => (if live(value) { 5 } else { 7 }, 0),
+        ScalarLowering::NotLocal(source) => (51, source),
+    }
+}
+
+// This models one emitted word at the next instruction position.
+// Literal NOT lowers to a load; resolved local NOT reads B directly.
+fn lower_and_execute_scalar(r: &mut Frame, expr: ScalarLowering, dest: u8)
+    -> (out: Result<()>)
+    requires
+        old(r).pc < old(r).code.len(),
+        dest < old(r).regs@.len(),
+        match expr {
+            ScalarLowering::NotLocal(source) => source < old(r).regs@.len(),
+            ScalarLowering::NotLiteral(value) => matches!(
+                value, Value::Nil | Value::Bool(_) | Value::Int(_)
+                    | Value::FloatImmediate(_) | Value::Text(..)
+            ),
+            _ => true,
+        },
+    ensures
+        out.is_ok(),
+        final(r).pc == old(r).pc + 1,
+        final(r).constants@ == old(r).constants@,
+        final(r).regs@ == old(r).regs@.update(dest as int, scalar_source_value(expr, old(r).regs@)),
+        final(r).code@.len() == old(r).code@.len(),
+        ({
+            let w = final(r).code@[old(r).pc as int];
+            let (op, source) = scalar_emission(expr);
+            &&& tag(w) == op
+            &&& a_of(w) == dest
+            &&& b_of(w) == source
+            &&& c_of(w) == 0
+            &&& final(r).code@ == old(r).code@.update(old(r).pc as int, w)
+        }),
+{
+    let (op, source) = match expr {
+        ScalarLowering::Nil => (8, 0),
+        ScalarLowering::Boolean(value) => (if value { 7 } else { 5 }, 0),
+        ScalarLowering::NotLiteral(value) => (if truth(&value) { 5 } else { 7 }, 0),
+        ScalarLowering::NotLocal(source) => (51, source),
+    };
+    let word = abc::encode(op, dest, source, 0, false);
+    r.code.set(r.pc, word);
+    if op == 8 {
+        reveal_with_fuel(cleared, 2);
+        assert(cleared(r.regs@, dest as int, 1) =~= r.regs@.update(dest as int, Nil));
+    }
+    step(r)
+}
+
+// Two classified compiler expressions: initialize an integer local,
+// then add an encodable literal to that resolved local. A pool slot is
+// supplied by interning for an initializer outside the LOADI range.
+fn execute_integer_init_and_add(
+    r: &mut Frame, initial: i64, pool_index: usize, local: u8, dest: u8,
+    immediate: i64, flip: bool,
+) -> (out: Result<()>)
+    requires
+        old(r).pc == old(r).code.len(), old(r).pc + 4 <= usize::MAX,
+        local < 255, local < old(r).regs@.len(), dest < 255, dest < old(r).regs@.len(),
+        -127 <= immediate <= 128,
+        !(-65535 <= initial <= 65536) ==> pool_index < 33554432
+            && pool_index < old(r).constants@.len()
+            && old(r).constants@[pool_index as int] == Value::Int(initial),
+    ensures
+        out.is_ok(), final(r).constants@ == old(r).constants@,
+        final(r).pc == old(r).pc + constants::integer_load_words(initial, pool_index) + 2,
+        final(r).pc == final(r).code.len(),
+        final(r).regs@ == old(r).regs@.update(local as int, Value::Int(initial))
+            .update(dest as int, Value::Int(initial.wrapping_add(immediate))),
+        ({
+            let add = final(r).code@[final(r).pc - 2];
+            let helper = final(r).code@[final(r).pc - 1];
+            &&& tag(add) == 21 && a_of(add) == dest && b_of(add) == local && c_of(add) == immediate + 127
+            &&& tag(helper) == 47 && a_of(helper) == local && b_of(helper) - 127 == immediate
+                && c_of(helper) == 6 && (helper & 32768u32 != 0) == flip
+        }),
+{
+    constants::lower_integer_literal(r, local, initial, pool_index)?;
+    lowering::compile_literal(r, 6, flip, immediate, dest, local)
+}
+
 fn step(r:&mut Frame) -> (out:Result<()>)
     requires
         old(r).pc < old(r).code.len(),
@@ -1229,3 +1333,6 @@ mod branch;
 
 #[path = "fragments/loop_words.rs"]
 mod loop_words;
+
+#[path = "fragments/abc.rs"]
+mod abc;

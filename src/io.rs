@@ -126,16 +126,21 @@ impl Lua {
         }
         let mark = self.output.len();
         for (i, a) in args.iter().enumerate() {
+            let mut digits = [0; 20];
+            let converted;
+            let text = if let Some(text) = self.plain_text(a, &mut digits) {
+                text
+            } else {
+                let Value::Bytes(bytes) = self.tostring_result(a.clone(), Some(args))? else {
+                    unreachable!("tostring produces a string");
+                };
+                converted = bytes;
+                &converted
+            };
             if i > 0 {
                 self.append_marked(mark, b"\t")?;
             }
-            let mut digits = [0; 20];
-            if let Some(text) = self.plain_text(a, &mut digits) {
-                self.append_marked(mark, text)?;
-            } else {
-                let text = self.stringify(a)?;
-                self.append_marked(mark, &text)?;
-            }
+            self.append_marked(mark, text)?;
         }
         self.append_marked(mark, b"\n")?;
         if let Some(sink) = &mut self.print_sink {
