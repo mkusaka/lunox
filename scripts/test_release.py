@@ -21,6 +21,18 @@ class Qualification(unittest.TestCase):
                    for _ in range(3)] for mode in ("source", "registers")
         }
 
+    def test_report_all_slow_cases_despite_passing_averages(self):
+        rounds = self.rows["matched-dynamic"]["rounds"]
+        for row in rounds["source"][:2]:
+            row["sum"] = 1
+        for row in rounds["registers"][1:]:
+            row["calls"] = 0.99
+        self.assertEqual(gate["performance_gaps"](rounds),
+                         ["source sum 1x", "registers calls 0.99x"])
+        self.assertEqual(missing(self.report, revision), ["matched-dynamic"])
+        rounds["source"][0]["sum"] = 10**500
+        self.assertFalse(gate["faster"](rounds))
+
     def test_revision(self):
         self.assertEqual(missing(self.report, revision), [])
         self.assertEqual(missing(self.report, "b" * 40), ["revision"])

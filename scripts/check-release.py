@@ -17,25 +17,33 @@ REQUIRED = [
 ]
 
 
-def faster(rounds):
-    """Compare three matched dynamic rounds separately for each execution mode."""
+def performance_gaps(rounds):
+    """Return each mode and workload still requiring investigation."""
     cases = {"startup", "sum", "table", "calls", "strings"}
-    if not isinstance(rounds, dict) or set(rounds) != {"source", "registers"}:
-        return False
-    for rows in rounds.values():
-        if not isinstance(rows, list) or len(rows) != 3:
-            return False
-        for row in rows:
-            if not isinstance(row, dict) or set(row) != cases:
-                return False
-            if any(type(value) not in (int, float) or not 0 < value < math.inf
-                   for value in row.values()):
-                return False
-        if median(geometric_mean(row.values()) for row in rows) <= 1:
-            return False
-        if any(median(row[case] for row in rows) <= 1 for case in cases):
-            return False
-    return True
+    modes = ("source", "registers")
+    if not isinstance(rounds, dict) or set(rounds) != set(modes):
+        return ["invalid execution modes"]
+    gaps = []
+    for mode in modes:
+        rows = rounds[mode]
+        if not isinstance(rows, list) or len(rows) != 3 or any(
+            not isinstance(row, dict) or set(row) != cases
+            or any(type(v) not in (int, float) or not 0 < v < math.inf or v > sys.float_info.max
+                   for v in row.values())
+            for row in rows
+        ):
+            gaps.append(f"{mode} invalid measurements")
+            continue
+        ratios = {"geometric mean": median(geometric_mean(row.values()) for row in rows)}
+        ratios.update({case: median(row[case] for row in rows) for case in sorted(cases)})
+        for name, ratio in ratios.items():
+            if ratio <= 1:
+                gaps.append(f"{mode} {name} {ratio!r}x")
+    return gaps
+
+
+def faster(rounds):
+    return not performance_gaps(rounds)
 
 
 def missing(report, sha):
