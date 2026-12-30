@@ -1,10 +1,33 @@
 //! View lexical bindings without copying their values. Numeric levels count
 //! down from the active native debug call, just like the Lua stack API.
-use super::{Env, Lua, Rc, RefCell, Result, Slot, Value, Values, Varargs, at, bytes};
+use super::{Env, Key, Lua, Rc, RefCell, Result, Slot, Value, Values, Varargs, at, bytes};
 use crate::stdlib::integer;
 
 pub(super) type Bindings = Rc<Vec<(Rc<str>, Slot)>>;
 pub(super) type Extra = Rc<RefCell<Values>>;
+
+// An empty list has no entry that a debugger could replace. Keep that
+// case allocation-free while retaining shared cells for nonempty lists.
+pub(super) fn shared_extra(values: Values) -> Option<Extra> {
+    (!values.is_empty()).then(|| Rc::new(RefCell::new(values)))
+}
+
+pub(super) fn with_extra<T>(extra: Option<&Extra>, read: impl FnOnce(&[Value]) -> T) -> T {
+    match extra {
+        Some(values) => read(&values.borrow()),
+        None => read(&[]),
+    }
+}
+
+pub(super) fn extra_field(extra: Option<&Extra>, key: Option<Key>) -> Value {
+    with_extra(extra, |values| match key {
+        Some(Key::Int(i)) if i > 0 => usize::try_from(i - 1)
+            .ok()
+            .map_or(Value::Nil, |n| at(values, n)),
+        Some(Key::Bytes(name)) if name.as_slice() == b"n" => Value::Int(values.len() as i64),
+        _ => Value::Nil,
+    })
+}
 
 struct RegisterView {
     function: Rc<super::bytevm::ByteFn>,
@@ -39,7 +62,7 @@ impl Locals {
         self.view = None;
         self.bindings = env.bindings.clone();
         self.extra = match &env.varargs {
-            Varargs::Hidden(args) => Some(args.clone()),
+            Varargs::Hidden(args) => args.clone(),
             _ => None,
         };
     }

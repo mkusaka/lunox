@@ -81,8 +81,8 @@ def launch_rows(reference, candidate):
     order = [0, 1, 1, 0] * 4
     columns = ["wall_us", "cpu_us", "minor", "major", "voluntary", "involuntary"]
     rows = {"programs": ["lua", "lunox"], "columns": columns, "order": order}
-    # Version banners differ. Use -v only to isolate initialization from
-    # reading and executing a script, never for a speedup comparison.
+    # Banners and initialization policies differ. In Lunox a plain -v
+    # returns before VM creation. Never use this row to score speedups.
     for label, option, source in [
         ("version", "-v", b""),
         ("stdin", "-", b""),
@@ -91,6 +91,16 @@ def launch_rows(reference, candidate):
     ]:
         rows[label] = [launch_sample(paths[i], option, source) for i in order]
     return rows
+
+
+def launch_boundaries(candidate):
+    """Single-binary probes only. Output and work differ by construction."""
+    # --help returns before signal setup, -v after signal setup, and -
+    # initializes the VM and executes an empty script. Include both orders.
+    options = ["--help", "-v", "-"]
+    order = [0, 1, 2, 2, 1, 0] * 4
+    samples = [launch_sample(candidate, options[i], b"") for i in order]
+    return {"options": options, "order": order, "samples": samples}
 
 
 def profile(tool, name, settings, extra=(), *, pgo=False):
@@ -118,6 +128,7 @@ def profile(tool, name, settings, extra=(), *, pgo=False):
     memory = {"lua": launch.footprint(reference), "lunox": launch.footprint(candidate)}
     print("Diagnostic footprint KiB " + name + " " + json.dumps(memory, sort_keys=True))
     print("Diagnostic launches " + name + " " + json.dumps(launch_rows(reference, candidate)))
+    print("Diagnostic boundaries " + name + " " + json.dumps(launch_boundaries(candidate)))
 
 
 if __name__ == "__main__":

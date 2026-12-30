@@ -158,7 +158,7 @@ mod host_lifetime;
 enum Varargs {
     #[default]
     None,
-    Hidden(locals::Extra),
+    Hidden(Option<locals::Extra>),
     Named(usize),
 }
 
@@ -501,8 +501,8 @@ impl Lua {
     fn init(&mut self) {
         // Hints only. Preserve insertion order and let new libraries grow.
         self.tables[0].reserve(0, 40).expect("small global table");
-        self.tables[0].insert(Key::literal(b"_G"), Value::Table(0));
-        self.tables[0].insert(Key::literal(b"_VERSION"), bytes("Lua 5.5"));
+        self.tables[0].install_field(b"_G", Value::Table(0));
+        self.tables[0].install_field(b"_VERSION", bytes("Lua 5.5"));
         fn utf8_constants(table: &mut Table) {
             let pattern = b"[\0-\x7f\xc2-\xfd][\x80-\xbf]*";
             let key = Key::literal(b"charpattern");
@@ -535,7 +535,7 @@ impl Lua {
                     $($finish(&mut table);)?
                     table
                 });
-                self.tables[0].insert(Key::literal($module.as_bytes()), Value::Table(id));
+                self.tables[0].install_field($module.as_bytes(), Value::Table(id));
             }};
         }
         library!(
@@ -676,7 +676,7 @@ impl Lua {
                 Value::bytes(arg.to_vec()),
             );
         }
-        self.set(0, Key::literal(b"arg"), Value::Table(id));
+        self.publish_field(0, b"arg", Value::Table(id));
     }
 
     pub fn run(&mut self, source: &[u8]) -> Result<Values> {
@@ -705,7 +705,7 @@ impl Lua {
 
     fn run_source_values(&mut self, source: &[u8], args: Values, name: &[u8]) -> Result<Values> {
         let mut env = Env {
-            varargs: Varargs::Hidden(Rc::new(RefCell::new(args))),
+            varargs: Varargs::Hidden(locals::shared_extra(args)),
             ..Env::default()
         };
         env.locals
@@ -1099,7 +1099,7 @@ impl Lua {
             self.tick()?;
             return match &env.varargs {
                 Varargs::None => Err("unexpected '...'".into()),
-                Varargs::Hidden(values) => Ok(at(&values.borrow(), 0)),
+                Varargs::Hidden(v) => Ok(locals::with_extra(v.as_ref(), |args| at(args, 0))),
                 Varargs::Named(id) => {
                     let value = at(&self.expand_varargs(*id, Some(1))?, 0);
                     self.roots.value(&value);
@@ -1161,7 +1161,7 @@ impl Lua {
             Expr::Vararg => {
                 return match &env.varargs {
                     Varargs::None => Err("unexpected '...'".into()),
-                    Varargs::Hidden(values) => Ok(values.borrow().to_vec()),
+                    Varargs::Hidden(v) => Ok(locals::with_extra(v.as_ref(), <[Value]>::to_vec)),
                     Varargs::Named(id) => self.expand_varargs(*id, None),
                 };
             }
@@ -1341,14 +1341,7 @@ impl Lua {
                     && let Varargs::Hidden(values) = &env.varargs =>
             {
                 let key = Key::new(self.one(env, key)?);
-                let values = values.borrow();
-                match key {
-                    Some(Key::Int(i)) if i > 0 => usize::try_from(i - 1)
-                        .ok()
-                        .map_or(Value::Nil, |n| at(&values, n)),
-                    Some(Key::Bytes(b)) if b.as_slice() == b"n" => Value::Int(values.len() as i64),
-                    _ => Value::Nil,
-                }
+                locals::extra_field(values.as_ref(), key)
             }
             Expr::Index(base, key) => {
                 let table = self.operand(env, base, true)?;
@@ -1408,10 +1401,9 @@ impl Lua {
                     let f = self.one(env, target)?;
                     let index = self.one(env, index)?;
                     if matches!(f, Value::Native("select"))
-                        && let Some(values) = {
-                            let v = extra.borrow();
-                            self.select_tail(&index, v.len(), &v)
-                        }
+                        && let Some(values) = locals::with_extra(extra.as_ref(), |v| {
+                            self.select_tail(&index, v.len(), v)
+                        })
                     {
                         self.tick()?; // the vararg expression
                         if let Some(l) = self.debug_state.locals.last_mut() {
@@ -1666,7 +1658,7 @@ impl Lua {
                         Rc::make_mut(&mut env.bindings)
                             .push((Rc::from(label), Rc::new(RefCell::new(Value::Nil))));
                     }
-                    env.varargs = Varargs::Hidden(Rc::new(RefCell::new(extra)));
+                    env.varargs = Varargs::Hidden(locals::shared_extra(extra));
                 } else {
                     let packed = self.table_lib("table.pack", extra)?;
                     let id = table_id(at(&packed, 0))?;
@@ -2309,6 +2301,31 @@ impl Lua {
     }
 
     fn load_value(&mut self, args: &[Value]) -> Result<Values> {
+        self.load_input(args, false)
+    }
+
+    fn load_input(&mut self, args: &[Value], allow_fixed: bool) -> Result<Values> {
+        let numeric_mode;
+        let mode: &[u8] = match args.get(2) {
+            None | Some(Value::Nil) => b"bt",
+            Some(Value::Bytes(m)) => crate::stdlib::option_name(m),
+            Some(n @ (Value::Int(_) | Value::Float(_))) => {
+                numeric_mode = render(n);
+                &numeric_mode
+            }
+            _ => return Err("invalid mode".into()),
+        };
+        let fixed = mode.contains(&b'B');
+        if fixed && !allow_fixed {
+            return Err("invalid mode".into());
+        }
+        let permitted = |binary| {
+            if binary {
+                fixed || mode.contains(&b'b')
+            } else {
+                mode.contains(&b't')
+            }
+        };
         let mut buffer = Vec::new();
         let data = match args.first() {
             Some(Value::Bytes(data)) => data.as_slice(),
@@ -2340,6 +2357,10 @@ impl Lua {
                             );
                         }
                     };
+                    if buffer.is_empty() && !permitted(next[0] == 0x1b) {
+                        buffer.push(next[0]);
+                        break;
+                    }
                     if !self.input_fits(buffer.len().saturating_add(next.len())) {
                         return Ok(vec![Value::Nil, bytes("reader data limit exceeded")]);
                     }
@@ -2352,15 +2373,9 @@ impl Lua {
             }
             _ => return Err("load expects a string or reader function".into()),
         };
-        let mode: &[u8] = match args.get(2) {
-            None | Some(Value::Nil) => b"bt",
-            Some(Value::Bytes(m)) if !m.contains(&b'B') => m,
-            _ => return Err("invalid mode".into()),
-        };
         let env = args.get(3).cloned().unwrap_or(Value::Table(0));
         let binary_chunk = data.first() == Some(&0x1b);
-        let requested = if binary_chunk { b'b' } else { b't' };
-        if !mode.contains(&requested) {
+        if !permitted(binary_chunk) {
             let kind = if binary_chunk { "binary" } else { "text" };
             return Ok(vec![
                 Value::Nil,
@@ -2372,13 +2387,23 @@ impl Lua {
         }
         self.test_alloc(data.len())?;
         let id = if binary_chunk {
-            let proto = match crate::chunk::load_lua(data).and_then(|p| {
+            let mut literals = Vec::new();
+            let decoded = if fixed {
+                crate::chunk::load_fixed(data, &mut literals)
+            } else {
+                crate::chunk::load_lua(data)
+            };
+            let proto = match decoded.and_then(|p| {
                 crate::validate::validate(&p)?;
                 Ok(p)
             }) {
                 Ok(p) => p,
                 Err(msg) => return Ok(vec![Value::Nil, bytes(&msg)]),
             };
+            #[cfg(all(feature = "c-host", target_os = "linux"))]
+            if fixed {
+                self.host_fixed_literals(literals)?;
+            }
             let id = self.guest_function(None)?;
             self.byte_functions
                 .insert(id, Rc::new(bytevm::ByteFn::loaded(proto, env)));
@@ -3188,6 +3213,16 @@ fn reader_errors_use_only_the_active_message_handler() -> Result<()> {
     let mut lua = Lua::new();
     lua.run(
         br#"
+        local calls=0
+        local function text()
+            calls=calls+1
+            assert(calls==1)
+            return "return 7"
+        end
+        assert(not pcall(load,text,"=reader","B") and calls==0)
+        local rejected,reason=load(text,"=reader","b")
+        assert(not rejected and calls==1 and reason:match("text chunk"))
+        assert(load("return 7","=test","t\0B")()==7)
         original={}
         function reader() error(original,0) end
         local f, e = load(reader)

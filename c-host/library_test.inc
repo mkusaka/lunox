@@ -609,7 +609,45 @@ static void stack_counts(lua_State *L, Ledger *ledger) {
     lua_gc(L,LUA_GCRESTART);
 }
 
+static int create_named_metatable(lua_State *L) {
+    assert(luaL_newmetatable(L,"ledger.widget"));
+    return 1;
+}
+
+static void metatable_capacity(void) {
+    Ledger ledger={0};
+    lua_State *L=lua_newstate(tracked_alloc,&ledger,1);
+    assert(L);
+    if (sizeof(void *)==8) {
+        lua_pushcfunction(L,create_named_metatable);
+        ledger.deny_part=2*24;
+        int status=lua_pcall(L,0,1,0);
+        ledger.deny_part=0;
+        assert(status==LUA_ERRMEM && ledger.denied==2*24);
+        lua_pop(L,1);
+        assert(luaL_getmetatable(L,"ledger.widget")==LUA_TNIL);
+        lua_pop(L,1);
+    }
+    assert(luaL_newmetatable(L,"ledger.widget"));
+    assert(lua_getfield(L,1,"__name")==LUA_TSTRING);
+    assert(!strcmp(lua_tostring(L,-1),"ledger.widget"));
+    lua_pop(L,1);
+    /* __name occupies the first entry. A second raw field must fit
+     * without another reservation or a second registry insertion. */
+    lua_pushliteral(L,"marker");
+    lua_pushinteger(L,7);
+    ledger.reject=1;
+    lua_rawset(L,1);
+    assert(!luaL_newmetatable(L,"ledger.widget"));
+    ledger.reject=0;
+    assert(lua_rawequal(L,1,2));
+    assert(lua_getfield(L,2,"marker")==LUA_TNUMBER && lua_tointeger(L,-1)==7);
+    lua_close(L);
+    assert(!ledger.live);
+}
+
 static void fresh_library_quotas(void) {
+    metatable_capacity();
     io_quotas();
     lua_State *ordinary=luaL_newstate();
     assert(ordinary);

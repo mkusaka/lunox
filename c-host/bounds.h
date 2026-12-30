@@ -30,6 +30,13 @@ static inline size_t aux_capacity(size_t used, size_t len, size_t cap, size_t li
     return cap < need ? need : cap;
 }
 
+/* A long literal needs both the payload and a trailing NUL byte. */
+static inline size_t fixed_offset(size_t begin, size_t size, size_t start, size_t len) {
+    if (start < begin) return SIZE_MAX;
+    size_t offset = start - begin;
+    return offset < size && len < size - offset ? offset : SIZE_MAX;
+}
+
 /* Preserve an aliased range by offset across a realloc. The caller
  * supplies the integer representation of each address, never a wire ID. */
 static inline size_t buffer_offset(uintptr_t base, uintptr_t src, size_t cap, size_t len) {

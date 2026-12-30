@@ -108,7 +108,9 @@ impl Lua {
         };
         let mode = match args.next() {
             None | Some(Value::Nil) => Value::Nil,
-            Some(Value::Bytes(m)) if !m.contains(&b'B') => Value::Bytes(m),
+            Some(Value::Bytes(m)) if !crate::stdlib::option_name(&m).contains(&b'B') => {
+                Value::Bytes(m)
+            }
             Some(n @ (Value::Int(_) | Value::Float(_))) => Value::bytes(render(&n)),
             _ => return Err("invalid mode".into()),
         };
@@ -165,6 +167,7 @@ mod tests {
             answer = 1
             local f = assert(loadfile("source", "t", {answer = 42}))
             assert(f() == 42)
+            assert(loadfile("source", "t\0B")() == 1)
             local x, y = dofile("source", "b", {})
             assert(x == 1 and y == 2)
             assert(loadfile("source", "b") == nil)

@@ -73,7 +73,7 @@ impl Lua {
         self.install_metatable(stdout, mt);
         self.install_metatable(stderr, mt);
         self.tables[module].install_field(b"stderr", Value::Userdata(stderr));
-        self.set(0, Key::literal(b"io"), Value::Table(module));
+        self.tables[0].install_field(b"io", Value::Table(module));
         self.tables[module].install_field(b"stdout", Value::Userdata(stdout));
         self.tables[module].install_natives(
             "io.".len(),

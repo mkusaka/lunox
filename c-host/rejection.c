@@ -69,6 +69,15 @@ void run_vm(void (*ready)(uintptr_t,int), uintptr_t token,
             assert(transfer(fd,done,sizeof(done),1) && transfer(fd,text,(size_t)words[2],1));
             continue;
         }
+        if (!strcmp(op,"literal")) {
+            int64_t plan[]={206,11,8,42};
+            assert(transfer(fd,plan,sizeof(plan),1));
+            assert(transfer(fd,op,sizeof(op),0) && transfer(fd,words,sizeof(words),0));
+            assert(!strcmp(op,"literalready") && !words[1] && !words[2]);
+            int64_t done[]={0,words[0],0};
+            assert(transfer(fd,done,sizeof(done),1));
+            continue;
+        }
         if (!strcmp(op,"cursor")) {
             int64_t plan[]={125,576,0};
             assert(transfer(fd,plan,sizeof(plan),1));
@@ -179,6 +188,20 @@ int main(void) {
     memcpy(roots,L->identities,sizeof(roots));
     rehash(L);
     size_t before=live;
+    static const char payload[]="xxabcdefghijklmnopqrstuvwxyz0123456789ABCDEF";
+    FixedInput part={NULL,payload,9,sizeof(payload)};
+    FixedInput tail={&part,"",9+sizeof(payload),1};
+    assert(request(L,"literal",0,0,NULL,0)==-1);
+    deny=sizeof(External);
+    assert(!exchange(L,"literal",0,0,NULL,0,NULL,NULL,&tail));
+    assert(live==before);
+    deny=0;
+    int64_t literal=exchange(L,"literal",0,0,NULL,0,NULL,NULL,&tail);
+    assert(literal>0 && live==before+1);
+    External *entry=*external_slot(L,literal);
+    assert(entry->data==payload+2 && entry->len==42);
+    dispose_handle(L,-literal);
+    assert(live==before && !disposals);
     deny=sizeof(ObjectAddress);
     request(L,"display",17,0,NULL,0);
     assert(!L->length && live==before && !*identity_slot(L,17));

@@ -1642,6 +1642,8 @@ fn sweep_from_mark(t:usize,f:usize,tables:&[usize],functions:&[usize],marks:&[Ob
         gc_graph::marked_exact(object_code(),seen,live),
     ensures
         work_partition(t,f,live,out@,tables@,functions@),
+        forall |sizes:Seq<usize>| sizes.len()==t ==> #[trigger] sweep_cost(out@,sizes)
+            <= arena_cost(sizes,(t+f) as nat),
         out@.no_duplicates(),
         forall |o:Object| valid(t,f,o) ==> #[trigger] out@.contains(o)==(
             !(o is Thread) && !listed(tables@,false,o) && !listed(functions@,true,o)
@@ -1659,6 +1661,10 @@ fn sweep_from_mark(t:usize,f:usize,tables:&[usize],functions:&[usize],marks:&[Ob
     excluded.append(&mut other);
     put_objects(&mut excluded,marks);
     let out=sweep_work(t,f,excluded.as_slice(),dense);
+    assert forall |sizes:Seq<usize>| sizes.len()==t implies #[trigger] sweep_cost(out@,sizes)
+        <= arena_cost(sizes,(t+f) as nat) by {
+        candidate_cost(t,excluded@,sizes,(t+f) as nat);
+    }
     assert forall |o:Object| valid(t,f,o) implies #[trigger] out@.contains(o)==(
         !(o is Thread) && !listed(tables@,false,o) && !listed(functions@,true,o)
         && !live.contains(label(o))) by {
@@ -1836,6 +1842,63 @@ proof fn sweep_debit(start:Seq<Object>,before:Seq<Object>,sizes:Seq<usize>,
     }
 }
 
+proof fn cost_lower_bound(work:Seq<Object>,sizes:Seq<usize>)
+    ensures sweep_cost(work,sizes)>=work.len(),
+    decreases work.len(),
+{
+    if work.len()>0 {
+        cost_lower_bound(work.drop_last(),sizes);
+        match work.last() {
+            Object::Table(_) => {}
+            Object::Function(_) => {}
+            Object::Thread(_) => {}
+        }
+    }
+}
+
+proof fn sufficient_budget(start:Seq<Object>,rest:Seq<Object>,sizes:Seq<usize>,
+                           budget:usize,left:usize)
+    requires
+        sweep_cut(start,rest,sizes,budget,left), left==0 || rest.len()==0,
+        sweep_cost(start,sizes)<=budget,
+    ensures rest.len()==0, left==budget-sweep_cost(start,sizes),
+{
+    cost_lower_bound(rest,sizes);
+    assert(rest.len()==0);
+    assert(sweep_cost(rest,sizes)==0);
+}
+
+spec fn reclaimed(t:usize,f:usize,live:ISet<int>,a:Seq<usize>,b:Seq<usize>) -> bool {
+    forall |o:Object| #![trigger live.contains(label(o))] valid(t,f,o) && !(o is Thread) ==>
+        (!live.contains(label(o)) == (listed(a,false,o) || listed(b,true,o)))
+}
+
+proof fn listed_not_live(limit:usize,functions:bool,live:ISet<int>,xs:Seq<usize>,id:usize)
+    requires free_ok(limit,functions,live,xs),xs.contains(id),
+    ensures !live.contains(label(arena_id(functions,id))),
+{
+    let i=choose |i:int| 0<=i<xs.len() && xs[i]==id;
+    assert(!live.contains(label(arena_id(functions,xs[i]))));
+}
+
+proof fn empty_work(t:usize,f:usize,live:ISet<int>,work:Seq<Object>,a:Seq<usize>,b:Seq<usize>)
+    requires work.len()==0,work_partition(t,f,live,work,a,b),
+        free_ok(t,false,live,a),free_ok(f,true,live,b),
+    ensures reclaimed(t,f,live,a,b),
+{
+    assert forall |o:Object| #![trigger live.contains(label(o))] valid(t,f,o) && !(o is Thread) implies
+        (!live.contains(label(o)) == (listed(a,false,o) || listed(b,true,o))) by {
+        assert(!work.contains(o));
+        assert(work.contains(o)==(!(o is Thread) && !listed(a,false,o) && !listed(b,true,o)
+            && !live.contains(label(o))));
+        match o {
+            Object::Table(id) => { if a.contains(id) { listed_not_live(t,false,live,a,id); } }
+            Object::Function(id) => { if b.contains(id) { listed_not_live(f,true,live,b,id); } }
+            Object::Thread(_) => {}
+        }
+    }
+}
+
 fn sweep_slice(work:&mut Vec<Object>,tables:&mut Vec<usize>,functions:&mut Vec<usize>,
                sizes:&[usize],f:usize,budget:usize,Ghost(live):Ghost<ISet<int>>) -> (left:usize)
     requires
@@ -1848,6 +1911,9 @@ fn sweep_slice(work:&mut Vec<Object>,tables:&mut Vec<usize>,functions:&mut Vec<u
             ==old(work).len()+old(tables).len()+old(functions).len(),
         sweep_cut(old(work)@,final(work)@,sizes@,budget,left),
         left==0 || final(work).len()==0,
+        sweep_cost(old(work)@,sizes@)<=budget ==> (
+            final(work).len()==0 && left==budget-sweep_cost(old(work)@,sizes@)),
+        final(work).len()==0 ==> reclaimed(sizes.len(),f,live,final(tables)@,final(functions)@),
         budget>0 && old(work).len()>0 ==> final(work).len()<old(work).len(),
 {
     let mut remaining=budget;
@@ -1878,6 +1944,14 @@ fn sweep_slice(work:&mut Vec<Object>,tables:&mut Vec<usize>,functions:&mut Vec<u
             Object::Thread(_) => {}
         }
         proof { sweep_debit(start,before,sizes@,budget,credit,remaining); }
+    }
+    proof {
+        if sweep_cost(start,sizes@)<=budget {
+            sufficient_budget(start,work@,sizes@,budget,remaining);
+        }
+        if work.len()==0 {
+            empty_work(sizes.len(),f,live,work@,tables@,functions@);
+        }
     }
     remaining
 }
@@ -2134,5 +2208,155 @@ proof fn narrow_free(limit:usize,functions:bool,xs:Seq<usize>,heap:ISet<int>,liv
         assert(!heap.contains(label(obj)));
     }
 }
+
+// Charge every arena slot, including all table lengths. This upper
+// bound uses only the snapshot, independently of the chosen exclusions.
+spec fn arena_cost(sizes:Seq<usize>,n:nat) -> int
+    decreases n,
+{
+    if n==0 { 0 }
+    else {
+        arena_cost(sizes,(n-1) as nat)+1
+            + if n<=sizes.len() { sizes[n-1] as int } else { 0int }
+    }
+}
+
+proof fn candidate_cost(t:usize,excluded:Seq<Object>,sizes:Seq<usize>,n:nat)
+    requires sizes.len()==t, n<=usize::MAX,
+    ensures sweep_cost(victims(t,excluded,n),sizes)<=arena_cost(sizes,n),
+    decreases n,
+{
+    if n>0 {
+        let j=(n-1) as nat;
+        candidate_cost(t,excluded,sizes,j);
+        let item=decode(t,j as usize);
+        let prior=victims(t,excluded,j);
+        let current=victims(t,excluded,n);
+        if !excluded.contains(item) {
+            assert(current==prior.push(item));
+            assert(current.drop_last() =~= prior);
+            assert(current.last()==item);
+            if n<=sizes.len() {
+                assert(item==Object::Table(j as usize));
+                assert(sweep_cost(current,sizes)==sweep_cost(prior,sizes)+1+sizes[n-1]);
+            } else {
+                assert(item is Function);
+                assert(sweep_cost(current,sizes)==sweep_cost(prior,sizes)+1);
+            }
+        }
+    }
+}
+
+fn sweep_after_drain(
+    sizes:&[usize],f:usize,marks:&[Object],tables:&mut Vec<usize>,functions:&mut Vec<usize>,
+    budget:usize,Ghost(arena):Ghost<Seq<Object>>,Ghost(seen):Ghost<Set<Object>>,
+    Ghost(live):Ghost<ISet<int>>,
+) -> (out:(Vec<Object>,usize))
+    requires
+        sizes.len()+f<=usize::MAX, old(tables).len()+old(functions).len()<=usize::MAX,
+        in_range(sizes.len(),f,arena), live.subset_of(mark_ids(arena)),
+        gc_graph::marked_exact(object_code(),seen,live),
+        forall |o:Object| #[trigger] marks@.contains(o)==seen.contains(o),
+        free_ok(sizes.len(),false,mark_ids(arena),old(tables)@),
+        free_ok(f,true,mark_ids(arena),old(functions)@),
+    ensures
+        arena_bound(sizes.len(),f,live),
+        work_partition(sizes.len(),f,live,out.0@,final(tables)@,final(functions)@),
+        free_ok(sizes.len(),false,live,final(tables)@),
+        free_ok(f,true,live,final(functions)@),
+        out.1==0 || out.0.len()==0,
+        arena_cost(sizes@,(sizes.len()+f) as nat)<=budget ==> out.0.len()==0,
+        out.0.len()==0 ==> reclaimed(sizes.len(),f,live,final(tables)@,final(functions)@),
+{
+    let t=sizes.len();
+    proof {
+        bounded_marks(t,f,arena,live,seen,marks@);
+        narrow_free(t,false,tables@,mark_ids(arena),live);
+        narrow_free(f,true,functions@,mark_ids(arena),live);
+        assert forall |i:int| 0<=i<tables.len() implies #[trigger] tables@[i]<t by {}
+        assert forall |i:int| 0<=i<functions.len() implies #[trigger] functions@[i]<f by {}
+    }
+    let mut work=sweep_from_mark(t,f,tables.as_slice(),functions.as_slice(),marks,
+                                 Ghost(seen),Ghost(live));
+    assert(sweep_cost(work@,sizes@)<=arena_cost(sizes@,(t+f) as nat));
+    let left=sweep_slice(&mut work,tables,functions,sizes,f,budget,Ghost(live));
+    (work,left)
+}
+
+    // Between atomic marking and sweep explicit requests consume a
+    // byte credit. Nonpositive requests force progress, including
+    // size_t inputs that become negative in the signed Lua counter.
+    fn step_credit(remaining: u64, charged: u64, size: i64) -> (left: u64)
+        ensures
+            left <= remaining,
+            left == 0 <==> size <= 0 || remaining <= charged + size,
+            left > 0 ==> left + charged + size == remaining,
+    {
+        // START RUST
+        if size <= 0 {
+            return 0;
+        }
+        let credit = remaining.saturating_sub(charged);
+        credit.saturating_sub(size as u64)
+        // END RUST
+    }
+
+    fn step_split(remaining: u64, charged: u64, x: i64, y: i64)
+        requires x > 0, y > 0, x + y <= i64::MAX,
+    {
+        let first = step_credit(remaining, charged, x);
+        if first > 0 {
+            let next = step_credit(first, 0, y);
+            let combined = step_credit(remaining, charged, x + y);
+            assert(next == combined);
+        }
+    }
+
+    // Repeated explicit host calls after the atomic phase. Only the
+    // initial call has outstanding debt. No new guest allocation or
+    // parameter change occurs between these requests.
+    fn host_to_pause(
+        work:&mut Vec<Object>,tables:&mut Vec<usize>,functions:&mut Vec<usize>,
+        sizes:&[usize],f:usize,stepsize:usize,stepmul:usize,request:i64,
+        initial_credit:u64,initial_debt:u64,Ghost(live):Ghost<ISet<int>>,
+    )
+        requires
+            (stepsize/8)*stepmul>=100,
+            work_partition(sizes.len(),f,live,old(work)@,old(tables)@,old(functions)@),
+            free_ok(sizes.len(),false,live,old(tables)@),
+            free_ok(f,true,live,old(functions)@),
+        ensures
+            final(work).len()==0,
+            reclaimed(sizes.len(),f,live,final(tables)@,final(functions)@),
+            free_ok(sizes.len(),false,live,final(tables)@),
+            free_ok(f,true,live,final(functions)@),
+    {
+        let scaled=(stepsize/8).saturating_mul(stepmul);
+        assert(scaled>=100);
+        let quota=scaled/100;
+        let mut credit=initial_credit;
+        let mut debt=initial_debt;
+        loop
+            invariant
+                quota>0,
+                work_partition(sizes.len(),f,live,work@,tables@,functions@),
+                free_ok(sizes.len(),false,live,tables@),
+                free_ok(f,true,live,functions@),
+            decreases work.len(),credit,
+        {
+            let left=step_credit(credit,debt,request);
+            debt=0;
+            if left>0 {
+                assert(left<credit);
+                credit=left;
+            } else {
+                let ghost count=work@.len();
+                sweep_slice(work,tables,functions,sizes,f,quota,Ghost(live));
+                if work.len()==0 { return; }
+                assert(work.len()<count);
+                credit=stepsize as u64;
+            }
+        }
+    }
 }
 }

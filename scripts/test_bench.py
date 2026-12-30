@@ -14,6 +14,16 @@ import profile_cli
 
 class LaunchTests(unittest.TestCase):
     @patch.object(profile_cli, "launch_sample")
+    def test_pre_vm_probes_are_candidate_only(self, sample):
+        sample.side_effect = range(24)
+        rows = profile_cli.launch_boundaries("candidate")
+        self.assertEqual(rows["order"], [0, 1, 2, 2, 1, 0] * 4)
+        self.assertEqual(rows["samples"], list(range(24)))
+        options = ["--help", "-v", "-", "-", "-v", "--help"] * 4
+        self.assertEqual([call.args for call in sample.call_args_list],
+                         [("candidate", option, b"") for option in options])
+
+    @patch.object(profile_cli, "launch_sample")
     def test_unfiltered_launch_order(self, sample):
         sample.side_effect = range(64)
         rows = profile_cli.launch_rows("ref", "candidate")

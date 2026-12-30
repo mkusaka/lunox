@@ -217,7 +217,75 @@ static void aux_check_errors(lua_State *L) {
         "package.loaded['prefix\\0tail']=nil"));
 }
 
+typedef struct {
+    const char *bytes;
+    size_t size, split;
+    int calls;
+} ModeReader;
+
+static const char *mode_part(lua_State *L, void *ud, size_t *len) {
+    ModeReader *r=ud;
+    assert(!lua_isyieldable(L));
+    ++r->calls;
+    if (r->calls==1) {
+        *len=r->split;
+        return r->bytes;
+    }
+    if (r->calls==2 && r->split<r->size) {
+        *len=r->size-r->split;
+        return r->bytes+r->split;
+    }
+    luaL_error(L,"unexpected reader call");
+    return NULL;
+}
+
+static void load_modes(lua_State *L) {
+    /* A fixed buffer stays live for the lifetime of its functions. */
+    static ConstructorChunk chunk;
+    static const char payload[]="abcdefghijklmnopqrstuvwxyz0123456789ABCDEF";
+    if (!chunk.used) {
+        assert(!luaL_loadstring(L,"return 'abcdefghijklmnopqrstuvwxyz0123456789ABCDEF'"));
+        assert(!lua_dump(L,save_constructor,&chunk,0));
+        lua_pop(L,1);
+    }
+    size_t at=0;
+    while (at+sizeof(payload)<=chunk.used && memcmp(chunk.bytes+at,payload,sizeof(payload))) ++at;
+    assert(at+sizeof(payload)<=chunk.used);
+    assert(!luaL_loadbufferx(L,chunk.bytes,chunk.used,"=fixed","B"));
+    lua_call(L,0,1);
+    assert(lua_tostring(L,-1)==chunk.bytes+at);
+    assert(!strcmp(lua_tostring(L,-1),payload));
+    lua_pop(L,1);
+    ModeReader r={chunk.bytes,chunk.used,1,0};
+    assert(!lua_load(L,mode_part,&r,"=split","tB") && r.calls==2);
+    lua_call(L,0,1);
+    assert(lua_tostring(L,-1)==chunk.bytes+at);
+    assert(!strcmp(lua_tostring(L,-1),payload));
+    lua_pop(L,1);
+    r.calls=0;
+    assert(lua_load(L,mode_part,&r,"=binary","t")==LUA_ERRSYNTAX && r.calls==1);
+    assert(!strcmp(lua_tostring(L,-1),"attempt to load a binary chunk (mode is 't')"));
+    lua_pop(L,1);
+    /* The header may cross a reader boundary. An addressable long
+     * string in fixed mode must fit in one reader block. */
+    r.calls=0;
+    r.split=at+4;
+    assert(lua_load(L,mode_part,&r,"=split","B")==LUA_ERRSYNTAX && r.calls==1);
+    assert(strstr(lua_tostring(L,-1),"truncated fixed buffer"));
+    lua_pop(L,1);
+    r=(ModeReader){"return 7",8,1,0};
+    assert(lua_load(L,mode_part,&r,"=text","B")==LUA_ERRSYNTAX && r.calls==1);
+    assert(!strcmp(lua_tostring(L,-1),"attempt to load a text chunk (mode is 'B')"));
+    lua_pop(L,1);
+    assert(!luaL_dostring(L,
+        "local n=0; local function reader() n=n+1; assert(n==1); return 'return 7' end; "
+        "assert(not pcall(load,reader,'=test','B') and n==0); "
+        "local f,err=load(reader,'=test','b'); assert(not f and n==1); "
+        "assert(load('return 7','=test','t\\0B')()==7)"));
+}
+
 static void aux_test(lua_State *L) {
+    load_modes(L);
     aux_check_errors(L);
     aux_controls(L);
     assert(!lua_gettop(L));

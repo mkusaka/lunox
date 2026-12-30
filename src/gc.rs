@@ -238,8 +238,8 @@ impl Roots {
             .extend(env.bindings.iter().map(|(_, s)| s.clone()));
         match &env.varargs {
             Varargs::Named(id) => self.objects.push(Object::Table(*id)),
-            Varargs::Hidden(args) => self.extra(args),
-            Varargs::None => {}
+            Varargs::Hidden(Some(args)) => self.extra(args),
+            Varargs::None | Varargs::Hidden(None) => {}
         }
     }
 }

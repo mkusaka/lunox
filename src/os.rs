@@ -280,7 +280,7 @@ impl Lua {
         };
         self.clock_origin = Some(Instant::now());
         for table in [0, self.modules[2]] {
-            self.set(table, Key::literal(b"os"), Value::Table(id));
+            self.publish_field(table, b"os", Value::Table(id));
         }
         // Existing tables can contain guest changes and extra host entries.
         if refresh {

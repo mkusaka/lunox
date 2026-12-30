@@ -568,11 +568,13 @@ static int64_t publish_userdata(lua_State *L,HostObject *obj,size_t bytes,size_t
 
 #include "virtual_file.inc"
 #include "read_box.inc"
+#include "fixed_input.inc"
 
 static void pointer_reply(lua_State *L,int64_t id,unsigned tag);
 
 static int64_t exchange(lua_State *L, const char *op, int64_t a, int64_t b,
-                        const char *data, size_t len, const char *name, const char *mode) {
+                        const char *data, size_t len, const char *name, const char *mode,
+                        const FixedInput *fixed_input) {
     PendingResize pending={0};
     ReadBox *read_box=NULL;
     int retried=0;
@@ -653,6 +655,15 @@ retry_request:
             int64_t id=0;
             if (n && (n!=8 || !transfer(L->fd,&id,8,0) || id<=0)) abort();
             input_reply(L,value,id ? temporary_stream(L,id) : stdin);
+            continue;
+        }
+        if (status == 206) {
+            unsigned char reply[40]="literalready";
+            int64_t length;
+            if (n!=8 || value<0 || !transfer(L->fd,&length,8,0) || length<=40) abort();
+            int64_t handle=fixed_literal(L,fixed_input,(size_t)value,(size_t)length);
+            memcpy(reply+16,&handle,8);
+            if (!transfer(L->fd,reply,sizeof(reply),1)) abort();
             continue;
         }
         if (status >= 203 && status <= 205) {
@@ -916,7 +927,7 @@ retry_request:
 
 static int64_t request(lua_State *L, const char *op, int64_t a, int64_t b,
                        const char *data, size_t len) {
-    return exchange(L,op,a,b,data,len,NULL,NULL);
+    return exchange(L,op,a,b,data,len,NULL,NULL,NULL);
 }
 
 #define R(op,a,b) request(L,op,a,b,NULL,0)
@@ -1494,7 +1505,8 @@ void luaL_checkstack(lua_State *L,int n,const char *msg) {
 }
 int luaL_newmetatable(lua_State *L,const char *name) {
     if(luaL_getmetatable(L,name)!=LUA_TNIL) return 0;
-    lua_pop(L,1);lua_newtable(L);
+    lua_pop(L,1);
+    lua_createtable(L,0,2);
     lua_pushstring(L,name);lua_setfield(L,-2,"__name");
     lua_pushvalue(L,-1);lua_setfield(L,LUA_REGISTRYINDEX,name);
     return 1;
@@ -1524,6 +1536,7 @@ static int protected_load(lua_State *L,lua_Reader read_fn,void *ud,
     jmp_buf scope;
     jmp_buf *previous=L->handler;
     char *volatile bytes=NULL;
+    FixedInput *volatile parts=NULL;
     volatile size_t capacity=0;
     int status;
     L->handler=&scope;
@@ -1532,10 +1545,23 @@ static int protected_load(lua_State *L,lua_Reader read_fn,void *ud,
     default: status=LUA_ERRRUN; break;
     case 0: {
         size_t size=0;
+        int fixed=0;
+        const char *source=read_fn ? NULL : input;
         while (read_fn) {
             size_t len=0;
             const char *chunk=read_fn(L,ud,&len);
             if (!chunk || !len) break;
+            if (!size && mode) {
+                int binary=chunk[0]==LUA_SIGNATURE[0];
+                fixed=binary && strchr(mode,'B');
+                if (!fixed && !strchr(mode,binary ? 'b' : 't')) {
+                    /* One byte determines the mismatch. Do not ask for
+                     * more input or allocate a copy of the rejected body. */
+                    source=chunk;
+                    size=1;
+                    break;
+                }
+            }
             size_t target=reader_capacity(size,len,capacity,LUNOX_PAYLOAD_LIMIT);
             if (!target) client_oom(L);
             if (target>capacity) {
@@ -1548,12 +1574,19 @@ static int protected_load(lua_State *L,lua_Reader read_fn,void *ud,
                 capacity=target;
                 bytes=p;
             }
+            if (fixed && read_fn!=aux_read) {
+                FixedInput *part=client_resize(L,NULL,0,sizeof(*part));
+                if (!part) client_oom(L);
+                *part=(FixedInput){parts,chunk,size,len};
+                parts=part;
+            }
             memcpy(bytes+size,chunk,len);
             size+=len;
+            source=bytes;
+            if (fixed && !request(L,"fixedmore",0,0,source,size)) break;
         }
         /* No temporary Lua stack slots. A name length of -1 reuses the
          * source (luaL_loadstring). A mode length of -1 denotes NULL. */
-        const char *source=read_fn ? bytes : input;
         size_t len=read_fn ? size : input_len;
         const char *label=name ? name : "?";
         int64_t namesize=(int64_t)strlen(label);
@@ -1562,7 +1595,9 @@ static int protected_load(lua_State *L,lua_Reader read_fn,void *ud,
             namesize=-1;
             label=NULL;
         }
-        int64_t result=exchange(L,"loadbuffer",namesize,modesize,source,len,label,mode);
+        FixedInput contiguous={NULL,source,0,len};
+        int64_t result=exchange(L,"loadbuffer",namesize,modesize,source,len,label,mode,
+                                read_fn ? parts : &contiguous);
         if (result<0 && result!=INT64_MIN) {
             identity(L,-result,LUA_TFUNCTION);
             status=LUA_OK;
@@ -1575,6 +1610,11 @@ static int protected_load(lua_State *L,lua_Reader read_fn,void *ud,
     }
     L->handler=previous;
     L->reading=reading;
+    while (parts) {
+        FixedInput *part=parts;
+        parts=part->previous;
+        client_resize(L,part,sizeof(*part),0);
+    }
     client_resize(L,bytes,capacity,0);
     if (status!=LUA_OK && lua_gettop(L)>base+1) {
         lua_replace(L,base+1);

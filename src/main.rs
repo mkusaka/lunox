@@ -298,6 +298,21 @@ fn run() -> Result<ExitCode, String> {
         println!("{VERSION}");
     }
     lunox::install_interrupt_handler()?;
+    let use_env = allow_env && !ignore_env;
+    // After parsing and validation a banner-only command has no guest
+    // work. A warning toggle cannot produce output by itself. Preserve
+    // startup scripts, file configuration and explicit stdin requests.
+    if version
+        && !interactive
+        && index == argv.len()
+        && !use_env
+        && !files
+        && !temp_files
+        && commands.iter().all(|cmd| matches!(cmd, Command::Warnings))
+    {
+        io::stdout().flush().map_err(|e| e.to_string())?;
+        return Ok(ExitCode::SUCCESS);
+    }
     let mut lua = Lua::new();
     if let Some(work) = pattern_work {
         lua.set_pattern_work(work);
@@ -334,7 +349,7 @@ fn run() -> Result<ExitCode, String> {
     lua.set_arg_bytes(visible, script_index);
     let status = (|| -> Result<(), String> {
         let implicit_stdin = !has_eval && !version && !interactive;
-        if allow_env && !ignore_env {
+        if use_env {
             startup(&mut lua, files)?;
         }
         let count = commands.len();
@@ -394,10 +409,7 @@ fn run() -> Result<ExitCode, String> {
             )?;
         }
         if interactive {
-            if allow_env
-                && !ignore_env
-                && let Some(lib) = std::env::var_os("LUA_READLINELIB")
-            {
+            if use_env && let Some(lib) = std::env::var_os("LUA_READLINELIB") {
                 let name = std::path::Path::new(&lib).file_name().unwrap_or_default();
                 lua.warn_readline_unavailable(name.as_encoded_bytes())?;
             }

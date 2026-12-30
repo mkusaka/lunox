@@ -274,7 +274,7 @@ impl Table {
         self.live += names.len();
         // The initial field list is short and immutable until a guest
         // writes into it. Retain the exact capacity but defer hashing.
-        // Globals already contain other entries and keep their index.
+        // Previously indexed tables keep their index.
         if self.index.is_empty() {
             return;
         }
@@ -287,7 +287,7 @@ impl Table {
         debug_assert_eq!(self.index.len(), self.sparse.len());
     }
 
-    // Only during Lua::new, before collector observations or guest
+    // During bootstrap or after checking for prior writes and guest
     // mutations. Static names remain unique across native and value
     // fields and follow the same insertion order as scalar writes.
     pub(super) fn install_field(&mut self, field: &'static [u8], value: Value) {
@@ -902,10 +902,57 @@ impl Extend<Entry> for Table {
     }
 }
 
+impl super::Lua {
+    // Public installers can also run after guest code. Preserve deleted
+    // slots, observable updates and the usual insertion order.
+    pub(super) fn publish_field(&mut self, id: usize, name: &'static [u8], value: Value) {
+        let key = Key::literal(name);
+        let table = &self.tables[id];
+        if table.index.is_empty()
+            && table.array.is_empty()
+            && table.holes == 0
+            && table.sparse.len() < table.sparse.capacity()
+            && table.sparse_slot(&key).is_none()
+        {
+            self.collector.store(id, &key, &value);
+            self.tables[id].install_field(name, value);
+        } else {
+            self.set(id, key, value);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::collections::BTreeMap;
+
+    #[test]
+    fn startup_globals_defer_hashing_until_a_write() -> Result<()> {
+        let mut vm = super::super::Lua::new();
+        vm.enable_os();
+        vm.set_arg_bytes([b"lua".as_slice(), b"-", b"first"].into_iter(), 1);
+        assert!(vm.tables[0].index.is_empty());
+        assert!(vm.tables[vm.modules[2]].index.is_empty());
+        vm.run(
+            br#"
+            assert(_G._G == _G and type(print) == "function")
+            assert(arg[-1] == 'lua' and arg[1] == 'first')
+            assert(os == package.loaded.os)
+            local seen = {}
+            for k in pairs(_G) do assert(not seen[k]); seen[k] = true end
+            assert(seen.require and seen.arg and seen.string and seen.os)
+            arg = nil
+            os = false
+            collectgarbage()
+            "#,
+        )?;
+        vm.enable_os();
+        vm.set_arg_bytes([b"again".as_slice()].into_iter(), 0);
+        vm.run(b"assert(arg[0]=='again' and os==package.loaded.os and os.date)")?;
+        assert!(!vm.tables[0].index.is_empty());
+        Ok(())
+    }
 
     #[test]
     fn denied_list_growth_preserves_capacity_and_sparse_keys() -> Result<()> {

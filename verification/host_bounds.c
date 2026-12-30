@@ -60,6 +60,19 @@ static void check_workspace_sizes(void) {
     }
 }
 
+static void check_fixed_offset(void) {
+    size_t begin = arbitrary_size(), size = arbitrary_size();
+    size_t start = arbitrary_size(), len = arbitrary_size();
+    size_t offset = fixed_offset(begin, size, start, len);
+    unsigned __int128 end = (unsigned __int128)begin + size;
+    unsigned __int128 nul = (unsigned __int128)start + len;
+    assert((offset != SIZE_MAX) == (begin <= start && nul < end));
+    if (offset != SIZE_MAX) {
+        assert(begin + offset == start);
+        assert(offset + len < size);
+    }
+}
+
 static void check_buffer_offset(void) {
     uintptr_t base = arbitrary_size(), src = arbitrary_size();
     size_t cap = arbitrary_size(), len = arbitrary_size();
@@ -199,6 +212,7 @@ int main(void) {
     check_reader();
     check_workspace_sizes();
     check_buffer_offset();
+    check_fixed_offset();
     check_catalog();
     check_decode();
     check_stack();

@@ -3,35 +3,6 @@
 use vstd::prelude::*;
 
 verus! {
-    // Between atomic marking and sweep explicit requests consume a
-    // byte credit. Nonpositive requests force progress, including
-    // size_t inputs that become negative in the signed Lua counter.
-    fn step_credit(remaining: u64, charged: u64, size: i64) -> (left: u64)
-        ensures
-            left <= remaining,
-            left == 0 <==> size <= 0 || remaining <= charged + size,
-            left > 0 ==> left + charged + size == remaining,
-    {
-        // START RUST
-        if size <= 0 {
-            return 0;
-        }
-        let credit = remaining.saturating_sub(charged);
-        credit.saturating_sub(size as u64)
-        // END RUST
-    }
-
-    fn step_split(remaining: u64, charged: u64, x: i64, y: i64)
-        requires x > 0, y > 0, x + y <= i64::MAX,
-    {
-        let first = step_credit(remaining, charged, x);
-        if first > 0 {
-            let next = step_credit(first, 0, y);
-            let combined = step_credit(remaining, charged, x + y);
-            assert(next == combined);
-        }
-    }
-
     spec fn modulus() -> int { 18446744073709551616 }
 
     proof fn signed_roundtrip(n:u64)

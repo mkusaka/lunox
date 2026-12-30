@@ -136,7 +136,16 @@ impl<'a> WireStrings<'a> {
     }
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum BufferMode {
+    Ordinary,
+    Fixed,
+    #[cfg(feature = "c-host")]
+    Probe,
+}
+
 struct Reader<'a> {
+    mode: BufferMode,
     exact: bool,
     data: &'a [u8],
     pos: usize,
@@ -162,6 +171,10 @@ fn field_end(pos: usize, width: usize, len: usize) -> Option<usize> {
     } else {
         None
     }
+}
+
+fn split_block(pos: usize, width: usize, len: usize, final_input: bool) -> bool {
+    (final_input || pos < len) && field_end(pos, width, len).is_none()
 }
 
 fn name_count(exact: bool, marker: usize, captures: usize) -> usize {
@@ -223,6 +236,18 @@ impl<'a> Reader<'a> {
         Ok(bytes)
     }
 
+    // In fixed mode these blocks must each be contiguous. A reader
+    // can supply the whole block in the next call only when no byte of
+    // it has been consumed. Decoded objects still own their storage.
+    fn block(&mut self, n: usize) -> Result<&'a [u8]> {
+        if self.mode != BufferMode::Ordinary
+            && split_block(self.pos, n, self.data.len(), self.mode == BufferMode::Fixed)
+        {
+            return Err("truncated fixed buffer".into());
+        }
+        self.take(n)
+    }
+
     fn fixed<const N: usize>(&mut self) -> Result<[u8; N]> {
         self.take(N)?
             .try_into()
@@ -263,7 +288,7 @@ impl<'a> Reader<'a> {
             .remaining_entries
             .checked_sub(count)
             .ok_or("too many entries")?;
-        if count > self.data.len() - self.pos {
+        if self.mode == BufferMode::Ordinary && count > self.data.len() - self.pos {
             return Err("truncated vector".into());
         }
         Ok(count)
@@ -292,7 +317,11 @@ impl<'a> Reader<'a> {
             }
             self.strings.get_mut(id - 1).ok_or("unknown string index")?
         } else {
-            let data = self.take(len)?;
+            let data = if len > MAX_SHORT_STRING + 1 {
+                self.block(len)?
+            } else {
+                self.take(len)?
+            };
             let (terminator, raw) = data.split_last().ok_or("missing string terminator")?;
             if self.exact && *terminator != 0 {
                 return Err("missing string terminator".into());
@@ -335,7 +364,7 @@ impl<'a> Reader<'a> {
         self.align()?;
         // Read the entire instruction section before allocating. The
         // entry budget bounds n by MAX_ENTRIES even for truncated input.
-        let (words, _) = self.take(n * 4)?.as_chunks::<4>();
+        let (words, _) = self.block(n * 4)?.as_chunks::<4>();
         p.code = words.iter().copied().map(u32::from_le_bytes).collect();
         // Cap speculative reservations for malformed counts. Small vectors
         // can avoid reallocations without trusting the entire wire length.
@@ -364,13 +393,14 @@ impl<'a> Reader<'a> {
         }
         p.source = self.string()?;
         let n = self.count()?;
-        p.debug.line_deltas = self.take(n)?.iter().map(|&v| v as i8).collect();
+        p.debug.line_deltas = self.block(n)?.iter().map(|&v| v as i8).collect();
         let n = self.count()?;
         if n > 0 {
             self.align()?;
-            for _ in 0..n {
-                let pc = u32::from_le_bytes(self.fixed()?);
-                let line = u32::from_le_bytes(self.fixed()?);
+            for entry in self.block(n * 8)?.as_chunks::<8>().0 {
+                let [a, b, c, d, e, f, g, h] = *entry;
+                let pc = u32::from_le_bytes([a, b, c, d]);
+                let line = u32::from_le_bytes([e, f, g, h]);
                 p.debug.absolute_lines.push((pc, line));
             }
         }
@@ -404,16 +434,37 @@ impl<'a> Reader<'a> {
 
 /// Decode exactly one standard Lua 5.5 chunk. Trailing data is rejected.
 pub fn load(data: &[u8]) -> Result<Proto> {
-    decode(data, true)
+    decode(data, true, BufferMode::Ordinary, None)
 }
 
 // lua_load stops at the end of the first prototype. The VM validates
 // all decoded instructions separately before evaluating that prototype.
 pub(crate) fn load_lua(data: &[u8]) -> Result<Proto> {
-    decode(data, false)
+    decode(data, false, BufferMode::Ordinary, None)
 }
 
-fn decode(data: &[u8], exact: bool) -> Result<Proto> {
+pub(crate) type FixedLiterals = Vec<(usize, Rc<Vec<u8>>)>;
+
+pub(crate) fn load_fixed(data: &[u8], literals: &mut FixedLiterals) -> Result<Proto> {
+    decode(data, false, BufferMode::Fixed, Some(literals))
+}
+
+// Stop a fixed reader at the first complete prototype, at a malformed
+// field, or at a block split across the reader boundary.
+#[cfg(feature = "c-host")]
+pub(crate) fn fixed_needs_more(data: &[u8]) -> bool {
+    matches!(
+        decode(data, false, BufferMode::Probe, None),
+        Err(ref e) if e == "truncated chunk" || e == "truncated Lua chunk header"
+    )
+}
+
+fn decode(
+    data: &[u8],
+    exact: bool,
+    mode: BufferMode,
+    literals: Option<&mut FixedLiterals>,
+) -> Result<Proto> {
     if data.len() > MAX_BYTES {
         return Err("chunk too large".into());
     }
@@ -424,6 +475,7 @@ fn decode(data: &[u8], exact: bool) -> Result<Proto> {
         return Err("unsupported Lua chunk header".into());
     }
     let mut reader = Reader {
+        mode,
         exact,
         data,
         pos: HEADER.len(),
@@ -435,6 +487,19 @@ fn decode(data: &[u8], exact: bool) -> Result<Proto> {
     let proto = reader.proto(0)?;
     if usize::from(n) != proto.upvalues.len() || (exact && reader.pos != data.len()) {
         return Err("inconsistent chunk".into());
+    }
+    if let Some(out) = literals {
+        // Each wire definition owns one shared value even when nested
+        // functions refer back to it. Raw slices came from this input.
+        let strings = reader.strings;
+        for entry in strings.prefix[..strings.used].iter().chain(&strings.rest) {
+            if let Some(text) = &entry.shared
+                && text.len() > MAX_SHORT_STRING
+            {
+                let offset = entry.raw.as_ptr().addr() - data.as_ptr().addr();
+                out.push((offset, text.clone()));
+            }
+        }
     }
     Ok(proto)
 }
@@ -771,6 +836,23 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(feature = "c-host")]
+    #[test]
+    fn fixed_buffers_can_split_before_a_long_literal_but_not_inside() -> Result<()> {
+        let p = fixture();
+        let bytes = dump(&p, false)?;
+        let start = bytes.windows(200).position(|w| w == [0; 200]).unwrap();
+        assert!(fixed_needs_more(&bytes[..1]));
+        assert!(fixed_needs_more(&bytes[..start]));
+        assert!(!fixed_needs_more(&bytes[..start + 1]));
+        assert!(!fixed_needs_more(&bytes));
+        let mut literals = Vec::new();
+        assert_eq!(load_fixed(&bytes, &mut literals)?, p);
+        assert_eq!(literals.len(), 1);
+        assert_eq!(literals[0].0, start);
+        Ok(())
+    }
+
     #[test]
     fn lua_load_leaves_suffix_and_uses_a_presence_marker() -> Result<()> {
         let p = Proto {
@@ -823,6 +905,11 @@ mod proofs {
         let wide = pos as u128 + width as u128;
         let end = field_end(pos, width, len);
         assert_eq!(end.is_some(), wide <= len as u128);
+        assert_eq!(split_block(pos, width, len, true), wide > len as u128);
+        assert_eq!(
+            split_block(pos, width, len, false),
+            pos < len && wide > len as u128
+        );
         if let Some(n) = end {
             assert!(pos <= n && n <= len && n - pos == width);
         }

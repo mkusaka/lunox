@@ -172,8 +172,8 @@ impl Lua {
         let loaded = self.alloc();
         self.tables[loaded].reserve_fields(9);
         let searchers = self.alloc();
-        self.set(0, Key::literal(b"package"), Value::Table(package));
-        self.set(0, Key::literal(b"require"), Value::Native("require"));
+        self.tables[0].install_field(b"package", Value::Table(package));
+        self.tables[0].install_field(b"require", Value::Native("require"));
         for (name, id) in [
             ("preload", preload),
             ("loaded", loaded),

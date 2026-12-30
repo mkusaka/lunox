@@ -104,6 +104,16 @@ and control flow through callbacks.
   affects the entire process. There is no isolation or operation timeout.
   Serialize access to a state. Use independent states for parallel work.
   Do not reuse an open state after fork.
+* C loaders accept fixed binary mode `B`. A fixed reader can split a
+  header, but each instruction array, line array and long string must
+  fit within a single reader block. Keep those blocks unchanged while
+  any loaded functions or constants are live. Long literal constants
+  retain their original C addresses. The internal `luaL_loadfilex`
+  scratch buffer is copied. The worker keeps decoded values in owned
+  storage. The [CBMC harness](../verification/host_bounds.c) checks
+  literal offsets including the trailing NUL. Mode
+  rejection reads at most one nonempty reader block. Lua's `load` and
+  `loadfile` reject `B` before invoking a reader.
 * Open libraries explicitly. A fresh state has no string metatable.
   Direct non-base `luaopen_*` calls construct fresh export tables.
   `luaL_openselectedlibs` reuses truthy registry entries, including

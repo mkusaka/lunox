@@ -764,6 +764,33 @@ impl Lua {
     }
 
     #[cfg(target_os = "linux")]
+    pub(super) fn host_fixed_literals(
+        &mut self,
+        literals: crate::chunk::FixedLiterals,
+    ) -> Result<()> {
+        if !CHANNEL.with(|ch| ch.get().is_some()) {
+            return Ok(());
+        }
+        for (offset, text) in literals {
+            send(206, offset as i64, &(text.len() as i64).to_le_bytes())?;
+            let (op, id, _, data) = receive().map_err(|e| e.to_string())?;
+            if op != "literalready" || !data.is_empty() {
+                return Err("invalid fixed literal reply".into());
+            }
+            if id == -1 {
+                continue;
+            }
+            if id == 0 {
+                return self.host_quota_error();
+            }
+            let handle = Handle::new(id).ok_or("invalid external handle")?;
+            let peer = self.peer.as_mut().ok_or("no host")?;
+            peer.external.push((handle, Rc::downgrade(&text), false));
+        }
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
     fn host_string_handle(&mut self, text: &Rc<Vec<u8>>) -> Result<i64> {
         let peer = self.peer.as_mut().ok_or("no host")?;
         if let Some((handle, _, _)) = peer
@@ -1497,6 +1524,7 @@ impl Lua {
                     n = peer.identity(super::gc::Object::Function(id))?;
                 }
             }
+            "fixedmore" => n = i64::from(crate::chunk::fixed_needs_more(&data)),
             "load" | "loadbuffer" => {
                 let (source, name, mode) = if op == "load" {
                     let mode = s.pop()?;
@@ -1522,7 +1550,7 @@ impl Lua {
                     let name = name.unwrap_or_else(|| source.clone());
                     (source, name, mode)
                 };
-                let r = self.load_value(&[source, name, mode, self.host_globals()])?;
+                let r = self.load_input(&[source, name, mode, self.host_globals()], true)?;
                 if at(&r, 0) == Nil {
                     n = 3;
                     s.values.push(at(&r, 1))

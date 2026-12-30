@@ -2,6 +2,7 @@
 #[path = "register_loop.rs"]
 mod register_loop;
 
+use super::locals::{extra_field, shared_extra, with_extra};
 use super::meta::Operation;
 use super::{Key, Lua, Rc, RefCell, Result, Slot, Value, Values, at, table_id, truth};
 use crate::chunk::{Constant, Proto, Upvalue, load_lua};
@@ -434,9 +435,9 @@ impl Frame {
         Ok(Self {
             function,
             owner: None,
-            // Fixed frames discard excess arguments. There is no hidden
-            // vararg list to root, inspect or share across suspensions.
-            varargs: variadic.then(|| Rc::new(RefCell::new(extra))),
+            // The prototype flags distinguish an empty list from a fixed
+            // frame, even when no mutable vararg cells need to be shared.
+            varargs: shared_extra(extra),
             suspension: Suspension::default(),
             concat: None,
             closers: CloseStack::default(),
@@ -1239,28 +1240,23 @@ impl Lua {
                 Opcode::Varargprep => {
                     const PF_VATAB: u8 = 2;
                     if p.flags & PF_VATAB != 0 {
-                        let args = extra.ok_or("missing varargs")?;
-                        let packed = self.table_lib("table.pack", args.borrow().to_vec())?;
+                        let args = with_extra(extra, <[Value]>::to_vec);
+                        let packed = self.table_lib("table.pack", args)?;
                         r.write(fixed, at(&packed, 0))?;
                     }
                 }
                 Opcode::Getvarg => {
-                    let args = extra.ok_or("missing varargs")?.borrow();
-                    let val = match Key::new(r.read(c)?) {
-                        Some(Key::Int(n)) if n >= 1 => usize::try_from(n - 1)
-                            .ok()
-                            .and_then(|index| args.get(index).cloned())
-                            .unwrap_or(Value::Nil),
-                        Some(Key::Bytes(s)) if s.as_slice() == b"n" => {
-                            Value::Int(args.len() as i64)
-                        }
-                        _ => Value::Nil,
-                    };
-                    r.write(a, val)?;
+                    if p.flags & 1 == 0 {
+                        return Err("missing varargs".into());
+                    }
+                    let value = extra_field(extra, Key::new(r.read(c)?));
+                    r.write(a, value)?;
                 }
                 Opcode::Vararg if !ins.k() => {
-                    let args = extra.ok_or("missing varargs")?;
-                    r.store_results(a, c, &args.borrow())?;
+                    if p.flags & 1 == 0 {
+                        return Err("missing varargs".into());
+                    }
+                    with_extra(extra, |args| r.store_results(a, c, args))?;
                     if c == 0 {
                         r.refresh(self);
                     }
@@ -1448,6 +1444,8 @@ mod tests {
                 ..Proto::default()
             };
             let function = Rc::new(ByteFn::loaded(proto, Value::Nil));
+            let empty = Frame::new(function.clone(), vec![Value::Int(1)])?;
+            assert!(empty.varargs.is_none());
             let args = vec![Value::Int(1), Value::Nil, Value::Table(7)];
             let frame = Frame::new(function, args)?;
             assert_eq!(frame.varargs.is_some(), flags != 0);

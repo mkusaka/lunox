@@ -135,7 +135,7 @@ KERNELS = [
     ("validate", "frame", "register_span"),
     ("gc", "frame", "slot_prefix"),
     ("gc", "frame", "root_slots"),
-    ("gc", "string_batch", "step_credit"),
+    ("gc", "bitmap", "step_credit"),
     ("gc", "string_batch", "charge_count"),
     ("gc", "frame", "mark"),
     ("gc", "frame", "frame"),
@@ -205,6 +205,39 @@ def check(module, model, name):
 """
         if rust.count(scan) != 1:
             raise ValueError("review validator PC advance and open-list scan")
+    if name == "step_credit":
+        host = """    fn host_gc_step(&mut self, size: i64) -> bool {
+        if self.collector.mode == Mode::Generational {
+            self.gc_step(0);
+            return false;
+        }
+        let c = &mut self.collector;
+        if let Some(credit) = c.after_atomic {
+            let left = step_credit(credit, c.debt as u64, size);
+            c.debt = 0;
+            if left > 0 {
+                c.after_atomic = Some(left);
+                return false;
+            }
+        }
+        let work = (c.stepsize / 8).saturating_mul(c.stepmul) / 100;
+        if work == 0 {
+            self.collect_live();
+            return true;
+        }
+        c.debt = 0;
+        if c.after_atomic.is_none() && c.work.is_empty() {
+            c.after_atomic = Some(c.stepsize as u64);
+            self.mark_live(false);
+            return false;
+        }
+        self.sweep(work);
+        let done = self.collector.work.is_empty();
+        self.collector.after_atomic = (!done).then_some(self.collector.stepsize as u64);
+        done
+    }"""
+        if rust.count(host) != 1:
+            raise ValueError("review host credit and sweep quota against host_to_pause")
     if name == "pop_mark":
         # Scan order, before/after marking and the pending-map update
         # are part of the bridge to the runtime trace in mark.rs.

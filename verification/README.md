@@ -817,8 +817,12 @@ constant. `sweep_cut` describes the exact prefix left on the stack and
 the residual credit after subtracting one plus each popped table's length
 or one per function, clamped at zero. The last pop starts with positive
 credit, even when its own cost exceeds the original budget. A positive
-budget makes progress whenever work exists. The checker pins the
-production sweep dispatch. The model excludes table and
+budget makes progress whenever work exists. If the initial mathematical
+cost fits the supplied budget, the slice drains the worklist and returns
+the exact unspent credit. On any drain, `reclaimed` states that an
+in-range table or function is free if and only if it is unmarked.
+Threads are handled separately. The checker pins the production sweep
+dispatch. The model excludes table and
 closure metadata cleanup and peer disposal.
 
 `allocate_id` models the shared last-in, first-out rule of the table and
@@ -840,6 +844,22 @@ closed arena. It derives both stabilization indices and the
 `marked_exact` premise used by `sweep_from_mark`. The proof takes
 drained traces as inputs and requires accurate registration and root
 snapshots. It does not prove that an arbitrary VM state supplies them.
+
+`sweep_after_drain` composes the bounded mark snapshot, candidate
+selection and budgeted transfer. It requires the original free lists to
+be valid and disjoint from the input arena. Charging one unit per arena
+slot plus the sum of all table lengths bounds the cost of every candidate
+sequence. A budget at least that large gives exact final free membership.
+For smaller budgets, the returned worklist and free lists satisfy the
+same partition required for another slice or an intervening allocation.
+
+`host_to_pause` checks repeated incremental C-host requests after the
+atomic phase, with fixed parameters, positive work quota and no new
+allocation or debt. It uses the source-matched `step_credit` and the
+budgeted sweep model. A call either consumes credit, shortens the
+pending worklist, or reaches the pause with exact free-list membership.
+The proof allows positive, zero and negative signed requests. It excludes
+the generational and zero-quota full-collection branches.
 
 ## Loop optimizations and frame bounds
 
