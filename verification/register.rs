@@ -1013,3 +1013,9 @@ mod constants;
 mod opcode {
     pub(crate) use super::constants::Wire as Opcode;
 }
+
+#[path = "fragments/branch.rs"]
+mod branch;
+
+#[path = "fragments/loop_words.rs"]
+mod loop_words;

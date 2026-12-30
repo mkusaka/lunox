@@ -1,0 +1,373 @@
+//! Jump patching, register comparisons and Boolean materialization.
+use super::*;
+
+verus! {
+proof fn displacement(b:u32)
+    requires b <= 33554431,
+    ensures tag(56u32 | (b << 7)) == 56, delta(56u32 | (b << 7)) == b-16777215,
+{
+    assert((56u32 | (b << 7)) & 127u32 == 56u32
+        && ((56u32 | (b << 7)) >> 7) & 33554431u32 == b) by(bit_vector)
+        requires b <= 33554431u32;
+}
+
+    pub(super) fn jump_word(from: usize, to: usize) -> (out: Option<u32>)
+        ensures
+            out.is_some() == (-16777215 <= to-from-1 <= 16777216),
+            out.is_some() ==> tag(out.unwrap()) == 56 && from+1+delta(out.unwrap()) == to,
+    {
+        proof {
+            let b = to as int - from as int - 1 + 16777215;
+            if 0 <= b <= 33554431 { displacement(b as u32); }
+        }
+        // START RUST
+        let biased = to as i128 - from as i128 - 1 + 16_777_215;
+        match biased {
+            0..=33_554_431 => Some(56 | ((biased as u32) << 7)),
+            _ => None,
+        }
+        // END RUST
+    }
+
+// Also cover encodable offsets outside the stream. The validator must
+// reject those even when the emitter can represent the displacement.
+fn target(from:usize,to:usize,len:usize) -> (out:Option<usize>)
+    requires from < len,
+    ensures out == if -16777215 <= to-from-1 <= 16777216 && to < len { Some(to) } else { None },
+{
+    let word = jump_word(from,to)?;
+    branch_target(from+1,Instruction(word).sj(),len)
+}
+
+fn patch(r:&mut Frame,to:usize) -> (out:Result<()>)
+    requires
+        old(r).pc < old(r).code.len(), to < old(r).code.len(),
+        -16777215 <= to-old(r).pc-1 <= 16777216,
+    ensures
+        out.is_ok(), final(r).pc == to,
+        final(r).regs@ == old(r).regs@, final(r).constants@ == old(r).constants@,
+        final(r).code@ == old(r).code@.update(old(r).pc as int,final(r).code@[old(r).pc as int]),
+{
+    let pc = r.pc;
+    let word = jump_word(pc,to).unwrap();
+    r.code[pc] = word;
+    step(r)
+}
+
+pub(super) open spec fn known(op:Seq<char>) -> bool {
+    op=="=="@ || op=="~="@ || op=="<"@ || op=="<="@ || op==">"@ || op==">="@
+}
+
+pub(super) open spec fn holds(op:Seq<char>,x:i64,y:i64) -> bool {
+    if op=="=="@ { x==y }
+    else if op=="~="@ { x!=y }
+    else if op=="<"@ { x<y }
+    else if op=="<="@ { x<=y }
+    else if op==">"@ { x>y }
+    else { x>=y }
+}
+
+spec fn form(t:u32,x:u8,y:u8,k:bool) -> u32 {
+    t | ((x as u32) << 7) | ((k as u32) << 15) | ((y as u32) << 16)
+}
+
+pub(super) closed spec fn relation_word(op:Seq<char>,a:u8,b:u8,jump:bool) -> u32 {
+    let k = (op == "~="@) != jump;
+    if op=="=="@ || op=="~="@ { form(57,a,b,k) }
+    else if op=="<"@ { form(58,a,b,k) }
+    else if op=="<="@ { form(59,a,b,k) }
+    else if op==">"@ { form(58,b,a,k) }
+    else { form(59,b,a,k) }
+}
+
+    pub(super) fn relation(op: &str, a: u8, b: u8, jump_on_true: bool) -> (out: Option<u32>)
+        ensures out.is_some() == known(op@),
+            out.is_some() ==> out.unwrap() == relation_word(op@,a,b,jump_on_true),
+    {
+        // START RUST
+        let (tag, x, y) = if op == "==" || op == "~=" {
+            (57, a, b)
+        } else if op == "<" {
+            (58, a, b)
+        } else if op == "<=" {
+            (59, a, b)
+        } else if op == ">" {
+            (58, b, a)
+        } else if op == ">=" {
+            (59, b, a)
+        } else {
+            return None;
+        };
+        let k = (op == "~=") ^ jump_on_true;
+        Some(tag | ((x as u32) << 7) | ((k as u32) << 15) | ((y as u32) << 16))
+        // END RUST
+    }
+
+    pub(super) fn boolean_words(dest: u8) -> (out: [u32; 3])
+        ensures tag(out[0]) == 56, delta(out[0]) == 1,
+            tag(out[1]) == 6, a_of(out[1]) == dest,
+            tag(out[2]) == 7, a_of(out[2]) == dest,
+    {
+        proof {
+            assert(56u32 | (1u32 << 31) == 56u32 | (16777216u32 << 7)) by(bit_vector);
+            displacement(16777216);
+            let f = 6u32 | ((dest as u32) << 7);
+            let t = 7u32 | ((dest as u32) << 7);
+            assert(f & 127u32 == 6u32 && t & 127u32 == 7u32 &&
+                (f >> 7) & 255u32 == dest as u32 && (t >> 7) & 255u32 == dest as u32)
+                by(bit_vector)
+                requires f == 6u32 | ((dest as u32) << 7), t == 7u32 | ((dest as u32) << 7);
+        }
+        // START RUST
+        let a = (dest as u32) << 7;
+        [56 | (1 << 31), 6 | a, 7 | a]
+        // END RUST
+    }
+
+proof fn form_fields(t:u32,x:u8,y:u8,k:bool)
+    requires 57 <= t <= 60,
+    ensures
+        tag(form(t,x,y,k)) == t, a_of(form(t,x,y,k)) == x, b_of(form(t,x,y,k)) == y, c_of(form(t,x,y,k)) == 0,
+        (form(t,x,y,k) & (1u32 << 15) != 0) == k,
+{
+    let w = form(t,x,y,k);
+    assert(w & 127u32 == t && (w >> 7) & 255u32 == x as u32
+        && (w >> 16) & 255u32 == y as u32 && (w >> 24) & 255u32 == 0u32 && (w & (1u32 << 15) != 0u32) == k) by(bit_vector)
+        requires t < 128u32,
+            w == t | ((x as u32) << 7) | ((k as u32) << 15) | ((y as u32) << 16);
+}
+
+proof fn conditional(op:Seq<char>,a:u8,b:u8,on:bool,
+                     regs:Seq<Value>,constants:Seq<Value>,code:Seq<u32>,pc:int)
+    requires
+        known(op), a < regs.len(), b < regs.len(), regs[a as int] is Int, regs[b as int] is Int,
+        0 <= pc, pc+2 < code.len(), tag(code[pc+1]) == 56,
+        0 <= pc+2+delta(code[pc+1]) < code.len(),
+    ensures ({
+        let word = relation_word(op,a,b,on);
+        let take = holds(op,regs[a as int]->Int_0,regs[b as int]->Int_0) == on;
+        valid(word,regs,constants,pc,code)
+        && update(word,regs,constants,code,pc) == regs
+        && next_pc(word,pc,regs,constants,code) == if take { pc+2+delta(code[pc+1]) } else { pc+2 }
+    }),
+{
+    reveal_strlit("==");
+    reveal_strlit("~=");
+    assert("=="@ != "~="@) by { assert("=="@[0] != "~="@[0]); }
+    let k = (op == "~="@) != on;
+    form_fields(57,a,b,k);
+    form_fields(58,a,b,k);
+    form_fields(59,a,b,k);
+    form_fields(58,b,a,k);
+    form_fields(59,b,a,k);
+}
+
+// Run the generated condition through both dispatches. The destination
+// may alias either source. No branch decision is supplied by the caller.
+fn boolean_expression(r:&mut Frame,op:&str,a:u8,b:u8,dest:u8,continuation:u32) -> (out:Result<()>)
+    requires
+        known(op@), old(r).pc == old(r).code.len(), old(r).pc+5 <= usize::MAX,
+        a < old(r).regs.len(), b < old(r).regs.len(), dest < old(r).regs.len(),
+        old(r).regs@[a as int] is Int, old(r).regs@[b as int] is Int,
+    ensures
+        out.is_ok(), final(r).pc == old(r).pc+4, final(r).pc+1 == final(r).code.len(),
+        final(r).code@[final(r).pc as int] == continuation,
+        final(r).constants@ == old(r).constants@,
+        final(r).regs@ == old(r).regs@.update(dest as int,
+            Bool(holds(op@,old(r).regs@[a as int]->Int_0,old(r).regs@[b as int]->Int_0))),
+{
+    let word = relation(op,a,b,true).unwrap();
+    let tail = boolean_words(dest);
+    r.code.push(word);
+    r.code.push(tail[0]);
+    r.code.push(tail[1]);
+    r.code.push(tail[2]);
+    r.code.push(continuation);
+    proof {
+        conditional(op@,a,b,true,r.regs@,r.constants@,r.code@,r.pc as int);
+    }
+    step(r)?;
+    step(r)
+}
+}
+
+verus! {
+proof fn ordered(op:Seq<char>,out:Seq<char>,swap:bool,x:i64,y:i64)
+    requires known(op),
+        out == if !swap { op } else if op=="<"@ { ">"@ } else if op=="<="@ { ">="@ }
+            else if op==">"@ { "<"@ } else if op==">="@ { "<="@ } else { op },
+    ensures known(out), holds(out,x,y) == if swap { holds(op,y,x) } else { holds(op,x,y) },
+{
+    reveal_strlit("==");
+    reveal_strlit("~=");
+    reveal_strlit("<");
+    reveal_strlit(">");
+    reveal_strlit("<=");
+    reveal_strlit(">=");
+    assert("=="@[0] != "<="@[0]);
+    assert("=="@[0] != ">="@[0]);
+    assert("~="@[0] != "<="@[0]);
+    assert("~="@[0] != ">="@[0]);
+    assert("<="@[0] != ">="@[0]);
+    assert("<"@[0] != ">"@[0]);
+}
+
+    pub(super) fn comparison_order(op: &str, swap: bool) -> (out: &str)
+        requires known(op@),
+        ensures known(out@),
+            (op@=="=="@ || op@=="~="@) ==> out@ == op@,
+            forall |x:i64,y:i64| #[trigger] holds(out@,x,y) ==
+                if swap { holds(op@,y,x) } else { holds(op@,x,y) },
+    {
+        proof {
+            let result = if !swap { op@ } else if op@=="<"@ { ">"@ } else if op@=="<="@ { ">="@ }
+                else if op@==">"@ { "<"@ } else if op@==">="@ { "<="@ } else { op@ };
+            assert forall |x:i64,y:i64| #[trigger] holds(result,x,y) ==
+                if swap { holds(op@,y,x) } else { holds(op@,x,y) } by {
+                ordered(op@,result,swap,x,y);
+            }
+            ordered(op@,result,swap,0,0);
+        }
+        // START RUST
+        if !swap {
+            op
+        } else if op == "<" {
+            ">"
+        } else if op == "<=" {
+            ">="
+        } else if op == ">" {
+            "<"
+        } else if op == ">=" {
+            "<="
+        } else {
+            op
+        }
+        // END RUST
+    }
+
+pub(super) open spec fn small_tag(op:Seq<char>) -> u32 {
+    if op=="=="@ || op=="~="@ { 61 }
+    else if op=="<"@ { 62 }
+    else if op=="<="@ { 63 }
+    else if op==">"@ { 64 }
+    else { 65 }
+}
+
+spec fn encoded(t:u32,a:u8,b:u32,k:bool,f:bool) -> u32 {
+    t | ((a as u32) << 7) | ((k as u32) << 15) | (b << 16) | ((f as u32) << 24)
+}
+
+proof fn decoded(t:u32,a:u8,b:u32,k:bool,f:bool)
+    requires 60 <= t <= 65, b <= 255,
+    ensures ({
+        let w = encoded(t,a,b,k,f);
+        tag(w)==t && a_of(w)==a && b_of(w)==b && c_of(w)==f as int
+        && (w & (1u32 << 15) != 0) == k
+    }),
+{
+    let w = encoded(t,a,b,k,f);
+    assert(w & 127u32 == t && (w >> 7) & 255u32 == a as u32
+        && (w >> 16) & 255u32 == b && (w >> 24) & 255u32 == f as u32
+        && (w & (1u32 << 15) != 0u32) == k) by(bit_vector)
+        requires t < 128u32, b <= 255u32,
+            w == t | ((a as u32) << 7) | ((k as u32) << 15) | (b << 16) | ((f as u32) << 24);
+}
+
+    pub(super) fn compare_small(op: &str, reg: u8, n: i64, float: bool, jump: bool) -> (out: Option<u32>)
+        ensures out.is_some() == (known(op@) && -127 <= n <= 128),
+            out.is_some() ==> ({
+                let w = out.unwrap();
+                tag(w)==small_tag(op@) && a_of(w)==reg && b_of(w)-127==n && c_of(w)==float as int
+                && (w & (1u32 << 15) != 0) == ((op@=="~="@) != jump)
+            }),
+    {
+        proof {
+            if -127 <= n <= 128 {
+                decoded(small_tag(op@),reg,(n+127) as u32,(op@=="~="@) != jump,float);
+            }
+        }
+        // START RUST
+        let tag = if op == "==" || op == "~=" {
+            61
+        } else if op == "<" {
+            62
+        } else if op == "<=" {
+            63
+        } else if op == ">" {
+            64
+        } else if op == ">=" {
+            65
+        } else {
+            return None;
+        };
+        let b = match n {
+            -127..=128 => (n + 127) as u32,
+            _ => return None,
+        };
+        let k = (op == "~=") ^ jump;
+        let base = tag | ((reg as u32) << 7) | ((k as u32) << 15);
+        Some(base | (b << 16) | ((float as u32) << 24))
+        // END RUST
+    }
+
+    pub(super) fn compare_pool(op: &str, reg: u8, index: u8, jump: bool) -> (out: Option<u32>)
+        ensures out.is_some() == (op@=="=="@ || op@=="~="@),
+            out.is_some() ==> ({
+                let w = out.unwrap();
+                tag(w)==60 && a_of(w)==reg && b_of(w)==index && c_of(w)==0
+                && (w & (1u32 << 15) != 0) == ((op@=="~="@) != jump)
+            }),
+    {
+        proof {
+            form_fields(60,reg,index,(op@=="~="@) != jump);
+        }
+        // START RUST
+        if op != "==" && op != "~=" {
+            return None;
+        }
+        let k = (op == "~=") ^ jump;
+        Some(60 | ((reg as u32) << 7) | ((k as u32) << 15) | ((index as u32) << 16))
+        // END RUST
+    }
+
+// Execute either an immediate test or a constant equality against a
+// patched forward or backward target. Fallthrough remains in bounds.
+fn compare_branch(r:&mut Frame,op:&str,swap:bool,reg:u8,n:i64,index:Option<u8>,jump:bool,target:usize)
+    -> (out:Result<()>)
+    requires
+        known(op@), old(r).pc+2 < old(r).code.len(), target < old(r).code.len(),
+        -16777215 <= target-old(r).pc-2 <= 16777216,
+        reg < old(r).regs.len(), old(r).regs@[reg as int] is Int,
+        match index {
+            None => -127 <= n <= 128,
+            Some(i) => (op@=="=="@ || op@=="~="@) && i < old(r).constants.len()
+                && old(r).constants@[i as int] == Value::Int(n),
+        },
+    ensures
+        out.is_ok(), final(r).regs@ == old(r).regs@,
+        final(r).constants@ == old(r).constants@,
+        ({
+            let x = old(r).regs@[reg as int]->Int_0;
+            let value = if swap { holds(op@,n,x) } else { holds(op@,x,n) };
+            final(r).pc == if value == jump { target as int } else { old(r).pc+2 }
+        }),
+{
+    let ordered = comparison_order(op,swap);
+    let word = match index {
+        None => compare_small(ordered,reg,n,false,jump).unwrap(),
+        Some(i) => compare_pool(ordered,reg,i,jump).unwrap(),
+    };
+    let pc = r.pc;
+    r.code[pc] = word;
+    r.code[pc+1] = jump_word(pc+1,target).unwrap();
+    proof {
+        reveal_strlit("==");
+        reveal_strlit("~=");
+        assert("=="@ != "~="@) by { assert("=="@[0] != "~="@[0]); }
+        let x = r.regs@[reg as int]->Int_0;
+        assert((compare(word,r.regs@,r.constants@) == (word & (1u32 << 15) != 0))
+            == (holds(ordered@,x,n) == jump));
+    }
+    step(r)
+}
+}

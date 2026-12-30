@@ -33,11 +33,6 @@ typedef struct Buffer {
  * An object with user values reserves the Lua 5.5 aligned slot area.
  * The VM owns the referenced values and traces them during collection. */
 typedef union { LUAI_MAXALIGN; } HostAlign;
-typedef struct HostObject {
-    struct HostObject *next;
-    int64_t id;
-    size_t bytes, offset;
-} HostObject;
 
 typedef struct {
     void *data;
@@ -68,16 +63,9 @@ typedef struct Continuation {
     lua_KFunction resume;
 } Continuation;
 
-/* A writer, a signal interrupting it, one pending update and a
- * concurrent reader can each own a slot. Publication transfers exclusive
- * access to the payload. The hook itself never leaves the C client. */
+#include "hook_updates.h"
 _Static_assert(ATOMIC_INT_LOCK_FREE == 2, "signal-safe hook publication");
-enum { HOOK_SLOTS = 4, INITIAL_HOOKS = 8, INITIAL_HANDLES = LUA_MINSTACK };
-typedef struct {
-    atomic_int busy;
-    lua_Hook hook;
-    int mask, count;
-} HookSlot;
+enum { INITIAL_HOOKS = 8, INITIAL_HANDLES = LUA_MINSTACK };
 
 typedef struct {
     size_t used;
@@ -506,20 +494,24 @@ static const char *small_metadata(lua_State *L, size_t n) {
     return buf->bytes;
 }
 
-static int64_t request(lua_State *L, const char *op, int64_t a, int64_t b,
-                       const char *data, size_t len) {
+static int64_t exchange(lua_State *L, const char *op, int64_t a, int64_t b,
+                        const char *data, size_t len, const char *name, const char *mode) {
     int retried=0;
     unsigned char header[40] = {0};
-    if (len > LUNOX_PAYLOAD_LIMIT || strlen(op) >= 16) abort();
+    size_t namesize=name ? (size_t)a : 0, modesize=mode ? (size_t)b : 0;
+    if (!load_fits(len,namesize,modesize,LUNOX_PAYLOAD_LIMIT)) client_oom(L);
+    if (strlen(op) >= 16) abort();
     unsigned char context[40]="context";
 retry_request:
     memcpy(context+16,&L->tid,8);
     if (L->tid && !transfer(L->fd,context,sizeof(context),1)) abort();
     memcpy(header,op,strlen(op));
-    int64_t words[] = {a,b,(int64_t)len};
+    int64_t words[] = {a,b,(int64_t)(len+namesize+modesize)};
     memcpy(header+16,words,sizeof(words));
     if (!transfer(L->fd,header,sizeof(header),1) ||
-        !transfer(L->fd,(void *)data,len,1)) abort();
+        !transfer(L->fd,(void *)data,len,1) ||
+        (namesize && !transfer(L->fd,(void *)name,namesize,1)) ||
+        (modesize && !transfer(L->fd,(void *)mode,modesize,1))) abort();
     for (;;) {
         if (!transfer(L->fd,words,sizeof(words),0)) abort();
         int64_t status = words[0], value = words[1], n = words[2];
@@ -677,6 +669,11 @@ retry_request:
         if (status != 0) lua_error(L);
         return value;
     }
+}
+
+static int64_t request(lua_State *L, const char *op, int64_t a, int64_t b,
+                       const char *data, size_t len) {
+    return exchange(L,op,a,b,data,len,NULL,NULL);
 }
 
 #define R(op,a,b) request(L,op,a,b,NULL,0)
@@ -1200,11 +1197,25 @@ static int protected_load(lua_State *L,lua_Reader read_fn,void *ud,
             memcpy(bytes+size,chunk,len);
             size+=len;
         }
-        if (input_len>LUNOX_PAYLOAD_LIMIT) client_oom(L);
-        lua_pushstring(L,name ? name : "?");
-        lua_pushstring(L,mode);
-        status=request(L,"load",0,0,read_fn ? bytes : input,read_fn ? size : input_len);
-        if (status==LUA_OK) identity(L,R("dbptr",-1,0),LUA_TFUNCTION);
+        /* No temporary Lua stack slots. A name length of -1 reuses the
+         * source (luaL_loadstring). A mode length of -1 denotes NULL. */
+        const char *source=read_fn ? bytes : input;
+        size_t len=read_fn ? size : input_len;
+        const char *label=name ? name : "?";
+        int64_t namesize=(int64_t)strlen(label);
+        int64_t modesize=mode ? (int64_t)strlen(mode) : -1;
+        if (label==source && (size_t)namesize==len) {
+            namesize=-1;
+            label=NULL;
+        }
+        int64_t result=exchange(L,"loadbuffer",namesize,modesize,source,len,label,mode);
+        if (result<0 && result!=INT64_MIN) {
+            identity(L,-result,LUA_TFUNCTION);
+            status=LUA_OK;
+        } else {
+            status=(int)result;
+            if (status==LUA_ERRSYNTAX) (void)lua_tostring(L,-1);
+        }
         break;
     }
     }

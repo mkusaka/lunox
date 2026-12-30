@@ -155,6 +155,49 @@ pub(super) struct Readers {
     sequence: u64,
 }
 
+fn standard_stream(
+    id: usize,
+    stdout: usize,
+    stdin: Option<usize>,
+    stderr: Option<usize>,
+) -> (bool, bool) {
+    (stdin == Some(id), stdout == id || stderr == Some(id))
+}
+
+fn plain_stream(
+    direction: (bool, bool),
+    include_input: bool,
+    expected: usize,
+    actual: Option<usize>,
+) -> bool {
+    (direction.1 || include_input && direction.0) && actual == Some(expected)
+}
+
+// A standard reader.finish returns before any loader, pipe, cursor or
+// warning path. The batch separately checks the canonical handler once.
+#[cfg(kani)]
+#[kani::proof]
+fn plain_finalizer_receivers_match_the_native_stream_guard() {
+    let id = kani::any::<usize>();
+    let stdout = kani::any::<usize>();
+    let stdin = kani::any::<bool>().then_some(kani::any::<usize>());
+    let stderr = kani::any::<bool>().then_some(kani::any::<usize>());
+    let expected = kani::any::<usize>();
+    let actual = kani::any::<bool>().then_some(kani::any::<usize>());
+    let input = kani::any::<bool>();
+    let direction = standard_stream(id, stdout, stdin, stderr);
+    let admitted = plain_stream(direction, input, expected, actual);
+    let output = id == stdout || Some(id) == stderr;
+    assert_eq!(
+        admitted,
+        (output || input && Some(id) == stdin) && actual == Some(expected)
+    );
+    if admitted {
+        assert!(direction.0 || direction.1);
+        assert_eq!(actual, Some(expected));
+    }
+}
+
 impl Readers {
     pub(super) fn is_userdata(&self, id: usize) -> bool {
         self.stdin_id == Some(id) || self.stderr_id == Some(id) || self.handles.contains_key(&id)
@@ -186,20 +229,20 @@ impl Readers {
         }
     }
 
-    pub(super) fn file_type(&self, value: &Value) -> Value {
-        match value {
-            Value::Userdata(id) if self.stdin_id == Some(*id) || self.stderr_id == Some(*id) => {
-                bytes("file")
-            }
-            Value::Userdata(id) if self.handles.contains_key(id) => {
-                bytes(if self.handles[id].borrow().is_some() {
-                    "file"
-                } else {
-                    "closed file"
-                })
-            }
-            _ => Value::Nil,
+    // Querying an open/closed stream internally needs no guest string.
+    // Absent userdata is distinct from a handle that has been closed.
+    pub(super) fn file_type(&self, value: &Value) -> Option<&'static str> {
+        let Value::Userdata(id) = value else {
+            return None;
+        };
+        if self.stdin_id == Some(*id) || self.stderr_id == Some(*id) {
+            return Some("file");
         }
+        Some(if self.handles.get(id)?.borrow().is_some() {
+            "file"
+        } else {
+            "closed file"
+        })
     }
 }
 
@@ -579,7 +622,7 @@ impl Lua {
         Ok(vec![file])
     }
 
-    fn install_os_entry(&mut self, key: &str, action: &'static str) {
+    fn install_os_entry(&mut self, key: &'static str, action: &'static str) {
         let os = match self.get_literal(0, b"os") {
             Value::Table(os) => os,
             _ => {
@@ -589,11 +632,7 @@ impl Lua {
                 id
             }
         };
-        self.set(
-            os,
-            Key::bytes(key.as_bytes().to_vec()),
-            Value::Native(action),
-        );
+        self.set(os, Key::literal(key.as_bytes()), Value::Native(action));
     }
 
     /// Supply the entire virtual environment used by os.getenv.
@@ -666,7 +705,7 @@ impl Lua {
                 ("close", "reader.io_close"),
                 ("lines", "reader.io_lines"),
             ] {
-                self.set(io, Key::bytes(key.as_bytes().to_vec()), Value::Native(name));
+                self.set(io, Key::literal(key.as_bytes()), Value::Native(name));
             }
         }
     }
@@ -680,17 +719,18 @@ impl Lua {
         self.tables[methods].reserve_fields(7);
         self.set(mt, Key::literal(b"__index"), Value::Table(methods));
         self.set(mt, Key::literal(b"__name"), bytes("FILE*"));
-        for (key, name) in [
-            ("read", "reader.read"),
-            ("lines", "reader.lines"),
-            ("seek", "reader.seek"),
-            ("write", "reader.write"),
-            ("flush", "reader.flush"),
-            ("setvbuf", "reader.setvbuf"),
-            ("close", "reader.close"),
-        ] {
-            self.set(methods, Key::literal(key.as_bytes()), Value::Native(name));
-        }
+        self.tables[methods].install_natives(
+            "reader.".len(),
+            &[
+                "reader.read",
+                "reader.lines",
+                "reader.seek",
+                "reader.write",
+                "reader.flush",
+                "reader.setvbuf",
+                "reader.close",
+            ],
+        );
         self.set(mt, Key::literal(b"__close"), Value::Native("reader.finish"));
         self.set(
             mt,
@@ -702,10 +742,40 @@ impl Lua {
         mt
     }
 
+    // Check the entire snapshot before omitting any calls. If even one
+    // handler runs Lua, it can replace the next stream's metatable or __gc.
+    pub(super) fn plain_stream_finalizers(&self, pending: &[usize], include_input: bool) -> bool {
+        if pending.is_empty() {
+            return true;
+        }
+        let Some(mt) = self.readers.file_metatable else {
+            return false;
+        };
+        if !matches!(
+            self.get_literal(mt, b"__gc"),
+            Value::Native("reader.finish")
+        ) {
+            return false;
+        }
+        pending.iter().all(|&id| {
+            let direction = standard_stream(
+                id,
+                self.stdout_id,
+                self.readers.stdin_id,
+                self.readers.stderr_id,
+            );
+            plain_stream(
+                direction,
+                include_input,
+                mt,
+                self.metatables.get(&id).copied(),
+            )
+        })
+    }
+
     pub(super) fn has_file_metatable(&self, value: &Value) -> bool {
-        matches!(value, Value::Userdata(_))
-            && self.readers.file_metatable.is_some()
-            && self.raw_metatable(value) == self.readers.file_metatable
+        matches!((value, self.readers.file_metatable), (Value::Userdata(id), Some(mt))
+            if self.metatables.get(id) == Some(&mt))
     }
 
     fn add_reader(&mut self, data: Vec<u8>) -> Result<(Value, Handle)> {
@@ -860,7 +930,7 @@ impl Lua {
             Some(Value::Userdata(id))
                 if self.has_file_metatable(&Value::Userdata(*id))
                     && (*id == self.stdout_id
-                        || self.readers.file_type(&Value::Userdata(*id)) == bytes("file")) =>
+                        || self.readers.file_type(&Value::Userdata(*id)) == Some("file")) =>
             {
                 *id
             }
@@ -1002,7 +1072,7 @@ impl Lua {
                 } else {
                     (self.default_stream(false, None)?, false)
                 };
-                if self.readers.file_type(&file) == bytes("closed file") {
+                if self.readers.file_type(&file) == Some("closed file") {
                     return Err("default input file is closed".into());
                 }
                 let mut call = vec![file];
@@ -1035,8 +1105,12 @@ impl Lua {
         if !self.has_file_metatable(value) {
             return Err("file expected".into());
         }
-        let stdin = self.readers.stdin_id == Some(*id);
-        let stdout = self.stdout_id == *id || self.readers.stderr_id == Some(*id);
+        let (stdin, stdout) = standard_stream(
+            *id,
+            self.stdout_id,
+            self.readers.stdin_id,
+            self.readers.stderr_id,
+        );
         if stdin || stdout {
             match name {
                 "reader.finish" => return Ok(Vec::new()),

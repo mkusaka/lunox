@@ -563,8 +563,39 @@ static int count_emergency_finalizer(lua_State *L) {
     return 0;
 }
 
+/* A retry can reclaim the unreferenced plain object. Emergency GC must
+ * leave the other unreachable object pending for normal finalization. */
+static void emergency_quota(lua_State *L, Ledger *state) {
+    lua_gc(L,LUA_GCCOLLECT);
+    lua_gc(L,LUA_GCSTOP);
+    size_t before=state->userdata;
+    emergency_finalized=0;
+    lua_newuserdatauv(L,16,0);
+    lua_pop(L,1);
+    lua_newuserdatauv(L,17,0);
+    lua_newtable(L);
+    lua_pushcfunction(L,count_emergency_finalizer);
+    lua_setfield(L,-2,"__gc");
+    lua_setmetatable(L,-2);
+    lua_pop(L,1);
+    state->userdata_limit=before+2;
+    size_t calls=state->userdata_calls;
+    assert(lua_newuserdatauv(L,18,0));
+    state->userdata_limit=0;
+    assert(state->userdata_calls==calls+2);
+    assert(!emergency_finalized && state->userdata==before+2);
+    assert(!lua_gc(L,LUA_GCISRUNNING));
+    lua_pop(L,1);
+    lua_gc(L,LUA_GCRESTART);
+    lua_gc(L,LUA_GCCOLLECT);
+    assert(emergency_finalized==1);
+    lua_gc(L,LUA_GCCOLLECT);
+    assert(state->userdata==before);
+}
+
 static void emergency_retry(lua_State *L, Ledger *state) {
     assert(!lua_gettop(L));
+    emergency_finalized=0;
     lua_gc(L,LUA_GCCOLLECT);
     lua_gc(L,LUA_GCSTOP);
     lua_newtable(L);
@@ -730,6 +761,12 @@ static void load_quotas(lua_State *L, Ledger *state) {
     lua_call(L,0,1);
     assert(lua_tointeger(L,2)==57 && lua_tointeger(L,1)==79);
     lua_settop(L,0);
+    assert(luaL_loadbufferx(L,source,sizeof(source)-1,"","")==LUA_ERRSYNTAX);
+    lua_pop(L,1);
+    const char message[]="function (";
+    assert(luaL_loadbufferx(L,message,sizeof(message)-1,"=framed","t")==LUA_ERRSYNTAX);
+    assert(strstr(lua_tostring(L,-1),"framed"));
+    lua_pop(L,1);
     assert(luaL_loadstring(L,LUA_SIGNATURE)==LUA_ERRSYNTAX);
     assert(strstr(lua_tostring(L,-1),"binary chunk"));
     lua_pop(L,1);
@@ -874,6 +911,7 @@ static void alloc_test(void) {
 
     allocation_lifetimes(L, &state);
     userdata_quota(L, &state);
+    emergency_quota(L, &state);
     emergency_retry(L, &state);
     thread_lifetimes(L, &state);
     unreachable_threads(L, &state);

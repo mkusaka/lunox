@@ -226,3 +226,76 @@ fn drain(stack:&mut CloseStack,base:usize) -> (calls:Vec<Value>)
 }
 }
 
+
+verus! {
+    fn standard_stream(
+        id: usize,
+        stdout: usize,
+        stdin: Option<usize>,
+        stderr: Option<usize>,
+    ) -> (directions: (bool, bool))
+        ensures directions==(stdin==Some(id),stdout==id || stderr==Some(id)),
+    {
+        // START RUST
+        (stdin == Some(id), stdout == id || stderr == Some(id))
+        // END RUST
+    }
+
+    fn plain_stream(
+        direction: (bool, bool),
+        include_input: bool,
+        expected: usize,
+        actual: Option<usize>,
+    ) -> (ok: bool)
+        ensures ok==((direction.1 || include_input && direction.0) && actual==Some(expected)),
+    {
+        // START RUST
+        (direction.1 || include_input && direction.0) && actual == Some(expected)
+        // END RUST
+    }
+
+struct Standard { input:Option<usize>,output:usize,err:Option<usize>,file:usize }
+
+spec fn builtin(std:Standard,id:usize,mt:Option<usize>) -> bool {
+    (std.input==Some(id) || std.output==id || std.err==Some(id)) && mt==Some(std.file)
+}
+
+// The caller has checked the current FILE* handler is reader.finish.
+// In this native branch successful receivers return immediately, without
+// executing a tick or calling Lua. Compare the omitted calls with dispatch
+// of the entire snapshot, never an independently filtered subsequence.
+fn quiet_snapshot(ids:&Vec<usize>,mts:&Vec<Option<usize>>,std:Standard,
+                  active:&mut bool,hooks:&mut bool,error:&mut Option<usize>) -> (ok:bool)
+    requires ids.len()==mts.len(), !*old(active),
+    ensures
+        ok==(forall |j:int| 0<=j<ids.len() ==> #[trigger] builtin(std,ids@[j],mts@[j])),
+        !*final(active), *final(hooks)==*old(hooks), *final(error)==*old(error),
+{
+    let mut reports=Vec::new();
+    let mut i=0usize;
+    while i<ids.len()
+        invariant
+            i<=ids.len(), ids.len()==mts.len(), reports.len()==i,
+            !*active, *hooks==*old(hooks), *error==*old(error),
+            forall |j:int| 0<=j<i ==> #[trigger] builtin(std,ids@[j],mts@[j]),
+            forall |j:int| 0<=j<i ==> #[trigger] reports@[j]==Report::Done,
+        decreases ids.len()-i,
+    {
+        let direction=standard_stream(ids[i],std.output,std.input,std.err);
+        if !plain_stream(direction,true,std.file,mts[i]) {
+            assert(!builtin(std,ids@[i as int],mts@[i as int]));
+            return false;
+        }
+        assert(builtin(std,ids@[i as int],mts@[i as int]));
+        reports.push(Report::Done);
+        i+=1;
+    }
+    let trace=dispatch(ids,&reports,active,hooks,error);
+    assert(trace.len()==ids.len());
+    assert forall |j:int| 0<=j<trace.len() implies
+        (#[trigger] trace@[j]).suppressed && !trace@[j].warning by {
+        assert(reports@[j]==Report::Done);
+    }
+    true
+}
+}

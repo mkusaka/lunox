@@ -201,6 +201,14 @@ fn stack_target(top: usize, n: usize, capacity: usize) -> Option<usize> {
     }
 }
 
+// Source, name and mode share one frame. Checked suffix lengths keep
+// malformed frames from indexing outside the input even on 32-bit hosts.
+fn load_boundaries(total: usize, name: usize, mode: usize) -> Option<(usize, usize)> {
+    let mode_start = total.checked_sub(mode)?;
+    let name_start = mode_start.checked_sub(name)?;
+    Some((name_start, mode_start))
+}
+
 fn count(n: i64) -> Result<usize> {
     usize::try_from(n)
         .ok()
@@ -1075,15 +1083,48 @@ impl Lua {
                     n = peer.identity(super::gc::Object::Function(id))?;
                 }
             }
-            "load" => {
-                let mode = s.pop()?;
-                let name = s.pop()?;
-                let r = self.load_value(&[Value::bytes(data), name, mode, self.host_globals()])?;
+            "load" | "loadbuffer" => {
+                let (source, name, mode) = if op == "load" {
+                    let mode = s.pop()?;
+                    (Value::bytes(data), s.pop()?, mode)
+                } else {
+                    let length = |n: i64| {
+                        if n == -1 {
+                            Ok(0)
+                        } else {
+                            usize::try_from(n).map_err(|_| "invalid load length")
+                        }
+                    };
+                    let mut data = data;
+                    let (label, flags) = load_boundaries(data.len(), length(a)?, length(b)?)
+                        .ok_or("invalid load frame")?;
+                    let mode = if b < 0 {
+                        Nil
+                    } else {
+                        Value::bytes(data.split_off(flags))
+                    };
+                    let name = (a >= 0).then(|| Value::bytes(data.split_off(label)));
+                    let source = Value::bytes(data);
+                    let name = name.unwrap_or_else(|| source.clone());
+                    (source, name, mode)
+                };
+                let r = self.load_value(&[source, name, mode, self.host_globals()])?;
                 if at(&r, 0) == Nil {
                     n = 3;
                     s.values.push(at(&r, 1))
                 } else {
-                    s.values.push(at(&r, 0))
+                    let function = at(&r, 0);
+                    if op == "loadbuffer" {
+                        let Function(id) = function else {
+                            return Err("missing loaded function".into());
+                        };
+                        n = -self
+                            .peer
+                            .as_mut()
+                            .ok_or("no host")?
+                            .identity(super::gc::Object::Function(id))?;
+                    }
+                    s.values.push(function)
                 }
             }
             "pcall" => {

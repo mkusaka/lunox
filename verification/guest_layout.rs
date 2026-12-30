@@ -188,6 +188,10 @@ proof fn second_reference(history:Seq<u64>, id:u64)
     ensures extra(history.push(id),seq![id])==0,
 {
     assert(history.push(id).last()==id);
+    assert(seq![id].last() == id);
+    assert(seq![id].drop_last() =~= Seq::<u64>::empty());
+    assert(extra(history.push(id),seq![id].drop_last()) == 0);
+    assert(members(history.push(id)).contains(id));
     assert(history.push(id)+seq![id].drop_last() =~= history.push(id));
 }
 }

@@ -184,7 +184,7 @@ proof fn injective(tables:usize, functions:usize, x:Object, y:Object, i:usize)
     ensures x==y,
 {}
 
-spec fn appears(s:Seq<u8>, i:int, needle:u8) -> bool
+pub(super) open spec fn appears(s:Seq<u8>, i:int, needle:u8) -> bool
     decreases s.len()-i,
 {
     0 <= i < s.len() && s[i] != 0 && (s[i] == needle || appears(s,i+1,needle))

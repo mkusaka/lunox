@@ -81,6 +81,109 @@ pub(super) fn indexed_pair(event: u8, flip: bool, dest: u8, reg: u8, index: u8) 
     (word, helper | ((flip as u32) << 15))
 }
 
+// Lua JMP uses an sJ displacement from the following word. Widen both
+// positions before subtraction, including for values above i64::MAX.
+pub(super) fn jump_word(from: usize, to: usize) -> Option<u32> {
+    let biased = to as i128 - from as i128 - 1 + 16_777_215;
+    match biased {
+        0..=33_554_431 => Some(56 | ((biased as u32) << 7)),
+        _ => None,
+    }
+}
+
+pub(super) fn relation(op: &str, a: u8, b: u8, jump_on_true: bool) -> Option<u32> {
+    let (tag, x, y) = if op == "==" || op == "~=" {
+        (57, a, b)
+    } else if op == "<" {
+        (58, a, b)
+    } else if op == "<=" {
+        (59, a, b)
+    } else if op == ">" {
+        (58, b, a)
+    } else if op == ">=" {
+        (59, b, a)
+    } else {
+        return None;
+    };
+    let k = (op == "~=") ^ jump_on_true;
+    Some(tag | ((x as u32) << 7) | ((k as u32) << 15) | ((y as u32) << 16))
+}
+
+// JMP +1 reaches LOADTRUE. On fallthrough LFALSESKIP stores false
+// and skips LOADTRUE. Both paths resume after the three words.
+pub(super) fn boolean_words(dest: u8) -> [u32; 3] {
+    let a = (dest as u32) << 7;
+    [56 | (1 << 31), 6 | a, 7 | a]
+}
+
+// The left operand of the fast comparisons must be a register.
+pub(super) fn comparison_order(op: &str, swap: bool) -> &str {
+    if !swap {
+        op
+    } else if op == "<" {
+        ">"
+    } else if op == "<=" {
+        ">="
+    } else if op == ">" {
+        "<"
+    } else if op == ">=" {
+        "<="
+    } else {
+        op
+    }
+}
+
+// EQI..GEI store the biased integer in B, and the numeric subtype in C.
+pub(super) fn compare_small(op: &str, reg: u8, n: i64, float: bool, jump: bool) -> Option<u32> {
+    let tag = if op == "==" || op == "~=" {
+        61
+    } else if op == "<" {
+        62
+    } else if op == "<=" {
+        63
+    } else if op == ">" {
+        64
+    } else if op == ">=" {
+        65
+    } else {
+        return None;
+    };
+    let b = match n {
+        -127..=128 => (n + 127) as u32,
+        _ => return None,
+    };
+    let k = (op == "~=") ^ jump;
+    let base = tag | ((reg as u32) << 7) | ((k as u32) << 15);
+    Some(base | (b << 16) | ((float as u32) << 24))
+}
+
+pub(super) fn compare_pool(op: &str, reg: u8, index: u8, jump: bool) -> Option<u32> {
+    if op != "==" && op != "~=" {
+        return None;
+    }
+    let k = (op == "~=") ^ jump;
+    Some(60 | ((reg as u32) << 7) | ((k as u32) << 15) | ((index as u32) << 16))
+}
+
+// Bx is an unsigned 17-bit operand above the opcode and A fields.
+pub(super) fn bx_word(op: u32, base: u8, index: usize) -> Option<u32> {
+    if op > 127 || index > 131_071 {
+        return None;
+    }
+    Some(op | ((base as u32) << 7) | ((index as u32) << 15))
+}
+
+// The generic back edge also crosses TFORCALL. End is the first
+// position after the loop body, before either footer has been emitted.
+pub(super) fn loop_words(base: u8, header: usize, end: usize, generic: bool) -> Option<(u32, u32)> {
+    let body = end.checked_sub(header)?.checked_sub(1)?;
+    let (prep, tail, extra) = if generic { (75, 77, 2) } else { (74, 73, 1) };
+    Some((
+        bx_word(prep, base, body)?,
+        bx_word(tail, base, body.checked_add(extra)?)?,
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -154,6 +257,90 @@ mod tests {
                     }
                 }
             }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn jump_boundaries_and_comparison_order() -> Result<(), String> {
+        for (from, to, expected) in [
+            (0, 16_777_217, Some(16_777_216)),
+            (0, 16_777_218, None),
+            (16_777_214, 0, Some(-16_777_215)),
+            (16_777_215, 0, None),
+            (usize::MAX, usize::MAX, Some(-1)),
+            (0, usize::MAX, None),
+            (usize::MAX, 0, None),
+        ] {
+            assert_eq!(jump_word(from, to).map(|w| Instruction(w).sj()), expected);
+        }
+        for (op, name, a, b) in [
+            ("==", "EQ", 9, 23),
+            ("~=", "EQ", 9, 23),
+            ("<", "LT", 9, 23),
+            ("<=", "LE", 9, 23),
+            (">", "LT", 23, 9),
+            (">=", "LE", 23, 9),
+        ] {
+            for jump in [true, false] {
+                let expected = Instruction::abc(name, a, b, 0, jump != (op == "~="))?;
+                assert_eq!(relation(op, 9, 23, jump), Some(expected.0));
+            }
+        }
+        let [skip, no, yes] = boolean_words(254);
+        assert_eq!(Some(skip), jump_word(0, 2));
+        assert_eq!(no, Instruction::abc("LFALSESKIP", 254, 0, 0, false)?.0);
+        assert_eq!(yes, Instruction::abc("LOADTRUE", 254, 0, 0, false)?.0);
+        Ok(())
+    }
+
+    #[test]
+    fn constant_comparison_fields() -> Result<(), String> {
+        for (op, reversed, name) in [
+            ("==", "==", "EQI"),
+            ("~=", "~=", "EQI"),
+            ("<", ">", "LTI"),
+            (">", "<", "GTI"),
+            ("<=", ">=", "LEI"),
+            (">=", "<=", "GEI"),
+        ] {
+            assert_eq!(comparison_order(op, false), op);
+            assert_eq!(comparison_order(op, true), reversed);
+            for jump in [false, true] {
+                let k = jump != (op == "~=");
+                for b in 0..=u8::MAX {
+                    let expected =
+                        (name == "EQI").then_some(Instruction::abc("EQK", 15, b, 0, k)?.0);
+                    assert_eq!(compare_pool(op, 15, b, jump), expected);
+                    for float in [false, true] {
+                        let value = i64::from(b) - 127;
+                        assert_eq!(
+                            compare_small(op, 15, value, float, jump),
+                            Some(Instruction::abc(name, 15, b, u8::from(float), k)?.0)
+                        );
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn loop_displacements_include_the_call_only_for_iterators() -> Result<(), String> {
+        for (generic, header, tail, extra) in [
+            (false, "FORPREP", "FORLOOP", 1),
+            (true, "TFORPREP", "TFORLOOP", 2),
+        ] {
+            for len in [0, 1, 17, 131_071 - extra] {
+                let (prep, back) = loop_words(23, 40, 41 + len, generic).ok_or("invalid loop")?;
+                assert_eq!(Instruction(prep).name()?, header);
+                assert_eq!(Instruction(back).name()?, tail);
+                assert_eq!(Instruction(prep).bx(), len);
+                assert_eq!(Instruction(back).bx(), len + extra);
+            }
+            assert_eq!(loop_words(23, 40, 41 + 131_072 - extra, generic), None);
+            assert_eq!(loop_words(23, 40, 40, generic), None);
+            assert_eq!(loop_words(23, 0, usize::MAX, generic), None);
         }
         Ok(())
     }

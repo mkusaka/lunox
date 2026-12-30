@@ -228,87 +228,114 @@ fn interned_integer(r:&mut Frame,dest:usize,index:usize,n:i64,Ghost(src):Ghost<S
     load_index(r,dest,index)
 }
 
-// Chunk StringIds uses a 12-element inline array and one-based wire
-// indices. Its map is empty until the first miss with a full array.
+// The compiler migrates eight zero-based keys. The wire codec migrates
+// twelve one-based strings. Neither promotes before a full-buffer miss.
 type Bytes = Seq<u8>;
-enum Catalog { Inline(Seq<Bytes>), Mapped(Map<Bytes,int>) }
+enum Catalog<T> { Inline(Seq<T>), Mapped(Map<T,int>) }
 
-spec fn probe(buf:Seq<Bytes>,s:Bytes,i:nat) -> Option<int>
+spec fn probe<T>(buf:Seq<T>,s:T,i:nat,base:int) -> Option<int>
     decreases buf.len()-i,
 {
     if i >= buf.len() { None }
-    else if buf[i as int] == s { Some(i as int + 1) }
-    else { probe(buf,s,i+1) }
+    else if buf[i as int] == s { Some(i as int + base) }
+    else { probe(buf,s,i+1,base) }
 }
 
-proof fn find(p:Pool<Bytes>,s:Bytes,i:nat)
+proof fn find<T>(p:Pool<T>,s:T,i:nat,base:int)
     requires coherent(p), i <= p.slots.len(),
-    ensures probe(p.slots,s,i) ==
-        if p.ids.dom().contains(s) && i <= p.ids[s] { Some(p.ids[s]+1) } else { None },
+    ensures probe(p.slots,s,i,base) ==
+        if p.ids.dom().contains(s) && i <= p.ids[s] { Some(p.ids[s]+base) } else { None },
     decreases p.slots.len()-i,
 {
     if i < p.slots.len() {
         assert(p.ids[p.slots[i as int]] == i);
-        if p.slots[i as int] != s { find(p,s,i+1); }
+        if p.slots[i as int] != s { find(p,s,i+1,base); }
     }
 }
 
-spec fn promote(buf:Seq<Bytes>) -> Map<Bytes,int>
+spec fn promote<T>(buf:Seq<T>,base:int) -> Map<T,int>
     decreases buf.len(),
 {
     if buf.len() == 0 { Map::empty() }
-    else { promote(buf.drop_last()).insert(buf.last(),buf.len() as int) }
+    else { promote(buf.drop_last(),base).insert(buf.last(),buf.len() as int-1+base) }
 }
 
-proof fn promoted(p:Pool<Bytes>,n:nat)
+proof fn promoted<T>(p:Pool<T>,n:nat,base:int)
     requires coherent(p), n <= p.slots.len(),
     ensures ({
-        let m = promote(p.slots.take(n as int));
-        forall |s:Bytes| (#[trigger] m.dom().contains(s)
+        let m = promote(p.slots.take(n as int),base);
+        forall |s:T| (#[trigger] m.dom().contains(s)
              == (p.ids.dom().contains(s) && p.ids[s] < n))
-             && (m.dom().contains(s) ==> m[s] == p.ids[s]+1)
+             && (m.dom().contains(s) ==> m[s] == p.ids[s]+base)
     }),
     decreases n,
 {
     if n > 0 {
-        promoted(p,(n-1) as nat);
+        promoted(p,(n-1) as nat,base);
         let buf = p.slots.take(n as int);
         assert(buf.drop_last() =~= p.slots.take(n-1));
         assert(buf.last() == p.slots[n-1]);
         assert(p.ids[buf.last()] == n-1);
-        let m = promote(buf);
-        assert forall |s:Bytes| (#[trigger] m.dom().contains(s)
+        let m = promote(buf,base);
+        assert forall |s:T| (#[trigger] m.dom().contains(s)
              == (p.ids.dom().contains(s) && p.ids[s] < n))
-             && (m.dom().contains(s) ==> m[s] == p.ids[s]+1) by {
+             && (m.dom().contains(s) ==> m[s] == p.ids[s]+base) by {
             if s != buf.last() {
-                assert(m.dom().contains(s) == promote(buf.drop_last()).dom().contains(s));
+                assert(m.dom().contains(s) == promote(buf.drop_last(),base).dom().contains(s));
                 if p.ids.dom().contains(s) { assert(p.ids[s] != n-1); }
             }
         }
     }
 }
 
-spec fn catalog(p:Pool<Bytes>) -> Catalog {
-    if p.slots.len() <= 12 { Catalog::Inline(p.slots) }
-    else { Catalog::Mapped(promote(p.slots)) }
+spec fn representation<T>(p:Pool<T>,capacity:nat,base:int) -> Catalog<T> {
+    if p.slots.len() <= capacity { Catalog::Inline(p.slots) }
+    else { Catalog::Mapped(promote(p.slots,base)) }
 }
 
-spec fn remember(c:Catalog,s:Bytes) -> (Catalog,Option<int>) {
+spec fn record<T>(c:Catalog<T>,s:T,capacity:nat,base:int) -> (Catalog<T>,Option<int>) {
     match c {
         Catalog::Inline(buf) => {
-            let hit = probe(buf,s,0);
+            let hit = probe(buf,s,0,base);
             if hit.is_some() { (c,hit) }
-            else if buf.len() < 12 { (Catalog::Inline(buf.push(s)),None) }
+            else if buf.len() < capacity { (Catalog::Inline(buf.push(s)),None) }
             else {
-                let m = promote(buf);
-                (Catalog::Mapped(m.insert(s,m.dom().len() as int+1)),None)
+                let m = promote(buf,base);
+                (Catalog::Mapped(m.insert(s,m.dom().len() as int+base)),None)
             }
         },
         Catalog::Mapped(m) => {
             if m.dom().contains(s) { (c,Some(m[s])) }
-            else { (Catalog::Mapped(m.insert(s,m.dom().len() as int+1)),None) }
+            else { (Catalog::Mapped(m.insert(s,m.dom().len() as int+base)),None) }
         },
     }
+}
+
+proof fn migrate<T>(p:Pool<T>,s:T,capacity:nat,base:int)
+    requires coherent(p),
+    ensures
+        record(representation(p,capacity,base),s,capacity,base).0 == representation(intern(p,s),capacity,base),
+        record(representation(p,capacity,base),s,capacity,base).1 == if p.ids.dom().contains(s) {
+            Some(p.ids[s]+base)
+        } else { None },
+{
+    let m = promote(p.slots,base);
+    promoted(p,p.slots.len(),base);
+    assert(p.slots.take(p.slots.len() as int) =~= p.slots);
+    assert(m.dom() =~= p.ids.dom());
+    assert(m.dom().len() == p.slots.len());
+    find(p,s,0,base);
+    if !p.ids.dom().contains(s) {
+        assert(p.slots.push(s).drop_last() =~= p.slots);
+        assert(promote(p.slots.push(s),base) == m.insert(s,p.slots.len() as int+base));
+    }
+}
+
+
+spec fn catalog(p:Pool<Bytes>) -> Catalog<Bytes> { representation(p,12,1) }
+
+spec fn remember(c:Catalog<Bytes>,s:Bytes) -> (Catalog<Bytes>,Option<int>) {
+    record(c,s,12,1)
 }
 
 proof fn string_id(p:Pool<Bytes>,s:Bytes)
@@ -319,23 +346,37 @@ proof fn string_id(p:Pool<Bytes>,s:Bytes)
             Some(p.ids[s]+1)
         } else { None },
 {
-    let m = promote(p.slots);
-    promoted(p,p.slots.len());
-    assert(p.slots.take(p.slots.len() as int) =~= p.slots);
-    assert(m.dom() =~= p.ids.dom());
-    assert(m.dom().len() == p.slots.len());
-    find(p,s,0);
-    if !p.ids.dom().contains(s) {
-        assert(p.slots.push(s).drop_last() =~= p.slots);
-        assert(promote(p.slots.push(s)) == m.insert(s,p.slots.len() as int+1));
+    migrate(p,s,12,1);
+}
+
+spec fn compiler_index(p:Pool<Key>,k:Key) -> int {
+    match record(representation(p,8,0),k,8,0).1 {
+        Some(index) => index,
+        None => p.slots.len() as int,
     }
+}
+
+proof fn compiler_pool(src:Seq<Key>,k:Key)
+    ensures ({
+        let p = build(src);
+        let q = build(src.push(k));
+        let index = compiler_index(p,k);
+        record(representation(p,8,0),k,8,0).0 == representation(q,8,0)
+        && 0 <= index < q.slots.len() && q.ids[k] == index
+        && q.slots[index] == k
+    }),
+{
+    stable(src,k);
+    migrate(build(src),k,8,0);
+    append(build(src),k);
+    assert(src.push(k).drop_last() =~= src);
 }
 
 // Token boundaries are supplied by the scalar codec. A zero length
 // carries an ID, whereas a positive length counts the trailing zero.
 struct Token { len:nat, id:int, data:Bytes }
 
-spec fn send(c:Catalog,x:Option<Bytes>) -> (Catalog,Token) {
+spec fn send(c:Catalog<Bytes>,x:Option<Bytes>) -> (Catalog<Bytes>,Token) {
     match x {
         None => (c,Token {len:0,id:0,data:Seq::empty()}),
         Some(s) => {
@@ -359,7 +400,7 @@ spec fn read(slots:Seq<Bytes>,t:Token) -> Option<(Seq<Bytes>,Option<Bytes>)> {
     } else { None }
 }
 
-spec fn encode(c:Catalog,src:Seq<Option<Bytes>>) -> Seq<Token>
+spec fn encode(c:Catalog<Bytes>,src:Seq<Option<Bytes>>) -> Seq<Token>
     decreases src.len(),
 {
     if src.len() == 0 { Seq::empty() }

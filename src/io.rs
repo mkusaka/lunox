@@ -1,6 +1,44 @@
 //! VM-buffered standard output. No direct host descriptors are exposed.
 use super::{Key, Lua, Result, Value, Values, bytes, render};
 
+pub(super) fn output_fits(limit: Option<usize>, written: usize, count: usize) -> bool {
+    limit.is_none_or(|max| count <= max.saturating_sub(written))
+}
+
+// In the direct path the output is empty before the call. Buffered print
+// checks the text first, then the newline, rolling back on either error.
+#[cfg(kani)]
+#[kani::proof]
+fn direct_print_checks_the_same_budget_as_two_buffered_appends() {
+    let limit = kani::any::<bool>().then_some(kani::any::<usize>());
+    let text = kani::any::<usize>();
+    kani::assume(text < usize::MAX);
+    let direct = output_fits(limit, 0, text + 1);
+    let buffered = output_fits(limit, 0, text) && output_fits(limit, text, 1);
+    assert_eq!(direct, buffered);
+    assert_eq!(direct, limit.is_none_or(|max| text < max));
+}
+
+fn primitive_line<'a>(value: &Value, buffer: &'a mut [u8; 64]) -> Option<&'a [u8]> {
+    use std::io::Write;
+    let mut out = &mut buffer[..];
+    let bytes: &[u8] = match value {
+        Value::Nil => b"nil",
+        Value::Bool(true) => b"true",
+        Value::Bool(false) => b"false",
+        Value::Int(n) => {
+            write!(out, "{n}").ok()?;
+            b""
+        }
+        Value::Bytes(s) if s.len() < 64 => s,
+        _ => return None,
+    };
+    out.write_all(bytes).ok()?;
+    out.write_all(b"\n").ok()?;
+    let remaining = out.len();
+    Some(&buffer[..buffer.len() - remaining])
+}
+
 impl Lua {
     /// Route io.stderr writes and flushes to an explicit host sink.
     /// Without this opt-in, stdout and stderr share the buffered output.
@@ -22,14 +60,36 @@ impl Lua {
         self.set(module, Key::literal(b"stderr"), Value::Userdata(stderr));
         self.set(0, Key::literal(b"io"), Value::Table(module));
         self.set(module, Key::literal(b"stdout"), Value::Userdata(stdout));
-        for (id, key, name) in [
-            (module, "write", "io.write"),
-            (module, "output", "io.output"),
-            (module, "flush", "io.flush"),
-            (module, "type", "io.type"),
-        ] {
-            self.set(id, Key::literal(key.as_bytes()), Value::Native(name));
+        self.tables[module].install_natives(
+            "io.".len(),
+            &["io.write", "io.output", "io.flush", "io.type"],
+        );
+    }
+
+    // Keep a complete short primitive line in one write. The regular
+    // buffered path handles pending output, conversions that can run Lua,
+    // multi-value formatting, and larger strings.
+    pub(super) fn print_direct(&mut self, value: &Value) -> Result<bool> {
+        if self.print_sink.is_none() || !self.output.is_empty() {
+            return Ok(false);
         }
+        let mut buffer = [0; 64];
+        let Some(line) = primitive_line(value, &mut buffer) else {
+            return Ok(false);
+        };
+        if self.metamethod(value, "__tostring").is_some() {
+            return Ok(false);
+        }
+        if !output_fits(self.output_limit, 0, line.len()) {
+            return Err("output limit exceeded".into());
+        }
+        let Some(sink) = &mut self.print_sink else {
+            return Ok(false);
+        };
+        sink.write_all(line)
+            .and_then(|()| sink.flush())
+            .map_err(|e| e.to_string())?;
+        Ok(true)
     }
 
     pub(super) fn io_library(&mut self, name: &str, args: &[Value]) -> Result<Values> {
@@ -41,7 +101,7 @@ impl Lua {
             && let Some(id) = self.readers.output
         {
             let file = Value::Userdata(id);
-            if self.readers.file_type(&file) == bytes("closed file") {
+            if self.readers.file_type(&file) == Some("closed file") {
                 return Err("default output file is closed".into());
             }
             let mut call = vec![file];
@@ -75,7 +135,7 @@ impl Lua {
             "io.type" => match args.first() {
                 Some(value) if !self.has_file_metatable(value) => Value::Nil,
                 Some(value) if *value == stdout => bytes("file"),
-                Some(value) => self.readers.file_type(value),
+                Some(value) => self.readers.file_type(value).map_or(Value::Nil, bytes),
                 None => return Err("value expected".into()),
             },
             "io.flush" | "io.file.flush" => {
@@ -118,6 +178,84 @@ impl Lua {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[derive(Clone, Default)]
+    struct Sink(std::rc::Rc<std::cell::RefCell<Vec<u8>>>);
+
+    impl std::io::Write for Sink {
+        fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+            self.0.borrow_mut().extend_from_slice(data);
+            Ok(data.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            self.0.borrow_mut().push(b'|');
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn print_observes_metatable_changes_from_a_self_removing_hook() -> Result<()> {
+        let mut vm = Lua::new();
+        let sink = Sink::default();
+        vm.set_print_sink(sink.clone());
+        vm.run(
+            br#"
+            local function f()
+                local hits = 0
+                debug.sethook(function(event)
+                    if event == "call" and debug.getinfo(2,"f").func == print then
+                        hits = hits + 1
+                        debug.sethook()
+                        debug.setmetatable(0, {__tostring=function(x)
+                            io.write("before:")
+                            return x == 9 and "nine" or "other"
+                        end})
+                    end
+                end, "c")
+                print(9)
+                debug.setmetatable(0,nil)
+                assert(hits==1)
+                print(42)
+            end
+            f()
+            assert(load(string.dump(f)))()
+        "#,
+        )?;
+        assert_eq!(&*sink.0.borrow(), b"before:nine\n|42\n|before:nine\n|42\n|");
+        Ok(())
+    }
+
+    #[test]
+    fn direct_print_preserves_bytes_order_and_budgets() -> Result<()> {
+        let mut vm = Lua::new();
+        let sink = Sink::default();
+        vm.set_print_sink(sink.clone());
+        vm.set_output_limit(Some(3));
+        vm.run(br#"print(12) assert(not pcall(print,123)) io.write("a") print(0)"#)?;
+        assert_eq!(&*sink.0.borrow(), b"12\n|a0\n|");
+        assert!(vm.take_output().is_empty());
+        vm.set_output_limit(None);
+        for value in [
+            Value::Nil,
+            Value::Bool(true),
+            Value::Bool(false),
+            Value::Int(i64::MIN),
+            Value::Int(i64::MAX),
+            Value::Int(0),
+            Value::bytes(vec![0; 63]),
+            Value::bytes(vec![255; 64]),
+            Value::bytes(vec![0, 1, 255]),
+            Value::Float(-0.0),
+        ] {
+            sink.0.borrow_mut().clear();
+            vm.call(Value::Native("print"), vec![value.clone()])?;
+            let mut expected = render(&value);
+            expected.extend_from_slice(b"\n|");
+            assert_eq!(*sink.0.borrow(), expected);
+        }
+        Ok(())
+    }
 
     #[test]
     fn stdout_capture_preserves_bytes_and_order() -> Result<()> {

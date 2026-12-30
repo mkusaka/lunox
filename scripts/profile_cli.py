@@ -6,6 +6,7 @@ from pathlib import Path
 import re
 import subprocess
 import sys
+import tempfile
 
 import bench
 import launch
@@ -32,12 +33,41 @@ def verify(path, needed):
     return image
 
 
-def profile(tool, name, settings, extra=()):
+def train(tool, env, candidate, directory):
+    profdata = os.environ.get("LLVM_PROFDATA")
+    if not profdata:
+        sysroot = subprocess.check_output(["rustc", "--print", "sysroot"], text=True).strip()
+        info = subprocess.check_output(["rustc", "-vV"], text=True)
+        host = next(s.split()[1] for s in info.splitlines() if s.startswith("host:"))
+        profdata = Path(sysroot) / "lib" / "rustlib" / host / "bin/llvm-profdata"
+    subprocess.run([profdata, "--version"], check=True)
+    flags = "-C link-arg=-fuse-ld=mold"
+    generate = dict(env, RUSTFLAGS=f"{flags} -C profile-generate={directory}")
+    subprocess.run([tool, "linux-dynamic"], env=generate, check=True)
+    # Only the compatibility corpus contributes to training. Exclude
+    # profiles of dependency build scripts and previous invocations.
+    run = dict(env, LLVM_PROFILE_FILE=str(directory / "guest-%m.profraw"))
+    subprocess.run([sys.executable, "scripts/compat.py", "--lunox", candidate], env=run, check=True)
+    inputs = sorted(directory.glob("guest-*.profraw"))
+    if not inputs:
+        raise SystemExit("training generated no guest profile")
+    merged = directory / "guest.profdata"
+    subprocess.run([profdata, "merge", "-o", merged, *inputs], check=True)
+    use = dict(env, RUSTFLAGS=f"{flags} -C profile-use={merged} -C llvm-args=-split-machine-functions")
+    subprocess.run([tool, "linux-dynamic"], env=use, check=True)
+
+
+def profile(tool, name, settings, extra=(), *, pgo=False):
     root = Path("target") / ("diagnostic-" + name)
     candidate = root / "release/lunox"
     env = dict(os.environ, CARGO_TARGET_DIR=str(root.resolve()))
     env.update({"CARGO_PROFILE_RELEASE_" + k: v for k, v in settings.items()})
-    subprocess.run([tool, "linux-dynamic", *extra], env=env, check=True)
+    if pgo:
+        root.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=root.resolve()) as tmp:
+            train(tool, env, candidate, Path(tmp))
+    else:
+        subprocess.run([tool, "linux-dynamic", *extra], env=env, check=True)
     reference = Path("target/reference/lua-5.5.1/src/lua")
     image = verify(candidate, dependencies(reference))
     subprocess.run([sys.executable, "scripts/compat.py", "--lunox", candidate], check=True)
@@ -53,7 +83,12 @@ def profile(tool, name, settings, extra=()):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--tool", choices=["ohm", "cargo"], default="ohm")
-    tool = parser.parse_args().tool
+    parser.add_argument("--pgo", action="store_true", help="only the isolated PGO experiment")
+    options = parser.parse_args()
+    tool = options.tool
+    if options.pgo:
+        profile(tool, "pgo", {"PANIC": "abort", "LTO": "fat"}, pgo=True)
+        sys.exit(0)
     profile(tool, "control", {})
     profile(tool, "full-lto", {"LTO": "fat"})
     profile(tool, "compact", {"OPT_LEVEL": "s", "LTO": "fat"})

@@ -11,6 +11,18 @@ from textwrap import dedent, indent
 
 ROOT = Path(__file__).resolve().parents[1]
 KERNELS = [
+    ("lowering", "fragments/loop_words", "bx_word"),
+    ("lowering", "fragments/loop_words", "loop_words"),
+    ("validate", "fragments/loop_words", "loop_matches"),
+    ("host_api", "host_load", "load_boundaries"),
+    ("lowering", "fragments/branch", "comparison_order"),
+    ("lowering", "fragments/branch", "compare_small"),
+    ("lowering", "fragments/branch", "compare_pool"),
+    ("compiler", "captures", "capture_start"),
+    ("gc", "captures", "cell_cost"),
+    ("lowering", "fragments/branch", "jump_word"),
+    ("lowering", "fragments/branch", "relation"),
+    ("lowering", "fragments/branch", "boolean_words"),
     ("lowering", "fragments/lowering", "indexed_event"),
     ("lowering", "fragments/lowering", "indexed_pair"),
     ("host_api", "host_stack", "stack_target"),
@@ -76,6 +88,8 @@ KERNELS = [
     ("gc", "guest_layout", "closure_bytes"),
     ("gc", "guest_layout", "string_bytes"),
     ("gc", "finalization", "pend_finalizer"),
+    ("reader", "finalization", "standard_stream"),
+    ("reader", "finalization", "plain_stream"),
     ("gc", "finalization", "begin_finalization"),
     ("bytevm", "finalization", "pop_from"),
     ("gc_edges", "bitmap", "weak_mode"),
@@ -92,6 +106,16 @@ KERNELS = [
 def check(module, model, name):
     rust = (ROOT / "src" / f"{module}.rs").read_text(encoding="utf8")
     verus = (ROOT / "verification" / f"{model}.rs").read_text(encoding="utf8")
+    if name == "capture_start":
+        clauses = """        while n > 0 && index < scopes[n - 1].base
+            invariant
+                n <= scopes.len(),
+                forall|i:int| n <= i < scopes.len() ==> index < scopes@[i].base,
+            decreases n,
+        {"""
+        if verus.count(clauses) != 1:
+            raise ValueError("capture_start annotations changed")
+        verus = verus.replace(clauses, "        while n > 0 && index < scopes[n - 1].base {")
     if name == "weak_mode":
         clauses = """        while i < mode.len() && mode[i] != 0
             invariant
@@ -168,6 +192,9 @@ def check(module, model, name):
         for source in (rust, verus):
             if source.count("const MAX: usize = 1_000_000;") != 1:
                 raise ValueError("host stack maximum changed")
+    if name == "constant_words":
+        if rust.count("const SMALL: usize = 8;") != 1:
+            raise ValueError("compiler inline literal capacity changed")
     if name == "string_field":
         if rust.count("small: [&'a [u8]; 12],") != 1:
             raise ValueError("chunk inline string capacity changed")

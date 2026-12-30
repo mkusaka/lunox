@@ -158,18 +158,7 @@ static int64_t hook_handle(lua_State *L,lua_Hook hook) {
  * acquire a lock or perform I/O here. A later setter supersedes an
  * undelivered update on the same coroutine. */
 void lua_sethook(lua_State *L, lua_Hook hook, int mask, int count) {
-    for (int i=0; i<HOOK_SLOTS; ++i) {
-        HookSlot *slot=&L->updates[i];
-        int free_slot=0;
-        if (!atomic_compare_exchange_strong(&slot->busy,&free_slot,1)) continue;
-        slot->hook=mask ? hook : NULL;
-        slot->mask=hook ? (unsigned char)mask : 0;
-        slot->count=count;
-        int previous=atomic_exchange(&L->latest,i+1);
-        if (previous) atomic_store(&L->updates[previous-1].busy,0);
-        atomic_store(&L->main->pending_hooks,1);
-        return;
-    }
+    publish_hook(L->updates,&L->latest,&L->main->pending_hooks,hook,mask,count);
 }
 
 /* The caller is now outside the signal handler. Only this thread mutates
@@ -178,12 +167,11 @@ void lua_sethook(lua_State *L, lua_Hook hook, int mask, int count) {
 static void send_hook_updates(lua_State *L) {
     int64_t failed=0;
     for (lua_State *t=owner(L); t; t=t->next_thread) {
-        int index=atomic_exchange(&t->latest,0);
-        if (!index) continue;
-        HookSlot *slot=&t->updates[index-1];
+        HookSlot *slot=take_hook(t->updates,&t->latest);
+        if (!slot) continue;
         int64_t handle=hook_handle(t,slot->hook);
         int32_t args[2]={slot->mask,slot->count};
-        atomic_store(&slot->busy,0);
+        release_hook(slot);
         if (handle==INT64_MIN) {
             failed=1;
             continue;

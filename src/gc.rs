@@ -12,6 +12,10 @@ fn closure_bytes(c_function: bool, slots: usize) -> u128 {
     32 + slots as u128 * if c_function { 16 } else { 8 }
 }
 
+fn cell_cost(fresh: bool) -> u128 {
+    if fresh { 40 } else { 0 }
+}
+
 #[cfg(kani)]
 #[kani::proof]
 fn guest_closure_layout() {
@@ -458,6 +462,25 @@ impl Lua {
         self.pending_error = original;
     }
 
+    // Only at owning shutdown: no subsequent GC step can inspect the
+    // registration set. Both this path and the native no-op perform zero
+    // ticks, so neither consumes a pending interrupt. Keep the ordinary
+    // dispatcher for instrumented states, callbacks and depth errors.
+    fn quiet_stream_shutdown(&self, pending: &[usize]) -> bool {
+        #[cfg(feature = "c-host")]
+        if self.peer.is_some() {
+            return false;
+        }
+        self.depth == 0
+            && self.budget.is_none()
+            && self.test_heap.is_none()
+            && !self.finalizers.busy
+            && !self.debug_state.hook_enabled
+            && !self.debug_state.busy
+            && !self.debug_state.native_yield
+            && self.plain_stream_finalizers(pending, true)
+    }
+
     /// Run pending table finalizers, including those for reachable objects,
     /// and return buffered output. Dropping a VM never executes guest code.
     pub fn close(self) -> Vec<u8> {
@@ -469,7 +492,9 @@ impl Lua {
     pub fn close_with_exit(mut self) -> (Vec<u8>, Option<super::ExitRequest>) {
         self.exit_request = None;
         let pending = std::mem::take(&mut self.finalizers.order);
-        self.finalize(pending);
+        if !self.quiet_stream_shutdown(&pending) {
+            self.finalize(pending);
+        }
         (self.take_output(), self.take_exit_request())
     }
 
@@ -498,25 +523,14 @@ impl Lua {
                 if let Some(slot) = root {
                     seen.insert(super::Rc::as_ptr(slot));
                 }
-                let mut account = |slots: &[Slot]| {
-                    let mut size = closure_bytes(false, slots.len());
-                    for slot in slots {
-                        if seen.insert(super::Rc::as_ptr(slot)) {
-                            size += 40;
-                        }
-                    }
-                    size
-                };
+                let mut charge = |slot: &Slot| cell_cost(seen.insert(Rc::as_ptr(slot)));
                 for closure in self.functions.iter().flatten() {
-                    // Use debug's lexical resolution. The source evaluator
-                    // retains more locals than the compiled function uses.
-                    bytes += match closure.compile_frame() {
-                        Ok(frame) => account(&frame.upvalues),
-                        Err(_) => closure_bytes(false, 0),
-                    };
+                    bytes += closure_bytes(false, closure.locals.len());
+                    bytes += closure.locals.values().map(&mut charge).sum::<u128>();
                 }
                 for function in self.byte_functions.values() {
-                    bytes += account(&function.upvalues);
+                    bytes += closure_bytes(false, function.upvalues.len());
+                    bytes += function.upvalues.iter().map(&mut charge).sum::<u128>();
                 }
                 for slots in self.callback_slots.values() {
                     bytes += closure_bytes(true, slots.len());
@@ -599,14 +613,7 @@ impl Lua {
         // code can replace __gc even on a standard stream via debug.
         let closing = std::mem::take(&mut self.final_script);
         if !self.gc_paused && self.exit_request.is_none() {
-            if closing
-                && self.finalizers.order.iter().all(|&id| {
-                    let object = Value::Userdata(id);
-                    (id == self.stdout_id || self.readers.stderr_id == Some(id))
-                        && self.has_file_metatable(&object)
-                        && self.metamethod(&object, "__gc") == Some(Value::Native("reader.finish"))
-                })
-            {
+            if closing && self.plain_stream_finalizers(&self.finalizers.order, false) {
                 return;
             }
             self.collect_live();
@@ -1019,6 +1026,64 @@ impl Lua {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_uninstrumented_standard_streams_can_bypass_shutdown_dispatch()
+    -> super::super::Result<()> {
+        let mut lua = Lua::new();
+        let eligible = |vm: &Lua| vm.quiet_stream_shutdown(&vm.finalizers.order);
+        assert!(eligible(&lua));
+        lua.set_file_loader(|_| Err("stdin should not be read".into()));
+        assert!(eligible(&lua));
+        assert!(!lua.plain_stream_finalizers(&lua.finalizers.order, false));
+        lua.set_budget(Some(0));
+        assert!(!eligible(&lua));
+        lua.set_budget(None);
+        lua.run(b"debug.sethook(function() end, 'cr')")?;
+        assert!(!eligible(&lua));
+        lua.run(b"debug.sethook() io.write('kept')")?;
+        assert!(eligible(&lua));
+        assert_eq!(lua.close(), b"kept");
+        Ok(())
+    }
+
+    #[test]
+    fn closing_rechecks_stream_handlers_after_a_later_registration() -> super::super::Result<()> {
+        let mut lua = Lua::new();
+        lua.run(
+            br#"
+            last = setmetatable({}, {__gc=function()
+                debug.getmetatable(io.stdout).__gc = function(file)
+                    print(file == io.stderr and 'stderr' or 'stdout')
+                end
+            end})
+        "#,
+        )?;
+        assert!(!lua.quiet_stream_shutdown(&lua.finalizers.order));
+        assert_eq!(lua.close(), b"stderr\nstdout\n");
+        Ok(())
+    }
+
+    #[test]
+    fn copied_builtin_on_another_metatable_still_warns() -> super::super::Result<()> {
+        let mut lua = Lua::new();
+        let warnings = Rc::new(std::cell::RefCell::new(Vec::new()));
+        let sink = warnings.clone();
+        lua.set_warning_handler(move |message| sink.borrow_mut().push(message.to_vec()));
+        lua.enable_warnings(true);
+        lua.run(
+            br#"
+            local finish = debug.getmetatable(io.stdout).__gc
+            debug.setmetatable(io.stdout, {__gc=finish})
+        "#,
+        )?;
+        assert!(!lua.quiet_stream_shutdown(&lua.finalizers.order));
+        lua.close();
+        let warnings = warnings.borrow();
+        assert_eq!(warnings.len(), 1);
+        assert!(String::from_utf8_lossy(&warnings[0]).contains("file expected"));
+        Ok(())
+    }
 
     #[test]
     fn frame_refresh_preserves_live_slot_identity_and_rolls_back_other_roots() {

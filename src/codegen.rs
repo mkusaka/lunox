@@ -126,21 +126,16 @@ fn immediate_pair(value: i64, negate: bool) -> Option<(usize, usize)> {
     Some((fast.into(), original.into()))
 }
 
-fn bx(op: &str, dest: usize, index: usize) -> Result<u32> {
+fn bx(op: crate::opcode::Opcode, dest: usize, index: usize) -> Result<u32> {
     if index > 131_071 {
         return Err("bytecode index out of range".into());
     }
-    let opcode = Instruction::abc(op, byte(dest)?, 0, 0, false)?;
-    Ok(opcode.0 | ((index as u32) << 15))
+    lowering::bx_word(op as u32, byte(dest)?, index)
+        .ok_or_else(|| "bytecode index out of range".into())
 }
 
 fn jump(from: usize, to: usize) -> Result<u32> {
-    let delta = to as i64 - from as i64 - 1 + 16_777_215;
-    if !(0..=33_554_431).contains(&delta) {
-        return Err("jump out of range".into());
-    }
-    let opcode = Instruction::abc("JMP", 0, 0, 0, false)?;
-    Ok(opcode.0 | ((delta as u32) << 7))
+    lowering::jump_word(from, to).ok_or_else(|| "jump out of range".into())
 }
 
 #[derive(Clone, Copy)]
@@ -377,7 +372,9 @@ impl Generator<'_> {
         )?;
         let index = self.proto.protos.len();
         self.proto.protos.push(proto);
-        self.proto.code.push(bx("CLOSURE", dest, index)?);
+        self.proto
+            .code
+            .push(bx(crate::opcode::Opcode::Closure, dest, index)?);
         Ok(())
     }
 
@@ -474,14 +471,7 @@ impl Generator<'_> {
             _ => return Ok(false),
         };
         let a = reg.ok_or("missing comparison local")?;
-        let negate = (op == "~=") ^ jump_on_true;
-        let op = match (op, swap) {
-            ("<", true) => ">",
-            (">", true) => "<",
-            ("<=", true) => ">=",
-            (">=", true) => "<=",
-            _ => op,
-        };
+        let op = lowering::comparison_order(op, swap);
         let constant = match literal {
             Expr::Bytes(s) => Constant::Bytes(s.clone()),
             Expr::Nil => Constant::Nil,
@@ -492,37 +482,29 @@ impl Generator<'_> {
             },
         };
         let immediate = match constant {
-            Constant::Int(i) if (-127..=128).contains(&i) => Some((i, 0)),
+            Constant::Int(i) if (-127..=128).contains(&i) => Some((i, false)),
             Constant::Float(n) if (-127.0..=128.0).contains(&n) && n.fract() == 0.0 => {
-                Some((n as i64, 1))
+                Some((n as i64, true))
             }
             _ => None,
         };
         if let Some((n, float)) = immediate {
-            let opcode = match op {
-                "<" => "LTI",
-                ">" => "GTI",
-                "<=" => "LEI",
-                ">=" => "GEI",
-                _ => "EQI",
-            };
-            self.emit_k(opcode, a, (n + 127) as usize, float, negate)?;
+            let word = lowering::compare_small(op, byte(a)?, n, float, jump_on_true)
+                .ok_or("invalid immediate comparison")?;
+            self.proto.code.push(word);
         } else if matches!(op, "==" | "~=")
             && let index = self.constant(constant)
             && short_constant(index)
         {
-            self.emit_k("EQK", a, index, 0, negate)?;
+            let word = lowering::compare_pool(op, byte(a)?, byte(index)?, jump_on_true)
+                .ok_or("invalid constant comparison")?;
+            self.proto.code.push(word);
         } else {
             let b = scratch;
             self.expr(literal, b)?;
-            let (opcode, x, y) = match op {
-                "<" => ("LT", a, b),
-                ">" => ("LT", b, a),
-                "<=" => ("LE", a, b),
-                ">=" => ("LE", b, a),
-                _ => ("EQ", a, b),
-            };
-            self.emit_k(opcode, x, y, 0, negate)?;
+            let word = lowering::relation(op, byte(a)?, byte(b)?, jump_on_true)
+                .ok_or("unknown comparison operator")?;
+            self.proto.code.push(word);
         }
         Ok(true)
     }
@@ -919,7 +901,9 @@ impl Generator<'_> {
             self.read(temp, place)?;
             // Zero means the name does not fit the Bx operand.
             let name_index = if key < 131_071 { key + 1 } else { 0 };
-            self.proto.code.push(bx("ERRNNIL", temp, name_index)?);
+            self.proto
+                .code
+                .push(bx(crate::opcode::Opcode::Errnnil, temp, name_index)?);
             self.store(place, next + i)?;
         }
         Ok(())
@@ -1133,9 +1117,10 @@ impl Generator<'_> {
         }) {
             self.emit("CLOSE", base + 2, 0, 0)?;
         }
-        let count = self.proto.code.len() - pc;
-        self.proto.code[pc] = bx("FORPREP", base, count - 1)?;
-        self.proto.code.push(bx("FORLOOP", base, count)?);
+        let (header, back) = lowering::loop_words(byte(base)?, pc, self.proto.code.len(), false)
+            .ok_or("bytecode index out of range")?;
+        self.proto.code[pc] = header;
+        self.proto.code.push(back);
         self.top = base;
         self.end_locals(base);
         self.locals.pop();
@@ -1164,10 +1149,11 @@ impl Generator<'_> {
         if !self.proto.protos.is_empty() {
             self.emit("CLOSE", base + 3, 0, 0)?;
         }
-        let size = self.proto.code.len() - prep - 1;
-        self.proto.code[prep] = bx("TFORPREP", base, size)?;
+        let (header, back) = lowering::loop_words(byte(base)?, prep, self.proto.code.len(), true)
+            .ok_or("bytecode index out of range")?;
+        self.proto.code[prep] = header;
         self.emit("TFORCALL", base, 0, names.len())?;
-        self.proto.code.push(bx("TFORLOOP", base, size + 2)?);
+        self.proto.code.push(back);
         self.finish_loop(outer)?;
         self.emit("CLOSE", base, 0, 0)?;
         self.end_locals(base);
@@ -1314,13 +1300,15 @@ impl Generator<'_> {
         // Lua's signed Bx operand is biased by 65535. Avoid inserting
         // small numeric literals into the function's constant table.
         let immediate = match &value {
-            Constant::Int(n) if (-65_535..=65_536).contains(n) => Some(("LOADI", *n)),
+            Constant::Int(n) if (-65_535..=65_536).contains(n) => {
+                Some((crate::opcode::Opcode::Loadi, *n))
+            }
             Constant::Float(n)
                 if (-65_535.0..=65_536.0).contains(n)
                     && n.fract() == 0.0
                     && n.to_bits() != (-0.0f64).to_bits() =>
             {
-                Some(("LOADF", *n as i64))
+                Some((crate::opcode::Opcode::Loadf, *n as i64))
             }
             _ => None,
         };
@@ -1564,10 +1552,8 @@ impl Generator<'_> {
             }
             Expr::Binary(op, left, right, span) => {
                 if span.is_none() && self.comparison(op, left, right, true, dest)? {
-                    let yes = self.reserve_jump()?;
-                    self.emit("LFALSESKIP", dest, 0, 0)?;
-                    self.patch(yes)?;
-                    return self.emit("LOADTRUE", dest, 0, 0);
+                    self.proto.code.extend(lowering::boolean_words(byte(dest)?));
+                    return Ok(());
                 }
                 if self.local_math(expr, dest)? {
                     return Ok(());
@@ -1738,19 +1724,11 @@ impl Generator<'_> {
             return self.emit("CONCAT", reg, 2, 0);
         }
         let Some(event) = Self::arithmetic(op) else {
-            let (name, left, right) = match op {
-                "==" | "~=" => ("EQ", lhs, rhs),
-                "<" => ("LT", lhs, rhs),
-                "<=" => ("LE", lhs, rhs),
-                ">" => ("LT", rhs, lhs),
-                ">=" => ("LE", rhs, lhs),
-                _ => return Err("unknown binary operator".into()),
-            };
-            self.emit_k(name, left, right, 0, op != "~=")?;
-            let yes = self.reserve_jump()?;
-            self.emit("LFALSESKIP", reg, 0, 0)?;
-            self.patch(yes)?;
-            return self.emit("LOADTRUE", reg, 0, 0);
+            let word = lowering::relation(op, byte(lhs)?, byte(rhs)?, true)
+                .ok_or("unknown binary operator")?;
+            self.proto.code.push(word);
+            self.proto.code.extend(lowering::boolean_words(byte(reg)?));
+            return Ok(());
         };
         self.register_math(event, reg, lhs, rhs)
     }

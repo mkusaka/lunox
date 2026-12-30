@@ -80,13 +80,19 @@ Run from the repository root with CBMC 6.11.0, also bundled with Kani
 
 ```sh
 cbmc verification/host_bounds.c --unsigned-overflow-check --conversion-check --verbosity 5
+cbmc verification/host_hooks.c --unsigned-overflow-check --conversion-check --unwind 5 --unwinding-assertions --verbosity 5
 ```
 
 The checks cover positive reader chunks with a valid current buffer,
 catalog growth for four- and eight-byte pointer entries, handle encoding
-and decoding, and explicit stack allocation sizes up to the default limit.
-They exclude allocator internals, transport, signal delivery and control
-flow through callbacks.
+and decoding, explicit stack allocation sizes up to the default limit,
+load frame lengths, and userdata alignment and payload overflow for up to
+65,535 user values. [host_hooks.c](../verification/host_hooks.c) checks
+one publication and consumption with arbitrary initial slot occupancy
+and valid published indices, using the [C hook helpers](../c-host/hook_updates.h).
+The four-slot loops have unwinding assertions. These checks exclude
+allocator internals, concurrent interleavings, transport, signal delivery
+and control flow through callbacks.
 
 ## Operating limits
 
@@ -115,9 +121,9 @@ flow through callbacks.
   aligned user-value reservation and payload, including zero-byte payloads.
   The VM keeps user-value references separately. Denied userdata,
   ordinary and external string, object identity, table capacity and
-  explicit stack growth allocations
-  are retried once after an emergency collection. This collection defers
-  guest finalizers, and is skipped during an active finalizer. An ordinary
+  explicit stack growth allocations are retried once after an emergency
+  collection. It can free unreachable objects while ordinary GC is stopped.
+  It defers guest finalizers and skips collection during a finalizer. An ordinary
   string export first drains its reply and discards the failed copy ID.
   Thread creation and other transport buffers have separate failure paths.
   Table and closure constructors in source and bytecode obtain stable

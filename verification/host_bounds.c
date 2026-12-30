@@ -63,22 +63,42 @@ static void check_stack(void) {
     assert(stack_slots(bytes) == slots);
 }
 
-static void check_objects(void) {
-    size_t n = arbitrary_size(), len = arbitrary_size();
-    __CPROVER_assume(n <= UINT16_MAX);
-    uint16_t slots = (uint16_t)n;
-    size_t align = arbitrary_size();
-    __CPROVER_assume(align == 8 || align == 16);
-    size_t offset = userdata_offset(slots, align);
-    assert(offset % align == 0 && offset >= 32);
-    if (n) assert(offset == ((40 + align - 1) / align) * align + 16 * n);
-    else assert(offset == 32);
-    size_t bytes = userdata_bytes(slots, align, len);
-    assert((bytes == 0) == (len > (size_t)INT64_MAX - offset));
-    if (bytes) {
-        assert(bytes <= INT64_MAX && bytes >= offset);
-        assert(bytes - offset == len);
+static void check_userdata(size_t alignment) {
+    size_t slots = arbitrary_size(), payload = arbitrary_size();
+    __CPROVER_assume(slots <= 65535);
+    size_t prefix = userdata_offset((uint16_t)slots, alignment);
+    if (slots) assert(prefix == ((40 + alignment - 1) / alignment) * alignment + 16 * slots);
+    else assert(prefix == 32);
+    size_t header = sizeof(HostObject) + (slots ? sizeof(void *) : 0);
+    assert(prefix >= header + slots * 16);
+    assert(prefix < header + slots * 16 + alignment);
+    assert(prefix % alignment == 0);
+    if (sizeof(void *) == 8 && alignment == 16)
+        assert(prefix == (slots ? 48 + slots * 16 : 32));
+    size_t total = userdata_bytes((uint16_t)slots, alignment, payload);
+    assert((total == 0) == (payload > (size_t)INT64_MAX - prefix));
+    if (total) {
+        assert(total <= (size_t)INT64_MAX && total >= prefix);
+        assert(total - prefix == payload);
     }
+}
+
+static void check_load(void) {
+    size_t source = arbitrary_size(), name = arbitrary_size();
+    size_t mode = arbitrary_size(), limit = arbitrary_size();
+    __CPROVER_assume(limit <= (size_t)INT64_MAX);
+    int fits = load_fits(source, name, mode, limit);
+    unsigned __int128 total = (unsigned __int128)source + name + mode;
+    assert(fits == (total <= limit));
+    if (fits) {
+        int64_t wire = (int64_t)(source + name + mode);
+        assert(wire >= 0 && (size_t)wire == total);
+        assert((size_t)wire - mode - name == source);
+    }
+}
+
+static void check_strings(void) {
+    size_t len = arbitrary_size();
     size_t copy = string_allocation(len);
     assert((copy == 0) == (len >= (size_t)INT64_MAX - 48));
     if (copy) {
@@ -89,10 +109,13 @@ static void check_objects(void) {
 }
 
 int main(void) {
-    check_objects();
+    check_strings();
     check_reader();
     check_catalog();
     check_decode();
     check_stack();
+    check_load();
+    check_userdata(8);
+    check_userdata(16);
     return 0;
 }

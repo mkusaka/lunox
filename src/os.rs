@@ -259,7 +259,11 @@ impl Lua {
     pub fn enable_os(&mut self) {
         let id = match self.get_literal(0, b"os") {
             Value::Table(id) => id,
-            _ => self.alloc(),
+            _ => {
+                let id = self.alloc();
+                self.tables[id].reserve_fields(6);
+                id
+            }
         };
         self.clock_origin = Some(Instant::now());
         for table in [0, self.modules[2]] {

@@ -144,6 +144,28 @@ for captured in ("x", "i", "x,i", "print"):
         print((after-before)*1024)
     """
 
+CASES["capture-weak-roots"] = """
+local w=setmetatable({}, {__mode="v"})
+local function outer()
+    local retained,unused={},{}
+    w[1],w[2]=retained,unused
+    return function()
+        return function() return retained end
+    end
+end
+local factory=outer()
+collectgarbage("collect")
+print(w[1]~=nil,w[2]==nil,factory()()==w[1])
+local function shadow()
+    local x={}
+    w[3]=x
+    return function(x) return x end
+end
+local f=shadow()
+collectgarbage("collect")
+print(w[3]==nil,f(42))
+"""
+
 CASES["load-binary-suffix"] = """
 -- The outer driver is also compiled with -s. Build the fixture with
 -- its own debug names so x is still present in the serialized bytes.

@@ -33,6 +33,7 @@ separately.
 
 | Kani source | Inputs and assertions | Outside the check |
 | --- | --- | --- |
+| [io.rs](../src/io.rs) | For any limit and representable line length, a direct print to an empty sink accepts exactly when separate text and newline checks would both pass | Rendering, hook scheduling, writer failure and flushing |
 | [opcode_proofs.rs](../src/opcode_proofs.rs) | All 32-bit words. Reconstruct fields, check signed biases, accept tags 0–84 and preserve the tag in the decoded enum | Opcode implementation and mapping of each tag to its Lua name |
 | [validate_proofs.rs](../src/validate_proofs.rs) | Target-width register ranges, signed 64-bit branch offsets, encoded jump destinations, branch-entry restrictions and open-list adjacency for arbitrary pending bases | Whole-prototype reachability and initialization of every operand |
 | [ops_proofs.rs](../src/ops_proofs.rs) | All signed 64-bit values and counts for the shift helper. Division of signed 8-bit pairs widened to 64 bits, including zero divisors. Every signed 64-bit dividend with divisor −1, including the wrapping minimum | Dispatch through metamethods. The separate Verus kernel covers full-width signed division |
@@ -140,6 +141,11 @@ position, 1.5× growth and byte accounting for five emergency slots. This
 does not account for hidden Rust frames. The [C host checks](../docs/c-host.md)
 also cover the shared C growth and index arithmetic with CBMC in
 [host_bounds.c](host_bounds.c).
+
+[host_load.rs](host_load.rs) checks the `load_boundaries` split of
+a loadbuffer frame into the chunk, name and mode. The corresponding
+[CBMC harness](host_bounds.c) checks aggregate wire lengths on the C
+side.
 
 ## Register transition simulation
 
@@ -511,7 +517,7 @@ a fixed graph of strong and ephemeron edges during the atomic pass and
 that all discovered objects have been expanded when the queue drains.
 The model does not prove the BTreeMap implementation or enumerate roots.
 
-[finalization.rs](finalization.rs) checks three runtime bodies. The
+[finalization.rs](finalization.rs) checks five runtime bodies. The
 snapshot partition preserves registration order in each subsequence.
 The finalizer model suppresses hooks, visits the pending IDs in reverse
 order and restores the incoming busy state and pending error. Failures
@@ -522,6 +528,16 @@ stack of paired registers and values, the verified pop operation and
 drain loop remove exactly the suffix at or above the CLOSE threshold in
 reverse order, preserving lower slots. The model represents a value
 by an opaque token and assumes each pop completes.
+
+The same model uses the production `standard_stream` and `plain_stream`
+predicates to check arbitrary shutdown snapshots. Under the assumption
+that the canonical FILE* handler is the native `reader.finish`, each
+accepted receiver follows its immediate-return branch. Dispatch of an
+all-success snapshot preserves the hook flag and pending error, with
+no warning or early exit. Kani checks the receiver guards for arbitrary
+IDs and metatable assignments. This does not model the map lookup,
+signals or host callbacks. Tests cover mixed snapshots, a copied
+handler under the wrong metatable, hooks and budgeted execution.
 
 Two Kani harnesses in [`src/gc_edges.rs`](../src/gc_edges.rs) check the
 runtime's entry classifier on symbolic table IDs, both weakness flags,
@@ -629,6 +645,34 @@ interrupts or revalidation after a finalizer.
 
 ## Compiler operands and frame sizes
 
+[Loop words](fragments/loop_words.rs) proves that the production Bx
+encoder accepts exactly the 17-bit indices and 7-bit opcodes, preserving
+all three fields. For all header and body-end positions the compiler
+rejects unrepresentable loop pairs, including the extra TFORCALL slot.
+Every generated pair passes the validator's `loop_matches`. The register
+model checks the entry and back edge separately with valid controls,
+a nonzero integer step for numeric loops and an inactive close slot
+on generic entry. The body, iterator call and hooks between those
+transitions are unconstrained. A separate LOADI result covers every
+signed immediate from −65535 through 65536.
+
+
+[Branch lowering](fragments/branch.rs) checks the actual displacement
+encoder over all pairs of usize positions. The validator accepts its
+decoded target exactly when the displacement fits and the destination
+is in the stream. Patching an in-range jump and stepping preserves the
+registers and constant pool. For the six register comparison operators
+the proof derives the branch decision from two integer operands with
+either jump polarity. It executes the comparison, JMP and Boolean
+materialization path up to the supplied continuation and checks the
+stored result even when it overwrites a source. The same unit checks
+operand reversal when a local appears on the right, the subtype bit for
+integral float immediates, and the selected PC for integer immediates and
+constant-pool integer equality with either polarity. These statements
+assume resolved operands and exclude effects of evaluating them and
+floating-point comparisons.
+
+
 [Lowering](fragments/lowering.rs) compiles an arbitrary finite sequence
 of resolved local assignments before calling the register model's
 `execute`. The production [emitter](../src/lowering.rs) is checked
@@ -689,7 +733,10 @@ registers, the previous word stream and constants are preserved, and the
 PC ends just after the encoding. A finite-map interning model proves
 that each literal retains the slot assigned at first occurrence after
 arbitrary further insertions. The inverse mapping holds for every occupied
-slot. Given a runtime pool and index representing this map, loading an
+slot. The compiler model probes the first eight keys linearly. On
+the first miss at capacity it seeds the map with all existing zero-based
+indices before insertion. Given a runtime pool and index representing
+this map, loading an
 interned integer produces the original value. Actual HashMap operations,
 byte-string hashing and conversion of the whole runtime pool remain open.
 
@@ -1081,6 +1128,19 @@ codec requires exact framing. The VM follows Lua's stream behavior for
 trailing bytes, the nonzero debug name marker and the spare byte after
 a string. It still validates the decoded prototype before execution.
 
+## Lexical closure roots
+
+`captures.rs` checks the executable boundary search on all nondecreasing
+scope bases. For a resolved binding index, the selected suffix contains
+exactly the nested functions whose entry predates that binding's inclusion
+in their own local declarations. Each needs a reference to the outer cell.
+The model projects only the base of each scope. It assumes correct name
+resolution and excludes the main chunk, which starts with its environment.
+The shared-cell theorem charges the set difference between referenced
+identities and an initial set exactly once, even under arbitrary aliasing.
+The C header check fixes the LP64 offsets and cell size. Weak-value and
+memory-delta cases in `compat.py` exercise the integrated collector.
+
 ## Guest closure and string sizes
 
 [guest_layout.rs](guest_layout.rs) checks `closure_bytes` and `string_bytes`
@@ -1100,3 +1160,10 @@ already include the current chunk's environment and previous closures.
 A linear scan of identity tokens implements set membership in this
 model. The set implementation, lexical capture resolution and accuracy
 of the guest-size constants are assumptions.
+
+For a fixed lexical nesting chain, `exactly_required` proves that
+propagation over a finite sequence of resolved references marks a
+binding at a level if and only if some reference crosses that level.
+Sibling scopes are separate chains. The executable boundary search
+supplies the suffix to update. This does not verify identifier resolution,
+the set container or the allocation of the closure environment.

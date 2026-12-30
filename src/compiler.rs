@@ -84,6 +84,9 @@ pub struct FunctionLines {
     pub last: u32,
     pub return_line: u32,
     pub statements: Rc<Vec<u32>>,
+    /// Lexically captured bindings, including those needed by nested
+    /// functions. Constant-folded reads do not need a live slot.
+    pub captures: Rc<Vec<String>>,
 }
 
 pub(crate) fn parse(source: &[u8]) -> Parsed<(Block, FunctionLines)> {
@@ -257,6 +260,14 @@ struct FunctionScope {
     captured: HashSet<usize>,
 }
 
+fn capture_start(scopes: &[FunctionScope], index: usize) -> usize {
+    let mut n = scopes.len();
+    while n > 0 && index < scopes[n - 1].base {
+        n -= 1;
+    }
+    n
+}
+
 struct Parser<'a> {
     limit: usize,
     deep: bool,
@@ -316,9 +327,9 @@ impl Parser<'_> {
     }
 
     // Every intervening function captures the same outer binding. No
-    // bookkeeping is needed if fewer than 256 bindings are visible.
+    // bookkeeping is needed for the main chunk itself.
     fn check_capture(&mut self, name: &str) -> Parsed<()> {
-        if self.scopes.last().is_none_or(|s| s.base <= 255) {
+        if self.scopes.len() == 1 {
             return Ok(());
         }
         let Some(index) = self
@@ -328,10 +339,9 @@ impl Parser<'_> {
         else {
             return Ok(());
         };
-        for scope in self.scopes.iter_mut().rev() {
-            if index >= scope.base || scope.base <= 255 {
-                break;
-            }
+        let nested = &mut self.scopes[1..];
+        let start = capture_start(nested, index);
+        for scope in nested[start..].iter_mut().rev() {
             if scope.captured.insert(index) && scope.captured.len() > 255 {
                 let first = scope.first;
                 return Err(self.previous_error(&format!(
@@ -668,6 +678,7 @@ impl Parser<'_> {
             let name = self.name()?;
             self.bindings.push(Binding::Global(name.clone(), false));
             self.check_environment(&name)?;
+            self.check_capture("_ENV")?;
             return Ok(Stmt::Global(vec![name], vec![self.function(false, line)?]));
         }
         let default = self.global_attribute(Attribute::Mutable)?;
@@ -690,6 +701,7 @@ impl Parser<'_> {
         // A declaration's initializer is in the outer lexical scope.
         let stmt = if self.eat("=") {
             self.check_environment(&names[0])?;
+            self.check_capture("_ENV")?;
             Stmt::Global(names, self.exprs()?)
         } else {
             Stmt::Do(Vec::new())
@@ -1003,7 +1015,14 @@ impl Parser<'_> {
         let body = self.block()?;
         let statements = Rc::new(std::mem::replace(&mut self.lines, outer));
         self.check_jumps()?;
-        self.scopes.pop();
+        let scope = self.scopes.pop().expect("function scope");
+        let mut captures = Vec::with_capacity(scope.captured.len());
+        for index in scope.captured {
+            if let Binding::Local(name, _) = &self.bindings[index] {
+                captures.push(name.clone());
+            }
+        }
+        captures.sort_unstable();
         self.labels = labels;
         self.pending = pending;
         self.bindings.truncate(saved);
@@ -1019,6 +1038,7 @@ impl Parser<'_> {
                 last,
                 return_line: last,
                 statements,
+                captures: Rc::new(captures),
                 source: self.source.clone(),
             },
         ))

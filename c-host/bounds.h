@@ -38,6 +38,12 @@ static inline size_t stack_slots(size_t bytes) {
     return bytes / 16 - 5;
 }
 
+typedef struct HostObject {
+    struct HostObject *next;
+    int64_t id;
+    size_t bytes, offset;
+} HostObject;
+
 /* Default Linux LP64 layout, cross-checked against lobject.h.
  * A zero byte count is a rejection, even an empty payload has a header. */
 static inline size_t userdata_offset(uint16_t slots, size_t align) {
@@ -49,6 +55,12 @@ static inline size_t userdata_bytes(uint16_t slots, size_t align, size_t len) {
     size_t offset = userdata_offset(slots, align);
     if (len > (size_t)INT64_MAX - offset) return 0;
     return offset + len;
+}
+
+/* A load frame sends contiguous chunks separately. The complete body
+ * must fit one signed length before sending any header bytes. */
+static inline int load_fits(size_t source, size_t name, size_t mode, size_t limit) {
+    return source <= limit && name <= limit - source && mode <= limit - source - name;
 }
 
 static inline size_t copy_prefix(size_t len) {

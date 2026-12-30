@@ -637,10 +637,7 @@ impl Lua {
     }
 
     fn append_output(&mut self, data: &[u8]) -> Result<()> {
-        if self
-            .output_limit
-            .is_some_and(|max| data.len() > max.saturating_sub(self.output.len()))
-        {
+        if !io::output_fits(self.output_limit, self.output.len(), data.len()) {
             return Err("output limit exceeded".into());
         }
         self.output
@@ -1236,7 +1233,14 @@ impl Lua {
                     params: params.clone(),
                     variadic: variadic.clone(),
                     body: body.clone(),
-                    locals: env.locals.clone(),
+                    locals: lines
+                        .captures
+                        .iter()
+                        .map(|name| {
+                            let slot = env.locals.get(name).ok_or("missing captured binding")?;
+                            Ok((name.clone(), slot.clone()))
+                        })
+                        .collect::<Result<_>>()?,
                 }));
                 let id = self.guest_function(closure)?;
                 #[cfg(all(feature = "c-host", target_os = "linux"))]
@@ -2237,6 +2241,11 @@ impl Lua {
             "command message handler" => self.command_message(first)?,
             "warn" => return self.warn(&args),
             "print" => {
+                if let [value] = args.as_slice()
+                    && self.print_direct(value)?
+                {
+                    return Ok(vec![]);
+                }
                 let mark = self.output.len();
                 for (i, a) in args.iter().enumerate() {
                     if i > 0 {

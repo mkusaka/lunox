@@ -221,3 +221,12 @@ corpus and repeats both standard benchmark modes three times. Compare
 the medians across rounds and keep individual results for noise analysis.
 The first pair of measurements uses the ordinary Cargo release binary
 with the platform's default compiler support linkage.
+
+For a separate GNU/Linux profile-guided experiment install the matching
+`llvm-tools-preview` component (or set `LLVM_PROFDATA`) and run
+`python3 scripts/profile_cli.py --pgo` after building the reference.
+The optional CI marker is `[pgo-cli]`. The standalone experiment uses fat
+LTO, abort on panic and cold code splitting. Only the compatibility corpus
+feeds the profile. The trained binary repeats compatibility and ELF checks
+before any timings. Neither the C adapter nor the qualification binary
+inherits these settings. These results cannot replace a qualifying round.
