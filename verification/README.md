@@ -115,8 +115,8 @@ successful operand validation and do not prove callback control flow.
 The unbatched control-flow projection `dispatch_pc` computes the next
 PC from a validated body and one branch decision. It uses the
 validated extension tag to select `fetch_extra` or `fetch_arithmetic`.
-The shared fetch and jump kernels establish the next PC. The proof derives that the destination is an instruction
-start, or terminates at a return or a frame transfer. `drive` constructs a trace
+The proof derives that the shared fetch and jump kernels reach an
+instruction start or stop at a return or frame transfer. `drive` constructs a trace
 from an arbitrary finite sequence of branch decisions and result counts
 that leave space for an eight-bit base. `drive_tops` applies the top
 invariants directly to that trace. Guest decisions and result counts are
@@ -214,11 +214,33 @@ for arbitrary bit patterns. It checks word order separately. This covers
 serialization, leaving C pointer writes and the generator sequence to
 the differential tests.
 
+[host_reply.c](host_reply.c) uses CBMC to compare C frame validation
+against an independent numeric specification for arbitrary signed tags,
+lengths, values and pending resize IDs, and an unsigned size ceiling.
+A pending transaction accepts only its own commit or rollback. The
+fixed-literal and file-operation requests have distinct tags and payload
+lengths. An accepted foreign write has a negatable handle and fits one
+client receive block, so no trailing payload can be mistaken for a
+nested API response. The [reply checker](../scripts/host-replies.py) regenerates the
+header from the Rust discriminants and checks for collisions, missing
+dispatch entries and stale headers. This evidence covers header routing.
+It assumes complete transport and leaves payload contents and callback
+effects to their respective checks.
+
 [host_input.rs](host_input.rs) checks bounded requests, exact lookahead
 encoding and reply lengths for every wire command. The count-read proof
 shows that a nonempty accepted chunk advances without exceeding the
-requested length. The model assumes correctly framed messages. Standard
-C I/O and the number parser are covered by the shared cursor test.
+requested length. For each write reply the checked worker accepts only
+nonnegative progress within the requested size and a representable
+cumulative count. Success requires a complete write. CBMC checks the
+corresponding 1024-byte C block accumulator, including short writes.
+The same Verus file checks encoding and recovery of standard
+stream and operation pairs for writes, buffer modes and seeks, reserving
+seek command 9 for stdin flush. The [reply harness](host_reply.c) checks
+the stream index and mode range derived from accepted headers. The [CBMC harness](host_bounds.c) checks C decoding, including
+rejection of every other signed command outside 0–9. These checks
+assume correctly framed messages. Actual C I/O, redirected descriptors
+and the number parser are covered by the shared cursor test.
 
 [host_stack.rs](host_stack.rs) checks explicit C API stack requests
 against the one-million-slot limit, including the private function
@@ -240,8 +262,11 @@ does not account for hidden Rust frames. The [C host checks](../docs/c-host.md)
 also cover the shared C growth and index arithmetic with CBMC in
 [host_bounds.c](host_bounds.c).
 
-[host_load.rs](host_load.rs) checks the `load_boundaries` split of
-a loadbuffer frame into the chunk, name and mode. The corresponding
+[host_load.rs](host_load.rs) checks the signed length fields, including
+the two -1 sentinels for source reuse and absent mode. `load_splits`
+rejects other negative values, overflow and oversized suffixes. The
+accepted boundaries reconstruct the original bytes from the source,
+name and mode slices, including empty fields. The corresponding
 [CBMC harness](host_bounds.c) checks aggregate wire lengths on the C
 side.
 
@@ -384,7 +409,18 @@ the incoming list fills the remaining registers and replaces the
 entire active spill, the round trip preserves all value identities,
 including nils and repetitions, and leaves earlier registers intact.
 This assumes disjoint slots, a representable top, reuse eligibility
-and no intervening mutation. Shorter overwrites need separate reasoning.
+and no intervening mutation.
+
+For shorter scalar overwrites, `receive_prefix` in
+[selection.rs](selection.rs) proves that the visible range up to the
+new top is the original fixed prefix followed by exactly the received
+values. Slots above that top retain their old contents. The model
+assumes disjoint registers and a valid count of leading nils. It
+covers both compact and materialized spill buffers.
+The `truncate_visible` theorem follows the next CALL boundary. For an
+arbitrary earlier high-water mark, restoring a debug view exposes the
+retained prefix and nils throughout the discarded suffix. It includes a
+cut inside the compressed nil run and a cut beyond the stored tail.
 
 [arguments.rs](fragments/arguments.rs) verifies the production
 `abc_bits` encoder for every seven-bit opcode and all operand bytes,
@@ -1609,7 +1645,17 @@ absent-to-absent step preserves lookups and why the two endpoints suffice
 to detect writes outside the fixed array capacity. It does not establish
 allocation or callback equivalence. `tests/lua/table-move.lua` checks
 equality-handler effects and ordered writes, including the effect on
-rehashing. `tests/lua/table-roots.lua` probes the lifetime of temporary
+rehashing. Its fixed-seed cases compare both values and cursor validity
+with scalar writes. The [mixed table proof](deferred.rs) shows the
+two filtered integer ranges emit every required step and no other
+step, including compressed prefixes, array holes and sparse tombstones.
+The sequence proof checks strict visitation order after adding the gap
+endpoints and shows that any such schedule returns the same lookups as
+a snapshot. This includes self-copies and distinct tables in either
+direction. The model assumes coherent storage and Rust iterator, sorting
+and deduplication semantics. The proofs do not cover physical hash layout or the timing
+of interruption during a skipped run.
+`tests/lua/table-roots.lua` probes the lifetime of temporary
 objects under collection during the next read.
 
 The [sequence roots proof](fragments/table_roots.rs) runs the source-checked
@@ -1635,6 +1681,10 @@ The model does not establish refinement of the entire VM loop or
 correctness under mutating comparators. `tests/lua/table-sort.lua`
 compares proxy access and comparison order, partial writes on errors,
 and temporary object liveness across collection in source and dump mode.
+Equal-rank tests compare order and payload multiplicity without assuming
+stability. After severely skewed partitions, both implementations may
+randomize pivots using their own host seed. An identical callback trace
+is not guaranteed once randomization is enabled.
 
 ## Sparse unpack
 

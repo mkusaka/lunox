@@ -377,3 +377,6 @@ fn propagate(mut frames:Vec<Option<Vec<u8>>>) -> (out:Option<Vec<u8>>)
     site
 }
 }
+
+#[path = "lookup.rs"]
+mod lookup;

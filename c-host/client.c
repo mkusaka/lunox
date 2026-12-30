@@ -17,6 +17,7 @@
 #include <lauxlib.h>
 #include <lualib.h>
 #include "bounds.h"
+#include "reply_frame.h"
 
 #if LUA_VERSION_NUM != 505 || __BYTE_ORDER__ != __ORDER_LITTLE_ENDIAN__
 #error "Requires Lua 5.5 and little endian"
@@ -38,8 +39,6 @@ typedef struct Buffer {
 typedef union { LUAI_MAXALIGN; } HostAlign;
 
 #include "resize_types.h"
-#include "replies.inc"
-;
 
 /* Negative local IDs distinguish variable-size closure records. */
 typedef struct {
@@ -497,17 +496,27 @@ static const char *small_metadata(lua_State *L, size_t n) {
     return buf->bytes;
 }
 
-static int drain_payload(lua_State *L,size_t remaining,FILE *output) {
-    char discard[1024];
+static int drain_counted(lua_State *L,size_t remaining,FILE *output,int64_t *written) {
+    char discard[LUNOX_FILE_BLOCK];
     int error=0;
     while (remaining) {
         size_t part=remaining<sizeof(discard) ? remaining : sizeof(discard);
         if (!transfer(L->fd,discard,part,0)) abort();
-        if (output && !error && fwrite(discard,1,part,output)!=part)
-            error=errno ? errno : EIO;
+        if (output && !error) {
+            errno=0;
+            size_t count=fwrite(discard,1,part,output);
+            *written=advance_write(*written,part,count);
+            if (*written<0) abort();
+            if (count<part) error=errno ? errno : EIO;
+        }
         remaining-=part;
     }
     return error;
+}
+
+static void drain_payload(lua_State *L,size_t remaining,FILE *output) {
+    int64_t written=0;
+    drain_counted(L,remaining,output,&written);
 }
 
 /* Read at most the requested bytes. Negative commands encode a line
@@ -586,13 +595,12 @@ retry_request:
     for (;;) {
         if (!transfer(L->fd,words,sizeof(words),0)) abort();
         int64_t status = words[0], value = words[1], n = words[2];
-        if (n < 0 || (uint64_t)n > LUNOX_PAYLOAD_LIMIT) abort();
-        if (pending.id) {
-            if (status!=120 || n || (value!=pending.id && value!=-pending.id)) abort();
+        if (!reply_frame_fits(status,value,n,pending.id,LUNOX_PAYLOAD_LIMIT)) abort();
+        if (status==LX_END_RESIZE) {
             finish_resize(L,&pending,value>0);
             continue;
         }
-        if (status<0) {
+        if (status==LX_ERROR) {
             /* The VM already put the error object on the Lua stack.
              * Drain the diagnostic without allocating. Roll back handles
              * the VM did not accept before unwinding to the caller. */
@@ -607,59 +615,70 @@ retry_request:
             }
             return lua_error(L);
         }
-        if ((status == 109 || status == 110) && !n) {
-            if (status == 110) release(owner(L));
+        if ((status == LX_EXIT || status == LX_EXIT_CLOSE) && !n) {
+            if (status == LX_EXIT_CLOSE) release(owner(L));
             exit((int)value);
         }
-        if (status == 100 || (status>=104 && status<=107) || status == 111) {
+        if (status == LX_CALL || (status==LX_RESUME_YIELD || status==LX_RESUME_ERROR ||
+            status==LX_RESUME_HANDLER || status==LX_HOOK) || status == LX_RESUME_MEMORY) {
             int64_t tid;
             if(n!=8 || !transfer(L->fd,&tid,8,0) || tid<0) abort();
-            int code=status==104 ? LUA_YIELD : status==105 ? LUA_ERRRUN : status==106 ? LUA_ERRERR : status==107 ? -1 : status==111 ? LUA_ERRMEM : 0;
+            int code=status==LX_RESUME_YIELD ? LUA_YIELD : status==LX_RESUME_ERROR ? LUA_ERRRUN :
+                     status==LX_RESUME_HANDLER ? LUA_ERRERR : status==LX_HOOK ? -1 :
+                     status==LX_RESUME_MEMORY ? LUA_ERRMEM : 0;
             invoke(thread_state(L,tid),value,code); continue;
         }
         L->length = n;
         L->data = "";
-        if (status == 0 && n==1 && (!strcmp(op,"tonum") || !strcmp(op,"toint"))) {
+        if (status == LX_DONE && n==1 && (!strcmp(op,"tonum") || !strcmp(op,"toint"))) {
             char valid;
             if (!transfer(L->fd,&valid,1,0) || valid!=1) abort();
             return value;
         }
         /* lua_numbertocstring must also work while the Lua allocator
          * refuses all allocations. The caller copies these bytes at once. */
-        if (status == 0 && n && !strcmp(op,"numstr")) {
+        if (status == LX_DONE && n && !strcmp(op,"numstr")) {
             if ((size_t)n>=sizeof(L->numeral) || !transfer(L->fd,L->numeral,n,0)) abort();
             L->data=L->numeral;
             return value;
         }
-        if (status == 0 && n==sizeof(L->table_layout) && !strcmp(op,"tablelayout")) {
+        if (status == LX_DONE && n==sizeof(L->table_layout) && !strcmp(op,"tablelayout")) {
             if (!transfer(L->fd,L->table_layout,sizeof(L->table_layout),0)) abort();
             return value;
         }
-        if (status == 0 && !strcmp(op,"resume")) {
+        if (status == LX_DONE && !strcmp(op,"resume")) {
             if (n!=8 || !transfer(L->fd,&L->resume_count,8,0)) abort();
             return value;
         }
-        if (status == 0 && n && n <= UINT8_MAX && !strncmp(op,"db",2)) {
+        if (status == LX_DONE && n && n <= UINT8_MAX && !strncmp(op,"db",2)) {
             L->data=small_metadata(L,(size_t)n);
             return value;
         }
-        if (status==FileClose) {
+        if (status==LX_CLOSE_FILE) {
             int64_t tid;
             if (n!=8 || !transfer(L->fd,&tid,8,0) || tid<0) abort();
             invoke(thread_state(L,tid),value,-2);
             continue;
         }
-        if (status==FileIsOpen && !n) {
+        if (status==LX_FILE_STATE && !n) {
             foreign_reply(L,value);
             continue;
         }
-        if (status == 126) {
-            int64_t id=0;
-            if (n && (n!=8 || !transfer(L->fd,&id,8,0) || !id)) abort();
-            input_reply(L,value,id ? temporary_stream(L,id) : stdin);
+        if (status == LX_INPUT) {
+            FILE *stream=stdin;
+            if (n==1) {
+                unsigned char role;
+                if (!transfer(L->fd,&role,1,0) || role<1 || role>2) abort();
+                stream=role==1 ? stdout : stderr;
+            } else if (n) {
+                int64_t id;
+                if (n!=8 || !transfer(L->fd,&id,8,0) || !id) abort();
+                stream=temporary_stream(L,id);
+            }
+            input_reply(L,value,stream);
             continue;
         }
-        if (status == FixedLiteral) {
+        if (status == LX_FIXED_LITERAL) {
             unsigned char reply[40]="literalready";
             int64_t length;
             if (n!=8 || value<0 || !transfer(L->fd,&length,8,0) || length<=40) abort();
@@ -668,48 +687,49 @@ retry_request:
             if (!transfer(L->fd,reply,sizeof(reply),1)) abort();
             continue;
         }
-        if (status == ReadBegin || status == ReadPublish || status == ReadGrow) {
+        if (status == LX_BEGIN_READ || status == LX_PUBLISH_READ || status == LX_GROW_READ) {
             unsigned char reply[40]="readbox";
-            if (status==ReadPublish ? value!=n : n!=0) abort();
+            if (status==LX_PUBLISH_READ ? value!=n : n!=0) abort();
             int64_t result;
-            if (status==ReadBegin) result=begin_read(L,&read_box,value);
-            else if (status==ReadGrow) result=grow_read(L,&read_box,value);
+            if (status==LX_BEGIN_READ) result=begin_read(L,&read_box,value);
+            else if (status==LX_GROW_READ) result=grow_read(L,&read_box,value);
             else result=finish_read(L,&read_box,(size_t)n);
             memcpy(reply+16,&result,8);
             if (!transfer(L->fd,reply,sizeof(reply),1)) abort();
             continue;
         }
-        if (status == TemporaryControl || status == TemporaryWrite) {
-            temporary_reply(L,value,status==TemporaryWrite,(size_t)n);
+        if (status == LX_FILE_OPERATION || status == LX_WRITE_FILE) {
+            temporary_reply(L,value,status==LX_WRITE_FILE,(size_t)n);
             continue;
         }
-        if (status == StreamWrite || status == StreamBuffer) {
-            int64_t error=0;
-            if (status==StreamBuffer) {
+        if (status == LX_WRITE_STREAM || status == LX_BUFFER_STREAM) {
+            /* reply_frame_fits has checked both indices and the payload. */
+            FILE *streams[]={stdin,stdout,stderr};
+            FILE *stream=streams[value%3];
+            int64_t action=value/3, error=0, written=0;
+            if (status==LX_BUFFER_STREAM) {
                 uint64_t size;
                 const int modes[]={_IONBF,_IOFBF,_IOLBF};
-                FILE *streams[]={stdin,stdout,stderr};
-                if (value<0 || value>=9 || n!=8 || !transfer(L->fd,&size,8,0)) abort();
+                if (!transfer(L->fd,&size,8,0)) abort();
                 errno=0;
-                if (setvbuf(streams[value%3],NULL,modes[value/3],(size_t)size))
+                if (setvbuf(stream,NULL,modes[action],(size_t)size))
                     error=errno ? errno : EIO;
             } else {
-                if (value<0 || value>3) abort();
-                FILE *stream=(value & 1) ? stderr : stdout;
-                error=drain_payload(L,(size_t)n,stream);
-                if (!error && (value & 2) && fflush(stream))
+                error=drain_counted(L,(size_t)n,stream,&written);
+                if (!error && action && fflush(stream))
                     error=errno ? errno : EIO;
             }
             unsigned char reply[40]="streamdone";
             memcpy(reply+16,&error,8);
+            memcpy(reply+24,&written,8);
             if (!transfer(L->fd,reply,sizeof(reply),1)) abort();
             continue;
         }
-        if (status == 128 && !n) {
+        if (status == LX_DETACH_STREAM && !n) {
             detach_file(L,value);
             continue;
         }
-        if (status == 127) {
+        if (status == LX_NEW_STREAM) {
             if (n || value<0 || value>4) abort();
             unsigned char reply[40]="streamready";
             int64_t id=0, size=sizeof(luaL_Stream);
@@ -736,13 +756,13 @@ retry_request:
             if (!transfer(L->fd,reply,sizeof(reply),1)) abort();
             continue;
         }
-        if (status == 129) {
+        if (status == LX_DISPLAY) {
             unsigned char tag;
             if (n!=1 || !transfer(L->fd,&tag,1,0)) abort();
             pointer_reply(L,value,tag);
             continue;
         }
-        if (status == 125) {
+        if (status == LX_NEW_PATTERN) {
             if (n || value!=576) abort();
             unsigned char reply[40]="matchready";
             size_t offset=userdata_offset(0,_Alignof(HostAlign));
@@ -758,7 +778,7 @@ retry_request:
             if (!transfer(L->fd,reply,sizeof(reply),1)) abort();
             continue;
         }
-        if (status == 121) {
+        if (status == LX_NEW_RANDOM) {
             unsigned char initial[32], reply[40]="rngready";
             if (n!=32 || !transfer(L->fd,initial,32,0)) abort();
             size_t offset=userdata_offset(0,_Alignof(HostAlign));
@@ -774,11 +794,11 @@ retry_request:
             if (!transfer(L->fd,reply,sizeof(reply),1)) abort();
             continue;
         }
-        if (status == 122 || status == 123 || (status==0 && n==32 && !strcmp(op,"udid"))) {
+        if (status == LX_READ_RANDOM || status == LX_WRITE_RANDOM || (status==LX_DONE && n==32 && !strcmp(op,"udid"))) {
             HostObject *obj=*object_slot(L,value);
             if (obj->bytes<obj->offset || obj->bytes-obj->offset!=32) abort();
             unsigned char *words=(unsigned char *)obj+obj->offset;
-            if (status==122) {
+            if (status==LX_READ_RANDOM) {
                 unsigned char reply[40]="rngdata";
                 int64_t size=32;
                 memcpy(reply+16,&value,8);
@@ -791,7 +811,7 @@ retry_request:
             }
             continue;
         }
-        if (status == 124) {
+        if (status == LX_STRING_COPY) {
             /* The VM is still inside a native call. A refusal must drain
              * the bytes and reply before guest error handling can run. */
             if (*copy_slot(L,value)) abort();
@@ -809,18 +829,18 @@ retry_request:
             if (!transfer(L->fd,reply,sizeof(reply),1)) abort();
             continue;
         }
-        if (status == 117 || status == 118 || status == 119) {
+        if (status == LX_NEW_TABLE || status == LX_NEW_CLOSURE || status == LX_BEGIN_RESIZE) {
             uint64_t layout[2];
             if (n!=sizeof(layout) || !transfer(L->fd,layout,sizeof(layout),0)) abort();
             unsigned char reply[40]="objectready";
-            int accepted=status==119 ? begin_resize(L,&pending,value,layout)
-                                     : register_constructor(L,value,status==118,layout);
+            int accepted=status==LX_BEGIN_RESIZE ? begin_resize(L,&pending,value,layout)
+                                     : register_constructor(L,value,status==LX_NEW_CLOSURE,layout);
             int64_t id=accepted ? value : 0;
             memcpy(reply+16,&id,sizeof(id));
             if (!transfer(L->fd,reply,sizeof(reply),1)) abort();
             continue;
         }
-        if (status == 116 && !n) {
+        if (status == LX_NEW_THREAD && !n) {
             /* Snapshot extraspace at creation. A rejected allocation must
              * return to the VM's protected call, never longjmp past it. */
             if (value<=0) abort();
@@ -830,31 +850,31 @@ retry_request:
             if (!transfer(L->fd,reply,sizeof(reply),1)) abort();
             continue;
         }
-        if (status == 115 && !n) {
+        if (status == LX_POLL_HOOKS && !n) {
             send_hook_updates(L);
             continue;
         }
-        if (status == 114 && !n) {
+        if (status == LX_RELEASE_IDENTITY && !n) {
             release_identity(L,identity_slot(L,value));
             continue;
         }
-        if (status == 113 && !n) {
+        if (status == LX_RELEASE_THREAD && !n) {
             release_thread(L,value);
             continue;
         }
-        if (status == 112 && !n) {
+        if (status == LX_RELEASE_COPY && !n) {
             release_copy(L,copy_slot(L,value));
             continue;
         }
-        if (status == 108 && !n) {
+        if (status == LX_DISPOSE && !n) {
             dispose_handle(L,value);
             continue;
         }
-        if (status == 103 && !n) {
+        if (status == LX_WARNING && !n) {
             warning_reply(L,"",(int)value);
             continue;
         }
-        int ordinary = status == 0 && string_id(value).kind==STRING_COPY && !strcmp(op,"tostring");
+        int ordinary = status == LX_DONE && string_id(value).kind==STRING_COPY && !strcmp(op,"tostring");
         /* An empty payload either reuses the published ID or installs
          * the first ordinary empty string, which has a real header. */
         if (ordinary && !n && *copy_slot(L,value)) {
@@ -870,9 +890,9 @@ retry_request:
             if (ordinary) reserve_copy(owner(L),(size_t)n);
             Buffer *buf = client_resize(L,NULL,ordinary ? LUA_TSTRING : 0,size);
             if (!buf) {
-                drain_payload(L,(size_t)n,status==101 ? stdout : NULL);
-                if (status == 103) warning_reply(L,NULL,0);
-                if (status == 101 || status == 103) continue;
+                drain_payload(L,(size_t)n,status==LX_OUTPUT ? stdout : NULL);
+                if (status == LX_WARNING) warning_reply(L,NULL,0);
+                if (status == LX_OUTPUT || status == LX_WARNING) continue;
                 if (ordinary) {
                     /* Finish draining the failed export before collecting.
                      * The stack slot still owns the converted string. */
@@ -887,13 +907,13 @@ retry_request:
             }
             if (!transfer(L->fd,buf->bytes+prefix,n,0)) abort();
             buf->bytes[prefix+n] = 0;
-            if (status == 101 || status == 103) {
-                if (status == 103) warning_reply(L,buf->bytes,(int)value);
+            if (status == LX_OUTPUT || status == LX_WARNING) {
+                if (status == LX_WARNING) warning_reply(L,buf->bytes,(int)value);
                 else fwrite(buf->bytes,1,n,stdout);
                 client_resize(L,buf,size,0);
                 continue;
             }
-            if (status == 0 && !strcmp(op,"dump")) {
+            if (status == LX_DONE && !strcmp(op,"dump")) {
                 buf->len = n;
                 L->dump = buf;
                 return value;
@@ -917,7 +937,7 @@ retry_request:
                 L->data=buf->bytes;
             }
         }
-        if (status != 0) lua_error(L);
+        if (status != LX_DONE) lua_error(L);
         return value;
     }
 }

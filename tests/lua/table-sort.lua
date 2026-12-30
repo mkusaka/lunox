@@ -51,6 +51,23 @@ local function check()
     for i=1,256 do repeated[i]=i%16 end
     table.sort(repeated)
     for i=1,256 do assert(repeated[i]==(i-1)//16) end
+
+    -- Equal ranks need not be stable. Every distinct payload must
+    -- survive exactly once, with ranks nondecreasing.
+    for n=0,31 do
+        local entries, payloads = {}, {}
+        for i=1,n do
+            local entry = {rank=(i*i+3*n+i)%7}
+            entries[i],payloads[entry] = entry,true
+        end
+        table.sort(entries,function(a,b) return a.rank<b.rank end)
+        assert(#entries==n)
+        for i,entry in ipairs(entries) do
+            assert(payloads[entry] and (i==1 or entries[i-1].rank<=entry.rank))
+            payloads[entry]=nil
+        end
+        assert(next(payloads)==nil)
+    end
 end
 check()
 assert(load(string.dump(check)))()

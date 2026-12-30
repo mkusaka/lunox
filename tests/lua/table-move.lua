@@ -73,6 +73,35 @@ local function check()
     fails("bad argument #1 to 'table.create' (out of range)", table.create,-1)
     fails("bad argument #2 to 'table.sort' (function expected, got boolean)", table.sort,{1,2},false)
     fails("invalid value (boolean) at index 1 in table for 'concat'", table.concat,{false})
+
+    -- Mirror the scalar writes, including nil holes. Compare both
+    -- the final payloads and which cursors survived growth.
+    local seed = 2
+    local function sample(n)
+        seed = (seed*16807)%2147483647
+        return seed%n
+    end
+    for trial=1,32 do
+        local finish = trial%2==0 and 31 or 7
+        local array, hash, mask, dest = sample(5),sample(5),sample(128),sample(10)
+        local a,b = table.create(array,hash),table.create(array,hash)
+        for i=1,7 do
+            if mask & (1<<(i-1)) ~= 0 then
+                a[i]=i
+                b[i]=i
+            end
+        end
+        table.move(a,1,finish,dest)
+        local first,last,step = 0,finish-1,1
+        if dest>1 and dest<=finish then first,last,step = finish-1,0,-1 end
+        for i=first,last,step do b[dest+i]=b[1+i] end
+        for k=0,dest+finish do
+            assert(a[k]==b[k])
+            local actual = pcall(next,a,k)
+            local expected = pcall(next,b,k)
+            assert(actual==expected)
+        end
+    end
 end
 check()
 assert(load(string.dump(check)))()

@@ -138,12 +138,8 @@ static luaL_Stream *foreign_view(lua_State *L,int64_t id) {
 static void foreign_reply(lua_State *L,int64_t id) {
     luaL_Stream *view=foreign_view(L,id);
     int64_t active=view->closef && view->f;
-    /* A cookie belonging to this same worker would need the worker to
-     * process a nested request while waiting for the current one. */
-    if (active) {
-        for (VirtualFile *f=owner(L)->virtual_files; f; f=f->next)
-            if (!f->temporary && view->f==f->file) active=-1;
-    }
+    /* A caller wrapper may borrow a VM file. The foreign session can
+     * service its restricted vread/vwrite/vseek requests synchronously. */
     unsigned char reply[40]="foreign";
     memcpy(reply+16,&active,8);
     if (!transfer(L->fd,reply,sizeof(reply),1)) abort();
@@ -170,13 +166,21 @@ static FILE *temporary_stream(lua_State *L,int64_t id) {
 }
 
 static void temporary_reply(lua_State *L,int64_t id,int write,size_t len) {
-    FILE *file=temporary_stream(L,id);
-    int64_t result=0;
+    FILE *file=id ? temporary_stream(L,id) : NULL;
+    int64_t result=0,written=0;
     errno=0;
-    if (write) result=-drain_payload(L,len,file);
-    else {
+    if (write) {
+        if (!file) abort();
+        result=-drain_counted(L,len,file,&written);
+    } else {
         int64_t op[2];
         if (len!=sizeof(op) || !transfer(L->fd,op,len,0)) abort();
+        if (!id) {
+            FILE *streams[]={stdin,stdout,stderr};
+            int role=standard_operation(op[0],&op[0]);
+            if (role<0) abort();
+            file=streams[role];
+        }
         if (op[0]>=0 && op[0]<=2) {
             int modes[]={SEEK_SET,SEEK_CUR,SEEK_END};
             if (fseeko(file,(off_t)op[1],modes[op[0]])) result=-1;
@@ -195,5 +199,6 @@ static void temporary_reply(lua_State *L,int64_t id,int write,size_t len) {
     }
     unsigned char reply[40]="temporary";
     memcpy(reply+16,&result,8);
+    memcpy(reply+24,&written,8);
     if (!transfer(L->fd,reply,sizeof(reply),1)) abort();
 }

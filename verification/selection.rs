@@ -192,3 +192,92 @@ proof fn write_snapshot(s:Spill,values:Seq<Slot>,holes:nat)
     assert(payload(next).take(n) =~= values);
 }
 }
+
+verus! {
+// A scalar open result crosses the fixed register boundary. Split off
+// the part stored in registers, overwrite only the active spill prefix
+// and read from any earlier consumer base up to the new top. This also
+// covers an all-nil suffix and a shorter write into a reused allocation.
+proof fn receive_prefix(regs:Seq<Slot>,s:Spill,values:Seq<Slot>,
+                        begin:nat,start:nat,holes:nat)
+    requires
+        layout(s), begin<=start<=regs.len(), start+values.len()>regs.len(),
+        holes<=start+values.len()-regs.len(),
+        forall |j:int| 0<=j<holes ==> #[trigger] values[regs.len()-start+j]==None,
+    ensures ({
+        let fixed=regs.len()-start;
+        let newregs=regs.take(start as int)+values.take(fixed);
+        let next=overwrite(s,values.skip(fixed),holes);
+        let top=start+values.len();
+        let view=newregs+payload(next);
+        &&& layout(next)
+        &&& newregs.len()==regs.len()
+        &&& top<=view.len()
+        &&& view.take(start as int)==regs.take(start as int)
+        &&& view.subrange(begin as int,top as int)==regs.subrange(begin as int,start as int)+values
+        &&& view.skip(top as int)==if top<regs.len()+payload(s).len() {
+            payload(s).skip(top-regs.len())
+        } else { Seq::<Slot>::empty() }
+    }),
+{
+    let fixed=regs.len()-start;
+    let tail=values.skip(fixed);
+    assert forall |j:int| 0<=j<holes implies #[trigger] tail[j]==None by {
+        assert(values[regs.len()-start+j]==None);
+    }
+    write_snapshot(s,tail,holes);
+    let next=overwrite(s,tail,holes);
+    let newregs=regs.take(start as int)+values.take(fixed);
+    let top=start+values.len();
+    let view=newregs+payload(next);
+    assert(view.take(start as int) =~= regs.take(start as int));
+    assert(view.take(top as int) =~= newregs+payload(next).take(tail.len() as int));
+    assert(view.take(top as int) =~= regs.take(start as int)+values);
+    assert(view.subrange(begin as int,top as int) =~= view.take(top as int).skip(begin as int));
+    assert(view.subrange(begin as int,top as int) =~= regs.subrange(begin as int,start as int)+values);
+    assert(view.skip(top as int) =~= payload(next).skip(tail.len() as int));
+}
+}
+
+verus! {
+spec fn clipped(s:Spill,used:nat) -> Spill {
+    let holes=if used<s.holes {used} else {s.holes};
+    let keep=used-holes;
+    let n=if keep<s.buffer.len()-s.prefix {s.prefix+keep} else {s.buffer.len() as int};
+    Spill{prefix:s.prefix,holes,buffer:s.buffer.take(n)}
+}
+
+// Reconstruct the slots visible when a callback enables a debug hook.
+// An earlier high-water mark restores the address space, not the values.
+spec fn inspect(s:Spill,extent:nat) -> Seq<Slot> {
+    let stored=Seq::new(s.holes,|i:int| None::<u64>)+s.buffer.skip(s.prefix as int);
+    stored+Seq::new((extent-stored.len()) as nat,|i:int| None::<u64>)
+}
+
+proof fn truncate_visible(s:Spill,used:nat,extent:nat)
+    requires layout(s), payload(s).len()<=extent,
+    ensures ({
+        let next=clipped(s,used);
+        let end=if used<payload(s).len() {used} else {payload(s).len()};
+        &&& layout(next)
+        &&& payload(next)==payload(s).take(end as int)
+        &&& inspect(next,extent).len()==extent
+        &&& forall |i:int| 0<=i<extent ==> #[trigger] inspect(next,extent)[i]
+            == if i<end {payload(s)[i]} else {None}
+    }),
+{
+    let next=clipped(s,used);
+    let end=if used<payload(s).len() {used} else {payload(s).len()};
+    assert(payload(next).len()==end);
+    assert forall |i:int| 0<=i<end implies #[trigger] payload(next)[i]==payload(s)[i] by {
+        if i>=next.holes {
+            assert(next.buffer[s.prefix+i-next.holes]==s.buffer[s.prefix+i-next.holes]);
+        }
+    }
+    assert(payload(next) =~= payload(s).take(end as int));
+    assert forall |i:int| 0<=i<extent implies #[trigger] inspect(next,extent)[i]
+            == if i<end {payload(s)[i]} else {None} by {
+        if i<end {assert(payload(next)[i]==payload(s)[i]);}
+    }
+}
+}

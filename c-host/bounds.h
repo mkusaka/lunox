@@ -136,6 +136,24 @@ static inline int stream_payload_fits(size_t bytes, size_t offset) {
            offset <= bytes && bytes - offset >= 16;
 }
 
+/* Sum the completed prefixes of transport blocks, even on short writes. */
+static inline int64_t advance_write(int64_t before, size_t requested, size_t actual) {
+    if (before < 0 || requested > 1024 || actual > requested ||
+        before > INT64_MAX - (int64_t)actual) return -1;
+    return before + (int64_t)actual;
+}
+
+/* Three seek origins per standard stream, then stdin flush. */
+static inline int standard_operation(int64_t request, int64_t *action) {
+    if (request < 0 || request > 9) return -1;
+    if (request == 9) {
+        *action = 3;
+        return 0;
+    }
+    *action = request % 3;
+    return (int)(request / 3);
+}
+
 /* A load frame sends contiguous chunks separately. The complete body
  * must fit one signed length before sending any header bytes. */
 static inline int load_fits(size_t source, size_t name, size_t mode, size_t limit) {

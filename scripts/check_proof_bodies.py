@@ -11,14 +11,11 @@ from textwrap import dedent, indent
 
 ROOT = Path(__file__).resolve().parents[1]
 KERNELS = [
-    ("table", "table_move", "move_count"),
-    ("table", "table_move", "sequence_position"),
-    ("table", "table_move", "gap_edges"),
-    ("gc", "fragments/table_roots", "value"),
-    ("table", "fragments/table_roots", "sequence_read"),
-    ("table", "fragments/table_roots", "copy_index"),
-    ("table", "table_sort", "sort_pivot"),
-    ("table", "table_sort", "sort_halves"),
+    ("ops", "fragments/registration", "truth"),
+    ("vm", "fragments/registration", "needs_close"),
+    ("bytevm", "fragments/registration", "add"),
+    ("vm", "finalization", "close_arguments"),
+    ("vm", "fragments/lookup", "close_metamethod"),
     ("diagnostics", "fragments/retry", "protected_error"),
     ("vm", "fragments/protected", "at"),
     ("bytevm", "fragments/continuation", "error_argument"),
@@ -69,6 +66,8 @@ KERNELS = [
     ("lowering", "fragments/loop_words", "loop_words"),
     ("validate", "fragments/loop_words", "loop_matches"),
     ("host_api", "host_load", "load_boundaries"),
+    ("host_api", "host_load", "load_length"),
+    ("host_api", "host_load", "load_splits"),
     ("lowering", "fragments/branch", "comparison_order"),
     ("lowering", "fragments/branch", "compare_small"),
     ("lowering", "fragments/branch", "compare_pool"),
@@ -88,6 +87,9 @@ KERNELS = [
     ("host_api", "host_stack", "frame_target"),
     ("reader", "host_input", "write_end"),
     ("reader", "host_input", "line_tail"),
+    ("reader", "host_input", "standard_operation"),
+    ("reader", "host_input", "stream_pair"),
+    ("reader", "host_input", "write_progress"),
     ("host_input", "host_input", "input_count"),
     ("host_input", "host_input", "pushback"),
     ("host_api", "host_input", "stdin_reply_fits"),
@@ -173,6 +175,14 @@ KERNELS = [
     ("string_call", "string_batch", "transform_batch"),
     ("string_call", "string_batch", "transform_needed"),
     ("table", "unpack", "unpack_offset"),
+    ("table", "table_move", "move_count"),
+    ("table", "table_move", "sequence_position"),
+    ("table", "table_move", "gap_edges"),
+    ("gc", "fragments/table_roots", "value"),
+    ("table", "fragments/table_roots", "sequence_read"),
+    ("table", "fragments/table_roots", "copy_index"),
+    ("table", "table_sort", "sort_pivot"),
+    ("table", "table_sort", "sort_halves"),
     ("ops", "floor", "floor_pair"),
     ("gc", "guest_layout", "closure_bytes"),
     ("gc", "guest_layout", "string_bytes"),
@@ -945,6 +955,83 @@ def check(module, model, name):
     if name == "record_close_success":
         signature = "fn record_close_success(active: &mut Option<CloseHandler>, transformed: bool)"
         rust = rust.replace(signature + " {", signature + " -> () {")
+    if model == "fragments/registration" and name == "add":
+        vm = (ROOT / "src/vm.rs").read_text(encoding="utf8")
+        compiler = (ROOT / "src/codegen.rs").read_text(encoding="utf8")
+        logging = """Stmt::Label(_) => seen_label = true,
+                _ if seen_label => {
+                    let names = match stmt {
+                        Stmt::Local(names, _) | Stmt::CloseLocal(names, _, _) => names.as_slice(),
+                        Stmt::LocalFunction(name, _) => std::slice::from_ref(name),
+                        _ => &[],
+                    };
+                    for name in names {
+                        let old = env.locals.get(name.as_str()).cloned();
+                        bindings.push((pc, closers.len(), name, old));"""
+        restore = """if target < pc {
+                        let index = bindings.partition_point(|entry| entry.0 < target);
+                        if let Some(&(_, depth, _, _)) = bindings.get(index) {
+                            self.unwind(closers.split_off(depth), Ok(()))?;
+                            for (_, _, name, old) in bindings.drain(index..).rev() {
+                                Rc::make_mut(&mut env.bindings).pop();
+                                if let Some(slot) = old {
+                                    env.locals.insert(Rc::from(name.as_str()), slot);
+                                } else {
+                                    env.locals.remove(name.as_str());"""
+        levels = """Stmt::Local(names, _) | Stmt::CloseLocal(names, _, _) => level += names.len(),
+                Stmt::LocalFunction(_, _) => level += 1,
+                Stmt::Label(name) => {
+                    let level = if last.is_some_and(|end| index < end) {
+                        level"""
+        jump = """let level = self.labels[scope][name].level;
+        if level > self.top {
+            return Err("goto enters a local scope".into());
+        }
+        if level < self.top {
+            self.emit("CLOSE", level, 0, 0)?;"""
+        if vm.count(logging) != 1 or vm.count(restore) != 1:
+            raise ValueError("review backward goto binding log and close depth")
+        if compiler.count(levels) != 1 or compiler.count(jump) != 1:
+            raise ValueError("review nonterminal label level and CLOSE emission")
+    if model == "fragments/registration":
+        if name == "truth":
+            rust = rust.replace("pub fn truth(", "fn truth(")
+        else:
+            methods = re.findall(rf"^    fn {name}\(.*?^    \}}$", rust, re.M | re.S)
+            if len(methods) != 1:
+                raise ValueError(f"expected one close registration method {name}")
+            rust = dedent(methods[0])
+            # Verus tracks the failure variant. Guard both original
+            # diagnostics before projecting their formatted string.
+            diagnostic, reason = {
+                "needs_close": ("""format!("variable '{name}' got a non-closable value")""", "NotClosable"),
+                "add": ('"out of order to-be-closed register".into()', "Order"),
+            }[name]
+            if rust.count(diagnostic) != 1:
+                raise ValueError(f"review close registration diagnostic in {name}")
+            rust = rust.replace(diagnostic, "Reason::" + reason)
+    if name == "close_arguments":
+        bytevm = (ROOT / "src/bytevm.rs").read_text(encoding="utf8")
+        ordinary = """        let object = error.filter(|_| !clean_exit).map(|msg| {
+            let object = pending.cloned().unwrap_or_else(|| bytes(msg));
+            Self::protected_error(object)
+        });
+        let args = close_arguments(value, object);"""
+        transfer = """            let result = self.call_closer(
+                value,
+                clean_exit,
+                outcome.as_ref().err().map(String::as_str),
+                pending.as_ref(),
+            );"""
+        if (rust.count(ordinary) != 1 or rust.count(transfer) != 1
+                or bytevm.count("super::close_arguments(value, None)") != 1):
+            raise ValueError("review normal and protected close argument arity")
+    if name == "close_metamethod":
+        coroutine = (ROOT / "src/coroutine.rs").read_text(encoding="utf8")
+        meta = (ROOT / "src/meta.rs").read_text(encoding="utf8")
+        if (coroutine.count('let method = self.metamethod(&value, "__close");') != 1
+                or meta.count('let mt = self.raw_metatable(v)?;\n        self.tables[mt].get(&Key::literal(field.as_bytes()))') != 1):
+            raise ValueError("review protected close raw metatable lookup")
     if name == "error_argument":
         coroutine = (ROOT / "src/coroutine.rs").read_text(encoding="utf8")
         direct = """        if matches!(ins.opcode(), Ok(Opcode::Call | Opcode::Tailcall))
@@ -1331,6 +1418,9 @@ def check(module, model, name):
         for label, source, pattern in (
             ("ITERATE", rust, r"^    pub\(super\) fn next\(.*?^    \}"),
             ("SUFFIX", rust, r"^    fn entries_from\(.*?^    \}"),
+            ("STORED", rust, r"^    pub\(super\) fn stored_entries\(.*?^    \}"),
+            ("RANGE", rust, r"^    pub\(super\) fn integer_range\(.*?^    \}"),
+            ("RANGE STEPS", (ROOT / "src/table.rs").read_text(), r"^                let mut steps = Vec::new\(\);.*?^                steps\.dedup\(\);.*?^                \}"),
             ("LUA NEXT", vm, r'^            "next" => \{.*?^            \}'),
             ("C NEXT", host, r'^            "next" => \{.*?^            \}'),
             ("BYTE VIEW", byte_key, r"^    (?:pub\(super\) )?fn as_slice\(.*?^    \}"),
@@ -1595,7 +1685,7 @@ def check(module, model, name):
         rust = rust.replace("fn value(&mut self, value: &Value) {",
                             "fn value(&mut self, value: &Value) -> () {")
     if name in ("value", "sequence_read", "copy_index",
-                "protected_error", "set_host_hook", "frame", "mark", "restore", "finish_mark", "batch", "pop_from", "pause_hook", "take_destination",
+                "close_metamethod", "protected_error", "set_host_hook", "frame", "mark", "restore", "finish_mark", "batch", "pop_from", "pause_hook", "take_destination",
                 "threshold", "due", "charges_until_due", "forget_wrapper", "truncate", "accept", "complete", "evaluate"):
         methods = re.findall(rf"^    (?:pub\(super\) )?fn {name}\(.*?^    \}}$", rust, re.M | re.S)
         if len(methods) != 1:

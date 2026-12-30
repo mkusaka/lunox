@@ -1,10 +1,13 @@
 //! Linux cookie streams share the VM's bounded, in-memory file storage.
-//! File operations never run the VM dispatch loop or invoke C callbacks.
+//! Only files supplied by C admit synchronous nested API calls. VM-owned
+//! cookies run under a FILE lock and use the restricted storage path.
 use super::*;
+
+const FILE_BLOCK: usize = 1024;
 
 impl Lua {
     pub(in crate::vm) fn external_file_open(raw: i64) -> Result<bool> {
-        send(HostReply::FileIsOpen as i64, raw, &[])?;
+        send(Reply::FileState, raw, &[])?;
         let (op, state, _, data) = receive().map_err(|e| e.to_string())?;
         if op != "foreign" || !data.is_empty() {
             return Err("invalid stream state".into());
@@ -21,31 +24,119 @@ impl Lua {
         stack.registry = Table(self.registry);
         stack.values = args.to_vec();
         send(
-            HostReply::FileClose as i64,
+            Reply::CloseFile,
             raw,
             &(self.threads.current as i64).to_le_bytes(),
         )?;
         self.host_session(&mut stack)
     }
 
+    // A foreign stream can be backed by fopencookie. Enter the normal
+    // API loop until libc has returned the pending file response. Each
+    // write request fits in the client's receive buffer: the entire
+    // payload must be drained before a callback reads another reply.
+    fn file_exchange(
+        &mut self,
+        args: &[Value],
+        request: Reply,
+        header: i64,
+        payload: &[u8],
+    ) -> Result<(i64, i64, Vec<u8>)> {
+        let mut stack = ApiStack::new(&[], args.to_vec())?;
+        stack.registry = Table(self.registry);
+        if matches!(request, Reply::WriteFile) {
+            if payload.len() > FILE_BLOCK {
+                return Err("oversized file block".into());
+            }
+            stack.values.push(args[0].clone());
+        }
+        let mut response = FileReply {
+            name: if matches!(request, Reply::Input) {
+                "stdin"
+            } else {
+                "temporary"
+            },
+            received: None,
+        };
+        send(request, header, payload)?;
+        self.host_run(&mut stack, vec![], Some(&mut response))?;
+        response
+            .received
+            .ok_or_else(|| "missing file response".into())
+    }
+
+    pub(in crate::vm) fn caller_input(
+        &mut self,
+        raw: i64,
+        args: &[Value],
+        request: i64,
+    ) -> std::io::Result<Vec<u8>> {
+        let (error, _, data) = self
+            .file_exchange(args, Reply::Input, request, &(-raw).to_le_bytes())
+            .map_err(std::io::Error::other)?;
+        input_result(request, error, data)
+    }
+
+    pub(in crate::vm) fn caller_operation(
+        &mut self,
+        raw: i64,
+        args: &[Value],
+        op: i64,
+        value: i64,
+    ) -> Result<i64> {
+        let mut payload = [0; 16];
+        payload[..8].copy_from_slice(&op.to_le_bytes());
+        payload[8..].copy_from_slice(&value.to_le_bytes());
+        let (result, _, data) = self.file_exchange(args, Reply::FileOperation, -raw, &payload)?;
+        if result < -4095 || !data.is_empty() {
+            return Err("invalid file operation reply".into());
+        }
+        Ok(result)
+    }
+
+    pub(in crate::vm) fn caller_write(
+        &mut self,
+        raw: i64,
+        args: &[Value],
+        bytes: &[u8],
+        count: &mut i64,
+    ) -> Result<i64> {
+        for block in bytes.chunks(FILE_BLOCK) {
+            let (result, written, data) =
+                self.file_exchange(args, Reply::WriteFile, -raw, block)?;
+            if !(-4095..=0).contains(&result) || !data.is_empty() {
+                return Err("invalid file write reply".into());
+            }
+            *count =
+                super::super::reader::write_progress(*count, block.len(), written, result == 0)
+                    .ok_or("invalid file count")?;
+            if result < 0 {
+                return Ok(result);
+            }
+        }
+        Ok(0)
+    }
+
     pub(in crate::vm) fn temporary_operation(id: i64, op: i64, value: i64) -> Result<i64> {
         let mut payload = [0; 16];
         payload[..8].copy_from_slice(&op.to_le_bytes());
         payload[8..].copy_from_slice(&value.to_le_bytes());
-        send(HostReply::TemporaryControl as i64, id, &payload)?;
-        Self::temporary_result()
+        send(Reply::FileOperation, id, &payload)?;
+        Self::temporary_result(0, &mut 0)
     }
 
-    pub(in crate::vm) fn temporary_write(id: i64, data: &[u8]) -> Result<i64> {
-        send(HostReply::TemporaryWrite as i64, id, data)?;
-        Self::temporary_result()
+    pub(in crate::vm) fn temporary_write(id: i64, data: &[u8], count: &mut i64) -> Result<i64> {
+        send(Reply::WriteFile, id, data)?;
+        Self::temporary_result(data.len(), count)
     }
 
-    fn temporary_result() -> Result<i64> {
-        let (op, result, _, data) = receive().map_err(|e| e.to_string())?;
+    fn temporary_result(requested: usize, count: &mut i64) -> Result<i64> {
+        let (op, result, written, data) = receive().map_err(|e| e.to_string())?;
         if op != "temporary" || result < -4095 || !data.is_empty() {
             return Err("invalid temporary file reply".into());
         }
+        *count = super::super::reader::write_progress(*count, requested, written, result >= 0)
+            .ok_or("invalid file count")?;
         Ok(result)
     }
 
@@ -68,7 +159,7 @@ impl Lua {
             return Ok(false);
         }
         let count = i64::try_from(count).map_err(|_| "resulting string too large")?;
-        send(HostReply::ReadBegin as i64, count, &[])?;
+        send(Reply::BeginRead, count, &[])?;
         if self.read_box_reply()? != 1 {
             return Err("invalid read buffer acknowledgement".into());
         }
@@ -84,7 +175,7 @@ impl Lua {
             return Ok(());
         }
         let count = i64::try_from(used).map_err(|_| "resulting string too large")?;
-        send(HostReply::ReadGrow as i64, count, &[])?;
+        send(Reply::GrowRead, count, &[])?;
         *capacity = usize::try_from(self.read_box_reply()?).map_err(|_| "invalid read capacity")?;
         if capacity.saturating_sub(used) < 1024 {
             return Err("short read capacity".into());
@@ -97,7 +188,7 @@ impl Lua {
             Some(Bytes(text)) => text.clone(),
             _ => Rc::new(Vec::new()),
         };
-        send(HostReply::ReadPublish as i64, text.len() as i64, &text)?;
+        send(Reply::PublishRead, text.len() as i64, &text)?;
         let handle = Handle::new(self.read_box_reply()?).ok_or("invalid read buffer owner")?;
         self.peer
             .as_mut()
@@ -140,7 +231,7 @@ impl Lua {
     }
 
     pub(in super::super) fn close_host_file(raw: i64) -> Result<()> {
-        send(128, raw, &[])
+        send(Reply::DetachStream, raw, &[])
     }
 
     pub(super) fn host_file(

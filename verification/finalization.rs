@@ -127,7 +127,23 @@ fn dispatch(ids:&Vec<usize>,reports:&Vec<Report>,active:&mut bool,
 
 verus! {
 #[derive(Clone,Copy,Structural,PartialEq,Eq)]
-enum Value { Nil, Token(u64) }
+enum Value { Nil, Bool(bool), Token(u64) }
+type Values = Vec<Value>;
+
+    fn close_arguments(value: Value, error: Option<Value>) -> (out: Values)
+        ensures out@==match error {
+            Some(e)=>seq![value,e],
+            None=>seq![value],
+        },
+    {
+        // START RUST
+        match error {
+            Some(error) => vec![value, error],
+            None => vec![value],
+        }
+        // END RUST
+    }
+
 // With live close registrations, Slot projects to a cell identity.
 // Static traces can equivalently project its value at dispatch.
 type Slot = Value;

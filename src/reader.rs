@@ -55,11 +55,14 @@ pub trait WritePipe: std::io::Write {
 
 type OpenPipe = Box<dyn Fn(&[u8]) -> Result<Box<dyn WritePipe>>>;
 
-fn pipe_error(error: std::io::Error) -> Values {
-    failure(
-        &error.to_string(),
-        i64::from(error.raw_os_error().unwrap_or(5)),
-    )
+pub(super) fn io_failure(error: std::io::Error) -> Values {
+    let text = error.to_string();
+    let Some(code) = error.raw_os_error() else {
+        return failure(&text, 5);
+    };
+    // Lua returns strerror and the errno separately. Keep custom errors intact.
+    let suffix = format!(" (os error {code})");
+    failure(text.strip_suffix(&suffix).unwrap_or(&text), i64::from(code))
 }
 
 fn write_live(pipe: &mut dyn WritePipe, id: usize, args: &[Value]) -> Result<Values> {
@@ -87,7 +90,7 @@ fn write_live(pipe: &mut dyn WritePipe, id: usize, args: &[Value]) -> Result<Val
                 Err(e) if e.kind() == ErrorKind::Interrupted => continue,
                 Err(e) => e,
             };
-            let mut values = pipe_error(error);
+            let mut values = io_failure(error);
             values.push(Value::Int(count));
             return Ok(values);
         }
@@ -148,7 +151,7 @@ pub(super) struct Readers {
     usage: Rc<Usage>,
     handles: HashMap<usize, Handle>,
     stdin: Option<Handle>,
-    stdin_id: Option<usize>,
+    pub(super) stdin_id: Option<usize>,
     pub(super) stderr_id: Option<usize>,
     input: Option<usize>,
     pub(super) output: Option<usize>,
@@ -299,9 +302,17 @@ enum Sink {
     Full,
 }
 
+#[cfg(feature = "c-host")]
+#[derive(Clone, Copy)]
+enum Input {
+    Standard(u8),
+    #[cfg(target_os = "linux")]
+    File(i64),
+}
+
 struct Cursor {
     #[cfg(feature = "c-host")]
-    host_input: Option<i64>,
+    host_input: Option<Input>,
     usage: Rc<Usage>,
     pipe: Option<Pipe>,
     sink: Option<Sink>,
@@ -377,9 +388,28 @@ impl Cursor {
 
     // Validate only the format being consumed. A failed allocation, EOF
     // or an I/O error stops the read before later formats are examined.
-    fn read_checked(&mut self, args: &[Value], _host: Option<&mut Lua>) -> Result<Values> {
+    fn read_checked(&mut self, args: &[Value], host: Option<&mut Lua>) -> Result<Values> {
+        Self::read_fields(args, host, |format, _vm, _capacity| {
+            #[cfg(all(feature = "c-host", target_os = "linux"))]
+            let mut vm = _vm;
+            self.read_one(format, |_used| {
+                #[cfg(all(feature = "c-host", target_os = "linux"))]
+                if let Some(vm) = vm.as_deref_mut() {
+                    vm.host_read_chunk(_used, _capacity)?;
+                }
+                Ok(())
+            })
+        })
+    }
+
+    fn read_fields(
+        args: &[Value],
+        host: Option<&mut Lua>,
+        mut read: impl FnMut(Format, Option<&mut Lua>, &mut usize) -> Result<std::io::Result<Value>>,
+    ) -> Result<Values> {
         #[cfg(all(feature = "c-host", target_os = "linux"))]
-        let mut host = _host.filter(|vm| vm.peer.is_some());
+        let host = host.filter(|vm| vm.peer.is_some());
+        let mut host = host;
         let mut values = Vec::new();
         for i in 0..args.len().max(1) {
             let format = args.get(i).map_or(Ok(Format::Line(false)), read_format)?;
@@ -389,22 +419,8 @@ impl Cursor {
             } else {
                 false
             };
-            #[cfg(all(feature = "c-host", target_os = "linux"))]
             let mut capacity = 1024;
-            let result = self
-                .read_one(format, |_used| {
-                    #[cfg(all(feature = "c-host", target_os = "linux"))]
-                    if let Some(vm) = host.as_deref_mut() {
-                        vm.host_read_chunk(_used, &mut capacity)?;
-                    }
-                    Ok(())
-                })?
-                .map_err(|error| {
-                    failure(
-                        &error.to_string(),
-                        i64::from(error.raw_os_error().unwrap_or(5)),
-                    )
-                });
+            let result = read(format, host.as_deref_mut(), &mut capacity)?.map_err(io_failure);
             #[cfg(all(feature = "c-host", target_os = "linux"))]
             if let Some(vm) = host.as_deref_mut() {
                 if boxed || capacity > 1024 {
@@ -441,7 +457,12 @@ impl Cursor {
     ) -> Result<std::io::Result<Value>> {
         #[cfg(feature = "c-host")]
         if let Some(stream) = self.host_input {
-            return host_input::one(stream, &format, reserve);
+            return match stream {
+                Input::Standard(0) => host_input::one(&[], &format, reserve),
+                Input::Standard(role) => host_input::one(&[role], &format, reserve),
+                #[cfg(target_os = "linux")]
+                Input::File(id) => host_input::one(&id.to_le_bytes(), &format, reserve),
+            };
         }
         let start = self.position;
         let rest = self.data.get(self.position..).unwrap_or_default();
@@ -611,10 +632,49 @@ fn line_tail(length: usize, newline: Option<usize>, capacity: usize) -> usize {
     }
 }
 
+#[cfg(feature = "c-host")]
+pub(crate) fn write_progress(
+    before: i64,
+    requested: usize,
+    written: i64,
+    success: bool,
+) -> Option<i64> {
+    if before < 0
+        || written < 0
+        || written as u64 > requested as u64
+        || (success && written as u64 != requested as u64)
+        || before > i64::MAX - written
+    {
+        None
+    } else {
+        Some(before + written)
+    }
+}
+
+// Write and buffering commands put the stream in the low digit. Seek
+// commands put the origin there instead. Each digit has three choices.
+#[cfg(feature = "c-host")]
+pub(crate) fn stream_pair(low: i64, high: i64) -> Option<i64> {
+    if matches!(low, 0..=2) && matches!(high, 0..=2) {
+        Some(low + 3 * high)
+    } else {
+        None
+    }
+}
+
+#[cfg(all(feature = "c-host", target_os = "linux"))]
+fn standard_operation(role: i64, action: i64) -> Option<i64> {
+    if role == 0 && action == 3 {
+        Some(9)
+    } else {
+        stream_pair(action, role)
+    }
+}
+
 #[cfg(all(feature = "c-host", target_os = "linux"))]
 fn temporary_error(code: i64) -> Values {
     let error = std::io::Error::from_raw_os_error((-code) as i32);
-    failure(&error.to_string(), -code)
+    io_failure(error)
 }
 
 #[cfg(all(feature = "c-host", target_os = "linux"))]
@@ -958,7 +1018,6 @@ impl Lua {
                 let mut state = handle.borrow_mut();
                 let cursor = state.as_mut().ok_or("closed file")?;
                 cursor.writable = true;
-                cursor.host_input = Some(-raw);
             }
             self.readers.handles.insert(id, handle);
             self.readers.c_files.insert(id, raw);
@@ -1245,10 +1304,10 @@ impl Lua {
                 let mut state = handle.borrow_mut();
                 let cursor = state.as_mut().ok_or("closed file")?;
                 cursor.writable = true;
-                cursor.host_input = Some(
+                cursor.host_input = Some(Input::File(
                     self.host_file_handle(&file)
                         .ok_or("missing temporary stream")?,
-                );
+                ));
                 return Ok(vec![file]);
             }
             let (file, handle) = self.add_reader(Vec::new())?;
@@ -1267,6 +1326,67 @@ impl Lua {
         Ok(match status {
             Ok(()) => vec![Value::Bool(true)],
             Err(e) => failure(&e, 2),
+        })
+    }
+
+    // No borrow of a registered cursor can cross a call into libc.
+    #[cfg(all(feature = "c-host", target_os = "linux"))]
+    fn caller_io(&mut self, name: &str, raw: i64, args: &[Value]) -> Result<Values> {
+        let fields = &args[1..];
+        let (op, offset) = match name {
+            "reader.read" => {
+                return Cursor::read_fields(fields, Some(self), |format, vm, capacity| {
+                    let vm = vm.ok_or("no host")?;
+                    host_input::read_field(
+                        vm,
+                        &format,
+                        |vm, used| vm.host_read_chunk(used, capacity),
+                        |vm, request| vm.caller_input(raw, args, request),
+                    )
+                });
+            }
+            "reader.write" => {
+                let mut count = 0;
+                for arg in fields {
+                    let number;
+                    let data = match arg {
+                        Value::Bytes(bytes) => bytes.as_slice(),
+                        Value::Int(_) | Value::Float(_) => {
+                            number = render(arg);
+                            number.as_slice()
+                        }
+                        _ => return Err("string expected".into()),
+                    };
+                    let end = write_end(0, count as usize, data.len(), MAX_SIZE);
+                    if !end.is_some_and(|n| self.readers.usage.permits(0, n)) {
+                        let mut values = failure("file data limit exceeded", 27);
+                        values.push(Value::Int(count));
+                        return Ok(values);
+                    }
+                    let result = self.caller_write(raw, args, data, &mut count)?;
+                    if result < 0 {
+                        let mut values = temporary_error(result);
+                        values.push(Value::Int(count));
+                        return Ok(values);
+                    }
+                }
+                return Ok(vec![args[0].clone()]);
+            }
+            "reader.seek" => Cursor::seek_request(fields)?,
+            "reader.flush" => (3, 0),
+            "reader.setvbuf" => {
+                let (mode, size) = host_buffering(fields)?;
+                (6 + mode, size as i64)
+            }
+            _ => return Err("unsupported file operation".into()),
+        };
+        let result = self.caller_operation(raw, args, op, offset)?;
+        Ok(if result < 0 {
+            temporary_error(result)
+        } else if name == "reader.seek" {
+            vec![Value::Int(result)]
+        } else {
+            vec![Value::Bool(true)]
         })
     }
 
@@ -1390,6 +1510,9 @@ impl Lua {
                     result
                 });
             }
+            if !matches!(name, "reader.lines" | "reader.auto_lines") {
+                return self.caller_io(name, raw, args);
+            }
         }
         #[cfg(feature = "c-host")]
         let channel = *self.readers.host_streams.get(id).unwrap_or(id);
@@ -1402,30 +1525,53 @@ impl Lua {
             self.readers.stderr_id,
         );
         if stdin || stdout {
+            #[cfg(all(feature = "c-host", target_os = "linux"))]
+            if self.readers.host_streams.contains_key(id) {
+                let role = if stdin {
+                    0
+                } else if channel == self.stdout_id {
+                    1
+                } else {
+                    2
+                };
+                let operation = match name {
+                    "reader.read" if stdout => {
+                        let handle = Cursor::handle(Vec::new(), &self.readers.usage)?;
+                        let mut file = handle.borrow_mut();
+                        let cursor = file.as_mut().ok_or("closed file")?;
+                        cursor.host_input = Some(Input::Standard(role as u8));
+                        return cursor.read_checked(&args[1..], Some(self));
+                    }
+                    "reader.write" if stdin => return self.io_library("io.file.write", args),
+                    "reader.seek" => Some(Cursor::seek_request(&args[1..])?),
+                    "reader.flush" if stdin => Some((3, 0)),
+                    "reader.setvbuf" => {
+                        let (mode, size) = host_buffering(&args[1..])?;
+                        return Ok(match self.host_setvbuf(role, mode, size) {
+                            Ok(()) => vec![Value::Bool(true)],
+                            Err(error) => io_failure(error),
+                        });
+                    }
+                    _ => None,
+                };
+                if let Some((action, offset)) = operation {
+                    let op = standard_operation(role, action).ok_or("invalid stream operation")?;
+                    let result = Self::temporary_operation(0, op, offset)?;
+                    return Ok(if result < 0 {
+                        temporary_error(result)
+                    } else if name == "reader.seek" {
+                        vec![Value::Int(result)]
+                    } else {
+                        vec![Value::Bool(true)]
+                    });
+                }
+            }
             match name {
                 "reader.finish" => return Ok(Vec::new()),
                 "reader.describe" => return Ok(vec![bytes(&format!("file ({id:#x})"))]),
                 "reader.close" => return Ok(vec![Value::Nil, bytes("cannot close standard file")]),
                 "reader.seek" => return Ok(failure("illegal seek", 29)),
                 "reader.setvbuf" => {
-                    #[cfg(all(feature = "c-host", target_os = "linux"))]
-                    if self.readers.host_streams.contains_key(id) {
-                        let role = if stdin {
-                            0
-                        } else if channel == self.stdout_id {
-                            1
-                        } else {
-                            2
-                        };
-                        let (mode, size) = host_buffering(&args[1..])?;
-                        if let Err(err) = self.host_setvbuf(role, mode, size) {
-                            return Ok(failure(
-                                &err.to_string(),
-                                i64::from(err.raw_os_error().unwrap_or(5)),
-                            ));
-                        }
-                        return Ok(vec![Value::Bool(true)]);
-                    }
                     buffer_mode(&args[1..])?;
                     return Ok(vec![Value::Bool(true)]);
                 }
@@ -1450,7 +1596,7 @@ impl Lua {
                 let input = Cursor::handle(reader(None)?, &self.readers.usage)?;
                 #[cfg(feature = "c-host")]
                 if !self.readers.host_streams.is_empty() {
-                    input.borrow_mut().as_mut().unwrap().host_input = Some(0);
+                    input.borrow_mut().as_mut().unwrap().host_input = Some(Input::Standard(0));
                 }
                 self.readers.stdin = Some(input);
             }
@@ -1485,7 +1631,7 @@ impl Lua {
                         let closed = pipe.close();
                         Ok(match flush.and(closed) {
                             Ok(status) => status.values(),
-                            Err(error) => pipe_error(error),
+                            Err(error) => io_failure(error),
                         })
                     }
                     Some(Pipe::Read(status)) => Ok(status.values()),
@@ -1524,7 +1670,7 @@ impl Lua {
                 "reader.flush" => {
                     return Ok(match pipe.flush() {
                         Ok(()) => vec![Value::Bool(true)],
-                        Err(error) => pipe_error(error),
+                        Err(error) => io_failure(error),
                     });
                 }
                 "reader.setvbuf" if buffer_mode(args)?.0 != 0 => {
@@ -1551,7 +1697,7 @@ impl Lua {
         }
         let cursor = file.as_mut().ok_or("attempt to use a closed file")?;
         #[cfg(all(feature = "c-host", target_os = "linux"))]
-        if let Some(stream) = cursor.host_input.filter(|id| *id != 0) {
+        if let Some(Input::File(stream)) = cursor.host_input {
             let command = match name {
                 "reader.seek" => Some(Cursor::seek_request(args)?),
                 "reader.flush" => Some((3, 0)),
@@ -1637,6 +1783,7 @@ impl Lua {
                     cursor.position
                 };
                 let mut parts = Vec::new();
+                let mut pending = 0;
                 for arg in args {
                     let number;
                     let data = match arg {
@@ -1647,25 +1794,29 @@ impl Lua {
                         }
                         _ => return Err("string expected".into()),
                     };
-                    let Some(end) = write_end(start, parts.len(), data.len(), MAX_SIZE) else {
+                    let Some(end) = write_end(start, pending, data.len(), MAX_SIZE) else {
                         return Ok(failure("virtual file too large", 27));
                     };
                     if !cursor.usage.permits(cursor.data.len(), end) {
                         return Ok(failure("file data limit exceeded", 27));
                     }
+                    #[cfg(all(feature = "c-host", target_os = "linux"))]
+                    if let Some(Input::File(stream)) = cursor.host_input {
+                        let mut count = pending as i64;
+                        let result = Self::temporary_write(stream, data, &mut count)?;
+                        if result < 0 {
+                            let mut values = temporary_error(result);
+                            values.push(Value::Int(count));
+                            return Ok(values);
+                        }
+                        pending = end - start;
+                        continue;
+                    }
+                    pending = end - start;
                     parts
                         .try_reserve(data.len())
                         .map_err(|_| "file allocation failed")?;
                     parts.extend_from_slice(data);
-                }
-                #[cfg(all(feature = "c-host", target_os = "linux"))]
-                if let Some(stream) = cursor.host_input.filter(|id| *id != 0) {
-                    let result = Self::temporary_write(stream, &parts)?;
-                    return Ok(if result < 0 {
-                        temporary_error(result)
-                    } else {
-                        vec![Value::Userdata(*id)]
-                    });
                 }
                 if !parts.is_empty() {
                     let end = start + parts.len();

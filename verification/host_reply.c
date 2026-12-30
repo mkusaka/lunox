@@ -1,0 +1,71 @@
+/* Independent numeric specification of the little-endian LP64 worker ABI.
+ * The dispatch helper uses the enum generated from the Rust worker. */
+#include "../c-host/reply_frame.h"
+#include <assert.h>
+
+static int shape(int64_t tag, int64_t value, int64_t length) {
+    if (tag == -1 || tag == 0 || tag == 101) return 1;
+    if (tag == 207)
+        return value != INT64_MIN && value != 0 && (length <= 1024 || value > 0);
+    if (tag == 100 || (tag >= 104 && tag <= 107) || tag == 111 || tag == 209)
+        return length == 8;
+    if ((tag >= 108 && tag <= 110) || (tag >= 112 && tag <= 115) ||
+        tag == 122 || tag == 128 || tag == 203 || tag == 205 || tag == 208)
+        return length == 0;
+    if ((tag >= 117 && tag <= 119) || tag == 210) return length == 16;
+    if (tag == 121 || tag == 123) return length == 32;
+    if (tag == 103) return value >= 0 && value <= 1;
+    if (tag == 116) return value >= 1 && !length;
+    if (tag == 124) return 1;
+    if (tag == 125) return value == 576 && !length;
+    if (tag == 126)
+        return value >= -257 && value <= 1024 && (length <= 1 || length == 8);
+    if (tag == 127) return value >= 0 && value <= 4 && !length;
+    if (tag == 129) return length == 1;
+    if (tag == 201) return value >= 0 && value <= (length ? 2 : 5);
+    if (tag == 202) return value >= 0 && value <= 8 && length == 8;
+    if (tag == 204) return value == length;
+    if (tag == 206) return value >= 0 && length == 8;
+    return 0;
+}
+
+int main(void) {
+    int64_t tag, value, length, pending;
+    uint64_t limit;
+    __CPROVER_havoc_object(&tag);
+    __CPROVER_havoc_object(&value);
+    __CPROVER_havoc_object(&length);
+    __CPROVER_havoc_object(&pending);
+    __CPROVER_havoc_object(&limit);
+    int accepted = reply_frame_fits(tag, value, length, pending, limit);
+    int valid_size = length >= 0 && (uint64_t)length <= limit;
+    if (pending) {
+        __int128 signed_id = value;
+        __int128 magnitude = signed_id < 0 ? -signed_id : signed_id;
+        assert(accepted == (tag == 120 && !length && pending == magnitude));
+    } else {
+        assert(accepted == (valid_size && shape(tag, value, length)));
+    }
+    if (accepted) {
+        assert(valid_size);
+        assert((tag == 120) == (pending > 0));
+        if (tag == LX_WRITE_STREAM || tag == LX_BUFFER_STREAM) {
+            int64_t role = value % 3, action = value / 3;
+            assert(role >= 0 && role < 3);
+            assert(action >= 0 && action < 3);
+            assert(value == role + 3 * action);
+            if (tag == LX_WRITE_STREAM) {
+                assert(action <= 1);
+                if (action) assert(!length);
+            } else {
+                assert(length == 8);
+            }
+        }
+        if (tag == 206) assert(length == 8);
+        if (tag == 207 && value < 0) {
+            assert(-value > 0);
+            assert(length <= 1024);
+        }
+        if (tag == 210) assert(length == 16);
+    }
+}

@@ -1,5 +1,6 @@
 //! C hosts open libraries explicitly. The private bootstrap catalog is
 //! a template, so changes to a module never affect a subsequent opener.
+use super::super::reader::stream_pair;
 use super::*;
 
 impl Lua {
@@ -93,17 +94,19 @@ impl Lua {
 
     pub(in super::super) fn host_write_stream(
         &mut self,
-        stderr: bool,
+        role: i64,
         flush: bool,
         data: &[u8],
+        count: &mut i64,
     ) -> std::io::Result<()> {
         // Keep print output ahead of explicitly flushed or redirected I/O.
         if !self.output.is_empty() {
-            send(101, 0, &self.take_output()).map_err(std::io::Error::other)?;
+            send(Reply::Output, 0, &self.take_output()).map_err(std::io::Error::other)?;
         }
-        let command = i64::from(stderr) + 2 * i64::from(flush);
-        send(HostReply::StreamWrite as i64, command, data).map_err(std::io::Error::other)?;
-        Self::stream_result()
+        let command = stream_pair(role, i64::from(flush))
+            .ok_or_else(|| std::io::Error::other("invalid output stream"))?;
+        send(Reply::WriteStream, command, data).map_err(std::io::Error::other)?;
+        Self::stream_result(data.len(), count)
     }
 
     #[cfg(target_os = "linux")]
@@ -114,19 +117,21 @@ impl Lua {
         size: usize,
     ) -> std::io::Result<()> {
         send(
-            HostReply::StreamBuffer as i64,
-            role + 3 * mode,
+            Reply::BufferStream,
+            stream_pair(role, mode).ok_or_else(|| std::io::Error::other("invalid buffer mode"))?,
             &(size as u64).to_le_bytes(),
         )
         .map_err(std::io::Error::other)?;
-        Self::stream_result()
+        Self::stream_result(0, &mut 0)
     }
 
-    fn stream_result() -> std::io::Result<()> {
-        let (op, error, _, reply) = receive()?;
+    fn stream_result(requested: usize, count: &mut i64) -> std::io::Result<()> {
+        let (op, error, written, reply) = receive()?;
         if op != "streamdone" || !reply.is_empty() {
             return Err(std::io::Error::other("invalid stream reply"));
         }
+        *count = super::super::reader::write_progress(*count, requested, written, error == 0)
+            .ok_or_else(|| std::io::Error::other("invalid stream count"))?;
         if error != 0 {
             return Err(std::io::Error::from_raw_os_error(
                 i32::try_from(error).unwrap_or(5),
@@ -149,7 +154,7 @@ impl Lua {
         id: usize,
         role: i64,
     ) -> Result<Option<i64>> {
-        send(127, role, &[])?;
+        send(Reply::NewStream, role, &[])?;
         let (op, raw, size, data) = receive().map_err(|e| e.to_string())?;
         if op != "streamready"
             || (raw < 0 && (role != 4 || raw < -4095))

@@ -105,3 +105,89 @@ verus! {
         route_result(h,route,last,args,0);
     }
 }
+
+verus! {
+// A normal close omits the error argument. A saved error, even a value
+// encoding nil, occupies a separate slot after the resource.
+spec fn close_args(resource:int,error:Option<int>) -> Seq<int> {
+    match error {
+        None=>seq![resource],
+        Some(value)=>seq![resource,value],
+    }
+}
+
+spec fn close_target(method:Option<int>,nil:int) -> int {
+    match method {Some(value)=>value,None=>nil}
+}
+
+// The resolved arguments have a precise split: reversed forwarding
+// receivers followed by the original close operands, in order.
+spec fn close_layout(args:Seq<int>,route:Seq<int>,resource:int,error:Option<int>) -> bool {
+    &&& args.len()==route.len()+if error.is_some() {2int} else {1int}
+    &&& args[route.len() as int]==resource
+    &&& error.is_some() ==> args[route.len() as int+1]==error.unwrap()
+    &&& forall |j:int| 0<=j<route.len() ==> #[trigger] args[j]==route[route.len()-1-j]
+}
+
+proof fn close_dispatch(h:Heap,method:Option<int>,nil:int,route:Seq<int>,last:int,
+                        resource:int,error:Option<int>)
+    requires
+        follows(h,route,last), head(route,last)==close_target(method,nil),
+        route.len()>=15 || !(h(last) is Forward),
+    ensures ({
+        let args=close_args(resource,error);
+        let result=resolve(h,close_target(method,nil),args,0);
+        let actual=arguments(route,args);
+        &&& close_layout(actual,route,resource,error)
+        &&& if route.len()>15 {result==Result::TooLong}
+            else {match h(last) {
+                Target::Callable=>result==Result::Invoke(last,actual,route.len()),
+                Target::Missing=>result==Result::TypeError(last),
+                Target::Forward(_)=>result==Result::TooLong,
+            }}
+        &&& (method.is_none() && route.len()>0) ==> actual[route.len()-1]==nil
+    }),
+{
+    let args=close_args(resource,error);
+    let actual=arguments(route,args);
+    route_result(h,route,last,args,0);
+    assert forall |j:int| 0<=j<route.len() implies #[trigger] actual[j]==route[route.len()-1-j] by {}
+    if method.is_none() && route.len()>0 {
+        assert(actual[route.len()-1]==route[0]);
+    }
+}
+
+// Removing __close permits an early type error only if nil has no
+// __call. Otherwise the first argument of the forwarded call is nil,
+// followed by the resource and any saved error.
+proof fn deleted_close(h:Heap,nil:int,resource:int,error:Option<int>)
+    requires !(h(nil) is Callable),
+    ensures ({
+        let args=close_args(resource,error);
+        let result=resolve(h,nil,args,0);
+        match h(nil) {
+            Target::Missing=>result==Result::TypeError(nil),
+            Target::Forward(method)=>result==resolve(h,method,seq![nil]+args,1),
+            _=>false,
+        }
+    }),
+{
+    let args=close_args(resource,error);
+    assert(args.insert(0,nil) =~= seq![nil]+args);
+}
+
+// Nil forwards to a table whose __call points back to itself.
+proof fn nil_cycle(h:Heap,nil:int,receiver:int,resource:int,error:Option<int>)
+    requires
+        h(nil)==Target::Forward(receiver), receiver!=nil,
+        h(receiver)==Target::Forward(receiver),
+    ensures resolve(h,nil,close_args(resource,error),0)==Result::TooLong,
+{
+    let route=Seq::new(16,|i:int| if i==0 {nil} else {receiver});
+    assert forall |i:int| 0<=i<route.len() implies h(#[trigger] route[i])==
+        Target::Forward(if i+1<route.len() {route[i+1]} else {receiver}) by {
+        if i+1<route.len() {assert(route[i+1]==receiver);}
+    }
+    close_dispatch(h,None,nil,route,receiver,resource,error);
+}
+}

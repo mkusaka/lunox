@@ -1,0 +1,49 @@
+/* Validate the worker header before allocating or consuming any payload. */
+#ifndef LUNOX_REPLY_FRAME_H
+#define LUNOX_REPLY_FRAME_H
+#include <stdint.h>
+#include "replies.inc"
+
+#define LUNOX_FILE_BLOCK 1024
+
+static inline int reply_frame_fits(int64_t status, int64_t value, int64_t n,
+                                   int64_t pending, uint64_t limit) {
+    if (n < 0 || (uint64_t)n > limit) return 0;
+    if (pending || status == LX_END_RESIZE)
+        return pending > 0 && status == LX_END_RESIZE && !n &&
+               (value == pending || value == -pending);
+    switch (status) {
+    case LX_DONE: case LX_ERROR: case LX_OUTPUT:
+        return 1;
+    case LX_WRITE_FILE:
+        /* A foreign callback must never observe unread worker payload. */
+        return value > 0 || (value < 0 && value != INT64_MIN && n <= LUNOX_FILE_BLOCK);
+    case LX_CALL: case LX_HOOK: case LX_CLOSE_FILE:
+    case LX_RESUME_YIELD: case LX_RESUME_ERROR:
+    case LX_RESUME_HANDLER: case LX_RESUME_MEMORY:
+        return n == 8;
+    case LX_NEW_TABLE: case LX_NEW_CLOSURE: case LX_BEGIN_RESIZE:
+    case LX_FILE_OPERATION:
+        return n == 16;
+    case LX_NEW_RANDOM: case LX_WRITE_RANDOM:
+        return n == 32;
+    case LX_DISPOSE: case LX_EXIT: case LX_EXIT_CLOSE:
+    case LX_RELEASE_COPY: case LX_RELEASE_THREAD: case LX_RELEASE_IDENTITY:
+    case LX_POLL_HOOKS: case LX_READ_RANDOM: case LX_DETACH_STREAM:
+    case LX_BEGIN_READ: case LX_GROW_READ: case LX_FILE_STATE:
+        return n == 0;
+    case LX_WARNING: return value == 0 || value == 1;
+    case LX_NEW_THREAD: return n == 0 && value > 0;
+    case LX_STRING_COPY: return 1;  /* includes the first empty string */
+    case LX_NEW_PATTERN: return n == 0 && value == 576;
+    case LX_INPUT: return value >= -257 && value <= 1024 && (n == 0 || n == 1 || n == 8);
+    case LX_NEW_STREAM: return n == 0 && value >= 0 && value < 5;
+    case LX_DISPLAY: return n == 1;
+    case LX_WRITE_STREAM: return value >= 0 && value < 6 && (value < 3 || n == 0);
+    case LX_BUFFER_STREAM: return n == 8 && value >= 0 && value < 9;
+    case LX_PUBLISH_READ: return n == value;
+    case LX_FIXED_LITERAL: return n == 8 && value >= 0;
+    default: return 0;
+    }
+}
+#endif

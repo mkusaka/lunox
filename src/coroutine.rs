@@ -62,7 +62,10 @@ fn suspend_closer(
     message: String,
 ) -> ByteExit {
     stack.push(Activation::Closing(error.clone(), message));
-    ByteExit::TailCall(method.unwrap_or(Value::Nil), vec![value, error])
+    ByteExit::TailCall(
+        method.unwrap_or(Value::Nil),
+        super::close_arguments(value, Some(error)),
+    )
 }
 
 fn resume_closer(
@@ -1667,6 +1670,45 @@ fn removed_close_method_dispatches_nil_or_raises_a_new_error() -> Result<()> {
                         assert(count==(fail and 2 or 1))
                     end
                 end
+            end
+        end
+
+        local function run(n, fail)
+            local marker={__close=function() end}
+            local item=setmetatable({},marker)
+            local count=0
+            local function invoked(...)
+                count=select('#',...)
+                for i=1,n do assert(select(i,...).index==i) end
+                assert(select(n+1,...)==nil and select(n+2,...)==item)
+                assert(count==n+(fail and 3 or 2))
+                if fail then assert(select(count,...)=="body") end
+            end
+            local receiver=invoked
+            if n=="cycle" then
+                receiver={}
+                setmetatable(receiver,{__call=receiver})
+            else
+                for i=1,n do receiver=setmetatable({index=i},{__call=receiver}) end
+            end
+            debug.setmetatable(nil,{__call=receiver})
+            local ok,msg=pcall(function()
+                local x <close> = item
+                marker.__close=nil
+                if fail then error("body",0) end
+            end)
+            debug.setmetatable(nil,nil)
+            if n=="cycle" or n>=15 then
+                assert(not ok and count==0 and msg:find("'__call' chain too long",1,true))
+            else
+                assert(ok==not fail and count>0)
+                if fail then assert(msg=="body") end
+            end
+        end
+        for _,n in ipairs{0,1,14,15,16,"cycle"} do
+            for _,fail in ipairs{false,true} do
+                run(n,fail)
+                coroutine.wrap(run)(n,fail)
             end
         end
     "#;

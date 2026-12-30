@@ -188,24 +188,24 @@ impl Lua {
             );
         }
         let mut destination = stdout.clone();
-        let mut external = false;
+        let mut role = 1;
         let args = if name.starts_with("io.file.") {
             let Some(Value::Userdata(id)) = args.first() else {
                 return Err("file expected".into());
             };
             #[cfg(feature = "c-host")]
             let id = self.readers.host_streams.get(id).unwrap_or(id);
-            if *id != self.stdout_id && self.readers.stderr_id != Some(*id) {
+            if self.readers.stderr_id == Some(*id) {
+                role = 2;
+            } else if self.readers.stdin_id == Some(*id) {
+                role = 0;
+            } else if *id != self.stdout_id {
                 return Err("file expected".into());
             }
-            external = *id != self.stdout_id;
             destination = args[0].clone();
             &args[1..]
         } else {
             args
-        };
-        let failed = |err: std::io::Error| {
-            crate::writer::failure(&err.to_string(), i64::from(err.raw_os_error().unwrap_or(5)))
         };
         let result = match name {
             "io.type" => match args.first() {
@@ -217,20 +217,22 @@ impl Lua {
             "io.flush" | "io.file.flush" => {
                 #[cfg(feature = "c-host")]
                 if !self.readers.host_streams.is_empty()
-                    && let Err(err) = self.host_write_stream(external, true, &[])
+                    && let Err(err) = self.host_write_stream(role, true, &[], &mut 0)
                 {
-                    return Ok(failed(err));
+                    return Ok(super::reader::io_failure(err));
                 }
-                if external
+                if role == 2
                     && let Some(stream) = self.stderr.as_mut()
                     && let Err(err) = stream.flush()
                 {
-                    return Ok(failed(err));
+                    return Ok(super::reader::io_failure(err));
                 }
                 Value::Bool(true)
             }
             "io.write" | "io.file.write" => {
                 let mark = self.output.len();
+                #[cfg(feature = "c-host")]
+                let mut count = 0;
                 for (index, arg) in args.iter().enumerate() {
                     let mut digits = [0; 20];
                     let number;
@@ -245,14 +247,18 @@ impl Lua {
                     };
                     #[cfg(feature = "c-host")]
                     if !self.readers.host_streams.is_empty() {
-                        if let Err(err) = self.host_write_stream(external, false, data) {
-                            return Ok(failed(err));
+                        if let Err(err) = self.host_write_stream(role, false, data, &mut count) {
+                            let mut result = super::reader::io_failure(err);
+                            result.push(Value::Int(count));
+                            return Ok(result);
                         }
                         continue;
                     }
-                    if external && let Some(stream) = self.stderr.as_mut() {
+                    if role == 2
+                        && let Some(stream) = self.stderr.as_mut()
+                    {
                         if let Err(err) = stream.write_all(data) {
-                            return Ok(failed(err));
+                            return Ok(super::reader::io_failure(err));
                         }
                     } else {
                         self.append_marked(mark, data)?;

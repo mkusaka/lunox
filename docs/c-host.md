@@ -160,8 +160,10 @@ and control flow through callbacks.
   registry's `FILE*`, `_IO_input` and `_IO_output` entries. Standard
   output and error writes and flushes go to the matching C streams.
   Reopening the library shares the underlying standard descriptors.
-  Standard input reads share the host cursor. A read can block waiting
-  for input. It requests at most 1024 bytes per transfer and preserves
+  Reads, writes and seeks use the C stream's actual access mode, including
+  standard streams redirected to update files or nonseekable pipes. Standard input reads
+  and flushes share the host cursor. A read can block waiting for input.
+  It requests at most 1024 bytes per transfer and preserves
   the next byte after numeric conversion.
   On Linux `io.tmpfile` uses an anonymous `memfd_create` descriptor
   with close-on-exec. Lua and C read, write, seek and flush the same
@@ -182,11 +184,20 @@ and control flow through callbacks.
   The close callback may reenter Lua, return multiple values or raise.
   The adapter clears `closef` before calling it. Merely assigning the
   metatable through Lua's debug library does not register native pointers.
-  Use synchronous stdio streams whose read, write and seek operations
-  do not call back into this state. The adapter rejects a wrapper around
-  its own virtual file cookie to avoid a recursive transport request.
+  Native read, write and seek callbacks on registered caller streams
+  can use balanced API calls and protected Lua calls on the active state.
+  Return normally to libc. Do not yield, raise across a stdio frame or
+  modify the active file while it is in use. Foreign writes use at most
+  1024 bytes per request so the client has consumed the entire payload
+  before invoking the writer. A non-owning wrapper can borrow a named
+  workspace stream. Root the original userdata, for example in a user
+  value of the wrapper, and detach the wrapper before closing the owner.
+  Standard streams must use non-reentrant stdio operations.
   The [CBMC harness](../verification/host_bounds.c) checks reply sizes
   against C read buffers and progress of successful writes.
+  Writes to native files convert each argument immediately before writing
+  it. A short write returns the byte count across earlier arguments and
+  the completed prefix of the failing argument as the fourth result.
   Line iterators expose their file, format count, auto-close flag and
   formats as C closure upvalues. Invalid formats are checked when reached,
   so a previous EOF suppresses them. Reconstructing an iterator with

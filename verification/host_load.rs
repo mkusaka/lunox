@@ -18,3 +18,56 @@ verus! {
         // END RUST
     }
 }
+
+verus! {
+spec fn extent(n:i64) -> int { if n == -1 { 0 } else { n as int } }
+
+    fn load_length(n: i64) -> (out: std::result::Result<usize, &'static str>)
+        ensures
+            out.is_ok()==(-1<=n<=usize::MAX),
+            out.is_ok() ==> out.unwrap()==extent(n),
+    {
+        // START RUST
+        if n == -1 {
+            Ok(0)
+        } else {
+            usize::try_from(n).map_err(|_| "invalid load length")
+        }
+        // END RUST
+    }
+
+    fn load_splits(
+        total: usize,
+        name: i64,
+        mode: i64,
+    ) -> (out: std::result::Result<(usize, usize), &'static str>)
+        ensures
+            out.is_ok()==(-1<=name && -1<=mode && extent(name)+extent(mode)<=total),
+            out.is_ok() ==> {
+                let (a,b)=out.unwrap();
+                &&& a<=b<=total
+                &&& a+extent(name)==b
+                &&& b+extent(mode)==total
+                &&& name == -1 ==> a==b
+                &&& mode == -1 ==> b==total
+            },
+    {
+        // START RUST
+        load_boundaries(total, load_length(name)?, load_length(mode)?).ok_or("invalid load frame")
+        // END RUST
+    }
+
+// The C frame carries no suffix bytes for either sentinel. A missing
+// name aliases the source, while a missing mode denotes Lua nil.
+proof fn layout(data:Seq<u8>,name:i64,mode:i64,a:usize,b:usize)
+    requires -1<=name, -1<=mode, a+extent(name)==b, b+extent(mode)==data.len(),
+    ensures
+        data.take(a as int)+data.subrange(a as int,b as int)+data.skip(b as int)==data,
+        name==-1 ==> data.take(a as int)==data.take(b as int),
+        mode==-1 ==> data.skip(b as int).len()==0,
+        name>=0 ==> data.subrange(a as int,b as int).len()==name,
+        mode>=0 ==> data.skip(b as int).len()==mode,
+{
+    assert(data.take(a as int)+data.subrange(a as int,b as int)+data.skip(b as int) =~= data);
+}
+}

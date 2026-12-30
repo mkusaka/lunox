@@ -16,10 +16,10 @@ fn pushback(byte: u8) -> i64 {
     -2 - byte as i64
 }
 
-fn number(stream: i64) -> io::Result<Value> {
+fn number(mut read: impl FnMut(i64) -> io::Result<Vec<u8>>) -> io::Result<Value> {
     let mut token = Vec::new();
     let mut result = Value::Nil;
-    while let Some(&byte) = read_stream(stream, 1)?.first() {
+    while let Some(&byte) = read(1)?.first() {
         if token.is_empty() && (byte.is_ascii_whitespace() || byte == 11) {
             continue;
         }
@@ -30,7 +30,7 @@ fn number(stream: i64) -> io::Result<Value> {
         };
         result = cursor.number();
         if cursor.position < token.len() {
-            read_stream(stream, pushback(byte))?;
+            read(pushback(byte))?;
             break;
         }
     }
@@ -38,17 +38,31 @@ fn number(stream: i64) -> io::Result<Value> {
 }
 
 pub(super) fn one(
-    stream: i64,
+    stream: &[u8],
     format: &Format,
     mut reserve: impl FnMut(usize) -> Result<()>,
 ) -> Result<io::Result<Value>> {
+    read_field(
+        &mut reserve,
+        format,
+        |f, n| f(n),
+        |_, request| read_stream(stream, request),
+    )
+}
+
+pub(super) fn read_field<C>(
+    context: &mut C,
+    format: &Format,
+    mut reserve: impl FnMut(&mut C, usize) -> Result<()>,
+    mut read: impl FnMut(&mut C, i64) -> io::Result<Vec<u8>>,
+) -> Result<io::Result<Value>> {
     if matches!(format, Format::Number) {
-        return Ok(number(stream));
+        return Ok(number(|request| read(context, request)));
     }
     let mut bytes = Vec::new();
     loop {
         if !bytes.is_empty() && matches!(format, Format::All | Format::Line(_)) {
-            reserve(bytes.len())?;
+            reserve(context, bytes.len())?;
         }
         let request = match format {
             Format::Line(_) => -1,
@@ -56,7 +70,7 @@ pub(super) fn one(
             Format::Count(n) => input_count(*n, bytes.len()).ok_or("invalid input count")?,
             Format::Number => unreachable!(),
         };
-        let chunk = match read_stream(stream, request) {
+        let chunk = match read(context, request) {
             Ok(bytes) => bytes,
             Err(error) => return Ok(Err(error)),
         };

@@ -1,5 +1,7 @@
 //! A state-local stack protocol. Only the C client ever sees
 //! pointers. Handles referring to C code are opaque positive integers.
+#[path = "host_reply.rs"]
+mod host_reply;
 use super::host_lifetime::{Handle, Kind};
 use super::{
     Callback, Key, Lua, Result, Value, Values, at, bytes, render, table_id, test_stack::ApiStack,
@@ -7,6 +9,7 @@ use super::{
 };
 use crate::stdlib::{as_float, integer};
 use Value::*;
+pub(super) use host_reply::Reply;
 use std::{
     cell::RefCell,
     io::{Read, Write},
@@ -18,7 +21,12 @@ use super::test_memory::LIBRARIES;
 #[path = "host_files.rs"]
 mod host_files;
 
-include!("../c-host/replies.inc");
+// A native FILE callback may make nested API requests before returning
+// the result of the interrupted stdio operation.
+struct FileReply {
+    name: &'static str,
+    received: Option<(i64, i64, Vec<u8>)>,
+}
 
 pub(super) struct Peer {
     #[cfg(target_os = "linux")]
@@ -217,7 +225,8 @@ fn read_request(mut input: impl Read) -> std::io::Result<(String, i64, i64, Vec<
         data,
     ))
 }
-fn send(status: i64, value: i64, data: &[u8]) -> Result<()> {
+fn send(reply: Reply, value: i64, data: &[u8]) -> Result<()> {
+    let status = reply as i64;
     #[cfg(target_os = "linux")]
     if let Some(result) = CHANNEL.with(|ch| {
         ch.get()
@@ -238,11 +247,17 @@ fn stdin_reply_fits(request: i64, count: usize) -> bool {
     }
 }
 
-pub(super) fn read_stream(stream: i64, request: i64) -> std::io::Result<Vec<u8>> {
-    let id = stream.to_le_bytes();
-    send(126, request, if stream == 0 { &[] } else { &id }).map_err(std::io::Error::other)?;
+pub(super) fn read_stream(stream: &[u8], request: i64) -> std::io::Result<Vec<u8>> {
+    send(Reply::Input, request, stream).map_err(std::io::Error::other)?;
     let (op, error, _, chunk) = receive()?;
-    if op != "stdin" || !stdin_reply_fits(request, chunk.len()) {
+    if op != "stdin" {
+        return Err(std::io::Error::other("invalid input reply"));
+    }
+    input_result(request, error, chunk)
+}
+
+fn input_result(request: i64, error: i64, chunk: Vec<u8>) -> std::io::Result<Vec<u8>> {
+    if !stdin_reply_fits(request, chunk.len()) {
         return Err(std::io::Error::other("invalid input reply"));
     }
     if error != 0 {
@@ -331,6 +346,22 @@ fn load_boundaries(total: usize, name: usize, mode: usize) -> Option<(usize, usi
     let mode_start = total.checked_sub(mode)?;
     let name_start = mode_start.checked_sub(name)?;
     Some((name_start, mode_start))
+}
+
+fn load_length(n: i64) -> std::result::Result<usize, &'static str> {
+    if n == -1 {
+        Ok(0)
+    } else {
+        usize::try_from(n).map_err(|_| "invalid load length")
+    }
+}
+
+fn load_splits(
+    total: usize,
+    name: i64,
+    mode: i64,
+) -> std::result::Result<(usize, usize), &'static str> {
+    load_boundaries(total, load_length(name)?, load_length(mode)?).ok_or("invalid load frame")
 }
 
 fn count(n: i64) -> Result<usize> {
@@ -452,16 +483,16 @@ impl Lua {
         if let Some(request) = exit
             && !request.close
         {
-            return send(109, request.status, &[]);
+            return send(Reply::Exit, request.status, &[]);
         }
         let (output, final_exit) = vm.close_with_exit();
         if !output.is_empty() {
-            send(101, 0, &output)?
+            send(Reply::Output, 0, &output)?
         }
         if let Some(request) = final_exit.or(exit) {
-            return send(110, request.status, &[]);
+            return send(Reply::ExitClose, request.status, &[]);
         }
-        send(0, 0, &[])
+        send(Reply::Done, 0, &[])
     }
     pub(super) fn host_callback(&mut self, handle: i64, id: usize, args: Values) -> Result<Values> {
         if handle < 0 {
@@ -500,7 +531,11 @@ impl Lua {
         s.values = args;
         s.registry = Table(self.registry);
         s.upvalues = self.callback_slots[&id].clone();
-        send(100, handle, &(self.threads.current as i64).to_le_bytes())?;
+        send(
+            Reply::Call,
+            handle,
+            &(self.threads.current as i64).to_le_bytes(),
+        )?;
         self.host_session(&mut s)
     }
     pub(super) fn host_allocation_error(&self, error: &Value) -> bool {
@@ -508,11 +543,11 @@ impl Lua {
             peer.allocation_error.as_ptr() == Rc::as_ptr(s)
         }))
     }
-    pub(super) fn host_error_dispatch(status: i64) -> i64 {
+    pub(super) fn host_error_dispatch(status: i64) -> Reply {
         match status {
-            5 => 106,
-            4 => 111,
-            _ => 105,
+            5 => Reply::ResumeHandler,
+            4 => Reply::ResumeMemory,
+            _ => Reply::ResumeError,
         }
     }
     pub(super) fn host_error_status(&mut self, error: &Value, exhausted: bool) -> i64 {
@@ -612,7 +647,7 @@ impl Lua {
         s: &mut ApiStack,
         closing: Vec<usize>,
         handle: i64,
-        dispatch: i64,
+        dispatch: Reply,
         args: Values,
     ) -> Result<Values> {
         if s.values.len().saturating_add(args.len()) > MAX {
@@ -625,7 +660,7 @@ impl Lua {
             handle,
             &(self.threads.current as i64).to_le_bytes(),
         )?;
-        self.host_run(s, closing)
+        self.host_run(s, closing, None)
     }
     // A yielding call unwinds the original C invocation. A protected error
     // in a yieldable function also resumes through k, even without a yield.
@@ -696,7 +731,7 @@ impl Lua {
     #[cfg(target_os = "linux")]
     #[cold]
     fn host_apply_hooks(&mut self) -> Result<bool> {
-        send(115, 0, &[])?;
+        send(Reply::PollHooks, 0, &[])?;
         loop {
             let (op, tid, handle, data) = receive().map_err(|e| e.to_string())?;
             if op == "hookdone" {
@@ -724,8 +759,8 @@ impl Lua {
             return Ok(());
         }
         let status = match object {
-            super::gc::Object::Table(_) => 117,
-            super::gc::Object::Function(_) => 118,
+            super::gc::Object::Table(_) => Reply::NewTable,
+            super::gc::Object::Function(_) => Reply::NewClosure,
             super::gc::Object::Thread(_) => return Err("unexpected thread".into()),
         };
         let peer = self.peer.as_mut().ok_or("no host")?;
@@ -738,7 +773,7 @@ impl Lua {
     }
 
     #[cfg(target_os = "linux")]
-    fn host_approve(status: i64, wire: i64, layout: [u64; 2]) -> Result<bool> {
+    fn host_approve(status: Reply, wire: i64, layout: [u64; 2]) -> Result<bool> {
         let mut payload = [0; 16];
         payload[..8].copy_from_slice(&layout[0].to_le_bytes());
         payload[8..].copy_from_slice(&layout[1].to_le_bytes());
@@ -814,7 +849,7 @@ impl Lua {
         }
         for (offset, text) in literals {
             send(
-                HostReply::FixedLiteral as i64,
+                Reply::FixedLiteral,
                 offset as i64,
                 &(text.len() as i64).to_le_bytes(),
             )?;
@@ -852,7 +887,7 @@ impl Lua {
     fn host_copy_string(&mut self, bytes: &[u8], owner: Option<&Rc<Vec<u8>>>) -> Result<i64> {
         let peer = self.peer.as_mut().ok_or("no host")?;
         let (wire, payload, fresh) = peer.copies.expose_bytes(bytes, owner)?;
-        if fresh && !Self::host_reserve(124, wire, &payload)? {
+        if fresh && !Self::host_reserve(Reply::StringCopy, wire, &payload)? {
             peer.copies.forget(wire);
             self.host_quota_error()?;
         }
@@ -860,7 +895,7 @@ impl Lua {
     }
 
     #[cfg(target_os = "linux")]
-    fn host_reserve(status: i64, wire: i64, payload: &[u8]) -> Result<bool> {
+    fn host_reserve(status: Reply, wire: i64, payload: &[u8]) -> Result<bool> {
         send(status, wire, payload)?;
         let (op, accepted, _, data) = receive().map_err(|e| e.to_string())?;
         if op != "objectready" || !data.is_empty() || (accepted != 0 && accepted != wire) {
@@ -893,7 +928,7 @@ impl Lua {
                 return Ok(());
             }
             let layout = super::storage::capacity_blocks(array, slots);
-            let ok = Self::host_approve(119, wire, layout)?;
+            let ok = Self::host_approve(Reply::BeginResize, wire, layout)?;
             approved = Some((wire, ok));
             if ok {
                 Ok(())
@@ -906,7 +941,11 @@ impl Lua {
             Some((_, false)) => return self.host_quota_error(),
             // No guest code runs during migration. The client retains
             // both allocations until we confirm the Rust reservation.
-            Some((wire, true)) => send(120, if result.is_ok() { wire } else { -wire }, &[])?,
+            Some((wire, true)) => send(
+                Reply::EndResize,
+                if result.is_ok() { wire } else { -wire },
+                &[],
+            )?,
         }
         result
     }
@@ -930,7 +969,7 @@ impl Lua {
             return Ok(());
         }
         let wire = i64::try_from(id).map_err(|_| "too many threads")?;
-        send(116, wire, &[])?;
+        send(Reply::NewThread, wire, &[])?;
         let (op, accepted, _, data) = receive().map_err(|e| e.to_string())?;
         if op != "threadready" || !data.is_empty() || (accepted != 0 && accepted != wire) {
             return Err("invalid thread reply".into());
@@ -945,10 +984,15 @@ impl Lua {
     }
 
     fn host_session(&mut self, s: &mut ApiStack) -> Result<Values> {
-        self.host_run(s, vec![])
+        self.host_run(s, vec![], None)
     }
     // A marker belongs to the slot, even when lua_copy replaces its value.
-    fn host_run(&mut self, s: &mut ApiStack, mut closing: Vec<usize>) -> Result<Values> {
+    fn host_run(
+        &mut self,
+        s: &mut ApiStack,
+        mut closing: Vec<usize>,
+        mut file: Option<&mut FileReply>,
+    ) -> Result<Values> {
         // A Lua-created coroutine can enter a C callback without any
         // preceding lua_newthread or lua_tothread call from the host.
         let peer = self.peer.as_mut().ok_or("no host")?;
@@ -957,6 +1001,12 @@ impl Lua {
         let mut other = ApiStack::new(&[], vec![])?;
         loop {
             let (mut op, mut a, mut b, mut data) = receive().map_err(|e| e.to_string())?;
+            if let Some(waiting) = file.as_deref_mut()
+                && op == waiting.name
+            {
+                waiting.received = Some((a, b, data));
+                return Ok(vec![]);
+            }
             let mut id = 0;
             if op == "context" {
                 let peer = self.peer.as_mut().ok_or("no host")?;
@@ -970,7 +1020,7 @@ impl Lua {
             #[cfg(target_os = "linux")]
             if matches!(op.as_str(), "vread" | "vwrite" | "vseek" | "vclose") {
                 let (result, payload) = self.host_file(&op, a, b, data);
-                send(0, result, &payload)?;
+                send(Reply::Done, result, &payload)?;
                 continue;
             }
             if op == "finish" {
@@ -1152,17 +1202,17 @@ impl Lua {
                 let peer = self.peer.as_mut().unwrap();
                 peer.copies = copies;
                 for id in released {
-                    send(112, id, &[])?;
+                    send(Reply::ReleaseCopy, id, &[])?;
                 }
                 let handles = &mut peer.thread_handles;
                 let dead = handles.extract_if(|id| !self.threads.has_thread(*id));
                 for id in dead {
                     peer.closing.remove(&id);
                     peer.stack_bytes.remove(&id);
-                    send(113, id as i64, &[])?;
+                    send(Reply::ReleaseThread, id as i64, &[])?;
                 }
                 for id in peer.released_identities.drain(..) {
-                    send(114, id, &[])?;
+                    send(Reply::ReleaseIdentity, id, &[])?;
                 }
                 for handle in peer.disposed.drain(..) {
                     #[cfg(target_os = "linux")]
@@ -1170,12 +1220,12 @@ impl Lua {
                     #[cfg(target_os = "linux")]
                     peer.caller_userdata.remove(&handle);
                     peer.streams.remove(&handle);
-                    send(108, handle, &[])?;
+                    send(Reply::Dispose, handle, &[])?;
                 }
             }
             let output = self.take_output();
             if !output.is_empty() {
-                send(101, 0, &output)?
+                send(Reply::Output, 0, &output)?
             }
             // Unwind nested callback sessions to the root before closing.
             // Only the C caller can terminate the embedding process.
@@ -1183,8 +1233,8 @@ impl Lua {
                 return Ok(vec![]);
             }
             match result {
-                Ok((n, p)) => send(0, n, &p)?,
-                Err(e) => send(-1, 0, e.as_bytes())?,
+                Ok((n, p)) => send(Reply::Done, n, &p)?,
+                Err(e) => send(Reply::Error, 0, e.as_bytes())?,
             }
             if let Some((status, handle, values)) = paused {
                 let (op, code, _, _) = receive().map_err(|e| e.to_string())?;
@@ -1595,16 +1645,8 @@ impl Lua {
                     let mode = s.pop()?;
                     (Value::bytes(data), s.pop()?, mode)
                 } else {
-                    let length = |n: i64| {
-                        if n == -1 {
-                            Ok(0)
-                        } else {
-                            usize::try_from(n).map_err(|_| "invalid load length")
-                        }
-                    };
                     let mut data = data;
-                    let (label, flags) = load_boundaries(data.len(), length(a)?, length(b)?)
-                        .ok_or("invalid load frame")?;
+                    let (label, flags) = load_splits(data.len(), a, b)?;
                     let mode = if b < 0 {
                         Nil
                     } else {

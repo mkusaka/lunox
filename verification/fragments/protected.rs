@@ -144,7 +144,10 @@ spec fn target(method:Option<Value>) -> Value {
     {
         // START RUST
         stack.push(Activation::Closing(error.clone(), message));
-        ByteExit::TailCall(method.unwrap_or(Value::Nil), vec![value, error])
+        ByteExit::TailCall(
+            method.unwrap_or(Value::Nil),
+            super::close_arguments(value, Some(error)),
+        )
         // END RUST
     }
 

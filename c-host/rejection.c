@@ -73,7 +73,7 @@ void run_vm(void (*ready)(uintptr_t,int), uintptr_t token,
         if (!strcmp(op,"display")) {
             int64_t id=words[0];
             unsigned char tag=LUA_TTABLE;
-            int64_t plan[]={129,id,1};
+            int64_t plan[]={LX_DISPLAY,id,1};
             assert(transfer(fd,plan,sizeof(plan),1) && transfer(fd,&tag,1,1));
             assert(transfer(fd,op,sizeof(op),0) && transfer(fd,words,sizeof(words),0));
             assert(!strcmp(op,"pointertext") && words[0]==id && !words[1]);
@@ -85,7 +85,7 @@ void run_vm(void (*ready)(uintptr_t,int), uintptr_t token,
             continue;
         }
         if (!strcmp(op,"literal")) {
-            int64_t plan[]={FixedLiteral,11,8,42};
+            int64_t plan[]={LX_FIXED_LITERAL,11,8,42};
             assert(transfer(fd,plan,sizeof(plan),1));
             assert(transfer(fd,op,sizeof(op),0) && transfer(fd,words,sizeof(words),0));
             assert(!strcmp(op,"literalready") && !words[1] && !words[2]);
@@ -94,7 +94,7 @@ void run_vm(void (*ready)(uintptr_t,int), uintptr_t token,
             continue;
         }
         if (!strcmp(op,"cursor")) {
-            int64_t plan[]={125,576,0};
+            int64_t plan[]={LX_NEW_PATTERN,576,0};
             assert(transfer(fd,plan,sizeof(plan),1));
             assert(transfer(fd,op,sizeof(op),0) && transfer(fd,words,sizeof(words),0));
             assert(!strcmp(op,"matchready") && !words[1] && !words[2]);
@@ -104,7 +104,7 @@ void run_vm(void (*ready)(uintptr_t,int), uintptr_t token,
         }
         if (!strcmp(op,"produce")) {
             int64_t id=words[0];
-            int64_t plan[]={124,id,sizeof(error)};
+            int64_t plan[]={LX_STRING_COPY,id,sizeof(error)};
             assert(transfer(fd,plan,sizeof(plan),1));
             assert(transfer(fd,error,sizeof(error),1));
             assert(transfer(fd,op,sizeof(op),0) && transfer(fd,words,sizeof(words),0));
@@ -116,13 +116,13 @@ void run_vm(void (*ready)(uintptr_t,int), uintptr_t token,
         }
         if (!strcmp(op,"rehash")) {
             int64_t id=words[0], commit=words[1];
-            int64_t plan[]={119,id,16,96,40};
+            int64_t plan[]={LX_BEGIN_RESIZE,id,16,96,40};
             assert(transfer(fd,plan,sizeof(plan),1));
             assert(transfer(fd,op,sizeof(op),0) && transfer(fd,words,sizeof(words),0));
             assert(!strcmp(op,"objectready") && !words[1] && !words[2]);
             if (words[0]) {
                 assert(words[0]==id);
-                int64_t result[]={120,commit ? id : -id,0};
+                int64_t result[]={LX_END_RESIZE,commit ? id : -id,0};
                 assert(transfer(fd,result,sizeof(result),1));
             }
             int64_t done[]={0,words[0],0};
@@ -190,6 +190,15 @@ static void rehash(lua_State *L) {
 }
 
 int main(void) {
+    assert(reply_frame_fits(LX_STRING_COPY,1,0,0,LUNOX_PAYLOAD_LIMIT));
+    assert(reply_frame_fits(LX_FIXED_LITERAL,0,8,0,LUNOX_PAYLOAD_LIMIT));
+    assert(!reply_frame_fits(LX_FIXED_LITERAL,0,16,0,LUNOX_PAYLOAD_LIMIT));
+    assert(reply_frame_fits(LX_FILE_OPERATION,0,16,0,LUNOX_PAYLOAD_LIMIT));
+    assert(!reply_frame_fits(LX_FILE_OPERATION,0,8,0,LUNOX_PAYLOAD_LIMIT));
+    assert(!reply_frame_fits(LX_DONE,0,0,1,LUNOX_PAYLOAD_LIMIT));
+    assert(!reply_frame_fits(LX_END_RESIZE,1,0,0,LUNOX_PAYLOAD_LIMIT));
+    assert(reply_frame_fits(LX_END_RESIZE,-1,0,1,LUNOX_PAYLOAD_LIMIT));
+    assert(!reply_frame_fits(INT64_MAX,0,0,0,LUNOX_PAYLOAD_LIMIT));
     /* Fail each successive startup reservation once. Retrying before
      * initialization finished would incorrectly publish a new state. */
     for (fail_step=1; fail_step<=56; ++fail_step) {

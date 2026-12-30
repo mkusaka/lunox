@@ -210,7 +210,7 @@ impl ApiContinuation {
     fn resume_inner(mut self, lua: &mut Lua, mut values: Values) -> Result<Values> {
         #[cfg(feature = "c-host")]
         if let Some(handle) = self.peer {
-            let mut dispatch = 104;
+            let mut dispatch = super::host_api::Reply::ResumeYield;
             if !self.direct {
                 let failed = values.is_empty() || values.remove(0) != Bool(true);
                 if failed {

@@ -8,6 +8,7 @@ flags=(-std=c11 -O2 -Wall -Wextra -Werror -I"$src" -fuse-ld=mold)
 if [[ ${LUNOX_UBSAN:-0} == 1 ]]; then
     flags+=(-fsanitize=undefined -fno-sanitize-recover=all)
 fi
+python3 scripts/host-replies.py --check
 bash scripts/build-host.sh
 cc "${flags[@]}" -pthread c-host/rejection.c -o "$out/rejection"
 timeout 15 "$out/rejection"

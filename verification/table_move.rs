@@ -117,7 +117,7 @@ verus! {
         }
     }
 
-    // The sparse implementation removes the destination interval, then
+    // The lookup specification clears the destination interval, then
     // inserts only non-nil entries from the original source snapshot.
     spec fn sparse(a:Array,first:int,target:int,n:int,q:int) -> Option<int> {
         let in_range=target<=q<target+n;
@@ -177,5 +177,140 @@ verus! {
         prefix(a,f,t,n as int,k+1,q);
         assert(visited(f,t,n as int,k as int+1,q)==
             (visited(f,t,n as int,k as int,q) || q==t+i));
+    }
+
+    // The callback-free copy starts after any equality handler. Distinct
+    // tables can be copied in either order. A self-copy must use the
+    // overlap-safe order. The schedule admits extra cache probes or even
+    // the full scalar traversal in addition to every nonempty step.
+    struct Plan {
+        src:Array, dst:Array, first:int, target:int, count:nat,
+        alias:bool, reverse:bool, keep:spec_fn(int)->bool,
+    }
+
+    spec fn offset_at(m:Plan,k:int) -> int {
+        index(m.count as int,k,m.reverse)
+    }
+
+    spec fn required_step(m:Plan,k:int) -> bool {
+        let i=offset_at(m,k);
+        (m.src)(m.first+i).is_some() || (m.dst)(m.target+i).is_some()
+    }
+
+    spec fn complete(m:Plan) -> bool {
+        (m.alias ==> m.src==m.dst && m.reverse==(m.first<m.target<m.first+m.count)) &&
+        (forall|k:int| 0<=k<m.count && #[trigger] required_step(m,k) ==> (m.keep)(k))
+    }
+
+    spec fn covered(m:Plan,k:int,q:int) -> bool {
+        if m.reverse { m.target+m.count-k<=q<m.target+m.count }
+        else { m.target<=q<m.target+k }
+    }
+
+    spec fn execute(m:Plan,k:nat) -> Array
+        decreases k,
+    {
+        if k==0 { m.dst } else {
+            let old=execute(m,(k-1) as nat);
+            let i=offset_at(m,k-1);
+            let read=if m.alias { old(m.first+i) } else { (m.src)(m.first+i) };
+            |q:int| if (m.keep)(k-1) && q==m.target+i { read } else { old(q) }
+        }
+    }
+
+    proof fn scheduled_prefix(m:Plan,k:nat,q:int)
+        requires complete(m),k<=m.count,
+        ensures execute(m,k)(q)==if covered(m,k as int,q) {
+            (m.src)(m.first+(q-m.target))
+        } else { (m.dst)(q) },
+        decreases k,
+    {
+        if k>0 {
+            let i=offset_at(m,k-1);
+            scheduled_prefix(m,(k-1) as nat,q);
+            assert(covered(m,k as int,q)==(covered(m,k-1,q) || q==m.target+i));
+            assert(!covered(m,k-1,m.target+i));
+            if m.alias {
+                assert(!covered(m,k-1,m.first+i));
+                scheduled_prefix(m,(k-1) as nat,m.first+i);
+            }
+            if !(m.keep)(k-1) {
+                assert(!required_step(m,k-1));
+                assert((m.src)(m.first+i).is_none() && (m.dst)(m.target+i).is_none());
+            }
+        }
+    }
+
+    proof fn scheduled_result(m:Plan,q:int)
+        requires complete(m),
+        ensures
+            execute(m,m.count)(q)==if m.target<=q<m.target+m.count {
+                (m.src)(m.first+(q-m.target))
+            } else { (m.dst)(q) },
+            m.alias ==> execute(m,m.count)(q)==
+                after(m.src,m.first,m.target,m.count as int,m.count)(q),
+    {
+        scheduled_prefix(m,m.count,q);
+        if m.alias {
+            prefix(m.src,m.first,m.target,m.count as int,m.count,q);
+        }
+    }
+
+    // Each sorted, deduplicated step contributes up to two visits from
+    // the preceding gap followed by the step itself. The count sentinel
+    // handles a trailing gap but is never copied.
+    spec fn ordered(s:Seq<int>,n:int) -> bool {
+        (forall|j:int| 0<=j<s.len() ==> 0<=(#[trigger] s[j])<n) &&
+        (forall|i:int,j:int| 0<=i<j<s.len() ==> (#[trigger] s[i])<(#[trigger] s[j]))
+    }
+
+    spec fn event(s:Seq<int>,n:int,j:int,phase:int) -> Option<int> {
+        let start=if j==0 { 0 } else { s[j-1]+1 };
+        let end=if j==s.len() { n } else { s[j] };
+        if phase==0 && start<end { Some(start) }
+        else if phase==1 && start+1<end { Some(end-1) }
+        else if phase==2 && end<n { Some(end) }
+        else { None }
+    }
+
+    proof fn chronological(s:Seq<int>,n:int,i:int,j:int,p:int,r:int,x:int,y:int)
+        requires
+            ordered(s,n),0<=i<=j<=s.len(),i<j || p<r,
+            event(s,n,i,p)==Some(x),event(s,n,j,r)==Some(y),
+        ensures 0<=x<y<n,
+    {
+        if i<j {
+            assert(x<=s[i]);
+            assert(s[i]<=s[j-1]);
+            assert(s[j-1]<y);
+        }
+    }
+
+    spec fn scheduled(m:Plan,s:Seq<int>) -> Plan {
+        Plan {
+            keep:|k:int| exists|j:int,p:int| 0<=j<=s.len() &&
+                #[trigger] event(s,m.count as int,j,p)==Some(k),
+            ..m
+        }
+    }
+
+    proof fn from_sorted_union(m:Plan,s:Seq<int>,q:int)
+        requires
+            ordered(s,m.count as int),
+            m.alias ==> m.src==m.dst && m.reverse==(m.first<m.target<m.first+m.count),
+            forall|k:int| 0<=k<m.count && #[trigger] required_step(m,k) ==> s.contains(k),
+        ensures
+            execute(scheduled(m,s),m.count)(q)==if m.target<=q<m.target+m.count {
+                (m.src)(m.first+(q-m.target))
+            } else { (m.dst)(q) },
+    {
+        let p=scheduled(m,s);
+        assert forall|k:int| 0<=k<m.count && #[trigger] required_step(p,k) implies (p.keep)(k) by {
+            assert(required_step(m,k));
+            let j=choose|j:int| 0<=j<s.len() && (#[trigger] s[j])==k;
+            assert(event(s,m.count as int,j,2)==Some(k));
+        }
+        assert(complete(p));
+        scheduled_result(p,q);
     }
 }

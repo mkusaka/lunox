@@ -69,7 +69,7 @@ impl Lua {
 
     #[cfg(target_os = "linux")]
     pub(super) fn host_suffix(&mut self, wire: i64, tag: u8, raw: bool) -> Result<Vec<u8>> {
-        send(129, wire, &[tag])?;
+        send(Reply::Display, wire, &[tag])?;
         let (op, id, null, suffix) = receive().map_err(|e| e.to_string())?;
         if op != "pointertext" || id != wire {
             return Err("invalid pointer display reply".into());

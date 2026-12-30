@@ -164,6 +164,36 @@ static void check_userdata(size_t alignment) {
     }
 }
 
+static void check_advance_write(void) {
+    int64_t before=arbitrary_handle();
+    size_t requested=arbitrary_size(), actual=arbitrary_size();
+    __int128 sum=(__int128)before+(__int128)actual;
+    int64_t next=advance_write(before,requested,actual);
+    assert((next>=0)==(before>=0 && requested<=1024 &&
+                      actual<=requested && sum<=INT64_MAX));
+    if (next>=0) {
+        assert(next==sum);
+        assert(next>=before && next-before<=1024);
+    }
+}
+
+static void check_standard_operation(void) {
+    int64_t request=arbitrary_handle(), action=-1;
+    int role=standard_operation(request,&action);
+    assert((role>=0)==(request>=0 && request<=9));
+    if (role<0) {
+        assert(action==-1);
+        return;
+    }
+    assert(role<=2);
+    if (request==9) {
+        assert(role==0 && action==3);
+    } else {
+        assert(action>=0 && action<=2);
+        assert(request==3*role+action);
+    }
+}
+
 static void check_stream_payload(void) {
     size_t bytes=arbitrary_size(), offset=arbitrary_size();
     unsigned __int128 end=(unsigned __int128)offset+16;
@@ -253,6 +283,8 @@ int main(void) {
     check_stack();
     check_dump();
     check_load();
+    check_advance_write();
+    check_standard_operation();
     check_stream_payload();
     check_userdata(8);
     check_userdata(16);

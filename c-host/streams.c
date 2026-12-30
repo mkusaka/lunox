@@ -1,5 +1,5 @@
 /* The host and the VM must observe one shared standard input position. */
-#define _POSIX_C_SOURCE 200809L
+#define _GNU_SOURCE
 #include <assert.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -153,6 +153,121 @@ static void caller_files(lua_State *L) {
     assert(closes==4);
 }
 
+typedef struct {
+    lua_State *L;
+    luaL_Stream *view;
+    size_t written, reads, seeks;
+} NestedIO;
+
+static void nested_api(NestedIO *state) {
+    lua_State *L=state->L;
+    int top=lua_gettop(L);
+    assert(top>=1 && lua_touserdata(L,1)==state->view);
+    assert(lua_getglobal(L,"stdio_tick")==LUA_TFUNCTION);
+    assert(lua_pcall(L,0,0,0)==LUA_ERRRUN);
+    assert(strstr(lua_tostring(L,-1),"stdio callback"));
+    lua_pop(L,1);
+    assert(lua_gettop(L)==top);
+}
+
+static ssize_t nested_write(void *cookie,const char *data,size_t length) {
+    NestedIO *state=cookie;
+    nested_api(state);
+    assert(length && data[0]=='q');
+    state->written+=length;
+    return (ssize_t)length;
+}
+
+static ssize_t nested_read(void *cookie,char *data,size_t length) {
+    NestedIO *state=cookie;
+    nested_api(state);
+    if (!length || state->reads) return 0;
+    ++state->reads;
+    data[0]='7';
+    return 1;
+}
+
+static int nested_seek(void *cookie,off64_t *offset,int whence) {
+    NestedIO *state=cookie;
+    nested_api(state);
+    ++state->seeks;
+    if (whence==SEEK_CUR) *offset=0;
+    return 0;
+}
+
+static int nested_close(lua_State *L) {
+    luaL_Stream *view=luaL_checkudata(L,1,LUA_FILEHANDLE);
+    assert(!fclose(view->f));
+    view->f=NULL;
+    lua_pushboolean(L,1);
+    return 1;
+}
+
+static void nested_file(lua_State *L) {
+    luaL_Stream *view=lua_newuserdatauv(L,sizeof(*view),0);
+    *view=(luaL_Stream){0};
+    luaL_setmetatable(L,LUA_FILEHANDLE);
+    NestedIO state={.L=L,.view=view};
+    cookie_io_functions_t callbacks={
+        .read=nested_read,.write=nested_write,.seek=nested_seek
+    };
+    view->f=fopencookie(&state,"w+",callbacks);
+    assert(view->f && !setvbuf(view->f,NULL,_IONBF,0));
+    view->closef=nested_close;
+    lua_setglobal(L,"nested");
+    run(L,"ticks=0; function stdio_tick() ticks=ticks+1; "
+          "if ticks==1 then collectgarbage() end; error('stdio callback') end; "
+          "assert(nested:write(string.rep('q',2051))); assert(nested:seek('set')==0); "
+          "assert(nested:read('n')==7); assert(nested:close()); assert(ticks>=3)");
+    assert(state.written==2051 && state.reads==1 && state.seeks>=1);
+}
+
+static ssize_t short_write(void *cookie,const char *data,size_t length) {
+    size_t *room=cookie;
+    (void)data;
+    if (length>*room) {
+        length=*room;
+        errno=ENOSPC;
+    }
+    *room-=length;
+    return (ssize_t)length;
+}
+
+static void write_failures(lua_State *L) {
+    /* Lua writes each argument before converting the next one. */
+    run(L,"local f=assert(io.tmpfile()); assert(not pcall(f.write,f,'first',{})); "
+          "assert(f:seek('set')==0 and f:read('a')=='first'); assert(f:close())");
+    size_t room=1031;
+    CallerStream *s=lua_newuserdatauv(L,sizeof(*s),0);
+    *s=(CallerStream){0};
+    luaL_setmetatable(L,LUA_FILEHANDLE);
+    s->file.f=fopencookie(&room,"w",(cookie_io_functions_t){.write=short_write});
+    assert(s->file.f && !setvbuf(s->file.f,NULL,_IONBF,0));
+    s->file.closef=close_caller_file;
+    lua_setglobal(L,"sink");
+    run(L,"local ok,msg,n,count=sink:write('ab',23,string.rep('x',2050),{}); "
+          "assert(not ok and count==1031); return msg,n");
+    assert(!room && lua_tointeger(L,-1)==ENOSPC);
+    assert(!strcmp(lua_tostring(L,-2),strerror(ENOSPC)));
+    lua_pop(L,2);
+    run(L,"assert(sink:close())");
+    assert(closes==5);
+
+    int backup=dup(STDOUT_FILENO), descriptors[2];
+    assert(backup>=0 && !pipe(descriptors) && !fflush(stdout));
+    assert(!setvbuf(stdout,NULL,_IONBF,0));
+    assert(dup2(descriptors[0],STDOUT_FILENO)==STDOUT_FILENO);
+    close(descriptors[0]);
+    close(descriptors[1]);
+    run(L,"local ok,msg,n,count=io.stdout:write('x'); "
+          "assert(not ok and count==0); return msg,n");
+    assert(dup2(backup,STDOUT_FILENO)==STDOUT_FILENO);
+    close(backup);
+    clearerr(stdout);
+    assert(lua_tointeger(L,-1)==EBADF && !strcmp(lua_tostring(L,-2),strerror(EBADF)));
+    lua_pop(L,2);
+}
+
 static int temporary_descriptor(lua_State *L) {
     run(L,"fdfile=assert(io.tmpfile()); assert(fdfile:setvbuf('no')); return fdfile");
     luaL_Stream *s=luaL_checkudata(L,-1,LUA_FILEHANDLE);
@@ -192,6 +307,42 @@ static void descriptor_lifetimes(lua_State *L) {
     fd=temporary_descriptor(L);
     run(L,"assert(fdfile:close())");
     check_closed(fd);
+}
+
+static int detach_wrapper(lua_State *L) {
+    luaL_Stream *alias=luaL_checkudata(L,1,LUA_FILEHANDLE);
+    assert(alias->f && !alias->closef);
+    alias->f=NULL;
+    lua_pushboolean(L,1);
+    return 1;
+}
+
+static void shared_file(lua_State *L) {
+    int base=lua_gettop(L);
+    run(L,"shared_path=os.tmpname(); return assert(io.open(shared_path,'w+b'))");
+    luaL_Stream *original=luaL_checkudata(L,-1,LUA_FILEHANDLE);
+    luaL_Stream *alias=lua_newuserdatauv(L,sizeof(*alias),1);
+    *alias=(luaL_Stream){original->f,detach_wrapper};
+    luaL_setmetatable(L,LUA_FILEHANDLE);
+    lua_pushvalue(L,-2);
+    assert(lua_setiuservalue(L,-2,1));
+    lua_setglobal(L,"wrapper");
+    lua_pop(L,1);
+    run(L,"collectgarbage(); assert(io.type(wrapper)=='file'); "
+          "assert(wrapper:write('one\\n',string.rep('z',1025))); "
+          "assert(wrapper:seek('set')==0); assert(wrapper:lines()()=='one'); "
+          "assert(wrapper:read(3)=='zzz'); assert(wrapper:seek('end',-1)==1028)");
+    assert(getc(original->f)=='z');
+    run(L,"assert(wrapper:seek()==1029 and wrapper:close()); "
+          "assert(io.type(wrapper)=='closed file')");
+    lua_getglobal(L,"wrapper");
+    assert(lua_getiuservalue(L,-1,1)==LUA_TUSERDATA);
+    lua_setglobal(L,"original");
+    lua_pop(L,1);
+    run(L,"wrapper=nil; collectgarbage(); assert(original:seek('set')==0); "
+          "assert(original:read(3)=='one'); assert(original:close()); "
+          "assert(os.remove(shared_path)); original=nil; shared_path=nil");
+    assert(lua_gettop(L)==base);
 }
 
 static void virtual_streams(lua_State *L) {
@@ -256,7 +407,37 @@ static void descriptor_limits(lua_State *L) {
     check_closed(fd);
 }
 
+#ifdef __GLIBC__
+/* Bind the standard file wrappers to update streams before opening IO. */
+static void redirected_streams(void) {
+    FILE *in=stdin,*out=stdout,*err=stderr;
+    stdin=tmpfile();
+    stdout=tmpfile();
+    stderr=tmpfile();
+    assert(stdin && stdout && stderr);
+    lua_State *L=luaL_newstate();
+    assert(L);
+    luaL_openlibs(L);
+    run(L,"assert(io.stdin:write('in',42) and io.stdin:flush()); "
+          "assert(io.stdout:write('13 hello\\n') and io.stdout:seek('set')==0); "
+          "assert(io.stdout:read('n')==13 and io.stdout:lines()()==' hello'); "
+          "assert(io.stderr:write('err') and io.stderr:seek('set')==0); "
+          "assert(io.stderr:read('a')=='err')");
+    rewind(stdin);
+    char text[4];
+    assert(fread(text,1,4,stdin)==4 && !memcmp(text,"in42",4));
+    lua_close(L);
+    assert(!fclose(stdin) && !fclose(stdout) && !fclose(stderr));
+    stdin=in;
+    stdout=out;
+    stderr=err;
+}
+#endif
+
 int main(int argc,char **argv) {
+#ifdef __GLIBC__
+    redirected_streams();
+#endif
     lua_State *L=luaL_newstate();
     assert(L);
     luaL_openlibs(L);
@@ -265,6 +446,15 @@ int main(int argc,char **argv) {
         lua_close(L);
         return 0;
     }
+    run(L,"local ok,msg,code,count=io.stdin:write('x'); "
+          "assert(not ok and count==0); return msg,code");
+    assert(lua_tointeger(L,-1)==EBADF && !strcmp(lua_tostring(L,-2),strerror(EBADF)));
+    lua_pop(L,2);
+    clearerr(stdin);
+    run(L,"local ok,msg,code=io.stdout:read(1); assert(not ok); return msg,code");
+    assert(lua_tointeger(L,-1)==EBADF && !strcmp(lua_tostring(L,-2),strerror(EBADF)));
+    lua_pop(L,2);
+    clearerr(stdout);
     line_boundaries(L);
     run(L,"return io.stderr");
     check_description(L);
@@ -287,6 +477,9 @@ int main(int argc,char **argv) {
     caller_files(L);
     descriptor_lifetimes(L);
     virtual_streams(L);
+    shared_file(L);
+    run(L,"assert(io.stdin:seek('set',1)==1 and io.stdin:read(1)==' '); "
+          "assert(io.stdin:seek('cur',-2)==0 and io.stdin:flush())");
     assert(getc(stdin)=='!');
     run(L,
         "assert(io.read(0)==''); "
@@ -301,9 +494,24 @@ int main(int argc,char **argv) {
         "assert(io.read(1024)==string.rep('0',1024)); "
         "assert(io.read(2)=='01'); assert(io.read('a')=='a\\0b'); "
         "assert(io.read(2048)==nil and io.read(0)==nil and io.read('l')==nil and io.read('a')=='')");
+    run(L,"assert(io.stdin:seek('set')==0 and io.stdin:read(1)=='!'); "
+          "local f=assert(io.tmpfile()); local ok,msg,code=f:seek('set',-1); "
+          "assert(not ok and f:close()); return msg,code");
+    assert(lua_tointeger(L,-1)==EINVAL && !strcmp(lua_tostring(L,-2),strerror(EINVAL)));
+    lua_pop(L,2);
+    int descriptors[2];
+    assert(pipe(descriptors)==0 && fflush(stdin)==0);
+    assert(dup2(descriptors[0],STDIN_FILENO)==STDIN_FILENO);
+    close(descriptors[0]);
+    close(descriptors[1]);
+    run(L,"local ok,msg,code=io.stdin:seek('set'); assert(not ok); return msg,code");
+    assert(lua_tointeger(L,-1)==ESPIPE && !strcmp(lua_tostring(L,-2),strerror(ESPIPE)));
+    lua_pop(L,2);
+    nested_file(L);
+    write_failures(L);
     caller_file(L,4);
     lua_close(L);
-    assert(closes==5);
+    assert(closes==6);
     puts(" streams ok");
     return 0;
 }

@@ -19,7 +19,7 @@ impl Lua {
         // and ptrdiff_t. The C block contains no Rust addresses.
         const SIZE: usize = 7 * 8 + 2 * 4 + 32 * 16;
         let state = self.guest_table()?;
-        send(125, SIZE as i64, &[])?;
+        send(Reply::NewPattern, SIZE as i64, &[])?;
         let (op, raw, _, payload) = receive().map_err(|e| e.to_string())?;
         if op != "matchready" || raw < 0 || !payload.is_empty() {
             return Err("invalid pattern state reply".into());

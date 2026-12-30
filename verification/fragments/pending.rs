@@ -127,7 +127,9 @@ fn run(stack:&mut CloseStack,base:usize,results:Option<Values>) -> (out:(Vec<Val
         let snapshot=pending_results(&pending);
         assert(snapshot@==roots(initial));
         let ghost prefix=calls@;
-        calls.push(value);
+        let args=crate::close_arguments(value,None);
+        assert(args.len()==1);
+        calls.push(args[0]);
         assert forall |j:int| 0<=j<calls.len() implies #[trigger] calls@[j]==vals[regs.len()-1-j]
                 && regs[regs.len()-1-j]>=base by {
             if j<prefix.len() { assert(prefix[j]==vals[regs.len()-1-j]); }
@@ -191,7 +193,9 @@ fn interrupted(prefix:&mut super::Stack,stack:&mut CloseStack,base:usize,
         let snapshot=pending_results(&pending);
         assert(snapshot@==roots(Some((base,results))));
         let ghost before=ordinary@;
-        ordinary.push(value);
+        let args=crate::close_arguments(value,None);
+        assert(args.len()==1);
+        ordinary.push(args[0]);
         assert forall |j:int| 0<=j<ordinary.len() implies
             #[trigger] ordinary@[j]==vals[regs.len()-1-j] && regs[regs.len()-1-j]>=base by {
             if j<before.len() { assert(before[j]==vals[regs.len()-1-j]); }

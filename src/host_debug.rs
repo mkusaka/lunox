@@ -94,7 +94,11 @@ impl Lua {
         let mut s = ApiStack::new(&[], values)?;
         s.status = "HOOK".into();
         s.registry = Table(self.registry);
-        send(107, handle, &(self.threads.current as i64).to_le_bytes())?;
+        send(
+            Reply::Hook,
+            handle,
+            &(self.threads.current as i64).to_le_bytes(),
+        )?;
         self.host_session(&mut s)
     }
 

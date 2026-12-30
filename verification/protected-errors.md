@@ -228,3 +228,87 @@ A native throw has an empty prefix. The proof assumes the location
 attached to each frame. It does not decode line tables or format paths.
 The runtime regression covers direct arithmetic, calling nil, a nested
 Lua helper, a protected inner error and three native failures.
+
+### Resolving a method at the time of the close
+
+[The lookup proof](fragments/lookup.rs) projects raw metatables to a
+map from runtime identities to table indices, a separate nil entry and
+the `__close` and `__call` fields of each table. Shared indices and
+different maps at every step are allowed. It checks the production
+`close_metamethod` body. If `__close` is missing, the ordinary path
+proceeds with nil only when nil has a call handler. The protected path
+dispatches nil and can report the corresponding type error there.
+
+`recover_tables` derives every invocation from its cell and metatable
+snapshots. It computes the transferred error independently by searching
+backwards for the most recent failed method and selecting the first
+successful handler response within its budget. The theorem relates
+that value to the ordinary events, protected calls and final result.
+It assumes faithful projections of raw table storage and live cells,
+callback reports and native depth inputs. It does not prove that the
+VM constructs those snapshots or that guest execution terminates.
+
+### Close argument count
+
+The production `close_arguments` helper is shared by source execution,
+bytecode dispatch and suspended error recovery. It distinguishes an
+absent second argument from an explicit nil. The Verus pending traces
+pass exactly one value on ordinary close. The protected trace passes
+the resource and current error. A closing state can supply nil as a
+second argument. The runtime regression also checks the vararg count
+inside methods that observe debugger changes to their live resource.
+
+### Callable replacement chains
+
+[The redirect proof](redirect.rs) projects the close arguments to
+identity tokens. At a callable terminal it establishes the exact
+receiver order followed by the resource and optional error. Removing
+the method puts nil immediately before the resource when forwarding
+succeeds. A missing terminal still produces a type error after fifteen
+successful redirects. An additional forwarding target exhausts the
+budget, including the case where nil forwards to a table whose call
+method is itself. The proof assumes the raw target map remains fixed
+while traversing the chain.
+
+### Declaration validity and callback order
+
+[The registration proof](fragments/registration.rs) checks `truth`,
+`needs_close` and the register stack's `add` method against the runtime.
+The checker maps two exact diagnostic strings to error variants.
+The last registered index must be smaller than the candidate before
+the VM even examines its value. Nil and false skip registration even
+with a primitive metatable. Every truthy value needs a raw `__close`
+field. Presence, including a false field, suffices at declaration time.
+Later lookup uses the method in effect at dispatch.
+
+For an arbitrary sequence of declarations starting with an empty
+stack, `declare` returns the earliest rejected declaration, or the full
+length on success. The committed prefix contains exactly the admitted
+truthy slots. `ordered` proves their reverse order and excludes both the
+failed registration and the unvisited suffix. `rejected` connects that
+prefix to the mutable snapshots, method lookup and complete protected
+handler trace. It assumes the initial diagnostic object, owner context,
+valid callback addresses and sufficient handler replies are supplied.
+The regression includes nil, false and true with custom metatables and
+a false method replaced before a later declaration fails.
+
+[Backward jumps](fragments/reentry.rs) compare the binding log's
+statement boundary with the generated register boundary at a
+nonterminal label. The proof projects the local bindings of one block
+onto a sequence of statement positions, with one entry per name.
+Ordinary locals have inactive entries. It assumes ordered positions,
+contiguous register assignment within 255 slots and a present method
+for each truthy candidate. It derives successful admission and the
+register threshold from these conditions. Every name in a statement
+shares its pre-registration close depth, even when only one is a
+resource. Splitting at the first binding at or beyond the target and
+draining by register retain the same prefix and select exactly the
+reversed suffix of close slots. The equal-level jump selects none.
+
+The model starts at an empty local close stack. It may log bindings
+before the first label, which lie below every possible target and never
+enter the selected suffix. The body checker guards the compiler's level
+count, CLOSE emission and the evaluator's logging and restoration sites.
+The proof uses the lower-bound contract of partition_point and models
+the flattened block. It excludes parsing, statement side effects and
+execution of callback bodies.

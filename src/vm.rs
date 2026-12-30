@@ -347,6 +347,15 @@ enum CloseDecision {
     Transform(Value),
 }
 
+// Lua 5.5 omits the second argument on ordinary scope exit. Closing
+// with an explicit nil error object is a different call.
+fn close_arguments(value: Value, error: Option<Value>) -> Values {
+    match error {
+        Some(error) => vec![value, error],
+        None => vec![value],
+    }
+}
+
 fn begin_close_error(
     active: &mut Option<CloseHandler>,
     thread: usize,
@@ -1814,8 +1823,11 @@ impl Lua {
     // Registration requires an actual __close field. The field can
     // disappear before dispatch, when even nil may have a __call.
     fn close_metamethod(&self, value: &Value) -> Option<Value> {
-        self.metamethod(value, "__close")
-            .or_else(|| self.metamethod(&Value::Nil, "__call").map(|_| Value::Nil))
+        match self.metamethod(value, "__close") {
+            Some(method) => Some(method),
+            None if self.metamethod(&Value::Nil, "__call").is_some() => Some(Value::Nil),
+            None => None,
+        }
     }
 
     fn needs_close(&self, name: &str, value: &Value) -> Result<bool> {
@@ -1920,12 +1932,11 @@ impl Lua {
             }
             .into());
         };
-        let args = if let Some(msg) = error.filter(|_| !clean_exit) {
+        let object = error.filter(|_| !clean_exit).map(|msg| {
             let object = pending.cloned().unwrap_or_else(|| bytes(msg));
-            vec![value, Self::protected_error(object)]
-        } else {
-            vec![value]
-        };
+            Self::protected_error(object)
+        });
+        let args = close_arguments(value, object);
         // A native API frame has no closing instruction or inferred name.
         let name = if self
             .debug_state
@@ -3065,7 +3076,9 @@ mod tests {
     #[test]
     fn close_methods_read_the_live_local_after_debug_writes() -> Result<()> {
         let source = br#"
-            local mt={__close=function(self,e)
+            local mt={__close=function(self,...)
+                local e=...
+                assert(select('#',...)==(e==nil and 0 or 1))
                 if self.update then
                     local name=debug.setlocal(2,2,setmetatable({label='third'},getmetatable(self)))
                     assert(name)
@@ -3131,6 +3144,44 @@ mod tests {
         "#;
         Lua::new().run(source)?;
         let p = crate::codegen::compile_chunk(source, b"=live-close")?;
+        crate::validate::validate(&p)?;
+        Lua::new().run_bytecode(&crate::chunk::dump(&p, false)?)?;
+        Ok(())
+    }
+
+    #[test]
+    fn rejected_close_unwinds_only_prior_truthy_registrations() -> Result<()> {
+        let source = br#"
+            local function run()
+                local log=""
+                local mt={__close=function(v,e)
+                    log=log..(type(v)=="boolean" and tostring(v) or v.label)..(e and "!" or ".")
+                end}
+                debug.setmetatable(nil,mt)
+                debug.setmetatable(false,mt)
+                local function resource(label) return setmetatable({label=label},mt) end
+                local ok,e=pcall(function()
+                    local late={__close=false}
+                    local p <close> = setmetatable({label="p"},late)
+                    late.__close=mt.__close
+                    local a <close> = resource("a")
+                    local b <close> = false
+                    local c <close> = true
+                    local d <close> = nil
+                    local f <close> = resource("f")
+                    local bad <close> = {}
+                    local skipped <close> = resource("unreachable")
+                end)
+                debug.setmetatable(nil,nil)
+                debug.setmetatable(false,nil)
+                assert(not ok and e:find("non%-closable value"))
+                assert(log=="f!true!a!p!",log)
+            end
+            run()
+            coroutine.wrap(run)()
+        "#;
+        Lua::new().run(source)?;
+        let p = crate::codegen::compile_chunk(source, b"=rejected-close")?;
         crate::validate::validate(&p)?;
         Lua::new().run_bytecode(&crate::chunk::dump(&p, false)?)?;
         Ok(())

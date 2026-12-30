@@ -1,5 +1,5 @@
 //! C collector controls and warning events. Pointers stay in the client.
-use super::{ApiStack, Lua, Result, Value, Values, bytes, send};
+use super::{ApiStack, Lua, Reply, Result, Value, Values, bytes, send};
 use Value::{Bool, Bytes, Float, Int};
 
 impl Lua {
@@ -14,7 +14,7 @@ impl Lua {
                 return Err("invalid warning argument".into());
             };
             let message = part.split(|&b| b == 0).next().unwrap_or_default();
-            send(103, i64::from(i + 1 < count), message)?;
+            send(Reply::Warning, i64::from(i + 1 < count), message)?;
             self.host_session(&mut stack)?;
         }
         Ok(())

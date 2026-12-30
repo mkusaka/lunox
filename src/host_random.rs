@@ -18,7 +18,7 @@ impl Lua {
         }
         let state = self.guest_table()?;
         let rng = Random::default();
-        send(121, 0, &rng.host_bytes())?;
+        send(Reply::NewRandom, 0, &rng.host_bytes())?;
         let (op, raw, _, data) = receive().map_err(|e| e.to_string())?;
         if op != "rngready" || raw < 0 || !data.is_empty() {
             return Err("invalid random state reply".into());
@@ -77,7 +77,7 @@ impl Lua {
             exposed: true,
         });
         if stream.exposed {
-            send(122, raw, &[])?;
+            send(Reply::ReadRandom, raw, &[])?;
             let (op, source, _, data) = receive().map_err(|e| e.to_string())?;
             if op != "rngdata" || source != raw {
                 return Err("invalid random state response".into());
@@ -92,7 +92,7 @@ impl Lua {
         };
         // A range error may still have advanced the generator.
         if stream.exposed {
-            send(123, raw, &stream.rng.host_bytes())?;
+            send(Reply::WriteRandom, raw, &stream.rng.host_bytes())?;
         }
         out
     }

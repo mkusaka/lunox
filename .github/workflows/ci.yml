@@ -40,6 +40,7 @@ jobs:
         with:
           tool: mold,nextest
           fallback: none
+      - run: python3 scripts/host-replies.py --check
       - run: python3 scripts/test_release.py
       - run: python3 scripts/test_qualify.py
       - run: python3 scripts/test_full_suite.py

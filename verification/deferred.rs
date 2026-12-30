@@ -2340,4 +2340,148 @@ verus! {
             }
         }
     }
+
+    // BEGIN STORED
+    // pub(super) fn stored_entries(&self) -> impl Iterator<Item = (Key, &Value)> {
+    //     self.entries_from(0, 0)
+    // }
+    // END STORED
+
+    // BEGIN RANGE
+    // pub(super) fn integer_range(&self, start: i64, end: i64) -> impl Iterator<Item = (Key, Value)> {
+    //     let len = if self.is_range() { self.live as i64 } else { 0 };
+    //     (start.max(1)..=end.min(len))
+    //         .map(|i| (Key::Int(i), Value::Int(i)))
+    //         .chain(
+    //             self.stored_entries()
+    //                 .filter(move |(k, _)| matches!(k, Key::Int(i) if start <= *i && *i <= end))
+    //                 .map(|(k, v)| (k, v.clone())),
+    //         )
+    // }
+    // END RANGE
+
+    // BEGIN RANGE STEPS
+    // let mut steps = Vec::new();
+    // for (id, lo, hi) in [(a, first, last), (b, target, end)] {
+    //     for (key, _) in self.tables[id].integer_range(lo, hi) {
+    //         if let Key::Int(i) = key {
+    //             let offset = i - lo;
+    //             steps.push(if reverse { span - offset } else { offset });
+    //         }
+    //     }
+    // }
+    // steps.sort_unstable();
+    // steps.dedup();
+    // let mut start = 0;
+    // for step in steps.into_iter().chain([count]) {
+    //     // A missing-key store can update __newindex caches.
+    //     // A gap has fixed capacity, so checking both ends
+    //     // covers every excursion outside the array part.
+    //     for edge in gap_edges(start, step).into_iter().flatten() {
+    //         copy(self, edge)?;
+    //     }
+    //     if step < count {
+    //         copy(self, step)?;
+    //         start = step + 1;
+    //     }
+    // }
+    // END RANGE STEPS
+
+    // In range mode the implicit prefix is the complete live table.
+    // Otherwise the initialized array and sparse sequence are disjoint
+    // after filtering tombstones. No hash bucket order is assumed.
+    struct RangeTable { table:Mixed, run:nat }
+
+    spec fn range_ready(t:RangeTable) -> bool {
+        coherent(t.table) && t.table.array.len()<=i64::MAX && t.run<=i64::MAX &&
+        (t.run==0 || (t.table.array.len()==0 && t.table.sparse.keys.len()==0))
+    }
+
+    spec fn range_get(t:RangeTable,k:int) -> Option<int> {
+        if t.run>0 {
+            if 1<=k<=t.run { Some(k) } else { None }
+        } else { get(t.table,Key::Int(k as i64)) }
+    }
+
+    spec fn range_emits(t:RangeTable,lo:int,hi:int,k:int,v:int) -> bool {
+        let a=t.table.array;
+        let s=t.table.sparse;
+        lo<=k<=hi && (
+            (1<=k<=t.run && v==k) ||
+            (exists|i:int| 0<=i<a.len() && i+1==k && a[i]==Some(v)) ||
+            (exists|i:int| 0<=i<s.keys.len() && s.keys[i]==Key::Int(k as i64) && s.values[i]==Some(v))
+        )
+    }
+
+    proof fn range_check_member(t:RangeTable,lo:int,hi:int,k:int,v:int)
+        requires range_ready(t),i64::MIN<=k<=i64::MAX,
+        ensures range_emits(t,lo,hi,k,v)==(lo<=k<=hi && range_get(t,k)==Some(v)),
+    {
+        let a=t.table.array;
+        let s=t.table.sparse;
+        let q=Key::Int(k as i64);
+        if t.run==0 && lo<=k<=hi {
+            if exists|i:int| 0<=i<s.keys.len() && s.keys[i]==q && s.values[i]==Some(v) {
+                let i=choose|i:int| 0<=i<s.keys.len() && s.keys[i]==q && s.values[i]==Some(v);
+                locate_slot(s,i);
+                assert(observe(s,q)==Some(v));
+                assert(!dense(t.table,q));
+            }
+            if dense(t.table,q) {
+                if a[k-1]==Some(v) {
+                    assert(exists|i:int| 0<=i<a.len() && i+1==k && a[i]==Some(v));
+                }
+            } else {
+                index_refines_scan(s.keys,q);
+                deferred_read(s,q);
+                if observe(s,q)==Some(v) {
+                    let i=scan(s.keys,q).unwrap();
+                    assert(s.keys[i]==q && s.values[i]==Some(v));
+                    assert(exists|j:int| 0<=j<s.keys.len() && s.keys[j]==q && s.values[j]==Some(v));
+                }
+            }
+        }
+    }
+
+    spec fn range_step(t:RangeTable,base:int,n:int,i:int) -> bool {
+        exists|v:int| #[trigger] range_emits(t,base,base+n-1,base+i,v)
+    }
+
+    proof fn range_check_hit(t:RangeTable,base:int,n:int,i:int)
+        requires
+            range_ready(t),0<=i<n<=i64::MAX,
+            i64::MIN<=base,base+n-1<=i64::MAX,
+        ensures range_step(t,base,n,i)==range_get(t,base+i).is_some(),
+    {
+        let k=base+i;
+        let hi=base+n-1;
+        if range_step(t,base,n,i) {
+            let v=choose|v:int| #[trigger] range_emits(t,base,hi,k,v);
+            range_check_member(t,base,hi,k,v);
+        }
+        if let Some(v)=range_get(t,k) {
+            range_check_member(t,base,hi,k,v);
+            assert(exists|x:int| #[trigger] range_emits(t,base,hi,k,x));
+        }
+    }
+
+    // The union of both integer scans must schedule every source hit
+    // and every deletion. Sorting and deduplication preserve membership.
+    proof fn range_check_steps(a:RangeTable,b:RangeTable,f:int,t:int,n:int,step:int,reverse:bool)
+        requires
+            range_ready(a), range_ready(b),
+            0<=step<n<=i64::MAX,
+            i64::MIN<=f,f+n-1<=i64::MAX,
+            i64::MIN<=t,t+n-1<=i64::MAX,
+        ensures ({
+            let i=if reverse { n-1-step } else { step };
+            0<=i<n &&
+            (range_step(a,f,n,i) || range_step(b,t,n,i))==
+                (range_get(a,f+i).is_some() || range_get(b,t+i).is_some())
+        }),
+    {
+        let i=if reverse { n-1-step } else { step };
+        range_check_hit(a,f,n,i);
+        range_check_hit(b,t,n,i);
+    }
 }

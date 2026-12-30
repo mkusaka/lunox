@@ -62,6 +62,70 @@ verus! {
         // END RUST
     }
 
+    pub(crate) fn write_progress(
+        before: i64,
+        requested: usize,
+        written: i64,
+        success: bool,
+    ) -> (next: Option<i64>)
+        ensures
+            next.is_some() == (before >= 0 && 0 <= written <= requested
+                && (success ==> written == requested) && before + written <= i64::MAX),
+            next.is_some() ==> next.unwrap() == before + written,
+            next.is_some() ==> before <= next.unwrap() <= before + requested,
+            next.is_some() && success ==> next.unwrap() == before + requested,
+    {
+        // START RUST
+        if before < 0
+            || written < 0
+            || written as u64 > requested as u64
+            || (success && written as u64 != requested as u64)
+            || before > i64::MAX - written
+        {
+            None
+        } else {
+            Some(before + written)
+        }
+        // END RUST
+    }
+
+    pub(crate) fn stream_pair(low: i64, high: i64) -> (wire: Option<i64>)
+        ensures
+            wire.is_some() == (0 <= low <= 2 && 0 <= high <= 2),
+            wire.is_some() ==> 0 <= wire.unwrap() < 9,
+            wire.is_some() ==> wire.unwrap() == low + 3 * high,
+            wire.is_some() ==> wire.unwrap() % 3 == low,
+            wire.is_some() ==> wire.unwrap() / 3 == high,
+            wire.is_some() && high <= 1 ==> wire.unwrap() < 6,
+    {
+        // START RUST
+        if matches!(low, 0..=2) && matches!(high, 0..=2) {
+            Some(low + 3 * high)
+        } else {
+            None
+        }
+        // END RUST
+    }
+
+    fn standard_operation(role: i64, action: i64) -> (wire: Option<i64>)
+        ensures
+            wire.is_some() == ((0 <= role <= 2 && 0 <= action <= 2)
+                || (role == 0 && action == 3)),
+            wire.is_some() ==> 0 <= wire.unwrap() <= 9,
+            wire.is_some() ==> ((wire.unwrap() == 9) == (role == 0 && action == 3)),
+            wire.is_some() && wire.unwrap() < 9 ==> wire.unwrap() == 3 * role + action,
+            wire.is_some() && wire.unwrap() < 9 ==> wire.unwrap() / 3 == role,
+            wire.is_some() && wire.unwrap() < 9 ==> wire.unwrap() % 3 == action,
+    {
+        // START RUST
+        if role == 0 && action == 3 {
+            Some(9)
+        } else {
+            stream_pair(action, role)
+        }
+        // END RUST
+    }
+
     fn line_tail(length: usize, newline: Option<usize>, capacity: usize) -> (tail: usize)
         requires newline.is_some() ==> newline.unwrap() < length,
         ensures

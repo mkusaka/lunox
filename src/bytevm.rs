@@ -71,7 +71,7 @@ fn rebind_closers(
 
 impl CloseStack {
     fn add(&mut self, vm: &Lua, reg: usize, cell: &Slot, value: &Value, name: &str) -> Result<()> {
-        if self.registers.last().is_some_and(|&last| last >= reg) {
+        if matches!(self.registers.last(), Some(&last) if last >= reg) {
             return Err("out of order to-be-closed register".into());
         }
         if vm.needs_close(name, value)? {
@@ -990,7 +990,7 @@ impl Lua {
                     r.suspension.waiting = Some(Destination::Discard);
                     return Ok(Step::Call(
                         handler,
-                        vec![value],
+                        super::close_arguments(value, None),
                         Some(("close", "metamethod")),
                     ));
                 }
