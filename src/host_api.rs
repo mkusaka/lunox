@@ -477,6 +477,10 @@ impl Lua {
                 for key in [b"stdin".as_slice(), b"stdout", b"stderr"] {
                     vm.set_raw_metatable(&vm.get_literal(io, key), None);
                 }
+                // Clearing a metatable does not undo its registration.
+                // No guest has run yet. The only registrations so far
+                // belong to the private stdin, stdout and stderr slots.
+                vm.finalizers = Default::default();
             }
             methods
         };
