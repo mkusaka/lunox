@@ -1,0 +1,53 @@
+{
+  "version": 1,
+  "entries": [
+    {
+      "file": ".github/workflows/ci.yml",
+      "rule": "duplicate-triggers",
+      "fingerprint": "05079e8c808659fc",
+      "context": "9df0aff3f3bae7d5",
+      "occurrence": 0,
+      "message": "\"push\" has no branch filter and \"pull_request\" is used too, so a commit pushed to a branch of this repository that has a pull request runs the workflow twice. limit \"push\" to the branches that need it, for example the default branch"
+    },
+    {
+      "file": ".github/workflows/verification.yml",
+      "rule": "pipeline-without-pipefail",
+      "fingerprint": "b254f371f7549c1d",
+      "context": "9770cf5cec8918ef",
+      "occurrence": 0,
+      "message": "failure of \"readelf\" is hidden in the pipeline \"readelf -lW \\\"$1\\\" | grep 'INTERP'\" because the default shell runs \"bash -e {0}\" without pipefail. add \"set -o pipefail\" before the pipeline or use \"shell: bash\", which runs with pipefail"
+    },
+    {
+      "file": ".github/workflows/verification.yml",
+      "rule": "pipeline-without-pipefail",
+      "fingerprint": "0e19e0a062486004",
+      "context": "1c917692e62fd550",
+      "occurrence": 0,
+      "message": "failure of \"readelf\" is hidden in the pipeline \"readelf -dW \\\"$1\\\" | grep 'NEEDED'\" because the default shell runs \"bash -e {0}\" without pipefail. add \"set -o pipefail\" before the pipeline or use \"shell: bash\", which runs with pipefail"
+    },
+    {
+      "file": ".github/workflows/verification.yml",
+      "rule": "pipeline-without-pipefail",
+      "fingerprint": "6ccbc004472e00a4",
+      "context": "6c0705ea642e0e6b",
+      "occurrence": 0,
+      "message": "failure of \"readelf\" is hidden in the pipeline \"readelf -dW \\\"$1\\\" | grep -F 'Shared library: [libc.so.6]'\" because the default shell runs \"bash -e {0}\" without pipefail. add \"set -o pipefail\" before the pipeline or use \"shell: bash\", which runs with pipefail"
+    },
+    {
+      "file": ".github/workflows/verification.yml",
+      "rule": "pipeline-without-pipefail",
+      "fingerprint": "65391ab542299585",
+      "context": "860dbee4db8b8863",
+      "occurrence": 0,
+      "message": "failure of \"readelf\" is hidden in the pipeline \"readelf -dW \\\"$1\\\" | awk '/NEEDED/ { print $NF }' | sort\" because the default shell runs \"bash -e {0}\" without pipefail. add \"set -o pipefail\" before the pipeline or use \"shell: bash\", which runs with pipefail"
+    },
+    {
+      "file": ".github/workflows/verification.yml",
+      "rule": "pipeline-without-pipefail",
+      "fingerprint": "ac4d24a1815bbf20",
+      "context": "ad228bb10b7bda62",
+      "occurrence": 0,
+      "message": "failure of \"file\" is hidden in the pipeline \"file \\\"$bin\\\" | grep -E 'static-pie|static PIE'\" because the default shell runs \"bash -e {0}\" without pipefail. add \"set -o pipefail\" before the pipeline or use \"shell: bash\", which runs with pipefail"
+    }
+  ]
+}
