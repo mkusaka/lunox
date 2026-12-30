@@ -3,6 +3,7 @@
 use std::ffi::OsString;
 use std::process::ExitCode;
 
+#[cold]
 pub fn supervise(spec: &str, args: &[OsString]) -> Result<ExitCode, String> {
     let invalid = "expected --limits=MiB,milliseconds with positive integer limits";
     let (memory, wall) = spec.split_once(',').ok_or(invalid)?;

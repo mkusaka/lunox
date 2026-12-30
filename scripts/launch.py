@@ -46,7 +46,8 @@ def image_layout(output):
         elif line.lstrip().startswith("[") and "]" in line:
             row = line.split("]", 1)[1].split()
             if row and row[0] in (".data.rel.ro", ".got", ".got.plt", ".rodata",
-                                  ".eh_frame", ".eh_frame_hdr"):
+                                  ".eh_frame", ".eh_frame_hdr", ".text", ".text.hot",
+                                  ".text.unlikely", ".text.startup", ".text.exit", ".text.unknown"):
                 sizes[row[0]] = int(row[4], 16)
     return sizes
 

@@ -168,15 +168,41 @@ impl Lua {
                 Some(Value::Bytes(s)) => Ok(std::rc::Rc::unwrap_or_clone(s)),
                 _ => Err("'__tostring' must return a string".into()),
             }
-        } else if let (Value::Table(id) | Value::Userdata(id), Some(Value::Bytes(name))) =
+        } else {
+            Ok(self.default_text(v))
+        }
+    }
+
+    fn default_text(&self, v: &Value) -> Vec<u8> {
+        if let (Value::Table(id) | Value::Userdata(id), Some(Value::Bytes(name))) =
             (v, self.metamethod(v, "__name"))
         {
             let mut name = std::rc::Rc::unwrap_or_clone(name);
             name.extend_from_slice(format!(": {id:#x}").as_bytes());
-            Ok(name)
+            name
         } else {
-            Ok(render(v))
+            render(v)
         }
+    }
+
+    // tostring returns the actual string, including a string supplied
+    // by __tostring. Rendering an owned byte vector would lose its owner.
+    pub(super) fn tostring_result(&mut self, v: Value) -> Result<Value> {
+        let bytes = if let Some(method) = self.metamethod(&v, "__tostring") {
+            match self.call(method, vec![v])?.into_iter().next() {
+                Some(text @ Value::Bytes(_)) => return Ok(text),
+                Some(n @ (Value::Int(_) | Value::Float(_))) => render(&n),
+                _ => return Err("'__tostring' must return a string".into()),
+            }
+        } else if matches!(v, Value::Bytes(_)) {
+            return Ok(v);
+        } else {
+            self.default_text(&v)
+        };
+        let result = Value::bytes(bytes);
+        #[cfg(all(feature = "c-host", target_os = "linux"))]
+        self.host_string_result(&result)?;
+        Ok(result)
     }
 
     pub(super) fn lookup(&mut self, base: Value, key: Value) -> Result<Value> {

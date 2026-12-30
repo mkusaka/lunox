@@ -257,7 +257,6 @@ static int start_vm(lua_State *L) {
 /* Charge the initial stack before publishing a new state. The main
  * state is not complete yet, so its first refusal is terminal. */
 static int init_stack(lua_State *L) {
-    if (owner(L)->alloc==luaL_alloc) return 1;
     size_t bytes=stack_bytes(2*LUA_MINSTACK);
     void *p=client_resize(L,NULL,0,bytes);
     if (!p && L!=owner(L)) p=client_resize(L,NULL,0,bytes);

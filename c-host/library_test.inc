@@ -296,13 +296,42 @@ static void exported_counts(lua_State *L) {
     lua_gc(L,LUA_GCRESTART);
 }
 
+static void stack_counts(lua_State *L, Ledger *ledger) {
+    if (sizeof(void *)!=8 || LUA_EXTRASPACE!=8) return;
+    lua_gc(L,LUA_GCSTOP);
+    size_t start=reported_bytes(L);
+    lua_State *t=lua_newthread(L);
+    assert(reported_bytes(L)==start+936);
+    if (ledger) {
+        ledger->fail_growth_once=1;
+        assert(!lua_checkstack(t,4096));
+        assert(reported_bytes(L)==start+936);
+    }
+    assert(lua_checkstack(t,4096));
+    assert(reported_bytes(t)==start+65848);
+    assert(lua_checkstack(t,4095));
+    assert(reported_bytes(L)==start+65848);
+    assert(lua_closethread(t,L)==LUA_OK);
+    assert(reported_bytes(L)==start+632);
+    lua_pop(L,1);
+    lua_gc(L,LUA_GCCOLLECT);
+    assert(reported_bytes(L)==start);
+    lua_gc(L,LUA_GCRESTART);
+}
+
 static void fresh_library_quotas(void) {
+    lua_State *ordinary=luaL_newstate();
+    assert(ordinary);
+    lua_gc(ordinary,LUA_GCCOLLECT);
+    stack_counts(ordinary,NULL);
+    lua_close(ordinary);
     random_quotas();
     library_metatables();
     Ledger ledger={0};
     lua_State *L=lua_newstate(tracked_alloc,&ledger,1);
     assert(L);
     lua_gc(L,LUA_GCCOLLECT);
+    stack_counts(L,&ledger);
     userdata_counts(L,&ledger);
     external_keys(L);
     short_aliases(L,&ledger);

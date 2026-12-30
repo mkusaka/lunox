@@ -28,8 +28,14 @@ impl Lua {
             self.tick()?;
             if matches!(replacement, Value::Table(_)) {
                 let key = captures.into_iter().next().ok_or("missing match")?;
+                #[cfg(all(feature = "c-host", target_os = "linux"))]
+                self.host_string_result(&key)?;
                 self.lookup(replacement.clone(), key)
             } else {
+                #[cfg(all(feature = "c-host", target_os = "linux"))]
+                for capture in &captures {
+                    self.host_string_result(capture)?;
+                }
                 let values = self.call(replacement.clone(), captures)?;
                 Ok(values.into_iter().next().unwrap_or(Value::Nil))
             }

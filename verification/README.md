@@ -690,8 +690,27 @@ premise of `pop_scan` in `mark.rs`. The encoding proofs retain the
 metatable prefix and the order and multiplicity of both object streams.
 A linear scan represents marked-set membership. This assumes
 the supplied row describes the relevant heap edges and that the slices
-match the live runtime state. In particular it does not extract thread stacks,
-function environments or the complete set of roots from the real VM.
+match the live runtime state.
+
+The executable models `scan_function` and `scan_thread` establish the same
+`gc_graph::scan` contract without deferred edges. They project object
+references in order from supplied slots. Functions visit the wrapper
+thread, callback slots, bytecode upvalues and closure locals. Threads
+visit peer, test and debug values, then the entry function for a new
+thread or the error and activation values for a failed one. Suspended
+threads visit activation values without an error prefix. The source
+checker pins these dispatch sites. The proof assumes correct slot
+snapshots, including the flattened activation values, and graph rows
+describing those slots.
+
+`seed_stack` projects exported and explicit roots, flattened extras,
+live slots, pending errors and debug values. It adds globals, primitive
+metatables, the main thread, stdout, reader roots, registry and modules,
+then the previous generation for a minor pass only. Its exact output
+sequence satisfies `gc_graph::seeded`, the initial premise in
+`drained_pass`, for a heap whose roots are the identities of these
+snapshots. The checker compares root collection order and the minor
+condition. Extracting those snapshots from the real VM remains open.
 
 Run `verus --crate-type lib verification/queue.rs` for the source-checked
 `pop_mark` step in the collector. Its contract describes the exact stack,

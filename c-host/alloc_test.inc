@@ -1810,36 +1810,74 @@ static void guest_concat_quota(void) {
     assert(!state.live);
 }
 
+static void borrowed_text(lua_State *L,Ledger *state) {
+    static const char bytes[]="preserve a borrowed external string through conversion";
+    const char *original=lua_pushexternalstring(L,bytes,sizeof(bytes)-1,NULL,NULL);
+    static const char *const scripts[]={
+        "local v=...; return tostring(v)",
+        "local v=...; return tostring(setmetatable({}, {__tostring=function() return v end}))",
+        "local v=...; return string.gsub(v,'Z','none')",
+        "local v=...; return string.gsub(v,'e',function() return false end)"
+    };
+    for (size_t i=0;i<sizeof(scripts)/sizeof(*scripts);i++) {
+        assert(!luaL_loadstring(L,scripts[i]));
+        lua_pushvalue(L,1);
+        assert(lua_pcall(L,1,1,0)==LUA_OK);
+        state->reject=1;
+        assert(lua_tostring(L,2)==original);
+        state->reject=0;
+        lua_pop(L,1);
+    }
+    lua_pop(L,1);
+    assert(!luaL_loadstring(L,"return tostring(setmetatable({}, {__tostring=function() return 37 end}))"));
+    assert(!lua_pcall(L,0,1,0));
+    assert(lua_type(L,1)==LUA_TSTRING && !strcmp(lua_tostring(L,1),"37"));
+    lua_pop(L,1);
+}
+
 static void native_string_quota(void) {
     guest_concat_quota();
     Ledger state={0};
     lua_State *L=lua_newstate(tracked_alloc,&state,1);
     assert(L);
-    luaL_openselectedlibs(L,LUA_STRLIBK|LUA_TABLIBK,0);
-    static const char *const scripts[]={
-        "return string.rep('a',128)",
-        "return string.reverse('abcdefghijklmnopqrstuvwxyz0123456789ABCDEF')",
-        "return string.sub('abcdefghijklmnopqrstuvwxyz0123456789ABCDEF',2)",
-        "return table.concat({'abcdefghijklmnopqrstuv','wxyz0123456789ABCDEF'})"
+    luaL_openselectedlibs(L,LUA_GLIBK|LUA_STRLIBK|LUA_TABLIBK,0);
+    borrowed_text(L,&state);
+    static const struct { int result; size_t len; const char *source; } scripts[]={
+        {1,128,"return string.rep('a',128)"},
+        {1,42,"return string.reverse('abcdefghijklmnopqrstuvwxyz0123456789ABCDEF')"},
+        {1,41,"return string.sub('abcdefghijklmnopqrstuvwxyz0123456789ABCDEF',2)"},
+        {1,42,"return table.concat({'abcdefghijklmnopqrstuv','wxyz0123456789ABCDEF'})"},
+        {1,42,"local s='abcdefghijklmnopqrstuvwxyz0123456789ABCDEF'; "
+              "local y=string.upper(s); return y"},
+        {1,42,"local s='abcdefghijklmnopqrstuvwxyz0123456789ABCDEF'; "
+              "for i=1,4 do s=string.reverse(s) end; return s"},
+        {2,42,"return string.match('abcdefghijklmnopqrstuvwxyz0123456789ABCDEF','()(.+)')"},
+        {3,42,"return string.find('abcdefghijklmnopqrstuvwxyz0123456789ABCDEF','(.+)')"},
+        {1,42,"return string.unpack('c42','abcdefghijklmnopqrstuvwxyz0123456789ABCDEF')"},
+        {1,42,"return string.gsub('abcdefghijklmnopqrstuvwxyz0123456789ABCDEF','A','A')"},
+        {1,42,"return string.gsub('abcdefghijklmnopqrstuvwxyz0123456789ABCDEF','.+',"
+              "function(w) return w end)"},
+        {1,15,"return tostring(761249371503287)"}
     };
     for (size_t i=0;i<sizeof(scripts)/sizeof(*scripts);++i) {
-        assert(!luaL_loadstring(L,scripts[i]));
+        assert(!luaL_loadstring(L,scripts[i].source));
         for (int trial=0;trial<2;++trial) {
             lua_pushvalue(L,1);
             state.reject_tag=trial ? 0 : LUA_TSTRING;
-            int status=lua_pcall(L,0,1,0);
+            int result=1+scripts[i].result;
+            int status=lua_pcall(L,0,result-1,0);
             state.reject_tag=0;
             if (!trial) assert(status==LUA_ERRMEM);
             else {
                 assert(status==LUA_OK);
                 state.reject=1;
                 size_t len;
-                const char *text=lua_tolstring(L,2,&len);
-                assert(text && len==(i==0 ? 128u : i==2 ? 41u : 42u));
-                assert(text==lua_tostring(L,2));
+                const char *text=lua_tolstring(L,result,&len);
+                assert(text && len==scripts[i].len);
+                assert(text==lua_tostring(L,result));
                 state.reject=0;
             }
-            lua_pop(L,1);
+            lua_settop(L,1);
         }
         lua_pop(L,1);
         lua_gc(L,LUA_GCCOLLECT);

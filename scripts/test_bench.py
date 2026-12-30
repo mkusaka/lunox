@@ -73,6 +73,11 @@ class RelroTests(unittest.TestCase):
     def test_layout_reports_memory_size_without_addresses(self):
         self.assertEqual(launch.image_layout(self.image), {".got": 256, "relro": 2032})
 
+    def test_layout_preserves_cold_text_sizes(self):
+        text = "  [13] .text PROGBITS 0000000000003000 002000 000300 00 AX 0 0 16\n"
+        cold = "  [14] .text.unlikely PROGBITS 00003300 002300 000040 00 AX 0 0 16"
+        self.assertEqual(launch.image_layout(text + cold), {".text": 768, ".text.unlikely": 64})
+
     def test_got_fits_exactly(self):
         self.assertTrue(launch.protected_relocations(self.image, 4096))
         self.assertFalse(launch.protected_relocations(self.image, 65536))

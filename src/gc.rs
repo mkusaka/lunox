@@ -653,6 +653,10 @@ impl Lua {
                 // payload until the VM sends a release after collection.
                 #[cfg(feature = "c-host")]
                 if let Some(peer) = &self.peer {
+                    // LP64 Lua 5.5.1 LX = 208-byte state + 8 bytes of
+                    // extraspace. The main state shares the global block.
+                    bytes += (self.threads.test_count() - 1) as u128 * 216;
+                    bytes += peer.stack_cost(&self.threads);
                     for (length, key) in peer.string_exports() {
                         bytes += match key {
                             Some(key) => strings.charge(key),

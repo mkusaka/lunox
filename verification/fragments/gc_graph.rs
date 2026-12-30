@@ -27,6 +27,10 @@ verus! {
         Seq::new(xs.len(),|i:int| code(xs[i]))
     }
 
+    pub open spec fn seeded<K>(h:Heap,code:spec_fn(K)->int,roots:Seq<K>) -> bool {
+        forall |x:int| #[trigger] ids(code,roots).contains(x)==h.roots.contains(x)
+    }
+
     pub open spec fn pair_ids<K>(code:spec_fn(K)->int,pairs:Seq<(K,K)>) -> Seq<(int,int)>
         decreases pairs.len(),
     {

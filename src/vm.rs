@@ -2276,7 +2276,20 @@ impl Lua {
         Ok(results)
     }
 
-    fn native_inner(&mut self, name: &str, mut args: Values) -> Result<Values> {
+    // Output sinks can complete a call without entering the library
+    // dispatcher or cloning its first operand. The caller still owns the
+    // debug frame, including any replacements from call hooks.
+    fn native_inner(&mut self, name: &str, args: Values) -> Result<Values> {
+        match name {
+            "print" => self.print_values(&args),
+            "warn" => self.warn(&args),
+            name if name.starts_with("io.") => self.io_library(name, &args),
+            _ => self.native_library(name, args),
+        }
+    }
+
+    #[inline(never)]
+    fn native_library(&mut self, name: &str, mut args: Values) -> Result<Values> {
         let first = at(&args, 0);
         let v = match name {
             "T.listcode" | "T.listk" | "T.limits" => self.inspect_prototype(name, first)?,
@@ -2285,33 +2298,10 @@ impl Lua {
                 return (dispatch.native)(self, name, args);
             }
             "command message handler" => self.command_message(first)?,
-            "warn" => return self.warn(&args),
-            "print" => {
-                if let [value] = args.as_slice()
-                    && self.print_direct(value)?
-                {
-                    return Ok(vec![]);
-                }
-                let mark = self.output.len();
-                for (i, a) in args.iter().enumerate() {
-                    if i > 0 {
-                        self.append_marked(mark, b"\t")?;
-                    }
-                    let text = self.stringify(a)?;
-                    self.append_marked(mark, &text)?;
-                }
-                self.append_marked(mark, b"\n")?;
-                if let Some(sink) = &mut self.print_sink {
-                    let result = sink.write_all(&self.output).and_then(|()| sink.flush());
-                    self.output.clear();
-                    result.map_err(|e| e.to_string())?;
-                }
-                return Ok(vec![]);
-            }
             "tostring" if args.is_empty() => {
                 return Err("bad argument #1 to 'tostring' (value expected)".into());
             }
-            "tostring" => Value::bytes(self.stringify(&first)?),
+            "tostring" => self.tostring_result(first)?,
             "rawequal" => binary("==", first, at(&args, 1))?,
             "rawlen" => match first {
                 Value::Table(id) => Value::Int(self.len(id)),
@@ -2509,7 +2499,6 @@ impl Lua {
             name if name.starts_with("reader.") => return self.read_io(name, &args),
             "debug.debug" => return self.debug_console(),
             name if name.starts_with("debug.") => return self.debug_library(name, &args),
-            name if name.starts_with("io.") => return self.io_library(name, &args),
             "require" => return self.require_module(first),
             "package.preloader" => return Ok(self.preload_searcher(first)),
             "string.sub" | "string.byte" => {
@@ -2525,16 +2514,25 @@ impl Lua {
             }
             "string.rep" => crate::stdlib::repeat(&args, |n| self.test_alloc(n))?,
             "string.format" => return self.string_format(&args),
-            "string.gsub"
-                if matches!(
+            "string.gsub" => {
+                let results = if matches!(
                     args.get(2),
                     Some(Value::Table(_) | Value::Function(_) | Value::Native(_))
-                ) =>
-            {
-                return self.gsub(args);
+                ) {
+                    self.gsub(args)?
+                } else {
+                    crate::stdlib::string(name, &args, self.pattern_work)?
+                };
+                #[cfg(all(feature = "c-host", target_os = "linux"))]
+                if let Some(value @ Value::Bytes(text)) = results.first()
+                    && !matches!(first, Value::Bytes(source) if Rc::ptr_eq(&source, text))
+                {
+                    self.host_string_result(value)?;
+                }
+                return Ok(results);
             }
             "string.gmatch" => return self.gmatch(args),
-            "string.find" | "string.match" | "string.gsub" => {
+            "string.find" | "string.match" => {
                 return crate::stdlib::string(name, &args, self.pattern_work);
             }
             name if name.starts_with("coroutine.") => return self.coroutine(name, args),

@@ -25,7 +25,10 @@ int lua_closethread(lua_State *L,lua_State *from) {
     if (L->stack.data) {
         size_t bytes=stack_bytes(1+LUA_MINSTACK);
         void *data=client_resize(L,L->stack.data,L->stack.bytes,bytes);
-        if (data) L->stack=(Capacity){data,bytes};
+        if (data) {
+            L->stack=(Capacity){data,bytes};
+            R("stackbytes",bytes,0);
+        }
     }
     return status;
 }

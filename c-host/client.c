@@ -817,17 +817,16 @@ void lua_closeslot(lua_State *L,int i) { R("closeslot",i,0); }
 int lua_absindex(lua_State *L,int i) { return i>0 || i<=LUA_REGISTRYINDEX ? i : lua_gettop(L)+i+1; }
 int lua_checkstack(lua_State *L,int n) {
     if (n<0) return 0;
-    if (owner(L)->alloc!=luaL_alloc) {
-        size_t capacity=L->stack.data ? stack_slots(L->stack.bytes) : 2*LUA_MINSTACK;
-        int64_t target=R("checkstack",n,capacity);
-        if (target<=1) return (int)target;
-        size_t bytes=stack_bytes((size_t)target);
-        /* Lua disables emergency collection while stack pointers move. */
-        void *data=client_resize(L,L->stack.data,L->stack.bytes,bytes);
-        if (!data) return 0;
-        L->stack=(Capacity){data,bytes};
-    }
-    return (int)R("checkstack",n,0);
+    size_t capacity=stack_slots(L->stack.bytes);
+    int64_t target=R("checkstack",n,capacity);
+    if (target<=1) return (int)target;
+    size_t bytes=stack_bytes((size_t)target);
+    /* Lua disables emergency collection while stack pointers move. */
+    void *data=client_resize(L,L->stack.data,L->stack.bytes,bytes);
+    if (!data) return 0;
+    L->stack=(Capacity){data,bytes};
+    R("stackbytes",bytes,0);
+    return 1;
 }
 void lua_rotate(lua_State *L,int i,int n) { R("rotate",i,n); }
 void lua_copy(lua_State *L,int a,int b) { R("copy",a,b); }

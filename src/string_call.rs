@@ -37,6 +37,12 @@ impl Lua {
     }
 
     fn string_native(&self, env: &Env, target: &Expr) -> Option<&'static str> {
+        // A custom allocator can refuse any individual result. Neither
+        // the direct call nor an in-place loop may skip that boundary.
+        #[cfg(feature = "c-host")]
+        if self.peer.as_ref().is_some_and(|peer| peer.custom_allocator) {
+            return None;
+        }
         let raw = |name: &str| {
             if let Some(slot) = env.locals.get(name) {
                 return Some(slot.borrow().clone());

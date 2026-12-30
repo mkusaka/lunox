@@ -23,9 +23,10 @@ pub(super) struct Peer {
     allocation_error: std::rc::Weak<Vec<u8>>,
     external: Vec<(Handle, std::rc::Weak<Vec<u8>>, bool)>,
     copies: host_copies::Copies,
-    custom_allocator: bool,
+    pub(super) custom_allocator: bool,
     streams: std::collections::HashMap<i64, host_random::Stream>,
     thread_handles: std::collections::HashSet<usize>,
+    stack_bytes: std::collections::HashMap<usize, usize>,
     identities: std::collections::BTreeMap<super::gc::Object, i64>,
     next_identity: i64,
     released_identities: Vec<i64>,
@@ -36,6 +37,18 @@ pub(super) struct Peer {
 }
 
 impl Peer {
+    // Count all initial stacks, including those without a C handle.
+    // A reset can shrink a stack below its initial 40 slots.
+    pub(super) fn stack_cost(&self, threads: &super::coroutine::Threads) -> u128 {
+        let mut total = threads.test_count() as u128 * 720;
+        for (&id, &bytes) in &self.stack_bytes {
+            if threads.has_thread(id) {
+                total = total - 720 + bytes as u128;
+            }
+        }
+        total
+    }
+
     pub(super) fn is_external(&self, value: &Rc<Vec<u8>>) -> bool {
         self.external
             .iter()
@@ -282,6 +295,7 @@ impl Lua {
             custom_allocator: false,
             streams: Default::default(),
             thread_handles: Default::default(),
+            stack_bytes: Default::default(),
             // The client reserves these two addresses before publishing
             // the state. Keep the ordinals synchronized with init_roots.
             identities: [
@@ -607,6 +621,9 @@ impl Lua {
                     | "string.upper"
                     | "string.format"
                     | "string.pack"
+                    | "string.unpack"
+                    | "string.find"
+                    | "string.match"
                     | "string.dump"
                     | "utf8.char"
                     | "table.concat"
@@ -614,7 +631,7 @@ impl Lua {
         {
             return Ok(());
         }
-        if let [value] = values {
+        for value in values {
             self.host_string_result(value)?;
         }
         Ok(())
@@ -819,6 +836,13 @@ impl Lua {
                     self.peer.as_mut().ok_or("no host")?.copies.forget(a);
                     Ok((0, vec![]))
                 }
+                // The client has already committed a successful resize.
+                // Record it before any hook update can raise an error.
+                "stackbytes" => {
+                    let bytes = usize::try_from(a).map_err(|_| "invalid stack size")?;
+                    self.peer.as_mut().unwrap().stack_bytes.insert(id, bytes);
+                    Ok((0, vec![]))
+                }
                 _ if !self.host_poll_hooks()? => Err("not enough memory".into()),
                 "pcallk" | "callk"
                     if current
@@ -903,6 +927,7 @@ impl Lua {
                 let dead = handles.extract_if(|id| !self.threads.has_thread(*id));
                 for id in dead {
                     peer.closing.remove(&id);
+                    peer.stack_bytes.remove(&id);
                     send(113, id as i64, &[])?;
                 }
                 for id in peer.released_identities.drain(..) {
@@ -1132,12 +1157,14 @@ impl Lua {
                 let Some(target) = stack_target(s.values.len(), extra, capacity) else {
                     return Ok((0, payload));
                 };
-                // A positive capacity requests preflight for a custom C
-                // allocator. Commit only after it has approved the growth.
-                n = if capacity > 0 && target > capacity {
+                // Reserve private slots before asking the client to grow.
+                // A refusal leaves the visible capacity unchanged.
+                n = if s.values.try_reserve_exact(extra).is_err() {
+                    0
+                } else if target > capacity {
                     target as i64
                 } else {
-                    i64::from(s.values.try_reserve_exact(extra).is_ok())
+                    1
                 };
             }
             "toclose" | "closeslot" => {

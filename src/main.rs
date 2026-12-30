@@ -49,6 +49,7 @@ fn execute(
     out.flush().map_err(|e| e.to_string())
 }
 
+#[cold]
 fn repl(lua: &mut Lua) -> io::Result<()> {
     // Explicit -i also requests prompts when standard input is piped.
     let input = io::stdin();
@@ -106,6 +107,7 @@ fn repl(lua: &mut Lua) -> io::Result<()> {
     }
 }
 
+#[cold]
 fn startup(lua: &mut Lua, files: bool) -> Result<(), String> {
     let variable = |key: &str| {
         let versioned = format!("{key}_5_5");
@@ -142,6 +144,31 @@ fn startup(lua: &mut Lua, files: bool) -> Result<(), String> {
                 format!("={name}").as_bytes(),
             )?;
         }
+    }
+    Ok(())
+}
+
+#[cold]
+#[inline(never)]
+fn configure_files(
+    lua: &mut Lua,
+    files: bool,
+    temp_files: bool,
+    writes: bool,
+    native_host: Option<&std::path::Path>,
+) -> Result<(), String> {
+    match (files, temp_files) {
+        (true, true) if native_host.is_some() => lua.enable_cli_tree_overlay(),
+        (true, true) => lua.enable_cli_overlay(),
+        (true, false) => lua.enable_cli_files(),
+        (false, true) => lua.enable_temp_files(),
+        (false, false) => {}
+    }
+    if writes {
+        lua.enable_cli_writes();
+    }
+    if let Some(host) = native_host {
+        lua.enable_native_host(host)?;
     }
     Ok(())
 }
@@ -289,18 +316,8 @@ fn run() -> Result<ExitCode, String> {
             .and_then(|_| err.write_all(message))
             .and_then(|_| err.write_all(b"\n"));
     });
-    match (files, temp_files) {
-        (true, true) if native_host.is_some() => lua.enable_cli_tree_overlay(),
-        (true, true) => lua.enable_cli_overlay(),
-        (true, false) => lua.enable_cli_files(),
-        (false, true) => lua.enable_temp_files(),
-        (false, false) => {}
-    }
-    if writes {
-        lua.enable_cli_writes();
-    }
-    if let Some(host) = native_host {
-        lua.enable_native_host(host)?;
+    if files || temp_files {
+        configure_files(&mut lua, files, temp_files, writes, native_host)?;
     }
     // Keep host-only settings (including executable paths) out of guest argv.
     let script_index = if index < argv.len() {
@@ -405,19 +422,22 @@ fn run() -> Result<ExitCode, String> {
     Ok(ExitCode::SUCCESS)
 }
 
+#[cold]
+fn report_error(message: &str) -> ExitCode {
+    let executable = std::env::args_os().next().unwrap_or_default();
+    let program = std::path::Path::new(&executable);
+    let program = if program.parent() == Some(std::path::Path::new(".")) {
+        program.to_string_lossy()
+    } else {
+        "lunox".into()
+    };
+    eprintln!("{program}: {message}");
+    ExitCode::FAILURE
+}
+
 fn main() -> ExitCode {
     match run() {
         Ok(status) => status,
-        Err(message) => {
-            let executable = std::env::args_os().next().unwrap_or_default();
-            let program = std::path::Path::new(&executable);
-            let program = if program.parent() == Some(std::path::Path::new(".")) {
-                program.to_string_lossy()
-            } else {
-                "lunox".into()
-            };
-            eprintln!("{program}: {message}");
-            ExitCode::FAILURE
-        }
+        Err(message) => report_error(&message),
     }
 }

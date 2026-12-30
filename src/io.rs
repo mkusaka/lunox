@@ -66,10 +66,33 @@ impl Lua {
         );
     }
 
+    pub(super) fn print_values(&mut self, args: &[Value]) -> Result<Values> {
+        if let [value] = args
+            && self.print_direct(value)?
+        {
+            return Ok(vec![]);
+        }
+        let mark = self.output.len();
+        for (i, a) in args.iter().enumerate() {
+            if i > 0 {
+                self.append_marked(mark, b"\t")?;
+            }
+            let text = self.stringify(a)?;
+            self.append_marked(mark, &text)?;
+        }
+        self.append_marked(mark, b"\n")?;
+        if let Some(sink) = &mut self.print_sink {
+            let result = sink.write_all(&self.output).and_then(|()| sink.flush());
+            self.output.clear();
+            result.map_err(|e| e.to_string())?;
+        }
+        Ok(vec![])
+    }
+
     // Keep a complete short primitive line in one write. The regular
     // buffered path handles pending output, conversions that can run Lua,
     // multi-value formatting, and larger strings.
-    pub(super) fn print_direct(&mut self, value: &Value) -> Result<bool> {
+    fn print_direct(&mut self, value: &Value) -> Result<bool> {
         if self.print_sink.is_none() || !self.output.is_empty() {
             return Ok(false);
         }
@@ -253,6 +276,32 @@ mod tests {
             let mut expected = render(&value);
             expected.extend_from_slice(b"\n|");
             assert_eq!(*sink.0.borrow(), expected);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn output_aliases_use_original_functions_and_flush_in_order() -> Result<()> {
+        let code = br#"
+            local send, write = print, io.write
+            print = function(s) write("alias=", s) end
+            io.write = false
+            print("text")
+            send(7, true)
+            send()
+        "#;
+        for compiled in [false, true] {
+            let mut vm = Lua::new();
+            let sink = Sink::default();
+            vm.set_print_sink(sink.clone());
+            if compiled {
+                let proto = crate::codegen::compile_chunk(code, b"=output")?;
+                vm.run_bytecode(&crate::chunk::dump(&proto, false)?)?;
+            } else {
+                vm.run(code)?;
+            }
+            assert_eq!(&*sink.0.borrow(), b"alias=text7\ttrue\n|\n|");
+            assert!(vm.take_output().is_empty());
         }
         Ok(())
     }

@@ -977,5 +977,292 @@ fn scan_table(mode:&[u8],a:&[Value],sparse:&[Entry],table:Object,mt:Option<Objec
     }
     out
 }
+
+// Non-table objects have only unconditional strong edges. Keep scalar
+// slots in the input to model projection through Object::from_value.
+spec fn slot_objects(xs:Seq<Value>) -> Seq<Object>
+    decreases xs.len(),
+{
+    if xs.len()==0 { Seq::empty() }
+    else {
+        let prior=slot_objects(xs.drop_last());
+        match value_object(xs.last()) {
+            None => prior,
+            Some(o) => prior.push(o),
+        }
+    }
+}
+
+spec fn carries(xs:Seq<Value>,o:Object) -> bool
+    decreases xs.len(),
+{
+    xs.len()>0 && (value_object(xs.last())==Some(o) || carries(xs.drop_last(),o))
+}
+
+proof fn slot_member(xs:Seq<Value>,o:Object)
+    ensures slot_objects(xs).contains(o)==carries(xs,o),
+    decreases xs.len(),
+{
+    if xs.len()>0 {
+        slot_member(xs.drop_last(),o);
+        if let Some(x)=value_object(xs.last()) {
+            pushed(slot_objects(xs.drop_last()),x,o);
+        }
+    }
+}
+
+spec fn strong_row(h:Heap,obj:Object,slots:Seq<Value>) -> bool {
+    &&& forall |k:int,v:int| #![trigger h.weak_keys.contains((label(obj),k,v))]
+        !h.weak_keys.contains((label(obj),k,v))
+    &&& forall |v:int| #[trigger] h.edges.contains((label(obj),v))==
+        (label(original(v))==v && carries(slots,original(v)))
+}
+
+proof fn strong_scan(h:Heap,m:ISet<int>,obj:Object,slots:Seq<Value>)
+    requires strong_row(h,obj,slots),
+    ensures gc_graph::scan(h,m,object_code(),obj,slot_objects(slots),Seq::empty()),
+{
+    let ready=slot_objects(slots);
+    let u=label(obj);
+    ready_ids(None,ready);
+    assert(enqueues(h,m,u,Seq::empty())) by {
+        assert forall |k:int,v:int| !h.weak_keys.contains((u,k,v)) by {}
+    }
+    assert(gc_graph::pair_ids(object_code(),Seq::empty())==Seq::<(int,int)>::empty());
+    assert forall |v:int| #[trigger] gc_graph::ids(object_code(),ready).contains(v)
+        == outgoing(h,m,u,v) by {
+        ids_member(None,ready,v);
+        slot_member(slots,original(v));
+        assert forall |k:int| !h.weak_keys.contains((u,k,v)) by {}
+    }
+}
+
+fn append_slot(out:&mut Vec<Object>,slot:&Value,Ghost(before):Ghost<Seq<Value>>)
+    requires old(out)@==slot_objects(before),
+    ensures final(out)@==slot_objects(before.push(*slot)),
+{
+    assert(before.push(*slot).drop_last() =~= before);
+    if let Some(obj)=Object::from_value(slot) {
+        out.push(obj);
+    }
+}
+
+fn append_slots(out:&mut Vec<Object>,slots:&[Value],Ghost(before):Ghost<Seq<Value>>)
+    requires old(out)@==slot_objects(before),
+    ensures final(out)@==slot_objects(before+slots@),
+{
+    let mut i=0usize;
+    assert(before+slots@.take(0) =~= before);
+    while i<slots.len()
+        invariant i<=slots.len(), out@==slot_objects(before+slots@.take(i as int)),
+        decreases slots.len()-i,
+    {
+        let ghost prior=before+slots@.take(i as int);
+        assert(prior.push(slots@[i as int]) =~= before+slots@.take(i+1));
+        append_slot(out,&slots[i],Ghost(prior));
+        i+=1;
+    }
+    assert(slots@.take(i as int) =~= slots@);
+}
+
+spec fn wrapper_slot(wrapper:Option<usize>) -> Seq<Value> {
+    match wrapper { None => Seq::empty(), Some(t) => seq![Value::Thread(t)] }
+}
+
+fn scan_function(id:usize,wrapper:Option<usize>,callbacks:&[Value],upvalues:&[Value],locals:&[Value],
+                 Ghost(h):Ghost<Heap>,Ghost(m):Ghost<ISet<int>>) -> (out:Vec<Object>)
+    requires strong_row(h,Object::Function(id),wrapper_slot(wrapper)+callbacks@+upvalues@+locals@),
+    ensures
+        out@==slot_objects(wrapper_slot(wrapper)+callbacks@+upvalues@+locals@),
+        gc_graph::scan(h,m,object_code(),Object::Function(id),out@,Seq::empty()),
+{
+    let mut out=Vec::new();
+    if let Some(t)=wrapper {
+        let thread=Value::Thread(t);
+        append_slot(&mut out,&thread,Ghost(Seq::empty()));
+    }
+    let ghost first=wrapper_slot(wrapper);
+    assert(out@==slot_objects(first));
+    append_slots(&mut out,callbacks,Ghost(first));
+    append_slots(&mut out,upvalues,Ghost(first+callbacks@));
+    append_slots(&mut out,locals,Ghost(first+callbacks@+upvalues@));
+    proof { strong_scan(h,m,Object::Function(id),first+callbacks@+upvalues@+locals@); }
+    out
+}
+
+#[derive(Clone,Copy)]
+enum ThreadState { Inactive, New(Value), Failed(Value), Suspended }
+
+spec fn thread_slots(prefix:Seq<Value>,state:ThreadState,activations:Seq<Value>) -> Seq<Value> {
+    match state {
+        ThreadState::Inactive => prefix,
+        ThreadState::New(f) => prefix.push(f),
+        ThreadState::Failed(error) => prefix.push(error)+activations,
+        ThreadState::Suspended => prefix+activations,
+    }
+}
+
+// Each activation is supplied as the values visited by its trace method.
+// The failed-thread error precedes that stream. New threads visit only
+// the entry function after their peer, test and debug slots.
+fn scan_thread(id:usize,peer:&[Value],test:&[Value],bindings:&[Value],debug:&[Value],
+               state:ThreadState,activations:&[Value],Ghost(h):Ghost<Heap>,
+               Ghost(m):Ghost<ISet<int>>) -> (out:Vec<Object>)
+    requires strong_row(h,Object::Thread(id),
+        thread_slots(peer@+test@+bindings@+debug@,state,activations@)),
+    ensures
+        out@==slot_objects(thread_slots(peer@+test@+bindings@+debug@,state,activations@)),
+        gc_graph::scan(h,m,object_code(),Object::Thread(id),out@,Seq::empty()),
+{
+    let mut out=Vec::new();
+    append_slots(&mut out,peer,Ghost(Seq::empty()));
+    assert(Seq::<Value>::empty()+peer@ =~= peer@);
+    append_slots(&mut out,test,Ghost(peer@));
+    append_slots(&mut out,bindings,Ghost(peer@+test@));
+    append_slots(&mut out,debug,Ghost(peer@+test@+bindings@));
+    let ghost prefix=peer@+test@+bindings@+debug@;
+    match state {
+        ThreadState::Inactive => {}
+        ThreadState::New(f) => append_slot(&mut out,&f,Ghost(prefix)),
+        ThreadState::Failed(error) => {
+            append_slot(&mut out,&error,Ghost(prefix));
+            append_slots(&mut out,activations,Ghost(prefix.push(error)));
+        }
+        ThreadState::Suspended => append_slots(&mut out,activations,Ghost(prefix)),
+    }
+    proof { strong_scan(h,m,Object::Thread(id),thread_slots(prefix,state,activations@)); }
+    out
+}
+
+// Inputs are snapshots in the collector's iteration order. Extras are
+// flattened in their outer and inner order. Only present primitive
+// metatables occur in the primitive slice.
+struct RootSnapshot<'a> {
+    exported:&'a [Object],
+    explicit:&'a [Object],
+    extras:&'a [Value],
+    slots:&'a [Value],
+    error:Option<Value>,
+    debug:&'a [Value],
+    primitive:&'a [usize],
+    stdout:usize,
+    readers:&'a [usize],
+    registry:usize,
+    modules:&'a [usize],
+    old:&'a [Object],
+    full:bool,
+    generational:bool,
+    major:bool,
+}
+
+spec fn table_objects(xs:Seq<usize>) -> Seq<Object> {
+    Seq::new(xs.len(),|i:int| Object::Table(xs[i]))
+}
+
+spec fn error_objects(error:Option<Value>) -> Seq<Object> {
+    if let Some(e)=error {
+        if let Some(obj)=value_object(e) { seq![obj] } else { Seq::empty() }
+    } else { Seq::empty() }
+}
+
+spec fn root_objects(r:&RootSnapshot) -> Seq<Object> {
+    let active=r.exported@+r.explicit@+slot_objects(r.extras@)+slot_objects(r.slots@)
+        +error_objects(r.error)+slot_objects(r.debug@);
+    let globals=active.push(Object::Table(0))+table_objects(r.primitive@);
+    let fixed=globals.push(Object::Thread(0)).push(Object::Table(r.stdout))
+        +table_objects(r.readers@);
+    let all=fixed.push(Object::Table(r.registry))+table_objects(r.modules@);
+    if !r.full && r.generational && !r.major { all+r.old@ } else { all }
+}
+
+fn put_objects(out:&mut Vec<Object>,xs:&[Object])
+    ensures final(out)@==old(out)@+xs@,
+{
+    let ghost before=out@;
+    let mut i=0usize;
+    assert(before+xs@.take(0) =~= before);
+    while i<xs.len()
+        invariant i<=xs.len(), out@==before+xs@.take(i as int),
+        decreases xs.len()-i,
+    {
+        assert(out@.push(xs@[i as int]) =~= before+xs@.take(i+1));
+        out.push(xs[i]);
+        i+=1;
+    }
+    assert(xs@.take(i as int) =~= xs@);
+}
+
+fn put_tables(out:&mut Vec<Object>,xs:&[usize])
+    ensures final(out)@==old(out)@+table_objects(xs@),
+{
+    let ghost before=out@;
+    let ghost tables=table_objects(xs@);
+    let mut i=0usize;
+    assert(before+tables.take(0) =~= before);
+    while i<xs.len()
+        invariant i<=xs.len(), out@==before+tables.take(i as int),
+        decreases xs.len()-i,
+    {
+        assert(tables[i as int]==Object::Table(xs@[i as int]));
+        assert(out@.push(tables[i as int]) =~= before+tables.take(i+1));
+        out.push(Object::Table(xs[i]));
+        i+=1;
+    }
+    assert(tables.take(i as int) =~= tables);
+}
+
+fn put_values(out:&mut Vec<Object>,xs:&[Value])
+    ensures final(out)@==old(out)@+slot_objects(xs@),
+{
+    let mut objects=Vec::new();
+    append_slots(&mut objects,xs,Ghost(Seq::empty()));
+    assert(Seq::<Value>::empty()+xs@ =~= xs@);
+    out.append(&mut objects);
+}
+
+fn put_error(out:&mut Vec<Object>,error:Option<Value>)
+    ensures final(out)@==old(out)@+error_objects(error),
+{
+    let ghost before=out@;
+    if let Some(e)=error {
+        if let Some(obj)=Object::from_value(&e) {
+            out.push(obj);
+        }
+    }
+    assert(out@ =~= before+error_objects(error));
+}
+
+fn seed_stack(r:&RootSnapshot,Ghost(h):Ghost<Heap>) -> (out:Vec<Object>)
+    requires h.roots==mark_ids(root_objects(r)),
+    ensures out@==root_objects(r),gc_graph::seeded(h,object_code(),out@),
+{
+    let mut out=Vec::new();
+    put_objects(&mut out,r.exported);
+    assert(Seq::<Object>::empty()+r.exported@ =~= r.exported@);
+    put_objects(&mut out,r.explicit);
+    put_values(&mut out,r.extras);
+    put_values(&mut out,r.slots);
+    put_error(&mut out,r.error);
+    put_values(&mut out,r.debug);
+    out.push(Object::Table(0));
+    put_tables(&mut out,r.primitive);
+    out.push(Object::Thread(0));
+    out.push(Object::Table(r.stdout));
+    put_tables(&mut out,r.readers);
+    out.push(Object::Table(r.registry));
+    put_tables(&mut out,r.modules);
+    if !r.full && r.generational && !r.major {
+        put_objects(&mut out,r.old);
+    }
+    assert(out@==root_objects(r));
+    proof {
+        ready_ids(None,out@);
+        assert forall |x:int| #[trigger] gc_graph::ids(object_code(),out@).contains(x)
+            == h.roots.contains(x) by {
+            ids_member(None,out@,x);
+        }
+    }
+    out
+}
 }
 }

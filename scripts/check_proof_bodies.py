@@ -139,7 +139,40 @@ def check(module, model, name):
     if name == "pop_mark":
         # Scan order, before/after marking and the pending-map update
         # are part of the bridge to the runtime trace in mark.rs.
-        wiring = """            while let Some((obj, fresh)) = pop_mark(&mut queue, &mut marked, &mut pending) {
+        wiring = """        let mut queue: Vec<_> = self.exported.iter().copied().collect();
+        queue.extend(self.roots.objects.iter().copied());
+        for extra in &self.roots.extras {
+            queue.extend(extra.borrow().iter().filter_map(Object::from_value));
+        }
+        for slot in &self.roots.slots {
+            queue.extend(Object::from_value(&slot.borrow()));
+        }
+        queue.extend(self.pending_error.as_ref().and_then(Object::from_value));
+        queue.extend(self.debug_state.stack.iter().filter_map(Object::from_value));
+        queue.push(Object::Table(0));
+        queue.extend(
+            self.primitive_metatables
+                .iter()
+                .flatten()
+                .copied()
+                .map(Object::Table),
+        );
+        queue.push(Object::Thread(0));
+        queue.push(Object::Table(self.stdout_id));
+        queue.extend(self.readers.roots().map(Object::Table));
+        queue.push(Object::Table(self.registry));
+        queue.extend(self.modules.map(Object::Table));
+        let minor = !full && self.collector.mode == Mode::Generational && !self.collector.major;
+        if minor {
+            queue.extend(self.collector.old.iter().copied());
+        }
+        let mut marked = BTreeSet::new();
+        let mut weak_tables = Vec::new();
+        let mode_key = Key::literal(b"__mode");
+        let mut pending: BTreeMap<Object, Vec<Object>> = BTreeMap::new();
+        let mut finalizing = Vec::new();
+        loop {
+            while let Some((obj, fresh)) = pop_mark(&mut queue, &mut marked, &mut pending) {
                 if !fresh {
                     continue;
                 }
@@ -174,10 +207,75 @@ def check(module, model, name):
                                 edges::Target::Wait(k, v) => pending.entry(k).or_default().push(v),
                             }
                         }
+                    }
+                    Object::Thread(id) => {
+                        self.threads
+                            .trace(id, |v| queue.extend(Object::from_value(v)));
+                    }
+                    Object::Function(id) => {
+                        if let Some(thread) = self.threads.wrapper(id) {
+                            queue.push(Object::Thread(thread));
+                        }
+                        if let Some(slots) = self.callback_slots.get(&id) {
+                            for slot in slots {
+                                queue.extend(Object::from_value(&slot.borrow()));
+                            }
+                        }
+                        if let Some(f) = self.byte_functions.get(&id) {
+                            for slot in &f.upvalues {
+                                queue.extend(Object::from_value(&slot.borrow()));
+                            }
+                        }
+                        if let Some(closure) = &self.functions[id] {
+                            for slot in closure.locals.values() {
+                                queue.extend(Object::from_value(&slot.borrow()));
+                            }
+                        }
                     }"""
         code = re.sub(r"(?m)^ *//[^\n]*\n", "", rust)
         if code.count(wiring) != 1:
-            raise ValueError("collector pop or table edge dispatch changed")
+            raise ValueError("collector root, pop or object edge dispatch changed")
+        coroutine = (ROOT / "src/coroutine.rs").read_text(encoding="utf8")
+        trace = """    pub(super) fn trace(&self, id: usize, mut visit: impl FnMut(&Value)) {
+        #[cfg(feature = "c-host")]
+        if let Some(values) = self.peer_prefix.get(&id) {
+            values.iter().for_each(&mut visit);
+        }
+        if let Some(values) = self.test_slots.get(&id) {
+            values.iter().for_each(&mut visit);
+        }
+        if let Some(debug) = self.debug.get(&id) {
+            if let Some(frame) = debug.locals.last() {
+                for (_, slot) in frame.bindings.iter() {
+                    visit(&slot.borrow());
+                }
+            }
+            for value in &debug.stack {
+                visit(value);
+            }
+        }
+        let stack = match self.states.get(&id) {
+            Some(State::New(f)) => return visit(f),
+            Some(State::Failed(stack, e, _)) => {
+                visit(e);
+                stack
+            }
+            Some(State::Suspended(stack)) => stack,
+            _ => return,
+        };
+        for activation in stack {
+            match activation {
+                Activation::Lua(f) => f.trace(&mut visit),
+                Activation::Api(f) => f.trace(&mut visit),
+                Activation::Closing(handler, _) | Activation::Protected(Some(handler), _) => {
+                    visit(handler)
+                }
+                Activation::Pairs | Activation::Forward | Activation::Protected(None, _) => {}
+            }
+        }
+    }"""
+        if re.sub(r"(?m)^ *//[^\n]*\n", "", coroutine).count(trace) != 1:
+            raise ValueError("thread slot or activation trace changed")
     if name == "bind_slots":
         clauses = """        while slots.len() < items.len()
             invariant

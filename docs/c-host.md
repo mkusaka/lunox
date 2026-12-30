@@ -151,9 +151,16 @@ and control flow through callbacks.
   C closures with upvalues reserve space for the captured slots.
   With a custom allocator, the same local retry and acknowledgement
   apply to fresh results of `string.rep`, `char`, `sub`, `reverse`, `lower`,
-  `upper`, `format`, `pack` and `dump` in the string library, plus
-  `utf8.char` and `table.concat`. The client stores the completed bytes
-  before the call succeeds. Intermediate Rust buffers remain independent.
+  `upper`, `format`, `pack`, `unpack`, `find`, `match` and `dump` in the string
+  library, plus `utf8.char` and `table.concat`. This includes string captures
+  after numeric results. A custom allocator also disables in-place loop
+  transforms and direct string calls that could skip a refusal. The client
+  stores completed bytes before the call succeeds. Intermediate Rust
+  buffers remain independent.
+  Substitutions charge for captures passed to a function or used as a
+  table key and for a new result. An unchanged `string.gsub` result keeps
+  its original string. `tostring` also preserves a string supplied by its
+  caller or a metamethod and charges for newly rendered values.
   For table constructors, `table.create`, `table.pack` and explicit
   `lua_createtable` capacity hints,
   a custom allocator reserves Lua-sized hash and array
@@ -215,7 +222,10 @@ and control flow through callbacks.
   remain until close. The C allocator does not bound total process memory.
 * Respect stack preconditions and the one-million-slot ceiling.
   `lua_checkstack` reserves Rust slots and counts the private function
-  position. A custom allocator reserves the initial stack before publication
+  position. On LP64 the guest count includes 216 bytes per child state
+  and 16 bytes per stack slot including five extra slots. Explicit growth
+  and reset update this count only after successful allocation.
+  The allocator reserves the initial stack before publication
   and resizes it on explicit growth or thread reset. Stack reallocations
   never trigger an emergency collection. A refused shrink preserves the
   previous capacity until another reset, sweep or close. This does not account

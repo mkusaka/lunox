@@ -1178,7 +1178,7 @@ verus! {
                                steps:Seq<Visit<K>>,end:Snapshot<K>,closed:ISet<int>)
         requires
             forall |k:K,j:K| #![trigger code(k),code(j)] code(k)==code(j) ==> k==j,
-            forall |x:int| #[trigger] ids(code,roots).contains(x)==h.roots.contains(x),
+            gc_graph::seeded(h,code,roots),
             pass_trace(h,code,roots,steps,end),
             round(h,closed)==closed,
             h.roots.subset_of(closed),
@@ -1200,7 +1200,7 @@ verus! {
                              steps:Seq<Visit<K>>,end:Snapshot<K>,n:nat)
         requires
             forall |k:K,j:K| #![trigger code(k),code(j)] code(k)==code(j) ==> k==j,
-            forall |x:int| #[trigger] ids(code,roots).contains(x)==h.roots.contains(x),
+            gc_graph::seeded(h,code,roots),
             pass_trace(h,code,roots,steps,end),
             end.stack.len()==0,
             reach(h,n+1)==reach(h,n),
