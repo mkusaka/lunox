@@ -342,15 +342,28 @@ impl Lua {
         err: crate::ops::ForError,
     ) -> String {
         let mut raw = prefix.unwrap_or_default();
-        match err {
-            crate::ops::ForError::Message(message) => raw.extend_from_slice(message.as_bytes()),
-            crate::ops::ForError::Operand(which, value) => {
-                raw.extend_from_slice(
-                    format!("bad 'for' {which} (number expected, got ").as_bytes(),
-                );
-                raw.extend_from_slice(&self.type_bytes(&value));
-                raw.push(b')');
+        use crate::ops::ForError;
+        let operand = match err {
+            ForError::Initial(value) => Some(("initial value", value)),
+            ForError::Limit(value) => Some(("limit", value)),
+            ForError::Step(value) => Some(("step", value)),
+            ForError::ZeroStep => {
+                raw.extend_from_slice(b"'for' step is zero");
+                None
             }
+            ForError::InvalidLimit => {
+                raw.extend_from_slice(b"invalid numeric limit");
+                None
+            }
+            ForError::InvalidLoop => {
+                raw.extend_from_slice(b"invalid numeric loop");
+                None
+            }
+        };
+        if let Some((which, value)) = operand {
+            raw.extend_from_slice(format!("bad 'for' {which} (number expected, got ").as_bytes());
+            raw.extend_from_slice(&self.type_bytes(&value));
+            raw.push(b')');
         }
         self.diagnostic_bytes(raw)
     }

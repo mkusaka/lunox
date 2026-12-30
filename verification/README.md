@@ -2610,6 +2610,14 @@ For a mantissa of length `n` with `4*n + 1144 < i64::MAX`, the final
 scale either agrees with the mathematical one or lies in the same
 underflow or overflow region for every possible top bit.
 
+For the raw mantissa, `accepted_layout` places every successful scan in
+a layout with one optional point and no other nondigits. `scan_prefix`
+proves the converse, including the final requirement that at least one
+digit was seen. It links the retained head, scale and sticky flag with
+the separate recurrences below. A Rust test exhausts short cases drawn
+from representatives of both letter cases, digits, the point and invalid
+bytes.
+
 The mantissa model starts from decoded nibbles. For any prefix its
 exact integer equals the retained head times 16 raised to the number of
 discarded digits, plus a smaller nonnegative tail. The sticky flag is
@@ -3263,6 +3271,32 @@ apply to arbitrary floating-point sequences. The ordinary
 both operand orders and a callback that switches the remaining comparisons
 from metamethod dispatch to mixed numeric operands.
 
+[Mixed ordering](mixed_order.smt2) checks eleven integer arithmetic
+obligations with Z3. It models binary64 conversion as rounding to the
+nearest grid point, breaking ties toward an even significand. It first
+checks the nearest-point rule and monotonicity for arbitrary signed
+quotients and nonnegative remainders. It then covers every integer
+spacing through 2^63, composing the same-spacing result across adjacent
+power-of-two boundaries. For the fractional case it admits every
+significand below 2^53 and every integer denominator of at least two.
+This includes all subnormals. It proves the two neighboring integers
+lie in the exact range and reduces both strict comparisons to those
+endpoints. This is an arithmetic model of the binary64 encoding and
+rounding rule. The Kani harnesses exercise the Rust conversions.
+
+For binary64 and signed 64-bit integers, the production comparison is
+exact by cases. NaNs remain unordered. Every float at least 2^63 exceeds
+every integer, including the largest integer, which rounds to 2^63 on
+conversion. The upper guard handles that case before any cast. An
+integral float in [−2^63, 2^63) converts exactly to a signed integer,
+including either zero. For a float below −2^63 the converted integer is
+at least −2^63 by monotonicity, so the fallback comparison remains
+strict. These outer cases include the two infinities. Finally, a finite
+fractional binary64 value has magnitude below 2^52 because the spacing
+from 2^52 onward is at least one. Integer magnitudes through 2^53 are
+exactly representable. Larger magnitudes still round to at least 2^53
+without changing sign and therefore cannot cross or tie that fraction.
+
 The [protected activation model](handler_frames.rs) checks the order
 of frame identities restored for an error handler and recovery of the
 protected caller prefix after nested attempts. The retry composition
@@ -3575,10 +3609,16 @@ The declaration projection in [assignment.rs](assignment.rs) distinguishes
 the receiver before initialization, the one checked after the RHS and
 the one selected after a successful lookup. These identities may
 differ due to callbacks. The source-linked `save_environment` decision
-keeps the initial receiver for long captured keys. Short keys assume a
-constant index that fits SETTABUP. Source checks guard fresh indexed
-reads and subsequent stores. This model treats each callback result as
-an input.
+keeps the initial receiver for captured keys longer than 40 bytes
+or outside the first 256 constants. `cached_receiver` projects each
+literal to its identity and checks that subsequent aliases cannot shift
+the first matching index across the SETTABUP threshold. Local receivers
+remain live at every index. Source checks guard pool construction, lookup,
+fresh indexed reads and subsequent stores. The projection assumes a
+successfully lowered body, a token count bounding its distinct constants,
+and correct equality for byte keys. The model treats each callback result
+as an input. Same-line siblings and repeated closure creation exercise the
+statement-vector identity used by the source cache.
 
 [The assignment model](assignment.rs) verifies the production
 `assignment_conflict` decision. It projects local cell identity to

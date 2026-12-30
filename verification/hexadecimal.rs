@@ -323,4 +323,146 @@ verus! {
             assert(radix(p.lost)==1);
         }
     }
+
+    // Refine the byte-by-byte point/seen loop to an independent layout:
+    // a dot at position p (p == len means absent), all other bytes digits.
+    spec fn nibble(b:u8) -> int {
+        if 48<=b<=57 {b-48} else if 65<=b<=70 {b-55}
+        else if 97<=b<=102 {b-87} else {16}
+    }
+
+    struct Scan {
+        point:bool,
+        seen:bool,
+        head:int,
+        sticky:bool,
+        scale:int,
+    }
+
+    spec fn scan(s:Seq<u8>,n:nat,x:int) -> Option<Scan>
+        decreases n,
+    {
+        if n==0 || n>s.len() {
+            Some(Scan {point:false,seen:false,head:0,sticky:false,
+                       scale:if x<0 {-clip(-x)} else {clip(x)}})
+        } else {
+            match scan(s,(n-1) as nat,x) {
+                None => None,
+                Some(a) => {
+                    let b=s[n-1];
+                    let d=nibble(b);
+                    if b==46 && !a.point {
+                        Some(Scan {point:true,seen:a.seen,head:a.head,sticky:a.sticky,scale:a.scale})
+                    } else if d==16 {
+                        None
+                    } else {
+                        let lost=full(a.head);
+                        Some(Scan {point:a.point,seen:true,
+                            head:if lost {a.head} else {16*a.head+d},
+                            sticky:a.sticky || (lost && d!=0),
+                            scale:adjust(a.scale,a.point,lost)})
+                    }
+                }
+            }
+        }
+    }
+
+    spec fn column(b:u8,dot:bool) -> bool {
+        if dot {b==46} else {nibble(b)<16}
+    }
+
+    spec fn layout(s:Seq<u8>,n:nat,p:nat) -> bool {
+        forall |j:int| 0<=j<n ==> column(#[trigger] s[j],j==p)
+    }
+
+    spec fn point_at(s:Seq<u8>,n:nat) -> nat
+        decreases n,
+    {
+        if n==0 || n>s.len() {0} else {
+            let previous=point_at(s,(n-1) as nat);
+            if previous<n-1 || s[n-1]==46 {previous} else {n}
+        }
+    }
+
+    // Every successful scan has a layout. In particular, a repeated
+    // dot or invalid byte cannot disappear after the head is full.
+    proof fn accepted_layout(s:Seq<u8>,n:nat,x:int)
+        requires n<=s.len(),
+        ensures ({
+            let p=point_at(s,n);
+            &&& p<=n
+            &&& scan(s,n,x).is_some() ==> (layout(s,n,p)
+                     && scan(s,n,x).unwrap().point==(p<n))
+        }),
+        decreases n,
+    {
+        if n==0 {return;}
+        let k=(n-1) as nat;
+        accepted_layout(s,k,x);
+        let prev=point_at(s,k);
+        let p=point_at(s,n);
+        if scan(s,n,x).is_some() {
+            assert(scan(s,k,x).is_some());
+            assert(layout(s,k,prev));
+            assert forall |j:int| 0<=j<n implies
+                column(#[trigger] s[j],j==p) by {
+                if j<k {
+                    assert((j==p)==(j==prev));
+                    assert(if j==prev {s[j]==46} else {nibble(s[j])<16});
+                } else {
+                    assert(j==n-1);
+                }
+            }
+        }
+    }
+
+    spec fn width(n:nat,p:nat) -> nat {
+        if n<=p {n} else {(n-1) as nat}
+    }
+
+    spec fn decoded(s:Seq<u8>,p:nat) -> Seq<u8> {
+        Seq::new(width(s.len(),p),|j:int| nibble(s[if j<p {j} else {j+1}]) as u8)
+    }
+
+    // Conversely a valid layout reconstructs the exact machine state
+    // modeled by the digit and scale recurrences. seen rejects "" and ".".
+    proof fn scan_prefix(s:Seq<u8>,n:nat,p:nat,x:int)
+        requires n<=s.len(), p<=s.len(), layout(s,n,p),
+        ensures ({
+            let d=decoded(s,p);
+            let m=width(n,p);
+            let a=scan(s,n,x);
+            &&& m<=d.len()
+            &&& (forall |j:int| 0<=j<m ==> #[trigger] d[j]<16)
+            &&& a.is_some()
+            &&& a.unwrap().point==(n>p)
+            &&& a.unwrap().seen==(m>0)
+            &&& a.unwrap().head==prefix(d,m).head
+            &&& a.unwrap().sticky==prefix(d,m).sticky
+            &&& a.unwrap().scale==scales(d,m,p,x)
+        }),
+        decreases n,
+    {
+        let d=decoded(s,p);
+        let m=width(n,p);
+        assert(m<=d.len());
+        if n==0 {return;}
+        let k=(n-1) as nat;
+        assert(layout(s,k,p));
+        scan_prefix(s,k,p,x);
+        let prior=width(k,p);
+        if k==p {
+            assert(s[n-1]==46);
+            assert(m==prior);
+        } else {
+            assert(nibble(s[n-1])<16);
+            assert(s[n-1]!=46);
+            assert(m==prior+1);
+            assert(d[m-1]==nibble(s[n-1]));
+            assert((m>p)==(k>p));
+        }
+        assert forall |j:int| 0<=j<m implies #[trigger] d[j]<16 by {
+            if j<prior { assert(d[j]<16); } else { assert(j==m-1); }
+        }
+    }
 }

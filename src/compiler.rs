@@ -91,7 +91,42 @@ pub struct FunctionLines {
 
 // Long identifiers share the scanner's literal owners, including those
 // used later by nested function prototypes. Most loads need no side table.
-pub(crate) type Identifiers = Option<Rc<HashSet<Rc<Vec<u8>>>>>;
+pub(crate) type Identifiers = Option<Rc<IdentifierSet>>;
+pub(crate) type FieldPool = std::cell::OnceCell<Option<HashSet<Vec<u8>>>>;
+
+#[derive(Clone, Default)]
+pub(crate) struct IdentifierSet {
+    pub(crate) names: HashSet<Rc<Vec<u8>>>,
+    fields: HashMap<*const Vec<u32>, FieldPool>,
+}
+
+impl IdentifierSet {
+    fn insert(&mut self, owner: Rc<Vec<u8>>) {
+        self.names.insert(owner);
+    }
+
+    pub(crate) fn get(&self, label: &Rc<Vec<u8>>) -> Option<&Rc<Vec<u8>>> {
+        self.names.get(label)
+    }
+
+    pub(crate) fn fields(&self, info: &FunctionLines) -> Option<&FieldPool> {
+        self.fields.get(&Rc::as_ptr(&info.statements))
+    }
+}
+
+// Every distinct literal or name needs at least one token. The bound
+// intentionally includes nested bodies; the emitter later decides the
+// exact set for each function. Its immutable statement vector already
+// identifies the prototype across closures, even for same-line siblings.
+fn statement_lines(ids: &mut Identifiers, lines: Vec<u32>, tokens: usize) -> Rc<Vec<u32>> {
+    let statements = Rc::new(lines);
+    if tokens > 256 {
+        Rc::make_mut(ids.get_or_insert_with(Rc::default))
+            .fields
+            .insert(Rc::as_ptr(&statements), FieldPool::new());
+    }
+    statements
+}
 type ParsedChunk = (Block, (FunctionLines, Identifiers), bool, usize);
 
 pub(crate) fn parse(source: &[u8]) -> Parsed<(Block, FunctionLines)> {
@@ -210,7 +245,7 @@ pub(crate) fn parse_runtime(
             FunctionLines {
                 source: name,
                 return_line,
-                statements: Rc::new(parser.lines),
+                statements: statement_lines(&mut parser.identifiers, parser.lines, parser.position),
                 first: 0,
                 last: 0,
                 captures: parser.empty_names.unwrap_or_default(),
@@ -247,6 +282,17 @@ enum LocalKind {
 }
 
 impl Expr {
+    // Parentheses preserve a literal's constant identity. Callers that
+    // require a bare upvalue or a multiple-result expression must still
+    // inspect the original receiver or expression.
+    pub(crate) fn unparen(&self) -> &Self {
+        let mut expr = self;
+        while let Self::Paren(inner) = expr {
+            expr = inner;
+        }
+        expr
+    }
+
     // lcode.c constfolding: use the VM's integer wrapping and float rules,
     // but leave exceptional operations, zero divisors, NaN and signed floating
     // zero for the VM. Never evaluate a string coercion or a metamethod here.
@@ -1514,10 +1560,15 @@ impl Parser<'_> {
         let labels = self.labels.take();
         let pending = std::mem::take(&mut self.pending);
         let outer = std::mem::take(&mut self.lines);
+        let start = self.position;
         let (body, violation) = self.statements()?;
         self.close("end", "function", first)?;
         self.check_scope(violation)?;
-        let statements = Rc::new(std::mem::replace(&mut self.lines, outer));
+        let statements = statement_lines(
+            &mut self.identifiers,
+            std::mem::replace(&mut self.lines, outer),
+            self.position - start,
+        );
         self.check_jumps()?;
         let scope = self.scopes.pop().expect("function scope");
         let captures = self.capture_names(scope.captured);
@@ -1574,11 +1625,8 @@ impl Parser<'_> {
     // Lua can reuse a local's own register while evaluating the RHS.
     // A global, upvalue, indexed read or call result instead occupies a
     // temporary. Leave literals and foldable expressions to the emitter.
-    fn operand_temporary(&self, mut value: &Expr) -> bool {
-        while let Expr::Paren(inner) = value {
-            value = inner;
-        }
-        match value {
+    fn operand_temporary(&self, value: &Expr) -> bool {
+        match value.unparen() {
             Expr::Var(name) => {
                 let scope = self.scopes.last().unwrap_or(&self.main_scope);
                 !self.bindings[scope.base..]

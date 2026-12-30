@@ -64,7 +64,7 @@ impl Control {
                         };
                         end
                     }
-                    _ => return Err(crate::ops::ForError::Message("invalid numeric limit")),
+                    _ => return Err(crate::ops::ForError::InvalidLimit),
                 };
                 let Some(remaining) = integer_remaining(*start, end, *delta) else {
                     return Ok(None);
@@ -77,7 +77,7 @@ impl Control {
                 }
                 Float(end)
             }
-            _ => return Err(crate::ops::ForError::Message("invalid numeric loop")),
+            _ => return Err(crate::ops::ForError::InvalidLoop),
         };
         Ok(Some(Self {
             counter,
@@ -421,24 +421,24 @@ fn check_conversion_precedence([a, b, c]: [u8; 3]) {
         crate::ops::numeric_for(input(a, 1), input(b, 2), input(c, 3))
     );
     let integer = (1..=2).contains(&a) && (1..=2).contains(&c);
-    let expected = if integer && c == 1 {
-        Some(ForError::Message("'for' step is zero"))
+    if integer && c == 1 {
+        assert!(matches!(result, Err(ForError::ZeroStep)));
     } else if b == 0 {
-        Some(ForError::Operand("limit", Table(2)))
+        assert!(matches!(result, Err(ForError::Limit(Table(2)))));
     } else if c == 0 {
-        Some(ForError::Operand("step", Table(3)))
+        assert!(matches!(result, Err(ForError::Step(Table(3)))));
     } else if a == 0 {
-        Some(ForError::Operand("initial value", Table(1)))
+        assert!(matches!(result, Err(ForError::Initial(Table(1)))));
     } else if c == 1 || c == 3 {
-        Some(ForError::Message("'for' step is zero"))
+        assert!(matches!(result, Err(ForError::ZeroStep)));
     } else {
-        None
-    };
-    assert_eq!(result.err(), expected);
+        assert!(result.is_ok());
+    }
 }
 
 #[cfg(kani)]
 #[kani::proof]
+#[kani::unwind(2)]
 fn for_conversion_precedence() {
     check_conversion_precedence(kani::any());
 }
@@ -457,11 +457,11 @@ fn conversion_classes_use_the_same_dispatch_as_numeric_strings() {
     let bad = string(b"not a number");
     assert_eq!(
         numeric_for(Int(1), bad.clone(), Int(0)),
-        Err(ForError::Message("'for' step is zero"))
+        Err(ForError::ZeroStep)
     );
     assert_eq!(
         numeric_for(string(b"1"), bad.clone(), Int(0)),
-        Err(ForError::Operand("limit", bad))
+        Err(ForError::Limit(bad))
     );
     assert_eq!(
         numeric_for(Int(2), string(b"3"), Int(1)),
@@ -494,10 +494,7 @@ fn check_float_entry(start: u64, end: u64, step: u64) {
         Float(f64::from_bits(step)),
     );
     if step & !SIGN == 0 {
-        assert_eq!(
-            prepared.err(),
-            Some(crate::ops::ForError::Message("'for' step is zero"))
-        );
+        assert_eq!(prepared.err(), Some(crate::ops::ForError::ZeroStep));
         return;
     }
     let ordered = start & !SIGN <= INF && end & !SIGN <= INF;

@@ -99,7 +99,31 @@ impl Lua {
 }
 
 impl Closure {
+    fn field_pool(&self) -> Option<&crate::compiler::FieldPool> {
+        self.identifiers.as_ref()?.fields(&self.lines)
+    }
+
+    pub(super) fn wide_field(&self, key: &[u8]) -> bool {
+        let Some(pool) = self.field_pool() else {
+            return false;
+        };
+        // Reuse prior dumps and register entries. If this source cannot
+        // be lowered, preserve the source interpreter's short-key path.
+        if pool.get().is_none() && self.lower_frame().is_err() {
+            let _ = pool.set(None);
+        }
+        matches!(pool.get(), Some(Some(names)) if !names.contains(key))
+    }
+
     fn lower_frame(&self) -> Result<(crate::codegen::Lowered, Vec<&str>)> {
+        let result = self.lower_body()?;
+        if let Some(pool) = self.field_pool() {
+            pool.get_or_init(|| crate::codegen::inline_fields(&result.0.proto));
+        }
+        Ok(result)
+    }
+
+    fn lower_body(&self) -> Result<(crate::codegen::Lowered, Vec<&str>)> {
         if self.lines.first == 0 {
             let lowered = crate::codegen::lower_main(
                 &self.body,

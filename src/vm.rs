@@ -459,6 +459,16 @@ impl Env {
                     .any(|(local, _)| local.as_ref() == name))
     }
 
+    fn save_field(&self, captured: bool, key: &[u8]) -> bool {
+        let wide = captured
+            && key.len() <= crate::chunk::MAX_SHORT_STRING
+            && self
+                .captured
+                .as_ref()
+                .is_some_and(|frame| frame.wide_field(key));
+        save_environment(captured, key.len(), wide)
+    }
+
     fn globals(&self, vm: &Lua) -> Value {
         self.resolve(vm, "_ENV", &self.locals["_ENV"])
             .borrow()
@@ -558,11 +568,11 @@ impl Operand {
     }
 }
 
-// SETTABUP can address a short field through a live upvalue. A long
-// key first materializes the captured receiver in a register. A local
-// _ENV already occupies its own register, so it stays live in both cases.
-fn save_environment(captured: bool, length: usize) -> bool {
-    captured && length > crate::chunk::MAX_SHORT_STRING
+// SETTABUP needs a short name at an encodable constant index. Otherwise
+// Lua loads a captured receiver into a register before evaluating the
+// RHS. A local receiver already occupies a register and stays live.
+fn save_environment(captured: bool, length: usize, wide: bool) -> bool {
+    captured && (length > crate::chunk::MAX_SHORT_STRING || wide)
 }
 
 enum Target {
@@ -1331,7 +1341,7 @@ impl Lua {
                             .get_key_value("_ENV")
                             .ok_or("missing environment")?;
                         let captured = env.captured_slot("_ENV", slot);
-                        if save_environment(captured, name.len()) {
+                        if env.save_field(captured, name.as_bytes()) {
                             let receiver = env.globals(self);
                             self.roots.value(&receiver);
                             Operand::Saved(receiver)
@@ -1345,14 +1355,13 @@ impl Lua {
                 ))
             }
             Expr::Index(base, key) => {
-                let short = matches!(key.as_ref(), Expr::Bytes(s) if s.len() <= 40);
                 let mut table = self.operand(env, base, true)?;
                 let index = self.operand(env, key, false)?;
                 // Without SETTABUP, a captured table is loaded after the key
                 // and before the RHS. A local table remains live for the store.
-                if !short
-                    && matches!(base.as_ref(), Expr::Var(_))
+                if matches!(base.as_ref(), Expr::Var(_))
                     && matches!(table, Operand::Captured(..))
+                    && !matches!(key.unparen(), Expr::Bytes(s) if !env.save_field(true, s))
                 {
                     let value = table.read(self, env);
                     self.roots.value(&value);
@@ -3179,7 +3188,7 @@ impl Lua {
                 let captured = env.captured_slot("_ENV", &env.locals["_ENV"]);
                 let saved = names
                     .iter()
-                    .any(|name| save_environment(captured, name.len()))
+                    .any(|name| env.save_field(captured, name.as_bytes()))
                     .then(|| {
                         let receiver = env.globals(self);
                         self.roots.value(&receiver);
@@ -3198,7 +3207,7 @@ impl Lua {
                     }
                     // __index can redirect _ENV before the store.
                     let receiver = match &saved {
-                        Some(value) if save_environment(captured, name.len()) => value.clone(),
+                        Some(value) if env.save_field(captured, name.as_bytes()) => value.clone(),
                         _ => env.globals(self),
                     };
                     self.assign_op(receiver, key, at(&values, i))?

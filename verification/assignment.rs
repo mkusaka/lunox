@@ -410,28 +410,70 @@ mod chunk {
     pub(crate) const MAX_SHORT_STRING: usize = 40;
 }
 
-    fn save_environment(captured: bool, length: usize) -> (save: bool)
-        ensures save == (captured && length > 40),
+    fn short_constant(index: usize) -> (out: bool)
+        ensures out == (index <= 255),
     {
         // START RUST
-        captured && length > crate::chunk::MAX_SHORT_STRING
+        u8::try_from(index).is_ok()
         // END RUST
     }
 
+    fn save_environment(captured: bool, length: usize, wide: bool) -> (save: bool)
+        ensures save == (captured && (length > 40 || wide)),
+    {
+        // START RUST
+        captured && (length > crate::chunk::MAX_SHORT_STRING || wide)
+        // END RUST
+    }
+
+// A pool entry is the identity of a literal (equal bytes have the same
+// identity). Even if a later slot repeats the spelling only its first
+// occurrence determines the assignment target. A local stays live.
+fn cached_receiver(captured:bool, length:usize, pool:&[u64], key:u64, first:usize)
+    -> (save:bool)
+    requires
+        first < pool.len(), pool@[first as int] == key,
+        forall |j:int| 0 <= j < first ==> #[trigger] pool@[j] != key,
+    ensures save == (captured && (length > 40 || first > 255)),
+{
+    let mut seen = false;
+    let mut i = 0usize;
+    while i < pool.len() && i < 256
+        invariant
+            i <= pool.len(), i <= 256,
+            first < pool.len(), pool@[first as int] == key,
+            forall |j:int| 0 <= j < first ==> #[trigger] pool@[j] != key,
+            seen == (first < i),
+        decreases pool.len() - i,
+    {
+        let inline = short_constant(i);
+        assert(inline);
+        if pool[i] == key {
+            if i < first {
+                assert(pool@[i as int] != key);
+            }
+            seen = true;
+        }
+        i += 1;
+    }
+    assert(seen == (first < 256));
+    let wide = pool.len() > 256 && !seen;
+    save_environment(captured, length, wide)
+}
+
 // Receiver identities may coincide. The initializer and the name
-// lookup can each replace _ENV independently. Short fields are assumed
-// to have an encodable constant index.
-fn declaration(captured:bool, length:usize, before:u64, after_rhs:u64,
+// lookup can each replace _ENV independently.
+fn declaration(captured:bool, length:usize, wide:bool, before:u64, after_rhs:u64,
                after_lookup:u64, defined:bool) -> (out:(u64,Option<u64>))
     ensures
         out.0 == after_rhs,
         match out.1 {
             None => defined,
             Some(receiver) => !defined &&
-                receiver == (if captured && length > 40 {before} else {after_lookup}),
+                receiver == (if captured && (length > 40 || wide) {before} else {after_lookup}),
         },
 {
-    let saved = if save_environment(captured, length) {Some(before)} else {None};
+    let saved = if save_environment(captured, length, wide) {Some(before)} else {None};
     if defined {
         return (after_rhs, None);
     }

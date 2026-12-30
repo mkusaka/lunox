@@ -217,6 +217,37 @@ verus! {
     // Each promoted buffer consumes the current slot, even after a
     // debug write. Captured indices arrive innermost first. Reversing
     // that list and popping from the end preserves exactly that order.
+    // Nested loads append their resources in encounter order. Each
+    // lexical scope contributes cells in reverse registration order.
+    spec fn append_scope(inside:Seq<int>, local:Seq<int>) -> Seq<int> {
+        inside + Seq::new(local.len(),|i:int| local[local.len()-1-i])
+    }
+
+    proof fn nested_order(inside:Seq<int>, local:Seq<int>, outer:Seq<int>, step:int)
+        requires 0<=step<inside.len()+local.len()+outer.len(),
+        ensures ({
+            let pending=append_scope(append_scope(inside,local),outer);
+            &&& pending.len()==inside.len()+local.len()+outer.len()
+            &&& pending[step]==(if step<inside.len() {inside[step]}
+                else if step<inside.len()+local.len() {
+                    local[inside.len()+local.len()-1-step]
+                } else {outer[pending.len()-1-step]})
+        }),
+    {
+        let first=append_scope(inside,local);
+        let pending=append_scope(first,outer);
+        if step<first.len() {
+            assert(pending[step]==first[step]);
+            if step>=inside.len() {
+                let rev=Seq::new(local.len(),|i:int| local[local.len()-1-i]);
+                assert(first[step]==rev[step-inside.len()]);
+            }
+        } else {
+            let rev=Seq::new(outer.len(),|i:int| outer[outer.len()-1-i]);
+            assert(pending[step]==rev[step-first.len()]);
+        }
+    }
+
     proof fn close_marker(captured:Seq<int>,slots:Seq<usize>,
                           edited:int,replacement:usize,step:int)
         requires
@@ -399,3 +430,22 @@ verus! {
 //     result
 // }
 // END native_subcall
+
+// BEGIN retain_loader_closers
+// fn retain_loader_closers(&mut self, slots: &mut Vec<Slot>) {
+//     if !slots.is_empty()
+//         && self.pending_error.is_some()
+//         && self.debug_state.require_base.is_some()
+//         && self.debug_state.retry_depth == Some(self.native_depth)
+//         && (self.debug_state.sole_base_throw() || self.debug_state.nested_base_throw())
+//         && !self.threads.closing_self()
+//         && self.threads.peer_failure.as_ref().is_some_and(|failure| {
+//             failure.id == self.threads.current && failure.deferred.is_empty()
+//         })
+//     {
+//         self.debug_state
+//             .require_closers
+//             .extend(slots.drain(..).rev());
+//     }
+// }
+// END retain_loader_closers

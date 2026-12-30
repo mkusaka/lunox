@@ -1012,6 +1012,25 @@ mod tests {
     }
 
     #[test]
+    fn hexadecimal_mantissa_grammar() {
+        let alphabet = b"0aF.g+";
+        for len in 0..=4 {
+            for mut code in 0..alphabet.len().pow(len) {
+                let mut raw = String::new();
+                for _ in 0..len {
+                    raw.push(char::from(alphabet[code % alphabet.len()]));
+                    code /= alphabet.len();
+                }
+                let digits = raw.bytes().filter(u8::is_ascii_hexdigit).count();
+                let points = raw.matches('.').count();
+                let valid = digits != 0 && points <= 1 && digits + points == raw.len();
+                raw.push_str("p0");
+                assert_eq!(super::hex_number(&raw).is_some(), valid, "{raw}");
+            }
+        }
+    }
+
+    #[test]
     fn hexadecimal_long_tails_and_exponent_saturation() {
         let zeros = "0".repeat(4096);
         for (literal, expected) in [

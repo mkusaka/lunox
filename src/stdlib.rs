@@ -903,6 +903,51 @@ mod tests {
     }
 
     #[test]
+    fn decimal_midpoints_and_signed_zero() {
+        let one = 1.0_f64.to_bits();
+        // The two exact midpoints are 1 + 2^-53 and 1 + 3 * 2^-53.
+        // The last decimal place also checks both sides of the first tie.
+        for (raw, bits) in [
+            (
+                "1.00000000000000011102230246251565404236316680908203124",
+                one,
+            ),
+            (
+                "1.00000000000000011102230246251565404236316680908203125",
+                one,
+            ),
+            (
+                "1.00000000000000011102230246251565404236316680908203126",
+                one + 1,
+            ),
+            (
+                "1.00000000000000033306690738754696212708950042724609375",
+                one + 2,
+            ),
+            ("0.0", 0),
+            ("2.4703282292062327e-324", 0),
+            ("2.4703282292062328e-324", 1),
+            ("2.2250738585072011e-308", f64::MIN_POSITIVE.to_bits() - 1),
+            ("2.2250738585072012e-308", f64::MIN_POSITIVE.to_bits()),
+            ("1.7976931348623158e308", f64::MAX.to_bits()),
+            ("1.7976931348623159e308", f64::INFINITY.to_bits()),
+        ] {
+            match crate::lexer::lex(raw.as_bytes()).as_deref() {
+                Ok([Token::Float(n), Token::Eof]) => assert_eq!(n.to_bits(), bits, "{raw}"),
+                other => panic!("unexpected tokenization of {raw}: {other:?}"),
+            }
+            for (sign, expected) in [("+", bits), ("-", bits | (1_u64 << 63))] {
+                let text = format!(" \t{sign}{raw}\r");
+                let Some(Float(value)) = numeric_string(text.as_bytes(), None) else {
+                    panic!("expected a float for {text:?}");
+                };
+                assert_eq!(value.to_bits(), expected, "{text:?}");
+            }
+        }
+        assert!(matches!(numeric_string(b"-0", None), Some(Int(0))));
+    }
+
+    #[test]
     fn numeric_base_and_extremes() {
         assert!(matches!(
             numeric_string(b" -FF ", Some(16)),

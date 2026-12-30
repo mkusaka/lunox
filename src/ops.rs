@@ -48,8 +48,12 @@ pub fn render(v: &Value) -> Vec<u8> {
 // Mixed comparison with the limit avoids rounding i64::MAX up to 2^63.
 #[derive(Debug, PartialEq)]
 pub(crate) enum ForError {
-    Operand(&'static str, Value),
-    Message(&'static str),
+    Initial(Value),
+    Limit(Value),
+    Step(Value),
+    ZeroStep,
+    InvalidLimit,
+    InvalidLoop,
 }
 
 pub(crate) fn numeric_for(
@@ -74,23 +78,23 @@ pub(crate) fn numeric_for_with(
         Bytes(_) => parse_string(value),
         _ => None,
     };
-    let to_float = |which, value: &Value| match number(value) {
-        Some(Float(n)) => Ok(n),
-        Some(Int(n)) => Ok(n as f64),
-        _ => Err(ForError::Operand(which, value.clone())),
+    let to_float = |value: &Value| match number(value) {
+        Some(Float(n)) => Some(n),
+        Some(Int(n)) => Some(n as f64),
+        _ => None,
     };
     if matches!((&initial, &step), (Int(_), Int(_))) {
         if matches!(step, Int(0)) {
-            return Err(ForError::Message("'for' step is zero"));
+            return Err(ForError::ZeroStep);
         }
-        let bound = number(&limit).ok_or_else(|| ForError::Operand("limit", limit.clone()))?;
+        let bound = number(&limit).ok_or(ForError::Limit(limit))?;
         return Ok((initial, bound, step));
     }
-    let bound = to_float("limit", &limit)?;
-    let delta = to_float("step", &step)?;
-    let start = to_float("initial value", &initial)?;
+    let bound = to_float(&limit).ok_or(ForError::Limit(limit))?;
+    let delta = to_float(&step).ok_or(ForError::Step(step))?;
+    let start = to_float(&initial).ok_or(ForError::Initial(initial))?;
     if delta == 0.0 {
-        return Err(ForError::Message("'for' step is zero"));
+        return Err(ForError::ZeroStep);
     }
     Ok((Float(start), Float(bound), Float(delta)))
 }

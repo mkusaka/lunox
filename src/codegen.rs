@@ -256,6 +256,26 @@ fn short_constant(index: usize) -> bool {
     u8::try_from(index).is_ok()
 }
 
+// The pool is already deduplicated by the emitter. Retain only short
+// names at encodable indices, bounded independently of program length.
+pub(crate) fn inline_fields(proto: &Proto) -> Option<HashSet<Vec<u8>>> {
+    if proto.constants.len() <= 256 {
+        return None;
+    }
+    let mut names = HashSet::new();
+    for (index, value) in proto.constants.iter().enumerate() {
+        if !short_constant(index) {
+            break;
+        }
+        if let Constant::Bytes(name) = value
+            && name.len() <= MAX_SHORT_STRING
+        {
+            names.insert(name.as_ref().clone());
+        }
+    }
+    Some(names)
+}
+
 pub(crate) fn can_emit_self(index: usize, len: usize) -> bool {
     len <= MAX_SHORT_STRING && short_constant(index)
 }
@@ -441,8 +461,10 @@ impl Lowered {
         identifiers: &crate::compiler::Identifiers,
     ) -> (Proto, Origin) {
         let mut origin = Origin::source(info, self.children);
-        if let Some(ids) = identifiers {
-            origin.bind_identifiers(&mut self.proto, ids);
+        if let Some(ids) = identifiers
+            && !ids.names.is_empty()
+        {
+            origin.bind_identifiers(&mut self.proto, &ids.names);
         }
         (self.proto, origin)
     }
@@ -980,7 +1002,7 @@ impl Generator<'_> {
     // A bare local stays in its own register until a later assignment
     // conflicts with it. Other operands are evaluated once, left to right.
     fn operand(&mut self, expr: &Expr, next: &mut usize) -> Result<usize> {
-        if let Expr::Var(name) = Self::unparen(expr)
+        if let Expr::Var(name) = expr.unparen()
             && let Some(reg) = self.local(name)
         {
             return Ok(reg);
@@ -1003,7 +1025,7 @@ impl Generator<'_> {
                 }
             }
             Expr::Index(table, key) => {
-                if let Expr::Bytes(bytes) = key.as_ref() {
+                if let Expr::Bytes(bytes) = key.unparen() {
                     // Lower the receiver before interning the key. At the
                     // 255/256 boundary this determines which access fits.
                     let source = if let Expr::Var(name) = table.as_ref()
@@ -1017,7 +1039,7 @@ impl Generator<'_> {
                     let k = self.constant(Constant::Bytes(bytes.clone()));
                     return self.string_field(source, k, bytes.len(), next);
                 }
-                if let Expr::Int(i) = key.as_ref()
+                if let Expr::Int(i) = key.unparen()
                     && let Ok(index) = u8::try_from(*i)
                 {
                     return Ok(Place::Integer(self.operand(table, next)?, index.into()));
@@ -1080,7 +1102,7 @@ impl Generator<'_> {
             // publishing the result. Keep any key/base temporaries above
             // the locals, so a callback can still see the old target.
             if let Expr::Unary(_, value) = expr
-                && let Expr::Var(name) = Self::unparen(value)
+                && let Expr::Var(name) = value.unparen()
                 && self.local(name).is_some()
             {
                 return self.expr(expr, dest);
@@ -1315,7 +1337,7 @@ impl Generator<'_> {
 
     fn return_statement(&mut self, exprs: &[Expr]) -> Result<()> {
         if let [expr] = exprs
-            && let Expr::Var(name) = Self::unparen(expr)
+            && let Expr::Var(name) = expr.unparen()
             && let Some(reg) = self.local(name)
         {
             return self.return_values(reg, 2);
@@ -1875,20 +1897,13 @@ impl Generator<'_> {
         Ok(())
     }
 
-    fn unparen(mut expr: &Expr) -> &Expr {
-        while let Expr::Paren(inner) = expr {
-            expr = inner;
-        }
-        expr
-    }
-
     // Both operands produce booleans under NOT, so De Morgan preserves
     // the selected value as well as short-circuiting and evaluation order.
     fn logical_not(&mut self, expr: &Expr, dest: usize) -> Result<()> {
         if let Some(b) = Self::literal_truth(expr) {
             return self.emit(if b { Op::Loadfalse } else { Op::Loadtrue }, dest, 0, 0);
         }
-        match Self::unparen(expr) {
+        match expr.unparen() {
             Expr::Binary(op @ ("and" | "or"), left, right, None) => {
                 self.logical_not(left, dest)?;
                 self.emit_k(Op::Test, dest, 0, 0, *op == "and")?;
@@ -1898,7 +1913,7 @@ impl Generator<'_> {
             }
             Expr::Unary("not", inner)
                 if matches!(
-                    Self::unparen(inner),
+                    inner.unparen(),
                     Expr::Binary("==" | "~=" | "<" | "<=" | ">" | ">=", ..)
                 ) =>
             {
@@ -2116,7 +2131,7 @@ impl Generator<'_> {
         let Some(event) = Self::arithmetic(op) else {
             return Ok(false);
         };
-        let local = |value: &Expr| match Self::unparen(value) {
+        let local = |value: &Expr| match value.unparen() {
             Expr::Var(name) => self.local(name),
             _ => None,
         };
@@ -3230,6 +3245,41 @@ print(obj:sum(1),get():sum(2),obj:abcdefghijklmnopqrstuvwxyz0123456789abcdef(3),
     }
 
     #[test]
+    fn field_cache_matches_emitted_pool() -> Result<()> {
+        for n in [255usize, 256, 260] {
+            for reused in [false, true] {
+                let fields = (0..n)
+                    .map(|i| {
+                        if reused && i == 0 {
+                            "'value'".to_owned()
+                        } else {
+                            format!("'field{i}'")
+                        }
+                    })
+                    .collect::<Vec<_>>()
+                    .join(",");
+                let source = format!("local t={{{fields}}}; value=1; value=2");
+                let proto = compile_chunk(source.as_bytes(), b"=pool")?;
+                let indices = proto
+                    .constants
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, k)| {
+                        matches!(k, Constant::Bytes(s) if s.as_slice() == b"value").then_some(i)
+                    })
+                    .collect::<Vec<_>>();
+                let expected = if reused { 0 } else { n };
+                assert_eq!(indices, [expected]);
+                let wide =
+                    inline_fields(&proto).is_some_and(|names| !names.contains(b"value".as_slice()));
+                assert_eq!(wide, expected >= 256);
+            }
+        }
+        crate::Lua::new().run(include_bytes!("../tests/lua/assignment-pool.lua"))?;
+        Ok(())
+    }
+
+    #[test]
     fn fixed_tail_adjustment_and_reverse_store_order() -> Result<()> {
         for (total, prefix, encoded) in [
             (0, 0, Some(1)),
@@ -3254,6 +3304,26 @@ print(obj:sum(1),get():sum(2),obj:abcdefghijklmnopqrstuvwxyz0123456789abcdef(3),
         let source = include_bytes!("../tests/lua/assignment-global.lua");
         crate::Lua::new().run(source)?;
         let proto = compile_chunk(source, b"=globals")?;
+        for strip in [false, true] {
+            crate::Lua::new().run_bytecode(&crate::chunk::dump(&proto, strip)?)?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn parentheses_preserve_constant_keys_but_discharge_captured_receivers() -> Result<()> {
+        let source = include_bytes!("../tests/lua/assignment-parens.lua");
+        crate::Lua::new().run(source)?;
+        let proto = compile_chunk(source, b"=parens")?;
+        let stores = proto.protos[2]
+            .code
+            .iter()
+            .copied()
+            .map(Instruction)
+            .filter_map(|i| i.name().ok())
+            .filter(|&op| matches!(op, "SETTABUP" | "SETFIELD" | "SETTABLE"))
+            .collect::<Vec<_>>();
+        assert_eq!(stores, ["SETTABUP", "SETTABUP", "SETFIELD"]);
         for strip in [false, true] {
             crate::Lua::new().run_bytecode(&crate::chunk::dump(&proto, strip)?)?;
         }

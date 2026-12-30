@@ -201,6 +201,7 @@ KERNELS = [
     ("vm", "selection", "selector_prefix"),
     ("vm", "assignment", "assignment_conflict"),
     ("vm", "assignment", "save_environment"),
+    ("codegen", "assignment", "short_constant"),
     ("vm", "assignment", "vararg_width"),
     ("codegen", "assignment", "adjusted_arity"),
     ("codegen", "assignment", "rewrite_conflict"),
@@ -2038,7 +2039,7 @@ impl FailedCallback {
             (codegen, ".map(|child| Self::decoded(child, owners))"),
             (codegen, "self.proto.protos.push(lowered.proto);"),
             (codegen, "let mut origin = Origin::source(info, self.children);"),
-            (codegen, "origin.bind_identifiers(&mut self.proto, ids);"),
+            (codegen, "origin.bind_identifiers(&mut self.proto, &ids.names);"),
             (bytevm, "let origin = crate::codegen::Origin::decoded(&proto, names);"),
             (bytevm, "origin: f.origin.children()[ins.bx()].clone(),"),
         ):
@@ -3827,8 +3828,26 @@ impl HostStrings {
         compact = "".join(rust.split())
         emitter = "".join((ROOT / "src/codegen.rs").read_text().split())
         chunk = "".join((ROOT / "src/chunk.rs").read_text().split())
+        parser = "".join((ROOT / "src/compiler.rs").read_text().split())
+        dump = "".join((ROOT / "src/dump.rs").read_text().split())
         if (chunk.count("constMAX_SHORT_STRING:usize=40;") != 1
-                or compact.count("save_environment(captured,name.len())") != 3
+                or parser.count("iftokens>256{") != 1
+                or parser.count(".fields.get(&Rc::as_ptr(&info.statements))") != 1
+                or parser.count(".insert(Rc::as_ptr(&statements),FieldPool::new());") != 1
+                or dump.count("pool.get_or_init(||crate::codegen::inline_fields(&result.0.proto));") != 1
+                or dump.count("matches!(pool.get(),Some(Some(names))if!names.contains(key))") != 1
+                or emitter.count("ifproto.constants.len()<=256{returnNone;}") != 1
+                or emitter.count("for(index,value)inproto.constants.iter().enumerate(){if!short_constant(index){break;}") != 1
+                or emitter.count("names.insert(name.as_ref().clone());") != 1
+                or emitter.count("letliterals=self.literals.get_or_insert_with(||{") != 1
+                or emitter.count("index.insert(Literal::from(v),i);") != 1
+                or emitter.count("*literals.entry(key).or_insert_with(||") != 1
+                or emitter.count("iflen<=crate::chunk::MAX_SHORT_STRING&&short_constant(k){") != 1
+                or compact.count("save_environment(captured,key.len(),wide)") != 1
+                or compact.count("env.save_field(captured,name.as_bytes())") != 3
+                or compact.count("!matches!(key.unparen(),Expr::Bytes(s)if!env.save_field(true,s))") != 1
+                or emitter.count("ifletExpr::Bytes(bytes)=key.unparen(){") != 1
+                or parser.count("whileletSelf::Paren(inner)=expr{expr=inner;}") != 1
                 or compact.count(".lookup_op(env.globals(self),key.clone())") != 1
                 or compact.count("self.assign_op(receiver,key,at(&values,i))?.finish(self)?;") != 1
                 or emitter.count("letcheck=ifmatches!(place,Place::Index(..)){") != 1
@@ -5835,6 +5854,13 @@ let method = method?;
         seen = true;
     }
     seen.then(|| Token::Float(hex_float(significand, scale, sticky)))""",
+            """fn digit(byte: u8) -> Option<u32> {
+    char::from(byte).to_digit(16)
+}""",
+            """    if raw.is_empty() {
+        return None;
+    }
+    if !raw.contains(['.', 'p', 'P']) {""",
             "let n = raw.bytes().try_fold(0_i64, hex_integer_step)?;",
             "Some(value.wrapping_mul(16).wrapping_add(i64::from(digit(byte)?)))",
             "let exponent = scale.saturating_add(i64::from(63 - zeros));",
@@ -6954,6 +6980,7 @@ def check_handler_frames():
         ("coroutine", "fn finish_require_trace"),
         ("debug", "pub(super) fn nested_base_throw"),
         ("debug", "pub(super) fn sole_base_throw"),
+        ("vm", "fn retain_loader_closers"),
         ("vm", "fn native_subcall"),
     ):
         rust = (ROOT / f"src/{module}.rs").read_text(encoding="utf8")
@@ -6970,6 +6997,18 @@ def check_handler_frames():
         excerpt = "\n".join(line.removeprefix("// ") for line in projection[0].splitlines())
         if dedent(code[0]) != excerpt:
             raise ValueError(f"review handler frame ordering, slot roots and cleanup in {name}")
+    for module, branch in (
+        ("vm", """        if outcome.is_err() {
+            self.retain_loader_closers(&mut closers);
+        }
+        self.finish_targets(closers, outcome)"""),
+        ("bytevm", """        if result.is_err() && !frame.normal_close() {
+            self.retain_loader_closers(&mut frame.closers.values);
+        }
+        frame.close(self, result)"""),
+    ):
+        if (ROOT / f"src/{module}.rs").read_text().count(branch) != 1:
+            raise ValueError("review nested loader ownership on error")
     print("handler activation transfer matches")
 
 
