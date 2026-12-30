@@ -9,6 +9,8 @@ if [[ ${LUNOX_UBSAN:-0} == 1 ]]; then
     flags+=(-fsanitize=undefined -fno-sanitize-recover=all)
 fi
 bash scripts/build-host.sh
+cc "${flags[@]}" -pthread c-host/rejection.c -o "$out/rejection"
+timeout 15 "$out/rejection"
 for name in compare extra threads; do
     cc "${flags[@]}" -c "c-host/$name.c" -o "$out/$name.o"
     cc "${flags[@]}" "$out/$name.o" "$src/liblua.a" -lm -ldl -o "$out/reference"

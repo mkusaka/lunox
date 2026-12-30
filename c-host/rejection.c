@@ -1,0 +1,145 @@
+/* Inject a host-protocol rejection after C has acquired a resource.
+ * This tests the adapter's unwind path independently of the Rust VM. */
+#define LUNOX_ENTRY "rejecting_peer"
+#include "client.c"
+#include <assert.h>
+#include <stddef.h>
+
+typedef union { size_t bytes; max_align_t alignment; } Prefix;
+static size_t live, disposals, deny;
+
+static void *tracked(void *ud, void *p, size_t old, size_t bytes) {
+    (void)ud;
+    Prefix *block=p ? (Prefix *)p-1 : NULL;
+    if (block) assert(block->bytes==old);
+    if (!bytes) {
+        if (block) --live;
+        free(block);
+        return NULL;
+    }
+    if (bytes==deny) return NULL;
+    if (!block) ++live;
+    block=realloc(block,sizeof(*block)+bytes);
+    assert(block);
+    block->bytes=bytes;
+    return block+1;
+}
+
+static void *dispose(void *ud, void *p, size_t old, size_t bytes) {
+    (void)ud;
+    assert(p && !bytes && old==6);
+    free(p);
+    ++disposals;
+    return NULL;
+}
+
+/* A diagnostic larger than the drain buffer exercises multiple reads.
+ * Each subsequent request also checks that the stream stayed framed. */
+void run_vm(void (*ready)(uintptr_t,int), uintptr_t token,
+            int (*pending)(uintptr_t), uintptr_t state) {
+    (void)pending;
+    (void)state;
+    int pair[2];
+    assert(!socketpair(AF_UNIX,SOCK_STREAM,0,pair));
+    ready(token,pair[0]);
+    int fd=pair[1];
+    int64_t next=3;
+    char error[8193];
+    memset(error,'!',sizeof(error));
+    for (;;) {
+        char op[16];
+        int64_t words[3];
+        assert(transfer(fd,op,sizeof(op),0) && transfer(fd,words,sizeof(words),0));
+        if (!strcmp(op,"finish")) break;
+        if (!strcmp(op,"rehash")) {
+            int64_t id=words[0], commit=words[1];
+            int64_t plan[]={119,id,16,96,40};
+            assert(transfer(fd,plan,sizeof(plan),1));
+            assert(transfer(fd,op,sizeof(op),0) && transfer(fd,words,sizeof(words),0));
+            assert(!strcmp(op,"objectready") && !words[1] && !words[2]);
+            if (words[0]) {
+                assert(words[0]==id);
+                int64_t result[]={120,commit ? id : -id,0};
+                assert(transfer(fd,result,sizeof(result),1));
+            }
+            int64_t done[]={0,words[0],0};
+            assert(transfer(fd,done,sizeof(done),1));
+            continue;
+        }
+        if (!strcmp(op,"tablelayout")) {
+            int64_t reply[]={0,next,16,64,128};
+            assert(transfer(fd,reply,sizeof(reply),1));
+            continue;
+        }
+        int64_t id=0;
+        assert(words[2]>0 && words[2]<=8 && transfer(fd,&id,(size_t)words[2],0));
+        if (!strcmp(op,"tablecommit")) assert(id==next++);
+        else if (!strcmp(op,"external")) assert(words[2]==5);
+        else assert(!strcmp(op,"ud") && words[2]==8 && id>0);
+        int64_t response[]={-1,0,sizeof(error)};
+        assert(transfer(fd,response,sizeof(response),1));
+        assert(transfer(fd,error,sizeof(error),1));
+    }
+    int64_t ack[3]={0};
+    assert(transfer(fd,ack,sizeof(ack),1));
+    close(fd);
+}
+
+static void rejected(lua_State *L, int tag) {
+    size_t before=live;
+    jmp_buf scope;
+    L->handler=&scope;
+    if (!setjmp(scope)) {
+        if (tag==LUA_TSTRING) lua_pushexternalstring(L,strdup("hello"),5,dispose,NULL);
+        else if (tag==LUA_TUSERDATA) lua_newuserdatauv(L,16384,7);
+        else lua_createtable(L,64,128);
+        abort();
+    }
+    L->handler=NULL;
+    assert(live==before);
+}
+
+static void rehash(lua_State *L) {
+    size_t before=live;
+    uint64_t layout[]={48,22};
+    int64_t id=256;
+    assert(register_constructor(L,id,0,layout));
+    ObjectAddress *address=(ObjectAddress *)*identity_slot(L,id);
+    assert(address && live==before+3);
+    void *hash=address->capacity[0].data,*array=address->capacity[1].data;
+    /* Reject each reservation in turn, then simulate VM rollback. */
+    size_t failures[]={96,40,0};
+    for (size_t i=0; i<3; ++i) {
+        deny=failures[i];
+        assert(request(L,"rehash",id,0,NULL,0)==(deny ? 0 : id));
+        assert(live==before+3);
+        assert(address->capacity[0].data==hash && address->capacity[1].data==array);
+    }
+    assert(request(L,"rehash",id,1,NULL,0)==id);
+    assert(address->capacity[0].bytes==96 && address->capacity[1].bytes==40);
+    array=address->capacity[1].data;
+    deny=40;
+    assert(request(L,"rehash",id,1,NULL,0)==id);
+    assert(address->capacity[1].data==array);
+    deny=0;
+    release_identity(L,identity_slot(L,id));
+    assert(live==before);
+}
+
+int main(void) {
+    lua_State *L=lua_newstate(tracked,NULL,1);
+    assert(L);
+    rehash(L);
+    /* Force bucket reuse even for monotonically increasing handles. */
+    for (size_t i=1; i<=300; ++i) {
+        rejected(L,LUA_TSTRING);
+        rejected(L,LUA_TUSERDATA);
+        rejected(L,LUA_TTABLE);
+        assert(disposals==i);
+        for (size_t j=0; j<256; ++j)
+            assert(!L->objects[j] && !L->external[j] && !L->identities[j]);
+    }
+    lua_close(L);
+    assert(!live);
+    puts("host rejection rollback passed");
+}

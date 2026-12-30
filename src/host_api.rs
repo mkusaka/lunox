@@ -494,6 +494,15 @@ impl Lua {
         };
         let peer = self.peer.as_mut().ok_or("no host")?;
         let wire = peer.identity(object)?;
+        if !Self::host_approve(status, wire, layout)? {
+            peer.identities.remove(&object);
+            return self.host_quota_error();
+        }
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    fn host_approve(status: i64, wire: i64, layout: [u64; 2]) -> Result<bool> {
         let mut payload = [0; 16];
         payload[..8].copy_from_slice(&layout[0].to_le_bytes());
         payload[8..].copy_from_slice(&layout[1].to_le_bytes());
@@ -502,13 +511,45 @@ impl Lua {
         if op != "objectready" || !data.is_empty() || (accepted != 0 && accepted != wire) {
             return Err("invalid object reply".into());
         }
-        if accepted == 0 {
-            peer.identities.remove(&object);
-            let message = Rc::new(b"not enough memory".to_vec());
-            self.mark_allocation_error(&message);
-            return self.raise(Bytes(message)).map(|_| ());
+        Ok(accepted != 0)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn host_quota_error(&mut self) -> Result<()> {
+        let message = Rc::new(b"not enough memory".to_vec());
+        self.mark_allocation_error(&message);
+        self.raise(Bytes(message)).map(|_| ())
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) fn host_prepare_insert(&mut self, id: usize, key: &Key) -> Result<()> {
+        let peer = self.peer.as_ref().ok_or("no host")?;
+        let mut approved = None;
+        let result = self.tables[id].prepare_with(key, |array, slots| {
+            let table = super::gc::Object::Table(id);
+            let Some(&wire) = peer.identities.get(&table) else {
+                return Ok(());
+            };
+            if !CHANNEL.with(|ch| ch.get().is_some()) {
+                return Ok(());
+            }
+            let layout = super::storage::capacity_blocks(array, slots);
+            let ok = Self::host_approve(119, wire, layout)?;
+            approved = Some((wire, ok));
+            if ok {
+                Ok(())
+            } else {
+                Err("not enough memory".into())
+            }
+        });
+        match approved {
+            None => (),
+            Some((_, false)) => return self.host_quota_error(),
+            // No guest code runs during migration. The client retains
+            // both allocations until we confirm the Rust reservation.
+            Some((wire, true)) => send(120, if result.is_ok() { wire } else { -wire }, &[])?,
         }
-        Ok(())
+        result
     }
 
     #[cfg(target_os = "linux")]
@@ -633,6 +674,12 @@ impl Lua {
                     if !self.finalizing() {
                         self.emergency_collection();
                     }
+                    Ok((0, vec![]))
+                }
+                // A drained, rejected export must disappear before any
+                // hook update can fail or a later sweep can release it.
+                "forgetstring" => {
+                    self.peer.as_mut().ok_or("no host")?.copies.forget(a);
                     Ok((0, vec![]))
                 }
                 _ if !self.host_poll_hooks()? => Err("not enough memory".into()),
@@ -804,7 +851,15 @@ impl Lua {
                     return Err("invalid userdata slot count".into());
                 }
                 let size = usize::try_from(a).map_err(|_| "invalid userdata size")?;
-                let handle = Handle::new(integer(&s.pop()?)?).ok_or("invalid userdata handle")?;
+                // A single frame keeps an unpublished handle off the Lua
+                // stack. The standalone driver also accepts the old form.
+                let raw = if data.is_empty() {
+                    integer(&s.pop()?)?
+                } else {
+                    let bytes = data.try_into().map_err(|_| "invalid userdata handle")?;
+                    i64::from_le_bytes(bytes)
+                };
+                let handle = Handle::new(raw).ok_or("invalid userdata handle")?;
                 let id = self.guest_table()?;
                 self.peer
                     .as_mut()
@@ -966,7 +1021,6 @@ impl Lua {
                 let peer = self.peer.as_mut().ok_or("no host")?;
                 s.values.push(Bytes(peer.copies.c_string(a, data)?));
             }
-            "forgetstring" => self.peer.as_mut().ok_or("no host")?.copies.forget(a),
             "tostring" => {
                 let value = match x {
                     Bytes(value) => value,
@@ -1158,7 +1212,7 @@ impl Lua {
                     };
                     let key = Key::new(key).ok_or(error)?;
                     if op == "rawset" {
-                        self.set(table_id(table)?, key, value)
+                        self.checked_set(table_id(table)?, key, value)?
                     } else {
                         self.assign_value(table, key, value)?
                     }

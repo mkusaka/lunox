@@ -67,6 +67,12 @@ impl Lua {
             }
         }
         if value != Value::Nil {
+            #[cfg(all(feature = "c-host", target_os = "linux"))]
+            if self.peer.is_some() {
+                self.host_prepare_insert(id, &key)?;
+                self.set(id, key, value);
+                return Ok(());
+            }
             self.tables[id].prepare_insert(&key)?;
         }
         self.set(id, key, value);

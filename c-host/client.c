@@ -362,6 +362,63 @@ static int register_constructor(lua_State *L,int64_t id,int function,uint64_t la
     return 1;
 }
 
+/* An approved rehash holds both layouts until the VM has reserved its
+ * own storage. Only the array can be reused across a rehash. */
+typedef struct {
+    ObjectAddress *address;
+    Capacity replacement[2];
+    int64_t id;
+    int fresh;
+} PendingResize;
+
+static void finish_resize(lua_State *L,PendingResize *pending,int commit) {
+    for (int i=0; i<2; ++i) {
+        Capacity *slot=&pending->address->capacity[i];
+        Capacity part=pending->replacement[i];
+        if (part.data==slot->data) continue;
+        if (commit) {
+            Capacity old=*slot;
+            *slot=part;
+            part=old;
+        }
+        if (part.data) client_resize(L,part.data,part.bytes,0);
+    }
+    if (pending->fresh && !commit)
+        release_identity(L,identity_slot(L,pending->id));
+    *pending=(PendingResize){0};
+}
+
+static int begin_resize(lua_State *L,PendingResize *pending,int64_t id,uint64_t layout[2]) {
+    Identity **slot=identity_slot(L,id);
+    ObjectAddress *address=(ObjectAddress *)*slot;
+    /* An earlier lua_topointer could have failed after the peer
+     * assigned its wire ID. Publish a local address on this retry. */
+    int fresh=!address;
+    if (fresh) {
+        address=constructor_alloc(L,LUA_TTABLE,sizeof(*address));
+        if (!address) return 0;
+        *address=(ObjectAddress){.identity={NULL,id}};
+        *slot=&address->identity;
+    }
+    if (address->identity.id!=id) abort();
+    *pending=(PendingResize){.address=address,.id=id,.fresh=fresh};
+    if (owner(L)->alloc==luaL_alloc) return 1;
+    for (int i=0; i<2; ++i) {
+        if (!layout[i]) continue;
+        if (i==1 && layout[i]==address->capacity[i].bytes) {
+            pending->replacement[i]=address->capacity[i];
+            continue;
+        }
+        void *part=layout[i]<=SIZE_MAX ? constructor_alloc(L,0,(size_t)layout[i]) : NULL;
+        if (!part) {
+            finish_resize(L,pending,0);
+            return 0;
+        }
+        pending->replacement[i]=(Capacity){part,(size_t)layout[i]};
+    }
+    return 1;
+}
+
 static void release(lua_State *L) {
     close(L->fd);
     if (pthread_join(L->vm_thread,NULL)) abort();
@@ -499,8 +556,19 @@ static const char *small_metadata(lua_State *L, size_t n) {
     return buf->bytes;
 }
 
+static void drain_payload(lua_State *L,size_t remaining,int output) {
+    char discard[1024];
+    while (remaining) {
+        size_t part=remaining<sizeof(discard) ? remaining : sizeof(discard);
+        if (!transfer(L->fd,discard,part,0)) abort();
+        if (output) fwrite(discard,1,part,stdout);
+        remaining-=part;
+    }
+}
+
 static int64_t exchange(lua_State *L, const char *op, int64_t a, int64_t b,
                         const char *data, size_t len, const char *name, const char *mode) {
+    PendingResize pending={0};
     int retried=0;
     unsigned char header[40] = {0};
     size_t namesize=name ? (size_t)a : 0, modesize=mode ? (size_t)b : 0;
@@ -521,6 +589,26 @@ retry_request:
         if (!transfer(L->fd,words,sizeof(words),0)) abort();
         int64_t status = words[0], value = words[1], n = words[2];
         if (n < 0 || (uint64_t)n > LUNOX_PAYLOAD_LIMIT) abort();
+        if (pending.id) {
+            if (status!=120 || n || (value!=pending.id && value!=-pending.id)) abort();
+            finish_resize(L,&pending,value>0);
+            continue;
+        }
+        if (status<0) {
+            /* The VM already put the error object on the Lua stack.
+             * Drain the diagnostic without allocating. Roll back handles
+             * the VM did not accept before unwinding to the caller. */
+            drain_payload(L,(size_t)n,0);
+            if (!strcmp(op,"external")) dispose_handle(L,-a);
+            if (!strcmp(op,"ud") || !strcmp(op,"tablecommit")) {
+                int64_t id;
+                if (len!=sizeof(id)) abort();
+                memcpy(&id,data,sizeof(id));
+                if (op[0]=='u') dispose_handle(L,id);
+                else release_identity(L,identity_slot(L,id));
+            }
+            return lua_error(L);
+        }
         if ((status == 109 || status == 110) && !n) {
             if (status == 110) release(owner(L));
             exit((int)value);
@@ -557,11 +645,13 @@ retry_request:
             L->data=small_metadata(L,(size_t)n);
             return value;
         }
-        if (status == 117 || status == 118) {
+        if (status == 117 || status == 118 || status == 119) {
             uint64_t layout[2];
             if (n!=sizeof(layout) || !transfer(L->fd,layout,sizeof(layout),0)) abort();
             unsigned char reply[40]="objectready";
-            int64_t id=register_constructor(L,value,status==118,layout) ? value : 0;
+            int accepted=status==119 ? begin_resize(L,&pending,value,layout)
+                                     : register_constructor(L,value,status==118,layout);
+            int64_t id=accepted ? value : 0;
             memcpy(reply+16,&id,sizeof(id));
             if (!transfer(L->fd,reply,sizeof(reply),1)) abort();
             continue;
@@ -614,13 +704,7 @@ retry_request:
             if (!size) abort();
             Buffer *buf = client_resize(L,NULL,ordinary ? LUA_TSTRING : 0,size);
             if (!buf) {
-                char discard[1024];
-                while (n) {
-                    size_t part = (size_t)n < sizeof(discard) ? (size_t)n : sizeof(discard);
-                    if (!transfer(L->fd,discard,part,0)) abort();
-                    if (status == 101) fwrite(discard,1,part,stdout);
-                    n -= part;
-                }
+                drain_payload(L,(size_t)n,status==101);
                 if (status == 103) warning_reply(L,NULL,0);
                 if (status == 101 || status == 103) continue;
                 if (ordinary) {
@@ -912,7 +996,7 @@ void lua_createtable(lua_State *L,int narr,int nrec) {
         }
         address->capacity[i]=(Capacity){part,(size_t)bytes};
     }
-    R("tablecommit",narr,nrec);
+    request(L,"tablecommit",narr,nrec,(const char *)&id,sizeof(id));
 }
 int lua_getmetatable(lua_State *L,int i) { return R("getmt",i,0); }
 int lua_setmetatable(lua_State *L,int i) { return R("setmt",i,0); }
@@ -1282,8 +1366,7 @@ void *lua_newuserdatauv(lua_State *L,size_t size,int slots) {
     *head=obj;
     void *p=(unsigned char *)obj+offset;
     if (size) memset(p,0,size);
-    lua_pushinteger(L,(lua_Integer)id);
-    R("ud",size,slots);
+    request(L,"ud",size,slots,(const char *)&id,sizeof(id));
     return p;
 }
 int lua_getiuservalue(lua_State *L,int i,int n) { return R("getuv",i,n); }

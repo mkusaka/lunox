@@ -94,7 +94,7 @@ fn guest_storage_matches_split_array_and_hash_layout() {
 }
 
 #[cfg(any(feature = "c-host", kani))]
-fn capacity_blocks(array: usize, slots: usize) -> [u64; 2] {
+pub(super) fn capacity_blocks(array: usize, slots: usize) -> [u64; 2] {
     [
         guest_storage(0, slots) as u64,
         guest_storage(array, 0) as u64,
@@ -241,6 +241,17 @@ impl Table {
     // place; appends do not scan or rebuild the existing entries.
     #[inline]
     pub(super) fn prepare_insert(&mut self, key: &Key) -> Result<()> {
+        self.prepare_with(key, |_, _| Ok(()))
+    }
+
+    // Approval must precede any migration. A rejected plan leaves the
+    // existing storage intact and the caller can retry the same key.
+    #[inline]
+    pub(super) fn prepare_with(
+        &mut self,
+        key: &Key,
+        approve: impl FnOnce(usize, usize) -> Result<()>,
+    ) -> Result<()> {
         let offset = Self::offset(key);
         if offset.is_some_and(|i| i < self.array.capacity())
             || self.sparse.len() < self.sparse.capacity()
@@ -249,14 +260,20 @@ impl Table {
             return Ok(());
         }
         self.ensure_index();
-        self.rebalance(key, offset)
+        self.rebalance(key, offset, approve)
     }
 
     #[cold]
-    fn rebalance(&mut self, key: &Key, offset: Option<usize>) -> Result<()> {
+    fn rebalance(
+        &mut self,
+        key: &Key,
+        offset: Option<usize>,
+        approve: impl FnOnce(usize, usize) -> Result<()>,
+    ) -> Result<()> {
         if self.is_range() && offset == Some(self.live) {
             let total = self.live.checked_add(1).ok_or("table overflow")?;
             let target = growth::round_slots(total, false).ok_or("table overflow")?;
+            approve(target, self.sparse.capacity())?;
             // The old allocation contains no initialized slots. A realloc
             // may still copy all its pages. Prefer an empty reservation and
             // fall back to in-place growth under address-space pressure.
@@ -277,6 +294,7 @@ impl Table {
         let total = self.live.checked_add(1).ok_or("table overflow")?;
         if dense {
             let target = growth::round_slots(total, false).ok_or("table overflow")?;
+            approve(target, self.sparse.capacity())?;
             return self
                 .array
                 .try_reserve_exact(target - self.live)
@@ -305,6 +323,7 @@ impl Table {
             (capacity, sparse) = growth::select_prefix(&counts, total);
         }
         sparse = growth::round_slots(sparse, self.holes != 0).ok_or("table overflow")?;
+        approve(capacity, sparse)?;
         if capacity == self.array.capacity() && self.holes == 0 && sparse >= self.sparse.len() {
             self.index
                 .try_reserve(sparse - self.sparse.len())

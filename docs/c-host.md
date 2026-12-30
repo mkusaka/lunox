@@ -148,8 +148,13 @@ and control flow through callbacks.
   and raises a memory error. Successful reservations last until sweep or
   close. They consume additional memory alongside Rust storage. The default
   allocator skips these duplicate blocks. The same checks apply to the
-  export tables requested by standard library openers. Later rehashes and
-  other internal library allocations still use the Rust allocator.
+  export tables requested by standard library openers. Checked writes
+  to tables with host identities, including C raw writes, request replacement
+  blocks before a rehash. The client retains the old layout until the VM
+  confirms migration, and reuses an unchanged array. A refusal leaves the
+  original keys and address intact. This path retries locally without
+  collecting. Bulk stores, internal library objects and tables without host
+  identities can still grow using only the Rust allocator.
   Objects without a constructor reservation can allocate on first pointer
   lookup.
   The state has inline space for `LUA_MINSTACK` distinct C functions

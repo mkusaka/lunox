@@ -22,7 +22,7 @@ typedef struct {
     size_t string_calls, string_bytes;
     int fail_string_once, single_hash;
     int reject_tag, reject_initial_stack, fail_growth_once;
-    size_t function_bytes;
+    size_t function_bytes, deny_part;
 } Ledger;
 
 static void *tracked_alloc(void *ud, void *ptr, size_t old, size_t size) {
@@ -49,6 +49,10 @@ static void *tracked_alloc(void *ud, void *ptr, size_t old, size_t size) {
     }
     if (!ptr && old==LUA_TFUNCTION) ledger->function_bytes=size;
     if (!ptr && ledger->reject_tag && old==(size_t)ledger->reject_tag) return NULL;
+    if (!ptr && old==0 && size==ledger->deny_part) {
+        ledger->denied=size;
+        return NULL;
+    }
     if (ledger->single_hash && ledger->hashes && size==HASH_BYTES) {
         ledger->denied = size;
         return NULL;
@@ -232,6 +236,54 @@ static void table_quotas(lua_State *L, Ledger *state) {
     lua_pop(L,2);
     lua_gc(L,LUA_GCCOLLECT);
     assert(!state->arrays && !state->hashes);
+}
+
+static int write_key(lua_State *L) {
+    lua_pushinteger(L,42);
+    if (lua_toboolean(L,3)) lua_rawseti(L,1,lua_tointeger(L,2));
+    else lua_seti(L,1,lua_tointeger(L,2));
+    return 0;
+}
+
+static void rehash_quotas(lua_State *L, Ledger *state) {
+    assert(!lua_gettop(L));
+    for (int raw=0; raw<=1; ++raw) {
+        /* Array growth, hash growth, then a mixed rehash in which the
+         * replacement hash succeeds but the new array is refused. */
+        for (int mode=0; mode<3; ++mode) {
+            int first=mode==0 ? 1 : -1;
+            int second=mode==0 ? 2 : mode==1 ? -2 : 1;
+            size_t bytes=mode==0 ? 22 : mode==1 ? 48 : 13;
+            lua_createtable(L,mode==0,mode!=0);
+            const void *address=lua_topointer(L,1);
+            lua_pushinteger(L,71);
+            lua_rawseti(L,1,first);
+            for (int retry=0; retry<=1; ++retry) {
+                lua_pushcfunction(L,write_key);
+                lua_pushvalue(L,1);
+                lua_pushinteger(L,second);
+                lua_pushboolean(L,raw);
+                state->denied=0;
+                state->deny_part=retry ? 0 : bytes;
+                int status=lua_pcall(L,3,0,0);
+                state->deny_part=0;
+                if (!retry) {
+                    assert(status==LUA_ERRMEM && state->denied==bytes);
+                    lua_pop(L,1);
+                    assert(lua_rawgeti(L,1,second)==LUA_TNIL);
+                } else {
+                    assert(status==LUA_OK);
+                    assert(lua_rawgeti(L,1,second)==LUA_TNUMBER && lua_tointeger(L,-1)==42);
+                }
+                lua_pop(L,1);
+                assert(lua_topointer(L,1)==address);
+                assert(lua_rawgeti(L,1,first)==LUA_TNUMBER && lua_tointeger(L,-1)==71);
+                lua_pop(L,1);
+            }
+            lua_pop(L,1);
+        }
+    }
+    lua_gc(L,LUA_GCCOLLECT);
 }
 
 static int rejected_object(lua_State *L) {
@@ -1035,6 +1087,7 @@ static void alloc_test(void) {
     object_lifetimes(L, &state);
     script_allocations(L, &state);
     table_quotas(L, &state);
+    rehash_quotas(L, &state);
     weak_table_retry(L, &state);
     library_quotas(L, &state);
     string_quota(L, &state);
