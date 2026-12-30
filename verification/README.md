@@ -547,8 +547,18 @@ resurrected weak key from a weak value cleared by the first mark.
 For representable arena sizes and valid IDs,
 the helpers preserve each slot and non-thread object on a round trip.
 Tables precede functions, distinct objects never share a slot, and threads
-are excluded. The checker compares the Object and Target variants and all four
-kernel bodies with the runtime. Arena bounds, bitmap allocation and the contents
+are excluded. The checker compares the Object and Target variants and all five
+kernel bodies with the runtime. The fifth kernel, `weak_mode`, searches
+for key and value flags only before the first NUL byte. `enumerate`
+composes this parser and `entry_edges` over each finite sequence of
+entries, preserving the ready order and the ordered stream of deferred
+key/value pairs, including duplicates. The checker compares `from_key`
+and `from_value` bodies with Rust and checks both enum definitions after
+erasing inline scalar payloads. Userdata shares the table arena while
+function and thread IDs keep their tags. This assumes the iterator
+supplies all live entries and key mark bits are accurate during table
+expansion. The model does not verify the
+physical iterator or the map used to store pending pairs. Arena bounds, bitmap allocation and the contents
 of the mark and free sets remain caller obligations.
 
 ## Loop optimizations and frame bounds
@@ -1047,7 +1057,11 @@ read theorem follows the runtime's array-first lookup. Kani connects
 `bucket` to every candidate prefix for offsets below the hint limit.
 `reservation_covers_drain` includes the pending key and bounds every
 prefix of the migration by the selected capacities when the histogram
-counts the input live slots correctly. Debug assertions check the final
+counts the input live slots correctly. `selected_reservation` discharges
+its capacity premise for the actual prefix selection result, provided
+each histogram prefix counts the corresponding live keys (including the
+pending insertion) and rounding never shrinks the sparse hint. This also
+covers no eligible prefix. Debug assertions check the final
 bounds and cardinalities. The checker also compares the migration loop
 with the commented excerpt in the model for review. This assumes successful reservation and
 abstract map and vector operations. The Rust iterator, histogram
@@ -1060,3 +1074,15 @@ and the two upvalue name count policies. The standalone `chunk::load`
 codec requires exact framing. The VM follows Lua's stream behavior for
 trailing bytes, the nonzero debug name marker and the spare byte after
 a string. It still validates the decoded prototype before execution.
+
+## Guest closure and string sizes
+
+[guest_layout.rs](guest_layout.rs) checks `closure_bytes` and `string_bytes`
+directly for all guest slot counts and lengths through the 64-bit target
+limit. A light C function costs nothing. Its first captured slot adds a
+header and a value. Lua captures add one pointer each. Fresh strings cross
+a header boundary at length 41. A separate census model checks repeated
+short strings by byte identity and long strings by allocation identity.
+The model assumes accurate identity tokens and separate domains for short
+and long strings. It does not verify pointer provenance, set internals,
+source closure slot enumeration or the total returned to Lua by GC.

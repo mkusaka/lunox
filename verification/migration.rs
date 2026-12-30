@@ -384,4 +384,61 @@ mod growth {
         // END RUST
     }
 }
+
+// The caller supplies cumulative bucket counts for live keys including
+// the pending insertion. The zero candidate covers no offsets.
+proof fn empty_window(src:Items)
+    ensures filled(src,0) == 0,
+    decreases src.len(),
+{
+    if src.len() != 0 { empty_window(src.drop_last()); }
+}
+
+spec fn corresponds(h:Seq<usize>, src:Items) -> bool {
+    forall |i:nat| i < h.len() ==>
+        prefix(h,i+1) == #[trigger] filled(src,width(i))
+}
+
+proof fn prefix_partition(h:Seq<usize>, src:Items, total:usize, n:nat)
+    requires histogram(h,total), corresponds(h,src), n <= h.len(),
+    ensures ({
+        let answer=largest(h,n,total);
+        answer.1 + filled(src,answer.0 as nat) == total
+    }),
+    decreases n,
+{
+    if n == 0 {
+        empty_window(src);
+    } else {
+        let i=(n-1) as nat;
+        if candidate(h,i) {
+            assert(width(i) <= usize::MAX);
+            assert(prefix(h,i+1) <= total);
+            assert(prefix(h,i+1) == filled(src,width(i)));
+        } else {
+            prefix_partition(h,src,total,i);
+        }
+    }
+}
+
+// No property of leaves in a hash table is needed here. The allocator
+// only needs to reserve at least the requested number of sparse slots.
+proof fn selected_reservation(src: Items, pending:int, h:Seq<usize>, total:usize,
+                              hint:usize, n:nat)
+    requires
+        histogram(h,total), corresponds(h,src.push((pending,Some(0)))),
+        total == live(src)+1,
+        hint >= largest(h,h.len(),total).1,
+        n <= src.len(),
+    ensures ({
+        let cap=largest(h,h.len(),total).0 as nat;
+        &&& drain(src.take(n as int),cap).sparse.len() <= hint
+        &&& drain(src.take(n as int),cap).array.len() <= cap
+        &&& hint + filled(src,cap) >= live(src) + if dense(pending,cap) { 0int } else { 1int }
+    }),
+{
+    let cap=largest(h,h.len(),total).0 as nat;
+    prefix_partition(h,src.push((pending,Some(0))),total,h.len());
+    reservation_covers_drain(src,pending,cap,hint as nat,n);
+}
 }

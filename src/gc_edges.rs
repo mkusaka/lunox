@@ -7,6 +7,23 @@ pub(super) enum Target {
     Wait(Object, Object),
 }
 
+// Lua reads __mode as a C string, including when it contains embedded NULs.
+pub(super) fn weak_mode(mode: &[u8]) -> (bool, bool) {
+    let mut keys = false;
+    let mut values = false;
+    let mut i = 0usize;
+    while i < mode.len() && mode[i] != 0 {
+        if mode[i] == b'k' {
+            keys = true;
+        }
+        if mode[i] == b'v' {
+            values = true;
+        }
+        i += 1;
+    }
+    (keys, values)
+}
+
 // A missing endpoint is an inline primitive and cannot be collected.
 #[inline]
 pub(super) fn endpoint_live(object: Option<Object>, marked: impl FnOnce(Object) -> bool) -> bool {
@@ -118,6 +135,14 @@ mod proofs {
 #[cfg(test)]
 mod tests {
     use super::super::{Key, Lua, Value};
+
+    #[test]
+    fn mode_stops_at_the_first_zero_byte() {
+        assert_eq!(super::weak_mode(b"\0kv"), (false, false));
+        assert_eq!(super::weak_mode(b"kk\0v"), (true, false));
+        assert_eq!(super::weak_mode(b"v\xff\0k"), (false, true));
+        assert_eq!(super::weak_mode(b"vk\0"), (true, true));
+    }
 
     #[test]
     fn weak_graphs_match_a_synchronous_closure() {

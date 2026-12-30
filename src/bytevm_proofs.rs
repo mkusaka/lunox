@@ -285,6 +285,32 @@ fn reused_return_slots_match_the_register_and_spill_range() {
     }
 }
 
+// bind_arguments has replaced the fixed cells with nil. Assuming the
+// observed prefix is nil and Vec::drain implements stable removal, each
+// position in the surviving varargs is either nil or the same suffix cell.
+#[kani::proof]
+fn moving_the_argument_gap_preserves_the_vararg_suffix() {
+    let len = kani::any::<usize>();
+    let fixed = kani::any::<usize>();
+    let holes = kani::any::<usize>();
+    kani::assume(fixed <= len);
+    kani::assume(holes <= len - fixed);
+    let gap = super::argument_gap(fixed, holes);
+    assert!(gap.start <= gap.end && gap.end <= len);
+    let removed = gap.end - gap.start;
+    assert_eq!(removed, fixed);
+    let i = kani::any::<usize>();
+    kani::assume(i < len - removed);
+    let source = if i < gap.start { i } else { i + removed };
+    assert!(source < len && (source < gap.start || source >= gap.end));
+    if i < holes {
+        assert!(source < fixed + holes);
+        assert!(fixed + i < fixed + holes);
+    } else {
+        assert_eq!(source, fixed + i);
+    }
+}
+
 #[kani::proof]
 fn compressed_nil_prefix_preserves_every_visible_value() {
     let holes = kani::any::<usize>();

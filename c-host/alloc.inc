@@ -52,6 +52,17 @@ static void *grow_catalog(lua_State *L, void *data, size_t n, size_t initial, si
 }
 
 static int64_t request(lua_State *, const char *, int64_t, int64_t, const char *, size_t);
+/* Only between complete requests. An in-flight payload or an outstanding
+ * callback acknowledgement must never be interrupted by this exchange. */
+static void *retry_resize(lua_State *L,void *ptr,size_t old,size_t bytes) {
+    void *result=client_resize(L,ptr,old,bytes);
+    if (!result && bytes) {
+        request(L,"emergency",0,0,NULL,0);
+        result=client_resize(L,ptr,old,bytes);
+    }
+    return result;
+}
+
 /* The ordinary interned memory error must be readable even when
  * the allocator is still rejecting every request. */
 static const char *memory_error_text(lua_State *L, size_t *len) {
@@ -74,13 +85,20 @@ typedef struct External {
     int64_t handle;
     const char *data;
     size_t len;
+} External;
+
+/* A negative local handle marks the presence of a disposal callback.
+ * Only the positive ordinal is sent to the VM. */
+typedef struct {
+    External base;
     lua_Alloc dispose;
     void *ud;
-} External;
+} OwnedExternal;
 
 static External **external_slot(lua_State *L, int64_t handle) {
     External **slot = &owner(L)->external[handle % 256];
-    while (*slot && (*slot)->handle != handle) slot = &(*slot)->next;
+    while (*slot && (*slot)->handle != handle && (*slot)->handle != -handle)
+        slot = &(*slot)->next;
     if (!*slot) abort();
     return slot;
 }
@@ -88,8 +106,13 @@ static External **external_slot(lua_State *L, int64_t handle) {
 static void dispose_external(lua_State *L, External **slot) {
     External *e = *slot;
     *slot = e->next;
-    if (e->dispose) e->dispose(e->ud, (void *)e->data, e->len+1, 0);
-    client_resize(L, e, sizeof(*e), 0);
+    if (e->handle < 0) {
+        OwnedExternal *owned = (OwnedExternal *)e;
+        owned->dispose(owned->ud, (void *)e->data, e->len+1, 0);
+        client_resize(L, owned, sizeof(*owned), 0);
+    } else {
+        client_resize(L, e, sizeof(*e), 0);
+    }
 }
 
 static void release_external(lua_State *L) {
@@ -130,15 +153,21 @@ static unsigned string_bucket(lua_State *L, const char *s, size_t len) {
 const char *lua_pushexternalstring(lua_State *L, const char *s, size_t len,
                                    lua_Alloc dispose, void *ud) {
     if (!s || len == SIZE_MAX) abort();
+    size_t size = dispose ? sizeof(OwnedExternal) : sizeof(External);
     External *e = len <= LUNOX_PAYLOAD_LIMIT && owner(L)->next_external < INT64_MAX
-        ? client_resize(L, NULL, 0, sizeof(*e)) : NULL;
+        ? retry_resize(L, NULL, LUA_TSTRING, size) : NULL;
     if (!e) {
         if (dispose) dispose(ud, (void *)s, len+1, 0);
         client_oom(L);
     }
     int64_t handle = ++owner(L)->next_external;
     External **head = &owner(L)->external[handle % 256];
-    *e = (External){*head, handle, s, len, dispose, ud};
+    if (dispose) {
+        OwnedExternal *owned = (OwnedExternal *)e;
+        *owned = (OwnedExternal){{*head, -handle, s, len}, dispose, ud};
+    } else {
+        *e = (External){*head, handle, s, len};
+    }
     *head = e;
     request(L, "external", handle, 0, s, len);
     return s;

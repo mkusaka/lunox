@@ -315,9 +315,12 @@ per register closure upvalue pointer and sixteen bytes per embedded
 C closure slot. A light C function has no separate allocation. The
 reference build checks both offsets and slot widths. The differential
 case allocates 32 distinct capture-free functions in a preallocated table.
-Source closures still charge only the header because the interpreter
-stores the surrounding environment. Shared upvalue cells and prototype
-storage remain unaccounted for. These figures do not set host limits.
+Both engines charge a 40-byte UpVal once per distinct captured slot.
+The active chunk’s environment is already allocated. The source interpreter resolves captures on each count query using the
+debug compiler. A closure that cannot be lowered contributes only its
+header. A probe creates three closures with four references to two cells
+(208 bytes) and then adds another reference in a fourth closure (40 bytes).
+Prototype storage remains unaccounted for. These figures do not set host limits.
 
 ### Strings held by tables
 

@@ -113,8 +113,13 @@ flow through callbacks.
   and hash seed. The client owns userdata payloads and external strings.
   On 64-bit Linux userdata uses one client allocation for the handle,
   aligned user-value reservation and payload, including zero-byte payloads.
-  A failed userdata allocation is retried once. The VM keeps user-value
-  references separately and does not run Lua's emergency GC on this retry.
+  The VM keeps user-value references separately. Denied userdata,
+  ordinary and external string, object identity, table capacity and
+  explicit stack growth allocations
+  are retried once after an emergency collection. This collection defers
+  guest finalizers, and is skipped during an active finalizer. An ordinary
+  string export first drains its reply and discards the failed copy ID.
+  Thread creation and other transport buffers have separate failure paths.
   C-created tables and C closures with upvalues obtain stable addresses
   from the custom allocator at creation. Lua-created tables and closures
   acquire them on the first pointer query. For explicit `lua_createtable`

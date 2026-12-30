@@ -183,5 +183,167 @@ proof fn injective(tables:usize, functions:usize, x:Object, y:Object, i:usize)
              encode(tables,x)==Some(i), encode(tables,y)==Some(i),
     ensures x==y,
 {}
+
+spec fn appears(s:Seq<u8>, i:int, needle:u8) -> bool
+    decreases s.len()-i,
+{
+    0 <= i < s.len() && s[i] != 0 && (s[i] == needle || appears(s,i+1,needle))
+}
+
+    pub(super) fn weak_mode(mode: &[u8]) -> (out: (bool, bool))
+        ensures out == (appears(mode@,0,b'k'),appears(mode@,0,b'v')),
+    {
+        // START RUST
+        let mut keys = false;
+        let mut values = false;
+        let mut i = 0usize;
+        while i < mode.len() && mode[i] != 0
+            invariant
+                i <= mode.len(),
+                (keys || appears(mode@,i as int,b'k')) == appears(mode@,0,b'k'),
+                (values || appears(mode@,i as int,b'v')) == appears(mode@,0,b'v'),
+            decreases mode.len()-i,
+        {
+            if mode[i] == b'k' {
+                keys = true;
+            }
+            if mode[i] == b'v' {
+                values = true;
+            }
+            i += 1;
+        }
+        (keys, values)
+        // END RUST
+    }
+
+// Erase scalar payloads only. The checker compares the ordered variant
+// names, retained object payloads and the production projection methods.
+#[derive(Clone,Copy)]
+enum Key {
+    Bool,
+    Int,
+    Float,
+    Bytes,
+    Table(usize),
+    Userdata(usize),
+    Function(usize),
+    Thread(usize),
+    Native,
+    UpvalueId,
+}
+
+spec fn key_object(x:Key) -> Option<Object> {
+    match x {
+        Key::Function(id) => Some(Object::Function(id)),
+        Key::Thread(id) => Some(Object::Thread(id)),
+        Key::Table(id) => Some(Object::Table(id)),
+        Key::Userdata(id) => Some(Object::Table(id)),
+        _ => None,
+    }
+}
+
+#[derive(Clone,Copy)]
+enum Value {
+    Nil,
+    Bool,
+    Int,
+    Float,
+    Bytes,
+    Table(usize),
+    Userdata(usize),
+    Function(usize),
+    Thread(usize),
+    Native,
+    UpvalueId,
+}
+
+spec fn value_object(x:Value) -> Option<Object> {
+    match x {
+        Value::Function(id) => Some(Object::Function(id)),
+        Value::Thread(id) => Some(Object::Thread(id)),
+        Value::Table(id) => Some(Object::Table(id)),
+        Value::Userdata(id) => Some(Object::Table(id)),
+        _ => None,
+    }
+}
+
+impl Object {
+    fn from_key(key: &Key) -> (out:Option<Self>)
+        ensures out == key_object(*key),
+    {
+        match key {
+            Key::Table(id) | Key::Userdata(id) => Some(Self::Table(*id)),
+            Key::Function(id) => Some(Self::Function(*id)),
+            Key::Thread(id) => Some(Self::Thread(*id)),
+            _ => None,
+        }
+    }
+
+    fn from_value(value: &Value) -> (out:Option<Self>)
+        ensures out == value_object(*value),
+    {
+        match value {
+            Value::Table(id) | Value::Userdata(id) => Some(Self::Table(*id)),
+            Value::Function(id) => Some(Self::Function(*id)),
+            Value::Thread(id) => Some(Self::Thread(*id)),
+            _ => None,
+        }
+    }
+}
+
+// Each entry carries the snapshot of its key's mark bit. The collector
+// holds marks fixed while expanding an individual table. Track both
+// output orders, including duplicates and repeated waits for a key.
+type Entry = (Key,Value,bool);
+type Edges = (Seq<Object>,Seq<(Object,Object)>);
+
+spec fn expand(es:Seq<Entry>, wk:bool, wv:bool) -> Edges
+    decreases es.len(),
+{
+    if es.len()==0 { (Seq::empty(),Seq::empty()) }
+    else {
+        let (ready,wait)=expand(es.drop_last(),wk,wv);
+        let (k,v,marked)=es.last();
+        let key=key_object(k);
+        let value=value_object(v);
+        let q=if key.is_some() && !wk { ready.push(key.unwrap()) } else { ready };
+        if value.is_none() || wv { (q,wait) }
+        else if wk && key.is_some() && !marked { (q,wait.push((key.unwrap(),value.unwrap()))) }
+        else { (q.push(value.unwrap()),wait) }
+    }
+}
+
+fn enumerate(mode:&[u8], es:&[Entry]) -> (out:(Vec<Object>,Vec<(Object,Object)>))
+    ensures (out.0@,out.1@) == expand(es@,appears(mode@,0,b'k'),appears(mode@,0,b'v')),
+{
+    let (wk,wv)=weak_mode(mode);
+    let mut ready=Vec::new();
+    let mut wait=Vec::new();
+    let mut i=0usize;
+    while i<es.len()
+        invariant
+            i <= es.len(),
+            (ready@,wait@) == expand(es@.take(i as int),wk,wv),
+        decreases es.len()-i,
+    {
+        let (k,v,bit)=es[i];
+        let key=Object::from_key(&k);
+        let value=Object::from_value(&v);
+        let ghost next=es@.take(i+1);
+        assert(next.last() == es@[i as int]);
+        assert(next.drop_last() =~= es@.take(i as int));
+        let (strong,target)=entry_edges(wk,wv,key,value,
+            |_id:Object| -> (yes:bool) ensures yes==bit { bit });
+        if let Some(k)=strong { ready.push(k); }
+        match target {
+            Target::Skip => {}
+            Target::Ready(v) => ready.push(v),
+            Target::Wait(k,v) => wait.push((k,v)),
+        }
+        i+=1;
+    }
+    assert(es@.take(i as int) =~= es@);
+    (ready,wait)
+}
 }
 }

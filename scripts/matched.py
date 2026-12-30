@@ -28,3 +28,7 @@ if __name__ == "__main__":
     print("Matched dynamic evidence " + json.dumps(report, allow_nan=False))
     if not report["passed"]:
         print("::warning::Dynamic performance target remains open")
+
+    # Keep diagnostic launches out of the qualification rounds and result.
+    import launch
+    launch.report()

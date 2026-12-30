@@ -1477,10 +1477,12 @@ impl Lua {
                 locals: closure.locals.clone(),
                 varargs: Varargs::None,
             };
-            let mut actuals = args.into_iter();
-            for param in &closure.params {
-                env.bind(param, actuals.next().unwrap_or(Value::Nil));
-            }
+            let extra = bytevm::bind_arguments(
+                args,
+                closure.params.len(),
+                closure.variadic.is_some(),
+                |i, v| env.bind(&closure.params[i], v),
+            );
             if let Some(name) = &closure.variadic {
                 if name.is_empty() || closure.indexed_only {
                     let label = if name.is_empty() {
@@ -1492,9 +1494,9 @@ impl Lua {
                         Rc::make_mut(&mut env.bindings)
                             .push((Rc::from(label), Rc::new(RefCell::new(Value::Nil))));
                     }
-                    env.varargs = Varargs::Hidden(Rc::new(RefCell::new(actuals.collect())));
+                    env.varargs = Varargs::Hidden(Rc::new(RefCell::new(extra)));
                 } else {
-                    let packed = self.table_lib("table.pack", actuals.collect())?;
+                    let packed = self.table_lib("table.pack", extra)?;
                     let id = table_id(at(&packed, 0))?;
                     env.bind(name, Value::Table(id));
                     env.varargs = Varargs::Named(id);

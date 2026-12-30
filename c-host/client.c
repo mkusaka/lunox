@@ -269,11 +269,17 @@ static Buffer **copy_slot(lua_State *L, int64_t id) {
     return slot;
 }
 
+/* A long ordinary Lua string stores its content pointer after the
+ * common header. Short strings inline the bytes in that position. */
+static size_t copy_prefix(size_t len) {
+    return len > 40 ? sizeof(char *) : 0;
+}
+
 static void release_copy(lua_State *L, Buffer **slot) {
     Buffer *buf = *slot;
     if (!buf) abort();
     *slot = buf->next;
-    client_resize(L,buf,sizeof(*buf)+buf->len+1,0);
+    client_resize(L,buf,sizeof(*buf)+copy_prefix(buf->len)+buf->len+1,0);
 }
 
 /* Keep a stable address for lua_topointer. Objects created by C receive
@@ -288,8 +294,10 @@ static Identity **identity_slot(lua_State *L, int64_t id) {
 static Identity *identity(lua_State *L, int64_t id, int tag) {
     Identity **slot=identity_slot(L,id);
     if (!*slot) {
-        ObjectAddress *address=client_resize(L,NULL,tag,sizeof(*address));
+        ObjectAddress *address=retry_resize(L,NULL,tag,sizeof(*address));
         if (!address) client_oom(L);
+        /* A sweep can unlink the previous node in this bucket. */
+        slot=identity_slot(L,id);
         *address=(ObjectAddress){.identity={NULL,id}};
         *slot=&address->identity;
     }
@@ -447,9 +455,11 @@ static const char *small_metadata(lua_State *L, size_t n) {
 
 static int64_t request(lua_State *L, const char *op, int64_t a, int64_t b,
                        const char *data, size_t len) {
+    int retried=0;
     unsigned char header[40] = {0};
     if (len > LUNOX_PAYLOAD_LIMIT || strlen(op) >= 16) abort();
     unsigned char context[40]="context";
+retry_request:
     memcpy(context+16,&L->tid,8);
     if (L->tid && !transfer(L->fd,context,sizeof(context),1)) abort();
     memcpy(header,op,strlen(op));
@@ -536,11 +546,12 @@ static int64_t request(lua_State *L, const char *op, int64_t a, int64_t b,
             Buffer *buf = *copy_slot(L,value);
             if (!buf) abort();
             L->length = buf->len;
-            L->data = buf->bytes;
+            L->data = buf->bytes+copy_prefix(buf->len);
             return value;
         }
         if (n) {
-            size_t size = sizeof(Buffer)+(size_t)n+1;
+            size_t prefix = ordinary ? copy_prefix((size_t)n) : 0;
+            size_t size = sizeof(Buffer)+prefix+(size_t)n+1;
             Buffer *buf = client_resize(L,NULL,ordinary ? LUA_TSTRING : 0,size);
             if (!buf) {
                 char discard[1024];
@@ -552,11 +563,20 @@ static int64_t request(lua_State *L, const char *op, int64_t a, int64_t b,
                 }
                 if (status == 103) warning_reply(L,NULL,0);
                 if (status == 101 || status == 103) continue;
-                if (ordinary) request(L,"forgetstring",value,0,NULL,0);
+                if (ordinary) {
+                    /* Finish draining the failed export before collecting.
+                     * The stack slot still owns the converted string. */
+                    request(L,"forgetstring",value,0,NULL,0);
+                    if (!retried) {
+                        retried=1;
+                        request(L,"emergency",0,0,NULL,0);
+                        goto retry_request;
+                    }
+                }
                 client_oom(L);
             }
-            if (!transfer(L->fd,buf->bytes,n,0)) abort();
-            buf->bytes[n] = 0;
+            if (!transfer(L->fd,buf->bytes+prefix,n,0)) abort();
+            buf->bytes[prefix+n] = 0;
             if (status == 101 || status == 103) {
                 if (status == 103) warning_reply(L,buf->bytes,(int)value);
                 else fwrite(buf->bytes,1,n,stdout);
@@ -574,7 +594,7 @@ static int64_t request(lua_State *L, const char *op, int64_t a, int64_t b,
                 buf->len = n;
                 buf->next = *head;
                 *head = buf;
-                L->data = buf->bytes;
+                L->data = buf->bytes+prefix;
                 return value;
             }
             /* Debug metadata may remain visible after the next API call. */
@@ -640,7 +660,7 @@ int lua_checkstack(lua_State *L,int n) {
         int64_t target=R("checkstack",n,capacity);
         if (target<=1) return (int)target;
         size_t bytes=stack_bytes((size_t)target);
-        void *data=client_resize(L,L->stack.data,L->stack.bytes,bytes);
+        void *data=retry_resize(L,L->stack.data,L->stack.bytes,bytes);
         if (!data) return 0;
         L->stack=(Capacity){data,bytes};
     }
@@ -691,6 +711,9 @@ void lua_pushnumber(lua_State *L,lua_Number n) {
     int64_t bits; memcpy(&bits,&n,8); R("push",5,bits);
 }
 const char *lua_pushlstring(lua_State *L,const char *s,size_t n) {
+    if (n >= (size_t)LUA_MAXINTEGER-sizeof(OwnedExternal)) {
+        lua_pushliteral(L,"memory allocation error: block too big");lua_error(L);
+    }
     request(L,"push",4,0,s,n);
     return lua_tostring(L,-1);
 }
@@ -795,7 +818,7 @@ void lua_createtable(lua_State *L,int narr,int nrec) {
     for (int i=0; i<2; ++i) {
         uint64_t bytes=L->table_layout[i];
         if (!bytes) continue;
-        void *part=bytes<=SIZE_MAX ? client_resize(L,NULL,0,(size_t)bytes) : NULL;
+        void *part=bytes<=SIZE_MAX ? retry_resize(L,NULL,0,(size_t)bytes) : NULL;
         if (!part) {
             release_identity(L,identity_slot(L,id));
             client_oom(L);
@@ -1153,8 +1176,7 @@ void *lua_newuserdatauv(lua_State *L,size_t size,int slots) {
         lua_pushliteral(L,"memory allocation error: block too big");lua_error(L);
     }
     size_t bytes=offset+size;
-    HostObject *obj=client_resize(L,NULL,LUA_TUSERDATA,bytes);
-    if (!obj) obj=client_resize(L,NULL,LUA_TUSERDATA,bytes);
+    HostObject *obj=retry_resize(L,NULL,LUA_TUSERDATA,bytes);
     if (!obj) client_oom(L);
     int64_t id=++main->next_object;
     HostObject **head=&main->objects[id%256];

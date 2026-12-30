@@ -73,9 +73,12 @@ KERNELS = [
     ("string_call", "string_batch", "transform_needed"),
     ("table", "unpack", "unpack_offset"),
     ("ops", "floor", "floor_pair"),
+    ("gc", "guest_layout", "closure_bytes"),
+    ("gc", "guest_layout", "string_bytes"),
     ("gc", "finalization", "pend_finalizer"),
     ("gc", "finalization", "begin_finalization"),
     ("bytevm", "finalization", "pop_from"),
+    ("gc_edges", "bitmap", "weak_mode"),
     ("gc_edges", "bitmap", "entry_edges"),
     ("gc_edges", "bitmap", "endpoint_live"),
     ("gc_edges", "bitmap", "slot"),
@@ -89,6 +92,17 @@ KERNELS = [
 def check(module, model, name):
     rust = (ROOT / "src" / f"{module}.rs").read_text(encoding="utf8")
     verus = (ROOT / "verification" / f"{model}.rs").read_text(encoding="utf8")
+    if name == "weak_mode":
+        clauses = """        while i < mode.len() && mode[i] != 0
+            invariant
+                i <= mode.len(),
+                (keys || appears(mode@,i as int,b'k')) == appears(mode@,0,b'k'),
+                (values || appears(mode@,i as int,b'v')) == appears(mode@,0,b'v'),
+            decreases mode.len()-i,
+        {"""
+        if verus.count(clauses) != 1:
+            raise ValueError("weak_mode loop annotations changed")
+        verus = verus.replace(clauses, "        while i < mode.len() && mode[i] != 0 {")
     if name == "read_groups":
         clauses = """        while pos < data.len()
             invariant
@@ -190,6 +204,24 @@ def check(module, model, name):
         definitions = re.findall(enum, objects, re.M | re.S)
         if len(definitions) != 1 or definitions != re.findall(enum, verus, re.M | re.S):
             raise ValueError("Object variants mismatch")
+    if name == "weak_mode":
+        vm = (ROOT / "src/vm.rs").read_text(encoding="utf8")
+        for kind in ("Key", "Value"):
+            variant = rf"^(?:pub )?enum {kind} \{{\n(.*?)^\}}$"
+            actual = re.findall(variant, vm, re.M | re.S)
+            if len(actual) != 1:
+                raise ValueError(f"expected one {kind} definition")
+            scalar = r"^    (Bool|Int|Float|Bytes|Native|UpvalueId)\(.*\),$"
+            erased = re.sub(scalar, r"    \1,", actual[0], flags=re.M)
+            if [erased] != re.findall(variant, verus, re.M | re.S):
+                raise ValueError(f"review managed endpoints in {kind}")
+            namepart = kind.lower()
+            method = rf"^    fn from_{namepart}\({namepart}: &{kind}\) -> "
+            rust_fn = method + r"Option<Self> \{\n(.*?)^    \}$"
+            proof_fn = method + r"\(out:Option<Self>\)\n        ensures [^\n]+\n    \{\n(.*?)^    \}$"
+            bodies = re.findall(rust_fn, objects, re.M | re.S)
+            if len(bodies) != 1 or bodies != re.findall(proof_fn, verus, re.M | re.S):
+                raise ValueError(f"object projection mismatch for {kind}")
     if name == "entry_edges":
         enum = r"^pub\(super\) enum Target \{\n.*?^\}$"
         definitions = re.findall(enum, rust, re.M | re.S)

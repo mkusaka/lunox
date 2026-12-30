@@ -755,14 +755,7 @@ impl Lua {
                         if let Some(&mt) = self.metatables.get(&id) {
                             queue.push(Object::Table(mt));
                             if let Some(Value::Bytes(mode)) = self.tables[mt].get(&mode_key) {
-                                for &byte in mode.iter() {
-                                    match byte {
-                                        b'k' => weak_keys = true,
-                                        b'v' => weak_values = true,
-                                        0 => break,
-                                        _ => {}
-                                    }
-                                }
+                                (weak_keys, weak_values) = edges::weak_mode(&mode);
                             }
                         }
                         if weak_keys || weak_values {

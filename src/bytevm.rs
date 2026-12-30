@@ -153,6 +153,43 @@ fn hole_prefix(tail: &[Value]) -> usize {
         .count()
 }
 
+// Both lengths partition one existing argument slice.
+fn argument_gap(fixed: usize, holes: usize) -> std::ops::Range<usize> {
+    holes..holes + fixed
+}
+
+// Binding fixed parameters consumes a prefix of the argument vector.
+// Where the varargs start with nils, keep them in the vacated slots and
+// shift only the suffix after the run. No register or debug view aliases
+// this owned buffer until after binding.
+pub(super) fn bind_arguments(
+    mut args: Values,
+    fixed: usize,
+    variadic: bool,
+    mut bind: impl FnMut(usize, Value),
+) -> Values {
+    if variadic && fixed != 0 && fixed < args.len() {
+        let holes = hole_prefix(&args[fixed..]);
+        if holes != 0 {
+            for (i, value) in args[..fixed].iter_mut().enumerate() {
+                bind(i, std::mem::replace(value, Value::Nil));
+            }
+            // The first fixed + holes elements are now all nil. Removing
+            // the last fixed of them leaves exactly holes before the suffix.
+            args.drain(argument_gap(fixed, holes));
+            return args;
+        }
+    }
+    let mut args = args.into_iter();
+    for i in 0..fixed {
+        bind(i, args.next().unwrap_or(Value::Nil));
+    }
+    if !variadic {
+        return Vec::new();
+    }
+    args.collect()
+}
+
 impl Spill {
     fn tail(&self) -> &[Value] {
         &self.buffer[self.prefix..]
@@ -319,21 +356,10 @@ impl Frame {
         if fixed > size {
             return Err("function arguments exceed frame".into());
         }
-        let mut args = args.into_iter();
-        let regs = (0..size)
-            .map(|i| {
-                slot(if i < fixed {
-                    args.next().unwrap_or(Value::Nil)
-                } else {
-                    Value::Nil
-                })
-            })
-            .collect();
-        let extra = if function.proto.flags & 3 == 0 {
-            Vec::new()
-        } else {
-            args.collect()
-        };
+        let mut regs = Vec::with_capacity(size);
+        let variadic = function.proto.flags & 3 != 0;
+        let extra = bind_arguments(args, fixed, variadic, |_, v| regs.push(slot(v)));
+        regs.resize_with(size, || slot(Value::Nil));
         Ok(Self {
             function,
             owner: None,
@@ -1327,6 +1353,37 @@ mod tests {
         assert!(traced);
         assert_eq!(frame.range(1, 1025)?, values);
         Ok(())
+    }
+
+    #[test]
+    fn binding_arguments_keeps_exact_sparse_tails_and_fixed_values() {
+        for fixed in [0, 1, 4, 255] {
+            for holes in [0, 1, 3, 4, 5, 255, 256, 2048] {
+                let mut args = vec![Value::bytes(vec![1, 2]); fixed];
+                args.resize(fixed + holes, Value::Nil);
+                let mut cases = vec![args.clone()];
+                args.extend([Value::Bool(false), Value::Table(2), Value::Nil]);
+                args.resize(args.len() + 256, Value::Nil);
+                cases.push(args);
+                cases.push(vec![Value::Int(9)]);
+                for input in cases {
+                    for variadic in [false, true] {
+                        let mut bound = Vec::new();
+                        let tail = bind_arguments(input.clone(), fixed, variadic, |i, v| {
+                            assert_eq!(i, bound.len());
+                            bound.push(v);
+                        });
+                        let expected: Vec<_> = (0..fixed).map(|i| at(&input, i)).collect();
+                        assert_eq!(bound, expected);
+                        if variadic {
+                            assert_eq!(tail, &input[fixed.min(input.len())..]);
+                        } else {
+                            assert!(tail.is_empty());
+                        }
+                    }
+                }
+            }
+        }
     }
 
     #[test]

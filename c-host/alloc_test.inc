@@ -18,6 +18,9 @@ typedef struct {
     int reject_threads;
     size_t userdata_calls, userdata_bytes;
     int fail_userdata_once;
+    size_t userdata_limit;
+    size_t string_calls, string_bytes;
+    int fail_string_once, single_hash;
 } Ledger;
 
 static void *tracked_alloc(void *ud, void *ptr, size_t old, size_t size) {
@@ -37,6 +40,18 @@ static void *tracked_alloc(void *ud, void *ptr, size_t old, size_t size) {
         }
         return NULL;
     }
+    if (ledger->single_hash && ledger->hashes && size==HASH_BYTES) {
+        ledger->denied = size;
+        return NULL;
+    }
+    if (!ptr && old==LUA_TSTRING) {
+        ++ledger->string_calls;
+        ledger->string_bytes=size;
+        if (ledger->fail_string_once) {
+            ledger->fail_string_once=0;
+            return NULL;
+        }
+    }
     if (ledger->limit && size > ledger->limit) {
         ledger->denied = size;
         return NULL;
@@ -44,6 +59,8 @@ static void *tracked_alloc(void *ud, void *ptr, size_t old, size_t size) {
     if (!ptr && old == LUA_TUSERDATA) {
         ++ledger->userdata_calls;
         ledger->userdata_bytes = size;
+        if (ledger->userdata_limit && ledger->userdata >= ledger->userdata_limit)
+            return NULL;
         if (ledger->fail_userdata_once) {
             ledger->fail_userdata_once = 0;
             return NULL;
@@ -247,6 +264,46 @@ static void object_lifetimes(lua_State *L, Ledger *state) {
     }
 }
 
+static int oversized_string(lua_State *L) {
+    lua_pushlstring(L,"", (size_t)LUA_MAXINTEGER);
+    return 1;
+}
+
+static void string_quota(lua_State *L, Ledger *state) {
+    assert(!lua_gettop(L));
+    char data[41];
+    memset(data,'q',sizeof(data));
+    for (size_t n=40; n<=41; ++n) {
+        size_t calls=state->string_calls;
+        state->fail_string_once=1;
+        const char *copy=lua_pushlstring(L,data,n);
+        assert(state->string_calls==calls+2);
+        if (sizeof(void *)==8) assert(state->string_bytes==(n==40 ? 24 : 32)+n+1);
+        assert(copy && !memcmp(data,copy,n) && !copy[n]);
+        assert(lua_tostring(L,-1)==copy);
+        lua_pop(L,1);
+    }
+    static const char text[]="outside";
+    state->fail_string_once=1;
+    assert(lua_pushexternalstring(L,text,sizeof(text)-1,NULL,NULL)==text);
+    if (sizeof(void *)==8) assert(state->string_bytes==32);
+    Ledger storage={0};
+    char *owned=tracked_alloc(&storage,NULL,0,sizeof(text));
+    assert(owned);
+    memcpy(owned,text,sizeof(text));
+    state->fail_string_once=1;
+    assert(lua_pushexternalstring(L,owned,sizeof(text)-1,tracked_alloc,&storage)==owned);
+    if (sizeof(void *)==8) assert(state->string_bytes==48);
+    assert(lua_tostring(L,1)==text && lua_tostring(L,2)==owned);
+    lua_settop(L,0);
+    lua_gc(L,LUA_GCCOLLECT);
+    assert(!storage.live);
+    lua_pushcfunction(L,oversized_string);
+    assert(lua_pcall(L,0,1,0)==LUA_ERRRUN);
+    assert(!strcmp(lua_tostring(L,-1),"memory allocation error: block too big"));
+    lua_pop(L,1);
+}
+
 static int ordinary_strings(lua_State *L) {
     void *ud = NULL;
     lua_getallocf(L, &ud);
@@ -445,6 +502,41 @@ static int many_user_values(lua_State *L) {
     return 1;
 }
 
+static int emergency_finalized;
+static int count_emergency_finalizer(lua_State *L) {
+    (void)L;
+    ++emergency_finalized;
+    return 0;
+}
+
+static void emergency_retry(lua_State *L, Ledger *state) {
+    assert(!lua_gettop(L));
+    lua_gc(L,LUA_GCCOLLECT);
+    lua_gc(L,LUA_GCSTOP);
+    lua_newtable(L);
+    lua_newtable(L);
+    lua_pushcfunction(L,count_emergency_finalizer);
+    lua_setfield(L,-2,"__gc");
+    lua_setmetatable(L,-2);
+    lua_pop(L,1);
+    unsigned *rooted=lua_newuserdatauv(L,sizeof(*rooted),0);
+    *rooted=71;
+    lua_newuserdatauv(L,41,0);
+    lua_pop(L,1);
+    state->userdata_limit=state->userdata;
+    size_t before=state->userdata_calls;
+    lua_newuserdatauv(L,73,0);
+    assert(state->userdata_calls==before+2);
+    assert(state->userdata==state->userdata_limit);
+    state->userdata_limit=0;
+    assert(lua_touserdata(L,1)==rooted && *rooted==71);
+    assert(!emergency_finalized);
+    lua_settop(L,0);
+    lua_gc(L,LUA_GCRESTART);
+    lua_gc(L,LUA_GCCOLLECT);
+    assert(emergency_finalized==1);
+}
+
 static void userdata_quota(lua_State *L, Ledger *state) {
     assert(!lua_gettop(L));
     typedef union { LUAI_MAXALIGN; } Alignment;
@@ -589,6 +681,37 @@ static void load_quotas(lua_State *L, Ledger *state) {
     lua_pop(L,1);
 }
 
+static void weak_table_retry(lua_State *L, Ledger *state) {
+    assert(!lua_gettop(L));
+    lua_gc(L,LUA_GCSTOP);
+    lua_newtable(L);
+    lua_newtable(L);
+    lua_pushliteral(L,"v");
+    lua_setfield(L,-2,"__mode");
+    lua_setmetatable(L,1);
+    lua_createtable(L,4096,129);
+    lua_rawseti(L,1,1);
+    assert(state->hashes==1 && state->arrays==1);
+    state->denied=0;
+    state->single_hash=1;
+    lua_createtable(L,4096,129);
+    state->single_hash=0;
+    assert(state->denied==HASH_BYTES);
+    assert(state->hashes==1 && state->arrays==1);
+    assert(lua_rawgeti(L,1,1)==LUA_TNIL);
+    lua_pop(L,1);
+    const void *address=lua_topointer(L,2);
+    lua_pushinteger(L,52);
+    lua_rawseti(L,2,4096);
+    lua_gc(L,LUA_GCRESTART);
+    lua_gc(L,LUA_GCCOLLECT);
+    assert(address && address==lua_topointer(L,2));
+    assert(lua_rawgeti(L,2,4096)==LUA_TNUMBER && lua_tointeger(L,-1)==52);
+    lua_settop(L,0);
+    lua_gc(L,LUA_GCCOLLECT);
+    assert(!state->arrays && !state->hashes);
+}
+
 static void stack_quotas(lua_State *L, Ledger *state) {
     lua_State *t=lua_newthread(L);
     lua_pushinteger(t,31);
@@ -697,12 +820,15 @@ static void alloc_test(void) {
 
     allocation_lifetimes(L, &state);
     userdata_quota(L, &state);
+    emergency_retry(L, &state);
     thread_lifetimes(L, &state);
     unreachable_threads(L, &state);
     lua_thread_handles(L, &state);
     dump_lifetimes(L, &state);
     object_lifetimes(L, &state);
     table_quotas(L, &state);
+    weak_table_retry(L, &state);
+    string_quota(L, &state);
     stack_quotas(L, &state);
     load_quotas(L, &state);
     lua_pushcfunction(L, ordinary_strings);

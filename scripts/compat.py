@@ -47,6 +47,20 @@ end
       local after=collectgarbage("count")
       print(#t,(after-before)*1024)
     """,
+    "gc-shared-captures": """
+      local a,b=7,9
+      local t=table.create(4,0)
+      collectgarbage("collect")
+      collectgarbage("stop")
+      local before=collectgarbage("count")
+      t[1]=function() return a end
+      t[2]=function() return a,b end
+      t[3]=function() return a end
+      local middle=collectgarbage("count")
+      t[4]=function() return b end
+      local after=collectgarbage("count")
+      print((middle-before)*1024,(after-middle)*1024,t[3](),t[4]())
+    """,
     "gc-table-delta": """
       collectgarbage("collect")
       collectgarbage("stop")
@@ -131,8 +145,9 @@ for captured in ("x", "i", "x,i", "print"):
     """
 
 CASES["load-binary-suffix"] = """
-local x = 3
-local function f() return x end
+-- The outer driver is also compiled with -s. Build the fixture with
+-- its own debug names so x is still present in the serialized bytes.
+local f = assert(load("local x=3; return function() return x end"))()
 local b = string.dump(f)
 assert(b:sub(-4) == string.char(1,2,120,0))
 for _,bytes in ipairs{b.."tail", b:sub(1,-5)..string.char(7,2,120,0),
@@ -144,6 +159,12 @@ end
 
 for script in sorted((ROOT / "tests" / "lua").glob("*.lua")):
     CASES[f"script-{script.stem}"] = script.read_text(encoding="utf8")
+
+
+# Keep each delta inside one frame. Dumping and loading the probe before
+# its baseline also exercises the register VM's representation of captures.
+for probe in ("gc-closure-delta", "gc-shared-captures", "gc-string-delta", "gc-table-delta"):
+    CASES[probe + "-registers"] = f"assert(load(string.dump(function() {CASES[probe]} end)))()"
 
 
 def run(binary, source):

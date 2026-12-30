@@ -573,6 +573,15 @@ impl Lua {
             };
             let mut paused = None;
             let result = match op.as_str() {
+                // The caller has drained its previous reply. Keep both
+                // stacks rooted, skip hooks and defer guest finalizers.
+                // The normal release queue below runs before the retry.
+                "emergency" => {
+                    if !self.finalizing() {
+                        self.emergency_collection();
+                    }
+                    Ok((0, vec![]))
+                }
                 _ if !self.host_poll_hooks()? => Err("not enough memory".into()),
                 "pcallk" | "callk"
                     if current
