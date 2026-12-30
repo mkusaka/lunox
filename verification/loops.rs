@@ -133,6 +133,45 @@ verus! {
         }
     }
 
+    // The index after any number of advances, including the full
+    // u64::MAX distance, is representable. The first excluded value
+    // lives in mathematical integers and need not be representable.
+    proof fn visit(x:i64, end:i64, step:i64, count:u64, offset:u64)
+        requires live(x as int,end as int,step as int,count as int), offset<=count,
+        ensures ({
+            let y=x as int + offset as int * step as int;
+            &&& i64::MIN<=y<=i64::MAX
+            &&& live(y,end as int,step as int,count as int-offset as int)
+            &&& (offset==count <==> (if step>0 { y+step>end } else { y+step<end }))
+            &&& (offset>0 ==> (if step>0 { y>x } else { y<x }))
+        }),
+    {
+        let k=offset as int;
+        let n=count as int;
+        let d=step as int;
+        let y=x as int+k*d;
+        assert(k*d+(n-k)*d==n*d) by(nonlinear_arith);
+        assert(k*d+(n-k+1)*d==(n+1)*d) by(nonlinear_arith);
+        if d>0 {
+            assert(0<=k*d<=n*d) by(nonlinear_arith) requires 0<=k<=n, d>0;
+            if k>0 { assert(k*d>0) by(nonlinear_arith) requires k>0,d>0; }
+        } else {
+            assert(n*d<=k*d<=0) by(nonlinear_arith) requires 0<=k<=n,d<0;
+            if k>0 { assert(k*d<0) by(nonlinear_arith) requires k>0,d<0; }
+        }
+        assert(live(y,end as int,d,n-k));
+        assert(i64::MIN <= y <= i64::MAX);
+        assert(k>0 ==> (if d>0 { y>x } else { y<x }));
+        if k<n {
+            progress(y,end as int,d,n-k);
+        } else {
+            assert(k==n);
+            assert((n+1)*d==k*d+d) by(nonlinear_arith) requires n==k;
+            assert(if d>0 { y+d>end } else { y+d<end });
+        }
+        assert(k==n <==> (if d>0 { y+d>end } else { y+d<end }));
+    }
+
     fn integer_next(count: u64, x: i64, delta: i64) -> (result: Option<(u64, i64)>)
         ensures
             result.is_none() <==> count == 0,

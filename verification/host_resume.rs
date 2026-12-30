@@ -35,6 +35,21 @@ verus! {
         }
     }
 
+    // Once the mathematical visit fits in the signed interval, the
+    // modular reconstruction from any residual counter is unique.
+    proof fn exact_resume(initial:i64, step:i64, total:u64, left:u64, result:i64)
+        requires left<=total,
+            result as int % modulus()==advance(initial as int,step as int,total-left),
+            i64::MIN<=initial as int + step as int*(total-left)<=i64::MAX,
+        ensures result as int==initial as int + step as int*(total-left),
+    {
+        closed(initial as int,step as int,total-left);
+        let y=initial as int + step as int*(total-left);
+        assert(result as int % modulus()==y%modulus());
+        assert(y%modulus() == (if y<0 { y+modulus() } else { y }));
+        assert(result as int % modulus() == (if result<0 { result as int+modulus() } else { result as int }));
+    }
+
     proof fn project(step: i64, distance: u64)
         ensures (step as int * (distance as i64) as int) % modulus()
             == (step as int * distance as int) % modulus(),

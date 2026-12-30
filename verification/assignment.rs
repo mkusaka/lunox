@@ -404,3 +404,41 @@ fn save(places:&mut [Place],target:Place,next:usize,current:u8,
     true
 }
 }
+
+verus! {
+mod chunk {
+    pub(crate) const MAX_SHORT_STRING: usize = 40;
+}
+
+    fn save_environment(captured: bool, length: usize) -> (save: bool)
+        ensures save == (captured && length > 40),
+    {
+        // START RUST
+        captured && length > crate::chunk::MAX_SHORT_STRING
+        // END RUST
+    }
+
+// Receiver identities may coincide. The initializer and the name
+// lookup can each replace _ENV independently. Short fields are assumed
+// to have an encodable constant index.
+fn declaration(captured:bool, length:usize, before:u64, after_rhs:u64,
+               after_lookup:u64, defined:bool) -> (out:(u64,Option<u64>))
+    ensures
+        out.0 == after_rhs,
+        match out.1 {
+            None => defined,
+            Some(receiver) => !defined &&
+                receiver == (if captured && length > 40 {before} else {after_lookup}),
+        },
+{
+    let saved = if save_environment(captured, length) {Some(before)} else {None};
+    if defined {
+        return (after_rhs, None);
+    }
+    let receiver = match saved {
+        Some(value) => value,
+        _ => after_lookup,
+    };
+    (after_rhs, Some(receiver))
+}
+}

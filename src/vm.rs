@@ -558,6 +558,13 @@ impl Operand {
     }
 }
 
+// SETTABUP can address a short field through a live upvalue. A long
+// key first materializes the captured receiver in a register. A local
+// _ENV already occupies its own register, so it stays live in both cases.
+fn save_environment(captured: bool, length: usize) -> bool {
+    captured && length > crate::chunk::MAX_SHORT_STRING
+}
+
 enum Target {
     Local(Slot),
     Field(Operand, Operand),
@@ -1323,7 +1330,12 @@ impl Lua {
                             .locals
                             .get_key_value("_ENV")
                             .ok_or("missing environment")?;
-                        if env.captured_slot("_ENV", slot) {
+                        let captured = env.captured_slot("_ENV", slot);
+                        if save_environment(captured, name.len()) {
+                            let receiver = env.globals(self);
+                            self.roots.value(&receiver);
+                            Operand::Saved(receiver)
+                        } else if captured {
                             Operand::Captured(label.clone(), slot.clone())
                         } else {
                             Operand::Live(slot.clone())
@@ -2950,23 +2962,35 @@ impl Lua {
                 self.eval_scoped(expr, |vm, caller| vm.eval_call(env, expr, caller))?;
             }
             Stmt::Global(names, exprs) => {
+                // The declaration prepares all stores before the RHS,
+                // then checks each name against the current environment.
+                let captured = env.captured_slot("_ENV", &env.locals["_ENV"]);
+                let saved = names
+                    .iter()
+                    .any(|name| save_environment(captured, name.len()))
+                    .then(|| {
+                        let receiver = env.globals(self);
+                        self.roots.value(&receiver);
+                        receiver
+                    });
                 let values = self.fixed_list(env, exprs, names.len())?;
                 for (i, name) in names.iter().enumerate().rev() {
-                    let globals = env.globals(self);
                     let key = bytes(name);
                     if self
-                        .lookup_op(globals.clone(), key)
+                        .lookup_op(env.globals(self), key.clone())
                         .map_err(|err| self.context(err, env, &Expr::Nil))?
                         .finish(self)?
                         != Value::Nil
                     {
                         return Err(format!("global '{name}' already defined"));
                     }
-                    self.assign(
-                        table_id(globals)?,
-                        Key::bytes(name.as_bytes().to_vec()),
-                        at(&values, i),
-                    )?;
+                    // __index can redirect _ENV before the store.
+                    let receiver = match &saved {
+                        Some(value) if save_environment(captured, name.len()) => value.clone(),
+                        _ => env.globals(self),
+                    };
+                    self.assign_op(receiver, key, at(&values, i))?
+                        .finish(self)?;
                 }
             }
             Stmt::Local(names, exprs) | Stmt::CloseLocal(names, exprs, _) => {

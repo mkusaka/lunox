@@ -1626,6 +1626,18 @@ static void aux_load_depth(lua_State *L) {
     lua_pushboolean(L, 1);
     assert(lua_pcall(L, 1, 0, 0) == LUA_OK);
     assert(!lua_gettop(L));
+    /* luaL_dostring enters one native frame. Each protected guest
+     * call adds another. Overflow goes through the current handler. */
+    assert(!luaL_dostring(L,
+        "local s='return '..('x..'):rep(196)..'x'; "
+        "assert(load(s)); local f,e=load(s..'..x'); "
+        "assert(not f and e=='C stack overflow'); "
+        "local ok; ok,f,e=pcall(load,s); "
+        "assert(ok and not f and e=='C stack overflow'); "
+        "local n=0; ok,f,e=xpcall(load,function(m) n=n+1; return 'handled '..m end,s); "
+        "assert(ok and not f and e=='handled C stack overflow' and n==1); "
+        "assert(load(s))"));
+    assert(!lua_gettop(L));
 }
 
 static void aux_test(lua_State *L) {
@@ -1746,6 +1758,21 @@ static void aux_test(lua_State *L) {
     assert(status == LUA_OK && lua_pcall(L, 0, 1, 0) == LUA_OK);
     assert(lua_tointeger(L, -1) == 42);
     lua_pop(L, 1);
+    for (int n = 198; n <= 199; ++n) {
+        file = fopen(name, "wx");
+        assert(file && fputs("#!lua\nreturn ", file) >= 0);
+        for (int i = 1; i < n; ++i) assert(fputs("x..", file) >= 0);
+        assert(fputs("x", file) >= 0 && !fclose(file));
+        status = luaL_loadfilex(L, name, "t");
+        assert(!remove(name));
+        assert(lua_gettop(L) == 1);
+        if (n == 198) assert(status == LUA_OK && lua_isfunction(L, -1));
+        else {
+            assert(status == LUA_ERRRUN);
+            assert(!strcmp(lua_tostring(L, -1), "C stack overflow"));
+        }
+        lua_pop(L, 1);
+    }
     ConstructorChunk binary={0};
     assert(!luaL_loadstring(L,"return 53"));
     assert(!lua_dump(L,save_constructor,&binary,0));

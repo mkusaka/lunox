@@ -34,7 +34,8 @@ ordered(0x1.fffffffffffffp62,hi-1022)
 ordered(hi,0x1p63)
 ordered(hi,math.huge)
 for exponent=53,62 do
-    local n, f = 1<<exponent, 2.0^exponent
+    local n = 1<<exponent
+    local f = n + 0.0
     ordered(n-1,f)
     tied(n,f)
     ordered(f,n+1)

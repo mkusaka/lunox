@@ -664,19 +664,34 @@ fn decimal_digit_matches_wider_sum() {
 
 fn binary_exponent(text: &str) -> Option<i64> {
     let digits = text.strip_prefix(['-', '+']).unwrap_or(text);
+    exponent_digits(digits.as_bytes(), text.starts_with('-'))
+}
+
+// An exponent can exceed the host integer range and still describe
+// a valid literal. Continue validating digits after saturation.
+fn exponent_digits(digits: &[u8], negative: bool) -> Option<i64> {
     if digits.is_empty() {
         return None;
     }
-    // An exponent can exceed the host integer range and still describe
-    // a valid literal. Continue validating digits after saturation.
     let mut n = 0_i64;
-    for b in digits.bytes() {
-        if !b.is_ascii_digit() {
+    let mut i = 0;
+    while i < digits.len() {
+        let byte = digits[i];
+        if byte < b'0' {
             return None;
         }
-        n = n.saturating_mul(10).saturating_add(i64::from(b - b'0'));
+        let digit = (byte - b'0') as i64;
+        if digit > 9 {
+            return None;
+        }
+        if n > i64::MAX / 10 || (n == i64::MAX / 10 && digit > i64::MAX % 10) {
+            n = i64::MAX;
+        } else {
+            n = n * 10 + digit;
+        }
+        i += 1;
     }
-    Some(if text.starts_with('-') { -n } else { n })
+    Some(if negative { -n } else { n })
 }
 
 fn hex_integer_step(value: i64, byte: u8) -> Option<i64> {
@@ -971,6 +986,30 @@ mod tests {
         }
         for literal in ["0x.p0", "0x1p+", "0x1p-2f", "0x1p999999999999999999999999x"] {
             assert!(lex(literal.as_bytes()).is_err(), "{literal}");
+        }
+    }
+
+    #[test]
+    fn hexadecimal_long_tails_and_exponent_saturation() {
+        let zeros = "0".repeat(4096);
+        for (literal, expected) in [
+            (format!("0x1.00000000000008{zeros}p0"), 1.0),
+            (format!("0x1.00000000000008{zeros}1p0"), 1.0 + f64::EPSILON),
+            (format!("0x1.00000000000007{}p0", "f".repeat(4096)), 1.0),
+            (format!("0x0.{zeros}1P+16388"), 1.0),
+            (format!("0x1{zeros}P-16384"), 1.0),
+            (format!("0x1.{zeros}1p-1075"), f64::from_bits(1)),
+        ] {
+            assert_eq!(lex(literal.as_bytes()), Ok(vec![Float(expected), Eof]));
+        }
+        for negative in [true, false] {
+            let digits = |s: &str| super::exponent_digits(s.as_bytes(), negative);
+            let bound = if negative { -i64::MAX } else { i64::MAX };
+            assert_eq!(digits("9223372036854775807"), Some(bound));
+            assert_eq!(digits("9223372036854775808"), Some(bound));
+            assert_eq!(digits("92233720368547758070"), Some(bound));
+            assert_eq!(digits("92233720368547758070/"), None);
+            assert_eq!(digits("92233720368547758070:"), None);
         }
     }
 

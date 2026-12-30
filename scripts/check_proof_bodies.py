@@ -200,6 +200,7 @@ KERNELS = [
     ("vm", "selection", "vararg_count"),
     ("vm", "selection", "selector_prefix"),
     ("vm", "assignment", "assignment_conflict"),
+    ("vm", "assignment", "save_environment"),
     ("codegen", "assignment", "rewrite_conflict"),
     ("codegen", "assignment", "frame_size"),
     ("table_growth", "identity", "slot_key"),
@@ -315,6 +316,7 @@ KERNELS = [
     ("stdlib", "loops", "number_space"),
     ("stdlib", "loops", "numeric_span"),
     ("lexer", "loops", "signed_digit"),
+    ("lexer", "hexadecimal", "exponent_digits"),
     ("lexer", "loops", "decimal_integer"),
     ("numeric_loop", "loops", "integer_remaining"),
     ("numeric_loop", "loops", "integer_next"),
@@ -369,6 +371,34 @@ def check(module, model, name):
         end = rust.index("enum Retry {", start)
         if dedent(verus[verus.index("    #[derive(Clone, Copy)]"):verus.index("    spec fn selected(")]) != rust[start:end]:
             raise ValueError("review pattern capture representation")
+    if name == "resume_index":
+        identity = """fn identity_batch(index: i64, remaining: u64) -> Option<(usize, i64, u64)> {
+    let n = remaining.checked_sub(1)? % 1024 + 1;
+    Some((n as usize, index.wrapping_add(n as i64), remaining - n))
+}"""
+        fixed = """fn batch_bounds(remaining: u64) -> (u64, Option<u64>) {
+    const BATCH: u64 = 1024;
+    (remaining.min(BATCH - 1) + 1, remaining.checked_sub(BATCH))
+}"""
+        if rust.count(identity) != 1 or rust.count(fixed) != 1:
+            raise ValueError("review the fixed batch and residual polling schedules in loop_visits.smt2")
+        poll = """fn poll(vm: &mut Lua, _control: &mut Control, _left: u64) -> super::Result<bool> {
+    vm.tick()?;
+    #[cfg(feature = "c-host")]
+    if vm.debug_state.hook_enabled {
+        let (Value::Int(x), Value::Int(step), Value::Int(count)) =
+            (&mut _control.index, &_control.step, &mut _control.counter)
+        else {
+            unreachable!("integer loop checked before first store")
+        };
+        *x = resume_index(*x, *step, *count as u64, _left);
+        *count = _left as i64;
+        return Ok(true);
+    }
+    Ok(false)
+}"""
+        if rust.count(poll) != 1 or rust.count("poll(vm, control, remaining)?") != 5:
+            raise ValueError("review residual counts and hook reconstruction across integer batches")
     if name == "batch_products":
         branch = """    if matches!(op, Op::Mul) {
         assert!(op.commutative());
@@ -3552,6 +3582,18 @@ impl HostStrings {
                 or bytevm.count(capture) != 1
                 or bytevm.count("Opcode::Move => r.write(a, r.read(b)?)?,") != 1):
             raise ValueError("review shared assignment temporary emission and dispatch")
+    if name == "save_environment":
+        compact = "".join(rust.split())
+        emitter = "".join((ROOT / "src/codegen.rs").read_text().split())
+        chunk = "".join((ROOT / "src/chunk.rs").read_text().split())
+        if (chunk.count("constMAX_SHORT_STRING:usize=40;") != 1
+                or compact.count("save_environment(captured,name.len())") != 3
+                or compact.count(".lookup_op(env.globals(self),key.clone())") != 1
+                or compact.count("self.assign_op(receiver,key,at(&values,i))?.finish(self)?;") != 1
+                or emitter.count("letcheck=ifmatches!(place,Place::Index(..)){") != 1
+                or emitter.count("self.global(&names[i],&mutscratch)?.0") != 1
+                or emitter.count("self.read(temp,check)?;") != 1):
+            raise ValueError("review global declaration receiver selection and key width")
     if name == "assignment_conflict":
         compiler = (ROOT / "src/codegen.rs").read_text(encoding="utf8")
         protect = """                let upvalue = env.captured_slot(name, written).then_some(name.as_str());
@@ -5493,6 +5535,80 @@ let method = method?;
         verus = verus.replace("        proof { assert(trimmed_at(bytes@,start as int,lo as int,hi as int,negative)); }\n", "")
         if rust.count("let (lo, hi, negative) = numeric_span(bytes);") != 1 or rust.count("str::from_utf8(&bytes[lo..hi]).ok()?") != 1:
             raise ValueError("numeric string conversion must consume the verified range")
+    if name == "exponent_digits":
+        loop = """        while i < digits.len()
+            invariant
+                0<digits.len(), i<=digits.len(), valid(digits@,i as nat),
+                0<=n, n==clip(decimal(digits@,i as nat)),
+            decreases digits.len()-i,
+        {"""
+        invalid = """                proof { assert(!valid(digits@,digits@.len())); }
+"""
+        advance = """            proof {
+                assert(decimal(digits@,(i+1) as nat)==10*decimal(digits@,i as nat)+digit);
+                assert forall |j:int| 0<=j<=i implies 48<=#[trigger] digits@[j]<=57 by {
+                    if j<i { assert(48<=digits@[j]<=57); }
+                }
+            }
+"""
+        if verus.count(loop) != 1 or verus.count(invalid) != 2 or verus.count(advance) != 1:
+            raise ValueError("review exponent scanner induction")
+        verus = verus.replace(loop, "        while i < digits.len() {")
+        verus = verus.replace(invalid, "").replace(advance, "")
+        # Kani checks the machine operations on each side of the
+        # arbitrary-length prefix and midpoint arguments.
+        for part in (
+            """fn binary_exponent(text: &str) -> Option<i64> {
+    let digits = text.strip_prefix(['-', '+']).unwrap_or(text);
+    exponent_digits(digits.as_bytes(), text.starts_with('-'))
+}""",
+            """fn hex_mantissa_step(
+    value: u64,
+    scale: i64,
+    sticky: bool,
+    point: bool,
+    byte: u8,
+) -> Option<(u64, i64, bool)> {
+    let n = u64::from(digit(byte)?);
+    let scale = if point {
+        scale.saturating_sub(4)
+    } else {
+        scale
+    };
+    if value >> 60 == 0 {
+        Some(((value << 4) | n, scale, sticky))
+    } else {
+        Some((value, scale.saturating_add(4), sticky || n != 0))
+    }
+}""",
+            """    let (mantissa, mut scale) = match raw.split_once(['p', 'P']) {
+        Some((m, e)) => (m, binary_exponent(e)?),
+        None => (raw, 0),
+    };
+    let mut point = false;
+    let mut seen = false;
+    let mut significand = 0_u64;
+    let mut sticky = false;
+    for byte in mantissa.bytes() {
+        if byte == b'.' && !point {
+            point = true;
+            continue;
+        }
+        (significand, scale, sticky) = hex_mantissa_step(significand, scale, sticky, point, byte)?;
+        seen = true;
+    }
+    seen.then(|| Token::Float(hex_float(significand, scale, sticky)))""",
+            "let n = raw.bytes().try_fold(0_i64, hex_integer_step)?;",
+            "Some(value.wrapping_mul(16).wrapping_add(i64::from(digit(byte)?)))",
+            "let exponent = scale.saturating_add(i64::from(63 - zeros));",
+            "let spacing = (exponent - 52).max(-1074);",
+            "let shift = spacing - i128::from(scale);",
+            "let increment = down > up || (down == up && (sticky || lower % 2 == 1));",
+            "fn hexadecimal_digit_paths_match_widened_accumulation()",
+            "fn hexadecimal_rounding_selects_the_nearest_binary64()",
+        ):
+            if rust.count(part) != 1:
+                raise ValueError("review hexadecimal accumulation and rounding correspondence")
     if name == "decimal_integer":
         step = """        while i < digits.len()
             invariant

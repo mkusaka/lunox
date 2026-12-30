@@ -215,7 +215,14 @@ end
 """
 
 for script in sorted((ROOT / "tests" / "lua").glob("*.lua")):
-    CASES[f"script-{script.stem}"] = script.read_text(encoding="utf8")
+    source = script.read_text(encoding="utf8")
+    CASES[f"script-{script.stem}"] = source
+    # C temporary slots and numeric rank must survive a round trip
+    # through the register VM without local names or source locations.
+    if script.stem in {"math-boundary", "math-callable", "math-handler", "math-reentrant"}:
+        CASES[f"script-{script.stem}-stripped"] = (
+            f"assert(load(string.dump(function()\n{source}\nend, true)))()"
+        )
 
 
 # Keep each delta inside one frame. Dumping and loading the probe before

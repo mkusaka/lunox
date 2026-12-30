@@ -1021,6 +1021,25 @@ exercise steps 3, −3 and the largest signed integer at selected endpoints,
 and rejection of a zero step. Arbitrary steps, floating conversion, debug
 writes and preservation by the compiler remain outside this harness.
 
+The `visit` lemma considers every offset from zero through the initial
+remaining count. The mathematical index fits in the signed interval and
+the residual count is exact. The `exact_resume` lemma uses that interval
+to recover equality from the wrapping result of `resume_index`.
+[loop_visits.smt2](loop_visits.smt2) checks both mathematical implications
+independently, including offsets greater than the maximum signed integer.
+The body checker pins the poll that publishes the restored index and
+remaining count. This requires the selected batch to supply the actual
+residual count, and assumes no debug edits before the poll.
+
+The last four queries check the number of visits and residual count
+for both batch policies. For the fixed policy, every nonterminal batch
+advances 1024 times. For the aligned policy, a first partial batch
+ends at the nearest smaller multiple of 1024, then the polls visit each
+remaining multiple down to zero exactly once. The final isolated visit
+performs no additional poll. The Rust body guard checks both schedules,
+and Kani tests the arithmetic of the production helpers. This does not
+establish the timing of hook installation by a separate host thread.
+
 Run `verus --crate-type lib verification/mark.rs` for the abstract marking
 model. Rounds propagate strong edges from marked objects and ephemeron
 values only when both table and key are live. The proofs establish
@@ -2567,6 +2586,37 @@ fixed and open last expressions, and every destination. SETLIST checks
 six-bit batch limits, all 32-bit list offsets and EXTRAARG placement.
 These properties assume the compiler has correctly counted the fields.
 
+## Hexadecimal input and ties to even
+
+[hexadecimal.rs](hexadecimal.rs) checks the binary exponent's signed
+decimal magnitude after the optional sign. Every byte must be a digit,
+even after saturation. The result is the mathematical magnitude clamped
+at `i64::MAX` and then signed. The scanner is source-matched to
+[lexer.rs](../src/lexer.rs).
+
+On the integer path, `integer_fold` relates reduction modulo 2⁶⁴ after
+each nibble to reduction of the full value. The floating-point path
+updates the scale by four for each fractional or discarded nibble.
+`scale_fold` tracks the subtract-then-add order, including saturation.
+For a mantissa of length `n` with `4*n + 1144 < i64::MAX`, the final
+scale either agrees with the mathematical one or lies in the same
+underflow or overflow region for every possible top bit.
+
+The mantissa model starts from decoded nibbles. For any prefix its
+exact integer equals the retained head times 16 raised to the number of
+discarded digits, plus a smaller nonnegative tail. The sticky flag is
+true exactly when this tail is nonzero. For any integral half-spacing,
+`nearest` compares exact distances and proves the same rounding decision
+as the retained remainder, sticky flag and ties-to-even rule. The tests
+exercise both sides of a midpoint and subnormal rounding after thousands
+of discarded digits.
+
+Kani compares the machine digit transitions with widened arithmetic and
+the final binary64 encoding with an independent spacing calculation.
+The source checker tracks the paths connecting these kernels. The Verus
+argument does not model arbitrary Rust string splitting or the decimal
+floating-point fallback in `str::parse`.
+
 ## Decimal integer input to FORPREP
 
 The lexical integer path and default-base decimal conversion share
@@ -3481,6 +3531,15 @@ delivery or rooting. C differential tests exercise these stack edits,
 collection, the error return, and updates to a parent's captured cell.
 
 ## Indexed assignment conflicts
+
+The declaration projection in [assignment.rs](assignment.rs) distinguishes
+the receiver before initialization, the one checked after the RHS and
+the one selected after a successful lookup. These identities may
+differ due to callbacks. The source-linked `save_environment` decision
+keeps the initial receiver for long captured keys. Short keys assume a
+constant index that fits SETTABUP. Source checks guard fresh indexed
+reads and subsequent stores. This model treats each callback result as
+an input.
 
 [The assignment model](assignment.rs) verifies the production
 `assignment_conflict` decision. It projects local cell identity to

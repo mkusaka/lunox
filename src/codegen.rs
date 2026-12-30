@@ -1253,10 +1253,18 @@ impl Generator<'_> {
             globals.push(self.global(name, &mut next)?);
         }
         self.adjust(exprs, next, names.len())?;
-        let temp = next + names.len();
-        self.register(temp)?;
         for (i, (place, key)) in globals.into_iter().enumerate().rev() {
-            self.read(temp, place)?;
+            // checkglobal builds a fresh access after the RHS. A long
+            // captured key has separate GETUPVALs for its check and store.
+            let temp = next + i + 1;
+            self.register(temp)?;
+            let check = if matches!(place, Place::Index(..)) {
+                let mut scratch = temp;
+                self.global(&names[i], &mut scratch)?.0
+            } else {
+                place
+            };
+            self.read(temp, check)?;
             // Zero means the name does not fit the Bx operand.
             let name_index = if key < 131_071 { key + 1 } else { 0 };
             self.proto
@@ -3199,6 +3207,17 @@ print(obj:sum(1),get():sum(2),obj:abcdefghijklmnopqrstuvwxyz0123456789abcdef(3),
             let mut vm = crate::Lua::new();
             vm.run_bytecode(&chunk)?;
             assert_eq!(vm.take_output(), expected.as_bytes(), "{source}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn declarations_check_live_environment_before_each_store() -> Result<()> {
+        let source = include_bytes!("../tests/lua/assignment-global.lua");
+        crate::Lua::new().run(source)?;
+        let proto = compile_chunk(source, b"=globals")?;
+        for strip in [false, true] {
+            crate::Lua::new().run_bytecode(&crate::chunk::dump(&proto, strip)?)?;
         }
         Ok(())
     }

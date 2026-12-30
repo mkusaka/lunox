@@ -1417,6 +1417,35 @@ static void substitution_box_close(void) {
     lua_close(L);
 }
 
+/* A failed comparison yield leaves the caller resumable. Inspect the
+ * later legal yield and the final return through the public C stack. */
+static void comparison_status(void) {
+    lua_State *L=luaL_newstate();
+    assert(L);
+    luaL_openlibs(L);
+    for (int i=0;i<2;i++) {
+        lua_State *T=lua_newthread(L);
+        assert(luaL_loadstring(T,
+            "local cmp=...;local n=0;"
+            "local t=setmetatable({},{__lt=setmetatable({},{__call=function() "
+            "n=n+1;assert(not coroutine.isyieldable());coroutine.yield('inside') end})});"
+            "local ok,e=pcall(cmp,t,t,t);"
+            "local v=coroutine.yield(ok,e,n);return cmp(v,8)")==LUA_OK);
+        lua_getglobal(T,"math");lua_getfield(T,-1,i?"max":"min");lua_remove(T,-2);
+        int n=0;
+        assert(lua_status(T)==LUA_OK && lua_resume(T,L,1,&n)==LUA_YIELD);
+        assert(lua_status(T)==LUA_YIELD && n==3);
+        assert(lua_isboolean(T,-3) && !lua_toboolean(T,-3));
+        assert(lua_type(T,-2)==LUA_TSTRING && lua_isinteger(T,-1) && lua_tointeger(T,-1)==1);
+        assert(!strcmp(lua_tostring(T,-2),"attempt to yield across a C-call boundary"));
+        lua_pop(T,n);lua_pushinteger(T,7);
+        assert(lua_resume(T,L,1,&n)==LUA_OK && lua_status(T)==LUA_OK);
+        assert(n==1 && lua_tointeger(T,-1)==(i?8:7));
+        lua_pop(L,1);
+    }
+    lua_close(L);
+}
+
 static void math_comparison_slots(void) {
     lua_State *L=luaL_newstate();
     assert(L);
@@ -2134,6 +2163,7 @@ static void fresh_library_quotas(void) {
     partial_pack_close();
     substitution_box_slots();
     substitution_box_close();
+    comparison_status();
     math_comparison_slots();
     package_peer_failure();
     package_loader_callbacks();
