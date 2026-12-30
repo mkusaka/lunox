@@ -272,7 +272,8 @@ def main():
             failed += 1
             print(f"FAIL {name}: {source}", file=sys.stderr)
             for label, result in (("lua", expected), ("lunox", actual)):
-                print(f"  {label}: exit={result.returncode}, stdout={result.stdout!r}", file=sys.stderr)
+                print(f"  {label}: exit={result.returncode}, stdout={result.stdout!r}, "
+                      f"stderr={result.stderr!r}", file=sys.stderr)
     print(f"Lua differential tests: {len(CASES) - failed}/{len(CASES)} passed")
     return int(failed != 0)
 

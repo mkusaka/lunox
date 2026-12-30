@@ -345,7 +345,24 @@ mod operator_regressions {
             assert_eq!(binary("<<", Int(-1), Int(n)), Ok(Int(result)));
             assert_eq!(binary(">>", Int(-1), Int(-n)), Ok(Int(result)));
         }
-        assert!(binary("&", Float(1.25), Int(1)).is_err());
+    }
+
+    #[test]
+    fn bitwise_type_errors_precede_failed_numeric_conversions() {
+        for op in ["&", "|", "~", "<<", ">>"] {
+            assert_eq!(
+                binary(op, Float(1.25), Int(1)),
+                Err("number has no integer representation".into())
+            );
+            assert_eq!(
+                binary(op, Float(1.25), Bool(false)),
+                Err("attempt to perform bitwise operation on a boolean value".into())
+            );
+            assert_eq!(
+                binary(op, Nil, Bool(false)),
+                Err("attempt to perform bitwise operation on a nil value".into())
+            );
+        }
     }
 
     #[test]

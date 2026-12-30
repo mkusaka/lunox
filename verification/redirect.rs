@@ -237,7 +237,7 @@ verus! {
             } else { Result::TooLong },
             ({
                 let slots=failed_base(prefix+inserted(h,last),last,arguments(route,args),error,oom).push(error);
-                let start=prefix.len()+inserted(h,last).len()+1;
+                let start=prefix.len() as int+inserted(h,last).len()+1;
                 &&& slots.len()==start+route.len()+args.len()+(if oom {1int} else {2int})
                 &&& slots.take(prefix.len() as int)==prefix
                 &&& slots[start-1]==last
@@ -254,7 +254,7 @@ verus! {
         route_result(h,route,last,args,0);
         let actual=arguments(route,args);
         let slots=failed_base(prefix+inserted(h,last),last,actual,error,oom).push(error);
-        let start=prefix.len()+inserted(h,last).len()+1;
+        let start=prefix.len() as int+inserted(h,last).len()+1;
         let front=prefix+inserted(h,last);
         let before=front.push(last)+actual;
         assert(slots.take(before.len() as int) =~= before);
@@ -332,13 +332,13 @@ verus! {
                 if i<4 {
                     assert(slots.take(4)[i]==prefix[i]);
                 } else if i==row.len()-1 {
-                    assert(saved_slot(slots,path.len()+4,0)==name);
+                    assert(saved_slot(slots,path.len() as int+4,0)==name);
                 } else {
                     let index=path.len()+3-i;
                     assert(row[i]==path[index]);
                     if index<route.len() {
                         assert(path[index]==route[index]);
-                        let start=5+inserted(h,last).len();
+                        let start=5int+inserted(h,last).len();
                         assert(saved_slot(slots,start,i-start)==route[index]);
                     } else if index==route.len() {
                         assert(path[index]==last);
