@@ -450,6 +450,7 @@ impl<'a> Reader<'a> {
         if nu > 255 {
             return Err("too many upvalues".into());
         }
+        p.upvalues.reserve_exact(nu);
         for _ in 0..nu {
             let [location, index, kind] = self.fixed()?;
             if location > 1 {
@@ -461,7 +462,9 @@ impl<'a> Reader<'a> {
                 kind,
             });
         }
-        for _ in 0..self.count()? {
+        let children = self.count()?;
+        p.protos.reserve_exact(children.min(4));
+        for _ in 0..children {
             p.protos.push(self.proto(depth + 1)?);
         }
         p.source = self.string()?;
@@ -470,12 +473,17 @@ impl<'a> Reader<'a> {
         let n = self.count()?;
         if n > 0 {
             self.align()?;
-            for entry in self.block(n * 8)?.as_chunks::<8>().0 {
-                let [a, b, c, d, e, f, g, h] = *entry;
-                let pc = u32::from_le_bytes([a, b, c, d]);
-                let line = u32::from_le_bytes([e, f, g, h]);
-                p.debug.absolute_lines.push((pc, line));
-            }
+            // Check the complete block before trusting its count.
+            let entries = self.block(n * 8)?.as_chunks::<8>().0;
+            p.debug.absolute_lines = entries
+                .iter()
+                .map(|&[a, b, c, d, e, f, g, h]| {
+                    (
+                        u32::from_le_bytes([a, b, c, d]),
+                        u32::from_le_bytes([e, f, g, h]),
+                    )
+                })
+                .collect();
         }
         let locals = self.count()?;
         p.debug.locals.reserve_exact(locals.min(16));
@@ -497,6 +505,7 @@ impl<'a> Reader<'a> {
         if names != 0 && names != p.upvalues.len() {
             return Err("wrong number of upvalue names".into());
         }
+        p.debug.upvalue_names.reserve_exact(names);
         for _ in 0..names {
             p.debug.upvalue_names.push(self.string()?);
         }
@@ -658,6 +667,12 @@ impl<'a, const FRAMED: bool> Writer<'a, FRAMED> {
     }
 
     fn var(&mut self, value: u64) {
+        // Small counts and string references are one complete writer
+        // block, just like a single tag. Larger values still end once.
+        if value < 128 {
+            self.byte(value as u8);
+            return;
+        }
         for shift in (0..group_count(value)).rev() {
             self.data.push(group(value, shift));
         }
@@ -817,7 +832,9 @@ pub(crate) fn dump_blocks(proto: &Proto, strip: bool) -> Result<Vec<u8>> {
 }
 
 fn encode<const FRAMED: bool>(proto: &Proto, strip: bool, flag_mask: u8) -> Result<Vec<u8>> {
-    let mut data = Vec::with_capacity(128);
+    // The header alone takes 40 bytes. Keep the first instruction
+    // block, constants and local debug names together for small dumps.
+    let mut data = Vec::with_capacity(256);
     data.extend_from_slice(HEADER);
     let mut writer = Writer::<FRAMED> {
         ends: Vec::new(),
@@ -996,6 +1013,35 @@ mod tests {
             assert_eq!(child.debug, DebugInfo::default());
             assert_eq!(child.constants, p.constants);
         }
+        Ok(())
+    }
+
+    #[test]
+    fn single_and_multibyte_fields_each_end_one_writer_block() -> Result<()> {
+        let mut out = Writer::<true> {
+            ends: Vec::new(),
+            data: Vec::new(),
+            strings: StringIds::default(),
+            flag_mask: u8::MAX,
+            strip: false,
+            remaining_entries: MAX_ENTRIES,
+            remaining_bytes: MAX_BYTES,
+        };
+        for value in [0, 1, 126, 127, 128, 129, 16383, 16384, u64::MAX] {
+            let start = out.data.len();
+            let blocks = out.ends.len();
+            out.var(value);
+            assert_eq!(out.ends.len(), blocks + 1);
+            assert_eq!(out.ends[blocks] as usize, out.data.len());
+            assert_eq!(out.data.len() - start, group_count(value) as usize);
+            assert_eq!(read_groups(&out.data, start), Ok((value, out.data.len())));
+        }
+        let mut p = fixture();
+        p.protos = vec![fixture(); 5];
+        p.code = vec![p.code[0]; 100];
+        p.debug.line_deltas = vec![i8::MIN; 100];
+        p.debug.absolute_lines = (0..100).map(|i| (i, i + 1)).collect();
+        assert_eq!(load(&dump(&p, false)?)?, p);
         Ok(())
     }
 
@@ -1186,6 +1232,10 @@ mod proofs {
     fn chunk_varint_canonical_roundtrip() {
         let value: u64 = kani::any();
         let n = group_count(value);
+        assert_eq!(n == 1, value < 128);
+        if value < 128 {
+            assert_eq!(group(value, 0), value as u8);
+        }
         assert!((1..=10).contains(&n));
         let mut decoded = 0;
         let mut remaining = value;

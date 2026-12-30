@@ -6,17 +6,9 @@ use vstd::prelude::*;
 mod gc_graph;
 #[path = "fragments/queue_step.rs"]
 mod queue_step;
-use gc_graph::{Heap,enqueues,outgoing,Edges,precise,ids};
+use gc_graph::{Heap,enqueues,outgoing,Edges,precise,ids,round,least};
 
 verus! {
-    spec fn round(h:Heap, m:ISet<int>) -> ISet<int> {
-        ISet::new(|v:int|
-            m.contains(v)
-            || (exists |u:int| h.edges.contains((u,v)) && m.contains(u))
-            || (exists |t:int,k:int| h.weak_keys.contains((t,k,v))
-                && m.contains(t) && m.contains(k)))
-    }
-
     spec fn reach(h:Heap, n:nat) -> ISet<int>
         decreases n
     {
@@ -977,13 +969,6 @@ verus! {
 }
 
 verus! {
-    spec fn least(h:Heap,m:ISet<int>) -> bool {
-        &&& round(h,m)==m
-        &&& h.roots.subset_of(m)
-        &&& forall |c:ISet<int>| h.roots.subset_of(c) && #[trigger] round(h,c)==c
-            ==> m.subset_of(c)
-    }
-
     // The first fixed point supplies the next generation. The second can
     // retain more objects for finalization without making them old.
     proof fn tenure_after_atomic(h:Heap,old_set:ISet<int>,ordinary:ISet<int>,
@@ -1514,6 +1499,30 @@ verus! {
     }
 }
 
+verus! {
+    // Rooting just the previously unmarked registrations computes the
+    // same final closure as rooting every registration at once.
+    proof fn all_registered(h:Heap,registered:ISet<int>,ordinary:ISet<int>,marked:ISet<int>)
+        requires
+            least(augmented(h,batch(registered,ordinary)),marked),
+            registered.subset_of(marked),
+        ensures least(augmented(h,registered),marked),
+    {
+        let both=augmented(h,registered);
+        let selected=augmented(h,batch(registered,ordinary));
+        assert(round(both,marked) =~= round(selected,marked));
+        assert(selected.roots.subset_of(both.roots));
+        assert(both.roots.subset_of(marked));
+        assert forall |c:ISet<int>| both.roots.subset_of(c) && #[trigger] round(both,c)==c
+            implies marked.subset_of(c) by {
+            assert(selected.roots.subset_of(c));
+            assert(round(selected,c) =~= round(both,c));
+            assert(marked.subset_of(c));
+        }
+    }
+
+}
+
 // The two physical passes need no stabilization index as an input.
 // A finite closed arena suffices. The snapshot after the second drain
 // has precisely the membership required by bitmap::sweep_from_mark.
@@ -1544,6 +1553,8 @@ verus! {
             gc_graph::marked_exact(code,b.seen,b.marked),
             registered.subset_of(b.marked), a.marked.subset_of(b.marked),
             b.marked.subset_of(heap),
+            gc_graph::completed(augmented(h,registered),heap,code,b.seen),
+            b.marked==gc_graph::reachable(augmented(h,registered)),
     {
         converge(h,universe,heap,0);
         let n=choose |j:nat| 0<=j<=0+missing(universe,reach(h,0)) &&
@@ -1574,5 +1585,8 @@ verus! {
             implies a.marked.subset_of(c) by { bounded(h,n,c); }
         assert forall |c:ISet<int>| h2.roots.subset_of(c) && #[trigger] round(h2,c)==c
             implies b.marked.subset_of(c) by { bounded(h2,k,c); }
+        assert(least(h2,b.marked));
+        all_registered(h,registered,a.marked,b.marked);
+        gc_graph::identify(augmented(h,registered),b.marked);
     }
 }

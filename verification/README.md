@@ -1016,7 +1016,22 @@ identity selection and excludes payload replacement and allocation failure.
 
 `finite_atomic` combines scheduling and both traversals on a finite,
 closed arena. It derives both stabilization indices and the
-`marked_exact` premise used by `sweep_from_mark`. The proof takes
+`marked_exact` premise used by `sweep_from_mark`. Rooting only those
+registrations missed in the first pass gives the same closure as rooting
+all registrations at once. In `gc_graph.rs`, `reachable` is defined
+independently as the intersection of all closed supersets of those roots.
+`finite_atomic` produces the `completed` relation consumed by
+`collect_and_allocate`, whose preservation and free-list guarantees
+therefore refer to graph reachability. The allocated identity is absent
+from roots, strong edges out of reachable objects and ephemeron targets
+with both owner and key reachable. For weak rows, `retain_endpoint`
+uses the two mark slices to check that neither endpoint of a retained
+entry can alias this identity. `weak_rows` applies the two decisions to
+each physical slot with fixed snapshots. It preserves the position and
+key of each slot, clears only values and excludes the new identity from
+every live pair. Tombstones can retain a dead sparse key for iteration.
+The checker pins both retain passes and
+thread filtering before candidate selection. The proof takes
 drained traces as inputs and requires accurate registration and root
 snapshots. It does not prove that an arbitrary VM state supplies them.
 

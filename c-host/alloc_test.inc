@@ -1235,13 +1235,13 @@ static void edit_suspended(lua_State *L) {
     lua_pop(L,1);
 }
 
-static int self_close_order, self_close_fail;
+static int self_close_order, self_close_fail, self_close_mode;
 
 static int self_close_method(lua_State *L) {
     int marker=(int)lua_tointeger(L,lua_upvalueindex(1));
     self_close_order=self_close_order*10+marker;
     assert(lua_istable(L,1) && !lua_isyieldable(L));
-    if (marker==2 && self_close_fail) {
+    if (marker!=1 && self_close_fail) {
         assert(lua_gettop(L)==2 && !strcmp(lua_tostring(L,2),"close-failed"));
     } else {
         assert(lua_gettop(L)==1);
@@ -1254,26 +1254,37 @@ static int self_close_method(lua_State *L) {
     return 0;
 }
 
-static void self_close_slot(lua_State *L, int marker) {
+static void self_close_table(lua_State *L, int marker) {
     lua_newtable(L);
     lua_newtable(L);
     lua_pushinteger(L,marker);
     lua_pushcclosure(L,self_close_method,1);
     lua_setfield(L,-2,"__close");
     lua_setmetatable(L,-2);
-    lua_toclose(L,-1);
 }
 
 static int self_close_inner(lua_State *L) {
-    self_close_slot(L,1);
+    self_close_table(L,1);
+    lua_toclose(L,-1);
     lua_closethread(L,L);
     abort();
 }
 
+static int self_close_unreachable(lua_State *L, int status, lua_KContext ctx) {
+    (void)L; (void)status; (void)ctx;
+    abort();
+}
+
 static int self_close_outer(lua_State *L) {
-    self_close_slot(L,2);
+    self_close_table(L,2);
+    lua_toclose(L,-1);
+    if (self_close_mode) {
+        assert(luaL_loadstring(L,"local t,f=...; local m <close> = t; f()")==LUA_OK);
+        self_close_table(L,3);
+    }
     lua_pushcfunction(L,self_close_inner);
-    lua_pcall(L,0,0,0);
+    lua_pcallk(L,self_close_mode ? 2 : 0,0,0,0,
+               self_close_mode==2 ? self_close_unreachable : NULL);
     abort();
 }
 
@@ -1285,7 +1296,7 @@ static void nested_self_close(lua_State *L, int main_thread) {
         self_close_order=0;
         int n=-1;
         int status=lua_resume(t,main_thread ? NULL : L,0,&n);
-        assert(self_close_order==12 && lua_status(t)==status);
+        assert(self_close_order==(self_close_mode ? 132 : 12) && lua_status(t)==status);
         assert(lua_gettop(t)==n);
         if (self_close_fail) {
             assert(status==LUA_ERRRUN && n==2 && lua_rawequal(t,1,2));
@@ -1341,6 +1352,46 @@ static void deferred_closing(lua_State *L) {
         assert(late_closes==1 && lua_gettop(t)==1 && lua_status(t)==LUA_OK);
         assert(!strcmp(lua_tostring(t,1),replace_error ? "replaced" : "not enough memory"));
         assert(lua_closethread(t,L)==LUA_OK && late_closes==1);
+        lua_pop(L,1);
+    }
+}
+
+static int nested_late_close(lua_State *L) {
+    assert(late_closes==1 && lua_gettop(L)==2 && lua_istable(L,1));
+    assert(!strcmp(lua_tostring(L,2),replace_error ? "replaced" : "not enough memory"));
+    ++late_closes;
+    return 0;
+}
+
+static int unprotected_failure(lua_State *L) {
+    int with_continuation=lua_toboolean(L,1);
+    lua_newtable(L);
+    lua_newtable(L);
+    lua_pushcfunction(L,nested_late_close);
+    lua_setfield(L,-2,"__close");
+    lua_setmetatable(L,-2);
+    lua_toclose(L,-1);
+    lua_pushcfunction(L,fail_with_pending_close);
+    lua_callk(L,0,0,0,with_continuation ? self_close_unreachable : NULL);
+    abort();
+}
+
+static void deferred_nested_closing(lua_State *L, int with_continuation) {
+    for (replace_error=0; replace_error<2; ++replace_error) {
+        lua_State *t=lua_newthread(L);
+        lua_pushcfunction(t,unprotected_failure);
+        lua_pushboolean(t,with_continuation);
+        int n=-1;
+        late_closes=0;
+        assert(lua_resume(t,L,1,&n)==LUA_ERRMEM && !late_closes);
+        /* Only the innermost failed stack is exposed to the caller. */
+        assert(n==3 && lua_gettop(t)==3 && lua_istable(t,1));
+        assert(!strcmp(lua_tostring(t,2),"not enough memory") && lua_rawequal(t,2,3));
+        lua_gc(L,LUA_GCCOLLECT);
+        assert(!late_closes);
+        assert(lua_closethread(t,L)==(replace_error ? LUA_ERRRUN : LUA_ERRMEM));
+        assert(late_closes==2 && lua_gettop(t)==1 && lua_status(t)==LUA_OK);
+        assert(!strcmp(lua_tostring(t,1),replace_error ? "replaced" : "not enough memory"));
         lua_pop(L,1);
     }
 }
@@ -2802,20 +2853,47 @@ static int frame_depth(lua_State *L) {
     }
     return 0;
 }
-static void frame_layout(void) {
+static int identify_caller(lua_State *L) {
+    assert(lua_touserdata(L,1)==L);
+    assert(!lua_isyieldable(L));
+    assert(!lua_pushthread(L));
+    assert(lua_tothread(L,-1)==L);
+    return 1;
+}
+static void direct_child_call(void) {
+    lua_State *main=luaL_newstate();
+    assert(main);
+    luaL_openlibs(main);
+    lua_State *T=lua_newthread(main);
+    assert(lua_isyieldable(T));
+    lua_pushcfunction(T,identify_caller);
+    lua_pushlightuserdata(T,T);
+    assert(lua_pcall(T,1,1,0)==LUA_OK && lua_tothread(T,-1)==T);
+    assert(luaL_dostring(T,"local t,m=coroutine.running(); return t,m,coroutine.isyieldable(),coroutine.status(t)")==LUA_OK);
+    assert(lua_tothread(T,-4)==T && !lua_toboolean(T,-3) && !lua_toboolean(T,-2));
+    assert(!strcmp(lua_tostring(T,-1),"running"));
+    assert(lua_isyieldable(T));
+    assert(lua_gettop(main)==1 && lua_tothread(main,1)==T);
+    assert(lua_pushthread(main) && lua_tothread(main,-1)==main);
+    lua_close(main);
+}
+static void frame_layout(int child) {
     StartupLedger log={0};
     lua_State *L=lua_newstate(startup_alloc,&log,1);
     assert(L);
+    lua_State *root=L;
+    if (child) L=lua_newthread(root);
+    size_t base=child ? 5937 : 5001;
     for (int depth=1;depth<=6;depth++) {
         lua_pushcfunction(L,frame_depth);
         lua_pushinteger(L,depth);
         lua_call(L,1,0);
-        assert(log.bytes==5001+64*(size_t)depth && reported_bytes(L)==log.bytes);
+        assert(log.bytes==base+64*(size_t)depth && reported_bytes(L)==log.bytes);
     }
     const size_t remaining[]={3,2,1,1};
     for (size_t i=0;i<4;i++) {
-        lua_gc(L,LUA_GCCOLLECT);
-        assert(log.bytes==5001+64*remaining[i] && reported_bytes(L)==log.bytes);
+        lua_gc(root,LUA_GCCOLLECT);
+        assert(log.bytes==base+64*remaining[i] && reported_bytes(L)==log.bytes);
     }
     lua_close(L);
     assert(!log.bytes);
@@ -2835,7 +2913,9 @@ static void state_layout(void) {
 }
 static void alloc_test(void) {
     state_layout();
-    frame_layout();
+    frame_layout(0);
+    frame_layout(1);
+    direct_child_call();
     callback_capacity();
     empty_identity();
     short_bucket_pressure();
@@ -2871,8 +2951,12 @@ static void alloc_test(void) {
     failed_threads(L, &state);
     edit_suspended(L);
     deferred_closing(L);
-    nested_self_close(L,0);
-    nested_self_close(L,1);
+    deferred_nested_closing(L,0);
+    deferred_nested_closing(L,1);
+    for (self_close_mode=0; self_close_mode<3; ++self_close_mode) {
+        nested_self_close(L,0);
+        nested_self_close(L,1);
+    }
     lua_gc(L,LUA_GCCOLLECT);
     lua_pushcfunction(L, scalar_handles);
     assert(lua_pcall(L, 0, 0, 0) == LUA_OK);

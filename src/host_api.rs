@@ -605,40 +605,24 @@ impl Lua {
             }
             Ok(s.values[start..].to_vec())
         };
+        let resetting = self.threads.closing_self();
         if results < 0
-            && self.threads.closing_self()
             && let Some(failure) = &mut self.threads.peer_failure
             && failure.id == self.threads.current
+            && (resetting || self.debug_state.stack.len() == failure.unprotected + 1)
         {
-            // A self-close bypasses protected C calls. Defer every pending
-            // slot so __close never receives the internal unwind signal.
-            if !closing.is_empty() {
+            // lua_resume exposes the innermost failed frame. Keep its
+            // stack even when it has no pending close method. A self-close
+            // bypasses every protection boundary and discards that stack.
+            let expose = !resetting && failure.deferred.is_empty();
+            if expose && results == -5 {
+                s.values.pop(); // client_oom's own slot
+            }
+            if expose || !closing.is_empty() {
                 let stack = std::mem::replace(s, ApiStack::new(&[], vec![])?);
                 failure
-                    .self_closers
+                    .deferred
                     .push(super::test_api::ApiContinuation::peer(stack, closing, None));
-            }
-            return outcome;
-        }
-        if results < 0
-            && self.debug_state.stack.len() == 1
-            && let Some(failure) = &mut self.threads.peer_failure
-            && failure.id == self.threads.current
-        {
-            // lua_resume leaves the failed C frame visible below
-            // the error object. -5 denotes client_oom's own slot.
-            if results == -5 {
-                s.values.pop();
-            }
-            if closing.is_empty() {
-                failure.slots = std::mem::take(&mut s.values);
-            } else {
-                // The failed coroutine keeps its closing slots until
-                // lua_closethread. Do not run __close during resume.
-                let stack = std::mem::replace(s, ApiStack::new(&[], vec![])?);
-                let mut pending = super::test_api::ApiContinuation::peer(stack, closing, None);
-                pending.swap_peer_slots(&mut failure.slots);
-                failure.pending = Some(Box::new(pending));
             }
             return outcome;
         }
@@ -1107,12 +1091,28 @@ impl Lua {
             let mut paused = None;
             let previous = self.peer.as_ref().unwrap().call_base;
             let prefix = if previous.0 == id { previous.1 } else { 0 };
-            if matches!(op.as_str(), "pcall" | "pcallk" | "callk") {
+            if matches!(op.as_str(), "call" | "pcall" | "pcallk" | "callk") {
                 // The wire includes the error handler after the arguments.
                 // The callee begins above the caller's function slot.
                 let base = call_prefix(prefix, stack.values.len(), count(a)?);
                 self.peer.as_mut().unwrap().call_base = (id, base);
             }
+            // Only direct, unprotected C calls extend the failed frame
+            // chain. lua_pcall must still unwind its own callee immediately.
+            let unprotected = if current
+                && matches!(op.as_str(), "call" | "callk")
+                && let Some(index) = stack.values.len().checked_sub(count(a)?.saturating_add(2))
+                && let Function(target) = &stack.values[index]
+                && matches!(self.callbacks.get(target), Some(Callback::Peer(h)) if *h > 0)
+                && let Some(failure) = &mut self.threads.peer_failure
+                && failure.id == id
+                && self.debug_state.stack.len() == failure.unprotected + 1
+            {
+                failure.unprotected += 1;
+                true
+            } else {
+                false
+            };
             let result = match op.as_str() {
                 // The caller has drained its previous reply. Keep both
                 // stacks rooted, skip hooks and defer guest finalizers.
@@ -1167,7 +1167,9 @@ impl Lua {
                         },
                     )
                 }
-                "pcallk" | "callk" => self.host_step(stack, "pcall", a, b, data, close),
+                "pcallk" | "callk" => {
+                    self.on_host_thread(id, |vm| vm.host_step(stack, "pcall", a, b, data, close))
+                }
                 "resume" => self.host_resume(id, &mut stack.values, count(a)?),
                 "reset" => self.host_reset(id, &mut stack.values).map(|v| (v, vec![])),
                 "status" => Ok((self.host_status(id), vec![])),
@@ -1196,8 +1198,11 @@ impl Lua {
                     Ok((i64::from(truth(&at(&r, 0))), vec![]))
                 }
                 "checkstack" => Ok((reserve_stack(stack, prefix, a, b), vec![])),
-                _ => self.host_step(stack, &op, a, b, data, close),
+                _ => self.on_host_thread(id, |vm| vm.host_step(stack, &op, a, b, data, close)),
             };
+            if unprotected {
+                self.threads.peer_failure.as_mut().unwrap().unprotected -= 1;
+            }
             self.peer.as_mut().unwrap().call_base = previous;
             if let Err(e) = &result {
                 stack
@@ -1684,7 +1689,7 @@ impl Lua {
                     s.values.push(function)
                 }
             }
-            "pcall" => {
+            "call" | "pcall" => {
                 let handler = s.pop()?;
                 let index = s
                     .values

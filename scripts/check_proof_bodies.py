@@ -731,7 +731,18 @@ def check(module, model, name):
             queue.extend(finalizing.iter().copied().map(Object::Table));"""
         if code.count(atomic) != 1:
             raise ValueError("finalizer batch, weak clearing or mark restart changed")
-        complement = """        let tables = self.tables.len();
+        complement = """        for (id, _) in weak_tables {
+            if self.tables[id].is_range() {
+                continue;
+            }
+            self.tables[id].retain(|key, value| {
+                edges::endpoint_live(Object::from_key(key), |k| marked.contains(&k))
+                    && edges::endpoint_live(Object::from_value(value), |v| marked.contains(&v))
+            });
+        }
+        self.threads
+            .retain(|id| marked.contains(&Object::Thread(id)));
+        let tables = self.tables.len();
         let functions = self.functions.len();
         if self.free_tables.len() + self.free_functions.len() > 512 {
             let mut candidates = vec![true; tables + functions];
@@ -764,7 +775,7 @@ def check(module, model, name):
             );
         }"""
         if code.count(complement) != 1:
-            raise ValueError("sweep bitmap or sparse exclusions changed")
+            raise ValueError("weak endpoint retention, thread filtering or sweep exclusions changed")
         sweep = """    fn sweep(&mut self, mut remaining: usize) {
         while remaining != 0 {
             let Some(obj) = self.collector.work.pop() else {
@@ -862,7 +873,7 @@ def check(module, model, name):
         if let Some(failure) = &self.peer_failure
             && failure.id == id
         {
-            for frame in &failure.self_closers {
+            for frame in &failure.deferred {
                 frame.trace(&mut visit);
             }
         }

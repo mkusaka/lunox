@@ -1802,7 +1802,7 @@ impl Lua {
             }
             match self.block(&mut env, &closure.body)? {
                 Flow::Continue => {
-                    self.implicit_return_hook(closure.lines.return_line)?;
+                    self.implicit_return_hook(&env, closure.lines.return_line)?;
                     return Ok(Vec::new());
                 }
                 Flow::Break => return Err("break outside loop".into()),
@@ -1829,7 +1829,7 @@ impl Lua {
                 if self.debug_state.hook_enabled
                     && let Some(chunk) = &env.captured
                 {
-                    self.implicit_return_hook(chunk.lines.return_line)?;
+                    self.implicit_return_hook(env, chunk.lines.return_line)?;
                 }
                 Ok(vec![])
             }
@@ -1977,6 +1977,23 @@ impl Lua {
     }
 
     fn unwind<T, C: CloseTarget>(&mut self, closers: Vec<C>, mut outcome: Result<T>) -> Result<T> {
+        #[cfg(feature = "c-host")]
+        if !closers.is_empty()
+            && self.threads.closing_self()
+            && let Some(failure) = &mut self.threads.peer_failure
+            && failure.id == self.threads.current
+        {
+            // A Lua frame nested inside a C call can leave the native
+            // stack before reset reaches the outer callback. Preserve its
+            // close order alongside the deferred C frames.
+            let slots =
+                test_stack::ApiStack::new(&[], closers.into_iter().map(C::current).collect())?;
+            let closing = (1..=slots.values.len()).collect();
+            failure
+                .deferred
+                .push(test_api::ApiContinuation::peer(slots, closing, None));
+            return outcome;
+        }
         let mark = self.roots.mark();
         C::root_all(&mut self.roots, &closers);
         let mut shutdown = None;

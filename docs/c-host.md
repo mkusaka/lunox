@@ -398,8 +398,10 @@ and control flow through callbacks.
   and reset update this count only after successful allocation.
   Direct calls account for the caller prefix and function position.
   Ordinary native callbacks reuse 64-byte call records per thread.
-  An explicit collection on that thread keeps the first unused record
-  and frees every second unused record. The test compares six nested
+  An explicit full collection visits each surviving thread, keeps
+  its first unused record and frees every second unused record.
+  A direct call on a child selects its callback pointer, running thread
+  and debug state, and restores the caller on success or error. The test compares six nested
   callbacks and four collections with the reference. Hook dispatch,
   suspended continuations and Lua frames have separate representations.
   After a callback grows the stack, an explicit full collection on the
@@ -413,8 +415,9 @@ and control flow through callbacks.
   errors invoke the panic function and abort if it returns. A protected
   callback can return `LUA_ERRMEM` after the client allocator refuses
   a request. A failed `lua_resume` retains that status through
-  `lua_status` and `lua_closethread`. A direct C callback exposes its
-  failed frame below the error object. Pending closers run on reset and
+  `lua_status` and `lua_closethread`. In a chain of direct C callbacks
+  made with `lua_call`, the innermost failed frame remains below the
+  error object. Pending closers in those frames run on reset and
   can replace the original error and its status.
   When a C callback closes its own coroutine, nested protected C calls
   unwind without returning. The first close method receives one argument.

@@ -1306,7 +1306,7 @@ int lua_gc(lua_State *L,int op,...) {
     if ((op==LUA_GCCOLLECT && result>=0) || (op==LUA_GCSTEP && result>0)) {
         shrink_copies(owner(L));
         shrink_callback_stack(L);
-        shrink_frames(L);
+        for (lua_State *t=owner(L); t; t=t->next_thread) shrink_frames(t);
     }
     return result;
 }
@@ -1414,7 +1414,8 @@ int lua_dump(lua_State *L,lua_Writer write,void *ud,int strip) {
 static int call_client(lua_State *L,int nargs,int results,int err,
                        lua_KContext ctx,lua_KFunction k,const char *op) {
     if(err) lua_pushvalue(L,err); else lua_pushnil(L);
-    if (!k || !L->handler || !lua_isyieldable(L)) return R("pcall",nargs,results);
+    if (!k || !L->handler || !lua_isyieldable(L))
+        return R(op[0]=='c' ? "call" : "pcall",nargs,results);
     int64_t handle=save_k(L,k,ctx);
     int status=(int)request(L,op,nargs,results,(const char *)&handle,8);
     if(status==LUA_YIELD) longjmp(*L->handler,3);

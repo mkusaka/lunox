@@ -115,9 +115,8 @@ enum State {
 #[derive(Default)]
 pub(super) struct FailedCallback {
     pub(super) id: usize,
-    pub(super) slots: Values,
-    pub(super) pending: Option<Box<super::test_api::ApiContinuation>>,
-    pub(super) self_closers: Vec<super::test_api::ApiContinuation>,
+    pub(super) unprotected: usize,
+    pub(super) deferred: Vec<super::test_api::ApiContinuation>,
 }
 
 #[derive(Default)]
@@ -249,7 +248,7 @@ impl Threads {
         if let Some(failure) = &self.peer_failure
             && failure.id == id
         {
-            for frame in &failure.self_closers {
+            for frame in &failure.deferred {
                 frame.trace(&mut visit);
             }
         }
@@ -911,18 +910,23 @@ impl Lua {
         self.native_depth = outer_depth;
         #[cfg(feature = "c-host")]
         if let Some(saved) = saved {
-            let frame = std::mem::replace(&mut self.threads.peer_failure, saved).unwrap();
+            let mut frame = std::mem::replace(&mut self.threads.peer_failure, saved).unwrap();
             if outcome.is_err() {
-                if let Some(pending) = frame.pending {
-                    stack.push(Activation::Api(pending));
+                // Only the innermost failed callback exposes its stack.
+                // Self-close has reset the thread to its base instead.
+                let mut slots = Vec::new();
+                if !self.threads.closing_self()
+                    && let Some(inner) = frame.deferred.first_mut()
+                {
+                    inner.swap_peer_slots(&mut slots);
                 }
                 // C callbacks exited innermost first. Rebuild their stack
                 // order so finish_close passes each error to the next slot.
-                for pending in frame.self_closers.into_iter().rev() {
+                for pending in frame.deferred.into_iter().rev() {
                     pending.trace(|v| self.roots.value(v));
                     stack.push(Activation::Api(Box::new(pending)));
                 }
-                self.threads.test_slots.insert(id, frame.slots);
+                self.threads.test_slots.insert(id, slots);
             }
         }
         let closing_self = self.threads.closing_self();
@@ -1874,13 +1878,40 @@ impl Lua {
             }
             Ok(Stop::Return(values)) => Ok((false, values)),
             Err(e) => {
+                let mut outcome = Err(e);
+                if self.threads.closing_self() {
+                    // A self-close bypasses the continuation. Transfer the
+                    // interrupted callee's closers before dropping its stack.
+                    for activation in frames.into_iter().rev() {
+                        outcome = match activation {
+                            Activation::Lua(frame) => frame.close(self, outcome),
+                            Activation::Api(frame) => frame.close(self, outcome),
+                            _ => outcome,
+                        };
+                    }
+                }
                 while self.debug_state.stack.len() > original {
                     self.debug_state.pop()
                 }
-                Err(e)
+                outcome.map(|()| (false, vec![]))
             }
         }
     }
+    // A direct API operation on a sibling can itself enter Lua or C.
+    // Select that thread's hooks and stack without resuming its body or
+    // inheriting the caller's permission to yield across an API boundary.
+    pub(super) fn on_host_thread<T>(&mut self, id: usize, run: impl FnOnce(&mut Self) -> T) -> T {
+        if id == self.threads.current {
+            return run(self);
+        }
+        let caller = self.threads.enter(id, self.depth, &mut self.debug_state);
+        let saved = self.threads.yield_depth.take();
+        let result = run(self);
+        self.threads.yield_depth = saved;
+        self.threads.switch(caller, &mut self.debug_state);
+        result
+    }
+
     pub(super) fn host_slots(&mut self, id: usize) -> &mut Values {
         self.threads.test_slots.entry(id).or_default()
     }

@@ -394,17 +394,29 @@ impl Lua {
         Ok(())
     }
 
-    pub(super) fn implicit_return_hook(&mut self, line: u32) -> Result<()> {
+    pub(super) fn implicit_return_hook(&mut self, env: &super::Env, line: u32) -> Result<()> {
         if self.debug_state.busy || !self.debug_state.hook_enabled {
             return Ok(());
         }
+        // The final statement can introduce new locals. Its pre-execution
+        // snapshot is stale by the time the implicit return runs.
+        if let Some(frame) = self.debug_state.locals.last_mut() {
+            frame.source(env);
+        }
         let previous = self.debug_state.positions.last().map_or(-1, Position::line);
         self.debug_state.source_line(line);
-        self.count_hook()?;
-        if previous != i64::from(line) {
-            self.hook("line")?;
-        }
-        Ok(())
+        // The block's statement roots have already been released. A
+        // count or line hook can collect before the return transfer.
+        let mark = self.roots.mark();
+        self.roots.env(env);
+        let result = self.count_hook().and_then(|()| {
+            if previous != i64::from(line) {
+                self.hook("line")?;
+            }
+            Ok(())
+        });
+        self.roots.restore(mark);
+        result
     }
 
     pub(super) fn statement_hook(
@@ -1671,6 +1683,37 @@ local n=trace(2)
 local m,offset=trace("2")
 assert(m==n+1 and offset==3)
     "#,
+    )?;
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn implicit_return_exposes_final_locals_across_collection() -> Result<()> {
+    Lua::new().run(
+        br#"
+        local function f(a)
+            local x = {n=a + 1}
+            local y = {n=x.n + 1}
+        end
+        local function check(fn)
+            local hits = 0
+            debug.sethook(function(event)
+                if event ~= "return" or debug.getinfo(2, "f").func ~= fn then return end
+                collectgarbage()
+                local nx,x = debug.getlocal(2, 2)
+                local ny,y = debug.getlocal(2, 3)
+                assert(nx == "x" and x.n == 8)
+                assert(ny == "y" and y.n == 9)
+                hits = hits + 1
+            end, "r")
+            fn(7)
+            debug.sethook()
+            assert(hits == 1)
+        end
+        check(f)
+        check(assert(load(string.dump(f))))
+        "#,
     )?;
     Ok(())
 }

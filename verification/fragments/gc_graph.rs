@@ -39,6 +39,78 @@ verus! {
         forall |k:K| #[trigger] seen.contains(k)==live.contains(code(k))
     }
 
+    pub open spec fn round(h:Heap, m:ISet<int>) -> ISet<int> {
+        ISet::new(|v:int|
+            m.contains(v)
+            || (exists |u:int| h.edges.contains((u,v)) && m.contains(u))
+            || (exists |t:int,k:int| h.weak_keys.contains((t,k,v))
+                && m.contains(t) && m.contains(k)))
+    }
+
+    pub open spec fn least(h:Heap,m:ISet<int>) -> bool {
+        &&& round(h,m)==m
+        &&& h.roots.subset_of(m)
+        &&& forall |c:ISet<int>| h.roots.subset_of(c) && #[trigger] round(h,c)==c
+            ==> m.subset_of(c)
+    }
+
+    // Reachability is membership in every closed superset of the
+    // supplied roots. It is independent of discovery order and of the
+    // actual marks emitted by a queue implementation.
+    pub open spec fn reachable(h:Heap) -> ISet<int> {
+        ISet::new(|x:int| forall |c:ISet<int>| h.roots.subset_of(c) && #[trigger] round(h,c)==c
+            ==> c.contains(x))
+    }
+
+    pub proof fn identify(h:Heap,m:ISet<int>)
+        requires least(h,m),
+        ensures m==reachable(h),
+    {
+        assert forall |x:int| m.contains(x) implies reachable(h).contains(x) by {
+            assert forall |c:ISet<int>| h.roots.subset_of(c) && #[trigger] round(h,c)==c
+                implies c.contains(x) by { assert(m.subset_of(c)); }
+        }
+        assert forall |x:int| reachable(h).contains(x) implies m.contains(x) by {
+            assert(round(h,m)==m);
+        }
+        assert(m =~= reachable(h));
+    }
+
+    pub open spec fn completed<K>(h:Heap,arena:ISet<int>,code:spec_fn(K)->int,seen:Set<K>) -> bool {
+        &&& least(h,reachable(h))
+        &&& reachable(h).subset_of(arena)
+        &&& marked_exact(code,seen,reachable(h))
+    }
+
+    // No ordinary root, surviving strong reference or enabled
+    // ephemeron can observe a new occupant of this old slot.
+    pub open spec fn isolated(h:Heap,v:int) -> bool {
+        &&& !h.roots.contains(v)
+        &&& forall |u:int| #[trigger] h.edges.contains((u,v)) ==> !reachable(h).contains(u)
+        &&& forall |u:int,k:int| #[trigger] h.weak_keys.contains((u,k,v))
+            ==> !(reachable(h).contains(u) && reachable(h).contains(k))
+    }
+
+    pub proof fn separate(h:Heap,v:int)
+        requires least(h,reachable(h)),!reachable(h).contains(v),
+        ensures isolated(h,v),
+    {
+        let m=reachable(h);
+        assert(!round(h,m).contains(v));
+        assert forall |u:int| #[trigger] h.edges.contains((u,v)) implies !m.contains(u) by {
+            if m.contains(u) {
+                assert(exists |t:int| h.edges.contains((t,v)) && m.contains(t));
+            }
+        }
+        assert forall |u:int,k:int| #[trigger] h.weak_keys.contains((u,k,v))
+            implies !(m.contains(u) && m.contains(k)) by {
+            if m.contains(u) && m.contains(k) {
+                assert(exists |t:int,j:int| h.weak_keys.contains((t,j,v))
+                    && m.contains(t) && m.contains(j));
+            }
+        }
+    }
+
     pub open spec fn tables<K>(table:spec_fn(usize)->K,indices:Seq<usize>) -> Seq<K> {
         Seq::new(indices.len(),|i:int| table(indices[i]))
     }

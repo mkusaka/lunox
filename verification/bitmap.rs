@@ -866,6 +866,130 @@ fn marked_before(ms:&[Object],obj:Object) -> (found:bool)
     false
 }
 
+spec fn present(ms:Seq<Object>,endpoint:Option<Object>) -> bool {
+    match endpoint { Some(o) => ms.contains(o), None => true }
+}
+
+fn lookup_endpoint(ms:&[Object],endpoint:Option<Object>) -> (found:bool)
+    ensures found==present(ms@,endpoint),
+{
+    match endpoint {
+        None => true,
+        Some(o) => {
+            proof { decode_identity(o); }
+            marked_before(ms,o)
+        }
+    }
+}
+
+// A projected weak-table retain decision. A scalar endpoint does not
+// depend on marks. A retained entry cannot refer to any identity that
+// collect_and_allocate can choose, even through a weak key or value.
+fn retain_endpoint(table:Object,key:Option<Object>,value:Option<Object>,weak_values:bool,
+                   earlier:&[Object],later:&[Object],Ghost(h):Ghost<Heap>,
+                   Ghost(fresh):Ghost<Object>) -> (keep:bool)
+    requires
+        forall |o:Object| #[trigger] later@.contains(o)==gc_graph::reachable(h).contains(label(o)),
+        !gc_graph::reachable(h).contains(label(fresh)),
+    ensures
+        keep==(present(later@,key) && present(later@,value)
+               && (!(earlier@.contains(table) && weak_values) || present(earlier@,value))),
+        keep ==> key!=Some(fresh) && value!=Some(fresh),
+{
+    proof {
+        decode_identity(table);
+        assert(!later@.contains(fresh));
+    }
+    let first=marked_before(earlier,table);
+    let old_value=lookup_endpoint(earlier,value);
+    let new_key=lookup_endpoint(later,key);
+    let new_value=lookup_endpoint(later,value);
+    let keep=survives(key,value,first,weak_values,old_value,new_key,new_value);
+    proof {
+        if key==Some(fresh) { assert(!new_key); }
+        if value==Some(fresh) { assert(!new_value); }
+        if key==None::<Object> { assert(new_key); }
+        if value==None::<Object> { assert(new_value && old_value); }
+    }
+    keep
+}
+
+spec fn weak_result(e:Entry,table:Object,weak_values:bool,early:Seq<Object>,late:Seq<Object>) -> Entry {
+    let k=key_object(e.0);
+    let v=value_object(e.1);
+    if present(late,k) && present(late,v)
+        && (!(early.contains(table) && weak_values) || present(early,v)) {
+        e
+    } else { (e.0,Value::Nil,e.2) }
+}
+
+spec fn no_alias(e:Entry,fresh:Object) -> bool {
+    !live_entry(e) || (key_object(e.0)!=Some(fresh) && value_object(e.1)!=Some(fresh))
+}
+
+// Project both retain passes onto a physical row. A tombstone keeps
+// its sparse key for next(), but is absent from the live edge stream.
+fn weak_slot(e:Entry,table:Object,weak_values:bool,early:&[Object],late:&[Object],
+             Ghost(h):Ghost<Heap>,Ghost(fresh):Ghost<Object>) -> (out:Entry)
+    requires
+        forall |o:Object| #[trigger] late@.contains(o)==gc_graph::reachable(h).contains(label(o)),
+        !gc_graph::reachable(h).contains(label(fresh)),
+    ensures
+        out==weak_result(e,table,weak_values,early@,late@),
+        out.0==e.0,out.2==e.2,no_alias(out,fresh),
+        live_entry(out) ==> out==e,
+{
+    if let Value::Nil=e.1 { return e; }
+    let key=Object::from_key(&e.0);
+    let value=Object::from_value(&e.1);
+    if retain_endpoint(table,key,value,weak_values,early,late,Ghost(h),Ghost(fresh)) {
+        e
+    } else {
+        (e.0,Value::Nil,e.2)
+    }
+}
+
+// The two snapshots are fixed throughout both passes. The dense part
+// has scalar keys, followed by sparse slots including existing holes.
+fn weak_rows(rows:&mut Vec<Entry>,table:Object,weak_values:bool,early:&[Object],late:&[Object],
+             Ghost(h):Ghost<Heap>,Ghost(fresh):Ghost<Object>)
+    requires
+        forall |o:Object| #[trigger] late@.contains(o)==gc_graph::reachable(h).contains(label(o)),
+        !gc_graph::reachable(h).contains(label(fresh)),
+    ensures
+        final(rows).len()==old(rows).len(),
+        forall |j:int| 0<=j<final(rows).len() ==> ({
+            let e=#[trigger] final(rows)@[j];
+            &&& e==weak_result(old(rows)@[j],table,weak_values,early@,late@)
+            &&& e.0==old(rows)@[j].0 && e.2==old(rows)@[j].2
+            &&& no_alias(e,fresh)
+            &&& (live_entry(e) ==> e==old(rows)@[j])
+        }),
+{
+    let mut i=0usize;
+    while i<rows.len()
+        invariant
+            i<=rows.len(),rows.len()==old(rows).len(),
+            forall |o:Object| #[trigger] late@.contains(o)==gc_graph::reachable(h).contains(label(o)),
+            !gc_graph::reachable(h).contains(label(fresh)),
+            forall |j:int| i<=j<rows.len() ==> #[trigger] rows@[j]==old(rows)@[j],
+            forall |j:int| 0<=j<i ==> ({
+                let e=#[trigger] rows@[j];
+                &&& e==weak_result(old(rows)@[j],table,weak_values,early@,late@)
+                &&& e.0==old(rows)@[j].0 && e.2==old(rows)@[j].2
+                &&& no_alias(e,fresh)
+                &&& (live_entry(e) ==> e==old(rows)@[j])
+            }),
+        decreases rows.len()-i,
+    {
+        let old_entry=rows[i];
+        assert(old_entry==old(rows)@[i as int]);
+        let next=weak_slot(old_entry,table,weak_values,early,late,Ghost(h),Ghost(fresh));
+        rows.set(i,next);
+        i+=1;
+    }
+}
+
 fn refresh_row(row:&[Entry],table:Object,ms:&[Object]) -> (out:Vec<Entry>)
     ensures out@ == snapshot(row@,table,projection(mark_ids(ms@))),
 {
@@ -3108,7 +3232,7 @@ fn collect_and_allocate<K,C,S,F>(
     m:&mut Metadata<C,S,F>,sizes:&mut Vec<usize>,closures:&mut Vec<Option<K>>,
     tables:&mut Vec<usize>,functions:&mut Vec<usize>,marks:&[Object],
     function:bool,closure:Option<K>,
-    Ghost(arena):Ghost<Seq<Object>>,Ghost(seen):Ghost<Set<Object>>,Ghost(live):Ghost<ISet<int>>,
+    Ghost(arena):Ghost<Seq<Object>>,Ghost(seen):Ghost<Set<Object>>,Ghost(graph):Ghost<gc_graph::Heap>,
 ) -> (obj:Object)
     requires
         valid_maps(old(m)),
@@ -3117,8 +3241,8 @@ fn collect_and_allocate<K,C,S,F>(
         old(sizes).len()+old(closures).len()<=usize::MAX,
         old(tables).len()+old(functions).len()<=usize::MAX,
         arena_cost(old(sizes)@,(old(sizes).len()+old(closures).len()) as nat)<=usize::MAX,
-        in_range(old(sizes).len(),old(closures).len(),arena),live.subset_of(mark_ids(arena)),
-        gc_graph::marked_exact(object_code(),seen,live),
+        in_range(old(sizes).len(),old(closures).len(),arena),
+        gc_graph::completed(graph,mark_ids(arena),object_code(),seen),
         forall |o:Object| #[trigger] marks@.contains(o)==seen.contains(o),
         free_ok(old(sizes).len(),false,mark_ids(arena),old(tables)@),
         free_ok(old(closures).len(),true,mark_ids(arena),old(functions)@),
@@ -3127,16 +3251,17 @@ fn collect_and_allocate<K,C,S,F>(
         function ==> old(closures).len()<usize::MAX,
         !function ==> old(sizes).len()<usize::MAX,
     ensures
-        valid_maps(final(m)),records(final(m),live)==records(old(m),live),
-        frame_rows(old(sizes)@,final(sizes)@,live,false),
-        frame_rows(old(closures)@,final(closures)@,live,true),
+        valid_maps(final(m)),records(final(m),gc_graph::reachable(graph))==records(old(m),gc_graph::reachable(graph)),
+        frame_rows(old(sizes)@,final(sizes)@,gc_graph::reachable(graph),false),
+        frame_rows(old(closures)@,final(closures)@,gc_graph::reachable(graph),true),
         clean(final(m),false,final(tables)@),clean(final(m),true,final(functions)@),
         confined(final(m),false,final(sizes).len()),confined(final(m),true,final(closures).len()),
         reset_rows(final(sizes)@,final(tables)@,0usize),
         reset_rows(final(closures)@,final(functions)@,None::<K>),
-        (obj is Function)==function,!live.contains(label(obj)),
+        (obj is Function)==function,!gc_graph::reachable(graph).contains(label(obj)),
+        gc_graph::isolated(graph,label(obj)),
         ({
-            let next=live.insert(label(obj));
+            let next=gc_graph::reachable(graph).insert(label(obj));
             let nt=final(sizes).len();
             let nf=final(closures).len();
             &&& arena_bound(nt,nf,next)
@@ -3150,12 +3275,14 @@ fn collect_and_allocate<K,C,S,F>(
             })
         }),
 {
+    let ghost live=gc_graph::reachable(graph);
     full_after_drain(m,sizes,closures,tables,functions,marks,Ghost(arena),Ghost(seen),Ghost(live));
     let ghost cleared=sizes@;
     let ghost slots=closures@;
     let obj=allocate_payload(m,sizes,closures,tables,functions,function,closure,
                              Ghost(live),Ghost(Seq::<Object>::empty()));
     proof {
+        gc_graph::separate(graph,label(obj));
         empty_work(sizes.len(),closures.len(),live.insert(label(obj)),Seq::<Object>::empty(),
                    tables@,functions@);
         let id=match obj {

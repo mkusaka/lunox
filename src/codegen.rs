@@ -541,7 +541,10 @@ impl Generator<'_> {
             child.top += 1;
         }
         child.begin_locals();
-        child.scope(body)?;
+        // The terminal RETURN belongs to the function scope. Leave
+        // local debug ranges open through that instruction. A pending
+        // to-be-closed slot prevents shortening this return.
+        child.statements(body, false)?;
         child.line = info.return_line;
         child.return_values(0, 1)?;
         child.specialize_returns()?;
@@ -722,12 +725,21 @@ impl Generator<'_> {
         Ok(())
     }
 
+    // An earlier child cannot capture a later lexical slot. Children
+    // with only inherited upvalues need no stack detachment either.
+    fn captures_since(&self, first: usize) -> bool {
+        self.proto.protos[first..]
+            .iter()
+            .any(|child| captures_stack(&child.upvalues))
+    }
+
     fn scope(&mut self, body: &Block) -> Result<()> {
         self.begin_locals();
+        let first_child = self.proto.protos.len();
         let start = (self.locals.len(), self.top);
         let previous = self.inside_closing_scope;
         self.statements(body, false)?;
-        if self.top > start.1 && (self.inside_closing_scope || !self.proto.protos.is_empty()) {
+        if self.top > start.1 && (self.inside_closing_scope || self.captures_since(first_child)) {
             self.emit("CLOSE", start.1, 0, 0)?;
         }
         self.inside_closing_scope = previous;
@@ -1149,7 +1161,7 @@ impl Generator<'_> {
         }
         if self.exits.len() > outer {
             self.finish_loop(outer)?;
-            if self.proto.protos.len() > first_child || has_closer(&self.proto.code[body_start..]) {
+            if self.captures_since(first_child) || has_closer(&self.proto.code[body_start..]) {
                 self.emit("CLOSE", base, 0, 0)?;
             }
         }
@@ -1162,10 +1174,16 @@ impl Generator<'_> {
         let start = self.proto.code.len();
         let locals = self.locals.len();
         let previous = self.inside_closing_scope;
+        let first_child = self.proto.protos.len();
         self.statements(body, true)?;
-        let cleanup = self.inside_closing_scope || !self.proto.protos.is_empty();
-        if Self::literal_truth(condition) != Some(true) {
+        let test = Self::literal_truth(condition) != Some(true);
+        if test {
             self.expr(condition, self.top)?;
+        }
+        // The condition is inside the iteration's lexical scope and can
+        // itself create the first closure over a loop-local register.
+        let cleanup = self.inside_closing_scope || self.captures_since(first_child);
+        if test {
             // Test while the locals are live. A close handler may call
             // back into Lua or mutate an upvalue used in the condition.
             self.emit_k("TEST", self.top, 0, 0, true)?;
@@ -1240,9 +1258,10 @@ impl Generator<'_> {
         let prep = self.reserve_jump()?;
         let previous = self.inside_closing_scope;
         self.inside_closing_scope = true;
+        let first_child = self.proto.protos.len();
         self.scope(body)?;
         self.inside_closing_scope = previous;
-        if !self.proto.protos.is_empty() {
+        if self.captures_since(first_child) {
             self.emit("CLOSE", base + 3, 0, 0)?;
         }
         let (header, back) = lowering::loop_words(byte(base)?, prep, self.proto.code.len(), true)
@@ -1588,8 +1607,9 @@ impl Generator<'_> {
                 self.expr(inner, dest)
             }
             _ => {
-                self.expr(expr, dest)?;
-                self.emit("NOT", dest, dest, 0)
+                let mut next = dest;
+                let source = self.operand(expr, &mut next)?;
+                self.emit("NOT", dest, source, 0)
             }
         }
     }
@@ -1627,14 +1647,17 @@ impl Generator<'_> {
             }
             Expr::Unary("not", value) => self.logical_not(value, dest),
             Expr::Unary(op, value) => {
-                self.expr(value, dest)?;
+                // Unary instructions read B before writing A. A bare
+                // local already occupies a valid source register.
+                let mut next = dest;
+                let source = self.operand(value, &mut next)?;
                 let name = match *op {
                     "-" => "UNM",
                     "~" => "BNOT",
                     "#" => "LEN",
                     _ => return Err("unknown unary operator".into()),
                 };
-                self.emit(name, dest, dest, 0)
+                self.emit(name, dest, source, 0)
             }
             Expr::Chain(first, steps) => self.chain(first, steps, dest),
             Expr::Concat(parts) => {
@@ -1919,7 +1942,8 @@ pub(crate) fn lower(
 ) -> Result<Proto> {
     let mut generator = main_generator(lines, source);
     generator.emit("VARARGPREP", 0, 0, 0)?;
-    generator.scope(block)?;
+    // As for nested functions, the implicit return still sees locals.
+    generator.statements(block, false)?;
     if !generator.exits.is_empty() {
         return Err("break outside loop".into());
     }
@@ -2305,6 +2329,33 @@ mod tests {
                 assert!(ops.contains(&"RETURN"));
                 assert!(!ops.contains(&"RETURN1") && !ops.contains(&"RETURN0"));
             }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn unary_local_operands_use_their_original_registers() -> Result<()> {
+        let proto = compile_chunk(b"local x,y=5,'a';return -x,~x,not(x),#(y)", b"=unary")?;
+        let code: Vec<_> = proto.code.iter().copied().map(Instruction).collect();
+        assert!(!code.iter().any(|op| op.name() == Ok("MOVE")));
+        for (n, name) in ["UNM", "BNOT", "NOT", "LEN"].iter().enumerate() {
+            let op = code[n + 3]; // VARARGPREP, LOADI, LOADK
+            assert_eq!(op.name()?, *name);
+            assert_eq!((op.a(), op.b()), (2 + n, usize::from(n == 3)));
+        }
+        for source in [
+            "local x,y=5,'a';return -x,~x,not(x),#(y)",
+            "local t=setmetatable({}, {__len=function(a) return a.n end});t.n=42;return #t",
+            "local n=0;local function f() n=n+1;return n end;return -f(),~f(),not f(),n",
+            "local x=5;return (function() return -x end)()",
+        ] {
+            let p = compile_chunk(source.as_bytes(), b"=unary")?;
+            let bytes = crate::chunk::dump(&p, false)?;
+            assert_eq!(
+                crate::Lua::new().run_bytecode(&bytes)?,
+                crate::Lua::new().run(source.as_bytes())?,
+                "{source}"
+            );
         }
         Ok(())
     }
@@ -2820,6 +2871,50 @@ a=1
         let chunk = crate::chunk::dump(&proto, true)?;
         let expected = vec![crate::Value::Int(4), crate::Value::Int(6)];
         assert_eq!(crate::Lua::new().run_bytecode(&chunk)?, expected);
+        Ok(())
+    }
+
+    #[test]
+    fn repeat_condition_captures_close_on_retry_and_exit() -> Result<()> {
+        let source = br#"
+            local funcs,n={},0
+            repeat
+                local x = n
+                n = n + 1
+            until (function(f) funcs[n] = f; return n == 3 end)(function() return x end)
+            return funcs[1](), funcs[2](), funcs[3]()
+        "#;
+        let expected = vec![
+            crate::Value::Int(0),
+            crate::Value::Int(1),
+            crate::Value::Int(2),
+        ];
+        assert_eq!(crate::Lua::new().run(source)?, expected);
+        let proto = compile_chunk(source, b"=repeat-capture")?;
+        let bytes = crate::chunk::dump(&proto, false)?;
+        assert_eq!(crate::Lua::new().run_bytecode(&bytes)?, expected);
+        Ok(())
+    }
+
+    #[test]
+    fn inherited_or_absent_upvalues_do_not_force_close() -> Result<()> {
+        for source in [
+            "local function f(x) return x+1 end;return f(4)",
+            "local function f(x) return math.abs(x) end;return f(-5)",
+        ] {
+            let proto = compile_chunk(source.as_bytes(), b"=no-stack")?;
+            assert!(
+                !proto
+                    .code
+                    .iter()
+                    .any(|&word| Instruction(word).name() == Ok("CLOSE"))
+            );
+            let bytes = crate::chunk::dump(&proto, false)?;
+            assert_eq!(
+                crate::Lua::new().run_bytecode(&bytes)?,
+                vec![crate::Value::Int(5)]
+            );
+        }
         Ok(())
     }
 
