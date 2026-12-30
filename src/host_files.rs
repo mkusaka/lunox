@@ -121,7 +121,11 @@ impl Lua {
     // luaB_print writes to the current process stdout, independently of
     // io.output. Leave the converted value on the active callback stack
     // until both fwrite calls have completed.
-    pub(in crate::vm) fn host_print(&mut self, args: &[Value]) -> Result<bool> {
+    pub(in crate::vm) fn host_print(
+        &mut self,
+        args: &[Value],
+        slots: &mut super::super::meta::TostringSlots,
+    ) -> Result<bool> {
         if !CHANNEL.with(|ch| ch.get().is_some()) {
             return Ok(false);
         }
@@ -129,7 +133,7 @@ impl Lua {
         let mut stack = ApiStack::new(&[], args.to_vec())?;
         stack.registry = Table(self.registry);
         for i in 0..args.len() {
-            let Bytes(text) = self.tostring_result(stack.values[i].clone(), Some(&stack.values))?
+            let Bytes(text) = slots.convert(self, stack.values[i].clone(), &mut stack.values)?
             else {
                 return Err("invalid print value".into());
             };

@@ -949,8 +949,13 @@ impl FailedCallback {
                             && name.is_none()
                             && matches!(
                                 target,
-                                Value::Native("coroutine.resume" | "string.gsub" | "string.format")
-                                    | Value::Function(_)
+                                Value::Native(
+                                    "coroutine.resume"
+                                        | "string.gsub"
+                                        | "string.format"
+                                        | "print"
+                                        | "tostring"
+                                ) | Value::Function(_)
                             )
                             && let Some(Activation::Lua(caller)) = stack.last()
                             && caller.release_arguments(self, &target, &args)

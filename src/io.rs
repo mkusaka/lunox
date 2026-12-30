@@ -1,5 +1,5 @@
 //! VM-buffered standard output. No direct host descriptors are exposed.
-use super::{Lua, Result, Value, Values, bytes, render};
+use super::{Lua, Result, Value, Values, bytes, gc, meta::TostringSlots, render};
 
 pub(super) fn output_fits(limit: Option<usize>, written: usize, count: usize) -> bool {
     limit.is_none_or(|max| count <= max.saturating_sub(written))
@@ -112,22 +112,34 @@ impl Lua {
             .then_some(text)
     }
 
-    pub(super) fn print_values(&mut self, args: &[Value]) -> Result<Values> {
+    pub(super) fn print_values(
+        &mut self,
+        mut args: Values,
+        caller: Option<gc::Mark>,
+    ) -> Result<Values> {
+        let mut slots = TostringSlots::new(caller);
+        let outcome = self.print_arguments(&mut args, &mut slots);
+        slots.finish(self);
+        outcome
+    }
+
+    fn print_arguments(&mut self, args: &mut [Value], slots: &mut TostringSlots) -> Result<Values> {
         #[cfg(all(feature = "c-host", target_os = "linux"))]
-        if self.peer.is_some() && self.host_print(args)? {
+        if self.peer.is_some() && self.host_print(args, slots)? {
             return Ok(vec![]);
         }
         if self.print_direct(args)? {
             return Ok(vec![]);
         }
         let mark = self.output.len();
-        for (i, a) in args.iter().enumerate() {
+        for i in 0..args.len() {
+            let a = &args[i];
             let mut digits = [0; 20];
             let converted;
             let text = if let Some(text) = self.plain_text(a, &mut digits) {
                 text
             } else {
-                let Value::Bytes(bytes) = self.tostring_result(a.clone(), Some(args))? else {
+                let Value::Bytes(bytes) = slots.convert(self, a.clone(), args)? else {
                     unreachable!("tostring produces a string");
                 };
                 converted = bytes;
@@ -452,10 +464,10 @@ mod tests {
             sink.0.borrow_mut().clear();
             let args = vec![bytes(""); n];
             vm.set_output_limit(Some(n - 1));
-            assert!(vm.print_values(&args).is_err());
+            assert!(vm.print_values(args.clone(), None).is_err());
             assert!(sink.0.borrow().is_empty());
             vm.set_output_limit(Some(n));
-            vm.print_values(&args)?;
+            vm.print_values(args, None)?;
             let mut expected = vec![b'\t'; n - 1];
             expected.extend_from_slice(b"\n|");
             assert_eq!(*sink.0.borrow(), expected);

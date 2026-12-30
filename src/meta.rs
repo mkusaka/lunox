@@ -1,5 +1,84 @@
 //! Table metatables. Metamethod lookup itself must always use raw access.
-use super::{Key, Lua, Result, Value, at, binary, render, truth, unary};
+use super::{
+    Key, Lua, Result, Value, Values, at, binary, gc, locals::Bindings, render, truth, unary,
+};
+
+// The native call starts with ordinary argument roots. On the first
+// __tostring callback, editable debug cells take over the live values.
+pub(super) struct TostringSlots {
+    caller: Option<gc::Mark>,
+    live: Option<(usize, Bindings)>,
+}
+
+impl TostringSlots {
+    pub(super) fn new(caller: Option<gc::Mark>) -> Self {
+        Self { caller, live: None }
+    }
+
+    pub(super) fn get(&self, index: usize) -> Option<Value> {
+        let (_, cells) = self.live.as_ref()?;
+        cells.get(index).map(|(_, cell)| cell.borrow().clone())
+    }
+
+    #[cfg(all(feature = "c-host", target_os = "linux"))]
+    pub(super) fn replace(&self, index: usize, value: &Value) {
+        if let Some((_, cells)) = &self.live {
+            cells[index].1.borrow_mut().clone_from(value);
+        }
+    }
+
+    pub(super) fn convert(
+        &mut self,
+        vm: &mut Lua,
+        value: Value,
+        args: &mut [Value],
+    ) -> Result<Value> {
+        if let Some(method) = vm.metamethod(&value, "__tostring") {
+            return self.invoke(vm, method, value, args);
+        }
+        vm.tostring_default_result(value, Some(args))
+    }
+
+    pub(super) fn invoke(
+        &mut self,
+        vm: &mut Lua,
+        method: Value,
+        value: Value,
+        args: &mut [Value],
+    ) -> Result<Value> {
+        if self.live.is_none() {
+            let Some(frame) = vm.debug_state.locals.last() else {
+                let outcome = vm.call(method, vec![value])?;
+                return vm.tostring_metamethod_result(outcome.into_iter().next(), Some(args));
+            };
+            let base = frame.bindings.len();
+            if let Some(caller) = self.caller {
+                vm.roots.restore(caller);
+            }
+            // Return hooks may already own the argument prefix.
+            vm.debug_state
+                .retain_native(args.iter().skip(base).cloned());
+            let frame = vm.debug_state.locals.last().unwrap();
+            frame.root_for_hook(&mut vm.roots);
+            self.live = Some((base, frame.bindings.clone()));
+        }
+        let outcome = vm.invoke_named_with_transfer(method, vec![value], None, true);
+        let (_, cells) = self.live.as_ref().unwrap();
+        for (value, (_, cell)) in args.iter_mut().zip(cells.iter()) {
+            *value = cell.borrow().clone();
+        }
+        vm.tostring_metamethod_result(outcome?.into_iter().next(), Some(args))
+    }
+
+    pub(super) fn finish(self, vm: &mut Lua) {
+        if let Some((base, cells)) = self.live {
+            drop(cells);
+            if let Some(frame) = vm.debug_state.locals.last_mut() {
+                std::rc::Rc::make_mut(&mut frame.bindings).truncate(base);
+            }
+        }
+    }
+}
 
 type Slot = std::result::Result<Key, &'static str>;
 
@@ -244,27 +323,44 @@ impl Lua {
         bytes
     }
 
+    pub(super) fn native_tostring(
+        &mut self,
+        mut args: Values,
+        caller: Option<gc::Mark>,
+    ) -> Result<Values> {
+        let mut slots = TostringSlots::new(caller);
+        let outcome = slots.convert(self, args[0].clone(), &mut args);
+        slots.finish(self);
+        outcome.map(|value| vec![value])
+    }
+
     // tostring returns the actual string, including a string supplied
     // by __tostring. Rendering an owned byte vector would lose its owner.
     pub(super) fn tostring_result(&mut self, v: Value, args: Option<&[Value]>) -> Result<Value> {
-        let method = self.metamethod(&v, "__tostring");
+        if let Some(method) = self.metamethod(&v, "__tostring") {
+            let converted = self.call(method, vec![v])?.into_iter().next();
+            return self.tostring_metamethod_result(converted, args);
+        }
+        self.tostring_default_result(v, args)
+    }
+
+    pub(super) fn tostring_default_result(
+        &mut self,
+        v: Value,
+        _args: Option<&[Value]>,
+    ) -> Result<Value> {
         // luaL_callmeta pushes the metatable before looking up its key.
         // A present field already anchors the interned key. A miss may
         // have to allocate it before even returning a borrowed string.
         #[cfg(all(feature = "c-host", target_os = "linux"))]
-        if method.is_none()
-            && self.peer.as_ref().is_some_and(|peer| peer.custom_allocator)
-            && let Some(args) = args
+        if self.peer.as_ref().is_some_and(|peer| peer.custom_allocator)
+            && let Some(args) = _args
             && let Some(mt) = self.raw_metatable(&v)
         {
             let key = Value::bytes(b"__tostring".to_vec());
             self.host_error_part(&key, || {
                 args.iter().cloned().chain([Value::Table(mt)]).collect()
             })?;
-        }
-        if let Some(method) = method {
-            let converted = self.call(method, vec![v])?.into_iter().next();
-            return self.tostring_metamethod_result(converted, args);
         }
         if matches!(v, Value::Bytes(_)) {
             return Ok(v);
@@ -273,7 +369,7 @@ impl Lua {
         // object string has been created, even for a non-string field.
         #[cfg(all(feature = "c-host", target_os = "linux"))]
         let temporary = if self.peer.as_ref().is_some_and(|p| p.custom_allocator)
-            && args.is_some()
+            && _args.is_some()
             && !matches!(
                 v,
                 Value::Nil | Value::Bool(_) | Value::Int(_) | Value::Float(_)
@@ -285,7 +381,7 @@ impl Lua {
         #[cfg(not(all(feature = "c-host", target_os = "linux")))]
         let temporary = None;
         let bytes = self.default_text(&v)?;
-        self.tostring_text_result(bytes, temporary, args)
+        self.tostring_text_result(bytes, temporary, _args)
     }
 
     pub(super) fn tostring_metamethod_result(

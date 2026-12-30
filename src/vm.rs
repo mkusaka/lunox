@@ -4510,7 +4510,8 @@ impl Lua {
         caller: Option<&gc::Mark>,
     ) -> Result<Values> {
         match name {
-            "print" => self.print_values(&args),
+            "print" => self.print_values(args, caller.copied()),
+            "tostring" if !args.is_empty() => self.native_tostring(args, caller.copied()),
             "warn" => self.warn(&args),
             name if name.starts_with("io.") => self.io_library(name, &args),
             "load" => self.native_load(args),
@@ -5111,7 +5112,6 @@ impl Lua {
             {
                 return self.base_argument(name, args, 1, None);
             }
-            "tostring" => self.tostring_result(first, Some(&args))?,
             "tonumber" if args.get(1).is_some_and(|base| !matches!(base, Value::Nil)) => {
                 // Lua checks integer conversion first, then the input
                 // string, and only then the range of the supplied base.

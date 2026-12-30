@@ -122,38 +122,57 @@ verus! {
         }
     }
 
-    // The retained base is require. Subsequent rows can be another
-    // require or a Lua closure, including ordinary Lua helpers.
-    spec fn loader_row(row: (bool, bool), offset: int) -> bool {
-        if offset == 0 { row.0 } else { row.0 || row.1 }
+    // The original loader starts at require. A fresh unprotected
+    // lua_call starts its own segment, where the first helper can be Lua.
+    spec fn loader_row(row: (bool, bool), offset: int, bridged: bool) -> bool {
+        row.0 || ((offset > 0 || bridged) && row.1)
+    }
+
+    spec fn nested_peer_entry(
+        rows: Seq<(bool, bool)>, base: Option<usize>, entry: Option<usize>,
+        retry: bool, empty_trace: bool, owner: bool, deferred: bool,
+    ) -> bool {
+        let depth = rows.len() - 1;
+        let start = if entry.is_some() { entry.unwrap() } else { base.unwrap() };
+        &&& base.is_some() && depth > base.unwrap() + 1 && start < depth
+        &&& retry && empty_trace && owner && !deferred
+        &&& forall |i:int| start <= i < depth ==>
+            loader_row(#[trigger] rows[i], i - start, entry.is_some())
     }
 
     fn enter_nested_peer(
-        rows: &[(bool, bool)], retry: bool, empty_trace: bool, owner: bool,
-        deferred: bool, depth: usize, unprotected: &mut usize,
+        rows: &[(bool, bool)], base: Option<usize>, entry: Option<usize>,
+        retry: bool, empty_trace: bool, owner: bool, deferred: bool, unprotected: &mut usize,
     ) -> (saved: Option<usize>)
+        requires base.is_some() ==> base.unwrap() < usize::MAX,
         ensures
-            saved.is_some() == (
-                rows@.len() > 1 && retry && empty_trace && owner && !deferred
-                && forall |i:int| 0 <= i < rows@.len() ==> loader_row(#[trigger] rows@[i], i)
-            ),
-            saved.is_some() ==> saved.unwrap() == *old(unprotected) && *final(unprotected) == depth,
+            saved.is_some() == nested_peer_entry(rows@, base, entry, retry, empty_trace, owner, deferred),
+            saved.is_some() ==> saved.unwrap() == *old(unprotected) && *final(unprotected) == rows@.len() - 1,
             saved.is_none() ==> *final(unprotected) == *old(unprotected),
     {
-        if rows.len() <= 1 || !retry || !empty_trace || !owner || deferred {
+        let depth = rows.len().saturating_sub(1);
+        let Some(base_index) = base else { return None; };
+        if depth <= base_index + 1 || !retry || !empty_trace || !owner || deferred {
             return None;
         }
-        let mut i = 0;
-        while i < rows.len()
+        let start = entry.unwrap_or(base_index);
+        if start >= depth {
+            return None;
+        }
+        let mut i = start;
+        while i < depth
             invariant
-                i <= rows@.len(), rows@.len() > 1, retry, empty_trace, owner, !deferred,
+                start <= i <= depth, depth == rows@.len() - 1,
+                start == if entry.is_some() { entry.unwrap() } else { base_index },
+                base == Some(base_index), depth > base_index + 1, start < depth,
+                retry, empty_trace, owner, !deferred,
                 *unprotected == *old(unprotected),
-                forall |j:int| 0 <= j < i ==> loader_row(#[trigger] rows@[j], j),
-            decreases rows.len() - i,
+                forall |j:int| start <= j < i ==> loader_row(#[trigger] rows@[j], j - start, entry.is_some()),
+            decreases depth - i,
         {
             let row = rows[i];
-            if !(if i == 0 { row.0 } else { row.0 || row.1 }) {
-                assert(!loader_row(rows@[i as int], i as int));
+            if !(row.0 || ((i > start || entry.is_some()) && row.1)) {
+                assert(!loader_row(rows@[i as int], i - start, entry.is_some()));
                 return None;
             }
             i += 1;
@@ -161,6 +180,28 @@ verus! {
         let previous = *unprotected;
         *unprotected = depth;
         Some(previous)
+    }
+
+    // A scoped plain lua_call permits a new segment. Other calls
+    // leave this provision alone; a mismatched retry depth rejects
+    // admission even when the segment consists entirely of Lua.
+    fn scope_loader_entry(
+        entry: &mut Option<usize>, plain_call: bool, depth: usize, after_call: Option<usize>,
+    ) -> (inside: Option<usize>)
+        ensures
+            inside == if plain_call { Some(depth) } else { *old(entry) },
+            *final(entry) == if plain_call { *old(entry) } else { after_call },
+    {
+        let previous = *entry;
+        if plain_call {
+            *entry = Some(depth);
+        }
+        let inside = *entry;
+        *entry = after_call;
+        if plain_call {
+            *entry = previous;
+        }
+        inside
     }
 
     fn leave_nested_peer(
@@ -250,8 +291,9 @@ verus! {
         requires
             unprotected < usize::MAX,
             unprotected + 1 < inner_len, protected_len <= inner_len,
-            0 <= boundary < rows@.len(),
-            !loader_row(rows@[boundary], boundary),
+            rows@.len() == inner_len,
+            0 <= boundary < rows@.len() - 1,
+            !loader_row(rows@[boundary], boundary, false),
         ensures effects == (false, false, false),
     {
         let mut depth = unprotected;
@@ -264,8 +306,8 @@ verus! {
         let advanced = enter_host_step(true, true, true, inner_len, &mut depth);
         assert(!advanced && depth == unprotected);
         // Even with an active retry, the protected frame blocks the path.
-        let saved = enter_nested_peer(rows, true, true, true, false, inner_len - 1, &mut depth);
-        assert(!loader_row(rows@[boundary], boundary));
+        let saved = enter_nested_peer(rows, Some(0), None, true, true, true, false, &mut depth);
+        assert(!loader_row(rows@[boundary], boundary, false));
         assert(saved.is_none() && depth == unprotected);
         finish_host_failure(true, false, finalizing, true, inner_len, depth, resume_prefix,
             has_record, has_function, has_closers)
@@ -3017,8 +3059,13 @@ verus! {
 //     && name.is_none()
 //     && matches!(
 //         target,
-//         Value::Native("coroutine.resume" | "string.gsub" | "string.format")
-//             | Value::Function(_)
+//         Value::Native(
+//             "coroutine.resume"
+//                 | "string.gsub"
+//                 | "string.format"
+//                 | "print"
+//                 | "tostring"
+//         ) | Value::Function(_)
 //     )
 //     && let Some(Activation::Lua(caller)) = stack.last()
 //     && caller.release_arguments(self, &target, &args)
@@ -3156,3 +3203,305 @@ verus! {
 //     result
 // }
 // END heap_marker_sync_floor
+
+verus! {
+    #[derive(Clone, Copy)]
+    struct LoaderCaller {
+        debug_index: usize,
+        api_index: usize,
+        close_prefix: usize,
+    }
+
+    // Capture unwinds C callers from inside out. Deferred records and
+    // close markers append in that order, while debug positions fall.
+    spec fn ordered_loader_callers(rows: Seq<LoaderCaller>) -> bool {
+        forall |i:int,j:int| 0 <= i < j < rows.len() ==> {
+            let inner = #[trigger] rows[i];
+            let outer = #[trigger] rows[j];
+            inner.debug_index > outer.debug_index && inner.api_index < outer.api_index
+                && inner.close_prefix <= outer.close_prefix
+        }
+    }
+
+    fn record_loader_caller(
+        rows: &mut Vec<LoaderCaller>, debug_index: usize, deferred: usize, close_prefix: usize,
+        saved: bool, failed: bool, failed_calls: bool, bridge: bool,
+    ) -> (recorded: bool)
+        requires
+            ordered_loader_callers(old(rows)@),
+            saved && failed && failed_calls && bridge && deferred > 0 ==> ({
+                &&& old(rows)@.len() < usize::MAX
+                &&& (old(rows)@.len() > 0 ==> ({
+                    let inner = old(rows)@.last();
+                    &&& inner.debug_index > debug_index
+                    &&& inner.api_index < deferred - 1
+                    &&& inner.close_prefix <= close_prefix
+                }))
+            }),
+        ensures
+            recorded == (saved && failed && failed_calls && bridge && deferred > 0),
+            ordered_loader_callers(final(rows)@),
+            final(rows)@ == if recorded {
+                old(rows)@.push(LoaderCaller { debug_index, api_index: (deferred - 1) as usize, close_prefix })
+            } else { old(rows)@ },
+    {
+        if saved && failed && failed_calls && bridge && deferred != 0 {
+            let row = LoaderCaller { debug_index, api_index: deferred - 1, close_prefix };
+            let ghost before = rows@;
+            rows.push(row);
+            assert forall |i:int,j:int| 0 <= i < j < rows@.len() implies {
+                let inner = #[trigger] rows@[i];
+                let outer = #[trigger] rows@[j];
+                inner.debug_index > outer.debug_index && inner.api_index < outer.api_index
+                    && inner.close_prefix <= outer.close_prefix
+            } by {
+                if j == before.len() && i < j - 1 {
+                    assert(before[i].debug_index > before[j - 1].debug_index);
+                    assert(before[i].api_index < before[j - 1].api_index);
+                    assert(before[i].close_prefix <= before[j - 1].close_prefix);
+                }
+            }
+            true
+        } else {
+            false
+        }
+    }
+
+    // None projects a Lua activation or a non-direct API activation.
+    // The reverse walk counts only direct API records.
+    spec fn reverse_direct(stack: Seq<Option<u64>>) -> Seq<u64>
+        decreases stack.len(),
+    {
+        if stack.len() == 0 {
+            Seq::empty()
+        } else if stack.last().is_some() {
+            seq![stack.last().unwrap()] + reverse_direct(stack.drop_last())
+        } else {
+            reverse_direct(stack.drop_last())
+        }
+    }
+
+    fn direct_api_at(stack: &[Option<u64>], ordinal: usize) -> (value: Option<u64>)
+        ensures
+            value == if ordinal < reverse_direct(stack@).len() {
+                Some(reverse_direct(stack@)[ordinal as int])
+            } else { None },
+    {
+        let mut remaining = ordinal;
+        let mut i = stack.len();
+        assert(stack@.take(i as int) =~= stack@);
+        while i > 0
+            invariant
+                i <= stack.len(),
+                (if remaining < reverse_direct(stack@.take(i as int)).len() {
+                    Some(reverse_direct(stack@.take(i as int))[remaining as int])
+                } else { None }) == if ordinal < reverse_direct(stack@).len() {
+                    Some(reverse_direct(stack@)[ordinal as int])
+                } else { None },
+            decreases i,
+        {
+            proof {
+                assert(stack@.take(i as int).drop_last() =~= stack@.take(i - 1));
+                assert(stack@.take(i as int).last() == stack@[i - 1]);
+            }
+            i -= 1;
+            if let Some(value) = stack[i] {
+                if remaining == 0 {
+                    return Some(value);
+                }
+                remaining -= 1;
+            }
+        }
+        None
+    }
+
+    spec fn restored_direct_rows(deferred: Seq<u64>) -> Seq<Option<u64>> {
+        Seq::new(deferred.len(), |i:int| Some(deferred[deferred.len() - 1 - i]))
+    }
+
+    proof fn reverse_direct_join(outer: Seq<Option<u64>>, inner: Seq<Option<u64>>)
+        ensures reverse_direct(outer + inner) == reverse_direct(inner) + reverse_direct(outer),
+        decreases inner.len(),
+    {
+        if inner.len() == 0 {
+            assert(outer + inner =~= outer);
+        } else {
+            assert((outer + inner).last() == inner.last());
+            assert((outer + inner).drop_last() =~= outer + inner.drop_last());
+            reverse_direct_join(outer, inner.drop_last());
+        }
+    }
+
+    proof fn reverse_deferred_rows(deferred: Seq<u64>)
+        ensures reverse_direct(restored_direct_rows(deferred)) == deferred,
+        decreases deferred.len(),
+    {
+        if deferred.len() > 0 {
+            let rows = restored_direct_rows(deferred);
+            assert(rows.last() == Some(deferred.first()));
+            assert(rows.drop_last() =~= restored_direct_rows(deferred.drop_first()));
+            reverse_deferred_rows(deferred.drop_first());
+            assert(seq![deferred.first()] + deferred.drop_first() =~= deferred);
+        }
+    }
+
+    proof fn reverse_parked_lua_rows(count: nat)
+        ensures reverse_direct(Seq::new(count, |_:int| None::<u64>)).len() == 0,
+        decreases count,
+    {
+        if count > 0 {
+            let lua = Seq::new(count, |_:int| None::<u64>);
+            assert(lua.drop_last() =~= Seq::new((count - 1) as nat, |_:int| None::<u64>));
+            reverse_parked_lua_rows((count - 1) as nat);
+        }
+    }
+
+    // resume restores deferred records in reverse, then the parked
+    // Lua rows. The direct scan sees every deferred record at its
+    // original failure-time ordinal, before older API frames.
+    proof fn restored_loader_api_ordinal(
+        outer: Seq<Option<u64>>, deferred: Seq<u64>, lua_count: nat, ordinal: int,
+    )
+        requires 0 <= ordinal < deferred.len(),
+        ensures ({
+            let stack = outer + restored_direct_rows(deferred) + Seq::new(lua_count, |_:int| None::<u64>);
+            &&& ordinal < reverse_direct(stack).len()
+            &&& reverse_direct(stack)[ordinal] == deferred[ordinal]
+        }),
+    {
+        let lua = Seq::new(lua_count, |_:int| None::<u64>);
+        let api = restored_direct_rows(deferred);
+        reverse_direct_join(outer + api, lua);
+        reverse_direct_join(outer, api);
+        reverse_deferred_rows(deferred);
+        reverse_parked_lua_rows(lua_count);
+    }
+
+    // Physical debug rows are restored in reverse capture order.
+    // A record stores a zero-based physical index, while the public
+    // level is relative to the top and selects a one-based target.
+    proof fn loader_debug_position(
+        prefix: Seq<Frame>, trace: Seq<Option<Frame>>, restored: Seq<Frame>,
+        record: LoaderCaller, frame: Frame, level: int,
+    )
+        requires
+            extension(prefix, trace, restored),
+            prefix.len() <= record.debug_index,
+            0 < level, record.debug_index + 1 + level == restored.len(),
+            trace[restored.len() - 1 - record.debug_index] == Some(frame),
+        ensures
+            restored[record.debug_index as int] == frame,
+            restored.len() - level == record.debug_index + 1,
+    {}
+
+    // Resolves the new fallback only. Other paths either use the
+    // protected-window lookup or the existing single-bridge logic.
+    fn nested_loader_debug_row(
+        rows: &[LoaderCaller], stack: &[Option<u64>], failed: bool, protected_window: bool,
+        depth: usize, level: usize,
+    ) -> (value: Option<u64>)
+        requires ordered_loader_callers(rows@),
+        ensures
+            (!failed || protected_window || rows@.len() <= 1 || level == 0 || level > depth)
+                ==> value.is_none(),
+            forall |i:int| 0 <= i < rows@.len()
+                && failed && !protected_window && rows@.len() > 1 && level > 0
+                && #[trigger] rows@[i].debug_index + 1 + level == depth
+                ==> value == if rows@[i].api_index < reverse_direct(stack@).len() {
+                    Some(reverse_direct(stack@)[rows@[i].api_index as int])
+                } else { None },
+            value.is_some() ==> exists |i:int| 0 <= i < rows@.len()
+                && #[trigger] rows@[i].debug_index + 1 + level == depth,
+    {
+        if !failed || protected_window || rows.len() <= 1 || level == 0 {
+            return None;
+        }
+        let Some(target) = depth.checked_sub(level) else { return None; };
+        let mut i = 0;
+        while i < rows.len()
+            invariant
+                i <= rows.len(), failed, !protected_window, rows@.len() > 1,
+                level > 0, level <= depth, target + level == depth, ordered_loader_callers(rows@),
+                forall |j:int| 0 <= j < i ==> #[trigger] rows@[j].debug_index + 1 != target,
+            decreases rows.len() - i,
+        {
+            let row = rows[i];
+            if row.debug_index.checked_add(1) == Some(target) {
+                proof {
+                    assert forall |j:int| 0 <= j < rows@.len() && j != i implies
+                        #[trigger] rows@[j].debug_index != row.debug_index by {};
+                }
+                return direct_api_at(stack, row.api_index);
+            }
+            i += 1;
+        }
+        None
+    }
+
+    // close_prefix is an absolute count in the original marker vector.
+    // A previously drained prefix (including the initial bridge drain
+    // or the legacy boundary) does not get run again.
+    fn nested_loader_close_chunk(
+        initial: usize, remaining: usize, close_prefix: usize,
+    ) -> (chunk: (usize, usize))
+        requires remaining <= initial, close_prefix <= initial,
+        ensures
+            chunk.0 == initial - remaining,
+            chunk.0 <= chunk.1 <= initial, close_prefix <= chunk.1,
+            chunk.1 == if close_prefix > chunk.0 { close_prefix } else { chunk.0 },
+    {
+        let already_closed = initial - remaining;
+        let count = close_prefix.saturating_sub(already_closed).min(remaining);
+        (already_closed, already_closed + count)
+    }
+
+    // The same ordinal drives both debug and close. Unrecorded direct
+    // API frames advance the ordinal, but consume none of this prefix.
+    fn visit_loader_close(
+        callers: &[LoaderCaller], next: usize, api_index: usize, initial: usize, remaining: usize,
+    ) -> (out: (usize, usize))
+        requires
+            ordered_loader_callers(callers@), next <= callers.len(), remaining <= initial,
+            api_index < usize::MAX,
+            next < callers.len() ==> callers@[next as int].api_index >= api_index,
+            forall |i:int| 0 <= i < callers@.len() ==> #[trigger] callers@[i].close_prefix <= initial,
+        ensures
+            out.0 < callers.len() ==> callers@[out.0 as int].api_index >= api_index + 1,
+            ({
+                let matches = next < callers@.len() && callers@[next as int].api_index == api_index;
+                let closed = initial - remaining;
+                &&& out.0 == if matches { next + 1 } else { next as int }
+                &&& out.1 >= closed && out.1 <= initial
+                &&& matches ==> out.1 >= callers@[next as int].close_prefix
+                &&& matches && closed >= callers@[next as int].close_prefix ==> out.1 == closed
+                &&& !matches ==> out.1 == closed
+            }),
+    {
+        if next < callers.len() && callers[next].api_index == api_index {
+            let (_, end) = nested_loader_close_chunk(initial, remaining, callers[next].close_prefix);
+            if next + 1 < callers.len() {
+                assert(callers@[next as int].api_index < callers@[next + 1].api_index);
+            }
+            (next + 1, end)
+        } else {
+            (next, initial - remaining)
+        }
+    }
+
+    proof fn run_loader_close_chunk(
+        markers: Seq<u64>, start: int, end: int, i: int,
+    )
+        requires 0 <= start <= end <= markers.len(), 0 <= i < end - start,
+        ensures ({
+            let drained = markers.subrange(start, end);
+            let unwind = Seq::new(drained.len(), |j:int| drained[drained.len() - 1 - j]);
+            &&& unwind[unwind.len() - 1 - i] == markers[start + i]
+            &&& markers.skip(start) == drained + markers.skip(end)
+        }),
+    {
+        let drained = markers.subrange(start, end);
+        assert(drained[i] == markers[start + i]);
+        assert(markers.skip(start) =~= drained + markers.skip(end));
+    }
+
+}
