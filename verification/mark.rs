@@ -1592,3 +1592,104 @@ verus! {
         gc_graph::identify(augmented(h,registered),b.marked);
     }
 }
+
+verus! {
+    // The path starts at a collector seed and ends at the target
+    // thread. Main and active resume seeds give a singleton path.
+    // A reachable wrapper adds one ordinary strong object edge.
+    spec fn rooted_path(h: Heap, path: Seq<int>) -> bool {
+        &&& path.len() > 0
+        &&& h.roots.contains(path[0])
+        &&& forall |i:int| 0 < i < path.len() ==>
+            #[trigger] h.edges.contains((path[i - 1], path[i]))
+    }
+
+    proof fn retain_path(h: Heap, closed: ISet<int>, path: Seq<int>)
+        requires
+            rooted_path(h, path), h.roots.subset_of(closed), round(h, closed) == closed,
+        ensures closed.contains(path.last()),
+        decreases path.len(),
+    {
+        if path.len() > 1 {
+            let earlier = path.drop_last();
+            assert forall |i:int| 0 < i < earlier.len() implies
+                #[trigger] h.edges.contains((earlier[i - 1], earlier[i])) by {
+                assert(earlier[i] == path[i]);
+                assert(earlier[i - 1] == path[i - 1]);
+            }
+            retain_path(h, closed, earlier);
+            let prior = earlier.last();
+            assert(h.edges.contains((prior, path.last())));
+        }
+    }
+
+    // Once the thread has been discovered, the first visit adds the
+    // currently traceable frame row. This is the ordinary strong-edge
+    // part of collector traversal, including an in-flight peer
+    // failure row or a published failed/suspended thread row.
+    proof fn mark_resumed_thread_row<K>(
+        h: Heap, code: spec_fn(K) -> int, roots: Seq<K>, steps: Seq<Visit<K>>,
+        end: Snapshot<K>, n: nat, thread: K, path: Seq<int>,
+        row: Seq<K>,
+    )
+        requires
+            forall |a:K,b:K| #![trigger code(a),code(b)] code(a) == code(b) ==> a == b,
+            gc_graph::seeded(h, code, roots),
+            pass_trace(h, code, roots, steps, end), end.stack.len() == 0,
+            reach(h, n + 1) == reach(h, n),
+            rooted_path(h, path), path.last() == code(thread),
+            forall |i:int| 0 <= i < row.len() ==>
+                #[trigger] h.edges.contains((code(thread), code(row[i]))),
+        ensures
+            end.seen.contains(thread),
+            forall |i:int| 0 <= i < row.len() ==> end.seen.contains(#[trigger] row[i]),
+    {
+        let marked = reach(h, n);
+        keeps_roots(h, n);
+        retain_path(h, marked, path);
+        drained_pass(h, code, roots, steps, end, n);
+        assert forall |i:int| 0 <= i < row.len() implies end.seen.contains(#[trigger] row[i]) by {
+            assert(h.edges.contains((code(thread), code(row[i]))));
+            assert(round(h, marked).contains(code(row[i])));
+        }
+    }
+
+    // Push an explicit thread object after the incoming roots. Nested
+    // resumes and frame refreshes operate beyond this root. When the
+    // child returns, truncating its slice leaves the older seed intact.
+    fn nested_resume_seeds(
+        roots: &mut Vec<usize>, caller: usize, child: usize, retained: &[usize],
+    )
+        requires old(roots)@.len() + retained.len() + 2 <= usize::MAX,
+        ensures
+            final(roots)@ == old(roots)@.push(caller) + retained@,
+            final(roots)@.contains(caller),
+    {
+        let caller_base = roots.len();
+        roots.push(caller);
+        roots.extend_from_slice(retained);
+        let ghost caller_roots = roots@;
+        let child_base = roots.len();
+        roots.push(child);
+        assert(roots@[child_base as int] == child);
+        roots.truncate(child_base);
+        assert(roots@ =~= caller_roots);
+        assert(roots@[caller_base as int] == caller);
+    }
+
+    // The wrapper is scanned solely when the collector reaches its
+    // function object. A wrapper ID is no unconditional thread root.
+    proof fn resume_thread_path(h: Heap, thread: int, wrapper: Option<int>)
+        requires match wrapper {
+            None => h.roots.contains(thread),
+            Some(function) => h.roots.contains(function) && h.edges.contains((function, thread)),
+        },
+        ensures exists |path:Seq<int>| #[trigger] rooted_path(h, path) && path.last() == thread,
+    {
+        let path = if wrapper.is_some() { seq![wrapper.unwrap(), thread] } else { seq![thread] };
+        assert forall |i:int| 0 < i < path.len() implies #[trigger] h.edges.contains((path[i-1],path[i])) by {
+            assert(i == 1);
+        }
+        assert(rooted_path(h, path));
+    }
+}

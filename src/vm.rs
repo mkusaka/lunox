@@ -2787,15 +2787,37 @@ impl Lua {
         args: Values,
         name: Option<(&str, &'static str)>,
     ) -> Result<Values> {
+        self.invoke_named_with_transfer(f, args, name, false)
+    }
+
+    fn invoke_named_with_transfer(
+        &mut self,
+        f: Value,
+        args: Values,
+        name: Option<(&str, &'static str)>,
+        transfer: bool,
+    ) -> Result<Values> {
         let Some((event, kind @ ("metamethod" | "for iterator"))) = name else {
-            return self.invoke_scoped(f, args, name.map(|(n, k)| (n.as_bytes(), k)), false);
+            return self.invoke_scoped_with_transfer(
+                f,
+                args,
+                name.map(|(n, k)| (n.as_bytes(), k)),
+                false,
+                transfer,
+            );
         };
         if self.native_depth + self.sync_dispatches + 1 >= NATIVE_LIMIT {
             let site = self.error_location(0);
             return Err(self.operand_error(site, "C stack overflow".into(), None));
         }
         self.sync_dispatches += 1;
-        let result = self.invoke_scoped(f, args, Some((event.as_bytes(), kind)), false);
+        let result = self.invoke_scoped_with_transfer(
+            f,
+            args,
+            Some((event.as_bytes(), kind)),
+            false,
+            transfer,
+        );
         self.sync_dispatches -= 1;
         if event != "close"
             && event != "__gc"
@@ -2812,6 +2834,17 @@ impl Lua {
         args: Values,
         name: Option<(&[u8], &'static str)>,
         retain_failure: bool,
+    ) -> Result<Values> {
+        self.invoke_scoped_with_transfer(f, args, name, retain_failure, false)
+    }
+
+    fn invoke_scoped_with_transfer(
+        &mut self,
+        f: Value,
+        args: Values,
+        name: Option<(&[u8], &'static str)>,
+        retain_failure: bool,
+        transfer: bool,
     ) -> Result<Values> {
         self.check_exit()?;
         let mark = self.roots.mark();
@@ -2838,6 +2871,8 @@ impl Lua {
         let retained = self.roots.mark();
         #[cfg(feature = "c-host")]
         let retained = callback.unwrap_or(retained);
+        // An editable caller row owns its live operands separately.
+        let retained = if transfer { mark } else { retained };
         let limit = 64;
         #[cfg(all(feature = "c-host", target_os = "linux"))]
         let limit = if self.depth >= limit {

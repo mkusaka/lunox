@@ -2291,7 +2291,9 @@ void lua_rawseti(lua_State *L,int i,lua_Integer k) {
         self.roots.values(&args);
         let retained = self.roots.mark();
         #[cfg(feature = "c-host")]
-        let retained = callback.unwrap_or(retained);"""
+        let retained = callback.unwrap_or(retained);
+        // An editable caller row owns its live operands separately.
+        let retained = if transfer { mark } else { retained };"""
         direct_setup = """        s.values = args;
         s.registry = Table(self.registry);
         s.upvalues = self.callback_slots[&id].clone();
@@ -6015,14 +6017,26 @@ fn charged_boundary(index: usize, base: Option<usize>) -> bool {
         self.with_dispatch_depth(|vm| vm.protected_entry(name, args, caller, handler_slot))
     }"""
         direct_dispatch = """        let Some((event, kind @ ("metamethod" | "for iterator"))) = name else {
-            return self.invoke_scoped(f, args, name.map(|(n, k)| (n.as_bytes(), k)), false);
+            return self.invoke_scoped_with_transfer(
+                f,
+                args,
+                name.map(|(n, k)| (n.as_bytes(), k)),
+                false,
+                transfer,
+            );
         };
         if self.native_depth + self.sync_dispatches + 1 >= NATIVE_LIMIT {
             let site = self.error_location(0);
             return Err(self.operand_error(site, "C stack overflow".into(), None));
         }
         self.sync_dispatches += 1;
-        let result = self.invoke_scoped(f, args, Some((event.as_bytes(), kind)), false);
+        let result = self.invoke_scoped_with_transfer(
+            f,
+            args,
+            Some((event.as_bytes(), kind)),
+            false,
+            transfer,
+        );
         self.sync_dispatches -= 1;
         if event != "close"
             && event != "__gc"
@@ -9315,6 +9329,12 @@ def check_handler_frames():
         ("bytevm", "heap_boundary_refresh_trace"),
         ("bytevm", "heap_boundary_close_restore"),
         ("coroutine", "heap_boundary_thread_seed"),
+        ("coroutine", "resume_transfer_root"),
+        ("coroutine", "resume_active_peer_failure"),
+        ("coroutine", "resume_state_publication"),
+        ("gc", "thread_object_from_value"),
+        ("gc", "thread_object_registrar"),
+        ("coroutine", "thread_wrapper_lookup"),
         ("gc", "heap_boundary_active_queue"),
         ("gc", "heap_boundary_parked_queue"),
         ("coroutine", "heap_boundary_failed_thread"),

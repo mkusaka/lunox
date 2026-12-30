@@ -2236,3 +2236,95 @@ verus! {
 //     }
 // }
 // END heap_boundary_failed_thread
+
+// BEGIN resume_transfer_root
+// pub(super) fn transfer_resume(&mut self, id: usize, caller: super::gc::Mark) {
+//     let direct = match self.threads.states.get(&id) {
+//         Some(State::New(Value::Function(f))) => {
+//             self.byte_functions.contains_key(f)
+//                 || self.functions.get(*f).is_some_and(Option::is_some)
+//         }
+//         Some(State::Suspended(stack)) => {
+//             matches!(stack.last(), Some(Activation::Lua(frame)) if !frame.paused_hook())
+//         }
+//         _ => false,
+//     };
+//     if direct {
+//         self.roots.restore(caller);
+//         self.roots.value(&Value::Thread(id));
+//     }
+// }
+// END resume_transfer_root
+
+// BEGIN resume_active_peer_failure
+// let saved = self.peer.as_ref().map(|_| {
+//     self.threads.peer_failure.replace(FailedCallback {
+//         id,
+//         ..FailedCallback::default()
+//     })
+// });
+// END resume_active_peer_failure
+
+// BEGIN resume_state_publication
+// self.threads.yield_depth = depth;
+// self.roots.restore(mark);
+// self.threads.leave(caller, &mut self.debug_state);
+// let (state, result) = match outcome {
+//     Ok(Stop::Yield(values)) => {
+//         // Ordinary coroutine yields need no continuation scan.
+//         if self.test_heap.is_some() {
+//             for activation in &mut stack {
+//                 if let Activation::Api(frame) = activation {
+//                     frame.suspended = true;
+//                 }
+//             }
+//         }
+//         (State::Suspended(stack), Ok(values))
+//     }
+//     Ok(Stop::Return(values)) => (State::Dead, Ok(values)),
+//     Err(msg) => {
+//         let memory_error = self.pending_error.is_none() && msg == "not enough memory";
+//         let error = self.take_protected_error(&msg);
+//         #[cfg(feature = "c-host")]
+//         if closing_self && self.peer.is_some() {
+//             // Reset leaves the close error at the base before
+//             // lua_resume pushes its own error result.
+//             self.threads.test_slots.insert(id, vec![error.clone()]);
+//         }
+//         #[cfg(feature = "c-host")]
+//         let memory_error = memory_error || self.host_allocation_error(&error);
+//         let kind = if memory_error {
+//             Failure::Memory
+//         } else {
+//             Failure::Runtime
+//         };
+//         (State::Failed(stack, error.clone(), kind), Err(error))
+//     }
+// };
+// self.threads.states.insert(id, state);
+// END resume_state_publication
+
+// BEGIN thread_object_from_value
+// fn from_value(value: &Value) -> Option<Self> {
+//     match value {
+//         Value::Table(id) | Value::Userdata(id) => Some(Self::Table(*id)),
+//         Value::Function(id) => Some(Self::Function(*id)),
+//         Value::Thread(id) => Some(Self::Thread(*id)),
+//         _ => None,
+//     }
+// }
+// END thread_object_from_value
+
+// BEGIN thread_object_registrar
+// pub(super) fn value(&mut self, value: &Value) {
+//     if let Some(object) = Object::from_value(value) {
+//         self.objects.push(object);
+//     }
+// }
+// END thread_object_registrar
+
+// BEGIN thread_wrapper_lookup
+// pub(super) fn wrapper(&self, id: usize) -> Option<usize> {
+//     self.wrappers.get(&id).copied()
+// }
+// END thread_wrapper_lookup

@@ -3187,6 +3187,18 @@ stability. After severely skewed partitions, both implementations may
 randomize pivots using their own host seed. An identical callback trace
 is not guaranteed once randomization is enabled.
 
+The scalar kernel is selected for homogeneous number or string ranges
+with plain reads and writes and the default comparator. The callback
+path uses the same pivot and interval calculations and keeps argument,
+pivot, and scan operands in editable native slots. Callback arguments
+are transferred to the activated callee while the row owns its staged
+values. The Lua test
+[`mutable-sort-arguments.lua`](../tests/lua/mutable-sort-arguments.lua)
+checks target and comparator changes, edited swaps and pivots, and
+collection after the last reference to an edited operand is lost. The
+source-checked scan model covers the scalar kernel. The ordinary Lua
+differential tests cover the mutable callback path.
+
 ## Sparse unpack
 
 `verification/unpack.rs` checks the offset calculation shared with
@@ -4990,3 +5002,16 @@ parking and the collector's active and failed-thread traversal. The
 composition assumes the caller prefix survives intervening VM actions
 and the parked thread is reachable. It does not prove the collector's
 full transitive reachability or model allocation failure.
+
+The mark traversal model composes an ordinary strong path from a seed
+to the resumed thread with the outgoing edges supplied by that
+thread's trace. It proves that a drained mark pass visits the thread
+and every selected value in its parked row. Direct resume roots the
+thread before activation. Nested resume appends a child root and can
+drop the child suffix while retaining the older resumer root. A live
+wrapper reaches its thread through the wrapper's ordinary function
+edge. After state publication and removal of the transient resume
+root, the parked row is retained through a remaining strong path.
+The theorem uses the live trace row after any atomic trimming of the
+exposed error stack. It does not retain a parked thread whose last
+strong reference has been removed.

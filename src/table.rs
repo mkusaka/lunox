@@ -129,6 +129,17 @@ impl SequenceRow {
         }
     }
 
+    fn len(&self, vm: &Lua) -> usize {
+        match self.frame {
+            Some(frame) => vm.debug_state.locals[frame].bindings.len(),
+            None => self.values.len(),
+        }
+    }
+
+    fn top(&self, vm: &Lua, offset: usize) -> Value {
+        self.get(vm, self.len(vm) - offset)
+    }
+
     fn get(&self, vm: &Lua, index: usize) -> Value {
         match self.frame {
             Some(frame) => vm.debug_state.locals[frame]
@@ -256,13 +267,6 @@ impl Lua {
         Ok(value)
     }
 
-    fn sequence_length(&mut self, target: &Value, _args: &[Value]) -> Result<i64> {
-        let mark = self.roots.mark();
-        let value = self.unary_op("#", target.clone())?;
-        self.roots.restore(mark);
-        self.sequence_length_result(value, _args)
-    }
-
     fn sequence_length_result(&mut self, value: Value, _args: &[Value]) -> Result<i64> {
         if let Ok(len) = crate::stdlib::integer(&value) {
             return Ok(len);
@@ -381,6 +385,206 @@ impl Lua {
         Ok(())
     }
 
+    // The existing sort kernel is safe when no read, write, or
+    // comparison can enter guest code. Different primitive kinds can
+    // use type metatables, so only admit homogeneous numbers or strings.
+    fn sort_without_callbacks(&self, target: &Value, cmp: &Value, len: i64) -> bool {
+        let Value::Table(id) = target else {
+            return false;
+        };
+        if *cmp != Value::Nil
+            || self.budget.is_some()
+            || self.metamethod(target, "__index").is_some()
+            || self.metamethod(target, "__newindex").is_some()
+        {
+            return false;
+        }
+        let get = |i| self.get(*id, Value::Int(i));
+        match get(1) {
+            Value::Int(_) | Value::Float(_) => {
+                (2..=len).all(|i| matches!(get(i), Value::Int(_) | Value::Float(_)))
+            }
+            Value::Bytes(_) => (2..=len).all(|i| matches!(get(i), Value::Bytes(_))),
+            _ => false,
+        }
+    }
+
+    fn sort_row_get(&mut self, row: &mut SequenceRow, key: u32) -> Result<()> {
+        let value = self.sequence_row_read(row, i64::from(key))?;
+        row.push(self, value);
+        Ok(())
+    }
+
+    fn sort_row_less(&mut self, row: &mut SequenceRow, a: usize, b: usize) -> Result<bool> {
+        self.tick()?;
+        let left = row.top(self, a);
+        let right = row.top(self, b);
+        let cmp = row.get(self, 1);
+        if cmp == Value::Nil {
+            let operation = self.prepare_binary("<", left, right)?;
+            return self.sequence_callback(row, operation).map(|v| truth(&v));
+        }
+        let mark = self.roots.mark();
+        let result = self.invoke_named_with_transfer(cmp, vec![left, right], None, true);
+        self.roots.restore(mark);
+        Ok(truth(&at(&result?, 0)))
+    }
+
+    fn sort_row_set2(&mut self, row: &mut SequenceRow, first: u32, second: u32) -> Result<()> {
+        for key in [first, second] {
+            let value = row.top(self, 1);
+            self.sequence_row_write(row, 0, i64::from(key), value, false)?;
+            row.pop(self);
+        }
+        Ok(())
+    }
+
+    // The pivot, left candidate and right candidate occupy the same
+    // slots as in Lua. The edit to one value survives until its pop.
+    fn sort_row_partition(
+        &mut self,
+        row: &mut SequenceRow,
+        lo: u32,
+        hi: u32,
+        p: u32,
+    ) -> Result<u32> {
+        const INVALID: &str = "invalid order function for sorting";
+        self.sort_row_get(row, p)?;
+        let base = self.roots.mark();
+        let pivot = row.top(self, 1);
+        row.push(self, pivot);
+        self.sort_row_get(row, hi - 1)?;
+        self.sort_row_set2(row, p, hi - 1)?;
+        self.roots.restore(base);
+        let (mut i, mut j) = (lo, hi - 1);
+        loop {
+            loop {
+                i += 1;
+                self.sort_row_get(row, i)?;
+                if !self.sort_row_less(row, 1, 2)? {
+                    break;
+                }
+                if i == hi - 1 {
+                    return Err(self.caller_location(INVALID.into()));
+                }
+                row.pop(self);
+                self.roots.restore(base);
+            }
+            let keep = self.roots.mark();
+            loop {
+                j -= 1;
+                self.sort_row_get(row, j)?;
+                if !self.sort_row_less(row, 3, 1)? {
+                    break;
+                }
+                if j < i {
+                    return Err(self.caller_location(INVALID.into()));
+                }
+                row.pop(self);
+                self.roots.restore(keep);
+            }
+            if j < i {
+                row.pop(self);
+                self.roots.restore(keep);
+                self.sort_row_set2(row, hi - 1, i)?;
+                return Ok(i);
+            }
+            self.sort_row_set2(row, i, j)?;
+            self.roots.restore(base);
+        }
+    }
+
+    fn sort_live_range(
+        &mut self,
+        row: &mut SequenceRow,
+        mut lo: u32,
+        mut hi: u32,
+        mut seed: u32,
+    ) -> Result<()> {
+        use std::hash::{BuildHasher, RandomState};
+        let base = self.roots.mark();
+        while lo < hi {
+            self.sort_row_get(row, lo)?;
+            self.sort_row_get(row, hi)?;
+            if self.sort_row_less(row, 1, 2)? {
+                self.sort_row_set2(row, lo, hi)?;
+            } else {
+                row.pop(self);
+                row.pop(self);
+            }
+            self.roots.restore(base);
+            if hi - lo == 1 {
+                break;
+            }
+            let p = sort_pivot(lo, hi, seed);
+            self.sort_row_get(row, p)?;
+            let keep = self.roots.mark();
+            self.sort_row_get(row, lo)?;
+            if self.sort_row_less(row, 2, 1)? {
+                self.sort_row_set2(row, p, lo)?;
+            } else {
+                row.pop(self);
+                self.roots.restore(keep);
+                self.sort_row_get(row, hi)?;
+                if self.sort_row_less(row, 1, 2)? {
+                    self.sort_row_set2(row, p, hi)?;
+                } else {
+                    row.pop(self);
+                    row.pop(self);
+                }
+            }
+            self.roots.restore(base);
+            if hi - lo == 2 {
+                break;
+            }
+            let split = self.sort_row_partition(row, lo, hi, p)?;
+            self.roots.restore(base);
+            let (small, large) = sort_halves(lo, split, hi);
+            self.sort_live_range(row, small.0, small.1, seed)?;
+            (lo, hi) = large;
+            if (hi - lo) / 128 > small.1 + 1 - small.0 {
+                seed = RandomState::new().hash_one(0_u64) as u32;
+            }
+        }
+        Ok(())
+    }
+
+    fn sort_sequence(&mut self, args: Values) -> Result<Values> {
+        let mut row = SequenceRow::new(self, args);
+        let len = self.sequence_row_length(&mut row)?;
+        if len < 2 {
+            if row.frame.is_none() && self.debug_state.hook_enabled {
+                self.debug_state.sort_prefix(&row.values, len);
+            }
+            return Ok(Vec::new());
+        }
+        if len >= i64::from(i32::MAX) {
+            return self.base_failure("table.sort", row.snapshot(self), 1, None, "array too big");
+        }
+        let cmp = row.get(self, 1);
+        if !matches!(cmp, Value::Nil | Value::Function(_) | Value::Native(_)) {
+            return self.base_argument("table.sort", row.snapshot(self), 2, Some("function"));
+        }
+        let target = row.get(self, 0);
+        if row.frame.is_none() && self.sort_without_callbacks(&target, &cmp, len) {
+            if self.debug_state.hook_enabled {
+                self.debug_state.sort_prefix(&row.values, len);
+            }
+            self.sort_range(&target, &cmp, 1, len as u32, 0)?;
+        } else {
+            drop((target, cmp));
+            while row.len(self) > 2 {
+                row.pop(self);
+            }
+            if row.len(self) < 2 {
+                row.push(self, Value::Nil);
+            }
+            row.expose(self);
+            self.sort_live_range(&mut row, 1, len as u32, 0)?;
+        }
+        Ok(Vec::new())
+    }
+
     // On a failed slow assignment, luaV_finishset has already pushed
     // the final table as a GC root. Retry only the bounded raw lookup,
     // never the write or a guest callback. Non-table targets and cycles
@@ -436,14 +640,16 @@ impl Lua {
         row: &mut SequenceRow,
         operation: super::meta::Operation,
     ) -> Result<Value> {
-        if let super::meta::Operation::Ready(value) = operation {
-            return Ok(value);
-        }
+        let (function, args, event) = match operation {
+            super::meta::Operation::Ready(value) => return Ok(value),
+            super::meta::Operation::Call(function, args, event) => (function, args, event),
+        };
         row.expose(self);
         let mark = self.roots.mark();
-        let result = operation.finish(self);
+        let result =
+            self.invoke_named_with_transfer(function, args, Some((event, "metamethod")), true);
         self.roots.restore(mark);
-        result
+        Ok(at(&result?, 0))
     }
 
     fn sequence_row_length(&mut self, row: &mut SequenceRow) -> Result<i64> {
@@ -495,7 +701,7 @@ impl Lua {
         if copied {
             row.push(self, value);
         }
-        operation.finish(self)?;
+        self.sequence_callback(row, operation)?;
         if copied {
             row.pop(self);
         }
@@ -963,24 +1169,7 @@ impl Lua {
             return self.concat_sequence(target, args);
         }
         match name {
-            "table.sort" => {
-                let len = self.sequence_length(&target, &args)?;
-                if self.debug_state.hook_enabled {
-                    self.debug_state.sort_prefix(&args, len);
-                }
-                if len < 2 {
-                    return Ok(Vec::new());
-                }
-                if len >= i64::from(i32::MAX) {
-                    return self.base_failure(name, args, 1, None, "array too big");
-                }
-                let cmp = at(&args, 1);
-                if !matches!(cmp, Value::Nil | Value::Function(_) | Value::Native(_)) {
-                    return self.base_argument(name, args, 2, Some("function"));
-                }
-                self.sort_range(&target, &cmp, 1, len as u32, 0)?;
-                Ok(Vec::new())
-            }
+            "table.sort" => self.sort_sequence(args),
             "table.insert" => {
                 let mut row = SequenceRow::new(self, args);
                 let argc = row.values.len();

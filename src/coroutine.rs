@@ -961,9 +961,28 @@ impl Lua {
     fn run_stack(
         &mut self,
         stack: &mut Stack,
+        action: ByteExit,
+        resumed_error: &mut bool,
+        native_floor: usize,
+    ) -> Result<Stop> {
+        // The outer dispatcher owns the first synchronous debug slot.
+        // Track only extra slots created here, even if a hook turns itself
+        // off or a callback fails before execution reaches a return.
+        let mut traced = Vec::new();
+        let result = self.run_stack_inner(stack, action, resumed_error, native_floor, &mut traced);
+        for _ in traced {
+            self.debug_state.pop();
+        }
+        result
+    }
+
+    fn run_stack_inner(
+        &mut self,
+        stack: &mut Stack,
         mut action: ByteExit,
         resumed_error: &mut bool,
         native_floor: usize,
+        traced: &mut Vec<usize>,
     ) -> Result<Stop> {
         let mut redirects = 0;
         let mut tail = false;
@@ -1174,7 +1193,15 @@ impl Lua {
                         None
                     };
                     if let Some(f) = f {
-                        if self.threads.yield_depth == Some(self.depth + 1) {
+                        let resumable = self.threads.yield_depth == Some(self.depth + 1);
+                        let trace_call = !resumable
+                            && self.debug_state.hook_enabled
+                            && !self.debug_state.busy
+                            && matches!(stack.last(), Some(Activation::Lua(_)));
+                        if trace_call {
+                            traced.push(stack.len());
+                        }
+                        if resumable || trace_call {
                             self.debug_state.push(target.clone());
                             self.debug_state.set_call_name(name.take());
                             if let Some(locals) = self.debug_state.locals.last_mut() {
@@ -1523,7 +1550,13 @@ impl Lua {
                             frame.restore_caller(owner, caller);
                         }
                     }
-                    if self.debug_state.return_slots()
+                    if traced.last() == Some(&stack.len()) {
+                        if let ByteExit::Return(values) = &mut exit {
+                            self.transfer_hook("return", values)?;
+                        }
+                        self.debug_state.pop();
+                        traced.pop();
+                    } else if self.debug_state.return_slots()
                         && self.threads.yield_depth != Some(self.depth + 1)
                         && let ByteExit::Return(values) = &mut exit
                     {
