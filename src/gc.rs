@@ -546,8 +546,52 @@ impl Collector {
 #[derive(Default)]
 pub(super) struct Finalizers {
     order: Vec<usize>,
-    registered: BTreeSet<usize>,
+    // Streams and small guest heaps fit in one word. Higher IDs stay
+    // sparse, even when the arena has millions of ordinary tables.
+    low: u64,
+    high: BTreeSet<usize>,
     busy: bool,
+}
+
+fn low_registration(low: u64, id: usize, active: bool) -> Option<(u64, bool)> {
+    if id >= u64::BITS as usize {
+        return None;
+    }
+    let mask = 1u64 << id;
+    let next = if active { low | mask } else { low & !mask };
+    Some((next, next != low))
+}
+
+impl Finalizers {
+    #[inline]
+    fn set_registered(&mut self, id: usize, active: bool) -> bool {
+        if let Some((next, changed)) = low_registration(self.low, id, active) {
+            self.low = next;
+            changed
+        } else if active {
+            self.high.insert(id)
+        } else {
+            self.high.remove(&id)
+        }
+    }
+}
+
+#[cfg(kani)]
+#[kani::proof]
+fn finalizer_membership_changes_only_the_requested_id() {
+    let low = kani::any::<u64>();
+    let id = kani::any::<usize>();
+    let active = kani::any::<bool>();
+    let Some((next, changed)) = low_registration(low, id, active) else {
+        assert!(id >= 64);
+        return;
+    };
+    assert!(id < 64);
+    assert_eq!(changed, ((low >> id) & 1 != 0) != active);
+    let i = kani::any::<usize>();
+    kani::assume(i < 64);
+    let expected = if i == id { active } else { (low >> i) & 1 != 0 };
+    assert_eq!((next >> i) & 1 != 0, expected);
 }
 
 // Partition against the first mark, before any temporary roots are added.
@@ -575,7 +619,7 @@ impl Lua {
         self.metatables.insert(id, mt);
         // Adding __gc to a metatable later does not mark earlier instances.
         if self.tables[mt].contains_key(&Key::literal(b"__gc"))
-            && self.finalizers.registered.insert(id)
+            && self.finalizers.set_registered(id, true)
         {
             self.finalizers.order.push(id);
         }
@@ -598,7 +642,7 @@ impl Lua {
         let mut exit = None;
         let mark = self.roots.mark();
         for id in pending.into_iter().rev() {
-            self.finalizers.registered.remove(&id);
+            self.finalizers.set_registered(id, false);
             let object = if id == self.stdout_id
                 || self.readers.is_userdata(id)
                 || self.test_userdata_len(id).is_some()
@@ -1924,6 +1968,49 @@ mod tests {
         )?;
         assert!(vm.tables.len() <= base + 1);
         assert!(vm.functions.len() <= 1);
+        Ok(())
+    }
+
+    #[test]
+    fn low_and_high_finalizer_ids_are_independent() -> super::super::Result<()> {
+        let mut vm = Lua::new();
+        assert!(vm.finalizers.high.is_empty());
+        assert_eq!(vm.finalizers.low.count_ones(), 2);
+        let mut ids = Finalizers::default();
+        let mut oracle = BTreeSet::new();
+        for id in (0..130).chain([usize::MAX]) {
+            for active in [true, true, false, false, true] {
+                let changed = if active {
+                    oracle.insert(id)
+                } else {
+                    oracle.remove(&id)
+                };
+                assert_eq!(ids.set_registered(id, active), changed);
+            }
+        }
+        for id in (0..130).rev().chain([usize::MAX]) {
+            assert_eq!(ids.set_registered(id, false), oracle.remove(&id));
+        }
+        assert_eq!(ids.low, 0);
+        assert!(ids.high.is_empty());
+        vm.run(
+            br#"
+            collectgarbage("stop")
+            local calls = {}
+            local mt = { __gc = function(t) calls[#calls+1] = t.id end }
+            do
+                local objects = {}
+                for i = 1, 96 do
+                    local t = setmetatable({ id = i }, mt)
+                    objects[i] = setmetatable(t, mt)
+                end
+            end
+            collectgarbage()
+            collectgarbage()
+            assert(#calls == 96)
+            for i = 1, 96 do assert(calls[i] == 97 - i) end
+            "#,
+        )?;
         Ok(())
     }
 

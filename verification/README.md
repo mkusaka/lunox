@@ -864,7 +864,8 @@ The executable models `scan_function` and `scan_thread` establish the same
 `gc_graph::scan` contract without deferred edges. They project object
 references in order from supplied slots. Functions visit the wrapper
 thread, callback slots, bytecode upvalues and closure locals. Threads
-visit peer, test and debug values, then the entry function for a new
+visit peer values, pending C self-close frames only for the failed callback’s
+own thread, then test and debug values. They visit the entry function for a new
 thread or the error and activation values for a failed one. Suspended
 threads visit activation values without an error prefix. The source
 checker pins these dispatch sites and both frame visitors. `trace_stack`
@@ -986,8 +987,16 @@ metadata maps, including when a dead object in the other arena shares
 the same numeric index. If all initial free rows are reset, every free
 table has length zero and every free closure slot contains `None` after
 the sweep. Empty live tables remain distinguished by the free lists.
-This assumes
-an accurate mark iterator, valid initial maps and free lists, a total
+The projected allocator `allocate_payload` reuses that table without a
+write or installs the supplied closure option in its chosen slot. Growth
+appends exactly one row. All other rows retain their contents, all
+remaining free slots stay reset and pending work stays disjoint.
+`collect_and_allocate` immediately allocates after this sweep, assuming
+space for growth in the chosen arena. It proves that the free lists now
+describe exactly the complement of the original live set plus the new
+identity. The new slot has no old metadata, even when the sweep just
+freed it. All original live rows and their records survive both calls.
+This assumes an accurate mark iterator, valid initial maps and free lists, a total
 arena cost that fits the budget, and no intervening finalizer mutations.
 The source checker pins the ordering of the full mark and sweep calls.
 

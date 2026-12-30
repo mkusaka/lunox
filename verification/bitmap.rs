@@ -1213,25 +1213,39 @@ spec fn thread_slots(prefix:Seq<Value>,state:ThreadState,activations:Seq<Value>)
     }
 }
 
+// Without c-host, failed is None. The snapshot otherwise carries the
+// self-close API continuations in peer_failure iteration order.
+spec fn callback_slots(id:usize,failed:Option<usize>,closers:Seq<ActivationView>) -> Seq<Value> {
+    if failed==Some(id) { stack_values(closers) } else { Seq::empty() }
+}
+
 // The failed-thread error precedes that stream. New threads visit only
-// the entry function after their peer, test and debug slots.
+// the entry function after their peer, callback, test and debug slots.
 fn scan_thread(id:usize,peer:&[Value],test:&[Value],bindings:&[Value],debug:&[Value],
+               failed:Option<usize>,closers:&[ActivationView],
                state:ThreadState,frames:&[ActivationView],Ghost(h):Ghost<Heap>,
                Ghost(m):Ghost<ISet<int>>) -> (out:Vec<Object>)
     requires strong_row(h,Object::Thread(id),
-        thread_slots(peer@+test@+bindings@+debug@,state,stack_values(frames@))),
+        thread_slots(peer@+callback_slots(id,failed,closers@)+test@+bindings@+debug@,state,stack_values(frames@))),
     ensures
-        out@==slot_objects(thread_slots(peer@+test@+bindings@+debug@,state,stack_values(frames@))),
+        out@==slot_objects(thread_slots(peer@+callback_slots(id,failed,closers@)+test@+bindings@+debug@,state,stack_values(frames@))),
         gc_graph::scan(h,m,object_code(),Object::Thread(id),out@,Seq::empty()),
 {
     let mut out=Vec::new();
     let activations=trace_stack(frames);
     append_slots(&mut out,peer,Ghost(Seq::empty()));
     assert(Seq::<Value>::empty()+peer@ =~= peer@);
-    append_slots(&mut out,test,Ghost(peer@));
-    append_slots(&mut out,bindings,Ghost(peer@+test@));
-    append_slots(&mut out,debug,Ghost(peer@+test@+bindings@));
-    let ghost prefix=peer@+test@+bindings@+debug@;
+    if let Some(owner)=failed {
+        if owner==id {
+            let pending=trace_stack(closers);
+            append_slots(&mut out,pending.as_slice(),Ghost(peer@));
+        }
+    }
+    assert(peer@+Seq::<Value>::empty() =~= peer@);
+    append_slots(&mut out,test,Ghost(peer@+callback_slots(id,failed,closers@)));
+    append_slots(&mut out,bindings,Ghost(peer@+callback_slots(id,failed,closers@)+test@));
+    append_slots(&mut out,debug,Ghost(peer@+callback_slots(id,failed,closers@)+test@+bindings@));
+    let ghost prefix=peer@+callback_slots(id,failed,closers@)+test@+bindings@+debug@;
     match state {
         ThreadState::Inactive => {}
         ThreadState::New(f) => append_slot(&mut out,&f,Ghost(prefix)),
@@ -2406,7 +2420,7 @@ mod cleanup {
 use super::{Object,work_partition,free_ok,release,label,sweep_cut,sweep_cost,pick,
             mark_ids,object_code,in_range,arena_cost,bounded_marks,narrow_free,sweep_from_mark,
             cost_lower_bound,empty_work,reclaimed,gc_graph,arena_id,
-            release_step,clear_off_stack,sweep_debit,allocate_between_slices,arena_bound};
+            release_step,clear_off_stack,sweep_debit,allocate_between_slices,arena_bound,picked_fresh};
 use std::collections::HashMap;
 use vstd::prelude::*;
 use vstd::std_specs::hash::{group_hash_axioms,hash_map_inv};
@@ -2643,8 +2657,14 @@ impl Threads {
             &&& clean(m,false,final(tables)@) && clean(m,true,final(functions)@)
             &&& confined(m,false,nt) && confined(m,true,nf)
             &&& (match obj {
-                Object::Table(id) => id<nt && vacant(m,false,id),
-                Object::Function(id) => id<nf && vacant(m,true,id),
+                Object::Table(id) => id<nt && vacant(m,false,id)
+                    && nf==f && final(functions)@==old(functions)@
+                    && pick(t,old(tables)@,id,nt,final(tables)@)
+                    && !final(tables)@.contains(id),
+                Object::Function(id) => id<nf && vacant(m,true,id)
+                    && nt==t && final(tables)@==old(tables)@
+                    && pick(f,old(functions)@,id,nf,final(functions)@)
+                    && !final(functions)@.contains(id),
                 Object::Thread(_) => false,
             })
         }),
@@ -2655,9 +2675,11 @@ impl Threads {
         proof {
             match result.0 {
                 Object::Table(id) => {
+                    picked_fresh(t,a,false,live,id,result.1,tables@);
                     clean_pick(m,false,t,a,id,result.1,tables@);
                 }
                 Object::Function(id) => {
+                    picked_fresh(f,b,true,live,id,result.2,functions@);
                     clean_pick(m,true,f,b,id,result.2,functions@);
                 }
                 Object::Thread(_) => { assert(false); }
@@ -2716,6 +2738,115 @@ proof fn reset_push<V>(rows:Seq<V>,free:Seq<usize>,reset:V,id:usize)
             assert(next[i]==id);
         }
     }
+}
+
+spec fn other_rows<V>(before:Seq<V>,after:Seq<V>,id:usize) -> bool {
+    forall |i:int| 0<=i<before.len() && i!=id ==> #[trigger] after[i]==before[i]
+}
+
+proof fn reset_after_pick<V>(limit:usize,prior:Seq<usize>,id:usize,next:usize,rest:Seq<usize>,
+                              before:Seq<V>,after:Seq<V>,reset:V)
+    requires
+        pick(limit,prior,id,next,rest),!rest.contains(id),
+        limit==before.len(),next==after.len(),
+        reset_rows(before,prior,reset),other_rows(before,after,id),
+    ensures reset_rows(after,rest,reset),
+{
+    assert forall |i:int| 0<=i<rest.len() implies ({
+        let k=#[trigger] rest[i];
+        k<after.len() && after[k as int]==reset
+    }) by {
+        assert(prior.len()>0);
+        assert(rest[i]==prior[i]);
+        assert(rest.contains(rest[i]));
+        assert(rest[i]!=id);
+        assert(before[prior[i] as int]==reset);
+        assert(after[rest[i] as int]==before[rest[i] as int]);
+    }
+}
+
+// The VM reuses an already empty table without writing it. A function
+// overwrites the selected option even when the incoming closure is None.
+fn allocate_payload<K,C,S,F>(m:&Metadata<C,S,F>,sizes:&mut Vec<usize>,
+    closures:&mut Vec<Option<K>>,tables:&mut Vec<usize>,functions:&mut Vec<usize>,
+    function:bool,closure:Option<K>,Ghost(live):Ghost<ISet<int>>,Ghost(work):Ghost<Seq<Object>>,
+) -> (obj:Object)
+    requires
+        arena_bound(old(sizes).len(),old(closures).len(),live),
+        work_partition(old(sizes).len(),old(closures).len(),live,work,
+                       old(tables)@,old(functions)@),
+        free_ok(old(sizes).len(),false,live,old(tables)@),
+        free_ok(old(closures).len(),true,live,old(functions)@),
+        function ==> old(functions).len()>0 || old(closures).len()<usize::MAX,
+        !function ==> old(tables).len()>0 || old(sizes).len()<usize::MAX,
+        clean(m,false,old(tables)@),clean(m,true,old(functions)@),
+        confined(m,false,old(sizes).len()),confined(m,true,old(closures).len()),
+        reset_rows(old(sizes)@,old(tables)@,0usize),
+        reset_rows(old(closures)@,old(functions)@,None::<K>),
+    ensures ({
+        let next=live.insert(label(obj));
+        let nt=final(sizes).len();
+        let nf=final(closures).len();
+        &&& (obj is Function)==function && !live.contains(label(obj)) && !work.contains(obj)
+        &&& arena_bound(nt,nf,next)
+        &&& work_partition(nt,nf,next,work,final(tables)@,final(functions)@)
+        &&& free_ok(nt,false,next,final(tables)@) && free_ok(nf,true,next,final(functions)@)
+        &&& clean(m,false,final(tables)@) && clean(m,true,final(functions)@)
+        &&& confined(m,false,nt) && confined(m,true,nf)
+        &&& reset_rows(final(sizes)@,final(tables)@,0usize)
+        &&& reset_rows(final(closures)@,final(functions)@,None::<K>)
+        &&& (match obj {
+            Object::Table(id) => {
+                &&& vacant(m,false,id) && id<nt && final(sizes)@[id as int]==0
+                &&& final(closures)@==old(closures)@
+                &&& other_rows(old(sizes)@,final(sizes)@,id)
+                &&& pick(old(sizes).len(),old(tables)@,id,nt,final(tables)@)
+            }
+            Object::Function(id) => {
+                &&& vacant(m,true,id) && id<nf && final(closures)@[id as int]==closure
+                &&& final(sizes)@==old(sizes)@
+                &&& other_rows(old(closures)@,final(closures)@,id)
+                &&& pick(old(closures).len(),old(functions)@,id,nf,final(functions)@)
+            }
+            Object::Thread(_) => false,
+        })
+    }),
+{
+    let t=sizes.len();
+    let f=closures.len();
+    let (obj,nt,nf)=allocate_clean(m,t,f,tables,functions,function,Ghost(live),Ghost(work));
+    match obj {
+        Object::Table(id) => {
+            if id==t {
+                sizes.push(0);
+            } else {
+                assert(old(tables).len()>0);
+                assert(old(tables)@[old(tables).len()-1]==id);
+                assert(sizes@[id as int]==0);
+            }
+            proof {
+                assert(sizes.len()==nt);
+                assert(other_rows(old(sizes)@,sizes@,id));
+                reset_after_pick(t,old(tables)@,id,nt,tables@,old(sizes)@,sizes@,0usize);
+            }
+        }
+        Object::Function(id) => {
+            if id==f {
+                closures.push(closure);
+            } else {
+                assert(id<f);
+                closures.set(id,closure);
+            }
+            proof {
+                assert(closures.len()==nf);
+                assert(other_rows(old(closures)@,closures@,id));
+                reset_after_pick(f,old(functions)@,id,nf,functions@,
+                                 old(closures)@,closures@,None::<K>);
+            }
+        }
+        Object::Thread(_) => { assert(false); }
+    }
+    obj
 }
 
 // Mutable projection of the same release. Table payloads are represented
@@ -2944,6 +3075,98 @@ fn full_after_drain<K,C,S,F>(
         assert(work@ =~= Seq::<Object>::empty());
         empty_work(t,f,live,work@,tables@,functions@);
     }
+}
+
+// Growth may increase one arena length. The survivor guarantee still
+// covers every row that was live in the original mark snapshot.
+spec fn frame_rows<V>(before:Seq<V>,after:Seq<V>,live:ISet<int>,functions:bool) -> bool {
+    &&& before.len()<=after.len()
+    &&& forall |i:int| 0<=i<before.len() && live.contains(label(arena_id(functions,i as usize)))
+        ==> #[trigger] after[i]==before[i]
+}
+
+proof fn compose_rows<V>(before:Seq<V>,cleared:Seq<V>,after:Seq<V>,
+                         live:ISet<int>,functions:bool,id:usize)
+    requires
+        keeps(before,cleared,live,functions),cleared.len()<=after.len(),
+        after==cleared || (other_rows(cleared,after,id)
+            && !live.contains(label(arena_id(functions,id)))),
+    ensures frame_rows(before,after,live,functions),
+{
+    assert forall |i:int| 0<=i<before.len() && live.contains(label(arena_id(functions,i as usize)))
+        implies #[trigger] after[i]==before[i] by {
+        assert(cleared[i]==before[i]);
+        if after!=cleared { assert(i!=id); }
+        assert(after[i]==cleared[i]);
+    }
+}
+
+// No mutation between completing the sweep and the next allocation.
+// The returned identity is new relative to the old live set, even if
+// its underlying index was just reclaimed by this very sweep.
+fn collect_and_allocate<K,C,S,F>(
+    m:&mut Metadata<C,S,F>,sizes:&mut Vec<usize>,closures:&mut Vec<Option<K>>,
+    tables:&mut Vec<usize>,functions:&mut Vec<usize>,marks:&[Object],
+    function:bool,closure:Option<K>,
+    Ghost(arena):Ghost<Seq<Object>>,Ghost(seen):Ghost<Set<Object>>,Ghost(live):Ghost<ISet<int>>,
+) -> (obj:Object)
+    requires
+        valid_maps(old(m)),
+        clean(old(m),false,old(tables)@),clean(old(m),true,old(functions)@),
+        confined(old(m),false,old(sizes).len()),confined(old(m),true,old(closures).len()),
+        old(sizes).len()+old(closures).len()<=usize::MAX,
+        old(tables).len()+old(functions).len()<=usize::MAX,
+        arena_cost(old(sizes)@,(old(sizes).len()+old(closures).len()) as nat)<=usize::MAX,
+        in_range(old(sizes).len(),old(closures).len(),arena),live.subset_of(mark_ids(arena)),
+        gc_graph::marked_exact(object_code(),seen,live),
+        forall |o:Object| #[trigger] marks@.contains(o)==seen.contains(o),
+        free_ok(old(sizes).len(),false,mark_ids(arena),old(tables)@),
+        free_ok(old(closures).len(),true,mark_ids(arena),old(functions)@),
+        reset_rows(old(sizes)@,old(tables)@,0usize),
+        reset_rows(old(closures)@,old(functions)@,None::<K>),
+        function ==> old(closures).len()<usize::MAX,
+        !function ==> old(sizes).len()<usize::MAX,
+    ensures
+        valid_maps(final(m)),records(final(m),live)==records(old(m),live),
+        frame_rows(old(sizes)@,final(sizes)@,live,false),
+        frame_rows(old(closures)@,final(closures)@,live,true),
+        clean(final(m),false,final(tables)@),clean(final(m),true,final(functions)@),
+        confined(final(m),false,final(sizes).len()),confined(final(m),true,final(closures).len()),
+        reset_rows(final(sizes)@,final(tables)@,0usize),
+        reset_rows(final(closures)@,final(functions)@,None::<K>),
+        (obj is Function)==function,!live.contains(label(obj)),
+        ({
+            let next=live.insert(label(obj));
+            let nt=final(sizes).len();
+            let nf=final(closures).len();
+            &&& arena_bound(nt,nf,next)
+            &&& reclaimed(nt,nf,next,final(tables)@,final(functions)@)
+            &&& free_ok(nt,false,next,final(tables)@)
+            &&& free_ok(nf,true,next,final(functions)@)
+            &&& (match obj {
+                Object::Table(id) => vacant(final(m),false,id) && id<nt && final(sizes)@[id as int]==0,
+                Object::Function(id) => vacant(final(m),true,id) && id<nf && final(closures)@[id as int]==closure,
+                Object::Thread(_) => false,
+            })
+        }),
+{
+    full_after_drain(m,sizes,closures,tables,functions,marks,Ghost(arena),Ghost(seen),Ghost(live));
+    let ghost cleared=sizes@;
+    let ghost slots=closures@;
+    let obj=allocate_payload(m,sizes,closures,tables,functions,function,closure,
+                             Ghost(live),Ghost(Seq::<Object>::empty()));
+    proof {
+        empty_work(sizes.len(),closures.len(),live.insert(label(obj)),Seq::<Object>::empty(),
+                   tables@,functions@);
+        let id=match obj {
+            Object::Table(k) => k,
+            Object::Function(k) => k,
+            Object::Thread(_) => { assert(false); 0usize }
+        };
+        compose_rows(old(sizes)@,cleared,sizes@,live,false,id);
+        compose_rows(old(closures)@,slots,closures@,live,true,id);
+    }
+    obj
 }
 }
 }

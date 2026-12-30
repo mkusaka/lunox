@@ -347,16 +347,31 @@ fn run() -> Result<ExitCode, String> {
         .get(index)
         .filter(|p| literal || p.as_os_str() != std::ffi::OsStr::new("-"))
         .cloned();
-    let argv: Vec<_> = argv
-        .into_iter()
-        .map(|arg| Rc::new(arg.into_encoded_bytes()))
-        .collect();
-    let mut flags = host_flags.into_iter().peekable();
-    let visible = argv
+    // Only -e and -l can need their bytes after startup replaces arg.
+    // Retain the original prefix through the last such command. Transfer
+    // ordinary script arguments directly to Lua without a second owner.
+    let argc = argv.len();
+    let retained = commands
         .iter()
-        .enumerate()
-        .filter(|(i, _)| flags.next_if_eq(i).is_none())
-        .map(|(_, arg)| Rc::clone(arg));
+        .rev()
+        .find_map(|cmd| match cmd {
+            Command::Eval(at, _) | Command::Module(at, _) => Some(*at + 1),
+            Command::Warnings => None,
+        })
+        .unwrap_or(0);
+    let mut inputs = Vec::with_capacity(retained);
+    let mut flags = host_flags.into_iter().peekable();
+    let visible = argv.into_iter().enumerate().filter_map(|(i, arg)| {
+        let hidden = flags.next_if_eq(&i).is_some();
+        if hidden && i >= retained {
+            return None;
+        }
+        let bytes = Rc::new(arg.into_encoded_bytes());
+        if i < retained {
+            inputs.push(Rc::clone(&bytes));
+        }
+        (!hidden).then_some(bytes)
+    });
     lua.set_arg_strings(visible, script_index);
     let status = (|| -> Result<(), String> {
         let implicit_stdin = !has_eval && !version && !interactive;
@@ -367,15 +382,15 @@ fn run() -> Result<ExitCode, String> {
         for (i, cmd) in commands.into_iter().enumerate() {
             match cmd {
                 Command::Eval(at, offset) => {
-                    let code = &argv[at][offset..];
-                    if i + 1 == count && index == argv.len() && !interactive {
+                    let code = &inputs[at][offset..];
+                    if i + 1 == count && index == argc && !interactive {
                         lua.mark_final_script();
                     }
                     execute(&mut lua, code, false, false, b"=(command line)")?;
                 }
                 Command::Warnings => lua.enable_warnings(true),
                 Command::Module(at, offset) => {
-                    let spec = &argv[at][offset..];
+                    let spec = &inputs[at][offset..];
                     let (global, module) = if let Some(pos) = spec.iter().position(|b| *b == b'=') {
                         (&spec[..pos], &spec[pos + 1..])
                     } else {
@@ -389,7 +404,7 @@ fn run() -> Result<ExitCode, String> {
                 }
             }
         }
-        if index < argv.len() || implicit_stdin {
+        if index < argc || implicit_stdin {
             let mut filename;
             let (bytes, name) = if let Some(path) = &path {
                 let basename = std::path::Path::new(path).file_name().unwrap_or_default();

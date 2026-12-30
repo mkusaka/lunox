@@ -117,6 +117,7 @@ pub(super) struct FailedCallback {
     pub(super) id: usize,
     pub(super) slots: Values,
     pub(super) pending: Option<Box<super::test_api::ApiContinuation>>,
+    pub(super) self_closers: Vec<super::test_api::ApiContinuation>,
 }
 
 #[derive(Default)]
@@ -243,6 +244,14 @@ impl Threads {
         #[cfg(feature = "c-host")]
         if let Some(values) = self.peer_prefix.get(&id) {
             values.iter().for_each(&mut visit);
+        }
+        #[cfg(feature = "c-host")]
+        if let Some(failure) = &self.peer_failure
+            && failure.id == id
+        {
+            for frame in &failure.self_closers {
+                frame.trace(&mut visit);
+            }
         }
         if let Some(values) = self.test_slots.get(&id) {
             values.iter().for_each(&mut visit);
@@ -907,10 +916,21 @@ impl Lua {
                 if let Some(pending) = frame.pending {
                     stack.push(Activation::Api(pending));
                 }
+                // C callbacks exited innermost first. Rebuild their stack
+                // order so finish_close passes each error to the next slot.
+                for pending in frame.self_closers.into_iter().rev() {
+                    pending.trace(|v| self.roots.value(v));
+                    stack.push(Activation::Api(Box::new(pending)));
+                }
                 self.threads.test_slots.insert(id, frame.slots);
             }
         }
-        if self.threads.closing_self() {
+        let closing_self = self.threads.closing_self();
+        if closing_self {
+            // Reset discards the caller's stack prefix even on success.
+            #[cfg(feature = "c-host")]
+            self.threads.peer_prefix.remove(&id);
+            self.pending_error = None;
             self.threads.yield_depth = None;
             outcome = self
                 .finish_close(std::mem::take(&mut stack), Ok(()))
@@ -935,6 +955,12 @@ impl Lua {
             Err(msg) => {
                 let memory_error = self.pending_error.is_none() && msg == "not enough memory";
                 let error = self.take_protected_error(&msg);
+                #[cfg(feature = "c-host")]
+                if closing_self && self.peer.is_some() {
+                    // Reset leaves the close error at the base before
+                    // lua_resume pushes its own error result.
+                    self.threads.test_slots.insert(id, vec![error.clone()]);
+                }
                 #[cfg(feature = "c-host")]
                 let memory_error = memory_error || self.host_allocation_error(&error);
                 (
@@ -1916,16 +1942,20 @@ impl Lua {
         if needs_body && let Some(body) = slots.pop() {
             self.threads.states.insert(id, State::New(body));
         }
-        let mark = self.roots.mark();
-        if let Some(prefix) = self.threads.peer_prefix.remove(&id) {
-            self.threads.swap_peer_slots(id, slots);
-            *slots = prefix;
-            // The outer host request rooted the exposed frame only.
-            // A continuation can collect before returning the prefix.
-            self.roots.values(slots);
+        // Keep the prefix with the thread across yields and collections.
+        // A self-close can discard it before returning to this request.
+        match self.threads.peer_prefix.entry(id) {
+            std::collections::hash_map::Entry::Occupied(_) => {
+                self.threads.swap_peer_slots(id, slots);
+                slots.clear();
+            }
+            std::collections::hash_map::Entry::Vacant(entry) => {
+                if !slots.is_empty() {
+                    entry.insert(std::mem::take(slots));
+                }
+            }
         }
         let outcome = self.resume_target(id, args, main);
-        self.roots.restore(mark);
         let (status, values) = match outcome {
             Ok(out) => (self.host_status(id), out),
             Err(err) => {
@@ -1938,14 +1968,31 @@ impl Lua {
         };
         let yielded = values.len();
         if status == 1 {
-            self.threads.peer_prefix.insert(id, std::mem::take(slots));
+            self.threads.peer_prefix.entry(id).or_default();
             self.threads.expose_peer_slots(id, slots);
+        } else if let Some(prefix) = self.threads.peer_prefix.remove(&id)
+            && status == 0
+        {
+            *slots = prefix;
         }
         slots.extend(values);
         let n = resume_count(true, status == 1, slots.len(), yielded).ok_or("stack overflow")?;
         Ok((status, n.to_le_bytes().to_vec()))
     }
     pub(super) fn host_reset(&mut self, id: usize, slots: &mut Values) -> Result<i64> {
+        // A main state driven by lua_resume has a base recovery point
+        // too. Limit this exception to the active C host entry.
+        if id == 0
+            && self.threads.current == id
+            && self
+                .threads
+                .peer_failure
+                .as_ref()
+                .is_some_and(|f| f.id == id)
+        {
+            self.threads.self_close = Some(id);
+            return Err("coroutine closed itself".into());
+        }
         let failed = match self.threads.states.get_mut(&id) {
             Some(State::Failed(_, Value::Bytes(s), true)) => Some(s.clone()),
             Some(State::Failed(_, error, false)) => {

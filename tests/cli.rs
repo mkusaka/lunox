@@ -56,6 +56,27 @@ fn script_arguments_and_negative_indices() -> io::Result<()> {
 }
 
 #[test]
+fn command_prefix_survives_argument_replacement_and_hidden_flags() -> io::Result<()> {
+    let output = invoke(
+        &[
+            "--pattern-work=50000",
+            "-e",
+            "print(arg[-5],arg[-3],arg[1]);arg={'new'};collectgarbage()",
+            "-W",
+            "--temp-files",
+            "-lm=math",
+            "-eprint(m.max(7,8))",
+            "-",
+            "old",
+        ],
+        b"print(...)",
+    )?;
+    assert!(output.status.success());
+    assert_eq!(output.stdout, b"-e\t-W\told\n8\nnew\n");
+    Ok(())
+}
+
+#[test]
 fn shows_version_without_running_stdin() -> io::Result<()> {
     let output = invoke(&["-v"], b"")?;
     assert!(output.status.success());

@@ -1235,6 +1235,73 @@ static void edit_suspended(lua_State *L) {
     lua_pop(L,1);
 }
 
+static int self_close_order, self_close_fail;
+
+static int self_close_method(lua_State *L) {
+    int marker=(int)lua_tointeger(L,lua_upvalueindex(1));
+    self_close_order=self_close_order*10+marker;
+    assert(lua_istable(L,1) && !lua_isyieldable(L));
+    if (marker==2 && self_close_fail) {
+        assert(lua_gettop(L)==2 && !strcmp(lua_tostring(L,2),"close-failed"));
+    } else {
+        assert(lua_gettop(L)==1);
+    }
+    lua_gc(L,LUA_GCCOLLECT);
+    if (marker==1 && self_close_fail) {
+        lua_pushliteral(L,"close-failed");
+        return lua_error(L);
+    }
+    return 0;
+}
+
+static void self_close_slot(lua_State *L, int marker) {
+    lua_newtable(L);
+    lua_newtable(L);
+    lua_pushinteger(L,marker);
+    lua_pushcclosure(L,self_close_method,1);
+    lua_setfield(L,-2,"__close");
+    lua_setmetatable(L,-2);
+    lua_toclose(L,-1);
+}
+
+static int self_close_inner(lua_State *L) {
+    self_close_slot(L,1);
+    lua_closethread(L,L);
+    abort();
+}
+
+static int self_close_outer(lua_State *L) {
+    self_close_slot(L,2);
+    lua_pushcfunction(L,self_close_inner);
+    lua_pcall(L,0,0,0);
+    abort();
+}
+
+static void nested_self_close(lua_State *L, int main_thread) {
+    for (self_close_fail=0; self_close_fail<2; ++self_close_fail) {
+        lua_State *t=main_thread ? L : lua_newthread(L);
+        lua_pushinteger(t,42);  /* A reset also clears the caller prefix. */
+        lua_pushcfunction(t,self_close_outer);
+        self_close_order=0;
+        int n=-1;
+        int status=lua_resume(t,main_thread ? NULL : L,0,&n);
+        assert(self_close_order==12 && lua_status(t)==status);
+        assert(lua_gettop(t)==n);
+        if (self_close_fail) {
+            assert(status==LUA_ERRRUN && n==2 && lua_rawequal(t,1,2));
+            assert(!strcmp(lua_tostring(t,1),"close-failed"));
+        } else {
+            assert(status==LUA_OK && n==0);
+        }
+        if (main_thread) {
+            assert(lua_closethread(t,NULL)==status && lua_status(t)==LUA_OK);
+            lua_settop(t,0);
+        } else {
+            lua_pop(L,1);
+        }
+    }
+}
+
 static int late_closes, replace_error;
 
 static int late_close(lua_State *L) {
@@ -2804,6 +2871,8 @@ static void alloc_test(void) {
     failed_threads(L, &state);
     edit_suspended(L);
     deferred_closing(L);
+    nested_self_close(L,0);
+    nested_self_close(L,1);
     lua_gc(L,LUA_GCCOLLECT);
     lua_pushcfunction(L, scalar_handles);
     assert(lua_pcall(L, 0, 0, 0) == LUA_OK);

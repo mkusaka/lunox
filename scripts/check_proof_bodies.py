@@ -858,6 +858,14 @@ def check(module, model, name):
         if let Some(values) = self.peer_prefix.get(&id) {
             values.iter().for_each(&mut visit);
         }
+        #[cfg(feature = "c-host")]
+        if let Some(failure) = &self.peer_failure
+            && failure.id == id
+        {
+            for frame in &failure.self_closers {
+                frame.trace(&mut visit);
+            }
+        }
         if let Some(values) = self.test_slots.get(&id) {
             values.iter().for_each(&mut visit);
         }

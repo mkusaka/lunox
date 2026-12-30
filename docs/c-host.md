@@ -416,6 +416,10 @@ and control flow through callbacks.
   `lua_status` and `lua_closethread`. A direct C callback exposes its
   failed frame below the error object. Pending closers run on reset and
   can replace the original error and its status.
+  When a C callback closes its own coroutine, nested protected C calls
+  unwind without returning. The first close method receives one argument.
+  A close error reaches the remaining methods and is visible both at the
+  reset base and as the error result of `lua_resume`.
   Refused resume attempts leave the result count untouched.
   While a direct C callback is suspended, its stack slots are visible
   through the thread and debug APIs. The caller's prefix stays rooted

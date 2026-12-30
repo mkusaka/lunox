@@ -606,6 +606,21 @@ impl Lua {
             Ok(s.values[start..].to_vec())
         };
         if results < 0
+            && self.threads.closing_self()
+            && let Some(failure) = &mut self.threads.peer_failure
+            && failure.id == self.threads.current
+        {
+            // A self-close bypasses protected C calls. Defer every pending
+            // slot so __close never receives the internal unwind signal.
+            if !closing.is_empty() {
+                let stack = std::mem::replace(s, ApiStack::new(&[], vec![])?);
+                failure
+                    .self_closers
+                    .push(super::test_api::ApiContinuation::peer(stack, closing, None));
+            }
+            return outcome;
+        }
+        if results < 0
             && self.debug_state.stack.len() == 1
             && let Some(failure) = &mut self.threads.peer_failure
             && failure.id == self.threads.current
