@@ -193,15 +193,18 @@ static void rehash(lua_State *L) {
  * Make every ID collide and exercise both signs of the newest node. */
 static void delayed_identity_release(lua_State *L, int function) {
     size_t before=live;
-    uint64_t layout[]={8,16};
+    uint64_t layout[]={8,16},closure[]={8,1};
     int64_t fresh=INT64_MAX, missing=fresh-HOST_BUCKETS;
     int64_t older=missing-HOST_BUCKETS, first=older-HOST_BUCKETS;
     assert(register_constructor(L,first,0,layout));
-    assert(register_constructor(L,older,1,layout));
+    /* The second table capacity is not a valid closure kind. */
+    assert(!register_constructor(L,older,1,layout));
+    assert(!*identity_slot(L,older));
+    assert(register_constructor(L,older,1,closure));
     deny=sizeof(ObjectAddress);
     assert(!register_constructor(L,missing,0,layout));
     deny=0;
-    assert(register_constructor(L,fresh,function,layout));
+    assert(register_constructor(L,fresh,function,function ? closure : layout));
     Identity *saved=*identity_slot(L,fresh);
     assert(saved && saved->id==(function ? -fresh : fresh));
     release_identity(L,identity_slot(L,older));

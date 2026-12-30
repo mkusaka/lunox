@@ -276,3 +276,90 @@ mod handler_roots;
 
 #[path = "fragments/table_roots.rs"]
 mod table_roots;
+
+// Each row projects one intact parked interval. A repeated cell identity
+// denotes an alias. A copied row records values in independent fresh cells.
+// The later store is unrestricted, including writes to those aliases.
+verus! {
+spec fn read_cells(cells:Seq<Slot>,store:spec_fn(Slot)->int) -> Seq<int> {
+    Seq::new(cells.len(),|i:int| store(cells[i]))
+}
+
+// Descend from the youngest frame, copying exactly the rows above first.
+spec fn freeze(before:Seq<Option<Seq<int>>>,cells:Seq<Seq<Slot>>,
+               store:spec_fn(Slot)->int,first:int) -> Seq<Option<Seq<int>>>
+    decreases before.len()-first
+{
+    if first>=before.len() {before}
+    else {
+        freeze(before,cells,store,first+1).update(first,Some(read_cells(cells[first],store)))
+    }
+}
+
+proof fn freeze_one(before:Seq<Option<Seq<int>>>,cells:Seq<Seq<Slot>>,
+                    store:spec_fn(Slot)->int,first:int,i:int)
+    requires before.len()==cells.len(),0<=first<=before.len(),0<=i<before.len(),
+    ensures
+        freeze(before,cells,store,first).len()==before.len(),
+        freeze(before,cells,store,first)[i]==if i<first {before[i]}
+            else {Some(read_cells(cells[i],store))},
+    decreases before.len()-first
+{
+    if first<before.len() {freeze_one(before,cells,store,first+1,i);}
+}
+
+// The pop restores only a detached prefix on failure. Statement execution
+// may have appended additional close targets to the same scope.
+spec fn restore_row(row:Option<Seq<int>>,targets:Seq<int>,failed:bool) -> Seq<int> {
+    match row {
+        Some(saved) if failed && saved.len()<=targets.len() =>
+            saved+targets.skip(saved.len() as int),
+        _ => targets,
+    }
+}
+
+fn restore_parked(frames:&[Parked],thread:usize,depth:usize,failed:bool,
+                  Ghost(before):Ghost<Seq<Option<Seq<int>>>>,
+                  Ghost(cells):Ghost<Seq<Seq<Slot>>>,
+                  Ghost(store):Ghost<spec_fn(Slot)->int>,
+                  Ghost(later):Ghost<spec_fn(Slot)->int>,
+                  Ghost(targets):Ghost<Seq<Slot>>,Ghost(i):Ghost<int>,Ghost(j):Ghost<int>)
+    -> (first:usize)
+    requires
+        before.len()==frames.len(),cells.len()==frames.len(),
+        0<=i<frames.len(),0<=j<targets.len(),
+    ensures
+        first<=frames.len(),
+        first>0 ==> !eligible(frames@[first-1],thread,depth),
+        i>=first ==> eligible(frames@[i],thread,depth),
+        ({
+            let rows=freeze(before,cells,store,first as int);
+            let live=read_cells(targets,later);
+            let restored=restore_row(rows[i],live,failed);
+            &&& rows.len()==before.len()
+            &&& i<first ==> rows[i]==before[i]
+            &&& restored.len()==targets.len()
+            &&& !failed ==> restored==live
+            &&& i>=first ==> restored[j]==if failed && cells[i].len()<=targets.len()
+                                              && j<cells[i].len() {
+                    store(cells[i][j])
+                } else {later(targets[j])}
+        }),
+{
+    let first=parked_suffix(frames,thread,depth);
+    proof {
+        freeze_one(before,cells,store,first as int,i);
+        let rows=freeze(before,cells,store,first as int);
+        let live=read_cells(targets,later);
+        assert(live[j]==later(targets[j]));
+        if let Some(saved)=rows[i] {
+            if failed && saved.len()<=targets.len() {
+                let restored=saved+live.skip(saved.len() as int);
+                if j<saved.len() {assert(restored[j]==saved[j]);}
+                else {assert(restored[j]==live[j]);}
+            }
+        }
+    }
+    first
+}
+}

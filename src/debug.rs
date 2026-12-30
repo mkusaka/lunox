@@ -368,6 +368,31 @@ fn statement_line(
     None
 }
 
+// Lua's level zero denotes the most recent frame. The C host stores
+// an index plus one so nested calls preserve existing frame tokens.
+pub(super) fn frame_index(depth: usize, level: i64) -> Option<usize> {
+    if level < 0 || level as u64 >= depth as u64 {
+        None
+    } else {
+        Some(depth - 1 - level as usize)
+    }
+}
+
+// Return the validated prefix before the C string terminator.
+fn info_extent(options: &[u8]) -> Option<usize> {
+    let mut i = 0usize;
+    while i < options.len() && options[i] != 0 {
+        if !matches!(
+            options[i],
+            b'f' | b'l' | b'n' | b'S' | b'L' | b'r' | b't' | b'u'
+        ) {
+            return None;
+        }
+        i += 1;
+    }
+    Some(i)
+}
+
 fn hook_flags(mask: &[u8]) -> u8 {
     let mut call = false;
     let mut ret = false;
@@ -1025,29 +1050,22 @@ impl Lua {
         // luaL_optstring and the leading '>' check precede lua_getstack.
         // Other invalid options are diagnosed only for an existing frame.
         let converted;
-        let opts: &[u8] = match args.get(offset + 1) {
+        let options: &[u8] = match args.get(offset + 1) {
             None | Some(Value::Nil) => b"flnSrtu",
-            Some(Value::Bytes(v)) => crate::stdlib::option_name(v),
+            Some(Value::Bytes(v)) => v,
             Some(v @ (Value::Int(_) | Value::Float(_))) => {
                 converted = render(v);
                 &converted
             }
             value => {
-                return Err(self.caller_location(self.base_type_error(
-                    function,
-                    offset + 2,
-                    "string",
-                    value,
-                )));
+                return Err(self.base_type_error(function, offset + 2, "string", value));
             }
         };
-        if opts.first() == Some(&b'>') {
-            return Err(self.caller_location(self.argument_error(
-                function,
-                offset + 2,
-                "invalid option '>'",
-            )));
+        if options.first() == Some(&b'>') {
+            return Err(self.argument_error(function, offset + 2, "invalid option '>'"));
         }
+        let extent = info_extent(options);
+        let opts = &options[..extent.unwrap_or_default()];
         let mut currentline = -1;
         let mut extraargs = 0;
         let mut tail_call = false;
@@ -1058,9 +1076,7 @@ impl Lua {
         let f = match args.get(offset) {
             Some(target @ (Value::Native(_) | Value::Function(_))) => target.clone(),
             target => {
-                let level = self
-                    .debug_position(function, offset + 1, target)
-                    .map_err(|err| self.caller_location(err))?;
+                let level = self.debug_position(function, offset + 1, target)?;
                 let state = if let Some(id) = thread.filter(|id| *id != self.threads.current) {
                     let Some(state) = self.threads.saved_debug(id) else {
                         return Ok(Value::Nil);
@@ -1069,20 +1085,20 @@ impl Lua {
                 } else {
                     &self.debug_state
                 };
-                let Some(f) = state.stack.iter().rev().nth(level as usize) else {
+                let Some(index) = frame_index(state.stack.len(), level) else {
                     return Ok(Value::Nil);
                 };
+                let f = &state.stack[index];
                 // The nil placeholder belongs to the selected thread.
                 // It may not have materialized a guest function yet.
                 if *f == Value::Nil {
                     root_source = state.root_source.clone();
                 }
-                if opts.contains(&b'n') {
-                    let index = state.stack.len() - 1 - level as usize;
-                    if let Some((label, kind)) = self.inspected_name(state, index) {
-                        name = Value::bytes(label.to_vec());
-                        namewhat = kind;
-                    }
+                if opts.contains(&b'n')
+                    && let Some((label, kind)) = self.inspected_name(state, index)
+                {
+                    name = Value::bytes(label.to_vec());
+                    namewhat = kind;
                 }
                 if let Some(locals) = state.locals.iter().rev().nth(level as usize) {
                     extraargs = i64::from(locals.redirects);
@@ -1098,12 +1114,8 @@ impl Lua {
                 f.clone()
             }
         };
-        if !opts.iter().all(|b| b"flnSLrtu".contains(b)) {
-            return Err(self.caller_location(self.argument_error(
-                function,
-                offset + 2,
-                "invalid option",
-            )));
+        if extent.is_none() {
+            return Err(self.argument_error(function, offset + 2, "invalid option"));
         }
         // Create a guest handle only when inspection requests the main
         // function. Subsequent inspections reuse the rooted stack entry.
@@ -1228,23 +1240,16 @@ impl Lua {
         let position = if write { 3 } else { 2 };
         let index = match args.get(position - 1) {
             None | Some(Value::Nil) => 1,
-            arg => self
-                .debug_position(name, position, arg)
-                .map_err(|err| self.caller_location(err))?,
+            arg => self.debug_position(name, position, arg)?,
         };
         let Some(&Value::Userdata(id)) = args.first() else {
             if write {
-                return Err(self.caller_location(self.base_type_error(
-                    name,
-                    1,
-                    "userdata",
-                    args.first(),
-                )));
+                return Err(self.base_type_error(name, 1, "userdata", args.first()));
             }
             return Ok(vec![Value::Nil]);
         };
         if write && args.len() < 2 {
-            return Err(self.caller_location(self.argument_error(name, 2, "value expected")));
+            return Err(self.argument_error(name, 2, "value expected"));
         }
         if index <= 0 || self.test_user_slots(id).is_none_or(|n| index as usize > n) {
             return Ok(vec![Value::Nil]);
@@ -1258,6 +1263,18 @@ impl Lua {
     }
 
     pub(super) fn debug_library(&mut self, name: &str, args: &[Value]) -> Result<Values> {
+        self.debug_entry(name, args).map_err(|message| {
+            // luaL_argerror reports the library caller. Propagated
+            // error objects and allocator failures retain their identity.
+            if self.pending_error.is_some() || message == "not enough memory" {
+                message
+            } else {
+                self.caller_location(message)
+            }
+        })
+    }
+
+    fn debug_entry(&mut self, name: &str, args: &[Value]) -> Result<Values> {
         let first = at(args, 0);
         let result = match name {
             "debug.getlocal" | "debug.setlocal" => {
@@ -1266,11 +1283,7 @@ impl Lua {
             "debug.getuservalue" | "debug.setuservalue" => return self.debug_uservalue(name, args),
             "debug.getmetatable" => {
                 if args.is_empty() {
-                    return Err(self.caller_location(self.argument_error(
-                        name,
-                        1,
-                        "value expected",
-                    )));
+                    return Err(self.argument_error(name, 1, "value expected"));
                 }
                 self.raw_metatable(&first)
                     .map(Value::Table)
@@ -1281,12 +1294,7 @@ impl Lua {
                     Some(Value::Nil) => None,
                     Some(Value::Table(mt)) => Some(*mt),
                     arg => {
-                        return Err(self.caller_location(self.base_type_error(
-                            name,
-                            2,
-                            "nil or table",
-                            arg,
-                        )));
+                        return Err(self.base_type_error(name, 2, "nil or table", arg));
                     }
                 };
                 self.set_raw_metatable(&first, mt);

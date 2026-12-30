@@ -335,6 +335,37 @@ static int nested_close(lua_State *L) {
     return 1;
 }
 
+/* At EOF the close decision and the file both come from the live
+ * iterator cells. A stdio callback may change them during the read. */
+static ssize_t change_owner(void *cookie,char *data,size_t length) {
+    (void)data;
+    (void)length;
+    lua_State *L=cookie;
+    int top=lua_gettop(L);
+    assert(lua_getglobal(L,"owner")==LUA_TUSERDATA);
+    lua_copy(L,-1,lua_upvalueindex(1));
+    lua_pop(L,1);
+    lua_pushboolean(L,1);
+    lua_copy(L,-1,lua_upvalueindex(3));
+    lua_pop(L,1);
+    assert(lua_gettop(L)==top);
+    return 0;
+}
+
+static void late_owner(lua_State *L) {
+    luaL_Stream *view=lua_newuserdatauv(L,sizeof(*view),0);
+    *view=(luaL_Stream){0};
+    luaL_setmetatable(L,LUA_FILEHANDLE);
+    view->f=fopencookie(L,"r",(cookie_io_functions_t){.read=change_owner});
+    assert(view->f);
+    view->closef=nested_close;
+    lua_setglobal(L,"original");
+    run(L,"owner=assert(io.tmpfile()); local it=original:lines('n'); "
+          "assert(select('#',it())==0); assert(io.type(owner)=='closed file'); "
+          "assert(io.type(original)=='file'); assert(original:close()); "
+          "original=nil; owner=nil");
+}
+
 /* C streams can signal a failure without an accompanying errno. */
 static ssize_t silent_read(void *cookie,char *data,size_t size) {
     (void)cookie;
@@ -995,6 +1026,14 @@ int main(int argc,char **argv) {
     clearerr(stdout);
     numeric_lookahead(L);
     invalid_arguments(L);
+    /* resume reports the child's site without adding the wrapper site. */
+    run(L,"assert(load([[local parent=coroutine.running()\n"
+          "local child=coroutine.create(function()\n"
+          "  coroutine.close(parent)\n"
+          "end)\n"
+          "local ok,why=coroutine.resume(child)\n"
+          "assert(not ok and why=='parent:3: cannot close a normal coroutine',why)"
+          "]],'=parent'))()");
     direction_errors(L);
     line_boundaries(L);
     run(L,"return io.stderr");
@@ -1048,6 +1087,7 @@ int main(int argc,char **argv) {
     run(L,"local ok,msg,code=io.stdin:seek('set'); assert(not ok); return msg,code");
     assert(lua_tointeger(L,-1)==ESPIPE && !strcmp(lua_tostring(L,-2),strerror(ESPIPE)));
     lua_pop(L,2);
+    late_owner(L);
     silent_errors(L);
     wrap_closures(L);
     child_streams(L);

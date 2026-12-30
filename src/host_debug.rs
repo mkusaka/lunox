@@ -62,12 +62,20 @@ fn depth(vm: &Lua, thread: usize) -> usize {
     }
 }
 
+fn frame_level(depth: usize, token: usize) -> Option<usize> {
+    if token == 0 || token > depth {
+        None
+    } else {
+        Some(depth - token)
+    }
+}
+
 fn level(vm: &Lua, thread: usize, token: i64) -> Result<i64> {
     let id = count(token)?;
     if id == 0 {
         return Err("invalid frame token".into());
     }
-    let level = depth(vm, thread).checked_sub(id).ok_or("inactive frame")?;
+    let level = frame_level(depth(vm, thread), id).ok_or("inactive frame")?;
     Ok(level as i64)
 }
 
@@ -161,14 +169,10 @@ pub(super) fn step(
             0
         }
         "dbstack" => {
-            let Some(token) = usize::try_from(a)
-                .ok()
-                .and_then(|level| depth(vm, thread).checked_sub(level))
-                .filter(|&n| n > 0)
-            else {
+            let Some(index) = super::super::debug::frame_index(depth(vm, thread), a) else {
                 return Ok((0, out));
             };
-            token as i64
+            (index + 1) as i64
         }
         "dbinfo" => {
             let target = if a == 0 {

@@ -19,10 +19,10 @@ impl Lua {
         slots: &[super::super::Slot],
         _control: Option<&Value>,
     ) -> Result<Values> {
-        let [file, n, auto, formats @ ..] = slots else {
+        let [owner, n, auto, formats @ ..] = slots else {
             return Err("missing line iterator state".into());
         };
-        let file = file.borrow().clone();
+        let file = owner.borrow().clone();
         if self.readers.file_type(&file) != Some("file") {
             return Err(self.caller_location("file is already closed".into()));
         }
@@ -47,7 +47,9 @@ impl Lua {
             );
         }
         if truth(&auto.borrow()) {
-            self.read_io("reader.close", &args[..1])?;
+            // A stdio callback can redirect the iterator during the read.
+            let file = owner.borrow().clone();
+            self.read_io("reader.close", &[file])?;
         }
         Ok(vec![])
     }

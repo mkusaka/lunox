@@ -607,14 +607,14 @@ impl Lua {
                 .callback_slots
                 .get(&id)
                 .and_then(|slots| slots.get(if pattern { 2 } else { 0 }))
-                .ok_or("missing builtin state")?
-                .borrow()
-                .clone();
+                .ok_or("missing builtin state")?;
+            if host_libraries::package_entry(name) {
+                let cell = state.clone();
+                return self.call_package(name, &cell, &args);
+            }
+            let state = state.borrow().clone();
             if pattern {
                 return self.call_gmatch(state);
-            }
-            if host_libraries::package_entry(name) {
-                return self.call_package(name, state, &args);
             }
             return self.call_random(name, state, &args);
         }
@@ -1891,13 +1891,8 @@ impl Lua {
                         || host_libraries::package_entry(name))
                 {
                     let results = if host_libraries::package_entry(name) {
-                        let state = s
-                            .upvalues
-                            .first()
-                            .ok_or("missing package state")?
-                            .borrow()
-                            .clone();
-                        self.call_package(name, state, &s.values)?
+                        let cell = s.upvalues.first().ok_or("missing package state")?;
+                        self.call_package(name, cell, &s.values)?
                     } else if *name == WRAP_ENTRY {
                         self.call_host_wrapper(&s.upvalues, s.values.clone())?
                     } else if *name == host_lines::NAME {

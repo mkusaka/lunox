@@ -160,7 +160,13 @@ and control flow through callbacks.
   A subsequent opener leaves previous closures bound to their original
   tables. A host can replace the table with `lua_setupvalue` or rebuild
   a closure from its C entry and a table. Calls read the loaded and
-  preloaded module caches from the current registry.
+  preloaded module caches from the current registry. A cache miss can
+  run an `__index` metamethod. If it redirects the closure's package
+  upvalue, that same call searches the replacement package.
+  The opener creates or reuses the registry's `_CLIBS` table before
+  constructing the module and interns `require` on publication.
+  The allocator tests reject each closure in turn, collect partially
+  built modules and check sparse C closures through 255 upvalues.
   Each math opener creates separate random and seed closures sharing
   one 32-byte userdata. Each pair owns an independent stream. Once its
   address is exported, the adapter synchronizes the words on each call.

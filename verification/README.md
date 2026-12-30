@@ -157,6 +157,18 @@ checker removes the exact loop clauses and one extensional equality
 assertion. A Rust regression covers detached cells holding equal values,
 aliased captures, mutations and removal of temporary roots.
 
+For parked close targets, `restore_parked` calls the checked
+`parked_suffix` and applies a descending induction over the selected
+rows. Every row below the boundary keeps its previous snapshot. On
+failure an intact saved row replaces precisely the matching prefix,
+including repeated cell identities, even if the later store differs at
+every alias. A short target slice or a successful return keeps the live
+values. The checker also guards the capture, copy and replay sites.
+The model assumes intact parked intervals, independent allocation of
+each detached cell and one row per frame with snapshots for detached
+rows. It projects values at restoration and excludes subsequent writes
+to the new cells.
+
 ## C ownership notifications
 
 Two Kani harnesses in [host_lifetime.rs](../src/host_lifetime.rs) check
@@ -238,6 +250,12 @@ even if another failed thread holds that identity. The source checker
 pins the request status, client jump and callback result. A self-reset retains just frames with close work.
 `expose_callback` swaps the innermost frame with the supplied base,
 preserves the other frames and appends the error result before counting.
+`failed_callbacks` composes these two executable steps for any number of
+unprotected callers, each forwarding one error slot. It recovers every
+caller prefix in unwind order and returns one visible error above the
+inner prefix on transport failure, or two on an explicit throw of the
+same value. The `shared_memory_throw` fixture exercises two concurrent
+failed frames retaining the same interned message before either closes.
 `callback_result` composes these steps for an innermost callback.
 A direct throw keeps the top slot even with a memory marker, whereas
 a reported memory failure contributes only the final error value.
@@ -255,6 +273,14 @@ checks both conversions between four native words and 32 userdata bytes
 for arbitrary bit patterns. It checks word order separately. This covers
 serialization, leaving C pointer writes and the generator sequence to
 the differential tests.
+
+The C `closure_extent` helper is checked for all unsigned 64-bit
+slot counts and kind tags by [host_reply.c](host_reply.c). For Lua
+and C closures through 255 slots the harness checks the same costs as
+`closure_cost` in [guest_layout.rs](guest_layout.rs). A light C function
+costs zero. Larger counts or unknown kinds return zero and the worker
+constructor rejects them. Allocator retries and lifetime are tested
+separately.
 
 [host_reply.c](host_reply.c) uses CBMC to compare C frame validation
 against an independent numeric specification for arbitrary signed tags,
@@ -1022,6 +1048,19 @@ lookup and unlinking under arbitrary collisions. No queued release
 removes the live signed ID and address pair. The checker pins the bucket
 count, lookup, unlink and delivery sites. C pointer validity, allocation
 approval, template visibility and transport are outside this proof.
+
+For a fresh `coroutine.wrap` child and closure key, `publish_wrapper`
+uses the same executable identity allocator to cover thread refusal,
+wire exhaustion, closure refusal and successful publication. Declining
+the closure consumes the new number, removes its mapping and leaves
+the release queue unchanged. With the registered handles and published
+states held fixed until a completed drain, `wrapper_handles` proves
+that a registered but unpublished child is released exactly once.
+Existing release candidates are unchanged and thread zero is retained.
+The checker pins the corresponding registration and cleanup sites.
+The model treats allocator replies as inputs and assumes transport
+completion. The `lua_thread_handles` fixture forces each refusal and
+checks that later collection returns the child count to its baseline.
 
 Run `verus --crate-type lib verification/queue.rs` for the source-checked
 `pop_mark` step in the collector. Its contract describes the exact stack,
@@ -2331,6 +2370,26 @@ allocator and does not cover arbitrary chain lengths or Rust reachability.
 
 ## Debug-library integer arguments
 
+The [frame lookup proof](frame_lookup.rs) relates Lua's reversed levels
+to one-based C frame tokens, including a nested invocation with a changed
+stack depth. It checks the index returned by `lua_getinfo` under the C int
+depth bound while the activation remains live. Traceback lookup accounts
+for the optional bottom host frame, a reversed block of failed frames
+and the remaining live frames. Each step of the renderer is in bounds
+and advances, including the skip from the first ten to the final eleven
+frames. The insertion position, source metadata and collected stack
+contents are inputs. The proof does not establish frame identity after
+a return and subsequent stack reuse. Lua fixtures exercise both sides
+of the 22-row threshold on suspended threads.
+
+The [debug option validator](info_options.rs) accepts exactly the
+Lua 5.5 `debug.getinfo` flags through the first NUL and proves the
+accepted extent is unique. The checker compares its executable loop
+with Rust and guards validation order. The options type and a leading
+`>` are checked before frame lookup. An unknown flag is rejected only
+for a live frame or function. `tests/lua/debug-options.lua` compares
+error argument positions, invalid bytes and index narrowing against C.
+
 [The debug index unit](debug_indices.rs) verifies the runtime narrowing
 of any Lua integer to the signed low 32 bits before stack lookup.
 The bit-vector proof distinguishes negative vararg positions from
@@ -2417,6 +2476,14 @@ has gone. Reuse clears the previous override even if the new function
 has different arity. This assumes a complete live-frame inventory and
 correct root discovery. It models identity, not the payload of a cell
 or the concrete collector.
+
+The checked `live_upvalues` body projects the Rust hash map onto this
+same resolution function. The projection maps each shared cell to its
+allocation identity. An empty map, an ownerless frame and a missing
+owner entry all retain the original sequence. A present row selects
+the current sequence even when it is empty. Source checks also pin
+the register operand used at the four indexed access sites. The
+projection assumes valid shared cell identities and hash-map invariants.
 
 ### Reentrant API calls between threads
 
@@ -2563,6 +2630,12 @@ memory failure in either frame keeps its original object. `move_back`
 shows that transferring the suffix back restores both visible rows
 and both choices of close error even with a collection after each
 transfer. The statement permits unused registers to remain cleared.
+The executable projection `round_trip` performs both transfers, probes
+the error choice on each side before and after the inverse, and checks
+all four results against those theorems. The probes read the exposed
+register overlay or spill without executing a closer. The C fixture
+`move_back_errors` compares table and function identities when closing
+after either one or both moves, collecting at each step.
 
 ### Errors during ordinary scope unwinding
 

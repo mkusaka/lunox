@@ -4,7 +4,7 @@
 
 typedef union {
     max_align_t align;
-    struct { size_t size; int userdata, string, thread; };
+    struct { size_t size; int userdata, string, thread, function; };
 } Allocation;
 enum {
     ARRAY_BYTES = 4096 * 9 + 4,
@@ -26,6 +26,7 @@ typedef struct {
     int fail_string_once, single_hash;
     int reject_tag, reject_initial_stack, fail_growth_once;
     size_t function_bytes, deny_part, buffers;
+    size_t functions, deny_function, function_denials;
 } Ledger;
 
 static void *tracked_alloc(void *ud, void *ptr, size_t old, size_t size) {
@@ -42,6 +43,7 @@ static void *tracked_alloc(void *ud, void *ptr, size_t old, size_t size) {
             if (block->userdata) --ledger->userdata;
             if (block->string) --ledger->strings;
             if (block->thread) --ledger->threads;
+            if (block->function) --ledger->functions;
             free(block);
         }
         return NULL;
@@ -65,7 +67,13 @@ static void *tracked_alloc(void *ud, void *ptr, size_t old, size_t size) {
         ledger->fail_growth_once=0;
         return NULL;
     }
-    if (!ptr && old==LUA_TFUNCTION) ledger->function_bytes=size;
+    if (!ptr && old==LUA_TFUNCTION) {
+        ledger->function_bytes=size;
+        if (ledger->deny_function && ledger->functions+1>=ledger->deny_function) {
+            ++ledger->function_denials;
+            return NULL;
+        }
+    }
     if (!ptr && ledger->reject_tag && old==(size_t)ledger->reject_tag) return NULL;
     if (!ptr && old==0 && size==ledger->deny_part) {
         ledger->denied=size;
@@ -117,6 +125,8 @@ static void *tracked_alloc(void *ud, void *ptr, size_t old, size_t size) {
         if (p->string) ++ledger->strings;
         p->thread = old == LUA_TTHREAD;
         if (p->thread) ++ledger->threads;
+        p->function = old == LUA_TFUNCTION;
+        if (p->function) ++ledger->functions;
     }
     if (!fresh && old == ARRAY_BYTES) --ledger->arrays;
     if (!fresh && old == HASH_BYTES) --ledger->hashes;
@@ -1600,6 +1610,43 @@ static void move_failed_slots(void) {
     lua_close(L);
 }
 
+/* Moving every exposed slot makes the failed function the fallback
+ * error. Moving them back restores the two original top values. */
+static void move_back_errors(void) {
+    for (int back=0; back<2; ++back) {
+        lua_State *L=luaL_newstate();
+        assert(L);
+        lua_State *a=lua_newthread(L), *b=lua_newthread(L);
+        assert(luaL_loadstring(a,"local x,y={},{}; function pair() return x,y end; "
+            "local t=nil; return t.bad")==LUA_OK);
+        assert(luaL_loadstring(b,"local z={}; function single() return z end; "
+            "local t=nil; return t.bad")==LUA_OK);
+        const void *body=lua_topointer(a,1);
+        int n;
+        assert(lua_resume(a,L,0,&n)==LUA_ERRRUN && n>=2);
+        assert(lua_resume(b,L,0,&n)==LUA_ERRRUN && n>=1);
+        lua_settop(a,2);
+        lua_settop(b,1);
+        const void *x=lua_topointer(a,1), *y=lua_topointer(a,2), *z=lua_topointer(b,1);
+        assert(body && x && y && z && x!=y && x!=z && y!=z);
+        assert(lua_checkstack(b,2));
+        lua_xmove(a,b,2);
+        lua_gc(L,LUA_GCCOLLECT);
+        assert(lua_gettop(a)==0 && lua_gettop(b)==3);
+        assert(lua_topointer(b,1)==z && lua_topointer(b,2)==x && lua_topointer(b,3)==y);
+        if (back) {
+            assert(lua_checkstack(a,2));
+            lua_xmove(b,a,2);
+            lua_gc(L,LUA_GCCOLLECT);
+            assert(lua_gettop(a)==2 && lua_gettop(b)==1);
+            assert(lua_topointer(a,1)==x && lua_topointer(a,2)==y && lua_topointer(b,1)==z);
+        }
+        assert(lua_closethread(a,L)==LUA_ERRRUN && lua_topointer(a,1)==(back ? y : body));
+        assert(lua_closethread(b,L)==LUA_ERRRUN && lua_topointer(b,1)==(back ? z : y));
+        lua_close(L);
+    }
+}
+
 static int moved_arguments(lua_State *t,int status,lua_KContext ctx) {
     assert(status==LUA_YIELD && ctx==1);
     assert(lua_gettop(t)==2 && lua_tointeger(t,1)==22 && lua_tointeger(t,2)==77);
@@ -2533,6 +2580,31 @@ static void deferred_closing(lua_State *L) {
         assert(late_closes==1 && lua_gettop(t)==1 && lua_status(t)==LUA_OK);
         assert(!strcmp(lua_tostring(t,1),replace_error ? "replaced" : "not enough memory"));
         assert(lua_closethread(t,L)==LUA_OK && late_closes==1);
+        lua_pop(L,1);
+    }
+}
+
+/* The first coroutine still owns a failed frame and a pending closer
+ * when the second explicitly throws the same interned string. */
+static void shared_memory_throw(lua_State *L) {
+    lua_State *tasks[2];
+    late_closes=replace_error=0;
+    for (int i=0; i<2; ++i) {
+        lua_State *t=tasks[i]=lua_newthread(L);
+        lua_pushcfunction(t,fail_with_pending_close);
+        int n;
+        assert(lua_resume(t,L,0,&n)==LUA_ERRMEM && n==3);
+        assert(lua_istable(t,1) && lua_rawequal(t,2,3));
+    }
+    assert(lua_tostring(tasks[0],2)==lua_tostring(tasks[1],2));
+    lua_gc(L,LUA_GCCOLLECT);
+    assert(late_closes==0);
+    for (int i=1; i>=0; --i) {
+        lua_State *t=tasks[i];
+        assert(lua_gettop(t)==3 && lua_status(t)==LUA_ERRMEM);
+        assert(lua_closethread(t,L)==LUA_ERRMEM);
+        assert(late_closes==2-i && lua_gettop(t)==1);
+        assert(!strcmp(lua_tostring(t,1),"not enough memory"));
         lua_pop(L,1);
     }
 }
@@ -4505,6 +4577,7 @@ static void alloc_test(void) {
     close_exposed_register();
     parked_stack_moves();
     move_failed_slots();
+    move_back_errors();
     move_yielded_suffix();
     close_base_slots();
     shutdown_main_stack();
@@ -4525,6 +4598,7 @@ static void alloc_test(void) {
     deferred_metamethods();
     failed_register_frames(L);
     deferred_closing(L);
+    shared_memory_throw(L);
     deferred_nested_closing(L,0);
     deferred_nested_closing(L,1);
     for (self_close_mode=0; self_close_mode<3; ++self_close_mode) {

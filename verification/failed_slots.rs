@@ -682,3 +682,56 @@ verus! {
         proof { transfer_and_collect(src, dst, n as int); }
     }
 }
+
+// Select the top of the projected load without committing any debugger
+// writes. An empty row falls back to the supplied failed function.
+verus! {
+fn peek_close(regs:&[u64],slots:&[u64],body:u64,err:u64,memory:bool) -> (out:u64)
+    ensures out==closing(image(regs@,slots@),body as int,err as int,memory),
+{
+    if memory {return err;}
+    if slots.is_empty() {return body;}
+    let i=slots.len()-1;
+    proof { lend(image(regs@,slots@),i as int); }
+    if i<regs.len() {regs[i]} else {slots[i]}
+}
+
+// A positive transfer and its inverse, each followed by collection.
+// At both observation points select the close-time error for each side.
+// Reading that choice is a probe and does not run a close callback.
+fn round_trip(src_regs:&mut Vec<u64>,src_slots:&mut Vec<u64>,
+              dst_regs:&mut Vec<u64>,dst_slots:&mut Vec<u64>,n:usize,
+              a:(u64,u64,bool),b:(u64,u64,bool)) -> (out:(u64,u64,u64,u64))
+    requires 0<n<=old(src_slots).len(),old(dst_slots).len()+n<=usize::MAX,
+    ensures ({
+        let src=image(old(src_regs)@,old(src_slots)@);
+        let dst=image(old(dst_regs)@,old(dst_slots)@);
+        let left=image(final(src_regs)@,final(src_slots)@);
+        let right=image(final(dst_regs)@,final(dst_slots)@);
+        let cut=src.stack.len()-n;
+        &&& out.0==if a.2 {a.1 as int} else if cut==0 {a.0 as int} else {load(src)[cut-1]}
+        &&& out.1==if b.2 {b.1 as int} else {load(src).last()}
+        &&& out.2==closing(src,a.0 as int,a.1 as int,a.2)
+        &&& out.3==closing(dst,b.0 as int,b.1 as int,b.2)
+        &&& load(left)==load(src)
+        &&& load(right)==load(dst)
+    }),
+{
+    let ghost src=image(src_regs@,src_slots@);
+    let ghost dst=image(dst_regs@,dst_slots@);
+    move_and_collect(src_regs,src_slots,dst_regs,dst_slots,n);
+    proof {
+        close_after_move(src,dst,n as int,a.0 as int,b.0 as int,a.1 as int,a.2,b.1 as int,b.2);
+        move_back(src,dst,n as int,a.0 as int,a.1 as int,a.2);
+        move_back(src,dst,n as int,b.0 as int,b.1 as int,b.2);
+        assert(src_slots.len()==src.stack.len()-n);
+        assert(dst_slots.len()==dst.stack.len()+n);
+    }
+    let from=peek_close(src_regs.as_slice(),src_slots.as_slice(),a.0,a.1,a.2);
+    let to=peek_close(dst_regs.as_slice(),dst_slots.as_slice(),b.0,b.1,b.2);
+    move_and_collect(dst_regs,dst_slots,src_regs,src_slots,n);
+    let back=peek_close(src_regs.as_slice(),src_slots.as_slice(),a.0,a.1,a.2);
+    let other=peek_close(dst_regs.as_slice(),dst_slots.as_slice(),b.0,b.1,b.2);
+    (from,to,back,other)
+}
+}

@@ -12,8 +12,13 @@ from textwrap import dedent, indent
 ROOT = Path(__file__).resolve().parents[1]
 KERNELS = [
     ("debug", "debug_indices", "debug_integer"),
+    ("debug", "info_options", "info_extent"),
+    ("debug", "frame_lookup", "frame_index"),
+    ("host_debug", "frame_lookup", "frame_level"),
+    ("traceback", "frame_lookup", "trace_row"),
     ("debug", "debug_indices", "upvalue_replacement"),
     ("bytevm", "fragments/debug_join", "direct_captures"),
+    ("bytevm", "joined", "live_upvalues"),
     ("locals", "debug_indices", "temporary"),
     ("ops", "fragments/registration", "truth"),
     ("vm", "fragments/registration", "needs_close"),
@@ -1455,6 +1460,20 @@ def check(module, model, name):
         Ok(Value::UpvalueId(self.next))"""
         if rust.count(catalog) != 1:
             raise ValueError("review upvalue ID liveness filter and token reuse")
+    if name == "live_upvalues":
+        accesses = (
+            "let value = self.live_upvalue(r, b)?.borrow().clone();",
+            "self.live_upvalue(r, b)?.replace(r.read(a)?);",
+            "if name == Opcode::Gettabup {\n                        self.live_upvalue(r, b)?.borrow().clone()",
+            "if name == Opcode::Settabup {\n                        self.live_upvalue(r, a)?.borrow().clone()",
+            'self.live_upvalues(frame)\n            .get(index)\n            .ok_or_else(|| "invalid upvalue".into())',
+        )
+        if any(rust.count(site) != 1 for site in accesses):
+            raise ValueError("review joined closure access paths")
+        methods = re.findall(r"^    fn live_upvalues<'a>\(.*?^    \}$", rust, re.M | re.S)
+        if len(methods) != 1:
+            raise ValueError("expected a single live upvalue lookup")
+        rust = dedent(methods[0])
     if name == "direct_captures":
         # failed_slots.rs models the zips and the representation comparison.
         host = (ROOT / "src/host_api.rs").read_text(encoding="utf8")
@@ -1525,7 +1544,7 @@ def check(module, model, name):
                 }"""
         replay = """        if self.peer.is_some() && id != self.threads.current {
             if self.threads.host_lua_status(id) == "normal" {
-                return Err("cannot close a normal coroutine".into());
+                return Err(self.caller_location("cannot close a normal coroutine".into()));
             }
             let exposed = matches!(
                 self.threads.states.get(&id),
@@ -1760,7 +1779,7 @@ def check(module, model, name):
                 or rust.count("let offset = usize::from(thread.is_some());") != 1
                 or rust.count("let f = match args.get(offset) {") != 1
                 or rust.count(".debug_position(function, offset + 1, target)") != 1
-                or rust.count("state.stack.iter().rev().nth(level as usize)") != 1
+                or rust.count("frame_index(state.stack.len(), level)") != 1
                 or rust.count("self.debug_position(name, base + 2, args.get(base + 1))?") != 1
                 or rust.count("self.debug_upvalue(name, args, 0)?") != 2
                 or rust.count("let dest = self\n                    .debug_upvalue(name, args, 0)?") != 1
@@ -2155,6 +2174,57 @@ def check(module, model, name):
         if verus.count(clauses) != 1:
             raise ValueError("capture_start annotations changed")
         verus = verus.replace(clauses, "        while n > 0 && index < scopes[n - 1].base {")
+    if name == "frame_index":
+        if (rust.count("let Some(index) = frame_index(state.stack.len(), level) else {") != 1
+                or rust.count("let f = &state.stack[index];") != 1):
+            raise ValueError("review lua_getinfo level selection")
+    if name == "frame_level":
+        if (rust.count("let level = frame_level(depth(vm, thread), id).ok_or(") != 1
+                or rust.count("let Some(index) = super::super::debug::frame_index(depth(vm, thread), a)") != 1
+                or rust.count("(index + 1) as i64") != 1
+                or rust.count("Int(level(vm, thread, a)?)") != 2):
+            raise ValueError("review host debug frame token resolution")
+    if name == "trace_row":
+        steps = r"""        let count = (host + failed.len() + debug.stack.len()).saturating_sub(level);
+        let mut n = 0;
+        while n < count {
+            text.extend_from_slice(b"\n\t");
+            match trace_row(count, n, host, start, failed.len()) {
+                TraceRow::Gap(skip) => {
+                    text.extend_from_slice(format!("...\t(skipping {skip} levels)").as_bytes());
+                    n += skip;
+                }
+                TraceRow::Host => text.extend_from_slice(b"[C]: in ?"),
+                TraceRow::Failed(i) => text.extend_from_slice(&failed[i]),
+                TraceRow::Live(i) => self.describe_frame(debug, i, &mut text),
+            }
+            n += 1;
+        }"""
+        if rust.count(steps) != 1:
+            raise ValueError("review traceback projection and skip count")
+    if name == "info_extent":
+        clauses = """        while i < options.len() && options[i] != 0
+            invariant
+                i<=options.len(),
+                forall |j:int| 0<=j<i ==> flag(#[trigger] options@[j]),
+            decreases options.len()-i,
+        {"""
+        if verus.count(clauses) != 1:
+            raise ValueError("debug option prefix annotations changed")
+        verus = verus.replace(clauses, "        while i < options.len() && options[i] != 0 {")
+        order = [
+            "match args.get(offset + 1) {",
+            "if options.first() == Some(&b'>') {",
+            "let extent = info_extent(options);",
+            "let opts = &options[..extent.unwrap_or_default()];",
+            "let f = match args.get(offset) {",
+            ".debug_position(function, offset + 1, target)",
+            "frame_index(state.stack.len(), level)",
+            "if extent.is_none() {",
+        ]
+        body = rust[rust.index("    fn info(&mut self,"):rust.index("    pub(super) fn debug_library(")]
+        if any(body.count(x) != 1 for x in order) or sorted(order, key=body.index) != order:
+            raise ValueError("review debug option and stack-level validation order")
     if name == "hook_flags":
         clauses = """        while i < mask.len() && mask[i] != 0
             invariant
@@ -2210,8 +2280,30 @@ def check(module, model, name):
                 frame.detached = true;
             }
         }"""
-        if verus.count(clauses) != 1 or rust.count(use) != 1:
-            raise ValueError("review marker boundary and active root detachment")
+        vm = (ROOT / "src/vm.rs").read_text(encoding="utf8")
+        capture = """        let start = self.slots.len();
+        self.slots.extend_from_slice(targets);
+        self.parked.push(Parked {
+            slots: start..self.slots.len(),
+            thread,
+            depth,
+            detached: false,
+        });"""
+        detach = """        for target in targets {
+            let value = target.borrow().clone();
+            *target = Rc::new(RefCell::new(value));
+        }"""
+        replay = """        if let Some(frame) = self.parked.pop()
+            && failed
+            && frame.detached
+            && let Some(cells) = self.slots.get(frame.slots)
+            && let Some(dst) = targets.get_mut(..cells.len())
+        {
+            dst.clone_from_slice(cells);
+        }"""
+        if (verus.count(clauses) != 1 or rust.count(use) != 1 or rust.count(capture) != 1
+                or vm.count(detach) != 1 or rust.count(replay) != 1):
+            raise ValueError("review marker boundary, active root detachment and prefix restoration")
         verus = verus.replace(clauses, " {")
     if name == "slot_prefix":
         if rust.count("use std::rc::Rc;") != 1:
@@ -2984,6 +3076,35 @@ let method = method?;
         if (threads.count(registration) != 1 or threads.count("id == 0 || self.states.contains_key(&id)") != 1
                 or rust.count(accepted) != 1 or rust.count(refused) != 1 or rust.count(cleanup) != 1):
             raise ValueError("review wrapper constructor order, refusal and child handle drain")
+        threads = (ROOT / "src/coroutine.rs").read_text(encoding="utf8")
+        registration = """                if self.peer.is_some() {
+                    self.host_register_thread(id)?;
+                }
+                if let Value::Function(f) = result {
+                    self.register_wrapper(f, id)?;
+                }
+                self.threads.states.insert(id, State::New(target));"""
+        accepted = """        if accepted == 0 {
+            let message = Rc::new(b"not enough memory".to_vec());
+            self.mark_allocation_error(&message);
+            return self.raise(Bytes(message)).map(|_| ());
+        }
+        self.peer.as_mut().unwrap().thread_handles.insert(id);"""
+        refused = """        let wire = peer.identity(object)?;
+        if !Self::host_approve(status, wire, layout)? {
+            peer.identities.remove(&object);
+            return self.host_quota_error();
+        }"""
+        cleanup = """                let handles = &mut peer.thread_handles;
+                let dead = handles.extract_if(|id| !self.threads.has_thread(*id));
+                for id in dead {
+                    peer.closing.remove(&id);
+                    peer.stack_bytes.remove(&id);
+                    send(Reply::ReleaseThread, id as i64, &[])?;
+                }"""
+        if (threads.count(registration) != 1 or threads.count("id == 0 || self.states.contains_key(&id)") != 1
+                or rust.count(accepted) != 1 or rust.count(refused) != 1 or rust.count(cleanup) != 1):
+            raise ValueError("review wrapper constructor order, refusal and child handle drain")
         client = (ROOT / "c-host/client.c").read_text(encoding="utf8")
         bounds = (ROOT / "c-host/bounds.h").read_text(encoding="utf8")
         slot = """static Identity **identity_slot(lua_State *L, int64_t id) {
@@ -3195,6 +3316,8 @@ let method = method?;
     # The last return arrow on the signature line belongs to the kernel.
     # A callback parameter such as FnOnce(Object) -> bool also has one.
     signature_name = re.escape(name + ("<K: Copy + Ord>" if name in ("pop_mark", "defer_value") else ""))
+    if name == "live_upvalues":
+        signature_name += "<'a>"
     signatures = re.findall(rf"^((?:pub\((?:super|crate)\) )?fn {signature_name}\(.*?\) -> )((?:(?!\) -> )[^\n])+?) \{{\n(.*?)^\}}$", rust, re.M | re.S)
     if len(signatures) != 1:
         raise ValueError(f"{name} expected exactly one Rust function")

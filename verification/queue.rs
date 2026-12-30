@@ -400,3 +400,92 @@ fn deliver<K:Ord>(peer:&Peer<K>,current:i64,nodes:&mut Vec<ClientNode>,Ghost(fre
     }
 }
 }
+
+// The child is registered before the native closure. The holder of a
+// thread ID is released at the next handle drain if no state was
+// published. The main state always exists even without a map entry.
+verus! {
+spec fn failed_handles(handles:Set<usize>,states:Set<usize>) -> Set<usize> {
+    handles.filter(|id:usize| id != 0 && !states.contains(id))
+}
+
+proof fn wrapper_handles(handles:Set<usize>,states:Set<usize>,child:usize,
+                         thread_ok:bool,closure_ok:bool)
+    requires child>0,!handles.contains(child),!states.contains(child),
+    ensures ({
+        let registered=if thread_ok {handles.insert(child)} else {handles};
+        let published=if thread_ok && closure_ok {states.insert(child)} else {states};
+        let dead=failed_handles(registered,published);
+        &&& !dead.contains(0)
+        &&& dead.contains(child)==(thread_ok && !closure_ok)
+        &&& registered.difference(dead).contains(child)==(thread_ok && closure_ok)
+        &&& dead.remove(child)==failed_handles(handles,states)
+        &&& failed_handles(registered.difference(dead),published)==Set::<usize>::empty()
+    }),
+{
+    let registered=if thread_ok {handles.insert(child)} else {handles};
+    let published=if thread_ok && closure_ok {states.insert(child)} else {states};
+    let dead=failed_handles(registered,published);
+    assert(dead.remove(child) =~= failed_handles(handles,states));
+    assert(failed_handles(registered.difference(dead),published) =~= Set::<usize>::empty());
+}
+
+impl<K: Copy + Ord> Peer<K> {
+    // The two flags project the allocator acknowledgements. A negative
+    // thread acknowledgement never enters the closure constructor.
+    fn publish_wrapper(&mut self, object:K, child:usize, thread_ok:bool, closure_ok:bool,
+                      Ghost(handles):Ghost<Set<usize>>, Ghost(states):Ghost<Set<usize>>)
+        -> (out:Result<i64>)
+        requires
+            obeys_cmp::<K>(),obeys_cmp_concrete_eq::<K>(),
+            borrowed_key_ordering_matches::<K,K>(),
+            btree_map_inv(&old(self).identities),
+            below(old(self).identities@,old(self).released_identities@,old(self).next_identity),
+            distinct_wires(old(self).identities@,old(self).released_identities@),
+            !old(self).identities@.contains_key(object),
+            child>0,!handles.contains(child),!states.contains(child),
+        ensures
+            btree_map_inv(&final(self).identities),
+            final(self).released_identities@==old(self).released_identities@,
+            below(final(self).identities@,final(self).released_identities@,final(self).next_identity),
+            distinct_wires(final(self).identities@,final(self).released_identities@),
+            (out is Ok)==(thread_ok && closure_ok && old(self).next_identity<i64::MAX),
+            final(self).next_identity==old(self).next_identity+
+                if thread_ok && old(self).next_identity<i64::MAX {1int} else {0int},
+            match out {
+                Ok(id) => id==final(self).next_identity
+                    && final(self).identities@==old(self).identities@.insert(object,id),
+                Err(_) => final(self).identities@==old(self).identities@,
+            },
+            ({
+                let registered=if thread_ok {handles.insert(child)} else {handles};
+                let published=if (out is Ok) {states.insert(child)} else {states};
+                let dead=failed_handles(registered,published);
+                &&& dead.contains(child)==(thread_ok && (out is Err))
+                &&& registered.difference(dead).contains(child)==(out is Ok)
+                &&& dead.remove(child)==failed_handles(handles,states)
+                &&& failed_handles(registered.difference(dead),published)==Set::<usize>::empty()
+            }),
+    {
+        proof {
+            wrapper_handles(handles,states,child,thread_ok,closure_ok && self.next_identity<i64::MAX);
+        }
+        if !thread_ok {return Err("thread refused");}
+        let ghost before=self.identities@;
+        let ghost queue=self.released_identities@;
+        let ghost counter=self.next_identity;
+        let id=match self.identity(object) {
+            Ok(id)=>id,
+            Err(e)=>return Err(e),
+        };
+        proof { issue(before,queue,counter,object,id); }
+        if !closure_ok {
+            proof { withdraw(self.identities@,queue,id,object,false); }
+            self.identities.remove(&object);
+            assert(self.identities@ =~= before);
+            return Err("closure refused");
+        }
+        Ok(id)
+    }
+}
+}

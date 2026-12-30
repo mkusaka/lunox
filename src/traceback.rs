@@ -1,8 +1,40 @@
 //! Render suspended and active threads, preserving failed frames across unwind.
-use super::{DebugState, Lua, Position, Result, Value, at, error_source, integer, render};
+use super::{DebugState, Lua, Position, Result, Value, at, error_source, render};
+
+enum TraceRow {
+    Gap(usize),
+    Host,
+    Failed(usize),
+    Live(usize),
+}
+
+// A gap consumes its own frame, then skips all intervening levels.
+// Failed positions were recorded from the innermost frame outwards.
+fn trace_row(count: usize, n: usize, host: usize, start: usize, failed: usize) -> TraceRow {
+    if count > 22 && n == 10 {
+        return TraceRow::Gap(count - 22);
+    }
+    let index = count - 1 - n;
+    if index < host {
+        return TraceRow::Host;
+    }
+    let i = index - host;
+    if i < start {
+        TraceRow::Live(i)
+    } else if i < start + failed {
+        TraceRow::Failed(start + failed - i - 1)
+    } else {
+        TraceRow::Live(i - failed)
+    }
+}
 
 impl Lua {
     pub(in crate::vm) fn traceback(&self, args: &[Value]) -> Result<Value> {
+        let level_arg = if matches!(args.first(), Some(Value::Thread(_))) {
+            3
+        } else {
+            2
+        };
         let (debug, args, default) = match args {
             [Value::Thread(id), tail @ ..] if *id != self.threads.current => {
                 (self.threads.saved_debug(*id), tail, 0)
@@ -27,7 +59,10 @@ impl Lua {
         let level = match args.get(1) {
             None | Some(Value::Nil) => default,
             // lua_getstack refuses a negative C int level.
-            Some(v) => usize::try_from(integer(v)? as i32).unwrap_or(usize::MAX),
+            Some(v) => {
+                usize::try_from(self.debug_position("debug.traceback", level_arg, Some(v))?)
+                    .unwrap_or(usize::MAX)
+            }
         };
         text.extend_from_slice(b"stack traceback:");
         let Some(debug) = debug else {
@@ -55,34 +90,20 @@ impl Lua {
                 .map_or(0, |i| i + 1)
                 .max(debug.failed_at.unwrap_or(0).min(debug.stack.len()))
         };
-        let end = start + failed.len();
         let count = (host + failed.len() + debug.stack.len()).saturating_sub(level);
-        for n in 0..count {
-            // Lua consumes one frame when emitting the skip marker itself.
-            if count > 22 && n >= 10 && n < count - 11 {
-                if n == 10 {
-                    text.extend_from_slice(
-                        format!("\n\t...\t(skipping {} levels)", count - 22).as_bytes(),
-                    );
-                }
-                continue;
-            }
+        let mut n = 0;
+        while n < count {
             text.extend_from_slice(b"\n\t");
-            let index = count - 1 - n;
-            if index < host {
-                text.extend_from_slice(b"[C]: in ?");
-            } else {
-                let i = index - host;
-                if (start..end).contains(&i) {
-                    text.extend_from_slice(&failed[end - i - 1]);
-                } else {
-                    self.describe_frame(
-                        debug,
-                        if i < start { i } else { i - failed.len() },
-                        &mut text,
-                    );
+            match trace_row(count, n, host, start, failed.len()) {
+                TraceRow::Gap(skip) => {
+                    text.extend_from_slice(format!("...\t(skipping {skip} levels)").as_bytes());
+                    n += skip;
                 }
+                TraceRow::Host => text.extend_from_slice(b"[C]: in ?"),
+                TraceRow::Failed(i) => text.extend_from_slice(&failed[i]),
+                TraceRow::Live(i) => self.describe_frame(debug, i, &mut text),
             }
+            n += 1;
         }
         Ok(Value::bytes(text))
     }

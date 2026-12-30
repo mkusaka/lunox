@@ -36,6 +36,16 @@ static int shape(int64_t tag, int64_t value, int64_t length) {
 }
 
 int main(void) {
+    uint64_t slots,native;
+    __CPROVER_havoc_object(&slots);
+    __CPROVER_havoc_object(&native);
+    size_t bytes=closure_extent(slots,native);
+    if (slots>255 || native>1 || (native==1 && !slots)) assert(!bytes);
+    else {
+        assert(bytes>=32 && bytes<=4112);
+        if (native) assert(bytes==16*(slots+2));
+        else assert(bytes==8*(slots+4));
+    }
     int code;
     __CPROVER_havoc_object(&code);
     int error=stream_error(code);

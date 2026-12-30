@@ -1189,10 +1189,13 @@ impl Lua {
     }
 
     fn live_upvalues<'a>(&'a self, frame: &'a Frame) -> &'a [Slot] {
-        if !self.upvalue_ids.joined.is_empty()
-            && let Some(id) = frame.owner
-            && let Some(cells) = self.upvalue_ids.joined.get(&id)
-        {
+        if self.upvalue_ids.joined.is_empty() {
+            return &frame.function.upvalues;
+        }
+        let Some(id) = frame.owner else {
+            return &frame.function.upvalues;
+        };
+        if let Some(cells) = self.upvalue_ids.joined.get(&id) {
             return cells;
         }
         &frame.function.upvalues

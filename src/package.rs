@@ -265,12 +265,12 @@ impl Lua {
 
     pub(super) fn require_module(&mut self, name: Value) -> Result<Values> {
         let [package, _, loaded] = self.modules;
-        self.require_from(Value::Table(package), Value::Table(loaded), name)
+        self.require_from(|| Value::Table(package), Value::Table(loaded), name)
     }
 
     pub(super) fn require_from(
         &mut self,
-        package: Value,
+        package: impl FnOnce() -> Value,
         loaded: Value,
         name: Value,
     ) -> Result<Values> {
@@ -282,7 +282,9 @@ impl Lua {
         if truth(&cached) {
             return Ok(vec![cached]);
         }
-        let Value::Table(searchers) = self.lookup(package, bytes("searchers"))? else {
+        // A registry or cache __index may have redirected require's
+        // upvalue. Resolve it only after the cache miss, like findloader.
+        let Value::Table(searchers) = self.lookup(package(), bytes("searchers"))? else {
             return Err(self.caller_location("'package.searchers' must be a table".into()));
         };
         self.roots.value(&Value::Table(searchers));

@@ -1272,7 +1272,7 @@ impl Lua {
         #[cfg(feature = "c-host")]
         if self.peer.is_some() && id != self.threads.current {
             if self.threads.host_lua_status(id) == "normal" {
-                return Err("cannot close a normal coroutine".into());
+                return Err(self.caller_location("cannot close a normal coroutine".into()));
             }
             let exposed = matches!(
                 self.threads.states.get(&id),

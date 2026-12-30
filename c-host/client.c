@@ -47,6 +47,7 @@ typedef struct {
     size_t bytes;
     lua_CFunction callback;
 } FunctionAddress;
+_Static_assert(sizeof(FunctionAddress)==32,"closure_extent LP64 header");
 
 typedef struct Continuation {
     struct Continuation *next;
@@ -336,9 +337,8 @@ static void *constructor_alloc(lua_State *L,int tag,size_t bytes) {
 
 static int register_constructor(lua_State *L,int64_t id,int function,uint64_t layout[2]) {
     if (function) {
-        size_t width=layout[1] ? 16 : sizeof(void *);
-        if (layout[0]>(SIZE_MAX-sizeof(FunctionAddress))/width) return 0;
-        size_t bytes=sizeof(FunctionAddress)+(size_t)layout[0]*width;
+        size_t bytes=closure_extent(layout[0],layout[1]);
+        if (!bytes) return 0;
         FunctionAddress *fn=constructor_alloc(L,LUA_TFUNCTION,bytes);
         if (!fn) return 0;
         publish_function(L,id,fn,bytes,NULL);
@@ -1324,6 +1324,7 @@ _Static_assert(sizeof(natives)/sizeof(*natives)==256,"native_handle entry count"
 #undef NATIVE_ROW
 
 void lua_pushcclosure(lua_State *L,lua_CFunction fn,int n) {
+    if (n<0 || n>255) client_oom(L);
     if (!n) {
         for (size_t j=0;j<sizeof(natives)/sizeof(*natives);++j) {
             if (fn==natives[j]) { R("native",j,0); return; }
@@ -1333,8 +1334,7 @@ void lua_pushcclosure(lua_State *L,lua_CFunction fn,int n) {
     if (!handle) client_oom(L);
     int64_t id=R("closure",handle,n);
     if (n) {
-        if (n<0 || n>255) client_oom(L);
-        size_t bytes=sizeof(FunctionAddress)+(size_t)n*16;
+        size_t bytes=closure_extent((size_t)n,1);
         FunctionAddress *closure=retry_resize(L,NULL,LUA_TFUNCTION,bytes);
         if (!closure) client_oom(L);
         publish_function(L,id,closure,bytes,fn);
@@ -1808,7 +1808,7 @@ static FunctionAddress *parser_closure(lua_State *L,const char *source,size_t si
             !request(L,"binarymore",0,0,source,HEADER_BYTES+1)) return NULL;
         slots=(unsigned char)source[HEADER_BYTES];
     } else if (mode && !strchr(mode,'t')) return NULL;
-    size_t bytes=sizeof(FunctionAddress)+slots*sizeof(void *);
+    size_t bytes=closure_extent(slots,0);
     FunctionAddress *fn=retry_resize(L,NULL,LUA_TFUNCTION,bytes);
     if (!fn) client_oom(L);
     fn->bytes=bytes;

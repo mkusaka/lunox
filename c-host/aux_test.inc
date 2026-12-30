@@ -20,6 +20,67 @@ static int aux_badtype(lua_State *L) {
     return luaL_typeerror(L, 1, "integer");
 }
 
+/* A lua_Debug token names the original live closure even as nested
+   callbacks change the stack depth and the visible level. */
+static int aux_inner_frame(lua_State *L) {
+    lua_Debug *saved = lua_touserdata(L, lua_upvalueindex(1));
+    lua_Debug current;
+    assert(saved && lua_getstack(L, 2, &current));
+    assert(lua_getinfo(L, "f", saved) && lua_getinfo(L, "f", &current));
+    assert(lua_rawequal(L, -1, -2));
+    lua_pop(L, 2);
+    const char *local = lua_getlocal(L, saved, 1);
+    assert(local && !strcmp(local, "marker") && !strcmp(lua_tostring(L, -1), "before"));
+    lua_pop(L, 1);
+    lua_pushliteral(L, "after");
+    local = lua_setlocal(L, saved, 1);
+    assert(local && !strcmp(local, "marker"));
+    return 0;
+}
+
+static int aux_outer_frame(lua_State *L) {
+    lua_Debug saved;
+    assert(lua_getstack(L, 1, &saved));
+    lua_pushlightuserdata(L, &saved);
+    lua_pushcclosure(L, aux_inner_frame, 1);
+    lua_call(L, 0, 0);
+    const char *local = lua_getlocal(L, &saved, 1);
+    assert(local && !strcmp(local, "marker") && !strcmp(lua_tostring(L, -1), "after"));
+    return 0;
+}
+
+static void aux_frame_levels(lua_State *L) {
+    const char source[] =
+        "local probe=...; local function caller(marker) probe(); return marker end; "
+        "return caller('before')";
+    assert(luaL_loadbuffer(L, source, sizeof(source)-1, "=levels") == LUA_OK);
+    lua_pushcfunction(L, aux_outer_frame);
+    assert(lua_pcall(L, 1, 1, 0) == LUA_OK);
+    assert(!strcmp(lua_tostring(L, -1), "after"));
+    lua_pop(L, 1);
+}
+
+/* A Lua debugger and a C host must observe the same slots. A valid
+   slot holding nil returns (nil, true), an invalid slot only nil. */
+static void aux_debug_slots(lua_State *L) {
+    const char code[] =
+        "local x=...;local get,set=debug.getuservalue,debug.setuservalue; "
+        "local a,exists=get(x,1);assert(a==nil and exists==true); "
+        "assert(select('#',get(x,0))==1 and get(x,3)==nil); "
+        "assert(set(x,42,4294967297)==x and get(x,1)==42); "
+        "assert(set(x,'value',-4294967294)==x and get(x,2)=='value'); "
+        "assert(set(x,'never',3)==nil);collectgarbage()";
+    int base = lua_gettop(L);
+    lua_newuserdatauv(L, 1, 2);
+    assert(luaL_loadbuffer(L, code, sizeof(code)-1, "=debug-slots") == LUA_OK);
+    lua_pushvalue(L, -2);
+    assert(lua_pcall(L, 1, 0, 0) == LUA_OK);
+    assert(lua_getiuservalue(L, -1, 1) == LUA_TNUMBER && lua_tointeger(L, -1) == 42);
+    lua_pop(L, 1);
+    assert(lua_getiuservalue(L, -1, 2) == LUA_TSTRING && !strcmp(lua_tostring(L, -1), "value"));
+    lua_settop(L, base);
+}
+
 static int aux_binary_type(lua_State *L) {
     return luaL_typeerror(L, 1, "integer");
 }
@@ -576,6 +637,8 @@ static void aux_test(lua_State *L) {
     assert(lua_closethread(co, L) == LUA_OK);
     lua_pop(L, 2);
 
+    aux_frame_levels(L);
+    aux_debug_slots(L);
     aux_tail_calls(L);
     aux_tail_hooks(L);
     lua_register(L, "aux_badtype", aux_badtype);

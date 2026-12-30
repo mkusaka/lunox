@@ -353,7 +353,7 @@ verus! {
     // The pending iterator consumes a marker precisely when the copied
     // cell is its original cell. No later marker can match that position.
     proof fn detach_step(ids: Seq<int>, pos: Seq<int>, base: int, i:int, j:int)
-        requires ids.no_duplicates(), close_indices(pos,base,ids.len()),
+        requires ids.no_duplicates(), close_indices(pos,base,ids.len() as int),
                  base <= i < ids.len(), cursor(pos,i,j),
         ensures ({
             let hit = j < pos.len() && ids[pos[j]] == ids[i];
@@ -395,4 +395,66 @@ verus! {
             done[new_id] == debug && done[outer] == heap[outer]
         }),
     {}
+}
+
+// One failed native call with an arbitrary chain of unprotected callers.
+// Callers are supplied outermost first, without the forwarded error slot.
+verus! {
+fn failed_callbacks(mut inner:Vec<u64>,mut callers:Vec<Vec<u64>>,base:Vec<u64>,
+                    error:u64,transport:bool)
+    -> (out:(Vec<u64>,Option<i64>,Vec<Vec<u64>>))
+    requires
+        inner.len()+2<=usize::MAX,
+        callers.len()<usize::MAX,
+        forall |i:int| 0<=i<callers.len() ==> (#[trigger] callers@[i]).len()<usize::MAX,
+    ensures ({
+        let live=if transport {inner@} else {inner@.push(error)};
+        &&& out.0@==live.push(error)
+        &&& out.1.is_some()==(live.len()<i32::MAX)
+        &&& (out.1.is_some() ==> out.1.unwrap()==live.len()+1)
+        &&& out.2.len()==callers.len()+1
+        &&& out.2@[0]@==base@
+        &&& forall |i:int| 1<=i<=callers.len() ==>
+            (#[trigger] out.2@[i])@==callers@[callers.len()-i]@
+    }),
+{
+    let ghost source=callers@;
+    let ghost prefix=inner@;
+    let ghost live=if transport {prefix} else {prefix.push(error)};
+    let mut deferred=Vec::new();
+    inner.push(error);
+    assert(inner@.drop_last() =~= prefix);
+    retain_callback(&mut deferred,inner,if transport {-5} else {-1},false,true);
+    while !callers.is_empty()
+        invariant
+            source.len()<usize::MAX,
+            forall |i:int| 0<=i<source.len() ==> (#[trigger] source[i]).len()<usize::MAX,
+            callers@==source.take(callers.len() as int),
+            deferred.len()+callers.len()==source.len()+1,
+            deferred.len()>0,
+            deferred@[0]@==live,
+            forall |i:int| 1<=i<deferred.len() ==>
+                (#[trigger] deferred@[i])@==source[source.len()-i]@,
+        decreases callers.len(),
+    {
+        let ghost prev=deferred@;
+        let mut row=callers.pop().unwrap();
+        assert(callers@ =~= source.take(callers.len() as int));
+        assert(row@==source[callers.len() as int]@);
+        row.push(error);
+        assert(row@.drop_last() =~= source[callers.len() as int]@);
+        retain_callback(&mut deferred,row,-1,false,true);
+        assert forall |i:int| 1<=i<deferred.len() implies
+            (#[trigger] deferred@[i])@==source[source.len()-i]@ by {
+            if i<prev.len() {assert(prev[i]@==source[source.len()-i]@);}
+        }
+    }
+    let ghost saved=deferred@;
+    let (visible,count)=expose_callback(deferred.as_mut_slice(),base,error);
+    assert forall |i:int| 1<=i<=source.len() implies
+        (#[trigger] deferred@[i])@==source[source.len()-i]@ by {
+        assert(saved[i]@==source[source.len()-i]@);
+    }
+    (visible,count,deferred)
+}
 }

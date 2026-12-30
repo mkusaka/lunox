@@ -646,6 +646,109 @@ static void metatable_capacity(void) {
     assert(!ledger.live);
 }
 
+static int require_literal(lua_State *L) {
+    lua_pushliteral(L,"require");
+    return 1;
+}
+
+static int sparse_closure(lua_State *L) {
+    int n=(int)lua_tointeger(L,1);
+    assert(lua_checkstack(L,n));
+    for (int i=1;i<n;++i) lua_pushnil(L);
+    lua_pushinteger(L,91);
+    lua_pushcclosure(L,require_literal,n);
+    return 1;
+}
+
+static void closure_quotas(void) {
+    for (size_t i=0;i<=5;++i) {
+        Ledger ledger={0};
+        lua_State *L=lua_newstate(tracked_alloc,&ledger,1);
+        assert(L);
+        lua_pushcfunction(L,luaopen_package);
+        /* Four searchers and require. Deny each one, including the retry. */
+        ledger.deny_function=i;
+        assert(lua_pcall(L,0,1,0)==(i ? LUA_ERRMEM : LUA_OK));
+        ledger.deny_function=0;
+        assert(ledger.function_denials==(i ? 2u : 0u));
+        assert(ledger.function_bytes==48 && ledger.functions==(i ? i-1 : 5));
+        lua_pop(L,1);
+        assert(lua_getfield(L,LUA_REGISTRYINDEX,"_CLIBS")==LUA_TTABLE);
+        lua_pop(L,1);
+        lua_gc(L,LUA_GCCOLLECT);
+        lua_gc(L,LUA_GCCOLLECT);
+        assert(ledger.functions==(i ? 0u : 5u));
+        /* Only a successful export roots the short global key. */
+        lua_pushcfunction(L,require_literal);
+        ledger.reject_tag=LUA_TSTRING;
+        assert(lua_pcall(L,0,1,0)==(i ? LUA_ERRMEM : LUA_OK));
+        ledger.reject_tag=0;
+        lua_pop(L,1);
+        lua_pushnil(L);
+        lua_setglobal(L,"require");
+        lua_gc(L,LUA_GCCOLLECT);
+        lua_gc(L,LUA_GCCOLLECT);
+        assert(!ledger.functions);
+        lua_close(L);
+        assert(!ledger.live);
+    }
+    Ledger ledger={0};
+    lua_State *L=lua_newstate(tracked_alloc,&ledger,1);
+    assert(L);
+    for (int n=1;n<=255;n=2*n+1) {
+        for (int deny=1;deny>=0;--deny) {
+            ledger.deny_function=(size_t)deny;
+            ledger.function_denials=0;
+            lua_pushcfunction(L,sparse_closure);
+            lua_pushinteger(L,n);
+            assert(lua_pcall(L,1,1,0)==(deny ? LUA_ERRMEM : LUA_OK));
+            ledger.deny_function=0;
+            assert(ledger.function_denials==(deny ? 2u : 0u));
+            assert(ledger.function_bytes==32+16*(size_t)n);
+            if (!deny) {
+                assert(lua_getupvalue(L,-1,n) && lua_tointeger(L,-1)==91);
+                lua_pop(L,1);
+                if (n>1) {
+                    assert(lua_getupvalue(L,-1,n-1) && lua_isnil(L,-1));
+                    lua_pop(L,1);
+                }
+            }
+            lua_pop(L,1);
+            lua_gc(L,LUA_GCCOLLECT);
+            assert(!ledger.functions);
+        }
+    }
+    lua_close(L);
+    assert(!ledger.live);
+}
+
+static void package_reentry(void) {
+    lua_State *L=luaL_newstate();
+    assert(L);
+    luaL_openselectedlibs(L,LUA_GLIBK|LUA_LOADLIBK|LUA_DBLIBK,0);
+    assert(lua_getglobal(L,"require")==LUA_TFUNCTION);
+    lua_CFunction entry=lua_tocfunction(L,-1);
+    assert(entry && lua_getupvalue(L,-1,1));
+    lua_pushcclosure(L,entry,1);
+    lua_setglobal(L,"rebuilt");
+    lua_pop(L,1);
+    /* A cache miss can replace the package cell before the search starts. */
+    assert(luaL_dostring(L,
+        "for _,f in ipairs{require,rebuilt} do "
+        "local first={searchers={function(k) return function() return 'a'..k end end}}; "
+        "local second={searchers={function(k) return function() return 'b'..k end end}}; "
+        "assert(debug.setupvalue(f,1,first)); "
+        "local weak=setmetatable({first},{__mode='v'}); first=nil; "
+        "local changes=0; package.loaded.new=nil; "
+        "setmetatable(package.loaded,{__index=function(t,k) "
+        "changes=changes+1; assert(debug.setupvalue(f,1,second)); "
+        "collectgarbage(); collectgarbage(); assert(weak[1]==nil) end}); "
+        "assert(f('new')=='bnew' and changes==1); "
+        "setmetatable(package.loaded,nil) end"
+    )==LUA_OK);
+    lua_close(L);
+}
+
 static void package_closures(void) {
     Ledger ledger={0};
     lua_State *L=lua_newstate(tracked_alloc,&ledger,1);
@@ -718,6 +821,8 @@ static void package_closures(void) {
 }
 
 static void fresh_library_quotas(void) {
+    closure_quotas();
+    package_reentry();
     package_closures();
     metatable_capacity();
     io_quotas();

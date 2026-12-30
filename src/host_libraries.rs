@@ -26,13 +26,13 @@ impl Lua {
     pub(super) fn call_package(
         &mut self,
         name: &str,
-        table: Value,
+        cell: &super::super::Slot,
         args: &[Value],
     ) -> Result<Values> {
         let module = self.module_name(name, args.first())?;
+        let table = || cell.borrow().clone();
         let result = match name {
             "require" => {
-                self.roots.value(&table);
                 let loaded = self.lookup(Table(self.registry), bytes("_LOADED"))?;
                 self.require_from(table, loaded, module)?
             }
@@ -41,9 +41,9 @@ impl Lua {
                 let loader = self.lookup(preload, module.clone())?;
                 self.preload_result(module, loader)
             }
-            "package.lua_searcher" => self.file_searcher_from(table, module)?,
+            "package.lua_searcher" => self.file_searcher_from(table(), module)?,
             "package.native_searcher" | "package.root_searcher" => {
-                self.native_searcher_from(table, module, name == "package.root_searcher")?
+                self.native_searcher_from(table(), module, name == "package.root_searcher")?
             }
             _ => return Err("unknown package entry".into()),
         };
@@ -298,6 +298,10 @@ impl Lua {
             return Err("unknown library".into());
         }
         let template = table_id(self.get(catalog, Bytes(key.clone())))?;
+        if key.as_slice() == b"package" {
+            // Lua creates this registry table even without dynamic linking.
+            self.module_registry(b"_CLIBS")?;
+        }
         let table = self.copy_library(template)?;
         match key.as_slice() {
             #[cfg(target_os = "linux")]
@@ -327,6 +331,7 @@ impl Lua {
                 self.checked_set(table, Key::literal(b"loaded"), Table(loaded))?;
                 self.checked_set(table, Key::literal(b"preload"), Table(preload))?;
                 let require = self.package_function("require", table)?;
+                self.library_name(b"require")?;
                 self.assign_value(self.host_globals(), Key::literal(b"require"), require)?;
             }
             #[cfg(target_os = "linux")]

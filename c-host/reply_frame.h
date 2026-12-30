@@ -14,6 +14,13 @@ static inline int stream_error(int code) {
     return code>0 && code<4096 ? code : 5;
 }
 
+/* The host uses Lua's one-byte upvalue count. A native function
+ * without upvalues is light and needs no closure block. */
+static inline size_t closure_extent(uint64_t slots,uint64_t native) {
+    if (slots>255 || native>1 || (native && !slots)) return 0;
+    return 32+(size_t)slots*(native ? 16 : 8);
+}
+
 static inline int read_binding_valid(int64_t file,int64_t thread) {
     return file<0 && file!=INT64_MIN && thread>=0;
 }

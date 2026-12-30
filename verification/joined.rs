@@ -173,3 +173,67 @@ proof fn trace(states:Seq<State>,events:Seq<Event>,end:nat)
     }
 }
 }
+
+// Project Rc cells to their allocation identities. Resolve the actual
+// sparse map used by GETUPVAL, SETUPVAL, GETTABUP, SETTABUP and CLOSURE.
+mod lookup {
+use std::collections::HashMap;
+use vstd::prelude::*;
+use vstd::std_specs::hash::{group_hash_axioms,hash_map_inv};
+use super::{Cells,Catalog,resolve};
+
+verus! {
+type Slot=usize;
+struct ByteFn {upvalues:Vec<Slot>}
+struct Frame {owner:Option<usize>,function:ByteFn}
+struct UpvalueIds {joined:HashMap<usize,Vec<Slot>>}
+struct Lua {upvalue_ids:UpvalueIds}
+
+spec fn identities(row:Seq<Slot>) -> Cells {
+    Seq::new(row.len(),|i:int|row[i] as nat)
+}
+
+spec fn projects(rows:Map<usize,Vec<Slot>>,catalog:Catalog) -> bool {
+    forall |i:usize| {
+        &&& #[trigger] rows.dom().contains(i) == catalog.dom().contains(i as nat)
+        &&& rows.dom().contains(i) ==> identities(rows[i]@)==catalog[i as nat]
+    }
+}
+
+spec fn current(frame:&Frame,rows:Map<usize,Vec<Slot>>) -> Seq<Slot> {
+    match frame.owner {
+        Some(id) if rows.dom().contains(id)=>rows[id]@,
+        _=>frame.function.upvalues@,
+    }
+}
+
+proof fn matches_resolution(frame:&Frame,rows:Map<usize,Vec<Slot>>,catalog:Catalog,id:usize)
+    requires projects(rows,catalog),frame.owner==Some(id),
+    ensures identities(current(frame,rows))==resolve(
+        super::Frame{owner:id as nat,captured:identities(frame.function.upvalues@)},catalog),
+{
+    assert(rows.dom().contains(id)==catalog.dom().contains(id as nat));
+}
+
+impl Lua {
+    fn live_upvalues<'a>(&'a self, frame: &'a Frame) -> (out: &'a [Slot])
+        requires hash_map_inv(&self.upvalue_ids.joined),
+        ensures out@==current(frame,self.upvalue_ids.joined@),
+    {
+        broadcast use {group_hash_axioms,vstd::laws_eq::group_laws_eq};
+        // START RUST
+        if self.upvalue_ids.joined.is_empty() {
+            return &frame.function.upvalues;
+        }
+        let Some(id) = frame.owner else {
+            return &frame.function.upvalues;
+        };
+        if let Some(cells) = self.upvalue_ids.joined.get(&id) {
+            return cells;
+        }
+        &frame.function.upvalues
+        // END RUST
+    }
+}
+}
+}
