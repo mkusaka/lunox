@@ -115,3 +115,32 @@ do
     end
     assert(run() == 42)
 end
+-- List fields are installed by SETLIST. A record in the same batch
+-- runs first, while a record following a complete batch wins.
+do
+    assert(({1, [1]=2})[1] == 1)
+    assert(({1, [1]=2, 3})[2] == 3)
+    local function batch(n)
+        local src = "return {" .. string.rep("1,", n) .. "[1]=2}"
+        local make = assert(load(src))
+        local expected = n < 50 and 1 or 2
+        assert(make()[1] == expected)
+        for _, strip in ipairs({false,true}) do
+            assert(assert(load(string.dump(make,strip)))()[1] == expected)
+        end
+    end
+    batch(49)
+    batch(50)
+    batch(51)
+    local function edit()
+        local label, t = debug.getlocal(2, 1)
+        assert(label=="(temporary)" and t[1]==12 and t.k==3)
+        assert(select(2,debug.getlocal(2,2))==11)
+        assert(debug.setlocal(2,2,{n=40}))
+        collectgarbage()
+        return 2,3
+    end
+    local function make() return {11, [1]=12, k=3, edit()} end
+    local t=make()
+    assert(t[1].n==40 and t[2]==2 and t[3]==3)
+end

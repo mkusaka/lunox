@@ -112,6 +112,33 @@ struct TempFiles {
     usage: Rc<WorkspaceUsage>,
 }
 
+// A flat C workspace has no parent or child directories. Only leading
+// current-directory components are aliases. Keep the original spelling
+// at the API boundary for errors and source names.
+fn flat_alias(mut name: &[u8]) -> &[u8] {
+    while let Some(rest) = name.strip_prefix(b"./") {
+        name = rest;
+    }
+    name
+}
+
+impl FileChange<'_> {
+    fn flat_aliases(self) -> Self {
+        match self {
+            Self::Create(path) => Self::Create(flat_alias(path)),
+            Self::Write { name, data } => Self::Write {
+                name: flat_alias(name),
+                data,
+            },
+            Self::Remove(path) => Self::Remove(flat_alias(path)),
+            Self::Rename { from, to } => Self::Rename {
+                from: flat_alias(from),
+                to: flat_alias(to),
+            },
+        }
+    }
+}
+
 impl TempFiles {
     fn check(&self, name: &[u8]) -> Result<(), String> {
         if name.is_empty()
@@ -175,8 +202,13 @@ impl Lua {
     /// Flat filenames only, at most 4096 files and 64 MiB of stored bytes.
     /// The virtual standard input is empty and no commands are available.
     pub fn enable_temp_files(&mut self) {
+        self.temporary_workspace(false);
+    }
+
+    pub(crate) fn temporary_workspace(&mut self, aliases: bool) {
         self.install_workspace(
             false,
+            aliases,
             |name| {
                 if name.is_none() {
                     Ok(Vec::new())
@@ -191,6 +223,7 @@ impl Lua {
     pub(crate) fn install_workspace(
         &mut self,
         tree: bool,
+        aliases: bool,
         fallback: impl Fn(Option<&[u8]>) -> Result<Vec<u8>, String> + 'static,
         reserved: impl Fn(&[u8]) -> bool + 'static,
     ) {
@@ -205,7 +238,11 @@ impl Lua {
                     return Err("write-only virtual stream".into());
                 }
                 // Lua's default package.path uses "./?.lua".
-                let key = path.strip_prefix(b"./").unwrap_or(path);
+                let key = if aliases {
+                    flat_alias(path)
+                } else {
+                    path.strip_prefix(b"./").unwrap_or(path)
+                };
                 let normalized;
                 let key = if tree && key.windows(3).any(|w| w == b"/./") {
                     normalized = key
@@ -227,6 +264,11 @@ impl Lua {
         let entries = data.clone();
         let limit = self.io_byte_limit();
         self.set_file_writer(move |change| {
+            let change = if aliases {
+                change.flat_aliases()
+            } else {
+                change
+            };
             if let FileChange::Create(path) = change
                 && reserved(path)
             {
@@ -237,7 +279,11 @@ impl Lua {
         });
         #[cfg(feature = "c-host")]
         self.set_workspace_lookup(Box::new(move |name| {
-            let key = name.strip_prefix(b"./").unwrap_or(name);
+            let key = if aliases {
+                flat_alias(name)
+            } else {
+                name.strip_prefix(b"./").unwrap_or(name)
+            };
             entries.borrow().data.get(key).cloned()
         }));
         self.enable_virtual_sinks();
@@ -256,6 +302,29 @@ pub(crate) fn failure(message: &str, code: i64) -> Vec<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn flat_workspace_aliases_keep_the_directory_private() -> Result<(), String> {
+        let mut vm = Lua::new();
+        vm.enable_os();
+        vm.temporary_workspace(true);
+        vm.run(
+            br#"
+            local f=assert(io.open("././name","w"))
+            assert(f:write("return 23") and f:close())
+            assert(dofile("name")==23)
+            assert(os.rename("./name","././other"))
+            assert(dofile("././other")==23)
+            assert(os.remove("./other") and not io.open("other"))
+            for _,path in ipairs({"../x","./../x","./a/b",".//x","./.","./"}) do
+                assert(not io.open(path,"w"))
+            end
+        "#,
+        )?;
+        vm.enable_temp_files();
+        vm.run(br#"assert(not io.open("./name","w"))"#)?;
+        Ok(())
+    }
 
     #[test]
     fn unlinked_workspace_entry_reserves_its_slot() -> Result<(), String> {

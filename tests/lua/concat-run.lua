@@ -51,3 +51,29 @@ local second, name2, value2 = coroutine.resume(co, "R")
 assert(second and name2=="left" and value2=="12R-3.5")
 local last, joined = coroutine.resume(co, "L")
 assert(last and joined=="startL12R-3.5" and calls==2)
+-- An evaluated prefix occupies live registers while the next operand
+-- calls back. Its edits affect the eventual right-to-left reduction.
+do
+    local function pair_edit()
+        local label, value = debug.getlocal(2, 1)
+        assert(label == "(temporary)" and value == "old")
+        assert(debug.setlocal(2, 1, "new"))
+        return "!"
+    end
+    local function pair() return "old" .. pair_edit() end
+    assert(pair() == "new!")
+
+    local function edit()
+        assert(select(2, debug.getlocal(2,1)) == tostring)
+        assert(select(2, debug.getlocal(2,2)) == "a")
+        assert(select(2, debug.getlocal(2,3)) == "b")
+        assert(debug.setlocal(2, 2, "A"))
+        assert(debug.setlocal(2, 3, 42))
+        collectgarbage()
+        return "c"
+    end
+    local function combine()
+        return tostring("a" .. "b" .. edit() .. "d")
+    end
+    assert(combine() == "A42cd")
+end

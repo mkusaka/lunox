@@ -67,3 +67,18 @@ for _,bits in ipairs({
         assert(op(hi,nan,lo)==(op==math.max and hi or lo))
     end
 end
+
+-- Lua narrows the exponent to a C int, including numeric strings.
+assert(identical(math.ldexp(1,hi),0.5))
+assert(identical(math.ldexp(1,lo),1.0))
+assert(identical(math.ldexp(1,"4294967297"),2.0))
+assert(identical(math.ldexp(-1,0x80000000),-0.0))
+assert(identical(math.ldexp(1,0x7fffffff),math.huge))
+
+-- Preserve the low bit until rounding the final subnormal.
+assert(identical(math.ldexp(0x1.0000000000005p-1,-1024),0x0.2000000000001p-1022))
+assert(identical(math.ldexp(0x1.0000000000009p-1,-1025),0x0.1000000000001p-1022))
+assert(identical(math.ldexp(0x1.0000000000001p-1,-1074),tiny))
+assert(identical(math.ldexp(-0x1.0000000000001p-1,-1074),negtiny))
+assert(identical(math.ldexp(-0.5,-1074),-0.0))
+assert(identical(math.ldexp(tiny,2097),0x1p1023))

@@ -227,7 +227,9 @@ and control flow through callbacks.
   the file alive. A guest write past the 64 MiB bound fails before
   writing. If native code extends the file past that limit, guest reads
   fail until the file is shortened. Direct descriptor calls from native
-  code are outside the guest quota. Named workspace files remain virtual
+  code are outside the guest quota. Leading `./` components refer to the same flat workspace file on read,
+  write, rename and removal. Other directories remain unavailable.
+  Named workspace files remain virtual
   and expose an unbuffered `luaL_Stream` via `fopencookie` without a
   descriptor. Named handles retain their workspace file across rename
   and removal. A flush publishes bytes to other handles for that file,

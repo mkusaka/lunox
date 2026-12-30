@@ -492,7 +492,7 @@ impl Lua {
         // luaL_newstate starts with empty globals. Keep library objects rooted
         // independently until the caller explicitly opens them.
         vm.enable_os();
-        vm.enable_temp_files();
+        vm.temporary_workspace(true);
         // Assign the same one-based native IDs in every state before the
         // client can change any library tables. Include functions returned
         // by iterators or installed lazily, absent from the initial tables.

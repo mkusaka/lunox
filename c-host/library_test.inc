@@ -2134,6 +2134,19 @@ static void file_workspace_seeks(void) {
         "assert(writer:write(\"!\") and writer:close())\n"
         "assert(reader:read(\"a\")==\"ABABA!\" and reader:close())\n"
         "assert(os.remove(name))\n"
+        "local buffered=os.tmpname()\n"
+        "local output=assert(io.open(buffered,\"w\"))\n"
+        "assert(output:setvbuf(\"full\",4096) and output:write(\"private\"))\n"
+        "assert(not pcall(output.seek,output,\"invalid\"))\n"
+        "assert(not pcall(output.seek,output,\"cur\",false))\n"
+        "assert(not pcall(output.setvbuf,output,\"invalid\"))\n"
+        "assert(not pcall(output.setvbuf,output,\"line\",false))\n"
+        "local check=assert(io.open(buffered,\"r\"))\n"
+        "assert(check:read(\"a\")==\"\" and check:close())\n"
+        "assert(output:flush() and output:close())\n"
+        "check=assert(io.open(buffered,\"r\"))\n"
+        "assert(check:read(\"a\")==\"private\" and check:close())\n"
+        "assert(os.remove(buffered))\n"
     )==LUA_OK);
     lua_close(L);
 }

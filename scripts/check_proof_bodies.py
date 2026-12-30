@@ -1587,7 +1587,16 @@ impl FailedCallback {
     }"""
         if host.count(host_stack) != 1:
             raise ValueError("review C stack concatenation and empty result")
-        tree = """                while values.len() > 1 {
+        tree = """            Expr::Concat(parts) => {
+                // Evaluate left to right before invoking any __concat
+                // handlers, then combine the values right to left.
+                let base = self.roots.mark();
+                let mut values = Vec::with_capacity(parts.len());
+                for part in parts {
+                    let value = self.scalar_argument(env, part, None, &mut values, base)?;
+                    values.push(value);
+                }
+                while values.len() > 1 {
                     if let Some((start, value)) =
                         self.concat_run(0, values.len(), |i| Ok(values[i].clone()))?
                     {
@@ -1598,7 +1607,67 @@ impl FailedCallback {
                         let left = values.pop().ok_or("empty concat")?;
                         values.push(self.binary_op("..", left, right)?);
                     }
-                }"""
+                }
+                values.pop().ok_or("empty concat")?
+            }
+            Expr::Binary(op, a, b, lines) => {
+                if let Some((op, _)) = lines {
+                    self.expression_hook(*op)?;
+                }
+                match *op {
+                    "and" | "or" => {
+                        let left = self.one(env, a)?;
+                        if truth(&left) == (*op == "or") {
+                            left
+                        } else {
+                            self.one(env, b)?
+                        }
+                    }
+                    _ => {
+                        // CONCAT first copies both operands into adjacent slots.
+                        // Arithmetic and comparisons can read a local in place.
+                        let base = self.roots.mark();
+                        let left = if *op == ".."
+                            || matches!(
+                                b.as_ref(),
+                                Expr::Nil
+                                    | Expr::Bool(_)
+                                    | Expr::Int(_)
+                                    | Expr::Float(_)
+                                    | Expr::Bytes(_)
+                            ) && !self.debug_state.hook_enabled
+                        {
+                            Operand::Saved(self.one(env, a)?)
+                        } else {
+                            self.operand(env, a, false)?
+                        };
+                        if let Some((_, end)) = lines {
+                            self.expression_hook(*end)?;
+                        }
+                        // CONCAT always copies its left operand. Arithmetic
+                        // temporaries also precede the right-hand call.
+                        let (left, right) = if matches!(left, Operand::Saved(_))
+                            && Self::argument_call(b)
+                            && (*op == ".."
+                                || matches!(
+                                    a.as_ref(),
+                                    Expr::Binary(..)
+                                        | Expr::Unary(..)
+                                        | Expr::Call(..)
+                                        | Expr::Method(..)
+                                        | Expr::Index(..)
+                                        | Expr::Paren(..)
+                                )) {
+                            let mut first = [left.read(self, env)];
+                            let right = self.scalar_argument(env, b, None, &mut first, base)?;
+                            let [value] = first;
+                            (Operand::Saved(value), right)
+                        } else {
+                            (left, self.one(env, b)?)
+                        };
+                        if let Some((op, _)) = lines {
+                            self.expression_hook(*op)?;
+                        }"""
         if meta.count(scan) != 1 or rust.count(registers) != 1 or vm.count(tree) != 1:
             raise ValueError("review grouped concatenation selection, publication and continuation")
     if name == "step_quota":
@@ -6276,7 +6345,24 @@ let method = method?;
         result
     }
 
-    fn argument_call(mut expr: &Expr) -> bool {
+    fn argument_call(expr: &Expr) -> bool {
+        match expr {
+            Expr::Table(fields) => Self::constructor_call(fields),
+            Expr::Concat(parts) => parts.iter().any(Self::direct_argument),
+            Expr::Binary(_, left, right, _) => {
+                Self::direct_argument(left) || Self::direct_argument(right)
+            }
+            _ => Self::direct_argument(expr),
+        }
+    }
+
+    fn constructor_call(fields: &[(Option<Expr>, Expr)]) -> bool {
+        fields.iter().any(|(key, value)| {
+            key.as_ref().is_some_and(Self::direct_argument) || Self::direct_argument(value)
+        })
+    }
+
+    fn direct_argument(mut expr: &Expr) -> bool {
         while let Expr::Paren(inner) | Expr::Unary(_, inner) = expr {
             expr = inner;
         }
@@ -6341,6 +6427,86 @@ let method = method?;
         }
         Ok(out)
     }"""
+        constructor = """    fn constructor_fields(
+        &mut self,
+        env: &Env,
+        fields: &[(Option<Expr>, Expr)],
+        mut table: Value,
+        base: gc::Mark,
+        open: bool,
+    ) -> Result<Value> {
+        let depth = self.debug_state.stack.len();
+        let earlier = self
+            .debug_state
+            .operands
+            .iter()
+            .filter(|(d, _)| *d == depth)
+            .count();
+        let live = env.bindings.len() + earlier;
+        let batch = crate::compiler::constructor_batch(254usize.saturating_sub(live));
+        let mut pending = Vec::new();
+        let mut stored = 0usize;
+        for (i, (field, expr)) in fields.iter().enumerate() {
+            let last = i + 1 == fields.len();
+            if let Some(k) = field {
+                let key = if Self::argument_call(k) {
+                    Operand::Saved(self.scalar_argument(
+                        env,
+                        k,
+                        Some(&mut table),
+                        &mut pending,
+                        base,
+                    )?)
+                } else {
+                    self.operand(env, k, false)?
+                };
+                let key = match key {
+                    Operand::Saved(value)
+                        if !matches!(k, Expr::Int(0..=255))
+                            && !matches!(k, Expr::Bytes(s) if s.len() <= crate::chunk::MAX_SHORT_STRING) =>
+                    {
+                        pending.push(value);
+                        None
+                    }
+                    other => Some(other),
+                };
+                let value =
+                    self.scalar_argument(env, expr, Some(&mut table), &mut pending, base)?;
+                let index = match key {
+                    Some(key) => key.read(self, env),
+                    None => pending.pop().ok_or("missing constructor key")?,
+                };
+                let index = Key::writable(index).map_err(|err| self.context(err.into(), env, k))?;
+                self.checked_set(table_id(table.clone())?, index, value)?;
+            } else if last && open {
+                let values = if matches!(expr, Expr::Vararg) {
+                    self.eval(env, expr)?
+                } else {
+                    self.nested_argument(env, expr, Some(&mut table), &mut pending, base)?
+                };
+                pending.extend(values);
+            } else {
+                let value =
+                    self.scalar_argument(env, expr, Some(&mut table), &mut pending, base)?;
+                pending.push(value);
+            }
+            if !pending.is_empty() && (last || pending.len() == batch) {
+                let id = table_id(table.clone())?;
+                self.reserve_list(id, stored + pending.len())?;
+                for value in pending.drain(..) {
+                    stored += 1;
+                    self.checked_set(id, Key::Int(stored as i64), value)?;
+                }
+                self.roots.restore(base);
+                self.roots.value(&table);
+            }
+        }
+        Ok(table)
+    }"""
+        if (vm.count(constructor) != 1
+                or vm.count("if (hash != 0 && (array != 0 || open)) || Self::constructor_call(fields) {") != 1
+                or vm.count("return self.constructor_fields(env, fields, Value::Table(id), base, open);") != 1):
+            raise ValueError("review constructor staging, records and SETLIST publication")
         debug = (ROOT / "src/debug.rs").read_text(encoding="utf8")
         if (vm.count(staged) != 1
                 or vm.count("self.argument_list(env, exprs, None, None, self.roots.mark())") != 1

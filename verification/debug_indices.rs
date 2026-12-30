@@ -768,3 +768,29 @@ proof fn staged_prefix(rows:Seq<(usize,Slot)>,depth:usize,last:(usize,Slot),n:in
     }
 }
 }
+
+verus! {
+// The target and earlier arguments of an outer source call and the
+// evaluated prefix of its CONCAT argument occupy consecutive slots at
+// the same depth. Draining the second suffix preserves the first one.
+proof fn nested_operand_order(rows:Seq<(usize,Slot)>,d:usize,
+                              args:Seq<Slot>,left:Seq<Slot>,i:int)
+    ensures ({
+        let outer=publish_operands(rows,d,args,args.len() as int);
+        let nested=publish_operands(outer,d,left,left.len() as int);
+        let prior=staged(rows,d,rows.len() as int);
+        let view=staged(nested,d,nested.len() as int);
+        &&& nested.take(outer.len() as int)==outer
+        &&& outer.take(rows.len() as int)==rows
+        &&& view==prior+args+left
+        &&& 0<=i<args.len() ==> view[prior.len()+i]==args[i]
+        &&& 0<=i<left.len() ==> view[prior.len()+args.len()+i]==left[i]
+    }),
+{
+    let outer=publish_operands(rows,d,args,args.len() as int);
+    operand_order(rows,d,args,args.len() as int,d);
+    operand_order(outer,d,left,left.len() as int,d);
+    assert(args.take(args.len() as int) =~= args);
+    assert(left.take(left.len() as int) =~= left);
+}
+}

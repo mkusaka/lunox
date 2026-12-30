@@ -253,6 +253,22 @@ pub(crate) fn less(a: &Value, b: &Value) -> Result<bool, String> {
     })
 }
 
+fn ldexp(mut x: f64, exponent: i64) -> f64 {
+    // Lua converts to C int before scaling. Any remaining magnitude
+    // above 4096 already forces overflow or underflow for finite x != 0.
+    let mut n = (exponent as std::ffi::c_int).clamp(-4096, 4096);
+    while n != 0 {
+        // Leave at least 54 downward steps for the last multiplication.
+        // If a preliminary factor makes x subnormal, even rounding it up
+        // to the least normal value cannot prevent eventual signed zero.
+        // All nonzero results therefore round at most once.
+        let step = if n < -1022 { -969 } else { n.min(1023) };
+        x *= 2_f64.powi(step);
+        n -= step;
+    }
+    x
+}
+
 pub(crate) fn math(name: &str, args: &[Value]) -> Result<Vec<Value>, String> {
     let x = args.first().ok_or("value expected")?;
     let second = || args.get(1).ok_or("second argument expected");
@@ -325,16 +341,7 @@ pub(crate) fn math(name: &str, args: &[Value]) -> Result<Vec<Value>, String> {
             }
             return Ok(vec![Float(f), Int(exponent)]);
         }
-        "math.ldexp" => {
-            let mut f = float()?;
-            let mut n = integer(second()?)?.clamp(-4096, 4096);
-            while n != 0 {
-                let step = n.clamp(-1022, 1023);
-                f *= 2_f64.powi(step as i32);
-                n -= step;
-            }
-            Float(f)
-        }
+        "math.ldexp" => Float(ldexp(float()?, integer(second()?)?)),
         _ => return Err(format!("unknown builtin {name}")),
     };
     Ok(vec![result])

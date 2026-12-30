@@ -1507,7 +1507,24 @@ impl Lua {
         result
     }
 
-    fn argument_call(mut expr: &Expr) -> bool {
+    fn argument_call(expr: &Expr) -> bool {
+        match expr {
+            Expr::Table(fields) => Self::constructor_call(fields),
+            Expr::Concat(parts) => parts.iter().any(Self::direct_argument),
+            Expr::Binary(_, left, right, _) => {
+                Self::direct_argument(left) || Self::direct_argument(right)
+            }
+            _ => Self::direct_argument(expr),
+        }
+    }
+
+    fn constructor_call(fields: &[(Option<Expr>, Expr)]) -> bool {
+        fields.iter().any(|(key, value)| {
+            key.as_ref().is_some_and(Self::direct_argument) || Self::direct_argument(value)
+        })
+    }
+
+    fn direct_argument(mut expr: &Expr) -> bool {
         while let Expr::Paren(inner) | Expr::Unary(_, inner) = expr {
             expr = inner;
         }
@@ -1790,9 +1807,11 @@ impl Lua {
             Expr::Concat(parts) => {
                 // Evaluate left to right before invoking any __concat
                 // handlers, then combine the values right to left.
+                let base = self.roots.mark();
                 let mut values = Vec::with_capacity(parts.len());
                 for part in parts {
-                    values.push(self.one(env, part)?);
+                    let value = self.scalar_argument(env, part, None, &mut values, base)?;
+                    values.push(value);
                 }
                 while values.len() > 1 {
                     if let Some((start, value)) =
@@ -1824,6 +1843,7 @@ impl Lua {
                     _ => {
                         // CONCAT first copies both operands into adjacent slots.
                         // Arithmetic and comparisons can read a local in place.
+                        let base = self.roots.mark();
                         let left = if *op == ".."
                             || matches!(
                                 b.as_ref(),
@@ -1841,26 +1861,24 @@ impl Lua {
                         if let Some((_, end)) = lines {
                             self.expression_hook(*end)?;
                         }
-                        // Computed left operands occupy a temporary register
-                        // while the call on the right inspects its caller.
+                        // CONCAT always copies its left operand. Arithmetic
+                        // temporaries also precede the right-hand call.
                         let (left, right) = if matches!(left, Operand::Saved(_))
-                            && matches!(b.as_ref(), Expr::Call(..) | Expr::Method(..))
-                            && matches!(
-                                a.as_ref(),
-                                Expr::Binary(..)
-                                    | Expr::Unary(..)
-                                    | Expr::Call(..)
-                                    | Expr::Method(..)
-                                    | Expr::Index(..)
-                                    | Expr::Paren(..)
-                            ) {
-                            let mut scope = env.clone();
-                            let temp = Rc::new(RefCell::new(left.read(self, env)));
-                            self.roots.slot(&temp);
-                            Rc::make_mut(&mut scope.bindings)
-                                .push((Rc::from("(temporary)"), temp.clone()));
-                            let right = self.one(&scope, b)?;
-                            (Operand::Saved(temp.replace(Value::Nil)), right)
+                            && Self::argument_call(b)
+                            && (*op == ".."
+                                || matches!(
+                                    a.as_ref(),
+                                    Expr::Binary(..)
+                                        | Expr::Unary(..)
+                                        | Expr::Call(..)
+                                        | Expr::Method(..)
+                                        | Expr::Index(..)
+                                        | Expr::Paren(..)
+                                )) {
+                            let mut first = [left.read(self, env)];
+                            let right = self.scalar_argument(env, b, None, &mut first, base)?;
+                            let [value] = first;
+                            (Operand::Saved(value), right)
                         } else {
                             (left, self.one(env, b)?)
                         };
@@ -1946,9 +1964,90 @@ impl Lua {
         Ok(v)
     }
 
+    // Record fields store immediately, even across pending list fields.
+    // A nested call sees the table, pending list registers and any computed
+    // key. An inline SETI or SETFIELD key has no separate register.
+    fn constructor_fields(
+        &mut self,
+        env: &Env,
+        fields: &[(Option<Expr>, Expr)],
+        mut table: Value,
+        base: gc::Mark,
+        open: bool,
+    ) -> Result<Value> {
+        let depth = self.debug_state.stack.len();
+        let earlier = self
+            .debug_state
+            .operands
+            .iter()
+            .filter(|(d, _)| *d == depth)
+            .count();
+        let live = env.bindings.len() + earlier;
+        let batch = crate::compiler::constructor_batch(254usize.saturating_sub(live));
+        let mut pending = Vec::new();
+        let mut stored = 0usize;
+        for (i, (field, expr)) in fields.iter().enumerate() {
+            let last = i + 1 == fields.len();
+            if let Some(k) = field {
+                let key = if Self::argument_call(k) {
+                    Operand::Saved(self.scalar_argument(
+                        env,
+                        k,
+                        Some(&mut table),
+                        &mut pending,
+                        base,
+                    )?)
+                } else {
+                    self.operand(env, k, false)?
+                };
+                let key = match key {
+                    Operand::Saved(value)
+                        if !matches!(k, Expr::Int(0..=255))
+                            && !matches!(k, Expr::Bytes(s) if s.len() <= crate::chunk::MAX_SHORT_STRING) =>
+                    {
+                        pending.push(value);
+                        None
+                    }
+                    other => Some(other),
+                };
+                let value =
+                    self.scalar_argument(env, expr, Some(&mut table), &mut pending, base)?;
+                let index = match key {
+                    Some(key) => key.read(self, env),
+                    None => pending.pop().ok_or("missing constructor key")?,
+                };
+                let index = Key::writable(index).map_err(|err| self.context(err.into(), env, k))?;
+                self.checked_set(table_id(table.clone())?, index, value)?;
+            } else if last && open {
+                let values = if matches!(expr, Expr::Vararg) {
+                    self.eval(env, expr)?
+                } else {
+                    self.nested_argument(env, expr, Some(&mut table), &mut pending, base)?
+                };
+                pending.extend(values);
+            } else {
+                let value =
+                    self.scalar_argument(env, expr, Some(&mut table), &mut pending, base)?;
+                pending.push(value);
+            }
+            if !pending.is_empty() && (last || pending.len() == batch) {
+                let id = table_id(table.clone())?;
+                self.reserve_list(id, stored + pending.len())?;
+                for value in pending.drain(..) {
+                    stored += 1;
+                    self.checked_set(id, Key::Int(stored as i64), value)?;
+                }
+                self.roots.restore(base);
+                self.roots.value(&table);
+            }
+        }
+        Ok(table)
+    }
+
     // List fields contribute one value each, except a final unparenthesized
     // call or vararg. Keep growth approval after evaluation and before stores.
     fn table_expression(&mut self, env: &Env, fields: &[(Option<Expr>, Expr)]) -> Result<Value> {
+        let base = self.roots.mark();
         let id = self.guest_table()?;
         self.roots.value(&Value::Table(id));
         let open = matches!(
@@ -1966,6 +2065,9 @@ impl Lua {
                 self.host_new_table(id, array, hash)?;
             }
             self.tables[id].reserve(array, hash)?;
+            if (hash != 0 && (array != 0 || open)) || Self::constructor_call(fields) {
+                return self.constructor_fields(env, fields, Value::Table(id), base, open);
+            }
         }
         #[cfg(all(feature = "c-host", target_os = "linux"))]
         if fields.is_empty() && self.peer.is_some() {

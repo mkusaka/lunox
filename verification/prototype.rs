@@ -428,3 +428,51 @@ fn constructor_prefix(base: usize, hidden: usize, live: &[Binding], items: usize
     Some((stored, pending))
 }
 }
+
+verus! {
+// Observe one positive integer key after the latest record write.
+// Slots store value identities, including an identity for nil. A final
+// open list can exceed the static batch and commits as one SETLIST.
+fn constructor_commit(live: usize, stored: usize, pending: &[u64], last: bool,
+                      key: usize, before: u64) -> (out: (usize, usize, u64))
+    requires
+        key>0, stored+pending.len()<=usize::MAX, stored+pending.len()<=i64::MAX,
+        !last ==> pending.len()<=
+            (if live<=94 { (254-live)/5 } else if live<=174 {10int} else {1int}),
+    ensures ({
+        let batch=if live<=94 {(254-live)/5} else if live<=174 {10int} else {1int};
+        let flush=last || pending.len()==batch;
+        &&& out.0+out.1==stored+pending.len()
+        &&& out.0==if flush {stored+pending.len()} else {stored as int}
+        &&& out.1<batch
+        &&& out.2==if flush && stored<key<=stored+pending.len() {
+            pending@[key-stored-1]
+        } else {before}
+    }),
+{
+    let batch=constructor_batch(254usize.saturating_sub(live));
+    assert(batch==if live<=94 {(254-live)/5} else if live<=174 {10int} else {1int});
+    if pending.is_empty() || (!last && pending.len()!=batch) {
+        return (stored,pending.len(),before);
+    }
+    let mut i=0usize;
+    let mut written=stored;
+    let mut value=before;
+    while i<pending.len()
+        invariant
+            i<=pending.len(),written==stored+i,
+            stored+pending.len()<=usize::MAX,stored+pending.len()<=i64::MAX,
+            value==if stored<key<=written {pending@[key-stored-1]} else {before},
+        decreases pending.len()-i
+    {
+        written+=1;
+        assert(written as i64==written);
+        if written==key {
+            assert(key-stored-1==i);
+            value=pending[i];
+        }
+        i+=1;
+    }
+    (written,0,value)
+}
+}

@@ -73,7 +73,7 @@ impl Lua {
     }
 
     fn cli_overlay(&mut self, tree: bool) {
-        self.install_workspace(tree,cli_read, |name| {
+        self.install_workspace(tree,false,cli_read, |name| {
             // Exclusive creation must not reuse a host entry, including
             // dangling symlinks. os.tmpname generates ASCII names.
             #[cfg(unix)]

@@ -805,8 +805,7 @@ impl Cursor {
         Ok((base, offset))
     }
 
-    fn seek(&mut self, args: &[Value]) -> Result<Values> {
-        let (origin, offset) = Self::seek_request(args)?;
+    fn seek(&mut self, origin: i64, offset: i64) -> Values {
         let base = match origin {
             0 => 0,
             1 => self.position,
@@ -815,12 +814,12 @@ impl Cursor {
         let target = base as i128 + i128::from(offset);
         if let (Ok(pos), Ok(n)) = (usize::try_from(target), i64::try_from(target)) {
             self.position = pos;
-            Ok(vec![Value::Int(n)])
+            vec![Value::Int(n)]
         } else if cfg!(target_os = "linux") {
             // Match EINVAL from the native stream without moving the cursor.
-            Ok(io_failure(std::io::Error::from_raw_os_error(22)))
+            io_failure(std::io::Error::from_raw_os_error(22))
         } else {
-            Ok(failure("invalid seek position", 22))
+            failure("invalid seek position", 22)
         }
     }
 }
@@ -2151,10 +2150,27 @@ impl Lua {
                 }
             }
         }
-        if matches!(
-            name,
-            "reader.close" | "reader.flush" | "reader.setvbuf" | "reader.seek"
-        ) && let Err(err) = cursor.flush(writer)
+        // Invalid control arguments must not publish pending output.
+        // Check the file first, then validate before touching the cursor.
+        enum Control {
+            Seek((i64, i64)),
+            Buffer((usize, bool)),
+        }
+        let control = match name {
+            "reader.seek" => Some(Control::Seek(self.control_request(
+                "seek",
+                args,
+                Cursor::seek_request(args),
+            )?)),
+            "reader.setvbuf" => Some(Control::Buffer(self.control_request(
+                "setvbuf",
+                args,
+                buffer_mode(args),
+            )?)),
+            _ => None,
+        };
+        if (control.is_some() || matches!(name, "reader.close" | "reader.flush"))
+            && let Err(err) = cursor.flush(writer)
         {
             if cursor.sink == Some(Sink::Full) {
                 if name == "reader.close" {
@@ -2190,6 +2206,15 @@ impl Lua {
             }
             cursor.replace_data(latest);
         }
+        if let Some(control) = control {
+            return Ok(match control {
+                Control::Seek((origin, offset)) => cursor.seek(origin, offset),
+                Control::Buffer(mode) => {
+                    (cursor.buffer_size, cursor.line_buffered) = mode;
+                    vec![Value::Bool(true)]
+                }
+            });
+        }
         match name {
             "reader.close" => {
                 *file = None;
@@ -2218,7 +2243,6 @@ impl Lua {
             "reader.read" => {
                 cursor.read_checked(args, (!origin.is_cookie()).then_some(self), &origin)
             }
-            "reader.seek" => self.control_request("seek", args, cursor.seek(args)),
             #[cfg(feature = "c-host")]
             "reader.write" if !cursor.writable && self.peer.is_some() => {
                 for (index, arg) in args.iter().enumerate() {
@@ -2357,11 +2381,6 @@ impl Lua {
                 Ok(vec![Value::Userdata(*id)])
             }
             "reader.flush" => Ok(vec![Value::Bool(true)]),
-            "reader.setvbuf" => {
-                (cursor.buffer_size, cursor.line_buffered) =
-                    self.control_request("setvbuf", args, buffer_mode(args))?;
-                Ok(vec![Value::Bool(true)])
-            }
             _ => Err("unsupported read operation".into()),
         }
     }

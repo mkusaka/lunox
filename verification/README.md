@@ -100,7 +100,15 @@ SETLIST thresholds and `list_field` checks one pending item. The
 `constructor_prefix` loop tracks arbitrary list lengths, preserving
 the sum of flushed and pending items, with room for another item after
 each flush. It abstracts record-field assignments as preserving this
-prefix and excludes nested field evaluation. The source-linked
+prefix and excludes nested field evaluation. `constructor_commit`
+models the source evaluator's flush for an arbitrary positive integer
+key. A record assignment remains visible until its key is overwritten
+by a pending list field. A complete batch commits immediately, while
+a final open list can span more than one batch. The model assumes
+successful reserve and stores and the supplied live register count.
+The evaluated-call fixture compares delayed writes at 49, 50 and 51
+entries in a fresh main chunk and checks edits to an unflushed slot.
+The source-linked
 `register_overflow` check uses a projected scope with at most 200 live
 slots and checks the 55-slot shortcut against exact occupancy.
 Source checks pin the live prefix passed to nested calls and its reset
@@ -2789,6 +2797,11 @@ and shows that restoring the expression mark recovers the caller roots.
 It models projected object identities, allowing aliases and duplicates.
 `operand_order` proves that pushing a prefix appends its cells in order
 only at the owning depth. Other depths retain their prior projections.
+`nested_operand_order` composes the outer call prefix with the evaluated
+left operands of a concatenation. The second suffix starts immediately
+after the first and pops independently. The concat-run fixture checks
+that nested writes change both a literal left operand and a run of
+earlier operands inside a call.
 `argument_position` filters these slots by frame depth in order.
 `source_temporary` composes their visibility with the adjacent hidden
 vararg suffix. The source guards pin movement and tracing. This does

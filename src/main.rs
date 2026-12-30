@@ -451,7 +451,13 @@ fn run_commands(
 }
 
 fn run() -> Result<ExitCode, String> {
-    let argv: Vec<OsString> = std::env::args_os().collect();
+    // Only option processing needs random access to argv. A script
+    // or lone dash can consume the OS iterator directly, without a
+    // second vector of handles for the rest of the command line.
+    let mut raw = std::env::args_os().peekable();
+    let argc = raw.len();
+    let mut program = raw.next();
+    let mut argv = Vec::new();
     let Options {
         index,
         commands,
@@ -466,10 +472,13 @@ fn run() -> Result<ExitCode, String> {
         native_host,
         pattern_work,
         host_flags,
-    } = if argv
-        .get(1)
+    } = if raw
+        .peek()
         .is_some_and(|arg| matches!(arg.as_encoded_bytes(), [b'-', _, ..]))
     {
+        argv.reserve_exact(argc);
+        argv.extend(program.take());
+        argv.extend(raw.by_ref());
         match parse_options(&argv)? {
             ControlFlow::Break(status) => return Ok(status),
             ControlFlow::Continue(options) => options,
@@ -481,7 +490,7 @@ fn run() -> Result<ExitCode, String> {
         }
     };
     let has_eval = commands.iter().any(|cmd| matches!(cmd, Command::Eval(..)));
-    if index == argv.len() && !has_eval && !version && io::stdin().is_terminal() {
+    if index == argc && !has_eval && !version && io::stdin().is_terminal() {
         interactive = true;
     }
     if version || interactive {
@@ -494,7 +503,7 @@ fn run() -> Result<ExitCode, String> {
     // startup scripts, file configuration and explicit stdin requests.
     if version
         && !interactive
-        && index == argv.len()
+        && index == argc
         && !use_env
         && !files
         && !temp_files
@@ -523,7 +532,7 @@ fn run() -> Result<ExitCode, String> {
         configure_files(&mut lua, files, temp_files, writes, native_host)?;
     }
     // Keep host-only settings (including executable paths) out of guest argv.
-    let script_index = if index < argv.len() {
+    let script_index = if index < argc {
         index - host_flags.len()
     } else {
         0
@@ -532,15 +541,16 @@ fn run() -> Result<ExitCode, String> {
     // buffers into shared strings so command data and arg can reuse them.
     let path = argv
         .get(index)
+        .or_else(|| raw.peek())
         .filter(|p| literal || p.as_os_str() != std::ffi::OsStr::new("-"))
         .cloned();
-    let argc = argv.len();
     let mut inputs = CommandInputs {
         hidden: &host_flags,
         commands: &commands,
         payloads: Vec::new(),
     };
-    let visible = argv.into_iter().enumerate().filter_map(|(i, arg)| {
+    let arguments = program.into_iter().chain(argv).chain(raw);
+    let visible = arguments.enumerate().filter_map(|(i, arg)| {
         if i != 0 && i < index {
             inputs.option(i, arg)
         } else {
