@@ -15,9 +15,9 @@ static void format_release(FormatBuffer *buffer) {
 /* Formatting has its own inline limit and grows by the size of the
  * incoming piece. Keep the previous allocation on a refused resize. */
 static void format_add(FormatBuffer *buffer,const char *text,size_t len) {
-    if (len>buffer->capacity-buffer->used) {
-        if (len>LUNOX_PAYLOAD_LIMIT-buffer->capacity) client_oom(buffer->L);
-        size_t size=buffer->capacity+len;
+    size_t size=format_capacity(buffer->used,len,buffer->capacity,LUNOX_PAYLOAD_LIMIT);
+    if (!size) client_oom(buffer->L);
+    if (size!=buffer->capacity) {
         int local=buffer->data==buffer->local;
         char *next=retry_resize(buffer->L,local ? NULL : buffer->data,
                                 local ? 0 : buffer->capacity,size);

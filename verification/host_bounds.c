@@ -31,6 +31,48 @@ static void check_reader(void) {
     }
 }
 
+static void check_workspace_sizes(void) {
+    size_t used = arbitrary_size(), len = arbitrary_size();
+    size_t cap = arbitrary_size(), limit = arbitrary_size();
+    size_t format = format_capacity(used, len, cap, limit);
+    size_t aux = aux_capacity(used, len, cap, limit);
+    if (!cap || used > cap || cap > limit) {
+        assert(!format && !aux);
+        return;
+    }
+    unsigned __int128 total = (unsigned __int128)used + len;
+    unsigned __int128 grow = (unsigned __int128)cap + len;
+    assert((!format) == (total > cap && grow > limit));
+    if (format) {
+        assert(total <= format && format <= limit);
+        assert(format == (total <= cap ? cap : grow));
+    }
+    assert((!aux) == (total >= limit));
+    if (aux) {
+        assert(total <= aux && cap <= aux && aux <= limit);
+        if (total <= cap) assert(aux == cap);
+        else {
+            assert(total + 1 <= aux);
+            unsigned __int128 preferred = (unsigned __int128)cap + cap / 2;
+            if (cap > limit / 3 * 2 || preferred <= total) assert(aux == total + 1);
+            else assert(aux == preferred);
+        }
+    }
+}
+
+static void check_buffer_offset(void) {
+    uintptr_t base = arbitrary_size(), src = arbitrary_size();
+    size_t cap = arbitrary_size(), len = arbitrary_size();
+    size_t offset = buffer_offset(base, src, cap, len);
+    unsigned __int128 end = (unsigned __int128)base + cap;
+    unsigned __int128 last = (unsigned __int128)src + len;
+    assert((offset != SIZE_MAX) == (base <= src && src < end && last <= end));
+    if (offset != SIZE_MAX) {
+        assert(base + offset == src);
+        assert(offset < cap && offset + len <= cap);
+    }
+}
+
 static void check_catalog(void) {
     size_t n = arbitrary_size();
     size_t width = arbitrary_size();
@@ -111,6 +153,8 @@ static void check_strings(void) {
 int main(void) {
     check_strings();
     check_reader();
+    check_workspace_sizes();
+    check_buffer_offset();
     check_catalog();
     check_decode();
     check_stack();

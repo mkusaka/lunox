@@ -320,9 +320,15 @@ fn run() -> Result<ExitCode, String> {
         if allow_env && !ignore_env {
             startup(&mut lua, files)?;
         }
-        for cmd in commands {
+        let count = commands.len();
+        for (i, cmd) in commands.into_iter().enumerate() {
             match cmd {
-                Command::Eval(code) => execute(&mut lua, code, false, false, b"=(command line)")?,
+                Command::Eval(code) => {
+                    if i + 1 == count && index == argv.len() && !interactive {
+                        lua.mark_final_script();
+                    }
+                    execute(&mut lua, code, false, false, b"=(command line)")?;
+                }
                 Command::Warnings => lua.enable_warnings(true),
                 Command::Module(spec) => {
                     let (global, module) = if let Some(pos) = spec.iter().position(|b| *b == b'=') {

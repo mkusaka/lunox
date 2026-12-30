@@ -131,10 +131,11 @@ It assumes a live allocation has immutable contents. For one export and
 every finite sequence of owner-count vectors and matching short-string
 alias flags, the model queues exactly one notification at the first
 sweep with neither live owners nor an alias, and none before or after.
-Alias discovery currently considers ordinary table keys, values and
-the active C stack. A short string stored solely inside another frame
-or a prototype can still be missed. Hash map iteration, reference counts, empty-string ID 1,
-transport and C deallocation are outside this model.
+Alias discovery considers ordinary table keys and values, the active
+C stack, suspended threads, register roots, captured cells, source trees
+and bytecode prototypes. Completeness of that traversal, hash map
+iteration, reference counts, empty-string ID 1, transport and C
+deallocation are outside this model.
 
 [hook_mailbox.rs](hook_mailbox.rs) models one reader, a setter and an
 interrupting setter under sequential consistency. Reservation, publication,
@@ -687,9 +688,22 @@ including self-keys, and checks both `outgoing` and `enqueues` for the
 result. A linear scan represents marked-set membership. This assumes
 the supplied row describes the relevant heap edges and that the slices
 match the live runtime state. In particular it does not extract thread stacks,
-function environments or the complete set of roots from the real VM. The model does not verify Rust iterator internals,
-the map used to store pending pairs, arena bounds, bitmap allocation
-or the contents of the mark and free sets.
+function environments or the complete set of roots from the real VM.
+
+Run `verus --crate-type lib verification/queue.rs` for the source-checked
+`pop_mark` step in the collector. Its contract describes the exact stack,
+marked set and pending map after an empty pop, duplicate or first visit.
+A first visit removes just the matching bucket, appending its values in
+order with duplicates intact. This relies on the standard collection
+contracts, valid trees and a key order consistent with equality.
+`pop_refines` in `mark.rs` uses that same [postcondition](fragments/queue_step.rs)
+to show that a nonempty pop, followed by the two specified edge streams,
+gives the graph's `progress` step. It assumes injective object identities
+and matching marked membership and waiting buckets before the pop. It
+establishes that correspondence immediately after waking the key. Connecting
+the production bucket inserts and all object scans to the graph invariant
+remains open, as do iterator internals, arena bounds, bitmap allocation
+and the final contents of the mark and free sets.
 
 ## Loop optimizations and frame bounds
 

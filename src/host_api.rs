@@ -79,6 +79,8 @@ mod host_debug;
 mod host_libraries;
 #[path = "host_random.rs"]
 mod host_random;
+#[path = "host_strings.rs"]
+mod host_strings;
 const MAX: usize = 1_000_000;
 
 #[cfg(target_os = "linux")]
@@ -832,12 +834,11 @@ impl Lua {
                     handle.retain_external(bytes.strong_count(), |wire| peer.disposed.push(wire))
                 });
                 let mut released = vec![];
-                peer.copies.sweep(
-                    &mut released,
-                    &self.tables,
-                    &s.values,
-                    peer.external.iter().map(|(_, weak, _)| weak.as_ptr()),
-                );
+                let mut copies = std::mem::take(&mut peer.copies);
+                let external = self.peer.as_ref().unwrap().external_layout().map(|p| p.0);
+                copies.sweep(&mut released, Some(self), &s.values, external);
+                let peer = self.peer.as_mut().unwrap();
+                peer.copies = copies;
                 for id in released {
                     send(112, id, &[])?;
                 }

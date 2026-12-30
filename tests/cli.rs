@@ -191,6 +191,22 @@ fn compiler_preserves_source_lines_and_strips_debug_records()
 }
 
 #[test]
+fn eval_and_following_scripts_preserve_guest_finalizers() -> io::Result<()> {
+    let init = "held = setmetatable({}, {__gc = function() print('closed') end})";
+    let finish = "assert(held); held = nil; collectgarbage(); print('done')";
+    for (option, source) in [("-e", ""), ("-", finish)] {
+        let mut args = vec!["-e", init, option];
+        if option == "-e" {
+            args.push(finish);
+        }
+        let result = invoke(&args, source.as_bytes())?;
+        assert!(result.status.success());
+        assert_eq!(result.stdout, b"closed\ndone\n");
+    }
+    Ok(())
+}
+
+#[test]
 fn shutdown_finalizers_flush_on_success_and_error() -> io::Result<()> {
     for (tail, success) in [("", true), ("error('stop')", false)] {
         let code =

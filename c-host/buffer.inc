@@ -68,13 +68,9 @@ void luaL_buffinit(lua_State *L, luaL_Buffer *b) {
 }
 
 static char *buffer_reserve(luaL_Buffer *b,size_t extra,int slot) {
-    if (b->n>b->size || b->size>LUNOX_BUFFER_LIMIT || extra>=LUNOX_BUFFER_LIMIT-b->n)
-        buffer_error(b->L,"resulting string too large");
-    if (extra>b->size-b->n) {
-        size_t capacity=b->size;
-        if (capacity<=LUNOX_BUFFER_LIMIT/3*2) capacity+=capacity/2;
-        size_t need=b->n+extra+1;
-        if (capacity<need) capacity=need;
+    size_t capacity=aux_capacity(b->n,extra,b->size,LUNOX_BUFFER_LIMIT);
+    if (!capacity) buffer_error(b->L,"resulting string too large");
+    if (capacity!=b->size) {
         int local=b->b==b->init.b;
         Capacity *box=buffer_box(b,slot);
         char *data=buffer_resize(b->L,box,capacity);
@@ -97,11 +93,9 @@ char *luaL_buffinitsize(lua_State *L, luaL_Buffer *b, size_t size) {
 void luaL_addlstring(luaL_Buffer *b, const char *s, size_t n) {
     if (!n) return;
     if (!s) buffer_error(b->L,"missing input string");
-    uintptr_t source=(uintptr_t)s,base=(uintptr_t)b->b;
-    size_t offset=source>=base ? source-base : SIZE_MAX;
-    int alias=offset<b->size && n<=b->size-offset;
+    size_t offset=buffer_offset((uintptr_t)b->b,(uintptr_t)s,b->size,n);
     char *dst=buffer_reserve(b,n,-1);
-    memmove(dst,alias ? b->b+offset : s,n);
+    memmove(dst,offset==SIZE_MAX ? s : b->b+offset,n);
     b->n+=n;
 }
 

@@ -1,7 +1,7 @@
 //! Lifetime of ordinary Lua strings exposed to a C client. The wire only
 //! carries monotone integer IDs. Neither process addresses nor ownership
 //! of Rust allocations cross the C boundary.
-use super::super::{ByteKey, Key, TableSlot, Value};
+use super::super::{ByteKey, Key, Lua, TableSlot, Value};
 use std::collections::{HashMap, HashSet};
 use std::rc::{Rc, Weak};
 
@@ -109,7 +109,7 @@ impl Copies {
     pub(super) fn sweep(
         &mut self,
         released: &mut Vec<i64>,
-        tables: &[TableSlot],
+        vm: Option<&Lua>,
         stack: &[Value],
         external: impl Iterator<Item = *const Vec<u8>>,
     ) {
@@ -147,15 +147,20 @@ impl Copies {
                     visit(text, Some(Rc::as_ptr(text)));
                 }
             }
-            for table in tables.iter().filter_map(TableSlot::get) {
-                for (key, value) in table.stored_entries() {
-                    match key {
-                        Key::Bytes(ByteKey::Shared(text)) => visit(&text, Some(Rc::as_ptr(&text))),
-                        Key::Bytes(ByteKey::Static(text)) => visit(text, None),
-                        _ => {}
-                    }
-                    if let Value::Bytes(text) = value {
-                        visit(text, Some(Rc::as_ptr(text)));
+            if let Some(vm) = vm {
+                super::host_strings::trace(vm, &mut visit);
+                for table in vm.tables.iter().filter_map(TableSlot::get) {
+                    for (key, value) in table.stored_entries() {
+                        match key {
+                            Key::Bytes(ByteKey::Shared(text)) => {
+                                visit(&text, Some(Rc::as_ptr(&text)))
+                            }
+                            Key::Bytes(ByteKey::Static(text)) => visit(text, None),
+                            _ => {}
+                        }
+                        if let Value::Bytes(text) = value {
+                            visit(text, Some(Rc::as_ptr(text)));
+                        }
                     }
                 }
             }
@@ -184,12 +189,12 @@ fn copy_identity_tracks_every_owner_and_retries_failed_exports() -> super::Resul
         assert_eq!(data.is_empty(), len <= 40);
         let mut released = vec![];
         drop(a);
-        copies.sweep(&mut released, &[], &[], std::iter::empty());
+        copies.sweep(&mut released, None, &[], std::iter::empty());
         assert_eq!(released.len(), usize::from(len > 40));
         assert_eq!(copies.expose(&b)?, (second, vec![]));
         drop(b);
-        copies.sweep(&mut released, &[], &[], std::iter::empty());
-        copies.sweep(&mut released, &[], &[], std::iter::empty());
+        copies.sweep(&mut released, None, &[], std::iter::empty());
+        copies.sweep(&mut released, None, &[], std::iter::empty());
         assert_eq!(released.last(), Some(&second));
         assert_eq!(released.len(), 1 + usize::from(len > 40));
     }
@@ -204,7 +209,7 @@ fn memory_error_uses_no_copy_id_or_release() -> super::Result<()> {
         assert_eq!(copies.expose(&text)?, (i64::MIN, vec![]));
         drop(text);
         let mut released = vec![];
-        copies.sweep(&mut released, &[], &[], std::iter::empty());
+        copies.sweep(&mut released, None, &[], std::iter::empty());
         assert!(released.is_empty());
     }
     assert_eq!(copies.last, 0);
@@ -219,11 +224,11 @@ fn c_string_cache_does_not_root_dead_exports() -> super::Result<()> {
     let other = copies.c_string(52, vec![42; 64])?;
     assert!(!Rc::ptr_eq(&first, &other));
     let mut released = vec![];
-    copies.sweep(&mut released, &[], &[], std::iter::empty());
+    copies.sweep(&mut released, None, &[], std::iter::empty());
     assert!(released.is_empty());
     assert!(Rc::ptr_eq(&first, &copies.c_string(0, vec![42; 64])?));
     drop(first);
-    copies.sweep(&mut released, &[], &[], std::iter::empty());
+    copies.sweep(&mut released, None, &[], std::iter::empty());
     assert_eq!(released, [id]);
     assert!(copies.c_string(-1, vec![]).is_err());
     assert!(copies.c_string(53, vec![]).is_err());
@@ -237,10 +242,10 @@ fn a_hidden_short_alias_survives_until_only_external_storage_remains() -> super:
     let (id, _) = copies.expose(&Rc::new(vec![3; 40]))?;
     let other = Rc::new(vec![3; 40]);
     let stack = [Value::Bytes(other.clone())];
-    copies.sweep(&mut released, &[], &stack, std::iter::empty());
+    copies.sweep(&mut released, None, &stack, std::iter::empty());
     assert!(released.is_empty());
     let opaque = std::iter::once(Rc::as_ptr(&other));
-    copies.sweep(&mut released, &[], &stack, opaque);
+    copies.sweep(&mut released, None, &stack, opaque);
     assert_eq!(released, [id]);
     Ok(())
 }

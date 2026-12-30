@@ -240,6 +240,29 @@ static void short_aliases(lua_State *L, Ledger *ledger) {
     }
 }
 
+static void prototype_aliases(lua_State *L, Ledger *ledger) {
+    for (int binary=0; binary<=1; ++binary) {
+        assert(!luaL_loadstring(L,"return function() return 'nested\\0constant' end"));
+        if (binary) {
+            ConstructorChunk chunk={0};
+            assert(!lua_dump(L,save_constructor,&chunk,1));
+            lua_pop(L,1);
+            assert(!luaL_loadbufferx(L,chunk.bytes,chunk.used,"=alias","b"));
+        }
+        const char *original=lua_pushlstring(L,"nested\0constant",15);
+        lua_pop(L,1);
+        lua_gc(L,LUA_GCCOLLECT);
+        lua_call(L,0,1);
+        lua_call(L,0,1);
+        ledger->reject=1;
+        size_t len;
+        assert(lua_tolstring(L,1,&len)==original && len==15);
+        ledger->reject=0;
+        lua_pop(L,1);
+        lua_gc(L,LUA_GCCOLLECT);
+    }
+}
+
 static void fresh_library_quotas(void) {
     random_quotas();
     library_metatables();
@@ -250,6 +273,7 @@ static void fresh_library_quotas(void) {
     userdata_counts(L,&ledger);
     external_keys(L);
     short_aliases(L,&ledger);
+    prototype_aliases(L,&ledger);
     lua_pushliteral(L,"fresh");
     assert(!lua_getmetatable(L,-1));
     lua_pop(L,1);

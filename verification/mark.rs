@@ -4,6 +4,8 @@ use vstd::prelude::*;
 
 #[path = "fragments/gc_graph.rs"]
 mod gc_graph;
+#[path = "fragments/queue_step.rs"]
+mod queue_step;
 use gc_graph::{Heap,enqueues,outgoing,Edges,precise};
 
 verus! {
@@ -619,6 +621,88 @@ verus! {
         ensures drained((true,m,discovered(m,Seq::empty()),p)),
     {
         assert(discovered(m,Seq::empty()) =~= m);
+    }
+}
+
+// Relate the source-checked pop to the integer identities used by progress.
+// The abstract map may distinguish empty buckets from absent ones; both
+// give the same sequence. Key injectivity is needed when removing a bucket.
+verus! {
+    spec fn ids<K>(code:spec_fn(K)->int, xs:Seq<K>) -> Seq<int> {
+        Seq::new(xs.len(),|i:int| code(xs[i]))
+    }
+
+    spec fn reflects<K>(code:spec_fn(K)->int,k:K,m:ISet<int>,p:Pending,
+                        seen:Set<K>,wait:Map<K,Vec<K>>) -> bool {
+        &&& m.contains(code(k))==seen.contains(k)
+        &&& bucket(p,code(k))==(if wait.contains_key(k) { ids(code,wait[k]@) }
+                                else { Seq::empty() })
+    }
+
+    proof fn ids_concat<K>(code:spec_fn(K)->int,a:Seq<K>,b:Seq<K>)
+        ensures ids(code,a+b)==ids(code,a)+ids(code,b),
+    {
+        let joined=ids(code,a+b);
+        let parts=ids(code,a)+ids(code,b);
+        assert(joined =~= parts) by {
+            assert forall |i:int| 0<=i<joined.len() implies joined[i]==parts[i] by {
+                if i<a.len() {
+                    assert((a+b)[i]==a[i]);
+                } else {
+                    assert((a+b)[i]==b[i-a.len()]);
+                }
+            }
+        }
+    }
+
+    proof fn pop_refines<K>(
+        code:spec_fn(K)->int, m:ISet<int>,p:Pending,
+        stack:Seq<K>,seen:Set<K>,wait:Map<K,Vec<K>>,
+        out:Option<(K,bool)>,next:Seq<K>,visited:Set<K>,left:Map<K,Vec<K>>,
+        h:Heap,ready:Seq<int>,list:Seq<(int,int)>,
+    )
+        requires
+            stack.len()>0,
+            queue_step::popped(stack,seen,wait,out,next,visited,left),
+            forall |k:K| #[trigger] reflects(code,k,m,p,seen,wait),
+            forall |k:K| #[trigger] code(k)==code(stack.last()) ==> k==stack.last(),
+            !m.contains(code(stack.last())) ==> enqueues(h,m,code(stack.last()),list),
+            !m.contains(code(stack.last())) ==> (forall |v:int| #[trigger] ready.contains(v)
+                == outgoing(h,m,code(stack.last()),v)),
+        ensures ({
+            let u=code(stack.last());
+            let fresh=!m.contains(u);
+            let q=discovered(m,ids(code,stack));
+            let after=if fresh { ids(code,next)+ready } else { ids(code,next) };
+            &&& out==Some((stack.last(),fresh))
+            &&& forall |k:K| #[trigger] reflects(code,k,m.insert(u),
+                if fresh { p.remove(u) } else { p },visited,left)
+            &&& progress(h,(true,m,q,p),seq![(u,list)])==
+                (true,m.insert(u),discovered(m.insert(u),after),
+                 if fresh { consume(p,u,list) } else { p })
+        }),
+    {
+        let top=stack.last();
+        let u=code(top);
+        let fresh=!m.contains(u);
+        let xs=ids(code,stack);
+        assert(reflects(code,top,m,p,seen,wait));
+        assert(xs.last()==u);
+        assert(ids(code,stack.drop_last()) =~= xs.drop_last());
+        assert forall |k:K| #[trigger] reflects(code,k,m.insert(u),
+            if fresh { p.remove(u) } else { p },visited,left) by {
+            assert(reflects(code,k,m,p,seen,wait));
+            if k!=top { assert(code(k)!=u); }
+        }
+        if fresh {
+            if wait.contains_key(top) {
+                ids_concat(code,stack.drop_last(),wait[top]@);
+            } else {
+                assert(xs.drop_last()+Seq::<int>::empty() =~= xs.drop_last());
+            }
+            assert(ids(code,next)==xs.drop_last()+bucket(p,u));
+        }
+        lifo_refines(h,m,xs,p,ready,list);
     }
 }
 

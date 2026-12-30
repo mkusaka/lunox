@@ -168,6 +168,16 @@ fn root_slots(slots: &mut Vec<Slot>, base: usize, regs: &[Slot], captures: &[Slo
 }
 
 impl Roots {
+    #[cfg(feature = "c-host")]
+    pub(super) fn visit_values(&self, mut visit: impl FnMut(&Value)) {
+        for slot in &self.slots {
+            visit(&slot.borrow());
+        }
+        for values in &self.extras {
+            values.borrow().iter().for_each(&mut visit);
+        }
+    }
+
     pub(super) fn frame(
         &mut self,
         previous: Option<Mark>,
@@ -231,6 +241,23 @@ impl Roots {
             Varargs::None => {}
         }
     }
+}
+
+// Only a first visit wakes the values waiting on this key.
+#[inline]
+fn pop_mark<K: Copy + Ord>(
+    queue: &mut Vec<K>,
+    marked: &mut BTreeSet<K>,
+    pending: &mut BTreeMap<K, Vec<K>>,
+) -> Option<(K, bool)> {
+    let obj = queue.pop()?;
+    if !marked.insert(obj) {
+        return Some((obj, false));
+    }
+    if let Some(mut values) = pending.remove(&obj) {
+        queue.append(&mut values);
+    }
+    Some((obj, true))
 }
 
 #[path = "gc_edges.rs"]
@@ -844,12 +871,9 @@ impl Lua {
         let mut pending: BTreeMap<Object, Vec<Object>> = BTreeMap::new();
         let mut finalizing = Vec::new();
         loop {
-            while let Some(obj) = queue.pop() {
-                if !marked.insert(obj) {
+            while let Some((obj, fresh)) = pop_mark(&mut queue, &mut marked, &mut pending) {
+                if !fresh {
                     continue;
-                }
-                if let Some(values) = pending.remove(&obj) {
-                    queue.extend(values);
                 }
                 match obj {
                     Object::Table(id) => {
@@ -1128,6 +1152,23 @@ impl Lua {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mark_queue_wakes_a_bucket_once_and_preserves_duplicate_order() {
+        let mut queue = vec![2, 2];
+        let mut marked = BTreeSet::new();
+        let mut pending = BTreeMap::from([(2, vec![3, 4, 3]), (7, vec![9])]);
+        let mut visits = Vec::new();
+        while let Some(visit) = pop_mark(&mut queue, &mut marked, &mut pending) {
+            visits.push(visit);
+        }
+        assert_eq!(
+            visits,
+            [(2, true), (3, true), (4, true), (3, false), (2, false)]
+        );
+        assert_eq!(marked, BTreeSet::from([2, 3, 4]));
+        assert_eq!(pending, BTreeMap::from([(7, vec![9])]));
+    }
 
     #[test]
     fn unopened_tables_have_no_hidden_edges_and_keep_their_metatables() {

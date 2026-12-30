@@ -41,6 +41,7 @@ KERNELS = [
     ("lowering", "fragments/branch", "compare_small"),
     ("lowering", "fragments/branch", "compare_pool"),
     ("compiler", "captures", "capture_start"),
+    ("gc", "queue", "pop_mark"),
     ("gc", "captures", "cell_cost"),
     ("lowering", "fragments/branch", "jump_word"),
     ("lowering", "fragments/branch", "relation"),
@@ -410,7 +411,8 @@ def check(module, model, name):
         rust = dedent(methods[0])
     # The last return arrow on the signature line belongs to the kernel.
     # A callback parameter such as FnOnce(Object) -> bool also has one.
-    signatures = re.findall(rf"^((?:pub\((?:super|crate)\) )?fn {name}\(.*?\) -> )((?:(?!\) -> )[^\n])+?) \{{\n(.*?)^\}}$", rust, re.M | re.S)
+    signature_name = re.escape(name + ("<K: Copy + Ord>" if name == "pop_mark" else ""))
+    signatures = re.findall(rf"^((?:pub\((?:super|crate)\) )?fn {signature_name}\(.*?\) -> )((?:(?!\) -> )[^\n])+?) \{{\n(.*?)^\}}$", rust, re.M | re.S)
     if len(signatures) != 1:
         raise ValueError(f"{name} expected exactly one Rust function")
     head, ty, body = signatures[0]

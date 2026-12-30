@@ -13,6 +13,31 @@ static inline size_t reader_capacity(size_t used, size_t len, size_t capacity, s
     return target;
 }
 
+/* Both buffer families start with positive inline capacity. A zero
+ * result rejects inconsistent lengths or an unrepresentable request. */
+static inline size_t format_capacity(size_t used, size_t len, size_t cap, size_t limit) {
+    if (!cap || used > cap || cap > limit) return 0;
+    if (len <= cap - used) return cap;
+    if (len > limit - cap) return 0;
+    return cap + len;
+}
+
+static inline size_t aux_capacity(size_t used, size_t len, size_t cap, size_t limit) {
+    if (!cap || used > cap || cap > limit || len >= limit - used) return 0;
+    if (len <= cap - used) return cap;
+    size_t need = used + len + 1;
+    if (cap <= limit / 3 * 2) cap += cap / 2;
+    return cap < need ? need : cap;
+}
+
+/* Preserve an aliased range by offset across a realloc. The caller
+ * supplies the integer representation of each address, never a wire ID. */
+static inline size_t buffer_offset(uintptr_t base, uintptr_t src, size_t cap, size_t len) {
+    if (src < base || src - base >= cap) return SIZE_MAX;
+    size_t offset = src - base;
+    return len <= cap - offset ? offset : SIZE_MAX;
+}
+
 /* Keep room for both the byte size and positive one-based wire IDs. */
 static inline size_t catalog_bytes(size_t n, size_t width) {
     if (n > SIZE_MAX / width / 2 || n > INT64_MAX / 2) return 0;

@@ -37,6 +37,20 @@ def protected_relocations(output, page_size):
     return not required
 
 
+def image_layout(output):
+    """Size the protected region and major executable data sections in bytes."""
+    sizes = {}
+    for line in output.splitlines():
+        if line.lstrip().startswith("GNU_RELRO "):
+            sizes["relro"] = int(line.split()[5], 16)
+        elif line.lstrip().startswith("[") and "]" in line:
+            row = line.split("]", 1)[1].split()
+            if row and row[0] in (".data.rel.ro", ".got", ".got.plt", ".rodata",
+                                  ".eh_frame", ".eh_frame_hdr"):
+                sizes[row[0]] = int(row[4], 16)
+    return sizes
+
+
 def elf(path):
     output = subprocess.check_output(
         ["readelf", "-W", "-S", "-l", "-d", str(path)], text=True, env=dict(os.environ, LC_ALL="C")
@@ -45,6 +59,7 @@ def elf(path):
     sizes = {tag: int(n) for tag, n in re.findall(r"\((RELASZ|RELRSZ|PLTRELSZ)\)\s+(\d+)", output)}
     return {
         "file_bytes": path.stat().st_size,
+        "layout_bytes": image_layout(output),
         "load_bytes": sum(int(row[5], 16) for row in loads),
         "exec_bytes": sum(int(row[5], 16) for row in loads if "E" in "".join(row[6:-1])),
         "relocation_bytes": sizes,
@@ -99,8 +114,10 @@ def resident_kib(smaps, executable):
                 group = path[1:-1]
             else:
                 group = "libraries" if path.startswith("/") else "other"
-            groups.setdefault(group, {"rss": 0, "private_dirty": 0})
-        elif group and line.startswith(("Rss:", "Private_Dirty:")):
+            # A newly linked executable can still have dirty file-backed
+            # pages. Anonymous in a file mapping distinguishes private copies.
+            groups.setdefault(group, {"rss": 0, "private_dirty": 0, "anonymous": 0})
+        elif group and line.startswith(("Rss:", "Private_Dirty:", "Anonymous:")):
             key, number, unit = line.split()
             if unit != "kB":
                 raise ValueError("unknown smaps unit")

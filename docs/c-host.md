@@ -86,7 +86,8 @@ cbmc verification/host_hooks.c --unsigned-overflow-check --conversion-check --un
 ```
 
 The checks cover positive reader chunks with a valid current buffer,
-catalog growth for four- and eight-byte pointer entries, handle encoding
+formatted and auxiliary buffer capacities, offsets of source bytes that
+alias a growing buffer, catalog growth for four- and eight-byte pointer entries, handle encoding
 and decoding, explicit stack allocation sizes up to the default limit,
 load frame lengths, and userdata alignment and payload overflow for up to
 65,535 user values. [host_hooks.c](../verification/host_hooks.c) checks

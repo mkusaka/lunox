@@ -42,11 +42,20 @@ class FootprintTests(unittest.TestCase):
                         f"Rss: {size} kB\nPrivate_Dirty: {dirty} kB\n"
                         for mode, path, size, dirty in rows)
         groups = launch.resident_kib(smaps, "/bin/my cli")
-        self.assertEqual(groups["readonly"], {"rss": 20, "private_dirty": 4})
+        self.assertEqual(groups["readonly"], {"rss": 20, "private_dirty": 4, "anonymous": 0})
         for label, size in [("code", 32), ("writable", 4), ("heap", 12), ("stack", 8),
                             ("libraries", 128), ("other", 4)]:
             self.assertEqual(groups[label]["rss"], size)
         self.assertIsNone(launch.resident_kib(smaps, "/missing"))
+
+    def test_dirty_file_pages_need_not_be_private_copies(self):
+        data = """a000-d000 r-xp 0000 08:01 1 /bin/tool
+Rss: 12 kB
+Private_Dirty: 12 kB
+Anonymous: 4 kB
+"""
+        self.assertEqual(launch.resident_kib(data, "/bin/tool")["code"],
+                         {"rss": 12, "private_dirty": 12, "anonymous": 4})
 
     def test_unavailable_procfs(self):
         with patch.object(launch, "snapshot", side_effect=PermissionError):
@@ -60,6 +69,9 @@ class RelroTests(unittest.TestCase):
   GNU_RELRO 0x001810 0x00002810 0x00002810 0x0007f0 0x0007f0 R 0x1
   0x000000000000001e (FLAGS) BIND_NOW
 """
+
+    def test_layout_reports_memory_size_without_addresses(self):
+        self.assertEqual(launch.image_layout(self.image), {".got": 256, "relro": 2032})
 
     def test_got_fits_exactly(self):
         self.assertTrue(launch.protected_relocations(self.image, 4096))

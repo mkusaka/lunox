@@ -113,6 +113,14 @@ impl Threads {
         id == 0 || self.states.contains_key(&id)
     }
 
+    #[cfg(feature = "c-host")]
+    pub(super) fn visit_values(&self, mut visit: impl FnMut(&Value)) {
+        self.trace(0, &mut visit);
+        for &id in self.states.keys() {
+            self.trace(id, &mut visit);
+        }
+    }
+
     pub(super) fn test_count(&self) -> usize {
         self.states.len() + 1
     }

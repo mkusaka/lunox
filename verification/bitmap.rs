@@ -916,6 +916,13 @@ fn scan_table(mode:&[u8],a:&[Value],sparse:&[Entry],table:Object,mt:Option<Objec
         let m=mark_ids(ms@);
         assert((ids(mt,out.0@),encoded(out.1@)) == streams(r,m));
         row_streams(h,label(table),r,m);
+        // Instantiate the row theorem on its projected stream before
+        // rewriting membership onto the executable scan's returned vector.
+        assert(ids(mt,out.0@)==streams(r,m).0);
+        assert forall |v:int| #[trigger] ids(mt,out.0@).contains(v)
+            == outgoing(h,m,label(table),v) by {
+            assert(streams(r,m).0.contains(v)==outgoing(h,m,label(table),v));
+        }
     }
     out
 }
