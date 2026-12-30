@@ -168,3 +168,39 @@ do
     local ok,err=xpcall(middle,handler)
     assert(not ok and err=="expected")
 end
+
+assert(load([=[
+
+-- The declaration runs on the first initializer line. Its hook's
+-- spare slots must not hide the evaluated prefix at the next line.
+do
+    local function second() return 2 end
+    local function pair()
+        local a,b =
+            40,
+            second()
+        return a,b
+    end
+    local function run(f)
+        local first = debug.getinfo(f,"S").linedefined
+        local seen = {}
+        debug.sethook(function(_,line)
+            if debug.getinfo(2,"f").func == f then
+                seen[#seen+1] = line-first
+                if line == first+3 then
+                    local name, value = debug.getlocal(2,1)
+                    assert(name=="(temporary)" and value==40)
+                    assert(debug.setlocal(2,1,41))
+                end
+            end
+        end,"l")
+        local a,b = f()
+        debug.sethook()
+        assert(a==41 and b==2 and table.concat(seen,",")=="2,3,4")
+    end
+    run(pair)
+    local binary = assert(load(string.dump(pair)))
+    debug.setupvalue(binary,1,second)
+    run(binary)
+end
+]=], "=initializer-edits"))()

@@ -514,9 +514,7 @@ verus! {
             index > live + fixed ==> out == Some((false, (index-live-fixed-1) as usize)),
     {
         // START RUST
-        let Some(offset) = index.checked_sub(live) else {
-            return None;
-        };
+        let offset = index.checked_sub(live)?;
         if offset <= fixed as usize {
             Some((true, offset))
         } else {

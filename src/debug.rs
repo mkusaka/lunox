@@ -870,6 +870,14 @@ impl Lua {
                     }
                 }
                 self.hook("line")?;
+                // Those spare slots belonged only to this instruction.
+                // During evaluation the actual initializer operands start
+                // immediately after the pre-declaration bindings.
+                if matches!(stmt, super::Stmt::Local(..))
+                    && let Some(locals) = self.debug_state.locals.last_mut()
+                {
+                    locals.source(env);
+                }
             }
         } else {
             self.count_hook()?;

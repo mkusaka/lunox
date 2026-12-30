@@ -231,9 +231,7 @@ pub(super) struct Locals {
 // and cleared parameters are distinct from the live copies. The extras
 // still alias the callee's negative positions.
 fn hidden_offset(index: usize, live: usize, fixed: u8) -> Option<(bool, usize)> {
-    let Some(offset) = index.checked_sub(live) else {
-        return None;
-    };
+    let offset = index.checked_sub(live)?;
     if offset <= fixed as usize {
         Some((true, offset))
     } else {

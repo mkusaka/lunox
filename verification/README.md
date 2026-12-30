@@ -1244,6 +1244,11 @@ prefixes and the bindings of pcall and xpcall. The frame traversal stops
 at the shorter of the function and binding rows. This uses the supplied
 classification of protected functions and snapshots of borrowed cells.
 The source guard checks the shared visitor and both calling sites.
+`active_debug_live` and `parked_debug_live` show that a collectable
+value at any staged operand, original slot or protected binding in the
+visited rows survives completed marking. The active proof uses the
+snapshot root set. The parked proof needs a marked owning thread and
+its strong edge row, and applies to each thread state.
 
 `seed_stack` projects exported and explicit roots, flattened extras,
 live slots, pending errors and debug values. It adds globals, primitive

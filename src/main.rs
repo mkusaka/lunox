@@ -198,6 +198,19 @@ fn configure_files(
     Ok(())
 }
 
+// File and stdin scripts never need the same scratch space. Keep the
+// full byte label, including non-UTF-8 file names, for diagnostics.
+fn script_label<'a>(basename: &[u8], scratch: &'a mut [u8]) -> std::borrow::Cow<'a, [u8]> {
+    if basename.len() < scratch.len() {
+        let label = &mut scratch[..=basename.len()];
+        label[0] = b'@';
+        label[1..].copy_from_slice(basename);
+        std::borrow::Cow::Borrowed(label)
+    } else {
+        std::borrow::Cow::Owned([b"@", basename].concat())
+    }
+}
+
 // A pipe can split even a short script over several writes. Keep the
 // prefix on the stack until we see EOF or genuinely need more storage.
 fn stdin_script(
@@ -568,17 +581,15 @@ fn run() -> Result<ExitCode, String> {
             run_commands(&mut lua, commands, &payloads, index == argc && !interactive)?;
         }
         if index < argc || implicit_stdin {
-            let mut filename;
+            let filename;
             let mut prefix = [0u8; 512];
             let (bytes, name) = if let Some(path) = &path {
                 let basename = std::path::Path::new(path).file_name().unwrap_or_default();
-                filename = Vec::with_capacity(1 + basename.len());
-                filename.push(b'@');
-                filename.extend_from_slice(basename.as_encoded_bytes());
+                filename = script_label(basename.as_encoded_bytes(), &mut prefix);
                 let bytes = std::fs::read(path).map_err(|e| {
                     format!("cannot read script {}: {e}", basename.to_string_lossy())
                 })?;
-                (std::borrow::Cow::Owned(bytes), filename.as_slice())
+                (std::borrow::Cow::Owned(bytes), filename.as_ref())
             } else {
                 let bytes =
                     stdin_script(io::stdin().lock(), &mut prefix).map_err(|e| e.to_string())?;
@@ -680,6 +691,19 @@ mod tests {
         use super::{StandardStream, io};
         assert_eq!(std::mem::size_of_val(&StandardStream(io::stdout)), 0);
         assert_eq!(std::mem::size_of_val(&StandardStream(io::stderr)), 0);
+    }
+
+    #[test]
+    fn file_label_borrows_script_scratch_without_truncation() {
+        use std::borrow::Cow;
+        for len in [0, 1, 511, 512, 513] {
+            let name = vec![0xff; len];
+            let mut prefix = [0; 512];
+            let label = super::script_label(&name, &mut prefix);
+            assert_eq!(matches!(label, Cow::Borrowed(_)), len < 512);
+            assert_eq!(label[0], b'@');
+            assert_eq!(label[1..], name);
+        }
     }
 
     #[test]

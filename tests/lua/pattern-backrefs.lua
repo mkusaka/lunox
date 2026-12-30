@@ -30,3 +30,18 @@ for _,case in ipairs{
     fails(string.gsub,pattern,expected,"-")
     fails(function(s,p) return string.gmatch(s,p)() end,pattern,expected)
 end
+
+-- The iterator diagnoses malformed patterns on use. Its caller supplies
+-- the location, including a Lua tail call, but a direct pcall has none.
+local broken=string.gmatch("x","[")
+local message="malformed pattern (missing ']')"
+local ok,err=pcall(broken)
+assert(not ok and err==message,err)
+local invoke=assert(load("local iter=...\nreturn iter()","@iterator.lua"))
+ok,err=pcall(invoke,broken)
+assert(not ok and err=="iterator.lua:2: "..message,err)
+local co=coroutine.create(function()
+    assert(load("local iter=...\ncoroutine.yield(iter())","@yield.lua"))(broken)
+end)
+ok,err=coroutine.resume(co)
+assert(not ok and err=="yield.lua:2: "..message,err)

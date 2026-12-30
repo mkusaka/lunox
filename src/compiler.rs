@@ -1454,6 +1454,13 @@ impl Parser<'_> {
             prefix.push(binding);
         };
         let mut values = if self.eat("=") {
+            // No instruction executes for the declaration itself. Start
+            // on the first initializer even across a line break after '='.
+            if let Some(line) = self.token_lines.get(self.position)
+                && let Some(statement) = self.lines.last_mut()
+            {
+                *statement = *line;
+            }
             self.register_exprs(0, None)?
         } else {
             Vec::new()

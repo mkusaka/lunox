@@ -1830,6 +1830,149 @@ proof fn reader_root(r:&RootSnapshot,i:usize)
     decode_identity(table);
 }
 
+// Every depth participates in the GC trace. The depth filter is only
+// used by the temporary-slot view of one suspended expression.
+proof fn operand_position(base:Seq<Value>,rows:Seq<(usize,Value)>,n:int,i:int)
+    requires 0<=n<=rows.len(),
+    ensures
+        operand_prefix(base,rows,None,n).len()==base.len()+n,
+        0<=i<n ==> operand_prefix(base,rows,None,n)[base.len()+i]==rows[i].1,
+    decreases n,
+{
+    if n>0 {
+        operand_position(base,rows,n-1,i);
+        let prior=operand_prefix(base,rows,None,n-1);
+        assert(operand_prefix(base,rows,None,n)==prior.push(rows[n-1].1));
+        if 0<=i<n-1 {
+            assert(prior[base.len()+i]==rows[i].1);
+        }
+    }
+}
+
+proof fn group_prefix(base:Seq<Value>,frames:Seq<DebugCells>,start:int,n:int,i:int)
+    requires 0<=start<=n<=frames.len(),0<=i<debug_groups(base,frames,start).len(),
+    ensures i<debug_groups(base,frames,n).len(),
+        debug_groups(base,frames,n)[i]==debug_groups(base,frames,start)[i],
+    decreases n,
+{
+    if start<n {
+        group_prefix(base,frames,start,n-1,i);
+        let prior=debug_groups(base,frames,n-1);
+        let before=prior+frames[n-1].original@;
+        assert(before[i]==prior[i]);
+        if frames[n-1].protected {
+            assert((before+frames[n-1].bindings@)[i]==before[i]);
+        }
+    }
+}
+
+// None selects a staged operand. Some(f) selects an original slot or a
+// protected binding in the zipped frame and function stream.
+spec fn debug_entry(d:&DebugRows,f:Option<int>,binding:bool,i:int,v:Value) -> bool {
+    match f {
+        None => 0<=i<d.operands.len() && d.operands@[i].1==v,
+        Some(j) => {
+            let row=d.frames@[j];
+            let slots=if binding {row.bindings@} else {row.original@};
+            0<=j<d.frames.len() && j<d.functions.len() && (!binding || row.protected)
+                && 0<=i<slots.len() && slots[i]==v
+        }
+    }
+}
+
+proof fn debug_member(d:&DebugRows,active:bool,f:Option<int>,binding:bool,i:int,v:Value)
+    requires debug_entry(d,f,binding,i,v),
+    ensures debug_values(d,active).contains(v),
+{
+    let first=if active {d.functions@} else {Seq::empty()};
+    let hook=if let Some(x)=d.hook {first.push(x)} else {first};
+    let base=operand_prefix(hook,d.operands@,None,d.operands.len() as int);
+    let n=if d.frames.len()<d.functions.len() {d.frames.len()} else {d.functions.len()};
+    let all=debug_groups(base,d.frames@,n as int);
+    if let Some(j)=f {
+        let row=d.frames@[j];
+        let prior=debug_groups(base,d.frames@,j);
+        let before=prior+row.original@;
+        let pos=if binding {before.len()+i} else {prior.len()+i};
+        if binding {
+            assert((before+row.bindings@)[pos]==v);
+        } else {
+            assert(before[pos]==v);
+        }
+        assert(debug_groups(base,d.frames@,j+1)[pos]==v);
+        group_prefix(base,d.frames@,j+1,n as int,pos);
+        assert(all[pos]==v);
+        assert(debug_values(d,active)[pos]==v);
+    } else {
+        operand_position(hook,d.operands@,d.operands.len() as int,i);
+        let pos=hook.len()+i;
+        assert(base[pos]==v);
+        assert(debug_groups(base,d.frames@,0)==base);
+        group_prefix(base,d.frames@,0,n as int,pos);
+        assert(all[pos]==v);
+        assert(debug_values(d,active)[pos]==v);
+    }
+}
+
+proof fn active_debug_live(h:Heap,arena:ISet<int>,seen:Set<Object>,r:&RootSnapshot,
+                           f:Option<int>,binding:bool,i:int,v:Value,obj:Object)
+    requires
+        gc_graph::completed(h,arena,object_code(),seen),
+        h.roots==mark_ids(root_objects(r)),
+        debug_entry(r.debug,f,binding,i,v),value_object(v)==Some(obj),
+    ensures seen.contains(obj),
+{
+    debug_member(r.debug,true,f,binding,i,v);
+    let values=debug_values(r.debug,true);
+    let k=choose |k:int| 0<=k<values.len() && values[k]==v;
+    position_carries(values,k,obj);
+    slot_member(values,obj);
+    let slots=slot_objects(values);
+    let j=choose |j:int| 0<=j<slots.len() && slots[j]==obj;
+    let prior=r.exported@+r.explicit@+slot_objects(r.extras@)+slot_objects(r.slots@)
+        +error_objects(r.error);
+    let pos=prior.len()+j;
+    assert((prior+slots)[pos]==obj);
+    assert(before_readers(r)[pos]==obj);
+    let fixed=reader_prefix(before_readers(r),r.readers);
+    assert(fixed[pos]==obj);
+    assert(root_objects(r)[pos]==obj);
+    assert(root_objects(r).contains(obj));
+    decode_identity(obj);
+    assert(h.roots.contains(label(obj)));
+    assert(gc_graph::reachable(h).contains(label(obj)));
+    assert(seen.contains(obj));
+}
+
+proof fn parked_debug_live(h:Heap,arena:ISet<int>,seen:Set<Object>,thread:usize,
+                           prefix:Seq<Value>,d:&DebugRows,state:ThreadState,stack:Seq<Value>,
+                           f:Option<int>,binding:bool,i:int,v:Value,obj:Object)
+    requires
+        gc_graph::completed(h,arena,object_code(),seen),
+        seen.contains(Object::Thread(thread)),
+        strong_row(h,Object::Thread(thread),thread_slots(prefix+debug_values(d,false),state,stack)),
+        debug_entry(d,f,binding,i,v),value_object(v)==Some(obj),
+    ensures seen.contains(obj),
+{
+    debug_member(d,false,f,binding,i,v);
+    let values=debug_values(d,false);
+    let k=choose |k:int| 0<=k<values.len() && values[k]==v;
+    let slots=thread_slots(prefix+values,state,stack);
+    let pos=prefix.len()+k;
+    assert((prefix+values)[pos]==v);
+    assert(slots[pos]==v);
+    position_carries(slots,pos,obj);
+    decode_identity(obj);
+    let source=label(Object::Thread(thread));
+    let target=label(obj);
+    assert(h.edges.contains((source,target)));
+    assert(gc_graph::reachable(h).contains(source));
+    if !gc_graph::reachable(h).contains(target) {
+        gc_graph::separate(h,target);
+        assert(false);
+    }
+}
+
 // A native wrapper captures its thread in the first callback cell. A
 // write during the call redirects future entries, while resume_target
 // keeps the originally selected thread in the explicit root list.

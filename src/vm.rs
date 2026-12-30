@@ -375,6 +375,7 @@ type Slot = Rc<RefCell<Value>>;
 type ScalarCallback = Box<dyn Fn(&[Value]) -> Result<Values>>;
 enum Callback {
     Rust(ScalarCallback),
+    Gmatch(ScalarCallback),
     #[cfg(feature = "c-host")]
     Peer(i64),
 }
@@ -2573,6 +2574,7 @@ impl Lua {
             if let Some(callback) = self.callbacks.get(&id) {
                 let values = match callback {
                     Callback::Rust(call) => call(&args)?,
+                    Callback::Gmatch(call) => call(&args).map_err(|e| self.caller_location(e))?,
                     #[cfg(feature = "c-host")]
                     Callback::Peer(handle) => return self.host_callback(*handle, id, args, caller),
                 };

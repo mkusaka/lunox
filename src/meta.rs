@@ -377,6 +377,7 @@ impl Lua {
         Ok(())
     }
 
+    #[cfg(feature = "c-host")]
     pub(super) fn assign(&mut self, id: usize, key: Key, value: Value) -> Result<()> {
         self.assign_value(Value::Table(id), key, value)
     }
