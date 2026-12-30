@@ -715,6 +715,104 @@ fn mixed_run(r:&Vec<Vec<u8>>,strings:&Vec<bool>,flags:&Vec<bool>,numeric:&Vec<bo
 }
 
 verus! {
+
+#[derive(Clone, Copy)]
+enum HostOperand {
+    Bytes,
+    Empty,
+    Numeric,
+    Other,
+}
+
+spec fn staged_operand(value: HostOperand) -> HostOperand {
+    if matches!(value, HostOperand::Numeric) { HostOperand::Bytes } else { value }
+}
+
+fn host_concat_prepare_model(
+    values: &mut Vec<HostOperand>, accepts: &[bool], base: usize,
+) -> (out: (usize, bool))
+    requires base + 2 <= old(values)@.len(), old(values)@.len() == accepts@.len(),
+    ensures
+        final(values)@.len() == old(values)@.len(),
+        base <= out.0 <= old(values)@.len(),
+        forall|j: int| 0 <= j < out.0
+            ==> (#[trigger] final(values)@[j]) == old(values)@[j],
+        forall|j: int| out.0 <= j < old(values)@.len()
+            ==> (#[trigger] final(values)@[j]) == staged_operand(old(values)@[j]),
+        forall|j: int| out.0 <= j < old(values)@.len()
+            && old(values)@[j] == HostOperand::Numeric ==> #[trigger] accepts@[j],
+        !out.1 ==> base < out.0
+            && old(values)@[(out.0 - 1) as int] == HostOperand::Numeric
+            && !accepts@[(out.0 - 1) as int],
+        old(values)@[old(values)@.len() - 2] == HostOperand::Other
+            ==> out == (old(values).len(), true),
+        (old(values)@[old(values)@.len() - 2] == HostOperand::Empty
+            || old(values)@[old(values)@.len() - 1] == HostOperand::Empty)
+            ==> old(values)@.len() - 2 <= out.0,
+{
+    let end = values.len();
+    let left = end - 2;
+    let right = end - 1;
+    let left_tag = values[left];
+    let right_tag = values[right];
+    assert(left_tag == old(values)@[old(values)@.len() - 2]);
+    assert(right_tag == old(values)@[old(values)@.len() - 1]);
+    if matches!(left_tag, HostOperand::Other) || matches!(right_tag, HostOperand::Other) {
+        return (end, true);
+    }
+    if matches!(right_tag, HostOperand::Numeric) {
+        if !accepts[right] {
+            assert(!accepts@[(end - 1) as int]);
+            return (end, false);
+        }
+        assert(accepts@[right as int]);
+        values.set(right, HostOperand::Bytes);
+    }
+    let start = if matches!(left_tag, HostOperand::Empty) || matches!(right_tag, HostOperand::Empty) {
+        left
+    } else {
+        base
+    };
+    let mut i = right;
+    while i > start
+        invariant
+            values@.len() == old(values)@.len() == accepts@.len(),
+            base <= start <= i <= right < values@.len(),
+            start == left || start == base,
+            left == values@.len() - 2,
+            right == values@.len() - 1,
+            right_tag == old(values)@[right as int],
+            left_tag == old(values)@[left as int],
+            left_tag != HostOperand::Other,
+            (matches!(left_tag, HostOperand::Empty) || matches!(right_tag, HostOperand::Empty))
+                ==> start == left,
+            forall|j: int| 0 <= j < i ==> (#[trigger] values@[j]) == old(values)@[j],
+            forall|j: int| i <= j < values@.len()
+                ==> (#[trigger] values@[j]) == staged_operand(old(values)@[j]),
+            forall|j: int| i <= j < values@.len()
+                && old(values)@[j] == HostOperand::Numeric ==> #[trigger] accepts@[j],
+        decreases i - start,
+    {
+        let slot = i - 1;
+        let tag = values[slot];
+        assert(tag == old(values)@[slot as int]);
+        if matches!(tag, HostOperand::Other) {
+            return (i, true);
+        }
+        if matches!(tag, HostOperand::Numeric) {
+            if !accepts[slot] {
+                assert(!accepts@[(i - 1) as int]);
+                return (i, false);
+            }
+            assert(accepts@[slot as int]);
+            values.set(slot, HostOperand::Bytes);
+        }
+        assert(values@[slot as int] == staged_operand(old(values)@[slot as int]));
+        i = slot;
+    }
+    (i, true)
+}
+
 // The caller reads both operands without popping them. Only a
 // successful binary operation permits removal of the operand suffix.
 fn stage_pair(values:&mut Vec<Vec<u8>>,result:Result<Vec<u8>,()>)

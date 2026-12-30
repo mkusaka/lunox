@@ -1087,6 +1087,45 @@ verus! {
         }
     }
 
+    enum ClosureReservation {
+        Refused,
+        WorkerError,
+        Published(i64),
+    }
+
+    // Once client storage is reserved, the protected worker request
+    // either transfers it to the published C mapping or frees it.
+    fn reserved_closure_checkpoint(
+        upvalues: usize, first_ok: bool, retry_ok: bool, worker_error: bool, wire: i64,
+    ) -> (out: (ClosureReservation, bool, usize, bool))
+        requires
+            0 < upvalues <= 255,
+            !worker_error ==> wire != 0 && wire != i64::MIN,
+        ensures
+            out.1 == (first_ok || retry_ok),
+            out.2 == if (first_ok || retry_ok) && worker_error { 1int } else { 0int },
+            matches!(out.0, ClosureReservation::Refused) == (!first_ok && !retry_ok),
+            matches!(out.0, ClosureReservation::WorkerError)
+                == ((first_ok || retry_ok) && worker_error),
+            matches!(out.0, ClosureReservation::Published(_))
+                == ((first_ok || retry_ok) && !worker_error),
+            out.3 == ((first_ok || retry_ok) && !worker_error && wire < 0),
+    {
+        if !first_ok && !retry_ok {
+            // The worker does not receive the closure request, so it
+            // cannot drain the upvalues on this edge.
+            return (ClosureReservation::Refused, false, 0, false);
+        }
+        if worker_error {
+            return (ClosureReservation::WorkerError, true, 1, false);
+        }
+        let (identity, step) = finish_closure_checkpoint(upvalues, wire, true);
+        match identity {
+            Some(identity) => (ClosureReservation::Published(identity), true, 0, step),
+            None => unreachable!(),
+        }
+    }
+
     // Operand and result paths debit only after successfully publishing a
     // string at the active C concat scope's depth. The returned hint is ignored.
     fn concat_publication_debt(
@@ -2044,6 +2083,32 @@ verus! {
 // END worker_closure_checkpoint
 
 // BEGIN client_closure_checkpoint
+// /* The client reservation is private until the worker publishes the
+//  * closure. Release it if the worker fails before that publication. */
+// static int64_t push_reserved_closure(lua_State *L,int64_t handle,int n,
+//                                      FunctionAddress *closure,size_t bytes) {
+//     jmp_buf scope;
+//     jmp_buf *previous=L->handler;
+//     L->handler=&scope;
+//     int raised;
+//     switch (setjmp(scope)) {
+//     case 0: {
+//         int64_t id=R("closure",handle,n);
+//         L->handler=previous;
+//         return id;
+//     }
+//     case 1: raised=1; break;
+//     case 2: raised=2; break;
+//     case 3: raised=3; break;
+//     case 4: raised=4; break;
+//     default: abort();
+//     }
+//     L->handler=previous;
+//     client_resize(L,closure,bytes,0);
+//     if (previous) longjmp(*previous,raised);
+//     return lua_error(L);
+// }
+//
 // void lua_pushcclosure(lua_State *L,lua_CFunction fn,int n) {
 //     if (n<0 || n>255) client_oom(L);
 //     if (!n) {
@@ -2053,15 +2118,18 @@ verus! {
 //     }
 //     int64_t handle=try_callback_handle(L,fn);
 //     if (!handle) client_oom(L);
-//     int64_t id=R("closure",handle,n);
-//     if (n) {
-//         size_t bytes=closure_extent((size_t)n,1);
-//         FunctionAddress *closure=retry_resize(L,NULL,LUA_TFUNCTION,bytes);
-//         if (!closure) client_oom(L);
-//         if (!id || id==INT64_MIN) abort();
-//         publish_function(L,id<0 ? -id : id,closure,bytes,fn);
-//         if (id<0) R("allocationgc",0,0);
+//     if (!n) {
+//         R("closure",handle,0);
+//         return;
 //     }
+//     /* Upvalues must remain visible if the C allocation is refused. */
+//     size_t bytes=closure_extent((size_t)n,1);
+//     FunctionAddress *closure=retry_resize(L,NULL,LUA_TFUNCTION,bytes);
+//     if (!closure) client_oom(L);
+//     int64_t id=push_reserved_closure(L,handle,n,closure,bytes);
+//     if (!id || id==INT64_MIN) abort();
+//     publish_function(L,id<0 ? -id : id,closure,bytes,fn);
+//     if (id<0) R("allocationgc",0,0);
 // }
 // END client_closure_checkpoint
 

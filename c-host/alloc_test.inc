@@ -8891,6 +8891,110 @@ static void run_postallocation_checkpoint(PostAllocation allocation,int fail) {
     free(probe.input);
 }
 
+typedef struct { Ledger ledger; int fail; } ClosureFailure;
+
+static void *closure_failure_alloc(void *ud,void *p,size_t old,size_t bytes) {
+    ClosureFailure *probe=ud;
+    if (probe->fail && !p && old==LUA_TFUNCTION && bytes) {
+        ++probe->ledger.denied;
+        if (probe->fail==1) probe->fail=0;
+        return NULL;
+    }
+    return tracked_alloc(&probe->ledger,p,old,bytes);
+}
+
+static int capture_checked_upvalues(lua_State *L) {
+    lua_pushinteger(L,731);
+    lua_pushboolean(L,1);
+    lua_pushcclosure(L,checked_closure,2);
+    return 1;
+}
+
+static void closure_allocation_failure(int fail) {
+    ClosureFailure probe={0};
+    lua_State *L=lua_newstate(closure_failure_alloc,&probe,1);
+    assert(L);
+    lua_gc(L,LUA_GCSTOP);
+    lua_State *T=lua_newthread(L);
+    lua_pushcfunction(T,capture_checked_upvalues);
+    probe.fail=fail;
+    int count=-1;
+    int status=lua_resume(T,L,0,&count);
+    probe.fail=0;
+    assert(probe.ledger.denied==(size_t)fail);
+    if (fail==2) {
+        assert(status==LUA_ERRMEM && count==3 && lua_gettop(T)==3);
+        assert(lua_isinteger(T,1) && lua_tointeger(T,1)==731);
+        assert(lua_isboolean(T,2) && lua_toboolean(T,2));
+        assert(!strcmp(lua_tostring(T,-1),"not enough memory"));
+    } else {
+        assert(status==LUA_OK && count==1 && lua_tocfunction(T,-1)==checked_closure);
+        assert(lua_getupvalue(T,1,1) && lua_tointeger(T,-1)==731);
+        lua_pop(T,1);
+        assert(lua_getupvalue(T,1,2) && lua_isboolean(T,-1) && lua_toboolean(T,-1));
+        assert(probe.ledger.function_bytes==64);
+    }
+    lua_close(L);
+    assert(!probe.ledger.live);
+}
+
+typedef struct { Ledger ledger; int count; size_t refuse; } ConcatFailure;
+static const lua_Integer CONCAT_NUMBERS[]={94561234,7234567,81234};
+static const char *const CONCAT_TEXT[]={"94561234","7234567","81234"};
+
+static void *concat_failure_alloc(void *ud,void *p,size_t old,size_t bytes) {
+    ConcatFailure *probe=ud;
+    if (!p && bytes && old==LUA_TSTRING && bytes==probe->refuse) {
+        ++probe->ledger.denied;
+        return NULL;
+    }
+    return tracked_alloc(&probe->ledger,p,old,bytes);
+}
+
+static int concat_with_prefix(lua_State *L) {
+    void *ud;
+    lua_getallocf(L,&ud);
+    ConcatFailure *probe=ud;
+    lua_pushinteger(L,789);
+    for (int i=3-probe->count;i<3;++i) lua_pushinteger(L,CONCAT_NUMBERS[i]);
+    lua_concat(L,probe->count);
+    return 1;
+}
+
+static void concat_failure_slots(int count,int converted) {
+    ConcatFailure probe={.count=count};
+    lua_State *L=lua_newstate(concat_failure_alloc,&probe,1);
+    assert(L);
+    lua_gc(L,LUA_GCSTOP);
+    lua_State *T=lua_newthread(L);
+    lua_pushcfunction(T,concat_with_prefix);
+
+    size_t payload=0;
+    if (converted==count) {
+        for (int i=3-count;i<3;++i) payload+=strlen(CONCAT_TEXT[i]);
+    } else payload=strlen(CONCAT_TEXT[2-converted]);
+    probe.refuse=24+payload+1;
+    int results=-1;
+    assert(lua_resume(T,L,0,&results)==LUA_ERRMEM);
+    assert(probe.ledger.denied==2);
+    probe.refuse=0;
+    assert(results==count+2 && lua_gettop(T)==count+2);
+    assert(lua_isinteger(T,1) && lua_tointeger(T,1)==789);
+    for (int i=0;i<count;++i) {
+        int index=i+2;
+        int value=3-count+i;
+        if (i<count-converted) {
+            assert(lua_isinteger(T,index) && lua_tointeger(T,index)==CONCAT_NUMBERS[value]);
+        } else {
+            assert(lua_type(T,index)==LUA_TSTRING);
+            assert(!strcmp(lua_tostring(T,index),CONCAT_TEXT[value]));
+        }
+    }
+    assert(!strcmp(lua_tostring(T,-1),"not enough memory"));
+    lua_close(L);
+    assert(!probe.ledger.live);
+}
+
 static void guest_finalizer_reservation(void) {
     FinalLedger log={0};
     lua_State *L=lua_newstate(guest_final_alloc,&log,1);
@@ -9026,7 +9130,12 @@ static void alloc_test(void) {
         run_preallocation_checkpoint(BEFORE_BUFFER,fail);
     }
     run_postallocation_checkpoint(POST_CLOSURE,0);
+    closure_allocation_failure(1);
+    closure_allocation_failure(2);
     run_postallocation_checkpoint(POST_CONCAT,0);
+    for (int count=2;count<=3;++count)
+        for (int converted=0;converted<=count;++converted)
+            concat_failure_slots(count,converted);
     for (int fail=0;fail<=2;++fail) {
         run_postallocation_checkpoint(POST_FORMAT,fail);
         run_postallocation_checkpoint(POST_VFORMAT,fail);

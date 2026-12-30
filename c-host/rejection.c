@@ -142,6 +142,13 @@ void run_vm(void (*ready)(uintptr_t,int), uintptr_t token,
             assert(transfer(fd,reply,sizeof(reply),1));
             continue;
         }
+        if (!strcmp(op,"closure")) {
+            assert(words[0]>0 && words[1]==1 && !words[2]);
+            int64_t response[]={LX_ERROR,LUA_ERRMEM,sizeof(error)};
+            assert(transfer(fd,response,sizeof(response),1));
+            assert(transfer(fd,error,sizeof(error),1));
+            continue;
+        }
         int64_t id=0;
         assert(words[2]>0 && words[2]<=8 && transfer(fd,&id,(size_t)words[2],0));
         if (!strcmp(op,"tablecommit")) assert(id==next++);
@@ -156,6 +163,8 @@ void run_vm(void (*ready)(uintptr_t,int), uintptr_t token,
     close(fd);
 }
 
+static int noop_callback(lua_State *L) { (void)L; return 0; }
+
 static void rejected(lua_State *L, int tag) {
     size_t before=live;
     jmp_buf scope;
@@ -163,6 +172,7 @@ static void rejected(lua_State *L, int tag) {
     if (!setjmp(scope)) {
         if (tag==LUA_TSTRING) lua_pushexternalstring(L,strdup("hello"),5,dispose,NULL);
         else if (tag==LUA_TUSERDATA) lua_newuserdatauv(L,16384,7);
+        else if (tag==LUA_TFUNCTION) lua_pushcclosure(L,noop_callback,1);
         else lua_createtable(L,64,128);
         abort();
     }
@@ -486,6 +496,7 @@ int main(void) {
         rejected(L,LUA_TSTRING);
         rejected(L,LUA_TUSERDATA);
         rejected(L,LUA_TTABLE);
+        rejected(L,LUA_TFUNCTION);
         assert(disposals==i);
         for (size_t j=0; j<HOST_BUCKETS; ++j)
             assert(!shared(L)->objects[j] && !shared(L)->external[j] && shared(L)->identities[j]==roots[j]);

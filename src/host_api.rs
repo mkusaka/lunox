@@ -1988,6 +1988,49 @@ impl Lua {
         self.get(self.registry, Int(2))
     }
 
+    #[cfg(target_os = "linux")]
+    fn host_concat_convert(&mut self, slot: &mut Value) -> Result<bool> {
+        match slot {
+            Bytes(_) => Ok(true),
+            Int(_) | Float(_) => {
+                let converted = Value::bytes(render(slot));
+                self.host_concat_operand(&converted)?;
+                *slot = converted;
+                Ok(true)
+            }
+            _ => Ok(false),
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn host_concat_prepare(&mut self, values: &mut [Value], base: usize) -> Result<()> {
+        let end = values.len();
+        let left = end - 2;
+        let right = end - 1;
+        // A non-stringlike left operand reaches __concat with both
+        // original values. Otherwise convert the right operand first.
+        if !matches!(values[left], Bytes(_) | Int(_) | Float(_))
+            || !self.host_concat_convert(&mut values[right])?
+        {
+            return Ok(());
+        }
+        let empty = |value: &Value| {
+            matches!(value, Bytes(text)
+                if text.is_empty() && !self.peer.as_ref().unwrap().is_external(text))
+        };
+        let start = if empty(&values[left]) || empty(&values[right]) {
+            left
+        } else {
+            base
+        };
+        for slot in values[start..right].iter_mut().rev() {
+            if !self.host_concat_convert(slot)? {
+                break;
+            }
+        }
+        Ok(())
+    }
+
     // Keep the C stack prefix intact. Use the same run selection,
     // number interning and empty-string shortcuts as the interpreters.
     fn host_concat(&mut self, s: &mut ApiStack, count: usize) -> Result<()> {
@@ -1999,6 +2042,8 @@ impl Lua {
             s.values.push(value);
         }
         while s.values.len() - base > 1 {
+            #[cfg(target_os = "linux")]
+            self.host_concat_prepare(&mut s.values, base)?;
             if let Some((start, value)) =
                 self.concat_run(base, s.values.len(), |i| Ok(s.values[i].clone()))?
             {

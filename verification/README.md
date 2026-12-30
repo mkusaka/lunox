@@ -3121,6 +3121,16 @@ the original numeric tag and a longer window yields the concatenated
 bytes. An excessive count leaves the operands untouched. External
 owners, host allocation and the ABI representation remain outside this
 check.
+For C allocation refusal, `host_concat_prepare_model` tracks the
+published suffix before the primitive concatenation runs. It preserves
+each slot before the suffix, including the refused numeric operand, and
+stages every earlier successful conversion to its right in place. A
+non-stringlike left operand leaves both operands available to the
+metamethod with their original tags. Internal empty-string shortcuts
+limit conversion to the trailing pair. The model takes rendered-value
+classification and per-operand publication outcomes as inputs. It
+abstracts payload bytes, external ownership and callback effects.
+
 This slice assumes ordinary byte-string operands, disjoint register cells,
 a representable total length and no intervening hook or collection effect.
 The proof uses vectors for strings and assumes successful reads and
@@ -4318,10 +4328,15 @@ pointer validity and allocator outcomes.
 
 For a C closure with upvalues, the worker charges 32 bytes plus 16 per
 upvalue and encodes the due hint in the sign of its positive identity.
-The client requests the checkpoint only after allocating and publishing
-that identity. Light C functions skip the charge and followup. The
-model assumes the underlying positive identity and abstracts allocation
-and publication outcomes.
+The client reserves backing storage before sending the closure request,
+so exhaustion after allocation retry leaves all upvalues available to
+the caller. A protected worker error restores the prior client handler,
+releases the still-private reservation once and propagates the error.
+A successful request transfers storage to the positive identity before
+it can request the checkpoint. Light C functions skip the reservation,
+charge and followup. The model assumes a valid positive worker identity
+and a completed client release. Worker mutations before a worker error
+and malformed wire replies fall outside this projection.
 
 C API concatenation scopes string charges to the request's current VM
 depth. Successful operand or result publication can debit fresh string

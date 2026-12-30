@@ -1714,6 +1714,48 @@ impl FailedCallback {
                 or "Value::Bytes(bytes) => Ok(std::borrow::Cow::Borrowed(bytes))," not in table):
             raise ValueError("review CONCAT validation, fetch and ready register write")
         host = (ROOT / "src/host_api.rs").read_text(encoding="utf8")
+        host_prepare = """    #[cfg(target_os = "linux")]
+    fn host_concat_convert(&mut self, slot: &mut Value) -> Result<bool> {
+        match slot {
+            Bytes(_) => Ok(true),
+            Int(_) | Float(_) => {
+                let converted = Value::bytes(render(slot));
+                self.host_concat_operand(&converted)?;
+                *slot = converted;
+                Ok(true)
+            }
+            _ => Ok(false),
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn host_concat_prepare(&mut self, values: &mut [Value], base: usize) -> Result<()> {
+        let end = values.len();
+        let left = end - 2;
+        let right = end - 1;
+        // A non-stringlike left operand reaches __concat with both
+        // original values. Otherwise convert the right operand first.
+        if !matches!(values[left], Bytes(_) | Int(_) | Float(_))
+            || !self.host_concat_convert(&mut values[right])?
+        {
+            return Ok(());
+        }
+        let empty = |value: &Value| {
+            matches!(value, Bytes(text)
+                if text.is_empty() && !self.peer.as_ref().unwrap().is_external(text))
+        };
+        let start = if empty(&values[left]) || empty(&values[right]) {
+            left
+        } else {
+            base
+        };
+        for slot in values[start..right].iter_mut().rev() {
+            if !self.host_concat_convert(slot)? {
+                break;
+            }
+        }
+        Ok(())
+    }"""
         host_stack = """    fn host_concat(&mut self, s: &mut ApiStack, count: usize) -> Result<()> {
         let base = s.values.len().checked_sub(count).ok_or("missing values")?;
         if count == 0 {
@@ -1723,6 +1765,8 @@ impl FailedCallback {
             s.values.push(value);
         }
         while s.values.len() - base > 1 {
+            #[cfg(target_os = "linux")]
+            self.host_concat_prepare(&mut s.values, base)?;
             if let Some((start, value)) =
                 self.concat_run(base, s.values.len(), |i| Ok(s.values[i].clone()))?
             {
@@ -1736,7 +1780,7 @@ impl FailedCallback {
         }
         Ok(())
     }"""
-        if host.count(host_stack) != 1:
+        if host.count(host_stack) != 1 or host.count(host_prepare) != 1:
             raise ValueError("review C stack concatenation and empty result")
         tree = """            Expr::Concat(parts) => {
                 // Evaluate left to right before invoking any __concat

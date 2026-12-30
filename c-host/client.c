@@ -1700,6 +1700,32 @@ _Static_assert(sizeof(natives)/sizeof(*natives)==256,"native_handle entry count"
 #undef NATIVE_ROWS
 #undef NATIVE_ROW
 
+/* The client reservation is private until the worker publishes the
+ * closure. Release it if the worker fails before that publication. */
+static int64_t push_reserved_closure(lua_State *L,int64_t handle,int n,
+                                     FunctionAddress *closure,size_t bytes) {
+    jmp_buf scope;
+    jmp_buf *previous=L->handler;
+    L->handler=&scope;
+    int raised;
+    switch (setjmp(scope)) {
+    case 0: {
+        int64_t id=R("closure",handle,n);
+        L->handler=previous;
+        return id;
+    }
+    case 1: raised=1; break;
+    case 2: raised=2; break;
+    case 3: raised=3; break;
+    case 4: raised=4; break;
+    default: abort();
+    }
+    L->handler=previous;
+    client_resize(L,closure,bytes,0);
+    if (previous) longjmp(*previous,raised);
+    return lua_error(L);
+}
+
 void lua_pushcclosure(lua_State *L,lua_CFunction fn,int n) {
     if (n<0 || n>255) client_oom(L);
     if (!n) {
@@ -1709,15 +1735,18 @@ void lua_pushcclosure(lua_State *L,lua_CFunction fn,int n) {
     }
     int64_t handle=try_callback_handle(L,fn);
     if (!handle) client_oom(L);
-    int64_t id=R("closure",handle,n);
-    if (n) {
-        size_t bytes=closure_extent((size_t)n,1);
-        FunctionAddress *closure=retry_resize(L,NULL,LUA_TFUNCTION,bytes);
-        if (!closure) client_oom(L);
-        if (!id || id==INT64_MIN) abort();
-        publish_function(L,id<0 ? -id : id,closure,bytes,fn);
-        if (id<0) R("allocationgc",0,0);
+    if (!n) {
+        R("closure",handle,0);
+        return;
     }
+    /* Upvalues must remain visible if the C allocation is refused. */
+    size_t bytes=closure_extent((size_t)n,1);
+    FunctionAddress *closure=retry_resize(L,NULL,LUA_TFUNCTION,bytes);
+    if (!closure) client_oom(L);
+    int64_t id=push_reserved_closure(L,handle,n,closure,bytes);
+    if (!id || id==INT64_MIN) abort();
+    publish_function(L,id<0 ? -id : id,closure,bytes,fn);
+    if (id<0) R("allocationgc",0,0);
 }
 static lua_CFunction callback_address(lua_State *L,int64_t h) {
     if (h<0) {

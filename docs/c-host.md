@@ -690,7 +690,12 @@ and control flow through callbacks.
   before both the Lua reader and parser-anchor allocation, including
   when the allocator refuses the new thread or anchor. Nonempty
   concatenations and C closures with upvalues check GC after producing
-  their results. The format APIs run the checkpoint after releasing
+  their results. C closure creation reserves its backing memory before
+  consuming upvalues, so a refusal leaves the original slots intact.
+  C concatenation updates numeric operands from right to left as their
+  conversions succeed. If a later allocation fails, the failed frame
+  retains those converted slots, the untouched operands and its prefix.
+  The format APIs run the checkpoint after releasing
   their temporary buffer. In the allocation-refusal comparison,
   `lua_pushvfstring` returns NULL and `lua_pushfstring` raises a memory
   error. A refused temporary buffer can still allow the variadic-list
