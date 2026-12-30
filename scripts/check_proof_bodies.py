@@ -9374,13 +9374,26 @@ def check_register_fragment():
         if matches!(result, Ok(ByteExit::Return(_)))
             && self.bridge_entry()
             && !self.debug_state.hook_enabled
-            && frame.function.proto.flags & 1 == 0
             && let Some(owner) = owner
             && let [.., caller, _] = self.debug_state.locals.as_slice()
         {
-            caller.restore_call_window(owner, &frame.regs);
+            let proto = &frame.function.proto;
+            let hidden = proto.flags & 1 != 0;
+            let fixed = if hidden {
+                usize::from(proto.num_params)
+            } else {
+                0
+            };
+            with_extra(frame.varargs.as_ref(), |extra| {
+                let extra = if hidden { extra } else { &[] };
+                let window = std::iter::repeat_n(Value::Nil, fixed)
+                    .chain(extra.iter().cloned())
+                    .chain(hidden.then_some(Value::Function(owner)))
+                    .chain(frame.regs.iter().map(|cell| cell.borrow().clone()));
+                caller.restore_call_window(owner, window);
+            });
         }"""
-    bridge_window = """    pub(super) fn restore_call_window(&self, owner: usize, child: &[Slot]) {
+    bridge_window = """    pub(super) fn restore_call_window(&self, owner: usize, child: impl Iterator<Item = Value>) {
         use crate::opcode::{Instruction, Opcode};
         let Some(view) = &self.view else { return };
         let Some(&word) = view.function.proto.code.get(view.pc) else {
@@ -9397,14 +9410,20 @@ def check_register_fragment():
         {
             return;
         }
-        for (dst, src) in view.regs[a + 1..].iter().zip(child) {
-            let value = src.borrow().clone();
+        for (dst, value) in view.regs[a + 1..].iter().zip(child) {
             dst.replace(value);
         }
     }"""
-    if (source.count(bridge_return) != 1
-            or (ROOT / "src/locals.rs").read_text(encoding="utf8").count(bridge_window) != 1):
-        raise ValueError("review fixed loader call register window restoration")
+    bridge_extra = """pub(super) fn with_extra<T>(extra: Option<&Extra>, read: impl FnOnce(&[Value]) -> T) -> T {
+    match extra {
+        Some(values) => read(&values.borrow()),
+        None => read(&[]),
+    }
+}"""
+    locals_source = (ROOT / "src/locals.rs").read_text(encoding="utf8")
+    if (source.count(bridge_return) != 1 or locals_source.count(bridge_window) != 1
+            or locals_source.count(bridge_extra) != 1):
+        raise ValueError("review loader call register window restoration")
     # Both interpreters must fetch the current slots, including hook edits.
     ast = (ROOT / "src/vm.rs").read_text(encoding="utf8")
     slots = """control = crate::numeric_loop::Control::from_slots([
@@ -10403,29 +10422,14 @@ fn primitive_math_with_mul(
         if !matches!(op, "==" | "~=" | "<" | ">" | "<=" | ">=") {
             return Ok(false);
         }
-        let (reg, literal, swap) = match (left, right) {
-            (Expr::Var(x), lit) if self.local(x).is_some() => (self.local(x), lit, false),
-            (lit, Expr::Var(y)) if self.local(y).is_some() => (self.local(y), lit, true),
-            (Expr::Var(name), Expr::Bytes(text)) | (Expr::Bytes(text), Expr::Var(name))
-                if matches!(op, "==" | "~=") =>
-            {
-                let Some(upvalue) = self.upvalue(name) else {
-                    return Ok(false);
-                };
-                let index = self.constant(Constant::Bytes(text.clone()));
-                if !short_constant(index) {
-                    return Ok(false);
-                }
-                self.register(scratch)?;
-                self.emit(Op::Getupval, scratch, upvalue, 0)?;
-                let word = lowering::compare_pool(op, byte(scratch)?, byte(index)?, jump_on_true)
-                    .ok_or("invalid constant comparison")?;
-                self.proto.code.push(word);
-                return Ok(true);
-            }
+        let (name, literal, swap) = match (left, right) {
+            (Expr::Var(x), lit) if self.local(x).is_some() => (x, lit, false),
+            (lit, Expr::Var(y)) if self.local(y).is_some() => (y, lit, true),
+            (Expr::Var(x), lit) => (x, lit, false),
+            (lit, Expr::Var(y)) => (y, lit, true),
             _ => return Ok(false),
         };
-        let a = reg.ok_or("missing comparison local")?;
+        let local = self.local(name);
         let op = lowering::comparison_order(op, swap);
         let constant = match literal {
             Expr::Bytes(s) => Constant::Bytes(s.clone()),
@@ -10443,24 +10447,39 @@ fn primitive_math_with_mul(
             }
             _ => None,
         };
-        if let Some((n, float)) = immediate {
-            let word = lowering::compare_small(op, byte(a)?, n, float, jump_on_true)
-                .ok_or("invalid immediate comparison")?;
-            self.proto.code.push(word);
+        if local.is_none() && matches!(&constant, Constant::Float(_)) {
+            return Ok(false);
+        }
+        let captured = if local.is_none() {
+            let Some(index) = self.upvalue(name) else {
+                return Ok(false);
+            };
+            Some(index)
+        } else {
+            None
+        };
+        let a = local.unwrap_or(scratch);
+        let word = if let Some((n, float)) = immediate {
+            lowering::compare_small(op, byte(a)?, n, float, jump_on_true)
+                .ok_or("invalid immediate comparison")?
         } else if matches!(op, "==" | "~=")
             && let index = self.constant(constant)
             && short_constant(index)
         {
-            let word = lowering::compare_pool(op, byte(a)?, byte(index)?, jump_on_true)
-                .ok_or("invalid constant comparison")?;
-            self.proto.code.push(word);
+            lowering::compare_pool(op, byte(a)?, byte(index)?, jump_on_true)
+                .ok_or("invalid constant comparison")?
+        } else if local.is_some() {
+            self.expr(literal, scratch)?;
+            lowering::relation(op, byte(a)?, byte(scratch)?, jump_on_true)
+                .ok_or("unknown comparison operator")?
         } else {
-            let b = scratch;
-            self.expr(literal, b)?;
-            let word = lowering::relation(op, byte(a)?, byte(b)?, jump_on_true)
-                .ok_or("unknown comparison operator")?;
-            self.proto.code.push(word);
+            return Ok(false);
+        };
+        if let Some(index) = captured {
+            self.register(scratch)?;
+            self.emit(Op::Getupval, scratch, index, 0)?;
         }
+        self.proto.code.push(word);
         Ok(true)
     }
 

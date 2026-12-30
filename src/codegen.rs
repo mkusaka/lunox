@@ -817,29 +817,14 @@ impl Generator<'_> {
         if !matches!(op, "==" | "~=" | "<" | ">" | "<=" | ">=") {
             return Ok(false);
         }
-        let (reg, literal, swap) = match (left, right) {
-            (Expr::Var(x), lit) if self.local(x).is_some() => (self.local(x), lit, false),
-            (lit, Expr::Var(y)) if self.local(y).is_some() => (self.local(y), lit, true),
-            (Expr::Var(name), Expr::Bytes(text)) | (Expr::Bytes(text), Expr::Var(name))
-                if matches!(op, "==" | "~=") =>
-            {
-                let Some(upvalue) = self.upvalue(name) else {
-                    return Ok(false);
-                };
-                let index = self.constant(Constant::Bytes(text.clone()));
-                if !short_constant(index) {
-                    return Ok(false);
-                }
-                self.register(scratch)?;
-                self.emit(Op::Getupval, scratch, upvalue, 0)?;
-                let word = lowering::compare_pool(op, byte(scratch)?, byte(index)?, jump_on_true)
-                    .ok_or("invalid constant comparison")?;
-                self.proto.code.push(word);
-                return Ok(true);
-            }
+        let (name, literal, swap) = match (left, right) {
+            (Expr::Var(x), lit) if self.local(x).is_some() => (x, lit, false),
+            (lit, Expr::Var(y)) if self.local(y).is_some() => (y, lit, true),
+            (Expr::Var(x), lit) => (x, lit, false),
+            (lit, Expr::Var(y)) => (y, lit, true),
             _ => return Ok(false),
         };
-        let a = reg.ok_or("missing comparison local")?;
+        let local = self.local(name);
         let op = lowering::comparison_order(op, swap);
         let constant = match literal {
             Expr::Bytes(s) => Constant::Bytes(s.clone()),
@@ -857,24 +842,39 @@ impl Generator<'_> {
             }
             _ => None,
         };
-        if let Some((n, float)) = immediate {
-            let word = lowering::compare_small(op, byte(a)?, n, float, jump_on_true)
-                .ok_or("invalid immediate comparison")?;
-            self.proto.code.push(word);
+        if local.is_none() && matches!(&constant, Constant::Float(_)) {
+            return Ok(false);
+        }
+        let captured = if local.is_none() {
+            let Some(index) = self.upvalue(name) else {
+                return Ok(false);
+            };
+            Some(index)
+        } else {
+            None
+        };
+        let a = local.unwrap_or(scratch);
+        let word = if let Some((n, float)) = immediate {
+            lowering::compare_small(op, byte(a)?, n, float, jump_on_true)
+                .ok_or("invalid immediate comparison")?
         } else if matches!(op, "==" | "~=")
             && let index = self.constant(constant)
             && short_constant(index)
         {
-            let word = lowering::compare_pool(op, byte(a)?, byte(index)?, jump_on_true)
-                .ok_or("invalid constant comparison")?;
-            self.proto.code.push(word);
+            lowering::compare_pool(op, byte(a)?, byte(index)?, jump_on_true)
+                .ok_or("invalid constant comparison")?
+        } else if local.is_some() {
+            self.expr(literal, scratch)?;
+            lowering::relation(op, byte(a)?, byte(scratch)?, jump_on_true)
+                .ok_or("unknown comparison operator")?
         } else {
-            let b = scratch;
-            self.expr(literal, b)?;
-            let word = lowering::relation(op, byte(a)?, byte(b)?, jump_on_true)
-                .ok_or("unknown comparison operator")?;
-            self.proto.code.push(word);
+            return Ok(false);
+        };
+        if let Some(index) = captured {
+            self.register(scratch)?;
+            self.emit(Op::Getupval, scratch, index, 0)?;
         }
+        self.proto.code.push(word);
         Ok(true)
     }
 
@@ -2523,6 +2523,116 @@ mod tests {
                 .iter()
                 .any(|&word| matches!(Instruction(word).opcode(), Ok(Op::Loadk | Op::Loadkx)))
         );
+        Ok(())
+    }
+
+    #[test]
+    fn captured_scalar_comparisons_share_one_scratch_register() -> Result<()> {
+        let proto = compile_chunk(
+            br#"
+                local function make(kind)
+                    return function()
+                        if kind == nil then return true end
+                        if false ~= kind then return false end
+                        if -127 < kind then return true end
+                        if kind <= 128 then return false end
+                        if kind == -128 then return true end
+                    end
+                end
+                return make
+            "#,
+            b"=captured-scalar-comparisons",
+        )?;
+        let nested = &proto.protos[0].protos[0];
+        let mut comparisons = vec![];
+        for pair in nested.code.windows(2) {
+            let load = Instruction(pair[0]);
+            let compare = Instruction(pair[1]);
+            match compare.opcode()? {
+                Op::Eqk | Op::Gti | Op::Lei => {
+                    assert_eq!(load.opcode()?, Op::Getupval);
+                    assert_eq!(load.a(), compare.a());
+                    assert_eq!(load.b(), 0);
+                    comparisons.push(compare);
+                }
+                _ => {}
+            }
+        }
+        let [nil, boolean, minimum, maximum, pooled] = comparisons.as_slice() else {
+            panic!("expected five captured comparisons");
+        };
+        assert_eq!(nested.constants[nil.b()], Constant::Nil);
+        assert!(!nil.k());
+        assert_eq!(nested.constants[boolean.b()], Constant::Bool(false));
+        assert!(boolean.k());
+        assert_eq!(
+            (minimum.opcode()?, minimum.sb(), minimum.c()),
+            (Op::Gti, -127, 0)
+        );
+        assert_eq!(
+            (maximum.opcode()?, maximum.sb(), maximum.c()),
+            (Op::Lei, 128, 0)
+        );
+        assert_eq!(nested.constants[pooled.b()], Constant::Int(-128));
+        assert!(!nested.code.iter().any(|&word| matches!(
+            Instruction(word).opcode(),
+            Ok(Op::Loadk | Op::Loadkx | Op::Loadi)
+        )));
+        Ok(())
+    }
+
+    #[test]
+    fn captured_comparison_uses_registers_after_the_short_pool() -> Result<()> {
+        let literals = (0..256)
+            .map(|i| format!("'pool-{i}'"))
+            .collect::<Vec<_>>()
+            .join(",");
+        for (source_literal, expected_load) in [
+            ("nil", Op::Loadnil),
+            ("false", Op::Loadfalse),
+            ("-128", Op::Loadi),
+            ("1234567", Op::Loadk),
+            ("'overflow'", Op::Loadk),
+        ] {
+            let source = format!(
+                "local function make(kind)
+                    return function()
+                        local t = {{{literals}}}
+                        if kind == {source_literal} then return t end
+                    end
+                end
+                return make"
+            );
+            let proto = compile_chunk(source.as_bytes(), b"=captured-wide-pool")?;
+            let nested = &proto.protos[0].protos[0];
+            let Some(pair) = nested
+                .code
+                .windows(3)
+                .find(|triple| matches!(Instruction(triple[2]).opcode(), Ok(Op::Eq)))
+            else {
+                panic!("expected a register comparison for {source_literal}");
+            };
+            let capture = Instruction(pair[0]);
+            let literal = Instruction(pair[1]);
+            let compare = Instruction(pair[2]);
+            assert_eq!(capture.opcode()?, Op::Getupval);
+            assert_eq!(literal.opcode()?, expected_load);
+            assert_eq!((compare.a(), compare.b()), (capture.a(), literal.a()));
+            assert_ne!(capture.a(), literal.a());
+            match source_literal {
+                "-128" => assert_eq!(literal.sbx(), -128),
+                "1234567" => {
+                    assert!(literal.bx() >= 256);
+                    assert_eq!(nested.constants[literal.bx()], Constant::Int(1234567));
+                }
+                "'overflow'" => {
+                    assert!(literal.bx() >= 256);
+                    assert!(matches!(&nested.constants[literal.bx()],
+                        Constant::Bytes(s) if s.as_slice() == b"overflow"));
+                }
+                _ => {}
+            }
+        }
         Ok(())
     }
 

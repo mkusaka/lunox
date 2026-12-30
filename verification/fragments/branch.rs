@@ -428,14 +428,17 @@ fn lower_local_integer_condition(
 
 // GETUPVAL loads the current captured value into scratch. EQK reads
 // the literal directly from the pool, so no second temporary is written.
-fn upvalue_string_branch(
+fn upvalue_scalar_pool_branch(
     r: &mut Frame, upvalues: &[Value], id: u8, scratch: u8, key: u8,
     op: &str, jump_on_true: bool, target: usize,
 ) -> (out: Result<()>)
     requires
         op@ == "=="@ || op@ == "~="@,
         id < upvalues@.len(), scratch < old(r).regs@.len(), key < old(r).constants@.len(),
-        old(r).constants@[key as int] is Text,
+        match old(r).constants@[key as int] {
+            Value::Text(..) | Value::Nil | Value::Bool(_) | Value::Int(_) => true,
+            _ => false,
+        },
         old(r).pc + 3 < old(r).code.len(), target < old(r).code.len(),
         -16777215 <= target - old(r).pc - 3 <= 16777216,
     ensures
@@ -468,6 +471,52 @@ fn upvalue_string_branch(
     } else {
         r.jump(1)
     }
+}
+
+// A signed integer immediate needs only the capture scratch slot.
+// The ready comparison limb reuses the existing patched-jump proof.
+fn upvalue_integer_immediate_branch(
+    r: &mut Frame, upvalues: &[Value], id: u8, scratch: u8, literal: i64,
+    op: &str, swap: bool, target: usize,
+) -> (out: Result<()>)
+    requires
+        known(op@), id < upvalues@.len(), scratch < old(r).regs@.len(),
+        upvalues@[id as int] is Int, -127 <= literal <= 128,
+        old(r).pc + 3 < old(r).code.len(), target < old(r).code.len(),
+        -16777215 <= target - old(r).pc - 3 <= 16777216,
+    ensures
+        out.is_ok(), final(r).constants@ == old(r).constants@,
+        final(r).regs@ == old(r).regs@.update(scratch as int, upvalues@[id as int]),
+        ({
+            let pc = old(r).pc as int;
+            let load = final(r).code@[pc];
+            let cmp = final(r).code@[pc + 1];
+            let branch = final(r).code@[pc + 2];
+            let x = upvalues@[id as int]->Int_0;
+            let predicate = if swap { holds(op@, literal, x) } else { holds(op@, x, literal) };
+            &&& tag(load) == 9 && a_of(load) == scratch && b_of(load) == id
+            &&& tag(cmp) == small_tag(ordered_op(op@, swap))
+            &&& a_of(cmp) == scratch && b_of(cmp) - 127 == literal && c_of(cmp) == 0
+            &&& tag(branch) == 56 && pc + 3 + delta(branch) == target
+            &&& final(r).pc == if predicate { pc + 3 } else { target as int }
+        }),
+{
+    let pc = r.pc;
+    r.code.set(pc, abc::encode(9, scratch, id, 0, false));
+    let load = r.fetch()?;
+    r.write(load.a(), upvalues[load.b()])?;
+    compare_branch(r, op, swap, scratch, literal, None, false, target)
+}
+
+// Pool ordinal 255 remains eligible; 256 and above must use the
+// ordinary register lowering unless the literal uses an immediate.
+fn captured_comparison_form(immediate: Option<i64>, equality: bool, index: usize)
+    -> (form: u8)
+    requires immediate.is_some() ==> -127 <= immediate.unwrap() <= 128,
+    ensures form == if immediate.is_some() { 1u8 }
+        else if equality && index <= 255 { 2u8 } else { 0u8 },
+{
+    if immediate.is_some() { 1 } else if equality && index <= 255 { 2 } else { 0 }
 }
 
 }

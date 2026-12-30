@@ -1109,12 +1109,15 @@ target and matching interned index are inputs. Scratch-register
 fallbacks, float operands, and metamethod comparisons are outside
 this optimized slice.
 
-A captured variable compared with a short-index string literal
-lowers to GETUPVAL followed by EQK. The proof checks both instruction
-fields and the paired JMP, and shows that only the upvalue scratch
-slot is written. No instruction materializes the literal in a slot.
-Text values are projected by byte content, and the proof takes the
-captured slot and matching constant index from compiler resolution.
+Captured scalar equality can use GETUPVAL followed by EQK for a
+short pool index. The model covers nil, boolean, integer and string
+pool operands. Signed-byte integer comparisons instead use the
+immediate family, with swapped operand order when needed. Both
+optimized paths write only the capture scratch slot. A pool index
+above 255 selects register lowering when no immediate applies.
+The checker follows compiler selection and patched jumps. Pool
+interning, equality of text content tokens and resolved upvalues
+are inputs to the refinement.
 
 ## Arithmetic and runtime models
 
@@ -4909,9 +4912,14 @@ checks assume binary64 multiplication with round-to-nearest, ties-to-even.
 The integer rounding oracle and Lua comparisons cover numerical results
 separately. Signaling NaN behavior depends on the host platform.
 
-For a fixed-argument Lua call inside a nested C loader, the
-`restore_bridge_window` projection copies the overlapping child registers
-above the function slot and preserves all other caller cells. The checker
-pins the runtime guard and the copy loop. The proof assumes distinct
-register cells, a matching owner and a normal return before result
-placement. It does not cover hook edits, varargs or tail-call reuse.
+On a normal Lua return inside a nested C loader, `restore_bridge_window`
+models the register window before result placement. A fixed-argument
+callee contributes its live registers. A hidden-vararg callee
+contributes nil for each old fixed argument, the current extra values,
+a copy of the callee function, and the live registers in that order.
+The copy stops when the caller cells or child values run out, preserving
+the original function slot and all cells outside the overlap. The
+checker pins the runtime eligibility checks, extra lookup, iterator
+order and copy loop. The model assumes distinct register cells and takes
+the owner and current register values from the matching CALL and the
+returned frame. Hook-enabled and tail-call paths are outside its scope.

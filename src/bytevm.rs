@@ -1268,11 +1268,24 @@ impl Lua {
         if matches!(result, Ok(ByteExit::Return(_)))
             && self.bridge_entry()
             && !self.debug_state.hook_enabled
-            && frame.function.proto.flags & 1 == 0
             && let Some(owner) = owner
             && let [.., caller, _] = self.debug_state.locals.as_slice()
         {
-            caller.restore_call_window(owner, &frame.regs);
+            let proto = &frame.function.proto;
+            let hidden = proto.flags & 1 != 0;
+            let fixed = if hidden {
+                usize::from(proto.num_params)
+            } else {
+                0
+            };
+            with_extra(frame.varargs.as_ref(), |extra| {
+                let extra = if hidden { extra } else { &[] };
+                let window = std::iter::repeat_n(Value::Nil, fixed)
+                    .chain(extra.iter().cloned())
+                    .chain(hidden.then_some(Value::Function(owner)))
+                    .chain(frame.regs.iter().map(|cell| cell.borrow().clone()));
+                caller.restore_call_window(owner, window);
+            });
         }
         #[cfg(all(feature = "c-host", target_os = "linux"))]
         if result.is_err()

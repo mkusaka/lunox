@@ -1171,30 +1171,87 @@ fn execute(r:&mut Frame, fuel:usize) -> (out:Result<()>)
         // END RUST
     }
 
-// Fixed Lua calls in a C loader bridge share stack positions. The
-// ordinary result transfer overwrites only its destination interval.
-fn restore_bridge_window(parent: &mut Vec<Value>, child: &Vec<Value>, a: usize)
-    requires a < old(parent).len(),
+// A hidden-vararg frame relocates the callee and its live registers.
+// Its old fixed argument positions become nil, and the extras stay
+// between those positions and the relocated callee.
+spec fn bridge_slot(hidden: bool, fixed: nat, extra: Seq<Value>,
+                    owner: Value, child: Seq<Value>, i: int) -> Option<Value>
+    recommends 0 <= i,
+{
+    if !hidden {
+        if i < child.len() { Some(child[i]) } else { None }
+    } else if i < fixed {
+        Some(Nil)
+    } else if i < fixed + extra.len() {
+        Some(extra[i - fixed])
+    } else if i == fixed + extra.len() {
+        Some(owner)
+    } else if i - fixed - extra.len() - 1 < child.len() {
+        Some(child[i - fixed - extra.len() - 1])
+    } else {
+        None
+    }
+}
+
+// Consume the modeled iterator only while a caller cell is available.
+// The owner represents the function value found in the guarded CALL slot.
+fn restore_bridge_window(parent: &mut Vec<Value>, child: &Vec<Value>, a: usize,
+                         hidden: bool, fixed: usize, extra: &Vec<Value>, owner: Value)
+    requires a < old(parent).len(), old(parent)@[a as int] == owner,
     ensures
         final(parent).len() == old(parent).len(),
         forall |j:int| 0 <= j < old(parent).len() ==>
-            #[trigger] final(parent)@[j] == if a < j <= a + child.len() {
-                child@[j - a - 1]
-            } else { old(parent)@[j] },
+            #[trigger] final(parent)@[j] == if j <= a {
+                old(parent)@[j]
+            } else {
+                match bridge_slot(hidden, fixed as nat, extra@, owner, child@, j - a - 1) {
+                    Some(value) => value,
+                    None => old(parent)@[j],
+                }
+            },
 {
-    let mut i = a + 1;
-    while i < parent.len() && i - a - 1 < child.len()
+    let mut dst = a + 1;
+    while dst < parent.len()
         invariant
-            a < i <= parent.len(),
+            a < dst <= parent.len(),
             parent.len() == old(parent).len(),
-            i - a - 1 <= child.len(),
-            forall |j:int| 0 <= j < parent.len() ==> #[trigger] parent@[j] ==
-                if a < j < i { child@[j - a - 1] } else { old(parent)@[j] },
-        decreases parent.len() - i,
+            forall |j:int| 0 <= j < parent.len() ==>
+                #[trigger] parent@[j] == if a < j < dst {
+                    match bridge_slot(hidden, fixed as nat, extra@, owner, child@, j - a - 1) {
+                        Some(value) => value,
+                        None => old(parent)@[j],
+                    }
+                } else { old(parent)@[j] },
+        decreases parent.len() - dst,
     {
-        let value = child[i - a - 1];
-        parent.set(i, value);
-        i += 1;
+        let offset = dst - a - 1;
+        let value = if hidden && offset < fixed {
+            Some(Nil)
+        } else if hidden {
+            let rest = offset - fixed;
+            if rest < extra.len() {
+                Some(extra[rest])
+            } else if rest == extra.len() {
+                Some(owner)
+            } else {
+                let register = rest - extra.len() - 1;
+                if register < child.len() { Some(child[register]) } else { None }
+            }
+        } else if offset < child.len() {
+            Some(child[offset])
+        } else {
+            None
+        };
+        assert(value == bridge_slot(hidden, fixed as nat, extra@, owner, child@, offset as int));
+        if let Some(value) = value {
+            parent.set(dst, value);
+        } else {
+            assert forall |j:int| dst <= j < parent.len() implies
+                #[trigger] bridge_slot(hidden, fixed as nat, extra@, owner, child@, j - a - 1)
+                    == None by {};
+            return;
+        }
+        dst += 1;
     }
 }
 

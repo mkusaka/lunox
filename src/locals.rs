@@ -455,10 +455,10 @@ impl Locals {
         }
     }
 
-    // Lua reuses the slots above CALL's function for a fixed-argument
-    // callee. The result transfer only overwrites its requested suffix.
+    // Lua reuses the slots above CALL's function for the callee.
+    // Result transfer then overwrites its requested destination range.
     #[cfg(all(feature = "c-host", target_os = "linux"))]
-    pub(super) fn restore_call_window(&self, owner: usize, child: &[Slot]) {
+    pub(super) fn restore_call_window(&self, owner: usize, child: impl Iterator<Item = Value>) {
         use crate::opcode::{Instruction, Opcode};
         let Some(view) = &self.view else { return };
         let Some(&word) = view.function.proto.code.get(view.pc) else {
@@ -475,8 +475,7 @@ impl Locals {
         {
             return;
         }
-        for (dst, src) in view.regs[a + 1..].iter().zip(child) {
-            let value = src.borrow().clone();
+        for (dst, value) in view.regs[a + 1..].iter().zip(child) {
             dst.replace(value);
         }
     }
