@@ -25,7 +25,7 @@ fn check_proto(p: &Proto, depth: usize) -> Result<()> {
         if !matches!(p.flags, HIDDEN_ARGS | TABLE_ARGS) || p.max_stack <= p.num_params {
             return Err("invalid variadic frame".into());
         }
-        require(p, 0, "VARARGPREP")?;
+        require(p, 0, Opcode::Varargprep)?;
     }
     let mut pc = 0;
     let mut open = None;
@@ -65,10 +65,13 @@ fn at(p: &Proto, pc: usize) -> Result<Instruction> {
         .ok_or_else(|| "missing instruction".into())
 }
 
-fn require(p: &Proto, pc: usize, kind: &str) -> Result<Instruction> {
+fn require(p: &Proto, pc: usize, kind: Opcode) -> Result<Instruction> {
     let instruction = at(p, pc)?;
-    if instruction.name()? != kind {
-        return Err(format!("expected {kind} at {pc}"));
+    if instruction.opcode()? != kind {
+        return Err(format!(
+            "expected {} at {pc}",
+            crate::opcode::NAMES[kind as usize]
+        ));
     }
     Ok(instruction)
 }
@@ -153,7 +156,15 @@ pub(crate) fn loop_matches(prep: Instruction, tail: Instruction, generic: bool) 
 // Check both directions so a second tail cannot borrow another loop's frame.
 fn loop_header(p: &Proto, pc: usize, tail: Instruction, generic: bool) -> Result<()> {
     let header = pc.checked_sub(tail.bx()).ok_or("invalid loop back edge")?;
-    let prep = require(p, header, if generic { "TFORPREP" } else { "FORPREP" })?;
+    let prep = require(
+        p,
+        header,
+        if generic {
+            Opcode::Tforprep
+        } else {
+            Opcode::Forprep
+        },
+    )?;
     if !loop_matches(prep, tail, generic) {
         return Err("inconsistent loop bounds".into());
     }
@@ -161,7 +172,7 @@ fn loop_header(p: &Proto, pc: usize, tail: Instruction, generic: bool) -> Result
         require(
             p,
             pc.checked_sub(1).ok_or("missing iterator call")?,
-            "TFORCALL",
+            Opcode::Tforcall,
         )?;
     }
     Ok(())
@@ -169,26 +180,27 @@ fn loop_header(p: &Proto, pc: usize, tail: Instruction, generic: bool) -> Result
 
 // lcode.c emits a fast numeric operation and a fallback metamethod.
 // x - n and x << n may use ADDI/SHRI with the opposite immediate.
-fn check_helper(name: &str, ins: Instruction, helper: Instruction) -> Result<()> {
+fn check_helper(name: Opcode, ins: Instruction, helper: Instruction) -> Result<()> {
+    use Opcode::*;
     let event = match name {
-        "ADDI" if helper.c() == 7 => 7,
-        "SHRI" if helper.c() == 16 => 16,
-        "ADD" | "ADDK" | "ADDI" => 6,
-        "SUB" | "SUBK" => 7,
-        "MUL" | "MULK" => 8,
-        "MOD" | "MODK" => 9,
-        "POW" | "POWK" => 10,
-        "DIV" | "DIVK" => 11,
-        "IDIV" | "IDIVK" => 12,
-        "BAND" | "BANDK" => 13,
-        "BOR" | "BORK" => 14,
-        "BXOR" | "BXORK" => 15,
-        "SHL" | "SHLI" => 16,
-        "SHR" | "SHRI" => 17,
+        Addi if helper.c() == 7 => 7,
+        Shri if helper.c() == 16 => 16,
+        Add | Addk | Addi => 6,
+        Sub | Subk => 7,
+        Mul | Mulk => 8,
+        Mod | Modk => 9,
+        Pow | Powk => 10,
+        Div | Divk => 11,
+        Idiv | Idivk => 12,
+        Band | Bandk => 13,
+        Bor | Bork => 14,
+        Bxor | Bxork => 15,
+        Shl | Shli => 16,
+        Shr | Shri => 17,
         _ => return Err("unsupported arithmetic operation".into()),
     };
     let rhs_ok = match (name, event) {
-        ("ADDI", 7) | ("SHRI", 16) => helper.sb() == -ins.sc(),
+        (Addi, 7) | (Shri, 16) => helper.sb() == -ins.sc(),
         _ => helper.b() == ins.c(),
     };
     if helper.a() != ins.b() || helper.c() != event || !rhs_ok {
@@ -199,13 +211,17 @@ fn check_helper(name: &str, ins: Instruction, helper: Instruction) -> Result<()>
 
 fn check_op(p: &Proto, pc: usize) -> Result<usize> {
     let ins = Instruction(p.code[pc]);
-    let name = ins.name()?;
+    use Opcode::*;
+    let name = ins.opcode()?;
     let (a, b, c) = (ins.a(), ins.b(), ins.c());
     let next = pc + 1;
     let top = usize::from(p.max_stack);
     let span = |base: usize, len: usize| -> Result<()> {
         if !register_span(base, len, top) {
-            return Err(format!("{name}: register range exceeds frame"));
+            return Err(format!(
+                "{}: register range exceeds frame",
+                crate::opcode::NAMES[name as usize]
+            ));
         }
         Ok(())
     };
@@ -238,7 +254,7 @@ fn check_op(p: &Proto, pc: usize) -> Result<usize> {
         Ok(())
     };
     let mut width = 1;
-    if matches!(name, "RETURN" | "TAILCALL") {
+    if matches!(name, Return | Tailcall) {
         let adjustment = if p.flags == HIDDEN_ARGS {
             usize::from(p.num_params) + 1
         } else {
@@ -249,86 +265,86 @@ fn check_op(p: &Proto, pc: usize) -> Result<usize> {
         }
     }
     match name {
-        "RETURN0" => return Ok(1),
-        "RETURN1" => {
+        Return0 => return Ok(1),
+        Return1 => {
             reg(a)?;
             return Ok(1);
         }
-        "RETURN" => {
+        Return => {
             // Both an empty fixed return and an open result list can start
             // one past the last fixed register.
             span(a, b.saturating_sub(1))?;
             return Ok(1);
         }
-        "JMP" => {
+        Jmp => {
             target(p, next, ins.sj())?;
             return Ok(1);
         }
-        "MOVE" | "UNM" | "BNOT" | "NOT" | "LEN" | "GETI" => {
+        Move | Unm | Bnot | Not | Len | Geti => {
             reg(a)?;
             reg(b)?;
         }
-        "LOADI" | "LOADF" | "LOADFALSE" | "LOADTRUE" | "TBC" => reg(a)?,
-        "LOADK" => {
+        Loadi | Loadf | Loadfalse | Loadtrue | Tbc => reg(a)?,
+        Loadk => {
             reg(a)?;
             constant(ins.bx())?;
         }
-        "LOADKX" => {
+        Loadkx => {
             reg(a)?;
-            constant(require(p, next, "EXTRAARG")?.ax())?;
+            constant(require(p, next, Extraarg)?.ax())?;
             width = 2;
         }
-        "LOADNIL" => span(a, b + 1)?,
-        "LFALSESKIP" => {
+        Loadnil => span(a, b + 1)?,
+        Lfalseskip => {
             reg(a)?;
-            if require(p, next, "LOADTRUE")?.a() != a {
+            if require(p, next, Loadtrue)?.a() != a {
                 return Err("boolean result uses different registers".into());
             }
             target(p, next, 1)?;
         }
-        "GETUPVAL" | "SETUPVAL" => {
+        Getupval | Setupval => {
             reg(a)?;
             up(b)?;
         }
-        "GETTABUP" => {
+        Gettabup => {
             reg(a)?;
             up(b)?;
             field(c)?;
         }
-        "GETTABLE" => {
+        Gettable => {
             reg(a)?;
             reg(b)?;
             reg(c)?;
         }
-        "GETFIELD" | "SELF" => {
-            span(a, if name == "SELF" { 2 } else { 1 })?;
+        Getfield | SelfOp => {
+            span(a, if name == SelfOp { 2 } else { 1 })?;
             reg(b)?;
             field(c)?;
         }
-        "SETTABUP" => {
+        Settabup => {
             up(a)?;
             field(b)?;
             value_c()?;
         }
-        "SETTABLE" | "SETFIELD" | "SETI" => {
+        Settable | Setfield | Seti => {
             reg(a)?;
-            if name == "SETTABLE" {
+            if name == Settable {
                 reg(b)?;
-            } else if name == "SETFIELD" {
+            } else if name == Setfield {
                 field(b)?;
             }
             value_c()?;
         }
-        "NEWTABLE" | "SETLIST" => {
+        Newtable | Setlist => {
             reg(a)?;
-            if name == "SETLIST" {
+            if name == Setlist {
                 span(a + 1, ins.vb())?;
             }
-            if name == "NEWTABLE" && ins.vb() > u32::BITS as usize {
+            if name == Newtable && ins.vb() > u32::BITS as usize {
                 return Err("invalid table hash exponent".into());
             }
-            if name == "NEWTABLE" || ins.k() {
-                let high = require(p, next, "EXTRAARG")?.ax();
+            if name == Newtable || ins.k() {
+                let high = require(p, next, Extraarg)?.ax();
                 // Lua uses an unsigned int for the assembled size/offset.
                 if high > (u32::MAX >> 10) as usize || ins.k() != (high != 0) {
                     return Err("inconsistent table extension".into());
@@ -336,28 +352,30 @@ fn check_op(p: &Proto, pc: usize) -> Result<usize> {
                 width = 2;
             }
         }
-        "ADDI" | "SHLI" | "SHRI" | "ADDK" | "SUBK" | "MULK" | "MODK" | "POWK" | "DIVK"
-        | "IDIVK" | "BANDK" | "BORK" | "BXORK" | "ADD" | "SUB" | "MUL" | "MOD" | "POW" | "DIV"
-        | "IDIV" | "BAND" | "BOR" | "BXOR" | "SHL" | "SHR" => {
+        Addi | Shli | Shri | Addk | Subk | Mulk | Modk | Powk | Divk | Idivk | Bandk | Bork
+        | Bxork | Add | Sub | Mul | Mod | Pow | Div | Idiv | Band | Bor | Bxor | Shl | Shr => {
             reg(a)?;
             reg(b)?;
-            let helper = if name.ends_with('I') {
-                require(p, next, "MMBINI")?
-            } else if name.ends_with('K') {
+            let helper = if matches!(name, Addi | Shli | Shri) {
+                require(p, next, Mmbini)?
+            } else if matches!(
+                name,
+                Addk | Subk | Mulk | Modk | Powk | Divk | Idivk | Bandk | Bork | Bxork
+            ) {
                 // Lua's op_bitwiseK reads the integer payload directly.
                 // Even an integral float has the wrong representation.
                 match constant(c)? {
                     Constant::Int(_) => {}
-                    Constant::Float(_) if !matches!(name, "BANDK" | "BORK" | "BXORK") => {}
+                    Constant::Float(_) if !matches!(name, Bandk | Bork | Bxork) => {}
                     Constant::Float(_) => return Err("expected integer constant".into()),
                     _ => return Err("expected numeric constant".into()),
                 }
-                let helper = require(p, next, "MMBINK")?;
+                let helper = require(p, next, Mmbink)?;
                 constant(helper.b())?;
                 helper
             } else {
                 reg(c)?;
-                let helper = require(p, next, "MMBIN")?;
+                let helper = require(p, next, Mmbin)?;
                 reg(helper.b())?;
                 helper
             };
@@ -365,68 +383,68 @@ fn check_op(p: &Proto, pc: usize) -> Result<usize> {
             check_helper(name, ins, helper)?;
             width = 2;
         }
-        "MMBIN" | "MMBINI" | "MMBINK" | "EXTRAARG" => {
+        Mmbin | Mmbini | Mmbink | Extraarg => {
             return Err("orphan instruction suffix".into());
         }
-        "CONCAT" => {
+        Concat => {
             if b < 2 {
                 return Err("concatenation needs at least two values".into());
             }
             span(a, b)?;
         }
-        "CLOSE" => span(a, 0)?,
-        "EQ" | "LT" | "LE" | "EQK" | "EQI" | "LTI" | "LEI" | "GTI" | "GEI" | "TEST" | "TESTSET" => {
+        Close => span(a, 0)?,
+        Eq | Lt | Le | Eqk | Eqi | Lti | Lei | Gti | Gei | Test | Testset => {
             reg(a)?;
-            if matches!(name, "EQ" | "LT" | "LE" | "TESTSET") {
+            if matches!(name, Eq | Lt | Le | Testset) {
                 reg(b)?;
-            } else if name == "EQK" {
+            } else if name == Eqk {
                 constant(b)?;
             }
-            require(p, next, "JMP")?;
+            require(p, next, Jmp)?;
             target(p, next, 1)?;
         }
-        "CALL" | "TAILCALL" => {
+        Call | Tailcall => {
             span(a, b.max(1))?;
-            if name == "TAILCALL" {
+            if name == Tailcall {
                 return Ok(1);
             }
             span(a, c.saturating_sub(1))?;
         }
-        "FORPREP" => {
+        Forprep => {
             span(a, 3)?;
-            let tail = require(p, next + ins.bx(), "FORLOOP")?;
+            let tail = require(p, next + ins.bx(), Forloop)?;
             if !loop_matches(ins, tail, false) {
                 return Err("numeric loop uses different registers".into());
             }
             target(p, next, ins.bx() as i64 + 1)?;
         }
-        "TFORPREP" => {
+        Tforprep => {
             span(a, 4)?;
-            let call = require(p, next + ins.bx(), "TFORCALL")?;
-            let tail = require(p, next + ins.bx() + 1, "TFORLOOP")?;
+            let call = require(p, next + ins.bx(), Tforcall)?;
+            let tail = require(p, next + ins.bx() + 1, Tforloop)?;
             if call.a() != a || !loop_matches(ins, tail, true) {
                 return Err("iterator loop uses different registers".into());
             }
         }
-        "TFORCALL" => {
+        Tforcall => {
             if c == 0 {
                 return Err("iterator requires a result register".into());
             }
             span(a, 3 + c)?;
-            if require(p, next, "TFORLOOP")?.a() != a {
+            if require(p, next, Tforloop)?.a() != a {
                 return Err("iterator loop uses different registers".into());
             }
         }
-        "FORLOOP" | "TFORLOOP" => {
-            span(a, if name == "FORLOOP" { 3 } else { 4 })?;
-            loop_header(p, pc, ins, name == "TFORLOOP")?;
+        Forloop | Tforloop => {
+            span(a, if name == Forloop { 3 } else { 4 })?;
+            loop_header(p, pc, ins, name == Tforloop)?;
             target(p, next, -(ins.bx() as i64))?;
         }
-        "CLOSURE" => {
+        Closure => {
             reg(a)?;
             p.protos.get(ins.bx()).ok_or("invalid nested prototype")?;
         }
-        "VARARG" => {
+        Vararg => {
             span(a, c.saturating_sub(1))?;
             if p.flags == 0 || ins.k() != (p.flags == TABLE_ARGS) {
                 return Err("wrong vararg storage kind".into());
@@ -435,7 +453,7 @@ fn check_op(p: &Proto, pc: usize) -> Result<usize> {
                 return Err("wrong vararg table register".into());
             }
         }
-        "GETVARG" => {
+        Getvarg => {
             reg(a)?;
             reg(b)?;
             reg(c)?;
@@ -443,18 +461,17 @@ fn check_op(p: &Proto, pc: usize) -> Result<usize> {
                 return Err("invalid hidden vararg register".into());
             }
         }
-        "ERRNNIL" => {
+        Errnnil => {
             reg(a)?;
             if ins.bx() != 0 {
                 string(ins.bx() - 1)?;
             }
         }
-        "VARARGPREP" => {
+        Varargprep => {
             if pc != 0 || p.flags == 0 {
                 return Err("unexpected variadic prologue".into());
             }
         }
-        _ => return Err(format!("unclassified opcode {name}")),
     }
     if pc + width >= p.code.len() {
         return Err("missing fallthrough instruction".into());
@@ -643,6 +660,22 @@ mod tests {
                     assert!(validate(&p).unwrap_err().contains("integer constant"));
                 }
             }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn enum_dispatch_preserves_instruction_diagnostics() -> Result<()> {
+        let ret = op("RETURN0", 0, 0, 0)?;
+        for (head, error) in [
+            (op("MOVE", 2, 0, 0)?, "MOVE: register range exceeds frame"),
+            (op("ADDI", 0, 0, 0)?, "expected MMBINI at 1"),
+            (op("ADDK", 0, 0, 0)?, "expected MMBINK at 1"),
+            (op("ADD", 0, 0, 0)?, "expected MMBIN at 1"),
+        ] {
+            let mut p = prototype(vec![head, ret]);
+            p.constants.push(Constant::Int(1));
+            assert_eq!(validate(&p), Err(format!("instruction 0: {error}")));
         }
         Ok(())
     }

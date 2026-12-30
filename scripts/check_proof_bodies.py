@@ -153,6 +153,20 @@ def check_register_fragment():
     if (len(order) != 1 or re.findall(r'"([^"]+)"', order[0]) != events
             or helpers[0].count(".checked_sub(6)") != 1):
         raise ValueError("arithmetic fallback event order changed")
+    meta = (ROOT / "src/meta.rs").read_text(encoding="utf8")
+    fallback = re.findall(r"fn prepare_binary_fallback\(.*?^    \}", meta, re.M | re.S)
+    methods = ("add", "sub", "mul", "mod", "pow", "div", "idiv",
+               "band", "bor", "bxor", "shl", "shr")
+    if len(fallback) != 1:
+        raise ValueError("expected one binary fallback")
+    for op, method in zip(events, methods, strict=True):
+        if fallback[0].splitlines().count(f'            "{op}" => "__{method}",') != 1:
+            raise ValueError(f"binary method changed for {op}")
+    priority = """let Some(f) = self
+            .metamethod(&a, event)
+            .or_else(|| self.metamethod(&b, event))"""
+    if fallback[0].count(priority) != 1:
+        raise ValueError("binary metamethod priority changed")
     if names[19] != "Newtable" or names[78] != "Setlist":
         raise ValueError("constructor wire numbers changed")
     for tag, name in tags:

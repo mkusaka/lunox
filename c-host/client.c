@@ -92,6 +92,7 @@ struct lua_State {
     size_t nobjects, free_object;
     size_t length;
     char numeral[LUA_N2SBUFFSZ];
+    char memory_error[sizeof("not enough memory")];
     const char *data;
 };
 
@@ -554,7 +555,7 @@ lua_Number lua_tonumberx(lua_State *L,int i,int *ok) {
 const char *lua_tolstring(lua_State *L,int i,size_t *len) {
     int64_t result=R("tostring",i,0);
     if (result<0) {
-        if (result==INT64_MIN) abort();
+        if (result==INT64_MIN) return memory_error_text(L,len);
         External *e=*external_slot(L,-result);
         if (len) *len=e->len;
         return e->data;

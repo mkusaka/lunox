@@ -481,9 +481,17 @@ static void alloc_test(void) {
     assert(converted == LUA_OK);
     lua_pushcfunction(L, throwing_format);
     int exhausted = lua_pcall(L, 0, 0, 0);
+    assert(exhausted == LUA_ERRMEM && state.reject);
+    size_t error_length = 0;
+    const char *error_message = lua_tolstring(L, -1, &error_length);
+    assert(error_length == sizeof("not enough memory")-1);
+    assert(error_message && !strcmp(error_message, "not enough memory"));
+    assert(lua_pushliteral(L, "not enough memory") == error_message);
+    const void *error_object = lua_topointer(L, -1);
+    assert(error_object && lua_topointer(L, -2) == error_object);
+    lua_pop(L, 1);
     state.reject = 0;
-    assert(exhausted == LUA_ERRMEM);
-    assert(!strcmp(lua_tostring(L, -1), "not enough memory"));
+    assert(lua_tostring(L, -1) == error_message);
     lua_pop(L, 1);
     /* lua_error treats the interned memory message specially, even
      * without allocator denial. External strings retain their identity. */

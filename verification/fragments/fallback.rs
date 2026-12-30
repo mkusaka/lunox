@@ -1,6 +1,7 @@
 //! Operand reconstruction at the arithmetic-helper boundary. The frame
 //! supplied here is the current one, including any intervening hook writes.
-use super::{Frame,Instruction,Value,Result,a_of,b_of,c_of,tag};
+use super::{Address, Entry, last_write, lookup, raw};
+use crate::{Frame,Instruction,Value,Result,a_of,b_of,c_of,tag};
 use vstd::prelude::*;
 
 verus! {
@@ -77,5 +78,103 @@ proof fn restore_immediate(primary:u32, helper:u32, regs:Seq<Value>, constants:S
         }
     }),
 {
+}
+
+// Primitive slots are shared by kind. The caller maps Opaque to
+// functions only. Missing table slots mean no installed metatable.
+struct Metatables {
+    objects:Vec<Option<usize>>,
+    nil:Option<usize>,
+    boolean:Option<usize>,
+    number:Option<usize>,
+    string:Option<usize>,
+    function:Option<usize>,
+    events:Vec<Value>,
+}
+
+spec fn owner(m:&Metatables, v:Value) -> Option<usize> {
+    match v {
+        Value::Table(t) => if t<m.objects.len() { m.objects@[t as int] } else { None },
+        Value::Nil => m.nil,
+        Value::Bool(_) => m.boolean,
+        Value::Int(_) | Value::FloatImmediate(_) => m.number,
+        Value::Text(_,_) => m.string,
+        Value::Opaque(_) | Value::Closure(_,_) => m.function,
+    }
+}
+
+spec fn field(log:Seq<Entry>, mt:Option<usize>, key:Value) -> Value {
+    match mt {
+        None => Value::Nil,
+        Some(t) => raw(log,Address{table:t,key}),
+    }
+}
+
+fn method(m:&Metatables, log:&Vec<Entry>, v:Value, key:Value) -> (out:Value)
+    ensures out == field(log@,owner(m,v),key),
+{
+    let mt=match v {
+        Value::Table(t) => if t<m.objects.len() { m.objects[t] } else { None },
+        Value::Nil => m.nil,
+        Value::Bool(_) => m.boolean,
+        Value::Text(_,_) => m.string,
+        Value::Int(_) | Value::FloatImmediate(_) => m.number,
+        Value::Opaque(_) | Value::Closure(_,_) => m.function,
+    };
+    match mt {
+        None => Value::Nil,
+        Some(t) => lookup(log,Address{table:t,key}),
+    }
+}
+
+spec fn choose_method(log:Seq<Entry>, left:Option<usize>, right:Option<usize>, key:Value) -> Value {
+    let first=field(log,left,key);
+    if first == Value::Nil { field(log,right,key) } else { first }
+}
+
+// The first non-nil field wins, even when it is false or not callable.
+// Err denotes malformed operands. Ok(None) denotes two absent fields.
+type Selection = Result<Option<(Value,Plan)>>;
+spec fn selected(m:&Metatables, log:Seq<Entry>, p:Result<Plan>) -> Selection {
+    match p {
+        Err(_) => Err(()),
+        Ok((event,x,y)) => {
+            if event >= m.events.len() { Err(()) }
+            else {
+                let f=choose_method(log,owner(m,x),owner(m,y),m.events@[event as int]);
+                if f == Value::Nil { Ok(None) }
+                else { Ok(Some((f,(event,x,y)))) }
+            }
+        }
+    }
+}
+
+fn select_method(r:&Frame, helper:Instruction, m:&Metatables, log:&Vec<Entry>) -> (out:Selection)
+    requires 46 <= tag(helper.0) <= 48,
+    ensures out == selected(m,log@,plan(helper.0,r.regs@,r.constants@)),
+{
+    let (event,x,y)=prepare(r,helper)?;
+    if event >= m.events.len() { return Err(()); }
+    let key=m.events[event];
+    let left=method(m,log,x,key);
+    if left != Value::Nil { return Ok(Some((left,(event,x,y)))); }
+    let right=method(m,log,y,key);
+    if right == Value::Nil { Ok(None) } else { Ok(Some((right,(event,x,y)))) }
+}
+
+// A hook writing the left event can redirect lookup to the right by
+// deleting it. With a shared metatable the deletion clears both choices.
+proof fn after_write(log:Seq<Entry>, left:usize, right:usize, key:Value, v:Value)
+    ensures ({
+        let entry=Entry{at:Address{table:left,key},value:v};
+        choose_method(log.push(entry),Some(left),Some(right),key)
+            == if v != Value::Nil || left == right { v }
+               else { raw(log,Address{table:right,key}) }
+    }),
+{
+    let at=Address{table:left,key};
+    let entry=Entry{at,value:v};
+    last_write(log,entry,at);
+    last_write(log,entry,Address{table:right,key});
 }
 }

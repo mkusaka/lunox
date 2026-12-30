@@ -188,11 +188,18 @@ The proof also checks restoration of the original signed operand when
 ADDI encodes subtraction or SHRI encodes left shift, assuming the
 pairing and negation conditions checked in
 [validate.rs](../src/validate.rs). The source checker compares the event
-list order and offset with [bytevm.rs](../src/bytevm.rs). The model
-stops at the operands to [`prepare_binary_fallback`](../src/meta.rs).
-After a hook changes operands, the helper retries metamethod lookup
-without reattempting primitive arithmetic. The proof does not cover
-helper selection, hook execution, dynamic metamethod lookup or calls.
+list order and offset with [bytevm.rs](../src/bytevm.rs), plus the
+operator-to-method mapping and operand priority in [meta.rs](../src/meta.rs).
+
+`select_method` composes those reconstructed operands with raw lookup in
+the binding write log. Table metatables use individual slots, numbers
+share a slot and opaque tokens here stand for functions. The first
+non-nil field wins, even false. Deleting the left field reveals the
+right method unless the metatable is shared, in which case both are
+absent. This assumes an accurate metatable snapshot and interned event
+keys in runtime order after any hook writes. Physical lookup, helper
+selection, hook execution, callability, diagnostics and invocation
+remain open. No primitive arithmetic is retried by this model.
 
 ## Fixed calls and returns
 
@@ -390,7 +397,7 @@ directly with [bytevm.rs](../src/bytevm.rs).
 
 | Wire numbers | Tags | Boundary |
 | --- | --- | --- |
-| 46–48 | MMBIN, MMBINI, MMBINK | Arithmetic suffixes consumed on success. Operand reconstruction is checked separately, dynamic dispatch remains open |
+| 46–48 | MMBIN, MMBINI, MMBINK | Arithmetic suffixes consumed on success. Operand reconstruction and raw method selection are checked separately. Calls remain open |
 | 84 | EXTRAARG | Suffix consumed by LOADKX, NEWTABLE and extended SETLIST |
 
 ## Arithmetic and runtime models

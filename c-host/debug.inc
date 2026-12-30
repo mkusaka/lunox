@@ -93,7 +93,8 @@ const void *lua_topointer(lua_State *L, int i) {
             /* lua_topointer identifies the object, not its byte storage.
              * Distinct external strings can borrow the same byte array. */
             int64_t id=R("tostring",i,0);
-            if (id<0 && id!=INT64_MIN) return *external_slot(L,-id);
+            if (id==INT64_MIN) return owner(L)->memory_error;
+            if (id<0) return *external_slot(L,-id);
             if (id==1) return owner(L)->copies;
             return *copy_slot(L,id);
         }

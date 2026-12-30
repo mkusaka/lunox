@@ -52,10 +52,16 @@ static void *grow_catalog(lua_State *L, void *data, size_t n, size_t initial, si
 }
 
 static int64_t request(lua_State *, const char *, int64_t, int64_t, const char *, size_t);
+/* The ordinary interned memory error must be readable even when
+ * the allocator is still rejecting every request. */
+static const char *memory_error_text(lua_State *L, size_t *len) {
+    if (len) *len = sizeof(L->memory_error)-1;
+    return owner(L)->memory_error;
+}
+
 static _Noreturn void client_oom(lua_State *L) {
     /* Avoid allocating another client buffer while reporting an error. */
-    const char msg[] = "not enough memory";
-    request(L, "push", 4, 0, msg, sizeof(msg)-1);
+    request(L, "push", 4, 0, memory_error_text(L,NULL), sizeof(L->memory_error)-1);
     if (L->handler) longjmp(*L->handler, 4);
     lua_error(L);
     abort();
@@ -208,6 +214,7 @@ lua_State *lua_newstate(lua_Alloc f, void *ud, unsigned seed) {
     L->pointers = box->initial_pointers;
     L->callback_capacity = L->pointer_capacity = INITIAL_HANDLES;
     L->main = L;
+    memcpy(L->memory_error, "not enough memory", sizeof(L->memory_error));
     L->strings = box->strings;
     L->copies = box->copies;
     L->identities = box->identities;

@@ -329,3 +329,6 @@ mod numeric;
 
 #[path = "strings.rs"]
 mod strings;
+
+#[path = "fallback.rs"]
+mod fallback;

@@ -51,6 +51,12 @@ impl Copies {
         if bytes.is_empty() {
             return Ok((1, vec![]));
         }
+        // The C state reserves this string before any protected call.
+        // No external handle can encode MIN, and external ownership is
+        // resolved before this method. Never enqueue a release for it.
+        if bytes.as_slice() == b"not enough memory" {
+            return Ok((i64::MIN, vec![]));
+        }
         let ptr = Rc::as_ptr(bytes);
         let key = if shared_identity(bytes.len()) {
             Identity::Short(bytes.as_ref().clone())
@@ -113,5 +119,20 @@ fn copy_identity_tracks_every_owner_and_retries_failed_exports() -> super::Resul
         assert_eq!(released.last(), Some(&second));
         assert_eq!(released.len(), 1 + usize::from(len > 40));
     }
+    Ok(())
+}
+
+#[test]
+fn memory_error_uses_no_copy_id_or_release() -> super::Result<()> {
+    let mut copies = Copies::default();
+    for _ in 0..2 {
+        let text = Rc::new(b"not enough memory".to_vec());
+        assert_eq!(copies.expose(&text)?, (i64::MIN, vec![]));
+        drop(text);
+        let mut released = vec![];
+        copies.sweep(&mut released);
+        assert!(released.is_empty());
+    }
+    assert_eq!(copies.last, 0);
     Ok(())
 }
