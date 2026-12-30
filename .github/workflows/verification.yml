@@ -104,7 +104,16 @@ jobs:
           echo 'Dynamic Linux CLI with packed relocations'
           cargo linux-dynamic
           check_dynamic target/release/lunox
-          bench_pair
+          # Require the same dynamic runtime dependencies as the C CLI.
+          needed() {
+            readelf -dW "$1" | awk '/NEEDED/ { print $NF }' | sort
+          }
+          diff -u <(needed "$src/lua") <(needed target/release/lunox)
+          python3 scripts/compat.py
+          for round in 1 2 3; do
+            echo "Matched dynamic dependencies, round $round"
+            bench_pair
+          done
           python3 scripts/bench.py --samples 21 --paths --cpu
           python3 scripts/bench.py --samples 21 --paths --cpu --registers
           # Keep the ordinary release results above, then exercise the

@@ -760,6 +760,10 @@ impl Lua {
                 break;
             };
             remaining -= 1;
+            #[cfg(feature = "c-host")]
+            if let Some(peer) = &mut self.peer {
+                peer.forget_identity(obj);
+            }
             match obj {
                 Object::Table(id) => {
                     remaining = remaining.saturating_sub(self.tables[id].len());

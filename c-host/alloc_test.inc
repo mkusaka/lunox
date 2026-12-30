@@ -108,6 +108,45 @@ static void dump_lifetimes(lua_State *L, Ledger *state) {
     lua_settop(L, 0);
 }
 
+static int rejected_object(lua_State *L) {
+    void *ud = NULL;
+    lua_getallocf(L, &ud);
+    int closure = lua_toboolean(L, 1);
+    ((Ledger *)ud)->reject = 1;
+    if (closure) lua_pushcclosure(L, rejected_object, 1);
+    else lua_createtable(L, 4, 4);
+    return 1;
+}
+
+static void object_lifetimes(lua_State *L, Ledger *state) {
+    assert(!lua_gettop(L));
+    for (int closure=0; closure<=1; ++closure) {
+        lua_pushcfunction(L, rejected_object);
+        lua_pushboolean(L, closure);
+        int status = lua_pcall(L, 1, 1, 0);
+        state->reject = 0;
+        assert(status == LUA_ERRMEM);
+        lua_pop(L, 1);
+    }
+    lua_gc(L, LUA_GCCOLLECT);
+    size_t before = state->live;
+    for (int trial=0; trial<4; ++trial) {
+        lua_createtable(L, 4, 8);
+        lua_pushinteger(L, 17);
+        lua_pushcclosure(L, rejected_object, 1);
+        state->reject = 1;
+        const void *table = lua_topointer(L, 1);
+        const void *fn = lua_topointer(L, 2);
+        assert(table && fn && table != fn);
+        state->reject = 0;
+        lua_gc(L, LUA_GCCOLLECT);
+        assert(lua_topointer(L, 1) == table && lua_topointer(L, 2) == fn);
+        lua_settop(L, 0);
+        lua_gc(L, LUA_GCCOLLECT);
+        assert(state->live <= before);
+    }
+}
+
 static int ordinary_strings(lua_State *L) {
     void *ud = NULL;
     lua_getallocf(L, &ud);
@@ -402,6 +441,7 @@ static void alloc_test(void) {
     thread_lifetimes(L, &state);
     unreachable_threads(L, &state);
     dump_lifetimes(L, &state);
+    object_lifetimes(L, &state);
     lua_pushcfunction(L, ordinary_strings);
     int ordinary = lua_pcall(L, 0, 0, 0);
     state.reject = 0;

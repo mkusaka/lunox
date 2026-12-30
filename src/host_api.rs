@@ -23,11 +23,38 @@ pub(super) struct Peer {
     external: Vec<(Handle, std::rc::Weak<Vec<u8>>)>,
     copies: host_copies::Copies,
     thread_handles: std::collections::HashSet<usize>,
+    identities: std::collections::BTreeMap<super::gc::Object, i64>,
+    next_identity: i64,
+    released_identities: Vec<i64>,
     pub(super) swept: bool,
     pub(super) disposed: Vec<i64>,
     closing: std::collections::HashMap<usize, Vec<usize>>,
     pub(super) objects: std::collections::HashMap<usize, (Handle, usize, usize)>,
 }
+
+impl Peer {
+    // Wire IDs 0 and 2 denote non-objects and light functions. An object
+    // slot can be reused before its old release reaches the client.
+    fn identity(&mut self, object: super::gc::Object) -> Result<i64> {
+        if let Some(&id) = self.identities.get(&object) {
+            return Ok(id);
+        }
+        let id = self
+            .next_identity
+            .checked_add(1)
+            .ok_or("too many C identities")?;
+        self.next_identity = id;
+        self.identities.insert(object, id);
+        Ok(id)
+    }
+
+    pub(super) fn forget_identity(&mut self, object: super::gc::Object) {
+        if let Some(id) = self.identities.remove(&object) {
+            self.released_identities.push(id);
+        }
+    }
+}
+
 #[path = "host_control.rs"]
 mod host_control;
 #[path = "host_copies.rs"]
@@ -178,6 +205,9 @@ impl Lua {
             external: vec![],
             copies: Default::default(),
             thread_handles: Default::default(),
+            identities: Default::default(),
+            next_identity: 2,
+            released_identities: vec![],
             swept: false,
             disposed: vec![],
             closing: Default::default(),
@@ -516,6 +546,9 @@ impl Lua {
                     peer.closing.remove(&id);
                     send(113, id as i64, &[])?;
                 }
+                for id in peer.released_identities.drain(..) {
+                    send(114, id, &[])?;
+                }
                 for handle in peer.disposed.drain(..) {
                     send(108, handle, &[])?;
                 }
@@ -594,6 +627,15 @@ impl Lua {
                 }
             }
             "library" => s.values.push(self.peer_library(Value::bytes(data))?),
+            "createtable" => {
+                let array = usize::try_from(a).map_err(|_| "negative array size")?;
+                let hash = usize::try_from(b).map_err(|_| "negative hash size")?;
+                let id = self.guest_table()?;
+                self.tables[id].reserve(array, hash)?;
+                s.values.push(Table(id));
+                let peer = self.peer.as_mut().ok_or("no host")?;
+                n = peer.identity(super::gc::Object::Table(id))?;
+            }
             "ud" => {
                 let slots = count(b)?;
                 if slots > 65535 {
@@ -840,7 +882,11 @@ impl Lua {
                 let id = self.alloc_function(None);
                 self.callbacks.insert(id, Callback::Peer(a));
                 self.callback_slots.insert(id, slots);
-                s.values.push(Function(id))
+                s.values.push(Function(id));
+                if b > 0 {
+                    let peer = self.peer.as_mut().ok_or("no host")?;
+                    n = peer.identity(super::gc::Object::Function(id))?;
+                }
             }
             "load" => {
                 let mode = s.pop()?;

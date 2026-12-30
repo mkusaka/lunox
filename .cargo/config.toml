@@ -5,4 +5,4 @@ rustflags = ["-C", "link-arg=-fuse-ld=mold"]
 # Linux GNU CLI only. Keep embedding libraries and the C DSO dynamically linked.
 linux-cli = "rustc --locked --release --bin lunox -- -C target-feature=+crt-static"
 # GNU/Linux with glibc 2.36 or later. Keep libc and libm dynamic.
-linux-dynamic = "rustc --locked --release --bin lunox -- -l static=gcc_eh -C link-arg=-Wl,-z,pack-relative-relocs"
+linux-dynamic = "rustc --locked --release --bin lunox -- -l static=gcc_eh -l static=gcc -C link-arg=-Wl,-z,pack-relative-relocs"

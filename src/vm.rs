@@ -473,7 +473,7 @@ impl Lua {
                 Value::bytes(pattern.to_vec()),
             );
         }
-        if let Value::Table(math) = self.get(0, bytes("math")) {
+        if let Value::Table(math) = self.get_literal(0, b"math") {
             for (field, value) in [
                 ("pi", Value::Float(std::f64::consts::PI)),
                 ("huge", Value::Float(f64::INFINITY)),
@@ -521,7 +521,7 @@ impl Lua {
                 Value::bytes(arg.clone()),
             );
         }
-        self.set(0, Key::bytes(b"arg".to_vec()), Value::Table(id));
+        self.set(0, Key::literal(b"arg"), Value::Table(id));
     }
 
     pub fn run(&mut self, source: &[u8]) -> Result<Values> {
@@ -680,6 +680,12 @@ impl Lua {
         let id = self.tables.len();
         self.tables.push(Table::new());
         id
+    }
+
+    fn get_literal(&self, id: usize, name: &'static [u8]) -> Value {
+        self.tables[id]
+            .get(&Key::literal(name))
+            .unwrap_or(Value::Nil)
     }
 
     fn get(&self, id: usize, key: Value) -> Value {
@@ -878,7 +884,7 @@ impl Lua {
     // Named varargs are mutable tables. Expansion uses raw integer lookup
     // and the current n field, independent of shadowing and metamethods.
     fn expand_varargs(&self, id: usize, wanted: Option<usize>) -> Result<Values> {
-        let n = match self.get(id, bytes("n")) {
+        let n = match self.get_literal(id, b"n") {
             Value::Int(n) if (0..=i64::from(i32::MAX / 2)).contains(&n) => n as usize,
             _ => return Err("vararg table has no proper 'n'".into()),
         };

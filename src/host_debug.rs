@@ -195,16 +195,13 @@ pub(super) fn step(
             {
                 return Ok((2, vec![]));
             }
-            out.push(kind(&value) as u8);
-            match value {
-                Table(id) | Function(id) | Thread(id) => {
-                    out.push(0);
-                    out.extend_from_slice(&(id as u64).to_le_bytes())
-                }
+            let object = match value {
+                Table(id) => super::super::gc::Object::Table(id),
+                Function(id) => super::super::gc::Object::Function(id),
                 Native(_) => return Ok((2, vec![])),
                 _ => return Ok((0, vec![])),
-            }
-            1
+            };
+            vm.peer.as_mut().ok_or("no host")?.identity(object)?
         }
         "dbyield" => i64::from(truth(&at(
             &vm.coroutine("coroutine.isyieldable", vec![])?,

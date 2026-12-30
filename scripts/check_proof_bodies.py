@@ -21,6 +21,9 @@ KERNELS = [
     ("numeric_loop", "register", "integer_next"),
     ("bytevm", "register", "result_end"),
     ("bytevm", "register", "split_range"),
+    ("bytevm", "open_results", "adopt_prefix"),
+    ("bytevm", "open_results", "return_len"),
+    ("bytevm", "open_results", "split_holes"),
     ("validate", "register", "branch_target"),
     ("bytevm", "register", "primitive_integer"),
     ("ops", "register", "shift"),
@@ -101,6 +104,10 @@ def check_register_fragment():
         raise ValueError("binding model wire numbers changed")
     if names[68:73] != ["Call", "Tailcall", "Return", "Return0", "Return1"]:
         raise ValueError("call model wire numbers changed")
+    if names[26:28] != ["Powk", "Divk"] or names[38:40] != ["Pow", "Div"]:
+        raise ValueError("numeric model wire numbers changed")
+    if names[53] != "Concat" or names[76] != "Tforcall":
+        raise ValueError("string or iterator model wire number changed")
     if names[79:84] != ["Closure", "Vararg", "Getvarg", "Errnnil", "Varargprep"]:
         raise ValueError("closure or variadic wire numbers changed")
     # The fallback model produces an index into the runtime event list.

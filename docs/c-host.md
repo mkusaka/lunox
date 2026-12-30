@@ -85,6 +85,10 @@ of child processes. UBSan instruments the C facade and consumers.
   asynchronous hook installation are untested.
 * The custom Lua allocator covers C storage. Rust uses its own allocator
   and hash seed. The client owns userdata payloads and external strings.
+  C-created tables and C closures with upvalues obtain stable addresses
+  from the custom allocator at creation. Lua-created tables and closures
+  acquire them on the first pointer query. Table capacity hints reserve
+  storage in Rust, so a C allocator quota cannot bound that reservation.
   Handles and copied bytes cross the channel. Returned strings retain
   stable storage while live. After sweep the next response frees discarded
   userdata, external strings and exported ordinary strings without remaining

@@ -191,3 +191,16 @@ workflow, and exact repository, revision and job links. Cancelled, skipped,
 pending or unsuccessful jobs cannot provide positive evidence. The input
 JSON still has to come from a trusted source. The join does not verify
 signatures, infer semantic equivalence or authorize publishing.
+
+### Matched Linux dynamic builds
+
+On x86-64 GNU/Linux with glibc 2.36 or newer, run `ohm linux-dynamic`.
+The executable uses PIE, packed relative relocations and GCC's compiler
+support archives for unwinding and numeric conversions. It still loads
+libc and libm dynamically. Inspect the interpreter with `readelf -lW`
+and dependencies with `readelf -dW`. The CI comparison requires the
+same NEEDED libraries as the reference executable, runs the compatibility
+corpus and repeats both standard benchmark modes three times. Compare
+the medians across rounds and keep individual results for noise analysis.
+The first pair of measurements uses the ordinary Cargo release binary
+with the platform's default compiler support linkage.

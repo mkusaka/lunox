@@ -95,10 +95,18 @@ fn validate(p: &Proto) -> Result<()> {
     Ok(())
 }
 
+// Debug strings are copied straight to their owning Vec. A constant
+// needs an Rc only on its first use, even when a debug string introduced
+// that backreference in a different prototype.
+struct WireString<'a> {
+    raw: &'a [u8],
+    shared: Option<Rc<Vec<u8>>>,
+}
+
 struct Reader<'a> {
     data: &'a [u8],
     pos: usize,
-    strings: Vec<Rc<Vec<u8>>>,
+    strings: Vec<WireString<'a>>,
     remaining_bytes: usize,
     remaining_entries: usize,
 }
@@ -155,34 +163,40 @@ impl<'a> Reader<'a> {
     }
 
     fn string(&mut self) -> Result<Option<Vec<u8>>> {
-        Ok(self.shared_string()?.map(|s| s.as_ref().clone()))
+        Ok(self.wire_string()?.map(|entry| entry.raw.to_vec()))
     }
 
-    // Preserve the identity of Lua 5.5 binary string backreferences, even
-    // when the first occurrence is in another prototype or a debug record.
     fn shared_string(&mut self) -> Result<Option<Rc<Vec<u8>>>> {
+        Ok(self.wire_string()?.map(|entry| {
+            let raw = entry.raw;
+            entry
+                .shared
+                .get_or_insert_with(|| Rc::new(raw.to_vec()))
+                .clone()
+        }))
+    }
+
+    fn wire_string(&mut self) -> Result<Option<&mut WireString<'a>>> {
         let len = usize::try_from(self.var()?).map_err(|_| "string size overflow")?;
-        let bytes = if len == 0 {
+        let index = if len == 0 {
             let id = usize::try_from(self.var()?).map_err(|_| "invalid string index")?;
             if id == 0 {
                 return Ok(None);
             }
-            self.strings
-                .get(id - 1)
-                .ok_or("unknown string index")?
-                .clone()
+            id - 1
         } else {
-            let raw = self.take(len)?;
-            let bytes = raw.strip_suffix(&[0]).ok_or("missing string terminator")?;
-            let bytes = Rc::new(bytes.to_vec());
-            self.strings.push(bytes.clone());
-            bytes
+            let data = self.take(len)?;
+            let raw = data.strip_suffix(&[0]).ok_or("missing string terminator")?;
+            let id = self.strings.len();
+            self.strings.push(WireString { raw, shared: None });
+            id
         };
+        let entry = self.strings.get_mut(index).ok_or("unknown string index")?;
         self.remaining_bytes = self
             .remaining_bytes
-            .checked_sub(bytes.len())
+            .checked_sub(entry.raw.len())
             .ok_or("string budget exceeded")?;
-        Ok(Some(bytes))
+        Ok(Some(entry))
     }
 
     fn constant(&mut self) -> Result<Constant> {
@@ -292,9 +306,46 @@ pub fn load(data: &[u8]) -> Result<Proto> {
     Ok(proto)
 }
 
+// Small functions rarely need a heap-allocated string index. Once the
+// inline array fills, migrate its original one-based IDs exactly once.
+#[derive(Default)]
+struct StringIds<'a> {
+    small: [&'a [u8]; 12],
+    used: usize,
+    map: HashMap<&'a [u8], u64>,
+}
+
+impl<'a> StringIds<'a> {
+    fn remember(&mut self, bytes: &'a [u8]) -> Option<u64> {
+        use std::collections::hash_map::Entry;
+        if self.map.is_empty() {
+            if let Some(i) = self.small[..self.used].iter().position(|s| *s == bytes) {
+                return Some(i as u64 + 1);
+            }
+            if self.used < self.small.len() {
+                self.small[self.used] = bytes;
+                self.used += 1;
+                return None;
+            }
+            self.map.reserve(self.used + 1);
+            for (i, &s) in self.small.iter().enumerate() {
+                self.map.insert(s, i as u64 + 1);
+            }
+        }
+        let next = self.map.len() as u64 + 1;
+        match self.map.entry(bytes) {
+            Entry::Occupied(e) => Some(*e.get()),
+            Entry::Vacant(e) => {
+                e.insert(next);
+                None
+            }
+        }
+    }
+}
+
 struct Writer<'a> {
     data: Vec<u8>,
-    strings: HashMap<&'a [u8], u64>,
+    strings: StringIds<'a>,
     strip: bool,
     remaining_entries: usize,
     remaining_bytes: usize,
@@ -339,14 +390,13 @@ impl<'a> Writer<'a> {
             .remaining_bytes
             .checked_sub(s.len())
             .ok_or("string budget exceeded")?;
-        if let Some(&id) = self.strings.get(s) {
+        if let Some(id) = self.strings.remember(s) {
             self.data.push(0);
             self.var(id);
         } else {
             self.var(s.len() as u64 + 1);
             self.data.extend_from_slice(s);
             self.data.push(0);
-            self.strings.insert(s, self.strings.len() as u64 + 1);
         }
         Ok(())
     }
@@ -436,7 +486,7 @@ pub fn dump(proto: &Proto, strip: bool) -> Result<Vec<u8>> {
     data.extend_from_slice(HEADER);
     let mut writer = Writer {
         data,
-        strings: HashMap::new(),
+        strings: StringIds::default(),
         strip,
         remaining_entries: MAX_ENTRIES,
         remaining_bytes: MAX_BYTES,
@@ -514,6 +564,40 @@ mod tests {
         let bytes = dump(&p, false)?;
         assert_eq!(load(&bytes)?, p);
         assert_eq!(dump(&load(&bytes)?, false)?, bytes);
+        Ok(())
+    }
+
+    #[test]
+    fn string_ids_survive_migration_and_debug_first_references() -> Result<()> {
+        let names: Vec<_> = (0..135).map(|n| vec![n; n as usize]).collect();
+        let mut ids = StringIds::default();
+        for (i, bytes) in names.iter().enumerate() {
+            assert_eq!(ids.remember(bytes), None);
+            for (j, prior) in names[..=i].iter().enumerate() {
+                assert_eq!(ids.remember(prior), Some(j as u64 + 1));
+            }
+        }
+        let mut p = fixture();
+        let mut first = fixture();
+        first.source = Some(names[120].clone());
+        let mut second = fixture();
+        second.constants = names
+            .iter()
+            .map(|v| Constant::Bytes(Rc::new(v.clone())))
+            .collect();
+        second
+            .constants
+            .push(Constant::Bytes(Rc::new(names[120].clone())));
+        p.protos = vec![first, second];
+        let blob = dump(&p, false)?;
+        let decoded = load(&blob)?;
+        assert_eq!(p, decoded);
+        let constants = &decoded.protos[1].constants;
+        let (Constant::Bytes(x), Constant::Bytes(y)) = (&constants[120], &constants[135]) else {
+            return Err("expected string references".into());
+        };
+        assert!(Rc::ptr_eq(x, y));
+        assert_eq!(blob, dump(&decoded, false)?);
         Ok(())
     }
 

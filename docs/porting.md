@@ -289,3 +289,21 @@ mark boundary represents completed tracing before sweeping.
 The nonblocking file example checks actual OS pipe capacity and partial
 writes. Only fixed test child modes are available. No arbitrary Lua
 command string is passed to a shell by the Rust example.
+
+### Guest table memory reports
+
+In the default 64-bit Lua 5.5.1 layout, a dense 1,000-element table
+built by repeated appends reserves 1,024 slots. The C implementation
+charges a 48-byte header, a four-byte length hint and nine bytes per
+array slot. The resulting change to `collectgarbage("count")` with
+collection stopped is 9.05078125 KiB. Earlier builds reported the
+physical Rust vector and header (24.109375 KiB). The guest count now
+uses the C table layout for both array and hash parts. Host resource
+checks and allocation limits continue to track Rust storage.
+
+The differential suite checks the original append loop and combinations
+of table.create capacities across zero, the lastfree threshold and hash
+rounding boundaries. Kani checks split tag/value storage calculations.
+The reference build checks the layout constants against the C headers.
+String and closure storage, the timing of reclamation, plus stack and
+code allocations still prevent equality of absolute memory readings.

@@ -29,6 +29,11 @@ typedef struct Buffer {
 
 typedef struct { void *data; size_t size; } HostObject;
 
+typedef struct Identity {
+    struct Identity *next;
+    int64_t id;
+} Identity;
+
 typedef struct Continuation {
     struct Continuation *next;
     int64_t handle, tid;
@@ -64,6 +69,7 @@ struct lua_State {
     jmp_buf *handler;
     Buffer **strings;
     Buffer **copies;
+    Identity **identities;
     Buffer *scratch;
     Buffer *dump;
     HostObject *objects;
@@ -85,6 +91,7 @@ typedef struct {
     ThreadBox thread;
     Buffer *strings[256];
     Buffer *copies[256];
+    Identity *identities[256];
     struct External *external[256];
 } StateBox;
 
@@ -195,12 +202,40 @@ static void release_copy(lua_State *L, Buffer **slot) {
     client_resize(L,buf,sizeof(*buf)+buf->len+1,0);
 }
 
+/* Keep a stable address for lua_topointer. Objects created by C receive
+ * that address at creation time, so lookup cannot trigger allocation. */
+static Identity **identity_slot(lua_State *L, int64_t id) {
+    if (id < 3) abort();
+    Identity **slot=&owner(L)->identities[id % 256];
+    while (*slot && (*slot)->id != id) slot=&(*slot)->next;
+    return slot;
+}
+
+static Identity *identity(lua_State *L, int64_t id, int tag) {
+    Identity **slot=identity_slot(L,id);
+    if (!*slot) {
+        Identity *node=client_resize(L,NULL,tag,sizeof(*node));
+        if (!node) client_oom(L);
+        *node=(Identity){NULL,id};
+        *slot=node;
+    }
+    return *slot;
+}
+
+static void release_identity(lua_State *L, Identity **slot) {
+    Identity *node=*slot;
+    if (!node) return;  /* client allocation was rejected */
+    *slot=node->next;
+    client_resize(L,node,sizeof(*node),0);
+}
+
 static void release(lua_State *L) {
     close(L->fd);
     if (pthread_join(L->vm_thread,NULL)) abort();
     release_external(L);
     for (size_t i=0;i<256;i++) {
         while (L->copies[i]) release_copy(L,&L->copies[i]);
+        while (L->identities[i]) release_identity(L,&L->identities[i]);
         while (L->strings[i]) {
             Buffer *next = L->strings[i]->next;
             client_resize(L,L->strings[i],sizeof(Buffer)+L->strings[i]->len+1,0);
@@ -304,6 +339,10 @@ static int64_t request(lua_State *L, const char *op, int64_t a, int64_t b,
         if (status == 0 && !strcmp(op,"resume")) {
             if (n!=8 || !transfer(L->fd,&L->resume_count,8,0)) abort();
             return value;
+        }
+        if (status == 114 && !n) {
+            release_identity(L,identity_slot(L,value));
+            continue;
         }
         if (status == 113 && !n) {
             release_thread(L,value);
@@ -517,7 +556,8 @@ void lua_pushcclosure(lua_State *L,lua_CFunction fn,int n) {
         if (!p) client_oom(L);
         owner(L)->callbacks=p; p[owner(L)->count++]=fn;
     }
-    R("closure",i+1,n);
+    int64_t id=R("closure",i+1,n);
+    if (n) identity(L,id,LUA_TFUNCTION);
 }
 lua_CFunction lua_tocfunction(lua_State *L,int i) {
     int64_t h=R("cfunc",i,0);
@@ -552,7 +592,10 @@ void lua_seti(lua_State *L,int i,lua_Integer k) {
 void lua_rawseti(lua_State *L,int i,lua_Integer k) {
     i=lua_absindex(L,i);lua_pushinteger(L,k);lua_insert(L,-2);lua_rawset(L,i);
 }
-void lua_createtable(lua_State *L,int narr,int nrec) { (void)narr;(void)nrec;R("push",6,0); }
+void lua_createtable(lua_State *L,int narr,int nrec) {
+    int64_t id=R("createtable",narr>0 ? narr : 0,nrec>0 ? nrec : 0);
+    identity(L,id,LUA_TTABLE);
+}
 int lua_getmetatable(lua_State *L,int i) { return R("getmt",i,0); }
 int lua_setmetatable(lua_State *L,int i) { return R("setmt",i,0); }
 int lua_next(lua_State *L,int i) { return R("next",i,0); }

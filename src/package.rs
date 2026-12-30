@@ -40,17 +40,17 @@ impl Lua {
         let package = self.modules[0];
         self.set(
             package,
-            Key::bytes(b"searchpath".to_vec()),
+            Key::literal(b"searchpath"),
             Value::Native("package.searchpath"),
         );
-        if self.get(package, bytes("path")) == Value::Nil {
+        if self.get_literal(package, b"path") == Value::Nil {
             self.set(
                 package,
-                Key::bytes(b"path".to_vec()),
+                Key::literal(b"path"),
                 bytes("./?.lua;./?/init.lua"),
             );
         }
-        if let Value::Table(searchers) = self.get(package, bytes("searchers")) {
+        if let Value::Table(searchers) = self.get_literal(package, b"searchers") {
             for (index, name) in [
                 (2, "package.lua_searcher"),
                 (3, "package.native_searcher"),
@@ -112,7 +112,7 @@ impl Lua {
         } else {
             name.as_slice()
         };
-        let path = string_arg(Some(self.get(self.modules[0], bytes("cpath"))), None)
+        let path = string_arg(Some(self.get_literal(self.modules[0], b"cpath")), None)
             .map_err(|_| "package.cpath must be a string")?;
         if path.is_empty() {
             return Ok(vec![bytes("no file ''")]);
@@ -130,7 +130,7 @@ impl Lua {
 
     pub(super) fn file_searcher(&mut self, name: Value) -> Result<Values> {
         let name = string_arg(Some(name), None)?;
-        let Value::Bytes(path) = self.get(self.modules[0], bytes("path")) else {
+        let Value::Bytes(path) = self.get_literal(self.modules[0], b"path") else {
             return Err("package.path must be a string".into());
         };
         let dir = std::path::MAIN_SEPARATOR_STR.as_bytes();
@@ -193,7 +193,7 @@ impl Lua {
             self.set(
                 loaded,
                 Key::literal(name.as_bytes()),
-                self.get(0, bytes(name)),
+                self.get_literal(0, name.as_bytes()),
             );
         }
         let config = format!("{}\n;\n?\n!\n-\n", std::path::MAIN_SEPARATOR);
@@ -234,7 +234,7 @@ impl Lua {
         if truth(&cached) {
             return Ok(vec![cached]);
         }
-        let Value::Table(searchers) = self.get(package, bytes("searchers")) else {
+        let Value::Table(searchers) = self.get_literal(package, b"searchers") else {
             return Err("package.searchers must be a table".into());
         };
         self.roots.value(&Value::Table(searchers));

@@ -114,6 +114,22 @@ pub(super) struct Frame {
 struct Spill {
     buffer: Values,
     prefix: usize,
+    // A borrowed vararg list or a caller's temporary snapshot may have
+    // a long run of nil slots before its first actual value.
+    holes: usize,
+}
+
+fn split_holes(len: usize, holes: usize) -> (usize, usize) {
+    (len.min(holes), len.saturating_sub(holes))
+}
+
+fn hole_prefix(tail: &[Value]) -> usize {
+    if tail.len() < 256 {
+        return 0;
+    }
+    tail.iter()
+        .take_while(|value| matches!(value, Value::Nil))
+        .count()
 }
 
 impl Spill {
@@ -121,20 +137,50 @@ impl Spill {
         &self.buffer[self.prefix..]
     }
 
+    fn len(&self) -> usize {
+        self.holes + self.tail().len()
+    }
+
     fn truncate(&mut self, len: usize) {
-        if len < self.tail().len() {
-            self.buffer.truncate(self.prefix + len);
+        let (holes, keep) = split_holes(len, self.holes);
+        self.holes = holes;
+        if keep < self.tail().len() {
+            self.buffer.truncate(self.prefix + keep);
         }
     }
 
-    fn overwrite(&mut self, tail: &[Value]) {
-        if self.tail().len() > tail.len() {
+    fn expand(&mut self) {
+        if self.holes != 0 {
+            let len = self.len();
+            self.buffer.resize(len, Value::Nil);
+            self.buffer.rotate_right(self.holes);
+            self.holes = 0;
+        }
+    }
+
+    fn overwrite(&mut self, tail: &[Value], holes: usize) {
+        if self.len() > tail.len() {
+            self.expand();
             self.buffer[self.prefix..][..tail.len()].clone_from_slice(tail);
         } else {
             self.prefix = 0;
+            self.holes = holes;
             self.buffer.clear();
-            self.buffer.extend_from_slice(tail);
+            self.buffer.extend_from_slice(&tail[holes..]);
         }
+    }
+
+    // Try the visible suffix first. A selection starting in the nil run
+    // needs all its holes, even when the result list consists solely of nil.
+    fn select(&mut self, vm: &Lua, index: &Value, len: usize, used: usize) -> Option<Values> {
+        let (_, keep) = split_holes(used, self.holes);
+        let tail = self.tail().get(..keep)?;
+        let values = vm.select_tail(index, len, tail);
+        if values.is_some() || self.holes == 0 {
+            return values;
+        }
+        self.expand();
+        vm.select_tail(index, len, self.tail().get(..used)?)
     }
 }
 
@@ -389,25 +435,44 @@ impl Frame {
             .regs
             .get(begin..fixed_end)
             .ok_or("invalid register range")?;
+        let (holes, keep) = split_holes(spill_end, self.spill.holes);
         let tail = self
             .spill
             .tail()
-            .get(..spill_end)
+            .get(..keep)
             .ok_or("invalid open result range")?;
-        let mut values = Vec::with_capacity(fixed.len() + tail.len());
+        let mut values = Vec::with_capacity(fixed.len() + spill_end);
         values.extend(fixed.iter().map(|v| v.borrow().clone()));
+        values.resize(values.len() + holes, Value::Nil);
         values.extend_from_slice(tail);
         Ok(values)
     }
 
-    // The frame is leaving with no pending close methods. If RETURN
-    // starts where the producer wrote its results, restore its prefix
-    // from the live cells (which may have changed) and move the buffer.
-    fn return_range(&mut self, begin: usize, end: usize) -> Result<Values> {
+    // For RETURN the frame is leaving without any pending close method.
+    // For CALL the caller stays live. Keep a compact independent snapshot
+    // of a sparse tail for later hooks and pass the original allocation
+    // to the callee. In both cases re-read the shared fixed cells.
+    fn transfer_range(&mut self, begin: usize, end: usize, returning: bool) -> Result<Values> {
         let layout = (self.spill.prefix, self.spill.tail().len());
-        if let Some(len) = return_len((begin, end), self.regs.len(), layout) {
-            let mut values = std::mem::take(&mut self.spill).buffer;
-            self.spill_extent = 0;
+        if self.spill.holes == 0
+            && let Some(len) = return_len((begin, end), self.regs.len(), layout)
+        {
+            let saved = if returning {
+                self.spill_extent = 0;
+                Spill::default()
+            } else {
+                let tail = &self.spill.tail()[..end - self.regs.len()];
+                let holes = hole_prefix(tail);
+                if holes <= tail.len() / 2 {
+                    return self.range(begin, end);
+                }
+                Spill {
+                    buffer: tail[holes..].to_vec(),
+                    prefix: 0,
+                    holes,
+                }
+            };
+            let mut values = std::mem::replace(&mut self.spill, saved).buffer;
             values.truncate(len);
             for (dst, cell) in values.iter_mut().zip(&self.regs[begin..]) {
                 *dst = cell.borrow().clone();
@@ -424,6 +489,7 @@ impl Frame {
             let regs = Rc::make_mut(&mut self.regs);
             let end = regs.len() + self.spill_extent;
             let spill = std::mem::take(&mut self.spill);
+            regs.resize_with(regs.len() + spill.holes, || slot(Value::Nil));
             regs.extend(spill.buffer.into_iter().skip(spill.prefix).map(slot));
             regs.resize_with(end, || slot(Value::Nil));
             self.spill_extent = 0;
@@ -435,7 +501,7 @@ impl Frame {
     }
 
     fn store_owned(&mut self, start: usize, count: usize, mut vals: Values) -> Result<()> {
-        let old = self.spill.tail().len();
+        let old = self.spill.len();
         if count == 0
             && let Some(fixed) = adopt_prefix(start, vals.len(), self.regs.len(), old)
             && vals[fixed..].iter().all(scalar)
@@ -451,6 +517,7 @@ impl Frame {
             self.spill = Spill {
                 buffer: vals,
                 prefix: fixed,
+                holes: 0,
             };
             return Ok(());
         }
@@ -469,11 +536,12 @@ impl Frame {
             if end > self.regs.len() {
                 let fixed = self.regs.len() - start;
                 let tail = &vals[fixed..];
-                if tail.iter().all(scalar) {
+                let holes = hole_prefix(tail);
+                if tail[holes..].iter().all(scalar) {
                     // Keep any slots above the new top until CALL clears
                     // them. A shorter result list does not write those slots.
                     self.spill_extent = self.spill_extent.max(tail.len());
-                    self.spill.overwrite(tail);
+                    self.spill.overwrite(tail, holes);
                     fixed
                 } else {
                     self.materialize_spill();
@@ -945,15 +1013,16 @@ impl Lua {
                         && matches!(callee, Value::Native("select"))
                         && a + 1 < r.regs.len()
                         && end > r.regs.len()
-                        && let Some(tail) = r.spill.tail().get(..end - r.regs.len())
-                        && let Some(values) = self.select_tail(&r.read(a + 1)?, end - a - 2, tail)
+                        && let Some(values) =
+                            r.spill
+                                .select(self, &r.read(a + 1)?, end - a - 2, end - r.regs.len())
                     {
                         r.spill.truncate(end - r.regs.len());
                         r.store_owned(a, c, values)?;
                         r.refresh(self);
                         continue;
                     }
-                    let argv = r.range(a + 1, end)?;
+                    let argv = r.transfer_range(a + 1, end, false)?;
                     // CALL sets the stack top. Dead temporaries above it must
                     // not retain weak keys through a collection in the callee.
                     r.spill.truncate(split_range(end, r.regs.len()).1);
@@ -986,7 +1055,7 @@ impl Lua {
                 Opcode::Return => {
                     let end = r.end(a, b)?;
                     if r.closers.values.is_empty() {
-                        return Ok(Step::End(ByteExit::Return(r.return_range(a, end)?)));
+                        return Ok(Step::End(ByteExit::Return(r.transfer_range(a, end, true)?)));
                     }
                     let values = r.range(a, end)?;
                     self.roots.values(&values);
@@ -1253,7 +1322,7 @@ mod tests {
         frame.write(1, Value::Int(55))?;
         let end = frame.end(1, 0)?;
         let expected = frame.range(1, end)?;
-        let results = frame.return_range(1, end)?;
+        let results = frame.transfer_range(1, end, true)?;
         assert_eq!(results.as_ptr(), original);
         assert_eq!(results, expected);
         Ok(())
@@ -1279,6 +1348,37 @@ mod tests {
         frame.store_owned(10, 0, vec![Value::Nil, Value::Table(9)])?;
         assert!(frame.spill.tail().is_empty());
         assert_eq!(frame.read(11)?, Value::Table(9));
+        Ok(())
+    }
+
+    #[test]
+    fn sparse_call_transfers_ownership_but_keeps_an_independent_snapshot() -> Result<()> {
+        let proto = Proto {
+            max_stack: 3,
+            ..Proto::default()
+        };
+        let mut frame = Frame::new(Rc::new(ByteFn::loaded(proto, Value::Nil)), vec![])?;
+        let mut values = vec![Value::Nil; 4096];
+        values[0] = Value::Int(42);
+        values[4095] = Value::Bool(false);
+        let original = values.as_ptr();
+        frame.store_owned(1, 0, values)?;
+        let mut args = frame.transfer_range(1, 4097, false)?;
+        assert_eq!(args.as_ptr(), original);
+        assert_eq!(frame.spill.holes, 4093);
+        assert_eq!(frame.range(1, 4097)?, args);
+        args[4095] = Value::Int(1);
+        let vm = Lua::new();
+        let selected = frame.spill.select(&vm, &Value::Int(-2), 4094, 4094);
+        assert_eq!(selected, Some(vec![Value::Nil, Value::Bool(false)]));
+        frame.store_results(1, 0, &args)?;
+        assert_eq!(frame.spill.holes, 4093);
+        frame.spill.truncate(256);
+        assert_eq!(frame.spill.len(), 256);
+        frame.store_results(2, 0, &[Value::Nil, Value::Int(11)])?;
+        frame.materialize_spill();
+        assert_eq!(frame.read(3)?, Value::Int(11));
+        assert_eq!(frame.read(4096)?, Value::Nil);
         Ok(())
     }
 

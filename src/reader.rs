@@ -523,17 +523,9 @@ impl Lua {
     }
 
     fn install_popen(&mut self) {
-        if let Value::Table(io) = self.get(0, bytes("io")) {
-            self.set(
-                io,
-                Key::bytes(b"popen".to_vec()),
-                Value::Native("reader.popen"),
-            );
-            self.set(
-                io,
-                Key::bytes(b"close".to_vec()),
-                Value::Native("reader.io_close"),
-            );
+        if let Value::Table(io) = self.get_literal(0, b"io") {
+            self.set(io, Key::literal(b"popen"), Value::Native("reader.popen"));
+            self.set(io, Key::literal(b"close"), Value::Native("reader.io_close"));
         }
     }
 
@@ -588,16 +580,12 @@ impl Lua {
     }
 
     fn install_os_entry(&mut self, key: &str, action: &'static str) {
-        let os = match self.get(0, bytes("os")) {
+        let os = match self.get_literal(0, b"os") {
             Value::Table(os) => os,
             _ => {
                 let id = self.alloc();
-                self.set(0, Key::bytes(b"os".to_vec()), Value::Table(id));
-                self.set(
-                    self.modules[2],
-                    Key::bytes(b"os".to_vec()),
-                    Value::Table(id),
-                );
+                self.set(0, Key::literal(b"os"), Value::Table(id));
+                self.set(self.modules[2], Key::literal(b"os"), Value::Table(id));
                 id
             }
         };
@@ -642,10 +630,10 @@ impl Lua {
         ] {
             self.install_os_entry(key, native);
         }
-        if let Value::Table(io) = self.get(0, bytes("io")) {
+        if let Value::Table(io) = self.get_literal(0, b"io") {
             self.set(
                 io,
-                Key::bytes(b"tmpfile".to_vec()),
+                Key::literal(b"tmpfile"),
                 Value::Native("reader.tmpfile"),
             );
         }
@@ -664,13 +652,13 @@ impl Lua {
         for handle in self.readers.handles.values() {
             *handle.borrow_mut() = None;
         }
-        if let Value::Table(io) = self.get(0, bytes("io")) {
+        if let Value::Table(io) = self.get_literal(0, b"io") {
             let stdin = self.readers.stdin_id.unwrap_or_else(|| self.alloc());
             self.readers.stdin_id = Some(stdin);
             if let Some(mt) = self.readers.file_metatable {
                 self.install_metatable(stdin, mt);
             }
-            self.set(io, Key::bytes(b"stdin".to_vec()), Value::Userdata(stdin));
+            self.set(io, Key::literal(b"stdin"), Value::Userdata(stdin));
             for (key, name) in [
                 ("open", "reader.open"),
                 ("input", "reader.input"),

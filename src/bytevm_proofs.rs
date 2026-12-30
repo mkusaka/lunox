@@ -276,3 +276,24 @@ fn reused_return_slots_match_the_register_and_spill_range() {
         }
     }
 }
+
+#[kani::proof]
+fn compressed_nil_prefix_preserves_every_visible_value() {
+    let holes = kani::any::<usize>();
+    let stored = kani::any::<usize>();
+    let used = kani::any::<usize>();
+    let (visible, keep) = super::split_holes(used, holes);
+    assert_eq!(visible + keep, used);
+    assert_eq!(
+        keep <= stored,
+        used as u128 <= holes as u128 + stored as u128
+    );
+    let i = kani::any::<usize>();
+    if i < used {
+        assert_eq!(i < visible, i < holes);
+        if i >= visible {
+            assert_eq!(i - visible, i - holes);
+            assert!(i - visible < keep);
+        }
+    }
+}

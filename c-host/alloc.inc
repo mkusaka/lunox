@@ -183,6 +183,7 @@ lua_State *lua_newstate(lua_Alloc f, void *ud, unsigned seed) {
     L->main = L;
     L->strings = box->strings;
     L->copies = box->copies;
+    L->identities = box->identities;
     L->external = box->external;
     lua_setallocf(L,f,ud);
     L->seed = seed;

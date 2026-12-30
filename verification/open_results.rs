@@ -1,0 +1,168 @@
+//! Reusing an owned result allocation across the register boundary.
+//! None is nil. A Some payload stands for any Lua value by identity.
+//! This unit assumes materialized, disjoint register slots and that
+//! the scalar eligibility and capacity checks have succeeded.
+use vstd::prelude::*;
+
+verus! {
+spec fn eligible(start:usize,count:usize,registers:usize,old_len:usize) -> bool {
+    start<=registers && start+count>registers && start+count>=registers+old_len
+}
+
+    fn adopt_prefix(start: usize, count: usize, registers: usize, old: usize) -> (out: Option<usize>)
+        ensures
+            out.is_some()==eligible(start,count,registers,old),
+            out.is_some() ==> start+out.unwrap()==registers
+                && out.unwrap()<count && count-out.unwrap()>=old,
+    {
+        // START RUST
+        let fixed = registers.checked_sub(start)?;
+        let tail = count.checked_sub(fixed)?;
+        (tail != 0 && tail >= old).then_some(fixed)
+        // END RUST
+    }
+
+    fn return_len(range: (usize, usize), registers: usize, spill: (usize, usize)) -> (out: Option<usize>)
+        ensures
+            out.is_some()==(range.0+spill.0==registers && registers<range.1<=registers+spill.1),
+            out.is_some() ==> range.0+out.unwrap()==range.1
+                && spill.0<out.unwrap()<=spill.0+spill.1,
+    {
+        // START RUST
+        let (begin, end) = range;
+        let (prefix, tail) = spill;
+        let aligned = registers.checked_sub(begin) == Some(prefix);
+        if aligned && end > registers && end - registers <= tail {
+            Some(end - begin)
+        } else {
+            None
+        }
+        // END RUST
+    }
+
+type Slot = Option<u64>;
+
+// The incoming allocation overwrites all old active spill slots. The
+// register prefix of that allocation holds nil so it retains no roots.
+fn store(regs:&mut Vec<Slot>,start:usize,buf:&mut Vec<Slot>,previous:usize) -> (fixed:usize)
+    requires eligible(start,old(buf).len(),old(regs).len(),previous),
+    ensures
+        start+fixed==old(regs).len(), fixed<old(buf).len(),
+        fixed+previous<=old(buf).len(),
+        final(regs)@==old(regs)@.take(start as int)+old(buf)@.take(fixed as int),
+        final(buf).len()==old(buf).len(),
+        forall |j:int| 0<=j<old(buf).len() ==> #[trigger] final(buf)@[j]
+            == if j<fixed { None } else { old(buf)@[j] },
+        final(buf)@.skip(fixed as int)==old(buf)@.skip(fixed as int),
+{
+    let fixed=adopt_prefix(start,buf.len(),regs.len(),previous).unwrap();
+    let mut i=0usize;
+    while i<fixed
+        invariant
+            start+fixed==regs.len(), i<=fixed<buf.len(),
+            regs.len()==old(regs).len(), buf.len()==old(buf).len(),
+            forall |j:int| 0<=j<buf.len() ==> #[trigger] buf@[j]
+                ==if j<i { None } else { old(buf)@[j] },
+            forall |j:int| 0<=j<regs.len() ==> #[trigger] regs@[j]
+                ==if start<=j<start+i { old(buf)@[j-start] } else { old(regs)@[j] },
+        decreases fixed-i,
+    {
+        let value=buf[i];
+        buf.set(i,None);
+        regs.set(start+i,value);
+        i+=1;
+    }
+    assert(regs@ =~= old(regs)@.take(start as int)+old(buf)@.take(fixed as int));
+    assert(buf@.skip(fixed as int) =~= old(buf)@.skip(fixed as int));
+    fixed
+}
+
+// Model the truncate and prefix restoration in transfer_range. The live
+// register values may have changed since store, including by alias.
+fn recover(regs:&Vec<Slot>,begin:usize,end:usize,buf:&mut Vec<Slot>,prefix:usize)
+    requires
+        begin+prefix==regs.len(), prefix<old(buf).len(),
+        regs.len()<end<=begin+old(buf).len(),
+    ensures
+        final(buf)@==regs@.skip(begin as int)+old(buf)@.subrange(prefix as int,end-begin),
+{
+    let tail=buf.len()-prefix;
+    let len=return_len((begin,end),regs.len(),(prefix,tail)).unwrap();
+    while buf.len()>len
+        invariant
+            len<=buf.len()<=old(buf).len(),
+            forall |j:int| 0<=j<buf.len() ==> #[trigger] buf@[j]==old(buf)@[j],
+        decreases buf.len()-len,
+    {
+        buf.pop();
+    }
+    let mut i=0usize;
+    while i<prefix
+        invariant
+            begin+prefix==regs.len(), i<=prefix<len,
+            buf.len()==len, len<=old(buf).len(),
+            forall |j:int| 0<=j<len ==> #[trigger] buf@[j]
+                ==if j<i { regs@[begin+j] } else { old(buf)@[j] },
+        decreases prefix-i,
+    {
+        buf.set(i,regs[begin+i]);
+        i+=1;
+    }
+    assert(buf@ =~= regs@.skip(begin as int)+old(buf)@.subrange(prefix as int,end-begin));
+}
+
+// A full open return with no intervening writes reconstructs the
+// original list pointwise, even with an empty register prefix.
+fn roundtrip(regs:&mut Vec<Slot>,start:usize,buf:&mut Vec<Slot>,previous:usize)
+    requires
+        eligible(start,old(buf).len(),old(regs).len(),previous),
+        start+old(buf).len()<=usize::MAX,
+    ensures final(buf)@==old(buf)@,
+{
+    let end=start+buf.len();
+    let fixed=store(regs,start,buf,previous);
+    assert(regs@.skip(start as int) =~= old(buf)@.take(fixed as int));
+    assert(buf@.subrange(fixed as int,end-start) =~= old(buf)@.skip(fixed as int));
+    recover(regs,start,end,buf,fixed);
+    assert(buf@ =~= old(buf)@);
+}
+
+    fn split_holes(len: usize, holes: usize) -> (out: (usize, usize))
+        ensures
+            out.0<=holes, out.0+out.1==len,
+            len<=holes ==> out.0==len && out.1==0,
+            len>holes ==> out.0==holes && out.1==len-holes,
+    {
+        // START RUST
+        (len.min(holes), len.saturating_sub(holes))
+        // END RUST
+    }
+
+spec fn expanded(holes:nat,tail:Seq<Slot>) -> Seq<Slot> {
+    Seq::new(holes,|i:int| None::<u64>)+tail
+}
+
+proof fn compact(values:Seq<Slot>,holes:nat)
+    requires
+        holes<=values.len(),
+        forall |i:int| 0<=i<holes ==> #[trigger] values[i]==None,
+    ensures expanded(holes,values.skip(holes as int))==values,
+{
+    assert(expanded(holes,values.skip(holes as int)) =~= values);
+}
+
+// The requested range may end inside the compressed prefix. In that
+// case every visible value is nil and no stored slot is consumed.
+fn visible(used:usize,holes:usize,tail:&Vec<Slot>) -> (out:(usize,usize))
+    requires used<=holes+tail.len(),
+    ensures
+        out.1<=tail.len(),
+        expanded(out.0 as nat,tail@.take(out.1 as int))==
+            expanded(holes as nat,tail@).take(used as int),
+{
+    let pair=split_holes(used,holes);
+    assert(expanded(pair.0 as nat,tail@.take(pair.1 as int)) =~=
+        expanded(holes as nat,tail@).take(used as int));
+    pair
+}
+}

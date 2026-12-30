@@ -130,7 +130,7 @@ impl Date {
         ] {
             vm.assign(id, Key::bytes(name.as_bytes().to_vec()), Value::Int(n))?;
         }
-        vm.assign(id, Key::bytes(b"isdst".to_vec()), Value::Bool(false))
+        vm.assign(id, Key::literal(b"isdst"), Value::Bool(false))
     }
 
     fn format(&self, mut format: &[u8], utc: bool) -> Result<Vec<u8>> {
@@ -257,7 +257,7 @@ impl Lua {
     /// os.clock measures monotonic elapsed seconds since installation.
     /// No shell, environment, locale mutation, or filesystem access is granted.
     pub fn enable_os(&mut self) {
-        let id = match self.get(0, bytes("os")) {
+        let id = match self.get_literal(0, b"os") {
             Value::Table(id) => id,
             _ => self.alloc(),
         };

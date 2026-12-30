@@ -107,8 +107,14 @@ fn join(l:&Layout,left:Value,right:Value) -> (v:Value)
 {
     let Value::Text(a,_)=left else { return Value::Nil; };
     let Value::Text(b,_)=right else { return Value::Nil; };
-    let mut bytes=l.strings[a as usize].clone();
-    bytes.extend_from_slice(&l.strings[b as usize]);
+    let first=&l.strings[a as usize];
+    let second=&l.strings[b as usize];
+    assert(first@==data(l,left));
+    assert(second@==data(l,right));
+    let mut bytes=first.clone();
+    assert(bytes@ =~= first@);
+    bytes.extend_from_slice(second);
+    assert(bytes@ =~= data(l,left)+data(l,right));
     let id=intern(l,&bytes);
     Value::Text(id as u64,bytes.len())
 }

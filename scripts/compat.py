@@ -13,6 +13,18 @@ import sys
 
 ROOT = Path(__file__).resolve().parent.parent
 CASES = {
+    "gc-reservation-deltas": """
+local function probe(a,h)
+ collectgarbage('collect');collectgarbage('stop')
+ local b=collectgarbage('count')
+ local t=table.create(a,h)
+ local d=collectgarbage('count')-b
+ print(a,h,d,#t)
+end
+for _,a in ipairs{0,1,2,31,32,1000} do
+ for _,h in ipairs{0,1,2,3,4,5,7,8,9,16,100} do probe(a,h) end
+end
+    """,
     "gc-table-delta": """
       collectgarbage("collect")
       collectgarbage("stop")

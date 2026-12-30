@@ -84,7 +84,8 @@ void lua_upvaluejoin(lua_State *L, int i, int n, int j, int m) {
     request(L,"dbjoin",i,j,(const char *)pair,sizeof(pair));
 }
 const void *lua_topointer(lua_State *L, int i) {
-    switch (lua_type(L,i)) {
+    int tag=lua_type(L,i);
+    switch (tag) {
         case LUA_TLIGHTUSERDATA: case LUA_TUSERDATA: return lua_touserdata(L,i);
         case LUA_TTHREAD: return lua_tothread(L,i);
         case LUA_TSTRING: {
@@ -95,11 +96,12 @@ const void *lua_topointer(lua_State *L, int i) {
             if (id==1) return owner(L)->copies;
             return *copy_slot(L,id);
         }
-        default: {
-            int64_t kind=R("dbptr",i,0);
-            if (kind==2) return (const void *)(uintptr_t)lua_tocfunction(L,i);
-            return kind ? L->data+1 : NULL;
+        case LUA_TTABLE: case LUA_TFUNCTION: {
+            int64_t id=R("dbptr",i,0);
+            if (id==2) return (const void *)(uintptr_t)lua_tocfunction(L,i);
+            return id ? identity(L,id,tag) : NULL;
         }
+        default: return NULL;
     }
 }
 /* The client currently owns a single synchronous running state. Errors

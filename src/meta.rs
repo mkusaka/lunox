@@ -80,17 +80,9 @@ const STRING_ARITHMETIC: [(&str, &str); 8] = [
 impl Lua {
     pub(super) fn init_string_metatable(&mut self) {
         let mt = self.alloc();
-        self.set(
-            mt,
-            Key::bytes(b"__index".to_vec()),
-            self.get(0, bytes("string")),
-        );
+        self.set(mt, Key::literal(b"__index"), self.get_literal(0, b"string"));
         for (event, _) in STRING_ARITHMETIC {
-            self.set(
-                mt,
-                Key::bytes(event.as_bytes().to_vec()),
-                Value::Native(event),
-            );
+            self.set(mt, Key::literal(event.as_bytes()), Value::Native(event));
         }
         self.set_raw_metatable(&bytes(""), Some(mt));
     }
@@ -99,7 +91,7 @@ impl Lua {
     // metatable must replace this behavior, even for a numeric string.
     pub(super) fn string_arithmetic(&mut self, event: &str, args: &[Value]) -> Result<Value> {
         use crate::stdlib::{numeric, type_name};
-        let (_, op) = STRING_ARITHMETIC
+        let &(event, op) = STRING_ARITHMETIC
             .iter()
             .find(|(name, _)| *name == event)
             .ok_or("unknown string operation")?;
@@ -154,9 +146,9 @@ impl Lua {
         }
     }
 
-    pub(super) fn metamethod(&self, v: &Value, field: &str) -> Option<Value> {
+    pub(super) fn metamethod(&self, v: &Value, field: &'static str) -> Option<Value> {
         let mt = self.raw_metatable(v)?;
-        self.tables[mt].get(&Key::bytes(field.as_bytes().to_vec()))
+        self.tables[mt].get(&Key::literal(field.as_bytes()))
     }
 
     pub(super) fn metatable_of(&self, value: &Value) -> Value {

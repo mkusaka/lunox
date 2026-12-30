@@ -223,12 +223,12 @@ impl Lua {
             ("_LOADED", Value::Table(self.modules[2])),
             ("_IO_output", Value::Userdata(self.stdout_id)),
         ] {
-            self.set(registry, Key::bytes(key.as_bytes().to_vec()), value);
+            self.set(registry, Key::literal(key.as_bytes()), value);
         }
     }
 
     pub(super) fn hook_function(&self, thread: usize) -> Value {
-        match self.get(self.registry, bytes("_HOOKKEY")) {
+        match self.get_literal(self.registry, b"_HOOKKEY") {
             Value::Table(id) => self.get(id, Value::Thread(thread)),
             _ => Value::Nil,
         }
@@ -793,14 +793,14 @@ impl Lua {
             && let Value::Function(index) = f
         {
             let lines = self.active_lines(index)?;
-            self.set(id, Key::bytes(b"activelines".to_vec()), lines);
+            self.set(id, Key::literal(b"activelines"), lines);
         }
         if opts.contains(&b'S')
             && let Value::Bytes(label) = &source
         {
             self.set(
                 id,
-                Key::bytes(b"short_src".to_vec()),
+                Key::literal(b"short_src"),
                 Value::bytes(short_source(label)),
             );
         }
@@ -938,9 +938,9 @@ impl Lua {
                     Value::Table(t)=>t,
                     _=>{
                         let t=self.guest_table()?;
-                        self.set(t,Key::bytes(b"__mode".to_vec()),bytes("k"));
+                        self.set(t,Key::literal(b"__mode"),bytes("k"));
                         self.install_metatable(t,t);
-                        self.set(self.registry,Key::bytes(b"_HOOKKEY".to_vec()),Value::Table(t));
+                        self.set(self.registry,Key::literal(b"_HOOKKEY"),Value::Table(t));
                         t
                     }
                 };

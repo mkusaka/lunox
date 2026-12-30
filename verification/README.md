@@ -620,8 +620,9 @@ the production scalar helpers.
   positions without changing the length or the position of any argument.
 - `adopt_prefix` checks coverage of every live spill slot by the owned
   buffer. `return_len` checks register and spill positions after reusing
-  an aligned return buffer. Both assume representable lengths. Allocation
-  and actual value moves remain outside these checks.
+  an aligned return buffer. The second harness assumes a representable
+  buffer length. Allocation and actual value moves remain outside these
+  checks.
 - `select_offset` computes a suffix for a signed integer selector when
   the borrowed tail contains the entire suffix. The tail length is
   assumed to be at most the full argument count.
@@ -644,6 +645,17 @@ the production scalar helpers.
   Correctness of the hardware operator and its binding in the caller are
   trusted. The test `invalid_infinite_operations_produce_nan` exercises
   the actual operators for all 26 invalid opcode and operand pairs.
+
+[open_results.rs](open_results.rs) verifies the same two Rust kernels
+and `split_holes` over all machine-size inputs. A separate slot model
+moves a prefix into registers, clears the vacated references, recovers
+the current register values on return and preserves the requested
+portion of the suffix. With no intervening changes, a full readback
+reconstructs the original list. The compacted nil prefix proof assumes
+that all removed values were nil and shows that reconstruction preserves
+each visible slot, including when the requested end falls inside the
+nil run. Buffer ownership, slot borrowing and scalar eligibility are
+outside these proofs.
 
 A separate [validator harness](../src/validate_proofs.rs) compares the
 consumer and producer offsets returned by `top_flow` to the wire bits of
