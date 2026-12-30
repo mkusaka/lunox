@@ -182,6 +182,48 @@ static void line_boundaries(lua_State *L) {
           "assert(iter()=='a'); collectgarbage(); assert(iter()=='b' and iter()==nil)");
 }
 
+typedef struct {
+    lua_Alloc alloc;
+    void *context;
+    size_t rejected;
+    int attempts;
+} LineQuota;
+
+static void *line_alloc(void *ud,void *ptr,size_t old,size_t size) {
+    LineQuota *quota=ud;
+    if (ptr && size==quota->rejected) {
+        ++quota->attempts;
+        return NULL;
+    }
+    return quota->alloc(quota->context,ptr,old,size);
+}
+
+/* A fresh thread has 40 slots. Start the iterator above three caller
+ * values, then deny first the formats and then the result reservation. */
+static void line_quota(lua_State *L) {
+    run(L,"source=assert(io.tmpfile()); source:write('abc'); source:seek('set'); "
+          "return source:lines(1)");
+    lua_pushinteger(L,100);
+    assert(lua_setupvalue(L,1,2));
+    lua_State *t=lua_newthread(L);
+    for (int i=0;i<3;i++) lua_pushnil(t);
+    for (int i=0;i<2;i++) {
+        lua_pushvalue(L,1);
+        lua_xmove(L,t,1);
+        LineQuota quota={0};
+        quota.alloc=lua_getallocf(L,&quota.context);
+        quota.rejected=(size_t)(1+3+1+1+(i ? 220 : 100)+5)*16;
+        lua_setallocf(L,line_alloc,&quota);
+        int rc=lua_pcall(t,0,1,0);
+        lua_setallocf(L,quota.alloc,quota.context);
+        assert(rc==LUA_ERRRUN && quota.attempts==1);
+        assert(!strcmp(lua_tostring(t,-1),"stack overflow (too many arguments)"));
+        lua_pop(t,1);
+    }
+    lua_settop(L,0);
+    run(L,"assert(source:seek()==0); assert(source:close()); source=nil");
+}
+
 static void line_closures(lua_State *L) {
     run(L,"source=assert(io.tmpfile()); source:write('abcdef'); source:seek('set'); "
           "return source:lines(1),source:lines(2)");
@@ -1086,6 +1128,7 @@ int main(int argc,char **argv) {
     assert(!file->closef);
     lua_pop(L,1);
     line_closures(L);
+    line_quota(L);
     caller_files(L);
     descriptor_lifetimes(L);
     virtual_streams(L);

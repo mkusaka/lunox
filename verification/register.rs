@@ -561,7 +561,7 @@ spec fn valid(w:u32, regs:Seq<Value>, constants:Seq<Value>, pc:int, code:Seq<u32
                 let a = a_of(w);
                 a+2 < len && regs[a] is Int && regs[a+1] is Int && regs[a+2] is Int
                 && if tag(w)==73 {
-                    regs[a+1]->Int_0 != 0 && 0 <= pc+1-bx_of(w) < code.len()
+                    0 <= pc+1-bx_of(w) < code.len()
                 } else {
                     regs[a+2]->Int_0 != 0 && 0 <= pc+2+bx_of(w) < code.len()
                 }

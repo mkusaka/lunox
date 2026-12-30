@@ -203,6 +203,10 @@ impl Locals {
         }
     }
 
+    pub(super) fn hook_registers(&self) -> Option<Rc<Vec<Slot>>> {
+        self.view.as_ref().map(|view| view.regs.clone())
+    }
+
     pub(super) fn materialize(&mut self) {
         let Some(RegisterView {
             function,
@@ -390,6 +394,17 @@ impl Lua {
             return Ok(vec![name, slot.clone()]);
         }
         let Some((name, slot)) = frame.bindings.get(index) else {
+            if index == frame.bindings.len()
+                && let Some((depth, table)) = &state.instruction_hook_table
+                && state.stack.len().checked_sub(level) == Some(*depth)
+            {
+                let name = bytes("(temporary)");
+                if let Some(v) = replacement {
+                    table.replace(v);
+                    return Ok(vec![name]);
+                }
+                return Ok(vec![name, table.borrow().clone()]);
+            }
             return Ok(vec![Value::Nil]);
         };
         if let Some(v) = replacement {

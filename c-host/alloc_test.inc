@@ -1967,9 +1967,33 @@ static void shutdown_main_stack(void) {
     lua_close(L);
 }
 
+static void reentry_hook(lua_State *L,lua_Debug *ar) {
+    (void)L;
+    (void)ar;
+}
+
+static int reenter_caller(lua_State *L) {
+    lua_State *child=lua_tothread(L,1);
+    assert(child && child!=L);
+    assert(!lua_isyieldable(L));
+    assert(lua_isyieldable(child));
+    lua_sethook(L,reentry_hook,LUA_MASKCOUNT,123);
+    lua_pushinteger(L,73);
+    return 1;
+}
+
 static int check_caller_yield(lua_State *L) {
     lua_State *caller=lua_tothread(L,1);
     assert(caller && lua_isyieldable(L));
+    assert(lua_isyieldable(caller)==lua_toboolean(L,2));
+    lua_pushcfunction(caller,reenter_caller);
+    lua_pushthread(L);
+    lua_xmove(L,caller,1);
+    lua_call(caller,1,1);
+    assert(lua_tointeger(caller,-1)==73);
+    lua_pop(caller,1);
+    assert(lua_gethook(caller)==reentry_hook && lua_gethookcount(caller)==123);
+    assert(lua_isyieldable(L));
     assert(lua_isyieldable(caller)==lua_toboolean(L,2));
     if (lua_toboolean(L,3)) {
         lua_pushliteral(L,"child failure");
@@ -1991,6 +2015,8 @@ static int nested_caller_yield(lua_State *L) {
         int status=lua_resume(t,L,3,&n);
         assert(status==(fail ? LUA_ERRRUN : LUA_OK));
         assert(lua_isyieldable(L)==expected);
+        assert(lua_gethook(L)==reentry_hook && lua_gethookcount(L)==123);
+        lua_sethook(L,NULL,0,0);
         assert(lua_closethread(t,L)==status);
         assert(lua_isyieldable(L)==expected);
         lua_pop(L,1);
@@ -4106,6 +4132,41 @@ static void native_cursor_quota(void) {
 
 #include "library_test.inc"
 
+static int counted_entry(lua_State *L) {
+    (void)L;
+    return 0;
+}
+
+/* A direct main-thread resume or reset creates a state record, but
+ * neither allocates a second thread header or initial stack. */
+static void main_thread_counts(void) {
+    if (sizeof(void *)!=8 || LUA_EXTRASPACE!=8) return;
+    for (int child=0;child<2;++child) {
+        for (int call=0;call<2;++call) {
+            lua_State *L=luaL_newstate();
+            assert(L);
+            lua_gc(L,LUA_GCSTOP);
+            size_t start=reported_bytes(L);
+            lua_State *t=child ? lua_newthread(L) : L;
+            lua_State *from=child ? L : NULL;
+            size_t total=start+(child ? 936 : 0);
+            if (call) {
+                lua_pushcfunction(t,counted_entry);
+                int n=-1;
+                assert(lua_resume(t,from,0,&n)==LUA_OK && n==0);
+                total+=64; /* cached CallInfo */
+            }
+            assert(reported_bytes(L)==total);
+            assert(lua_closethread(t,from)==LUA_OK);
+            total-=304; /* 40 to 21 stack slots */
+            assert(reported_bytes(t)==total);
+            assert(lua_closethread(t,from)==LUA_OK);
+            assert(reported_bytes(L)==total);
+            lua_close(L);
+        }
+    }
+}
+
 static int first_registry_ref(lua_State *L) {
     lua_pushinteger(L,81);
     lua_pushinteger(L,luaL_ref(L,LUA_REGISTRYINDEX));
@@ -5122,6 +5183,7 @@ static void alloc_test(void) {
     move_yielded_suffix();
     close_base_slots();
     shutdown_main_stack();
+    main_thread_counts();
     main_resume_debug();
     parked_caller_yield();
     suspended_caller_slots();

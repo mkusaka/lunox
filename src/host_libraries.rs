@@ -14,6 +14,15 @@ pub(super) fn package_entry(name: &str) -> bool {
     name == "require" || SEARCHERS.contains(&name)
 }
 
+#[cfg(target_os = "linux")]
+fn search_thread(thread: usize) -> Option<i64> {
+    if thread as u64 > i64::MAX as u64 {
+        None
+    } else {
+        Some(thread as i64)
+    }
+}
+
 impl Lua {
     fn package_function(&mut self, name: &str, table: usize) -> Result<Value> {
         let function = self.alloc_function(None);
@@ -61,7 +70,7 @@ impl Lua {
         if !CHANNEL.with(|ch| ch.get().is_some()) {
             return Ok(None);
         }
-        let tid = i64::try_from(self.threads.current).map_err(|_| "invalid search thread")?;
+        let tid = search_thread(self.threads.current).ok_or("invalid search thread")?;
         send(Reply::Search, tid, &[])?;
         let (op, id, b, data) = receive().map_err(|e| e.to_string())?;
         if op != "findloader" || id > 0 || b != 0 || !data.is_empty() {

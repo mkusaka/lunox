@@ -1122,7 +1122,7 @@ impl Lua {
                 || c.mode != Mode::Generational
                 || !c.major
                 || !self.callbacks.is_empty()
-                || self.threads.test_count() != 1
+                || self.threads.has_thread_records()
             {
                 return false;
             }

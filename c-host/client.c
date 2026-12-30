@@ -917,6 +917,25 @@ retry_request:
             if (!transfer(L->fd,reply,sizeof(reply),1)) abort();
             continue;
         }
+        if (status == LX_LINE_STACK) {
+            int64_t tid;
+            if (!transfer(L->fd,&tid,8,0) || tid<0) abort();
+            lua_State *t=try_thread_state(L,tid);
+            size_t bytes=stack_bytes((size_t)value);
+            if (t && bytes>t->stack.bytes) {
+                void *data=client_resize(t,t->stack.data,t->stack.bytes,bytes);
+                if (data) {
+                    t->stack.data=data;
+                    t->stack.bytes=(uint32_t)bytes;
+                    t->callback_growth|=1;
+                }
+            }
+            unsigned char reply[40]="linestack";
+            int64_t actual=t ? t->stack.bytes : 0;
+            memcpy(reply+16,&actual,8);
+            if (!transfer(L->fd,reply,sizeof(reply),1)) abort();
+            continue;
+        }
         if (status == LX_SEARCH) {
             search_scope(L,value);
             continue;

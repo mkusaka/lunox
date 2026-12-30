@@ -38,6 +38,16 @@ fn float_limit(f: f64, ascending: bool) -> Option<i64> {
 }
 
 impl Control {
+    // FORLOOP reads live slots. Debug callbacks may replace any of them
+    // after FORPREP has checked the initial step for zero.
+    pub fn from_slots([counter, step, index]: [Value; 3]) -> Self {
+        Self {
+            counter,
+            step,
+            index,
+        }
+    }
+
     pub fn prepare(initial: Value, limit: Value, step: Value) -> Result<Option<Self>, String> {
         let (index, limit, step) = crate::ops::numeric_for(initial, limit, step)?;
         let counter = match (&index, limit, &step) {
@@ -74,14 +84,14 @@ impl Control {
 
     pub fn advance(&mut self) -> Result<bool, String> {
         match (&mut self.counter, &self.step, &mut self.index) {
-            (Int(count), Int(delta), Int(x)) if *delta != 0 => {
+            (Int(count), Int(delta), Int(x)) => {
                 let Some((remaining, next)) = integer_next(*count as u64, *x, *delta) else {
                     return Ok(false);
                 };
                 *count = remaining as i64;
                 *x = next;
             }
-            (Float(end), Float(delta), Float(x)) if *delta != 0.0 => {
+            (Float(end), Float(delta), Float(x)) => {
                 let next = *x + delta;
                 let active = if *delta > 0.0 {
                     next <= *end
@@ -229,13 +239,8 @@ fn counter_survives_frame_transport_and_advance() {
     let count = kani::any::<u64>();
     let delta = kani::any::<i64>();
     let index = kani::any::<i64>();
-    kani::assume(delta != 0);
     let slots = [Int(count as i64), Int(delta), Int(index)];
-    let mut control = Control {
-        counter: slots[0].clone(),
-        step: slots[1].clone(),
-        index: slots[2].clone(),
-    };
+    let mut control = Control::from_slots(slots);
     assert_eq!(control.advance().unwrap(), count != 0);
     assert_eq!(control.step, Int(delta));
     assert_eq!(control.counter, Int(count.saturating_sub(1) as i64));
@@ -245,6 +250,33 @@ fn counter_survives_frame_transport_and_advance() {
         index.wrapping_add(delta)
     };
     assert_eq!(control.index, Int(expected));
+}
+
+#[cfg(kani)]
+#[kani::proof]
+fn float_slots_after_debug_edit() {
+    let limit = f64::from_bits(kani::any());
+    let step = f64::from_bits(kani::any());
+    let index = f64::from_bits(kani::any());
+    let mut control = Control::from_slots([Float(limit), Float(step), Float(index)]);
+    let sum = index + step;
+    let keep = if 0.0 < step {
+        sum <= limit
+    } else {
+        limit <= sum
+    };
+    assert_eq!(control.advance().unwrap(), keep);
+    let Control {
+        counter: Float(bound),
+        step: Float(delta),
+        index: Float(result),
+    } = control
+    else {
+        panic!("float slots changed type");
+    };
+    assert_eq!(bound.to_bits(), limit.to_bits());
+    assert_eq!(delta.to_bits(), step.to_bits());
+    assert_eq!(result.to_bits(), if keep { sum } else { index }.to_bits());
 }
 
 #[test]

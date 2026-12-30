@@ -805,9 +805,59 @@ static void package_frames(void) {
     ledger.reject_tag=0;
     assert(status==LUA_ERRMEM && lua_gettop(L)==1);
     lua_pop(L,1);
-    assert(luaL_dostring(L,"assert(require('ok')==123)")==LUA_OK);
+    lua_getglobal(L,"require");
+    lua_pushliteral(L,"payload");
+    ledger.deny_part=LUAL_BUFFERSIZE+LUAL_BUFFERSIZE/2;
+    status=lua_pcall(L,1,1,0);
+    assert(ledger.denied==ledger.deny_part);
+    ledger.deny_part=0;
+    assert(status==LUA_ERRMEM && lua_gettop(L)==1);
+    lua_pop(L,1);
+    assert(luaL_dostring(L,"package.loaded.ok=nil; assert(require('ok')==123)")==LUA_OK);
     lua_close(L);
     assert(!ledger.live);
+}
+
+static void package_search_paths(void) {
+    lua_State *L=luaL_newstate();
+    assert(L);
+    luaL_openlibs(L);
+    assert(luaL_dostring(L,
+        "local path=os.tmpname() "
+        "local f=assert(io.open(path,'w')) "
+        "assert(f:write('local =')) "
+        "assert(f:close()) "
+        "local searchers=package.searchers "
+        "package.path,package.cpath=path,path "
+        "local source,issue=pcall(searchers[2],'broken') "
+        "local name='x\\255.y' "
+        "local ok,err=pcall(searchers[3],name) "
+        "local direct=assert(load(\"local n=...; local f=package.searchers[3](n)\",\"=direct\")) "
+        "local ok2,err2=pcall(direct,name) "
+        "local seen=0 "
+        "debug.getregistry()._CLIBS=setmetatable({},{__index=function(t,k) "
+        "    assert(k==path) "
+        "    seen=seen+1 "
+        "    collectgarbage() "
+        "    if seen<4 then return io.stdout end "
+        "end}) "
+        "local known,root=pcall(searchers[4],name) "
+        "local twice,legacy=pcall(searchers[4],'a-b.c') "
+        "local fail,ordinary=pcall(searchers[4],'x.y') "
+        "local hit=package.searchpath('missing;'..path,'?','') "
+        "local _,why=package.searchpath('a.b','x?y','.',';') "
+        "assert(os.remove(path)) "
+        "local function header(k) return \"error loading module '\"..k..\"' from file '\"..path..\"':\\n\\t\" end "
+        "local msg='dynamic libraries not enabled; check your Lua installation' "
+        "assert(not source and issue:sub(1,#header('broken'))==header('broken')) "
+        "assert(not ok and err==header(name)..msg) "
+        "assert(not ok2 and err2=='direct:1: '..err) "
+        "assert(known and root==\"no module '\"..name..\"' in file '\"..path..\"'\") "
+        "assert(twice and legacy==\"no module 'a-b.c' in file '\"..path..\"'\") "
+        "assert(not fail and ordinary==header('x.y')..msg and seen==4) "
+        "assert(hit==path and why==\"no file 'xa'\\n\\tno file 'by'\") "
+    )==LUA_OK);
+    lua_close(L);
 }
 
 static void package_loadlib(void) {
@@ -933,6 +983,7 @@ static void fresh_library_quotas(void) {
     closure_quotas();
     package_reentry();
     package_frames();
+    package_search_paths();
     package_loadlib();
     package_closures();
     metatable_capacity();

@@ -49,6 +49,7 @@ static inline int reply_frame_fits(int64_t status, int64_t value, int64_t n,
     case LX_ERROR: return value == 0 || value == 4;
     case LX_DONE: case LX_OUTPUT:
         return 1;
+    case LX_LINE_STACK: return value>=21 && value<=1000000 && n==8;
     case LX_SEARCH: return value>=0 && !n;
     case LX_SEARCH_STEP: return (value==0 || value==1) && !n;
     case LX_PRINT: return value ? n==16 : n==0;

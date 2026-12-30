@@ -215,6 +215,16 @@ when a host interrupt is delivered.
 exactly the 256 C trampoline indices, disjoint from positive callbacks,
 and that the C and Rust decoding expressions invert the mapping.
 The checker guards the C array extent and registration sites.
+The executable `search_thread` proof checks that a nested module search
+uses exactly the signed LP64 thread IDs that round-trip to the VM.
+The slot model proves last-write semantics for any sequence of edits.
+Searcher changes to slots 1 and 3 select the loader argument and the
+next searcher table. The loader receives the initial data while edits
+to slots 2 and 5 select the eventual cache and returned data. No edit
+changes the original cache key. Popping a nested search after arbitrary
+edits to its own frame preserves the suspended frames. The model assumes
+independent live cells and does not prove stack introspection, allocator
+effects or the C buffer lifetime.
 A separate sequence model shows that two package openers allocate
 five distinct cells apiece with matching entry addresses and independent
 package references. Cloning then redirecting one cell leaves its alias
@@ -292,7 +302,9 @@ separately.
 [host_reply.c](host_reply.c) uses CBMC to compare C frame validation
 against an independent numeric specification for arbitrary signed tags,
 lengths, values and pending resize IDs, and an unsigned size ceiling.
-A pending transaction accepts only its own commit or rollback. The
+A pending transaction accepts only its own commit or rollback. Search
+requests require a nonnegative thread ID. The two buffer operations
+carry no payload and use exactly the append and finish selectors. The
 fixed-literal and file-operation requests have distinct tags and payload
 lengths. An accepted foreign write has a negatable handle and fits one
 client receive block, so no trailing payload can be mistaken for a
@@ -2117,7 +2129,12 @@ loops in [numeric_loop.rs](../src/numeric_loop.rs). The independent
 endpoint calculation classifies NaNs and clipping by magnitude bits,
 then adjusts truncation towards zero for signed fractional values.
 The harness for frame transport preserves every unsigned count through
-signed slot storage and one advance with arbitrary nonzero step. These
+signed slot storage and one advance with arbitrary step, including a
+zero installed after preparation by a debugger. The float harness compares
+all three binary64 slots after one such edit and advance. Both interpreters
+reload the three current slots before advancing. The source checker guards
+the order and the bytecode writeback. The checks assume all three edited
+slots have the same numeric type and do not model callback execution. These
 checks use Kani's floating-point and cast semantics.
 
 ## Next checks against the runtime
@@ -2506,7 +2523,9 @@ allocator and does not cover arbitrary chain lengths or Rust reachability.
 
 The [protected activation model](handler_frames.rs) checks the order
 of frame identities restored for an error handler and recovery of the
-protected caller prefix after nested attempts. Mixed traces containing
+protected caller prefix after nested attempts. The retry composition
+places all children of a failed handler above that handler and preserves
+the earlier failure block below it. Mixed traces containing
 a rendered-only position and the emergency stack-overflow route stay
 unchanged. The guard checks the runtime transfer against its model
 excerpt. The model also verifies that a finalizer batch starts with
@@ -2648,9 +2667,41 @@ copy-on-write allocation still supply the row premises.
 count after C integer conversion. Nonpositive counts select a default
 line. The control argument, formats, results, private function position
 and minimum stack reserve must fit the absolute Lua stack limit. This
-bound excludes the caller's existing frame usage. It does not establish
-quota acceptance. A missing format becomes nil and fails only when read.
-The host test checks the consumed byte and subsequent EOF independently.
+absolute bound precedes two Linux host reservations. The composition
+in [host_stack.rs](host_stack.rs) includes the recorded caller prefix.
+It checks both requests under arbitrary allocator outcomes, assuming the
+client reports the requested capacity on growth and retains the old
+capacity on rejection. The check does not prove the recorded prefix
+accounts for every intervening Lua activation. The C fixture denies each
+growth separately on a fresh coroutine and checks the input position.
+A missing format becomes nil and fails only when read. The host test
+checks the consumed byte and subsequent EOF independently.
+
+### Coroutine debug state handoff
+
+[host_switch.rs](host_switch.rs) checks the bodies of `enter`, `switch`
+and `leave`. It projects the remaining debug fields to an opaque payload
+and the default debug state to token zero with a clear parked flag.
+The checker guards the default derivation and normalizes the tuple
+destructuring and the default expression. Three `mem::replace` calls
+are checked via a generic swap returning the displaced value.
+Switching to a distinct child
+publishes the caller and its current yield barrier, loads the child's
+parked row or default and removes that row. After a child call or a
+reentrant edit of the caller, the original thread and its old flag are
+restored while the edit survives. Direct entry on the same thread keeps
+the active payload. The round trips assume a valid hash map with no
+parked row for the active caller and no edits outside the selected row.
+The checked `is_yieldable` predicate tests whether the main base has
+been initialized, whether the current frame permits yielding, and which
+barrier a non-current caller parked. `query_parent` composes that lookup
+with entry and return for any caller and child depths. The child cannot
+change the answer by changing its own depth. `query_direct` establishes
+that a direct resume consults the active depth instead of a prior parked
+flag. The incoming depth and callback yield policy remain inputs.
+The `parked_caller_yield` fixture reenters a parked caller with a plain
+C call, installs a count hook and checks both thread barriers, the hook
+identity and its period after normal and failed returns.
 
 ### Host coroutine status
 

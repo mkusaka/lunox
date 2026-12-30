@@ -75,4 +75,6 @@ pub(crate) enum Reply {
     Search = 215,
     #[cfg(target_os = "linux")]
     SearchStep = 216,
+    #[cfg(target_os = "linux")]
+    LineStack = 217,
 }

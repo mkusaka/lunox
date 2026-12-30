@@ -2618,6 +2618,11 @@ impl Lua {
                         flow => return Ok(flow),
                     }
                     self.roots.restore(mark);
+                    control = crate::numeric_loop::Control::from_slots([
+                        scope.bindings[base].1.borrow().clone(),
+                        scope.bindings[base + 1].1.borrow().clone(),
+                        scope.bindings[base + 2].1.borrow().clone(),
+                    ]);
                     let active = control.advance()?;
                     self.statement_hook(env, stmt, active)?;
                     if !active {
@@ -3383,7 +3388,7 @@ impl Lua {
             name if name.starts_with("debug.") => return self.debug_library(name, &args),
             "require" => return self.require_module(&args),
             "package.preloader" => {
-                return Ok(self.preload_searcher(self.module_name(name, args.first())?));
+                return self.preload_searcher(self.module_name(name, args.first())?);
             }
             "string.sub" | "string.byte" => {
                 if !matches!(first, Value::Bytes(_)) {

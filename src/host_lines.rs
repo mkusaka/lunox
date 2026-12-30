@@ -14,6 +14,35 @@ impl Lua {
         Ok(())
     }
 
+    // io_readline and g_read grow independently. Retain a successful
+    // first growth even if the allocator refuses the second one.
+    #[cfg(target_os = "linux")]
+    fn line_stack(&mut self, values: usize, extra: usize) -> Result<bool> {
+        let id = self.threads.current;
+        let peer = self.peer.as_mut().ok_or("no host")?;
+        let prefix = thread_prefix(&peer.call_bases, id);
+        let sizes = peer.stack_bytes.entry(id).or_insert((720, 0));
+        let capacity = (sizes.0 / 16).checked_sub(5).ok_or("invalid stack size")?;
+        let Some(target) = frame_target(prefix, values, extra, capacity) else {
+            return Ok(false);
+        };
+        if target == capacity {
+            return Ok(true);
+        }
+        let tid = i64::try_from(id).map_err(|_| "invalid line thread")?;
+        send(Reply::LineStack, target as i64, &tid.to_le_bytes())?;
+        let (op, actual, _, data) = receive().map_err(|e| e.to_string())?;
+        if op != "linestack"
+            || !data.is_empty()
+            || !(416..=16_000_080).contains(&actual)
+            || actual % 16 != 0
+        {
+            return Err("invalid line stack reply".into());
+        }
+        sizes.0 = actual as usize;
+        Ok(sizes.0 >= (target + 5) * 16)
+    }
+
     pub(super) fn call_lines(
         &mut self,
         slots: &[super::super::Slot],
@@ -31,6 +60,10 @@ impl Lua {
         let raw = integer(&n.borrow()).unwrap_or(0) as i32;
         let count = line_fields(raw)
             .ok_or_else(|| self.caller_location("stack overflow (too many arguments)".into()))?;
+        #[cfg(target_os = "linux")]
+        if !self.line_stack(1, count)? || (count > 0 && !self.line_stack(count + 1, count + 20)?) {
+            return Err(self.caller_location("stack overflow (too many arguments)".into()));
+        }
         // lua_pushvalue on an absent upvalue yields nil. Keep the full
         // callback frame, but validate each format only after earlier reads.
         let mut args = Vec::with_capacity(count + 1);

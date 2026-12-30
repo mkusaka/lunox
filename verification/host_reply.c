@@ -27,6 +27,7 @@ static int shape(int64_t tag, int64_t value, int64_t length) {
     if (tag == 202) return value >= 0 && value <= 8 && length == 8;
     if (tag == 205) return !length || (value == 1024 && length == 1024);
     if (tag == 204) return value == length;
+    if (tag == 217) return length==8 && value>=21 && value<=1000000;
     if (tag == 215) return !length && value>=0;
     if (tag == 216) return !length && value>=0 && value<=1;
     if (tag == 214) return (!value && !length) || (value && length==16);
@@ -126,6 +127,10 @@ int main(void) {
         }
         if (tag == LX_PRINT) assert(value ? length==sizeof(int64_t[2]) : !length);
         if (tag == LX_WRITE_STRING) assert(-value>0 && length==sizeof(int64_t[2]));
+        if (tag == LX_LINE_STACK) {
+            assert(length==sizeof(int64_t));
+            assert((value+5)*16>=416 && (value+5)*16<=16000080);
+        }
         if (tag == 210) assert(length == 16);
     }
 }

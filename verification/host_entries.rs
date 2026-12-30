@@ -160,4 +160,105 @@ verus! {
             &&& cells[i].target!=target ==> closed!=Some(cells[i].target)
         }),
     {}
+
+    fn search_thread(thread: usize) -> (out: Option<i64>)
+        ensures
+            out.is_some() == (thread <= i64::MAX),
+            out.is_some() ==> 0 <= out.unwrap() == thread,
+            out.is_some() ==> out.unwrap() as usize == thread,
+    {
+        // START RUST
+        if thread as u64 > i64::MAX as u64 {
+            None
+        } else {
+            Some(thread as i64)
+        }
+        // END RUST
+    }
+
+    // Values are opaque tokens. A searcher sees four slots. The loader
+    // also sees a copy of its second argument in slot five. A debug write
+    // targets one-based live cells, never the captured lookup key.
+    struct Request {
+        key: usize,
+        slots: Seq<usize>,
+    }
+
+    spec fn write(frame: Request, slot: int, value: usize) -> Request {
+        if 1 <= slot <= frame.slots.len() {
+            Request { key: frame.key, slots: frame.slots.update(slot-1,value) }
+        } else {
+            frame
+        }
+    }
+
+    spec fn after(writes: Seq<(int,usize)>, frame: Request) -> Request
+        decreases writes.len()
+    {
+        if writes.len()==0 { frame } else {
+            let pair=writes.last();
+            write(after(writes.drop_last(),frame),pair.0,pair.1)
+        }
+    }
+
+    spec fn select(writes: Seq<(int,usize)>, slot:int, entry:usize) -> usize
+        decreases writes.len()
+    {
+        if writes.len()==0 { entry }
+        else if writes.last().0==slot { writes.last().1 }
+        else { select(writes.drop_last(),slot,entry) }
+    }
+
+    proof fn edits(writes: Seq<(int,usize)>, frame: Request, i:int)
+        requires 0 <= i < frame.slots.len(),
+        ensures ({
+            let result=after(writes,frame);
+            &&& result.key==frame.key
+            &&& result.slots.len()==frame.slots.len()
+            &&& result.slots[i]==select(writes,i+1,frame.slots[i])
+        }),
+        decreases writes.len(),
+    {
+        if writes.len()>0 {
+            edits(writes.drop_last(),frame,i);
+        }
+    }
+
+    proof fn loader(frame:Request, search:Seq<(int,usize)>, data:usize,
+                    calls:Seq<(int,usize)>)
+        requires frame.slots.len()==4,
+        ensures ({
+            let found=after(search,frame);
+            let entry=Request{key:found.key,slots:found.slots.push(data)};
+            let exit=after(calls,entry);
+            &&& found.slots[2]==select(search,3,frame.slots[2])
+            &&& entry.slots[0]==select(search,1,frame.slots[0])
+            &&& entry.slots[4]==data
+            &&& exit.slots.len()==5
+            &&& exit.key==frame.key
+            &&& exit.slots[1]==select(calls,2,select(search,2,frame.slots[1]))
+            &&& exit.slots[4]==select(calls,5,data)
+        }),
+    {
+        edits(search,frame,0);
+        edits(search,frame,1);
+        edits(search,frame,2);
+        let found=after(search,frame);
+        let entry=Request{key:found.key,slots:found.slots.push(data)};
+        edits(calls,entry,1);
+        edits(calls,entry,4);
+    }
+
+    // An arbitrary sequence of writes to an inner activation followed
+    // by its pop leaves every suspended activation intact.
+    proof fn nested_search(outer:Seq<Request>, inner:Request, changes:Seq<(int,usize)>)
+        ensures ({
+            let active=outer.push(inner);
+            let done=active.update(outer.len() as int,after(changes,active.last()));
+            done.drop_last()==outer
+        }),
+    {
+        let done=outer.push(inner).update(outer.len() as int,after(changes,inner));
+        assert(done.drop_last() =~= outer);
+    }
 }

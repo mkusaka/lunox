@@ -1693,11 +1693,11 @@ impl Lua {
                     }
                 }
                 Opcode::Forloop => {
-                    let mut control = crate::numeric_loop::Control {
-                        counter: r.read(a)?,
-                        step: r.read(a + 1)?,
-                        index: r.read(a + 2)?,
-                    };
+                    let mut control = crate::numeric_loop::Control::from_slots([
+                        r.read(a)?,
+                        r.read(a + 1)?,
+                        r.read(a + 2)?,
+                    ]);
                     if control.advance()? {
                         r.write(a, control.counter)?;
                         r.write(a + 2, control.index)?;

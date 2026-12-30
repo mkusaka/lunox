@@ -141,6 +141,43 @@ verus! {
         frame_target(base, nargs, extra, capacity)
     }
 
+    // A successful first allocation commits its new capacity even
+    // when the client rejects the second. No allocator success assumed.
+    fn line_reservations(prefix: usize, count: usize, capacity: usize,
+                         allow_formats: bool, allow_results: bool) -> (out: (usize, bool))
+        requires 21 <= capacity <= MAX, count <= (MAX-22)/2,
+        ensures
+            capacity <= out.0 <= MAX,
+            out.1 ==> prefix+2+count <= out.0,
+            out.1 && count>0 ==> prefix+22+2*count <= out.0,
+            allow_formats && allow_results ==> (out.1 == (if count==0 {
+                prefix+2<=MAX
+            } else {
+                prefix+22+2*count<=MAX
+            })),
+            out.0 > capacity ==> allow_formats || allow_results,
+            !allow_formats && !allow_results ==> out.0 == capacity,
+            ({
+                let first=prefix+2+count;
+                first > capacity && out.0>capacity ==> allow_formats && out.0>=first
+            }),
+    {
+        let Some(first) = frame_target(prefix,1,count,capacity) else {
+            return (capacity,false);
+        };
+        if first>capacity && !allow_formats {
+            return (capacity,false);
+        }
+        if count==0 { return (first,true); }
+        let Some(second) = frame_target(prefix,count+1,count+20,first) else {
+            return (first,false);
+        };
+        if second>first && !allow_results {
+            return (first,false);
+        }
+        (second,true)
+    }
+
     fn thread_baseline(children: usize) -> (total: u128)
         requires children <= u64::MAX,
         ensures total == children * 216 + (children + 1) * ((40 + 5) * 16),

@@ -20,6 +20,10 @@ KERNELS = [
     ("bytevm", "fragments/debug_join", "direct_captures"),
     ("bytevm", "joined", "live_upvalues"),
     ("coroutine", "host_status", "host_lua_status"),
+    ("coroutine", "host_switch", "is_yieldable"),
+    ("coroutine", "host_switch", "enter"),
+    ("coroutine", "host_switch", "leave"),
+    ("coroutine", "host_switch", "switch"),
     ("host_lines", "line_fields", "line_fields"),
     ("locals", "debug_indices", "temporary"),
     ("ops", "fragments/registration", "truth"),
@@ -133,6 +137,7 @@ KERNELS = [
     ("chunk", "fragments/constants", "string_budget"),
     ("chunk", "fragments/constants", "string_field"),
     ("host_api", "host_entries", "native_handle"),
+    ("host_libraries", "host_entries", "search_thread"),
     ("debug", "host_upvalues", "next_upvalue"),
     ("codegen", "fragments/constants", "constant_words"),
     ("codegen", "fragments/constants", "short_constant"),
@@ -1730,9 +1735,22 @@ impl HostStrings {
                 or verus.count("const MAX:usize=1_000_000;") != 1
                 or rust.count("let raw = integer(&n.borrow()).unwrap_or(0) as i32;") != 1
                 or rust.count("let count = line_fields(raw)") != 1
+                or rust.count("!self.line_stack(1, count)? || (count > 0 && !self.line_stack(count + 1, count + 20)?)") != 1
+                or rust.count("let prefix = thread_prefix(&peer.call_bases, id);") != 1
+                or rust.count("let Some(target) = frame_target(prefix, values, extra, capacity)") != 1
                 or rust.count("args.extend(formats.iter().take(count).map(|v| v.borrow().clone()));") != 1
                 or rust.count("args.resize(count + 1, Nil);") != 1):
             raise ValueError("review line generator stack limit and field padding")
+    if name == "search_thread":
+        package = (ROOT / "src/package.rs").read_text(encoding="utf8")
+        if (rust.count("search_thread(self.threads.current).ok_or(") != 1
+                or rust.count("send(Reply::Search, tid, &[])?;") != 1
+                or package.count("let token = self.host_search_start()?;") != 1
+                or package.count("let result = self.find_loader(name, &mut frame);") != 1
+                or package.count("Self::host_search_end()?;") != 1
+                or package.count("let data = self.require_slot(at(&found, 1));") != 1
+                or package.count("let loaded = || frame.loaded.borrow().clone();") != 1):
+            raise ValueError("review require's live slots and scoped buffer exchange")
     if name == "native_handle":
         client = (ROOT / "c-host/client.c").read_text(encoding="utf8")
         library = (ROOT / "src/host_libraries.rs").read_text(encoding="utf8")
@@ -2058,6 +2076,17 @@ impl HostStrings {
             return Ok(vec![name, slot.clone()]);
         }
         let Some((name, slot)) = frame.bindings.get(index) else {
+            if index == frame.bindings.len()
+                && let Some((depth, table)) = &state.instruction_hook_table
+                && state.stack.len().checked_sub(level) == Some(*depth)
+            {
+                let name = bytes("(temporary)");
+                if let Some(v) = replacement {
+                    table.replace(v);
+                    return Ok(vec![name]);
+                }
+                return Ok(vec![name, table.borrow().clone()]);
+            }
             return Ok(vec![Value::Nil]);
         };
         if let Some(v) = replacement {
@@ -3344,6 +3373,12 @@ let method = method?;
     if name == "defer_value":
         rust = rust.replace("key: K, value: K) {", "key: K, value: K) -> () {")
     if name == "finish_mark":
+        threads = (ROOT / "src/coroutine.rs").read_text(encoding="utf8")
+        records = """    pub(super) fn has_thread_records(&self) -> bool {
+        !self.states.is_empty()
+    }"""
+        if threads.count(records) != 1:
+            raise ValueError("review string loop exclusion for recorded threads")
         stable = """    pub(super) fn string_loop_checkpoint(&mut self, stable: bool) -> bool {
         if !stable {
             let c = &self.collector;
@@ -3359,7 +3394,7 @@ let method = method?;
                 || c.mode != Mode::Generational
                 || !c.major
                 || !self.callbacks.is_empty()
-                || self.threads.test_count() != 1
+                || self.threads.has_thread_records()
             {
                 return false;
             }
@@ -3659,6 +3694,34 @@ let method = method?;
             functions.push(id);"""
         if release.count(table) != 1 or release.count(function) != 1:
             raise ValueError("review cleanup before free list publication")
+    if name == "is_yieldable":
+        observe = "Value::Bool(self.threads.is_yieldable(id, self.depth))"
+        if rust.count(observe) != 1:
+            raise ValueError("review thread ID and native yield depth")
+    if model == "host_switch" and name in ("switch", "enter"):
+        # The verifier's exchange uses a checked swap and returns the
+        # displaced value. Do not change other calls to mem::replace.
+        for site in ("&mut self.current, id", "state, next",
+                     "&mut state.parked_nonyieldable, blocked"):
+            if rust.count(f"std::mem::replace({site})") != 1:
+                raise ValueError("review debug state replacement")
+            rust = rust.replace(f"std::mem::replace({site})", f"exchange({site})")
+    if name == "switch":
+        debug = (ROOT / "src/debug.rs").read_text(encoding="utf8")
+        default = "self.debug.remove(&id).unwrap_or_default()"
+        projection = "self.debug.remove(&id).unwrap_or(DebugState{payload:0,parked_nonyieldable:false})"
+        if (debug.count("#[derive(Default)]\npub(super) struct DebugState {") != 1
+                or debug.count("pub(super) parked_nonyieldable: bool,") != 1
+                or rust.count(default) != 1):
+            raise ValueError("review default debug state and parked yield boundary")
+        rust = rust.replace(default, projection)
+    if name == "leave":
+        # Verus binds the tuple after the contracts.
+        signature = "fn leave(&mut self, (id, previous): (usize, bool), state: &mut super::debug::DebugState) {"
+        lowered = "fn leave(&mut self, saved: (usize, bool), state: &mut super::debug::DebugState) -> () {"
+        if rust.count(signature) != 1 or verus.count("let (id,previous)=saved;\n        // START RUST") != 1:
+            raise ValueError("review saved caller identity and flag destructuring")
+        rust = rust.replace(signature, lowered)
     if name == "truncate":
         restore_slots = """    fn materialize_spill(&mut self) {
         if self.spill_extent != 0 {
@@ -3695,7 +3758,7 @@ let method = method?;
             rust = rust.replace("seed = RandomState::new().hash_one(0_u64) as u32;",
                                 "seed = self.next_seed();")
     if name in ("sort_get", "sort_swap", "partition", "sort_range", "identity",
-                "host_lua_status",
+                "host_lua_status", "is_yieldable", "enter", "leave", "switch",
                 "value", "sequence_read", "copy_index",
                 "close_metamethod", "protected_error", "set_host_hook", "frame", "mark", "restore", "finish_mark", "batch", "pop_from", "pause_hook", "take_destination",
                 "threshold", "due", "charges_until_due", "forget_wrapper", "truncate", "accept", "complete", "evaluate"):
@@ -3764,6 +3827,28 @@ def check_register_fragment():
     source = (ROOT / "src/bytevm.rs").read_text(encoding="utf8")
     opcode = (ROOT / "src/opcode.rs").read_text(encoding="utf8")
     model = (ROOT / "verification/register.rs").read_text(encoding="utf8")
+    # Both interpreters must fetch the current slots, including hook edits.
+    ast = (ROOT / "src/vm.rs").read_text(encoding="utf8")
+    slots = """control = crate::numeric_loop::Control::from_slots([
+                        scope.bindings[base].1.borrow().clone(),
+                        scope.bindings[base + 1].1.borrow().clone(),
+                        scope.bindings[base + 2].1.borrow().clone(),
+                    ]);
+                    let active = control.advance()?;"""
+    advance = """Opcode::Forloop => {
+                    let mut control = crate::numeric_loop::Control::from_slots([
+                        r.read(a)?,
+                        r.read(a + 1)?,
+                        r.read(a + 2)?,
+                    ]);
+                    if control.advance()? {
+                        r.write(a, control.counter)?;
+                        r.write(a + 2, control.index)?;
+                        r.jump(-(ins.bx() as i64))?;
+                    }
+                }"""
+    if ast.count(slots) != 1 or source.count(advance) != 1:
+        raise ValueError("review live numeric loop slot order and writeback")
     # The model uses only a subset of the opcode enum and omits const
     # evaluation. Compare the discriminants and operand method bodies.
     names = re.findall(r'^    (\w+) => "[A-Z0-9]+",$', opcode, re.M)

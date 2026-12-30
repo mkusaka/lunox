@@ -89,21 +89,28 @@ impl Lua {
         let transformed = replace(name, sep, dir)?;
         let mut message = Vec::new();
         for template in path.split(|&b| b == b';') {
-            self.tick()?;
-            let candidate = replace(template, b"?", &transformed)?;
-            let reader = self.file_loader.as_ref().ok_or("file loading disabled")?;
-            if let Ok(data) = reader(Some(&candidate)) {
-                if !self.input_fits(data.len()) {
-                    return Err("file data limit exceeded".into());
+            let expanded = replace(template, b"?", &transformed)?;
+            // Lua expands every mark before iterating the path list. A
+            // separator in the name or directory substitution therefore
+            // introduces additional candidates, including empty fields.
+            for candidate in expanded.split(|&b| b == b';') {
+                self.tick()?;
+                let reader = self.file_loader.as_ref().ok_or("file loading disabled")?;
+                if !candidate.is_empty()
+                    && let Ok(data) = reader(Some(candidate))
+                {
+                    if !self.input_fits(data.len()) {
+                        return Err("file data limit exceeded".into());
+                    }
+                    return Ok(Search::Found(candidate.to_vec(), data));
                 }
-                return Ok(Search::Found(candidate, data));
+                if !message.is_empty() {
+                    message.extend_from_slice(b"\n\t");
+                }
+                message.extend_from_slice(b"no file '");
+                message.extend_from_slice(candidate);
+                message.push(b'\'');
             }
-            if !message.is_empty() {
-                message.extend_from_slice(b"\n\t");
-            }
-            message.extend_from_slice(b"no file '");
-            message.extend_from_slice(&candidate);
-            message.push(b'\'');
         }
         Ok(Search::Missing(Value::bytes(message)))
     }
@@ -115,21 +122,7 @@ impl Lua {
         let init = string_arg(args.get(1), None).ok_or_else(|| {
             self.caller_location(self.base_type_error("loadlib", 2, "string", args.get(1)))
         })?;
-        let catalog = self.lookup(Value::Table(self.registry), bytes("_CLIBS"))?;
-        // Only explicit package openers install the C library registry.
-        #[cfg(feature = "c-host")]
-        let optional = self.peer.is_none();
-        #[cfg(not(feature = "c-host"))]
-        let optional = true;
-        let registered = if optional && catalog == Value::Nil {
-            false
-        } else {
-            match self.lookup(catalog, path)? {
-                Value::UpvalueId(id) => id != 0,
-                Value::Userdata(_) => true,
-                _ => false,
-            }
-        };
+        let registered = self.registered_library(path)?;
         if registered && init.first() == Some(&b'*') {
             return Ok(vec![Value::Bool(true)]);
         }
@@ -138,6 +131,35 @@ impl Lua {
             bytes("dynamic libraries not enabled; check your Lua installation"),
             bytes(if registered { "init" } else { "absent" }),
         ])
+    }
+
+    fn registered_library(&mut self, path: Value) -> Result<bool> {
+        let catalog = self.lookup(Value::Table(self.registry), bytes("_CLIBS"))?;
+        // Only explicit package openers install the C library registry.
+        #[cfg(feature = "c-host")]
+        let optional = self.peer.is_none();
+        #[cfg(not(feature = "c-host"))]
+        let optional = true;
+        Ok(if optional && catalog == Value::Nil {
+            false
+        } else {
+            match self.lookup(catalog, path)? {
+                Value::UpvalueId(id) => id != 0,
+                Value::Userdata(_) => true,
+                _ => false,
+            }
+        })
+    }
+
+    fn module_error(&mut self, name: &[u8], filename: &[u8], reason: &[u8]) -> Result<Values> {
+        let mut error = self.error_location(1).unwrap_or_default();
+        error.extend_from_slice(b"error loading module '");
+        error.extend_from_slice(name);
+        error.extend_from_slice(b"' from file '");
+        error.extend_from_slice(filename);
+        error.extend_from_slice(b"':\n\t");
+        error.extend_from_slice(crate::stdlib::option_name(reason));
+        self.raise(Value::bytes(error))
     }
 
     pub(super) fn search_path(&mut self, args: Values) -> Result<Values> {
@@ -189,11 +211,33 @@ impl Lua {
         let dir = std::path::MAIN_SEPARATOR_STR.as_bytes();
         match self.find_module(key, &path, b".", dir)? {
             Search::Missing(reason) => Ok(vec![reason]),
-            Search::Found(filename, _) => Err(format!(
-                "error loading module '{}' from file '{}':\n\tdynamic libraries not enabled; check your Lua installation",
-                String::from_utf8_lossy(&name),
-                String::from_utf8_lossy(&filename)
-            )),
+            Search::Found(filename, _) => {
+                let path = Rc::new(filename);
+                // For names with an ignore mark, Lua tries the legacy
+                // symbol only after a symbol miss. Each lookup re-reads
+                // the registry because __index can change its contents.
+                let mut known = self.registered_library(Value::Bytes(path.clone()))?;
+                if known && name.contains(&b'-') {
+                    known = self.registered_library(Value::Bytes(path.clone()))?;
+                }
+                if root && known {
+                    return Ok(vec![Value::bytes(
+                        [
+                            b"no module '".as_slice(),
+                            &name,
+                            b"' in file '",
+                            &path,
+                            b"'",
+                        ]
+                        .concat(),
+                    )]);
+                }
+                self.module_error(
+                    &name,
+                    &path,
+                    b"dynamic libraries not enabled; check your Lua installation",
+                )
+            }
         }
     }
 
@@ -218,17 +262,7 @@ impl Lua {
                 match at(&loaded, 0) {
                     Value::Nil => {
                         let reason = super::render(&at(&loaded, 1));
-                        self.raise(Value::bytes(
-                            [
-                                b"error loading module '".as_slice(),
-                                &name,
-                                b"' from file '",
-                                &filename,
-                                b"':\n\t",
-                                &reason,
-                            ]
-                            .concat(),
-                        ))
+                        self.module_error(&name, &filename, &reason)
                     }
                     loader => Ok(vec![loader, Value::bytes(filename)]),
                 }
@@ -300,9 +334,20 @@ impl Lua {
         ];
     }
 
-    pub(super) fn preload_searcher(&self, name: Value) -> Values {
-        let loader = self.get(self.modules[1], name.clone());
-        self.preload_result(name, loader)
+    // Until the registry has been materialized its original cache IDs
+    // cannot have changed. Afterwards a script can replace either field,
+    // or supply it through the registry's __index metamethod.
+    fn module_cache(&mut self, field: &str, original: usize) -> Result<Value> {
+        if super::TableSlot::get(&self.tables[self.registry]).is_none() {
+            return Ok(Value::Table(original));
+        }
+        self.lookup(Value::Table(self.registry), bytes(field))
+    }
+
+    pub(super) fn preload_searcher(&mut self, name: Value) -> Result<Values> {
+        let preload = self.module_cache("_PRELOAD", self.modules[1])?;
+        let loader = self.lookup(preload, name.clone())?;
+        Ok(self.preload_result(name, loader))
     }
 
     pub(super) fn preload_result(&self, name: Value, loader: Value) -> Values {
@@ -344,12 +389,8 @@ impl Lua {
         let name = self.module_name("require", args.first())?;
         let argument = self.require_argument(&name, args);
         let [package, _, loaded] = self.modules;
-        self.require_from(
-            || Value::Table(package),
-            Value::Table(loaded),
-            name,
-            argument,
-        )
+        let loaded = self.module_cache("_LOADED", loaded)?;
+        self.require_from(|| Value::Table(package), loaded, name, argument)
     }
 
     pub(super) fn require_from(
@@ -628,6 +669,51 @@ mod tests {
     }
 
     #[test]
+    fn require_uses_live_registry_until_the_cache_is_selected() -> Result<()> {
+        let source = br#"
+            local r=debug.getregistry()
+            local original,preload=r._LOADED,r._PRELOAD
+            local cache={old=17}
+            local calls=0
+            local function lookup(_,name)
+                calls=calls+1
+                assert(name=="hit")
+                return function(k,data)
+                    assert(k==name and data==":preload:")
+                    r._LOADED={hit=29}
+                    collectgarbage()
+                    return 23
+                end
+            end
+            r._LOADED=cache
+            r._PRELOAD=setmetatable({},{__index=lookup})
+            assert(require("old")==17 and calls==0)
+            local v,source=require("hit")
+            assert(v==23 and cache.hit==23 and source==":preload:")
+            assert(require("hit")==29 and calls==1)
+            assert(package.loaded==original and package.preload==preload)
+            r._LOADED=nil
+            local ok,why=pcall(require,"absent")
+            assert(not ok and why=="attempt to index a nil value",why)
+            local mt=getmetatable(r)
+            setmetatable(r,{__index=function(t,k)
+                if k=="_LOADED" then return cache end
+                if k=="_PRELOAD" then return {once=function() return 31 end} end
+            end})
+            r._PRELOAD=nil
+            assert(require("once")==31 and cache.once==31)
+            setmetatable(r,mt)
+            r._LOADED,r._PRELOAD=original,preload
+        "#;
+        Lua::new().run(source)?;
+        let proto = crate::codegen::compile_chunk(source, b"=registry")?;
+        for strip in [false, true] {
+            Lua::new().run_bytecode(&crate::chunk::dump(&proto, strip)?)?;
+        }
+        Ok(())
+    }
+
+    #[test]
     fn custom_searcher_and_missing_modules() -> Result<()> {
         Lua::new().run(
             br#"
@@ -655,6 +741,10 @@ mod tests {
             local search = package.searchpath
             assert(search("a::b", "?.lua;dir/?.lua", "::", "/") == "dir/a/b.lua")
             assert(search("a.b", "?.lua", "") == "a.b.lua")
+            assert(search("missing;a.b", "?.lua", "") == "a.b.lua")
+            assert(search("missingXa.b", "?.lua", "X", ";") == "a.b.lua")
+            local _, misses = search("a;;b", "x?y")
+            assert(misses == "no file 'xa'\n\tno file ''\n\tno file 'by'")
             local path, message = search("x", "?.lua;?/init.lua")
             assert(path == nil and message == "no file 'x.lua'\n\tno file 'x/init.lua'")
             assert(not pcall(require, "missing"))

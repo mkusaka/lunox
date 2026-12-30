@@ -303,8 +303,19 @@ impl Threads {
         }
     }
 
+    // A direct resume or reset can install a record for thread zero.
+    // The main thread already exists even when that record is absent.
     pub(super) fn test_count(&self) -> usize {
-        self.states.len() + 1
+        let n = self.states.len();
+        if self.states.contains_key(&0) {
+            n
+        } else {
+            n + 1
+        }
+    }
+
+    pub(super) fn has_thread_records(&self) -> bool {
+        !self.states.is_empty()
     }
 
     pub(super) fn closing_self(&self) -> bool {
@@ -455,6 +466,20 @@ impl Threads {
                 }
             }
             Some(State::New(_)) => "suspended",
+        }
+    }
+
+    fn is_yieldable(&self, id: usize, depth: usize) -> bool {
+        let state = self.states.get(&id);
+        // Only a host resume or reset installs a main-thread state.
+        // Both clear the original non-yieldable base in Lua 5.5.
+        if id == 0 && state.is_none() {
+            false
+        } else if id == self.current {
+            self.yield_depth == Some(depth)
+                || (id == 0 && depth == 0 && !matches!(state, Some(State::Active)))
+        } else {
+            !matches!(self.debug.get(&id), Some(frame) if frame.parked_nonyieldable)
         }
     }
 
@@ -1662,22 +1687,7 @@ impl Lua {
             }
             "coroutine.status" => Ok(vec![bytes(self.threads.status(id))]),
             "coroutine.isyieldable" => {
-                let state = self.threads.states.get(&id);
-                // Only a host resume or reset installs a main-thread state.
-                // Both clear the original non-yieldable base in Lua 5.5.
-                let yieldable = if id == 0 && state.is_none() {
-                    false
-                } else if id == current {
-                    self.threads.yield_depth == Some(self.depth)
-                        || (id == 0 && self.depth == 0 && !matches!(state, Some(State::Active)))
-                } else {
-                    !self
-                        .threads
-                        .debug
-                        .get(&id)
-                        .is_some_and(|frame| frame.parked_nonyieldable)
-                };
-                Ok(vec![Value::Bool(yieldable)])
+                Ok(vec![Value::Bool(self.threads.is_yieldable(id, self.depth))])
             }
             "coroutine.resume" => {
                 args.remove(0);
@@ -1722,6 +1732,21 @@ impl Lua {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn thread_inventory_counts_main_once() {
+        let mut threads = Threads::default();
+        assert_eq!(threads.test_count(), 1);
+        assert!(!threads.has_thread_records());
+        threads.states.insert(0, State::Active);
+        assert_eq!(threads.test_count(), 1);
+        assert!(threads.has_thread_records());
+        threads.states.insert(1, State::Dead);
+        threads.states.insert(0, State::Dead);
+        assert_eq!(threads.test_count(), 2);
+        threads.states.remove(&0);
+        assert_eq!(threads.test_count(), 2);
+    }
 
     #[test]
     fn coroutine_argument_locations() -> Result<()> {

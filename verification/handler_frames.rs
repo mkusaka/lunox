@@ -88,6 +88,39 @@ verus! {
         true
     }
 
+    // The handler that threw remains below all of its children and
+    // above all the original failed calls. This composition can be
+    // repeated at any retry depth, including empty child traces.
+    proof fn retry(before:Seq<Frame>,first:Seq<Option<Frame>>,active:Seq<Frame>,
+                   handler:Frame,children:Seq<Option<Frame>>,after:Seq<Frame>)
+        requires
+            extension(before,first,active),
+            extension(active.push(handler),children,after),
+        ensures extension(before,children+seq![Some(handler)]+first,after),
+    {
+        let combined=children+seq![Some(handler)]+first;
+        assert forall |i:int| 0<=i<after.len() implies {
+            let row=#[trigger] after[i];
+            if i<before.len() {row==before[i]}
+            else {Some(row)==combined[after.len()-1-i]}
+        } by {
+            let j=after.len()-1-i;
+            if i<active.len() {
+                assert(after[i]==active.push(handler)[i]);
+                assert(after[i]==active[i]);
+                if i>=before.len() {
+                    assert(Some(active[i])==first[active.len()-1-i]);
+                    assert(combined[j]==first[active.len()-1-i]);
+                }
+            } else if i==active.len() {
+                assert(after[i]==active.push(handler)[i]);
+                assert(combined[j]==Some(handler));
+            } else {
+                assert(combined[j]==children[j]);
+            }
+        }
+    }
+
     // Once handler and any recursive attempts return, popping to the
     // original base cannot remove or reorder a protected caller.
     proof fn cleanup(before:Seq<Frame>,trace:Seq<Option<Frame>>,active:Seq<Frame>,

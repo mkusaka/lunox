@@ -112,6 +112,7 @@ pub(super) struct DebugState {
     pub(super) failed: Option<Vec<FailedFrame>>,
     pub(super) failed_at: Option<usize>,
     pub(super) retry_depth: Option<usize>,
+    pub(super) instruction_hook_table: Option<(usize, super::Slot)>,
     // A present empty prefix denotes a native throw.
     pub(super) overflow_site: Option<Vec<u8>>,
     argument_bytes: std::cell::Cell<Option<Box<[u8]>>>,
@@ -503,6 +504,23 @@ impl Lua {
             };
             self.debug_state.yieldable_hook = matches!(event, "line" | "count");
             let args = vec![bytes(event), line];
+            // Instruction events already have a register view. Keep the
+            // dispatcher's table separately so a count hook that never
+            // inspects locals need not materialize the entire register file.
+            let extra = if !external
+                && matches!(event, "line" | "count")
+                && matches!(self.debug_state.positions.last(), Some(Position::Byte(..)))
+                && let table @ Value::Table(_) = self.get_literal(self.registry, b"_HOOKKEY")
+            {
+                let mark = self.roots.mark();
+                let slot = std::rc::Rc::new(std::cell::RefCell::new(table));
+                self.roots.slot(&slot);
+                self.debug_state.instruction_hook_table =
+                    Some((self.debug_state.stack.len(), slot));
+                Some(mark)
+            } else {
+                None
+            };
             #[cfg(feature = "c-host")]
             let result = if external {
                 self.host_hook(self.debug_state.hook_token, args)
@@ -511,6 +529,10 @@ impl Lua {
             };
             #[cfg(not(feature = "c-host"))]
             let result = self.call_named(f, args, Some(("?", "hook")));
+            if let Some(mark) = extra {
+                self.debug_state.instruction_hook_table = None;
+                self.roots.restore(mark);
+            }
             self.debug_state.yieldable_hook = false;
             if result.is_err() {
                 self.debug_state.hook_yield = false;
@@ -697,15 +719,23 @@ impl Lua {
         if self.debug_state.busy || !self.debug_state.mask.contains(&flag) {
             return Ok(false);
         }
+        // ldblib's Lua hook dispatcher keeps the registry hook table
+        // below its own call. External C hooks do not use this dispatcher.
+        let hook_table =
+            (self.debug_state.hook_token < 0).then(|| self.get_literal(self.registry, b"_HOOKKEY"));
         let Some(frame) = self.debug_state.locals.last_mut() else {
             return Ok(false);
         };
         let mut lua = false;
+        let mut register_top = None;
+        let mut fixed_arguments = false;
         let mut entry_line = None;
         let mut names = Vec::<Rc<str>>::new();
         if let Some(Value::Function(id)) = self.debug_state.stack.last() {
             if let Some(f) = self.byte_functions.get(id) {
                 lua = true;
+                fixed_arguments = !returning && f.proto.flags & 3 == 0;
+                register_top = Some(usize::from(f.proto.max_stack));
                 if !returning {
                     let pc = usize::from(f.proto.flags & 3 != 0);
                     entry_line = Some(Position::Byte(f.clone(), pc).line());
@@ -736,6 +766,7 @@ impl Lua {
         } else {
             values.len()
         };
+        let registers = frame.hook_registers();
         frame.materialize();
         let slots = Rc::make_mut(&mut frame.bindings);
         // Protected calls preserve slots for the message handler and
@@ -758,6 +789,33 @@ impl Lua {
                 names.get(i).cloned().unwrap_or_else(|| Rc::from(temporary)),
                 Rc::new(RefCell::new(at(values, i))),
             ));
+        }
+        // A Lua hook protects the entire register window. On entry to
+        // fixed-arity calls, explicit surplus arguments also remain visible.
+        if let Some(top) = register_top {
+            let limit = if fixed_arguments {
+                top.max(values.len())
+            } else {
+                top
+            };
+            for i in slots.len()..limit {
+                let value = if fixed_arguments {
+                    at(values, i)
+                } else {
+                    registers
+                        .as_ref()
+                        .and_then(|r| r.get(i))
+                        .map_or(Value::Nil, |cell| cell.borrow().clone())
+                };
+                slots.push((Rc::from(temporary), Rc::new(RefCell::new(value))));
+            }
+        }
+        // The hook table itself is never part of the transfer. Draining
+        // the temporary suffix below discards any replacements.
+        if (!lua || register_top.is_some())
+            && let Some(table @ Value::Table(_)) = hook_table
+        {
+            slots.push((Rc::from(temporary), Rc::new(RefCell::new(table))));
         }
         let mark = self.roots.mark();
         frame.root_for_hook(&mut self.roots);
@@ -785,6 +843,7 @@ impl Lua {
             }
             for (value, (_, slot)) in values
                 .iter_mut()
+                .take(count)
                 .zip(Rc::make_mut(&mut frame.bindings).drain(base..))
             {
                 *value = slot.borrow().clone();
@@ -835,6 +894,22 @@ impl Lua {
                 (f, 0)
             };
         let exposed = self.transfer_values("call", &mut args)?;
+        // Push-only native functions leave their arguments below the
+        // results. Integer floor, ceil and modf reuse the first slot.
+        if !self.debug_state.busy
+            && self.debug_state.mask.contains(&b'r')
+            && let Value::Native(name) = f
+            && (matches!(name, "type" | "table.unpack") || name.starts_with("math."))
+            && !(matches!(name, "math.floor" | "math.ceil" | "math.modf")
+                && matches!(args.first(), Some(Value::Int(_))))
+            && let Some(frame) = self.debug_state.locals.last_mut()
+        {
+            use std::{cell::RefCell, rc::Rc};
+            let slots = Rc::make_mut(&mut frame.bindings);
+            for v in &args {
+                slots.push((Rc::from("(C temporary)"), Rc::new(RefCell::new(v.clone()))));
+            }
+        }
         // The string arithmetic library leaves the original arguments
         // below its result. UNM consumes only the second conversion.
         if !self.debug_state.busy
