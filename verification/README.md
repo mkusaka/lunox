@@ -894,7 +894,11 @@ slot at traversal time and the graph rows describe those slots.
 `seed_stack` projects exported and explicit roots, flattened extras,
 live slots, pending errors and debug values. It adds globals, primitive
 metatables, the main thread, stdout, reader roots, registry and modules,
-then the previous generation for a minor pass only. Its exact output
+then the previous generation for a minor pass only. `put_readers`
+flattens the optional file metatable, stdin, stderr, input and output
+fields in order, including duplicate IDs. Every present reader ID is
+in the graph's root set. The checker pins `Readers::roots`.
+The exact output
 sequence satisfies `gc_graph::seeded`, the initial premise in
 `drained_pass`, for a heap whose roots are the identities of these
 snapshots. The checker compares root collection order and the minor
@@ -992,11 +996,13 @@ closure, preserves the other slots and transfers the same identity to a
 free list. `clear_off_stack` shows that resetting the length leaves the
 remaining sweep cost unchanged because no duplicate identity remains.
 The source checker pins the length and reset projection in storage.
-The `cleanup` module projects six arena maps onto standard-library
-`HashMap` values. Given well-formed maps, detaching a table removes only
-its metatable entry. Detaching a function removes its callback, slots,
-API flag, coroutine wrapper and bytecode, leaving the metatable map
-unchanged even when the same integer names a table. The mutable release
+The `cleanup` module projects nine arena maps onto standard-library
+`HashMap` values. Given well-formed maps, detaching a table removes its
+metatable, host stream, C file and reader handle entries and resets
+stdin only on an ID match. Handle values are stable identity tokens.
+Detaching a function removes its callback, slots, API flag, coroutine
+wrapper and bytecode, leaving the table maps unchanged even when the
+same integer names a table. The mutable release
 calls this cleanup on the object just popped, before publishing its index
 to the free list. The same transition proves the budget and metadata
 postconditions. If existing free indices have no attached entries in
@@ -1009,7 +1015,7 @@ combines these results with `allocate_between_slices`. The selected slot
 is absent from pending work and all relevant maps, and the updated
 partition and domain support another sweep step. The checker
 matches the dispatch, removal order and `forget_wrapper` implementation. The
-proof excludes reader effects, test-heap bookkeeping and peer disposal.
+proof excludes cursor contents, flush effects, test-heap bookkeeping and peer disposal.
 
 The mutable `payload_slice` loop also accepts a pending worklist from
 an earlier pass, as at entry to `collect_live`. For any budget it
@@ -1027,8 +1033,8 @@ remaining mathematical cost stays within the residual credit. At exit
 the worklist is empty, the free lists represent exactly the dead slots,
 surviving table lengths and closure payloads are unchanged, and the
 map invariants required by `allocate_clean` still hold. For every live
-owner, `records` also preserves the complete key and value in all six
-metadata maps, including when a dead object in the other arena shares
+owner, `records` also preserves the complete key and value in all nine
+metadata maps and the live stdin ID, including when a dead object in the other arena shares
 the same numeric index. If all initial free rows are reset, every free
 table has length zero and every free closure slot contains `None` after
 the sweep. Empty live tables remain distinguished by the free lists.

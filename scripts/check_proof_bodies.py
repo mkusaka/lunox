@@ -685,6 +685,39 @@ def check(module, model, name):
         if rust.count(host) != 1:
             raise ValueError("review host credit and sweep quota against host_to_pause")
     if name == "pop_mark":
+        readers = (ROOT / "src/reader.rs").read_text(encoding="utf8")
+        reader_roots = """    pub(super) fn roots(&self) -> impl Iterator<Item = usize> {
+        [
+            self.file_metatable,
+            self.stdin_id,
+            self.stderr_id,
+            self.input,
+            self.output,
+        ]
+        .into_iter()
+        .flatten()
+    }"""
+        remove_reader = """    pub(super) fn remove(&mut self, id: usize) {
+        #[cfg(feature = "c-host")]
+        self.host_streams.remove(&id);
+        #[cfg(all(feature = "c-host", target_os = "linux"))]
+        self.c_files.remove(&id);
+        // The in-memory output stream may have been replaced by io.output
+        // without an explicit close. Publish any pending bytes on collection.
+        if let Some(handle) = self.handles.remove(&id)
+            && self.virtual_sinks
+            && let Some(cursor) = handle.borrow_mut().as_mut()
+        {
+            let _ = cursor.flush(self.writer.as_ref());
+        }
+        if self.stdin_id == Some(id) {
+            self.stdin_id = None;
+        }
+    }"""
+        if readers.count(remove_reader) != 1:
+            raise ValueError("review reader binding removal, flush and stdin reset")
+        if readers.count(reader_roots) != 1:
+            raise ValueError("review optional reader roots and flattening order")
         # Scan order, before/after marking and the pending-map update
         # are part of the bridge to the runtime trace in mark.rs.
         wiring = """        let mut queue: Vec<_> = self.exported.iter().copied().collect();
@@ -2099,10 +2132,10 @@ def check(module, model, name):
         sweep = gc.split("    fn sweep(&mut self,", 1)[1].split("\n    }", 1)[0]
         detach = verus.split("    fn detach(&mut self,obj:Object)", 1)[1].split("\n    }", 1)[0]
         pattern = (r"(?m)^ *(Object::(?:Table|Function)\(id\) => \{|"
-                   r"self\.(?:metatables|callbacks|callback_slots|api_closures|byte_functions|threads)"
+                   r"self\.(?:metatables|callbacks|callback_slots|api_closures|byte_functions|threads|readers)"
                    r"\.(?:remove|forget_wrapper)\(&?id\);)$")
         actual = re.findall(pattern, sweep)
-        if len(actual) != 8 or actual != re.findall(pattern, detach):
+        if len(actual) != 9 or actual != re.findall(pattern, detach):
             raise ValueError("review metadata detach dispatch and order")
         release = verus.split("fn release_payload<K,C,S,F>", 1)[1].split("\n}", 1)[0]
         table = """            sizes.set(id,0);

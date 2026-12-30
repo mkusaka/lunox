@@ -73,6 +73,13 @@ fn scalar_literal_keys_preserve_type_and_payload() {
     let bits: u64 = kani::any();
     let integer: i64 = kani::any();
     let boolean: bool = kani::any();
+    let other: u64 = kani::any();
+    let f = Constant::Float(f64::from_bits(bits));
+    assert_eq!(
+        same_literal(&f, &Constant::Float(f64::from_bits(other))),
+        bits == other
+    );
+    assert!(!same_literal(&f, &Constant::Int(integer)));
     assert!(matches!(
         Literal::from(&Constant::Float(f64::from_bits(bits))),
         Literal::Float(value) if value == bits

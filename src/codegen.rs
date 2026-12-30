@@ -330,6 +330,15 @@ impl From<&Constant> for Literal {
     }
 }
 
+// The small-pool scan needs no owned key. In particular it need not
+// clone a shared byte string while comparing an unrelated literal.
+fn same_literal(left: &Constant, right: &Constant) -> bool {
+    match (left, right) {
+        (Constant::Float(a), Constant::Float(b)) => a.to_bits() == b.to_bits(),
+        _ => left == right,
+    }
+}
+
 struct Generator<'a> {
     literals: std::collections::HashMap<Literal, usize>,
     debug_slots: Vec<usize>,
@@ -817,7 +826,8 @@ impl Generator<'_> {
                     } else {
                         TableSource::Register(self.operand(table, next)?)
                     };
-                    return Ok(self.string_field(source, bytes.clone(), next)?.0);
+                    let k = self.constant(Constant::Bytes(bytes.clone()));
+                    return self.string_field(source, k, bytes.len(), next);
                 }
                 if let Expr::Int(i) = key.as_ref()
                     && let Ok(index) = u8::try_from(*i)
@@ -892,6 +902,24 @@ impl Generator<'_> {
                 Expr::Nil | Expr::Bool(_) | Expr::Int(_) | Expr::Float(_) | Expr::Bytes(_)
             ) {
                 return self.expr(expr, dest);
+            }
+            // Unary and lookup instructions consume all inputs before
+            // publishing the result. Keep any key/base temporaries above
+            // the locals, so a callback can still see the old target.
+            if let Expr::Unary(_, value) = expr
+                && let Expr::Var(name) = Self::unparen(value)
+                && self.local(name).is_some()
+            {
+                return self.expr(expr, dest);
+            }
+            let vararg_lookup = matches!(expr, Expr::Index(table, _)
+                if matches!(table.as_ref(), Expr::Var(v) if Some(v) == self.indexed_vararg.as_ref()));
+            if matches!(expr, Expr::Var(_) | Expr::Index(..)) && !vararg_lookup {
+                let source = self.place(expr, &mut next)?;
+                if matches!(source, Place::Local(reg) if reg == dest) {
+                    return Ok(());
+                }
+                return self.read(dest, source);
             }
             if let Some(n) = Self::folded_number(expr) {
                 return self.load(dest, n);
@@ -972,23 +1000,23 @@ impl Generator<'_> {
         } else {
             TableSource::Upvalue(self.upvalue("_ENV").ok_or("missing environment")?)
         };
-        self.string_field(source, name.as_bytes().to_vec().into(), next)
+        let k = self.name_constant(name);
+        Ok((self.string_field(source, k, name.len(), next)?, k))
     }
 
     fn string_field(
         &mut self,
         source: TableSource,
-        name: std::rc::Rc<Vec<u8>>,
+        k: usize,
+        len: usize,
         next: &mut usize,
-    ) -> Result<(Place, usize)> {
-        let short = name.len() <= crate::chunk::MAX_SHORT_STRING;
-        let k = self.constant(Constant::Bytes(name));
-        if short && short_constant(k) {
+    ) -> Result<Place> {
+        if len <= crate::chunk::MAX_SHORT_STRING && short_constant(k) {
             let place = match source {
                 TableSource::Register(reg) => Place::Field(reg, k),
                 TableSource::Upvalue(id) => Place::Upfield(id, k),
             };
-            return Ok((place, k));
+            return Ok(place);
         }
         let table = match source {
             TableSource::Register(reg) => reg,
@@ -1004,7 +1032,7 @@ impl Generator<'_> {
         self.register(key)?;
         self.load_index(key, k)?;
         *next += 1;
-        Ok((Place::Index(table, key), k))
+        Ok(Place::Index(table, key))
     }
 
     fn statement(&mut self, stmt: &Stmt) -> Result<()> {
@@ -1401,7 +1429,7 @@ impl Generator<'_> {
                 let mut next = base;
                 let receiver = self.operand(obj, &mut next)?;
                 self.register(base + 1)?;
-                let k = self.constant(Constant::Bytes(key.as_bytes().to_vec().into()));
+                let k = self.name_constant(key);
                 if key.len() <= crate::chunk::MAX_SHORT_STRING && short_constant(k) {
                     self.emit("SELF", base, receiver, k)?;
                 } else {
@@ -1425,17 +1453,36 @@ impl Generator<'_> {
         Ok(())
     }
 
+    fn name_constant(&mut self, name: &str) -> usize {
+        if self.literals.is_empty()
+            && let Some(index) = self.proto.constants.iter().position(
+                |v| matches!(v, Constant::Bytes(bytes) if bytes.as_slice() == name.as_bytes()),
+            )
+        {
+            return index;
+        }
+        self.intern(Constant::Bytes(name.as_bytes().to_vec().into()))
+    }
+
     fn constant(&mut self, value: Constant) -> usize {
-        // Avoid allocating a hash table for short functions. Keep the
-        // same bitwise keys in both modes and seed the index only when
-        // inserting the first distinct constant beyond the small pool.
+        if self.literals.is_empty()
+            && let Some(index) = self
+                .proto
+                .constants
+                .iter()
+                .position(|v| same_literal(v, &value))
+        {
+            return index;
+        }
+        self.intern(value)
+    }
+
+    // Both callers have checked for duplicates before a small-pool
+    // insertion. The indexed pool checks for duplicates at entry().
+    fn intern(&mut self, value: Constant) -> usize {
         const SMALL: usize = 8;
-        let key = Literal::from(&value);
         if self.literals.is_empty() {
             let pool = &mut self.proto.constants;
-            if let Some(index) = pool.iter().position(|v| Literal::from(v) == key) {
-                return index;
-            }
             let index = pool.len();
             if index < SMALL {
                 pool.push(value);
@@ -1446,6 +1493,7 @@ impl Generator<'_> {
                 self.literals.insert(Literal::from(v), i);
             }
         }
+        let key = Literal::from(&value);
         *self.literals.entry(key).or_insert_with(|| {
             let index = self.proto.constants.len();
             self.proto.constants.push(value);
@@ -1552,8 +1600,9 @@ impl Generator<'_> {
                 return self.emit_k(op, table, key, k, true);
             }
         }
-        self.expr(value, next)?;
-        self.emit(op, table, key, next)
+        let mut next = next;
+        let reg = self.operand(value, &mut next)?;
+        self.emit(op, table, key, reg)
     }
 
     fn constructor(&mut self, fields: &[(Option<Expr>, Expr)], dest: usize) -> Result<()> {
@@ -2400,6 +2449,38 @@ print(t)
     }
 
     #[test]
+    fn unary_and_lookup_stores_can_alias_their_destination() -> Result<()> {
+        let source = br#"local t={x='abc'}
+local a='x'
+a=t[a]
+a=#a
+a=-a
+a=~a
+a=not a
+return a
+"#;
+        let p = compile_chunk(source, b"=direct")?;
+        crate::validate::validate(&p)?;
+        assert_eq!(p.max_stack, 2);
+        assert!(!p.code.iter().any(|&w| Instruction(w).name() == Ok("MOVE")));
+        let source = br#"local t
+t=setmetatable({}, {__index=function(self,key)
+ assert(self==t and key=='x')
+ return setmetatable({}, {__len=function(v) assert(t==v) return 42 end})
+end})
+t=t.x
+t=#t
+print(t)
+"#;
+        let p = compile_chunk(source, b"=callbacks")?;
+        crate::validate::validate(&p)?;
+        let mut vm = crate::Lua::new();
+        vm.run_bytecode(&crate::chunk::dump(&p, false)?)?;
+        assert_eq!(vm.take_output(), b"42\n");
+        Ok(())
+    }
+
+    #[test]
     fn unary_local_operands_use_their_original_registers() -> Result<()> {
         let proto = compile_chunk(b"local x,y=5,'a';return -x,~x,not(x),#(y)", b"=unary")?;
         let code: Vec<_> = proto.code.iter().copied().map(Instruction).collect();
@@ -2466,6 +2547,30 @@ a=1
             let expected = crate::Lua::new().run(source.as_bytes())?;
             assert_eq!(actual, expected, "{source}");
         }
+        Ok(())
+    }
+
+    #[test]
+    fn record_fields_read_local_values_without_extra_slots() -> Result<()> {
+        let source = b"local x=42;local t={a=(x),[4]=x,[x]=x};return t";
+        let p = compile_chunk(source, b"=record")?;
+        crate::validate::validate(&p)?;
+        assert_eq!(p.max_stack, 2);
+        assert!(!p.code.iter().any(|&w| Instruction(w).name() == Ok("MOVE")));
+        for name in ["SETFIELD", "SETI", "SETTABLE"] {
+            let store = p
+                .code
+                .iter()
+                .copied()
+                .map(Instruction)
+                .find(|i| i.name() == Ok(name))
+                .ok_or("missing record assignment")?;
+            assert_eq!((store.a(), store.c(), store.k()), (1, 0, false));
+        }
+        let source = b"local x=42;local t={x,a=x,[4]=x,[x]=x,x+1};return t[1],t[2],t.a,t[4],t[x]";
+        let p = compile_chunk(source, b"=mixed")?;
+        let result = crate::Lua::new().run_bytecode(&crate::chunk::dump(&p, true)?)?;
+        assert_eq!(result, crate::Lua::new().run(source)?);
         Ok(())
     }
 
@@ -2563,6 +2668,23 @@ print(obj:sum(1),get():sum(2),obj:abcdefghijklmnopqrstuvwxyz0123456789abcdef(3),
         assert!(matches!(out[2], crate::Value::Float(1.0)));
         assert!(matches!(out[3], crate::Value::Float(n) if n == 0.0 && n.is_sign_negative()));
         Ok(())
+    }
+
+    #[test]
+    fn borrowed_names_and_string_literals_share_indices_across_promotion() {
+        let mut g = main_generator(None, None);
+        for i in 0..12 {
+            let name = format!("name{i}");
+            let value = Constant::Bytes(name.as_bytes().to_vec().into());
+            if i % 2 == 0 {
+                assert_eq!(g.constant(value.clone()), i);
+            }
+            assert_eq!(g.name_constant(&name), i);
+            assert_eq!(g.constant(value), i);
+            assert_eq!(g.name_constant("name0"), 0);
+            assert_eq!(g.proto.constants.len(), i + 1);
+            assert_eq!(g.literals.is_empty(), i < 8);
+        }
     }
 
     #[test]

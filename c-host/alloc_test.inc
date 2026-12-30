@@ -1410,9 +1410,43 @@ static void failed_register_frames(lua_State *L) {
         const char *name=lua_getlocal(t,&ar,1);
         assert(name && !strcmp(name,"x") && lua_tointeger(t,-1)==9);
         lua_pop(t,1);
+        name=lua_getlocal(t,&ar,n);
+        assert(name && !strcmp(name,"(temporary)") && lua_rawequal(t,-1,n));
+        lua_pop(t,1);
+        lua_pushinteger(t,44);
+        assert(lua_setlocal(t,&ar,1) && lua_tointeger(t,1)==44);
+        lua_pushinteger(t,55);
+        lua_replace(t,1);
+        assert(lua_getlocal(t,&ar,1) && lua_tointeger(t,-1)==55);
+        lua_pop(t,1);
         assert(lua_closethread(t,L)==LUA_ERRRUN && lua_gettop(t)==1);
         lua_pop(L,1);
     }
+}
+
+static void captured_error_slots(void) {
+    lua_State *L=luaL_newstate();
+    assert(L);
+    lua_State *t=lua_newthread(L);
+    assert(luaL_loadstring(t,"local x=9; function readx() return x end; "
+        "function writex(v) x=v end; local y=nil; return y+1")==LUA_OK);
+    int n;
+    assert(lua_resume(t,L,0,&n)==LUA_ERRRUN);
+    lua_pushinteger(t,44);
+    lua_replace(t,1);
+    lua_getglobal(L,"readx");
+    lua_call(L,0,1);
+    assert(lua_tointeger(L,-1)==44);
+    lua_pop(L,1);
+    lua_getglobal(L,"writex");
+    lua_pushinteger(L,55);
+    lua_call(L,1,0);
+    lua_gc(L,LUA_GCCOLLECT);
+    assert(lua_tointeger(t,1)==55);
+    lua_Debug ar;
+    assert(lua_getstack(t,0,&ar));
+    assert(lua_getlocal(t,&ar,1) && lua_tointeger(t,-1)==55);
+    lua_close(L);
 }
 
 static void native_error_frames(void) {
@@ -3225,6 +3259,7 @@ static void alloc_test(void) {
     edit_close_slot(L);
     exposed_close_markers(L);
     cleared_error_stack(L);
+    captured_error_slots();
     native_error_frames();
     failed_register_frames(L);
     deferred_closing(L);

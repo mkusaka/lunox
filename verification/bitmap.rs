@@ -1475,6 +1475,68 @@ fn scan_thread(id:usize,peer:&[Value],test:&[Value],bindings:&[Value],debug:&[Va
     out
 }
 
+// Readers::roots flattens these fields in order. Multiple fields can
+// name the same table, and gaps must not truncate the root stream.
+#[derive(Clone,Copy)]
+struct ReaderRoots {
+    file_metatable:Option<usize>,
+    stdin_id:Option<usize>,
+    stderr_id:Option<usize>,
+    input:Option<usize>,
+    output:Option<usize>,
+}
+
+spec fn reader_contains(r:ReaderRoots,i:usize) -> bool {
+    r.file_metatable==Some(i) || r.stdin_id==Some(i) || r.stderr_id==Some(i)
+        || r.input==Some(i) || r.output==Some(i)
+}
+
+spec fn add_reader(before:Seq<Object>,id:Option<usize>) -> Seq<Object> {
+    match id { Some(i) => before.push(Object::Table(i)), None => before }
+}
+
+spec fn reader_prefix(before:Seq<Object>,r:ReaderRoots) -> Seq<Object> {
+    let head=add_reader(add_reader(before,r.file_metatable),r.stdin_id);
+    add_reader(add_reader(add_reader(head,r.stderr_id),r.input),r.output)
+}
+
+fn put_reader(out:&mut Vec<Object>,id:Option<usize>)
+    ensures final(out)@==add_reader(old(out)@,id),
+{
+    if let Some(i)=id { out.push(Object::Table(i)); }
+}
+
+fn put_readers(out:&mut Vec<Object>,r:ReaderRoots)
+    ensures final(out)@==reader_prefix(old(out)@,r),
+{
+    put_reader(out,r.file_metatable);
+    put_reader(out,r.stdin_id);
+    put_reader(out,r.stderr_id);
+    put_reader(out,r.input);
+    put_reader(out,r.output);
+}
+
+proof fn reader_member(before:Seq<Object>,id:Option<usize>,i:usize)
+    ensures add_reader(before,id).contains(Object::Table(i))
+        == (before.contains(Object::Table(i)) || id==Some(i)),
+{
+    if let Some(k)=id { pushed(before,Object::Table(k),Object::Table(i)); }
+}
+
+proof fn reader_members(before:Seq<Object>,r:ReaderRoots,i:usize)
+    ensures reader_prefix(before,r).contains(Object::Table(i))
+        == (before.contains(Object::Table(i)) || reader_contains(r,i)),
+{
+    reader_member(before,r.file_metatable,i);
+    let metatable=add_reader(before,r.file_metatable);
+    reader_member(metatable,r.stdin_id,i);
+    let stdin=add_reader(metatable,r.stdin_id);
+    reader_member(stdin,r.stderr_id,i);
+    let stderr=add_reader(stdin,r.stderr_id);
+    reader_member(stderr,r.input,i);
+    reader_member(add_reader(stderr,r.input),r.output,i);
+}
+
 // Inputs are snapshots in the collector's iteration order. Extras are
 // flattened in their outer and inner order. Only present primitive
 // metatables occur in the primitive slice.
@@ -1487,7 +1549,7 @@ struct RootSnapshot<'a> {
     debug:&'a [Value],
     primitive:&'a [usize],
     stdout:usize,
-    readers:&'a [usize],
+    readers:ReaderRoots,
     registry:usize,
     modules:&'a [usize],
     old:&'a [Object],
@@ -1506,12 +1568,15 @@ spec fn error_objects(error:Option<Value>) -> Seq<Object> {
     } else { Seq::empty() }
 }
 
-spec fn root_objects(r:&RootSnapshot) -> Seq<Object> {
+spec fn before_readers(r:&RootSnapshot) -> Seq<Object> {
     let active=r.exported@+r.explicit@+slot_objects(r.extras@)+slot_objects(r.slots@)
         +error_objects(r.error)+slot_objects(r.debug@);
     let globals=active.push(Object::Table(0))+table_objects(r.primitive@);
-    let fixed=globals.push(Object::Thread(0)).push(Object::Table(r.stdout))
-        +table_objects(r.readers@);
+    globals.push(Object::Thread(0)).push(Object::Table(r.stdout))
+}
+
+spec fn root_objects(r:&RootSnapshot) -> Seq<Object> {
+    let fixed=reader_prefix(before_readers(r),r.readers);
     let all=fixed.push(Object::Table(r.registry))+table_objects(r.modules@);
     if !r.full && r.generational && !r.major { all+r.old@ } else { all }
 }
@@ -1573,9 +1638,28 @@ fn put_error(out:&mut Vec<Object>,error:Option<Value>)
     assert(out@ =~= before+error_objects(error));
 }
 
+proof fn reader_root(r:&RootSnapshot,i:usize)
+    requires reader_contains(r.readers,i),
+    ensures mark_ids(root_objects(r)).contains(label(Object::Table(i))),
+{
+    let table=Object::Table(i);
+    let fixed=reader_prefix(before_readers(r),r.readers);
+    reader_members(before_readers(r),r.readers,i);
+    assert(fixed.contains(table));
+    let j=choose |j:int| 0<=j<fixed.len() && fixed[j]==table;
+    assert(fixed.push(Object::Table(r.registry))[j]==table);
+    let all=fixed.push(Object::Table(r.registry))+table_objects(r.modules@);
+    assert(all[j]==table);
+    assert(root_objects(r)[j]==table);
+    assert(root_objects(r).contains(table));
+    decode_identity(table);
+}
+
 fn seed_stack(r:&RootSnapshot,Ghost(h):Ghost<Heap>) -> (out:Vec<Object>)
     requires h.roots==mark_ids(root_objects(r)),
     ensures out@==root_objects(r),gc_graph::seeded(h,object_code(),out@),
+        forall |i:usize| #[trigger] reader_contains(r.readers,i)
+            ==> h.roots.contains(label(Object::Table(i))),
 {
     let mut out=Vec::new();
     put_objects(&mut out,r.exported);
@@ -1589,7 +1673,7 @@ fn seed_stack(r:&RootSnapshot,Ghost(h):Ghost<Heap>) -> (out:Vec<Object>)
     put_tables(&mut out,r.primitive);
     out.push(Object::Thread(0));
     out.push(Object::Table(r.stdout));
-    put_tables(&mut out,r.readers);
+    put_readers(&mut out,r.readers);
     out.push(Object::Table(r.registry));
     put_tables(&mut out,r.modules);
     if !r.full && r.generational && !r.major {
@@ -1597,6 +1681,8 @@ fn seed_stack(r:&RootSnapshot,Ghost(h):Ghost<Heap>) -> (out:Vec<Object>)
     }
     assert(out@==root_objects(r));
     proof {
+        assert forall |i:usize| #[trigger] reader_contains(r.readers,i)
+            implies h.roots.contains(label(Object::Table(i))) by { reader_root(r,i); }
         ready_ids(None,out@);
         assert forall |x:int| #[trigger] gc_graph::ids(object_code(),out@).contains(x)
             == h.roots.contains(x) by {
@@ -2659,7 +2745,55 @@ impl Threads {
     }
 }
 
+    // Reader handles are projected to stable identity tokens. Flushes
+    // can mutate the cursor behind a token but do not edit these maps.
+    struct ReaderBindings {
+        host_streams:HashMap<usize,usize>,
+        c_files:HashMap<usize,i64>,
+        handles:HashMap<usize,usize>,
+        stdin_id:Option<usize>,
+    }
+
+    spec fn valid_readers(r:&ReaderBindings) -> bool {
+        &&& hash_map_inv(&r.host_streams)
+        &&& hash_map_inv(&r.c_files)
+        &&& hash_map_inv(&r.handles)
+    }
+
+    spec fn reader_change(before:&ReaderBindings,after:&ReaderBindings,obj:Object) -> bool {
+        match obj {
+            Object::Table(id) => {
+                &&& after.host_streams@==before.host_streams@.remove(id)
+                &&& after.c_files@==before.c_files@.remove(id)
+                &&& after.handles@==before.handles@.remove(id)
+                &&& after.stdin_id==(if before.stdin_id==Some(id) { None } else { before.stdin_id })
+            }
+            _ => {
+                &&& after.host_streams@==before.host_streams@
+                &&& after.c_files@==before.c_files@
+                &&& after.handles@==before.handles@
+                &&& after.stdin_id==before.stdin_id
+            }
+        }
+    }
+
+impl ReaderBindings {
+    fn remove(&mut self,id:usize)
+        requires valid_readers(old(self)),
+        ensures valid_readers(final(self)),reader_change(old(self),final(self),Object::Table(id)),
+    {
+        broadcast use {group_hash_axioms,vstd::laws_eq::group_laws_eq};
+        self.host_streams.remove(&id);
+        self.c_files.remove(&id);
+        self.handles.remove(&id);
+        if self.stdin_id == Some(id) {
+            self.stdin_id = None;
+        }
+    }
+}
+
     struct Metadata<C,S,F> {
+        readers:ReaderBindings,
         metatables:HashMap<usize,usize>,
         callbacks:HashMap<usize,C>,
         callback_slots:HashMap<usize,Vec<S>>,
@@ -2669,6 +2803,7 @@ impl Threads {
     }
 
     spec fn valid_maps<C,S,F>(m:&Metadata<C,S,F>) -> bool {
+        &&& valid_readers(&m.readers)
         &&& hash_map_inv(&m.metatables)
         &&& hash_map_inv(&m.callbacks)
         &&& hash_map_inv(&m.callback_slots)
@@ -2685,6 +2820,7 @@ impl Threads {
     }
 
     spec fn detached<C,S,F>(before:&Metadata<C,S,F>,after:&Metadata<C,S,F>,obj:Object) -> bool {
+        &&& reader_change(&before.readers,&after.readers,obj)
         &&& after.metatables@==(match obj {
             Object::Table(id) => before.metatables@.remove(id),
             _ => before.metatables@,
@@ -2703,16 +2839,31 @@ impl Threads {
             && live.contains(label(arena_id(functions,pair.0))))
     }
 
+    spec fn live_stdin(id:Option<usize>,live:ISet<int>) -> Option<usize> {
+        match id {
+            Some(i) => if live.contains(label(Object::Table(i))) { Some(i) } else { None },
+            None => None,
+        }
+    }
+
+    spec fn reader_records(r:&ReaderBindings,live:ISet<int>) ->
+        (ISet<(usize,usize)>,ISet<(usize,i64)>,ISet<(usize,usize)>,Option<usize>)
+    {
+        (retained(r.host_streams@,live,false),retained(r.c_files@,live,false),
+         retained(r.handles@,live,false),live_stdin(r.stdin_id,live))
+    }
+
     spec fn records<C,S,F>(m:&Metadata<C,S,F>,live:ISet<int>) ->
         (ISet<(usize,usize)>,ISet<(usize,C)>,ISet<(usize,Vec<S>)>,
-         ISet<(usize,bool)>,ISet<(usize,usize)>,ISet<(usize,F)>)
+         ISet<(usize,bool)>,ISet<(usize,usize)>,ISet<(usize,F)>,
+         (ISet<(usize,usize)>,ISet<(usize,i64)>,ISet<(usize,usize)>,Option<usize>))
     {
         (retained(m.metatables@,live,false),
          retained(m.callbacks@,live,true),
          retained(m.callback_slots@,live,true),
          retained(m.api_closures@,live,true),
          retained(m.threads.wrappers@,live,true),
-         retained(m.byte_functions@,live,true))
+         retained(m.byte_functions@,live,true),reader_records(&m.readers,live))
     }
 
     proof fn erase_dead<V>(m:Map<usize,V>,live:ISet<int>,functions:bool,id:usize)
@@ -2738,7 +2889,15 @@ impl Threads {
         ensures records(after,live)==records(before,live),
     {
         match obj {
-            Object::Table(id) => { erase_dead(before.metatables@,live,false,id); }
+            Object::Table(id) => {
+                erase_dead(before.metatables@,live,false,id);
+                erase_dead(before.readers.host_streams@,live,false,id);
+                erase_dead(before.readers.c_files@,live,false,id);
+                erase_dead(before.readers.handles@,live,false,id);
+                if before.readers.stdin_id==Some(id) {
+                    assert(live_stdin(before.readers.stdin_id,live)==None::<usize>);
+                }
+            }
             Object::Function(id) => {
                 erase_dead(before.callbacks@,live,true,id);
                 erase_dead(before.callback_slots@,live,true,id);
@@ -2758,7 +2917,11 @@ impl Threads {
             &&& !m.threads.wrappers@.contains_key(id)
             &&& !m.byte_functions@.contains_key(id)
         } else {
-            !m.metatables@.contains_key(id)
+            &&& !m.metatables@.contains_key(id)
+            &&& !m.readers.host_streams@.contains_key(id)
+            &&& !m.readers.c_files@.contains_key(id)
+            &&& !m.readers.handles@.contains_key(id)
+            &&& m.readers.stdin_id!=Some(id)
         }
     }
 
@@ -2915,6 +3078,7 @@ impl<C,S,F> Metadata<C,S,F> {
         match obj {
             Object::Table(id) => {
                 self.metatables.remove(&id);
+                self.readers.remove(id);
             }
             Object::Function(id) => {
                 self.callbacks.remove(&id);

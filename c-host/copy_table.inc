@@ -21,7 +21,10 @@ static void resize_copies(lua_State *main,size_t target) {
         shared(main)->copies=table;
         shared(main)->copy_capacity=target;
     }
-    memset(shared(main)->copies,0,shared(main)->copy_capacity*width);
+    /* The surviving block may still point into the detached chains.
+     * Clear each head before relinking, including after a failed resize. */
+    for (size_t i=0;i<shared(main)->copy_capacity;++i)
+        shared(main)->copies[i]=NULL;
     while (pending) {
         Buffer *p=pending;
         pending=p->next;

@@ -203,11 +203,20 @@ pub(super) fn step(
             if a == 0 && !matches!(target, Function(_)) {
                 return Ok((0, out));
             }
-            if (thread == vm.threads.current || vm.threads.visible_callback(thread))
+            let failed = if target == Int(0) && b > 0 {
+                vm.threads
+                    .failed_lua(thread)
+                    .map(|frame| frame.host_local((b - 1) as usize).0)
+            } else {
+                None
+            };
+            if (thread == vm.threads.current
+                || vm.threads.visible_callback(thread)
+                || failed.is_some())
                 && target == Int(0)
                 && s.status != "HOOK"
             {
-                // A native callback's actual parameters are its API stack.
+                // Exposed top frames read and write the actual API stack.
                 if b <= 0 || !s.valid(b) {
                     return Ok((0, out));
                 }
@@ -219,7 +228,7 @@ pub(super) fn step(
                 } else {
                     s.values.push(s.get(b));
                 }
-                return Ok((1, b"(C temporary)".to_vec()));
+                return Ok((1, failed.unwrap_or_else(|| b"(C temporary)".to_vec())));
             }
             let args = [
                 Thread(thread),

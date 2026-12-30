@@ -1156,6 +1156,11 @@ impl Lua {
                 }
                 (&mut other, &mut markers)
             };
+            if (!current || self.depth == 0)
+                && let Some(frame) = self.threads.failed_lua(id)
+            {
+                frame.load_error_slots(&mut stack.values);
+            }
             let mut paused = None;
             let direct = matches!(op.as_str(), "call" | "pcall" | "pcallk" | "callk");
             let prefix = if direct || op == "checkstack" {
@@ -1301,6 +1306,11 @@ impl Lua {
                 stack
                     .values
                     .push(self.pending_error.take().unwrap_or_else(|| bytes(e)))
+            }
+            if (!current || self.depth == 0)
+                && let Some(frame) = self.threads.failed_lua(id)
+            {
+                frame.sync_error_slots(&mut stack.values);
             }
             if !current {
                 *self.host_slots(id) = std::mem::take(&mut other.values);

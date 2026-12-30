@@ -209,7 +209,14 @@ impl Lua {
         let replacement = write.then(|| args[2].clone());
         #[cfg(feature = "c-host")]
         if let Some(id) = thread {
-            let slots = if level == 0 && self.threads.visible_callback(id) {
+            let failed = if level == 0 && n > 0 {
+                self.threads
+                    .failed_lua(id)
+                    .map(|frame| frame.host_local(index))
+            } else {
+                None
+            };
+            let slots = if level == 0 && (self.threads.visible_callback(id) || failed.is_some()) {
                 Some(self.host_slots(id))
             } else {
                 self.threads.failed_parent(id, level)
@@ -218,12 +225,24 @@ impl Lua {
                 let Some(slot) = slots.get_mut(index) else {
                     return Ok(vec![Value::Nil]);
                 };
-                let name = bytes("(C temporary)");
+                let (name, cell) = match failed {
+                    Some((name, cell)) => (Value::bytes(name), cell),
+                    None => (bytes("(C temporary)"), None),
+                };
                 if let Some(value) = replacement {
-                    *slot = value;
+                    if let Some(cell) = cell {
+                        cell.replace(value);
+                        *slot = Value::Nil;
+                    } else {
+                        *slot = value;
+                    }
                     return Ok(vec![name]);
                 }
-                return Ok(vec![name, slot.clone()]);
+                let value = match cell {
+                    Some(cell) => cell.borrow().clone(),
+                    None => slot.clone(),
+                };
+                return Ok(vec![name, value]);
             }
         }
         if library && level == 0 && thread.is_none_or(|id| id == self.threads.current) {

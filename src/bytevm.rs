@@ -195,6 +195,8 @@ impl Suspension {
 pub(super) struct Frame {
     function: Rc<ByteFn>,
     pub(super) owner: Option<usize>,
+    #[cfg(feature = "c-host")]
+    pub(super) exposed_error: bool,
     varargs: Option<super::locals::Extra>,
     suspension: Suspension,
     concat: Option<(usize, usize)>,
@@ -447,7 +449,7 @@ impl Frame {
     // that stack. Recover it only for an actual fault in this Lua frame.
     #[cfg(feature = "c-host")]
     pub(super) fn host_error_slots(
-        &self,
+        &mut self,
         debug: &mut super::debug::DebugState,
         message: &mut String,
     ) -> Option<Values> {
@@ -511,7 +513,41 @@ impl Frame {
                 self.regs.len(),
             );
         }
+        self.exposed_error = true;
         Some(slots)
+    }
+
+    #[cfg(feature = "c-host")]
+    pub(super) fn host_local(&self, index: usize) -> (Vec<u8>, Option<Slot>) {
+        let pc = self.pc.saturating_sub(1) as u32;
+        let label = self
+            .function
+            .proto
+            .debug
+            .locals
+            .iter()
+            .filter(|local| (local.start_pc..local.end_pc).contains(&pc))
+            .nth(index)
+            .and_then(|local| local.name.as_deref())
+            .unwrap_or(b"(temporary)");
+        (label.to_vec(), self.regs.get(index).cloned())
+    }
+
+    #[cfg(feature = "c-host")]
+    pub(super) fn load_error_slots(&self, slots: &mut [Value]) {
+        // A closure on another thread may have changed an open upvalue.
+        for (cell, value) in self.regs.iter().zip(slots) {
+            *value = cell.borrow().clone();
+        }
+    }
+
+    #[cfg(feature = "c-host")]
+    pub(super) fn sync_error_slots(&self, slots: &mut [Value]) {
+        // Between requests, the register is the single owner of its
+        // value. Keep only the slot position and the extra error values.
+        for (cell, value) in self.regs.iter().zip(slots) {
+            cell.replace(std::mem::replace(value, Value::Nil));
+        }
     }
 
     pub(super) fn last_instruction(&self) -> Option<(Rc<ByteFn>, usize)> {
@@ -531,6 +567,8 @@ impl Frame {
         Ok(Self {
             function,
             owner: None,
+            #[cfg(feature = "c-host")]
+            exposed_error: false,
             // The prototype flags distinguish an empty list from a fixed
             // frame, even when no mutable vararg cells need to be shared.
             varargs: shared_extra(extra),

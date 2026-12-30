@@ -185,6 +185,17 @@ impl Threads {
     }
 
     #[cfg(feature = "c-host")]
+    pub(super) fn failed_lua(&self, id: usize) -> Option<&Frame> {
+        let State::Failed(stack, ..) = self.states.get(&id)? else {
+            return None;
+        };
+        let Activation::Lua(frame) = stack.last()? else {
+            return None;
+        };
+        frame.exposed_error.then_some(frame.as_ref())
+    }
+
+    #[cfg(feature = "c-host")]
     pub(super) fn visible_callback(&self, id: usize) -> bool {
         let stack = match self.states.get(&id) {
             Some(State::Suspended(stack)) if self.peer_prefix.contains_key(&id) => stack,
@@ -1011,7 +1022,7 @@ impl Lua {
                     }
                 } else if !self.threads.closing_self()
                     && self.pending_error.is_none()
-                    && let Some(Activation::Lua(inner)) = stack.last()
+                    && let Some(Activation::Lua(inner)) = stack.last_mut()
                     && let Some(registers) = inner.host_error_slots(&mut self.debug_state, message)
                 {
                     slots = registers;
