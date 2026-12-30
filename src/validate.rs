@@ -161,9 +161,9 @@ pub(crate) fn branch_target(next: usize, offset: i64, code_len: usize) -> Option
     (pc < code_len).then_some(pc)
 }
 
-fn target(p: &Proto, next: usize, offset: i64) -> Result<()> {
-    let pc = branch_target(next, offset, p.code.len()).ok_or("invalid branch target")?;
-    check_entry(at(p, pc)?).map_err(String::from)
+fn target(code: &[u32], next: usize, offset: i64) -> std::result::Result<(), &'static str> {
+    let pc = branch_target(next, offset, code.len()).ok_or("invalid branch target")?;
+    check_entry(Instruction(code[pc]))
 }
 
 pub(crate) fn check_entry(dest: Instruction) -> std::result::Result<(), &'static str> {
@@ -329,7 +329,7 @@ fn check_op(p: &Proto, pc: usize) -> Result<bool> {
             return Ok(false);
         }
         Jmp => {
-            target(p, next, ins.sj())?;
+            target(&p.code, next, ins.sj())?;
             return Ok(false);
         }
         Move | Unm | Bnot | Not | Len | Geti => {
@@ -351,7 +351,7 @@ fn check_op(p: &Proto, pc: usize) -> Result<bool> {
             if require(p, next, Loadtrue)?.a() != a {
                 return Err("boolean result uses different registers".into());
             }
-            target(p, next, 1)?;
+            target(&p.code, next, 1)?;
         }
         Getupval | Setupval => {
             reg(a)?;
@@ -450,7 +450,7 @@ fn check_op(p: &Proto, pc: usize) -> Result<bool> {
                 constant(b)?;
             }
             require(p, next, Jmp)?;
-            target(p, next, 1)?;
+            target(&p.code, next, 1)?;
         }
         Call | Tailcall => {
             span(a, b.max(1))?;
@@ -465,7 +465,7 @@ fn check_op(p: &Proto, pc: usize) -> Result<bool> {
             if !loop_matches(ins, tail, false) {
                 return Err("numeric loop uses different registers".into());
             }
-            target(p, next, ins.bx() as i64 + 1)?;
+            target(&p.code, next, ins.bx() as i64 + 1)?;
         }
         Tforprep => {
             span(a, 4)?;
@@ -487,7 +487,7 @@ fn check_op(p: &Proto, pc: usize) -> Result<bool> {
         Forloop | Tforloop => {
             span(a, if name == Forloop { 3 } else { 4 })?;
             loop_header(p, pc, ins, name == Tforloop)?;
-            target(p, next, -(ins.bx() as i64))?;
+            target(&p.code, next, -(ins.bx() as i64))?;
         }
         Closure => {
             reg(a)?;

@@ -169,10 +169,11 @@ verus! {
 // The ordinary owner delays a replacement handler until the next
 // resource or the protection boundary. The coroutine processes it
 // immediately. Both expose exactly the same sequence of error objects.
-fn agree(stack:&mut super::CloseStack,owner:CloseHandler,initial:Failure,reports:&Vec<Report>)
+pub(super) fn agree(stack:&mut super::CloseStack,handler:Value,depth:usize,thread:usize,finalizing:bool,
+                    initial:Failure,reports:&Vec<Report>)
     -> (out:Option<(Vec<(bool,Value)>,Vec<super::Call>,Value)>)
     requires
-        !owner.transformed, reports.len()<usize::MAX,
+        reports.len()<usize::MAX,
         old(stack).values.len()==reports.len()==old(stack).registers.len(),
     ensures
         out.is_some(), final(stack).values.len()==0, final(stack).registers.len()==0,
@@ -180,13 +181,15 @@ fn agree(stack:&mut super::CloseStack,owner:CloseHandler,initial:Failure,reports
             let (events,calls,result)=out.unwrap();
             &&& events.len()==reports.len()+1 && calls.len()==reports.len()
             &&& events@[0].0 && events@.last().1==result
+            &&& result==latest(initial,reports@,reports@.len()).handled
+            &&& super::ordered(calls@,old(stack).values@,reports@,initial,Some(handler))
             &&& forall |j:int| 0<=j<reports.len() ==> (
                 #[trigger] events@[j].1==calls@[j].error
                 && events@[j+1].0==calls@[j].handler.is_some())
         }),
 {
     let mut prefix=Vec::new();
-    let handler=owner.function;
+    let owner=CloseHandler{function:handler,thread,depth,finalizing,transformed:false};
     let events=ordinary(owner,initial,reports);
     let (calls,result)=super::unwind(&mut prefix,stack,Some(handler),None,initial,reports)?;
     assert(events@[reports.len() as int].1==result);
@@ -197,5 +200,28 @@ fn agree(stack:&mut super::CloseStack,owner:CloseHandler,initial:Failure,reports
         assert(events@[j+1].0==fresh(reports@,(j+1) as nat));
     }
     Some((events,calls,result))
+}
+}
+
+verus! {
+// A normal closer fails before any protected error exists. Calling its
+// handler immediately consumes that failure even when no resources remain.
+fn first_close_failure(owner:CloseHandler,next:bool) -> (applied:bool)
+    requires !owner.transformed,
+    ensures applied,
+{
+    let thread=owner.thread;
+    let depth=owner.depth;
+    let finalizing=owner.finalizing;
+    let mut active=Some(owner);
+    let first=begin_close_error(&mut active,thread,depth,finalizing,false,false);
+    let CloseDecision::Transform(_) = first else { return false; };
+    record_close_success(&mut active,true);
+    if next {
+        let second=begin_close_error(&mut active,thread,depth,finalizing,false,false);
+        let CloseDecision::Reuse = second else { return false; };
+        record_close_success(&mut active,true);
+    }
+    finish_close_error(active).is_none()
 }
 }

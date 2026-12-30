@@ -4,7 +4,19 @@ use super::{CloseStack,Value};
 use vstd::prelude::*;
 
 verus! {
+struct Frame {
+    closing:Option<usize>,
+}
+impl Frame {
+    fn normal_close(&self) -> (out:bool)
+        ensures out==self.closing.is_some(),
+    {
+        self.closing.is_some()
+    }
+}
+
 enum Activation {
+    Lua(Frame),
     Other,
     Protected(Option<Value>,Option<usize>),
     Closing(Value,String),
@@ -38,6 +50,45 @@ spec fn boundary(stack:Seq<Activation>,n:nat) -> Option<(usize,Option<usize>)>
             }
         }
         None
+        // END RUST
+    }
+
+// Count the suffix of active normal closes. A protected failure
+// cancels the earlier native charge before any recovery callbacks.
+spec fn depth(stack:Seq<Activation>,n:nat) -> nat
+    decreases n,
+{
+    if n==0 || n>stack.len() {0}
+    else {
+        let prev=depth(stack,(n-1) as nat);
+        match stack[n-1] {
+            Activation::Closing(..) | Activation::Protected(..) => 0,
+            Activation::Lua(frame) => if frame.closing.is_some() {prev+1} else {prev},
+            _ => prev,
+        }
+    }
+}
+
+    fn normal_close_depth(stack: &[Activation]) -> (out: usize)
+        ensures out==depth(stack@,stack@.len()), out<=stack.len(),
+    {
+        // START RUST
+        let mut i = stack.len();
+        let mut count = 0;
+        while i != 0
+            invariant
+                count+i<=stack.len(),
+                count+depth(stack@,i as nat)==depth(stack@,stack@.len()),
+            decreases i,
+        {
+            i -= 1;
+            match &stack[i] {
+                Activation::Closing(..) | Activation::Protected(..) => return count,
+                Activation::Lua(frame) if frame.normal_close() => count += 1,
+                _ => {}
+            }
+        }
+        count
         // END RUST
     }
 

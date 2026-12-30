@@ -100,7 +100,11 @@ other instruction passes the structural validator.
 The projected `validate_tree` composes descriptor and body checks on
 every descendant. `nested_trace` follows any existing child index path
 and applies the top proof to that exact code slice. The path must exist
-and the supplied execution must follow permitted control edges.
+and the trace must follow the numeric offsets encoded in the words.
+The model calls the Rust `target` kernel for both test outcomes,
+forward and backward loop transfers, skips and direct jumps. It derives
+the target-entry property before applying `run_tops`. These checks assume
+successful operand validation and do not prove callback control flow.
 
 The same unit verifies `run_tops` for arbitrary finite traces of raw PCs.
 No visited PC can be an arithmetic or EXTRAARG suffix. Edges may fall
@@ -1337,9 +1341,12 @@ sparse and index limits and tombstones. A separate theorem proves
 that a fast write needs no larger container. A fresh metatable knows
 that `__newindex` is absent. A slow lookup can restore this knowledge
 after invalidation. Probes cover raw API differences and cached absence.
-The model assumes correct cache state at entry. It does not prove
-equivalence of Lua's GC colors or collision-dependent reuse of other
-deleted keys. The checker pins the corresponding
+Starting with a fresh table, `initial_cache` proves that a cached
+absence cannot hide a stored handler after arbitrary probes, writes,
+deletions, dense growth, rehashes and refused reservations. This relies
+on invalidation on each new or revived byte key. It allows extra
+invalidations but does not equate GC colors or collision-dependent
+reuse of deleted keys across both implementations. The checker pins the corresponding
 runtime paths. `chain-limit.lua` exercises source and dumped code.
 
 The allocator and container implementations remain trust boundaries.

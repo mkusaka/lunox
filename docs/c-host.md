@@ -197,7 +197,9 @@ and control flow through callbacks.
   checks the actual transfer and cleanup code for counts 1025 through
   3072, arbitrary short reads, a full handle catalog and a refusal at
   any allocation step. It assumes a reliable transport. Line and
-  read-all modes still assemble chunks in the VM.
+  read-all modes reserve each additional 1024-byte block before consuming
+  it. The same harness checks their first three preparations through
+  a 4095-byte result, including a refusal after a partial read.
   Substitutions charge for captures passed to a function or used as a
   table key and for a new result. An unchanged `string.gsub` result keeps
   its original string. `tostring` also preserves a string supplied by its

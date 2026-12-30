@@ -1,6 +1,7 @@
 /* Exercise the actual auxiliary read buffer with an infallible transport
  * and a single failure injected at any allocation or resize. Symbolic
- * counts cover the first two 1 KiB blocks above the inline threshold. */
+ * counts cover two 1 KiB blocks above the inline threshold. Chunked
+ * reads exercise up to three preparations and the 1.5x growth case. */
 #include <assert.h>
 #include <stdint.h>
 #include <stdlib.h>
@@ -30,7 +31,7 @@ static int transfer(int,void *,size_t,int);
 
 static ReadBox box;
 static OwnedExternal out;
-static char data[3073];
+static char data[4609];
 static size_t live, transferred;
 static unsigned reject, attempts;
 static int boxed, published;
@@ -73,19 +74,41 @@ static int transfer(int fd,void *p,size_t len,int writing) {
 
 int main(void) {
     size_t count,len;
-    _Bool full;
+    _Bool full,chunks;
     __CPROVER_havoc_object(&count);
     __CPROVER_havoc_object(&len);
     __CPROVER_havoc_object(&full);
+    __CPROVER_havoc_object(&chunks);
     __CPROVER_havoc_object(&reject);
-    __CPROVER_assume(count>1024 && count<=3072 && len<=count);
+    __CPROVER_assume(count>1024 && count<=3072);
+    __CPROVER_assume(chunks ? len>=1024 && len<4096 : len<=count);
     lua_State state={.alloc=7,.next_external=full ? INT64_MAX : 0};
     data[len]=1;  /* require an explicit terminator at publication */
     ReadBox *pending=NULL;
-    int64_t status=begin_read(&state,&pending,(int64_t)count);
-    assert((status==1)==(reject!=1 && reject!=2));
-    if (status==1) {
-        assert(pending==&box && boxed && live>count);
+    int64_t status;
+    if (chunks) {
+        status=grow_read(&state,&pending,1024);
+        assert((status>0)==(reject!=1 && reject!=2));
+        if (status>0 && len>=2048) {
+            assert(status==2049);
+            status=grow_read(&state,&pending,2048);
+            assert((status>0)==(reject!=3));
+        }
+        if (status>0 && len>=3072) {
+            assert(status==3073);
+            status=grow_read(&state,&pending,3072);
+            assert((status>0)==(reject!=4));
+            if (status>0) assert(status==4609);
+        }
+        if (status>0) assert((size_t)status==live);
+    }
+    else {
+        status=begin_read(&state,&pending,(int64_t)count);
+        assert((status==1)==(reject!=1 && reject!=2));
+        if (status==1) assert(live>count);
+    }
+    if (status>0) {
+        assert(pending==&box && boxed && live>len);
         status=finish_read(&state,&pending,len);
         assert(transferred==len);
         assert((status==1)==(!full && (!reject || reject>attempts)));

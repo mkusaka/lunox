@@ -1,6 +1,6 @@
 /* Large Lua reads reserve a luaL_Buffer box before consuming the file.
  * No Lua APIs are callable until the current request returns. The only
- * intervening messages are standard input transfers. */
+ * intervening messages are growth requests and standard input transfers. */
 typedef struct ReadBox {
     HostObject header;
     Capacity buffer;
@@ -19,6 +19,30 @@ static int64_t begin_read(lua_State *L,ReadBox **slot,int64_t count) {
     }
     *slot=box;
     return 1;
+}
+
+/* read_line and read_all prepare another complete block before the
+ * next read. Report actual capacity so the VM can skip spare-room checks. */
+static int64_t grow_read(lua_State *L,ReadBox **slot,int64_t used) {
+    if (!*slot) {
+        if (used!=LUAL_BUFFERSIZE) abort();
+        int64_t result=begin_read(L,slot,2*LUAL_BUFFERSIZE);
+        return result==1 ? (int64_t)(*slot)->buffer.bytes : result;
+    }
+    ReadBox *box=*slot;
+    Capacity old=box->buffer;
+    if (used<0 || (size_t)used>old.bytes) abort();
+    size_t bytes=aux_capacity((size_t)used,LUAL_BUFFERSIZE,old.bytes,INT64_MAX);
+    if (bytes==old.bytes) return (int64_t)bytes;
+    void *data=bytes ? client_resize(L,old.data,old.bytes,bytes) : NULL;
+    if (!data) {
+        *slot=NULL;
+        client_resize(L,old.data,old.bytes,0);
+        client_resize(L,box,sizeof(*box),0);
+        return bytes ? -1 : -2;
+    }
+    box->buffer=(Capacity){data,bytes};
+    return (int64_t)bytes;
 }
 
 static int64_t finish_read(lua_State *L,ReadBox **slot,size_t len) {

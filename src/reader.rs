@@ -377,10 +377,25 @@ impl Cursor {
             } else {
                 false
             };
-            let result = self.read_one(format);
+            #[cfg(all(feature = "c-host", target_os = "linux"))]
+            let mut capacity = 1024;
+            let result = self
+                .read_one(format, |_used| {
+                    #[cfg(all(feature = "c-host", target_os = "linux"))]
+                    if let Some(vm) = host.as_deref_mut() {
+                        vm.host_read_chunk(_used, &mut capacity)?;
+                    }
+                    Ok(())
+                })?
+                .map_err(|error| {
+                    failure(
+                        &error.to_string(),
+                        i64::from(error.raw_os_error().unwrap_or(5)),
+                    )
+                });
             #[cfg(all(feature = "c-host", target_os = "linux"))]
             if let Some(vm) = host.as_deref_mut() {
-                if boxed {
+                if boxed || capacity > 1024 {
                     vm.host_publish_read(result.as_ref().ok())?;
                 }
                 match &result {
@@ -405,20 +420,26 @@ impl Cursor {
         Ok(values)
     }
 
-    fn read_one(&mut self, format: Format) -> std::result::Result<Value, Values> {
+    // An allocation failure raises, whereas a device error returns
+    // nil, a diagnostic and errno. Keep these outcomes separate.
+    fn read_one(
+        &mut self,
+        format: Format,
+        mut reserve: impl FnMut(usize) -> Result<()>,
+    ) -> Result<std::io::Result<Value>> {
         #[cfg(feature = "c-host")]
         if self.host_input {
-            return host_input::one(&format).map_err(|error| {
-                failure(
-                    &error.to_string(),
-                    i64::from(error.raw_os_error().unwrap_or(5)),
-                )
-            });
+            return host_input::one(&format, reserve);
         }
+        let start = self.position;
         let rest = self.data.get(self.position..).unwrap_or_default();
-        Ok(match format {
+        Ok(Ok(match format {
             Format::All => {
-                self.position += rest.len();
+                for used in (1024..=rest.len()).step_by(1024) {
+                    self.position = start + used;
+                    reserve(used)?;
+                }
+                self.position = start + rest.len();
                 Value::bytes(rest.to_vec())
             }
             _ if rest.is_empty() => Value::Nil,
@@ -430,11 +451,15 @@ impl Cursor {
             Format::Line(include_newline) => {
                 let n = rest.iter().position(|&b| b == b'\n').unwrap_or(rest.len());
                 let newline = n < rest.len();
-                self.position += n + usize::from(newline);
+                for used in (1024..=n).step_by(1024) {
+                    self.position = start + used;
+                    reserve(used)?;
+                }
+                self.position = start + n + usize::from(newline);
                 Value::bytes(rest[..n + usize::from(include_newline && newline)].to_vec())
             }
             Format::Number => self.number(),
-        })
+        }))
     }
 
     fn number(&mut self) -> Value {

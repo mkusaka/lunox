@@ -651,11 +651,13 @@ retry_request:
             input_reply(L,value);
             continue;
         }
-        if (status == 203 || status == 204) {
+        if (status >= 203 && status <= 205) {
             unsigned char reply[40]="readbox";
-            if ((status==203 && n) || (status==204 && value!=n)) abort();
-            int64_t result=status==203 ? begin_read(L,&read_box,value)
-                                       : finish_read(L,&read_box,(size_t)n);
+            if (status==204 ? value!=n : n!=0) abort();
+            int64_t result;
+            if (status==203) result=begin_read(L,&read_box,value);
+            else if (status==205) result=grow_read(L,&read_box,value);
+            else result=finish_read(L,&read_box,(size_t)n);
             memcpy(reply+16,&result,8);
             if (!transfer(L->fd,reply,sizeof(reply),1)) abort();
             continue;

@@ -28,6 +28,22 @@ fn protected_boundary(stack: &[Activation]) -> Option<(usize, Option<usize>)> {
     None
 }
 
+// The failed guest call may be inside a normal CLOSE or RETURN.
+// A protected unwind has already left that native invocation.
+fn normal_close_depth(stack: &[Activation]) -> usize {
+    let mut i = stack.len();
+    let mut count = 0;
+    while i != 0 {
+        i -= 1;
+        match &stack[i] {
+            Activation::Closing(..) | Activation::Protected(..) => return count,
+            Activation::Lua(frame) if frame.normal_close() => count += 1,
+            _ => {}
+        }
+    }
+    count
+}
+
 fn recovery_handler(frame: &Activation, resumed: bool) -> Option<Value> {
     if resumed {
         return None;
@@ -757,7 +773,10 @@ impl Lua {
                     .as_ref()
                     .is_some_and(|e| self.host_allocation_error(e));
             if let Some(handler) = recovery_handler(&stack[index], resumed_error) {
+                let outer = self.native_depth;
+                self.native_depth += normal_close_depth(stack);
                 self.pending_error = Some(self.apply_handler(handler, &message));
+                self.native_depth = outer;
             }
             // Keep the register frames for pending closers, but remove
             // failed activations from the debugger before entering __close.
@@ -1907,4 +1926,47 @@ impl Lua {
             Ok(0)
         }
     }
+}
+
+#[cfg(test)]
+#[test]
+fn normal_and_unwinding_close_failures_charge_different_handler_depths() -> super::Result<()> {
+    let source = br#"
+        local function run(kind, depth)
+            local active
+            local counts={}
+            local function handler(e)
+               if e=="body" or e=="inner" or e=="outer" then
+                  active=e
+                  counts[e]=0
+               end
+               counts[active]=counts[active]+1
+               if e=="C stack overflow" then return active end
+               error("retry",0)
+            end
+            local function f()
+               local outer <close> = setmetatable({},{__close=function() error("outer",0) end})
+               local inner <close> = setmetatable({},{__close=function() error("inner",0) end})
+               if kind=="error" then error("body",0) end
+            end
+            local ok,r=xpcall(f,handler)
+            assert(not ok and r=="outer")
+            assert(counts.outer==depth, "outer "..counts.outer)
+            if kind=="error" then
+                assert(counts.body==depth and counts.inner==depth)
+            else
+                assert(counts.inner==depth-1, "inner "..counts.inner)
+            end
+        end
+        for _,k in ipairs{"normal","error"} do
+            run(k,197)
+            coroutine.wrap(run)(k,196)
+            assert(pcall(run,k,196))
+        end
+    "#;
+    Lua::new().run(source)?;
+    let p = crate::codegen::compile_chunk(source, b"=close-depth")?;
+    crate::validate::validate(&p)?;
+    Lua::new().run_bytecode(&crate::chunk::dump(&p, false)?)?;
+    Ok(())
 }

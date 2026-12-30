@@ -352,6 +352,7 @@ fn scan_raw(code:&Vec<u32>,widths:&Vec<usize>) -> (ok:bool)
 fn checked_scan(code:&Vec<u32>,operands:&Vec<bool>) -> (ok:bool)
     requires operands.len()==code.len(),
     ensures ok ==> admitted(code@,code.len() as int) && shaped(code@)
+        && (forall |i:int| 0<=i<code.len() ==> #[trigger] safe_edges(code@,i))
         && (forall |i:int| 0<=i<code.len() && !suffix(code@[i]) ==> #[trigger] operands@[i]),
 {
     let mut widths:Vec<usize>=Vec::new();
@@ -359,10 +360,12 @@ fn checked_scan(code:&Vec<u32>,operands:&Vec<bool>) -> (ok:bool)
     while i<code.len()
         invariant
             operands.len()==code.len(), widths.len()==i, i<=code.len(),
+            forall |j:int| 0<=j<i ==> #[trigger] safe_edges(code@,j),
             forall |j:int| 0<=j<i ==> #[trigger] checked(code@,widths@,j),
             forall |j:int| 0<=j<i && #[trigger] widths@[j]>0 ==> operands@[j],
         decreases code.len()-i,
     {
+        if verify_edges(code.as_slice(),i).is_err() { return false; }
         let width=if operands[i] {
             instruction_width(code.as_slice(),i).unwrap_or(0)
         } else { 0 };
@@ -664,6 +667,7 @@ verus! {
 spec fn body_ok(p:&Node) -> bool {
     &&& admitted(p.code@,p.code.len() as int)
     &&& shaped(p.code@)
+    &&& forall |i:int| 0<=i<p.code.len() ==> #[trigger] safe_edges(p.code@,i)
     &&& p.flags!=0 ==> p.code.len()>0 && tag(p.code@[0])==83
     &&& p.operands.len()==p.code.len()
     &&& forall |i:int| 0<=i<p.code.len() && !suffix(p.code@[i]) ==> #[trigger] p.operands@[i]
@@ -733,11 +737,26 @@ proof fn selected_body(p:&Node,path:Seq<usize>,budget:nat)
 // A permitted trace may revisit a PC arbitrarily often. No static
 // unrolling bound is imposed on the number of executed instructions.
 verus! {
+// Numeric destinations are derived from the words. There is no
+// hypothesis about the contents of a branch destination.
+spec fn follows_word(code:Seq<u32>,path:Seq<(usize,usize)>,i:int) -> bool {
+    let pc=path[i].0 as int;
+    &&& pc<code.len()
+    &&& output(code[pc]).is_some() ==> output(code[pc]).unwrap()+path[i].1<=usize::MAX
+    &&& if i==0 { pc==0 } else {
+        let prev=path[i-1].0 as int;
+        let op=tag(code[prev]);
+        let can_continue=op!=6 && !(56<=op<=67) && !(69<=op<=72) && op!=75;
+        (can_continue && pc==prev+(if wide(code[prev]) { 2int } else { 1int }))
+            || transfers(code,prev,pc)
+    }
+}
+
 fn nested_trace(root:&Node,indices:&[usize],trace:&Vec<(usize,usize)>)
     requires
         prototype::sound(root,101), bodies(root,101),
         descendant(root,indices@).is_some(),
-        forall |i:int| 0<=i<trace.len() ==> #[trigger] permitted(
+        forall |i:int| 0<=i<trace.len() ==> #[trigger] follows_word(
             descendant(root,indices@).unwrap().code@,trace@,i),
 {
     proof { selected_body(root,indices@,101); }
@@ -759,6 +778,73 @@ fn nested_trace(root:&Node,indices:&[usize],trace:&Vec<(usize,usize)>)
     }
     assert(indices@.skip(i as int).len()==0);
     assert(descendant(root,indices@)==Some(node));
+    let ghost code=node.code@;
+    assert forall |k:int| 0<=k<trace.len() implies #[trigger] permitted(code,trace@,k) by {
+        assert(follows_word(code,trace@,k));
+        if k>0 {
+            assert(follows_word(code,trace@,k-1));
+            let prev=trace@[k-1].0 as int;
+            assert(safe_edges(code,prev));
+            let pc=trace@[k].0 as int;
+            if transfers(code,prev,pc) { assert(entry(code[pc])); }
+        }
+    }
     run_tops(&node.code,trace);
+}
+}
+
+verus! {
+    fn target(code: &[u32], next: usize, offset: i64) -> (out: std::result::Result<(), &'static str>)
+        ensures out.is_ok()==(0<=next+offset<code.len() && entry(code@[next+offset])),
+    {
+        // START RUST
+        let pc = branch_target(next, offset, code.len()).ok_or("invalid branch target")?;
+        check_entry(Instruction(code[pc]))
+        // END RUST
+    }
+
+// A concrete taken edge, or the skip when a condition fails. The JMP
+// following a test is itself a checked instruction. The two post-fetch
+// bases differ by one word.
+spec fn transfers(code:Seq<u32>,i:int,j:int) -> bool {
+    let w=code[i];
+    let op=tag(w);
+    if op==6 { j==i+2 }
+    else if op==56 { j==i+1+delta(w) }
+    else if 57<=op<=67 {
+        i+1<code.len() && tag(code[i+1])==56 &&
+            (j==i+2 || j==i+2+delta(code[i+1]))
+    } else if op==73 || op==77 { j==i+1-bx_of(w) }
+    else if op==74 { j==i+2+bx_of(w) }
+    else if op==75 { j==i+1+bx_of(w) }
+    else { false }
+}
+
+spec fn safe_edges(code:Seq<u32>,i:int) -> bool {
+    forall |j:int| #[trigger] transfers(code,i,j) ==> 0<=j<code.len() && entry(code[j])
+}
+
+fn verify_edges(code:&[u32],i:usize) -> (out:Result<()>)
+    requires i<code.len(),
+    ensures out.is_ok() ==> safe_edges(code@,i as int),
+{
+    assert(code.len()<=usize::MAX);
+    let w=Instruction(code[i]);
+    let next=i+1;
+    match w.0&127 {
+        6 => target(code,next,1)?,
+        56 => target(code,next,w.sj())?,
+        57..=67 => {
+            target(code,next,1)?;
+            let jump=Instruction(code[next]);
+            if jump.0&127!=56 { return Err("missing JMP"); }
+            target(code,next+1,jump.sj())?;
+        }
+        73 | 77 => target(code,next,-(w.bx() as i64))?,
+        74 => target(code,next,w.bx() as i64+1)?,
+        75 => target(code,next,w.bx() as i64)?,
+        _ => {}
+    }
+    Ok(())
 }
 }

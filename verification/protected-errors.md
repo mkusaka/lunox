@@ -163,3 +163,31 @@ representable lengths and supplied live bindings. It does not establish
 minimal liveness of suspended registers. In particular, a suspended
 throwing activation can still retain the initial argument after a
 coroutine handler clears its own copy.
+
+### A failing normal close
+
+A close method called on a clean return runs one native level deeper
+than its protected caller. If it fails, its first handler attempt
+inherits that level. Further methods called during protected recovery
+no longer own that extra native entry. The source-checked
+`normal_close_depth` scan counts pending normal closes up to the nearest
+protected or replacement boundary. Its model projects a Lua activation
+to whether a normal close is pending. The ordinary `first_close_failure`
+proof checks that an immediately transformed failure survives a further
+successful method or an empty tail without a second transformation.
+These facts do not prove a correspondence between all C and Rust
+activation stacks.
+
+### From raw failures to the final protected result
+
+`recover` in [retry.rs](fragments/retry.rs) composes handler retries
+with `agree` for arbitrary owner thread, native depth and finalizer state.
+Its inputs contain the raw error and callback replies for the initial
+failure and every replacement. A separate recursive specification picks
+the first success within the depth budget, or the exhaustion value.
+The initial and replacement budgets may differ. The loop is proved to
+produce exactly this choice, including when the budget is zero.
+The two recovery paths then agree on the per-method errors, when another
+handler is selected, and the final value. This removes the need to supply
+precomputed handler outputs to the composed theorem. It still needs
+sufficient callback replies for the allowed attempts and stable ownership.

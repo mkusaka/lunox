@@ -11,6 +11,7 @@ from textwrap import dedent, indent
 
 ROOT = Path(__file__).resolve().parents[1]
 KERNELS = [
+    ("coroutine", "fragments/protected", "normal_close_depth"),
     ("gc", "fragments/handler_roots", "slot"),
     ("storage", "deferred", "fast_placement"),
     ("diagnostics", "fragments/retry", "next_handler_depth"),
@@ -122,6 +123,7 @@ KERNELS = [
     ("bytevm", "flow", "open_top"),
     ("bytevm", "flow", "result_end"),
     ("validate", "flow", "branch_target"),
+    ("validate", "flow", "target"),
     ("validate", "flow", "loop_matches"),
     ("bytevm", "flow", "fetch_word"),
     ("bytevm", "flow", "fetch_extra"),
@@ -592,6 +594,28 @@ def check(module, model, name):
     if name == "record_close_success":
         signature = "fn record_close_success(active: &mut Option<CloseHandler>, transformed: bool)"
         rust = rust.replace(signature + " {", signature + " -> () {")
+    if name == "normal_close_depth":
+        clauses = """        while i != 0
+            invariant
+                count+i<=stack.len(),
+                count+depth(stack@,i as nat)==depth(stack@,stack@.len()),
+            decreases i,
+        {"""
+        if verus.count(clauses) != 1:
+            raise ValueError("normal_close_depth loop annotations changed")
+        verus = verus.replace(clauses, "        while i != 0 {")
+        bytevm = (ROOT / "src/bytevm.rs").read_text(encoding="utf8")
+        vm = (ROOT / "src/vm.rs").read_text(encoding="utf8")
+        for source, text in (
+            (bytevm, "fn normal_close(&self) -> bool {\n        self.closing.is_some()"),
+            (bytevm, "self.failed_normal_close(message);"),
+            (vm, "if outcome.is_ok() && shutdown.is_none() {\n                        self.failed_normal_close(&msg);"),
+            (vm, "let transformed = self.transform_close_error(message, true);\n        record_close_success(&mut self.close_handler, transformed);"),
+            (vm, "self.native_depth += usize::from(normal);\n                self.pending_error = Some(self.apply_handler(function, message));\n                self.native_depth = outer;"),
+            (rust, "self.native_depth += normal_close_depth(stack);\n                self.pending_error = Some(self.apply_handler(handler, &message));\n                self.native_depth = outer;"),
+        ):
+            if source.count(text) != 1:
+                raise ValueError("review native close depth or transformation timing")
     if name == "protected_boundary":
         clauses = """        while i != 0
             invariant
@@ -920,6 +944,7 @@ def check(module, model, name):
         for label, source, pattern in (
             ("LOOKUP", meta, r"^    (?:pub\(super\) )?fn lookup_op\(.*?^    \}"),
             ("ASSIGN", meta, r"^    (?:pub\(super\) )?fn assign_op\(.*?^    \}"),
+            ("RAW SET", meta, r"^    pub\(super\) fn raw_set\(.*?^    \}"),
             ("ASSIGN SLOT", meta, r"^    (?:pub\(super\) )?fn assign_slot\(.*?^    \}"),
             ("IDENTIFIER", vm, r"^    (?:pub\(super\) )?fn lookup_identifier\(.*?^    \}"),
             ("FAST VACANCY", rust, r"^    (?:pub\(super\) )?fn fast_vacancy\(.*?^    \}"),

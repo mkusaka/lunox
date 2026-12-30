@@ -29,6 +29,23 @@ impl Lua {
         Ok(true)
     }
 
+    pub(in crate::vm) fn host_read_chunk(
+        &mut self,
+        used: usize,
+        capacity: &mut usize,
+    ) -> Result<()> {
+        if capacity.saturating_sub(used) >= 1024 {
+            return Ok(());
+        }
+        let count = i64::try_from(used).map_err(|_| "resulting string too large")?;
+        send(205, count, &[])?;
+        *capacity = usize::try_from(self.read_box_reply()?).map_err(|_| "invalid read capacity")?;
+        if capacity.saturating_sub(used) < 1024 {
+            return Err("short read capacity".into());
+        }
+        Ok(())
+    }
+
     pub(in crate::vm) fn host_publish_read(&mut self, result: Option<&Value>) -> Result<()> {
         let text = match result {
             Some(Bytes(text)) => text.clone(),

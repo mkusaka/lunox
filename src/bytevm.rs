@@ -490,6 +490,10 @@ impl Frame {
         }
     }
 
+    pub(super) fn normal_close(&self) -> bool {
+        self.closing.is_some()
+    }
+
     pub(super) fn paused_hook(&self) -> bool {
         self.suspension.paused_hook.is_some()
     }
@@ -822,6 +826,11 @@ impl Lua {
     pub(super) fn run_proto(&mut self, f: Rc<ByteFn>, args: Values) -> Result<ByteExit> {
         let mut frame = Frame::new(f, args)?;
         let result = self.run_frame(&mut frame);
+        if let Err(message) = &result
+            && frame.normal_close()
+        {
+            self.failed_normal_close(message);
+        }
         frame.close(self, result)
     }
 

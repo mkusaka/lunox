@@ -1356,6 +1356,21 @@ verus! {
     // }
     // END ASSIGN
 
+    // BEGIN RAW SET
+    // pub(super) fn raw_set(
+    //     &mut self,
+    //     id: usize,
+    //     key: Key,
+    //     value: Value,
+    //     integer_api: bool,
+    // ) -> Result<()> {
+    //     let old = self.tables[id].newindex_unknown;
+    //     self.checked_set(id, key, value)?;
+    //     self.tables[id].newindex_unknown = !integer_api || old;
+    //     Ok(())
+    // }
+    // END RAW SET
+
     // BEGIN ASSIGN SLOT
     // fn assign_slot(
     //     &mut self,
@@ -1567,44 +1582,79 @@ verus! {
         match k { Key::Int(_)=>{},Key::Bytes(_)=>{},_=>{} }
     }
 
-    // A metatable can answer a negative __newindex query without a
-    // handler probe only after construction or a known missing lookup.
-    // The bool carried by an event is the handler presence after it.
-    struct Cache { handler:bool, unknown:bool }
-    enum Event {
-        MissingLookup,
-        Invalidate(bool),
-        EraseHandler,
-        Unrelated,
-    }
+    // Track a metatable through the same updates used above. The named
+    // handler is an arbitrary byte sequence, so no numeric key aliases it.
+    // Every newly added or revived sparse field invalidates the negative
+    // cache. The extra flag permits additional invalidations (rawset).
+    struct Cached { table:Mixed, unknown:bool }
+    enum CacheOp { Probe, Mutate(Update,bool) }
 
-    spec fn transition(c:Cache,e:Event) -> Cache {
-        match e {
-            Event::MissingLookup => if c.handler { c } else { Cache {unknown:false,..c} },
-            Event::Invalidate(present) => Cache { handler:present, unknown:true },
-            Event::EraseHandler => Cache {handler:false,..c},
-            Event::Unrelated => c,
+    spec fn changed(c:Cached,name:Seq<u8>,op:CacheOp) -> Cached {
+        match op {
+            CacheOp::Probe => Cached {
+                unknown:get(c.table,Key::Bytes(name)).is_some(), ..c
+            },
+            CacheOp::Mutate(update,extra) => {
+                let added=match update {
+                    Update::Write(k,Some(_),_,_,_) => k is Bytes && get(c.table,k).is_none(),
+                    _ => false,
+                };
+                Cached { table:advance(c.table,update), unknown:c.unknown || added || extra }
+            },
         }
     }
 
-    spec fn flags(events:Seq<Event>) -> Cache
-        decreases events.len(),
+    spec fn tracked(t:Cached,name:Seq<u8>,ops:Seq<CacheOp>) -> Cached
+        decreases ops.len(),
     {
-        if events.len()==0 { Cache {handler:false,unknown:false} }
-        else { transition(flags(events.drop_last()),events.last()) }
+        if ops.len()==0 { t } else {
+            changed(tracked(t,name,ops.drop_last()),name,ops.last())
+        }
     }
 
-    proof fn cache_sound(events:Seq<Event>)
-        ensures !flags(events).unknown ==> !flags(events).handler,
-        decreases events.len(),
+    spec fn safe_cache(t:Cached,name:Seq<u8>) -> bool {
+        coherent(t.table) && (t.unknown || get(t.table,Key::Bytes(name)).is_none())
+    }
+
+    proof fn cache_sound(t:Cached,name:Seq<u8>,ops:Seq<CacheOp>)
+        requires safe_cache(t,name),
+        ensures safe_cache(tracked(t,name,ops),name),
+        decreases ops.len(),
     {
-        if events.len()>0 {
-            cache_sound(events.drop_last());
-            match events.last() {
-                Event::MissingLookup=>{},Event::Invalidate(_)=>{},
-                Event::EraseHandler=>{},Event::Unrelated=>{},
+        if ops.len()>0 {
+            cache_sound(t,name,ops.drop_last());
+            let prev=tracked(t,name,ops.drop_last());
+            let key=Key::Bytes(name);
+            if let CacheOp::Mutate(update,extra)=ops.last() {
+                reveal_with_fuel(replay,2);
+                reveal_with_fuel(last_write,2);
+                let once=seq![update];
+                assert(once.len()==1 && once.last()==update);
+                assert(once.drop_last() =~= Seq::<Update>::empty());
+                mixed_trace(prev.table,once,key);
+                assert(replay(prev.table,once)==advance(prev.table,update));
+                let out=changed(prev,name,ops.last());
+                assert(coherent(out.table));
+                if !out.unknown {
+                    assert(!prev.unknown);
+                    assert(get(prev.table,key).is_none());
+                    if let Update::Write(k,v,_,_,_)=update {
+                        if k==key { assert(k is Bytes); assert(v.is_none()); }
+                    }
+                    assert(last_write(get(prev.table,key),once,key).is_none());
+                }
             }
         }
+    }
+
+    proof fn initial_cache(name:Seq<u8>,ops:Seq<CacheOp>)
+        ensures ({
+            let after=tracked(Cached {table:blank(),unknown:false},name,ops);
+            !after.unknown ==> get(after.table,Key::Bytes(name)).is_none()
+        }),
+    {
+        fresh(0,Key::Bytes(name));
+        cache_sound(Cached {table:blank(),unknown:false},name,ops);
     }
 
     // A target is a table or another value with its two raw handlers.

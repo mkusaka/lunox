@@ -444,6 +444,58 @@ static void line_closures(lua_State *L, Ledger *ledger, FILE *file) {
     lua_pop(L,1);
 }
 
+static void *chunk_allocator(void *ud,void *ptr,size_t old,size_t size) {
+    Ledger *ledger=ud;
+    if (ptr && old==2049 && size==3073 && ledger->deny_part==size) {
+        ledger->denied=size;
+        return NULL;
+    }
+    return tracked_alloc(ud,ptr,old,size);
+}
+
+static void chunk_quotas(lua_State *L,Ledger *ledger) {
+    char data[3600];
+    memset(data,'v',sizeof(data));
+    data[3000]=0;
+    lua_pushlstring(L,data,sizeof(data));
+    lua_setglobal(L,"block");
+    assert(!luaL_dostring(L,
+        "input=first.tmpfile(); input:write(block); block=nil; lines=input:lines()"));
+    const char *scripts[]={"return input:read('a')","return lines()"};
+    for (int script=0;script<2;++script) {
+        assert(!luaL_loadstring(L,scripts[script]));
+        for (int mode=0;mode<3;++mode) {
+            assert(!luaL_dostring(L,"input:seek('set')"));
+            lua_pushvalue(L,1);
+            ledger->denied=0;
+            if (!mode) ledger->reject_tag=LUA_TUSERDATA;
+            if (mode==1) ledger->deny_part=3073;
+            lua_setallocf(L,chunk_allocator,ledger);
+            int status=lua_pcall(L,0,1,0);
+            lua_setallocf(L,tracked_alloc,ledger);
+            ledger->deny_part=ledger->reject_tag=0;
+            assert(status==(mode==2 ? LUA_OK : LUA_ERRMEM));
+            if (mode==1) assert(ledger->denied==3073);
+            assert(!luaL_dostring(L,"return input:seek()"));
+            assert(lua_tointeger(L,-1)==(mode==2 ? 3600 : mode==1 ? 2048 : 1024));
+            lua_pop(L,1);
+            if (mode==2) {
+                ledger->reject=1;
+                size_t len;
+                const char *text=lua_tolstring(L,2,&len);
+                assert(text && len==sizeof(data) && !memcmp(text,data,len));
+                ledger->reject=0;
+            }
+            lua_pop(L,1);
+            lua_gc(L,LUA_GCCOLLECT);
+            lua_gc(L,LUA_GCCOLLECT);
+            assert(!ledger->buffers);
+        }
+        lua_pop(L,1);
+    }
+    assert(!luaL_dostring(L,"assert(input:close())"));
+}
+
 static void io_quotas(void) {
     Ledger ledger={0};
     lua_State *L=lua_newstate(tracked_alloc,&ledger,1);
@@ -458,6 +510,7 @@ static void io_quotas(void) {
     read_quotas(L,&ledger);
     open_quotas(L,&ledger);
     read_buffer_quotas(L,&ledger);
+    chunk_quotas(L,&ledger);
     lua_getglobal(L,"first");
     lua_getfield(L,1,"tmpfile");
     ledger.reject_tag=LUA_TUSERDATA;

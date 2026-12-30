@@ -1771,6 +1771,17 @@ impl Lua {
     }
 
     fn prepare_close_error(&mut self, message: &str) -> bool {
+        self.transform_close_error(message, false)
+    }
+
+    // A normal-return closer failed inside a native call. Preserve the
+    // transformed result for the next closer or the final xpcall result.
+    fn failed_normal_close(&mut self, message: &str) {
+        let transformed = self.transform_close_error(message, true);
+        record_close_success(&mut self.close_handler, transformed);
+    }
+
+    fn transform_close_error(&mut self, message: &str, normal: bool) -> bool {
         let finalizing = self.finalizing();
         match begin_close_error(
             &mut self.close_handler,
@@ -1783,7 +1794,10 @@ impl Lua {
             CloseDecision::Bypass => false,
             CloseDecision::Reuse => true,
             CloseDecision::Transform(function) => {
+                let outer = self.native_depth;
+                self.native_depth += usize::from(normal);
                 self.pending_error = Some(self.apply_handler(function, message));
+                self.native_depth = outer;
                 true
             }
         }
@@ -1856,6 +1870,9 @@ impl Lua {
                     record_close_success(&mut self.close_handler, transformed);
                 }
                 Err(msg) => {
+                    if outcome.is_ok() && shutdown.is_none() {
+                        self.failed_normal_close(&msg);
+                    }
                     clean_exit = false;
                     outcome = Err(msg);
                 }

@@ -1,7 +1,7 @@
 //! Read the embedding process's standard stream via bounded C requests.
 //! One byte of lookahead suffices for read(0) and the number scanner.
 use super::super::host_api::read_stdin;
-use super::{Format, NumberCursor, Value};
+use super::{Format, NumberCursor, Result, Value};
 use std::io;
 
 fn input_count(goal: usize, done: usize) -> Option<i64> {
@@ -37,23 +37,31 @@ fn number() -> io::Result<Value> {
     Ok(result)
 }
 
-pub(super) fn one(format: &Format) -> io::Result<Value> {
+pub(super) fn one(
+    format: &Format,
+    mut reserve: impl FnMut(usize) -> Result<()>,
+) -> Result<io::Result<Value>> {
     if matches!(format, Format::Number) {
-        return number();
+        return Ok(number());
     }
     let mut bytes = Vec::new();
     loop {
+        if !bytes.is_empty() && matches!(format, Format::All | Format::Line(_)) {
+            reserve(bytes.len())?;
+        }
         let request = match format {
             Format::Line(_) => -1,
             Format::All => 1024,
-            Format::Count(n) => input_count(*n, bytes.len())
-                .ok_or_else(|| io::Error::other("invalid input count"))?,
+            Format::Count(n) => input_count(*n, bytes.len()).ok_or("invalid input count")?,
             Format::Number => unreachable!(),
         };
-        let chunk = read_stdin(request)?;
+        let chunk = match read_stdin(request) {
+            Ok(bytes) => bytes,
+            Err(error) => return Ok(Err(error)),
+        };
         if chunk.is_empty() {
             if bytes.is_empty() && !matches!(format, Format::All) {
-                return Ok(Value::Nil);
+                return Ok(Ok(Value::Nil));
             }
             break;
         }
@@ -73,5 +81,5 @@ pub(super) fn one(format: &Format) -> io::Result<Value> {
             break;
         }
     }
-    Ok(Value::bytes(bytes))
+    Ok(Ok(Value::bytes(bytes)))
 }
