@@ -3,7 +3,7 @@ use super::*;
 
 verus! {
 #[repr(u8)]
-pub(crate) enum Wire { Loadk = 3, Loadkx = 4, Extraarg = 84 }
+pub(crate) enum Wire { Loadk = 3, Loadkx = 4, Tbc = 55, Return = 70, Return0 = 71, Return1 = 72, Tforprep = 75, Extraarg = 84 }
 
     fn frame_size(current: u8, dest: usize) -> (out: Option<u8>)
         ensures

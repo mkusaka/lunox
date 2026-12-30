@@ -11,6 +11,16 @@ from textwrap import dedent, indent
 
 ROOT = Path(__file__).resolve().parents[1]
 KERNELS = [
+    ("codegen", "fragments/upvalues", "upvalue_slot"),
+    ("codegen", "fragments/upvalues", "resolve_parent"),
+    ("codegen", "fragments/upvalues", "child_upvalue"),
+    ("debug", "hook_count", "count_event"),
+    ("storage", "deferred", "field_candidate"),
+    ("codegen", "fragments/sequence", "specialize_code"),
+    ("codegen", "fragments/sequence", "short_returns_allowed"),
+    ("codegen", "fragments/sequence", "captures_stack"),
+    ("codegen", "fragments/sequence", "has_closer"),
+    ("codegen", "fragments/sequence", "specialize_return"),
     ("opcode", "fragments/abc", "abc_bits"),
     ("bytevm", "fragments/arguments", "hole_prefix"),
     ("bytevm", "fragments/arguments", "argument_gap"),
@@ -121,6 +131,60 @@ KERNELS = [
 def check(module, model, name):
     rust = (ROOT / "src" / f"{module}.rs").read_text(encoding="utf8")
     verus = (ROOT / "verification" / f"{model}.rs").read_text(encoding="utf8")
+    if name == "upvalue_slot":
+        clauses = """        while i < captured.len()
+            invariant
+                captured@ == old(captured)@,
+                i <= captured.len(),
+                forall |j:int| 0<=j<i ==> captured@[j]@!=name@,
+            decreases captured.len()-i,
+        {"""
+        if verus.count(clauses) != 1:
+            raise ValueError("upvalue_slot annotations changed")
+        verus = verus.replace(clauses, "        while i < captured.len() {")
+    if name == "captures_stack":
+        clauses = """        while i < slots.len()
+            invariant
+                i <= slots.len(),
+                forall |j:int| 0<=j<i ==> !slots@[j].in_stack,
+            decreases slots.len()-i,
+        {"""
+        if verus.count(clauses) != 1:
+            raise ValueError("captures_stack annotations changed")
+        verus = verus.replace(clauses, "        while i < slots.len() {")
+    if name == "short_returns_allowed":
+        clauses = """        while i < children.len()
+            invariant
+                i <= children.len(),
+                forall |j:int| 0<=j<i ==> uncaptured(children@[j].upvalues@),
+            decreases children.len()-i,
+        {"""
+        if verus.count(clauses) != 1:
+            raise ValueError("short_returns_allowed annotations changed")
+        verus = verus.replace(clauses, "        while i < children.len() {")
+    if name == "specialize_code":
+        clauses = """        while i < code.len()
+            invariant
+                eligible(flags,children@,old(code)@),
+                i <= code.len() == old(code).len(),
+                forall |j:int| 0<=j<i ==> tag(#[trigger] old(code)@[j])<=84,
+                forall |j:int| 0<=j<i ==> rewritten(old(code)@[j],#[trigger] code@[j]),
+                forall |j:int| i<=j<code.len() ==> #[trigger] code@[j]==old(code)@[j],
+            decreases code.len()-i,
+        {"""
+        if verus.count(clauses) != 1:
+            raise ValueError("specialize_code annotations changed")
+        verus = verus.replace(clauses, "        while i < code.len() {")
+    if name == "has_closer":
+        clauses = """        while i < code.len()
+            invariant
+                i <= code.len(),
+                forall |j:int| 0<=j<i ==> !closer(#[trigger] code@[j]),
+            decreases code.len()-i,
+        {"""
+        if verus.count(clauses) != 1:
+            raise ValueError("has_closer annotations changed")
+        verus = verus.replace(clauses, "        while i < code.len() {")
     if name == "capture_start":
         clauses = """        while n > 0 && index < scopes[n - 1].base
             invariant
@@ -337,8 +401,8 @@ def check_register_fragment():
         raise ValueError("opcode list changed")
     constants = (ROOT / "verification/fragments/constants.rs").read_text(encoding="utf8")
     wire = re.findall(r"(\w+) = (\d+)", constants.split("enum Wire {", 1)[-1].split("}", 1)[0])
-    if wire != [(names[tag], str(tag)) for tag in (3, 4, 84)]:
-        raise ValueError("constant load proof wire projection changed")
+    if wire != [(names[tag], str(tag)) for tag in (3, 4, 55, 70, 71, 72, 75, 84)]:
+        raise ValueError("constant and return proof wire projection changed")
     # Each variant must occur exactly once in the decoder contract and
     # once in its executable body, at the same wire discriminant.
     variants = re.findall(r"enum Opcode \{([^}]+)\}", model)

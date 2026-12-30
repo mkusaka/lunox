@@ -1,0 +1,68 @@
+//! Count hook countdown, including instructions executed by the callback.
+use vstd::prelude::*;
+
+verus! {
+    fn count_event(remaining: &mut u32, period: u32, busy: bool) -> (fire: bool)
+        ensures
+            fire == (*old(remaining)==1 && !busy),
+            *final(remaining) == (if *old(remaining)==0 { 0int }
+                else if *old(remaining)==1 { period as int }
+                else { *old(remaining)-1 }),
+    {
+        // START RUST
+        if *remaining == 0 {
+            return false;
+        }
+        *remaining -= 1;
+        if *remaining != 0 {
+            return false;
+        }
+        *remaining = period;
+        !busy
+        // END RUST
+    }
+
+    // Mask and period stay fixed during this segment. A callback can
+    // install a new period, starting a new segment at the next instruction.
+    fn segment(period:u32,busy:&[bool]) -> (out:(u32,Vec<bool>))
+        ensures
+            out.1@.len()==busy.len(),
+            period==0 ==> out.0==0,
+            period>0 ==> out.0==period-(busy.len() as int % period as int),
+            forall |j:int| 0<=j<busy.len() ==> (#[trigger] out.1@[j] ==
+                (period>0 && !busy@[j] && (j+1)%(period as int)==0)),
+    {
+        let mut remaining=period;
+        let mut events=Vec::new();
+        let mut i=0usize;
+        while i<busy.len()
+            invariant
+                i<=busy.len(),events@.len()==i,
+                period==0 ==> remaining==0,
+                period>0 ==> remaining==period-(i as int % period as int),
+                forall |j:int| 0<=j<i ==> (#[trigger] events@[j] ==
+                    (period>0 && !busy@[j] && (j+1)%(period as int)==0)),
+            decreases busy.len()-i,
+        {
+            let fire=count_event(&mut remaining,period,busy[i]);
+            if period>0 {
+                proof {
+                    let p=period as int;
+                    let j=i as int;
+                    vstd::arithmetic::div_mod::lemma_add_mod_noop(j,1,p);
+                    if p==1 { assert((j+1)%p==0); } else {
+                        vstd::arithmetic::div_mod::lemma_small_mod(1,p as nat);
+                        assert(1int%p==1);
+                        assert((j+1)%p==(j%p+1)%p);
+                        if j%p==p-1 { assert(p%p==0); }
+                        else { vstd::arithmetic::div_mod::lemma_small_mod((j%p+1) as nat,p as nat); }
+                    }
+                    assert((j+1)%p==(if j%p==p-1 {0int} else {j%p+1}));
+                }
+            }
+            events.push(fire);
+            i+=1;
+        }
+        (remaining,events)
+    }
+}

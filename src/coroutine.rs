@@ -44,6 +44,14 @@ enum State {
     Dead,
 }
 
+#[cfg(feature = "c-host")]
+#[derive(Default)]
+pub(super) struct FailedCallback {
+    pub(super) id: usize,
+    pub(super) slots: Values,
+    pub(super) pending: Option<Box<super::test_api::ApiContinuation>>,
+}
+
 #[derive(Default)]
 pub(super) struct Threads {
     pub(super) current: usize,
@@ -62,11 +70,44 @@ pub(super) struct Threads {
     #[cfg(feature = "c-host")]
     peer_callee: Stack,
     #[cfg(feature = "c-host")]
-    pub(super) peer_failure: Option<(usize, Values)>,
+    pub(super) peer_failure: Option<FailedCallback>,
+    // Slots below a resumed function are hidden while its activation
+    // is suspended. They still belong to the coroutine and are GC roots.
+    #[cfg(feature = "c-host")]
+    peer_prefix: HashMap<usize, Values>,
     pub(super) api_request: Option<(Option<Value>, Box<super::test_api::ApiContinuation>)>,
 }
 
 impl Threads {
+    #[cfg(feature = "c-host")]
+    pub(super) fn visible_callback(&self, id: usize) -> bool {
+        self.peer_prefix.contains_key(&id)
+            && matches!(self.states.get(&id), Some(State::Suspended(stack))
+                if matches!(stack.last(), Some(Activation::Api(frame)) if frame.direct))
+    }
+
+    #[cfg(feature = "c-host")]
+    fn swap_peer_slots(&mut self, id: usize, slots: &mut Values) {
+        if let Some(State::Suspended(stack)) = self.states.get_mut(&id)
+            && let Some(Activation::Api(frame)) = stack.last_mut()
+            && frame.direct
+        {
+            frame.swap_peer_slots(slots);
+        }
+    }
+
+    #[cfg(feature = "c-host")]
+    fn expose_peer_slots(&mut self, id: usize, slots: &mut Values) {
+        self.swap_peer_slots(id, slots);
+        // The exposed slots are now also the debugger's locals.
+        // Stale duplicates would keep overwritten arguments alive.
+        if self.visible_callback(id)
+            && let Some(locals) = self.debug.get_mut(&id).and_then(|d| d.locals.last_mut())
+        {
+            locals.bindings = Rc::default();
+        }
+    }
+
     #[cfg(feature = "c-host")]
     pub(super) fn has_thread(&self, id: usize) -> bool {
         id == 0 || self.states.contains_key(&id)
@@ -112,6 +153,10 @@ impl Threads {
     }
 
     pub(super) fn trace(&self, id: usize, mut visit: impl FnMut(&Value)) {
+        #[cfg(feature = "c-host")]
+        if let Some(values) = self.peer_prefix.get(&id) {
+            values.iter().for_each(&mut visit);
+        }
         if let Some(values) = self.test_slots.get(&id) {
             values.iter().for_each(&mut visit);
         }
@@ -152,6 +197,8 @@ impl Threads {
         self.states.retain(|id, _| live(*id));
         self.debug.retain(|id, _| live(*id));
         self.test_slots.retain(|id, _| live(*id));
+        #[cfg(feature = "c-host")]
+        self.peer_prefix.retain(|id, _| live(*id));
     }
 
     pub(super) fn wrapper(&self, id: usize) -> Option<usize> {
@@ -652,6 +699,12 @@ impl Lua {
             };
             // xpcall inspects the failing frames before unwinding. A
             // successful __close resumes an already transformed error.
+            #[cfg(feature = "c-host")]
+            let resumed_error = resumed_error
+                || self
+                    .pending_error
+                    .as_ref()
+                    .is_some_and(|e| self.host_allocation_error(e));
             if !resumed_error && let Activation::Protected(Some(handler), _) = &stack[index] {
                 self.pending_error = Some(self.apply_handler(handler.clone(), &message));
             }
@@ -709,6 +762,10 @@ impl Lua {
     }
 
     fn resume_thread(&mut self, id: usize, args: Values) -> std::result::Result<Values, Value> {
+        #[cfg(feature = "c-host")]
+        if self.peer.is_some() && self.threads.status(id) == "suspended" {
+            return self.resume_from_lua(id, args);
+        }
         self.resume_target(id, args, false)
     }
 
@@ -753,7 +810,24 @@ impl Lua {
         } else {
             Ok(())
         };
+        #[cfg(feature = "c-host")]
+        let saved = self.peer.as_ref().map(|_| {
+            self.threads.peer_failure.replace(FailedCallback {
+                id,
+                ..FailedCallback::default()
+            })
+        });
         let mut outcome = start.and_then(|()| self.run_protected_stack(&mut stack, action));
+        #[cfg(feature = "c-host")]
+        if let Some(saved) = saved {
+            let frame = std::mem::replace(&mut self.threads.peer_failure, saved).unwrap();
+            if outcome.is_err() {
+                if let Some(pending) = frame.pending {
+                    stack.push(Activation::Api(pending));
+                }
+                self.threads.test_slots.insert(id, frame.slots);
+            }
+        }
         if self.threads.closing_self() {
             self.threads.yield_depth = None;
             outcome = self
@@ -854,6 +928,10 @@ impl Lua {
         self.roots.restore(mark);
         self.threads.switch(caller, &mut self.debug_state);
         self.threads.states.insert(id, State::Dead);
+        #[cfg(feature = "c-host")]
+        if self.threads.peer_prefix.remove(&id).is_some() {
+            self.threads.test_slots.remove(&id);
+        }
         Ok(outcome.err().map(|msg| self.take_protected_error(&msg)))
     }
 
@@ -1524,6 +1602,28 @@ impl Lua {
     pub(super) fn host_slots(&mut self, id: usize) -> &mut Values {
         self.threads.test_slots.entry(id).or_default()
     }
+    // Lua and C can alternate as callers. Lua consumes exactly the
+    // yielded suffix. On completion it receives the whole caller frame.
+    fn resume_from_lua(&mut self, id: usize, args: Values) -> std::result::Result<Values, Value> {
+        if self.threads.peer_prefix.contains_key(&id) {
+            let mut slots = self.threads.test_slots.remove(&id).unwrap_or_default();
+            self.threads.swap_peer_slots(id, &mut slots);
+        }
+        let outcome = self.resume_target(id, args, false);
+        if self.host_status(id) == 1 {
+            let mut slots = Vec::new();
+            self.threads.peer_prefix.entry(id).or_default();
+            self.threads.expose_peer_slots(id, &mut slots);
+            self.threads.test_slots.insert(id, slots);
+        } else if let Some(mut prefix) = self.threads.peer_prefix.remove(&id)
+            && !prefix.is_empty()
+        {
+            prefix.extend(outcome?);
+            return Ok(prefix);
+        }
+        outcome
+    }
+
     pub(super) fn host_status(&self, id: usize) -> i64 {
         match self.threads.states.get(&id) {
             Some(State::Suspended(_)) => 1,
@@ -1560,19 +1660,31 @@ impl Lua {
         if needs_body && let Some(body) = slots.pop() {
             self.threads.states.insert(id, State::New(body));
         }
-        let saved = self.threads.peer_failure.replace((id, Vec::new()));
+        let mark = self.roots.mark();
+        if let Some(prefix) = self.threads.peer_prefix.remove(&id) {
+            self.threads.swap_peer_slots(id, slots);
+            *slots = prefix;
+            // The outer host request rooted the exposed frame only.
+            // A continuation can collect before returning the prefix.
+            self.roots.values(slots);
+        }
         let outcome = self.resume_target(id, args, main);
-        let (_, mut frame) = std::mem::replace(&mut self.threads.peer_failure, saved).unwrap();
+        self.roots.restore(mark);
         let (status, values) = match outcome {
             Ok(out) => (self.host_status(id), out),
             Err(err) => {
                 let status = self.host_status(id);
                 slots.clear();
+                let mut frame = self.threads.test_slots.remove(&id).unwrap_or_default();
                 frame.push(err);
                 (status, frame)
             }
         };
         let yielded = values.len();
+        if status == 1 {
+            self.threads.peer_prefix.insert(id, std::mem::take(slots));
+            self.threads.expose_peer_slots(id, slots);
+        }
         slots.extend(values);
         let n = resume_count(true, status == 1, slots.len(), yielded).ok_or("stack overflow")?;
         Ok((status, n.to_le_bytes().to_vec()))

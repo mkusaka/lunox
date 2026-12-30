@@ -330,7 +330,14 @@ impl Lua {
             peer.allocation_error.as_ptr() == Rc::as_ptr(s)
         }))
     }
-    fn host_error_status(&mut self, error: &Value, exhausted: bool) -> i64 {
+    pub(super) fn host_error_dispatch(status: i64) -> i64 {
+        match status {
+            5 => 106,
+            4 => 111,
+            _ => 105,
+        }
+    }
+    pub(super) fn host_error_status(&mut self, error: &Value, exhausted: bool) -> i64 {
         let oom = self.host_allocation_error(error);
         self.peer.as_mut().unwrap().allocation_error = std::rc::Weak::new();
         if exhausted {
@@ -376,20 +383,29 @@ impl Lua {
             }
             Ok(s.values[start..].to_vec())
         };
-        if closing.is_empty() {
-            if results < 0
-                && self.debug_state.stack.len() == 1
-                && let Some((target, slots)) = &mut self.threads.peer_failure
-                && *target == self.threads.current
-            {
-                // lua_resume leaves the failed C frame visible below
-                // the error object. -5 denotes the synthetic slot used
-                // by client_oom, not a value pushed by the callback.
-                if results == -5 {
-                    s.values.pop();
-                }
-                *slots = std::mem::take(&mut s.values);
+        if results < 0
+            && self.debug_state.stack.len() == 1
+            && let Some(failure) = &mut self.threads.peer_failure
+            && failure.id == self.threads.current
+        {
+            // lua_resume leaves the failed C frame visible below
+            // the error object. -5 denotes client_oom's own slot.
+            if results == -5 {
+                s.values.pop();
             }
+            if closing.is_empty() {
+                failure.slots = std::mem::take(&mut s.values);
+            } else {
+                // The failed coroutine keeps its closing slots until
+                // lua_closethread. Do not run __close during resume.
+                let stack = std::mem::replace(s, ApiStack::new(&[], vec![])?);
+                let mut pending = super::test_api::ApiContinuation::peer(stack, closing, None);
+                pending.swap_peer_slots(&mut failure.slots);
+                failure.pending = Some(Box::new(pending));
+            }
+            return outcome;
+        }
+        if closing.is_empty() {
             return outcome;
         }
         // Preserve the return list even if a closer calls the collector.
@@ -834,11 +850,7 @@ impl Lua {
                     return Ok(values);
                 }
                 send(
-                    match status {
-                        5 => 106,
-                        4 => 111,
-                        _ => 105,
-                    },
+                    Self::host_error_dispatch(status),
                     handle,
                     &(id as i64).to_le_bytes(),
                 )?;
@@ -1100,11 +1112,11 @@ impl Lua {
             "external" => {
                 let handle = Handle::new(a).ok_or("invalid external handle")?;
                 let value = Rc::new(data);
-                self.peer
-                    .as_mut()
-                    .ok_or("no host")?
-                    .external
-                    .push((handle, Rc::downgrade(&value), b != 0));
+                self.peer.as_mut().ok_or("no host")?.external.push((
+                    handle,
+                    Rc::downgrade(&value),
+                    b != 0,
+                ));
                 s.values.push(Bytes(value));
             }
             "cstring" => {

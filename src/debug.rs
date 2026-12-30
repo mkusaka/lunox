@@ -221,6 +221,26 @@ fn statement_line(
     None
 }
 
+// Hook callbacks suppress recursive delivery, but their own instructions
+// still advance the counter and reload it when a period elapses.
+fn count_event(remaining: &mut u32, period: u32, busy: bool) -> bool {
+    if *remaining == 0 {
+        return false;
+    }
+    *remaining -= 1;
+    if *remaining != 0 {
+        return false;
+    }
+    *remaining = period;
+    !busy
+}
+
+impl DebugState {
+    pub(super) fn counting_callback(&self) -> bool {
+        self.busy && self.count != 0
+    }
+}
+
 impl Lua {
     pub(super) fn open_registry(&mut self) {
         let registry = self.alloc();
@@ -295,12 +315,8 @@ impl Lua {
     }
 
     pub(super) fn count_hook(&mut self) -> Result<()> {
-        if self.debug_state.remaining == 0 || self.debug_state.busy {
-            return Ok(());
-        }
-        self.debug_state.remaining -= 1;
-        if self.debug_state.remaining == 0 {
-            self.debug_state.remaining = self.debug_state.count;
+        let state = &mut self.debug_state;
+        if count_event(&mut state.remaining, state.count, state.busy) {
             self.hook("count")?;
         }
         Ok(())
@@ -392,7 +408,7 @@ impl Lua {
             return Ok(());
         }
         if self.debug_state.busy {
-            return Ok(());
+            return self.count_hook();
         }
         // Count handlers inspect the current instruction, even when line
         // hooks are disabled. Avoid decoding line deltas on count-only runs.

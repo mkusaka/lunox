@@ -188,6 +188,11 @@ impl super::Lua {
     }
 }
 
+#[inline]
+fn field_candidate(field: &[u8], target: &[u8]) -> bool {
+    field.len() == target.len() && field.first() == target.first()
+}
+
 impl Table {
     // Keep allocation limits and the host memory API in real Rust bytes.
     pub(super) fn guest_storage_bytes(&self) -> u128 {
@@ -249,9 +254,21 @@ impl Table {
         debug_assert_eq!(self.index.len(), self.sparse.len());
     }
 
-    // Only install_natives can create a nonempty sparse vector without
-    // an index. The slots are still the ordinary iteration vector, so
-    // next, weak references and deletion see the same positions.
+    // Only during Lua::new, before collector observations or guest
+    // mutations. Static names remain unique across native and value
+    // fields and follow the same insertion order as scalar writes.
+    pub(super) fn install_field(&mut self, field: &'static [u8], value: Value) {
+        let key = Key::literal(field);
+        debug_assert!(self.index.is_empty() && self.array.is_empty());
+        debug_assert!(self.sparse_slot(&key).is_none());
+        debug_assert_ne!(value, Value::Nil);
+        self.sparse.push((key, value));
+        self.live += 1;
+    }
+
+    // Only bootstrap installers can create a nonempty sparse vector
+    // without an index. The slots remain the ordinary iteration vector,
+    // so next, weak references and deletion see the same positions.
     fn sparse_slot(&self, key: &Key) -> Option<usize> {
         if !self.index.is_empty() {
             return self.index.get(key).copied();
@@ -263,7 +280,7 @@ impl Table {
         self.sparse.iter().position(|(k, _)| {
             let Key::Bytes(field) = k else { return false };
             let field = field.as_slice();
-            field.len() == target.len() && field.first() == target.first() && field == target
+            field_candidate(field, target) && field == target
         })
     }
 

@@ -57,9 +57,9 @@ impl Lua {
         let mt = self.create_file_metatable();
         self.install_metatable(stdout, mt);
         self.install_metatable(stderr, mt);
-        self.set(module, Key::literal(b"stderr"), Value::Userdata(stderr));
+        self.tables[module].install_field(b"stderr", Value::Userdata(stderr));
         self.set(0, Key::literal(b"io"), Value::Table(module));
-        self.set(module, Key::literal(b"stdout"), Value::Userdata(stdout));
+        self.tables[module].install_field(b"stdout", Value::Userdata(stdout));
         self.tables[module].install_natives(
             "io.".len(),
             &["io.write", "io.output", "io.flush", "io.type"],

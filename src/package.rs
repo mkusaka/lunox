@@ -179,7 +179,7 @@ impl Lua {
             ("loaded", loaded),
             ("searchers", searchers),
         ] {
-            self.set(package, Key::literal(name.as_bytes()), Value::Table(id));
+            self.tables[package].install_field(name.as_bytes(), Value::Table(id));
         }
         for name in [
             "_G",
@@ -192,25 +192,14 @@ impl Lua {
             "string",
             "utf8",
         ] {
-            self.set(
-                loaded,
-                Key::literal(name.as_bytes()),
-                self.get_literal(0, name.as_bytes()),
-            );
+            let library = self.get_literal(0, name.as_bytes());
+            self.tables[loaded].install_field(name.as_bytes(), library);
         }
         let config = format!("{}\n;\n?\n!\n-\n", std::path::MAIN_SEPARATOR);
-        self.set(
-            package,
-            Key::literal(b"loadlib"),
-            Value::Native("package.loadlib"),
-        );
-        self.set(package, Key::literal(b"config"), bytes(&config));
-        self.set(package, Key::literal(b"cpath"), bytes(""));
-        self.set(
-            package,
-            Key::literal(b"path"),
-            bytes("./?.lua;./?/init.lua"),
-        );
+        self.tables[package].install_field(b"loadlib", Value::Native("package.loadlib"));
+        self.tables[package].install_field(b"config", Value::bytes(config.into_bytes()));
+        self.tables[package].install_field(b"cpath", bytes(""));
+        self.tables[package].install_field(b"path", bytes("./?.lua;./?/init.lua"));
         self.set(searchers, Key::Int(1), Value::Native("package.preloader"));
         self.modules = [package, preload, loaded];
     }

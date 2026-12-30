@@ -76,5 +76,48 @@ RETURN0, RETURN1 or general fixed RETURN. It executes the emitted words
 and proves every final caller slot agrees with the evaluator, including
 discarded, padded and overlapping results. The returned range is already
 contiguous. Lowering a list of arbitrary expressions into that range
-and deciding eligibility for return specialization remain separate
-obligations. The general fixed RETURN assumes no pending closers.
+is a separate obligation. The general fixed RETURN assumes no pending
+closers.
+
+## Return specialization
+
+The source checker links five production kernels to the sequence proof.
+`has_closer` detects exactly the occurrence of TBC or TFORPREP anywhere
+in the emitted words. The proof establishes the absence of both in these
+arithmetic bodies, scans the complete emitted code, and runs the
+production `specialize_return` on both the explicit and implicit returns.
+The rewrite rejects invalid opcodes, leaves unrelated instructions and
+other result counts unchanged and preserves A and B for short returns.
+The proof compares every returned value before and after rewriting,
+including nil padding. The proof includes the full specialization loop and both
+eligibility tests preceding the scan. Nonzero flags or a direct child
+with any in-stack upvalue prevent every rewrite. The model projects
+child prototypes onto their upvalue lists and upvalues onto their
+in-stack bit. It assumes that lexical analysis populated these fields
+correctly. The encoder regression checks
+every A/B pair and all 128 opcode fields.
+
+## Lexical capture and return eligibility
+
+[The parent resolution proof](fragments/upvalues.rs) links three
+compiler kernels to the emitted descriptors. The newest local shadows
+all prior captures, including an outer environment. Otherwise the first
+existing capture wins. A missing name is appended only when it is
+`_ENV` or belongs to the outer set. The proof uses the standard Verus
+hash set invariant for the parent set and a borrowed string lookup.
+
+`descriptors` builds the child's slots in first-use order and proves
+that later captures preserve all earlier selections. `child_closes`
+passes those slots to the production return guard and proves the
+child inhibits short returns precisely when some name resolves to
+a parent local. The successful batch theorem assumes resolvable names,
+representable local indices, at most 255 child slots and at most 256
+slots counting the parent's initial captures and all requests together.
+The individual encoder rejects every index over 255.
+
+The child name list and parent environment are inputs. Parsing,
+discovering free names, constructing the parent set, and checking the
+whole compiler traversal remain outside the theorem. The regression
+`child_descriptors_use_first_capture_and_newest_local` exercises shadowing,
+transitive captures, a repeated reference and the environment through
+compilation, serialization and execution.

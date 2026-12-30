@@ -14,6 +14,24 @@ from upstream import LUA, RELEASE
 
 
 PROBES = {
+    "nested-count-periods": r"""
+local f=function()
+    local x=0
+    for i=1,30 do
+        x=x+i
+    end
+    return x
+end
+for period=1,17 do
+    local c=coroutine.create(f)
+    local t={}
+    debug.sethook(c,function(e, line)
+        t[#t+1]=line or e
+    end,"l",period)
+    assert(select(2,coroutine.resume(c))==465)
+    print(period,table.concat(t,","))
+end
+""",
     "yield-and-error": r"""
 local function worker(a, b)
     local v = a + b
@@ -152,7 +170,7 @@ def invoke(exe, cwd, *args, data=b""):
     return result.stdout
 
 
-def compare(lua, lunox, program):
+def compare(lua, lunox, program, *, check_source=False):
     with tempfile.TemporaryDirectory() as cwd:
         dump = 'io.write(string.dump(assert(load(io.read("a"), "=probe", "t"))))'
         chunk = invoke(lua, cwd, "-e", dump, data=program.encode())
@@ -164,6 +182,8 @@ def compare(lua, lunox, program):
         if not expected:
             raise ValueError("empty reference trace")
         actual = invoke(lunox, cwd, filename)
+        if check_source and invoke(lunox, cwd, "-", data=program.encode()) != expected:
+            raise ValueError("source hook trace differs from reference")
         if actual != expected:
             for n, (ref, got) in enumerate(zip(expected.splitlines(), actual.splitlines()), 1):
                 if ref != got:
@@ -185,7 +205,8 @@ def main():
     passed = 0
     for name, source in PROBES.items():
         try:
-            lines = compare(args.lua.resolve(), args.lunox.resolve(), source)
+            lines = compare(args.lua.resolve(), args.lunox.resolve(), source,
+                            check_source=name == "nested-count-periods")
         except subprocess.TimeoutExpired:
             print(name, "timeout")
         except OSError as error:

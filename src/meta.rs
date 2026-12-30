@@ -81,9 +81,10 @@ impl Lua {
     pub(super) fn init_string_metatable(&mut self) {
         let mt = self.alloc();
         self.tables[mt].reserve_fields(9);
-        self.set(mt, Key::literal(b"__index"), self.get_literal(0, b"string"));
+        let library = self.get_literal(0, b"string");
+        self.tables[mt].install_field(b"__index", library);
         for (event, _) in STRING_ARITHMETIC {
-            self.set(mt, Key::literal(event.as_bytes()), Value::Native(event));
+            self.tables[mt].install_field(event.as_bytes(), Value::Native(event));
         }
         self.set_raw_metatable(&bytes(""), Some(mt));
     }

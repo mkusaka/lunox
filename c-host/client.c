@@ -773,7 +773,10 @@ static int64_t request(lua_State *L, const char *op, int64_t a, int64_t b,
 
 void lua_close(lua_State *L) { L=thread_state(L,0); R("finish",0,0); release(L); }
 void luaL_openselectedlibs(lua_State *L,int load,int preload) {
-    R("open",load,0);
+    if (!(preload & ~load)) {
+        R("open",load,0);
+        return;
+    }
     // Preload the actual C entry points. The function identity and the
     // selected library must survive a rename in package.preload.
     static const luaL_Reg libraries[] = {
@@ -783,16 +786,19 @@ void luaL_openselectedlibs(lua_State *L,int load,int preload) {
         {LUA_OSLIBNAME,luaopen_os}, {LUA_STRLIBNAME,luaopen_string},
         {LUA_TABLIBNAME,luaopen_table}, {LUA_UTF8LIBNAME,luaopen_utf8}
     };
-    if (preload & ~load) {
-        lua_getfield(L,LUA_REGISTRYINDEX,LUA_PRELOAD_TABLE);
-        for (size_t i=0;i<sizeof(libraries)/sizeof(*libraries);++i) {
-            if ((preload & ~load) & (1u<<i)) {
-                lua_pushcfunction(L,libraries[i].func);
-                lua_setfield(L,-2,libraries[i].name);
-            }
+    // Mixed selections are observable through registry metatables.
+    // Visit in mask order and pin the initial preload table throughout.
+    luaL_getsubtable(L,LUA_REGISTRYINDEX,LUA_PRELOAD_TABLE);
+    for (size_t i=0;i<sizeof(libraries)/sizeof(*libraries);++i) {
+        if (load & (1u<<i)) {
+            luaL_requiref(L,libraries[i].name,libraries[i].func,1);
+            lua_pop(L,1);
+        } else if (preload & (1u<<i)) {
+            lua_pushcfunction(L,libraries[i].func);
+            lua_setfield(L,-2,libraries[i].name);
         }
-        lua_pop(L,1);
     }
+    lua_pop(L,1);
 }
 lua_Number lua_version(lua_State *L) { (void)L; return LUA_VERSION_NUM; }
 void luaL_checkversion_(lua_State *L,lua_Number v,size_t size) {

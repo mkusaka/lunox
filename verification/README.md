@@ -157,8 +157,12 @@ pointer lifetimes remain outside these results.
 helper. Refused entries return the sentinel that preserves the caller's
 count. A yield reports its result suffix and a completed call counts the
 entire visible frame. The helper rejects oversized counts and suffixes
-longer than the frame. Frame construction and the C write are tested
-separately against Lua 5.5.1.
+longer than the frame. A separate sequence model verifies that exposing
+the callback frame and yielded suffix keeps the caller prefix separate,
+preserves root membership and splits edited slots from new arguments on
+resume. The model assumes correct enumeration of the prefix and visible
+frame. Frame construction and the C write are tested separately against
+Lua 5.5.1.
 
 [host_stack.rs](host_stack.rs) checks explicit C API stack requests
 against the one-million-slot limit, including the private function
@@ -1096,6 +1100,16 @@ visibility, GC reachability or equivalence of this shortcut to a call.
 
 ## Table layout and migration
 
+The [deferred index proof](deferred.rs) compares a left-to-right
+lookup with a map populated in insertion order for any list of unique
+byte keys. The executable length and first-byte filter is checked
+against [storage.rs](../src/storage.rs). It cannot reject equal names.
+Appending a fresh field preserves all previous lookups. Removing a value
+keeps its slot available to resume iteration and does not affect other
+reads. The model assumes slice equality and map operations obey their
+standard contracts. Tests check bootstrap key uniqueness, lookup and
+iteration, first updates, collection, and storage accounting.
+
 The [migration proof](migration.rs) preserves every lookup, the count
 of live entries and the filtered sparse order after any prefix of a
 resize. A hole cannot shadow an earlier live key. The executable
@@ -1295,3 +1309,13 @@ the reported change against the block actually requested from the client
 allocator at 0, 1, 2, 257 and 65,535 slots, including a write and sweep.
 This excludes the separate file-handle representation and does not
 establish equality of absolute VM memory counts.
+
+## Instruction-count hooks
+
+[hook_count.rs](hook_count.rs) checks the production counter transition.
+Within each segment of fixed period, delivery occurs at multiples of the
+period outside a callback. Callback instructions still decrement and reset
+the counter. A zero period disables it. This assumes one tick per traced
+instruction. The differential probe exercises periods 1 through 17 with
+line hooks enabled on both a reference chunk and source. The proof does
+not establish identical instruction selection across the two compilers.

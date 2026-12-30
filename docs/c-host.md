@@ -105,7 +105,9 @@ and control flow through callbacks.
 * Open libraries explicitly. A fresh state has no string metatable.
   Direct non-base `luaopen_*` calls construct fresh export tables.
   `luaL_openselectedlibs` reuses truthy registry entries, including
-  entries set by the host. An empty selection creates the preload table
+  entries set by the host. Module and global registration observes
+  `__index` and `__newindex`. Mixed preload and load requests run in
+  library mask order. An empty selection creates the preload table
   without installing the loaded-module table or standard output.
   Separate exports can share VM facilities such as the random number
   generator and standard streams.
@@ -199,9 +201,13 @@ and control flow through callbacks.
   errors invoke the panic function and abort if it returns. A protected
   callback can return `LUA_ERRMEM` after the client allocator refuses
   a request. A failed `lua_resume` retains that status through
-  `lua_status` and `lua_closethread`. A direct C callback without
-  pending closers exposes its failed frame below the error object.
+  `lua_status` and `lua_closethread`. A direct C callback exposes its
+  failed frame below the error object. Pending closers run on reset and
+  can replace the original error and its status.
   Refused resume attempts leave the result count untouched.
+  While a direct C callback is suspended, its stack slots are visible
+  through the thread and debug APIs. The caller's prefix stays rooted
+  until it reappears on return or the thread is closed.
   Transport failure and process-wide exhaustion can still
   abort the process. The adapter distinguishes the interned memory-error
   message passed to `lua_error` from an external string with the same bytes.

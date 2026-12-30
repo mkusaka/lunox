@@ -34,6 +34,61 @@ static void userdata_counts(lua_State *L, Ledger *ledger) {
     lua_gc(L,LUA_GCRESTART);
 }
 
+static int opened_fields, saw_preload;
+
+static int log_library_export(lua_State *L) {
+    const char *key=lua_tostring(L,2);
+    ++opened_fields;
+    if (opened_fields==1) assert(!strcmp(key,"assert"));
+    if (opened_fields<=23) assert(lua_isfunction(L,3));
+    if (opened_fields==24 || opened_fields==25) {
+        assert(!strcmp(key,opened_fields==24 ? "_G" : "_VERSION"));
+        assert(lua_isboolean(L,3) && !lua_toboolean(L,3));
+    }
+    if (opened_fields==26) assert(!strcmp(key,"require"));
+    if (opened_fields==27) assert(!strcmp(key,"package"));
+    if (opened_fields==28) assert(!strcmp(key,"math"));
+    lua_pushvalue(L,2);
+    lua_pushvalue(L,3);
+    lua_rawset(L,1);
+    return 0;
+}
+
+static int selected_override(lua_State *L) {
+    if (strcmp(lua_tostring(L,2),"math")) return 0;
+    lua_getfield(L,LUA_REGISTRYINDEX,LUA_PRELOAD_TABLE);
+    lua_getfield(L,-1,"coroutine");
+    saw_preload=lua_tocfunction(L,-1)==luaopen_coroutine;
+    lua_pushinteger(L,49);
+    return 1;
+}
+
+static void library_metatables(void) {
+    for (int mixed=0; mixed<2; ++mixed) {
+        lua_State *L=luaL_newstate();
+        assert(L);
+        opened_fields=saw_preload=0;
+        luaL_getsubtable(L,LUA_REGISTRYINDEX,LUA_LOADED_TABLE);
+        lua_newtable(L);
+        lua_pushcfunction(L,selected_override);
+        lua_setfield(L,-2,"__index");
+        lua_setmetatable(L,-2);
+        lua_pop(L,1);
+        lua_pushglobaltable(L);
+        lua_newtable(L);
+        lua_pushcfunction(L,log_library_export);
+        lua_setfield(L,-2,"__newindex");
+        lua_setmetatable(L,-2);
+        lua_pop(L,1);
+        luaL_openselectedlibs(L,LUA_GLIBK|LUA_LOADLIBK|LUA_MATHLIBK,mixed ? LUA_COLIBK : 0);
+        assert(opened_fields==28 && saw_preload==mixed && !lua_gettop(L));
+        assert(lua_getglobal(L,"math")==LUA_TNUMBER && lua_tointeger(L,-1)==49);
+        assert(lua_getglobal(L,"_VERSION")==LUA_TSTRING);
+        assert(!strcmp(lua_tostring(L,-1),LUA_VERSION));
+        lua_close(L);
+    }
+}
+
 static void external_keys(lua_State *L) {
     Ledger storage={0};
     static const char fixed[]="an external string";
@@ -80,6 +135,7 @@ static void external_keys(lua_State *L) {
 }
 
 static void fresh_library_quotas(void) {
+    library_metatables();
     Ledger ledger={0};
     lua_State *L=lua_newstate(tracked_alloc,&ledger,1);
     assert(L);

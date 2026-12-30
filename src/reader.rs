@@ -734,15 +734,11 @@ impl Lua {
             );
             table
         });
-        self.set(mt, Key::literal(b"__index"), Value::Table(methods));
-        self.set(mt, Key::literal(b"__name"), bytes("FILE*"));
-        self.set(mt, Key::literal(b"__close"), Value::Native("reader.finish"));
-        self.set(
-            mt,
-            Key::literal(b"__tostring"),
-            Value::Native("reader.describe"),
-        );
-        self.set(mt, Key::literal(b"__gc"), Value::Native("reader.finish"));
+        self.tables[mt].install_field(b"__index", Value::Table(methods));
+        self.tables[mt].install_field(b"__name", bytes("FILE*"));
+        self.tables[mt].install_field(b"__close", Value::Native("reader.finish"));
+        self.tables[mt].install_field(b"__tostring", Value::Native("reader.describe"));
+        self.tables[mt].install_field(b"__gc", Value::Native("reader.finish"));
         self.readers.file_metatable = Some(mt);
         mt
     }

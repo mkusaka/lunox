@@ -193,7 +193,10 @@ pub(super) fn step(
             if a == 0 && !matches!(target, Function(_)) {
                 return Ok((0, out));
             }
-            if thread == vm.threads.current && target == Int(0) && s.status != "HOOK" {
+            if (thread == vm.threads.current || vm.threads.visible_callback(thread))
+                && target == Int(0)
+                && s.status != "HOOK"
+            {
                 // A native callback's actual parameters are its API stack.
                 if b <= 0 || !s.valid(b) {
                     return Ok((0, out));

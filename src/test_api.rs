@@ -124,6 +124,11 @@ pub(super) struct ApiContinuation {
 
 impl ApiContinuation {
     #[cfg(feature = "c-host")]
+    pub(super) fn swap_peer_slots(&mut self, slots: &mut Values) {
+        std::mem::swap(&mut self.slots.values, slots);
+    }
+
+    #[cfg(feature = "c-host")]
     pub(super) fn peer(slots: ApiStack, closing: Vec<usize>, peer: Option<i64>) -> Self {
         let close = closing
             .into_iter()
@@ -192,11 +197,9 @@ impl ApiContinuation {
                         let error = lua.raise(at(&values, 0));
                         return self.finish(lua, error);
                     }
-                    dispatch = if std::mem::take(&mut lua.handler_exhausted) {
-                        106
-                    } else {
-                        105
-                    };
+                    let exhausted = std::mem::take(&mut lua.handler_exhausted);
+                    let status = lua.host_error_status(&at(&values, 0), exhausted);
+                    dispatch = Lua::host_error_dispatch(status);
                 } else if self.count >= 0 {
                     values.resize(self.count as usize, Nil)
                 }

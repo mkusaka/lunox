@@ -26,4 +26,55 @@ verus! {
         }
         // END RUST
     }
+
+    // This model treats slots as opaque values. A yield publishes the
+    // callback's frame and result suffix. The caller prefix is hidden.
+    struct Suspended<T> {
+        prefix: Seq<T>,
+        visible: Seq<T>,
+    }
+
+    spec fn expose<T>(prefix: Seq<T>, frame: Seq<T>, yielded: Seq<T>) -> Suspended<T> {
+        Suspended { prefix, visible: frame + yielded }
+    }
+
+    spec fn resume<T>(s: Suspended<T>, nargs: nat) -> (Seq<T>, Seq<T>, Seq<T>)
+        recommends nargs <= s.visible.len(),
+    {
+        let i = s.visible.len() - nargs;
+        (s.prefix, s.visible.take(i), s.visible.skip(i))
+    }
+
+    proof fn resume_after_edit<T>(prefix: Seq<T>, frame: Seq<T>, yielded: Seq<T>,
+                                  edited: Seq<T>, args: Seq<T>)
+        ensures
+            expose(prefix, frame, yielded).visible.take(frame.len() as int) == frame,
+            expose(prefix, frame, yielded).visible.skip(frame.len() as int) == yielded,
+            forall|v:T| #[trigger] (prefix + frame + yielded).contains(v) ==
+                (prefix.contains(v) || (frame + yielded).contains(v)),
+            resume(Suspended {prefix: expose(prefix, frame, yielded).prefix,
+                visible: edited + args}, args.len()) == (prefix, edited, args),
+    {
+        assert((frame + yielded).take(frame.len() as int) =~= frame);
+        assert((frame + yielded).skip(frame.len() as int) =~= yielded);
+        assert((edited + args).take(edited.len() as int) =~= edited);
+        assert((edited + args).skip(edited.len() as int) =~= args);
+        assert(prefix + frame + yielded =~= prefix + (frame + yielded));
+        assert forall|v:T| #[trigger] (prefix + frame + yielded).contains(v) ==
+            (prefix.contains(v) || (frame + yielded).contains(v)) by {
+            if (prefix + frame + yielded).contains(v) {
+                let i = choose|i:int| 0 <= i < (prefix + frame + yielded).len()
+                    && (prefix + frame + yielded)[i] == v;
+                if i < prefix.len() { assert(prefix[i] == v); }
+                else { assert((frame + yielded)[i - prefix.len()] == v); }
+            } else if prefix.contains(v) {
+                let i = choose|i:int| 0 <= i < prefix.len() && prefix[i] == v;
+                assert((prefix + frame + yielded)[i] == v);
+            } else if (frame + yielded).contains(v) {
+                let i = choose|i:int| 0 <= i < (frame + yielded).len()
+                    && (frame + yielded)[i] == v;
+                assert((prefix + frame + yielded)[i + prefix.len()] == v);
+            }
+        }
+    }
 }

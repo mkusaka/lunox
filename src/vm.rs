@@ -1456,7 +1456,16 @@ impl Lua {
             {
                 return self.run_deep_call(f, args);
             }
-            if let Some(proto) = self.byte_functions.get(&id).cloned() {
+            // Count hooks also charge the handler's own VM instructions.
+            // A source statement can stand for several such instructions.
+            let mut executable = self.byte_functions.get(&id).cloned();
+            if executable.is_none()
+                && self.debug_state.counting_callback()
+                && let Some(Some(closure)) = self.functions.get(id)
+            {
+                executable = Some(Rc::new(closure.compile_frame()?));
+            }
+            if let Some(proto) = executable {
                 let stripped =
                     proto.proto.source.is_none() && proto.proto.debug.line_deltas.is_empty();
                 match self.run_proto(proto, args).map_err(|err| {
@@ -2643,6 +2652,7 @@ mod tests {
             };
             scalar.reserve(0, hint)?;
             for (key, value) in table.stored_entries() {
+                assert_eq!(table.get(&key).as_ref(), Some(value), "table {id}");
                 scalar.insert(key, value.clone());
             }
             assert_eq!(table.len(), scalar.len(), "table {id}");
@@ -2654,6 +2664,37 @@ mod tests {
             assert_eq!(table.storage_bytes(), scalar.storage_bytes(), "table {id}");
             assert!(scalar.stored_entries().eq(table.stored_entries()));
         }
+        Ok(())
+    }
+
+    #[test]
+    fn mixed_library_fields_survive_first_write_and_collection() -> Result<()> {
+        let mut lua = Lua::new();
+        lua.run(
+            br#"
+            local streams = debug.getmetatable(io.stdout)
+            local strings = debug.getmetatable("")
+            local function replace(t, key)
+                local old = assert(rawget(t, key))
+                t[key] = nil
+                next(t, key)
+                t[key] = {}
+                collectgarbage()
+                assert(type(rawget(t, key)) == 'table')
+                t[key] = old
+                assert(rawget(t, key) == old)
+            end
+            replace(math, 'pi')
+            replace(utf8, 'charpattern')
+            replace(io, 'stdout')
+            replace(streams, '__name')
+            replace(strings, '__index')
+            replace(package, 'searchers')
+            replace(package.loaded, 'string')
+            assert(package.loaded.string == string and strings.__index == string)
+            assert(io.type(io.stdout) == 'file' and streams.__name == 'FILE*')
+        "#,
+        )?;
         Ok(())
     }
 

@@ -3,6 +3,7 @@
 use crate::chunk::{Constant, Proto, Upvalue};
 use crate::compiler::{Block, Expr, FunctionLines, Stmt};
 use crate::opcode::Instruction;
+use std::collections::HashSet;
 
 #[path = "lowering.rs"]
 mod lowering;
@@ -15,6 +16,113 @@ type Result<T> = std::result::Result<T, String>;
 
 fn byte(n: usize) -> Result<u8> {
     n.try_into().map_err(|_| "bytecode operand overflow".into())
+}
+
+// Preserve first-use order, including transitive captures from children.
+fn upvalue_slot(captured: &mut Vec<String>, outer: &HashSet<String>, name: &str) -> Option<usize> {
+    let mut i = 0;
+    while i < captured.len() {
+        if captured[i].as_str() == name {
+            return Some(i);
+        }
+        i += 1;
+    }
+    if name != "_ENV" && !outer.contains(name) {
+        return None;
+    }
+    captured.push(name.to_owned());
+    Some(i)
+}
+
+fn resolve_parent(
+    locals: &[(String, usize)],
+    captured: &mut Vec<String>,
+    outer: &HashSet<String>,
+    name: &str,
+) -> Option<(bool, usize)> {
+    if let Some(reg) = lowering::local_slot(locals, name) {
+        return Some((true, reg));
+    }
+    Some((false, upvalue_slot(captured, outer, name)?))
+}
+
+fn child_upvalue(in_stack: bool, index: usize) -> Option<Upvalue> {
+    Some(Upvalue {
+        in_stack,
+        index: u8::try_from(index).ok()?,
+        kind: 0,
+    })
+}
+
+fn captures_stack(slots: &[Upvalue]) -> bool {
+    let mut i = 0;
+    while i < slots.len() {
+        if slots[i].in_stack {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+fn short_returns_allowed(flags: u8, children: &[Proto], code: &[u32]) -> bool {
+    if flags != 0 {
+        return false;
+    }
+    let mut i = 0;
+    while i < children.len() {
+        if captures_stack(&children[i].upvalues) {
+            return false;
+        }
+        i += 1;
+    }
+    !has_closer(code)
+}
+
+fn specialize_code(flags: u8, children: &[Proto], code: &mut [u32]) -> bool {
+    if !short_returns_allowed(flags, children, code) {
+        return true;
+    }
+    let mut i = 0;
+    while i < code.len() {
+        let Some(word) = specialize_return(code[i]) else {
+            return false;
+        };
+        code[i] = word;
+        i += 1;
+    }
+    true
+}
+
+fn has_closer(code: &[u32]) -> bool {
+    use crate::opcode::Opcode;
+    let mut i = 0;
+    while i < code.len() {
+        let op = code[i] & 127;
+        if op == Opcode::Tbc as u32 || op == Opcode::Tforprep as u32 {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+// On closed fixed frames, keep A and B and clear both K and C.
+fn specialize_return(word: u32) -> Option<u32> {
+    use crate::opcode::Opcode;
+    let op = word & 127;
+    if op > Opcode::Extraarg as u32 {
+        return None;
+    }
+    if op != Opcode::Return as u32 {
+        return Some(word);
+    }
+    let short = match (word >> 16) & 255 {
+        1 => Opcode::Return0,
+        2 => Opcode::Return1,
+        _ => return Some(word),
+    };
+    Some((word & 0x00ff_7f80) | short as u32)
 }
 
 fn constructor_hints(hash: usize, array: usize, open: bool) -> Option<(usize, usize)> {
@@ -191,7 +299,7 @@ struct Generator<'a> {
     exits: Vec<usize>,
     inside_closing_scope: bool,
     captured: Vec<String>,
-    outer: std::collections::HashSet<String>,
+    outer: HashSet<String>,
 }
 
 impl Generator<'_> {
@@ -279,16 +387,8 @@ impl Generator<'_> {
         lowering::local_slot(&self.locals, name)
     }
 
-    // Upvalue indices follow first use, including references from children.
     fn upvalue(&mut self, name: &str) -> Option<usize> {
-        if let Some(i) = self.captured.iter().position(|n| n == name) {
-            return Some(i);
-        }
-        if name != "_ENV" && !self.outer.contains(name) {
-            return None;
-        }
-        self.captured.push(name.to_owned());
-        Some(self.captured.len() - 1)
+        upvalue_slot(&mut self.captured, &self.outer, name)
     }
 
     fn return_adjustment(&self) -> usize {
@@ -306,34 +406,11 @@ impl Generator<'_> {
     // Specialize after lowering the whole body. Even a later closure can
     // capture a local before a backwards jump reaches an earlier return.
     fn specialize_returns(&mut self) -> Result<()> {
-        use crate::opcode::Opcode;
-        if self.proto.flags != 0
-            || self
-                .proto
-                .protos
-                .iter()
-                .any(|p| p.upvalues.iter().any(|u| u.in_stack))
-            || self.proto.code.iter().any(|&word| {
-                matches!(
-                    Instruction(word).opcode(),
-                    Ok(Opcode::Tbc | Opcode::Tforprep)
-                )
-            })
-        {
-            return Ok(());
+        if specialize_code(self.proto.flags, &self.proto.protos, &mut self.proto.code) {
+            Ok(())
+        } else {
+            Err("invalid opcode".into())
         }
-        for word in &mut self.proto.code {
-            let i = Instruction(*word);
-            if i.opcode()? == Opcode::Return {
-                let op = match i.b() {
-                    1 => "RETURN0",
-                    2 => "RETURN1",
-                    _ => continue,
-                };
-                *word = Instruction::abc(op, byte(i.a())?, byte(i.b())?, 0, false)?.0;
-            }
-        }
-        Ok(())
     }
 
     fn closure(
@@ -360,14 +437,8 @@ impl Generator<'_> {
             self.proto.source.clone(),
             outer,
             |name| {
-                if let Some(reg) = self.local(name) {
-                    Ok((true, reg))
-                } else {
-                    Ok((
-                        false,
-                        self.upvalue(name).ok_or("unresolved parent upvalue")?,
-                    ))
-                }
+                resolve_parent(&self.locals, &mut self.captured, &self.outer, name)
+                    .ok_or_else(|| "unresolved parent upvalue".into())
             },
         )?;
         let index = self.proto.protos.len();
@@ -384,7 +455,7 @@ impl Generator<'_> {
         body: &Block,
         info: &FunctionLines,
         source: Option<Vec<u8>>,
-        outer: std::collections::HashSet<String>,
+        outer: HashSet<String>,
         mut resolve: impl FnMut(&str) -> Result<(bool, usize)>,
     ) -> Result<Proto> {
         let indexed = variadic.filter(|n| crate::vararg::indexed_only(n, body));
@@ -444,11 +515,10 @@ impl Generator<'_> {
         byte(child.captured.len())?;
         for name in &child.captured {
             let (in_stack, index) = resolve(name)?;
-            child.proto.upvalues.push(Upvalue {
-                in_stack,
-                index: byte(index)?,
-                kind: 0,
-            });
+            child
+                .proto
+                .upvalues
+                .push(child_upvalue(in_stack, index).ok_or("bytecode operand overflow")?);
         }
         child.finish_debug();
         Ok(child.proto)
@@ -1046,14 +1116,7 @@ impl Generator<'_> {
         }
         if self.exits.len() > outer {
             self.finish_loop(outer)?;
-            if self.proto.protos.len() > first_child
-                || self.proto.code[body_start..].iter().any(|word| {
-                    matches!(
-                        Instruction(*word).opcode(),
-                        Ok(crate::opcode::Opcode::Tbc | crate::opcode::Opcode::Tforprep)
-                    )
-                })
-            {
+            if self.proto.protos.len() > first_child || has_closer(&self.proto.code[body_start..]) {
                 self.emit("CLOSE", base, 0, 0)?;
             }
         }
@@ -1574,7 +1637,7 @@ impl Generator<'_> {
                     self.line = *line;
                 }
                 let mut next = dest;
-                let lhs = if matches!(*op, "and" | "or" | "..") {
+                let lhs = if *op == ".." {
                     self.expr(left, dest)?;
                     next += 1;
                     dest
@@ -1582,7 +1645,11 @@ impl Generator<'_> {
                     self.operand(left, &mut next)?
                 };
                 if matches!(*op, "and" | "or") {
-                    self.emit_k("TEST", dest, 0, 0, *op == "or")?;
+                    if lhs == dest {
+                        self.emit_k("TEST", dest, 0, 0, *op == "or")?;
+                    } else {
+                        self.emit_k("TESTSET", dest, lhs, 0, *op == "or")?;
+                    }
                     let skip = self.reserve_jump()?;
                     self.expr(right, dest)?;
                     return self.patch(skip);
@@ -2042,6 +2109,74 @@ mod tests {
         crate::Lua::new().run(src)?;
         for strip in [false, true] {
             crate::Lua::new().run_bytecode(&crate::chunk::dump(&p, strip)?)?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn child_descriptors_use_first_capture_and_newest_local() -> Result<()> {
+        let source = b"local a,b = 11,22
+            local function f(x)
+                local x = x+1
+                return function() return x,b,a,b,tostring end
+            end
+            print(f(33)())";
+        let p = compile_chunk(source, b"=capture-order")?;
+        crate::validate::validate(&p)?;
+        let parent = &p.protos[0];
+        let child = &parent.protos[0];
+        let slots = |p: &Proto| {
+            p.upvalues
+                .iter()
+                .map(|u| (u.in_stack, u.index, u.kind))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(slots(parent), [(true, 1, 0), (true, 0, 0), (false, 0, 0)]);
+        assert_eq!(
+            slots(child),
+            [(true, 1, 0), (false, 0, 0), (false, 1, 0), (false, 2, 0)]
+        );
+        assert!(
+            !parent
+                .code
+                .iter()
+                .any(|w| matches!(Instruction(*w).name(), Ok("RETURN0" | "RETURN1")))
+        );
+        assert!(
+            child
+                .code
+                .iter()
+                .any(|w| Instruction(*w).name() == Ok("RETURN0"))
+        );
+        let mut vm = crate::Lua::new();
+        vm.run_bytecode(&crate::chunk::dump(&p, true)?)?;
+        assert!(vm.take_output().starts_with(b"34\t22\t11\t22\t"));
+        assert_eq!(child_upvalue(false, 255).unwrap().index, 255);
+        assert_eq!(child_upvalue(true, 256), None);
+        Ok(())
+    }
+
+    #[test]
+    fn short_return_fields_match_general_encoder() -> Result<()> {
+        for op in 0..128 {
+            let w = op | 0xffff_ff80;
+            assert_eq!(
+                has_closer(&[0, w, 0]),
+                matches!(Instruction(w).name(), Ok("TBC" | "TFORPREP"))
+            );
+            assert_eq!(specialize_return(w), Instruction(w).name().ok().map(|_| w));
+        }
+        assert!(!has_closer(&[]));
+        for a in 0..=u8::MAX {
+            for b in 0..=u8::MAX {
+                let w = Instruction::abc("RETURN", a, b, 255, true)?.0;
+                let expected = match b {
+                    1 => Instruction::abc("RETURN0", a, b, 0, false)?.0,
+                    2 => Instruction::abc("RETURN1", a, b, 0, false)?.0,
+                    _ => w,
+                };
+                assert_eq!(specialize_return(w), Some(expected));
+            }
         }
         Ok(())
     }

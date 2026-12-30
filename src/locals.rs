@@ -139,6 +139,21 @@ impl Lua {
         } else {
             None
         };
+        #[cfg(feature = "c-host")]
+        if level == 0
+            && let Some(id) = thread
+            && self.threads.visible_callback(id)
+        {
+            let Some(slot) = self.host_slots(id).get_mut(index) else {
+                return Ok(vec![Value::Nil]);
+            };
+            let name = bytes("(C temporary)");
+            if let Some(value) = replacement {
+                *slot = value;
+                return Ok(vec![name]);
+            }
+            return Ok(vec![name, slot.clone()]);
+        }
         if level == 0 && thread.is_none() && !write {
             return Ok(match args.get(index) {
                 Some(v) => vec![bytes("(C temporary)"), v.clone()],

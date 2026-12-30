@@ -24,33 +24,47 @@ impl Lua {
     }
 
     fn module_registry(&mut self, index: usize, field: &'static [u8]) -> Result<usize> {
-        let table = if let Table(id) = self.get_literal(self.registry, field) {
-            id
-        } else {
-            let id = self.library_table(0)?;
-            self.checked_set(self.registry, Key::literal(field), Table(id))?;
-            id
-        };
+        let table =
+            if let Table(id) = self.lookup(Table(self.registry), Key::literal(field).value())? {
+                id
+            } else {
+                let id = self.library_table(0)?;
+                self.assign(self.registry, Key::literal(field), Table(id))?;
+                id
+            };
         self.modules[index] = table;
         Ok(table)
     }
 
     fn install_base(&mut self, catalog: usize) -> Result<Value> {
         let globals = table_id(self.host_globals())?;
-        let base: Vec<_> = self.tables[catalog]
-            .stored_entries()
-            .filter_map(|(key, value)| {
-                let Key::Bytes(name) = &key else { return None };
-                let name = name.as_slice();
-                if name == b"_G" {
-                    return Some((key, Table(globals)));
-                }
-                if name == b"require" || LIBRARIES.contains(&name) {
-                    return None;
-                }
-                Some((key, value.clone()))
-            })
-            .collect();
+        // Global __newindex can observe both the registration order and
+        // luaL_setfuncs' false placeholders before the final assignments.
+        const BASE: &[&str] = &[
+            "assert",
+            "collectgarbage",
+            "dofile",
+            "error",
+            "getmetatable",
+            "ipairs",
+            "loadfile",
+            "load",
+            "next",
+            "pairs",
+            "pcall",
+            "print",
+            "warn",
+            "rawequal",
+            "rawlen",
+            "rawget",
+            "rawset",
+            "select",
+            "setmetatable",
+            "tonumber",
+            "tostring",
+            "type",
+            "xpcall",
+        ];
         #[cfg(target_os = "linux")]
         if !self
             .peer
@@ -59,11 +73,21 @@ impl Lua {
             .identities
             .contains_key(&super::super::gc::Object::Table(globals))
         {
-            self.host_new_table(globals, 0, base.len())?;
+            self.host_new_table(globals, 0, BASE.len() + 2)?;
         }
-        for (key, value) in base {
-            self.checked_set(globals, key, value)?;
+        for &name in BASE {
+            let value = self.get_literal(catalog, name.as_bytes());
+            self.assign(globals, Key::literal(name.as_bytes()), value)?;
         }
+        for name in [b"_G".as_slice(), b"_VERSION"] {
+            self.assign(globals, Key::literal(name), Bool(false))?;
+        }
+        self.assign(globals, Key::literal(b"_G"), Table(globals))?;
+        self.assign(
+            globals,
+            Key::literal(b"_VERSION"),
+            self.get_literal(catalog, b"_VERSION"),
+        )?;
         Ok(Table(globals))
     }
 
@@ -97,14 +121,14 @@ impl Lua {
                     self.checked_set(table, Key::literal(b"searchers"), Table(searchers))?;
                 }
                 self.modules[0] = table;
-                self.checked_set(
-                    table_id(self.host_globals())?,
+                self.assign_value(
+                    self.host_globals(),
                     Key::literal(b"require"),
                     Native("require"),
                 )?;
             }
             b"io" => {
-                self.checked_set(
+                self.assign(
                     self.registry,
                     Key::literal(b"_IO_output"),
                     Userdata(self.stdout_id),
@@ -125,12 +149,12 @@ impl Lua {
                 continue;
             }
             let loaded = self.module_registry(2, b"_LOADED")?;
-            let mut value = self.get_literal(loaded, name);
+            let mut value = self.lookup(Table(loaded), Key::literal(name).value())?;
             if !truth(&value) {
                 value = self.peer_library(Value::bytes(name.to_vec()))?;
-                self.checked_set(loaded, Key::literal(name), value.clone())?;
+                self.assign(loaded, Key::literal(name), value.clone())?;
             }
-            self.checked_set(table_id(self.host_globals())?, Key::literal(name), value)?;
+            self.assign_value(self.host_globals(), Key::literal(name), value)?;
         }
         Ok(())
     }
