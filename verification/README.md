@@ -1016,6 +1016,25 @@ the unary dispatch into its ready result, including the nil-or-false
 truth predicate and the register write. The scalar projection assumes
 distinct register indices have distinct live cells.
 
+The `execute_primitive_unary` specialization uses the same ready
+register path for integer UNM, integer BNOT and byte-string LEN.
+It checks wrapping negation, bitwise complement, and byte length
+respectively. The length input is representable as an i64. Each operation
+reads the original B and writes only A, with a one-word PC advance.
+The checker pins primitive selection and each numeric or length
+operation. The projection uses subtraction from zero for the standard
+library's wrapping negation. Other operand domains and metamethod
+execution remain open.
+
+The `execute_integer_arithmetic` specialization links successful
+integer binary instructions to register, constant or signed immediate
+operands and skips the paired arithmetic helper. It checks the
+destination-only update and the two-word PC advance. Source checks cover
+the add/subtract/multiply fast path and ready integer bitwise, shift,
+quotient and remainder paths, including SHLI's reversed operand order.
+The projection assumes integer operands, a validated suffix, and
+nonzero divisors. Float results and metamethod dispatch remain open.
+
 ## Arithmetic and runtime models
 
 [`floor.rs`](floor.rs) verifies the signed `floor_pair` kernel from
@@ -3212,6 +3231,18 @@ followup, userdata and external strings, thread creation, load entry and
 concatenation. Thread creation follows the checkpoint and load entry
 reads the final stack top afterward. The projection takes the due gate
 and finalizer edits as inputs.
+
+Explicit C closes, resize closes and synchronous return share the
+native caller's slot view. The close traversal takes its targets from
+the tail of the pending list. Before error detachment, a shared target
+uses the cell contents at its turn rather than its initial value.
+The common scope copies edits back and restores the prior binding on
+the surviving native frame and the root mark on either outcome.
+Synchronous success then consumes the edited return suffix. Failure
+retains the edited stack without extracting that suffix. The model
+assumes a surviving frame still owns its original index and valid
+one-based close targets. Deferred self-close and the values copied
+by error detachment are outside the live-cell claim.
 
 This slice assumes ordinary byte-string operands, disjoint register cells,
 a representable total length and no intervening hook or collection effect.

@@ -663,6 +663,71 @@ fn execute_not(r: &mut Frame) -> (out: Result<()>)
     step(r)
 }
 
+// The model spells wrapping negation as subtraction from zero.
+proof fn wrapping_negation_bits(value: i64)
+    ensures 0i64.wrapping_sub(value) == (!value).wrapping_add(1),
+{
+    assert(0i64.wrapping_sub(value) == (!value).wrapping_add(1)) by(bit_vector);
+}
+
+// The ready integer negation, integer complement and byte-string
+// length domains all read the pre-write B and advance one word.
+fn execute_primitive_unary(r: &mut Frame) -> (out: Result<()>)
+    requires
+        old(r).pc < old(r).code.len(),
+        match tag(old(r).code@[old(r).pc as int]) { 49 | 50 | 52 => true, _ => false },
+        valid(old(r).code@[old(r).pc as int], old(r).regs@,
+            old(r).constants@, old(r).pc as int, old(r).code@),
+    ensures
+        out.is_ok(),
+        final(r).code@ == old(r).code@,
+        final(r).constants@ == old(r).constants@,
+        final(r).pc == old(r).pc + 1,
+        ({
+            let word = old(r).code@[old(r).pc as int];
+            let source = old(r).regs@[b_of(word)];
+            let result = match tag(word) {
+                49 => Value::Int(0i64.wrapping_sub(source->Int_0)),
+                50 => Value::Int(!source->Int_0),
+                _ => Value::Int(source->Text_1 as i64),
+            };
+            final(r).regs@ == old(r).regs@.update(a_of(word), result)
+        }),
+{
+    step(r)
+}
+
+spec fn integer_arithmetic_word(w: u32) -> bool {
+    match tag(w) {
+        21 | 22 | 23 | 24 | 25 | 28 | 29 | 30 | 31 | 32 | 33 | 34 | 35 | 36 | 37 | 40
+        | 41 | 42 | 43 | 44 | 45 => true,
+        _ => false,
+    }
+}
+
+// Both operands precede the destination write. The paired MMBIN word
+// is consumed without dispatch on this successful primitive path.
+fn execute_integer_arithmetic(r: &mut Frame) -> (out: Result<()>)
+    requires
+        old(r).pc < old(r).code.len(),
+        integer_arithmetic_word(old(r).code@[old(r).pc as int]),
+        valid(old(r).code@[old(r).pc as int], old(r).regs@,
+            old(r).constants@, old(r).pc as int, old(r).code@),
+    ensures
+        out.is_ok(),
+        final(r).code@ == old(r).code@,
+        final(r).constants@ == old(r).constants@,
+        final(r).pc == old(r).pc + 2,
+        ({
+            let word = old(r).code@[old(r).pc as int];
+            final(r).regs@ == old(r).regs@.update(
+                a_of(word), arithmetic_value(word, old(r).regs@, old(r).constants@),
+            )
+        }),
+{
+    step(r)
+}
+
 fn step(r:&mut Frame) -> (out:Result<()>)
     requires
         old(r).pc < old(r).code.len(),

@@ -958,11 +958,20 @@ impl Lua {
         // Preserve the return list even if a closer calls the collector.
         let mark = self.roots.mark();
         self.roots.values(&s.values);
-        let values = closing
-            .into_iter()
-            .map(|slot| (slot as i64, s.get(slot as i64)))
-            .collect();
-        let result = self.finish_api(s, values, outcome);
+        let result = if results >= 0
+            && (self.threads.yield_depth != Some(self.depth) || self.debug_state.busy)
+        {
+            // A synchronous return copies its result suffix after __close.
+            let start = s.values.len() - results as usize;
+            self.host_close_slots(s, closing)
+                .map(|()| s.values.split_off(start))
+        } else {
+            let values = closing
+                .into_iter()
+                .map(|slot| (slot as i64, s.get(slot as i64)))
+                .collect();
+            self.finish_api(s, values, outcome)
+        };
         self.roots.restore(mark);
         if returning {
             super::test_api::ApiContinuation::finish_held(self)?;
@@ -2048,6 +2057,14 @@ impl Lua {
         s: &mut ApiStack,
         run: impl FnOnce(&mut Self) -> Result<T>,
     ) -> Result<T> {
+        self.with_host_slot_view(s, |vm, _| run(vm))
+    }
+
+    fn with_host_slot_view<T>(
+        &mut self,
+        s: &mut ApiStack,
+        run: impl FnOnce(&mut Self, Option<&super::locals::Bindings>) -> Result<T>,
+    ) -> Result<T> {
         let Some(index) = self
             .debug_state
             .locals
@@ -2064,7 +2081,7 @@ impl Lua {
         else {
             // The C main frame has no visible caller. A hook may run on
             // a Lua frame whose registers already have their own view.
-            return run(self);
+            return run(self, None);
         };
         let mark = self.roots.mark();
         let name = Rc::<str>::from("(C temporary)");
@@ -2080,7 +2097,7 @@ impl Lua {
         );
         let previous =
             std::mem::replace(&mut self.debug_state.locals[index].bindings, slots.clone());
-        let result = run(self);
+        let result = run(self, Some(&slots));
         for (value, (_, slot)) in s.values.iter_mut().zip(slots.iter()) {
             *value = slot.borrow().clone();
         }
@@ -2089,6 +2106,26 @@ impl Lua {
         }
         self.roots.restore(mark);
         result
+    }
+
+    // Keep pending close targets live. A later slot can change the value
+    // of an earlier one through lua_setlocal before its turn to close.
+    fn host_close_slots(&mut self, s: &mut ApiStack, closing: Vec<usize>) -> Result<()> {
+        let targets: Vec<_> = closing
+            .into_iter()
+            .map(|i| (i - 1, s.get(i as i64)))
+            .collect();
+        self.with_host_slot_view(s, |vm, slots| {
+            if let Some(slots) = slots {
+                let cells = targets
+                    .into_iter()
+                    .map(|(i, _)| slots[i].1.clone())
+                    .collect();
+                vm.unwind(cells, Ok(()))
+            } else {
+                vm.unwind(targets.into_iter().map(|(_, v)| v).collect(), Ok(()))
+            }
+        })
     }
 
     // Keep the C stack prefix intact. Use the same run selection,
@@ -2429,7 +2466,7 @@ impl Lua {
                         return Err("invalid closing slot".into());
                     }
                     closing.pop();
-                    self.unwind(vec![x], Ok(()))?;
+                    self.host_close_slots(s, vec![slot])?;
                     s.put(a, Nil)?
                 }
             }
@@ -2437,11 +2474,7 @@ impl Lua {
                 let size = count(if a < 0 { s.top() + 1 + a } else { a })?;
                 if closing.last().is_some_and(|&last| last > size) {
                     let start = closing.partition_point(|&slot| slot <= size);
-                    let values: Vec<Value> = closing
-                        .drain(start..)
-                        .map(|slot| s.get(slot as i64))
-                        .collect();
-                    self.unwind(values, Ok(()))?;
+                    self.host_close_slots(s, closing.split_off(start))?;
                 }
                 s.values.resize(size, Nil)
             }

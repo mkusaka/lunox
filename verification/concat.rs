@@ -1075,6 +1075,79 @@ fn automatic_gc_shared_exit(
     planned
 }
 
+// Live handles project to indices in the shared cell array. In the
+// unshared path the same indices select from the original snapshot.
+fn close_slot_visit(
+    pending: &[usize], remaining: usize, visible: bool,
+    snapshot: &[usize], current: &[usize],
+) -> (out: (usize, usize, usize))
+    requires
+        0 < remaining <= pending@.len(),
+        snapshot@.len() == current@.len(),
+        forall|i: int| 0 <= i < pending@.len()
+            ==> 0 < (#[trigger] pending@[i]) <= current@.len(),
+    ensures
+        out.0 == remaining - 1,
+        out.1 + 1 == pending@[out.0 as int],
+        out.2 == if visible { current@[out.1 as int] } else { snapshot@[out.1 as int] },
+{
+    let next = remaining - 1;
+    let index = pending[next] - 1;
+    (next, index, if visible { current[index] } else { snapshot[index] })
+}
+
+// Completion of the shared scope writes back even if unwind failed.
+// No old frame is reinstalled if the native frame disappeared.
+fn finish_close_slot_view(
+    slots: &mut Vec<usize>, cells: &[usize], binding: &mut Option<usize>,
+    roots: &mut usize, old_binding: usize, root_mark: usize, result: Result<(), usize>,
+) -> (out: Result<(), usize>)
+    requires old(slots)@.len() == cells@.len(),
+    ensures
+        final(slots)@ =~= cells@,
+        *final(binding) == if old(binding).is_some() { Some(old_binding) } else { None },
+        *final(roots) == root_mark,
+        out == result,
+{
+    operator_writeback(slots, cells);
+    if binding.is_some() {
+        *binding = Some(old_binding);
+    }
+    *roots = root_mark;
+    result
+}
+
+// Compute the result suffix from the written-back stack only after
+// successful synchronous unwind. Error keeps the whole stack.
+fn synchronous_close_suffix(slots: &mut Vec<usize>, start: usize, result: Result<(), usize>)
+    -> (out: Result<Vec<usize>, usize>)
+    requires start <= old(slots)@.len(),
+    ensures match result {
+        Ok(()) => out.is_ok()
+            && out.unwrap()@ =~= old(slots)@.skip(start as int)
+            && final(slots)@ =~= old(slots)@.take(start as int),
+        Err(error) => out == Err(error) && final(slots)@ =~= old(slots)@,
+    },
+{
+    if let Err(error) = result {
+        return Err(error);
+    }
+    let mut suffix = Vec::new();
+    let mut i = start;
+    while i < slots.len()
+        invariant
+            start <= i <= slots@.len(),
+            slots@ == old(slots)@,
+            suffix@ =~= old(slots)@.subrange(start as int, i as int),
+        decreases slots@.len() - i,
+    {
+        suffix.push(slots[i]);
+        i += 1;
+    }
+    slots.truncate(start);
+    Ok(suffix)
+}
+
 // Unary arithmetic publishes both the original operand and its duplicate
 // before dispatch. Failure keeps both slots, including callback edits.
 fn duplicate_operator_operand(slots: &mut Vec<usize>)

@@ -654,6 +654,10 @@ and control flow through callbacks.
   the return and any suspended closing calls complete, or at reset.
   It forwards only the new resume arguments without invoking a
   synthetic C continuation.
+  Explicit closes, stack shrinking and synchronous C returns expose
+  the original stack to each close method. A later closing slot can
+  replace an earlier one through the debug API before it closes. The
+  return transfer reads the edited suffix after the last close.
   A failed callback reports whether it owned a call record. When the
   worker defers that frame for an unprotected failure, the client keeps
   its record until reset. A protected caller can reuse the record once

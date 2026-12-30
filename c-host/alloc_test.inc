@@ -9427,6 +9427,96 @@ static void check_table_slots(void) {
     }
 }
 
+/* C close methods run before stack truncation or result transfer. */
+static int edit_close_caller(lua_State *L) {
+    lua_Debug parent;
+    assert(lua_gettop(L)==1 && lua_getstack(L,1,&parent));
+    assert(lua_getlocal(L,&parent,1) && lua_tointeger(L,-1)==7);
+    lua_pop(L,1);
+    assert(lua_getlocal(L,&parent,2) && lua_rawequal(L,-1,1));
+    lua_pop(L,1);
+    assert(lua_getlocal(L,&parent,3) && lua_tointeger(L,-1)==99);
+    lua_pop(L,1);
+    assert(!lua_getlocal(L,&parent,4));
+    lua_pushinteger(L,8);
+    assert(lua_setlocal(L,&parent,1));
+    return 0;
+}
+
+static int close_with_live_slots(lua_State *L) {
+    int mode=(int)lua_tointeger(L,1);
+    lua_settop(L,0);
+    lua_pushinteger(L,7);
+    lua_newtable(L);
+    lua_newtable(L);
+    lua_pushcfunction(L,edit_close_caller);
+    lua_setfield(L,-2,"__close");
+    lua_setmetatable(L,-2);
+    lua_toclose(L,2);
+    lua_pushinteger(L,99);
+    if (mode==0) {
+        lua_closeslot(L,2);
+        assert(lua_gettop(L)==3 && lua_isnil(L,2) && lua_tointeger(L,3)==99);
+    } else if (mode==1) {
+        lua_settop(L,1);
+        assert(lua_gettop(L)==1);
+    } else return 3;
+    assert(lua_tointeger(L,1)==8);
+    lua_settop(L,1);
+    return 1;
+}
+
+static int close_order;
+static void push_ordered_close(lua_State *L,int id);
+
+static int replace_pending_close(lua_State *L) {
+    int id=(int)lua_tointeger(L,lua_upvalueindex(1));
+    close_order=10*close_order+id;
+    if (id==2) {
+        lua_Debug parent;
+        assert(lua_getstack(L,1,&parent));
+        push_ordered_close(L,3);
+        assert(lua_setlocal(L,&parent,1));
+        lua_gc(L,LUA_GCCOLLECT);
+    }
+    return 0;
+}
+
+static void push_ordered_close(lua_State *L,int id) {
+    lua_newtable(L);
+    lua_newtable(L);
+    lua_pushinteger(L,id);
+    lua_pushcclosure(L,replace_pending_close,1);
+    lua_setfield(L,-2,"__close");
+    lua_setmetatable(L,-2);
+}
+
+static int close_in_order(lua_State *L) {
+    push_ordered_close(L,1);
+    lua_toclose(L,1);
+    push_ordered_close(L,2);
+    lua_toclose(L,2);
+    lua_settop(L,0);
+    return 0;
+}
+
+static void check_close_slots(void) {
+    lua_State *L=luaL_newstate();
+    assert(L);
+    for (int mode=0;mode<3;++mode) {
+        lua_pushcfunction(L,close_with_live_slots);
+        lua_pushinteger(L,mode);
+        assert(lua_pcall(L,1,LUA_MULTRET,0)==LUA_OK);
+        assert(lua_gettop(L)==(mode==2 ? 3 : 1) && lua_tointeger(L,1)==8);
+        if (mode==2) assert(lua_istable(L,2) && lua_tointeger(L,3)==99);
+        lua_settop(L,0);
+    }
+    close_order=0;
+    lua_pushcfunction(L,close_in_order);
+    assert(lua_pcall(L,0,0,0)==LUA_OK && close_order==23);
+    lua_close(L);
+}
+
 static int edit_gc_caller(lua_State *L) {
     lua_Debug caller;
     assert(lua_getstack(L,1,&caller));
@@ -9619,6 +9709,7 @@ static void alloc_test(void) {
     concat_reentry();
     check_operator_slots();
     check_table_slots();
+    check_close_slots();
     check_gc_caller_slots();
     for (int count=2;count<=3;++count)
         for (int converted=0;converted<=count;++converted)

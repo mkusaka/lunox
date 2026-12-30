@@ -937,7 +937,20 @@ impl FailedCallback {
         if returning {
             send(Reply::RetainFrame, self.threads.current as i64, &[])?;
         }"""
-        finish_return = """        let result = self.finish_api(s, values, outcome);
+        finish_return = """        let result = if results >= 0
+            && (self.threads.yield_depth != Some(self.depth) || self.debug_state.busy)
+        {
+            // A synchronous return copies its result suffix after __close.
+            let start = s.values.len() - results as usize;
+            self.host_close_slots(s, closing)
+                .map(|()| s.values.split_off(start))
+        } else {
+            let values = closing
+                .into_iter()
+                .map(|slot| (slot as i64, s.get(slot as i64)))
+                .collect();
+            self.finish_api(s, values, outcome)
+        };
         self.roots.restore(mark);
         if returning {
             super::test_api::ApiContinuation::finish_held(self)?;
@@ -1780,6 +1793,14 @@ impl FailedCallback {
         s: &mut ApiStack,
         run: impl FnOnce(&mut Self) -> Result<T>,
     ) -> Result<T> {
+        self.with_host_slot_view(s, |vm, _| run(vm))
+    }
+
+    fn with_host_slot_view<T>(
+        &mut self,
+        s: &mut ApiStack,
+        run: impl FnOnce(&mut Self, Option<&super::locals::Bindings>) -> Result<T>,
+    ) -> Result<T> {
         let Some(index) = self
             .debug_state
             .locals
@@ -1796,7 +1817,7 @@ impl FailedCallback {
         else {
             // The C main frame has no visible caller. A hook may run on
             // a Lua frame whose registers already have their own view.
-            return run(self);
+            return run(self, None);
         };
         let mark = self.roots.mark();
         let name = Rc::<str>::from("(C temporary)");
@@ -1812,7 +1833,7 @@ impl FailedCallback {
         );
         let previous =
             std::mem::replace(&mut self.debug_state.locals[index].bindings, slots.clone());
-        let result = run(self);
+        let result = run(self, Some(&slots));
         for (value, (_, slot)) in s.values.iter_mut().zip(slots.iter()) {
             *value = slot.borrow().clone();
         }
@@ -1821,6 +1842,26 @@ impl FailedCallback {
         }
         self.roots.restore(mark);
         result
+    }
+
+    // Keep pending close targets live. A later slot can change the value
+    // of an earlier one through lua_setlocal before its turn to close.
+    fn host_close_slots(&mut self, s: &mut ApiStack, closing: Vec<usize>) -> Result<()> {
+        let targets: Vec<_> = closing
+            .into_iter()
+            .map(|i| (i - 1, s.get(i as i64)))
+            .collect();
+        self.with_host_slot_view(s, |vm, slots| {
+            if let Some(slots) = slots {
+                let cells = targets
+                    .into_iter()
+                    .map(|(i, _)| slots[i].1.clone())
+                    .collect();
+                vm.unwind(cells, Ok(()))
+            } else {
+                vm.unwind(targets.into_iter().map(|(_, v)| v).collect(), Ok(()))
+            }
+        })
     }"""
         host_stack = """    fn host_concat(&mut self, s: &mut ApiStack, count: usize) -> Result<()> {
         let base = s.values.len().checked_sub(count).ok_or("missing values")?;
@@ -1992,6 +2033,39 @@ void lua_rawseti(lua_State *L,int i,lua_Integer k) {
 }"""
         if client.count(client_index) != 1:
             raise ValueError("review ABI field slot and integer wire key layout")
+        close_commands = """                if op == "toclose" {
+                    if closing.last().is_some_and(|&last| last >= slot) {
+                        return Err("invalid closing order".into());
+                    }
+                    let mut registered = vec![];
+                    self.register_close(&mut registered, "(C temporary)", x)?;
+                    if !registered.is_empty() {
+                        closing.push(slot)
+                    }
+                } else {
+                    if closing.last() != Some(&slot) {
+                        return Err("invalid closing slot".into());
+                    }
+                    closing.pop();
+                    self.host_close_slots(s, vec![slot])?;
+                    s.put(a, Nil)?
+                }
+            }
+            "resize" => {
+                let size = count(if a < 0 { s.top() + 1 + a } else { a })?;
+                if closing.last().is_some_and(|&last| last > size) {
+                    let start = closing.partition_point(|&slot| slot <= size);
+                    self.host_close_slots(s, closing.split_off(start))?;
+                }
+                s.values.resize(size, Nil)
+            }"""
+        close_vm = (ROOT / "src/vm.rs").read_text(encoding="utf8")
+        if (host.count(close_commands) != 1
+                or close_vm.count("while let Some(target) = remaining.next_back() {") != 1
+                or close_vm.count("let value = target.current();") != 1
+                or close_vm.count("fn current(self) -> Value {\n        self.borrow().clone()") != 1
+                or close_vm.count("C::detach(remaining.as_mut_slice());") != 1):
+            raise ValueError("review C close order and current shared target")
         tree = """            Expr::Concat(parts) => {
                 // Evaluate left to right before invoking any __concat
                 // handlers, then combine the values right to left.
@@ -8897,6 +8971,211 @@ def check_register_fragment():
             or validate.count("Move | Unm | Bnot | Not | Len | Geti => {\n            reg(a)?;\n            reg(b)?;") != 1
             or model.count("Opcode::Not => r.write(a,Bool(!truth(&r.read(b)?)))?,") != 1):
         raise ValueError("review register NOT validation, truth conversion and ready result")
+    stdlib = (ROOT / "src/stdlib.rs").read_text(encoding="utf8")
+    if (meta.count("fn integer_operand(v: &Value) -> bool {\n    match v {\n        Value::Int(_) => true,") != 1
+            or ops.count('("#", Bytes(b)) => Ok(Int(b.len() as i64)),') != 1
+            or ops.count('("~", v) => Ok(Int(!bit_operand(&v)?)),') != 1
+            or ops.count('("-", Int(x)) => Ok(Int(x.wrapping_neg())),') != 1
+            or ops.count("fn bit_operand(value: &Value) -> Result<i64, String> {\n    integer(value).map_err(|err| {") != 1
+            or stdlib.count("Int(_) | Float(_) => Some(value.clone()),") != 1
+            or stdlib.count("pub(crate) fn integer(value: &Value) -> Result<i64, String> {\n    match numeric(value) {\n        Some(Int(n)) => Ok(n),") != 1):
+        raise ValueError("review primitive register UNM, BNOT and LEN")
+    arithmetic_dispatch = """                    let op =
+                        arithmetic(name).ok_or_else(|| format!("unsupported opcode {name:?}"))?;
+                    let lhs = r.read(b)?;
+                    let rhs = if matches!(
+                        name,
+                        Opcode::Addk
+                            | Opcode::Subk
+                            | Opcode::Mulk
+                            | Opcode::Modk
+                            | Opcode::Powk
+                            | Opcode::Divk
+                            | Opcode::Idivk
+                            | Opcode::Bandk
+                            | Opcode::Bork
+                            | Opcode::Bxork
+                    ) {
+                        r.constant(c)?
+                    } else if matches!(name, Opcode::Addi | Opcode::Shli | Opcode::Shri) {
+                        Value::Int(ins.sc())
+                    } else {
+                        r.read(c)?
+                    };
+                    let helper = fetch_arithmetic(&p.code, &mut r.pc)?;
+                    if let Some(value) = primitive_math(name, &lhs, &rhs) {
+                        r.write(a, value)?;
+                        continue;
+                    }
+                    // Lua skips MMBIN only if the primitive opcode succeeded.
+                    // A count hook can change the operands before the helper,
+                    // so read them from its register fields again afterwards.
+                    let primitive = super::meta::numeric_primitive(op, &lhs, &rhs);
+                    let helper_hook = self.debug_state.hook_enabled && !primitive;
+                    if helper_hook {
+                        if let Some(locals) = self.debug_state.locals.last_mut() {
+                            locals.registers(&f, r.pc - 1, &r.regs, extra, r.regs.len());
+                        }
+                        self.line_hook(&f, r.pc - 1)?;
+                        if std::mem::take(&mut self.debug_state.hook_yield) {
+                            return Ok(r.suspension.pause_hook(Pause::Arithmetic(helper, a)));
+                        }
+                    }
+                    let value = if !primitive
+                        && (helper_hook
+                            || self.raw_metatable(&lhs).is_some()
+                            || self.raw_metatable(&rhs).is_some())
+                    {
+                        self.arithmetic_helper(r, helper)?
+                    } else if name == Opcode::Shli {
+                        self.prepare_binary(op, rhs, lhs)
+                            .map_err(|err| self.arithmetic_error(r, helper, err))?
+                    } else {
+                        self.prepare_binary(op, lhs, rhs)
+                            .map_err(|err| self.arithmetic_error(r, helper, err))?
+                    };
+                    if let Some(step) =
+                        r.evaluate_visible(value, Destination::Register(a), &mut self.debug_state)?
+                    {
+                        return Ok(step);
+                    }"""
+    arithmetic_names = """fn arithmetic(op: Opcode) -> Option<&'static str> {
+    Some(match op {
+        Opcode::Add | Opcode::Addi | Opcode::Addk => "+",
+        Opcode::Sub | Opcode::Subk => "-",
+        Opcode::Mul | Opcode::Mulk => "*",
+        Opcode::Mod | Opcode::Modk => "%",
+        Opcode::Pow | Opcode::Powk => "^",
+        Opcode::Div | Opcode::Divk => "/",
+        Opcode::Idiv | Opcode::Idivk => "//",
+        Opcode::Band | Opcode::Bandk => "&",
+        Opcode::Bor | Opcode::Bork => "|",
+        Opcode::Bxor | Opcode::Bxork => "~",
+        Opcode::Shl | Opcode::Shli => "<<",
+        Opcode::Shr | Opcode::Shri => ">>",
+        _ => return None,
+    })
+}"""
+    arithmetic_fast_path = """fn primitive_math(op: Opcode, lhs: &Value, rhs: &Value) -> Option<Value> {
+    primitive_math_with_mul(op, lhs, rhs, <f64 as std::ops::Mul>::mul)
+}
+
+// Keep the multiplication primitive separate so the verifier can check
+// the VM's operand and result transport for an arbitrary binary64 product.
+#[inline]
+fn primitive_math_with_mul(
+    op: Opcode,
+    lhs: &Value,
+    rhs: &Value,
+    multiply: impl FnOnce(f64, f64) -> f64,
+) -> Option<Value> {
+    use Opcode::{Add, Addi, Addk, Mul, Mulk, Sub, Subk};
+    use Value::{Float, Int};
+    let (x, y) = match (lhs, rhs) {
+        (Int(x), Int(y)) => return primitive_integer(op, *x, *y).map(Int),
+        (Int(x), Float(y)) => (*x as f64, *y),
+        (Float(x), Int(y)) => (*x, *y as f64),
+        (Float(x), Float(y)) => (*x, *y),
+        _ => return None,
+    };
+    Some(Float(match op {
+        Add | Addi | Addk => x + y,
+        Sub | Subk => x - y,
+        Mul | Mulk => multiply(x, y),
+        _ => return None,
+    }))
+}"""
+    arithmetic_helper = """fn fetch_arithmetic(code: &[u32], pc: &mut usize) -> Result<Instruction> {
+    let helper = fetch_word(code, pc).ok_or("missing instruction")?;
+    if !matches!(
+        helper.opcode()?,
+        Opcode::Mmbin | Opcode::Mmbini | Opcode::Mmbink
+    ) {
+        return Err("arithmetic opcode missing metamethod instruction".into());
+    }
+    Ok(helper)
+}"""
+    arithmetic_numeric = """pub(super) fn numeric_primitive(op: &str, a: &Value, b: &Value) -> bool {
+    if matches!(op, "&" | "|" | "~" | "<<" | ">>") {
+        integer_operand(a) && integer_operand(b)
+    } else {
+        matches!(a, Value::Int(_) | Value::Float(_)) && matches!(b, Value::Int(_) | Value::Float(_))
+    }
+}"""
+    arithmetic_bitwise = """            return Ok(Int(match op {
+                "&" => x & y,
+                "|" => x | y,
+                "~" => x ^ y,
+                "<<" => shift(x, y),
+                _ => shift(x, y.wrapping_neg()),
+            }));
+        }"""
+    arithmetic_integer = """    let x = numeric(&a).ok_or_else(|| invalid(op, &a))?;
+    let y = numeric(&b).ok_or_else(|| invalid(op, &b))?;
+    if let (Int(i), Int(j)) = (&x, &y) {
+        match op {
+            "+" => return Ok(Int(i.wrapping_add(*j))),
+            "-" => return Ok(Int(i.wrapping_sub(*j))),
+            "*" => return Ok(Int(i.wrapping_mul(*j))),
+            "//" => return Ok(Int(div_rem(*i, *j)?.0)),
+            "%" if *j == 0 => return Err("attempt to perform 'n%0'".into()),
+            "%" => return Ok(Int(div_rem(*i, *j)?.1)),
+            _ => {}
+        }
+    }"""
+    arithmetic_div_rem = """fn div_rem(a: i64, b: i64) -> Result<(i64, i64), String> {
+    floor_pair(a, b).ok_or_else(|| "attempt to divide by zero".into())
+}"""
+    arithmetic_ready = """        if numeric_primitive(op, &a, &b)
+            || (matches!(op, "<" | "<=" | ">" | ">=")
+                && matches!((&a, &b), (Value::Bytes(_), Value::Bytes(_))))
+            || (!matches!((&a, &b), (Value::Bytes(_), _) | (_, Value::Bytes(_)))
+                && self.raw_metatable(&a).is_none()
+                && self.raw_metatable(&b).is_none())
+        {
+            return binary(op, a, b).map(Operation::Ready);
+        }"""
+    arithmetic_validation = """        Addi | Shli | Shri | Addk | Subk | Mulk | Modk | Powk | Divk | Idivk | Bandk | Bork
+        | Bxork | Add | Sub | Mul | Mod | Pow | Div | Idiv | Band | Bor | Bxor | Shl | Shr => {
+            reg(a)?;
+            reg(b)?;
+            let helper = if matches!(name, Addi | Shli | Shri) {
+                require(p, next, Mmbini)?
+            } else if matches!(
+                name,
+                Addk | Subk | Mulk | Modk | Powk | Divk | Idivk | Bandk | Bork | Bxork
+            ) {
+                // Lua's op_bitwiseK reads the integer payload directly.
+                // Even an integral float has the wrong representation.
+                match constant(c)? {
+                    Constant::Int(_) => {}
+                    Constant::Float(_) if !matches!(name, Bandk | Bork | Bxork) => {}
+                    Constant::Float(_) => return Err("expected integer constant".into()),
+                    _ => return Err("expected numeric constant".into()),
+                }
+                let helper = require(p, next, Mmbink)?;
+                constant(helper.b())?;
+                helper
+            } else {
+                reg(c)?;
+                let helper = require(p, next, Mmbin)?;
+                reg(helper.b())?;
+                helper
+            };
+            reg(helper.a())?;
+            check_helper(name, ins, helper)?;
+        }"""
+    if (source.count(arithmetic_dispatch) != 1
+            or source.count(arithmetic_names) != 1
+            or source.count(arithmetic_fast_path) != 1
+            or source.count(arithmetic_helper) != 1
+            or meta.count(arithmetic_numeric) != 1
+            or ops.count(arithmetic_bitwise) != 1
+            or ops.count(arithmetic_integer) != 1
+            or ops.count(arithmetic_div_rem) != 1
+            or meta.count(arithmetic_ready) != 1 or validate.count(arithmetic_validation) != 1
+            or opcode.count("pub const fn sc(self) -> i64 {\n        self.c() as i64 - 127") != 1):
+        raise ValueError("review integer binary register selection, helper consumption and result")
     print("register wire tags, operand methods and selected dispatch arms match")
 
 
