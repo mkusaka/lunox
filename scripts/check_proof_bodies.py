@@ -11,6 +11,14 @@ from textwrap import dedent, indent
 
 ROOT = Path(__file__).resolve().parents[1]
 KERNELS = [
+    ("table", "table_move", "move_count"),
+    ("table", "table_move", "sequence_position"),
+    ("table", "table_move", "gap_edges"),
+    ("gc", "fragments/table_roots", "value"),
+    ("table", "fragments/table_roots", "sequence_read"),
+    ("table", "fragments/table_roots", "copy_index"),
+    ("table", "table_sort", "sort_pivot"),
+    ("table", "table_sort", "sort_halves"),
     ("diagnostics", "fragments/retry", "protected_error"),
     ("vm", "fragments/protected", "at"),
     ("bytevm", "fragments/continuation", "error_argument"),
@@ -1487,7 +1495,11 @@ def check(module, model, name):
     if name == "restore":
         rust = rust.replace("fn restore(&mut self, mark: Mark) {",
                             "fn restore(&mut self, mark: Mark) -> () {")
-    if name in ("protected_error", "set_host_hook", "frame", "mark", "restore", "finish_mark", "batch", "pop_from", "pause_hook", "take_destination",
+    if name == "value":
+        rust = rust.replace("fn value(&mut self, value: &Value) {",
+                            "fn value(&mut self, value: &Value) -> () {")
+    if name in ("value", "sequence_read", "copy_index",
+                "protected_error", "set_host_hook", "frame", "mark", "restore", "finish_mark", "batch", "pop_from", "pause_hook", "take_destination",
                 "threshold", "due", "charges_until_due", "forget_wrapper", "truncate", "accept", "complete", "evaluate"):
         methods = re.findall(rf"^    (?:pub\(super\) )?fn {name}\(.*?^    \}}$", rust, re.M | re.S)
         if len(methods) != 1:

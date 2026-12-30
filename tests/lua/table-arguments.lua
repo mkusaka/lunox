@@ -26,6 +26,10 @@ local function check()
     fails('cannot change a protected metatable', setmetatable, p, nil)
     local old = debug.getmetatable(1)
     debug.setmetatable(1, {__name='Count'})
+    for _, number in ipairs({1,1.5}) do
+        fails("bad argument #1 to 'table.unpack' (table expected, got Count)",
+              table.unpack,number,1,0)
+    end
     local ok, why = pcall(next, 3)
     debug.setmetatable(1, old)
     assert(not ok and why == "bad argument #1 to 'next' (table expected, got Count)")

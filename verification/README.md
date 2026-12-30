@@ -1584,6 +1584,49 @@ duplicate delivery and slot reclamation after joining the writers.
 It models one coroutine and a final drain. It does not run C, establish
 signal safety on every platform or model concurrent access to the VM.
 
+## Sequence bounds and overlap
+
+The [sequence proof](table_move.rs) checks the runtime's signed inclusive
+move count and destination endpoint before any table access, including
+the choice of error argument. The position check matches unsigned Lua
+insert and remove bounds even for negative proxy lengths. At length
+`math.maxinteger`, removal also accepts position `math.mininteger`
+because subtraction wraps in unsigned arithmetic. The overlap lemma
+checks that earlier writes cannot destroy later reads for either direction
+of a self-copy. For arbitrary sparse sequences, an induction over completed
+writes proves that the scalar loop and a snapshot which clears holes have
+identical lookups at every integer key. The gap proof shows when an
+absent-to-absent step preserves lookups and why the two endpoints suffice
+to detect writes outside the fixed array capacity. It does not establish
+allocation or callback equivalence. `tests/lua/table-move.lua` checks
+equality-handler effects and ordered writes, including the effect on
+rehashing. `tests/lua/table-roots.lua` probes the lifetime of temporary
+objects under collection during the next read.
+
+The [sequence roots proof](fragments/table_roots.rs) runs the source-checked
+`sequence_read` and `copy_index` bodies with the same root operations as
+the frame proof. A successful read adds only its primary collectable
+identity. A completed copy restores the exact caller roots, even if both
+callbacks produced arbitrary additional object identities. The model
+abstracts the callbacks as appending temporary objects and assumes
+allocation succeeds. It does not model callback errors or stack mutation.
+
+## In-place sorting
+
+The [sort proof](table_sort.rs) checks the runtime pivot and partition
+range calculations for all valid array sizes and seeds. The recursive
+half contains at most half the elements and the iterative half shrinks.
+The shorter-half bound rules out more than 30 nested sort frames for
+every length accepted by the library, excluding callback reentry.
+A separate induction proves partition bounds, termination, sortedness
+and preservation of every payload multiplicity for a pure model with
+a fixed integer rank per item. It permits equal ranks and arbitrary
+interior pivots. The pivot and half-range bodies are source-checked.
+The model does not establish refinement of the entire VM loop or
+correctness under mutating comparators. `tests/lua/table-sort.lua`
+compares proxy access and comparison order, partial writes on errors,
+and temporary object liveness across collection in source and dump mode.
+
 ## Sparse unpack
 
 `verification/unpack.rs` checks the offset calculation shared with
