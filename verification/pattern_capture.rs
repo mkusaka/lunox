@@ -43,6 +43,15 @@ verus! {
         // END RUST
     }
 
+    fn unchanged_subject_slot(discarded: Option<usize>) -> (slot: Option<usize>)
+        ensures slot.is_some() == discarded.is_some(),
+            slot.is_some() ==> slot.unwrap() == 0,
+    {
+        // START RUST
+        if discarded.is_some() { Some(0) } else { None }
+        // END RUST
+    }
+
     spec fn requested(n:int,find:bool,first:bool) -> int {
         if first { 1 } else if n==0 && !find { 1 } else { n }
     }

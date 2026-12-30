@@ -8,6 +8,10 @@ fn shared_arg(arg: Option<Value>) -> Result<std::rc::Rc<Vec<u8>>> {
     }
 }
 
+fn unchanged_subject_slot(discarded: Option<usize>) -> Option<usize> {
+    if discarded.is_some() { Some(0) } else { None }
+}
+
 impl Lua {
     pub(super) fn pattern_library(&mut self, name: &str, mut args: Values) -> Result<Values> {
         // Both subject and pattern use luaL_checklstring before the
@@ -199,13 +203,17 @@ impl Lua {
     fn gsub_result(
         &mut self,
         outcome: Result<(Values, Option<usize>)>,
-        _slots: &[Value],
+        slots: &[Value],
         _promoting: &mut Option<Value>,
     ) -> Result<Values> {
-        let (values, _discarded) = outcome?;
+        let (mut values, discarded) = outcome?;
         #[cfg(all(feature = "c-host", target_os = "linux"))]
         if self.peer.is_some() {
-            return self.host_substitution(values, _discarded, _slots, _promoting.take());
+            return self.host_substitution(values, discarded, slots, _promoting.take());
+        }
+        if let Some(index) = unchanged_subject_slot(discarded) {
+            // Lua returns its current first slot when no match changed.
+            values[0].clone_from(&slots[index]);
         }
         Ok(values)
     }
@@ -213,7 +221,6 @@ impl Lua {
     // Keep the actual callback slots editable while the raw reservation
     // handle stays private. A replacement of the last slot redirects
     // only the closer, even if the replacement itself triggers a GC.
-    #[cfg(all(feature = "c-host", target_os = "linux"))]
     fn substitution_callback(
         &mut self,
         args: &mut [Value],
@@ -321,9 +328,7 @@ impl Lua {
         let mut active = None;
         #[cfg(all(feature = "c-host", target_os = "linux"))]
         let mut capacity = 1024;
-        #[cfg(all(feature = "c-host", target_os = "linux"))]
         let mut live = None;
-        #[cfg(all(feature = "c-host", target_os = "linux"))]
         let mut inline = None;
         let mut in_callback = false;
         let mut rejected = Vec::new();
@@ -366,18 +371,18 @@ impl Lua {
                     }
                 };
                 #[cfg(all(feature = "c-host", target_os = "linux"))]
-                let result = if let Some((boxed, _)) = &mut active {
-                    self.substitution_callback(slots, boxed, &mut live, call)?
-                } else if self.peer.is_some() {
+                let promoted = active.as_mut().map(|(boxed, _)| boxed);
+                #[cfg(not(all(feature = "c-host", target_os = "linux")))]
+                let promoted = None;
+                let boxed = if let Some(boxed) = promoted {
+                    boxed
+                } else {
                     if inline.is_none() {
                         inline = Some(self.host_buffer_marker()?);
                     }
-                    self.substitution_callback(slots, inline.as_mut().unwrap(), &mut live, call)?
-                } else {
-                    call(self)?
+                    inline.as_mut().unwrap()
                 };
-                #[cfg(not(all(feature = "c-host", target_os = "linux")))]
-                let result = call(self)?;
+                let result = self.substitution_callback(slots, boxed, &mut live, call)?;
                 #[cfg(all(feature = "c-host", target_os = "linux"))]
                 let result =
                     if matches!(result, Value::Int(_) | Value::Float(_)) && self.peer.is_some() {
@@ -411,7 +416,6 @@ impl Lua {
                 Ok(result)
             },
         );
-        #[cfg(all(feature = "c-host", target_os = "linux"))]
         if let Some((base, cells)) = live {
             drop(cells);
             let keep =

@@ -4762,6 +4762,13 @@ result loop and the two offsets published first by `find`. The model
 assumes successful value allocation. Matching, backtracking, template
 parsing, GC and host allocation failures remain separate obligations.
 
+For standalone `string.gsub`, the result-slot helper selects argument
+zero exactly when the substitution discards its buffer. The source
+guard checks that this branch loads the current argument slot after
+the last callback. Matching still uses the retained subject bytes and
+the original replacement kind. The model takes the discard state as
+input and does not prove callback execution or the GC roots.
+
 The source-name cache uses the low 32 address bits as its key.
 `host_entries::label_row` checks the remainder and bounds of the row
 for every such key. `cache_label` checks a long label against both

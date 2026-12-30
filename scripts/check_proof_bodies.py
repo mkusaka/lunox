@@ -335,12 +335,22 @@ KERNELS = [
     ("pattern", "pattern_capture", "capture_count"),
     ("pattern", "pattern_capture", "pattern_position"),
     ("pattern", "pattern_capture", "capture_remaining"),
+    ("gmatch", "pattern_capture", "unchanged_subject_slot"),
 ]
 
 
 def check(module, model, name):
     rust = (ROOT / "src" / f"{module}.rs").read_text(encoding="utf8")
     verus = (ROOT / "verification" / f"{model}.rs").read_text(encoding="utf8")
+    if name == "unchanged_subject_slot":
+        projection = """        if let Some(index) = unchanged_subject_slot(discarded) {
+            // Lua returns its current first slot when no match changed.
+            values[0].clone_from(&slots[index]);
+        }
+        Ok(values)
+"""
+        if rust.count(projection) != 1:
+            raise ValueError("review current subject slot selection after unchanged substitution")
     if name == "retry_level":
         blocks = (
             """        let mut stack: Vec<Choice> = Vec::new();

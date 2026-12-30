@@ -92,6 +92,12 @@ pub(super) fn as_string(value: &Value) -> Result<std::borrow::Cow<'_, [u8]>> {
     }
 }
 
+#[derive(Default)]
+struct ConcatSlots {
+    args: Option<super::locals::Bindings>,
+    buffer: bool,
+}
+
 impl Lua {
     // Resolve only after __len has run. A callable or non-table fallback
     // needs per-key lookup, as does a cycle (raw hits can still succeed).
@@ -171,6 +177,10 @@ impl Lua {
         let mark = self.roots.mark();
         let value = self.unary_op("#", target.clone())?;
         self.roots.restore(mark);
+        self.sequence_length_result(value, _args)
+    }
+
+    fn sequence_length_result(&mut self, value: Value, _args: &[Value]) -> Result<i64> {
         if let Ok(len) = crate::stdlib::integer(&value) {
             return Ok(len);
         }
@@ -468,8 +478,51 @@ impl Lua {
         Ok(vec![dest])
     }
 
-    fn concat_sequence(&mut self, target: Value, mut args: Values, len: i64) -> Result<Values> {
+    fn concat_callback(
+        &mut self,
+        args: &mut [Value],
+        slots: &mut ConcatSlots,
+        operation: super::meta::Operation,
+        buffer: bool,
+    ) -> Result<Value> {
+        if let super::meta::Operation::Ready(value) = operation {
+            return Ok(value);
+        }
+        if slots.args.is_none()
+            && let Some(frame) = self.debug_state.locals.last()
+        {
+            let retained = frame.bindings.len();
+            self.debug_state
+                .retain_native(args.iter().skip(retained).cloned());
+            let frame = self.debug_state.locals.last().unwrap();
+            for (value, (_, cell)) in args.iter().zip(frame.bindings.iter()) {
+                cell.borrow_mut().clone_from(value);
+            }
+            frame.root_for_hook(&mut self.roots);
+            slots.args = Some(frame.bindings.clone());
+        }
+        if buffer && !slots.buffer && slots.args.is_some() {
+            let marker = self.host_buffer_marker()?;
+            self.debug_state.retain_native(std::iter::once(marker));
+            slots.buffer = true;
+        }
+        let mark = self.roots.mark();
+        let result = operation.finish(self);
+        if let Some(cells) = &slots.args {
+            for (value, (_, cell)) in args.iter_mut().zip(cells.iter()) {
+                *value = cell.borrow().clone();
+            }
+        }
+        self.roots.restore(mark);
+        result
+    }
+
+    fn concat_sequence(&mut self, target: Value, mut args: Values) -> Result<Values> {
         const NAME: &str = "table.concat";
+        let mut slots = ConcatSlots::default();
+        let operation = self.prepare_unary("#", target)?;
+        let value = self.concat_callback(&mut args, &mut slots, operation, false)?;
+        let len = self.sequence_length_result(value, &args)?;
         // The length call has completed. Convert the separator before
         // looking at either index, even for an empty interval.
         if self.argument_string(&mut args, 1)?.is_none()
@@ -481,17 +534,28 @@ impl Lua {
             Ok(indices) => indices,
             Err((index, reason)) => return self.base_integer_error(NAME, args, index, &reason),
         };
+        if let Some((value, (_, cell))) = args
+            .get(1)
+            .zip(slots.args.as_ref().and_then(|cells| cells.get(1)))
+        {
+            cell.borrow_mut().clone_from(value);
+        }
+        // The buffer retains the original separator even if __index
+        // edits that argument. The target, unlike the separator, is read again.
         let separator = match args.get(1) {
-            Some(Value::Bytes(text)) => text.as_slice(),
-            _ => &[],
+            Some(Value::Bytes(text)) => Some(text.clone()),
+            _ => None,
         };
+        let separator = separator.as_deref().map_or(&[][..], Vec::as_slice);
         let mut result = Vec::new();
         #[cfg(all(feature = "c-host", target_os = "linux"))]
         let mut promoting = None;
         for i in start..=end {
             self.tick()?;
+            let operation = self.lookup_op(at(&args, 0), Value::Int(i))?;
+            let value = self.concat_callback(&mut args, &mut slots, operation, true)?;
             let mark = self.roots.mark();
-            let value = self.lookup(target.clone(), Value::Int(i))?;
+            self.roots.value(&value);
             let Ok(field) = as_string(&value) else {
                 let message = format!(
                     "invalid value ({}) at index {i} in table for 'concat'",
@@ -539,6 +603,11 @@ impl Lua {
                 self.roots.value(&text);
                 promoting = Some(text);
             }
+        }
+        if slots.buffer
+            && let Some(frame) = self.debug_state.locals.last_mut()
+        {
+            std::rc::Rc::make_mut(&mut frame.bindings).truncate(args.len());
         }
         let value = Value::bytes(result);
         #[cfg(all(feature = "c-host", target_os = "linux"))]
@@ -682,6 +751,9 @@ impl Lua {
         {
             return self.base_argument(name, args, 1, Some("table"));
         }
+        if name == "table.concat" {
+            return self.concat_sequence(target, args);
+        }
         let len = self.sequence_length(&target, &args)?;
         match name {
             "table.sort" => {
@@ -758,7 +830,6 @@ impl Lua {
                 self.assign_value(target.clone(), Key::Int(len.max(pos)), Value::Nil)?;
                 Ok(vec![value])
             }
-            "table.concat" => self.concat_sequence(target, args, len),
             _ => Err(format!("unknown table function {name}")),
         }
     }
