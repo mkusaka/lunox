@@ -142,3 +142,36 @@ do
         assert(debug.getlocal(fn, 1) == want and a == want and b == want and value == 22)
     end
 end
+
+-- For an inactive function PC zero selects the live declarations.
+-- Changing one start PC leaves the instruction stream and arity intact.
+for i,text in ipairs{
+    "return function(zzz) return zzz end",
+    "return function() local zzz=1 return zzz end",
+} do
+    local original = assert(load(text, "=meta"))()
+    local raw = dump(original)
+    local changed, count = raw:gsub("zzz\0.", function()
+        return "zzz\0"..string.char(2-i)
+    end)
+    assert(count == 1)
+    local fn = assert(load(changed))
+    assert(debug.getlocal(original, 1) == (i==1 and "zzz" or nil))
+    assert(debug.getlocal(fn, 1) == (i==2 and "zzz" or nil))
+    assert(fn(81) == (i==1 and 81 or 1))
+end
+
+-- The active callee's name belongs to its caller. Reuse the local
+-- descriptor's cache entry for repeated lookups from different calls.
+for _,width in ipairs{40,41,127} do
+    local id = string.rep("z", width)
+    local code = "local function "..id.."() local a=debug.getinfo(1,'n') return a.name end "
+        .."local a="..id.."() local b="..id.."() local c=debug.getlocal(1,1) return a,b,c"
+    local root = assert(load(code, "=caller"))
+    for _,fn in ipairs{root, assert(load(dump(root)))} do
+        local a,b,c = fn()
+        assert(a == id and b == id and c == id)
+        local pointer = string.format("%p", a)
+        assert(pointer == string.format("%p", b) and pointer == string.format("%p", c))
+    end
+end

@@ -3053,6 +3053,58 @@ impl HostStrings {
                 false,
             )?;""") != 1):
             raise ValueError("review full source publication and temporary C debug fields")
+        owner = """    fn frame_identifier(
+        &self,
+        state: &DebugState,
+        target: &Value,
+        label: &std::rc::Rc<Vec<u8>>,
+        field: bool,
+    ) -> Option<std::rc::Rc<Vec<u8>>> {
+        let closure = match target {
+            Value::Function(id) => {
+                if let Some(f) = self.byte_functions.get(id) {
+                    if field {
+                        return f.proto.constants.iter().find_map(|c| match c {
+                            crate::chunk::Constant::Bytes(key) if key == label => Some(key.clone()),
+                            _ => None,
+                        });
+                    }
+                    let source = f
+                        .proto
+                        .source
+                        .as_ref()
+                        .is_some_and(|s| s.len() > crate::chunk::MAX_SHORT_STRING);
+                    return f
+                        .origin
+                        .names
+                        .iter()
+                        .skip(usize::from(source))
+                        .find(|s| *s == label)
+                        .cloned();
+                }
+                self.functions.get(*id)?.as_ref()?
+            }
+            Value::Nil => state.root_chunk.as_ref()?,
+            _ => return None,
+        };
+        closure.identifiers.as_ref()?.get(label).cloned()
+    }"""
+        parent = """                    let text = std::rc::Rc::new(label.to_vec());
+                    if publish
+                        && label.len() > crate::chunk::MAX_SHORT_STRING
+                        && let Some(parent) = index.checked_sub(1)
+                    {
+                        let field = matches!(kind, "global" | "method" | "field");
+                        name_owner =
+                            self.frame_identifier(state, &state.stack[parent], &text, field);
+                    }
+                    name = Value::Bytes(text);"""
+        publish = """        if let Some(owner) = name_owner {
+            name = Value::Bytes(self.source_labels.intern(&owner));
+        }"""
+        if (debug.count(owner) != 1 or debug.count(parent) != 1 or debug.count(publish) != 1
+                or debug.index(publish) < debug.index("self.source_labels.short_src(text)")):
+            raise ValueError("review caller name ownership and publication order")
         cache = """impl Labels {
     pub(super) fn intern(&mut self, name: &Rc<Vec<u8>>) -> Rc<Vec<u8>> {
         let visible = crate::stdlib::option_name(name);
@@ -3409,11 +3461,69 @@ impl HostStrings {
             raise ValueError("review upvalue lookup and topmost assignment")
     if name == "debug_integer":
         locals_rs = (ROOT / "src/locals.rs").read_text(encoding="utf8")
-        bindings = """        let active = proto
-            .debug
-            .locals
+        chunks = (ROOT / "src/chunk.rs").read_text()
+        bytevm = (ROOT / "src/bytevm.rs").read_text()
+        symbols = (ROOT / "src/symbols.rs").read_text()
+        active = """    pub(crate) fn active_locals(&self, pc: u32) -> impl Iterator<Item = &Local> {
+        self.locals
             .iter()
-            .filter(|v| (v.start_pc..v.end_pc).contains(&(pc as u32)));
+            .take_while(move |v| v.start_pc <= pc)
+            .filter(move |v| pc < v.end_pc)
+    }"""
+        if (chunks.count(active) != 1 or bytevm.count(".active_locals(pc)") != 2
+                or symbols.count(".active_locals(pc as u32)") != 1
+                or locals_rs.count(".active_locals(0)\n                        .nth(index)") != 1):
+            raise ValueError("review declaration start cutoff and inactive local rank")
+        register_name = """    pub(super) fn register_name<'a>(
+        &'a self,
+        functions: &'a super::HashMap<usize, super::Rc<super::bytevm::ByteFn>>,
+        level: usize,
+        index: usize,
+    ) -> Option<&'a [u8]> {
+        let site = self.sites.iter().rev().nth(level)?;
+        if let Position::Byte(function, pc) = &site.position {
+            return function
+                .proto
+                .debug
+                .active_locals(*pc as u32)
+                .nth(index)?
+                .name
+                .as_deref();
+        }
+        // A call hook temporarily replaces the bytecode position with
+        // the entry line and exposes the incoming parameter transfer.
+        let (base, count) = self.locals.iter().rev().nth(level)?.transfer;
+        let offset = index.checked_sub(base.checked_sub(1)?)?;
+        if offset > count {
+            return None;
+        }
+        let Value::Function(id) = self.stack.iter().rev().nth(level)? else {
+            return None;
+        };
+        let proto = &functions.get(id)?.proto;
+        if offset == count && proto.flags & 3 == 0 {
+            return None;
+        }
+        proto.debug.locals.get(offset)?.name.as_deref()
+    }"""
+        display = r"""        let label = if name.contains('\u{fffd}') {
+            let text = name.clone();
+            match state.register_name(&self.byte_functions, level, index) {
+                Some(raw) if String::from_utf8_lossy(raw) == text.as_ref() => {
+                    Value::bytes(raw.to_vec())
+                }
+                _ => bytes(&text),
+            }
+        } else {
+            bytes(name)
+        };
+        Ok(match value {
+            Some(value) => vec![label, value],
+            None => vec![label],
+        })"""
+        if rust.count(register_name) != 1 or locals_rs.count(display) != 1:
+            raise ValueError("review original register name and call parameter rank")
+        bindings = """        let active = proto.debug.active_locals(pc as u32);
         for (local, slot) in active.zip(regs.iter()) {
             let label = local.name.as_deref().unwrap_or(b"(temporary)");
             bindings.push((
@@ -4902,10 +5012,10 @@ fn charged_boundary(index: usize, base: Option<usize>) -> bool {
         if any(debug.count(step) != 1 for step in order) or sorted(order, key=debug.index) != list(order):
             raise ValueError("review callback resolution before transfer hooks")
         vm = (ROOT / "src/vm.rs").read_text()
-        for dispatch in ("Flow", "bytevm::ByteExit"):
+        for dispatch, invoke in (("Flow", "source_native_tail"), ("bytevm::ByteExit", "call")):
             if not re.search(
                 rf"{dispatch}::TailCall\(target, values\)\s+if self\.tail_keeps_caller\(&target\) =>\s*"
-                r"\{\s*return self\.call\(target, values\);\s*\}",
+                r"\{\s*return self\." + invoke + r"\(target, values\);\s*\}",
                 vm,
             ):
                 raise ValueError(f"review {dispatch} native caller retention")
@@ -5721,6 +5831,7 @@ let method = method?;
                 or bytevm.count("|| !vm.roots.temporary(mark, i, cell)\n            {\n                continue;") != 1
                 or bytevm.count("if !moved && !self.direct_lua_call(vm, *a, target) {\n                return false;\n            }\n            cell.replace(Value::Nil);") != 1
                 or bytevm.count("if name.is_some() || !frame.release_arguments(self, &callee, &args)") != 1
+                or bytevm.count("native_tail_return(&self.function.proto.code, self.pc, a)") != 1
                 or bytevm.count("self.invoke_transferred(callee, args)") != 1
                 or coroutine.count("caller.release_arguments(self, &Value::Native(name), &args);") != 1
                 or coroutine.count("caller.release_arguments(self, &target, &args);") != 1
@@ -5733,6 +5844,8 @@ let method = method?;
         vm = (ROOT / "src/vm.rs").read_text(encoding="utf8")
         if (vm.count("self.roots.restore(*caller);\n                    let result = self.invoke_transferred(first, arguments);") != 1
                 or vm.count("self.debug_state.retain_native(args.iter().take(2).cloned());") != 1
+                or vm.count("self.source_native_tail(") != 2
+                or vm.count("locals.root_for_hook(&mut self.roots);\n        }\n        let outcome = self.invoke_transferred(target, args);") != 1
                 or vm.count("self.transfer_resume(") != 2
                 or vm.count("self.native_at(name, args, Some(&caller))") != 1):
             raise ValueError("review protected argument handoff and xpcall slots")

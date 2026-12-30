@@ -130,9 +130,7 @@ fn origin(p: &Proto, mut pc: usize, mut reg: usize) -> Option<Origin<'_>> {
     loop {
         if let Some(name) = p
             .debug
-            .locals
-            .iter()
-            .filter(|v| (v.start_pc..v.end_pc).contains(&(pc as u32)))
+            .active_locals(pc as u32)
             .nth(reg)
             .and_then(|local| local.name.as_deref())
         {

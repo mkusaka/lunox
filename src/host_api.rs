@@ -361,15 +361,6 @@ fn write_reply(mut out: impl Write, status: i64, value: i64, data: &[u8]) -> Res
     };
     write().map_err(|e| e.to_string())
 }
-// The Linux Lua build formats both NaN signs with the system formatter.
-// Rust Display discards a negative NaN's sign.
-fn host_text(v: &Value) -> Vec<u8> {
-    if matches!(v, Float(n) if n.is_nan() && n.is_sign_negative()) {
-        b"-nan".to_vec()
-    } else {
-        render(v)
-    }
-}
 
 fn kind(v: &Value) -> i64 {
     match v {
@@ -2033,7 +2024,7 @@ impl Lua {
             }
             "numstr" => {
                 if matches!(x, Int(_) | Float(_)) {
-                    payload = host_text(&x);
+                    payload = render(&x);
                     n = payload.len() as i64 + 1
                 }
             }
@@ -2148,7 +2139,7 @@ impl Lua {
                 let value = match x {
                     Bytes(value) => value,
                     Int(_) | Float(_) => {
-                        let value = Rc::new(host_text(&x));
+                        let value = Rc::new(render(&x));
                         s.put(a, Bytes(value.clone()))?;
                         self.observe_string_allocation(&value);
                         value

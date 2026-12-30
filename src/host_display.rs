@@ -55,7 +55,7 @@ impl Lua {
             UpvalueId(id) => *id as i64,
             Bytes(text) => self.host_string_handle(text)?,
             _ if raw => return Ok(Some(b"(null)".to_vec())),
-            _ => return Ok(Some(host_text(value))),
+            _ => return Ok(Some(render(value))),
         };
         self.host_suffix(wire, tag, raw).map(Some)
     }

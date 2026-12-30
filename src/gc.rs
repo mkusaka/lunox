@@ -2280,6 +2280,42 @@ mod tests {
     use super::*;
 
     #[test]
+    fn frame_strings_follow_live_owners() -> super::super::Result<()> {
+        for source in [
+            include_bytes!("../tests/lua/frame-string-count.lua").as_slice(),
+            include_bytes!("../tests/lua/saved-string-count.lua").as_slice(),
+            include_bytes!("../tests/lua/alias-string-count.lua").as_slice(),
+        ] {
+            Lua::new().run(source)?;
+            let p = crate::codegen::compile_chunk(source, b"=frame-strings")?;
+            for strip in [false, true] {
+                Lua::new().run_bytecode(&crate::chunk::dump(&p, strip)?)?;
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn cell_strings_and_exports_share_the_same_census() {
+        let mut census = StringCensus::default();
+        let short = Rc::new(vec![0; 40]);
+        let long = Rc::new(vec![0; 41]);
+        let duplicate = Rc::new((*long).clone());
+        let key = super::super::ByteKey::Shared;
+        assert_eq!(census.charge(key(short.clone())), 65);
+        assert_eq!(census.charge(key(Rc::new((*short).clone()))), 0);
+        assert_eq!(census.charge(key(long.clone())), 74);
+        assert_eq!(census.charge(key(long.clone())), 0);
+        assert_eq!(census.charge(key(duplicate.clone())), 74);
+        #[cfg(feature = "c-host")]
+        {
+            let external = Rc::new(vec![0; 41]);
+            census.external.insert(Rc::as_ptr(&external));
+            assert_eq!(census.charge(key(external.clone())), 0);
+        }
+    }
+
+    #[test]
     fn repeated_loads_charge_independent_prototypes() -> super::super::Result<()> {
         let source = include_bytes!("../tests/lua/prototype-count.lua");
         Lua::new().run(source)?;

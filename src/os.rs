@@ -730,6 +730,40 @@ mod tests {
     }
 
     #[test]
+    fn date_conversion_bytes_and_modifier_equivalence() -> Result<()> {
+        // Enumerate the C99 option families independently of the Rust
+        // match dispatch. In the C locale alternative forms agree with
+        // their base conversion. A literal NUL ends neither output nor
+        // the diagnostic suffix returned to the caller.
+        let date = Date::from_time(-62_162_078_400)?;
+        for (prefix, allowed) in [
+            ("%", "aAbBcCdDeFgGhHIjmMnprRStTuUVwWxXyYzZ%"),
+            ("%E", "cCxXyY"),
+            ("%O", "deHImMSuUVwWy"),
+        ] {
+            for code in 0..=255_u8 {
+                let mut input = prefix.as_bytes().to_vec();
+                input.push(code);
+                input.extend_from_slice(b"\0tail");
+                let result = date.format(&input, true);
+                if allowed.as_bytes().contains(&code) {
+                    let (bytes, reserve) = result.unwrap();
+                    assert_eq!(reserve, 250);
+                    assert!(bytes.ends_with(b"\0tail"));
+                    if prefix != "%" {
+                        let base = [b'%', code];
+                        let (base_bytes, _) = date.format(&base, true).unwrap();
+                        assert_eq!(&bytes[..bytes.len() - 5], base_bytes);
+                    }
+                } else {
+                    assert_eq!(result.unwrap_err(), &input[1..]);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn gregorian_months_and_iso_weeks_across_year_zero() -> Result<()> {
         fn leap(year: i64) -> bool {
             year % 4 == 0 && (year % 100 != 0 || year % 400 == 0)

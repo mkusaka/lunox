@@ -589,9 +589,7 @@ impl Frame {
             .function
             .proto
             .debug
-            .locals
-            .iter()
-            .filter(|local| (local.start_pc..local.end_pc).contains(&pc))
+            .active_locals(pc)
             .nth(index)
             .and_then(|local| local.name.as_deref())
             .unwrap_or(b"(temporary)");
@@ -796,7 +794,20 @@ impl Frame {
                 .pc
                 .checked_sub(1)
                 .and_then(|pc| self.function.proto.code.get(pc))
-                .is_some_and(|word| matches!(Instruction(*word).opcode(), Ok(Opcode::Call)))
+                .is_some_and(|word| {
+                    let ins = Instruction(*word);
+                    // A native TAILCALL can suspend only when its open
+                    // trailing RETURN receives the results at this A.
+                    ins.a() == a
+                        && match ins.opcode() {
+                            Ok(Opcode::Call) => true,
+                            Ok(Opcode::Tailcall) => {
+                                native_tail_return(&self.function.proto.code, self.pc, a)
+                                    == Ok(true)
+                            }
+                            _ => false,
+                        }
+                })
     }
 
     // lua_error transfers the thrown object out of the argument slot.
@@ -1844,9 +1855,7 @@ impl Lua {
                     let pc = (r.pc - 1) as u32;
                     let name = p
                         .debug
-                        .locals
-                        .iter()
-                        .filter(|v| (v.start_pc..v.end_pc).contains(&pc))
+                        .active_locals(pc)
                         .nth(a)
                         .and_then(|v| v.name.as_deref())
                         .unwrap_or(b"?");

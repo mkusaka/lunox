@@ -356,6 +356,89 @@ use header::external_bytes;
 verus! {
 // No external pointers have been installed while the copy cache is
 // enumerated. If a weak long-string owner is gone only its length remains.
+// A projected active slot, vararg, suspended cell, capture or error.
+// None is any non-string, and the last field identifies fixed VM strings.
+type FrameValue = Option<(StringRef,u64,bool)>;
+
+spec fn frame_after(h:Seq<StringRef>,row:FrameValue,ext:Set<u64>) -> Seq<StringRef> {
+    match row {
+        Some((key,id,false))=>observed(h,(key,Some(id)),ext),
+        _=>h,
+    }
+}
+
+spec fn frame_history(src:Seq<FrameValue>,h:Seq<StringRef>,ext:Set<u64>,n:nat)
+    -> Seq<StringRef>
+    decreases n,
+{
+    if n==0 {h} else {
+        frame_after(frame_history(src,h,ext,(n-1) as nat),src[n-1],ext)
+    }
+}
+
+// A census may already contain exports, constants, debug names and
+// table entries. Thread that history through the whole observed stream.
+fn charge_frames(c:&mut StringCensus,src:&[FrameValue],Ghost(h):Ghost<Seq<StringRef>>) -> (sum:u128)
+    requires
+        usize::MAX<=u64::MAX,src.len()<=9223372036854775807int,
+        obeys_cmp::<u64>(),obeys_cmp_concrete_eq::<u64>(),
+        borrowed_key_ordering_matches::<u64,u64>(),tracks(old(c),h),
+    ensures ({
+        let next=frame_history(src@,h,old(c).external@,src@.len());
+        &&& final(c).external@==old(c).external@
+        &&& tracks(final(c),next)
+        &&& sum==census(next)-census(h)
+    }),
+{
+    let ghost ext=c.external@;
+    let mut i=0usize;
+    let mut total=0u128;
+    while i<src.len()
+        invariant
+            usize::MAX<=u64::MAX,i<=src.len()<=9223372036854775807int,
+            obeys_cmp::<u64>(),obeys_cmp_concrete_eq::<u64>(),
+            borrowed_key_ordering_matches::<u64,u64>(),
+            c.external@==ext,
+            tracks(c,frame_history(src@,h,ext,i as nat)),
+            total==census(frame_history(src@,h,ext,i as nat))-census(h),
+            total<=i*(u64::MAX as int+33),
+        decreases src.len()-i,
+    {
+        let ghost prev=frame_history(src@,h,ext,i as nat);
+        let row=src[i];
+        let delta=match row {
+            Some((key,id,false))=>charge_string(c,(key,Some(id)),Ghost(prev)),
+            _=>0u128,
+        };
+        total+=delta;
+        proof {
+            let next=frame_history(src@,h,ext,(i+1) as nat);
+            assert(next==frame_after(prev,row,ext));
+            assert(tracks(c,next));
+            assert(total==census(next)-census(h));
+        }
+        i+=1;
+    }
+    total
+}
+
+proof fn frame_alias_charge(h:Seq<StringRef>,s:StringRef,id:u64,ext:Set<u64>)
+    ensures ({
+        let row=Some((s,id,false));
+        let first=frame_after(h,row,ext);
+        let both=frame_after(first,row,ext);
+        &&& census(both)==census(first)
+        &&& census(first)-census(h)==if ext.contains(id) || seen(h).contains(identity(s))
+            {0int} else {string_cost(s.0)}
+    }),
+{
+    if !ext.contains(id) {
+        assert(h.push(s).drop_last() =~= h);
+        assert(h.push(s).last()==s);
+        repeated(h,s,s);
+    }
+}
+
 type Export = (usize,Option<Occurrence>);
 
 spec fn exports(src:Seq<Export>,h:Seq<StringRef>,n:nat) -> (Seq<StringRef>,int)

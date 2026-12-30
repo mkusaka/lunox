@@ -3203,6 +3203,14 @@ with Rust and guards validation order. The options type and a leading
 for a live frame or function. `tests/lua/debug-options.lua` compares
 error argument positions, invalid bytes and index narrowing against C.
 
+The debug declaration scan stops at the first local starting after
+the requested PC. `active_prefix` proves that cutoff and preserves
+every preceding record without assuming sorted debug metadata.
+`inactive_name` then selects the requested live name at PC zero.
+Running register frames use the same cutoff before materialization
+and slot selection. The source checker pins the shared iterator
+in the debugger, closer, symbol and suspended-frame paths.
+
 [The debug index unit](debug_indices.rs) verifies the runtime narrowing
 of any Lua integer to the signed low 32 bits before stack lookup.
 The bit-vector proof distinguishes negative vararg positions from
@@ -3708,6 +3716,21 @@ owner. Only the returned name is converted to a C string. C debug
 requests bypass publication. When a materialized local contains a Unicode replacement character,
 `register_name` checks the active bytecode name or call-hook parameter
 against its text projection before publishing the original bytes.
+`debug_indices::register_name` composes the active declaration
+scan with materialization, preserving the same slot and optional name
+even when earlier declarations lack names. `entry_parameter` checks
+the call hook's one-based transfer interval and optional vararg slot.
+The source guard keeps both paths and the UTF-8 projection check together.
+For a long callee name, the caller's lexical table or bytecode
+metadata supplies the owner. Fields, methods and globals in bytecode
+use constant entries. The source check pins this lookup and publication
+after `short_src`. The proof assumes the name kind was inferred correctly.
+`publish_name` models the bytecode path for a long name. It selects
+the first matching owner among constants for field-like calls or in
+the name list after the optional long source for lexical calls.
+An unresolved name leaves the cache untouched. `repeat_name` proves
+that the next lookup in the same row keeps the result identity if
+the relevant handles stay live and no intervening access changes it.
 For materialized frames the owner lookup
 uses the name bytes, so distinct entries with identical bytes in
 handcrafted chunks may select the same owner. The ownership projection
@@ -3725,3 +3748,13 @@ sequence. They do not prove that every live temporary is materialized
 or that a register dies at the same point as in the C interpreter.
 `frame-string-count.lua` covers growth and last-reference release for
 one lexical string with two aliases at 40, 41, 64 and 257 bytes.
+
+`charge_frames` in `guest_layout.rs` accepts the string history after
+table accounting and an arbitrary external owner set. It filters fixed
+strings and non-string slots, preserves external owners and derives the
+difference in census costs for the whole projected frame stream.
+`frame_alias_charge` gives the exact first charge and a zero second
+charge even with a prior table alias or an external owner. The input
+still assumes the frame walk supplies the right values and fixed flags.
+`alias-string-count.lua` checks aliased varargs and the transition from
+shared table and local storage to a local reference and then no owner.

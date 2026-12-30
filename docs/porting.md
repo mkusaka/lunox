@@ -105,6 +105,11 @@ as -2147483648 in `%Y`, while `%y` still gives 48. The ISO year can cross
 that boundary on December 31 of the preceding year. Other targets use
 the mathematical year for formatting as well.
 
+On Linux, converting a number to text preserves the sign of a supplied
+NaN. This includes numeric format arguments to `os.date`, concatenation
+and the C API. The sign and payload produced by arithmetic can depend on
+the processor, so the regression test supplies both signs as packed bytes.
+
 The seeded property runner adds 2,500 hexadecimal inputs to 500 general
 programs by default. It compares exact packed floating-point bytes after
 lexical conversion and after calling `tonumber`. Change `--seed`,

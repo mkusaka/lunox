@@ -10,6 +10,11 @@ pub fn truth(v: &Value) -> bool {
 fn float_text(x: f64) -> String {
     use crate::stdlib::format::decimal;
     if !x.is_finite() {
+        // The Linux reference preserves a supplied NaN sign in number
+        // conversions. Rust Display omits the sign for either NaN.
+        if cfg!(target_os = "linux") && x.is_nan() && x.is_sign_negative() {
+            return "-nan".into();
+        }
         return x.to_string().to_ascii_lowercase();
     }
     let mut s = decimal(x, b'g', 15, false);
@@ -217,6 +222,18 @@ pub fn binary(op: &str, a: Value, b: Value) -> Result<Value, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn supplied_nan_sign_survives_text_conversion() {
+        for payload in [1, 0x8000_0000_0001, 0xf_ffff_ffff_ffff] {
+            let bits = 0x7ff0_0000_0000_0000 | payload;
+            assert_eq!(float_text(f64::from_bits(bits)), "nan");
+            assert_eq!(float_text(f64::from_bits(bits | (1 << 63))), "-nan");
+        }
+        assert_eq!(float_text(f64::NEG_INFINITY), "-inf");
+        assert_eq!(float_text(f64::INFINITY), "inf");
+    }
 
     #[test]
     fn float_round_trip() {

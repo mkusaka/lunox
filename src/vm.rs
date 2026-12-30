@@ -2112,10 +2112,14 @@ impl Lua {
     // A native function retains its Lua caller even at TAILCALL.
     #[inline]
     fn native_target(&self, target: &Value) -> bool {
-        #[cfg(feature = "c-host")]
         if let Value::Function(id) = target {
-            return !self.callbacks.is_empty()
-                && matches!(self.callbacks.get(id), Some(Callback::Peer(_)));
+            #[cfg(feature = "c-host")]
+            if !self.callbacks.is_empty()
+                && matches!(self.callbacks.get(id), Some(Callback::Peer(_)))
+            {
+                return true;
+            }
+            return self.threads.wrapper(*id).is_some();
         }
         matches!(target, Value::Native(_))
     }
@@ -2340,7 +2344,7 @@ impl Lua {
                 Flow::Return(values) => return Ok(values),
                 Flow::Returning(view) => return Ok(view.values()),
                 Flow::TailCall(target, values) if self.tail_keeps_caller(&target) => {
-                    return self.call(target, values);
+                    return self.source_native_tail(target, values);
                 }
                 Flow::TailCall(target, values) => {
                     // Re-enter dispatch without growing the Rust call stack.
@@ -2352,6 +2356,21 @@ impl Lua {
                 }
             }
         }
+    }
+
+    // A native tail call keeps the suspended Lua frame. prepare_call
+    // published its lexical bindings, including nested scopes and hidden
+    // varargs, before statements released their temporary roots.
+    fn source_native_tail(&mut self, target: Value, args: Values) -> Result<Values> {
+        let mark = self.roots.mark();
+        if let Some(locals) = self.debug_state.locals.last() {
+            locals.root_for_hook(&mut self.roots);
+        }
+        let outcome = self.invoke_transferred(target, args);
+        self.roots.restore(mark);
+        let values = outcome?;
+        self.roots.values(&values);
+        Ok(values)
     }
 
     fn execute(&mut self, env: &mut Env, block: &Block) -> Result<Values> {
@@ -2366,6 +2385,9 @@ impl Lua {
             }
             Flow::Return(values) => Ok(values),
             Flow::Returning(view) => Ok(view.values()),
+            Flow::TailCall(target, args) if self.tail_keeps_caller(&target) => {
+                self.source_native_tail(target, args)
+            }
             Flow::TailCall(target, args) => self.call(target, args),
             Flow::Break => Err("break outside loop".into()),
             Flow::Goto(label) => Err(format!("no visible label '{label}'")),
@@ -5428,6 +5450,48 @@ print(temps())
         let source = include_bytes!("../tests/lua/live-arguments.lua");
         Lua::new().run(source)?;
         let proto = crate::codegen::compile_chunk(source, b"=live-arguments")?;
+        for strip in [false, true] {
+            Lua::new().run_bytecode(&crate::chunk::dump(&proto, strip)?)?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn native_tail_operands_leave_lexical_aliases_live() -> Result<()> {
+        let code = br#"
+            local weak=setmetatable({}, {__mode="v"})
+            local function cleared(x)
+                weak[1]=x
+                x=nil
+                collectgarbage()
+                return weak[1]==nil
+            end
+            local function temporary() return pcall(cleared,{}) end
+            local function retained()
+                do local x={} return pcall(cleared,x) end
+            end
+            local function hidden(...) return pcall(cleared,...) end
+            local function message() return xpcall(cleared,tostring,{}) end
+            local function resume() return coroutine.resume(coroutine.create(cleared),{}) end
+            local function wrap() return coroutine.wrap(cleared)({}) end
+            local function run()
+                local ok, gone = temporary()
+                assert(ok and gone)
+                ok, gone = retained()
+                assert(ok and not gone)
+                ok, gone = hidden({})
+                assert(ok and not gone)
+                ok, gone = message()
+                assert(ok and gone)
+                ok, gone = resume()
+                assert(ok and gone)
+                assert(wrap())
+            end
+            run()
+            assert(coroutine.resume(coroutine.create(run)))
+        "#;
+        Lua::new().run(code)?;
+        let proto = crate::codegen::compile_chunk(code, b"=tail")?;
         for strip in [false, true] {
             Lua::new().run_bytecode(&crate::chunk::dump(&proto, strip)?)?;
         }

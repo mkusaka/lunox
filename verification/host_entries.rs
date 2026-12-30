@@ -77,6 +77,84 @@ verus! {
         (id,hit)
     }
 
+    // Byte constants and debug names project to content tokens and the
+    // low address bits of their retained allocation. A non-byte constant
+    // projects to None. The optional long source precedes all debug names.
+    type OwnerSlot=Option<(u64,u32)>;
+
+    spec fn owner_prefix(slots:Seq<OwnerSlot>,skip:bool,key:u64,n:int) -> Option<u32>
+        decreases n
+    {
+        if n<=0 || (skip && n==1) {None}
+        else {
+            let before=owner_prefix(slots,skip,key,n-1);
+            if before.is_some() {before}
+            else {
+                match slots[n-1] {
+                    Some((token,address)) if token==key=>Some(address),
+                    _=>None,
+                }
+            }
+        }
+    }
+
+    fn lookup_owner(slots:&[OwnerSlot],skip:bool,key:u64) -> (out:Option<u32>)
+        ensures out==owner_prefix(slots@,skip,key,slots.len() as int),
+    {
+        let mut found=None;
+        let mut i=0usize;
+        while i<slots.len()
+            invariant
+                i<=slots.len(),
+                found==owner_prefix(slots@,skip,key,i as int),
+            decreases slots.len()-i,
+        {
+            if found.is_none() && (!skip || i!=0) {
+                if let Some((token,address))=slots[i] {
+                    if token==key {found=Some(address);}
+                }
+            }
+            assert(found==owner_prefix(slots@,skip,key,i+1));
+            i+=1;
+        }
+        found
+    }
+
+    fn publish_name(rows:&mut Vec<LabelPair>,constants:&[OwnerSlot],names:&[OwnerSlot],
+                    field:bool,long_source:bool,key:u64,new_id:u64,live:(bool,bool))
+        -> (out:(u64,bool))
+        requires old(rows).len()==53,
+        ensures ({
+            let owner=if field {owner_prefix(constants@,false,key,constants.len() as int)}
+                      else {owner_prefix(names@,long_source,key,names.len() as int)};
+            match owner {
+                None=>final(rows)@==old(rows)@ && out==(new_id,false),
+                Some(address)=>{
+                    let i=(address as int)%53;
+                    let next=label_access(old(rows)@[i],live,key,new_id);
+                    final(rows)@==old(rows)@.update(i,next.0) && out==(next.1,next.2)
+                },
+            }
+        }),
+    {
+        let address=if field {lookup_owner(constants,false,key)}
+                    else {lookup_owner(names,long_source,key)};
+        match address {
+            Some(a)=>cache_label(rows,a,live,key,new_id),
+            None=>(new_id,false),
+        }
+    }
+
+    proof fn repeat_name(row:LabelPair,live:(bool,bool),key:u64,id:u64,spare:u64)
+        ensures ({
+            let first=label_access(row,live,key,id);
+            // A miss put the retained result in slot zero. A hit leaves
+            // both owners and their sampled liveness unchanged.
+            let after=if first.2 {live} else {(true,live.0)};
+            label_access(first.0,after,key,spare)==(first.0,first.1,true)
+        }),
+    {}
+
     fn label_equal(bytes:&[u8],n:usize,slot:&[u8]) -> (out:bool)
         requires n<=bytes.len(),
         ensures out==(bytes@.take(n as int)==slot@),

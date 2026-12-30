@@ -429,9 +429,7 @@ impl DebugState {
             return function
                 .proto
                 .debug
-                .locals
-                .iter()
-                .filter(|v| (v.start_pc..v.end_pc).contains(&(*pc as u32)))
+                .active_locals(*pc as u32)
                 .nth(index)?
                 .name
                 .as_deref();
@@ -1522,6 +1520,7 @@ impl Lua {
         let mut tail_call = false;
         let mut transfer = (0, 0);
         let mut name = Value::Nil;
+        let mut name_owner = None;
         let mut namewhat = "";
         let mut root_source = None;
         let f = match args.get(offset) {
@@ -1548,7 +1547,16 @@ impl Lua {
                 if opts.contains(&b'n')
                     && let Some((label, kind)) = self.inspected_name(state, index)
                 {
-                    name = Value::bytes(label.to_vec());
+                    let text = std::rc::Rc::new(label.to_vec());
+                    if publish
+                        && label.len() > crate::chunk::MAX_SHORT_STRING
+                        && let Some(parent) = index.checked_sub(1)
+                    {
+                        let field = matches!(kind, "global" | "method" | "field");
+                        name_owner =
+                            self.frame_identifier(state, &state.stack[parent], &text, field);
+                    }
+                    name = Value::Bytes(text);
                     namewhat = kind;
                 }
                 if let Some(locals) = state.locals.iter().rev().nth(level as usize) {
@@ -1673,6 +1681,11 @@ impl Lua {
             };
             self.set(id, Key::literal(b"short_src"), short);
         }
+        // The Lua library pushes the name after short_src. A borrowed
+        // C descriptor never changes the cache.
+        if let Some(owner) = name_owner {
+            name = Value::Bytes(self.source_labels.intern(&owner));
+        }
         for (flag, key, value) in [
             (b'S', "what", bytes(what)),
             (b'S', "source", source),
@@ -1751,9 +1764,25 @@ impl Lua {
                 state.stack.get(index)?
             }
         };
+        self.frame_identifier(state, target, label, false)
+    }
+
+    fn frame_identifier(
+        &self,
+        state: &DebugState,
+        target: &Value,
+        label: &std::rc::Rc<Vec<u8>>,
+        field: bool,
+    ) -> Option<std::rc::Rc<Vec<u8>>> {
         let closure = match target {
             Value::Function(id) => {
                 if let Some(f) = self.byte_functions.get(id) {
+                    if field {
+                        return f.proto.constants.iter().find_map(|c| match c {
+                            crate::chunk::Constant::Bytes(key) if key == label => Some(key.clone()),
+                            _ => None,
+                        });
+                    }
                     let source = f
                         .proto
                         .source

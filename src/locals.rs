@@ -383,11 +383,7 @@ impl Locals {
         let proto = &function.proto;
         let bindings = Rc::make_mut(&mut self.bindings);
         bindings.clear();
-        let active = proto
-            .debug
-            .locals
-            .iter()
-            .filter(|v| (v.start_pc..v.end_pc).contains(&(pc as u32)));
+        let active = proto.debug.active_locals(pc as u32);
         for (local, slot) in active.zip(regs.iter()) {
             let label = local.name.as_deref().unwrap_or(b"(temporary)");
             bindings.push((
@@ -442,9 +438,7 @@ impl Lua {
                 let label = if let Some(f) = self.byte_functions.get(&id) {
                     f.proto
                         .debug
-                        .locals
-                        .iter()
-                        .take(usize::from(f.proto.num_params))
+                        .active_locals(0)
                         .nth(index)
                         .and_then(|v| v.name.clone())
                         .map(Value::bytes)

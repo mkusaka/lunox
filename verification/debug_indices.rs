@@ -125,13 +125,146 @@ spec fn signed(n:i64) -> int {
     if bits<0x8000_0000 {bits as int} else {bits as int-0x1_0000_0000}
 }
 
+// Read the original optional byte name by the same active rank used
+// to create the binding. A missing name still consumes one rank.
+fn raw_name(locals:&[Local],pc:u32,index:usize) -> (out:Option<usize>)
+    ensures ({
+        let names=labels(locals@,pc,locals@.len());
+        out==if index<names.len() {names[index as int]} else {None}
+    }),
+{
+    let mut i=0usize;
+    let mut rank=0usize;
+    let mut found=None;
+    while i<locals.len()
+        invariant
+            rank<=i<=locals.len(),
+            rank==labels(locals@,pc,i as nat).len(),
+            found==if index<rank {labels(locals@,pc,i as nat)[index as int]} else {None},
+        decreases locals.len()-i,
+    {
+        let ghost prior=labels(locals@,pc,i as nat);
+        let name=locals[i];
+        if name.start<=pc && pc<name.end {
+            if rank==index {
+                found=name.name;
+            }
+            rank+=1;
+            assert(labels(locals@,pc,(i+1) as nat)==prior.push(name.name));
+        } else {
+            assert(labels(locals@,pc,(i+1) as nat)==prior);
+        }
+        assert(index<prior.len() ==>
+            labels(locals@,pc,(i+1) as nat)[index as int]==prior[index as int]);
+        i+=1;
+    }
+    found
+}
+
+// luaF_getlocalname never skips ahead past a future declaration.
+spec fn begun(src:Seq<Local>,pc:u32,n:int) -> int
+    decreases n
+{
+    if n<=0 {0int}
+    else {
+        let prior=begun(src,pc,n-1);
+        if prior==n-1 && src[n-1].start<=pc {n} else {prior}
+    }
+}
+
+proof fn future_stops(src:Seq<Local>,pc:u32,k:int,n:int)
+    requires 0<=k<n<=src.len(),begun(src,pc,k)==k,src[k].start>pc,
+    ensures begun(src,pc,n)==k,
+    decreases n-k
+{
+    if n>k+1 {future_stops(src,pc,k,n-1);}
+    assert(begun(src,pc,n-1)==k);
+}
+
+spec fn prefix_names(src:Seq<Local>,pc:u32) -> Seq<Option<usize>> {
+    let early=src.subrange(0,begun(src,pc,src.len() as int));
+    labels(early,pc,early.len())
+}
+
+fn active_prefix(locals:&[Local],pc:u32) -> (out:&[Local])
+    ensures
+        out@==locals@.subrange(0,begun(locals@,pc,locals.len() as int)),
+        out.len()<=locals.len(),
+        forall |j:int| 0<=j<out.len() ==> (#[trigger] out@[j]).start<=pc,
+        out.len()<locals.len() ==> locals@[out.len() as int].start>pc,
+{
+    let mut n=0usize;
+    while n<locals.len() && locals[n].start<=pc
+        invariant
+            n<=locals.len(),begun(locals@,pc,n as int)==n,
+            forall |j:int| 0<=j<n ==> (#[trigger] locals@[j]).start<=pc,
+        decreases locals.len()-n,
+    {
+        assert(begun(locals@,pc,n+1)==n+1);
+        n+=1;
+    }
+    proof {
+        if n<locals.len() {
+            future_stops(locals@,pc,n as int,locals.len() as int);
+        }
+    }
+    let out=vstd::slice::slice_subrange(locals,0,n);
+    assert forall |j:int| 0<=j<out.len() implies (#[trigger] out@[j]).start<=pc by {
+        assert(out@[j]==locals@[j]);
+    }
+    out
+}
+
+fn inactive_name(locals:&[Local],index:usize) -> (out:Option<usize>)
+    ensures ({
+        let names=prefix_names(locals@,0);
+        out==if index<names.len() {names[index as int]} else {None}
+    }),
+{
+    raw_name(active_prefix(locals,0),0,index)
+}
+
+fn register_name(locals:&[Local],pc:u32,regs:&[Slot],limit:usize,index:usize)
+    -> (out:Option<Binding>)
+    ensures ({
+        let names=prefix_names(locals@,pc);
+        let visible=size(names.len(),limit as nat,regs@.len());
+        &&& out.is_some()==(index<visible)
+        &&& index<visible ==> out==Some((
+            if index<names.len() {names[index as int]} else {None},
+            regs@[index as int]))
+    }),
+{
+    let active=active_prefix(locals,pc);
+    let bindings=materialize(active,pc,regs,limit);
+    if index>=bindings.len() {return None;}
+    let entry=bindings[index];
+    let raw=raw_name(active,pc,index);
+    assert(entry.0==raw);
+    Some((raw,entry.1))
+}
+
+// The transfer starts at one-based base. A vararg name can occupy
+// exactly one additional slot past the fixed parameters.
+fn entry_parameter(base:usize,count:usize,index:usize,vararg:bool) -> (out:Option<usize>)
+    ensures
+        out.is_some()==(base>0 && base-1<=index &&
+            (index<base-1+count || (vararg && index==base-1+count))),
+        out.is_some() ==> out.unwrap()==index+1-base,
+{
+    let Some(start)=base.checked_sub(1) else {return None;};
+    let Some(offset)=index.checked_sub(start) else {return None;};
+    if offset>count || (offset==count && !vararg) {return None;}
+    Some(offset)
+}
+
 // Project the current frame, including its already-filtered vararg view.
 // A slot is a cell identity. Its contents may change after the lookup.
 fn select(locals:&[Local],pc:u32,regs:&[Slot],limit:usize,extra:&[Slot],raw:i64)
     -> (out:Option<Slot>)
     ensures ({
         let n=signed(raw);
-        let names=labels(locals@,pc,locals@.len());
+        let names=prefix_names(locals@,pc);
         let visible=size(names.len(),limit as nat,regs@.len());
         out==if 1<=n<=visible {Some(regs@[n-1])}
              else if 1<=-n<=extra.len() {Some(extra@[-n-1])}
@@ -140,7 +273,8 @@ fn select(locals:&[Local],pc:u32,regs:&[Slot],limit:usize,extra:&[Slot],raw:i64)
 {
     let n=indices::debug_integer(raw);
     assert(n==signed(raw));
-    let bindings=materialize(locals,pc,regs,limit);
+    let active=active_prefix(locals,pc);
+    let bindings=materialize(active,pc,regs,limit);
     if n<0 {
         let index=(-n-1) as usize;
         if index<extra.len() {Some(extra[index])} else {None}
@@ -196,7 +330,7 @@ struct Frame {
 
 spec fn in_frame(frame:Frame,raw:i64) -> Option<Slot> {
     let n=signed(raw);
-    let names=labels(frame.entries@,frame.pc,frame.entries@.len());
+    let names=prefix_names(frame.entries@,frame.pc);
     let visible=size(names.len(),frame.limit as nat,frame.regs@.len());
     if 1<=n<=visible {Some(frame.regs@[n-1])}
     else if (frame.flags & 1)!=0 && 1<=-n<=frame.extra.len() {Some(frame.extra@[-n-1])}

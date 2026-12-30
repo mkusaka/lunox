@@ -89,6 +89,11 @@ def portable(work, mode, rust=None):
                          env={"LC_ALL": "C", "TZ": "UTC", "PATH": ""})
     result = summarize(run, "all")
     if b"testC not active" in run.stdout:
+        # Preserve the failing operation and the last completed phase.
+        # These streams belong to the isolated public test driver.
+        for stream in (run.stdout, run.stderr):
+            if stream:
+                print(f"{label} driver tail: {stream[-1200:]!r}", flush=True)
         raise SystemExit(f"{label} portable all.lua ({mode}) skipped internal tests")
     if not result.passed:
         raise SystemExit(f"{label} portable all.lua ({mode}) failed: {result.status}")

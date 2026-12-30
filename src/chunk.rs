@@ -73,6 +73,17 @@ pub struct Local {
     pub end_pc: u32,
 }
 
+impl DebugInfo {
+    // luaF_getlocalname stops at the first declaration that has not
+    // started. Inactive functions use this same scan at PC zero.
+    pub(crate) fn active_locals(&self, pc: u32) -> impl Iterator<Item = &Local> {
+        self.locals
+            .iter()
+            .take_while(move |v| v.start_pc <= pc)
+            .filter(move |v| pc < v.end_pc)
+    }
+}
+
 // Standard little-endian Lua 5.5.1 header. The four width-prefixed
 // reference values below are checked against Rust encodings in the tests.
 const HEADER: &[u8; 40] = b"\x1bLua\x55\0\x19\x93\r\n\x1a\n\
