@@ -9715,6 +9715,130 @@ static void check_sync_live_handler(void) {
     lua_close(L);
 }
 
+static int edit_yield_call_caller(lua_State *L) {
+    int stage=(int)lua_tointeger(L,1);
+    lua_Debug caller;
+    assert(lua_getstack(L,2,&caller));
+    const char *name=lua_getlocal(L,&caller,1);
+    assert(name && !strcmp(name,"(C temporary)") && lua_tointeger(L,-1)==(stage==1 ? 7 : 18));
+    lua_pop(L,1);
+    lua_pushinteger(L,stage==1 ? 8 : 19);
+    assert(lua_setlocal(L,&caller,1));
+    if (stage==2) {
+        lua_newtable(L);
+        lua_pushinteger(L,54);
+        lua_setfield(L,-2,"live");
+        assert(lua_setlocal(L,&caller,2));
+        assert(lua_gc(L,LUA_GCCOLLECT)==0);
+    }
+    lua_pushinteger(L,99);
+    return 1;
+}
+
+static int yield_call_finish(lua_State *L, int status, lua_KContext context) {
+    int mode=(int)context;
+    assert(status==(mode>=2 ? LUA_YIELD : LUA_OK));
+    assert(lua_gettop(L)==3 && lua_tointeger(L,1)==(mode>=2 ? 19 : 8));
+    assert(lua_tointeger(L,3)==99);
+    if (mode>=2) {
+        assert(lua_istable(L,2));
+        assert(lua_getfield(L,2,"live")==LUA_TNUMBER && lua_tointeger(L,-1)==54);
+    } else assert(lua_isnil(L,2));
+    return 0;
+}
+
+static int yield_call_outer(lua_State *L) {
+    int mode=(int)lua_tointeger(L,1);
+    assert(lua_isyieldable(L));
+    lua_settop(L,0);
+    lua_pushinteger(L,7);
+    lua_pushnil(L);
+    const char *source=mode>=2 ?
+        "local value=edit_yield_call_caller(1); coroutine.yield(value); return edit_yield_call_caller(2)" :
+        "local value=edit_yield_call_caller(1); return value";
+    assert(luaL_loadstring(L,source)==LUA_OK);
+    int status=LUA_OK;
+    if (mode%2) status=lua_pcallk(L,0,1,0,mode,yield_call_finish);
+    else lua_callk(L,0,1,mode,yield_call_finish);
+    return yield_call_finish(L,status,mode);
+}
+
+static void check_yield_call_slots(void) {
+    lua_State *L=luaL_newstate();
+    assert(L);
+    luaL_openselectedlibs(L,LUA_COLIBK,0);
+    lua_pushcfunction(L,edit_yield_call_caller);
+    lua_setglobal(L,"edit_yield_call_caller");
+    for (int mode=0;mode<=3;++mode) {
+        lua_State *T=lua_newthread(L);
+        lua_pushcfunction(T,yield_call_outer);
+        lua_pushinteger(T,mode);
+        int n=-1;
+        int status=lua_resume(T,L,1,&n);
+        if (mode>=2) {
+            assert(status==LUA_YIELD && n==1 && lua_tointeger(T,-1)==99);
+            lua_pop(T,n);
+            lua_Debug caller;
+            assert(lua_getstack(T,2,&caller));
+            assert(lua_getlocal(T,&caller,1) && lua_tointeger(T,-1)==8);
+            lua_pop(T,1);
+            lua_pushinteger(T,18);
+            assert(lua_setlocal(T,&caller,1));
+            status=lua_resume(T,L,0,&n);
+        }
+        assert(status==LUA_OK && n==0);
+        lua_pop(L,1);
+    }
+    lua_close(L);
+}
+
+static void *dispose_yield_prefix(void *ud, void *ptr, size_t old, size_t new_size) {
+    assert(old==5 && new_size==0);
+    ++*(int *)ud;
+    free(ptr);
+    return NULL;
+}
+
+static int yield_prefix_continue(lua_State *L, int status, lua_KContext context) {
+    assert(status==LUA_YIELD && context==0);
+    assert(lua_gettop(L)==1 && lua_isnil(L,1));
+    return 0;
+}
+
+static int yield_with_external_prefix(lua_State *L) {
+    int *disposed=lua_touserdata(L,lua_upvalueindex(1));
+    char *buffer=malloc(5);
+    assert(disposed && buffer);
+    memcpy(buffer,"held",5);
+    assert(lua_pushexternalstring(L,buffer,4,dispose_yield_prefix,disposed)==buffer);
+    assert(luaL_loadstring(L,"local value=coroutine.yield(99)")==LUA_OK);
+    lua_callk(L,0,0,0,yield_prefix_continue);
+    assert(0);
+    return 0;
+}
+
+static void check_yield_external_prefix(void) {
+    int disposed=0;
+    lua_State *L=luaL_newstate();
+    assert(L);
+    luaL_openselectedlibs(L,LUA_COLIBK,0);
+    lua_State *T=lua_newthread(L);
+    lua_pushlightuserdata(T,&disposed);
+    lua_pushcclosure(T,yield_with_external_prefix,1);
+    int n=-1;
+    assert(lua_resume(T,L,0,&n)==LUA_YIELD && n==1 && lua_tointeger(T,-1)==99);
+    lua_pop(T,n);
+    lua_Debug caller;
+    assert(lua_getstack(T,2,&caller));
+    assert(lua_gc(L,LUA_GCCOLLECT)==0 && disposed==0);
+    lua_pushnil(T);
+    assert(lua_setlocal(T,&caller,1));
+    assert(lua_gc(L,LUA_GCCOLLECT)==0 && disposed==1);
+    assert(lua_resume(T,L,0,&n)==LUA_OK && n==0);
+    lua_close(L);
+    assert(disposed==1);
+}
+
 static void guest_finalizer_reservation(void) {
     FinalLedger log={0};
     lua_State *L=lua_newstate(guest_final_alloc,&log,1);
@@ -9859,6 +9983,8 @@ static void alloc_test(void) {
     check_close_slots();
     check_gc_caller_slots();
     check_sync_call_slots();
+    check_yield_call_slots();
+    check_yield_external_prefix();
     check_sync_live_handler();
     for (int count=2;count<=3;++count)
         for (int converted=0;converted<=count;++converted)

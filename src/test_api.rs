@@ -166,12 +166,21 @@ static DISPATCH: Dispatch = Dispatch {
     closure: Some(Lua::invoke_api),
 };
 
+#[cfg(feature = "c-host")]
+struct ParkedPeerPrefix {
+    index: usize,
+    cells: super::locals::Bindings,
+    previous: super::locals::Bindings,
+}
+
 pub(super) struct ApiContinuation {
     resume_with: fn(Self, &mut Lua, Values) -> Result<Values>,
     #[cfg(feature = "c-host")]
     peer: Option<i64>,
     #[cfg(feature = "c-host")]
     held: bool,
+    #[cfg(feature = "c-host")]
+    prefix: Option<ParkedPeerPrefix>,
     slots: ApiStack,
     close: Vec<(i64, Value)>,
     // Preserve the original return values across every implicit closer.
@@ -185,8 +194,21 @@ pub(super) struct ApiContinuation {
 
 impl ApiContinuation {
     #[cfg(feature = "c-host")]
-    pub(super) fn saved_peer_values(&self) -> &[Value] {
-        &self.slots.values
+    pub(super) fn visit_peer_values(&self, mut visit: impl FnMut(&Value)) -> usize {
+        if let Some(prefix) = &self.prefix {
+            for (_, cell) in prefix.cells.iter() {
+                visit(&cell.borrow());
+            }
+            prefix.cells.len()
+        } else {
+            self.slots.values.iter().for_each(visit);
+            self.slots.values.len()
+        }
+    }
+
+    #[cfg(feature = "c-host")]
+    pub(super) fn shares_peer_prefix(&self) -> bool {
+        self.prefix.is_some()
     }
 
     #[cfg(feature = "c-host")]
@@ -224,6 +246,7 @@ impl ApiContinuation {
             close,
             peer,
             held: false,
+            prefix: None,
             returning: None,
             context: None,
             protected: false,
@@ -266,22 +289,58 @@ impl ApiContinuation {
 
     #[cfg(feature = "c-host")]
     pub(super) fn peer_call(
-        slots: ApiStack,
+        lua: &mut Lua,
+        mut slots: ApiStack,
+        prefix: Option<(usize, super::locals::Bindings)>,
         closing: Vec<usize>,
         handle: i64,
         count: i64,
         protected: bool,
     ) -> Self {
+        let prefix = prefix.and_then(|(index, cells)| {
+            let frame = lua.debug_state.locals.get_mut(index)?;
+            let previous = std::mem::replace(&mut frame.bindings, cells.clone());
+            // The cells own the values while parked. Retain only the
+            // slot positions needed to rebuild the continuation stack.
+            slots.values.fill(Nil);
+            Some(ParkedPeerPrefix {
+                index,
+                cells,
+                previous,
+            })
+        });
         Self {
             direct: false,
             protected,
             count,
+            prefix,
             ..Self::peer(slots, closing, Some(handle))
         }
     }
 
     pub(super) fn trace(&self, mut visit: impl FnMut(&Value)) {
+        #[cfg(feature = "c-host")]
+        self.visit_peer_values(&mut visit);
+        #[cfg(not(feature = "c-host"))]
         self.slots.values.iter().for_each(&mut visit);
+        self.trace_contents(visit);
+    }
+
+    pub(super) fn activate(&self, roots: &mut super::gc::Roots) {
+        #[cfg(feature = "c-host")]
+        if let Some(prefix) = &self.prefix {
+            for (_, cell) in prefix.cells.iter() {
+                roots.slot(cell);
+            }
+        } else {
+            roots.values(&self.slots.values);
+        }
+        #[cfg(not(feature = "c-host"))]
+        roots.values(&self.slots.values);
+        self.trace_contents(|value| roots.value(value));
+    }
+
+    fn trace_contents(&self, mut visit: impl FnMut(&Value)) {
         for slot in &self.slots.upvalues {
             visit(&slot.borrow());
         }
@@ -299,10 +358,20 @@ impl ApiContinuation {
         }
     }
 
-    fn into_active(self, _lua: &Lua) -> Self {
+    fn into_active(self, _lua: &mut Lua) -> Self {
         #[cfg(feature = "c-host")]
         if _lua.peer.is_some() {
             let mut frame = self;
+            if let Some(prefix) = frame.prefix.take() {
+                for (value, (_, cell)) in frame.slots.values.iter_mut().zip(prefix.cells.iter()) {
+                    *value = cell.borrow().clone();
+                }
+                if let Some(debug) = _lua.debug_state.locals.get_mut(prefix.index)
+                    && Rc::ptr_eq(&debug.bindings, &prefix.cells)
+                {
+                    debug.bindings = prefix.previous;
+                }
+            }
             for (index, value) in &mut frame.close {
                 *value = frame.slots.get(*index);
             }
@@ -652,6 +721,8 @@ impl Lua {
                     peer: None,
                     #[cfg(feature = "c-host")]
                     held: false,
+                    #[cfg(feature = "c-host")]
+                    prefix: None,
                     slots,
                     close,
                     returning: Some(result?),
@@ -834,6 +905,8 @@ impl Lua {
                             peer: None,
                             #[cfg(feature = "c-host")]
                             held: false,
+                            #[cfg(feature = "c-host")]
+                            prefix: None,
                             slots,
                             close: std::mem::take(close),
                             returning: None,

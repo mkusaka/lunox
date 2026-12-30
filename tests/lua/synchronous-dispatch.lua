@@ -65,4 +65,22 @@ for _, n in ipairs{0, 1, 10, 30, 75, 150} do
     assert(not ok and msg == "nested" and calls == 1)
     assert(probe() == base)
 end
+-- Retrying a failing message handler uses the active metamethod depth.
+-- The overflow retry itself reaches the handler once before recovery.
+local function retry_chain(n)
+    if n == 0 then error("original", 0) end
+    local receiver = setmetatable({}, {__len=function() return retry_chain(n - 1) end})
+    return #receiver
+end
+for _, n in ipairs{0, 1, 7, 8, 9, 30, 150, 194, 195, 196, 197, 198} do
+    local calls = 0
+    local ok, value = xpcall(retry_chain, function(err)
+        calls = calls + 1
+        if err:find("C stack overflow", 1, true) then return "overflow" end
+        error("retry", 0)
+    end, n)
+    assert(not ok and value == "overflow")
+    assert(calls == math.max(1, base - n))
+    assert(probe() == base)
+end
 print("synchronous dispatch ok")

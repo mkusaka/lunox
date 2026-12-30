@@ -728,6 +728,74 @@ fn execute_integer_arithmetic(r: &mut Frame) -> (out: Result<()>)
     step(r)
 }
 
+spec fn register_condition(w: u32, regs: Seq<Value>, constants: Seq<Value>) -> bool {
+    if tag(w) == 66 || tag(w) == 67 {
+        taken(w, regs)
+    } else {
+        compare(w, regs, constants) == (w & (1u32 << 15) != 0)
+    }
+}
+
+// On ready comparisons and truth tests the following JMP has no
+// separate dispatch. TESTSET alone copies B, on the taken edge.
+fn execute_register_condition(r: &mut Frame) -> (out: Result<()>)
+    requires
+        old(r).pc < old(r).code.len(),
+        57 <= tag(old(r).code@[old(r).pc as int]) <= 67,
+        valid(old(r).code@[old(r).pc as int], old(r).regs@,
+            old(r).constants@, old(r).pc as int, old(r).code@),
+    ensures
+        out.is_ok(),
+        final(r).code@ == old(r).code@,
+        final(r).constants@ == old(r).constants@,
+        ({
+            let w = old(r).code@[old(r).pc as int];
+            let branch = old(r).code@[old(r).pc + 1];
+            let take = register_condition(w, old(r).regs@, old(r).constants@);
+            &&& final(r).pc == old(r).pc + 2 + if take { delta(branch) } else { 0 }
+            &&& final(r).regs@ == if tag(w) == 67 && take {
+                old(r).regs@.update(a_of(w), old(r).regs@[b_of(w)])
+            } else {
+                old(r).regs@
+            }
+        }),
+{
+    step(r)
+}
+
+// Loads consume the current word and either consume LOADKX's EXTRAARG
+// or skip LFALSESKIP's paired LOADTRUE. Only LOADNIL spans a range.
+fn execute_register_load(r: &mut Frame) -> (out: Result<()>)
+    requires
+        old(r).pc < old(r).code.len(),
+        1 <= tag(old(r).code@[old(r).pc as int]) <= 8,
+        valid(old(r).code@[old(r).pc as int], old(r).regs@,
+            old(r).constants@, old(r).pc as int, old(r).code@),
+    ensures
+        out.is_ok(),
+        final(r).code@ == old(r).code@,
+        final(r).constants@ == old(r).constants@,
+        ({
+            let w = old(r).code@[old(r).pc as int];
+            let a = a_of(w);
+            let pc = old(r).pc as int;
+            let regs = old(r).regs@;
+            let constants = old(r).constants@;
+            let code = old(r).code@;
+            &&& final(r).pc == pc + if tag(w) == 4 || tag(w) == 6 { 2int } else { 1int }
+            &&& final(r).regs@ == match tag(w) {
+                1 => regs.update(a, Value::Int((bx_of(w) - 65535) as i64)),
+                2 => regs.update(a, Value::FloatImmediate((bx_of(w) - 65535) as i64)),
+                3 => regs.update(a, constants[bx_of(w)]),
+                4 => regs.update(a, constants[delta(code[pc + 1]) + 16777215]),
+                8 => cleared(regs, a, (b_of(w) + 1) as nat),
+                _ => regs.update(a, Bool(tag(w) == 7)),
+            }
+        }),
+{
+    step(r)
+}
+
 fn step(r:&mut Frame) -> (out:Result<()>)
     requires
         old(r).pc < old(r).code.len(),

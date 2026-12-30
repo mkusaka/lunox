@@ -1035,6 +1035,24 @@ quotient and remainder paths, including SHLI's reversed operand order.
 The projection assumes integer operands, a validated suffix, and
 nonzero divisors. Float results and metamethod dispatch remain open.
 
+The `execute_register_condition` specialization connects integer
+comparisons EQ, LT, LE, EQK and the immediate comparisons with TEST
+and TESTSET. A ready result is compared against the instruction's
+condition bit. A match takes the paired JMP without an independent
+dispatch, and a mismatch skips it. Only a matching TESTSET copies B
+into A. Source checks pin the operand forms, integer and truth
+predicates, condition completion and paired jump. Float comparisons
+and yielding metamethod comparisons remain outside this projection.
+
+The `execute_register_load` specialization distinguishes signed
+integer and float immediates, direct and extended pool operands,
+boolean loads, and the inclusive LOADNIL range. A validated LOADKX
+consumes its EXTRAARG without dispatching it. LFALSESKIP skips its
+paired LOADTRUE. All other load forms advance one word. Source checks
+pin the load arms, validated slot spans, pool access and EXTRAARG
+decoding. The scalar proof abstracts literal materialization from the
+pool and represents the exact signed input to the LOADF cast.
+
 ## Arithmetic and runtime models
 
 [`floor.rs`](floor.rs) verifies the signed `floor_pair` kernel from
@@ -3259,6 +3277,24 @@ ordinal binds its live prefix cell when that cell has a visible slot
 view. Equal initial function values in different slots remain distinct
 cells. Hook and absent-view paths use the copied handler. This C cell
 override does not enable the synthetic Lua builtin slots.
+
+A yieldable C continuation parks its prefix with the same shared cells
+used by its debug frame. The parked visitor reads those cells and
+reactivation roots the cells themselves, so later edits remain visible.
+Resume and unwind take the shared prefix once, write back the current
+values, and restore the saved binding only if the frame still holds
+the same binding identity. Pending close values are refreshed after
+writeback. The model assumes stable slot ordinals and represents the
+binding identity check separately from equality of cell payloads.
+
+Once the parked sharing view has been installed, the continuation
+fills its redundant stack storage with nil while preserving every slot
+position. The GC visitor and reactivation continue to use the shared
+cells, so overwriting a cell replaces the value observed through this
+prefix. Resume rebuilds the stack from current cells even though its
+backing array contained only nil. The checker follows the conditional
+fill, live-cell visits, and writeback. Other roots, including close
+records, can independently retain a value.
 
 This slice assumes ordinary byte-string operands, disjoint register cells,
 a representable total length and no intervening hook or collection effect.

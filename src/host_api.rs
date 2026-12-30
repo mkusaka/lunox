@@ -1063,13 +1063,24 @@ impl Lua {
         let target = s.pop()?;
         let handler = (handler != Nil).then_some(handler);
         let previous = std::mem::take(&mut self.handler_exhausted);
-        let result = self.host_nested_call(target, args, handler, protected);
+        let call = |vm: &mut Self, slots: Option<&super::locals::Bindings>| {
+            let prefix = slots.map(|slots| (vm.debug_state.locals.len() - 1, slots.clone()));
+            let result = vm.host_nested_call(target, args, handler, protected)?;
+            Ok((result, prefix))
+        };
+        let result = if s.values.is_empty() {
+            call(self, None)
+        } else {
+            self.with_host_slot_view(s, call)
+        };
         let exhausted = std::mem::replace(&mut self.handler_exhausted, previous);
-        let (paused, mut values) = result?;
+        let ((paused, mut values), prefix) = result?;
         if paused {
             let slots = std::mem::replace(s, ApiStack::new(&[], vec![])?);
             let frame = super::test_api::ApiContinuation::peer_call(
+                self,
                 slots,
+                prefix,
                 std::mem::take(closing),
                 handle,
                 results,

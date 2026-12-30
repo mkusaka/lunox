@@ -827,6 +827,10 @@ and control flow through callbacks.
   and writes to the saved `lua_callk` or `lua_pcallk` caller reach the
   slots that its continuation will receive. The caller's prefix stays rooted
   until it reappears on return or the thread is closed.
+  During a yieldable call the active and parked debugger views share
+  the same cells. The parked stack retains slot positions without a
+  second copy of the old external string. Replacing its last reference
+  allows the next collection to release it before resumption.
   Transport failure and process-wide exhaustion can still
   abort the process. The adapter distinguishes the interned memory-error
   message passed to `lua_error` from an external string with the same bytes.

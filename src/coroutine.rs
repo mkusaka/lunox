@@ -323,7 +323,13 @@ impl Threads {
                 let Activation::Api(frame) = &mut stack[position] else {
                     return None;
                 };
-                Some(frame.peer_values())
+                if frame.shares_peer_prefix() {
+                    // The debug frame owns the same cells during
+                    // suspension and active execution of the callee.
+                    None
+                } else {
+                    Some(frame.peer_values())
+                }
             }
             _ => None,
         }
@@ -481,7 +487,7 @@ impl Threads {
                             [
                                 Activation::Api(frame),
                                 Activation::Protected(_, Some(depth)) | Activation::Call(depth),
-                            ] => Some((*depth, frame.saved_peer_values())),
+                            ] => Some((*depth, frame)),
                             _ => None,
                         })
                         .peekable();
@@ -493,10 +499,9 @@ impl Threads {
                             visit(function);
                             break;
                         }
-                        if let Some((_, slots)) = parents.next_if(|(depth, _)| *depth == i + 1) {
+                        if let Some((_, frame)) = parents.next_if(|(depth, _)| *depth == i + 1) {
                             visit(function);
-                            slots.iter().for_each(&mut visit);
-                            active += slots.len();
+                            active += frame.visit_peer_values(&mut visit);
                         } else if let Some(frame) = debug.locals.get(i) {
                             visit(frame.original_function(function));
                             frame.visit_host_slots(function, |value| {
@@ -799,7 +804,7 @@ impl Lua {
         for activation in stack {
             match activation {
                 Activation::Lua(frame) => frame.activate(self),
-                Activation::Api(frame) => frame.trace(|v| self.roots.value(v)),
+                Activation::Api(frame) => frame.activate(&mut self.roots),
                 Activation::Closing(handler, _) | Activation::Protected(Some(handler), _) => {
                     self.roots.value(handler)
                 }
@@ -822,7 +827,7 @@ impl Lua {
             .api_request
             .take()
             .ok_or("missing API continuation")?;
-        continuation.trace(|v| self.roots.value(v));
+        continuation.activate(&mut self.roots);
         stack.push(Activation::Api(continuation));
         #[cfg(feature = "c-host")]
         if !self.threads.peer_callee.is_empty() {

@@ -1241,6 +1241,94 @@ proof fn aliased_handler_values_keep_distinct_cells(
         cells.update(selected, replacement)[other] == cells[other],
 {}
 
+// Keep the continuation's snapshot in the unshared case. A parked
+// shared prefix roots the cell identities and reads their latest values.
+spec fn parked_prefix_values(snapshot: Seq<usize>, cells: Seq<usize>, shared: bool) -> Seq<usize> {
+    if shared { cells } else { snapshot }
+}
+
+fn resume_parked_prefix(
+    slots: &mut Vec<usize>, cells: &[usize], binding: &mut Option<usize>,
+    parked: &mut bool, parked_identity: usize, previous: usize,
+)
+    requires old(slots)@.len() == cells@.len(),
+    ensures
+        !*final(parked),
+        final(slots)@ =~= parked_prefix_values(old(slots)@, cells@, *old(parked)),
+        *final(binding) == if *old(parked) && *old(binding) == Some(parked_identity) {
+            Some(previous)
+        } else {
+            *old(binding)
+        },
+{
+    if *parked {
+        *parked = false;
+        operator_writeback(slots, cells);
+        if *binding == Some(parked_identity) {
+            *binding = Some(previous);
+        }
+    }
+}
+
+// The close list records slot ordinals. Close values are refreshed
+// from the active stack after the prefix has been written back.
+proof fn resumed_close_reads_current_prefix(
+    snapshot: Seq<usize>, cells: Seq<usize>, shared: bool, ordinal: int,
+)
+    requires snapshot.len() == cells.len(), 0 < ordinal <= snapshot.len(),
+    ensures parked_prefix_values(snapshot, cells, shared)[ordinal - 1]
+        == if shared { cells[ordinal - 1] } else { snapshot[ordinal - 1] },
+{}
+
+// A parked continuation keeps its slot count for writeback but, once
+// the shared cells are installed, no prior value in that backing array.
+fn clear_parked_backing(
+    slots: &mut Vec<usize>, cells: &[usize], shared: bool, nil: usize,
+)
+    requires old(slots)@.len() == cells@.len(),
+    ensures
+        final(slots)@.len() == old(slots)@.len(),
+        shared ==> forall|i: int| 0 <= i < final(slots)@.len()
+            ==> (#[trigger] final(slots)@[i]) == nil,
+        !shared ==> final(slots)@ =~= old(slots)@,
+        parked_prefix_values(final(slots)@, cells@, shared)
+            =~= parked_prefix_values(old(slots)@, cells@, shared),
+{
+    if shared {
+        let mut i = 0;
+        while i < slots.len()
+            invariant
+                i <= slots@.len(),
+                slots@.len() == old(slots)@.len(),
+                forall|j: int| 0 <= j < i ==> (#[trigger] slots@[j]) == nil,
+            decreases slots@.len() - i,
+        {
+            slots.set(i, nil);
+            i += 1;
+        }
+    }
+}
+
+fn cleared_backing_roundtrip(
+    slots: &mut Vec<usize>, initial_cells: &[usize], current_cells: &[usize], nil: usize,
+)
+    requires old(slots)@.len() == initial_cells@.len() == current_cells@.len(),
+    ensures final(slots)@ =~= current_cells@,
+{
+    clear_parked_backing(slots, initial_cells, true, nil);
+    operator_writeback(slots, current_cells);
+}
+
+// The visitor sees the replacement instead of the old copy for this
+// slot. Reachability from all other roots remains a separate question.
+proof fn shared_trace_observes_replacement(
+    backing: Seq<usize>, cells: Seq<usize>, index: int, replacement: usize,
+)
+    requires backing.len() == cells.len(), 0 <= index < cells.len(),
+    ensures parked_prefix_values(backing, cells.update(index, replacement), true)[index]
+        == replacement,
+{}
+
 // Unary arithmetic publishes both the original operand and its duplicate
 // before dispatch. Failure keeps both slots, including callback edits.
 fn duplicate_operator_operand(slots: &mut Vec<usize>)

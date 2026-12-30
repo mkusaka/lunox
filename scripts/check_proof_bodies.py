@@ -2701,11 +2701,96 @@ void lua_rawseti(lua_State *L,int i,lua_Integer k) {
             raise ValueError("review active register limits and readable lexical bindings")
         coroutine = (ROOT / "src/coroutine.rs").read_text(encoding="utf8")
         saved_values = """    #[cfg(feature = "c-host")]
-    pub(super) fn saved_peer_values(&self) -> &[Value] {
-        &self.slots.values
+    pub(super) fn visit_peer_values(&self, mut visit: impl FnMut(&Value)) -> usize {
+        if let Some(prefix) = &self.prefix {
+            for (_, cell) in prefix.cells.iter() {
+                visit(&cell.borrow());
+            }
+            prefix.cells.len()
+        } else {
+            self.slots.values.iter().for_each(visit);
+            self.slots.values.len()
+        }
     }"""
         api = (ROOT / "src/test_api.rs").read_text(encoding="utf8")
-        if api.count(saved_values) != 1:
+        park_prefix = """    pub(super) fn peer_call(
+        lua: &mut Lua,
+        mut slots: ApiStack,
+        prefix: Option<(usize, super::locals::Bindings)>,
+        closing: Vec<usize>,
+        handle: i64,
+        count: i64,
+        protected: bool,
+    ) -> Self {
+        let prefix = prefix.and_then(|(index, cells)| {
+            let frame = lua.debug_state.locals.get_mut(index)?;
+            let previous = std::mem::replace(&mut frame.bindings, cells.clone());
+            // The cells own the values while parked. Retain only the
+            // slot positions needed to rebuild the continuation stack.
+            slots.values.fill(Nil);
+            Some(ParkedPeerPrefix {
+                index,
+                cells,
+                previous,
+            })
+        });
+        Self {
+            direct: false,
+            protected,
+            count,
+            prefix,
+            ..Self::peer(slots, closing, Some(handle))
+        }
+    }"""
+        activate_prefix = """    pub(super) fn activate(&self, roots: &mut super::gc::Roots) {
+        #[cfg(feature = "c-host")]
+        if let Some(prefix) = &self.prefix {
+            for (_, cell) in prefix.cells.iter() {
+                roots.slot(cell);
+            }
+        } else {
+            roots.values(&self.slots.values);
+        }
+        #[cfg(not(feature = "c-host"))]
+        roots.values(&self.slots.values);
+        self.trace_contents(|value| roots.value(value));
+    }"""
+        restore_prefix = """    fn into_active(self, _lua: &mut Lua) -> Self {
+        #[cfg(feature = "c-host")]
+        if _lua.peer.is_some() {
+            let mut frame = self;
+            if let Some(prefix) = frame.prefix.take() {
+                for (value, (_, cell)) in frame.slots.values.iter_mut().zip(prefix.cells.iter()) {
+                    *value = cell.borrow().clone();
+                }
+                if let Some(debug) = _lua.debug_state.locals.get_mut(prefix.index)
+                    && Rc::ptr_eq(&debug.bindings, &prefix.cells)
+                {
+                    debug.bindings = prefix.previous;
+                }
+            }
+            for (index, value) in &mut frame.close {
+                *value = frame.slots.get(*index);
+            }
+            return frame;
+        }
+        self
+    }
+
+    pub(super) fn close(self, lua: &mut Lua, result: Result<()>) -> Result<()> {
+        self.into_active(lua)
+            .finish(lua, result.map(|()| vec![]))
+            .map(|_| ())
+    }"""
+        shared_debug_row = """                if frame.shares_peer_prefix() {
+                    // The debug frame owns the same cells during
+                    // suspension and active execution of the callee.
+                    None
+                } else {
+                    Some(frame.peer_values())
+                }"""
+        if (any(api.count(piece) != 1 for piece in (saved_values, park_prefix, activate_prefix, restore_prefix))
+                or coroutine.count(shared_debug_row) != 1):
             raise ValueError("review suspended C caller stack projection")
         parent_depth = """        let original = self.debug_state.stack.len();
         let mut frames = vec![Activation::Protected(handler, Some(original))];
@@ -2722,7 +2807,7 @@ void lua_rawseti(lua_State *L,int i,lua_Integer k) {
                 self.threads.peer_callee = frames;
                 Ok((true, values))
             }"""
-        parent_append = """        continuation.trace(|v| self.roots.value(v));
+        parent_append = """        continuation.activate(&mut self.roots);
         stack.push(Activation::Api(continuation));
         #[cfg(feature = "c-host")]
         if !self.threads.peer_callee.is_empty() {
@@ -2734,13 +2819,24 @@ void lua_rawseti(lua_State *L,int i,lua_Integer k) {
         let target = s.pop()?;
         let handler = (handler != Nil).then_some(handler);
         let previous = std::mem::take(&mut self.handler_exhausted);
-        let result = self.host_nested_call(target, args, handler, protected);
+        let call = |vm: &mut Self, slots: Option<&super::locals::Bindings>| {
+            let prefix = slots.map(|slots| (vm.debug_state.locals.len() - 1, slots.clone()));
+            let result = vm.host_nested_call(target, args, handler, protected)?;
+            Ok((result, prefix))
+        };
+        let result = if s.values.is_empty() {
+            call(self, None)
+        } else {
+            self.with_host_slot_view(s, call)
+        };
         let exhausted = std::mem::replace(&mut self.handler_exhausted, previous);
-        let (paused, mut values) = result?;
+        let ((paused, mut values), prefix) = result?;
         if paused {
             let slots = std::mem::replace(s, ApiStack::new(&[], vec![])?);
             let frame = super::test_api::ApiContinuation::peer_call(
+                self,
                 slots,
+                prefix,
                 std::mem::take(closing),
                 handle,
                 results,
@@ -2777,7 +2873,7 @@ void lua_rawseti(lua_State *L,int i,lua_Integer k) {
                             [
                                 Activation::Api(frame),
                                 Activation::Protected(_, Some(depth)) | Activation::Call(depth),
-                            ] => Some((*depth, frame.saved_peer_values())),
+                            ] => Some((*depth, frame)),
                             _ => None,
                         })
                         .peekable();
@@ -2789,10 +2885,9 @@ void lua_rawseti(lua_State *L,int i,lua_Integer k) {
                             visit(function);
                             break;
                         }
-                        if let Some((_, slots)) = parents.next_if(|(depth, _)| *depth == i + 1) {
+                        if let Some((_, frame)) = parents.next_if(|(depth, _)| *depth == i + 1) {
                             visit(function);
-                            slots.iter().for_each(&mut visit);
-                            active += slots.len();
+                            active += frame.visit_peer_values(&mut visit);
                         } else if let Some(frame) = debug.locals.get(i) {
                             visit(frame.original_function(function));
                             frame.visit_host_slots(function, |value| {
@@ -3770,7 +3865,28 @@ impl HostStrings {
             raise ValueError("review bytevm roots against trace_frame")
         frame = (ROOT / "src/test_api.rs").read_text(encoding="utf8")
         if frame.count("""    pub(super) fn trace(&self, mut visit: impl FnMut(&Value)) {
+        #[cfg(feature = "c-host")]
+        self.visit_peer_values(&mut visit);
+        #[cfg(not(feature = "c-host"))]
         self.slots.values.iter().for_each(&mut visit);
+        self.trace_contents(visit);
+    }
+
+    pub(super) fn activate(&self, roots: &mut super::gc::Roots) {
+        #[cfg(feature = "c-host")]
+        if let Some(prefix) = &self.prefix {
+            for (_, cell) in prefix.cells.iter() {
+                roots.slot(cell);
+            }
+        } else {
+            roots.values(&self.slots.values);
+        }
+        #[cfg(not(feature = "c-host"))]
+        roots.values(&self.slots.values);
+        self.trace_contents(|value| roots.value(value));
+    }
+
+    fn trace_contents(&self, mut visit: impl FnMut(&Value)) {
         for slot in &self.slots.upvalues {
             visit(&slot.borrow());
         }
@@ -5358,7 +5474,7 @@ impl HostStrings {
             .api_request
             .take()
             .ok_or("missing API continuation")?;
-        continuation.trace(|v| self.roots.value(v));
+        continuation.activate(&mut self.roots);
         stack.push(Activation::Api(continuation));
         #[cfg(feature = "c-host")]
         if !self.threads.peer_callee.is_empty() {
@@ -5382,11 +5498,13 @@ impl HostStrings {
                 self.threads.peer_callee = frames;
                 Ok((true, values))
             }"""
-        peer_request = """        let (paused, mut values) = result?;
+        peer_request = """        let ((paused, mut values), prefix) = result?;
         if paused {
             let slots = std::mem::replace(s, ApiStack::new(&[], vec![])?);
             let frame = super::test_api::ApiContinuation::peer_call(
+                self,
                 slots,
+                prefix,
                 std::mem::take(closing),
                 handle,
                 results,
@@ -5417,7 +5535,7 @@ impl HostStrings {
                 or rust.count("Err(stop) => return Ok(stop),") != 2
                 or rust.count("if std::mem::take(&mut self.debug_state.native_yield) {") != 2
                 or host.count(peer_request) != 1 or host.count(peer_recovery) != 1
-                or host.count("self.host_nested_call(target, args, handler, protected)") != 1
+                or host.count("vm.host_nested_call(target, args, handler, protected)?") != 1
                 or client.count("if(status==LUA_YIELD) longjmp(*L->handler,3);") != 1
                 or test_api.count("self.threads.api_request = Some((Some(method), Box::new(next)));") != 1
                 or test_api.count("self.threads.api_request = Some((\n                        target,") != 1):
@@ -9272,6 +9390,182 @@ fn primitive_math_with_mul(
             or meta.count(arithmetic_ready) != 1 or validate.count(arithmetic_validation) != 1
             or opcode.count("pub const fn sc(self) -> i64 {\n        self.c() as i64 - 127") != 1):
         raise ValueError("review integer binary register selection, helper consumption and result")
+    conditional_dispatch = """                Opcode::Test | Opcode::Testset => {
+                    let value = r.read(if name == Opcode::Test { a } else { b })?;
+                    if truth(&value) != ins.k() {
+                        r.jump(1)?;
+                    } else {
+                        if name == Opcode::Testset {
+                            r.write(a, value)?;
+                        }
+                        r.next_jump()?;
+                    }
+                }
+                Opcode::Eq
+                | Opcode::Lt
+                | Opcode::Le
+                | Opcode::Eqk
+                | Opcode::Eqi
+                | Opcode::Lti
+                | Opcode::Lei
+                | Opcode::Gti
+                | Opcode::Gei => {
+                    let op = match name {
+                        Opcode::Lt | Opcode::Lti => "<",
+                        Opcode::Le | Opcode::Lei => "<=",
+                        Opcode::Gti => ">",
+                        Opcode::Gei => ">=",
+                        _ => "==",
+                    };
+                    let rhs = match name {
+                        Opcode::Eqk => r.constant(b)?,
+                        Opcode::Eq | Opcode::Lt | Opcode::Le => r.read(b)?,
+                        _ if c != 0 => Value::Float(ins.sb() as f64),
+                        _ => Value::Int(ins.sb()),
+                    };
+                    let operation = self.prepare_binary(op, r.read(a)?, rhs)?;
+                    if let Some(step) = r.evaluate_visible(
+                        operation,
+                        Destination::Test(ins.k()),
+                        &mut self.debug_state,
+                    )? {
+                        return Ok(step);
+                    }
+                }"""
+    conditional_destination = """            Destination::Test(expected) if truth(&value) != expected => self.jump(1),
+            Destination::Test(_) => self.next_jump(),"""
+    conditional_jump = """fn paired_jump(code: &[u32], pc: &mut usize) -> Result<()> {
+    let branch = fetch_word(code, pc).ok_or("missing instruction")?;
+    if branch.opcode()? != Opcode::Jmp {
+        return Err("expected conditional jump".into());
+    }
+    jump_pc(pc, code.len(), branch.sj())
+}"""
+    conditional_frame = """    fn next_jump(&mut self) -> Result<()> {
+        paired_jump(&self.function.proto.code, &mut self.pc)
+    }
+
+    fn jump(&mut self, offset: i64) -> Result<()> {
+        jump_pc(&mut self.pc, self.function.proto.code.len(), offset)
+    }"""
+    conditional_validation = """        Eq | Lt | Le | Eqk | Eqi | Lti | Lei | Gti | Gei | Test | Testset => {
+            reg(a)?;
+            if matches!(name, Eq | Lt | Le | Testset) {
+                reg(b)?;
+            } else if name == Eqk {
+                constant(b)?;
+            }
+            require(p, next, Jmp)?;
+        }"""
+    conditional_equality = """fn equal(a: &Value, b: &Value) -> bool {
+    match (a, b) {
+        (Int(n), Float(x)) | (Float(x), Int(n)) => exact_int(*x) == Some(*n),
+        _ => a == b,
+    }
+}"""
+    conditional_operations = """        "==" => return Ok(Bool(equal(&a, &b))),
+        "~=" => return Ok(Bool(!equal(&a, &b))),
+        "<" | "<=" => return Ok(Bool(less(&a, &b)? || (op == "<=" && equal(&a, &b)))),
+        ">" | ">=" => return Ok(Bool(less(&b, &a)? || (op == ">=" && equal(&a, &b)))),"""
+    conditional_primitive_eq = """            "==" | "~="
+                if a == b
+                    || !matches!(
+                        (&a, &b),
+                        (Value::Table(_), Value::Table(_))
+                            | (Value::Userdata(_), Value::Userdata(_))
+                    ) =>
+            {
+                return binary(op, a, b).map(Operation::Ready);
+            }"""
+    arith_condition_ready = """        if numeric_primitive(op, &a, &b)
+            || (matches!(op, "<" | "<=" | ">" | ">=")
+                && matches!((&a, &b), (Value::Bytes(_), Value::Bytes(_))))
+            || (!matches!((&a, &b), (Value::Bytes(_), _) | (_, Value::Bytes(_)))
+                && self.raw_metatable(&a).is_none()
+                && self.raw_metatable(&b).is_none())
+        {
+            return binary(op, a, b).map(Operation::Ready);
+        }"""
+    stdlib = (ROOT / "src/stdlib.rs").read_text(encoding="utf8")
+    if (source.count(conditional_dispatch) != 1
+            or source.count(conditional_destination) != 1
+            or source.count(conditional_jump) != 1
+            or source.count(conditional_frame) != 1
+            or validate.count(conditional_validation) != 1
+            or ops.count(conditional_equality) != 1
+            or ops.count(conditional_operations) != 1
+            or meta.count(conditional_primitive_eq) != 1
+            or meta.count(arith_condition_ready) != 1
+            or arith_condition_ready.count("return binary(op, a, b).map(Operation::Ready);") != 1
+            or opcode.count("pub const fn sb(self) -> i64 {\n        self.b() as i64 - 127") != 1):
+        raise ValueError("review register comparisons and conditional JMP")
+    load_dispatch = """                Opcode::Loadi => r.write(a, Value::Int(ins.sbx()))?,
+                Opcode::Loadf => r.write(a, Value::Float(ins.sbx() as f64))?,
+                Opcode::Loadk => r.write(a, r.constant(ins.bx())?)?,
+                Opcode::Loadkx => {
+                    let idx = r.extra()?;
+                    r.write(a, r.constant(idx)?)?;
+                }
+                Opcode::Loadfalse | Opcode::Loadtrue | Opcode::Lfalseskip => {
+                    r.write(a, Value::Bool(name == Opcode::Loadtrue))?;
+                    if name == Opcode::Lfalseskip {
+                        r.jump(1)?;
+                    }
+                }
+                Opcode::Loadnil => {
+                    for i in a..=a + b {
+                        r.write(i, Value::Nil)?;
+                    }
+                }"""
+    load_extra = """fn fetch_extra(code: &[u32], pc: &mut usize) -> Result<usize> {
+    let word = fetch_word(code, pc).ok_or("missing instruction")?;
+    if word.opcode()? != Opcode::Extraarg {
+        return Err("expected EXTRAARG".into());
+    }
+    Ok(word.ax())
+}"""
+    load_frame_extra = """    fn extra(&mut self) -> Result<usize> {
+        fetch_extra(&self.function.proto.code, &mut self.pc)
+    }"""
+    load_pool = """    fn constant(&self, n: usize) -> Result<Value> {
+        Ok(
+            match self
+                .function
+                .proto
+                .constants
+                .get(n)
+                .ok_or("invalid constant index")?
+            {
+                Constant::Nil => Value::Nil,
+                Constant::Bool(b) => Value::Bool(*b),
+                Constant::Int(i) => Value::Int(*i),
+                Constant::Float(f) => Value::Float(*f),
+                Constant::Bytes(s) => Value::Bytes(s.clone()),
+            },
+        )
+    }"""
+    load_validation = """        Loadi | Loadf | Loadfalse | Loadtrue | Tbc => reg(a)?,
+        Loadk => {
+            reg(a)?;
+            constant(ins.bx())?;
+        }
+        Loadkx => {
+            reg(a)?;
+            constant(require(p, next, Extraarg)?.ax())?;
+        }
+        Loadnil => span(a, b + 1)?,
+        Lfalseskip => {
+            reg(a)?;
+            if require(p, next, Loadtrue)?.a() != a {
+                return Err("boolean result uses different registers".into());
+            }
+        }"""
+    if (source.count(load_dispatch) != 1
+            or source.count(load_extra) != 1
+            or source.count(load_frame_extra) != 1
+            or source.count(load_pool) != 1
+            or validate.count(load_validation) != 1):
+        raise ValueError("review register loads, pool conversion and literal PC advancement")
     print("register wire tags, operand methods and selected dispatch arms match")
 
 
