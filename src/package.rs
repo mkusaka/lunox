@@ -351,9 +351,6 @@ impl Lua {
         } else {
             TableSlot::new(|| loaded(false))
         };
-        let globals: &mut Table = &mut self.tables[0];
-        globals.install_field(b"package", Value::Table(Builtin::Package.id()));
-        globals.install_field(b"require", Value::Native("require"));
         self.modules = [
             Builtin::Package.id(),
             Builtin::Preload.id(),

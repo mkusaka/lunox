@@ -2,7 +2,7 @@
 #[path = "format.rs"]
 pub(crate) mod format;
 #[path = "pack.rs"]
-mod pack;
+pub(crate) mod pack;
 
 use crate::lexer::{Token, hex_number};
 use crate::vm::Value::{self, *};
@@ -171,7 +171,7 @@ pub(crate) fn less(a: &Value, b: &Value) -> Result<bool, String> {
     })
 }
 
-fn math(name: &str, args: &[Value]) -> Result<Vec<Value>, String> {
+pub(crate) fn math(name: &str, args: &[Value]) -> Result<Vec<Value>, String> {
     let x = args.first().ok_or("value expected")?;
     let second = || args.get(1).ok_or("second argument expected");
     let float = || as_float(x);
@@ -195,20 +195,6 @@ fn math(name: &str, args: &[Value]) -> Result<Vec<Value>, String> {
             (Int(i), Int(j)) => Int(i.wrapping_rem(*j)),
             (_, y) => Float(float()? % as_float(y)?),
         },
-        "math.min" | "math.max" => {
-            let mut best = x;
-            for y in &args[1..] {
-                let replace = if name == "math.max" {
-                    less(best, y)?
-                } else {
-                    less(y, best)?
-                };
-                if replace {
-                    best = y;
-                }
-            }
-            best.clone()
-        }
         "math.modf" => {
             if matches!(x, Int(_)) {
                 return Ok(vec![x.clone(), Float(0.0)]);
@@ -320,31 +306,99 @@ fn decode(s: &[u8], lax: bool) -> Option<(i64, usize)> {
     Some((code, width))
 }
 
+pub(crate) enum Utf8Error {
+    Integer(usize, String),
+    Argument(usize, &'static str),
+    // Values pushed before luaL_error stay visible on failed threads.
+    Decode(Vec<Value>, &'static str),
+}
+
+pub(crate) fn utf8(name: &str, args: &[Value]) -> Result<Vec<Value>, Utf8Error> {
+    let Some(Bytes(s)) = args.first() else {
+        return Err(Utf8Error::Argument(1, "string expected"));
+    };
+    if name == "utf8.offset" {
+        return offset(s, args);
+    }
+    if matches!(name, "utf8.codes" | "utf8.codes.strict" | "utf8.codes.lax") {
+        return codes(name, s, args.get(1));
+    }
+    let len = s.len() as i64;
+    let count = name == "utf8.len";
+    let start = relative(
+        opt_int(args.get(1), 1).map_err(|e| Utf8Error::Integer(2, e))?,
+        len,
+    );
+    let end = relative(
+        opt_int(args.get(2), if count { -1 } else { start })
+            .map_err(|e| Utf8Error::Integer(3, e))?,
+        len,
+    );
+    if start < 1 || (count && start > len + 1) {
+        return Err(Utf8Error::Argument(
+            2,
+            if count {
+                "initial position out of bounds"
+            } else {
+                "out of bounds"
+            },
+        ));
+    }
+    if end > len {
+        return Err(Utf8Error::Argument(
+            3,
+            if count {
+                "final position out of bounds"
+            } else {
+                "out of bounds"
+            },
+        ));
+    }
+    let lax = !matches!(args.get(3), None | Some(Nil | Bool(false)));
+    let mut pos = (start - 1) as usize;
+    let mut values = Vec::new();
+    let mut n = 0;
+    while pos < end as usize {
+        let Some((code, width)) = decode(&s[pos..], lax) else {
+            if count {
+                return Ok(vec![Nil, Int(pos as i64 + 1)]);
+            }
+            return Err(Utf8Error::Decode(values, "invalid UTF-8 code"));
+        };
+        pos += width;
+        n += 1;
+        if !count {
+            values.push(Int(code));
+        }
+    }
+    if !count {
+        return Ok(values);
+    }
+    Ok(vec![Int(n)])
+}
+
 // Keep the step functions private to the iterator protocol: the module
 // exports only utf8.codes, which returns the callable, state and initial index.
-fn codes(name: &str, args: Vec<Value>) -> Result<Vec<Value>, String> {
-    let mut args = args.into_iter();
-    let s = match args.next() {
-        Some(Bytes(s)) => s,
-        Some(n @ (Int(_) | Float(_))) => crate::ops::render(&n).into(),
-        _ => return Err("string expected".into()),
-    };
-    let control = args.next();
+fn codes(
+    name: &str,
+    s: &std::rc::Rc<Vec<u8>>,
+    control: Option<&Value>,
+) -> Result<Vec<Value>, Utf8Error> {
     let continuation = |i: usize| s.get(i).is_some_and(|b| b & 192 == 128);
     if name == "utf8.codes" {
         if continuation(0) {
-            return Err("invalid UTF-8 code".into());
+            return Err(Utf8Error::Argument(1, "invalid UTF-8 code"));
         }
         let step = if matches!(control, None | Some(Nil | Bool(false))) {
             "utf8.codes.strict"
         } else {
             "utf8.codes.lax"
         };
-        return Ok(vec![Native(step), Bytes(s), Int(0)]);
+        return Ok(vec![Native(step), Bytes(s.clone()), Int(0)]);
     }
     // The previous one-based byte offset is also the next zero-based
     // candidate. Skip the trailing bytes of the previous character.
-    let prior = control.as_ref().and_then(|v| integer(v).ok()).unwrap_or(0);
+    let prior = control.and_then(|v| integer(v).ok()).unwrap_or(0);
     let Ok(mut pos) = usize::try_from(prior) else {
         return Ok(vec![]);
     };
@@ -354,20 +408,24 @@ fn codes(name: &str, args: Vec<Value>) -> Result<Vec<Value>, String> {
     if pos >= s.len() {
         return Ok(vec![]);
     }
-    let (code, width) = decode(&s[pos..], name == "utf8.codes.lax").ok_or("invalid UTF-8 code")?;
+    let (code, width) = decode(&s[pos..], name == "utf8.codes.lax")
+        .ok_or_else(|| Utf8Error::Decode(vec![], "invalid UTF-8 code"))?;
     if continuation(pos + width) {
-        return Err("invalid UTF-8 code".into());
+        return Err(Utf8Error::Decode(vec![], "invalid UTF-8 code"));
     }
     Ok(vec![Int(pos as i64 + 1), Int(code)])
 }
 
-fn offset(s: &[u8], args: &[Value]) -> Result<Vec<Value>, String> {
+fn offset(s: &[u8], args: &[Value]) -> Result<Vec<Value>, Utf8Error> {
     let len = s.len() as i64;
-    let mut n = integer(args.get(1).ok_or("integer expected")?)?;
+    let mut n = integer(args.get(1).unwrap_or(&Nil)).map_err(|e| Utf8Error::Integer(2, e))?;
     let default = if n < 0 { len + 1 } else { 1 };
-    let pos = relative(opt_int(args.get(2), default)?, len);
+    let pos = relative(
+        opt_int(args.get(2), default).map_err(|e| Utf8Error::Integer(3, e))?,
+        len,
+    );
     if !(1..=len + 1).contains(&pos) {
-        return Err("position out of bounds".into());
+        return Err(Utf8Error::Argument(3, "position out of bounds"));
     }
     let mut pos = (pos - 1) as usize;
     let continuation = |i| s.get(i).is_some_and(|b: &u8| b & 192 == 128);
@@ -376,7 +434,10 @@ fn offset(s: &[u8], args: &[Value]) -> Result<Vec<Value>, String> {
             pos -= 1;
         }
     } else if continuation(pos) {
-        return Err("initial position is a continuation byte".into());
+        return Err(Utf8Error::Decode(
+            vec![],
+            "initial position is a continuation byte",
+        ));
     } else if n < 0 {
         while n < 0 && pos > 0 {
             pos -= 1;
@@ -399,7 +460,11 @@ fn offset(s: &[u8], args: &[Value]) -> Result<Vec<Value>, String> {
         return Ok(vec![Nil]);
     }
     if continuation(pos) {
-        return Err("initial position is a continuation byte".into());
+        // The initial position was pushed before checking its leading byte.
+        return Err(Utf8Error::Decode(
+            vec![Int(pos as i64 + 1)],
+            "initial position is a continuation byte",
+        ));
     }
     let mut end = pos;
     if s.get(pos).is_some_and(|b| *b >= 128) {
@@ -556,36 +621,6 @@ pub(crate) fn string(name: &str, args: &[Value], work: usize) -> Result<Vec<Valu
             }
             Value::bytes(slice.to_vec())
         }
-        "utf8.offset" => return offset(s, args),
-        "utf8.len" | "utf8.codepoint" => {
-            let start = relative(opt_int(args.get(1), 1)?, len);
-            let count = name == "utf8.len";
-            let end = relative(opt_int(args.get(2), if count { -1 } else { start })?, len);
-            if start < 1 || (count && start > len + 1) || end > len {
-                return Err("position out of bounds".into());
-            }
-            let lax = !matches!(args.get(3), None | Some(Nil | Bool(false)));
-            let mut pos = (start - 1) as usize;
-            let mut values = Vec::new();
-            let mut n = 0;
-            while pos < end as usize {
-                let Some((code, width)) = decode(&s[pos..], lax) else {
-                    if count {
-                        return Ok(vec![Nil, Int(pos as i64 + 1)]);
-                    }
-                    return Err("invalid UTF-8 code".into());
-                };
-                pos += width;
-                n += 1;
-                if !count {
-                    values.push(Int(code));
-                }
-            }
-            if !count {
-                return Ok(values);
-            }
-            Int(n)
-        }
         _ => return Err(format!("unknown builtin {name}")),
     };
     Ok(vec![result])
@@ -605,8 +640,11 @@ pub(crate) fn type_name(value: &Value) -> &'static str {
 }
 
 pub fn call(name: &str, args: Vec<Value>) -> Result<Vec<Value>, String> {
-    if matches!(name, "utf8.codes" | "utf8.codes.strict" | "utf8.codes.lax") {
-        return codes(name, args);
+    if name.starts_with("utf8.") && name != "utf8.char" {
+        return utf8(name, &args).map_err(|e| match e {
+            Utf8Error::Integer(_, reason) => reason,
+            Utf8Error::Argument(_, reason) | Utf8Error::Decode(_, reason) => reason.into(),
+        });
     }
     if name.starts_with("math.") {
         return math(name, &args);

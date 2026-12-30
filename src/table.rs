@@ -125,11 +125,22 @@ impl Lua {
         Ok(value)
     }
 
-    fn sequence_length(&mut self, target: &Value) -> Result<i64> {
+    fn sequence_length(&mut self, target: &Value, _args: &[Value]) -> Result<i64> {
         let mark = self.roots.mark();
         let value = self.unary_op("#", target.clone())?;
         self.roots.restore(mark);
-        crate::stdlib::integer(&value).map_err(|_| "object length is not an integer".into())
+        if let Ok(len) = crate::stdlib::integer(&value) {
+            return Ok(len);
+        }
+        let message = "object length is not an integer";
+        #[cfg(all(feature = "c-host", target_os = "linux"))]
+        if self.peer.is_some() {
+            // luaL_len retains the non-integer result on failure.
+            let mut slots = _args.to_vec();
+            slots.push(value);
+            self.host_located_error(slots, message.as_bytes().to_vec())?;
+        }
+        Err(self.caller_location(message.into()))
     }
 
     fn sort_get(&mut self, target: &Value, i: u32) -> Result<Value> {
@@ -247,53 +258,52 @@ impl Lua {
         Ok(())
     }
 
-    fn sequence_index(
-        &self,
-        name: &str,
+    // Report the first failed conversion without changing any slot.
+    // Error formatting still sees the original arguments, including
+    // numeric strings accepted at earlier positions.
+    fn sequence_indices<const N: usize>(
         args: &[Value],
-        i: usize,
-        default: Option<i64>,
-    ) -> Result<i64> {
-        let value = args.get(i);
-        if let Some(fallback) = default
-            && matches!(value, None | Some(Value::Nil))
-        {
-            return Ok(fallback);
+        start: usize,
+        defaults: [Option<i64>; N],
+    ) -> std::result::Result<[i64; N], (usize, String)> {
+        let mut indices = [0; N];
+        for (i, default) in defaults.into_iter().enumerate() {
+            let index = start + i;
+            let value = args.get(index).unwrap_or(&Value::Nil);
+            indices[i] = match (value, default) {
+                (Value::Nil, Some(n)) => n,
+                _ => crate::stdlib::integer(value).map_err(|reason| (index + 1, reason))?,
+            };
         }
-        let Some(v) = value else {
-            return Err(self.caller_location(self.base_type_error(name, i + 1, "number", None)));
-        };
-        crate::stdlib::integer(v).map_err(|err| {
-            if err == "integer expected" {
-                self.caller_location(self.base_type_error(name, i + 1, "number", value))
-            } else {
-                self.caller_location(self.argument_error(name, i + 1, &err))
-            }
-        })
+        Ok(indices)
     }
 
-    fn move_sequence(&mut self, source: Value, args: &[Value]) -> Result<Values> {
+    fn move_sequence(&mut self, source: Value, args: Values) -> Result<Values> {
         let name = "table.move";
-        let first = self.sequence_index(name, args, 1, None)?;
-        let last = self.sequence_index(name, args, 2, None)?;
-        let target = self.sequence_index(name, args, 3, None)?;
-        let (dest, dest_arg) = match at(args, 4) {
+        let [first, last, target] = match Self::sequence_indices(&args, 1, [None; 3]) {
+            Ok(indices) => indices,
+            Err((index, reason)) => return self.base_integer_error(name, args, index, &reason),
+        };
+        let (dest, dest_arg) = match at(&args, 4) {
             Value::Nil => (source.clone(), 1),
             value => (value, 5),
         };
         for (v, n, event) in [(&source, 1, "__index"), (&dest, dest_arg, "__newindex")] {
             if !matches!(v, Value::Table(_)) && self.metamethod(v, event).is_none() {
-                return Err(self.caller_location(self.base_type_error(name, n, "table", Some(v))));
+                return self.base_argument(name, args, n, Some("table"));
             }
         }
-        let count = move_count(first, last, target).map_err(|arg| {
-            let reason = if arg == 3 {
-                "too many elements to move"
-            } else {
-                "destination wrap around"
-            };
-            self.caller_location(self.argument_error(name, usize::from(arg), reason))
-        })?;
+        let count = match move_count(first, last, target) {
+            Ok(count) => count,
+            Err(arg) => {
+                let reason = if arg == 3 {
+                    "too many elements to move"
+                } else {
+                    "destination wrap around"
+                };
+                return self.base_failure(name, args, usize::from(arg), None, reason);
+            }
+        };
         if count != 0 {
             let span = count - 1;
             let end = target + span;
@@ -359,23 +369,96 @@ impl Lua {
         Ok(vec![dest])
     }
 
+    fn concat_sequence(&mut self, target: Value, mut args: Values, len: i64) -> Result<Values> {
+        const NAME: &str = "table.concat";
+        // The length call has completed. Convert the separator before
+        // looking at either index, even for an empty interval.
+        if self.argument_string(&mut args, 1)?.is_none()
+            && !matches!(args.get(1), None | Some(Value::Nil))
+        {
+            return self.base_argument(NAME, args, 2, Some("string"));
+        }
+        let [start, end] = match Self::sequence_indices(&args, 2, [Some(1), Some(len)]) {
+            Ok(indices) => indices,
+            Err((index, reason)) => return self.base_integer_error(NAME, args, index, &reason),
+        };
+        let separator = match args.get(1) {
+            Some(Value::Bytes(text)) => text.as_slice(),
+            _ => &[],
+        };
+        let mut result = Vec::new();
+        for i in start..=end {
+            self.tick()?;
+            let mark = self.roots.mark();
+            let value = self.lookup(target.clone(), Value::Int(i))?;
+            let Ok(field) = as_string(&value) else {
+                let message = format!(
+                    "invalid value ({}) at index {i} in table for 'concat'",
+                    crate::stdlib::type_name(&value)
+                );
+                #[cfg(all(feature = "c-host", target_os = "linux"))]
+                if self.peer.is_some() {
+                    args.push(self.host_buffer_marker()?);
+                    args.push(value);
+                    return self.host_located_error(args, message.into_bytes());
+                }
+                return Err(self.caller_location(message));
+            };
+            #[cfg(all(feature = "c-host", target_os = "linux"))]
+            if matches!(value, Value::Int(_) | Value::Float(_))
+                && self.peer.as_ref().is_some_and(|p| p.custom_allocator)
+            {
+                // luaL_addvalue converts the fetched element in place
+                // before popping it and fetching the next one.
+                self.host_buffer_string(&Value::bytes(field.to_vec()), &args, Some(value.clone()))?;
+            }
+            let extra = if i == start { 0 } else { separator.len() };
+            let need = field
+                .len()
+                .checked_add(extra)
+                .ok_or("string length overflow")?;
+            if result.capacity() - result.len() < need {
+                self.test_alloc(need)?;
+                result.try_reserve(need).map_err(|_| "not enough memory")?;
+            }
+            if i != start {
+                result.extend_from_slice(separator);
+            }
+            result.extend_from_slice(&field);
+            self.roots.restore(mark);
+        }
+        let value = Value::bytes(result);
+        #[cfg(all(feature = "c-host", target_os = "linux"))]
+        self.host_buffer_string(&value, &args, None)?;
+        Ok(vec![value])
+    }
+
     pub(super) fn table_lib(&mut self, name: &str, args: Values) -> Result<Values> {
         if name == "table.create" {
-            let array = self.sequence_index(name, &args, 0, None)?;
-            let hash = self.sequence_index(name, &args, 1, Some(0))?;
+            // Convert both dimensions before checking either bound.
+            // A bad hash argument takes precedence over a negative array.
+            let array = match crate::stdlib::integer(&at(&args, 0)) {
+                Ok(n) => n,
+                Err(reason) => return self.base_integer_error(name, args, 1, &reason),
+            };
+            let hash = match args.get(1) {
+                None | Some(Value::Nil) => 0,
+                Some(value) => match crate::stdlib::integer(value) {
+                    Ok(n) => n,
+                    Err(reason) => return self.base_integer_error(name, args, 2, &reason),
+                },
+            };
             for (arg, hint) in [(1, array), (2, hash)] {
                 if !(0..=i64::from(i32::MAX)).contains(&hint) {
-                    return Err(self.caller_location(self.argument_error(
-                        name,
-                        arg,
-                        "out of range",
-                    )));
+                    return self.base_failure(name, args, arg, None, "out of range");
                 }
             }
             let id = self.guest_table()?;
             #[cfg(all(feature = "c-host", target_os = "linux"))]
-            if self.peer.is_some() {
-                self.host_new_table(id, array as usize, hash as usize)?;
+            if self.peer.is_some()
+                && let Err(message) = self.host_new_table(id, array as usize, hash as usize)
+            {
+                return self.primitive_failure(args, message);
             }
             self.tables[id].reserve(array as usize, hash as usize)?;
             return Ok(vec![Value::Table(id)]);
@@ -383,8 +466,10 @@ impl Lua {
         if name == "table.pack" {
             let id = self.guest_table()?;
             #[cfg(all(feature = "c-host", target_os = "linux"))]
-            if self.peer.is_some() {
-                self.host_new_table(id, args.len(), 1)?;
+            if self.peer.is_some()
+                && let Err(message) = self.host_new_table(id, args.len(), 1)
+            {
+                return self.primitive_failure(args, message);
             }
             if self.test_limits_active() {
                 self.test_alloc(args.len() * size_of::<Value>())?;
@@ -399,11 +484,7 @@ impl Lua {
         }
         if name == "table.unpack" {
             let Some(source) = args.first().cloned() else {
-                return Err(self.caller_location(self.argument_error(
-                    name,
-                    1,
-                    "table expected, got no value",
-                )));
+                return self.base_argument(name, args, 1, Some("table"));
             };
             // Lua 5.5 tunpack validates the sequence and evaluates its
             // length before either index, even for an explicit empty range.
@@ -412,20 +493,22 @@ impl Lua {
                     || (!matches!(source, Value::Bytes(_))
                         && self.metamethod(&source, "__len").is_none()))
             {
-                return Err(self.caller_location(self.base_type_error(
-                    name,
-                    1,
-                    "table",
-                    Some(&source),
-                )));
+                return self.base_argument(name, args, 1, Some("table"));
             }
-            let len = self.sequence_length(&source)?;
-            let start = self.sequence_index(name, &args, 1, Some(1))?;
-            let end = self.sequence_index(name, &args, 2, Some(len))?;
+            let len = self.sequence_length(&source, &args)?;
+            let [start, end] = match Self::sequence_indices(&args, 1, [Some(1), Some(len)]) {
+                Ok(indices) => indices,
+                Err((index, reason)) => return self.base_integer_error(name, args, index, &reason),
+            };
             // Both endpoints are included. A result list cannot occupy the
             // entire Lua stack, even if the caller discards every result.
             if start <= end && start.abs_diff(end) >= 1_000_000 - 1 {
-                return Err("too many results to unpack".into());
+                let message = "too many results to unpack";
+                #[cfg(all(feature = "c-host", target_os = "linux"))]
+                if self.peer.is_some() {
+                    return self.host_located_error(args, message.as_bytes().to_vec());
+                }
+                return Err(self.caller_location(message.into()));
             }
             if start > end {
                 return Ok(Vec::new());
@@ -470,7 +553,7 @@ impl Lua {
         }
         let target = at(&args, 0);
         if name == "table.move" {
-            return self.move_sequence(target, &args);
+            return self.move_sequence(target, args);
         }
         if args.is_empty()
             || (!matches!(target, Value::Table(_))
@@ -480,29 +563,20 @@ impl Lua {
                     || (name != "table.concat"
                         && self.metamethod(&target, "__newindex").is_none())))
         {
-            return Err(self.caller_location(self.base_type_error(name, 1, "table", args.first())));
+            return self.base_argument(name, args, 1, Some("table"));
         }
-        let len = self.sequence_length(&target)?;
+        let len = self.sequence_length(&target, &args)?;
         match name {
             "table.sort" => {
                 if len < 2 {
                     return Ok(Vec::new());
                 }
                 if len >= i64::from(i32::MAX) {
-                    return Err(self.caller_location(self.argument_error(
-                        name,
-                        1,
-                        "array too big",
-                    )));
+                    return self.base_failure(name, args, 1, None, "array too big");
                 }
                 let cmp = at(&args, 1);
                 if !matches!(cmp, Value::Nil | Value::Function(_) | Value::Native(_)) {
-                    return Err(self.caller_location(self.base_type_error(
-                        name,
-                        2,
-                        "function",
-                        Some(&cmp),
-                    )));
+                    return self.base_argument(name, args, 2, Some("function"));
                 }
                 self.sort_range(&target, &cmp, 1, len as u32, 0)?;
                 Ok(Vec::new())
@@ -514,15 +588,21 @@ impl Lua {
                         self.assign_value(target.clone(), Key::Int(end), value.clone())?;
                         return Ok(Vec::new());
                     }
-                    [_, _, value] => (self.sequence_index(name, &args, 1, None)?, value),
-                    _ => return Err("wrong number of arguments to 'insert'".into()),
+                    [_, index, value] => match crate::stdlib::integer(index) {
+                        Ok(pos) => (pos, value),
+                        Err(reason) => return self.base_integer_error(name, args, 2, &reason),
+                    },
+                    _ => {
+                        let message = "wrong number of arguments to 'insert'";
+                        #[cfg(all(feature = "c-host", target_os = "linux"))]
+                        if self.peer.is_some() {
+                            return self.host_located_error(args, message.as_bytes().to_vec());
+                        }
+                        return Err(self.caller_location(message.into()));
+                    }
                 };
                 if !sequence_position(pos, end, true) {
-                    return Err(self.caller_location(self.argument_error(
-                        name,
-                        2,
-                        "position out of bounds",
-                    )));
+                    return self.base_failure(name, args, 2, None, "position out of bounds");
                 }
                 let mut i = end;
                 while i > pos {
@@ -533,13 +613,15 @@ impl Lua {
                 Ok(Vec::new())
             }
             "table.remove" => {
-                let pos = self.sequence_index(name, &args, 1, Some(len))?;
+                let pos = match args.get(1) {
+                    None | Some(Value::Nil) => len,
+                    Some(index) => match crate::stdlib::integer(index) {
+                        Ok(pos) => pos,
+                        Err(reason) => return self.base_integer_error(name, args, 2, &reason),
+                    },
+                };
                 if !sequence_position(pos, len, false) {
-                    return Err(self.caller_location(self.argument_error(
-                        name,
-                        2,
-                        "position out of bounds",
-                    )));
+                    return self.base_failure(name, args, 2, None, "position out of bounds");
                 }
                 let value = self.sequence_read(&target, pos)?;
                 for i in pos..len {
@@ -548,43 +630,7 @@ impl Lua {
                 self.assign_value(target.clone(), Key::Int(len.max(pos)), Value::Nil)?;
                 Ok(vec![value])
             }
-            "table.concat" => {
-                let separator = match args.get(1) {
-                    None | Some(Value::Nil) => std::borrow::Cow::Borrowed(&[][..]),
-                    Some(value) => as_string(value).map_err(|_| {
-                        self.caller_location(self.base_type_error(name, 2, "string", Some(value)))
-                    })?,
-                };
-                let start = self.sequence_index(name, &args, 2, Some(1))?;
-                let end = self.sequence_index(name, &args, 3, Some(len))?;
-                let mut result = Vec::new();
-                for i in start..=end {
-                    self.tick()?;
-                    let mark = self.roots.mark();
-                    let value = self.lookup(target.clone(), Value::Int(i))?;
-                    let field = as_string(&value).map_err(|_| {
-                        format!(
-                            "invalid value ({}) at index {i} in table for 'concat'",
-                            crate::stdlib::type_name(&value)
-                        )
-                    })?;
-                    let extra = if i == start { 0 } else { separator.len() };
-                    let need = field
-                        .len()
-                        .checked_add(extra)
-                        .ok_or("string length overflow")?;
-                    if result.capacity() - result.len() < need {
-                        self.test_alloc(need)?;
-                        result.try_reserve(need).map_err(|_| "not enough memory")?;
-                    }
-                    if i != start {
-                        result.extend_from_slice(&separator);
-                    }
-                    result.extend_from_slice(&field);
-                    self.roots.restore(mark);
-                }
-                Ok(vec![Value::bytes(result)])
-            }
+            "table.concat" => self.concat_sequence(target, args, len),
             _ => Err(format!("unknown table function {name}")),
         }
     }

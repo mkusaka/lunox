@@ -450,11 +450,21 @@ and control flow through callbacks.
   owners. The guest count includes the header, excluding client storage.
   A growing `luaL_Buffer` replaces its light-userdata placeholder with
   closeable userdata. The client resizes its bytes directly, releases them
-  on unwind, or transfers them to an external string at publication. A
-  failed transfer leaves no allocation owned by the buffer.
-  With a custom allocator, known-size results above 1024 bytes from
-  `string.rep`, `string.reverse`, `string.lower` and `string.upper` also
-  reserve a box and payload before publishing the external string.
+  on unwind, or transfers them to an external string at publication.
+  If the external string header cannot be allocated, the client
+  releases the payload.
+  Results above 1024 bytes from `string.rep`, `string.reverse`,
+  `string.lower`, `string.upper` and `string.char` reserve
+  a box and payload before publishing an external string. The ordinary
+  buffer metatable is visible at `_UBOX*` in the registry. If the
+  final shrink fails during a resume, the box retains its original
+  payload until reset or close. A protected call closes it on unwind.
+  `string.dump`, `string.format` and `string.pack` use one reservation
+  based on the final byte count. Lua can grow its buffer in several
+  stages, so the size and timing of allocator calls can differ. The
+  dump writer records the first index of each distinct saved string
+  in its scratch table. If publication fails, the table is visible
+  below the buffer on the failed thread.
   Finalizers may resurrect objects. Deleted table keys may keep bytes alive
   until compaction. Dump buffers are released after the writer returns
   or raises an error. Keep a Lua reference to every coroutine in use.
@@ -476,6 +486,9 @@ and control flow through callbacks.
   If a callback exhausts the budget, the transition to pause waits
   for another step. A failed stack reservation leaves the callbacks
   pending for another collection.
+  On entry to sweep the VM releases the dead suffix of recorded table
+  and userdata allocations. Interleaved allocations of other object
+  types can affect where Lua finds the first live object.
   Sweep estimates deduplicate short strings by content and long shared
   strings by allocation. Userdata with no user slots marks its metatable
   immediately. Other userdata costs one unit plus its declared slot count,
@@ -487,6 +500,10 @@ and control flow through callbacks.
   the scanner anchor and one constant cache per parsed function.
   Closures instantiated from the same nested function share a prototype
   charge. Separate loads of identical code have distinct prototypes.
+  The LP64 count includes each distinct prototype header and its arrays.
+  In fixed mode the instruction and line vectors are charged to the caller.
+  See [closure memory reports](porting.md#closure-memory-reports) for
+  the limits of the source estimate.
   Strings fixed at state initialization do not consume ordinary sweep
   slots. Suspended frames and external strings can still affect timing.
   Mutations between steps, weak keys, function captures, allocation
@@ -576,9 +593,16 @@ and control flow through callbacks.
   For `error` and `assert`, the default message, source location,
   concatenated text and nil replacement are separate allocation points.
   A failed resume exposes only those temporaries already constructed.
-  For coroutine and base table argument errors this includes the type detail, a module
-  lookup when the name is unknown, and the caller location. If the
-  formatter returns NULL, concatenation uses the two remaining operands.
+  Argument errors in base, coroutine, table, math, string and UTF-8
+  functions can leave a type description, a module lookup when the
+  name is unknown, and a caller location. If the diagnostic formatter
+  returns NULL, concatenation uses the two remaining operands.
+  A number used for a string field
+  in `string.pack` changes to a string only after conversion succeeds.
+  `string.unpack` and `utf8.codepoint` retain results decoded before
+  a later field or character fails. Failed calls to `math.random`
+  consume the initial draw even if allocating the diagnostic fails.
+  Rejected explicit seeds leave the stream unchanged.
   A `coroutine.wrap` closure keeps the original error below the result
   of closing the child. It reserves the location and decorated message
   separately and skips decoration for memory errors from either stage.

@@ -102,6 +102,37 @@ verus! {
         // END RUST
     }
 
+    spec fn direct_calls(bases:Seq<(usize,usize)>,id:usize,n:int) -> int
+        decreases n
+    {
+        if n<=0 {0} else {direct_calls(bases,id,n-1)+if bases[n-1].0==id {1} else {0}}
+    }
+
+    fn caller_slots(bases: &[(usize, usize)], id: usize, prefix: usize, frames: usize) -> (out: usize)
+        ensures ({
+            let calls=direct_calls(bases@,id,bases.len() as int);
+            let shared=if calls<frames {calls} else {frames as int};
+            &&& 0<=calls<=bases.len()
+            &&& out<=prefix
+            &&& out==if shared<=prefix {prefix-shared} else {0}
+        }),
+    {
+        // START RUST
+        let mut overlap = 0usize;
+        let mut i = 0usize;
+        while i < bases.len()
+            invariant i<=bases.len(),overlap<=i,overlap==direct_calls(bases@,id,i as int),
+            decreases bases.len()-i,
+        {
+            if bases[i].0 == id {
+                overlap += 1;
+            }
+            i += 1;
+        }
+        prefix.saturating_sub(overlap.min(frames))
+        // END RUST
+    }
+
     fn call_prefix(prefix: usize, slots: usize, nargs: usize) -> (base: usize)
         requires
             nargs + 2 <= slots,

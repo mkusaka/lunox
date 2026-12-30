@@ -375,6 +375,11 @@ impl Threads {
         previous
     }
 
+    #[cfg(feature = "c-host")]
+    pub(super) fn host_prefix(&self, id: usize) -> &[Value] {
+        self.peer_prefix.get(&id).map_or(&[], Vec::as_slice)
+    }
+
     // The unstarted C API stack has a private function position and
     // optionally a dormant coroutine.create body before the visible row.
     #[cfg(feature = "c-host")]
@@ -941,22 +946,24 @@ impl Lua {
                                 Some(self.depth + 1);
                         }
                         #[cfg(feature = "c-host")]
-                        let loader = capture
+                        let trace_nested = capture
                             && self.threads.yield_depth == Some(self.depth + 1)
                             && self.debug_state.failed.is_none()
                             && self.debug_state.retry_depth.is_none()
-                            && self.host_require_target(&target);
+                            && (self.host_require_target(&target)
+                                || matches!(target, Value::Native("math.min" | "math.max")));
                         #[cfg(feature = "c-host")]
-                        if loader {
-                            // Borrow the handler's failure recorder at this native
-                            // depth. Protected subcalls own a separate trace.
+                        if trace_nested {
+                            // A loader or an ordering metamethod can throw from
+                            // a nested Lua activation. Retain the innermost error
+                            // or assert frame, respecting inner protected calls.
                             self.debug_state.require_base = Some(self.debug_state.stack.len());
                             self.debug_state.failed = Some(Vec::new());
                             self.debug_state.retry_depth = Some(self.native_depth);
                         }
                         let result = self.call_named(target.clone(), args, name.take());
                         #[cfg(feature = "c-host")]
-                        let restored = loader && self.finish_require_trace(result.is_err());
+                        let restored = trace_nested && self.finish_require_trace(result.is_err());
                         #[cfg(not(feature = "c-host"))]
                         let restored = false;
                         #[cfg(feature = "c-host")]

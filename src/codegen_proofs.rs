@@ -39,14 +39,15 @@ fn register_growth_is_minimal_and_never_shrinks() {
 
 #[kani::proof]
 fn call_check_can_use_a_conservative_local_count() {
+    let limit: usize = kani::any();
     let hidden: usize = kani::any();
     let slots: usize = kani::any();
     let live: usize = kani::any();
     let bound: usize = kani::any();
     kani::assume(live <= bound);
-    let fits = crate::compiler::call_fits(hidden, slots, live);
-    assert!(fits == (hidden as u128 + slots as u128 + live as u128 <= 255));
-    if crate::compiler::call_fits(hidden, slots, bound) {
+    let fits = crate::compiler::registers_fit(limit, hidden, slots, live);
+    assert!(fits == (hidden as u128 + slots as u128 + live as u128 <= limit as u128));
+    if crate::compiler::registers_fit(limit, hidden, slots, bound) {
         assert!(fits);
     }
 }

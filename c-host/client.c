@@ -860,6 +860,7 @@ static int64_t exchange_scope(lua_State *L, const char *op, int64_t a, int64_t b
                              luaL_Buffer *search) {
     PendingResize pending={0};
     ReadBox *read_box=NULL;
+    int result_box=0;
     size_t read_used=0;
     int retried=0;
     unsigned char header[40] = {0};
@@ -1008,6 +1009,7 @@ retry_request:
                 if (!transfer(L->fd,&tid,sizeof(tid),0) || tid<0) abort();
                 lua_State *active=try_thread_state(L,tid);
                 result=active ? begin_result(active,&read_box,value) : 0;
+                result_box=result==1;
                 read_used=0;
             } else if (status==LX_BEGIN_READ) {
                 result=begin_read(L,&read_box,value);
@@ -1019,6 +1021,9 @@ retry_request:
                     read_used=(size_t)value;
                     if (n && !transfer(L->fd,read_box->buffer.data,(size_t)n,0)) abort();
                 } else drain_payload(L,(size_t)n,NULL);
+            } else if (result_box) {
+                result=publish_box(L,&read_box,(size_t)n,1);
+                result_box=0;
             } else result=finish_read(L,&read_box,(size_t)n);
             memcpy(reply+16,&result,8);
             if (!transfer(L->fd,reply,sizeof(reply),1)) abort();

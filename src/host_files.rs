@@ -353,6 +353,7 @@ impl Lua {
             Some((code, 0, data)) if data.is_empty() => code,
             _ => return Err("invalid result buffer reply".into()),
         };
+        let promoted = matches!(status, 1 | -1);
         let status = if status == 1 {
             send(Reply::PublishRead, count, text)?;
             let owner = Self::read_box_status()?;
@@ -374,7 +375,16 @@ impl Lua {
         {
             stack.values.push(error.clone());
         }
-        self.host_error_frame(|| stack.values)?;
+        if promoted && let Some(boxed @ Userdata(_)) = stack.values.get(args.len()).cloned() {
+            // lua_toclose precedes the first payload allocation. A
+            // protected call closes now; an unprotected failed thread
+            // keeps the editable slot and its payload until reset.
+            if !self.host_error_with_marker(Some(args.len() + 1), || stack.values)? {
+                return self.unwind(vec![boxed], outcome);
+            }
+        } else {
+            self.host_error_frame(|| stack.values)?;
+        }
         outcome
     }
 

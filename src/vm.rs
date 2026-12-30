@@ -157,7 +157,8 @@ type TableSlot = std::cell::LazyCell<Table>;
 #[derive(Clone, Copy)]
 #[repr(usize)]
 enum Builtin {
-    Math = 1,
+    Global,
+    Math,
     Debug,
     StringLib,
     Coroutine,
@@ -189,17 +190,67 @@ struct Library {
     name: &'static str,
     hint: usize,
     fields: &'static [&'static str],
+    directory: [u8; 128],
+}
+
+// Installed spellings include a module prefix, lookup keys do not.
+// Each bucket only suggests a candidate. A stored key must still match
+// in full, including bytes after a NUL, before returning its native.
+const fn native_bucket(bytes: &[u8], start: usize) -> usize {
+    let n = bytes.len() - start;
+    (8 * n + 5 * bytes[start] as usize + bytes[start + n / 2] as usize) % 128
+}
+
+const fn native_directory(fields: &[&str], start: usize) -> [u8; 128] {
+    let mut slots = [u8::MAX; 128];
+    let mut i = 0;
+    while i < fields.len() {
+        let name = fields[i].as_bytes();
+        assert!(name.len() > start && name.len() <= start + 12);
+        let slot = native_bucket(name, start);
+        assert!(slots[slot] == u8::MAX);
+        slots[slot] = i as u8;
+        i += 1;
+    }
+    slots
+}
+
+impl Library {
+    fn lookup(&self, key: &[u8]) -> Option<&'static str> {
+        if key.is_empty() || key.len() > 12 {
+            return None;
+        }
+        let i = usize::from(self.directory[native_bucket(key, 0)]);
+        let &field = self.fields.get(i)?;
+        (field.as_bytes().get(self.name.len() + 1..) == Some(key)).then_some(field)
+    }
+}
+
+#[cfg(kani)]
+#[kani::proof]
+fn native_directory_ignores_the_module_prefix() {
+    let bytes: [u8; 32] = kani::any();
+    let start = usize::from(kani::any::<u8>());
+    let len = usize::from(kani::any::<u8>());
+    kani::assume((1..=12).contains(&len) && start + len <= bytes.len());
+    let full = &bytes[..start + len];
+    let slot = native_bucket(full, start);
+    assert!(slot < 128);
+    assert_eq!(slot, native_bucket(&full[start..], 0));
 }
 
 const fn library(id: usize) -> Option<&'static Library> {
     macro_rules! library {
         ($slot:ident, $module:literal, $hint:literal, $($field:literal),+) => {
             if id == Builtin::$slot.id() {
-                return Some(&Library {
+                const FIELDS: &[&str] = &[$(concat!($module, ".", $field)),+];
+                const MODULE: Library = Library {
                     name: $module,
                     hint: $hint,
-                    fields: &[$(concat!($module, ".", $field)),+],
-                });
+                    fields: FIELDS,
+                    directory: native_directory(FIELDS, $module.len() + 1),
+                };
+                return Some(&MODULE);
             }
         };
     }
@@ -616,6 +667,7 @@ pub struct Lua {
     tables: Vec<TableSlot>,
     // A reused builtin ID can refer to a different lazy initializer.
     original_libraries: bool,
+    initial_globals: storage::Globals,
     metatables: std::cell::LazyCell<HashMap<usize, usize>>,
     primitive_metatables: [Option<usize>; 7],
     functions: Vec<Option<Rc<Closure>>>,
@@ -683,6 +735,11 @@ impl Lua {
     fn bootstrap(command: bool) -> Self {
         let mut lua = Self {
             original_libraries: true,
+            initial_globals: if command {
+                storage::Globals::Command
+            } else {
+                storage::Globals::Embedded
+            },
             modules: [0; 3],
             registry: 0,
             tables: {
@@ -750,26 +807,8 @@ impl Lua {
         lua
     }
 
-    #[inline(never)]
-    fn install_library(
-        &mut self,
-        globals: &mut Table,
-        module: Builtin,
-        name: &'static [u8],
-        init: fn() -> Table,
-    ) {
-        let id = module.id();
-        self.tables[id] = TableSlot::new(init);
-        globals.install_field(name, Value::Table(id));
-    }
-
     fn init(&mut self) {
-        let mut slot = TableSlot::default();
-        let globals: &mut Table = &mut slot;
-        // The original hint of 40 rounds to 64 slots for both stores.
-        globals.reserve_fields(64);
-        globals.install_field(b"_G", Value::Table(0));
-        globals.install_field(b"_VERSION", bytes("Lua 5.5"));
+        self.tables[0] = self.initial_globals.slot();
         fn utf8_constants(table: &mut Table) {
             let pattern = b"[\0-\x7f\xc2-\xfd][\x80-\xbf]*";
             let key = Key::literal(b"charpattern");
@@ -792,7 +831,7 @@ impl Lua {
         macro_rules! library {
             ($slot:ident $(; $finish:ident)?) => {{
                 const LIBRARY: &Library = library(Builtin::$slot.id()).unwrap();
-                self.install_library(globals, Builtin::$slot, LIBRARY.name.as_bytes(), || {
+                self.tables[Builtin::$slot.id()] = TableSlot::new(|| {
                     let mut table = Table::new();
                     table.reserve_fields(LIBRARY.hint);
                     table.install_natives(LIBRARY.name.len() + 1, LIBRARY.fields);
@@ -805,34 +844,8 @@ impl Lua {
         library!(Debug);
         library!(StringLib);
         library!(Coroutine);
-        globals.install_natives(
-            0,
-            &[
-                "warn",
-                "print",
-                "tostring",
-                "assert",
-                "error",
-                "pcall",
-                "xpcall",
-                "load",
-                "collectgarbage",
-                "select",
-                "next",
-                "pairs",
-                "ipairs",
-                "getmetatable",
-                "setmetatable",
-                "rawequal",
-                "rawlen",
-                "rawget",
-                "rawset",
-            ],
-        );
         library!(TableLib);
-        globals.install_natives(0, &["type", "tonumber"]);
         library!(Utf8; utf8_constants);
-        self.tables[0] = slot;
     }
 
     /// Bind a Rust callback as a global Lua function.
@@ -886,7 +899,14 @@ impl Lua {
             self.collector.store(id, &Key::Int(position), &value);
             self.tables[id].install_argument(position, value);
         }
-        self.publish_field(0, b"arg", Value::Table(id));
+        if self.initial_globals.can_add_arguments(id) && TableSlot::get(&self.tables[0]).is_none() {
+            self.collector
+                .store(0, &Key::literal(b"arg"), &Value::Table(id));
+            self.initial_globals = storage::Globals::Arguments;
+            self.tables[0] = self.initial_globals.slot();
+        } else {
+            self.publish_field(0, b"arg", Value::Table(id));
+        }
     }
 
     pub fn run(&mut self, source: &[u8]) -> Result<Values> {
@@ -1003,7 +1023,12 @@ impl Lua {
                 .ok_or("table allocation budget exceeded")?;
         }
         self.collector.charge(64);
-        Ok(self.alloc())
+        let id = self.alloc();
+        #[cfg(feature = "c-host")]
+        if self.peer.is_some() {
+            self.collector.recent_slots.push(id);
+        }
+        Ok(id)
     }
 
     fn guest_function(&mut self, closure: Option<Rc<Closure>>) -> Result<usize> {
@@ -1019,6 +1044,13 @@ impl Lua {
                 .ok_or("function allocation budget exceeded")?;
         }
         self.collector.charge(64);
+        // Only consecutive table and userdata allocations can be part
+        // of the known dead prefix. A newer closure interrupts that run,
+        // including when a load leaves its scanner table unreachable.
+        #[cfg(feature = "c-host")]
+        if self.peer.is_some() {
+            self.collector.recent_slots.clear();
+        }
         Ok(self.alloc_function(closure))
     }
 
@@ -1071,15 +1103,16 @@ impl Lua {
         if let Some(table) = TableSlot::get(slot) {
             return table.get_name(key);
         }
+        if id == 0
+            && let Some(value) = self.initial_globals.lookup(key)
+        {
+            return Some(value);
+        }
         if self.original_libraries
             && let Some(module) = library(id)
+            && let Some(field) = module.lookup(key)
         {
-            let prefix = module.name.len() + 1;
-            for &field in module.fields {
-                if field.as_bytes().get(prefix..) == Some(key) {
-                    return Some(Value::Native(field));
-                }
-            }
+            return Some(Value::Native(field));
         }
         slot.get_name(key)
     }
@@ -3264,6 +3297,94 @@ impl Lua {
         Err(self.caller_location(self.debug_state.argument_text(body)))
     }
 
+    // lua_compare checks each candidate against the current winner, not
+    // against the immediately preceding argument. Keep the first tie.
+    fn math_extreme(&mut self, name: &str, args: Values) -> Result<Values> {
+        if args.is_empty() {
+            return self.base_argument(name, args, 1, None);
+        }
+        let mut best = 0;
+        for i in 1..args.len() {
+            let (left, right) = if name == "math.max" {
+                (best, i)
+            } else {
+                (i, best)
+            };
+            let operation = match self.prepare_binary("<", args[left].clone(), args[right].clone())
+            {
+                Ok(operation) => operation,
+                Err(message) => return self.primitive_failure(args, message),
+            };
+            // A failed __lt owns its own error frame. A successful one
+            // consumes its temporary results before the next comparison.
+            let mark = self.roots.mark();
+            let result = self.finish_binary("<", operation)?;
+            self.roots.restore(mark);
+            if truth(&result) {
+                best = i;
+            }
+        }
+        Ok(vec![args[best].clone()])
+    }
+
+    // Format only after the generator has committed its state. A failed
+    // random call still consumes a word, even if its diagnostic runs out
+    // of memory. A failed explicit seed leaves the stream unchanged.
+    #[cold]
+    fn random_error(&mut self, name: &str, args: Values, reason: String) -> Result<Values> {
+        if name == "math.random" && args.len() > 2 {
+            #[cfg(all(feature = "c-host", target_os = "linux"))]
+            if self.peer.is_some() {
+                return self.host_located_error(args, reason.into_bytes());
+            }
+            return Err(self.caller_location(reason));
+        }
+        for (i, value) in args.iter().take(2).enumerate() {
+            if let Err(detail) = crate::stdlib::integer(value) {
+                return self.base_integer_error(name, args, i + 1, &detail);
+            }
+        }
+        self.base_failure(name, args, 1, None, &reason)
+    }
+
+    // Keep the successful numeric path stateless. Only a failed operation
+    // needs the argument index, the original slots and the diagnostic frame.
+    #[cold]
+    fn math_error(&mut self, name: &str, args: Values, reason: String) -> Result<Values> {
+        match name {
+            "math.type" | "math.tointeger" => return self.base_argument(name, args, 1, None),
+            "math.fmod" if matches!(args.as_slice(), [Value::Int(_), Value::Int(0), ..]) => {
+                return self.base_failure(name, args, 2, None, "zero");
+            }
+            "math.ult" | "math.ldexp" => {
+                if name == "math.ldexp" && crate::stdlib::numeric(&at(&args, 0)).is_none() {
+                    return self.base_argument(name, args, 1, Some("number"));
+                }
+                let start = usize::from(name == "math.ldexp");
+                for i in start..2 {
+                    if let Err(detail) = crate::stdlib::integer(&at(&args, i)) {
+                        return self.base_integer_error(name, args, i + 1, &detail);
+                    }
+                }
+                return Err(reason);
+            }
+            _ => {}
+        }
+        let index = if name == "math.fmod" {
+            // The reference Linux build evaluates the divisor check first.
+            if crate::stdlib::numeric(&at(&args, 1)).is_none() {
+                2
+            } else {
+                1
+            }
+        } else if crate::stdlib::numeric(&at(&args, 0)).is_none() {
+            1
+        } else {
+            2
+        };
+        self.base_argument(name, args, index, Some("number"))
+    }
+
     #[cold]
     fn invalid_option(&mut self, name: &str, args: Values, index: usize) -> Result<Values> {
         let Some(Value::Bytes(option)) = args.get(index - 1) else {
@@ -3377,6 +3498,30 @@ impl Lua {
             return self.raise(error);
         }
         Err(message)
+    }
+
+    fn native_utf8(&mut self, name: &str, mut args: Values) -> Result<Values> {
+        use crate::stdlib::Utf8Error;
+        if self.argument_string(&mut args, 0)?.is_none() {
+            return self.base_argument(name, args, 1, Some("string"));
+        }
+        match crate::stdlib::utf8(name, &args) {
+            Ok(results) => Ok(results),
+            Err(Utf8Error::Integer(index, reason)) => {
+                self.base_integer_error(name, args, index, &reason)
+            }
+            Err(Utf8Error::Argument(index, reason)) => {
+                self.base_failure(name, args, index, None, reason)
+            }
+            Err(Utf8Error::Decode(_partial, reason)) => {
+                #[cfg(all(feature = "c-host", target_os = "linux"))]
+                if self.peer.is_some() {
+                    args.extend(_partial);
+                    return self.host_located_error(args, reason.as_bytes().to_vec());
+                }
+                Err(self.caller_location(reason.into()))
+            }
+        }
     }
 
     fn native_chars(&mut self, name: &str, args: Values) -> Result<Values> {
@@ -3734,27 +3879,34 @@ impl Lua {
                 return Ok(results);
             }
             "string.char" | "utf8.char" => return self.native_chars(name, args),
-            "string.format" => return self.string_format(&args),
+            name if name.starts_with("utf8.") => return self.native_utf8(name, args),
+            "string.format" => return self.string_format(args),
+            "string.pack" | "string.packsize" | "string.unpack" => {
+                return self.native_pack(name, args);
+            }
             "string.gsub" | "string.gmatch" | "string.find" | "string.match" => {
                 return self.pattern_library(name, args);
             }
             name if name.starts_with("coroutine.") => return self.coroutine(name, args),
-            "string.dump" => self.dump_function(first, args.get(1).is_some_and(truth))?,
+            "string.dump" => return self.string_dump(args),
             name if name.starts_with("__") => self.string_arithmetic(name, &args)?,
-            "math.random" => return self.random.get_or_insert_default().random(&args),
-            "math.randomseed" => return self.random.get_or_insert_default().randomseed(&args),
-            _ => {
-                return crate::stdlib::call(name, args).map_err(|err| {
-                    if err == "number expected"
-                        && name.starts_with("math.")
-                        && crate::stdlib::numeric(&first).is_none()
-                    {
-                        self.bad_argument(name, 1, "number", &first)
-                    } else {
-                        err
-                    }
-                });
+            "math.min" | "math.max" => return self.math_extreme(name, args),
+            "math.random" | "math.randomseed" => {
+                let stream = self.random.get_or_insert_default();
+                let result = if name == "math.random" {
+                    stream.random(&args)
+                } else {
+                    stream.randomseed(&args)
+                };
+                return result.or_else(|reason| self.random_error(name, args, reason));
             }
+            name if name.starts_with("math.") => {
+                return match crate::stdlib::math(name, &args) {
+                    Ok(results) => Ok(results),
+                    Err(reason) => self.math_error(name, args, reason),
+                };
+            }
+            _ => return crate::stdlib::call(name, args),
         };
         Ok(vec![v])
     }
@@ -4151,6 +4303,30 @@ print(temps())
     }
 
     #[test]
+    fn first_command_write_overrides_unmaterialized_fields_in_both_engines() -> Result<()> {
+        let source = br#"
+            local before = print
+            print = 42
+            assert(print == 42 and rawget(_G, "print") == 42)
+            rawset(_G, "print", nil)
+            setmetatable(_G, {__index = function(_, k) if k == "print" then return before end end})
+            assert(print == before and rawget(_G, "print") == nil)
+            return arg[1]
+        "#;
+        let proto = crate::codegen::compile_chunk(source, b"=globals")?;
+        let chunk = crate::chunk::dump(&proto, true)?;
+        for input in [source.as_slice(), chunk.as_slice()] {
+            let mut vm = Lua::new_command();
+            vm.set_args(&[b"-".to_vec(), b"yes".to_vec()], 0);
+            assert!(TableSlot::get(&vm.tables[0]).is_none());
+            vm.mark_final_script();
+            assert_eq!(vm.run_command_script(input, b"=globals")?, [bytes("yes")]);
+            assert!(TableSlot::get(&vm.tables[0]).is_some());
+        }
+        Ok(())
+    }
+
+    #[test]
     fn boot_tables_are_lazy_across_ordinary_command_execution() -> Result<()> {
         let mut lua = Lua::new_command();
         let count = |vm: &Lua| {
@@ -4159,12 +4335,13 @@ print(temps())
                 .filter(|slot| TableSlot::get(slot).is_some())
                 .count()
         };
-        assert_eq!(count(&lua), 1); // globals
+        assert_eq!(count(&lua), 0);
         lua.set_args(&[b"-".to_vec()], 0);
         lua.mark_final_script();
         lua.run_command_script(b"print(42)", b"=stdin")?;
         assert_eq!(lua.take_output(), b"42\n");
-        assert_eq!(count(&lua), 2); // plus arg
+        assert_eq!(count(&lua), 1); // only arg
+        assert!(TableSlot::get(&lua.tables[0]).is_none());
         assert!(std::cell::LazyCell::get(&lua.metatables).is_none());
         assert!(lua.close().is_empty());
         Ok(())
@@ -4249,6 +4426,28 @@ print(temps())
     }
 
     #[test]
+    fn native_directory_candidates_require_complete_key_equality() {
+        for id in Builtin::Math.id()..=Builtin::Utf8.id() {
+            let module = library(id).unwrap();
+            let prefix = module.name.len() + 1;
+            assert_eq!(module.lookup(b""), None);
+            assert_eq!(module.lookup(&[255; 13]), None);
+            for &field in module.fields {
+                let key = &field.as_bytes()[prefix..];
+                assert_eq!(module.lookup(key), Some(field));
+                let mut probe = key.to_vec();
+                for byte in 0..=u8::MAX {
+                    *probe.last_mut().unwrap() = byte;
+                    let expected = module.fields.iter().copied().find(|candidate| {
+                        candidate.as_bytes().get(prefix..) == Some(probe.as_slice())
+                    });
+                    assert_eq!(module.lookup(&probe), expected);
+                }
+            }
+        }
+    }
+
+    #[test]
     fn native_module_reads_match_materialization_and_stop_on_reuse() -> Result<()> {
         let mut vm = Lua::new();
         for id in Builtin::Math.id()..=Builtin::Utf8.id() {
@@ -4292,8 +4491,10 @@ print(temps())
             vm.set_arg_bytes([b"lua".as_slice()].into_iter(), 0);
             vm.mark_final_script();
             vm.run_command_script(chunk, b"=aliases")?;
-            for id in Builtin::Math.id()..=Builtin::Utf8.id() {
-                assert!(TableSlot::get(&vm.tables[id]).is_none(), "module {id}");
+            let modules = &vm.tables[Builtin::Math.id()..=Builtin::Utf8.id()];
+            for (offset, slot) in modules.iter().enumerate() {
+                let id = Builtin::Math.id() + offset;
+                assert!(TableSlot::get(slot).is_none(), "module {id}");
             }
         }
         Ok(())

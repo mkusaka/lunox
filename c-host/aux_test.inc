@@ -566,6 +566,67 @@ static void primitive_collector_steps(void) {
     }
 }
 
+static int prototype_total(lua_State *L) {
+    lua_gc(L,LUA_GCCOLLECT);
+    return lua_gc(L,LUA_GCCOUNT)*1024+lua_gc(L,LUA_GCCOUNTB);
+}
+
+static void loaded_prototype_bytes(void) {
+    /* Distinct loads share the short source name, never the prototype.
+     * A fixed chunk borrows its code, lines and absolute line records. */
+    static const int delta[][2]={{261,234},{261,234},{251,224},{232,232},{224,224}};
+    for (int mode=0;mode<5;mode++) {
+        lua_State *L=luaL_newstate();
+        assert(L);
+        lua_gc(L,LUA_GCSTOP);
+        ConstructorChunk data={0};
+        assert(!luaL_loadbuffer(L,"",0,"=a"));
+        assert(!lua_dump(L,save_constructor,&data,mode>2));
+        lua_pop(L,1);
+        int prior=prototype_total(L);
+        for (int j=0;j<2;j++) {
+            if (!mode) assert(!luaL_loadbuffer(L,"",0,"=a"));
+            else assert(!luaL_loadbufferx(L,data.bytes,data.used,"=a",mode%2?"b":"B"));
+            int current=prototype_total(L);
+            assert(current-prior==delta[mode][j]);
+            prior=current;
+        }
+        lua_close(L);
+    }
+}
+
+static void discarded_collector_steps(void) {
+    /* With no newer live table the dead prefix is paid during atomic.
+     * A live anchor leaves those tables for ordinary 20-object batches. */
+    static const int cases[][2]={{9,15},{18,16},{38,17}};
+    for (int anchor=0;anchor<=1;anchor++) {
+        for (size_t i=0;i<sizeof cases/sizeof *cases;i++) {
+            lua_State *L=luaL_newstate();
+            assert(L);
+            lua_gc(L,LUA_GCINC);
+            lua_gc(L,LUA_GCSTOP);
+            lua_gc(L,LUA_GCPARAM,LUA_GCPSTEPSIZE,8);
+            lua_gc(L,LUA_GCPARAM,LUA_GCPSTEPMUL,100);
+            lua_gc(L,LUA_GCCOLLECT);
+            for (int pass=0;pass<2;pass++) {
+                for (int j=0;j<cases[i][0];j++) {
+                    lua_newtable(L);
+                    if (pass) {
+                        lua_pushinteger(L,3);
+                        lua_rawseti(L,-2,1);
+                    }
+                    lua_pop(L,1);
+                }
+                if (anchor) lua_newtable(L);
+                assert(forced_cycle(L)==(anchor ? cases[i][1] : 14));
+                lua_settop(L,0);
+                lua_gc(L,LUA_GCCOLLECT);
+            }
+            lua_close(L);
+        }
+    }
+}
+
 static int step_callbacks;
 static int step_callback(lua_State *L) {
     (void)L;
@@ -606,6 +667,37 @@ static void finalizer_collector_steps(void) {
             }
             assert(steps==15+count+(count-1)/20);
             assert(step_callbacks==dead*count);
+            lua_close(L);
+        }
+    }
+}
+
+static int sweep_noop(lua_State *L) { (void)L; return 0; }
+
+static void sweep_head_steps(void) {
+    /* A live allocation above the dead run keeps it in sweep. A light
+     * C function has no allocation, so entersweep skips the run. */
+    for (int kind=0;kind<6;kind++) {
+        for (int count=17;count<=38;count+=count==17?1:20) {
+            lua_State *L=luaL_newstate();
+            assert(L);
+            lua_gc(L,LUA_GCINC);
+            lua_gc(L,LUA_GCSTOP);
+            lua_gc(L,LUA_GCPARAM,LUA_GCPSTEPSIZE,8);
+            lua_gc(L,LUA_GCPARAM,LUA_GCPSTEPMUL,100);
+            lua_gc(L,LUA_GCCOLLECT);
+            for (int i=0;i<count;i++) { lua_newtable(L); lua_pop(L,1); }
+            switch (kind) {
+            case 0: lua_pushliteral(L,"new seed abc"); break;
+            case 1: lua_newthread(L); break;
+            case 2: lua_pushnumber(L,5); lua_pushcclosure(L,sweep_noop,1); break;
+            case 3: lua_newuserdatauv(L,1,0); break;
+            case 4: lua_pushstring(L,"another seed"); break;
+            case 5: lua_pushcfunction(L,sweep_noop); break;
+            }
+            int steps=1;
+            while (!lua_gc(L,LUA_GCSTEP,(size_t)0)) { assert(steps<64); steps++; }
+            assert(steps==14+(kind==1||kind==2)+(kind==5?0:(count+2)/20));
             lua_close(L);
         }
     }
@@ -686,7 +778,65 @@ static void lua_collector_step(void) {
     lua_close(L);
 }
 
+static int stack_gc_step(lua_State *L) {
+    lua_pushboolean(L,lua_gc(L,LUA_GCSTEP,(size_t)0));
+    return 1;
+}
+
+static int nested_gc_step(lua_State *L) {
+    lua_pushinteger(L,7);
+    lua_pushinteger(L,9);
+    lua_pushcfunction(L,stack_gc_step);
+    lua_call(L,0,1);
+    return 1;
+}
+
+static void active_collector_steps(void) {
+    /* The function retained below lua_pcall and the copied vararg
+     * function each cost one slot. A new direct call overlaps only its
+     * own function position. Keep both sides of the propagation cutoff. */
+    static const char *const scripts[]={
+        "local n=0 repeat n=n+1 until step() or n>100 return n",
+        "return function() local n=0 repeat n=n+1 until step() or n>100 return n end",
+        "return function(a,b,...) local n=0 repeat n=n+1 until step() or n>100 return n end"
+    };
+    static const int cases[][6]={
+        /* script, parked count (negative for tables), args, nested, size, calls */
+        {0,0,0,0,192,6},{0,0,0,0,200,5},{0,0,4,0,200,6},
+        {0,3,0,0,200,6},{0,0,0,1,200,6},{1,0,4,0,200,5},
+        {1,3,4,0,200,6},{2,0,0,0,88,12},{2,0,4,0,96,10},
+        {0,-3,0,0,8,19},{0,-3,0,0,88,13},{0,-6,0,0,88,15}
+    };
+    for (size_t i=0;i<sizeof(cases)/sizeof(*cases);++i) {
+        const int *c=cases[i];
+        const char *s=scripts[c[0]];
+        lua_State *L=luaL_newstate();
+        assert(L);
+        lua_pushcfunction(L,c[3]?nested_gc_step:stack_gc_step);
+        lua_setglobal(L,"step");
+        lua_gc(L,LUA_GCINC);
+        lua_gc(L,LUA_GCSTOP);
+        lua_gc(L,LUA_GCPARAM,LUA_GCPSTEPMUL,100);
+        lua_gc(L,LUA_GCPARAM,LUA_GCPSTEPSIZE,c[4]);
+        int parked=c[1]<0?-c[1]:c[1];
+        for (int j=0;j<parked;++j) {
+            if (c[1]<0) lua_createtable(L,j*3,0);
+            else lua_pushinteger(L,42);
+        }
+        assert(!luaL_loadbuffer(L,s,strlen(s),"=slot"));
+        if (c[0]) lua_call(L,0,1);
+        lua_gc(L,LUA_GCCOLLECT);
+        lua_pushvalue(L,-1);
+        for (int j=0;j<c[2];++j) lua_pushinteger(L,77);
+        assert(!lua_pcall(L,c[2],1,0));
+        assert(lua_tointeger(L,-1)==c[5]);
+        assert(lua_gettop(L)==parked+2 && lua_isfunction(L,-2));
+        lua_close(L);
+    }
+}
+
 static void collector_steps(void) {
+    active_collector_steps();
     lua_collector_step();
     small_collector_steps();
     nested_collector_steps();
@@ -696,7 +846,10 @@ static void collector_steps(void) {
     capture_collector_steps();
     child_collector_steps();
     loaded_collector_steps();
+    sweep_head_steps();
     finalizer_collector_steps();
+    discarded_collector_steps();
+    loaded_prototype_bytes();
     primitive_collector_steps();
     lua_State *L=luaL_newstate();
     assert(L);

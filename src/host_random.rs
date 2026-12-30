@@ -81,6 +81,6 @@ impl Lua {
         if stream.exposed {
             send(Reply::WriteRandom, raw, &stream.rng.host_bytes())?;
         }
-        out
+        out.or_else(|reason| self.random_error(name, args.to_vec(), reason))
     }
 }

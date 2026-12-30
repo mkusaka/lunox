@@ -210,6 +210,8 @@ pub(super) struct Locals {
     pub(super) transfer: (usize, usize),
     pub(super) bindings: Bindings,
     extra: Option<Extra>,
+    #[cfg(feature = "c-host")]
+    hidden_fixed: Option<usize>,
     view: Option<RegisterView>,
 }
 
@@ -221,6 +223,8 @@ impl Locals {
             transfer: (0, 0),
             bindings,
             extra: None,
+            #[cfg(feature = "c-host")]
+            hidden_fixed: None,
             view: None,
         }
     }
@@ -228,6 +232,11 @@ impl Locals {
     pub(super) fn source(&mut self, env: &Env) {
         self.view = None;
         self.bindings = env.bindings.clone();
+        #[cfg(feature = "c-host")]
+        {
+            self.hidden_fixed = matches!(env.varargs, Varargs::Hidden(_))
+                .then(|| env.captured.as_ref().map_or(0, |f| f.params.len()));
+        }
         self.extra = match &env.varargs {
             Varargs::Hidden(args) => args.clone(),
             _ => None,
@@ -244,6 +253,11 @@ impl Locals {
         extra: Option<&Extra>,
         limit: usize,
     ) {
+        #[cfg(feature = "c-host")]
+        {
+            self.hidden_fixed =
+                (function.proto.flags & 1 != 0).then_some(usize::from(function.proto.num_params));
+        }
         self.extra = extra.filter(|_| function.proto.flags & 1 != 0).cloned();
         self.view = Some(RegisterView {
             function: function.clone(),
@@ -282,7 +296,20 @@ impl Locals {
     // Use the same register prefix as the debugger without replacing
     // its lazy view. A host step must not change subsequent local reads.
     #[cfg(feature = "c-host")]
-    pub(super) fn visit_host_slots(&self, mut visit: impl FnMut(&Value)) {
+    pub(super) fn visit_host_slots(&self, function: &Value, mut visit: impl FnMut(&Value)) {
+        // Hidden varargs leave the original function and cleared fixed
+        // arguments below the extras, then copy the function and params.
+        if let Some(fixed) = self.hidden_fixed {
+            for _ in 0..fixed {
+                visit(&Value::Nil);
+            }
+            if let Some(extra) = &self.extra
+                && let Ok(values) = extra.try_borrow()
+            {
+                values.iter().for_each(&mut visit);
+            }
+            visit(function);
+        }
         if let Some(view) = &self.view {
             for slot in view.regs.iter().take(view.limit) {
                 if let Ok(value) = slot.try_borrow() {

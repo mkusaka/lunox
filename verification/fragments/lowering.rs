@@ -183,6 +183,29 @@ pub(super) open spec fn lookup(bindings:Seq<(String,usize)>,name:Seq<char>, n:na
     else { lookup(bindings, name, (n-1) as nat) }
 }
 
+    // Lexical bindings have strictly increasing register numbers, with
+    // gaps for hidden loop controls. Each descending debug slot removes
+    // exactly its own binding and leaves all lower ones available.
+    pub(super) fn ending_binding(locals: &[(String, usize)], n: usize, reg: usize) -> (next: usize)
+        requires
+            n <= locals.len(),
+            n > 0 ==> locals@[n - 1].1 <= reg,
+            forall |i:int| 0 <= i < n - 1 ==> #[trigger] locals@[i].1 < locals@[n - 1].1,
+        ensures
+            next <= n,
+            next < n ==> next + 1 == n && locals@[next as int].1 == reg,
+            forall |i:int| 0 <= i < next ==> #[trigger] locals@[i].1 < reg,
+            forall |i:int| 0 <= i < n ==> (#[trigger] locals@[i].1 == reg <==> i == next),
+    {
+        // START RUST
+        if n > 0 && locals[n - 1].1 == reg {
+            n - 1
+        } else {
+            n
+        }
+        // END RUST
+    }
+
     pub(super) fn local_slot(locals: &[(String, usize)], name: &str) -> (slot: Option<usize>)
         ensures slot == lookup(locals@, name@, locals@.len()),
     {

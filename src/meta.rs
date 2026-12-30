@@ -236,7 +236,22 @@ impl Lua {
     // tostring returns the actual string, including a string supplied
     // by __tostring. Rendering an owned byte vector would lose its owner.
     pub(super) fn tostring_result(&mut self, v: Value, args: Option<&[Value]>) -> Result<Value> {
-        let (bytes, _temporary) = if let Some(method) = self.metamethod(&v, "__tostring") {
+        let method = self.metamethod(&v, "__tostring");
+        // luaL_callmeta pushes the metatable before looking up its key.
+        // A present field already anchors the interned key. A miss may
+        // have to allocate it before even returning a borrowed string.
+        #[cfg(all(feature = "c-host", target_os = "linux"))]
+        if method.is_none()
+            && self.peer.as_ref().is_some_and(|peer| peer.custom_allocator)
+            && let Some(args) = args
+            && let Some(mt) = self.raw_metatable(&v)
+        {
+            let key = Value::bytes(b"__tostring".to_vec());
+            self.host_error_part(&key, || {
+                args.iter().cloned().chain([Value::Table(mt)]).collect()
+            })?;
+        }
+        let (bytes, _temporary) = if let Some(method) = method {
             match self.call(method, vec![v])?.into_iter().next() {
                 Some(text @ Value::Bytes(_)) => return Ok(text),
                 Some(n @ (Value::Int(_) | Value::Float(_))) => (self.default_text(&n)?, Some(n)),

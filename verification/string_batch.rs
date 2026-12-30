@@ -3,6 +3,69 @@
 use vstd::prelude::*;
 
 verus! {
+    spec fn cap64(n:int) -> int {
+        if n>u64::MAX {u64::MAX as int} else {n}
+    }
+
+    spec fn result_limit() -> int {
+        if usize::MAX<i64::MAX {usize::MAX as int} else {i64::MAX as int}
+    }
+
+    // Once the period exceeds the unsigned word, saturation still
+    // leaves it strictly above the signed payload limit. Clipping the
+    // product preserves every comparison at or below that limit.
+    proof fn repeat_bound(period:int,count:int,separator:int)
+        requires count>0,period>=separator>=0,
+        ensures ({
+            let full=cap64(cap64(period)*count);
+            let actual=period*count;
+            &&& (full>result_limit() <==> actual>result_limit())
+            &&& (full<=result_limit() ==> full==actual)
+            &&& actual>=separator
+            &&& (full<=result_limit() ==> (actual-separator==result_limit()
+                <==> full==result_limit() && separator==0))
+        }),
+    {
+        assert(result_limit()<u64::MAX);
+        assert(period*count>=period) by(nonlinear_arith)
+            requires period>=0,count>=1;
+        if period>u64::MAX {
+            assert((u64::MAX as int)*count>=u64::MAX) by(nonlinear_arith)
+                requires count>=1;
+            assert(cap64(cap64(period)*count)==u64::MAX);
+        } else {
+            assert(cap64(period)==period);
+        }
+    }
+
+    pub(crate) fn repeat_overflow(len: usize, separator: usize, count: i64) -> (out: Option<bool>)
+        ensures ({
+            let full=(len+separator)*count;
+            &&& (out==Some(false) <==> count>0 && full>result_limit())
+            &&& (out==Some(true) <==> count>0 && full<=result_limit() &&
+                full-separator==result_limit())
+            &&& (count<=0 ==> out.is_none())
+            &&& (count>0 && out.is_none() ==> 0<=full-separator<result_limit())
+        }),
+    {
+        proof {
+            assert(usize::MAX<=u64::MAX);
+            if count>0 { repeat_bound(len+separator,count as int,separator as int); }
+        }
+        // START RUST
+        if count <= 0 {
+            return None;
+        }
+        let limit = (usize::MAX as u64).min(i64::MAX as u64);
+        let period = (len as u64).saturating_add(separator as u64);
+        let full = period.saturating_mul(count as u64);
+        if full > limit {
+            return Some(false);
+        }
+        (full == limit && separator == 0).then_some(true)
+        // END RUST
+    }
+
     spec fn modulus() -> int { 18446744073709551616 }
 
     proof fn signed_roundtrip(n:u64)

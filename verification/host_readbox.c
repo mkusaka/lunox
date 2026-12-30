@@ -82,13 +82,14 @@ static void capture_box(ReadBox *pending) {
 
 int main(void) {
     size_t count,len;
-    _Bool full,chunks,capture;
+    _Bool full,chunks,capture,preserve;
     __CPROVER_havoc_object(&count);
     __CPROVER_havoc_object(&len);
     __CPROVER_havoc_object(&full);
     __CPROVER_havoc_object(&chunks);
     __CPROVER_havoc_object(&reject);
     __CPROVER_havoc_object(&capture);
+    __CPROVER_havoc_object(&preserve);
     __CPROVER_assume(count>1024 && count<=3072);
     __CPROVER_assume(chunks ? len>=1024 && len<4096 : len<=count);
     lua_State state={.alloc=7,.next_external=full ? INT64_MAX : 0};
@@ -120,8 +121,26 @@ int main(void) {
     }
     if (status>0) {
         assert(pending==&box && boxed && live>len);
-        status=finish_read(&state,&pending,len);
+        size_t prior=live;
+        unsigned shrink=attempts+1;
+        status=preserve ? publish_box(&state,&pending,len,1)
+                        : finish_read(&state,&pending,len);
         assert(transferred==len);
+        int refused=prior!=len+1 && reject==shrink;
+        assert((status==-1)==refused);
+        int retained=refused && preserve && capture;
+        assert((!published && live!=0)==retained);
+        if (retained) {
+            assert(!pending && boxed && !published && !state.external[1]);
+            assert(box.header.id==1 && !box.header.offset);
+            assert(box.buffer.data==data && box.buffer.bytes==prior && live==prior);
+            /* Model the later closer by releasing the still-owned byte block
+             * independently of the registered header. A retry is a no-op. */
+            drop_read(&state,&box);
+            assert(!live && !box.buffer.data && !box.buffer.bytes && boxed);
+            drop_read(&state,&box);
+            assert(!live && boxed);
+        }
         assert((status==1)==(!full && (!reject || reject>attempts)));
     }
     assert(!pending && boxed==(capture && reject!=1 && reject!=2));

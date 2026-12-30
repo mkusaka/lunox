@@ -202,7 +202,7 @@ impl super::Lua {
 }
 
 // Speculative positions in the original global field list. Only the
-// 128-byte directory is needed at run time. Collisions, edits, other
+// 128-byte directory is needed for materialized tables. Collisions, edits, other
 // table layouts and a different library order all fall back to the scan.
 const fn global_bucket(name: &[u8]) -> usize {
     // Distinguish prefixes such as rawget and rawset at byte four.
@@ -210,47 +210,125 @@ const fn global_bucket(name: &[u8]) -> usize {
     (16 * name[0] as usize + 2 * name.len() + name[tail] as usize) % 128
 }
 
+// One ordered list drives both direct reads and ordinary table creation.
+// Embedded VMs omit the last two fields. Only a command that installs
+// argv in the first free arena slot can publish it without a table write.
+#[derive(Clone, Copy)]
+enum GlobalField {
+    Table(super::Builtin),
+    Native,
+    Version,
+    Argument,
+}
+
+const GLOBAL_FIELDS: [(&str, GlobalField); 34] = [
+    ("_G", GlobalField::Table(super::Builtin::Global)),
+    ("_VERSION", GlobalField::Version),
+    ("math", GlobalField::Table(super::Builtin::Math)),
+    ("debug", GlobalField::Table(super::Builtin::Debug)),
+    ("string", GlobalField::Table(super::Builtin::StringLib)),
+    ("coroutine", GlobalField::Table(super::Builtin::Coroutine)),
+    ("warn", GlobalField::Native),
+    ("print", GlobalField::Native),
+    ("tostring", GlobalField::Native),
+    ("assert", GlobalField::Native),
+    ("error", GlobalField::Native),
+    ("pcall", GlobalField::Native),
+    ("xpcall", GlobalField::Native),
+    ("load", GlobalField::Native),
+    ("collectgarbage", GlobalField::Native),
+    ("select", GlobalField::Native),
+    ("next", GlobalField::Native),
+    ("pairs", GlobalField::Native),
+    ("ipairs", GlobalField::Native),
+    ("getmetatable", GlobalField::Native),
+    ("setmetatable", GlobalField::Native),
+    ("rawequal", GlobalField::Native),
+    ("rawlen", GlobalField::Native),
+    ("rawget", GlobalField::Native),
+    ("rawset", GlobalField::Native),
+    ("table", GlobalField::Table(super::Builtin::TableLib)),
+    ("type", GlobalField::Native),
+    ("tonumber", GlobalField::Native),
+    ("utf8", GlobalField::Table(super::Builtin::Utf8)),
+    ("io", GlobalField::Table(super::Builtin::Io)),
+    ("package", GlobalField::Table(super::Builtin::Package)),
+    ("require", GlobalField::Native),
+    ("os", GlobalField::Table(super::Builtin::Os)),
+    ("arg", GlobalField::Argument),
+];
+
+#[derive(Clone, Copy)]
+pub(super) enum Globals {
+    Embedded,
+    Command,
+    Arguments,
+}
+
+impl Globals {
+    const ARGUMENT_ID: usize = super::Builtin::Os.id() + 1;
+
+    fn fields(self) -> &'static [(&'static str, GlobalField)] {
+        let omit = match self {
+            Self::Embedded => 2,
+            Self::Command => 1,
+            Self::Arguments => 0,
+        };
+        &GLOBAL_FIELDS[..GLOBAL_FIELDS.len() - omit]
+    }
+
+    pub(super) fn can_add_arguments(self, id: usize) -> bool {
+        matches!(self, Self::Command) && id == Self::ARGUMENT_ID
+    }
+
+    pub(super) fn slot(self) -> super::TableSlot {
+        match self {
+            Self::Embedded => super::TableSlot::new(|| Self::Embedded.materialize()),
+            Self::Command => super::TableSlot::new(|| Self::Command.materialize()),
+            Self::Arguments => super::TableSlot::new(|| Self::Arguments.materialize()),
+        }
+    }
+
+    fn value(name: &'static str, field: GlobalField) -> Option<Value> {
+        match field {
+            GlobalField::Table(module) => Some(Value::Table(module.id())),
+            GlobalField::Native => Some(Value::Native(name)),
+            GlobalField::Argument => Some(Value::Table(Self::ARGUMENT_ID)),
+            // Version reads need the same shared string as rawget.
+            GlobalField::Version => None,
+        }
+    }
+
+    pub(super) fn lookup(self, target: &[u8]) -> Option<Value> {
+        if !(2..=14).contains(&target.len()) {
+            return None;
+        }
+        let i = usize::from(GLOBAL_HINTS[global_bucket(target)]);
+        let &(name, field) = self.fields().get(i)?;
+        if name.as_bytes() == target {
+            Self::value(name, field)
+        } else {
+            None
+        }
+    }
+
+    fn materialize(self) -> Table {
+        let mut table = Table::new();
+        // The original hint of 40 rounds to 64 slots for both stores.
+        table.reserve_fields(64);
+        for &(name, field) in self.fields() {
+            let value = Self::value(name, field).unwrap_or_else(|| super::bytes("Lua 5.5"));
+            table.install_field(name.as_bytes(), value);
+        }
+        table
+    }
+}
+
 static GLOBAL_HINTS: [u8; 128] = {
-    let names = [
-        "_G",
-        "_VERSION",
-        "math",
-        "debug",
-        "string",
-        "coroutine",
-        "warn",
-        "print",
-        "tostring",
-        "assert",
-        "error",
-        "pcall",
-        "xpcall",
-        "load",
-        "collectgarbage",
-        "select",
-        "next",
-        "pairs",
-        "ipairs",
-        "getmetatable",
-        "setmetatable",
-        "rawequal",
-        "rawlen",
-        "rawget",
-        "rawset",
-        "table",
-        "type",
-        "tonumber",
-        "utf8",
-        "io",
-        "package",
-        "require",
-        "os",
-        "arg",
-    ];
     let mut hints = [u8::MAX; 128];
     let mut i = 0;
-    while i < names.len() {
-        let bucket = global_bucket(names[i].as_bytes());
+    while i < GLOBAL_FIELDS.len() {
+        let bucket = global_bucket(GLOBAL_FIELDS[i].0.as_bytes());
         assert!(hints[bucket] == u8::MAX);
         hints[bucket] = i as u8;
         i += 1;
@@ -1165,6 +1243,67 @@ impl super::Lua {
 mod tests {
     use super::*;
     use std::collections::BTreeMap;
+
+    #[test]
+    fn direct_global_reads_match_the_materialized_table() {
+        for mode in [Globals::Embedded, Globals::Command, Globals::Arguments] {
+            let table = mode.materialize();
+            for &(name, _) in &GLOBAL_FIELDS {
+                let expected = table.get_name(name.as_bytes());
+                if name == "_VERSION" {
+                    assert_eq!(expected, Some(super::super::bytes("Lua 5.5")));
+                    assert_eq!(mode.lookup(name.as_bytes()), None);
+                } else {
+                    assert_eq!(mode.lookup(name.as_bytes()), expected, "{name}");
+                }
+            }
+            for miss in [
+                b"".as_slice(),
+                b"p",
+                b"prinx",
+                b"os\0",
+                b"arg\0",
+                &[255; 40],
+            ] {
+                assert_eq!(mode.lookup(miss), None);
+            }
+        }
+    }
+
+    #[test]
+    fn first_mutation_and_collection_publish_the_original_globals() -> Result<()> {
+        use super::super::{Lua, TableSlot};
+        let mut vm = Lua::new_command();
+        vm.set_args(&[b"main".to_vec(), b"unchanged".to_vec()], 0);
+        assert_eq!(
+            vm.lookup_field(0, b"arg"),
+            Some(Value::Table(Globals::ARGUMENT_ID))
+        );
+        assert_eq!(vm.lookup_field(0, b"print"), Some(Value::Native("print")));
+        assert!(TableSlot::get(&vm.tables[0]).is_none());
+        vm.run(b"collectgarbage()")?;
+        assert!(TableSlot::get(&vm.tables[0]).is_some());
+        vm.run(
+            br#"
+          assert(arg[1] == "unchanged" and _G == _ENV)
+          assert(os == package.loaded.os and math == package.loaded.math)
+          print = false
+          assert(print == false)
+          rawset(_G, "print", nil)
+          assert(print == nil)
+        "#,
+        )?;
+        let mut vm = Lua::new_command();
+        vm.set_args(&[b"old".to_vec()], 0);
+        vm.set_args(&[b"new".to_vec()], 0);
+        vm.run(br#"assert(arg[0] == "new")"#)?;
+        let mut vm = Lua::new_command();
+        let other = vm.alloc();
+        vm.set_args(&[b"late".to_vec()], 0);
+        assert_ne!(vm.lookup_field(0, b"arg"), Some(Value::Table(other)));
+        vm.run(br#"assert(arg[0] == "late")"#)?;
+        Ok(())
+    }
 
     #[test]
     fn a_single_sparse_entry_keeps_its_cursor_after_deletion() -> Result<()> {

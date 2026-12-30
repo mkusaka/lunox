@@ -457,6 +457,161 @@ fn install_owners(c:&mut StringCensus,src:&[(u64,bool)],Ghost(h):Ghost<Seq<Strin
     total
 }
 
+spec fn proto_bytes(v:[usize;7],fixed:bool) -> int {
+    let base=128+8*v@[0]+16*(v@[1]+v@[2]+v@[3]);
+    if fixed {base} else {base+4*v@[4]+v@[5]+8*v@[6]}
+}
+
+spec fn per_item_bound() -> int {128+69*(u64::MAX as int)}
+
+    fn prototype_bytes(counts: [usize; 7], fixed: bool) -> (out: u128)
+        requires usize::MAX<=u64::MAX,
+        ensures
+            out==proto_bytes(counts,fixed),128<=out<=per_item_bound(),
+            fixed ==> out==128+8*counts@[0]+16*(counts@[1]+counts@[2]+counts@[3]),
+    {
+        // START RUST
+        let children = counts[0];
+        let constants = counts[1];
+        let locals = counts[2];
+        let upvalues = counts[3];
+        let code = counts[4];
+        let lines = counts[5];
+        let absolute = counts[6];
+        let base =
+            128 + 8 * children as u128 + 16 * (constants as u128 + locals as u128 + upvalues as u128);
+        if fixed {
+            base
+        } else {
+            base + 4 * code as u128 + lines as u128 + 8 * absolute as u128
+        }
+        // END RUST
+    }
+
+// A head starts one prototype's constant and debug-name records. The
+// next head ends that interval. Aliases cannot charge their body twice.
+#[derive(Clone,Copy)]
+enum ProtoVisit {
+    Head(u64,[usize;7],bool),
+    Constant(Occurrence,bool),
+    Name(usize,u64,bool),
+}
+
+type ProtoState=(Set<u64>,bool,Seq<StringRef>,int);
+
+spec fn proto_string(before:ProtoState,key:Occurrence,ext:Set<u64>) -> ProtoState {
+    let next=observed(before.2,key,ext);
+    (before.0,true,next,before.3+census(next)-census(before.2))
+}
+
+spec fn proto_step(before:ProtoState,item:ProtoVisit,ext:Set<u64>) -> ProtoState {
+    match item {
+        ProtoVisit::Head(key,counts,fixed)=>{
+            let fresh=!before.0.contains(key);
+            let charge=if fresh {proto_bytes(counts,fixed)} else {0int};
+            (before.0.insert(key),fresh,before.2,before.3+charge)
+        },
+        ProtoVisit::Constant(key,fixed)=>{
+            if before.1 && !fixed {proto_string(before,key,ext)} else {before}
+        },
+        ProtoVisit::Name(n,key,fixed)=>{
+            if !before.1 {before}
+            else if n>40 {(before.0,true,before.2,before.3+string_cost(n))}
+            else if fixed {before}
+            else {proto_string(before,((n,key,0u64),None),ext)}
+        },
+    }
+}
+
+spec fn proto_walk(src:Seq<ProtoVisit>,n:int,h:Seq<StringRef>,ext:Set<u64>) -> ProtoState
+    decreases n
+{
+    if n<=0 {(Set::empty(),false,h,0)}
+    else {proto_step(proto_walk(src,n-1,h,ext),src[n-1],ext)}
+}
+
+fn visit_prototype(c:&mut StringCensus,owners:&mut BTreeSet<u64>,active:bool,
+                   item:ProtoVisit,Ghost(before):Ghost<ProtoState>) -> (out:(bool,u128))
+    requires
+        usize::MAX<=u64::MAX,obeys_cmp::<u64>(),obeys_cmp_concrete_eq::<u64>(),
+        borrowed_key_ordering_matches::<u64,u64>(),
+        btree_set_inv(old(owners)),old(owners)@==before.0,active==before.1,
+        tracks(old(c),before.2),
+    ensures ({
+        let next=proto_step(before,item,old(c).external@);
+        &&& btree_set_inv(final(owners)) && final(owners)@==next.0
+        &&& out.0==next.1 && tracks(final(c),next.2)
+        &&& final(c).external@==old(c).external@
+        &&& out.1==next.3-before.3 && out.1<=per_item_bound()
+    }),
+{
+    match item {
+        ProtoVisit::Head(key,counts,fixed)=>{
+            let fresh=owners.insert(key);
+            let cost=if fresh {prototype_bytes(counts,fixed)} else {0u128};
+            (fresh,cost)
+        },
+        ProtoVisit::Constant(key,fixed)=>{
+            if active && !fixed {
+                let n=charge_string(c,key,Ghost(before.2));
+                (true,n)
+            } else {(active,0)}
+        },
+        ProtoVisit::Name(n,key,fixed)=>{
+            if !active {(false,0)}
+            else if n>40 {(true,string_bytes(n,true))}
+            else if fixed {(true,0)}
+            else {
+                let value=((n,key,0u64),None);
+                let cost=charge_string(c,value,Ghost(before.2));
+                (true,cost)
+            }
+        },
+    }
+}
+
+fn charge_prototypes(c:&mut StringCensus,src:&[ProtoVisit],Ghost(h):Ghost<Seq<StringRef>>)
+    -> (total:u128)
+    requires
+        usize::MAX<=u64::MAX,obeys_cmp::<u64>(),obeys_cmp_concrete_eq::<u64>(),
+        borrowed_key_ordering_matches::<u64,u64>(),tracks(old(c),h),
+        src.len()*per_item_bound()<=u128::MAX,
+    ensures ({
+        let out=proto_walk(src@,src.len() as int,h,old(c).external@);
+        &&& tracks(final(c),out.2) && final(c).external@==old(c).external@
+        &&& total==out.3
+    }),
+{
+    let ghost ext=c.external@;
+    let mut owners=BTreeSet::new();
+    let mut active=false;
+    let mut total=0u128;
+    let mut i=0usize;
+    while i<src.len()
+        invariant
+            usize::MAX<=u64::MAX,obeys_cmp::<u64>(),obeys_cmp_concrete_eq::<u64>(),
+            borrowed_key_ordering_matches::<u64,u64>(),
+            i<=src.len(),src.len()*per_item_bound()<=u128::MAX,
+            total<=i*per_item_bound(),
+            btree_set_inv(&owners),c.external@==ext,ext==old(c).external@,
+            ({
+                let state=proto_walk(src@,i as int,h,ext);
+                &&& owners@==state.0 && active==state.1
+                &&& tracks(c,state.2) && total==state.3
+            }),
+        decreases src.len()-i
+    {
+        let ghost prior=proto_walk(src@,i as int,h,ext);
+        let (enabled,cost)=visit_prototype(c,&mut owners,active,src[i],Ghost(prior));
+        assert(proto_walk(src@,i+1,h,ext)==proto_step(prior,src@[i as int],ext));
+        assert((i+1)*per_item_bound()<=u128::MAX);
+        total+=cost;
+        active=enabled;
+        i+=1;
+    }
+    total
+}
+
 // Thread bytes are supplied by the stack census. The OOM token denotes
 // the contents of the borrowed 17-byte diagnostic on the host path.
 pub(crate) struct HostLayout {
@@ -465,6 +620,7 @@ pub(crate) struct HostLayout {
     oom:u64,
     copies:Vec<Export>,
     external:Vec<(u64,bool)>,
+    prototypes:Vec<ProtoVisit>,
 }
 
 pub(crate) closed spec fn host_projection(peer:Option<&HostLayout>) -> (Seq<StringRef>,Set<u64>,int) {
@@ -474,14 +630,20 @@ pub(crate) closed spec fn host_projection(peer:Option<&HostLayout>) -> (Seq<Stri
             let memory=(17usize,p.oom,0u64);
             let (history,orphan)=exports(p.copies@,seq![memory],p.copies@.len());
             let (ids,headers)=owners(p.external@,p.external@.len());
-            (history,ids,1624+128*8+stack_cost(&p.threads)+p.extra_kib*1024+census(history)+orphan+headers)
+            let protos=proto_walk(p.prototypes@,p.prototypes.len() as int,history,ids);
+            (protos.2,ids,1624+128*8+stack_cost(&p.threads)+p.extra_kib*1024
+                +census(history)+orphan+headers+protos.3)
         },
     }
 }
 
 pub(crate) closed spec fn host_ready(peer:Option<&HostLayout>) -> bool {
     &&& host_projection(peer).2<=u128::MAX
-    &&& match peer { Some(p)=>stack_ok(&p.threads) && p.copies.len()<=9223372036854775807int, None=>true }
+    &&& match peer {
+        Some(p)=>stack_ok(&p.threads) && p.copies.len()<=9223372036854775807int
+            && p.prototypes.len()*per_item_bound()<=u128::MAX,
+        None=>true,
+    }
 }
 
 pub(crate) fn seed_strings(peer:Option<&HostLayout>) -> (out:(StringCensus,u128))
@@ -512,8 +674,9 @@ pub(crate) fn seed_strings(peer:Option<&HostLayout>) -> (out:(StringCensus,u128)
     let ghost after=exports(p.copies@,initial,p.copies@.len());
     assert(a+b==census(after.0)+after.1);
     let c=install_owners(&mut strings,p.external.as_slice(),Ghost(after.0));
-    assert(host_projection(peer).2==1624+128*8+threads+p.extra_kib*1024+a+b+c);
-    let bytes=1624+128*8+threads+(p.extra_kib as u128)*1024+a+b+c;
+    let d=charge_prototypes(&mut strings,p.prototypes.as_slice(),Ghost(after.0));
+    assert(host_projection(peer).2==1624+128*8+threads+p.extra_kib*1024+a+b+c+d);
+    let bytes=1624+128*8+threads+(p.extra_kib as u128)*1024+a+b+c+d;
     (strings,bytes)
 }
 

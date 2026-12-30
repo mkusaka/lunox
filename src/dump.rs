@@ -2,6 +2,70 @@
 use super::{Closure, Lua, Result, Value, bytevm::ByteFn};
 
 impl Lua {
+    pub(super) fn string_dump(&mut self, args: super::Values) -> Result<super::Values> {
+        let Some(&Value::Function(id)) = args.first() else {
+            return self.base_failure("string.dump", args, 1, None, "Lua function expected");
+        };
+        if !self.byte_functions.contains_key(&id)
+            && self.functions.get(id).is_none_or(Option::is_none)
+        {
+            return self.base_failure("string.dump", args, 1, None, "Lua function expected");
+        }
+        let strip = args.get(1).is_some_and(super::truth);
+        #[cfg(all(feature = "c-host", target_os = "linux"))]
+        if self.peer.is_some() {
+            let mark = self.roots.mark();
+            let result = self.host_string_dump(id, strip, args);
+            self.roots.restore(mark);
+            return result;
+        }
+        Ok(vec![self.dump_function(Value::Function(id), strip)?])
+    }
+
+    #[cfg(all(feature = "c-host", target_os = "linux"))]
+    fn host_string_dump(
+        &mut self,
+        id: usize,
+        strip: bool,
+        mut args: super::Values,
+    ) -> Result<super::Values> {
+        // str_dump duplicates the function. luaU_dump pushes a scratch
+        // table, then the first writer invocation initializes its buffer.
+        args.push(Value::Function(id));
+        let table = self.guest_table()?;
+        if let Err(message) = self.host_new_table(table, 0, 0) {
+            return self.primitive_failure(args, message);
+        }
+        self.roots.value(&Value::Table(table));
+        args.push(Value::Table(table));
+        let byte = self.byte_functions.get(&id).cloned();
+        let source;
+        let proto = if let Some(byte) = &byte {
+            &byte.proto
+        } else {
+            source = self.source_proto(id)?;
+            &source
+        };
+        let encoded = crate::chunk::dump_indexed(proto, strip, |literal, index| {
+            self.checked_set(
+                table,
+                super::Key::bytes(literal.to_vec()),
+                Value::Int(index),
+            )
+        });
+        let value = match encoded {
+            Ok(data) => Value::bytes(data),
+            Err(message) => {
+                let marker = self.host_buffer_marker()?;
+                args.push(marker);
+                self.host_error_frame(|| args)?;
+                return Err(message);
+            }
+        };
+        self.host_fixed_buffer(&value, &args)?;
+        Ok(vec![value])
+    }
+
     pub(super) fn dump_function(&self, function: Value, strip: bool) -> Result<Value> {
         let Value::Function(id) = function else {
             return Err("Lua function expected".into());

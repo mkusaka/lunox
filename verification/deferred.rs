@@ -1705,21 +1705,101 @@ verus! {
     // }
     // END ASSIGN SLOT
 
+    // BEGIN GLOBAL READ
+    // pub(super) fn lookup(self, target: &[u8]) -> Option<Value> {
+    //     if !(2..=14).contains(&target.len()) {
+    //         return None;
+    //     }
+    //     let i = usize::from(GLOBAL_HINTS[global_bucket(target)]);
+    //     let &(name, field) = self.fields().get(i)?;
+    //     if name.as_bytes() == target {
+    //         Self::value(name, field)
+    //     } else {
+    //         None
+    //     }
+    // }
+    // END GLOBAL READ
+    // BEGIN GLOBAL VALUE
+    // fn value(name: &'static str, field: GlobalField) -> Option<Value> {
+    //     match field {
+    //         GlobalField::Table(module) => Some(Value::Table(module.id())),
+    //         GlobalField::Native => Some(Value::Native(name)),
+    //         GlobalField::Argument => Some(Value::Table(Self::ARGUMENT_ID)),
+    //         // Version reads need the same shared string as rawget.
+    //         GlobalField::Version => None,
+    //     }
+    // }
+    // END GLOBAL VALUE
+    // BEGIN GLOBAL ARGS
+    // pub fn set_arg_strings(
+    //     &mut self,
+    //     args: impl Iterator<Item = Rc<Vec<u8>>>,
+    //     script_index: usize,
+    // ) {
+    //     let id = self.alloc();
+    //     for (index, arg) in args.enumerate() {
+    //         let position = (index as i64).wrapping_sub(script_index as i64);
+    //         let value = Value::Bytes(arg);
+    //         self.collector.store(id, &Key::Int(position), &value);
+    //         self.tables[id].install_argument(position, value);
+    //     }
+    //     if self.initial_globals.can_add_arguments(id) && TableSlot::get(&self.tables[0]).is_none() {
+    //         self.collector
+    //             .store(0, &Key::literal(b"arg"), &Value::Table(id));
+    //         self.initial_globals = storage::Globals::Arguments;
+    //         self.tables[0] = self.initial_globals.slot();
+    //     } else {
+    //         self.publish_field(0, b"arg", Value::Table(id));
+    //     }
+    // }
+    // END GLOBAL ARGS
+    // BEGIN NATIVE CANDIDATE
+    // fn lookup(&self, key: &[u8]) -> Option<&'static str> {
+    //     if key.is_empty() || key.len() > 12 {
+    //         return None;
+    //     }
+    //     let i = usize::from(self.directory[native_bucket(key, 0)]);
+    //     let &field = self.fields.get(i)?;
+    //     (field.as_bytes().get(self.name.len() + 1..) == Some(key)).then_some(field)
+    // }
+    // END NATIVE CANDIDATE
+    // BEGIN NATIVE BUCKET
+    // const fn native_bucket(bytes: &[u8], start: usize) -> usize {
+    //     let n = bytes.len() - start;
+    //     (8 * n + 5 * bytes[start] as usize + bytes[start + n / 2] as usize) % 128
+    // }
+    // END NATIVE BUCKET
+    // BEGIN NATIVE INDEX
+    // const fn native_directory(fields: &[&str], start: usize) -> [u8; 128] {
+    //     let mut slots = [u8::MAX; 128];
+    //     let mut i = 0;
+    //     while i < fields.len() {
+    //         let name = fields[i].as_bytes();
+    //         assert!(name.len() > start && name.len() <= start + 12);
+    //         let slot = native_bucket(name, start);
+    //         assert!(slots[slot] == u8::MAX);
+    //         slots[slot] = i as u8;
+    //         i += 1;
+    //     }
+    //     slots
+    // }
+    // END NATIVE INDEX
     // BEGIN NATIVE READ
     // fn lookup_field(&self, id: usize, key: &[u8]) -> Option<Value> {
     //     let slot = &self.tables[id];
     //     if let Some(table) = TableSlot::get(slot) {
     //         return table.get_name(key);
     //     }
+    //     if id == 0
+    //         && let Some(value) = self.initial_globals.lookup(key)
+    //     {
+    //         return Some(value);
+    //     }
     //     if self.original_libraries
     //         && let Some(module) = library(id)
+    //         && let Some(field) = module.lookup(key)
     //     {
-    //         let prefix = module.name.len() + 1;
-    //         for &field in module.fields {
-    //             if field.as_bytes().get(prefix..) == Some(key) {
-    //                 return Some(Value::Native(field));
-    //             }
-    //         }
+    //         return Some(Value::Native(field));
     //     }
     //     slot.get_name(key)
     // }

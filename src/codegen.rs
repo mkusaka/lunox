@@ -460,15 +460,11 @@ impl Generator<'_> {
         }
         let end = self.locals.last().map_or(0, |(_, i)| *i + 1);
         while self.debug_slots.len() < end {
-            let reg = self.debug_slots.len();
-            let name = self
-                .locals
-                .iter()
-                .find(|(_, r)| *r == reg)
-                .map_or("(for state)", |(n, _)| n.as_str());
+            // Reserve the location now. The name still belongs to the
+            // active binding until its scope ends.
             self.debug_slots.push(self.proto.debug.locals.len());
             self.proto.debug.locals.push(crate::chunk::Local {
-                name: Some(name.as_bytes().to_vec()),
+                name: None,
                 start_pc: self.proto.code.len() as u32,
                 end_pc: 0,
             });
@@ -476,21 +472,42 @@ impl Generator<'_> {
     }
 
     fn end_locals(&mut self, top: usize) {
+        // Each caller discards the ending bindings immediately afterwards.
+        // Both stacks are register-ordered. Hidden loop state has a debug
+        // slot but no lexical binding, so leave the next name for its slot.
+        let mut remaining = self.locals.len();
         while self.debug_slots.len() > top {
             if let Some(i) = self.debug_slots.pop() {
-                self.proto.debug.locals[i].end_pc = self.proto.code.len() as u32;
+                let reg = self.debug_slots.len();
+                let next = lowering::ending_binding(&self.locals, remaining, reg);
+                let name = if next == remaining {
+                    b"(for state)".to_vec()
+                } else {
+                    remaining = next;
+                    std::mem::take(&mut self.locals[next].0).into_bytes()
+                };
+                let local = &mut self.proto.debug.locals[i];
+                local.name = Some(name);
+                local.end_pc = self.proto.code.len() as u32;
             }
         }
     }
 
-    fn finish_debug(&mut self) {
+    // All child descriptors have resolved their captures before this
+    // point. Transfer each UTF-8 allocation directly to the debug record.
+    fn finish(mut self) -> Lowered {
         self.end_locals(0);
         self.flush_lines();
         self.proto.debug.upvalue_names = self
             .captured
-            .iter()
-            .map(|name| Some(name.as_bytes().to_vec()))
+            .into_iter()
+            .map(|name| Some(name.into_bytes()))
             .collect();
+        Lowered {
+            proto: self.proto,
+            #[cfg(feature = "c-host")]
+            children: self.children,
+        }
     }
 
     fn emit(&mut self, op: Op, a: usize, b: usize, c: usize) -> Result<()> {
@@ -650,6 +667,7 @@ impl Generator<'_> {
         child.return_values(child.top, 1)?;
         child.specialize_returns()?;
         byte(child.captured.len())?;
+        child.proto.upvalues.reserve_exact(child.captured.len());
         for name in &child.captured {
             let (in_stack, index) = resolve(name)?;
             child
@@ -657,12 +675,7 @@ impl Generator<'_> {
                 .upvalues
                 .push(child_upvalue(in_stack, index).ok_or("bytecode operand overflow")?);
         }
-        child.finish_debug();
-        Ok(Lowered {
-            proto: child.proto,
-            #[cfg(feature = "c-host")]
-            children: child.children,
-        })
+        Ok(child.finish())
     }
 
     fn comparison(
@@ -2115,12 +2128,7 @@ pub(crate) fn lower_main(
     generator.line = generator.previous_line;
     generator.return_values(generator.top, 1)?;
     generator.specialize_returns()?;
-    generator.finish_debug();
-    Ok(Lowered {
-        proto: generator.proto,
-        #[cfg(feature = "c-host")]
-        children: generator.children,
-    })
+    Ok(generator.finish())
 }
 
 #[cfg(kani)]
@@ -2131,6 +2139,56 @@ mod verification;
 mod tests {
     use super::*;
     use crate::compiler::compile;
+
+    #[test]
+    fn closing_register_suffixes_moves_only_their_names() {
+        for gap in [0, 2, 3] {
+            let mut generator = main_generator(Some(&[]), None);
+            generator.locals.push(("outer".to_owned(), 0));
+            generator.begin_locals();
+            let outer = generator.locals[0].0.as_ptr();
+            generator.proto.code.push(0);
+            generator.locals.push(("inner".to_owned(), gap + 1));
+            generator.locals.push(("inner".to_owned(), gap + 2));
+            let first = generator.locals[1].0.as_ptr();
+            let second = generator.locals[2].0.as_ptr();
+            generator.begin_locals();
+            generator.proto.code.push(0);
+            generator.end_locals(1);
+            generator.locals.truncate(1);
+            assert_eq!(generator.local("outer"), Some(0));
+            generator.proto.code.push(0);
+            let locals = generator.finish().proto.debug.locals;
+            assert_eq!(locals.len(), gap + 3);
+            for (index, original) in [(0, outer), (gap + 1, first), (gap + 2, second)] {
+                let name = locals[index].name.as_deref().unwrap();
+                assert_eq!(name.as_ptr(), original);
+            }
+            for local in &locals[1..1 + gap] {
+                assert_eq!(local.name.as_deref(), Some(b"(for state)".as_slice()));
+            }
+            assert_eq!((locals[0].start_pc, locals[0].end_pc), (0, 3));
+            assert!(locals[1..].iter().all(|l| (l.start_pc, l.end_pc) == (1, 2)));
+        }
+    }
+
+    #[test]
+    fn finishing_a_prototype_moves_capture_bytes_in_order() {
+        let mut generator = main_generator(None, None);
+        let mut second = String::with_capacity(128);
+        second.push_str("other");
+        generator.captured.push(second);
+        let first = generator.captured[0].as_ptr();
+        let second = generator.captured[1].as_ptr();
+        let lowered = generator.finish();
+        let names = &lowered.proto.debug.upvalue_names;
+        assert_eq!(names.len(), 2);
+        for (entry, (original, text)) in names.iter().zip([(first, "_ENV"), (second, "other")]) {
+            let bytes = entry.as_deref().unwrap();
+            assert_eq!(bytes, text.as_bytes());
+            assert_eq!(bytes.as_ptr(), original);
+        }
+    }
 
     #[test]
     fn borrowed_closure_matches_synthetic_parent() -> Result<()> {

@@ -9,7 +9,7 @@ type Result<T> = std::result::Result<T, String>;
 // LUAI_MAXSHORTLEN in the standard Lua 5.5.1 build.
 pub(crate) const MAX_SHORT_STRING: usize = 40;
 const MAX_DEPTH: usize = 100;
-const PF_FIXED: u8 = 4;
+pub(crate) const PF_FIXED: u8 = 4;
 
 // Only mark an already validated, bounded tree. Decode ignores the
 // incoming marker: the current load mode determines it for every child.
@@ -840,7 +840,11 @@ pub(crate) fn dump_blocks(proto: &Proto, strip: bool) -> Result<Vec<u8>> {
     encode::<true>(proto, strip, u8::MAX)
 }
 
-fn encode<const FRAMED: bool>(proto: &Proto, strip: bool, flag_mask: u8) -> Result<Vec<u8>> {
+fn encode_writer<const FRAMED: bool>(
+    proto: &Proto,
+    strip: bool,
+    flag_mask: u8,
+) -> Result<Writer<'_, FRAMED>> {
     // The header alone takes 40 bytes. Keep the first instruction
     // block, constants and local debug names together for small dumps.
     let mut data = Vec::with_capacity(256);
@@ -862,6 +866,39 @@ fn encode<const FRAMED: bool>(proto: &Proto, strip: bool, flag_mask: u8) -> Resu
     if writer.data.len() > MAX_BYTES {
         return Err("chunk too large".into());
     }
+    Ok(writer)
+}
+
+// string.dump uses the same literal block boundaries as the public C
+// writer. Replay only fresh strings, in first-encounter order, without
+// adding the private block directory to the published binary.
+#[cfg(all(feature = "c-host", target_os = "linux"))]
+pub(crate) fn dump_indexed(
+    proto: &Proto,
+    strip: bool,
+    mut remember: impl FnMut(&[u8], i64) -> Result<()>,
+) -> Result<Vec<u8>> {
+    let writer = encode_writer::<true>(proto, strip, u8::MAX)?;
+    let mut start = 0;
+    let mut saved = 0;
+    for word in writer.ends {
+        let end = (word & 0x7fff_ffff) as usize;
+        if word >> 31 != 0 {
+            let literal = writer
+                .data
+                .get(start..end)
+                .and_then(|v| v.strip_suffix(&[0]))
+                .ok_or("invalid literal block")?;
+            saved += 1;
+            remember(literal, saved)?;
+        }
+        start = end;
+    }
+    Ok(writer.data)
+}
+
+fn encode<const FRAMED: bool>(proto: &Proto, strip: bool, flag_mask: u8) -> Result<Vec<u8>> {
+    let mut writer = encode_writer::<FRAMED>(proto, strip, flag_mask)?;
     if FRAMED {
         let count = u32::try_from(writer.ends.len()).map_err(|_| "too many writer blocks")?;
         for end in writer.ends {

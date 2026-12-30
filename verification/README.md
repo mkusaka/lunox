@@ -334,6 +334,14 @@ dispatch entries and stale headers. This evidence covers header routing.
 It assumes complete transport and leaves payload contents and callback
 effects to their respective checks.
 
+[host_readbox.c](host_readbox.c) checks the ownership split at publication
+for both ordinary reads and buffered results. If shrinking is refused,
+only preservation mode with a registered box may retain the old payload.
+The harness checks that its original size and pointer survive and the
+header is marked for release. Two modeled close attempts using `drop_read`
+leave the header registered with no bytes owned. Scheduling the actual
+Lua close handler is outside this check.
+
 [host_input.rs](host_input.rs) checks bounded requests, exact lookahead
 encoding and reply lengths for every wire command. Its `callback_values`
 proof checks the ordered argument frame for explicit methods, default
@@ -468,6 +476,17 @@ source check guards the split order and alias fallback. Allocation
 and the subsequent Lua parser are outside this proof. The corresponding
 [CBMC harness](host_bounds.c) checks aggregate wire lengths on the C
 side.
+
+`writer_flag` proves that the 64 MiB writer bound keeps both marked
+and unmarked offsets intact after encoding and masking. Given ordered
+block ends with a trailing zero on each tagged block, `replay_literals`
+checks the exact slice bounds, including empty strings and embedded
+zeros. It proves one-based insertion order, no signed counter overflow
+and the successful prefix on a failing callback. Untagged zero-width
+blocks produce no insertion. The checker pins the fresh-string branch,
+end recording, output bound, directory replay and scratch write.
+Generation of a valid directory from an arbitrary prototype and
+effects inside the callback are outside this projection.
 
 ## Register transition simulation
 
@@ -1394,12 +1413,28 @@ initial state of both the executable replay and the history witness.
 readable locals, if present, before appending the current arguments.
 `read_frame_slots` uses the bounded register prefix when a lazy view
 exists, otherwise the binding sequence. A failed borrow contributes
-nothing and a readable nil still occupies a slot. The replay receives
-all these projected values and only the caller prefix exceeding the
-observed frame count in slots. Its thread cost is therefore two plus
-the argument count and the larger of the two prefix lengths. The
-checker pins `visit_host_slots`. The inputs describe borrow outcomes
-and projected targets at the initial snapshot.
+nothing and a readable nil still occupies a slot. For a hidden
+vararg frame, `read_hidden` inserts the cleared fixed parameters, the
+readable extras and the function copy before the current parameters.
+A packed vararg table already occupies an ordinary binding.
+
+`caller_slots` counts direct same-thread C calls, removes at most that
+many shared function positions from the latest API prefix and caps
+the overlap at the number of active frames. Each remaining C slot
+adds one to the thread work alongside the projected root sequence
+and two base units. The checker pins `visit_host_slots` and both
+hidden frame initializers. Borrow outcomes, the correspondence of
+direct calls to frames and the projected targets are inputs.
+
+`direct_roots` uses the base equation from `call_prefix` to filter
+the data below each direct call, excluding the function, arguments
+and trailing handler. It retains all arena and byte values in order.
+`main_snapshot` inserts the resulting caller groups before their
+callee frames and any trailing group before the current API arguments.
+Only the unprojected part of the caller width is charged in addition.
+The grouping by thread and saved depth is a projection input. The
+checker pins both the recording and restoration of the saved list
+as well as the traversal of the filtered groups.
 
 After the initial graph drains, `host_stack_plan` records projected
 objects in API stack order using the existing visited set. Repeated
@@ -1472,6 +1507,15 @@ supply the same row, all prototype tokens are disjoint from arena and
 thread tokens, lowering succeeds, and capture reads and name and
 constant byte counts are supplied accurately.
 
+`thread_rows` prepends the pre-resume slots to the running stack.
+Their width overlaps the saved API prefix. If a child is running,
+the parked main row keeps its own charge and the child row waits for
+discovery. `take_running` preserves it across unrelated pops and
+consumes it on the first matching thread. `running_snapshot` proves
+the exact charge and strong edge sequence, including retained API
+values. The snapshot depends on the supplied parked main row and
+capture widths. It does not reconstruct unrelated suspended frames.
+
 `thread_snapshot` projects a child thread to an ordered strong row.
 A non-nil dormant body precedes the public API slots. After the body
 moves to the public stack, a nil placeholder contributes nothing.
@@ -1499,6 +1543,23 @@ charges entry to atomic, or completes the plan. `propagate_charges`
 proves the terminal unit is charged exactly once, including when that
 consumes the last unit of a request.
 
+For the separate LP64 host byte census, `prototype_bytes` proves a
+128-byte header plus 8 bytes per child pointer and 16 per constant,
+debug local and upvalue descriptor. A non-fixed prototype also owns
+4 bytes per instruction, one per line delta and 8 per absolute line.
+Even seven maximal 64-bit lengths fit the 128-bit result.
+
+`charge_prototypes` consumes flattened prototype records after the
+external string owners are installed. It charges the first occurrence
+of each owner and suppresses every duplicate body until the next head.
+Constants and short names use the existing string census. Long names
+are charged by length on each new prototype. The returned string
+history feeds the table census. The proof takes the owner tokens,
+traversal order, fixed-string tests and input lengths as given and
+requires the record count times the worst per-record cost to fit.
+The source check pins the array order, fixed mask, lexical identity
+selection and child walk. It does not prove compiler lowering succeeds.
+
 The model subtracts the thread charge from the visit count, then adds
 the immediate userdata count, distinct string count and actual mark
 candidates with saturation. The replay receives the zero-slot IDs and
@@ -1519,6 +1580,29 @@ sweep consumption. The proof assumes that the supplied event sequence
 matches these paths and that nested function entries fit below the
 machine word limit.
 The main thread offsets the first live item already paid during atomic.
+`allocate_recent` links successful table allocation to the host log.
+A failed reservation or budget check preserves both free lists and
+the log. A new or reused ID is absent from the outstanding worklist,
+so immediately after its insertion the dead suffix is empty for that
+worklist. The next atomic mark may change its membership. The checker
+pins the ordering of the allocation and host log update.
+
+`recent_cut` finds the longest suffix of table allocations whose IDs
+are in the dead worklist. `sweep_recent` removes exactly those candidates
+during atomic and preserves the relative order of the remainder.
+Repeated IDs are charged once. A live allocation stops the suffix and
+a function with the same index never qualifies. `reassemble` proves
+that any duplicate-free enumeration of the selected set gives the same
+candidate membership. This allows the runtime ordered-set iteration
+without requiring identical free-list order in the model.
+
+The host path uses `release_objects` for both atomic and ordinary work.
+For a positive quota, `host_object_budget` rounds up to whole groups of
+twenty, saturating at the machine limit. The remaining vector is the
+exact unconsumed prefix. Table field counts only affect the separate
+guest sweep model. The proof takes the recent ID log, working arena
+partition and table registration history as inputs.
+
 `count_separate` counts visited IDs in the pre-atomic registration
 and deferred lists. `all_sweeps` deducts that count before adding
 ordinary mark candidates. It rounds each of the three post-atomic lists
@@ -1566,6 +1650,17 @@ capacities and ordered transitions for each row and the main thread. The proof c
 these conditions without assuming the replay succeeds. Neither the
 witness nor the rejection path is part of the runtime API.
 
+`checked_frame_cycle` derives the stack input to that replay from
+`main_snapshot`. It interleaves the caller groups, active functions,
+hidden varargs, readable slots and current arguments. `gray_stack`
+then maps each endpoint into the disjoint token ranges, preserving
+stack width and every byte position. The resulting image and residual
+caller width drive the propagation and sweep proof. The history
+witness describes the mathematical image, without an independently
+supplied executable stack. Function capture widths, normalized
+slotless userdata edges, caller grouping and the mark partition are
+still inputs to this composition.
+
 ## Loop optimizations and frame bounds
 
 The loop model also proves deferred write-back equivalent to repeated
@@ -1609,6 +1704,14 @@ and the effects of asynchronous process signals open.
 Run `verus --crate-type lib verification/string_batch.rs`. The checker
 compares two executable helpers with [string_call.rs](../src/string_call.rs).
 
+- `repeat_overflow` in [stdlib.rs](../src/stdlib.rs) distinguishes a
+  period product above the signed size limit from a result that exactly
+  fills that limit after removing the trailing separator. The first case
+  fails before starting a buffer. Only the second needs a buffer marker
+  for the missing terminator. The proof compares both saturated unsigned
+  operations with the mathematical product, including nonpositive counts.
+  The checker also pins the error call site. Allocation and the separate
+  interpreter result-size cap are outside this check.
 - `transform_batch` takes a signed bit pattern for the number of remaining
   visits after the current one. For every cap from 1 through 1,024 the
   batch is nonempty and consumes the cap or leaves no further visits.

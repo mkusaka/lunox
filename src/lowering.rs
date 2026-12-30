@@ -13,6 +13,16 @@ pub(super) fn emit_register(code: &mut Vec<u32>, event: usize, dest: u8, lhs: u8
     true
 }
 
+// Closing a debug slot consumes the last lexical binding only when
+// both refer to that register. Hidden loop controls have no binding.
+pub(super) fn ending_binding(locals: &[(String, usize)], n: usize, reg: usize) -> usize {
+    if n > 0 && locals[n - 1].1 == reg {
+        n - 1
+    } else {
+        n
+    }
+}
+
 /// Search active locals from newest to oldest to respect shadowing.
 pub(super) fn local_slot(locals: &[(String, usize)], name: &str) -> Option<usize> {
     let mut n = locals.len();
@@ -188,6 +198,21 @@ pub(super) fn loop_words(base: u8, header: usize, end: usize, generic: bool) -> 
 mod tests {
     use super::*;
     use crate::opcode::Instruction;
+
+    #[test]
+    fn hidden_registers_do_not_consume_lexical_names() {
+        for mask in 0..=u8::MAX {
+            let locals = (0..8)
+                .filter(|&slot| mask & (1 << slot) != 0)
+                .map(|slot| (String::new(), slot))
+                .collect::<Vec<_>>();
+            let mut n = locals.len();
+            for reg in (0..8).rev() {
+                n = ending_binding(&locals, n, reg);
+                assert_eq!(n, locals.iter().filter(|(_, slot)| *slot < reg).count());
+            }
+        }
+    }
 
     #[test]
     fn lexical_shadowing() {

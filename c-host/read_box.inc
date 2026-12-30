@@ -55,7 +55,7 @@ static int64_t grow_read(lua_State *L,ReadBox **slot,int64_t used) {
     return (int64_t)bytes;
 }
 
-static int64_t finish_read(lua_State *L,ReadBox **slot,size_t len) {
+static int64_t publish_box(lua_State *L,ReadBox **slot,size_t len,int preserve) {
     ReadBox *box=*slot;
     if (!box || len>=box->buffer.bytes) abort();
     *slot=NULL;
@@ -80,6 +80,16 @@ static int64_t finish_read(lua_State *L,ReadBox **slot,size_t len) {
             buffer->data=NULL;
         }
     }
-    drop_read(L,box);
+    /* A failed shrink leaves the original payload owned by the
+     * registered result box. Its close slot releases it on unwind or
+     * lua_closethread. Ordinary read exchanges retain no such slot. */
+    if (result==-1 && preserve && box->header.id)
+        box->header.offset=0;
+    else
+        drop_read(L,box);
     return result;
+}
+
+static int64_t finish_read(lua_State *L,ReadBox **slot,size_t len) {
+    return publish_box(L,slot,len,0);
 }

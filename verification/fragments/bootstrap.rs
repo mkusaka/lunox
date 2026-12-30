@@ -7,12 +7,12 @@ use vstd::prelude::*;
 verus! {
     #[derive(Clone,Copy,PartialEq,Eq,Structural)]
     enum Builtin {
-        Math, Debug, StringLib, Coroutine, TableLib, Utf8, StringMeta, Io,
+        Global, Math, Debug, StringLib, Coroutine, TableLib, Utf8, StringMeta, Io,
         Stdout, Stderr, FileMeta, FileMethods, Package, Preload, Loaded,
         Searchers, Registry, Os,
     }
 
-    enum Endpoint { Global, MainThread, Arena(Builtin) }
+    enum Endpoint { Global, Argument, MainThread, Arena(Builtin) }
 
     spec fn initial(owner:Builtin,target:Endpoint,command:bool) -> bool {
         match owner {
@@ -23,7 +23,7 @@ verus! {
             Builtin::Package => target==Endpoint::Arena(Builtin::Preload)
                 || target==Endpoint::Arena(Builtin::Loaded)
                 || target==Endpoint::Arena(Builtin::Searchers),
-            Builtin::Loaded => target==Endpoint::Global
+            Builtin::Global | Builtin::Loaded => target==Endpoint::Global
                 || target==Endpoint::Arena(Builtin::Io)
                 || target==Endpoint::Arena(Builtin::Debug)
                 || target==Endpoint::Arena(Builtin::Coroutine)
@@ -32,7 +32,8 @@ verus! {
                 || target==Endpoint::Arena(Builtin::TableLib)
                 || target==Endpoint::Arena(Builtin::StringLib)
                 || target==Endpoint::Arena(Builtin::Utf8)
-                || (command && target==Endpoint::Arena(Builtin::Os)),
+                || (command && target==Endpoint::Arena(Builtin::Os))
+                || (command && owner==Builtin::Global && target==Endpoint::Argument),
             Builtin::Registry => target==Endpoint::Global || target==Endpoint::MainThread
                 || target==Endpoint::Arena(Builtin::Preload)
                 || target==Endpoint::Arena(Builtin::Loaded)
@@ -41,20 +42,21 @@ verus! {
         }
     }
 
-    spec fn exposed(slots:[Builtin;6],owner:Builtin) -> bool {
-        owner==slots[0] || owner==slots[1] || owner==slots[2] || owner==slots[3] || owner==slots[4] || owner==slots[5]
+    spec fn exposed(slots:[Builtin;7],owner:Builtin) -> bool {
+        owner==slots[0] || owner==slots[1] || owner==slots[2] || owner==slots[3] || owner==slots[4] || owner==slots[5] || owner==slots[6]
     }
 
-    spec fn covers(slots:[Builtin;6]) -> bool {
+    spec fn covers(slots:[Builtin;7]) -> bool {
         forall |o:Builtin,t:Endpoint,command:bool| #[trigger] initial(o,t,command)
             ==> exposed(slots,o)
     }
 
-    fn linked_bootstrap() -> (slots: [Builtin; 6])
+    fn linked_bootstrap() -> (slots: [Builtin; 7])
         ensures covers(slots),
     {
         // START RUST
         [
+            Builtin::Global,
             Builtin::StringMeta,
             Builtin::Io,
             Builtin::FileMeta,
@@ -118,7 +120,7 @@ verus! {
 
     // LazyCell::force retains the original table on a repeated force.
     // Revealing slots can restore edges, but never adds a root.
-    spec fn scanned(h:Heap,pending:ISet<Edge>,owner:Owner,slots:[Builtin;6]) -> Heap {
+    spec fn scanned(h:Heap,pending:ISet<Edge>,owner:Owner,slots:[Builtin;7]) -> Heap {
         Heap {
             edges:ISet::new(|e:Edge| h.edges.contains(e)
                 && (!pending.contains(e) || exposed(slots,owner(e)))),
@@ -127,7 +129,7 @@ verus! {
     }
 
     proof fn before_scan(h:Heap,pending:ISet<Edge>,owner:Owner,target:Target,
-                         command:bool,slots:[Builtin;6])
+                         command:bool,slots:[Builtin;7])
         requires
             covers(slots),
             forall |e:Edge| #[trigger] pending.contains(e) ==> initial(owner(e),target(e),command),
@@ -157,7 +159,6 @@ verus! {
 // let module = Builtin::Io.id();
 // let stdout = Builtin::Stdout.id();
 // let stderr = Builtin::Stderr.id();
-// self.tables[0].install_field(b"io", Value::Table(module));
 // self.tables[module] = super::TableSlot::new(|| {
 // table.install_field(b"stderr", Value::Userdata(Builtin::Stderr.id()));
 // table.install_field(b"stdout", Value::Userdata(Builtin::Stdout.id()));
@@ -187,8 +188,6 @@ verus! {
 // self.tables[Builtin::Loaded.id()] = if command {
 // TableSlot::new(|| loaded(true))
 // TableSlot::new(|| loaded(false))
-// globals.install_field(b"package", Value::Table(Builtin::Package.id()));
-// globals.install_field(b"require", Value::Native("require"));
 // Builtin::Package.id(),
 // Builtin::Preload.id(),
 // Builtin::Loaded.id(),
@@ -257,3 +256,42 @@ verus! {
 // self.tables[mt].get_name(field.as_bytes())
 // }
 // END metamethod
+
+// BEGIN GLOBAL FIELDS
+// const GLOBAL_FIELDS: [(&str, GlobalField); 34] = [
+//     ("_G", GlobalField::Table(super::Builtin::Global)),
+//     ("_VERSION", GlobalField::Version),
+//     ("math", GlobalField::Table(super::Builtin::Math)),
+//     ("debug", GlobalField::Table(super::Builtin::Debug)),
+//     ("string", GlobalField::Table(super::Builtin::StringLib)),
+//     ("coroutine", GlobalField::Table(super::Builtin::Coroutine)),
+//     ("warn", GlobalField::Native),
+//     ("print", GlobalField::Native),
+//     ("tostring", GlobalField::Native),
+//     ("assert", GlobalField::Native),
+//     ("error", GlobalField::Native),
+//     ("pcall", GlobalField::Native),
+//     ("xpcall", GlobalField::Native),
+//     ("load", GlobalField::Native),
+//     ("collectgarbage", GlobalField::Native),
+//     ("select", GlobalField::Native),
+//     ("next", GlobalField::Native),
+//     ("pairs", GlobalField::Native),
+//     ("ipairs", GlobalField::Native),
+//     ("getmetatable", GlobalField::Native),
+//     ("setmetatable", GlobalField::Native),
+//     ("rawequal", GlobalField::Native),
+//     ("rawlen", GlobalField::Native),
+//     ("rawget", GlobalField::Native),
+//     ("rawset", GlobalField::Native),
+//     ("table", GlobalField::Table(super::Builtin::TableLib)),
+//     ("type", GlobalField::Native),
+//     ("tonumber", GlobalField::Native),
+//     ("utf8", GlobalField::Table(super::Builtin::Utf8)),
+//     ("io", GlobalField::Table(super::Builtin::Io)),
+//     ("package", GlobalField::Table(super::Builtin::Package)),
+//     ("require", GlobalField::Native),
+//     ("os", GlobalField::Table(super::Builtin::Os)),
+//     ("arg", GlobalField::Argument),
+// ];
+// END GLOBAL FIELDS

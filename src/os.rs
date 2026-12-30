@@ -277,12 +277,11 @@ impl Lua {
     }
 
     pub(super) fn install_command_defaults(&mut self) {
-        // Both bootstrap tables have reserved capacity and no guest edits.
+        // The command global and package.loaded factories both refer to this slot.
         // Keep the same table ID and insertion order as a later enable_os.
         let id = super::Builtin::Os.id();
         self.tables[id] = super::TableSlot::new(os_table);
         self.clock_origin = Some(Instant::now());
-        self.tables[0].install_field(b"os", Value::Table(id));
         self.enable_command_diagnostics();
     }
 }

@@ -118,6 +118,7 @@ KERNELS = [
     ("host_api", "host_stack", "call_prefix"),
     ("host_api", "host_stack", "transfer_prefix"),
     ("host_api", "host_stack", "thread_prefix"),
+    ("host_api", "host_stack", "caller_slots"),
     ("host_api", "host_stack", "callback_target"),
     ("host_api", "host_stack", "frame_target"),
     ("host_api", "host_stack", "reserve_stack"),
@@ -157,6 +158,7 @@ KERNELS = [
     ("chunk", "varint", "read_groups"),
     ("io", "varint", "decimal_step"),
     ("integer_body", "host_resume", "resume_index"),
+    ("lowering", "fragments/lowering", "ending_binding"),
     ("lowering", "fragments/lowering", "local_slot"),
     ("codegen", "fragments/lowering", "capture_position"),
     ("lowering", "fragments/lowering", "emit_register"),
@@ -231,6 +233,7 @@ KERNELS = [
     ("bytevm", "register", "primitive_integer"),
     ("bytevm", "fragments/fallback", "arithmetic_operands"),
     ("ops", "register", "shift"),
+    ("stdlib", "string_batch", "repeat_overflow"),
     ("string_call", "string_batch", "transform_batch"),
     ("string_call", "string_batch", "transform_needed"),
     ("table", "unpack", "unpack_offset"),
@@ -248,6 +251,7 @@ KERNELS = [
     ("table", "fragments/table_scans", "sort_range"),
     ("ops", "floor", "floor_pair"),
     ("gc", "guest_layout", "closure_bytes"),
+    ("gc", "guest_layout", "prototype_bytes"),
     ("gc", "guest_layout", "string_bytes"),
     ("host_lifetime", "guest_layout", "external_bytes"),
     ("gc", "bitmap", "userdata_bytes"),
@@ -336,10 +340,15 @@ def check(module, model, name):
         vm = (ROOT / "src/vm.rs").read_text(encoding="utf8")
         layout, = re.findall(r"^enum Builtin \{(.*?)^\}", vm, re.M | re.S)
         model_slots, = re.findall(r"enum Builtin \{([^}]+)\}", verus)
-        if (layout.count(" = 1,") != 1
-                or re.findall(r"\w+", layout.replace(" = 1,", ",")) != re.findall(r"\w+", model_slots)
+        if ("=" in layout or not layout.strip().startswith("Global,")
+                or re.findall(r"\w+", layout) != re.findall(r"\w+", model_slots)
                 or "let slots = Builtin::Os.id() + usize::from(command);" not in vm):
             raise ValueError("review reserved arena layout and command-only OS slot")
+        storage = (ROOT / "src/storage.rs").read_text(encoding="utf8")
+        fields, = re.findall(r"^const GLOBAL_FIELDS: .*?^\];", storage, re.S | re.M)
+        excerpt = "".join(f"// {line}\n" for line in fields.splitlines())
+        if verus.count("// BEGIN GLOBAL FIELDS\n" + excerpt + "// END GLOBAL FIELDS") != 1:
+            raise ValueError("review deferred global field identities and outgoing edges")
         meta = (ROOT / "src/meta.rs").read_text(encoding="utf8")
         arithmetic, = re.findall(r"const STRING_ARITHMETIC: .*?= \[(.*?)\];", meta, re.S)
         events = re.findall(r'\("([^"]+)",', arithmetic)
@@ -369,6 +378,23 @@ def check(module, model, name):
         if (reader.count(unopened) != 1 or reader.count("if !self.unopened_file_metatable(mt)") != 1
                 or rust.count("if (self.unopened_file_metatable(mt)") != 1):
             raise ValueError("review lazy file handler registration and shutdown")
+    if name == "repeat_overflow":
+        vm = (ROOT / "src/vm.rs").read_text(encoding="utf8")
+        marker = """                    if let Some(_buffered) =
+                        crate::stdlib::repeat_overflow(text.len(), separator, count)
+                    {
+                        let message = "resulting string too large";
+                        #[cfg(all(feature = "c-host", target_os = "linux"))]
+                        if self.peer.is_some() {
+                            if _buffered {
+                                args.push(self.host_buffer_marker()?);
+                            }
+                            return self.host_located_error(args, message.as_bytes().to_vec());
+                        }
+                        return Err(self.caller_location(message.into()));
+                    }"""
+        if vm.count(marker) != 1:
+            raise ValueError("review repeat overflow and auxiliary error marker")
     if name == "block_fits":
         constant = "const FILE_BLOCK: usize = 1024;"
         if rust.count(constant) != 1 or verus.count(constant) != 1:
@@ -1043,12 +1069,12 @@ def check(module, model, name):
         dispatch = """                if self.peer.is_some() {
                     // The C entry already supplied its stack. A Lua call to
                     // collectgarbage reaches this point without that entry.
-                    self.plan_host_step(args, 0);
+                    self.plan_host_step(args);
                     return Ok(Value::Bool(self.host_gc_step(size)));
                 }"""
         api = (ROOT / "src/host_api.rs").read_text(encoding="utf8")
         preplan = """                if a == 5 {
-                    self.plan_host_step(&s.values, prefix);
+                    self.plan_host_step(&s.values);
                 }
                 let result = self.host_control(op, a, b, data);"""
         if rust.count(dispatch) != 1 or api.count(preplan) != 1:
@@ -1148,8 +1174,43 @@ def check(module, model, name):
             if source.count(edge) != 1:
                 raise ValueError("review lexical and decoded prototype identities")
     if name == "advance_work":
+        vm = (ROOT / "src/vm.rs").read_text(encoding="utf8")
+        recent = """    fn allocate_guest_slot(&mut self) -> Result<usize> {
+        if self.free_tables.is_empty() {
+            self.tables
+                .try_reserve(1)
+                .map_err(|_| "not enough memory")?;
+        }
+        if let Some(count) = &mut self.table_budget {
+            *count = count
+                .checked_sub(1)
+                .ok_or("table allocation budget exceeded")?;
+        }
+        self.collector.charge(64);
+        let id = self.alloc();
+        #[cfg(feature = "c-host")]
+        if self.peer.is_some() {
+            self.collector.recent_slots.push(id);
+        }
+        Ok(id)
+    }"""
+        if vm.count(recent) != 1:
+            raise ValueError("review successful host allocation logging before atomic")
         locals_source = (ROOT / "src/locals.rs").read_text(encoding="utf8")
-        host_slots = """    pub(super) fn visit_host_slots(&self, mut visit: impl FnMut(&Value)) {
+        host_slots = """    pub(super) fn visit_host_slots(&self, function: &Value, mut visit: impl FnMut(&Value)) {
+        // Hidden varargs leave the original function and cleared fixed
+        // arguments below the extras, then copy the function and params.
+        if let Some(fixed) = self.hidden_fixed {
+            for _ in 0..fixed {
+                visit(&Value::Nil);
+            }
+            if let Some(extra) = &self.extra
+                && let Ok(values) = extra.try_borrow()
+            {
+                values.iter().for_each(&mut visit);
+            }
+            visit(function);
+        }
         if let Some(view) = &self.view {
             for slot in view.regs.iter().take(view.limit) {
                 if let Ok(value) = slot.try_borrow() {
@@ -1164,7 +1225,22 @@ def check(module, model, name):
             }
         }
     }"""
-        if locals_source.count(host_slots) != 1:
+        source_hidden = """        #[cfg(feature = "c-host")]
+        {
+            self.hidden_fixed = matches!(env.varargs, Varargs::Hidden(_))
+                .then(|| env.captured.as_ref().map_or(0, |f| f.params.len()));
+        }
+        self.extra = match &env.varargs {
+            Varargs::Hidden(args) => args.clone(),
+            _ => None,
+        };"""
+        register_hidden = """        #[cfg(feature = "c-host")]
+        {
+            self.hidden_fixed =
+                (function.proto.flags & 1 != 0).then_some(usize::from(function.proto.num_params));
+        }
+        self.extra = extra.filter(|_| function.proto.flags & 1 != 0).cloned();"""
+        if any(locals_source.count(part) != 1 for part in (host_slots, source_hidden, register_hidden)):
             raise ValueError("review active register limits and readable lexical bindings")
         coroutine = (ROOT / "src/coroutine.rs").read_text(encoding="utf8")
         thread_row = """    pub(super) fn host_step_row(&self, id: usize) -> (Option<&Value>, &[Value]) {
@@ -1175,7 +1251,10 @@ def check(module, model, name):
         let row = self.test_slots.get(&id).map_or(&[][..], Vec::as_slice);
         (body, row)
     }"""
-        if coroutine.count(thread_row) != 1:
+        resume_row = """    pub(super) fn host_prefix(&self, id: usize) -> &[Value] {
+        self.peer_prefix.get(&id).map_or(&[], Vec::as_slice)
+    }"""
+        if coroutine.count(thread_row) != 1 or coroutine.count(resume_row) != 1:
             raise ValueError("review dormant body and API row propagation")
         sweep_keys = r"""struct HostStrings {
     content: BTreeSet<super::ByteKey>,
@@ -1228,7 +1307,7 @@ impl HostStrings {
 }"""
         if rust.count(sweep_keys) != 1 or rust.count("    strings: HostStrings,") != 1:
             raise ValueError("review sweep content and owner identity counts")
-        propagation = """    pub(super) fn plan_host_step(&mut self, stack: &[Value], prefix: usize) {
+        propagation = """    pub(super) fn plan_host_step(&mut self, stack: &[Value]) {
         if !start_host_cycle(
             self.collector.mode == Mode::Incremental,
             self.collector.after_atomic.is_some(),
@@ -1253,31 +1332,66 @@ impl HostStrings {
                 cycle.pending.push(HostGray::Arena(Object::Table(id)));
             }
         }
-        let mut remember = |value: &Value| {
+        let remember = |cycle: &mut HostCycle, value: &Value| {
             if let Some(root) = Object::from_value(value) {
                 cycle.stack_objects.push(root);
             } else if let Value::Bytes(bytes) = value {
                 cycle.strings.record(super::ByteKey::Shared(bytes.clone()));
             }
         };
-        // C call bases already include their caller prefix. For a Lua
-        // invocation the saved function and local slots precede the
-        // library arguments. The actual atomic pass re-reads live roots.
+        // Direct C calls and the debug stack share function positions.
+        // Preserve all remaining caller slots below the projected roots.
+        let prefix = self.peer.as_ref().map_or(0, |peer| {
+            peer.gc_prefix(self.threads.current, self.debug_state.stack.len())
+        });
+        let resume = self.threads.host_prefix(self.threads.current);
+        let prefix = prefix.max(resume.len());
+        for value in resume {
+            remember(cycle, value);
+        }
+        let mut callers = self
+            .peer
+            .iter()
+            .flat_map(|peer| &peer.call_roots)
+            .filter(|root| root.0 == self.threads.current)
+            .peekable();
         let mut active = 0usize;
         for (i, function) in self.debug_state.stack.iter().enumerate() {
-            remember(function);
+            while callers.peek().is_some_and(|root| root.1 <= i) {
+                remember(cycle, &callers.next().unwrap().2);
+            }
+            remember(cycle, function);
             active += 1;
             if let Some(frame) = self.debug_state.locals.get(i) {
-                frame.visit_host_slots(|value| {
-                    remember(value);
+                frame.visit_host_slots(function, |value| {
+                    remember(cycle, value);
                     active += 1;
                 });
             }
         }
-        for value in stack {
-            remember(value);
+        for (_, _, value) in callers {
+            remember(cycle, value);
         }
-        cycle.thread_work = Some(prefix.max(active) + stack.len() + 2);
+        for value in stack {
+            remember(cycle, value);
+        }
+        let charge = prefix + active + stack.len() + 2;
+        if self.threads.current == 0 {
+            cycle.thread_work = Some(charge);
+        } else {
+            // The main stack is parked while the child is running. The
+            // active stack becomes gray only when its thread is reached.
+            cycle.running = Some((
+                self.threads.current,
+                charge,
+                std::mem::take(&mut cycle.stack_objects),
+            ));
+            let (body, row) = self.threads.host_step_row(0);
+            cycle.thread_work = Some(2 + row.len() + usize::from(body.is_some()));
+            for value in body.into_iter().chain(row) {
+                remember(cycle, value);
+            }
+        }
     }
 
     // Process at most one gray object per indivisible propagation charge.
@@ -1384,6 +1498,15 @@ impl HostStrings {
                     continue;
                 }
                 Object::Thread(id) => {
+                    if let Some((_, charge, roots)) =
+                        cycle.running.take_if(|(thread, _, _)| *thread == id)
+                    {
+                        left = left.saturating_sub(charge);
+                        for root in roots {
+                            enqueue(root);
+                        }
+                        continue;
+                    }
                     let (body, row) = self.threads.host_step_row(id);
                     left = left.saturating_sub(2 + row.len() + usize::from(body.is_some()));
                     for value in body.into_iter().chain(row) {
@@ -1514,8 +1637,25 @@ impl HostStrings {
                 defer_callbacks: true,
                 ..HostCycle::default()
             };
+            let recent = std::mem::take(&mut self.collector.recent_slots);
             self.mark_live(false);
             self.collector.cycle.defer_callbacks = false;
+            // entersweep skips the dead head of allgc to reach a stable
+            // live cursor. The candidate vector is in arena order, not
+            // allocation order. Move just the known dead suffix to its end.
+            let work = &mut self.collector.work;
+            let dead: BTreeSet<_> = work.iter().copied().collect();
+            let leading: BTreeSet<_> = recent
+                .into_iter()
+                .rev()
+                .map(Object::Table)
+                .take_while(|x| dead.contains(x))
+                .collect();
+            if !leading.is_empty() {
+                work.retain(|x| !leading.contains(x));
+                work.extend(leading.iter().copied());
+                self.sweep_objects(leading.len(), false);
+            }
             let ordinary = ordinary
                 .saturating_sub(separate)
                 .saturating_add(self.collector.work.len());
@@ -1530,7 +1670,9 @@ impl HostStrings {
         let remaining = c.cycle.sweep_steps;
         c.cycle.sweep_steps = remaining.saturating_sub(batches);
         let available = work.saturating_sub(remaining.saturating_mul(20));
-        self.sweep(work);
+        // Sweep counts objects, not their fields. The marking pass
+        // already paid for scanning the live table entries.
+        self.sweep_objects(batches.saturating_mul(20), false);
         // Each indivisible finalizer costs ten units. A call consuming
         // the last unit leaves the transition to pause for the next step.
         let pending = self.finalizers.deferred.len();
@@ -1772,6 +1914,8 @@ impl HostStrings {
                     && edges::endpoint_live(Object::from_value(value), |v| marked.contains(&v))
             });
         }
+        #[cfg(feature = "c-host")]
+        self.collector.recent_slots.clear();
         self.threads
             .retain(|id| marked.contains(&Object::Thread(id)));
         let tables = self.tables.len();
@@ -1808,7 +1952,11 @@ impl HostStrings {
         }"""
         if code.count(complement) != 1:
             raise ValueError("weak endpoint retention, thread filtering or sweep exclusions changed")
-        sweep = """    fn sweep(&mut self, mut remaining: usize) {
+        sweep = """    fn sweep(&mut self, remaining: usize) {
+        self.sweep_objects(remaining, true);
+    }
+
+    fn sweep_objects(&mut self, mut remaining: usize, charge_fields: bool) {
         while remaining != 0 {
             let Some(obj) = self.collector.work.pop() else {
                 break;
@@ -1820,7 +1968,9 @@ impl HostStrings {
             }
             match obj {
                 Object::Table(id) => {
-                    remaining = remaining.saturating_sub(self.tables[id].len());
+                    if charge_fields {
+                        remaining = remaining.saturating_sub(self.tables[id].len());
+                    }
                     self.tables[id].clear();
                     self.metatables.remove(&id);
                     if let Some(test) = &mut self.test_heap {
@@ -3178,6 +3328,44 @@ impl HostStrings {
         if verus.count(clauses) != 1:
             raise ValueError("local_slot loop annotations changed")
         verus = verus.replace(clauses, "        while n != 0 {")
+    if name == "caller_slots":
+        clauses = """        while i < bases.len()
+            invariant i<=bases.len(),overlap<=i,overlap==direct_calls(bases@,id,i as int),
+            decreases bases.len()-i,
+        {"""
+        method = """    pub(super) fn gc_prefix(&self, thread: usize, frames: usize) -> usize {
+        let prefix = thread_prefix(&self.call_bases, thread);
+        caller_slots(&self.call_bases, thread, prefix, frames)
+    }"""
+        begin = """            let saved_roots = if direct {
+                // The wire includes the error handler after the arguments.
+                // The callee begins above the caller's function slot.
+                let base = call_prefix(prefix, stack.values.len(), count(a)?);
+                let peer = self.peer.as_mut().unwrap();
+                let saved = peer.call_roots.len();
+                let keep = base.saturating_sub(prefix).saturating_sub(1);
+                for value in stack.values.iter().take(keep) {
+                    if matches!(
+                        value,
+                        Table(_) | Userdata(_) | Function(_) | Thread(_) | Bytes(_)
+                    ) {
+                        peer.call_roots
+                            .push((id, self.debug_state.stack.len(), value.clone()));
+                    }
+                }
+                peer.call_bases.push((id, base));
+                Some(saved)
+            } else {
+                None
+            };"""
+        end = """            if let Some(saved) = saved_roots {
+                let peer = self.peer.as_mut().unwrap();
+                peer.call_bases.pop();
+                peer.call_roots.truncate(saved);
+            }"""
+        if verus.count(clauses) != 1 or any(rust.count(part) != 1 for part in (method, begin, end)):
+            raise ValueError("review direct host call overlap with active frames")
+        verus = verus.replace(clauses, "        while i < bases.len() {")
     if name == "thread_prefix":
         clauses = """        while i > 0
             invariant
@@ -3192,6 +3380,75 @@ impl HostStrings {
         for source in (rust, verus):
             if source.count("const MAX: usize = 1_000_000;") != 1:
                 raise ValueError("host stack maximum changed")
+    if name == "load_splits":
+        chunk = (ROOT / "src/chunk.rs").read_text(encoding="utf8")
+        dump = (ROOT / "src/dump.rs").read_text(encoding="utf8")
+        blocks = (
+            "const MAX_BYTES: usize = 64 * 1024 * 1024;",
+            """    fn end(&mut self, literal: bool) {
+        if FRAMED {
+            let mark = u32::from(literal) << 31;
+            self.ends.push(self.data.len() as u32 | mark);
+        }
+    }""",
+            """    fn string(&mut self, value: Option<&'a [u8]>) -> Result<()> {
+        let Some(s) = value else {
+            self.byte(0);
+            self.byte(0);
+            return Ok(());
+        };
+        self.remaining_bytes =
+            string_budget(self.remaining_bytes, s.len()).ok_or("string budget exceeded")?;
+        if let Some(id) = self.strings.remember(s) {
+            self.byte(0);
+            self.var(id);
+        } else {
+            self.var(string_field(s.len()));
+            self.data.extend_from_slice(s);
+            self.data.push(0);
+            self.end(true);
+        }
+        Ok(())
+    }""",
+            """    writer.proto(proto, 0)?;
+    if writer.data.len() > MAX_BYTES {
+        return Err("chunk too large".into());
+    }
+    Ok(writer)
+}""",
+            """pub(crate) fn dump_indexed(
+    proto: &Proto,
+    strip: bool,
+    mut remember: impl FnMut(&[u8], i64) -> Result<()>,
+) -> Result<Vec<u8>> {
+    let writer = encode_writer::<true>(proto, strip, u8::MAX)?;
+    let mut start = 0;
+    let mut saved = 0;
+    for word in writer.ends {
+        let end = (word & 0x7fff_ffff) as usize;
+        if word >> 31 != 0 {
+            let literal = writer
+                .data
+                .get(start..end)
+                .and_then(|v| v.strip_suffix(&[0]))
+                .ok_or("invalid literal block")?;
+            saved += 1;
+            remember(literal, saved)?;
+        }
+        start = end;
+    }
+    Ok(writer.data)
+}""",
+        )
+        call = """        let encoded = crate::chunk::dump_indexed(proto, strip, |literal, index| {
+            self.checked_set(
+                table,
+                super::Key::bytes(literal.to_vec()),
+                Value::Int(index),
+            )
+        });"""
+        if any(chunk.count(block) != 1 for block in blocks) or dump.count(call) != 1:
+            raise ValueError("review writer literal tags, callback order and directory bounds")
     if name == "constant_words":
         if rust.count("const SMALL: usize = 8;") != 1:
             raise ValueError("compiler inline literal capacity changed")
@@ -3231,6 +3488,68 @@ impl HostStrings {
     }"""
         if rust.count(stacks) != 1:
             raise ValueError("review thread inventory and override filtering")
+    if name == "prototype_bytes":
+        chunk = (ROOT / "src/chunk.rs").read_text(encoding="utf8")
+        walk = """    fn host_prototype_bytes(&self, strings: &mut StringCensus) -> u128 {
+        let mut seen = BTreeSet::<ProtoKey>::new();
+        let mut bytes = 0;
+        // Keep lowered literal owners alive throughout the census. A
+        // temporary address must never be reused as a long string ID.
+        let mut lowered = Vec::new();
+        let mut sources = BTreeSet::new();
+        for closure in self.functions.iter().flatten() {
+            if sources.insert(Rc::as_ptr(&closure.lines.statements))
+                && let Ok(frame) = closure.compile_frame()
+            {
+                lowered.push(frame);
+            }
+        }
+        let decoded = self.byte_functions.values().map(|f| f.as_ref());
+        for function in decoded.chain(&lowered) {
+            let mut pending = vec![(&function.proto, &function.origin)];
+            while let Some((proto, origin)) = pending.pop() {
+                if !seen.insert(Rc::as_ptr(&origin.key)) {
+                    continue;
+                }
+                bytes += prototype_bytes(
+                    [
+                        proto.protos.len(),
+                        proto.constants.len(),
+                        proto.debug.locals.len(),
+                        proto.upvalues.len(),
+                        proto.code.len(),
+                        proto.debug.line_deltas.len(),
+                        proto.debug.absolute_lines.len(),
+                    ],
+                    proto.flags & crate::chunk::PF_FIXED != 0,
+                );
+                for item in &proto.constants {
+                    if let crate::chunk::Constant::Bytes(text) = item
+                        && !fixed_host_string(text)
+                    {
+                        bytes += strings.charge(super::ByteKey::Shared(text.clone()));
+                    }
+                }
+                for name in proto
+                    .source
+                    .iter()
+                    .chain(proto.debug.upvalue_names.iter().flatten())
+                    .chain(proto.debug.locals.iter().filter_map(|v| v.name.as_ref()))
+                {
+                    if name.len() > crate::chunk::MAX_SHORT_STRING {
+                        bytes += string_bytes(name.len(), true);
+                    } else if !fixed_host_string(name) {
+                        bytes += strings.charge(super::ByteKey::Shared(Rc::new(name.clone())));
+                    }
+                }
+                pending.extend(proto.protos.iter().zip(origin.children.iter()));
+            }
+        }
+        bytes
+    }"""
+        if (rust.count(walk) != 1 or chunk.count("pub(crate) const PF_FIXED: u8 = 4;") != 1
+                or chunk.count("pub(crate) const MAX_SHORT_STRING: usize = 40;") != 1):
+            raise ValueError("review prototype identities, vector ownership and text charging")
     if name == "external_bytes":
         gc = (ROOT / "src/gc.rs").read_text(encoding="utf8")
         exports = """                    bytes += 1624 + 128 * 8 + peer.thread_cost(&self.threads);
@@ -3245,7 +3564,8 @@ impl HostStrings {
                     for (ptr, owned) in peer.external_layout() {
                         strings.external.insert(ptr);
                         bytes += super::host_lifetime::external_bytes(owned);
-                    }"""
+                    }
+                    bytes += self.host_prototype_bytes(&mut strings);"""
         if gc.count(exports) != 1:
             raise ValueError("review export and external string census order")
     if name == "cell_cost":
@@ -3650,12 +3970,23 @@ let method = method?;
             raise ValueError("review argument index reservation and sequential insertion")
     if name == "field_candidate":
         vm = (ROOT / "src/vm.rs").read_text()
+        memory = (ROOT / "src/test_memory.rs").read_text()
+        api = (ROOT / "src/host_api.rs").read_text()
+        isolate = """    pub(super) fn isolate_globals(&mut self, catalog: usize) {
+        TableSlot::force(&self.tables[0]);
+        TableSlot::force(&self.tables[catalog]);
+        self.tables.swap(0, catalog);
+    }"""
+        if (memory.count(isolate) != 1 or memory.count("self.isolate_globals(catalog);") != 1
+                or api.count("vm.isolate_globals(saved);") != 1):
+            raise ValueError("review the identity of the unforced global initializer after isolation")
         # The prefix, installation order and slot reuse guard tie an
         # unopened native field to the ordinary sparse lookup model.
         definition, = re.findall(r"^const fn library\(.*?^\}", vm, re.M | re.S)
         modules = re.findall(r"library!\(\s*(\w+),([^)]*)\);", definition)
         slots = ["Math", "Debug", "StringLib", "Coroutine", "TableLib", "Utf8"]
         if ([slot for slot, _ in modules] != slots
+                or definition.count("directory: native_directory(FIELDS, $module.len() + 1),") != 1
                 or vm.count("original_libraries: true,") != 1
                 or vm.count("table.install_natives(LIBRARY.name.len() + 1, LIBRARY.fields);") != 1
                 or vm.count("self.free_tables.pop()") != 1):
@@ -3703,6 +4034,12 @@ let method = method?;
             ("ASSIGN", meta, r"^    (?:pub\(super\) )?fn assign_op\(.*?^    \}"),
             ("RAW SET", meta, r"^    pub\(super\) fn raw_set\(.*?^    \}"),
             ("ASSIGN SLOT", meta, r"^    (?:pub\(super\) )?fn assign_slot\(.*?^    \}"),
+            ("GLOBAL READ", rust, r"^    pub\(super\) fn lookup\(self, target:.*?^    \}"),
+            ("GLOBAL VALUE", rust, r"^    fn value\(name: .*?^    \}"),
+            ("GLOBAL ARGS", vm, r"^    pub fn set_arg_strings\(.*?^    \}"),
+            ("NATIVE CANDIDATE", vm, r"^    fn lookup\(&self, key: &\[u8\]\) -> Option<&\x27static str> \{.*?^    \}"),
+            ("NATIVE BUCKET", vm, r"^const fn native_bucket\(.*?^\}"),
+            ("NATIVE INDEX", vm, r"^const fn native_directory\(.*?^\}"),
             ("NATIVE READ", vm, r"^    fn lookup_field\(.*?^    \}"),
             ("RECYCLE", vm, r"^    fn alloc\(.*?^    \}"),
             ("IDENTIFIER", vm, r"^    (?:pub\(super\) )?fn lookup_identifier\(.*?^    \}"),
@@ -4200,7 +4537,7 @@ let method = method?;
             raise ValueError("review table string occurrences and count conversion")
         if gc.count(header) != 1 or gc.count(replace_header) != 1 or storage.count(capacity) != 1:
             raise ValueError("review template and userdata table header deductions")
-        sweep = gc.split("    fn sweep(&mut self,", 1)[1].split("\n    }", 1)[0]
+        sweep = gc.split("    fn sweep_objects(&mut self,", 1)[1].split("\n    }", 1)[0]
         detach = verus.split("    fn detach(&mut self,obj:Object)", 1)[1].split("\n    }", 1)[0]
         pattern = (r"(?m)^ *(Object::(?:Table|Function)\(id\) => \{|"
                    r"self\.(?:metatables|callbacks|callback_slots|api_closures|byte_functions|joined|threads|readers)"

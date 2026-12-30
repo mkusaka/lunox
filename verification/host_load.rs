@@ -102,3 +102,93 @@ fn decode<'a>(data:&'a [u8],name:i64,mode:i64)
     Ok((source,label.unwrap_or(source),flags))
 }
 }
+
+// The high bit of each private end offset identifies one fresh string.
+// Other blocks can repeat an offset, including stripped debug fields.
+verus! {
+spec fn offset(word:u32) -> usize { (word & 0x7fff_ffffu32) as usize }
+spec fn tagged(word:u32) -> bool { word >> 31 != 0u32 }
+
+proof fn writer_flag(end:u32)
+    requires end<=67108864u32,
+    ensures
+        offset(end)==end, !tagged(end),
+        offset(end|(1u32<<31))==end, tagged(end|(1u32<<31)),
+{
+    assert((end & 0x7fff_ffffu32)==end && end>>31==0u32
+        && ((end|(1u32<<31)) & 0x7fff_ffffu32)==end
+        && (end|(1u32<<31))>>31!=0u32) by(bit_vector)
+        requires end<=67108864u32;
+}
+
+spec fn block_start(words:Seq<u32>,i:int) -> usize {
+    if i<=0 {0usize} else {offset(words[i-1])}
+}
+
+spec fn ordered_block(data:Seq<u8>,words:Seq<u32>,i:int) -> bool {
+    let start=block_start(words,i);
+    let end=offset(words[i]);
+    &&& start<=end<=data.len()
+    &&& tagged(words[i]) ==> start<end && data[end-1]==0u8
+}
+
+type Literal = (usize,usize,i64);
+
+spec fn literal_events(words:Seq<u32>,n:int) -> Seq<Literal>
+    decreases n
+{
+    if n<=0 {Seq::empty()} else {
+        let before=literal_events(words,n-1);
+        if tagged(words[n-1]) {
+            before.push((block_start(words,n-1),(offset(words[n-1])-1) as usize,
+                         (before.len()+1) as i64))
+        } else {before}
+    }
+}
+
+// The record (start,stop,id) denotes data[start..stop] and a one-based
+// insertion number. Budget is the number of successful callback writes
+// before rejection. A rejected write omits that item and all later ones.
+fn replay_literals(data:&[u8],words:&[u32],budget:usize) -> (out:(Vec<Literal>,usize))
+    requires
+        data.len()<=67108864,
+        forall |j:int| 0<=j<words.len() ==> #[trigger] ordered_block(data@,words@,j),
+    ensures
+        out.1<=words.len(),
+        out.0@==literal_events(words@,out.1 as int),
+        out.0.len()<=budget,
+        out.0.len()<=data.len(),
+        out.1<words.len() ==> out.0.len()==budget && tagged(words@[out.1 as int]),
+        budget>=data.len() ==> out.1==words.len(),
+{
+    let mut start=0usize;
+    let mut saved=0i64;
+    let mut records=Vec::new();
+    let mut i=0usize;
+    while i<words.len()
+        invariant
+            data.len()<=67108864,i<=words.len(),
+            forall |j:int| 0<=j<words.len() ==> #[trigger] ordered_block(data@,words@,j),
+            start==block_start(words@,i as int),start<=data.len(),
+            saved==records.len(),records.len()<=start,records.len()<=budget,
+            records@==literal_events(words@,i as int),
+        decreases words.len()-i
+    {
+        assert(ordered_block(data@,words@,i as int));
+        let word=words[i];
+        let end=(word & 0x7fff_ffff) as usize;
+        if word>>31!=0 {
+            assert(start<end<=data.len() && data@[end-1]==0u8);
+            let literal=vstd::slice::slice_subrange(data,start,end-1);
+            assert(literal@==data@.subrange(start as int,end-1));
+            saved+=1;
+            if records.len()==budget {return (records,i);}
+            records.push((start,end-1,saved));
+        }
+        assert(records@==literal_events(words@,i+1));
+        start=end;
+        i+=1;
+    }
+    (records,i)
+}
+}

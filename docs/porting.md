@@ -287,8 +287,9 @@ The diagnostic allocator accounts for guest storage and selected growth
 operations. Its failure injection cannot reproduce every Rust allocation,
 allocator overhead or operating-system failure. Counts may differ from C.
 The fixed-buffer load mode accepts binary input through the validated
-decoder. It uses owned prototypes. The guest heap counter excludes code
-storage, so a small measured change cannot establish zero-copy loading.
+decoder. It uses owned prototypes. For fixed chunks the C guest count excludes
+the instruction vector, line deltas and absolute lines, as in Lua.
+That accounting convention cannot establish zero-copy loading.
 The string census uses a retained scratch index and stack measurements
 refer to real Rust frame buffers. GC marking is atomic, so the diagnostic
 mark boundary represents completed tracing before sweeping.
@@ -328,13 +329,21 @@ functions. Source closures retain only those cells at evaluation time.
 A query can count the live cells without compiling the function. This
 also lets weak tables release objects referenced only by unused locals. A probe creates three closures with four references to two cells
 (208 bytes) and then adds another reference in a fourth closure (40 bytes).
-Prototype storage remains unaccounted for. These figures do not set host limits.
+The C host additionally accounts for each distinct loaded prototype
+using the LP64 Lua 5.5.1 layout. A 128-byte header precedes the charges
+for child pointers, constants, debug locals, upvalue descriptors and,
+unless fixed, code and line records. Repeated closures over one
+prototype share the charge. Independent loads do not. Source estimates
+depend on successful lowering and can differ when instruction selection
+or debug metadata differs. Standalone counts still omit prototype
+storage. These figures do not set host limits.
 
 ### Strings held by tables
 
 Count short strings once by content across table keys and values. Count
 ordinary long strings once per backing allocation. The reference probe
 checks a repeated 40-byte value and two distinct 41-byte strings, one
-of which has a second reference. The increase is 213 bytes. This census
-does not include string-table resizing, strings reachable only from
-frames or prototypes, or external ownership adjustments.
+of which has a second reference. The increase is 213 bytes. This table census
+does not include string-table resizing or strings reachable only from
+frames. The C host also visits prototype names and constants. Copied
+long debug names can overcount shared storage.

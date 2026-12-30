@@ -3,8 +3,9 @@ use super::{Builtin, Env, Key, Lua, Slot, TableSlot, Value, Varargs};
 use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
 
-fn linked_bootstrap() -> [Builtin; 6] {
+fn linked_bootstrap() -> [Builtin; 7] {
     [
+        Builtin::Global,
         Builtin::StringMeta,
         Builtin::Io,
         Builtin::FileMeta,
@@ -21,6 +22,88 @@ fn closure_bytes(c_function: bool, slots: usize) -> u128 {
         return 0;
     }
     32 + slots as u128 * if c_function { 16 } else { 8 }
+}
+
+// Lua 5.5.1 LP64 luaF_protosize. The caller owns three vector payloads
+// for fixed binary chunks. Debug locals and upvalue descriptors still
+// belong to the VM, as do the child pointers and constants.
+#[cfg(feature = "c-host")]
+fn prototype_bytes(counts: [usize; 7], fixed: bool) -> u128 {
+    let children = counts[0];
+    let constants = counts[1];
+    let locals = counts[2];
+    let upvalues = counts[3];
+    let code = counts[4];
+    let lines = counts[5];
+    let absolute = counts[6];
+    let base =
+        128 + 8 * children as u128 + 16 * (constants as u128 + locals as u128 + upvalues as u128);
+    if fixed {
+        base
+    } else {
+        base + 4 * code as u128 + lines as u128 + 8 * absolute as u128
+    }
+}
+
+#[cfg(feature = "c-host")]
+impl Lua {
+    fn host_prototype_bytes(&self, strings: &mut StringCensus) -> u128 {
+        let mut seen = BTreeSet::<ProtoKey>::new();
+        let mut bytes = 0;
+        // Keep lowered literal owners alive throughout the census. A
+        // temporary address must never be reused as a long string ID.
+        let mut lowered = Vec::new();
+        let mut sources = BTreeSet::new();
+        for closure in self.functions.iter().flatten() {
+            if sources.insert(Rc::as_ptr(&closure.lines.statements))
+                && let Ok(frame) = closure.compile_frame()
+            {
+                lowered.push(frame);
+            }
+        }
+        let decoded = self.byte_functions.values().map(|f| f.as_ref());
+        for function in decoded.chain(&lowered) {
+            let mut pending = vec![(&function.proto, &function.origin)];
+            while let Some((proto, origin)) = pending.pop() {
+                if !seen.insert(Rc::as_ptr(&origin.key)) {
+                    continue;
+                }
+                bytes += prototype_bytes(
+                    [
+                        proto.protos.len(),
+                        proto.constants.len(),
+                        proto.debug.locals.len(),
+                        proto.upvalues.len(),
+                        proto.code.len(),
+                        proto.debug.line_deltas.len(),
+                        proto.debug.absolute_lines.len(),
+                    ],
+                    proto.flags & crate::chunk::PF_FIXED != 0,
+                );
+                for item in &proto.constants {
+                    if let crate::chunk::Constant::Bytes(text) = item
+                        && !fixed_host_string(text)
+                    {
+                        bytes += strings.charge(super::ByteKey::Shared(text.clone()));
+                    }
+                }
+                for name in proto
+                    .source
+                    .iter()
+                    .chain(proto.debug.upvalue_names.iter().flatten())
+                    .chain(proto.debug.locals.iter().filter_map(|v| v.name.as_ref()))
+                {
+                    if name.len() > crate::chunk::MAX_SHORT_STRING {
+                        bytes += string_bytes(name.len(), true);
+                    } else if !fixed_host_string(name) {
+                        bytes += strings.charge(super::ByteKey::Shared(Rc::new(name.clone())));
+                    }
+                }
+                pending.extend(proto.protos.iter().zip(origin.children.iter()));
+            }
+        }
+        bytes
+    }
 }
 
 fn cell_cost(fresh: bool) -> u128 {
@@ -485,6 +568,7 @@ struct HostCycle {
     visited: BTreeSet<Object>,
     entered: bool,
     thread_work: Option<usize>,
+    running: Option<(usize, usize, Vec<Object>)>,
     stack_objects: Vec<Object>,
     strings: HostStrings,
 }
@@ -660,6 +744,10 @@ pub(super) struct Collector {
     // tables are dead by the first subsequent sweep, never gray roots.
     #[cfg(feature = "c-host")]
     pub(super) parser_tables: usize,
+    // Allocation order matters when IDs come from the free list.
+    // These are observations, not roots. Drop them at every atomic pass.
+    #[cfg(feature = "c-host")]
+    pub(super) recent_slots: Vec<usize>,
     pause: usize,
     stepmul: usize,
     stepsize: usize,
@@ -708,6 +796,8 @@ impl Default for Collector {
             cycle: HostCycle::default(),
             #[cfg(feature = "c-host")]
             parser_tables: 0,
+            #[cfg(feature = "c-host")]
+            recent_slots: Vec::new(),
             pause: 250,
             stepmul: 200,
             stepsize: 9600,
@@ -1110,6 +1200,7 @@ impl Lua {
                         strings.external.insert(ptr);
                         bytes += super::host_lifetime::external_bytes(owned);
                     }
+                    bytes += self.host_prototype_bytes(&mut strings);
                 }
                 for (id, table) in self.tables.iter().enumerate() {
                     // Private library templates belong to the adapter.
@@ -1158,7 +1249,7 @@ impl Lua {
                 if self.peer.is_some() {
                     // The C entry already supplied its stack. A Lua call to
                     // collectgarbage reaches this point without that entry.
-                    self.plan_host_step(args, 0);
+                    self.plan_host_step(args);
                     return Ok(Value::Bool(self.host_gc_step(size)));
                 }
                 return Ok(Value::Bool(self.gc_step(size)));
@@ -1304,7 +1395,7 @@ impl Lua {
     // Record only arena indices. Intervening mutations are observed by
     // the atomic trace. No slot here can retain a guest object.
     #[cfg(feature = "c-host")]
-    pub(super) fn plan_host_step(&mut self, stack: &[Value], prefix: usize) {
+    pub(super) fn plan_host_step(&mut self, stack: &[Value]) {
         if !start_host_cycle(
             self.collector.mode == Mode::Incremental,
             self.collector.after_atomic.is_some(),
@@ -1329,31 +1420,66 @@ impl Lua {
                 cycle.pending.push(HostGray::Arena(Object::Table(id)));
             }
         }
-        let mut remember = |value: &Value| {
+        let remember = |cycle: &mut HostCycle, value: &Value| {
             if let Some(root) = Object::from_value(value) {
                 cycle.stack_objects.push(root);
             } else if let Value::Bytes(bytes) = value {
                 cycle.strings.record(super::ByteKey::Shared(bytes.clone()));
             }
         };
-        // C call bases already include their caller prefix. For a Lua
-        // invocation the saved function and local slots precede the
-        // library arguments. The actual atomic pass re-reads live roots.
+        // Direct C calls and the debug stack share function positions.
+        // Preserve all remaining caller slots below the projected roots.
+        let prefix = self.peer.as_ref().map_or(0, |peer| {
+            peer.gc_prefix(self.threads.current, self.debug_state.stack.len())
+        });
+        let resume = self.threads.host_prefix(self.threads.current);
+        let prefix = prefix.max(resume.len());
+        for value in resume {
+            remember(cycle, value);
+        }
+        let mut callers = self
+            .peer
+            .iter()
+            .flat_map(|peer| &peer.call_roots)
+            .filter(|root| root.0 == self.threads.current)
+            .peekable();
         let mut active = 0usize;
         for (i, function) in self.debug_state.stack.iter().enumerate() {
-            remember(function);
+            while callers.peek().is_some_and(|root| root.1 <= i) {
+                remember(cycle, &callers.next().unwrap().2);
+            }
+            remember(cycle, function);
             active += 1;
             if let Some(frame) = self.debug_state.locals.get(i) {
-                frame.visit_host_slots(|value| {
-                    remember(value);
+                frame.visit_host_slots(function, |value| {
+                    remember(cycle, value);
                     active += 1;
                 });
             }
         }
-        for value in stack {
-            remember(value);
+        for (_, _, value) in callers {
+            remember(cycle, value);
         }
-        cycle.thread_work = Some(prefix.max(active) + stack.len() + 2);
+        for value in stack {
+            remember(cycle, value);
+        }
+        let charge = prefix + active + stack.len() + 2;
+        if self.threads.current == 0 {
+            cycle.thread_work = Some(charge);
+        } else {
+            // The main stack is parked while the child is running. The
+            // active stack becomes gray only when its thread is reached.
+            cycle.running = Some((
+                self.threads.current,
+                charge,
+                std::mem::take(&mut cycle.stack_objects),
+            ));
+            let (body, row) = self.threads.host_step_row(0);
+            cycle.thread_work = Some(2 + row.len() + usize::from(body.is_some()));
+            for value in body.into_iter().chain(row) {
+                remember(cycle, value);
+            }
+        }
     }
 
     // Process at most one gray object per indivisible propagation charge.
@@ -1460,6 +1586,15 @@ impl Lua {
                     continue;
                 }
                 Object::Thread(id) => {
+                    if let Some((_, charge, roots)) =
+                        cycle.running.take_if(|(thread, _, _)| *thread == id)
+                    {
+                        left = left.saturating_sub(charge);
+                        for root in roots {
+                            enqueue(root);
+                        }
+                        continue;
+                    }
                     let (body, row) = self.threads.host_step_row(id);
                     left = left.saturating_sub(2 + row.len() + usize::from(body.is_some()));
                     for value in body.into_iter().chain(row) {
@@ -1570,8 +1705,25 @@ impl Lua {
                 defer_callbacks: true,
                 ..HostCycle::default()
             };
+            let recent = std::mem::take(&mut self.collector.recent_slots);
             self.mark_live(false);
             self.collector.cycle.defer_callbacks = false;
+            // entersweep skips the dead head of allgc to reach a stable
+            // live cursor. The candidate vector is in arena order, not
+            // allocation order. Move just the known dead suffix to its end.
+            let work = &mut self.collector.work;
+            let dead: BTreeSet<_> = work.iter().copied().collect();
+            let leading: BTreeSet<_> = recent
+                .into_iter()
+                .rev()
+                .map(Object::Table)
+                .take_while(|x| dead.contains(x))
+                .collect();
+            if !leading.is_empty() {
+                work.retain(|x| !leading.contains(x));
+                work.extend(leading.iter().copied());
+                self.sweep_objects(leading.len(), false);
+            }
             let ordinary = ordinary
                 .saturating_sub(separate)
                 .saturating_add(self.collector.work.len());
@@ -1586,7 +1738,9 @@ impl Lua {
         let remaining = c.cycle.sweep_steps;
         c.cycle.sweep_steps = remaining.saturating_sub(batches);
         let available = work.saturating_sub(remaining.saturating_mul(20));
-        self.sweep(work);
+        // Sweep counts objects, not their fields. The marking pass
+        // already paid for scanning the live table entries.
+        self.sweep_objects(batches.saturating_mul(20), false);
         // Each indivisible finalizer costs ten units. A call consuming
         // the last unit leaves the transition to pause for the next step.
         let pending = self.finalizers.deferred.len();
@@ -1798,6 +1952,8 @@ impl Lua {
         }
         // Free slots are already reusable. Unreachable objects discovered now
         // remain unavailable until their sweep step removes all side metadata.
+        #[cfg(feature = "c-host")]
+        self.collector.recent_slots.clear();
         self.threads
             .retain(|id| marked.contains(&Object::Thread(id)));
         // A short-lived large graph leaves many free slots. Re-inserting
@@ -1844,7 +2000,11 @@ impl Lua {
         self.finalize(finalizing);
     }
 
-    fn sweep(&mut self, mut remaining: usize) {
+    fn sweep(&mut self, remaining: usize) {
+        self.sweep_objects(remaining, true);
+    }
+
+    fn sweep_objects(&mut self, mut remaining: usize, charge_fields: bool) {
         while remaining != 0 {
             let Some(obj) = self.collector.work.pop() else {
                 break;
@@ -1856,7 +2016,9 @@ impl Lua {
             }
             match obj {
                 Object::Table(id) => {
-                    remaining = remaining.saturating_sub(self.tables[id].len());
+                    if charge_fields {
+                        remaining = remaining.saturating_sub(self.tables[id].len());
+                    }
                     self.tables[id].clear();
                     self.metatables.remove(&id);
                     if let Some(test) = &mut self.test_heap {

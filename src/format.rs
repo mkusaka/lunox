@@ -327,13 +327,52 @@ pub(crate) fn apply_with(
         b'p' => Ok(opaque_pointer(value)),
         _ => stringify(value),
     })
+    .map_err(|failure| match failure {
+        FormatError::Syntax(raw) => String::from_utf8_lossy(&raw).into_owned(),
+        FormatError::Argument(_, reason) | FormatError::Nested(reason) => reason,
+    })
+}
+
+pub(crate) enum FormatError {
+    Syntax(Vec<u8>),
+    Argument(usize, String),
+    Nested(String),
+}
+
+// The diagnostic quotes the complete conversion, including width digits
+// beyond the two accepted by a valid specification.
+fn invalid_spec(input: &[u8]) -> FormatError {
+    let n = input
+        .iter()
+        .take_while(|c| b"-+#0 .123456789".contains(c))
+        .take(21)
+        .count();
+    if n > 20 {
+        return FormatError::Syntax(b"invalid format (too long)".to_vec());
+    }
+    let kind = input.get(n).copied().unwrap_or(0);
+    let end = n + usize::from(kind != 0);
+    let form = &input[..end];
+    let text = if kind == b'q' {
+        b"specifier '%q' cannot have modifiers".to_vec()
+    } else if b"cdiuoxXaAfeEgGps".contains(&kind) {
+        [
+            b"invalid conversion specification: '%".as_slice(),
+            form,
+            b"'",
+        ]
+        .concat()
+    } else {
+        [b"invalid conversion '%".as_slice(), form, b"' to 'format'"].concat()
+    };
+    FormatError::Syntax(text)
 }
 
 pub(crate) fn apply_converting(
     mut template: &[u8],
     args: &[Value],
     mut convert: impl FnMut(u8, &Value) -> Result<Vec<u8>, String>,
-) -> Result<Vec<u8>, String> {
+) -> Result<Vec<u8>, FormatError> {
     let mut out = Vec::new();
     let mut values = args.iter();
     while let Some((&b, rest)) = template.split_first() {
@@ -344,16 +383,33 @@ pub(crate) fn apply_converting(
             template = tail;
             out.push(b'%');
         } else {
-            let spec = Spec::parse(&mut template)?;
-            let arg = values.next().ok_or("no value for format argument")?;
-            let value = spec.value(arg, &mut convert)?;
+            let position = args.len() - values.len() + 2;
+            let arg = values
+                .next()
+                .ok_or_else(|| FormatError::Argument(position, "no value".into()))?;
+            let original = template;
+            let spec = Spec::parse(&mut template).map_err(|_| invalid_spec(original))?;
+            // An error thrown by __tostring belongs to that call, even if
+            // its text coincides with a formatter diagnostic.
+            let mut nested = false;
+            let value = spec
+                .value(arg, &mut |kind, input| {
+                    convert(kind, input).inspect_err(|_| nested = true)
+                })
+                .map_err(|reason| {
+                    if nested {
+                        FormatError::Nested(reason)
+                    } else {
+                        FormatError::Argument(position, reason)
+                    }
+                })?;
             if value.len() > OUTPUT_LIMIT - out.len() {
-                return Err("formatted string too large".into());
+                return Err(FormatError::Syntax(b"formatted string too large".to_vec()));
             }
             out.extend(value);
         }
         if out.len() > OUTPUT_LIMIT {
-            return Err("formatted string too large".into());
+            return Err(FormatError::Syntax(b"formatted string too large".to_vec()));
         }
     }
     Ok(out)

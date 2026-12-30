@@ -65,6 +65,9 @@ pub(super) struct Peer {
     stack_bytes: std::collections::HashMap<usize, (usize, usize)>,
     // Coroutine and stack prefix beneath a direct host call.
     call_bases: Vec<(usize, usize)>,
+    // Only collectable slots below a direct call. Each is inserted
+    // before its callee during an incremental propagation snapshot.
+    pub(super) call_roots: Vec<(usize, usize, Value)>,
     identities: std::collections::BTreeMap<super::gc::Object, i64>,
     next_identity: i64,
     released_identities: Vec<i64>,
@@ -102,7 +105,26 @@ fn replace_thread(total: u128, bytes: usize, frames: usize) -> u128 {
     replace_stack(total, bytes) + frames as u128
 }
 
+// Each direct same-thread call contributes one function position
+// already visible among the active frames. Keep all caller data slots.
+fn caller_slots(bases: &[(usize, usize)], id: usize, prefix: usize, frames: usize) -> usize {
+    let mut overlap = 0usize;
+    let mut i = 0usize;
+    while i < bases.len() {
+        if bases[i].0 == id {
+            overlap += 1;
+        }
+        i += 1;
+    }
+    prefix.saturating_sub(overlap.min(frames))
+}
+
 impl Peer {
+    pub(super) fn gc_prefix(&self, thread: usize, frames: usize) -> usize {
+        let prefix = thread_prefix(&self.call_bases, thread);
+        caller_slots(&self.call_bases, thread, prefix, frames)
+    }
+
     // Count all initial stacks, including those without a C handle.
     // A reset can shrink a stack below its initial 40 slots.
     pub(super) fn thread_cost(&self, threads: &super::coroutine::Threads) -> u128 {
@@ -509,6 +531,7 @@ impl Lua {
             gc_top: None,
             stack_bytes: Default::default(),
             call_bases: Vec::new(),
+            call_roots: Vec::new(),
             // The client reserves these two addresses before publishing
             // the state. Keep the ordinals synchronized with init_roots.
             identities: [
@@ -525,7 +548,7 @@ impl Lua {
             objects: Default::default(),
         }));
         vm.tables[vm.modules[2]] = super::TableSlot::default();
-        vm.tables.swap(0, saved);
+        vm.isolate_globals(saved);
         vm.roots.value(&Table(saved));
         for k in ["_LOADED", "_PRELOAD", "_IO_output"] {
             let value = vm.get(vm.registry, bytes(k));
@@ -1009,13 +1032,8 @@ impl Lua {
                     | "io.type"
                     | "coroutine.status"
                     | "os.setlocale"
-                    | "string.format"
-                    | "string.pack"
-                    | "string.unpack"
                     | "string.find"
                     | "string.match"
-                    | "string.dump"
-                    | "table.concat"
                     | "debug.traceback"
                     | "os.date"
                     | "reader.getenv"
@@ -1454,12 +1472,27 @@ impl Lua {
             } else {
                 0
             };
-            if direct {
+            let saved_roots = if direct {
                 // The wire includes the error handler after the arguments.
                 // The callee begins above the caller's function slot.
                 let base = call_prefix(prefix, stack.values.len(), count(a)?);
-                self.peer.as_mut().unwrap().call_bases.push((id, base));
-            }
+                let peer = self.peer.as_mut().unwrap();
+                let saved = peer.call_roots.len();
+                let keep = base.saturating_sub(prefix).saturating_sub(1);
+                for value in stack.values.iter().take(keep) {
+                    if matches!(
+                        value,
+                        Table(_) | Userdata(_) | Function(_) | Thread(_) | Bytes(_)
+                    ) {
+                        peer.call_roots
+                            .push((id, self.debug_state.stack.len(), value.clone()));
+                    }
+                }
+                peer.call_bases.push((id, base));
+                Some(saved)
+            } else {
+                None
+            };
             // Operators and indexing can enter C metamethods directly.
             // As with lua_call, there is no protection boundary between
             // these callbacks and the caller. lua_pcall still unwinds.
@@ -1605,8 +1638,10 @@ impl Lua {
             if unprotected {
                 self.threads.peer_failure.as_mut().unwrap().unprotected -= 1;
             }
-            if direct {
-                self.peer.as_mut().unwrap().call_bases.pop();
+            if let Some(saved) = saved_roots {
+                let peer = self.peer.as_mut().unwrap();
+                peer.call_bases.pop();
+                peer.call_roots.truncate(saved);
             }
             let mut error_status = 0;
             if let Err(e) = &result {
@@ -1869,6 +1904,7 @@ impl Lua {
             "newthread" | "tothread" => {
                 let value = if op == "newthread" {
                     self.api_thread(s, "newthread")?;
+                    self.collector.recent_slots.clear();
                     s.get(-1)
                 } else {
                     x
@@ -1944,6 +1980,7 @@ impl Lua {
             }
             "external" => {
                 let handle = Handle::new(a).ok_or("invalid external handle")?;
+                self.collector.recent_slots.clear();
                 let value = Rc::new(data);
                 self.peer.as_mut().ok_or("no host")?.external.push((
                     handle,
@@ -1954,7 +1991,12 @@ impl Lua {
             }
             "cstring" => {
                 let peer = self.peer.as_mut().ok_or("no host")?;
-                s.values.push(Bytes(peer.copies.c_string(a, data)?));
+                let text = peer.copies.c_string(a, data)?;
+                if !self.collector.recent_slots.is_empty() && peer.copies.published(&text).is_none()
+                {
+                    self.collector.recent_slots.clear();
+                }
+                s.values.push(Bytes(text));
             }
             "tostring" => {
                 let value = match x {
@@ -1983,7 +2025,23 @@ impl Lua {
                 1 => Bool(b != 0),
                 2 => UpvalueId(b as u64),
                 3 => Int(b),
-                4 => Value::bytes(data),
+                4 => {
+                    let text = Rc::new(data);
+                    // Reusing a published short string leaves allgc unchanged.
+                    // Long strings have distinct identities on every push.
+                    if !self.collector.recent_slots.is_empty()
+                        && self
+                            .peer
+                            .as_ref()
+                            .ok_or("no host")?
+                            .copies
+                            .published(&text)
+                            .is_none()
+                    {
+                        self.collector.recent_slots.clear();
+                    }
+                    Bytes(text)
+                }
                 5 => Float(f64::from_bits(b as u64)),
                 6 => Table(self.guest_table()?),
                 _ => return Err("bad tag".into()),
@@ -2075,6 +2133,7 @@ impl Lua {
                 if b > 0 {
                     let peer = self.peer.as_mut().ok_or("no host")?;
                     n = peer.identity(super::gc::Object::Function(id))?;
+                    self.collector.recent_slots.clear();
                 }
             }
             "isloadmem" => {
@@ -2287,7 +2346,7 @@ impl Lua {
                 let prefix = thread_prefix(&peer.call_bases, self.threads.current);
                 let previous = peer.gc_top.replace(prefix + 1 + s.values.len());
                 if a == 5 {
-                    self.plan_host_step(&s.values, prefix);
+                    self.plan_host_step(&s.values);
                 }
                 let result = self.host_control(op, a, b, data);
                 self.peer.as_mut().unwrap().gc_top = previous;

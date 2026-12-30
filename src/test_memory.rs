@@ -230,13 +230,22 @@ impl Lua {
         Ok(state)
     }
 
+    // The direct global probe recognizes the bootstrap initializer only
+    // while slot zero is unforced. Publish the empty replacement as a real
+    // table and expose the old links before moving them outside slot zero.
+    pub(super) fn isolate_globals(&mut self, catalog: usize) {
+        TableSlot::force(&self.tables[0]);
+        TableSlot::force(&self.tables[catalog]);
+        self.tables.swap(0, catalog);
+    }
+
     // A new state starts with an empty environment. Keep the standard
     // library tables private until the corresponding library is opened.
     fn isolate_libraries(&mut self) {
         self.enable_os();
         self.enable_temp_files();
         let catalog = self.alloc();
-        self.tables.swap(0, catalog);
+        self.isolate_globals(catalog);
         self.exported.insert(super::gc::Object::Table(catalog));
         self.test_heap_mut().libraries = Some(catalog);
         self.tables[self.modules[2]] = TableSlot::default();
@@ -573,6 +582,27 @@ impl Lua {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn isolated_globals_hide_every_unopened_library_on_first_lookup() -> Result<()> {
+        let mut vm = Lua::new();
+        vm.isolate_libraries();
+        for &name in LIBRARIES
+            .iter()
+            .chain([b"print".as_slice(), b"require", b"_VERSION"].iter())
+        {
+            assert_eq!(vm.lookup_field(0, name), None, "{name:?}");
+        }
+        assert_eq!(vm.run(b"return math, print, _G")?, vec![Value::Nil; 3]);
+        vm.open_library(b"_G")?;
+        assert_eq!(vm.lookup_field(0, b"print"), Some(Value::Native("print")));
+        assert_eq!(vm.lookup_field(0, b"math"), None);
+        let math = vm.open_library(b"math")?;
+        assert!(matches!(math, Value::Table(_)));
+        vm.set(0, Key::literal(b"math"), math.clone());
+        assert_eq!(vm.lookup_field(0, b"math"), Some(math));
+        Ok(())
+    }
 
     #[test]
     fn allocation_retries_sweep_dead_tables_and_defer_finalizers() -> Result<()> {

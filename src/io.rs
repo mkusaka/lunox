@@ -19,6 +19,27 @@ fn direct_print_checks_the_same_budget_as_two_buffered_appends() {
     assert_eq!(direct, limit.is_none_or(|max| text < max));
 }
 
+// A primitive field includes its separator (the final one is a newline).
+// Prove the append and budget step for any prefix of a short line.
+#[cfg(kani)]
+#[kani::proof]
+fn direct_print_field_preserves_capacity_and_budget() {
+    let limit = kani::any::<bool>().then_some(kani::any::<usize>());
+    let used = kani::any::<usize>();
+    let size = kani::any::<usize>();
+    kani::assume(used <= 64);
+    if size < 64 - used {
+        let end = used + size;
+        assert!(end < 64 && end >= used);
+        let buffered = output_fits(limit, 0, used)
+            && output_fits(limit, used, size)
+            && output_fits(limit, end, 1);
+        assert_eq!(output_fits(limit, 0, end + 1), buffered);
+    } else {
+        assert!(used as u128 + size as u128 >= 64);
+    }
+}
+
 // One base-ten quotient and the corresponding ASCII digit.
 fn decimal_step(magnitude: u64) -> (u64, u8) {
     (magnitude / 10, b'0' + (magnitude % 10) as u8)
@@ -70,7 +91,6 @@ impl Lua {
         self.stdout_id = stdout;
         self.readers.stderr_id = Some(stderr);
         self.create_file_metatable();
-        self.tables[0].install_field(b"io", Value::Table(module));
         self.tables[module] = super::TableSlot::new(|| {
             let mut table = super::Table::new();
             table.reserve_fields(6);
@@ -101,9 +121,7 @@ impl Lua {
         if self.peer.is_some() && self.host_print(args)? {
             return Ok(vec![]);
         }
-        if let [value] = args
-            && self.print_direct(value)?
-        {
+        if self.print_direct(args)? {
             return Ok(vec![]);
         }
         let mark = self.output.len();
@@ -128,24 +146,31 @@ impl Lua {
         Ok(vec![])
     }
 
-    // Keep a complete short primitive line in one write. The regular
-    // buffered path handles pending output, conversions that can run Lua,
-    // multi-value formatting, and larger strings.
-    fn print_direct(&mut self, value: &Value) -> Result<bool> {
+    // Build a short primitive line without growing the VM output vector.
+    // Nothing is committed until all fields fit and none needs guest code.
+    fn print_direct(&mut self, args: &[Value]) -> Result<bool> {
         if self.print_sink.is_none() || !self.output.is_empty() {
             return Ok(false);
         }
-        let mut digits = [0; 20];
-        let Some(text) = self.plain_text(value, &mut digits) else {
-            return Ok(false);
-        };
         let mut buffer = [0; 64];
-        if text.len() >= buffer.len() {
-            return Ok(false);
+        let mut used = 0;
+        let mut digits = [0; 20];
+        for arg in args {
+            let Some(text) = self.plain_text(arg, &mut digits) else {
+                return Ok(false);
+            };
+            if text.len() >= buffer.len() - used {
+                return Ok(false);
+            }
+            let end = used + text.len();
+            buffer[used..end].copy_from_slice(text);
+            buffer[end] = b'\t';
+            used = end + 1;
         }
-        buffer[..text.len()].copy_from_slice(text);
-        buffer[text.len()] = b'\n';
-        let line = &buffer[..=text.len()];
+        // Replace the final tab, or emit a bare newline for print().
+        let end = used.saturating_sub(1);
+        buffer[end] = b'\n';
+        let line = &buffer[..=end];
         if !output_fits(self.output_limit, 0, line.len()) {
             return Err("output limit exceeded".into());
         }
@@ -412,6 +437,50 @@ mod tests {
             expected.extend_from_slice(b"\n|");
             assert_eq!(*sink.0.borrow(), expected);
         }
+        Ok(())
+    }
+
+    #[test]
+    fn short_primitive_lines_use_no_vm_output_storage() -> Result<()> {
+        let sink = Sink::default();
+        let mut vm = Lua::new();
+        vm.set_print_sink(sink.clone());
+        vm.run(br#"print() print(1, false, nil, "x\0y", "")"#)?;
+        assert_eq!(&*sink.0.borrow(), b"\n|1\tfalse\tnil\tx\0y\t\n|");
+        for n in [1, 2, 63, 64, 65] {
+            sink.0.borrow_mut().clear();
+            let args = vec![bytes(""); n];
+            vm.set_output_limit(Some(n - 1));
+            assert!(vm.print_values(&args).is_err());
+            assert!(sink.0.borrow().is_empty());
+            vm.set_output_limit(Some(n));
+            vm.print_values(&args)?;
+            let mut expected = vec![b'\t'; n - 1];
+            expected.extend_from_slice(b"\n|");
+            assert_eq!(*sink.0.borrow(), expected);
+            if n <= 64 {
+                assert_eq!(vm.output.capacity(), 0);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn buffered_retry_preserves_guest_conversion_order() -> Result<()> {
+        let sink = Sink::default();
+        let mut vm = Lua::new();
+        vm.set_print_sink(sink.clone());
+        vm.run(
+            br#"
+            local object = setmetatable({}, {__tostring = function()
+                debug.setmetatable(0, {__tostring = function() return "changed" end})
+                return "middle"
+            end})
+            print(7, object, 7)
+            debug.setmetatable(0, nil)
+        "#,
+        )?;
+        assert_eq!(&*sink.0.borrow(), b"7\tmiddle\tchanged\n|");
         Ok(())
     }
 

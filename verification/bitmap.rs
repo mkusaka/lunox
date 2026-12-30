@@ -2878,6 +2878,331 @@ fn sweep_after_drain(
         (next,pending-charged,pause)
     }
 
+    // A host sweep pops whole objects. Field counts do not contribute
+    // to this budget. Ordinary guest-only marking retains sweep_slice.
+    fn release_objects(work:&mut Vec<Object>,tables:&mut Vec<usize>,functions:&mut Vec<usize>,
+                       t:usize,f:usize,budget:usize,Ghost(live):Ghost<ISet<int>>)
+        requires
+            work_partition(t,f,live,old(work)@,old(tables)@,old(functions)@),
+            free_ok(t,false,live,old(tables)@),free_ok(f,true,live,old(functions)@),
+        ensures
+            work_partition(t,f,live,final(work)@,final(tables)@,final(functions)@),
+            free_ok(t,false,live,final(tables)@),free_ok(f,true,live,final(functions)@),
+            final(work).len()==if budget>=old(work).len() {0int} else {old(work).len()-budget},
+            final(work)@==old(work)@.take(final(work).len() as int),
+            final(work).len()==0 ==> reclaimed(t,f,live,final(tables)@,final(functions)@),
+    {
+        let ghost start=work@;
+        let mut remaining=budget;
+        assert(start.take(start.len() as int) =~= start);
+        while remaining!=0 && work.len()>0
+            invariant
+                work_partition(t,f,live,work@,tables@,functions@),
+                free_ok(t,false,live,tables@),free_ok(f,true,live,functions@),
+                work.len()+budget==start.len()+remaining,
+                work@==start.take(work.len() as int),remaining<=budget,
+            decreases remaining
+        {
+            let ghost before=work@;
+            proof {release_step(t,f,live,before,tables@,functions@);}
+            let obj=work.pop().unwrap();
+            remaining-=1;
+            match obj {
+                Object::Table(id)=>tables.push(id),
+                Object::Function(id)=>functions.push(id),
+                Object::Thread(_)=>{},
+            }
+            assert(work@ =~= start.take(work.len() as int));
+        }
+        proof {
+            if work.len()==0 {empty_work(t,f,live,work@,tables@,functions@);}
+        }
+    }
+
+    // These scans project ordered-set membership to equality on table
+    // IDs. Functions with the same numeric index must never match.
+    fn dead_table(work:&[Object],id:usize) -> (found:bool)
+        ensures found==work@.contains(Object::Table(id)),
+    {
+        let mut i=0usize;
+        while i<work.len()
+            invariant
+                i<=work.len(),
+                forall |j:int| 0<=j<i ==> #[trigger] work@[j]!=Object::Table(id),
+            decreases work.len()-i
+        {
+            if let Object::Table(k)=work[i] {
+                if k==id {
+                    assert(work@[i as int]==Object::Table(id));
+                    return true;
+                }
+            }
+            i+=1;
+        }
+        false
+    }
+
+    spec fn dead_suffix(work:Seq<Object>,recent:Seq<usize>,cut:usize) -> bool {
+        &&& cut<=recent.len()
+        &&& (cut==0 || !work.contains(Object::Table(recent[cut-1])))
+        &&& forall |j:int| cut<=j<recent.len() ==>
+            work.contains(Object::Table(#[trigger] recent[j]))
+    }
+
+    fn recent_cut(work:&[Object],recent:&[usize]) -> (cut:usize)
+        ensures dead_suffix(work@,recent@,cut),
+    {
+        let mut n=recent.len();
+        while n>0
+            invariant n<=recent.len(),
+                forall |j:int| n<=j<recent.len() ==>
+                    work@.contains(Object::Table(#[trigger] recent@[j])),
+            decreases n
+        {
+            if !dead_table(work,recent[n-1]) {return n;}
+            n-=1;
+        }
+        n
+    }
+
+    // Reservation and budget checks precede alloc(). On success the
+    // reused or newly appended table cannot still be in pending work.
+    fn allocate_recent(t:usize,f:usize,tables:&mut Vec<usize>,functions:&mut Vec<usize>,
+                       recent:&mut Vec<usize>,accepted:bool,host:bool,
+                       Ghost(live):Ghost<ISet<int>>,Ghost(work):Ghost<Seq<Object>>)
+        -> (out:Option<(usize,usize)>)
+        requires
+            arena_bound(t,f,live),
+            work_partition(t,f,live,work,old(tables)@,old(functions)@),
+            free_ok(t,false,live,old(tables)@),free_ok(f,true,live,old(functions)@),
+            accepted ==> old(tables).len()>0 || t<usize::MAX,
+            accepted && host ==> old(recent).len()<usize::MAX,
+        ensures
+            out.is_some()==accepted,final(functions)@==old(functions)@,
+            !accepted ==> final(tables)@==old(tables)@ && final(recent)@==old(recent)@,
+            out.is_some() ==> ({
+                let (id,nt)=out.unwrap();
+                let obj=Object::Table(id);
+                let next=live.insert(label(obj));
+                &&& pick(t,old(tables)@,id,nt,final(tables)@)
+                &&& t<=nt && id<nt && !work.contains(obj)
+                &&& arena_bound(nt,f,next)
+                &&& free_ok(nt,false,next,final(tables)@)
+                &&& free_ok(f,true,next,final(functions)@)
+                &&& work_partition(nt,f,next,work,final(tables)@,final(functions)@)
+                &&& final(recent)@==if host {old(recent)@.push(id)} else {old(recent)@}
+                &&& (host ==> dead_suffix(work,final(recent)@,final(recent).len()))
+            }),
+    {
+        if !accepted {return None;}
+        let (obj,nt,_nf)=allocate_between_slices(t,f,tables,functions,false,Ghost(live),Ghost(work));
+        let Object::Table(id)=obj else {return None;};
+        if host {
+            recent.push(id);
+            assert(recent@[recent.len()-1]==id);
+            assert(dead_suffix(work,recent@,recent.len()));
+        }
+        Some((id,nt))
+    }
+
+    spec fn selected(ids:Seq<usize>,o:Object) -> bool {
+        match o {Object::Table(id)=>ids.contains(id),_=>false}
+    }
+
+    fn in_suffix(ids:&[usize],obj:Object) -> (found:bool)
+        ensures found==selected(ids@,obj),
+    {
+        let Object::Table(id)=obj else {return false;};
+        let mut i=0usize;
+        while i<ids.len()
+            invariant
+                i<=ids.len(),forall |j:int| 0<=j<i ==> #[trigger] ids@[j]!=id,
+            decreases ids.len()-i
+        {
+            if ids[i]==id {assert(ids@[i as int]==id);return true;}
+            i+=1;
+        }
+        false
+    }
+
+    spec fn select_work(work:Seq<Object>,ids:Seq<usize>,take:bool,n:int) -> Seq<Object>
+        decreases n
+    {
+        if n<=0 {Seq::empty()} else {
+            let prior=select_work(work,ids,take,n-1);
+            if selected(ids,work[n-1])==take {prior.push(work[n-1])} else {prior}
+        }
+    }
+
+    proof fn select_exact(work:Seq<Object>,ids:Seq<usize>,take:bool,n:int)
+        requires 0<=n<=work.len(),work.no_duplicates(),
+        ensures
+            select_work(work,ids,take,n).no_duplicates(),
+            forall |o:Object| #[trigger] select_work(work,ids,take,n).contains(o)==
+                (work.take(n).contains(o) && selected(ids,o)==take),
+        decreases n
+    {
+        if n==0 {
+            assert(work.take(0) =~= Seq::<Object>::empty());
+        } else {
+            select_exact(work,ids,take,n-1);
+            let prior=select_work(work,ids,take,n-1);
+            let prefix=work.take(n-1);
+            let obj=work[n-1];
+            assert(prefix.push(obj) =~= work.take(n));
+            if prefix.contains(obj) {
+                let i=choose |i:int| 0<=i<prefix.len() && prefix[i]==obj;
+                assert(work[i]==work[n-1]);
+                assert(false);
+            }
+            assert(!prior.contains(obj));
+            fresh_push(prior,obj);
+            assert forall |o:Object| #[trigger] select_work(work,ids,take,n).contains(o)==
+                (work.take(n).contains(o) && selected(ids,o)==take) by {
+                pushed(prefix,obj,o);
+                pushed(prior,obj,o);
+                assert(prior.contains(o)==(prefix.contains(o) && selected(ids,o)==take));
+            }
+        }
+    }
+
+    fn select_ids(work:&[Object],ids:&[usize],take:bool) -> (out:Vec<Object>)
+        requires work@.no_duplicates(),
+        ensures
+            out@==select_work(work@,ids@,take,work.len() as int),out@.no_duplicates(),
+            forall |o:Object| #[trigger] out@.contains(o)==
+                (work@.contains(o) && selected(ids@,o)==take),
+    {
+        let mut out=Vec::new();
+        let mut i=0usize;
+        while i<work.len()
+            invariant i<=work.len(),out@==select_work(work@,ids@,take,i as int),
+            decreases work.len()-i
+        {
+            let item=work[i];
+            if in_suffix(ids,item)==take {out.push(item);}
+            assert(out@==select_work(work@,ids@,take,i+1));
+            i+=1;
+        }
+        proof {
+            select_exact(work@,ids@,take,i as int);
+            assert(work@.take(i as int) =~= work@);
+        }
+        out
+    }
+
+    // The proof deliberately permits any duplicate-free enumeration
+    // of the moved set. Its order can affect free-list order but not
+    // membership or the remaining quota.
+    proof fn reassemble(t:usize,f:usize,live:ISet<int>,work:Seq<Object>,
+                        tables:Seq<usize>,functions:Seq<usize>,
+                        ids:Seq<usize>,kept:Seq<Object>,moved:Seq<Object>)
+        requires
+            work_partition(t,f,live,work,tables,functions),
+            kept.no_duplicates(),moved.no_duplicates(),
+            forall |o:Object| #[trigger] kept.contains(o)==
+                (work.contains(o) && !selected(ids,o)),
+            forall |o:Object| #[trigger] moved.contains(o)==
+                (work.contains(o) && selected(ids,o)),
+        ensures work_partition(t,f,live,kept+moved,tables,functions),
+    {
+        let both=kept+moved;
+        assert forall |o:Object| #[trigger] both.contains(o)==work.contains(o) by {
+            if both.contains(o) {
+                let i=choose |i:int| 0<=i<both.len() && both[i]==o;
+                if i<kept.len() {
+                    assert(kept[i]==o);assert(kept.contains(o));
+                } else {
+                    assert(moved[i-kept.len()]==o);assert(moved.contains(o));
+                }
+            } else if work.contains(o) {
+                if selected(ids,o) {
+                    assert(moved.contains(o));
+                    let i=choose |i:int| 0<=i<moved.len() && moved[i]==o;
+                    assert(both[kept.len()+i]==o);
+                } else {
+                    assert(kept.contains(o));
+                    let i=choose |i:int| 0<=i<kept.len() && kept[i]==o;
+                    assert(both[i]==o);
+                }
+            }
+        }
+        assert forall |i:int| 0<=i<both.len() implies valid(t,f,#[trigger] both[i]) by {
+            let o=both[i];
+            assert(both.contains(o));
+            assert(work.contains(o));
+            let j=choose |j:int| 0<=j<work.len() && work[j]==o;
+            assert(valid(t,f,work[j]));
+        }
+        assert forall |i:int,j:int| 0<=i<both.len() && 0<=j<both.len() && i!=j
+            implies both[i]!=both[j] by {
+            if i<kept.len() && j<kept.len() {
+                assert(kept[i]!=kept[j]);
+            } else if i>=kept.len() && j>=kept.len() {
+                assert(moved[i-kept.len()]!=moved[j-kept.len()]);
+            } else {
+                let a=if i<kept.len() {i} else {j};
+                let b=if i<kept.len() {j} else {i};
+                assert(kept[a]==both[a]);
+                assert(moved[b-kept.len()]==both[b]);
+                assert(kept.contains(both[a]));
+                assert(moved.contains(both[b]));
+                assert(!selected(ids,both[a]) && selected(ids,both[b]));
+            }
+        }
+        assert forall |o:Object| valid(t,f,o) implies #[trigger] both.contains(o)==(
+            !(o is Thread) && !listed(tables,false,o) && !listed(functions,true,o)
+            && !live.contains(label(o))) by {
+            assert(both.contains(o)==work.contains(o));
+        }
+    }
+
+    fn sweep_recent(work:&mut Vec<Object>,tables:&mut Vec<usize>,functions:&mut Vec<usize>,
+                    t:usize,f:usize,mut recent:Vec<usize>,Ghost(live):Ghost<ISet<int>>)
+        -> (cut:usize)
+        requires
+            work_partition(t,f,live,old(work)@,old(tables)@,old(functions)@),
+            free_ok(t,false,live,old(tables)@),free_ok(f,true,live,old(functions)@),
+        ensures
+            work_partition(t,f,live,final(work)@,final(tables)@,final(functions)@),
+            free_ok(t,false,live,final(tables)@),free_ok(f,true,live,final(functions)@),
+            dead_suffix(old(work)@,recent@,cut),
+            final(work)@==select_work(old(work)@,recent@.skip(cut as int),false,old(work).len() as int),
+            forall |o:Object| #[trigger] final(work)@.contains(o)==
+                (old(work)@.contains(o) && !selected(recent@.skip(cut as int),o)),
+    {
+        let ghost prior=recent@;
+        let cut=recent_cut(work.as_slice(),recent.as_slice());
+        let ids=recent.split_off(cut);
+        assert(ids@ =~= prior.skip(cut as int));
+        let mut kept=select_ids(work.as_slice(),ids.as_slice(),false);
+        let mut moved=select_ids(work.as_slice(),ids.as_slice(),true);
+        proof {reassemble(t,f,live,work@,tables@,functions@,ids@,kept@,moved@);}
+        let ghost rest=kept@;
+        let n=moved.len();
+        kept.append(&mut moved);
+        assert(kept@.take(rest.len() as int) =~= rest);
+        *work=kept;
+        release_objects(work,tables,functions,t,f,n,Ghost(live));
+        assert(work@==rest);
+        cut
+    }
+
+    fn host_object_budget(quota:usize) -> (budget:usize)
+        requires quota>0,
+        ensures
+            budget>=quota,
+            ({
+                let rounded=((quota-1)/20+1)*20;
+                &&& budget==if rounded>usize::MAX {usize::MAX as int} else {rounded}
+                &&& budget<quota+20
+            }),
+    {
+        let batches=(quota-1)/20+1;
+        assert((batches-1)*20<quota<=batches*20);
+        batches.saturating_mul(20)
+    }
+
     // Repeated explicit host calls after the atomic phase. Only the
     // initial call has outstanding debt. No new guest allocation or
     // parameter change occurs between these requests.
@@ -2924,7 +3249,8 @@ fn sweep_after_drain(
                 let (next,later,at_pause)=sweep_and_invoke(quota,remaining,pending,ready);
                 remaining=next;
                 pending=later;
-                sweep_slice(work,tables,functions,sizes,f,quota,Ghost(live));
+                let budget=host_object_budget(quota);
+                release_objects(work,tables,functions,sizes.len(),f,budget,Ghost(live));
                 if at_pause && work.len()==0 { return; }
                 assert(work.len()<count || (work.len()==count &&
                     (remaining<previous || (remaining==previous && pending<prior_pending))));
@@ -3247,6 +3573,7 @@ fn sweep_after_drain(
     // None represents a failed try_borrow, distinct from Some(Value::Nil).
     // A lazy register prefix wins over materialized bindings.
     struct HostLocals {
+        hidden:Option<(usize,Vec<Value>)>,
         registers:Option<(Vec<Option<Value>>,usize)>,
         bindings:Vec<Option<Value>>,
     }
@@ -3288,42 +3615,134 @@ fn sweep_after_drain(
         }
     }
 
-    spec fn active_stack(functions:Seq<Value>,frames:Seq<HostLocals>,n:int) -> Seq<Value>
+    spec fn cleared(base:Seq<Value>,n:int) -> Seq<Value>
         decreases n
     {
-        if n<=0 {Seq::empty()} else {
-            let base=active_stack(functions,frames,n-1).push(functions[n-1]);
-            if n<=frames.len() {host_local_values(base,frames[n-1])} else {base}
+        if n<=0 {base} else {cleared(base,n-1).push(Value::Nil)}
+    }
+
+    spec fn hidden_row(base:Seq<Value>,function:Value,frame:HostLocals) -> Seq<Value> {
+        match frame.hidden {
+            Some((fixed,extra))=>(cleared(base,fixed as int)+extra@).push(function),
+            None=>base,
         }
     }
 
-    // The caller prefix can overlap saved debug slots. Feed only the
-    // uncovered prefix to host_transcript. Every observed root is present
-    // in the replay regardless of the amount of overlap.
-    fn main_snapshot(functions:&[Value],frames:&[HostLocals],stack:&[Value],prefix:usize)
-        -> (out:(Vec<Value>,usize))
+    fn read_hidden(out:&mut Vec<Value>,function:Value,frame:&HostLocals)
+        ensures final(out)@==hidden_row(old(out)@,function,*frame),
+    {
+        let ghost base=out@;
+        if let Some((fixed,extra))=&frame.hidden {
+            let mut i=0usize;
+            while i<*fixed
+                invariant i<=*fixed,out@==cleared(base,i as int),
+                decreases *fixed-i
+            {
+                out.push(Value::Nil);
+                assert(out@==cleared(base,i+1));
+                i+=1;
+            }
+            append_frame_group(out,extra.as_slice());
+            out.push(function);
+        }
+    }
+
+    spec fn parked_data(stack:Seq<Value>,n:int) -> Seq<Value>
+        decreases n
+    {
+        if n<=0 { Seq::empty() } else {
+            let before=parked_data(stack,n-1);
+            let v=stack[n-1];
+            if value_object(v).is_some() || v==Value::Bytes {before.push(v)} else {before}
+        }
+    }
+
+    // The wire ends in function, actual arguments and handler.
+    fn direct_roots(stack:&[Value],prefix:usize,base:usize,nargs:usize) -> (out:Vec<Value>)
+        requires base>prefix, base+nargs+1==prefix+stack.len(),
+        ensures
+            out@==parked_data(stack@,stack.len()-nargs-2),
+            out.len()<=stack.len()-nargs-2,
+    {
+        let keep=base.saturating_sub(prefix).saturating_sub(1);
+        assert(keep+nargs+2==stack.len());
+        let mut out=Vec::new();
+        let mut i=0usize;
+        while i<keep
+            invariant i<=keep<=stack.len(),out.len()<=i,out@==parked_data(stack@,i as int),
+            decreases keep-i
+        {
+            let v=stack[i];
+            if matches!(v,Value::Table(_)|Value::Userdata(_)|Value::Function(_)|Value::Thread(_)|Value::Bytes) {
+                out.push(v);
+            }
+            assert(out@==parked_data(stack@,i+1));
+            i+=1;
+        }
+        out
+    }
+
+    spec fn active_stack(functions:Seq<Value>,frames:Seq<HostLocals>,groups:Seq<Vec<Value>>,n:int)
+        -> Seq<Value>
+        decreases n
+    {
+        if n<=0 {Seq::empty()} else {
+            let base=(active_stack(functions,frames,groups,n-1)+groups[n-1]@).push(functions[n-1]);
+            if n<=frames.len() {
+                host_local_values(hidden_row(base,functions[n-1],frames[n-1]),frames[n-1])
+            } else {base}
+        }
+    }
+
+    spec fn parked_count(groups:Seq<Vec<Value>>,n:int) -> int
+        decreases n
+    {
+        if n<=0 {0} else {parked_count(groups,n-1)+groups[n-1].len()}
+    }
+
+    // Group the same-thread caller roots by their insertion boundary,
+    // including the trailing group for calls beyond all active frames.
+    // Every projected caller value already contributes to caller_slots.
+    fn main_snapshot(functions:&[Value],frames:&[HostLocals],stack:&[Value],prefix:usize,
+                     groups:&[Vec<Value>]) -> (out:(Vec<Value>,usize))
+        requires groups.len()==functions.len()+1,
         ensures ({
-            let active=active_stack(functions@,frames@,functions.len() as int);
-            let width=if prefix>active.len() {prefix as int} else {active.len() as int};
+            let n=functions.len() as int;
+            let active=active_stack(functions@,frames@,groups@,n)+groups@[n]@;
+            let parked=parked_count(groups@,groups.len() as int);
             &&& out.0@==active+stack@
-            &&& out.1+out.0.len()+2==width+stack.len()+2
-            &&& out.1==0 <==> prefix<=active.len()
+            &&& out.1==if prefix>=parked {prefix-parked} else {0}
+            &&& parked<=prefix ==> out.1+out.0.len()+2==prefix+active.len()-parked+stack.len()+2
         }),
     {
         let mut roots=Vec::new();
+        let mut left=prefix;
         let mut i=0usize;
         while i<functions.len()
-            invariant i<=functions.len(),roots@==active_stack(functions@,frames@,i as int),
+            invariant
+                groups.len()==functions.len()+1,
+                i<=functions.len(),roots@==active_stack(functions@,frames@,groups@,i as int),
+                left==if prefix>=parked_count(groups@,i as int) {
+                    prefix-parked_count(groups@,i as int)
+                } else {0},
             decreases functions.len()-i
         {
+            append_frame_group(&mut roots,groups[i].as_slice());
+            left=left.saturating_sub(groups[i].len());
+            assert(parked_count(groups@,i+1)==parked_count(groups@,i as int)+groups@[i as int].len());
             roots.push(functions[i]);
-            if i<frames.len() {read_frame_slots(&mut roots,&frames[i]);}
-            assert(roots@==active_stack(functions@,frames@,i+1));
+            if i<frames.len() {
+                read_hidden(&mut roots,functions[i],&frames[i]);
+                read_frame_slots(&mut roots,&frames[i]);
+            }
+            assert(roots@==active_stack(functions@,frames@,groups@,i+1));
             i+=1;
         }
-        let missing=prefix.saturating_sub(roots.len());
+        append_frame_group(&mut roots,groups[i].as_slice());
+        left=left.saturating_sub(groups[i].len());
+        assert(parked_count(groups@,i+1)==parked_count(groups@,i as int)+groups@[i as int].len());
         append_frame_group(&mut roots,stack);
-        (roots,missing)
+        (roots,left)
     }
 
     spec fn root_table(value:Value) -> Option<usize> {
@@ -3629,9 +4048,55 @@ fn sweep_after_drain(
         }
     }
 
+    spec fn projected_root(t:usize,f:usize,v:Value,width:usize) -> Value {
+        match gray_id(t,f,value_object(v),width) {
+            Some(id)=>Value::Table(id),
+            None=>v,
+        }
+    }
+
+    spec fn projected_stack(t:usize,f:usize,raw:Seq<Value>,widths:Seq<usize>) -> Seq<Value> {
+        Seq::new(raw.len(), |i:int| projected_root(t,f,raw[i],widths[i]))
+    }
+
+    fn gray_stack(t:usize,f:usize,raw:&[Value],widths:&[usize]) -> (out:Vec<Value>)
+        requires
+            t+f<=usize::MAX,raw.len()==widths.len(),
+            forall |i:int| 0<=i<raw.len() ==> endpoint_ok(t,f,value_object(#[trigger] raw@[i])),
+        ensures
+            out@==projected_stack(t,f,raw@,widths@),out.len()==raw.len(),
+            forall |i:int| 0<=i<raw.len() ==> ({
+                &&& root_table(#[trigger] out@[i])==gray_id(t,f,value_object(raw@[i]),widths@[i])
+                &&& byte_slot(out@[i])==byte_slot(raw@[i])
+            }),
+    {
+        let mut out=Vec::new();
+        let mut i=0usize;
+        while i<raw.len()
+            invariant
+                t+f<=usize::MAX,out.len()==i<=raw.len(),raw.len()==widths.len(),
+                forall |j:int| 0<=j<raw.len() ==> endpoint_ok(t,f,value_object(#[trigger] raw@[j])),
+                forall |j:int| 0<=j<i ==> ({
+                    &&& (#[trigger] out@[j])==projected_root(t,f,raw@[j],widths@[j])
+                    &&& root_table(out@[j])==gray_id(t,f,value_object(raw@[j]),widths@[j])
+                    &&& byte_slot(out@[j])==byte_slot(raw@[j])
+                }),
+            decreases raw.len()-i
+        {
+            let value=gray_value(t,f,raw[i],widths[i]);
+            out.push(value);
+            assert(out@[i as int]==projected_root(t,f,raw@[i as int],widths@[i as int]));
+            i+=1;
+        }
+        assert(out@ =~= projected_stack(t,f,raw@,widths@));
+        out
+    }
+
+
     fn gray_value(t:usize,f:usize,value:Value,captures:usize) -> (out:Value)
         requires t+f<=usize::MAX,endpoint_ok(t,f,value_object(value)),
         ensures
+            out==projected_root(t,f,value,captures),
             root_table(out)==gray_id(t,f,value_object(value),captures),
             byte_slot(out)==byte_slot(value),
     {
@@ -3801,6 +4266,85 @@ fn sweep_after_drain(
         assert(cells@==expected);
         let entries=strong_entries(t,f,cells.as_slice());
         HostRow{id:token,array:0,nodes:0,units:Some(cells.len()+1),
+                mt:None,mode:Vec::new(),range:false,entries}
+    }
+
+    struct RunningThread {
+        id:usize,
+        charge:usize,
+        cells:Vec<(Value,usize)>,
+    }
+
+    // Pre-resume values can already be represented in a direct API
+    // base. Include them once in the width and first in discovery order.
+    fn thread_rows(current:usize,prefix:usize,mut base:Vec<(Value,usize)>,
+                   active:&[(Value,usize)],main:Vec<(Value,usize)>)
+        -> (out:(usize,Vec<(Value,usize)>,Option<RunningThread>))
+        requires
+            prefix+active.len()+2<=usize::MAX,
+            base.len()+active.len()+2<=usize::MAX,
+            main.len()+2<=usize::MAX,
+        ensures ({
+            let charge=(if prefix>base.len() {prefix as int} else {base.len() as int})
+                +active.len()+2;
+            let cells=base@+active@;
+            &&& cells.len()+2<=charge
+            &&& out.2.is_some()==(current!=0)
+            &&& current==0 ==> out.0==charge && out.1@==cells
+            &&& current!=0 ==> out.0==main.len()+2 && out.1@==main@
+                && out.2.unwrap().id==current && out.2.unwrap().charge==charge
+                && out.2.unwrap().cells@==cells
+        }),
+    {
+        let charge=prefix.max(base.len())+active.len()+2;
+        let ghost before=base@;
+        let mut i=0usize;
+        assert(before+active@.take(0) =~= before);
+        while i<active.len()
+            invariant i<=active.len(),base@==before+active@.take(i as int),
+            decreases active.len()-i
+        {
+            assert(base@.push(active@[i as int]) =~= before+active@.take(i+1));
+            base.push(active[i]);
+            i+=1;
+        }
+        assert(active@.take(i as int) =~= active@);
+        if current==0 {(charge,base,None)}
+        else {(main.len()+2,main,Some(RunningThread{id:current,charge,cells:base}))}
+    }
+
+    // Project take_if to a guarded take. Popping a different thread
+    // preserves the entire saved row, and a match consumes it once.
+    fn take_running(saved:&mut Option<RunningThread>,id:usize) -> (out:Option<RunningThread>)
+        ensures
+            out.is_some()==(old(saved).is_some() && old(saved).unwrap().id==id),
+            out.is_some() ==> out==*old(saved) && final(saved).is_none(),
+            out.is_none() ==> *final(saved)==*old(saved),
+    {
+        if let Some(row)=saved.as_ref() {
+            if row.id==id {return saved.take();}
+        }
+        None
+    }
+
+    fn running_snapshot(t:usize,f:usize,active:&RunningThread) -> (row:HostRow)
+        requires
+            active.id>0,t+f+active.id<=usize::MAX,
+            active.cells.len()+2<=active.charge,
+            capture_ok(t,f,active.cells@),
+        ensures
+            row.id==t+f+active.id-1,
+            gray_decode(t,f,row.id)==Object::Thread(active.id),
+            row.array==0 && row.nodes==0 && row.mt.is_none() && !row.range,
+            row.units==Some((active.charge-1) as usize),
+            row_cost(row)==active.charge,
+            row.entries.len()==active.cells.len(),
+            forall |i:int| 0<=i<active.cells.len() ==>
+                capture_entry(t,f,active.cells@[i],#[trigger] row.entries@[i]),
+    {
+        let token=gray_token(t,f,Some(Object::Thread(active.id)),0).unwrap();
+        let entries=strong_entries(t,f,active.cells.as_slice());
+        HostRow{id:token,array:0,nodes:0,units:Some(active.charge-1),
                 mt:None,mode:Vec::new(),range:false,entries}
     }
 
@@ -4244,7 +4788,7 @@ fn sweep_after_drain(
         registry:usize,primitive:&[Option<usize>],stack:&[Value],prefix:usize,rows:&[HostRow],cut:usize,
         occurrences:&[crate::guest_layout::SweepString],slotless:&[usize],cells:&[usize],
         parser_events:&[Option<usize>],fixed:&BTreeSet<u64>,
-        before:&[usize],registered:usize,pending:usize,ready:bool,
+        before:&[usize],registered:usize,pending:usize,ready:bool,recent:Vec<usize>,
         work:&mut Vec<Object>,tables:&mut Vec<usize>,functions:&mut Vec<usize>,
         sizes:&[usize],f:usize,stepsize:usize,stepmul:usize,request:i64,
         Ghost(live):Ghost<ISet<int>>,Ghost(states):Ghost<Seq<PlanStack>>,
@@ -4284,9 +4828,74 @@ fn sweep_after_drain(
         let ghost count=immediate+closed+parser_tables;
         assert(extra==if count>usize::MAX {usize::MAX as int} else {count});
         let separate=count_separate(&seen,before);
+        let _cut=sweep_recent(work,tables,functions,sizes.len(),f,recent,Ghost(live));
         planned_host_to_pause(visits.as_slice(),strings,extra,separate,registered,pending,ready,
                               work,tables,functions,sizes,f,stepsize,stepmul,request,Ghost(live));
         true
+    }
+
+    spec fn combined_roots(calls:Seq<Value>,frames:Seq<HostLocals>,groups:Seq<Vec<Value>>,
+                           args:Seq<Value>) -> Seq<Value> {
+        let n=calls.len() as int;
+        active_stack(calls,frames,groups,n)+groups[n]@+args
+    }
+
+    // Feed the snapshot directly into the certified propagation/sweep
+    // path. The witness is expressed on the declarative root image.
+    fn checked_frame_cycle(
+        registry:usize,primitive:&[Option<usize>],calls:&[Value],frames:&[HostLocals],
+        args:&[Value],prefix:usize,groups:&[Vec<Value>],widths:&[usize],rows:&[HostRow],cut:usize,
+        occurrences:&[crate::guest_layout::SweepString],slotless:&[usize],cells:&[usize],
+        parser_events:&[Option<usize>],fixed:&BTreeSet<u64>,
+        before:&[usize],registered:usize,pending:usize,ready:bool,recent:Vec<usize>,
+        work:&mut Vec<Object>,tables:&mut Vec<usize>,functions:&mut Vec<usize>,
+        sizes:&[usize],f:usize,stepsize:usize,stepmul:usize,request:i64,
+        Ghost(live):Ghost<ISet<int>>,Ghost(states):Ghost<Seq<PlanStack>>,
+    ) -> (accepted:bool)
+        requires
+            obeys_cmp::<usize>(),obeys_cmp_concrete_eq::<usize>(),
+            obeys_cmp::<u64>(),obeys_cmp_concrete_eq::<u64>(),btree_set_inv(fixed),
+            vstd::std_specs::btree::borrowed_key_ordering_matches::<u64,u64>(),
+            vstd::std_specs::btree::borrowed_key_ordering_matches::<usize,usize>(),
+            primitive.len()==7,groups.len()==calls.len()+1,rows.len()<usize::MAX,
+            sizes.len()+f<=usize::MAX,
+            ({
+                let raw=combined_roots(calls@,frames@,groups@,args@);
+                let parked=parked_count(groups@,groups.len() as int);
+                &&& parked<=prefix
+                &&& raw.len()==widths.len()
+                &&& prefix-parked+raw.len()+2<=usize::MAX
+                &&& forall |j:int| 0<=j<raw.len() ==>
+                    endpoint_ok(sizes.len(),f,value_object(#[trigger] raw[j]))
+            }),
+            0<cut<=rows.len(),(stepsize/8)*stepmul>=100,
+            work_partition(sizes.len(),f,live,old(work)@,old(tables)@,old(functions)@),
+            free_ok(sizes.len(),false,live,old(tables)@),
+            free_ok(f,true,live,old(functions)@),
+        ensures
+            ({
+                let raw=combined_roots(calls@,frames@,groups@,args@);
+                let image=projected_stack(sizes.len(),f,raw,widths@);
+                plan_history(registry,primitive@,image,rows@,cut,states) &&
+                    occurrences.len()==trace_slots(rows@,rows.len() as int,
+                        stack_bytes(image,image.len() as int) as usize) ==> accepted
+            }),
+            accepted ==> final(work).len()==0 &&
+                reclaimed(sizes.len(),f,live,final(tables)@,final(functions)@),
+            !accepted ==> final(work)@==old(work)@ && final(tables)@==old(tables)@
+                && final(functions)@==old(functions)@,
+            free_ok(sizes.len(),false,live,final(tables)@),
+            free_ok(f,true,live,final(functions)@),
+    {
+        let (raw,left)=main_snapshot(calls,frames,args,prefix,groups);
+        assert(raw@==combined_roots(calls@,frames@,groups@,args@));
+        let stack=gray_stack(sizes.len(),f,raw.as_slice(),widths);
+        assert(left+stack.len()+2<=usize::MAX);
+        checked_host_cycle(registry,primitive,stack.as_slice(),left,rows,cut,
+                           occurrences,slotless,cells,parser_events,fixed,
+                           before,registered,pending,ready,recent,
+                           work,tables,functions,sizes,f,stepsize,stepmul,request,
+                           Ghost(live),Ghost(states))
     }
 }
 

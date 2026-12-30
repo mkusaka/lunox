@@ -1,30 +1,180 @@
 //! String formatting that can call the VM's __tostring metamethod.
-use super::{Lua, Result, Value, Values, render};
+use super::{Lua, Result, Value, Values};
+use crate::stdlib::format::{FormatError, apply_converting, opaque_pointer};
 
 impl Lua {
-    pub(super) fn string_format(&mut self, args: &[Value]) -> Result<Values> {
-        let numeric;
-        let template = match args.first() {
-            Some(Value::Bytes(bytes)) => bytes.as_slice(),
-            Some(n @ (Value::Int(_) | Value::Float(_))) => {
-                numeric = render(n);
-                &numeric
-            }
-            _ => return Err("string expected".into()),
+    pub(super) fn native_pack(&mut self, name: &str, mut args: Values) -> Result<Values> {
+        use crate::stdlib::pack;
+        if self.argument_string(&mut args, 0)?.is_none() {
+            return self.base_argument(name, args, 1, Some("string"));
+        }
+        let Value::Bytes(format) = args[0].clone() else {
+            unreachable!()
         };
-        let output = crate::stdlib::format::apply_converting(template, &args[1..], |kind, v| {
-            if kind != b'p' {
-                return self.stringify(v);
+        if name == "string.unpack" {
+            if self.argument_string(&mut args, 1)?.is_none() {
+                return self.base_argument(name, args, 2, Some("string"));
             }
-            #[cfg(all(feature = "c-host", target_os = "linux"))]
-            if self.peer.is_some()
-                && let Some(text) = self.host_pointer(v)?
-            {
-                return Ok(text);
+            let mut result = Vec::new();
+            let outcome = pack::unpack_into(&format, &args[1..], &mut result, |_value| {
+                #[cfg(all(feature = "c-host", target_os = "linux"))]
+                self.host_string_result(_value)?;
+                Ok(())
+            });
+            return match outcome {
+                Ok(()) => Ok(result),
+                Err(reason) => {
+                    args.extend(result);
+                    #[cfg(all(feature = "c-host", target_os = "linux"))]
+                    if self
+                        .pending_error
+                        .as_ref()
+                        .is_some_and(|error| self.host_allocation_error(error))
+                    {
+                        self.host_error_frame(|| args)?;
+                        return Err(reason);
+                    }
+                    self.pack_failure(name, args, 3, reason)
+                }
+            };
+        }
+        if name == "string.packsize" {
+            return match pack::packsize(&format) {
+                Ok(size) => Ok(vec![size]),
+                Err(reason) => self.pack_failure(name, args, 1, reason),
+            };
+        }
+        // str_pack places a nil between its arguments and the buffer.
+        // A missing field therefore sees nil rather than an absent value.
+        args.push(Value::Nil);
+        #[cfg(all(feature = "c-host", target_os = "linux"))]
+        if self.peer.is_some() {
+            args.push(self.host_buffer_marker()?);
+        }
+        let mut index = 1;
+        let mut interrupted = false;
+        let packed = pack::pack_with(&format, |string| {
+            let slot = index;
+            index += 1;
+            if string {
+                self.argument_string(&mut args, slot)
+                    .inspect_err(|_| interrupted = true)?;
             }
-            Ok(crate::stdlib::format::opaque_pointer(v))
-        })?;
-        Ok(vec![Value::bytes(output)])
+            Ok(super::at(&args, slot))
+        });
+        let value = match packed {
+            Ok(bytes) => bytes,
+            Err(reason) if interrupted => return Err(reason),
+            Err(reason) => return self.pack_failure(name, args, index, reason),
+        };
+        #[cfg(all(feature = "c-host", target_os = "linux"))]
+        if self.peer.is_some() {
+            args.pop();
+            self.host_fixed_buffer(&value, &args)?;
+        }
+        Ok(vec![value])
+    }
+
+    #[cold]
+    fn pack_failure(
+        &mut self,
+        name: &str,
+        args: Values,
+        index: usize,
+        reason: String,
+    ) -> Result<Values> {
+        match reason.as_str() {
+            "invalid next option for option 'X'"
+            | "format asks for alignment not power of 2"
+            | "variable-length format"
+            | "format result too large" => self.base_failure(name, args, 1, None, &reason),
+            "data string too short" | "unfinished string for format 'z'" => {
+                self.base_failure(name, args, 2, None, &reason)
+            }
+            "initial position out of string" => self.base_failure(name, args, 3, None, &reason),
+            "integer expected" | "number expected" => {
+                self.base_argument(name, args, index, Some("number"))
+            }
+            "string expected" => self.base_argument(name, args, index, Some("string")),
+            "integer overflow"
+            | "unsigned overflow"
+            | "string longer than given size"
+            | "string contains zeros"
+            | "string length does not fit in given size"
+            | "number has no integer representation" => {
+                self.base_failure(name, args, index, None, &reason)
+            }
+            _ => {
+                #[cfg(all(feature = "c-host", target_os = "linux"))]
+                if self.peer.is_some() {
+                    return self.host_located_error(args, reason.into_bytes());
+                }
+                Err(self.caller_location(reason))
+            }
+        }
+    }
+
+    pub(super) fn string_format(&mut self, mut args: Values) -> Result<Values> {
+        const NAME: &str = "string.format";
+        if self.argument_string(&mut args, 0)?.is_none() {
+            return self.base_argument(NAME, args, 1, Some("string"));
+        }
+        let top = args.len();
+        #[cfg(all(feature = "c-host", target_os = "linux"))]
+        if self.peer.is_some() {
+            args.push(self.host_buffer_marker()?);
+        }
+        let Value::Bytes(template) = &args[0] else {
+            unreachable!()
+        };
+        let mut temporary = None;
+        let output = apply_converting(template, &args[1..top], |kind, v| {
+            if kind == b'p' {
+                #[cfg(all(feature = "c-host", target_os = "linux"))]
+                if self.peer.is_some()
+                    && let Some(text) = self.host_pointer(v)?
+                {
+                    return Ok(text);
+                }
+                return Ok(opaque_pointer(v));
+            }
+            let Value::Bytes(text) = self.tostring_result(v.clone(), Some(&args))? else {
+                unreachable!()
+            };
+            // A modified %s checks for embedded zeros before popping its
+            // converted value. Leave it available for a rejected argument.
+            if text.contains(&0) {
+                temporary = Some(Value::Bytes(text.clone()));
+            }
+            Ok(std::rc::Rc::unwrap_or_clone(text))
+        });
+        let value = match output {
+            Ok(bytes) => Value::bytes(bytes),
+            Err(FormatError::Nested(message)) => return Err(message),
+            Err(FormatError::Syntax(body)) => {
+                #[cfg(all(feature = "c-host", target_os = "linux"))]
+                if self.peer.is_some() {
+                    return self.host_located_error(args, body);
+                }
+                return Err(self.caller_location(self.debug_state.argument_text(body)));
+            }
+            Err(FormatError::Argument(index, reason)) => {
+                if reason == "string contains zeros"
+                    && let Some(text) = temporary
+                {
+                    args.push(text);
+                }
+                let expected = matches!(reason.as_str(), "integer expected" | "number expected")
+                    .then_some("number");
+                return self.base_failure(NAME, args, index, expected, &reason);
+            }
+        };
+        #[cfg(all(feature = "c-host", target_os = "linux"))]
+        {
+            args.truncate(top);
+            self.host_fixed_buffer(&value, &args)?;
+        }
+        Ok(vec![value])
     }
 }
 

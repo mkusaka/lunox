@@ -43,7 +43,9 @@ impl<'a> Format<'a> {
             value = Some(n);
             self.rest = rest;
         }
-        value.or(default).ok_or_else(|| "missing size".into())
+        value
+            .or(default)
+            .ok_or_else(|| "missing size for format option 'c'".into())
     }
 
     fn small_size(&mut self, default: usize) -> Result<usize> {
@@ -73,11 +75,14 @@ impl<'a> Format<'a> {
             }
             let align_only = kind == b'X';
             if align_only {
-                let (&next, tail) = self.rest.split_first().ok_or("invalid next option for X")?;
+                let (&next, tail) = self
+                    .rest
+                    .split_first()
+                    .ok_or("invalid next option for option 'X'")?;
                 self.rest = tail;
                 kind = next;
                 if matches!(kind, b'c' | b'z' | b'X' | b' ' | b'!' | b'=' | b'<' | b'>') {
-                    return Err("invalid next option for X".into());
+                    return Err("invalid next option for option 'X'".into());
                 }
             }
             let size = match kind {
@@ -180,9 +185,22 @@ fn grow(output: &mut Vec<u8>, n: usize) -> Result<()> {
 }
 
 pub(super) fn pack(format: &[u8], args: &[Value]) -> Result<Value> {
+    let mut args = args.iter();
+    pack_with(format, |_| {
+        args.next()
+            .cloned()
+            .ok_or_else(|| "missing value to pack".into())
+    })
+}
+
+// The VM supplies values on demand. A numeric argument is converted in
+// place only after all preceding fields and padding have succeeded.
+pub(crate) fn pack_with(
+    format: &[u8],
+    mut next: impl FnMut(bool) -> Result<Value>,
+) -> Result<Value> {
     let mut fields = Format::new(format);
     let mut out = Vec::new();
-    let mut args = args.iter();
     while let Some(f) = fields.next(out.len())? {
         grow(&mut out, f.pad)?;
         if f.len > MAX_OUTPUT - out.len() {
@@ -192,7 +210,7 @@ pub(super) fn pack(format: &[u8], args: &[Value]) -> Result<Value> {
             grow(&mut out, f.len)?;
             continue;
         }
-        let value = args.next().ok_or("missing value to pack")?;
+        let value = &next(matches!(f.kind, b'c' | b'z' | b's'))?;
         match f.kind {
             b'f' => f.write(&mut out, (as_float(value)? as f32).to_bits().into()),
             b'n' | b'd' => f.write(&mut out, as_float(value)?.to_bits().into()),
@@ -204,7 +222,7 @@ pub(super) fn pack(format: &[u8], args: &[Value]) -> Result<Value> {
                     b'c' => f
                         .len
                         .checked_sub(bytes.len())
-                        .ok_or("string longer than field")?,
+                        .ok_or("string longer than given size")?,
                     b'z' => {
                         if bytes.contains(&0) {
                             return Err("string contains zeros".into());
@@ -229,7 +247,7 @@ pub(super) fn pack(format: &[u8], args: &[Value]) -> Result<Value> {
     Ok(Value::bytes(out))
 }
 
-pub(super) fn packsize(format: &[u8]) -> Result<Value> {
+pub(crate) fn packsize(format: &[u8]) -> Result<Value> {
     let mut fields = Format::new(format);
     let mut pos = 0_usize;
     while let Some(f) = fields.next(pos)? {
@@ -247,6 +265,19 @@ pub(super) fn packsize(format: &[u8]) -> Result<Value> {
 }
 
 pub(super) fn unpack(format: &[u8], args: &[Value]) -> Result<Vec<Value>> {
+    let mut result = vec![];
+    unpack_into(format, args, &mut result, |_| Ok(()))?;
+    Ok(result)
+}
+
+// Commit each decoded field independently. The caller can reject a
+// string allocation without losing earlier results on the C stack.
+pub(crate) fn unpack_into(
+    format: &[u8],
+    args: &[Value],
+    result: &mut Vec<Value>,
+    mut publish: impl FnMut(&Value) -> Result<()>,
+) -> Result<()> {
     let Some(Bytes(input)) = args.first() else {
         return Err("data string expected".into());
     };
@@ -256,7 +287,6 @@ pub(super) fn unpack(format: &[u8], args: &[Value]) -> Result<Vec<Value>> {
         return Err("initial position out of string".into());
     }
     let mut fields = Format::new(format);
-    let mut result = Vec::new();
     let short = "data string too short";
     while let Some(f) = fields.next(pos)? {
         pos += f.pad;
@@ -265,13 +295,13 @@ pub(super) fn unpack(format: &[u8], args: &[Value]) -> Result<Vec<Value>> {
         if result.len() >= 1_000_000 {
             return Err("too many unpacked values".into());
         }
-        result.push(match f.kind {
+        let value = match f.kind {
             b'x' => continue,
             b'f' => Float(f32::from_bits(f.read_bits(data) as u32).into()),
             b'n' | b'd' => Float(f64::from_bits(f.read_bits(data) as u64)),
             b'c' => Value::bytes(data.to_vec()),
             b's' => {
-                let n = usize::try_from(f.read_bits(data)).map_err(|_| short)?;
+                let n = usize::try_from(f.read_integer(data)? as u64).map_err(|_| short)?;
                 let bytes = input[pos..].get(..n).ok_or(short)?;
                 pos += n;
                 Value::bytes(bytes.to_vec())
@@ -280,16 +310,20 @@ pub(super) fn unpack(format: &[u8], args: &[Value]) -> Result<Vec<Value>> {
                 let n = input[pos..]
                     .iter()
                     .position(|&b| b == 0)
-                    .ok_or("unfinished string")?;
+                    .ok_or("unfinished string for format 'z'")?;
                 let bytes = &input[pos..pos + n];
                 pos += n + 1;
                 Value::bytes(bytes.to_vec())
             }
             _ => Int(f.read_integer(data)?),
-        });
+        };
+        if matches!(value, Bytes(_)) {
+            publish(&value)?;
+        }
+        result.push(value);
     }
     result.push(Int(pos as i64 + 1));
-    Ok(result)
+    Ok(())
 }
 
 #[cfg(test)]

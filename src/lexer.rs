@@ -189,10 +189,10 @@ pub(crate) fn lex_with_lines(
     }
 }
 
-// Recover the original spelling only on a parse error. Keeping a second
+// Recover the spelling and final line only on a parse error. Keeping a second
 // copy of each literal would penalize all successful compilations.
 #[cold]
-pub(crate) fn spelling_at(source: &[u8], index: usize) -> Option<&[u8]> {
+pub(crate) fn token_at(source: &[u8], index: usize) -> Option<(&[u8], usize)> {
     let mut scanner = Scanner {
         rest: source,
         token: source,
@@ -202,7 +202,10 @@ pub(crate) fn spelling_at(source: &[u8], index: usize) -> Option<&[u8]> {
     for _ in 0..=index {
         scanner.next_token().ok()?;
     }
-    Some(&scanner.token[..scanner.token.len() - scanner.rest.len()])
+    Some((
+        &scanner.token[..scanner.token.len() - scanner.rest.len()],
+        scanner.line,
+    ))
 }
 
 struct Scanner<'a> {

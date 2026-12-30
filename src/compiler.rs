@@ -101,6 +101,28 @@ pub(crate) fn parse_named(
     parse_bounded(source, name, false, reserve_global).map(|(body, lines, _, _)| (body, lines))
 }
 
+// Each non-EOF token consumes at least one byte. On a short source with
+// at most one final Lua newline only EOF can be on line two. Align that
+// token with either the last one or the trailing two of one shared map.
+fn short_lines(source: &[u8]) -> Option<&'static [u32]> {
+    static LINES: [u32; 130] = {
+        let mut lines = [1; 130];
+        lines[129] = 2;
+        lines
+    };
+    if source.len() > 128 {
+        return None;
+    }
+    let line = match source {
+        [line @ .., b'\n', b'\r'] | [line @ .., b'\r', b'\n'] | [line @ .., b'\n' | b'\r'] => line,
+        _ => source,
+    };
+    if line.contains(&b'\n') || line.contains(&b'\r') {
+        return None;
+    }
+    Some(&LINES[..129 + usize::from(line.len() != source.len())])
+}
+
 // A shallow load can use a larger parser budget. Report whether it was
 // needed so the VM can use register execution instead of walking the tree.
 pub(crate) fn parse_bounded(
@@ -109,22 +131,16 @@ pub(crate) fn parse_bounded(
     allow_deep: bool,
     reserve_global: bool,
 ) -> Parsed<(Block, FunctionLines, bool, usize)> {
-    // A non-EOF token consumes at least one byte. A short source with
-    // no Lua line endings can therefore share one immutable line map,
-    // including the EOF entry. Bound the extra scan for larger inputs.
-    static SINGLE_LINE: [u32; 129] = [1; 129];
     let mut lines;
-    let (mut tokens, token_lines) =
-        if source.len() < SINGLE_LINE.len() && !source.contains(&b'\n') && !source.contains(&b'\r')
-        {
-            let tokens = crate::lexer::lex(source)?;
-            let map = &SINGLE_LINE[..tokens.len()];
-            (tokens, map)
-        } else {
-            lines = Vec::with_capacity(crate::lexer::token_capacity(source));
-            let tokens = lex_with_lines(source, |line| lines.push(line as u32))?;
-            (tokens, lines.as_slice())
-        };
+    let (mut tokens, token_lines) = if let Some(shared) = short_lines(source) {
+        let tokens = crate::lexer::lex(source)?;
+        let map = &shared[shared.len() - tokens.len()..];
+        (tokens, map)
+    } else {
+        lines = Vec::with_capacity(crate::lexer::token_capacity(source));
+        let tokens = lex_with_lines(source, |line| lines.push(line as u32))?;
+        (tokens, lines.as_slice())
+    };
     // The Lua test library is built with LUA_COMPAT_GLOBAL=0. Restrict
     // this extra pass to diagnostic states, including their nested loads.
     if reserve_global {
@@ -157,7 +173,7 @@ pub(crate) fn parse_bounded(
     };
     let block = parser.block()?;
     if parser.peek() != &Token::Eof {
-        return Err(parser.error("unexpected block terminator"));
+        return Err(parser.error("<eof> expected"));
     }
     parser.check_jumps()?;
     let return_line = parser
@@ -264,8 +280,8 @@ enum Binding {
 
 // This is a necessary frame bound for a direct call. Nested expressions
 // may require more temporary registers during lowering.
-pub(crate) fn call_fits(hidden: usize, slots: usize, locals: usize) -> bool {
-    255usize
+pub(crate) fn registers_fit(limit: usize, hidden: usize, slots: usize, locals: usize) -> bool {
+    limit
         .checked_sub(hidden)
         .and_then(|free| free.checked_sub(slots))
         .is_some_and(|remaining| locals <= remaining)
@@ -447,23 +463,38 @@ fn binding_power(op: &str) -> Option<(u8, u8)> {
 }
 
 impl Parser<'_> {
-    fn check_locals(&self, extra: usize) -> Parsed<()> {
+    // Globals and folded constants are lexical bindings without registers.
+    // Only count them individually when the conservative bound fails.
+    fn has_registers(&self, limit: usize, slots: usize) -> bool {
         let scope = self.scopes.last().unwrap_or(&self.main_scope);
-        let locals = &self.bindings[scope.base..];
-        if locals.len() + extra > 200
-            && locals
-                .iter()
-                .filter(|b| matches!(b, Binding::Local(..)))
-                .count()
-                + extra
-                > 200
-        {
-            return Err(self.previous_error(&format!(
-                "too many local variables (limit is 200) in function at line {}",
-                scope.first
-            )));
+        let live = &self.bindings[scope.base..];
+        if registers_fit(limit, scope.hidden_registers, slots, live.len()) {
+            return true;
         }
-        Ok(())
+        let locals = live
+            .iter()
+            .filter(|binding| {
+                matches!(
+                    binding,
+                    Binding::Local(_, LocalKind::Mutable | LocalKind::ReadOnly)
+                )
+            })
+            .count();
+        registers_fit(limit, scope.hidden_registers, slots, locals)
+    }
+
+    fn check_locals(&self, extra: usize, position: usize) -> Parsed<()> {
+        if self.has_registers(200, extra) {
+            return Ok(());
+        }
+        let scope = match self.scopes.last() {
+            Some(function) => format!("function at line {}", function.first),
+            None => "main function".to_owned(),
+        };
+        Err(self.error_at(
+            position,
+            &format!("too many local variables (limit is 200) in {scope}"),
+        ))
     }
 
     // Every intervening function captures the same outer binding. No
@@ -531,25 +562,54 @@ impl Parser<'_> {
             .or_else(|| self.token_lines.last())
             .copied()
             .unwrap_or(1);
-        let token = match crate::lexer::spelling_at(self.input, position) {
-            Some(text) if !text.is_empty() => format!("'{}'", String::from_utf8_lossy(text)),
+        let token = match crate::lexer::token_at(self.input, position) {
+            Some((text, _)) if !text.is_empty() => format!("'{}'", String::from_utf8_lossy(text)),
             _ => "<eof>".to_owned(),
         };
         format!("chunk:{line}: {message} near {token}")
+    }
+
+    // luaK_semerror uses the end of the most recently consumed token
+    // and omits the lookahead. A multiline string can span several lines.
+    #[cold]
+    fn semantic_error(&self, message: &str) -> String {
+        let line = crate::lexer::token_at(self.input, self.position.saturating_sub(1))
+            .map_or(1, |(_, line)| line);
+        format!("chunk:{line}: {message}")
     }
 
     fn expect(&mut self, symbol: &'static str) -> Parsed<()> {
         if self.eat(symbol) {
             Ok(())
         } else {
-            Err(self.error(&format!("expected '{symbol}'")))
+            Err(self.missing_symbol(symbol, None))
         }
+    }
+
+    fn close(&mut self, symbol: &'static str, opener: &'static str, line: u32) -> Parsed<()> {
+        if self.eat(symbol) {
+            Ok(())
+        } else {
+            Err(self.missing_symbol(symbol, Some((opener, line))))
+        }
+    }
+
+    #[cold]
+    fn missing_symbol(&self, symbol: &str, opening: Option<(&str, u32)>) -> String {
+        if let Some((opener, line)) = opening
+            && self.token_lines.get(self.position) != Some(&line)
+        {
+            return self.error(&format!(
+                "'{symbol}' expected (to close '{opener}' at line {line})"
+            ));
+        }
+        self.error(&format!("'{symbol}' expected"))
     }
 
     fn name(&mut self) -> Parsed<String> {
         match self.take() {
             Token::Name(s) => Ok(s),
-            _ => Err(self.previous_error("expected name")),
+            _ => Err(self.previous_error("<name> expected")),
         }
     }
 
@@ -572,21 +632,31 @@ impl Parser<'_> {
 
     fn block(&mut self) -> Parsed<Block> {
         let saved = self.bindings.len();
-        let body = self.statements()?;
+        let (body, violation) = self.statements()?;
         self.bindings.truncate(saved);
+        self.check_scope(violation)?;
         Ok(body)
+    }
+
+    // A function scope ends after 'end', and a repeat scope after the
+    // condition. Delay only the semantic diagnostic until that boundary.
+    fn check_scope(&self, violation: Option<String>) -> Parsed<()> {
+        if let Some(message) = violation {
+            return Err(self.semantic_error(&message));
+        }
+        Ok(())
     }
 
     fn check_jumps(&self) -> Parsed<()> {
         if let Some((name, _, line)) = self.pending.first() {
-            return Err(self.error(&format!(
+            return Err(self.semantic_error(&format!(
                 "no visible label '{name}' for <goto> at line {line}"
             )));
         }
         Ok(())
     }
 
-    fn statements(&mut self) -> Parsed<Block> {
+    fn statements(&mut self) -> Parsed<(Block, Option<String>)> {
         let base = self.bindings.len();
         let first_jump = self.pending.len();
         let mut labels = None;
@@ -600,21 +670,36 @@ impl Parser<'_> {
             let first_token = self.position;
             self.lines.push(self.token_lines[self.position]);
             if self.eat("::") {
-                let name = self.name()?;
-                self.expect("::")?;
-                if let Some(line) = self
-                    .labels
-                    .get_or_insert_with(HashMap::new)
-                    .insert(name.clone(), self.token_lines[first_token])
-                {
-                    return Err(self.previous_error(&format!(
-                        "label '{name}' already defined on line {line}"
-                    )));
+                let start = body.len();
+                loop {
+                    let name = self.name()?;
+                    self.expect("::")?;
+                    body.push(Stmt::Label(name));
+                    while self.eat(";") {}
+                    if !self.eat("::") {
+                        break;
+                    }
+                    self.lines.push(self.token_lines[self.position - 1]);
                 }
-                labels
-                    .get_or_insert_with(HashMap::new)
-                    .insert(name.clone(), (body.len(), self.bindings.len()));
-                body.push(Stmt::Label(name));
+                // Lua installs consecutive labels in reverse order after
+                // consuming the whole run of no-op statements.
+                for (offset, statement) in body[start..].iter().enumerate().rev() {
+                    let Stmt::Label(name) = statement else {
+                        unreachable!()
+                    };
+                    if let Some(line) = self
+                        .labels
+                        .get_or_insert_with(HashMap::new)
+                        .insert(name.clone(), self.lines[line_index + offset])
+                    {
+                        return Err(self.semantic_error(&format!(
+                            "label '{name}' already defined on line {line}"
+                        )));
+                    }
+                    labels
+                        .get_or_insert_with(HashMap::new)
+                        .insert(name.clone(), (start + offset, self.bindings.len()));
+                }
                 continue;
             }
             if self.eat("goto") {
@@ -678,17 +763,18 @@ impl Parser<'_> {
             }
             body.push(stmt);
         }
-        if let Some(labels) = labels {
-            self.finish_labels(&body, labels, base, first_jump)?;
+        let violation = if let Some(labels) = labels {
+            self.finish_labels(&body, labels, base, first_jump)
         } else {
             // No declarations can consume a jump here. Propagate only
             // jumps introduced by this block, without splitting the vector.
             for (_, depth, _) in &mut self.pending[first_jump..] {
                 *depth = base;
             }
-        }
+            None
+        };
         self.nesting -= 1;
-        Ok(body)
+        Ok((body, violation))
     }
 
     #[cold]
@@ -698,7 +784,7 @@ impl Parser<'_> {
         labels: HashMap<String, (usize, usize)>,
         base: usize,
         first_jump: usize,
-    ) -> Parsed<()> {
+    ) -> Option<String> {
         // Resolve in the innermost block first. A jump leaving this block
         // cannot use its locals to enter a new scope in the outer block.
         if self.pending.len() > first_jump {
@@ -714,9 +800,9 @@ impl Parser<'_> {
                             Binding::Local(n, _) | Binding::Global(n, _) => n.as_str(),
                             Binding::Wildcard(_) => "*",
                         };
-                        return Err(
-                            self.error(&format!("<goto {name}> jumps into the scope of '{local}'"))
-                        );
+                        return Some(format!(
+                            "<goto {name}> at line {line} jumps into the scope of '{local}'"
+                        ));
                     }
                 } else {
                     self.pending.push((name, base, line));
@@ -728,14 +814,14 @@ impl Parser<'_> {
                 visible.remove(name);
             }
         }
-        Ok(())
+        None
     }
 
-    fn loop_body(&mut self, terminator: &'static str) -> Parsed<Block> {
+    fn loop_body(&mut self, opener: &'static str, line: u32) -> Parsed<Block> {
         self.loops += 1;
         let body = self.block()?;
         self.loops -= 1;
-        self.expect(terminator)?;
+        self.close("end", opener, line)?;
         Ok(body)
     }
 
@@ -748,13 +834,13 @@ impl Parser<'_> {
         match attr.as_str() {
             "const" => Ok(Attribute::Const),
             "close" => Ok(Attribute::Close),
-            _ => Err(self.error(&format!("unknown attribute '{attr}'"))),
+            _ => Err(self.semantic_error(&format!("unknown attribute '{attr}'"))),
         }
     }
 
     fn global_attribute(&mut self, default: Attribute) -> Parsed<Attribute> {
         match self.attribute(default)? {
-            Attribute::Close => Err(self.error("global variable cannot be to-be-closed")),
+            Attribute::Close => Err(self.semantic_error("global variables cannot be to-be-closed")),
             attr => Ok(attr),
         }
     }
@@ -789,14 +875,16 @@ impl Parser<'_> {
             return Ok((false, LocalKind::Mutable));
         }
         if strict && wildcard.is_none() {
-            return Err(self.previous_error(&format!("variable '{name}' not declared")));
+            return Err(self.semantic_error(&format!("variable '{name}' not declared")));
         }
         Ok(global(wildcard.unwrap_or(false)))
     }
 
     fn check_environment(&self, name: &str) -> Parsed<()> {
         if self.resolve("_ENV")?.0 {
-            return Err(self.error(&format!("_ENV is global when accessing variable '{name}'")));
+            return Err(
+                self.semantic_error(&format!("_ENV is global when accessing variable '{name}'"))
+            );
         }
         Ok(())
     }
@@ -813,7 +901,9 @@ impl Parser<'_> {
             matches!(self.peek(), Token::Sym("=" | ","))
         };
         if assignment && direct && kind != LocalKind::Mutable {
-            return Err(self.error(&format!("attempt to assign to const variable '{name}'")));
+            return Err(
+                self.semantic_error(&format!("attempt to assign to const variable '{name}'"))
+            );
         }
         match kind {
             LocalKind::Nil => return Ok(Expr::Nil),
@@ -838,9 +928,10 @@ impl Parser<'_> {
         Ok(Expr::Var(name))
     }
 
-    fn global(&mut self, line: u32) -> Parsed<Stmt> {
+    fn global(&mut self) -> Parsed<Stmt> {
         if self.eat("function") {
             let name = self.name()?;
+            let line = self.token_lines[self.position];
             self.bindings.push(Binding::Global(name.clone(), false));
             self.check_environment(&name)?;
             self.check_capture("_ENV")?;
@@ -875,7 +966,12 @@ impl Parser<'_> {
         Ok(stmt)
     }
 
-    fn for_body(&mut self, names: &[String], hidden: usize) -> Parsed<Block> {
+    fn for_body(&mut self, names: &[String], hidden: usize, line: u32) -> Parsed<Block> {
+        // Lua activates the control registers before consuming 'do' and
+        // activates the visible loop variables at the first body token.
+        self.check_locals(hidden, self.position)?;
+        self.expect("do")?;
+        self.check_locals(hidden + names.len(), self.position)?;
         let saved = self.bindings.len();
         for (i, name) in names.iter().enumerate() {
             let kind = if i == 0 {
@@ -890,7 +986,7 @@ impl Parser<'_> {
             .last_mut()
             .unwrap_or(&mut self.main_scope)
             .hidden_registers += hidden;
-        let body = self.loop_body("end")?;
+        let body = self.loop_body("for", line)?;
         self.scopes
             .last_mut()
             .unwrap_or(&mut self.main_scope)
@@ -906,29 +1002,29 @@ impl Parser<'_> {
         let line = self.token_lines[self.position];
         if self.eat("break") {
             if self.loops == 0 {
-                return Err(self.error("break outside loop"));
+                return Err(self.previous_error("break outside loop"));
             }
             return Ok(Stmt::Break);
         }
         if self.eat("do") {
-            return self.do_statement();
+            return self.do_statement(line);
         }
         if self.eat("if") {
-            return self.if_statement();
+            return self.if_statement(line);
         }
         if self.eat("while") {
-            return self.while_statement();
+            return self.while_statement(line);
         }
         if self.eat("repeat") {
-            return self.repeat_statement();
+            return self.repeat_statement(line);
         }
         if self.eat("for") {
-            return self.for_statement();
+            return self.for_statement(line);
         }
         // In standard Lua 5.5 "global" is contextual. Only declarations
         // reserve it. The C test build can instead reserve it everywhere.
         if self.eat("global") {
-            return self.global(line);
+            return self.global();
         }
         if matches!(self.peek(), Token::Name(name) if name == "global")
             && matches!(
@@ -937,10 +1033,10 @@ impl Parser<'_> {
             )
         {
             self.take();
-            return self.global(line);
+            return self.global();
         }
         if self.eat("local") {
-            return self.local_statement(line);
+            return self.local_statement();
         }
         if self.eat("function") {
             return self.function_statement(line);
@@ -950,13 +1046,15 @@ impl Parser<'_> {
 
     fn assignment_or_call(&mut self) -> Parsed<Stmt> {
         let mut next = self.prefix(true)?;
-        if matches!(next, Expr::Call(..) | Expr::Method(..)) {
+        if matches!(next, Expr::Call(..) | Expr::Method(..))
+            && !matches!(self.peek(), Token::Sym("," | "="))
+        {
             return Ok(Stmt::Call(next));
         }
         let mut targets = Vec::new();
         loop {
             if !matches!(next, Expr::Var(_) | Expr::Index(..)) {
-                return Err(self.error("invalid assignment target"));
+                return Err(self.error("syntax error"));
             }
             if targets.len() >= 200 {
                 return Err(self.error("C stack overflow"));
@@ -974,13 +1072,13 @@ impl Parser<'_> {
         Ok(Stmt::Assign(targets, self.exprs()?))
     }
 
-    fn do_statement(&mut self) -> Parsed<Stmt> {
+    fn do_statement(&mut self, line: u32) -> Parsed<Stmt> {
         let body = self.block()?;
-        self.expect("end")?;
+        self.close("end", "do", line)?;
         Ok(Stmt::Do(body))
     }
 
-    fn if_statement(&mut self) -> Parsed<Stmt> {
+    fn if_statement(&mut self, line: u32) -> Parsed<Stmt> {
         let mut branches = Vec::new();
         loop {
             let cond = self.expr(0)?;
@@ -995,28 +1093,29 @@ impl Parser<'_> {
         } else {
             Vec::new()
         };
-        self.expect("end")?;
+        self.close("end", "if", line)?;
         Ok(Stmt::If(branches, otherwise))
     }
 
-    fn while_statement(&mut self) -> Parsed<Stmt> {
+    fn while_statement(&mut self, line: u32) -> Parsed<Stmt> {
         let cond = self.expr(0)?;
         self.expect("do")?;
-        Ok(Stmt::While(cond, self.loop_body("end")?))
+        Ok(Stmt::While(cond, self.loop_body("while", line)?))
     }
 
-    fn repeat_statement(&mut self) -> Parsed<Stmt> {
+    fn repeat_statement(&mut self, line: u32) -> Parsed<Stmt> {
         let saved = self.bindings.len();
         self.loops += 1;
-        let body = self.statements()?;
+        let (body, violation) = self.statements()?;
         self.loops -= 1;
-        self.expect("until")?;
+        self.close("until", "repeat", line)?;
         let condition = self.expr(0)?;
+        self.check_scope(violation)?;
         self.bindings.truncate(saved);
         Ok(Stmt::Repeat(body, condition))
     }
 
-    fn for_statement(&mut self) -> Parsed<Stmt> {
+    fn for_statement(&mut self, line: u32) -> Parsed<Stmt> {
         let first = self.name()?;
         if self.eat("=") {
             let from = self.expr(0)?;
@@ -1027,22 +1126,24 @@ impl Parser<'_> {
             } else {
                 Expr::Int(1)
             };
-            self.expect("do")?;
-            let body = self.for_body(std::slice::from_ref(&first), 2)?;
+            let body = self.for_body(std::slice::from_ref(&first), 2, line)?;
             return Ok(Stmt::For(first, from, to, Box::new(step), body));
+        }
+        if !matches!(self.peek(), Token::Sym("," | "in")) {
+            return Err(self.error("'=' or 'in' expected"));
         }
         let names = self.names(first)?;
         self.expect("in")?;
         let values = self.exprs()?;
-        self.expect("do")?;
-        let body = self.for_body(&names, 3)?;
+        let body = self.for_body(&names, 3, line)?;
         Ok(Stmt::ForIn(names, values, body))
     }
 
-    fn local_statement(&mut self, line: u32) -> Parsed<Stmt> {
+    fn local_statement(&mut self) -> Parsed<Stmt> {
         if self.eat("function") {
             let name = self.name()?;
-            self.check_locals(1)?;
+            let line = self.token_lines[self.position];
+            self.check_locals(1, self.position)?;
             self.bindings
                 .push(Binding::Local(name.clone(), LocalKind::Mutable));
             return Ok(Stmt::LocalFunction(name, self.function(false, line)?));
@@ -1055,9 +1156,8 @@ impl Parser<'_> {
             let name = self.name()?;
             let attr = self.attribute(default)?;
             if attr == Attribute::Close && close.replace(names.len()).is_some() {
-                return Err(self.previous_error("multiple to-be-closed variables in a local list"));
+                return Err(self.semantic_error("multiple to-be-closed variables in local list"));
             }
-            self.check_locals(bindings.len() + 1)?;
             let kind = match attr {
                 Attribute::Mutable => LocalKind::Mutable,
                 Attribute::Const if self.peek() == &Token::Sym("=") => LocalKind::Foldable,
@@ -1097,6 +1197,7 @@ impl Parser<'_> {
                 values.pop();
             }
         }
+        self.check_locals(names.len(), self.position)?;
         self.bindings.extend(bindings);
         Ok(match close {
             Some(index) => Stmt::CloseLocal(names, values, index),
@@ -1151,6 +1252,9 @@ impl Parser<'_> {
                     });
                     break;
                 }
+                if !matches!(self.peek(), Token::Name(_)) {
+                    return Err(self.error("<name> or '...' expected"));
+                }
                 params.push(self.name()?);
                 if !self.eat(",") {
                     break;
@@ -1167,6 +1271,7 @@ impl Parser<'_> {
         });
         self.check_locals(
             params.len() + usize::from(vararg.as_ref().is_some_and(|name| !name.is_empty())),
+            self.position - 1,
         )?;
         self.bindings.extend(
             params
@@ -1186,7 +1291,9 @@ impl Parser<'_> {
         let labels = self.labels.take();
         let pending = std::mem::take(&mut self.pending);
         let outer = std::mem::take(&mut self.lines);
-        let body = self.block()?;
+        let (body, violation) = self.statements()?;
+        self.close("end", "function", first)?;
+        self.check_scope(violation)?;
         let statements = Rc::new(std::mem::replace(&mut self.lines, outer));
         self.check_jumps()?;
         let scope = self.scopes.pop().expect("function scope");
@@ -1203,7 +1310,6 @@ impl Parser<'_> {
         self.pending = pending;
         self.bindings.truncate(saved);
         (self.loops, self.vararg) = old;
-        self.expect("end")?;
         let last = self.token_lines[self.position - 1];
         Ok(Expr::Function(
             params,
@@ -1239,14 +1345,15 @@ impl Parser<'_> {
                 Token::Sym("true") => Expr::Bool(true),
                 Token::Sym("false") => Expr::Bool(false),
                 Token::Sym("...") if self.vararg => Expr::Vararg,
-                Token::Sym("function") => {
-                    self.function(false, self.token_lines[self.position - 1])?
+                Token::Sym("...") => {
+                    return Err(self.previous_error("cannot use '...' outside a vararg function"));
                 }
+                Token::Sym("function") => self.function(false, self.token_lines[self.position])?,
                 Token::Sym("{") => self.table()?,
                 Token::Sym(op @ ("not" | "#" | "-" | "~")) => {
                     Expr::Unary(op, Box::new(self.expr(12)?))
                 }
-                _ => return Err(self.previous_error("expected expression")),
+                _ => return Err(self.previous_error("unexpected symbol")),
             },
         })
     }
@@ -1331,8 +1438,9 @@ impl Parser<'_> {
     fn prefix(&mut self, assignment: bool) -> Parsed<Expr> {
         let saved = self.nesting;
         let base = if self.eat("(") {
+            let line = self.token_lines[self.position - 1];
             let inner = self.expr(0)?;
-            self.expect(")")?;
+            self.close(")", "(", line)?;
             Expr::Paren(Box::new(inner))
         } else {
             if !matches!(self.peek(), Token::Name(_)) {
@@ -1371,23 +1479,11 @@ impl Parser<'_> {
     // large enough to risk overflow. Temporary expressions are checked
     // separately during register lowering.
     fn check_call_registers(&self, slots: usize) -> Parsed<()> {
-        let scope = self.scopes.last().unwrap_or(&self.main_scope);
-        let live = &self.bindings[scope.base..];
-        if !call_fits(scope.hidden_registers, slots, live.len()) {
-            let locals = live
-                .iter()
-                .filter(|binding| {
-                    matches!(
-                        binding,
-                        Binding::Local(_, LocalKind::Mutable | LocalKind::ReadOnly)
-                    )
-                })
-                .count();
-            if !call_fits(scope.hidden_registers, slots, locals) {
-                return Err(self.error("too many registers"));
-            }
+        if self.has_registers(255, slots) {
+            Ok(())
+        } else {
+            Err(self.error("too many registers"))
         }
-        Ok(())
     }
 
     fn arguments(&mut self, prefix: usize) -> Parsed<Vec<Expr>> {
@@ -1396,18 +1492,20 @@ impl Parser<'_> {
                 if self.eat(")") {
                     return Ok(Vec::new());
                 }
+                let line = self.token_lines[self.position - 1];
                 let args = self.exprs()?;
                 self.check_call_registers(prefix + args.len())?;
-                self.expect(")")?;
+                self.close(")", "(", line)?;
                 Ok(args)
             }
             Token::Sym("{") => Ok(vec![self.table()?]),
             Token::Bytes(s) => Ok(vec![self.literal(s)]),
-            _ => Err(self.error("expected function arguments")),
+            _ => Err(self.previous_error("function arguments expected")),
         }
     }
 
     fn table(&mut self) -> Parsed<Expr> {
+        let line = self.token_lines[self.position - 1];
         let mut fields = Vec::new();
         while !self.eat("}") {
             let key = if self.eat("[") {
@@ -1427,7 +1525,7 @@ impl Parser<'_> {
             };
             fields.push((key, self.expr(0)?));
             if !self.eat(",") && !self.eat(";") {
-                self.expect("}")?;
+                self.close("}", "{", line)?;
                 break;
             }
         }
@@ -1438,6 +1536,56 @@ impl Parser<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn delimiters_use_the_opening_line_and_the_actual_error_token() {
+        for (source, message) in [
+            ("do", "1: 'end' expected near <eof>"),
+            (
+                "f(1\n",
+                "2: ')' expected (to close '(' at line 1) near <eof>",
+            ),
+            (
+                "return {1\n)",
+                "2: '}' expected (to close '{' at line 1) near ')'",
+            ),
+            (
+                "repeat\nend",
+                "2: 'until' expected (to close 'repeat' at line 1) near 'end'",
+            ),
+            ("function f(a\n", "2: ')' expected near <eof>"),
+            (
+                "local\nfunction f\n()\n",
+                "4: 'end' expected (to close 'function' at line 3) near <eof>",
+            ),
+            ("f:method+1", "1: function arguments expected near '+'"),
+        ] {
+            assert_eq!(
+                compile(source.as_bytes()).unwrap_err(),
+                format!("chunk:{message}")
+            );
+        }
+    }
+
+    #[test]
+    fn shared_line_suffix_matches_full_scanner() -> Parsed<()> {
+        for sep in ["", "\r", "\n", "\r\n", "\n\r", "\n\n", "\r\r", "\r\n\n"] {
+            for size in 0..=130 {
+                let source = format!("{}{sep}", ";".repeat(size));
+                let map = short_lines(source.as_bytes());
+                let mut expected = Vec::new();
+                let tokens = lex_with_lines(source.as_bytes(), |line| expected.push(line as u32))?;
+                assert_eq!(
+                    map.is_some(),
+                    source.len() <= 128 && expected.last().is_some_and(|&line| line <= 2)
+                );
+                if let Some(lines) = map {
+                    assert_eq!(&lines[lines.len() - tokens.len()..], expected);
+                }
+            }
+        }
+        Ok(())
+    }
 
     #[test]
     fn line_map_includes_eof_and_preserves_every_lua_newline() -> Parsed<()> {
@@ -1543,6 +1691,37 @@ mod tests {
     }
 
     #[test]
+    fn semantic_errors_use_consumed_tokens_and_the_correct_scope_boundary() {
+        for (source, expected) in [
+            (
+                "goto m\nlocal a=[[x\ny]]\n",
+                "3: no visible label 'm' for <goto> at line 1",
+            ),
+            (
+                "local a <const> = 1\na\n=2",
+                "2: attempt to assign to const variable 'a'",
+            ),
+            (
+                "::a::\n; ::a::\n;\nreturn",
+                "3: label 'a' already defined on line 2",
+            ),
+            (
+                "function f()\ngoto l\nlocal a\n::l::\nreturn a\nend",
+                "6: <goto l> at line 2 jumps into the scope of 'a'",
+            ),
+            (
+                "repeat\ngoto l\nlocal a\n::l::\nuntil true",
+                "5: <goto l> at line 2 jumps into the scope of 'a'",
+            ),
+        ] {
+            assert_eq!(
+                compile(source.as_bytes()).unwrap_err(),
+                format!("chunk:{expected}")
+            );
+        }
+    }
+
+    #[test]
     fn label_visibility_and_scope() {
         for source in [
             "goto a local x ::a:: ::b:: ;",
@@ -1600,6 +1779,22 @@ mod tests {
             assert_eq!(captures.len(), oracle.len());
         }
         assert_eq!(captures.indices().collect::<HashSet<_>>(), oracle);
+    }
+
+    #[test]
+    fn local_limit_counts_only_live_registers() -> Parsed<()> {
+        let full = format!("local {}x\n", "x,".repeat(199));
+        compile(format!("{full}local c <const> = 1").as_bytes())?;
+        compile(format!("local c <const> = 1\n{full}").as_bytes())?;
+        assert_eq!(
+            compile(format!("{full}local c = 1\nreturn").as_bytes()).unwrap_err(),
+            "chunk:3: too many local variables (limit is 200) in main function near 'return'"
+        );
+        assert_eq!(
+            compile(format!("function f(...) {full}end").as_bytes()).unwrap_err(),
+            "chunk:2: too many local variables (limit is 200) in function at line 1 near 'end'"
+        );
+        Ok(())
     }
 
     #[test]
