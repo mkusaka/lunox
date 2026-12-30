@@ -1335,7 +1335,7 @@ impl Lua {
                             && name.is_none()
                             && matches!(
                                 target,
-                                Value::Native("coroutine.resume" | "string.gsub")
+                                Value::Native("coroutine.resume" | "string.gsub" | "string.format")
                                     | Value::Function(_)
                             )
                             && let Some(Activation::Lua(caller)) = stack.last()

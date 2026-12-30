@@ -2932,3 +2932,95 @@ verus! {
 //     self.locals.pop();
 // }
 // END heap_hook_row_pop
+
+// BEGIN require_bridge_retry_scope
+// #[cfg(all(feature = "c-host", target_os = "linux"))]
+// let bridge_depth = if matches!(target, Value::Native("error" | "assert"))
+//     && self.debug_state.bridge_entry.is_some()
+//     && let Some(depth) = self.debug_state.retry_depth
+//     && depth < self.native_depth
+//     && stack.iter().all(|entry| matches!(entry, Activation::Lua(_)))
+//     && stack.iter().filter(|entry| {
+//         matches!(entry, Activation::Lua(f) if f.native_dispatch)
+//     }).count() == self.native_depth - depth
+// {
+//     self.debug_state.retry_depth.replace(self.native_depth)
+// } else {
+//     None
+// };
+// // An unprotected native entry has not pushed its
+// // own function yet. A continuation below already has.
+// #[cfg(feature = "c-host")]
+// let saved_prefix = if capture
+//     && let Value::Function(id) = &target
+//     && matches!(self.callbacks.get(id), Some(super::Callback::Peer(h)) if *h > 0)
+//     && let Some(failure) = &mut self.threads.peer_failure
+// {
+//     let prefix = self.debug_state.stack.len();
+//     Some(failure.replace_prefix((prefix, prefix)))
+// } else {
+//     None
+// };
+// let result = if !tail
+//     && redirects == 0
+//     && name.is_none()
+//     && matches!(
+//         target,
+//         Value::Native("coroutine.resume" | "string.gsub" | "string.format")
+//             | Value::Function(_)
+//     )
+//     && let Some(Activation::Lua(caller)) = stack.last()
+//     && caller.release_arguments(self, &target, &args)
+// {
+//     let outcome = self.invoke_transferred(target.clone(), args);
+//     if let Ok(values) = &outcome {
+//         self.roots.values(values);
+//     }
+//     outcome
+// } else {
+//     let label = name
+//         .take()
+//         .map(|(n, k): (&str, &'static str)| (n.as_bytes(), k));
+//     let outcome = self.invoke_scoped(target.clone(), args, label, false);
+//     if let Ok(values) = &outcome {
+//         self.roots.values(values);
+//     }
+//     outcome
+// };
+// #[cfg(feature = "c-host")]
+// if let Some(saved) = saved_prefix
+//     && let Some(failure) = &mut self.threads.peer_failure
+// {
+//     failure.replace_prefix(saved);
+// }
+// #[cfg(all(feature = "c-host", target_os = "linux"))]
+// if let Some(depth) = bridge_depth {
+//     self.debug_state.retry_depth = Some(depth);
+// }
+// #[cfg(feature = "c-host")]
+// let restored =
+//     trace_nested && self.finish_require_trace(result.is_err(), stack);
+// END require_bridge_retry_scope
+
+// BEGIN require_bridge_retry_capture
+// pub(in crate::vm) fn captures_failures(&self) -> bool {
+//     // A retry runs one level deeper than the original protected call.
+//     // pcall and finalizers remove the trace for their own dispatch.
+//     self.debug_state.retry_depth == Some(self.native_depth)
+//         || self.close_handler.as_ref().is_some_and(|h| {
+//             h.thread == self.threads.current && h.depth == self.native_depth && !h.transformed
+//         })
+// }
+// END require_bridge_retry_capture
+
+// BEGIN require_bridge_retry_error_prefix
+// fn raise_base_error(&mut self, mut value: Value, level: i32) -> Result<Values> {
+//     #[cfg(feature = "c-host")]
+//     if self.debug_state.require_base.is_some()
+//         && self.debug_state.retry_depth == Some(self.native_depth)
+//         && self.debug_state.failed.is_some()
+//     {
+//         self.debug_state.require_prefix =
+//             (level > 0 && matches!(value, Value::Bytes(_))).then(|| value.clone());
+//     }
+// END require_bridge_retry_error_prefix

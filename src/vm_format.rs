@@ -1,5 +1,5 @@
 //! String formatting that can call the VM's __tostring metamethod.
-use super::{Lua, Result, Value, Values};
+use super::{Lua, Result, Value, Values, gc, locals::Bindings};
 use crate::stdlib::format::{FormatError, FormatStep, apply_converting, opaque_pointer};
 
 impl Lua {
@@ -153,48 +153,52 @@ impl Lua {
         Err(self.caller_location(self.debug_state.argument_text(body)))
     }
 
-    // luaL_tolstring can enter guest code with the format arguments
-    // and current buffer still visible. A debug write may redirect the
-    // eventual close, but never the immutable client storage handle.
-    #[cfg(all(feature = "c-host", target_os = "linux"))]
+    // A conversion can edit any format operand while the parser retains
+    // its original template. Once exposed, the row owns the live values.
     fn format_tostring(
         &mut self,
         value: &Value,
         args: &[Value],
+        top: usize,
         visible: &mut Option<Values>,
-        active: &mut Option<(Value, i64)>,
+        live: &mut Option<(usize, Bindings)>,
+        caller: Option<gc::Mark>,
     ) -> Result<Value> {
-        if self.peer.is_none() || self.metamethod(value, "__tostring").is_none() {
+        let Some(method) = self.metamethod(value, "__tostring") else {
             return self.tostring_result(value.clone(), Some(visible.as_deref().unwrap_or(args)));
-        }
-        let slots = visible.get_or_insert_with(|| args.to_vec());
-        let Some(frame) = self.debug_state.locals.last() else {
-            return self.tostring_result(value.clone(), Some(slots));
         };
-        // A return hook can already own the argument prefix.
-        let base = frame.bindings.len();
-        self.debug_state
-            .retain_native(slots.iter().skip(base).cloned());
-        let frame = self.debug_state.locals.last().unwrap();
-        frame.root_for_hook(&mut self.roots);
-        let cells = frame.bindings.clone();
-        let result = self.tostring_result(value.clone(), Some(slots));
+        let slots = visible.get_or_insert_with(|| args.to_vec());
+        if live.is_none() {
+            let Some(frame) = self.debug_state.locals.last() else {
+                return self.tostring_result(value.clone(), Some(slots));
+            };
+            let base = frame.bindings.len();
+            if slots.len() == top {
+                slots.push(self.host_buffer_marker()?);
+            }
+            if let Some(caller) = caller {
+                self.roots.restore(caller);
+            }
+            // A return hook may already own the argument prefix.
+            self.debug_state
+                .retain_native(slots.iter().skip(base).cloned());
+            let frame = self.debug_state.locals.last().unwrap();
+            frame.root_for_hook(&mut self.roots);
+            *live = Some((base, frame.bindings.clone()));
+        }
+        let results = self.invoke_named_with_transfer(method, vec![value.clone()], None, true);
+        let (_, cells) = live.as_ref().unwrap();
         for (value, (_, cell)) in slots.iter_mut().zip(cells.iter()) {
             *value = cell.borrow().clone();
         }
-        drop(cells);
-        if let Some(frame) = self.debug_state.locals.last_mut() {
-            std::rc::Rc::make_mut(&mut frame.bindings).truncate(base);
-        }
-        if let Some((closer, _)) = active
-            && let Some(marker) = slots.last()
-        {
-            closer.clone_from(marker);
-        }
-        result
+        self.tostring_metamethod_result(results?.into_iter().next(), Some(slots))
     }
 
-    pub(super) fn string_format(&mut self, mut args: Values) -> Result<Values> {
+    pub(super) fn string_format(
+        &mut self,
+        mut args: Values,
+        caller: Option<gc::Mark>,
+    ) -> Result<Values> {
         const NAME: &str = "string.format";
         if self.argument_string(&mut args, 0)?.is_none() {
             return self.base_argument(NAME, args, 1, Some("string"));
@@ -212,16 +216,13 @@ impl Lua {
         let mut promoting = None;
         #[cfg(all(feature = "c-host", target_os = "linux"))]
         let mut active = None;
-        #[cfg(all(feature = "c-host", target_os = "linux"))]
-        let mut promoted_args: Option<Values> = None;
-        #[cfg(not(all(feature = "c-host", target_os = "linux")))]
-        let promoted_args: Option<Values> = None;
+        let mut visible: Option<Values> = None;
+        let mut live: Option<(usize, Bindings)> = None;
         let output = apply_converting(template, &args[1..top], |step| {
             let (kind, v, malformed, _room) = match step {
-                #[cfg(all(feature = "c-host", target_os = "linux"))]
                 FormatStep::Argument(index, current) => {
-                    if let Some(slots) = &promoted_args {
-                        *current = slots.get(index).cloned();
+                    if let Some((_, cells)) = &live {
+                        *current = cells.get(index).map(|(_, cell)| cell.borrow().clone());
                     }
                     return Ok(Vec::new());
                 }
@@ -229,7 +230,7 @@ impl Lua {
                     #[cfg(all(feature = "c-host", target_os = "linux"))]
                     if self.peer.is_some() {
                         let fresh = active.is_none();
-                        let slots = promoted_args.as_ref().unwrap_or(&args);
+                        let slots = visible.as_ref().unwrap_or(&args);
                         self.host_format_reserve(
                             &mut active,
                             &slots[..top],
@@ -237,7 +238,10 @@ impl Lua {
                             promoting.take(),
                         )?;
                         if fresh && let Some((boxed, _)) = &active {
-                            promoted_args.get_or_insert_with(|| args.clone())[top] = boxed.clone();
+                            visible.get_or_insert_with(|| args.clone())[top] = boxed.clone();
+                            if let Some((_, cells)) = &live {
+                                cells[top].1.replace(boxed.clone());
+                            }
                         }
                     }
                     return Ok(Vec::new());
@@ -253,10 +257,14 @@ impl Lua {
                 }
                 return Ok(opaque_pointer(v));
             }
+            let converted = self.format_tostring(v, &args, top, &mut visible, &mut live, caller);
             #[cfg(all(feature = "c-host", target_os = "linux"))]
-            let converted = self.format_tostring(v, &args, &mut promoted_args, &mut active)?;
-            #[cfg(not(all(feature = "c-host", target_os = "linux")))]
-            let converted = self.tostring_result(v.clone(), Some(&args))?;
+            if let Some((closer, _)) = &mut active
+                && let Some(slots) = &visible
+            {
+                closer.clone_from(&slots[top]);
+            }
+            let converted = converted?;
             let Value::Bytes(text) = converted else {
                 unreachable!()
             };
@@ -273,7 +281,14 @@ impl Lua {
             }
             Ok(std::rc::Rc::unwrap_or_clone(text))
         });
-        if let Some(slots) = promoted_args {
+        if let Some((base, cells)) = live {
+            drop(cells);
+            if let Some(frame) = self.debug_state.locals.last_mut() {
+                std::rc::Rc::make_mut(&mut frame.bindings).truncate(base);
+            }
+        }
+        if let Some(mut slots) = visible {
+            slots.truncate(args.len());
             args = slots;
         }
         let result = match output {

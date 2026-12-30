@@ -1257,3 +1257,137 @@ fn abandon(stack:&mut Stack,mut closers:CloseStack,old_error:Value,method:Option
     Some((args,calls,error))
 }
 }
+
+verus! {
+    spec fn lua_only(stack: Seq<Activation>, n: int) -> bool {
+        forall |i:int| 0 <= i < n ==> (#[trigger] stack[i]) is Lua
+    }
+
+    spec fn heap_named_count(stack: Seq<Activation>, n: int) -> nat
+        decreases n,
+    {
+        if n <= 0 {
+            0
+        } else {
+            heap_named_count(stack, n - 1) + match stack[n - 1] {
+                Activation::Lua(frame) if frame.native_dispatch => 1nat,
+                _ => 0nat,
+            }
+        }
+    }
+
+    // Both parked and charged protection records block widening. A
+    // charged-depth test alone would miss a parked protected boundary.
+    proof fn lua_only_excludes_boundary(stack: Seq<Activation>, n: nat)
+        requires n <= stack.len(), lua_only(stack, n as int),
+        ensures boundary(stack, n).is_none(), charges(stack, n) == 0,
+        decreases n,
+    {
+        if n > 0 {
+            assert(stack[n - 1] is Lua);
+            lua_only_excludes_boundary(stack, (n - 1) as nat);
+        }
+    }
+
+    fn heap_retry_inputs(stack: &[Activation]) -> (out: (bool, usize))
+        ensures
+            out.0 == lua_only(stack@, stack@.len() as int),
+            out.1 == heap_named_count(stack@, stack@.len() as int),
+    {
+        let mut only_lua = true;
+        let mut marked = 0;
+        let mut i = 0;
+        while i < stack.len()
+            invariant
+                i <= stack.len(), marked <= i,
+                only_lua == lua_only(stack@, i as int),
+                marked == heap_named_count(stack@, i as int),
+            decreases stack.len() - i,
+        {
+            if let Activation::Lua(frame) = &stack[i] {
+                if frame.native_dispatch {
+                    marked += 1;
+                }
+            } else {
+                only_lua = false;
+            }
+            i += 1;
+        }
+        (only_lua, marked)
+    }
+
+    spec fn widen_base_throw(
+        stack: Seq<Activation>, native: usize, retry: Option<usize>,
+        base_throw: bool, bridge: bool,
+    ) -> bool {
+        &&& base_throw && bridge
+        &&& retry.is_some() && retry.unwrap() < native
+        &&& lua_only(stack, stack.len() as int)
+        &&& heap_named_count(stack, stack.len() as int) == native - retry.unwrap()
+    }
+
+    // All of the positive depth difference must be represented by
+    // marked Lua callers of this synchronous heap call.
+    fn begin_heap_retry(
+        stack: &[Activation], native: usize, retry: &mut Option<usize>,
+        base_throw: bool, bridge: bool,
+    ) -> (saved: Option<usize>)
+        ensures
+            saved == if widen_base_throw(stack@, native, *old(retry), base_throw, bridge) {
+                *old(retry)
+            } else { None },
+            *final(retry) == if saved.is_some() { Some(native) } else { *old(retry) },
+            saved.is_some() ==> boundary(stack@, stack@.len()).is_none()
+                && charges(stack@, stack@.len()) == 0,
+            boundary(stack@, stack@.len()).is_some() ==> saved.is_none(),
+    {
+        if base_throw && bridge {
+            if let Some(depth) = *retry {
+                if depth < native {
+                    let (only_lua, marked) = heap_retry_inputs(stack);
+                    if only_lua && marked == native - depth {
+                        proof { lua_only_excludes_boundary(stack@, stack@.len()); }
+                        *retry = Some(native);
+                        return Some(depth);
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    // Both success and failure leave via the same restoration. The
+    // native invocation may modify the field itself before it returns.
+    fn scoped_heap_retry(
+        stack: &[Activation], native: usize, retry: &mut Option<usize>,
+        base_throw: bool, bridge: bool, invocation_retry: Option<usize>, success: bool,
+    ) -> (out: (Option<usize>, bool))
+        ensures
+            out.1 == success,
+            ({
+                let applied = widen_base_throw(stack@, native, *old(retry), base_throw, bridge);
+                &&& out.0 == if applied { Some(native) } else { *old(retry) }
+                &&& *final(retry) == if applied { *old(retry) } else { invocation_retry }
+                &&& applied ==> boundary(stack@, stack@.len()).is_none()
+            }),
+    {
+        let saved = begin_heap_retry(stack, native, retry, base_throw, bridge);
+        let at_invocation = *retry;
+        *retry = invocation_retry;
+        if let Some(depth) = saved {
+            *retry = Some(depth);
+        }
+        (at_invocation, success)
+    }
+
+    // If the caller's live markers account for exactly the named
+    // charges, an additional native charge cannot be disguised as one.
+    proof fn heap_retry_rejects_other_charge(
+        stack: Seq<Activation>, native: usize, retry: usize, additional: nat,
+    )
+        requires
+            additional > 0,
+            native == retry + heap_named_count(stack, stack.len() as int) + additional,
+        ensures !widen_base_throw(stack, native, Some(retry), true, true),
+    {}
+}

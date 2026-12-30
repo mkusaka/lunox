@@ -949,7 +949,7 @@ impl FailedCallback {
                             && name.is_none()
                             && matches!(
                                 target,
-                                Value::Native("coroutine.resume" | "string.gsub")
+                                Value::Native("coroutine.resume" | "string.gsub" | "string.format")
                                     | Value::Function(_)
                             )
                             && let Some(Activation::Lua(caller)) = stack.last()
@@ -9331,6 +9331,9 @@ def check_handler_frames():
         ("bytevm", "require_bridge_park"),
         ("coroutine", "require_bridge_heap_guard"),
         ("coroutine", "require_bridge_heap_save"),
+        ("coroutine", "require_bridge_retry_scope"),
+        ("traceback", "require_bridge_retry_capture"),
+        ("vm", "require_bridge_retry_error_prefix"),
         ("coroutine", "heap_hook_entry_guard"),
         ("coroutine", "heap_hook_dofile_entry"),
         ("coroutine", "heap_hook_pairs_entry"),

@@ -334,7 +334,6 @@ pub(crate) fn apply_with(
     mut stringify: impl FnMut(&Value) -> Result<Vec<u8>, String>,
 ) -> Result<Vec<u8>, String> {
     apply_converting(template, args, |step| match step {
-        #[cfg(all(feature = "c-host", target_os = "linux"))]
         FormatStep::Argument(_, _) => Ok(Vec::new()),
         FormatStep::Reserve(_) => Ok(Vec::new()),
         FormatStep::Convert(b'p', value, _, _) => Ok(opaque_pointer(value)),
@@ -400,7 +399,6 @@ fn invalid_spec(
 }
 
 pub(crate) enum FormatStep<'a> {
-    #[cfg(all(feature = "c-host", target_os = "linux"))]
     Argument(usize, &'a mut Option<Value>),
     Reserve(usize),
     Convert(u8, &'a Value, bool, Option<usize>),
@@ -443,10 +441,8 @@ pub(crate) fn apply_converting(
                 .ok_or_else(|| FormatError::Argument(position, "no value".into()))?;
             // A previous __tostring may have replaced this C slot. Read
             // it once, after the arity check and before validating the
-            // conversion. No extra lookup in a worker without a C host.
-            #[cfg(all(feature = "c-host", target_os = "linux"))]
+            // conversion.
             let mut current = None;
-            #[cfg(all(feature = "c-host", target_os = "linux"))]
             let arg = {
                 convert(FormatStep::Argument(position - 1, &mut current))
                     .map_err(FormatError::Nested)?;

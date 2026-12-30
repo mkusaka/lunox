@@ -4517,6 +4517,7 @@ impl Lua {
             "loadfile" | "dofile" => self.load_file(name, args),
             "string.dump" => self.string_dump(args),
             "string.gsub" => self.pattern_library(name, args, caller.copied()),
+            "string.format" => self.string_format(args, caller.copied()),
             "require" => self.require_module(&args),
             "collectgarbage" => self.native_gc(args),
             "assert" if args.first().is_some_and(truth) => Ok(args),
@@ -5375,7 +5376,6 @@ impl Lua {
             }
             "string.char" | "utf8.char" => return self.native_chars(name, args),
             name if name.starts_with("utf8.") => return self.native_utf8(name, args),
-            "string.format" => return self.string_format(args),
             "string.pack" | "string.packsize" | "string.unpack" => {
                 return self.native_pack(name, args);
             }

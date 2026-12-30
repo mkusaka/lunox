@@ -262,50 +262,71 @@ impl Lua {
                 args.iter().cloned().chain([Value::Table(mt)]).collect()
             })?;
         }
-        let (bytes, _temporary) = if let Some(method) = method {
-            match self.call(method, vec![v])?.into_iter().next() {
-                Some(text @ Value::Bytes(_)) => return Ok(text),
-                Some(n @ (Value::Int(_) | Value::Float(_))) => (self.default_text(&n)?, Some(n)),
-                _invalid => {
-                    let message = "'__tostring' must return a string";
-                    #[cfg(all(feature = "c-host", target_os = "linux"))]
-                    if self.peer.is_some()
-                        && let Some(args) = args
-                    {
-                        let mut slots = args.to_vec();
-                        slots.push(_invalid.unwrap_or(Value::Nil));
-                        self.host_located_error(slots, message.as_bytes().to_vec())?;
-                    }
-                    return Err(if args.is_some() {
-                        self.caller_location(message.into())
-                    } else {
-                        message.into()
-                    });
-                }
-            }
-        } else if matches!(v, Value::Bytes(_)) {
+        if let Some(method) = method {
+            let converted = self.call(method, vec![v])?.into_iter().next();
+            return self.tostring_metamethod_result(converted, args);
+        }
+        if matches!(v, Value::Bytes(_)) {
             return Ok(v);
+        }
+        // luaL_tolstring retains the __name field until the formatted
+        // object string has been created, even for a non-string field.
+        #[cfg(all(feature = "c-host", target_os = "linux"))]
+        let temporary = if self.peer.as_ref().is_some_and(|p| p.custom_allocator)
+            && args.is_some()
+            && !matches!(
+                v,
+                Value::Nil | Value::Bool(_) | Value::Int(_) | Value::Float(_)
+            ) {
+            self.metamethod(&v, "__name")
         } else {
-            // luaL_tolstring retains the __name field until the formatted
-            // object string has been created, even for a non-string field.
-            #[cfg(all(feature = "c-host", target_os = "linux"))]
-            let temporary = if self.peer.as_ref().is_some_and(|p| p.custom_allocator)
-                && args.is_some()
-                && !matches!(
-                    v,
-                    Value::Nil | Value::Bool(_) | Value::Int(_) | Value::Float(_)
-                ) {
-                self.metamethod(&v, "__name")
-            } else {
-                None
-            };
-            #[cfg(not(all(feature = "c-host", target_os = "linux")))]
-            let temporary = None;
-            (self.default_text(&v)?, temporary)
+            None
         };
+        #[cfg(not(all(feature = "c-host", target_os = "linux")))]
+        let temporary = None;
+        let bytes = self.default_text(&v)?;
+        self.tostring_text_result(bytes, temporary, args)
+    }
+
+    pub(super) fn tostring_metamethod_result(
+        &mut self,
+        converted: Option<Value>,
+        args: Option<&[Value]>,
+    ) -> Result<Value> {
+        match converted {
+            Some(text @ Value::Bytes(_)) => Ok(text),
+            Some(n @ (Value::Int(_) | Value::Float(_))) => {
+                let bytes = self.default_text(&n)?;
+                self.tostring_text_result(bytes, Some(n), args)
+            }
+            _invalid => {
+                let message = "'__tostring' must return a string";
+                #[cfg(all(feature = "c-host", target_os = "linux"))]
+                if self.peer.is_some()
+                    && let Some(args) = args
+                {
+                    let mut slots = args.to_vec();
+                    slots.push(_invalid.unwrap_or(Value::Nil));
+                    self.host_located_error(slots, message.as_bytes().to_vec())?;
+                }
+                Err(if args.is_some() {
+                    self.caller_location(message.into())
+                } else {
+                    message.into()
+                })
+            }
+        }
+    }
+
+    fn tostring_text_result(
+        &mut self,
+        bytes: Vec<u8>,
+        _temporary: Option<Value>,
+        _args: Option<&[Value]>,
+    ) -> Result<Value> {
         let result = Value::bytes(bytes);
         #[cfg(all(feature = "c-host", target_os = "linux"))]
-        if let Some(args) = args {
+        if let Some(args) = _args {
             self.host_error_part(&result, || args.iter().cloned().chain(_temporary).collect())?;
         } else {
             self.host_string_result(&result)?;

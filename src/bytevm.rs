@@ -781,7 +781,7 @@ impl Frame {
     // cells with any other owner, including a captured register.
     pub(super) fn release_arguments(&self, vm: &Lua, target: &Value, args: &[Value]) -> bool {
         match target {
-            Value::Function(_) | Value::Native("string.gsub") => {}
+            Value::Function(_) | Value::Native("string.gsub" | "string.format") => {}
             Value::Native(name @ ("pcall" | "xpcall")) if Lua::valid_protection(name, args) => {}
             Value::Native("coroutine.resume") if matches!(args.first(), Some(Value::Thread(_))) => {
             }
@@ -819,7 +819,9 @@ impl Frame {
                     || vm.functions.get(*id).is_some_and(Option::is_some)
                     || vm.threads.wrapper(*id).is_some()
             }
-            Value::Native("pcall" | "xpcall" | "coroutine.resume" | "string.gsub") => true,
+            Value::Native(
+                "pcall" | "xpcall" | "coroutine.resume" | "string.gsub" | "string.format",
+            ) => true,
             _ => false,
         };
         #[cfg(feature = "c-host")]

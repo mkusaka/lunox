@@ -5042,3 +5042,16 @@ depth, callbacks balance any temporary rows they own, and the
 separate coroutine or host-base cleanup does not remove tracked
 synchronous rows already handled by the ledger. It tracks row
 identity rather than values a hook may edit.
+
+A bridged heap dispatch can temporarily align the retry depth for a
+native `error` or `assert`. The protected-stack model counts exactly
+the marked Lua frames and admits a change only when that count equals
+the positive native-depth difference. Every non-Lua frame blocks the
+change, including a protected activation whose native charge is
+already parked. The saved retry depth is restored after the native
+invocation returns either result, before failed-frame processing.
+The checker pins the scoped call and the consumers of the adjusted
+depth. The model projects the current heap stack and assumes its
+active markers represent the corresponding live native charges.
+It assumes the native call returns normally to its Rust caller,
+including when it returns an error value.
