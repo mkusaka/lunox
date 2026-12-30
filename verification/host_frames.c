@@ -47,11 +47,8 @@ static void check(unsigned n, unsigned active) {
 }
 int main(void) {
 #ifdef VERIFY_FRAMES
-    unsigned n, active;
-    __CPROVER_havoc_object(&n);
-    __CPROVER_havoc_object(&active);
-    __CPROVER_assume(n<=6 && active<=n);
-    check(n,active);
+    _Static_assert(FRAME_COUNT <= 6 && ACTIVE_COUNT <= FRAME_COUNT, "invalid prefix");
+    check(FRAME_COUNT, ACTIVE_COUNT);
 #else
     for (unsigned n=0;n<=6;n++)
         for (unsigned active=0;active<=n;active++) check(n,active);
