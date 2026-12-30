@@ -635,13 +635,13 @@ proof fn activation(es:Seq<Entry>, wk:bool, wv:bool, table:Object, m:ISet<Object
         let (key,v,_)=es.last();
         activation(rest,wk,wv,table,m,obj);
         if activated(es,wk,wv,table,m,obj) {
-            let k=choose |k:Object| ephemeron(es,wk,wv,k,obj) && (k==table || m.contains(k));
+            let k=choose |k:Object| #[trigger] ephemeron(es,wk,wv,k,obj) && (k==table || m.contains(k));
             if ephemeron(rest,wk,wv,k,obj) {
                 assert(activated(rest,wk,wv,table,m,obj));
             }
         }
         if activated(rest,wk,wv,table,m,obj) {
-            let k=choose |k:Object| ephemeron(rest,wk,wv,k,obj) && (k==table || m.contains(k));
+            let k=choose |k:Object| #[trigger] ephemeron(rest,wk,wv,k,obj) && (k==table || m.contains(k));
             assert(ephemeron(es,wk,wv,k,obj));
             assert(activated(es,wk,wv,table,m,obj));
         }
@@ -674,14 +674,14 @@ proof fn ready_projection(h:Heap, m:ISet<int>, table:Object, mt:Option<Object>,
     edge_membership(es,wk,wv,table,projection(m),obj,obj);
     activation(es,wk,wv,table,projection(m),obj);
     if activated(es,wk,wv,table,projection(m),obj) {
-        let k=choose |k:Object| ephemeron(es,wk,wv,k,obj) && (k==table || projection(m).contains(k));
+        let k=choose |k:Object| #[trigger] ephemeron(es,wk,wv,k,obj) && (k==table || projection(m).contains(k));
         decode_identity(k);
         assert(h.weak_keys.contains((u,label(k),v)));
         assert(m.insert(u).contains(label(k)));
         assert(outgoing(h,m,u,v));
     }
     if outgoing(h,m,u,v) && !h.edges.contains((u,v)) {
-        let k=choose |k:int| h.weak_keys.contains((u,k,v)) && m.insert(u).contains(k);
+        let k=choose |k:int| #[trigger] h.weak_keys.contains((u,k,v)) && m.insert(u).contains(k);
         assert(ephemeron(es,wk,wv,original(k),obj));
         distinct_labels(original(k),table);
         assert(original(k)==table || projection(m).contains(original(k)));

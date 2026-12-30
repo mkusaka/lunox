@@ -541,3 +541,83 @@ verus! {
     }
 }
 
+
+// The abstract queue never forgets a pop. Recover it from the concrete
+// LIFO stack by taking the union with the set already marked.
+verus! {
+    spec fn discovered(m:ISet<int>, stack:Seq<int>) -> ISet<int> {
+        ISet::new(|v:int| m.contains(v) || stack.contains(v))
+    }
+
+    proof fn appended(a:Seq<int>, b:Seq<int>, v:int)
+        ensures (a+b).contains(v) == (a.contains(v) || b.contains(v)),
+    {
+        if (a+b).contains(v) {
+            let i=choose |i:int| 0<=i<(a+b).len() && (a+b)[i]==v;
+            if i<a.len() { assert(a[i]==v); }
+            else { assert(b[i-a.len()]==v); }
+        }
+        if a.contains(v) {
+            let i=choose |i:int| 0<=i<a.len() && a[i]==v;
+            assert((a+b)[i]==v);
+        }
+        if b.contains(v) {
+            let i=choose |i:int| 0<=i<b.len() && b[i]==v;
+            assert((a+b)[a.len()+i]==v);
+        }
+    }
+
+    spec fn lifo(h:Heap,m:ISet<int>,stack:Seq<int>,p:Pending,ready:Seq<int>) -> Seq<int>
+        recommends stack.len()>0,
+    {
+        let u=stack.last();
+        if m.contains(u) { stack.drop_last() }
+        else { stack.drop_last()+bucket(p,u)+ready }
+    }
+
+    proof fn lifo_refines(h:Heap,m:ISet<int>,stack:Seq<int>,p:Pending,
+                          ready:Seq<int>,list:Seq<(int,int)>)
+        requires
+            stack.len()>0,
+            !m.contains(stack.last()) ==> enqueues(h,m,stack.last(),list),
+            !m.contains(stack.last()) ==> (forall |v:int| #[trigger] ready.contains(v)
+                == outgoing(h,m,stack.last(),v)),
+        ensures ({
+            let u=stack.last();
+            let state=progress(h,(true,m,discovered(m,stack),p),seq![(u,list)]);
+            state == (true,m.insert(u),discovered(m.insert(u),lifo(h,m,stack,p,ready)),
+                      if m.contains(u) { p } else { consume(p,u,list) })
+        }),
+    {
+        let u=stack.last();
+        let q=discovered(m,stack);
+        reveal_with_fuel(progress,2);
+        let tail=stack.drop_last();
+        assert(tail.push(u) =~= stack);
+        push_membership(tail,u,u);
+        assert(q.contains(u));
+        let next=discovered(m.insert(u),lifo(h,m,stack,p,ready));
+        if m.contains(u) {
+            assert(m.insert(u) =~= m);
+            assert(next =~= q) by {
+                assert forall |v:int| next.contains(v)==q.contains(v) by {
+                    push_membership(tail,u,v);
+                }
+            }
+        } else {
+            assert forall |v:int| next.contains(v)==wake(h,m,q,p,u).contains(v) by {
+                push_membership(tail,u,v);
+                appended(tail,bucket(p,u),v);
+                appended(tail+bucket(p,u),ready,v);
+            }
+            assert(next =~= wake(h,m,q,p,u));
+        }
+        assert(seq![(u,list)].drop_last() =~= Seq::<(int,Seq<(int,int)>)>::empty());
+    }
+
+    proof fn empty_stack(m:ISet<int>,p:Pending)
+        ensures drained((true,m,discovered(m,Seq::empty()),p)),
+    {
+        assert(discovered(m,Seq::empty()) =~= m);
+    }
+}

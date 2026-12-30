@@ -9,15 +9,157 @@ pub enum Token {
     Eof,
 }
 
-const KEYWORDS: &[&str] = &[
+// Keep one keyword list and let the compiler discriminate by length
+// before checking the spelling of individual identifiers.
+macro_rules! keywords {
+    ($($word:literal),* $(,)?) => {
+        fn keyword(word: &str) -> Option<&'static str> {
+            match word {
+                $($word => Some($word),)*
+                _ => None,
+            }
+        }
+    }
+}
+
+keywords! {
     "and", "break", "do", "else", "elseif", "end", "false", "for", "function", "goto", "if", "in",
     "local", "nil", "not", "or", "repeat", "return", "then", "true", "until", "while",
-];
+}
 
+// Lua symbols have at most three bytes. Longer patterns must precede
+// any one- or two-byte prefix. Numeric dots and comments are handled
+// separately before reaching this lookup.
+fn symbol(input: &[u8]) -> Option<&'static str> {
+    match input {
+        [b'.', b'.', b'.', ..] => Some("..."),
+        [b'.', b'.', ..] => Some(".."),
+        [b'/', b'/', ..] => Some("//"),
+        [b'=', b'=', ..] => Some("=="),
+        [b'>', b'=', ..] => Some(">="),
+        [b'<', b'=', ..] => Some("<="),
+        [b'~', b'=', ..] => Some("~="),
+        [b'<', b'<', ..] => Some("<<"),
+        [b'>', b'>', ..] => Some(">>"),
+        [b':', b':', ..] => Some("::"),
+        [b'+', ..] => Some("+"),
+        [b'-', ..] => Some("-"),
+        [b'*', ..] => Some("*"),
+        [b'/', ..] => Some("/"),
+        [b'%', ..] => Some("%"),
+        [b'^', ..] => Some("^"),
+        [b'#', ..] => Some("#"),
+        [b'&', ..] => Some("&"),
+        [b'~', ..] => Some("~"),
+        [b'|', ..] => Some("|"),
+        [b'<', ..] => Some("<"),
+        [b'>', ..] => Some(">"),
+        [b'=', ..] => Some("="),
+        [b'(', ..] => Some("("),
+        [b')', ..] => Some(")"),
+        [b'{', ..] => Some("{"),
+        [b'}', ..] => Some("}"),
+        [b'[', ..] => Some("["),
+        [b']', ..] => Some("]"),
+        [b';', ..] => Some(";"),
+        [b':', ..] => Some(":"),
+        [b',', ..] => Some(","),
+        [b'.', ..] => Some("."),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
 const SYMBOLS: &[&str] = &[
     "...", "..", "//", "==", ">=", "<=", "~=", "<<", ">>", "::", "+", "-", "*", "/", "%", "^", "#",
     "&", "~", "|", "<", ">", "=", "(", ")", "{", "}", "[", "]", ";", ":", ",", ".",
 ];
+
+#[cfg(kani)]
+#[kani::proof]
+fn punctuation_is_the_longest_matching_prefix() {
+    let prefix = kani::any::<[u8; 3]>();
+    let n = kani::any::<u8>() as usize;
+    kani::assume(n <= prefix.len());
+    let input = &prefix[..n];
+    let [first, second, third] = prefix;
+    let single = matches!(
+        first,
+        b'+' | b'-'
+            | b'*'
+            | b'/'
+            | b'%'
+            | b'^'
+            | b'#'
+            | b'&'
+            | b'~'
+            | b'|'
+            | b'<'
+            | b'>'
+            | b'='
+            | b'('
+            | b')'
+            | b'{'
+            | b'}'
+            | b'['
+            | b']'
+            | b';'
+            | b':'
+            | b','
+            | b'.'
+    );
+    let double = matches!((first, second), (b'=' | b'>' | b'<' | b'~', b'='))
+        || (first == second && matches!(first, b'.' | b'/' | b'<' | b'>' | b':'));
+    let triple = first == b'.' && second == b'.' && third == b'.';
+    let width = if n >= 3 && triple {
+        3
+    } else if n >= 2 && double {
+        2
+    } else if n >= 1 && single {
+        1
+    } else {
+        0
+    };
+    match symbol(input) {
+        Some(token) => {
+            assert!(width > 0 && width <= n);
+            assert!(token.len() == width);
+            assert!(token.as_bytes()[0] == first);
+            if width >= 2 {
+                assert!(token.as_bytes()[1] == second);
+            }
+            if width >= 3 {
+                assert!(token.as_bytes()[2] == third);
+            }
+        }
+        None => assert!(width == 0),
+    }
+}
+
+#[test]
+fn punctuation_matches_the_reference_scan() {
+    let check = |input: &[u8]| {
+        let expected = SYMBOLS
+            .iter()
+            .copied()
+            .find(|s| input.starts_with(s.as_bytes()));
+        assert_eq!(symbol(input), expected, "{input:?}");
+    };
+    check(&[]);
+    for a in 0..=255 {
+        check(&[a]);
+        check(&[b'.', b'.', a, b'.']);
+        for b in 0..=255 {
+            check(&[a, b]);
+        }
+    }
+}
+
+// Keep the first token and line buffers in step. The cap avoids large
+// speculative allocations for comments or long single literals.
+pub(crate) fn token_capacity(source: &[u8]) -> usize {
+    (source.len() / 3 + 1).clamp(8, 128)
+}
 
 pub fn lex(source: &[u8]) -> Result<Vec<Token>, String> {
     lex_with_lines(source, |_| {})
@@ -33,7 +175,7 @@ pub(crate) fn lex_with_lines(
         line: 1,
         token_line: 1,
     };
-    let mut tokens = Vec::new();
+    let mut tokens = Vec::with_capacity(token_capacity(source));
     loop {
         let token = scanner
             .next_token()
@@ -170,7 +312,7 @@ impl Scanner<'_> {
             }
             let word = str::from_utf8(&input[..input.len() - self.rest.len()])
                 .map_err(|_| "invalid identifier")?;
-            return Ok(match KEYWORDS.iter().copied().find(|&kw| kw == word) {
+            return Ok(match keyword(word) {
                 Some(keyword) => Token::Sym(keyword),
                 None => Token::Name(word.to_owned()),
             });
@@ -180,11 +322,9 @@ impl Scanner<'_> {
         {
             return self.number();
         }
-        for &symbol in SYMBOLS {
-            if let Some(tail) = self.rest.strip_prefix(symbol.as_bytes()) {
-                self.rest = tail;
-                return Ok(Token::Sym(symbol));
-            }
+        if let Some(token) = symbol(self.rest) {
+            self.rest = &self.rest[token.len()..];
+            return Ok(Token::Sym(token));
         }
         self.pop();
         Err("unexpected symbol")

@@ -109,7 +109,7 @@ pub(crate) fn parse_bounded(
     allow_deep: bool,
     reserve_global: bool,
 ) -> Parsed<(Block, FunctionLines, bool)> {
-    let mut token_lines = Vec::new();
+    let mut token_lines = Vec::with_capacity(crate::lexer::token_capacity(source));
     let mut tokens = lex_with_lines(source, |line| token_lines.push(line as u32))?;
     // The Lua test library is built with LUA_COMPAT_GLOBAL=0. Restrict
     // this extra pass to diagnostic states, including their nested loads.
@@ -131,7 +131,7 @@ pub(crate) fn parse_bounded(
             captured: HashSet::new(),
         }],
         source: name.clone(),
-        tokens: tokens.into(),
+        tokens: tokens.into_iter(),
         token_lines,
         lines: Vec::new(),
         position: 0,
@@ -276,7 +276,7 @@ struct Parser<'a> {
     source: Option<Rc<Vec<u8>>>,
     token_lines: Vec<u32>,
     lines: Vec<u32>,
-    tokens: std::collections::VecDeque<Token>,
+    tokens: std::vec::IntoIter<Token>,
     position: usize,
     nesting: usize,
     loops: usize,
@@ -364,12 +364,12 @@ impl Parser<'_> {
     }
 
     fn peek(&self) -> &Token {
-        self.tokens.front().unwrap_or(&Token::Eof)
+        self.tokens.as_slice().first().unwrap_or(&Token::Eof)
     }
 
     fn take(&mut self) -> Token {
         self.position += 1;
-        self.tokens.pop_front().unwrap_or(Token::Eof)
+        self.tokens.next().unwrap_or(Token::Eof)
     }
 
     fn eat(&mut self, symbol: &'static str) -> bool {
@@ -762,7 +762,7 @@ impl Parser<'_> {
         }
         if matches!(self.peek(), Token::Name(name) if name == "global")
             && matches!(
-                self.tokens.get(1),
+                self.tokens.as_slice().get(1),
                 Some(Token::Name(_) | Token::Sym("<" | "*" | "function"))
             )
         {
@@ -1240,7 +1240,7 @@ impl Parser<'_> {
                 self.expect("=")?;
                 Some(key)
             } else if matches!(self.peek(), Token::Name(_))
-                && self.tokens.get(1) == Some(&Token::Sym("="))
+                && self.tokens.as_slice().get(1) == Some(&Token::Sym("="))
             {
                 let name = self.name()?;
                 let key = self.literal(name.into_bytes());

@@ -311,14 +311,15 @@ code allocations still prevent equality of absolute memory readings.
 ### Closure memory reports
 
 The guest count includes the 32-byte Lua closure header, eight bytes
-per register closure upvalue pointer and sixteen bytes per embedded
+per Lua closure upvalue pointer and sixteen bytes per embedded
 C closure slot. A light C function has no separate allocation. The
 reference build checks both offsets and slot widths. The differential
 case allocates 32 distinct capture-free functions in a preallocated table.
 Both engines charge a 40-byte UpVal once per distinct captured slot.
-The active chunk’s environment is already allocated. The source interpreter resolves captures on each count query using the
-debug compiler. A closure that cannot be lowered contributes only its
-header. A probe creates three closures with four references to two cells
+The active chunk’s environment is already allocated. The parser propagates each resolved outer binding through the intervening
+functions. Source closures retain only those cells at evaluation time.
+A query can count the live cells without compiling the function. This
+also lets weak tables release objects referenced only by unused locals. A probe creates three closures with four references to two cells
 (208 bytes) and then adds another reference in a fourth closure (40 bytes).
 Prototype storage remains unaccounted for. These figures do not set host limits.
 

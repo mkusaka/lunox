@@ -220,11 +220,14 @@ impl Instruction {
 
     pub fn abc(name: &str, a: u8, b: u8, c: u8, k: bool) -> Result<Self, String> {
         let op = mnemonic(name).ok_or("unknown opcode")?;
-        // Bits 0..7 are the opcode, 7..15 are A and bit 15 is k.
-        let low = op as u8 + (a << 7);
-        let high = (a >> 1) + (u8::from(k) << 7);
-        Ok(Self(u32::from_le_bytes([low, high, b, c])))
+        Ok(Self(abc_bits(op as u8, a, b, c, k)))
     }
+}
+
+// The mnemonic table supplies a seven-bit opcode. The four operand
+// fields are disjoint, with K between A and B, so no sum can overflow.
+fn abc_bits(op: u8, a: u8, b: u8, c: u8, k: bool) -> u32 {
+    (op as u32) + ((a as u32) << 7) + ((k as u32) << 15) + ((b as u32) << 16) + ((c as u32) << 24)
 }
 
 #[cfg(test)]
@@ -271,6 +274,14 @@ mod tests {
             assert_eq!(mnemonic(&format!("{name}\0")), None);
         }
         assert_eq!(mnemonic(""), None);
+    }
+
+    #[test]
+    fn abc_wire_extremes() {
+        assert_eq!(abc_bits(127, 255, 255, 255, true), u32::MAX);
+        assert_eq!(abc_bits(0, 0, 0, 0, false), 0);
+        assert_eq!(abc_bits(56, 0, 0, 0, true), 0x8038);
+        assert_eq!(abc_bits(0, 255, 1, 128, false), 0x8001_7f80);
     }
 
     #[test]

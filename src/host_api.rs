@@ -16,6 +16,7 @@ use std::{
 use super::test_memory::LIBRARIES;
 pub(super) struct Peer {
     catalog: usize,
+    string_mt: usize,
     natives: Vec<&'static str>,
     transfer: Values,
     // Keep the raised object distinct from a message handler's result.
@@ -61,6 +62,8 @@ mod host_control;
 mod host_copies;
 #[path = "host_debug.rs"]
 mod host_debug;
+#[path = "host_libraries.rs"]
+mod host_libraries;
 const MAX: usize = 1_000_000;
 
 #[cfg(target_os = "linux")]
@@ -240,9 +243,15 @@ impl Lua {
         }
         natives.sort_unstable();
         natives.dedup();
+        let string_mt = vm
+            .raw_metatable(&bytes(""))
+            .ok_or("missing string metatable")?;
+        vm.roots.value(&Table(string_mt));
+        vm.set_raw_metatable(&bytes(""), None);
         let saved = vm.alloc();
         vm.peer = Some(Box::new(Peer {
             catalog: saved,
+            string_mt,
             natives,
             transfer: vec![],
             allocation_error: std::rc::Weak::new(),
@@ -291,13 +300,6 @@ impl Lua {
         s.upvalues = self.callback_slots[&id].clone();
         send(100, handle, &(self.threads.current as i64).to_le_bytes())?;
         self.host_session(&mut s)
-    }
-    pub(super) fn peer_library(&mut self, name: Value) -> Result<Value> {
-        let Bytes(key) = name else {
-            return Err("library name expected".into());
-        };
-        let catalog = self.peer.as_ref().ok_or("no host")?.catalog;
-        self.open_from_catalog(catalog, &key)
     }
     fn host_error_status(&mut self, error: &Value, exhausted: bool) -> i64 {
         let oom = std::mem::take(&mut self.peer.as_mut().unwrap().allocation_error);
@@ -774,27 +776,7 @@ impl Lua {
         let mut n = 0;
         let mut payload = vec![];
         match op {
-            "open" => {
-                let [_, preloaded, loaded] = self.modules;
-                for (k, v) in [
-                    ("_LOADED", Table(loaded)),
-                    ("_PRELOAD", Table(preloaded)),
-                    ("_IO_output", Userdata(self.stdout_id)),
-                ] {
-                    self.set(self.registry, Key::bytes(k.as_bytes().to_vec()), v)
-                }
-                for (i, &name) in LIBRARIES.iter().enumerate() {
-                    let key = Key::bytes(name.to_vec());
-                    if a & (1 << i) != 0 {
-                        let mut v = self.get(loaded, Value::bytes(name.to_vec()));
-                        if !truth(&v) {
-                            v = self.peer_library(Value::bytes(name.to_vec()))?;
-                            self.set(loaded, key.clone(), v.clone());
-                        }
-                        self.set(0, key, v)
-                    }
-                }
-            }
+            "open" => self.host_open(a)?,
             "library" => s.values.push(self.peer_library(Value::bytes(data))?),
             "createtable" | "tablelayout" | "tablecommit" => {
                 let array = usize::try_from(a).map_err(|_| "negative array size")?;

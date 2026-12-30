@@ -58,6 +58,8 @@ archive and Lunox with matching assertions and output.
 * [compare.c](../c-host/compare.c) checks state isolation, library selection,
   callback upvalues, error objects, binary chunks, reader and writer
   callbacks, debug events, close methods, buffers and allocator lifetimes.
+  Its [library probes](../c-host/library_test.inc) also exercise cold
+  startup, allocator denial, repeat opens and replacement globals.
 * [extra.c](../c-host/extra.c) checks library entry points, userdata and
   auxiliary APIs. Native function pointers can cross independent states.
   Calling one directly preserves the result count and topmost results.
@@ -100,7 +102,14 @@ and control flow through callbacks.
   affects the entire process. There is no isolation or operation timeout.
   Serialize access to a state. Use independent states for parallel work.
   Do not reuse an open state after fork.
-* Open libraries explicitly. The OS library offers UTC calendar functions
+* Open libraries explicitly. A fresh state has no string metatable.
+  Direct non-base `luaopen_*` calls construct fresh export tables.
+  `luaL_openselectedlibs` reuses truthy registry entries, including
+  entries set by the host. An empty selection creates the preload table
+  without installing the loaded-module table or standard output.
+  Separate exports can share VM facilities such as the random number
+  generator and standard streams.
+* The OS library offers UTC calendar functions
   and the adapter uses [virtual temporary files](virtual-files.md). Opening
   the OS library exposes `os.exit`, which **terminates the embedding process**
   even under `lua_pcall`. A truthy second argument requests state closure
@@ -138,8 +147,9 @@ and control flow through callbacks.
   blocks before Rust commits storage. A refusal releases partial reservations
   and raises a memory error. Successful reservations last until sweep or
   close. They consume additional memory alongside Rust storage. The default
-  allocator skips these duplicate blocks. Later rehashes and objects
-  created internally by library functions still use the Rust allocator.
+  allocator skips these duplicate blocks. The same checks apply to the
+  export tables requested by standard library openers. Later rehashes and
+  other internal library allocations still use the Rust allocator.
   Objects without a constructor reservation can allocate on first pointer
   lookup.
   The state has inline space for `LUA_MINSTACK` distinct C functions

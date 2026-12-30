@@ -148,9 +148,11 @@ fn hole_prefix(tail: &[Value]) -> usize {
     if tail.len() < 256 {
         return 0;
     }
-    tail.iter()
-        .take_while(|value| matches!(value, Value::Nil))
-        .count()
+    let mut n = 0;
+    while n < tail.len() && matches!(tail[n], Value::Nil) {
+        n += 1;
+    }
+    n
 }
 
 // Both lengths partition one existing argument slice.

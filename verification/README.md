@@ -15,6 +15,17 @@ Run an individual unit with a command such as
 logs for the exact revision before reporting a property as verified.
 Adding a harness or passing a Rust test alone provides no verifier result.
 
+## Source punctuation
+
+The [lexer](../src/lexer.rs) harness
+`punctuation_is_the_longest_matching_prefix` checks every byte prefix of
+length zero through three, the maximum Lua symbol width. It compares the
+production byte patterns with independent single, paired and triple
+punctuation rules and checks the exact spelling returned. An exhaustive
+short-input test also compares the previous ordered symbol scan.
+Comment, numeric, string and identifier recognition run separately and
+are outside this proof.
+
 ## Instructions and validation
 
 During reference setup, [check_wire.py](../scripts/check_wire.py) generates
@@ -124,6 +135,9 @@ acquisition and release preserve exclusive ownership. A writer starting
 from idle has a free slot in the snapshot. When both notifiers are
 quiescent, an undrained update implies a pending flag. The model does
 not verify C compilation or refinement, signal delivery or fairness.
+[host_hooks.c](host_hooks.c) checks the actual C publication and
+consumption helpers sequentially with CBMC. It does not cover concurrent
+interleavings.
 
 [host_resume.rs](host_resume.rs) proves by induction that the production
 `resume_index` kernel reconstructs the next signed wrapping loop index
@@ -242,6 +256,46 @@ absent. This assumes an accurate metatable snapshot and interned event
 keys in runtime order after any hook writes. Physical lookup, helper
 selection, hook execution, callability, diagnostics and invocation
 remain open. No primitive arithmetic is retried by this model.
+
+## Continuation delivery
+
+[continuation.rs](fragments/continuation.rs) runs under `flow.rs`.
+The source checker compares the destination, pause, suspension,
+operation and step types, plus `at`, `pause_hook`, `take_destination`,
+`evaluate`, `complete` and `accept`. The projection uses independent
+register cells, tokens for all values other than nil and booleans, and
+static error strings.
+
+The named-call theorem preserves the callee, arguments, event and
+metamethod label at suspension. A supplied result vector is consumed
+once and a second delivery fails without changing the projected state.
+Direct completion and delivery of the same single value agree for every
+destination, including comparison branches. Ordinary hooks discard
+their results before fetching the paused word. Arithmetic hook yield
+followed by a second suspension in the metamethod consumes the helper
+only once and delivers its first result, or nil, to the saved register.
+
+The in-window result model includes open and fixed counts, padding,
+truncation and the logical top. It assumes valid result ranges and
+paired branches. Result vectors, callee resolution, hook writes, debug
+stack visibility, physical spill storage, unwinding and GC are outside
+this theorem.
+
+[arguments.rs](fragments/arguments.rs) verifies the production
+`abc_bits` encoder for every seven-bit opcode and all operand bytes,
+including both values of K. Its `emit_forward` theorem generates and
+executes both word streams with this encoder. It starts from a
+caller CALL through a resolved hidden-vararg function whose body is
+VARARGPREP, VARARG, RETURN. The caller accepts the open list and
+returns it using a second open RETURN. Both fixed and open argument
+ranges come from the caller's registers and current top. The result is
+exactly the argument suffix beyond the formal parameters. The separate
+binding theorem checks nil padding, unused register initialization and
+the optimized drain after moving arguments. The checker compares
+`hole_prefix` and `argument_gap`, excluding only the specific loop proof
+clauses. The model requires both result windows to fit without spills.
+It abstracts the physical drain, function lookup, argument callbacks,
+debug visibility, heap effects and closure identity.
 
 ## Fixed calls and returns
 
@@ -512,9 +566,12 @@ expansion trace, the second pass reuses both the marked set and pending
 map and reaches the same closure as a fresh mark seeded with all ordinary
 roots and unreachable finalizable objects together. In particular a
 resurrected key in a previously marked ephemeron table keeps its value.
-This assumes complete, accurate edge enumeration for each expansion,
-a fixed graph of strong and ephemeron edges during the atomic pass and
-that all discovered objects have been expanded when the queue drains.
+The LIFO step theorem recovers the discovered set as the union of the
+marked set and the sequence of pending stack elements. Popping the last
+element, appending its waiting bucket and then its ready successors
+implements one abstract step. An empty stack implies a drained state.
+These results assume accurate edge enumeration for each expansion and
+a fixed graph of strong and ephemeron edges during the atomic pass.
 The model does not prove the BTreeMap implementation or enumerate roots.
 
 [finalization.rs](finalization.rs) checks five runtime bodies. The

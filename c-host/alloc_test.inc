@@ -978,7 +978,10 @@ static void lua_thread_handles(lua_State *L, Ledger *state) {
     lua_pop(L, 1);
 }
 
+#include "library_test.inc"
+
 static void alloc_test(void) {
+    fresh_library_quotas();
     Ledger state = {.reject=1}, strings = {0};
     unsigned seed = luaL_makeseed(NULL);
     assert(!lua_newstate(tracked_alloc, &state, seed));

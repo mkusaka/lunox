@@ -11,6 +11,15 @@ from textwrap import dedent, indent
 
 ROOT = Path(__file__).resolve().parents[1]
 KERNELS = [
+    ("opcode", "fragments/arguments", "abc_bits"),
+    ("bytevm", "fragments/arguments", "hole_prefix"),
+    ("bytevm", "fragments/arguments", "argument_gap"),
+    ("vm", "fragments/continuation", "at"),
+    ("bytevm", "fragments/continuation", "pause_hook"),
+    ("bytevm", "fragments/continuation", "take_destination"),
+    ("bytevm", "fragments/continuation", "accept"),
+    ("bytevm", "fragments/continuation", "complete"),
+    ("bytevm", "fragments/continuation", "evaluate"),
     ("lowering", "fragments/loop_words", "bx_word"),
     ("lowering", "fragments/loop_words", "loop_words"),
     ("validate", "fragments/loop_words", "loop_matches"),
@@ -176,6 +185,20 @@ def check(module, model, name):
         if verus.count(clauses) != 1:
             raise ValueError("capture_position loop annotations changed")
         verus = verus.replace(clauses, "        while n != 0 {")
+    if name == "abc_bits":
+        call = """        let op = mnemonic(name).ok_or("unknown opcode")?;
+        Ok(Self(abc_bits(op as u8, a, b, c, k)))"""
+        if rust.count(call) != 1:
+            raise ValueError("ABC mnemonic lookup or encoder changed")
+    if name == "hole_prefix":
+        clauses = """        while n < tail.len() && matches!(tail[n], Value::Nil)
+            invariant n <= tail.len(),
+                forall |j:int| 0 <= j < n ==> #[trigger] tail@[j] == Value::Nil,
+            decreases tail.len()-n,
+        {"""
+        if verus.count(clauses) != 1:
+            raise ValueError("hole_prefix annotations changed")
+        verus = verus.replace(clauses, "        while n < tail.len() && matches!(tail[n], Value::Nil) {")
     if name == "local_slot":
         # Ignore only the exact proof clauses between the condition and
         # opening brace. Keep both loop control and loop body in the check.
@@ -259,8 +282,18 @@ def check(module, model, name):
         definitions = re.findall(enum, rust, re.M | re.S)
         if len(definitions) != 1 or definitions != re.findall(enum, verus, re.M | re.S):
             raise ValueError("Update variants mismatch")
-    if name in ("batch", "pop_from"):
-        methods = re.findall(rf"^    fn {name}\(.*?^    \}}$", rust, re.M | re.S)
+    if name == "pause_hook":
+        meta = (ROOT / "src/meta.rs").read_text(encoding="utf8")
+        for record in ("enum Destination", "enum Pause", "struct Suspension", "enum Step",
+                       "enum ByteExit", "enum Operation"):
+            source = meta if record == "enum Operation" else rust
+            pattern = rf"^(?:pub\(super\) )?{record} \{{\n.*?^\}}$"
+            definitions = re.findall(pattern, source, re.M | re.S)
+            if len(definitions) != 1 or definitions != re.findall(pattern, verus, re.M | re.S):
+                raise ValueError(f"continuation {record} mismatch")
+    if name in ("batch", "pop_from", "pause_hook", "take_destination",
+                "accept", "complete", "evaluate"):
+        methods = re.findall(rf"^    (?:pub\(super\) )?fn {name}\(.*?^    \}}$", rust, re.M | re.S)
         if len(methods) != 1:
             raise ValueError(f"expected exactly one {name} method")
         rust = dedent(methods[0])

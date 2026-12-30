@@ -577,3 +577,6 @@ fn loop_edges(prep:Instruction,tail:Instruction,generic:bool,header:usize,len:us
     assert(backward==header+1);
 }
 }
+
+#[path = "fragments/continuation.rs"]
+mod continuation;

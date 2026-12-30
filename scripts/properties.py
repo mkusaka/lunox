@@ -113,6 +113,37 @@ def check_family(cwd, tools, family, cases, size):
             ) from None
 
 
+def capture_subset(mask):
+    # Every subset of six outer cells, through a forwarding closure.
+    # A parameter shadows an unrelated outer cell of the same name.
+    names = [f"x{i}" for i in range(6)]
+    chosen = [n for i, n in enumerate(names) if mask & (1 << i)]
+    init = ", ".join(f"{{{i}}}" for i in range(6))
+    weak = " ".join(f"w[{i}]={n}" for i, n in enumerate(names))
+    expression = " + ".join(["shadow"] + [n + "[1]" for n in chosen])
+    return f"""local w=setmetatable({{}}, {{__mode='v'}})
+local function make()
+  local {','.join(names)}={init}
+  local shadow={{}}
+  w[6]=shadow
+  {weak}
+  return function()
+    return function(shadow) return {expression} end
+  end
+end
+local forward=make()
+collectgarbage("collect")
+local live=0
+for i=0,6 do if w[i] then live=live | (1<<i) end end
+assert(live=={mask})
+local call=forward()
+print(live,call(7))
+forward=nil
+call=nil
+collectgarbage("collect")
+assert(next(w)==nil)"""
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--seed', type=int, default=551)
@@ -133,6 +164,8 @@ def main():
     unpack_rng = random.Random(tools.seed)
     unpack_cases = [generate_unpack(unpack_rng, i) for i in range(140)]
     with tempfile.TemporaryDirectory() as cwd:
+        check_family(cwd, tools, 'captures', [capture_subset(i) for i in range(64)], 8)
+        print("Passed all 64 capture subsets")
         check_family(cwd, tools, 'general', cases, 25)
         check_family(cwd, tools, 'hex', hex_cases, 100)
         check_family(cwd, tools, 'unpack', unpack_cases, 10)
