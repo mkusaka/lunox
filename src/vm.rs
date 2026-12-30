@@ -259,6 +259,7 @@ struct Closure {
 trait CloseTarget: Sized {
     fn root_all(roots: &mut gc::Roots, targets: &[Self]);
     fn current(self) -> Value;
+    fn detach(_targets: &mut [Self]) {}
 }
 
 impl CloseTarget for Value {
@@ -280,6 +281,13 @@ impl CloseTarget for Slot {
 
     fn current(self) -> Value {
         self.borrow().clone()
+    }
+
+    fn detach(targets: &mut [Self]) {
+        for target in targets {
+            let value = target.borrow().clone();
+            *target = Rc::new(RefCell::new(value));
+        }
     }
 }
 
@@ -2087,16 +2095,18 @@ impl Lua {
             Self::protected_error(object)
         });
         let args = close_arguments(value, object);
-        // A native API frame has no closing instruction or inferred name.
-        let name = if self
-            .debug_state
-            .stack
-            .last()
-            .is_some_and(|caller| self.is_host_callable(caller))
+        // Only an ordinary Lua exit has a closing instruction. Error
+        // recovery runs above the protected caller, and reset has none.
+        let name = if error.is_none()
+            && self
+                .debug_state
+                .stack
+                .last()
+                .is_some_and(|caller| !self.is_host_callable(caller))
         {
-            None
-        } else {
             Some(("close", "metamethod"))
+        } else {
+            None
         };
         let suspended = error.and_then(|_| self.debug_state.suspend_failed());
         let result = self.call_named(method, args, name);
@@ -2128,7 +2138,9 @@ impl Lua {
         C::root_all(&mut self.roots, &closers);
         let mut shutdown = None;
         let mut clean_exit = false;
-        for target in closers.into_iter().rev() {
+        let mut remaining = closers.into_iter();
+        let mut detached = false;
+        while let Some(target) = remaining.next_back() {
             // Closing the state unwinds the main thread as a normal return.
             // Suspend the exit guard only while running the cleanup methods.
             if let Some(request) = self.exit_request {
@@ -2142,6 +2154,16 @@ impl Lua {
                 && outcome
                     .as_ref()
                     .is_err_and(|message| self.prepare_close_error(message));
+            // xpcall can still edit the failing frame. After that handler
+            // returns, separate the remaining stack slots from upvalues
+            // before the first error closer can change any captures.
+            if !detached && outcome.is_err() {
+                self.roots
+                    .detach_parked(self.threads.current, self.native_depth);
+                C::detach(remaining.as_mut_slice());
+                C::root_all(&mut self.roots, remaining.as_slice());
+                detached = true;
+            }
             // A close method may itself run pcall. Keep the original error
             // out of the VM's pending slot until this invocation finishes.
             let pending = self.pending_error.take();
@@ -2322,7 +2344,16 @@ impl Lua {
                 self.statement_hook(env, stmt, false)?;
             }
             env.statement = std::ptr::from_ref(stmt).addr();
-            match self.statement(env, stmt, closers)? {
+            let flow = if closers.is_empty() {
+                self.statement(env, stmt, closers)?
+            } else {
+                self.roots
+                    .park(closers, self.threads.current, self.native_depth);
+                let result = self.statement(env, stmt, closers);
+                self.roots.unpark(closers, result.is_err());
+                result?
+            };
+            match flow {
                 Flow::Continue => pc += 1,
                 Flow::Goto(label) => {
                     let Some(target) = block
@@ -2590,10 +2621,26 @@ impl Lua {
     fn raise_base_error(&mut self, mut value: Value, level: i32) -> Result<Values> {
         if let Value::Bytes(message) = &value
             && level > 0
-            && let Some(mut prefix) = self.error_location(level as usize)
         {
-            prefix.extend_from_slice(message);
-            value = Value::bytes(prefix);
+            let location = self.error_location(level as usize);
+            #[cfg(all(feature = "c-host", target_os = "linux"))]
+            let reserved = if self.peer.as_ref().is_some_and(|peer| peer.custom_allocator) {
+                // luaL_where pushes an empty string when no source is available.
+                let text = Value::bytes(location.clone().unwrap_or_default());
+                self.host_error_part(&text, || vec![value.clone()])?;
+                Some(text)
+            } else {
+                None
+            };
+            if let Some(mut prefix) = location {
+                prefix.extend_from_slice(message);
+                let decorated = Value::bytes(prefix);
+                #[cfg(all(feature = "c-host", target_os = "linux"))]
+                if let Some(text) = reserved {
+                    self.host_error_part(&decorated, || vec![value.clone(), text, value.clone()])?;
+                }
+                value = decorated;
+            }
         }
         #[cfg(feature = "c-host")]
         if self.peer.is_some() {
@@ -3032,6 +3079,14 @@ impl Lua {
                 }
                 if args.is_empty() {
                     return Err("bad argument #1 to 'assert' (value expected)".into());
+                }
+                // luaB_assert pushes the default even with an explicit
+                // second argument, then truncates to the first message.
+                #[cfg(all(feature = "c-host", target_os = "linux"))]
+                if self.peer.as_ref().is_some_and(|peer| peer.custom_allocator) {
+                    let default = bytes("assertion failed!");
+                    self.host_error_part(&default, || args[1..].to_vec())?;
+                    return self.raise_base_error(args.get(1).cloned().unwrap_or(default), 1);
                 }
                 let message = args
                     .get(1)

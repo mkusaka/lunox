@@ -28,6 +28,33 @@ fn guest_closure_layout() {
     }
 }
 
+fn guest_kib(bytes: u128) -> f64 {
+    bytes as f64 / 1024.0
+}
+
+#[cfg(any(feature = "c-host", test, kani))]
+pub(super) fn count_result(kib: f64, remainder: bool) -> i64 {
+    if remainder {
+        (kib.fract() * 1024.0) as i64
+    } else {
+        kib as i64
+    }
+}
+
+// The reference API returns a signed int for the whole KiB, and the
+// remaining low ten bits separately. Check every representable pair.
+#[cfg(kani)]
+#[kani::proof]
+fn gc_count_round_trips_both_replies() {
+    let whole = kani::any::<u32>() >> 1;
+    let low = kani::any::<u16>() & 1023;
+    let bytes = (u128::from(whole) << 10) + u128::from(low);
+    let kib = guest_kib(bytes);
+    assert_eq!(kib, f64::from(whole) + f64::from(low) / 1024.0);
+    assert_eq!(count_result(kib, false), i64::from(whole));
+    assert_eq!(count_result(kib, true), i64::from(low));
+}
+
 // Short strings are interned by content. Equal long strings can be
 // distinct objects, but multiple references to one object share storage.
 // Long strings need a live owner during the census. Unreferenced
@@ -132,9 +159,34 @@ impl Object {
 /// itself at collection time, while expression temporaries keep their values.
 #[derive(Default)]
 pub(super) struct Roots {
+    parked: Vec<Parked>,
     slots: Vec<Slot>,
     extras: Vec<super::locals::Extra>,
     objects: Vec<Object>,
+}
+
+// A synchronous caller can retain live to-be-closed variables while
+// an inner block or function is running. Its existing root interval
+// survives nested root marks, including collections inside a closer.
+struct Parked {
+    slots: std::ops::Range<usize>,
+    thread: usize,
+    depth: usize,
+    detached: bool,
+}
+
+// Error unwinding can detach only the active suffix of this thread
+// and protection depth. A previous unwind may have detached it already.
+fn parked_suffix(frames: &[Parked], thread: usize, depth: usize) -> usize {
+    let mut n = frames.len();
+    while n != 0 {
+        let frame = &frames[n - 1];
+        if frame.thread != thread || frame.depth != depth || frame.detached {
+            return n;
+        }
+        n -= 1;
+    }
+    n
 }
 
 #[derive(Clone, Copy, Default)]
@@ -214,6 +266,39 @@ impl Roots {
     pub(super) fn extra(&mut self, args: &super::locals::Extra) {
         if !args.borrow().is_empty() {
             self.extras.push(args.clone());
+        }
+    }
+
+    pub(super) fn park(&mut self, targets: &[Slot], thread: usize, depth: usize) {
+        let start = self.slots.len();
+        self.slots.extend_from_slice(targets);
+        self.parked.push(Parked {
+            slots: start..self.slots.len(),
+            thread,
+            depth,
+            detached: false,
+        });
+    }
+
+    #[cold]
+    pub(super) fn detach_parked(&mut self, thread: usize, depth: usize) {
+        let first = parked_suffix(&self.parked, thread, depth);
+        for frame in self.parked[first..].iter_mut().rev() {
+            if let Some(cells) = self.slots.get_mut(frame.slots.clone()) {
+                <Slot as super::CloseTarget>::detach(cells);
+                frame.detached = true;
+            }
+        }
+    }
+
+    pub(super) fn unpark(&mut self, targets: &mut [Slot], failed: bool) {
+        if let Some(frame) = self.parked.pop()
+            && failed
+            && frame.detached
+            && let Some(cells) = self.slots.get(frame.slots)
+            && let Some(dst) = targets.get_mut(..cells.len())
+        {
+            dst.clone_from_slice(cells);
         }
     }
 
@@ -827,7 +912,7 @@ impl Lua {
                         }
                     }
                 }
-                return Ok(Value::Float(bytes as f64 / 1024.0));
+                return Ok(Value::Float(guest_kib(bytes)));
             }
             b"stop" => self.gc_paused = true,
             b"restart" => {
@@ -1365,6 +1450,19 @@ impl Lua {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn count_replies_preserve_every_remainder_at_int_boundaries() {
+        for whole in [0, 1, 1023, 1024, i32::MAX - 1, i32::MAX] {
+            for low in 0..1024 {
+                let bytes = (whole as u128) * 1024 + low as u128;
+                let kib = guest_kib(bytes);
+                assert_eq!(kib, f64::from(whole) + f64::from(low) / 1024.0);
+                assert_eq!(count_result(kib, false), i64::from(whole));
+                assert_eq!(count_result(kib, true), i64::from(low));
+            }
+        }
+    }
 
     #[test]
     fn mark_queue_wakes_a_bucket_once_and_preserves_duplicate_order() {
@@ -2263,4 +2361,50 @@ mod tests {
         )?;
         Ok(())
     }
+}
+
+#[test]
+fn parked_slots_freeze_only_the_failing_thread_and_protection_depth() {
+    let mut roots = Roots::default();
+    let cell = || Rc::new(std::cell::RefCell::new(Value::Int(1)));
+    for (thread, depth) in [(0, 2), (1, 1)] {
+        let mut outer = [cell()];
+        let mut inner = [cell()];
+        roots.park(&outer, 0, 1);
+        let mark = roots.mark();
+        roots.park(&inner, thread, depth);
+        roots.detach_parked(thread, depth);
+        inner[0].replace(Value::Int(2));
+        outer[0].replace(Value::Int(3));
+        roots.detach_parked(thread, depth);
+        roots.unpark(&mut inner, true);
+        roots.restore(mark);
+        roots.unpark(&mut outer, true);
+        assert_eq!(*inner[0].borrow(), Value::Int(1));
+        assert_eq!(*outer[0].borrow(), Value::Int(3));
+        assert!(roots.parked.is_empty());
+        roots.restore(Mark::default());
+    }
+}
+
+#[test]
+fn parked_suffix_stops_at_each_kind_of_boundary() {
+    let mut frames = Vec::new();
+    assert_eq!(parked_suffix(&frames, 4, 7), 0);
+    for i in 0..6 {
+        frames.push(Parked {
+            slots: i..i + 1,
+            thread: 4,
+            depth: 7,
+            detached: false,
+        });
+    }
+    assert_eq!(parked_suffix(&frames, 4, 7), 0);
+    frames[0].thread = 3;
+    assert_eq!(parked_suffix(&frames, 4, 7), 1);
+    frames[2].depth = 6;
+    assert_eq!(parked_suffix(&frames, 4, 7), 3);
+    frames[4].detached = true;
+    assert_eq!(parked_suffix(&frames, 4, 7), 5);
+    assert_eq!(parked_suffix(&frames, 4, 8), 6);
 }

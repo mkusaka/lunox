@@ -150,6 +150,7 @@ enum State {
 pub(super) struct FailedCallback {
     pub(super) id: usize,
     pub(super) unprotected: usize,
+    base_error_depth: Option<usize>,
     pub(super) failed_calls: Values,
     pub(super) deferred: Vec<super::test_api::ApiContinuation>,
 }
@@ -422,6 +423,33 @@ impl Threads {
         self.wrappers.remove(&id);
     }
 
+    // Lua 5.5 auxstatus also inspects the stack of a thread with LUA_OK.
+    // A host can supply or remove its next function, including on main.
+    #[cfg(feature = "c-host")]
+    fn host_lua_status(&self, id: usize) -> &'static str {
+        if id == self.current {
+            return "running";
+        }
+        match self.states.get(&id) {
+            Some(State::Suspended(_)) => "suspended",
+            Some(State::Failed(..)) => "dead",
+            Some(State::Active) => "normal",
+            _ if self.debug.get(&id).is_some_and(|d| !d.stack.is_empty()) => "normal",
+            Some(State::New(Value::Nil) | State::Dead) | None => {
+                if self
+                    .test_slots
+                    .get(&id)
+                    .is_some_and(|slots| !slots.is_empty())
+                {
+                    "suspended"
+                } else {
+                    "dead"
+                }
+            }
+            Some(State::New(_)) => "suspended",
+        }
+    }
+
     fn status(&self, id: usize) -> &'static str {
         if id == self.current {
             return "running";
@@ -533,6 +561,18 @@ impl Lua {
                 | Activation::Protected(_, _)
                 | Activation::Closing(..) => outcome,
             })
+    }
+
+    fn detach_failed_region(&mut self, stack: &mut Stack, base: usize) {
+        let mut changed = false;
+        for activation in &mut stack[base..] {
+            if let Activation::Lua(frame) = activation {
+                changed |= frame.detach_failed_closers();
+            }
+        }
+        if changed {
+            self.activate_stack(stack);
+        }
     }
 
     fn activate_stack(&mut self, stack: &mut Stack) {
@@ -707,7 +747,29 @@ impl Lua {
                         // in the callback's own frame for lua_getinfo.
                         && !self.forwarded_native(&target, true) =>
                 {
-                    let method = self.call_redirect(&target, &mut redirects)?;
+                    let method = self.call_redirect(&target, &mut redirects);
+                    #[cfg(feature = "c-host")]
+                    if let Err(message) = &method
+                        && stack.is_empty()
+                        && self.debug_state.stack.is_empty()
+                        && let Some(failure) = &self.threads.peer_failure
+                        && failure.id == self.threads.current
+                    {
+                        // No call frame was entered. Keep the entire base,
+                        // including receivers inserted by earlier redirects.
+                        let id = failure.id;
+                        let mut slots = self.threads.peer_prefix.remove(&id).unwrap_or_default();
+                        slots.push(target);
+                        slots.extend(args);
+                        let error = self.generated_diagnostic(message);
+                        if !self.host_allocation_error(&error) {
+                            slots.push(error.clone());
+                        }
+                        self.pending_error = Some(error);
+                        self.threads.test_slots.insert(id, slots);
+                        return Err(message.clone());
+                    }
+                    let method = method?;
                     args.insert(0, target);
                     action = ByteExit::TailCall(method, args);
                     continue;
@@ -776,7 +838,20 @@ impl Lua {
                         } else {
                             None
                         };
+                        #[cfg(feature = "c-host")]
+                        let capture = matches!(target, Value::Native("error" | "assert"))
+                            && self.threads.peer_failure.is_some()
+                            && protected_boundary(stack).is_none();
+                        #[cfg(feature = "c-host")]
+                        if capture {
+                            self.threads.peer_failure.as_mut().unwrap().base_error_depth =
+                                Some(self.depth + 1);
+                        }
                         let result = self.call_named(target.clone(), args, name.take());
+                        #[cfg(feature = "c-host")]
+                        if capture {
+                            self.threads.peer_failure.as_mut().unwrap().base_error_depth = None;
+                        }
                         if let Some(usage) = previous_usage {
                             self.test_heap_mut().frames.active = usage;
                         }
@@ -953,6 +1028,7 @@ impl Lua {
             } else if self.threads.yield_depth == Some(self.depth + 1) {
                 drop(self.debug_state.suspend_failed());
             }
+            self.detach_failed_region(stack, index + 1);
             while stack.len() > index + 1 {
                 if let Some(Activation::Lua(frame)) = stack.last_mut()
                     && let Some(value) = frame.next_closer()
@@ -996,8 +1072,12 @@ impl Lua {
 
     fn resume_thread(&mut self, id: usize, args: Values) -> std::result::Result<Values, Value> {
         #[cfg(feature = "c-host")]
-        if self.peer.is_some() && self.threads.status(id) == "suspended" {
-            return self.resume_from_lua(id, args);
+        if self.peer.is_some() {
+            return match self.threads.host_lua_status(id) {
+                "suspended" => self.resume_from_lua(id, args),
+                "dead" => Err(bytes("cannot resume dead coroutine")),
+                _ => Err(bytes("cannot resume non-suspended coroutine")),
+            };
         }
         self.resume_target(id, args, false)
     }
@@ -1057,11 +1137,28 @@ impl Lua {
             if let Err(message) = &mut outcome {
                 // Only the innermost failed callback exposes its stack.
                 // Self-close has reset the thread to its base instead.
-                let mut slots = Vec::new();
+                let mut slots = if stack.is_empty() {
+                    self.threads.test_slots.remove(&id).unwrap_or_default()
+                } else {
+                    Vec::new()
+                };
                 if !self.threads.closing_self()
                     && let Some(inner) = frame.deferred.first_mut()
                 {
                     inner.swap_peer_slots(&mut slots);
+                    if matches!(self.pending_error, Some(Value::Nil))
+                        && let Some(top) = slots.last_mut()
+                    {
+                        // luaG_errormsg substitutes only after the handler.
+                        // A failed substitution leaves the original nil.
+                        let replacement = self.generated_diagnostic("<no error object>");
+                        *top = if self.host_allocation_error(&replacement) {
+                            Value::Nil
+                        } else {
+                            replacement.clone()
+                        };
+                        self.pending_error = Some(replacement);
+                    }
                     // The outer callback remains in the debug stack.
                     // Native call boundaries popped the failed callees.
                     for function in frame.failed_calls.into_iter().rev() {
@@ -1073,9 +1170,11 @@ impl Lua {
                     && let Some(registers) = inner.host_error_slots(&mut self.debug_state, message)
                 {
                     slots = registers;
-                    let error = bytes(message);
-                    self.pending_error = Some(error.clone());
-                    slots.push(error);
+                    let error = self.generated_diagnostic(message);
+                    if !self.host_allocation_error(&error) {
+                        slots.push(error.clone());
+                    }
+                    self.pending_error = Some(error);
                 }
                 // C callbacks exited innermost first. Rebuild their stack
                 // order so finish_close passes each error to the next slot.
@@ -1136,10 +1235,16 @@ impl Lua {
         result
     }
 
-    fn finish_close(&mut self, stack: Stack, mut outcome: Result<()>) -> Result<()> {
+    fn finish_close(&mut self, mut stack: Stack, mut outcome: Result<()>) -> Result<()> {
+        self.detach_failed_region(&mut stack, 0);
         self.threads.self_close = None;
         #[cfg(feature = "c-host")]
         let base = self.take_base_closers();
+        // Reset discards the suspended call chain before running any
+        // cleanup. The activated stack still roots the resources.
+        while !self.debug_state.stack.is_empty() {
+            self.debug_state.pop();
+        }
         for activation in stack.into_iter().rev() {
             if let Activation::Api(frame) = activation {
                 outcome = frame.close(self, outcome);
@@ -1152,9 +1257,6 @@ impl Lua {
                 }
             }
         }
-        while !self.debug_state.stack.is_empty() {
-            self.debug_state.pop();
-        }
         #[cfg(feature = "c-host")]
         if !base.is_empty() {
             outcome = self.unwind(base, outcome);
@@ -1164,23 +1266,28 @@ impl Lua {
 
     fn close_thread(&mut self, id: usize) -> Result<Option<Value>> {
         #[cfg(feature = "c-host")]
-        let exposed = matches!(
-            self.threads.states.get(&id),
-            Some(State::Failed(_, _, Failure::Exposed))
-        );
-        #[cfg(feature = "c-host")]
-        if id != 0
-            && self.peer.is_some()
-            && (exposed || self.threads.visible_callback(id))
-            && let Some(mut slots) = self.threads.test_slots.remove(&id)
-        {
-            if exposed {
-                if let Some(frame) = self.threads.failed_lua(id) {
-                    let _ = frame.load_error_slots(&mut slots);
-                }
-                let _ = self.close_error(id, &slots);
+        if self.peer.is_some() && id != self.threads.current {
+            if self.threads.host_lua_status(id) == "normal" {
+                return Err("cannot close a normal coroutine".into());
             }
-            self.threads.swap_peer_slots(id, &mut slots);
+            let exposed = matches!(
+                self.threads.states.get(&id),
+                Some(State::Failed(_, _, Failure::Exposed))
+            );
+            if (exposed || self.threads.visible_callback(id))
+                && let Some(mut slots) = self.threads.test_slots.remove(&id)
+            {
+                if exposed {
+                    if let Some(frame) = self.threads.failed_lua(id) {
+                        let _ = frame.load_error_slots(&mut slots);
+                    }
+                    let _ = self.close_error(id, &slots);
+                }
+                self.threads.swap_peer_slots(id, &mut slots);
+            }
+            let result = self.close_target(id, id == 0, false)?;
+            self.threads.test_slots.remove(&id);
+            return Ok(result);
         }
         self.close_target(id, false, false)
     }
@@ -1495,6 +1602,10 @@ impl Lua {
             return Err("thread expected".into());
         };
         match name {
+            #[cfg(feature = "c-host")]
+            "coroutine.status" if self.peer.is_some() => {
+                Ok(vec![bytes(self.threads.host_lua_status(id))])
+            }
             "coroutine.status" => Ok(vec![bytes(self.threads.status(id))]),
             "coroutine.isyieldable" => {
                 let state = self.threads.states.get(&id);
@@ -2107,6 +2218,29 @@ fn resume_count(entered: bool, yielded: bool, top: usize, n: usize) -> Option<i6
 
 #[cfg(feature = "c-host")]
 impl Lua {
+    // Record the exact luaB_error / luaB_assert stack if a temporary
+    // string cannot be created. Nested handlers have their own depth.
+    #[cfg(target_os = "linux")]
+    pub(super) fn host_error_part(
+        &mut self,
+        text: &Value,
+        prefix: impl FnOnce() -> Values,
+    ) -> Result<()> {
+        let result = self.host_string_result(text);
+        if result.is_err()
+            && let Some(failure) = &mut self.threads.peer_failure
+            && failure.id == self.threads.current
+            && failure.base_error_depth == Some(self.depth)
+            && failure.deferred.is_empty()
+        {
+            let slots = super::test_stack::ApiStack::new(&[], prefix())?;
+            failure
+                .deferred
+                .push(super::test_api::ApiContinuation::peer(slots, vec![], None));
+        }
+        result
+    }
+
     pub(super) fn host_nested_call(
         &mut self,
         target: Value,
@@ -2186,16 +2320,36 @@ impl Lua {
     }
 
     pub(super) fn host_slots(&mut self, id: usize) -> &mut Values {
-        self.threads.test_slots.entry(id).or_default()
+        let slots = self.threads.test_slots.entry(id).or_default();
+        // coroutine.create puts its function on the new thread. Transfer
+        // the dormant value to the editable C stack on first exposure.
+        if let Some(State::New(body)) = self.threads.states.get_mut(&id)
+            && !matches!(body, Value::Nil)
+        {
+            slots.insert(0, std::mem::replace(body, Value::Nil));
+        }
+        slots
     }
     // Lua and C can alternate as callers. Lua consumes exactly the
     // yielded suffix. On completion it receives the whole caller frame.
     fn resume_from_lua(&mut self, id: usize, args: Values) -> std::result::Result<Values, Value> {
-        if self.threads.peer_prefix.contains_key(&id) {
+        if matches!(
+            self.threads.states.get(&id),
+            None | Some(State::New(Value::Nil) | State::Dead)
+        ) {
+            let mut slots = self.threads.test_slots.remove(&id).unwrap_or_default();
+            let Some(body) = slots.pop() else {
+                return Err(bytes("cannot resume dead coroutine"));
+            };
+            self.threads.states.insert(id, State::New(body));
+            if !slots.is_empty() {
+                self.threads.peer_prefix.insert(id, slots);
+            }
+        } else if self.threads.peer_prefix.contains_key(&id) {
             let mut slots = self.threads.test_slots.remove(&id).unwrap_or_default();
             self.threads.swap_peer_slots(id, &mut slots);
         }
-        let outcome = self.resume_target(id, args, false);
+        let outcome = self.resume_target(id, args, id == 0);
         if self.host_status(id) == 1 {
             let mut slots = Vec::new();
             self.threads.peer_prefix.entry(id).or_default();
@@ -2431,6 +2585,90 @@ fn normal_and_unwinding_close_failures_charge_different_handler_depths() -> supe
     Lua::new().run(source)?;
     let p = crate::codegen::compile_chunk(source, b"=close-depth")?;
     crate::validate::validate(&p)?;
+    Lua::new().run_bytecode(&crate::chunk::dump(&p, false)?)?;
+    Ok(())
+}
+
+#[test]
+fn error_closers_see_the_markers_after_the_handler_and_before_upvalue_writes() -> Result<()> {
+    let source = br#"
+local mt={__close=function(s,e) result=s.tag end}
+local capture
+local function f(mode)
+    local first <close> = setmetatable({tag='old'},mt)
+    capture=function() return first end
+    local second <close> = setmetatable({}, {__close=function()
+        debug.setupvalue(capture,1,setmetatable({tag='new'},mt))
+        collectgarbage()
+    end})
+    if mode=='pause' then coroutine.yield('pause') end
+    error('bad',0)
+end
+local function go()
+    result=nil
+    local ok,e=pcall(f)
+    assert(not ok and e=='bad' and result=='old' and capture().tag=='new')
+    result=nil
+    ok,e=xpcall(f,function(e)
+        debug.setupvalue(capture,1,setmetatable({tag='handler'},mt))
+        return 'changed'
+    end)
+    assert(not ok and e=='changed' and result=='handler' and capture().tag=='new')
+end
+go()
+coroutine.wrap(go)()
+for _,mode in ipairs{'pause','fail'} do
+    result=nil
+    local c=coroutine.create(f)
+    local ok,e=coroutine.resume(c,mode)
+    if mode=='pause' then assert(ok and e=='pause') else assert(not ok and e=='bad') end
+    ok,e=coroutine.close(c)
+    if mode=='pause' then assert(ok) else assert(not ok and e=='bad') end
+    assert(result=='old' and capture().tag=='new')
+end
+"#;
+    Lua::new().run(source)?;
+    let p = crate::codegen::compile_chunk(source, b"=error-slots")?;
+    Lua::new().run_bytecode(&crate::chunk::dump(&p, false)?)?;
+    Ok(())
+}
+
+#[test]
+fn reset_clears_debug_callers_and_only_normal_close_has_a_metamethod_name() -> Result<()> {
+    let source = br#"
+local seen=0
+local function f(mode)
+    local guard <close> = setmetatable({},{__close=function()
+        local here=debug.getinfo(1,'n')
+        local caller=debug.getinfo(2,'S')
+        if mode=='return' then
+            assert(here.name=='close' and here.namewhat=='metamethod')
+            assert(caller.what=='Lua')
+        else
+            assert(here.name==nil and here.namewhat=='')
+            if mode=='caught' then assert(caller.what=='C')
+            else assert(caller==nil) end
+        end
+        seen=seen+1
+    end})
+    if mode=='pause' then coroutine.yield('pause') end
+    if mode=='self' then coroutine.close(coroutine.running()) end
+    if mode=='fail' or mode=='caught' then error('bad',0) end
+end
+f('return')
+local ok,e=pcall(f,'caught')
+assert(not ok and e=='bad')
+for _,mode in ipairs{'pause','fail','self'} do
+    local co=coroutine.create(f)
+    local success=coroutine.resume(co,mode)
+    assert(success==(mode~='fail'))
+    local closed=coroutine.close(co)
+    assert(closed==(mode~='fail'))
+end
+assert(seen==5)
+"#;
+    Lua::new().run(source)?;
+    let p = crate::codegen::compile_chunk(source, b"=close-names")?;
     Lua::new().run_bytecode(&crate::chunk::dump(&p, false)?)?;
     Ok(())
 }

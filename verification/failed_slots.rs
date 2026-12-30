@@ -253,6 +253,63 @@ verus! {
         }
     }
 
+    // These are the three images traced for an exposed failed frame.
+    // Other frames, debug bindings, owner functions and earlier marks
+    // are independent references. Nil (zero) supplies no object edge.
+    spec fn rooted(s: State, err: int, memory: bool, id: int) -> bool {
+        s.regs.contains(id) || s.stack.contains(id) || retained(err, memory) == id
+    }
+
+    proof fn committed_roots(before: State, after: State, body: int, err: int,
+                             memory: bool, id: int)
+        requires id != 0,
+        ensures ({
+            let committed = sync(after, snapshot(before), overlap(after));
+            let out = clear(committed, committed.regs.len() as int);
+            &&& rooted(out, err, memory, id) ==
+                (load(committed).contains(id) || (memory && err == id))
+            &&& closing(out, body, err, memory) == closing(committed, body, err, memory)
+        }),
+    {
+        let saved = snapshot(before);
+        let committed = sync(after, saved, overlap(after));
+        let n = committed.regs.len() as int;
+        let out = clear(committed, n);
+        let visible = load(committed);
+        prefix(after, saved, overlap(after), 0);
+        clearing(committed, n, 0);
+        atomic_preserves_view(committed);
+        assert(visible.len() == committed.stack.len());
+        if out.regs.contains(id) {
+            let j = choose |j:int| 0 <= j < out.regs.len() && out.regs[j] == id;
+            clearing(committed, n, j);
+            assert(j < committed.stack.len());
+            lend(committed, j);
+            assert(visible[j] == id);
+            assert(visible.contains(id));
+        }
+        if out.stack.contains(id) {
+            let j = choose |j:int| 0 <= j < out.stack.len() && out.stack[j] == id;
+            prefix(after, saved, overlap(after), j);
+            assert(j >= n);
+            lend(committed, j);
+            assert(visible[j] == id);
+            assert(visible.contains(id));
+        }
+        if visible.contains(id) {
+            let j = choose |j:int| 0 <= j < visible.len() && visible[j] == id;
+            lend(committed, j);
+            if j < n {
+                clearing(committed, n, j);
+                assert(out.regs[j] == id);
+                assert(out.regs.contains(id));
+            } else {
+                assert(out.stack[j] == id);
+                assert(out.stack.contains(id));
+            }
+        }
+    }
+
     // A direct xmove has no intervening guest execution. In particular
     // the live register identities do not change between load and sync.
     spec fn after_move(s: State, row: Seq<int>) -> State {
@@ -330,5 +387,61 @@ verus! {
             #[trigger] b.regs[dst.stack.len()+j] == load(src)[cut+j] by {
             assert(right[dst.stack.len()+j] == load(src).skip(cut)[j]);
         }
+    }
+
+    proof fn joined_member(left: Seq<int>, right: Seq<int>, id: int)
+        ensures (left + right).contains(id) == (left.contains(id) || right.contains(id)),
+    {
+        let both = left + right;
+        if both.contains(id) {
+            let i = choose |i:int| 0 <= i < both.len() && both[i] == id;
+            if i < left.len() {
+                assert(left[i] == id);
+                assert(left.contains(id));
+            } else {
+                assert(right[i-left.len()] == id);
+                assert(right.contains(id));
+            }
+        }
+        if left.contains(id) {
+            let i = choose |i:int| 0 <= i < left.len() && left[i] == id;
+            assert(both[i] == id);
+            assert(both.contains(id));
+        }
+        if right.contains(id) {
+            let i = choose |i:int| 0 <= i < right.len() && right[i] == id;
+            assert(both[left.len()+i] == id);
+            assert(both.contains(id));
+        }
+    }
+
+    // The moved suffix changes which thread traces its objects. If both
+    // failed threads are reachable, their combined non-nil roots are
+    // preserved even when a memory error remains parked in either state.
+    proof fn transfer_roots(src: State, dst: State, n: int, id: int,
+                            src_error: int, src_memory: bool, dst_error: int, dst_memory: bool)
+        requires 0 <= n <= src.stack.len(), id != 0,
+        ensures ({
+            let cut = src.stack.len() - n;
+            let a = after_collection(src, load(src).take(cut));
+            let b = after_collection(dst, load(dst) + load(src).skip(cut));
+            (rooted(a, src_error, src_memory, id) || rooted(b, dst_error, dst_memory, id)) ==
+                (load(src).contains(id) || load(dst).contains(id) ||
+                 (src_memory && id == src_error) || (dst_memory && id == dst_error))
+        }),
+    {
+        let cut = src.stack.len() - n;
+        let left = load(src).take(cut);
+        let moved = load(src).skip(cut);
+        let right = load(dst) + moved;
+        let edited_src = State { regs: src.regs, stack: left };
+        let edited_dst = State { regs: dst.regs, stack: right };
+        committed_roots(src, edited_src, 0, src_error, src_memory, id);
+        committed_roots(dst, edited_dst, 0, dst_error, dst_memory, id);
+        edited_view(src, left);
+        edited_view(dst, right);
+        assert(left + moved =~= load(src));
+        joined_member(left, moved, id);
+        joined_member(load(dst), moved, id);
     }
 }

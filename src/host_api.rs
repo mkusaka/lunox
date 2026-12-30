@@ -663,6 +663,10 @@ impl Lua {
     ) -> Result<Values> {
         // Lua 5.5.1 lua_error treats its interned memory message specially.
         // External strings are never interned, even for the same bytes.
+        // A failed diagnostic reservation uses one temporary transport
+        // slot. An explicit lua_error can throw the same interned message.
+        let allocation_failed =
+            results == -5 || (results < 0 && self.host_allocation_error(&s.get(-1)));
         let outcome = if results < 0 {
             let error = s.get(-1);
             self.host_thrown_value(&error);
@@ -706,7 +710,7 @@ impl Lua {
             // bypasses every protection boundary and discards that stack.
             let expose = !resetting && failure.deferred.is_empty();
             if !resetting {
-                if !expose || results == -5 {
+                if !expose || allocation_failed {
                     // The forwarded callee error and client_oom's own
                     // slot are not caller temporaries.
                     s.values.pop();
@@ -899,7 +903,12 @@ impl Lua {
         if self.peer.is_none()
             || !matches!(
                 name,
-                "string.rep"
+                "type"
+                    | "math.type"
+                    | "io.type"
+                    | "coroutine.status"
+                    | "os.setlocale"
+                    | "string.rep"
                     | "string.char"
                     | "string.sub"
                     | "string.reverse"
@@ -1461,9 +1470,11 @@ impl Lua {
                 self.peer.as_mut().unwrap().call_bases.pop();
             }
             if let Err(e) = &result {
-                stack
-                    .values
-                    .push(self.pending_error.take().unwrap_or_else(|| bytes(e)))
+                stack.values.push(
+                    self.pending_error
+                        .take()
+                        .unwrap_or_else(|| self.generated_diagnostic(e)),
+                )
             }
             if (!current || self.depth == 0)
                 && let Some(frame) = self.threads.failed_lua(id)

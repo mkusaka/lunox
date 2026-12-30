@@ -185,6 +185,7 @@ KERNELS = [
     ("bytevm", "flow", "paired_jump"),
     ("bytevm", "flow", "native_tail_return"),
     ("validate", "frame", "register_span"),
+    ("gc", "frame", "parked_suffix"),
     ("gc", "frame", "slot_prefix"),
     ("gc", "frame", "root_slots"),
     ("gc", "bitmap", "step_credit"),
@@ -272,7 +273,83 @@ def check(module, model, name):
         if rust.count(constant) != 1 or verus.count(constant) != 1:
             raise ValueError("file block size diverged from the proof")
     if name == "resume_count":
+        result = """        let (status, values) = match outcome {
+            Ok(out) => (self.host_status(id), out),
+            Err(err) => {
+                let status = self.host_status(id);
+                slots.clear();
+                let mut frame = self.threads.test_slots.remove(&id).unwrap_or_default();
+                frame.push(err);
+                if let Some(State::Failed(_, saved, kind @ Failure::Runtime)) =
+                    self.threads.states.get_mut(&id)
+                {
+                    *saved = Value::Nil;
+                    *kind = Failure::Exposed;
+                }
+                (status, frame)
+            }
+        };
+        let yielded = values.len();
+        if status == 1 {
+            self.threads.peer_prefix.entry(id).or_default();
+            self.threads.expose_peer_slots(id, slots);
+        } else if status == 0
+            && let Some(prefix) = self.threads.peer_prefix.remove(&id)
+        {
+            *slots = prefix;
+        }
+        slots.extend(values);
+        let n = resume_count(true, status == 1, slots.len(), yielded).ok_or("stack overflow")?;
+        Ok((status, n.to_le_bytes().to_vec()))"""
+        if rust.count(result) != 1:
+            raise ValueError("review final error result, visible stack and count")
         host = (ROOT / "src/host_api.rs").read_text(encoding="utf8")
+        classify = """        let allocation_failed =
+            results == -5 || (results < 0 && self.host_allocation_error(&s.get(-1)));
+        let outcome = if results < 0 {
+            let error = s.get(-1);
+            self.host_thrown_value(&error);
+            self.raise(error)"""
+        defer = """        let resetting = self.threads.closing_self();
+        if results < 0
+            && (resetting || !self.finalizing())
+            && let Some(failure) = &mut self.threads.peer_failure
+            && failure.id == self.threads.current
+            && (resetting || self.debug_state.stack.len() == failure.unprotected + 1)
+        {
+            // lua_resume exposes the innermost failed frame. Keep its
+            // stack even when it has no pending close method. A self-close
+            // bypasses every protection boundary and discards that stack.
+            let expose = !resetting && failure.deferred.is_empty();
+            if !resetting {
+                if !expose || allocation_failed {
+                    // The forwarded callee error and client_oom's own
+                    // slot are not caller temporaries.
+                    s.values.pop();
+                }
+                if failure.unprotected != 0
+                    && let Some(function) = self.debug_state.stack.last()
+                {
+                    failure.failed_calls.push(function.clone());
+                }
+            }
+            if !resetting || !closing.is_empty() {
+                let stack = std::mem::replace(s, ApiStack::new(&[], vec![])?);
+                failure
+                    .deferred
+                    .push(super::test_api::ApiContinuation::peer(stack, closing, None));
+            }
+            return outcome;
+        }"""
+        expose = """                if !self.threads.closing_self()
+                    && let Some(inner) = frame.deferred.first_mut()
+                {
+                    inner.swap_peer_slots(&mut slots);"""
+        api = (ROOT / "src/test_api.rs").read_text(encoding="utf8")
+        exchange = "std::mem::swap(&mut self.slots.values, slots);"
+        if (host.count(classify) != 1 or host.count(defer) != 1 or host.index(classify) >= host.index(defer)
+                or rust.count(expose) != 1 or api.count(exchange) != 1):
+            raise ValueError("review callback failure classification, deferred frames and exposure")
         publish = """            let caller = self.threads.current;
             let current = id == caller;
             let mut markers = vec![];
@@ -335,6 +412,18 @@ def check(module, model, name):
 """
         if host.count(publish) != 1 or host.count(restore) != 1 or host.index(publish) >= host.index(restore):
             raise ValueError("direct thread handoff changed")
+        detachment = """pub(super) fn detach_scope(env: &mut Env, base: usize, closers: &mut [Slot]) {
+    let mut pending = closers.iter_mut().peekable();
+    for (_, cell) in Rc::make_mut(&mut env.bindings).iter_mut().skip(base) {
+        let copy = Rc::new(RefCell::new(cell.borrow().clone()));
+        if let Some(marker) = pending.next_if(|slot| Rc::ptr_eq(slot, cell)) {
+            *marker = copy.clone();
+        }
+        *cell = copy;
+    }
+}"""
+        if (ROOT / "src/locals.rs").read_text(encoding="utf8").count(detachment) != 1:
+            raise ValueError("review detached binding and close marker order")
     if name == "number_step":
         for variant in ("Numeral", "NumberStep"):
             declaration, = re.findall(rf"^enum {variant} \{{.*?^\}}$", rust, re.S | re.M)
@@ -1331,12 +1420,30 @@ def check(module, model, name):
                 if let Some(value) = top {
                     *error = value.clone();
                 }"""
-        replay = """            if exposed {
-                if let Some(frame) = self.threads.failed_lua(id) {
-                    let _ = frame.load_error_slots(&mut slots);
+        replay = """        if self.peer.is_some() && id != self.threads.current {
+            if self.threads.host_lua_status(id) == "normal" {
+                return Err("cannot close a normal coroutine".into());
+            }
+            let exposed = matches!(
+                self.threads.states.get(&id),
+                Some(State::Failed(_, _, Failure::Exposed))
+            );
+            if (exposed || self.threads.visible_callback(id))
+                && let Some(mut slots) = self.threads.test_slots.remove(&id)
+            {
+                if exposed {
+                    if let Some(frame) = self.threads.failed_lua(id) {
+                        let _ = frame.load_error_slots(&mut slots);
+                    }
+                    let _ = self.close_error(id, &slots);
                 }
-                let _ = self.close_error(id, &slots);
-            }"""
+                self.threads.swap_peer_slots(id, &mut slots);
+            }
+            let result = self.close_target(id, id == 0, false)?;
+            self.threads.test_slots.remove(&id);
+            return Ok(result);
+        }
+        self.close_target(id, false, false)"""
         if (threads.count(handoff) != 1 or threads.count(select) != 1
                 or threads.count(replay) != 1 or threads.count("self.close_error(id, slots)") != 1):
             raise ValueError("review C resume error transfer and close-time top selection")
@@ -1744,7 +1851,9 @@ def check(module, model, name):
                     }
                     clean_exit = false;
                     outcome = Err(msg);"""
-        reverse = "for target in closers.into_iter().rev() {"
+        reverse = """        let mut remaining = closers.into_iter();
+        let mut detached = false;
+        while let Some(target) = remaining.next_back() {"""
         carry = """                Ok(_) => {
                     self.pending_error = pending;
                     record_close_success(&mut self.close_handler, transformed);
@@ -1922,6 +2031,23 @@ def check(module, model, name):
         definitions = re.findall(record, rust, re.M | re.S)
         if len(definitions) != 1 or definitions != re.findall(record, verus, re.M | re.S):
             raise ValueError("Immediate fields mismatch")
+    if name == "parked_suffix":
+        clauses = """
+            invariant
+                n<=frames.len(),
+                forall |j:int| n<=j<frames.len() ==> #[trigger] eligible(frames@[j],thread,depth),
+            decreases n,
+        {"""
+        use = """        let first = parked_suffix(&self.parked, thread, depth);
+        for frame in self.parked[first..].iter_mut().rev() {
+            if let Some(cells) = self.slots.get_mut(frame.slots.clone()) {
+                <Slot as super::CloseTarget>::detach(cells);
+                frame.detached = true;
+            }
+        }"""
+        if verus.count(clauses) != 1 or rust.count(use) != 1:
+            raise ValueError("review marker boundary and active root detachment")
+        verus = verus.replace(clauses, " {")
     if name == "slot_prefix":
         if rust.count("use std::rc::Rc;") != 1:
             raise ValueError("root cell identity must use std::rc::Rc")
@@ -1996,6 +2122,18 @@ def check(module, model, name):
     if name == "constant_words":
         if rust.count("const SMALL: usize = 8;") != 1:
             raise ValueError("compiler inline literal capacity changed")
+    if name == "thread_baseline":
+        stacks = """    pub(super) fn thread_cost(&self, threads: &super::coroutine::Threads) -> u128 {
+        let mut total = thread_baseline(threads.test_count() - 1);
+        for (&id, &(bytes, frames)) in &self.stack_bytes {
+            if threads.has_thread(id) {
+                total = replace_thread(total, bytes, frames);
+            }
+        }
+        total
+    }"""
+        if rust.count(stacks) != 1:
+            raise ValueError("review thread inventory and override filtering")
     if name == "external_bytes":
         gc = (ROOT / "src/gc.rs").read_text(encoding="utf8")
         exports = """                    bytes += 1624 + 128 * 8 + peer.thread_cost(&self.threads);
@@ -2095,6 +2233,48 @@ def check(module, model, name):
         for source in (vm, verus):
             if source.count("const NATIVE_LIMIT: usize = 200;") != 1:
                 raise ValueError("review handler overflow and reserve depth")
+        diagnostic = """    pub(super) fn generated_diagnostic(&mut self, message: &str) -> Value {
+        let value = super::bytes(message);
+        #[cfg(all(feature = "c-host", target_os = "linux"))]
+        if let Err(reason) = self.host_string_result(&value) {
+            return self
+                .pending_error
+                .take()
+                .unwrap_or_else(|| super::bytes(&reason));
+        }
+        value
+    }
+
+    pub(super) fn take_protected_error(&mut self, message: &str) -> Value {
+        match self.pending_error.take() {
+            Some(Value::Nil) => self.generated_diagnostic("<no error object>"),
+            Some(value) => value,
+            None => self.generated_diagnostic(message),
+        }
+    }"""
+        entry = """        let previous = self.threads.overflow_handler;
+        // Explicit error objects can have the same text as a VM overflow.
+        if self.pending_error.is_none() && message == super::coroutine::STACK_OVERFLOW {
+            self.threads.overflow_handler = Some(self.threads.current);
+        }
+        let mut error = self
+            .pending_error
+            .take()
+            .unwrap_or_else(|| self.generated_diagnostic(message));
+        #[cfg(feature = "c-host")]
+        if self.host_allocation_error(&error) {
+            self.threads.overflow_handler = previous;
+            return error;
+        }
+"""
+        marker = """    pub(super) fn host_allocation_error(&self, error: &Value) -> bool {
+        matches!(error, Bytes(s) if self.peer.as_ref().is_some_and(|peer| {
+            peer.allocation_error.as_ptr() == Rc::as_ptr(s)
+        }))
+    }"""
+        api = (ROOT / "src/host_api.rs").read_text(encoding="utf8")
+        if rust.count(diagnostic) != 1 or api.count(marker) != 1:
+            raise ValueError("review generated diagnostics, nil substitution and allocation identity")
         loop = """        let initial = self.native_depth;
         #[cfg(feature = "c-host")]
         let mut exhausted = true;
@@ -2151,7 +2331,7 @@ def check(module, model, name):
         self.native_depth = initial;
         self.threads.overflow_handler = previous;
         result"""
-        if rust.count(loop) != 1:
+        if rust.count(entry + loop) != 1:
             raise ValueError("review retry, roots, first result and depth restoration")
         debug = (ROOT / "src/debug.rs").read_text(encoding="utf8")
         if debug.count("if result.is_err() && retain_failure {\n            return result;") != 1:
@@ -2265,10 +2445,40 @@ def check(module, model, name):
             ("coroutine", "target", "method", "action = ByteExit::TailCall(method, args);"),
         ):
             path = (ROOT / f"src/{file}.rs").read_text()
-            transfer = (
-                f"let {target} = self.call_redirect(&{receiver}, &mut redirects)?;\n"
-                f"args.insert(0, {receiver});\n{dispatch}\ncontinue;"
-            )
+            lookup = f"let {target} = self.call_redirect(&{receiver}, &mut redirects)?;\n"
+            if file == "coroutine":
+                lookup = """let method = self.call_redirect(&target, &mut redirects);
+#[cfg(feature = "c-host")]
+if let Err(message) = &method
+    && stack.is_empty()
+    && self.debug_state.stack.is_empty()
+    && let Some(failure) = &self.threads.peer_failure
+    && failure.id == self.threads.current
+{
+    // No call frame was entered. Keep the entire base,
+    // including receivers inserted by earlier redirects.
+    let id = failure.id;
+    let mut slots = self.threads.peer_prefix.remove(&id).unwrap_or_default();
+    slots.push(target);
+    slots.extend(args);
+    let error = self.generated_diagnostic(message);
+    if !self.host_allocation_error(&error) {
+        slots.push(error.clone());
+    }
+    self.pending_error = Some(error);
+    self.threads.test_slots.insert(id, slots);
+    return Err(message.clone());
+}
+let method = method?;
+"""
+                restore = """                let mut slots = if stack.is_empty() {
+                    self.threads.test_slots.remove(&id).unwrap_or_default()
+                } else {
+                    Vec::new()
+                };"""
+                if path.count(restore) != 1:
+                    raise ValueError("review direct resume failure slot restoration")
+            transfer = lookup + f"args.insert(0, {receiver});\n{dispatch}\ncontinue;"
             if path.count(indent(transfer, " " * 20)) != 1:
                 raise ValueError(f"review {file} receiver insertion and redirect order")
     if name == "fast_placement":
@@ -2618,12 +2828,26 @@ def check(module, model, name):
                     }"""
         storage = (ROOT / "src/storage.rs").read_text(encoding="utf8")
         capacity = "guest_storage(self.array.capacity(), self.sparse.capacity())"
+        strings = """                    for (key, value) in table.stored_entries() {
+                        if let Key::Bytes(s) = key {
+                            bytes += strings.charge(s);
+                        }
+                        if let Value::Bytes(s) = value {
+                            bytes += strings.charge(super::ByteKey::Shared(s.clone()));
+                        }
+                    }
+                }"""
+        control = (ROOT / "src/host_control.rs").read_text(encoding="utf8")
+        reply = "Float(v) => super::super::gc::count_result(v, a == 4),"
+        if (gc.count(strings) != 1 or gc.count("return Ok(Value::Float(guest_kib(bytes)));") != 1
+                or control.count(reply) != 1):
+            raise ValueError("review table string occurrences and count conversion")
         if gc.count(header) != 1 or gc.count(replace_header) != 1 or storage.count(capacity) != 1:
             raise ValueError("review template and userdata table header deductions")
         sweep = gc.split("    fn sweep(&mut self,", 1)[1].split("\n    }", 1)[0]
         detach = verus.split("    fn detach(&mut self,obj:Object)", 1)[1].split("\n    }", 1)[0]
         pattern = (r"(?m)^ *(Object::(?:Table|Function)\(id\) => \{|"
-                   r"self\.(?:metatables|callbacks|callback_slots|api_closures|byte_functions|threads|readers)"
+                   r"self\.(?:metatables|callbacks|callback_slots|api_closures|byte_functions|joined|threads|readers)"
                    r"\.(?:remove|forget_wrapper)\(&?id\);)$")
         clear = """                forget_template(&mut self.templates,id);
                 self.metatables.remove(&id);
@@ -2657,8 +2881,9 @@ def check(module, model, name):
         if (detach.count(clear) != 1 or peer.count(initial) != 1
                 or peer.count("templates: Vec<bool>,") != 1):
             raise ValueError("review initial template visibility or clearing order")
+        sweep = sweep.replace("self.upvalue_ids.joined.remove(&id);", "self.joined.remove(&id);")
         actual = re.findall(pattern, sweep)
-        if len(actual) != 9 or actual != re.findall(pattern, detach):
+        if len(actual) != 10 or actual != re.findall(pattern, detach):
             raise ValueError("review metadata detach dispatch and order")
         release = verus.split("fn release_payload<K,C,S,F>", 1)[1].split("\n}", 1)[0]
         table = """            sizes.set(id,0);

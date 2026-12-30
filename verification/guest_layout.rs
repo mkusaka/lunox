@@ -1,4 +1,7 @@
 //! LP64 guest costs. Inputs describe guest slots, not Rust arena bytes.
+#[path = "host_stack.rs"]
+mod host_stack;
+use self::host_stack::{StackSnapshot,stack_ok,stack_cost,charge_stacks};
 use std::collections::BTreeSet;
 use vstd::laws_cmp::{obeys_cmp, obeys_cmp_concrete_eq};
 use vstd::prelude::*;
@@ -353,7 +356,7 @@ fn install_owners(c:&mut StringCensus,src:&[(u64,bool)],Ghost(h):Ghost<Seq<Strin
 // Thread bytes are supplied by the stack census. The OOM token denotes
 // the contents of the borrowed 17-byte diagnostic on the host path.
 pub(crate) struct HostLayout {
-    threads:u128,
+    threads:StackSnapshot,
     extra_kib:u32,
     oom:u64,
     copies:Vec<Export>,
@@ -367,14 +370,14 @@ pub(crate) closed spec fn host_projection(peer:Option<&HostLayout>) -> (Seq<Stri
             let memory=(17usize,p.oom,0u64);
             let (history,orphan)=exports(p.copies@,seq![memory],p.copies@.len());
             let (ids,headers)=owners(p.external@,p.external@.len());
-            (history,ids,1624+128*8+p.threads+p.extra_kib*1024+census(history)+orphan+headers)
+            (history,ids,1624+128*8+stack_cost(&p.threads)+p.extra_kib*1024+census(history)+orphan+headers)
         },
     }
 }
 
 pub(crate) closed spec fn host_ready(peer:Option<&HostLayout>) -> bool {
     &&& host_projection(peer).2<=u128::MAX
-    &&& match peer { Some(p)=>p.copies.len()<=9223372036854775807int, None=>true }
+    &&& match peer { Some(p)=>stack_ok(&p.threads) && p.copies.len()<=9223372036854775807int, None=>true }
 }
 
 pub(crate) fn seed_strings(peer:Option<&HostLayout>) -> (out:(StringCensus,u128))
@@ -396,6 +399,7 @@ pub(crate) fn seed_strings(peer:Option<&HostLayout>) -> (out:(StringCensus,u128)
     assert(seen(empty)==Set::<(bool,u64)>::empty());
     assert(tracks(&strings,empty));
     let Some(p)=peer else {return (strings,0);};
+    let threads=charge_stacks(&p.threads);
     let memory=(17usize,p.oom,0u64);
     let ghost initial=seq![memory];
     assert(observed(empty,(memory,None),strings.external@) =~= initial);
@@ -404,8 +408,8 @@ pub(crate) fn seed_strings(peer:Option<&HostLayout>) -> (out:(StringCensus,u128)
     let ghost after=exports(p.copies@,initial,p.copies@.len());
     assert(a+b==census(after.0)+after.1);
     let c=install_owners(&mut strings,p.external.as_slice(),Ghost(after.0));
-    assert(host_projection(peer).2==1624+128*8+p.threads+p.extra_kib*1024+a+b+c);
-    let bytes=1624+128*8+p.threads+(p.extra_kib as u128)*1024+a+b+c;
+    assert(host_projection(peer).2==1624+128*8+threads+p.extra_kib*1024+a+b+c);
+    let bytes=1624+128*8+threads+(p.extra_kib as u128)*1024+a+b+c;
     (strings,bytes)
 }
 

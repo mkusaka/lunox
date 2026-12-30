@@ -1,9 +1,10 @@
+local expected = debug.getinfo(1,"S").source == "=?" and "(temporary)" or "x"
         local function implicit(x)
             local guard <close> = setmetatable({},{__close=function()
                 x=11
                 local name,v=debug.getlocal(2,1)
-                assert(name=="x" and v==1)
-                assert(debug.setlocal(2,1,42)=="x" and x==11)
+                assert(name==expected and v==1)
+                assert(debug.setlocal(2,1,42)==expected and x==11)
             end})
         end
         implicit(1)

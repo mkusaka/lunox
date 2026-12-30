@@ -54,6 +54,42 @@ impl Rc {
     }
 }
 
+// Slot ranges are opaque to this decision. The production loop reads
+// only the dynamic thread, native protection depth, and detached bit.
+struct Parked {
+    thread: usize,
+    depth: usize,
+    detached: bool,
+}
+
+spec fn eligible(frame:Parked,thread:usize,depth:usize) -> bool {
+    frame.thread==thread && frame.depth==depth && !frame.detached
+}
+
+    fn parked_suffix(frames: &[Parked], thread: usize, depth: usize) -> (first: usize)
+        ensures
+            first<=frames.len(),
+            forall |j:int| first<=j<frames.len() ==> #[trigger] eligible(frames@[j],thread,depth),
+            first>0 ==> !eligible(frames@[first-1],thread,depth),
+    {
+        // START RUST
+        let mut n = frames.len();
+        while n != 0
+            invariant
+                n<=frames.len(),
+                forall |j:int| n<=j<frames.len() ==> #[trigger] eligible(frames@[j],thread,depth),
+            decreases n,
+        {
+            let frame = &frames[n - 1];
+            if frame.thread != thread || frame.depth != depth || frame.detached {
+                return n;
+            }
+            n -= 1;
+        }
+        n
+        // END RUST
+    }
+
     fn slot_prefix(old: &[Slot], want: &[Slot]) -> (kept: usize)
         ensures
             kept<=old.len(), kept<=want.len(),
@@ -212,6 +248,26 @@ fn replace_and_return(roots:&mut Roots,a:&[Slot],b:&[Slot],c:&[Slot],d:&[Slot])
     assert(roots.slots@.take(start.slots as int) =~= caller);
     roots.restore(again);
 }
+
+// Register the marker identities above the caller's roots. A child may
+// replace its own complete register bank before returning. The parked
+// interval and the roots below it must still be exactly recoverable.
+fn parked_caller(roots:&mut Roots,markers:&[Slot],a:&[Slot],b:&[Slot],c:&[Slot],d:&[Slot])
+    requires
+        old(roots).slots.len()+markers.len()+a.len()+b.len()<=usize::MAX,
+        old(roots).slots.len()+markers.len()+c.len()+d.len()<=usize::MAX,
+    ensures
+        final(roots).slots@==old(roots).slots@+markers@,
+        final(roots).slots@.subrange(old(roots).slots.len() as int,final(roots).slots.len() as int)==markers@,
+        final(roots).extras@==old(roots).extras@,
+        final(roots).objects@==old(roots).objects@,
+{
+    let ghost caller=roots.slots@;
+    roots.slots.extend_from_slice(markers);
+    replace_and_return(roots,a,b,c,d);
+    assert(roots.slots@.subrange(caller.len() as int,roots.slots.len() as int) =~= markers@);
+}
+
 }
 }
 

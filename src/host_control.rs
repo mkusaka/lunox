@@ -88,8 +88,7 @@ impl Lua {
         };
         Ok(match value {
             Bool(v) => i64::from(v),
-            Float(v) if a == 4 => (v.fract() * 1024.0) as i64,
-            Float(v) => v as i64,
+            Float(v) => super::super::gc::count_result(v, a == 4),
             Int(v) => v,
             Bytes(v) if v.as_slice() == b"generational" => 7,
             Bytes(v) if v.as_slice() == b"incremental" => 8,

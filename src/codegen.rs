@@ -693,6 +693,7 @@ impl Generator<'_> {
         self.reserve_jump()
     }
 
+    #[cold]
     fn open_labels(&mut self, body: &Block, repeat: bool) -> Result<()> {
         // Labels at the end of a block are outside its locals, except
         // before 'until', where the condition can still use those locals.
@@ -753,7 +754,12 @@ impl Generator<'_> {
     }
 
     fn statements(&mut self, body: &Block, repeat: bool) -> Result<()> {
-        self.open_labels(body, repeat)?;
+        // Empty label scopes never shadow an outer target. Keep the
+        // label stack unallocated in functions without declarations.
+        let declared = body.iter().any(|s| matches!(s, Stmt::Label(_)));
+        if declared {
+            self.open_labels(body, repeat)?;
+        }
         let outer_line = self.line;
         let mut previous_nil = false;
         for stmt in body {
@@ -778,6 +784,14 @@ impl Generator<'_> {
         }
         self.flush_lines();
         self.line = outer_line;
+        if declared {
+            self.close_labels()?;
+        }
+        Ok(())
+    }
+
+    #[cold]
+    fn close_labels(&mut self) -> Result<()> {
         for label in self
             .labels
             .pop()
@@ -1178,6 +1192,7 @@ impl Generator<'_> {
         Ok(())
     }
 
+    #[cold]
     fn mark_label(&mut self, name: &str) -> Result<()> {
         let label = self
             .labels
@@ -1188,6 +1203,7 @@ impl Generator<'_> {
         Ok(())
     }
 
+    #[cold]
     fn jump_to(&mut self, name: &str) -> Result<()> {
         let scope = self
             .labels
@@ -2853,6 +2869,15 @@ print(obj:sum(1),get():sum(2),obj:abcdefghijklmnopqrstuvwxyz0123456789abcdef(3),
     }
 
     #[test]
+    fn unlabeled_blocks_keep_the_label_stack_unallocated() -> Result<()> {
+        let block = compile(b"do local x=1 if x then print(x) end end")?;
+        let mut generator = main_generator(None, None);
+        generator.statements(&block, false)?;
+        assert_eq!(generator.labels.capacity(), 0);
+        Ok(())
+    }
+
+    #[test]
     fn jumps_match_lua_5_5_1() -> Result<()> {
         for (source, expected) in [
             (
@@ -2860,6 +2885,14 @@ print(obj:sum(1),get():sum(2),obj:abcdefghijklmnopqrstuvwxyz0123456789abcdef(3),
                 "4\n",
             ),
             ("do goto done local x=9 ::done:: end print(1)", "1\n"),
+            (
+                "local n=0 ::again:: do do n=n+1 if n<4 then goto again end end end print(n)",
+                "4\n",
+            ),
+            (
+                "do do goto out end end print(0) ::out:: do ::a:: end ::a:: print(7)",
+                "7\n",
+            ),
             (
                 "local f={} local i=0 ::l:: i=i+1 local x=i f[i]=function() return x end if i<3 then goto l end print(f[1](),f[3]())",
                 "1\t3\n",

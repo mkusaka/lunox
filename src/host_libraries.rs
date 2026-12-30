@@ -12,6 +12,16 @@ impl Lua {
         Ok(id)
     }
 
+    // Private templates are not guest allocations. Register short names
+    // as each library publishes them, so later pushes can reuse the copy.
+    fn library_name(&mut self, _name: &[u8]) -> Result<()> {
+        #[cfg(target_os = "linux")]
+        if self.peer.as_ref().is_some_and(|peer| peer.custom_allocator) {
+            self.host_copy_string(_name, None)?;
+        }
+        Ok(())
+    }
+
     fn copy_library(&mut self, template: usize) -> Result<usize> {
         let entries: Vec<_> = self.tables[template]
             .stored_entries()
@@ -19,12 +29,18 @@ impl Lua {
             .collect();
         let table = self.library_table(entries.len())?;
         for (key, value) in entries {
+            #[cfg(target_os = "linux")]
+            if self.peer.as_ref().is_some_and(|peer| peer.custom_allocator) {
+                self.host_string_result(&key.value())?;
+                self.host_string_result(&value)?;
+            }
             self.checked_set(table, key, value)?;
         }
         Ok(table)
     }
 
     fn module_registry(&mut self, index: usize, field: &'static [u8]) -> Result<usize> {
+        self.library_name(field)?;
         let table =
             if let Table(id) = self.lookup(Table(self.registry), Key::literal(field).value())? {
                 id
@@ -77,18 +93,19 @@ impl Lua {
             self.host_new_table(globals, 0, BASE.len() + 2)?;
         }
         for &name in BASE {
+            self.library_name(name.as_bytes())?;
             let value = self.get_literal(catalog, name.as_bytes());
             self.assign(globals, Key::literal(name.as_bytes()), value)?;
         }
         for name in [b"_G".as_slice(), b"_VERSION"] {
+            self.library_name(name)?;
             self.assign(globals, Key::literal(name), Bool(false))?;
         }
         self.assign(globals, Key::literal(b"_G"), Table(globals))?;
-        self.assign(
-            globals,
-            Key::literal(b"_VERSION"),
-            self.get_literal(catalog, b"_VERSION"),
-        )?;
+        let version = self.get_literal(catalog, b"_VERSION");
+        #[cfg(target_os = "linux")]
+        self.host_string_result(&version)?;
+        self.assign(globals, Key::literal(b"_VERSION"), version)?;
         Ok(Table(globals))
     }
 
@@ -239,6 +256,8 @@ impl Lua {
             b"math" => self.install_random(table)?,
             b"string" => {
                 let mt = self.copy_library(string_mt)?;
+                // The official opener pushes the empty string to set its metatable.
+                self.library_name(b"")?;
                 self.checked_set(mt, Key::literal(b"__index"), Table(table))?;
                 self.set_raw_metatable(&bytes(""), Some(mt));
             }
@@ -288,6 +307,7 @@ impl Lua {
                 continue;
             }
             let loaded = self.module_registry(2, b"_LOADED")?;
+            self.library_name(name)?;
             let mut value = self.lookup(Table(loaded), Key::literal(name).value())?;
             if !truth(&value) {
                 value = self.peer_library(Value::bytes(name.to_vec()))?;

@@ -126,12 +126,26 @@ impl Lua {
         }
     }
 
-    pub(super) fn take_protected_error(&mut self, message: &str) -> Value {
-        Self::protected_error(
-            self.pending_error
+    // The VM creates a diagnostic only when there is no existing
+    // thrown object. Keep an allocator failure as its own error value.
+    pub(super) fn generated_diagnostic(&mut self, message: &str) -> Value {
+        let value = super::bytes(message);
+        #[cfg(all(feature = "c-host", target_os = "linux"))]
+        if let Err(reason) = self.host_string_result(&value) {
+            return self
+                .pending_error
                 .take()
-                .unwrap_or_else(|| super::bytes(message)),
-        )
+                .unwrap_or_else(|| super::bytes(&reason));
+        }
+        value
+    }
+
+    pub(super) fn take_protected_error(&mut self, message: &str) -> Value {
+        match self.pending_error.take() {
+            Some(Value::Nil) => self.generated_diagnostic("<no error object>"),
+            Some(value) => value,
+            None => self.generated_diagnostic(message),
+        }
     }
 
     // Errors in a message handler invoke the same handler again. Model
@@ -145,7 +159,12 @@ impl Lua {
         let mut error = self
             .pending_error
             .take()
-            .unwrap_or_else(|| super::bytes(message));
+            .unwrap_or_else(|| self.generated_diagnostic(message));
+        #[cfg(feature = "c-host")]
+        if self.host_allocation_error(&error) {
+            self.threads.overflow_handler = previous;
+            return error;
+        }
         let initial = self.native_depth;
         #[cfg(feature = "c-host")]
         let mut exhausted = true;

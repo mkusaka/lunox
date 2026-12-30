@@ -495,6 +495,21 @@ and control flow through callbacks.
   enclosing `lua_call` boundary even after a previous resume or reset.
   `lua_close` unwinds pending main-thread
   close methods with an initially clean status, leaving child threads alone.
+  The initial function of a Lua-created coroutine is visible to C. Lua
+  can resume a thread prepared by C, including a caller prefix below the
+  function. `coroutine.status` accounts for an empty or refilled base
+  stack and for inactive main threads.
+  With a custom allocator, opening libraries registers module and field
+  names for reuse. Type names, coroutine status and locale results request
+  string storage only when their interned text is missing.
+  A fresh VM diagnostic also requests string storage when a custom
+  allocator is installed. If that request fails, the memory error bypasses
+  the message handler and replaces the missing diagnostic.
+  For `error` and `assert`, the default message, source location,
+  concatenated text and nil replacement are separate allocation points.
+  A failed resume exposes only those temporaries already constructed.
+  A non-callable resume target leaves the base prefix, attempted function,
+  implicit receivers, arguments and diagnostic on the failed thread.
   Refused resume attempts leave the result count untouched.
   When a direct C callback yields or fails, its stack slots are visible
   through the thread and debug APIs. An edited to-be-closed slot uses

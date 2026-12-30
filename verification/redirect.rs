@@ -209,6 +209,57 @@ verus! {
         preflight_dispatch(before,head(route,peer),args,0);
     }
 
+    // No frame was entered when direct resume failed. The target was
+    // never inserted as a receiver. The previous receivers are already
+    // part of args and retain their reverse traversal order.
+    spec fn failed_base(prefix:Seq<int>,last:int,actual:Seq<int>,error:int,oom:bool) -> Seq<int> {
+        let slots=prefix.push(last)+actual;
+        if oom {slots} else {slots.push(error)}
+    }
+
+    spec fn saved_slot(slots:Seq<int>,start:int,i:int) -> int {
+        slots[start+i]
+    }
+
+    proof fn failed_resume(h:Heap,prefix:Seq<int>,route:Seq<int>,last:int,args:Seq<int>,error:int,oom:bool)
+        requires
+            follows(h,route,last),route.len()<=15,
+            h(last)==Target::Missing || (route.len()==15 && h(last) is Forward),
+        ensures
+            resolve(h,head(route,last),args,0)==if h(last)==Target::Missing {
+                Result::TypeError(last)
+            } else { Result::TooLong },
+            ({
+                let slots=failed_base(prefix,last,arguments(route,args),error,oom).push(error);
+                let start=prefix.len()+1;
+                &&& slots.len()==start+route.len()+args.len()+(if oom {1int} else {2int})
+                &&& slots.take(prefix.len() as int)==prefix
+                &&& slots[prefix.len() as int]==last
+                &&& forall |i:int| 0<=i<route.len() ==> #[trigger] saved_slot(slots,start,i)==route[route.len()-1-i]
+                &&& forall |i:int| 0<=i<args.len() ==> #[trigger] saved_slot(slots,start+route.len(),i)==args[i]
+                &&& slots.last()==error
+                &&& (!oom ==> slots[slots.len()-2]==error)
+            }),
+    {
+        route_result(h,route,last,args,0);
+        let actual=arguments(route,args);
+        let slots=failed_base(prefix,last,actual,error,oom).push(error);
+        let start=prefix.len()+1;
+        let before=prefix.push(last)+actual;
+        assert(slots.take(before.len() as int) =~= before);
+        assert(slots.take(prefix.len() as int) =~= prefix);
+        assert forall |i:int| 0<=i<route.len() implies
+            #[trigger] saved_slot(slots,start,i)==route[route.len()-1-i] by {
+            assert(slots[start+i]==actual[i]);
+            assert(actual[i]==route[route.len()-1-i]);
+        }
+        assert forall |i:int| 0<=i<args.len() implies
+            #[trigger] saved_slot(slots,start+route.len(),i)==args[i] by {
+            assert(slots[start+route.len()+i]==actual[route.len()+i]);
+            assert(actual[route.len()+i]==args[i]);
+        }
+    }
+
     proof fn last_receiver(h:Heap,route:Seq<int>,last:int,args:Seq<int>)
         requires follows(h,route,last),route.len()==15,
         ensures resolve(h,head(route,last),args,0)==match h(last) {

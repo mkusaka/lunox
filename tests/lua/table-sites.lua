@@ -1,9 +1,12 @@
 local function check()
+    -- Stripping removes lexical names, but leaves field constants intact.
+    local stripped = debug.getinfo(1, "S").source == "=?"
     local alias = table.move
     local m = {alias, copy = alias, ['prefix\0suffix'] = alias}
     local t = setmetatable({}, {__index=table})
     local function fails(call,name,n)
         local ok,why = pcall(call)
+        if stripped and (name == "alias" or name == "forwarded") then name = "?" end
         local what = "bad argument #"..n.." to '"..name.."' (number expected, got boolean)"
         assert(not ok and why:find(what,1,true), tostring(why))
     end
@@ -42,7 +45,7 @@ local function check()
     reason(function() return methods:copy(false,1,2) end,
            "calling 'copy' on bad self (number expected, got table)")
     reason(function() return nested(false,1,2) end,
-           "bad extra argument #2 to 'nested' (number expected, got table)")
+           "bad extra argument #2 to '"..(stripped and "?" or "nested").."' (number expected, got table)")
 
     -- Native tail calls retain the same protection and resumption path.
     local function pause()
@@ -61,9 +64,9 @@ local function check()
     local alias_move = table.move
     local method = {copy=alias_move}
     traceback_site(function() return table.move({},false) end, "field 'move'")
-    traceback_site(function() return alias_move({},false) end, "upvalue 'alias_move'")
+    traceback_site(function() return alias_move({},false) end, stripped and "upvalue '?'" or "upvalue 'alias_move'")
     traceback_site(function() return method:copy(false) end, "method 'copy'")
-    traceback_site(function() return type() end, "global 'type'")
+    traceback_site(function() return type() end, stripped and "field 'type'" or "global 'type'")
     method.abcdefghijklmnopqrstuvwxyz0123456789abcdef = alias_move
     traceback_site(function() return method:abcdefghijklmnopqrstuvwxyz0123456789abcdef(false) end,
                    "field 'abcdefghijklmnopqrstuvwxyz0123456789abcdef'")
@@ -118,16 +121,20 @@ local function check()
     body()
     debug.sethook()
     local seen=table.concat(events,",")
-    assert(seen=="call:nil:,return:nil:,call:m:local,return:m:local,"..
-        "call:m:upvalue,return:m:upvalue",seen)
+    local names = stripped
+        and "call:move:field,return:move:field,call:?:upvalue,return:?:upvalue"
+        or "call:m:local,return:m:local,call:m:upvalue,return:m:upvalue"
+    assert(seen=="call:nil:,return:nil:,"..names,seen)
 
     local redirected=setmetatable({},{__call=table.move})
-    traceback_site(function() return redirected(false) end, "upvalue 'redirected'")
+    traceback_site(function() return redirected(false) end,
+                   stripped and "upvalue '?'" or "upvalue 'redirected'")
     local calls={}
     debug.sethook(function(event)
         local info=debug.getinfo(2,"nftr")
         if info.func==table.move then
-            calls[#calls+1]=event..":"..info.name..":"..info.extraargs..":"..info.ntransfer
+            calls[#calls+1]=event..":"..tostring(info.name)..":"..info.namewhat..
+                ":"..info.extraargs..":"..info.ntransfer
         end
     end,"cr")
     redirected(1,0,1)
@@ -135,8 +142,11 @@ local function check()
     forward()
     debug.sethook()
     local trace=table.concat(calls,",")
-    assert(trace=="call:redirected:1:4,return:redirected:1:1,"..
-        "call:redirected:1:4,return:redirected:1:1",trace)
+    local expected = stripped
+        and "call:nil::1:4,return:nil::1:1,call:?:upvalue:1:4,return:?:upvalue:1:1"
+        or "call:redirected:local:1:4,return:redirected:local:1:1,"..
+            "call:redirected:upvalue:1:4,return:redirected:upvalue:1:1"
+    assert(trace==expected,trace)
 
     local pause=setmetatable({},{__call=coroutine.yield})
     local task=coroutine.create(function() return pause(11) end)

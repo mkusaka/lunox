@@ -748,6 +748,25 @@ impl Frame {
         }
     }
 
+    // A protected failure or coroutine reset closes all open upvalues
+    // across the affected frames before invoking any method. A closer
+    // that yields may revisit these frames, so detach each marker once.
+    pub(super) fn detach_failed_closers(&mut self) -> bool {
+        let mut changed = false;
+        for (&reg, marker) in self.closers.registers.iter().zip(&mut self.closers.values) {
+            if self
+                .regs
+                .get(reg)
+                .is_some_and(|cell| Rc::ptr_eq(cell, marker))
+            {
+                let value = marker.borrow().clone();
+                *marker = slot(value);
+                changed = true;
+            }
+        }
+        changed
+    }
+
     pub(super) fn next_closer(&mut self) -> Option<Value> {
         self.closers.pop_from(0).map(|cell| cell.borrow().clone())
     }
@@ -1073,7 +1092,15 @@ impl Lua {
                     let values = if frame.closers.values.is_empty() {
                         self.invoke_named(callee, args, name)?
                     } else {
-                        self.call_named(callee, args, name)?
+                        self.roots.park(
+                            &frame.closers.values,
+                            self.threads.current,
+                            self.native_depth,
+                        );
+                        let result = self.call_named(callee, args, name);
+                        self.roots
+                            .unpark(&mut frame.closers.values, result.is_err());
+                        result?
                     };
                     frame.accept(values)?
                 }
@@ -2469,4 +2496,41 @@ fn pending_count_validates_partial_spills_and_empty_results() {
         pending_count(1, usize::MAX, 2, usize::MAX),
         Some(usize::MAX - 1)
     );
+}
+
+#[test]
+fn a_deeper_failure_detaches_outer_close_markers_before_unwinding() -> Result<()> {
+    let source = br#"
+local mt={__close=function(s,e) print(s.tag,e) end}
+local function test(which)
+ local first <close> = setmetatable({tag='old'},mt)
+ local function capture() return first end
+ local guard={__close=function(t,e)
+    debug.setupvalue(capture,1,setmetatable({tag='new'},mt))
+    collectgarbage()
+ end}
+ if which==1 then
+   local second <close> = setmetatable({},guard)
+   error('oops',0)
+ else
+   local function nested()
+      local third <close> = setmetatable({},guard)
+      error('oops',0)
+   end
+   nested()
+ end
+end
+for i=1,2 do
+ print(pcall(test,i))
+ coroutine.wrap(function() print(pcall(test,i)) end)()
+end
+"#;
+    let mut vm = Lua::new();
+    vm.run(source)?;
+    let expected = b"old\toops\nfalse\toops\n".repeat(4);
+    assert_eq!(vm.take_output(), expected);
+    let p = crate::codegen::compile_chunk(source, b"=nested-error")?;
+    vm.run_bytecode(&crate::chunk::dump(&p, false)?)?;
+    assert_eq!(vm.take_output(), expected);
+    Ok(())
 }

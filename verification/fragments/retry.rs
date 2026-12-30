@@ -124,6 +124,92 @@ fn retry(initial:usize,raw:Value,overflow:Value,exhausted:Value,replies:&[Reply]
         error=report.value;
     }
 }
+
+// A failed reservation has an error message and possibly a pending
+// object. Tokens identify live values, independently of printed text.
+type Refusal = Option<(u64,Option<Value>)>;
+
+spec fn generated(message:u64,refusal:Refusal) -> Value {
+    match refusal {
+        None=>Value::Token(message),
+        Some((reason,None))=>Value::Token(reason),
+        Some((_,Some(error)))=>error,
+    }
+}
+
+fn diagnostic(message:u64,refusal:Refusal) -> (out:Value)
+    ensures out==generated(message,refusal),
+{
+    if let Some((reason,object))=refusal {
+        if let Some(error)=object {return error;}
+        return Value::Token(reason);
+    }
+    Value::Token(message)
+}
+
+// Direct protection substitutes the missing-object diagnostic even
+// when allocation of that diagnostic itself can fail.
+fn take_error(pending:&mut Option<Value>,message:u64,refusal:Refusal) -> (out:Value)
+    ensures
+        final(pending).is_none(),
+        out==match *old(pending) {
+            Some(Value::Nil)=>generated(0,refusal),
+            Some(v)=>v,
+            None=>generated(message,refusal),
+        },
+{
+    match pending.take() {
+        Some(Value::Nil)=>diagnostic(0,refusal),
+        Some(value)=>value,
+        None=>diagnostic(message,refusal),
+    }
+}
+
+spec fn original(pending:Option<Value>,message:u64,refusal:Refusal) -> Value {
+    match pending { Some(v)=>v,None=>generated(message,refusal) }
+}
+
+spec fn memory(error:Value,marker:Option<u64>) -> bool {
+    match error { Value::Token(id)=>marker==Some(id),_=>false }
+}
+
+// In contrast to take_error, a handler sees raw nil. A marked
+// allocation error passes through without consuming a callback report.
+fn guarded_retry(initial:usize,pending:&mut Option<Value>,message:u64,refusal:Refusal,
+                 marker:Option<u64>,overflow:Value,exhausted:Value,replies:&[Reply])
+    -> (out:(Failure,bool,Vec<Attempt>))
+    requires
+        memory(original(*old(pending),message,refusal),marker)
+            || replies.len()>=capacity(initial as int),
+    ensures ({
+        let raw=original(*old(pending),message,refusal);
+        let (failure,failed,calls)=out;
+        let n=calls.len();
+        &&& final(pending).is_none()
+        &&& failure.raw==raw
+        &&& trace(initial as int,raw,overflow,replies@,calls@)
+        &&& if memory(raw,marker) {
+            n==0 && !failed && failure.handled==raw
+        } else {
+            &&& n<=capacity(initial as int)
+            &&& failed ==> n==capacity(initial as int) && failure.handled==exhausted
+            &&& !failed ==> n>0 && replies@[n-1].ok
+                && failure.handled==selected(replies@[n-1].returns@)
+        }
+    }),
+{
+    let raw=match pending.take() {
+        Some(v)=>v,
+        None=>diagnostic(message,refusal),
+    };
+    if let Value::Token(id)=raw {
+        if marker==Some(id) {
+            return (Failure{raw,handled:raw},false,Vec::new());
+        }
+    }
+    assert(!memory(raw,marker));
+    retry(initial,raw,overflow,exhausted,replies)
+}
 }
 
 verus! {

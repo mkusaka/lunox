@@ -8,8 +8,8 @@ executable bodies of the core helpers with [coroutine.rs](../src/coroutine.rs).
   retaining its debug base. If it fails, no protection is present.
 - The recovery handler is selected for fresh errors at an xpcall frame.
   A successful close resumes a previously handled error and bypasses
-  the handler. The VM also suppresses handling for host allocation
-  errors, whose classification is outside this proof.
+  the handler. The retry model separately checks the host allocation
+  error bypass against a supplied identity marker.
 - Suspension pushes the exact error object and message and supplies
   the resource and error to the method in that order.
 - Resumption consumes exactly one matching activation, overwrites any
@@ -158,6 +158,16 @@ raises overflow before executing the handler. Depth 201 receives that
 error and depth 220 ends recovery. Starting from depth 3 therefore
 allows 196 regular calls and 19 reserve calls. The reserve also covers
 a handler that fails on overflow itself.
+
+Before the first attempt, `guarded_retry` consumes the pending object,
+including an explicit nil. Only an absent object needs a diagnostic.
+If its reservation fails, a supplied allocator error object takes
+priority over the fallback reason. A marker matching the selected
+error's identity bypasses all attempts. Equal text alone cannot trigger
+that comparison. The direct recovery path `take_error` generates the
+missing-object diagnostic for an explicit nil and allows that allocation
+to fail as well. The model assumes the supplied refusal outcome and
+marker represent the host immediately after diagnostic generation.
 
 For a sequence of callback reports, `retry` proves the depth and argument
 at each attempt, stopping at the first success or exactly at exhaustion.

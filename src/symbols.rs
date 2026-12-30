@@ -78,89 +78,81 @@ fn definition(p: &Proto, mut stop: usize, reg: usize) -> Option<usize> {
 }
 
 enum Origin<'a> {
-    Binding(&'a [u8], &'static str),
-    Writer(usize, Instruction),
+    Name(&'a [u8], &'static str),
+    Operation(usize, Instruction),
 }
 
-// Like basicgetobjname, stop before interpreting a table access. Only
-// local and upvalue names identify _ENV and only constants name keys.
+fn upvalue(p: &Proto, index: usize) -> &[u8] {
+    // Stripping the debug table removes the spelling, not the upvalue
+    // origin. Lua still prefers this over registry names.
+    p.debug
+        .upvalue_names
+        .get(index)
+        .and_then(Option::as_deref)
+        .unwrap_or(b"?")
+}
+
+// Follow only descending register moves. Table and key operands use
+// these basic origins without recursively expanding earlier accesses.
 fn origin(p: &Proto, mut pc: usize, mut reg: usize) -> Option<Origin<'_>> {
     loop {
-        if let Some(local) = p
+        if let Some(name) = p
             .debug
             .locals
             .iter()
             .filter(|v| (v.start_pc..v.end_pc).contains(&(pc as u32)))
             .nth(reg)
+            .and_then(|local| local.name.as_deref())
         {
-            return Some(Origin::Binding(local.name.as_deref()?, "local"));
+            return Some(Origin::Name(name, "local"));
         }
         let pos = definition(p, pc, reg)?;
         let ins = Instruction(p.code[pos]);
-        return match ins.name().ok()? {
+        return Some(match ins.name().ok()? {
             "MOVE" if ins.b() < reg => {
                 reg = ins.b();
                 pc = pos;
                 continue;
             }
-            "GETUPVAL" => Some(Origin::Binding(
-                p.debug
-                    .upvalue_names
-                    .get(ins.b())
-                    .and_then(Option::as_deref)
-                    .unwrap_or(b"?"),
-                "upvalue",
-            )),
-            "LOADK" => Some(Origin::Binding(field(p, ins.bx())?, "constant")),
+            "GETUPVAL" => Origin::Name(upvalue(p, ins.b()), "upvalue"),
+            "LOADK" => Origin::Name(field(p, ins.bx())?, "constant"),
             "LOADKX" => {
-                let extra = Instruction(*p.code.get(pos + 1)?);
-                if extra.name().ok()? != "EXTRAARG" {
+                let key = Instruction(*p.code.get(pos + 1)?);
+                if key.name().ok()? != "EXTRAARG" {
                     return None;
                 }
-                Some(Origin::Binding(field(p, extra.ax())?, "constant"))
+                Origin::Name(field(p, key.ax())?, "constant")
             }
-            _ => Some(Origin::Writer(pos, ins)),
-        };
+            _ => Origin::Operation(pos, ins),
+        });
     }
 }
 
 pub(super) fn register(p: &Proto, pc: usize, reg: usize) -> Option<(&[u8], &'static str)> {
     let (pos, ins) = match origin(p, pc, reg)? {
-        Origin::Binding(name, kind) => return Some((name, kind)),
-        Origin::Writer(pos, ins) => (pos, ins),
+        Origin::Name(name, kind) => return Some((name, kind)),
+        Origin::Operation(pos, ins) => (pos, ins),
     };
-    let kind = || match origin(p, pos, ins.b()) {
-        Some(Origin::Binding(b"_ENV", "local" | "upvalue")) => "global",
-        _ => "field",
+    let op = ins.name().ok()?;
+    let key = match op {
+        "GETTABUP" | "GETFIELD" => field(p, ins.c())?,
+        "SELF" => return Some((field(p, ins.c())?, "method")),
+        "GETI" => return Some((b"integer index", "field")),
+        "GETTABLE" | "GETVARG" => match origin(p, pos, ins.c()) {
+            Some(Origin::Name(key, "constant")) => key,
+            _ => b"?",
+        },
+        _ => return None,
     };
-    match ins.name().ok()? {
-        "GETTABUP" => {
-            let name = p
-                .debug
-                .upvalue_names
-                .get(ins.b())
-                .and_then(Option::as_deref);
-            Some((
-                field(p, ins.c())?,
-                if name == Some(b"_ENV") {
-                    "global"
-                } else {
-                    "field"
-                },
-            ))
-        }
-        "SELF" => Some((field(p, ins.c())?, "method")),
-        "GETFIELD" => Some((field(p, ins.c())?, kind())),
-        "GETI" => Some((b"integer index", "field")),
-        "GETTABLE" | "GETVARG" => {
-            let key = match origin(p, pos, ins.c()) {
-                Some(Origin::Binding(name, "constant")) => name,
-                _ => b"?",
-            };
-            Some((key, kind()))
-        }
-        _ => None,
-    }
+    let environment = if op == "GETTABUP" {
+        upvalue(p, ins.b()) == b"_ENV"
+    } else {
+        matches!(
+            origin(p, pos, ins.b()),
+            Some(Origin::Name(b"_ENV", "local" | "upvalue"))
+        )
+    };
+    Some((key, if environment { "global" } else { "field" }))
 }
 
 #[test]
@@ -196,5 +188,82 @@ fn large_global_names_in_bytecode_errors() -> Result<(), String> {
         .run_bytecode(&crate::chunk::dump(&p, false)?)
         .expect_err("missing global");
     assert!(error.contains("global 'missing'"), "{error}");
+    Ok(())
+}
+
+#[test]
+fn stripped_calls_keep_the_origin_without_inventing_upvalue_names() -> Result<(), String> {
+    let source = br#"
+local alias=table.move
+local function fail() return alias({},false,1,2) end
+local ok,e=xpcall(fail,debug.traceback)
+assert(not ok and e:find("to '?'",1,true) and e:find("[C]: in upvalue '?'",1,true),e)
+local function global() return type() end
+ok,e=xpcall(global,debug.traceback)
+assert(not ok and e:find("[C]: in field 'type'",1,true),e)
+local seen={}
+debug.sethook(function(event)
+    local info=debug.getinfo(2,"nf")
+    if info.func==table.move then seen[#seen+1]=info.namewhat..":"..info.name end
+end,"cr")
+local m=table.move
+m({},1,0,1)
+local function body() return m({},1,0,1) end
+body()
+debug.sethook()
+assert(table.concat(seen,",")=="field:move,field:move,upvalue:?,upvalue:?")
+"#;
+    let p = crate::codegen::compile_chunk(source, b"=stripped-sites")?;
+    crate::Lua::new().run_bytecode(&crate::chunk::dump(&p, true)?)?;
+    Ok(())
+}
+
+#[test]
+fn stripped_table_keys_follow_constant_moves_and_named_locals_hide_them() -> Result<(), String> {
+    let source = br#"
+local function fn()
+ local t={copy=table.move}
+ local key='copy'
+ local ignored=1
+ t[key]({},false)
+end
+local function alias()
+ local t={copy=table.move}
+ local key='copy'
+ local k=key
+ t[k]({},false)
+end
+local function label()
+ local t={copy=table.move}
+ local key='copy'
+ t[key]({},false)
+end
+local function simple()
+ local t={copy=table.move}
+ local key='copy'
+ local use=t[key]
+ use({},false)
+end
+for _,v in ipairs{fn,alias,label,simple} do
+ for _,strip in ipairs{false,true} do
+   local f=assert(load(string.dump(v,strip)))
+   local ok,msg=pcall(f)
+   print(strip,msg:match("to '([^']+)'"))
+ end
+end
+local function explicit()
+ local _ENV={move=table.move}
+ return move({},false)
+end
+for _,strip in ipairs{false,true} do
+ local f=assert(load(string.dump(explicit,strip)))
+ local ok,msg=xpcall(f,debug.traceback)
+ print(strip,msg:match("\n\t([^\n]+)"))
+end
+"#;
+    let p = crate::codegen::compile_chunk(source, b"=key-moves")?;
+    let mut vm = crate::Lua::new();
+    vm.run_bytecode(&crate::chunk::dump(&p, false)?)?;
+    assert_eq!(vm.take_output(), b"false\t?\ntrue\tcopy\nfalse\t?\ntrue\tcopy\nfalse\t?\ntrue\tcopy\nfalse\tuse\ntrue\tcopy\nfalse\t[C]: in global 'move'\ntrue\t[C]: in field 'move'\n");
     Ok(())
 }

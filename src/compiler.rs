@@ -148,7 +148,7 @@ pub(crate) fn parse_bounded(
         nesting: 0,
         loops: 0,
         vararg: true,
-        labels: HashMap::new(),
+        labels: None,
         literals: LiteralPool::default(),
         pending: Vec::new(),
         bindings: Vec::new(),
@@ -339,7 +339,7 @@ struct Parser<'a> {
     loops: usize,
     vararg: bool,
     bindings: Vec<Binding>,
-    labels: HashMap<String, u32>,
+    labels: Option<HashMap<String, u32>>,
     literals: LiteralPool,
     pending: Vec<(String, usize, u32)>,
 }
@@ -504,7 +504,7 @@ impl Parser<'_> {
     fn statements(&mut self) -> Parsed<Block> {
         let base = self.bindings.len();
         let first_jump = self.pending.len();
-        let mut labels = HashMap::new();
+        let mut labels = None;
         self.enter()?;
         let mut body = Vec::new();
         while !self.at_end() {
@@ -519,13 +519,16 @@ impl Parser<'_> {
                 self.expect("::")?;
                 if let Some(line) = self
                     .labels
+                    .get_or_insert_with(HashMap::new)
                     .insert(name.clone(), self.token_lines[first_token])
                 {
                     return Err(self.previous_error(&format!(
                         "label '{name}' already defined on line {line}"
                     )));
                 }
-                labels.insert(name.clone(), (body.len(), self.bindings.len()));
+                labels
+                    .get_or_insert_with(HashMap::new)
+                    .insert(name.clone(), (body.len(), self.bindings.len()));
                 body.push(Stmt::Label(name));
                 continue;
             }
@@ -590,6 +593,27 @@ impl Parser<'_> {
             }
             body.push(stmt);
         }
+        if let Some(labels) = labels {
+            self.finish_labels(&body, labels, base, first_jump)?;
+        } else {
+            // No declarations can consume a jump here. Propagate only
+            // jumps introduced by this block, without splitting the vector.
+            for (_, depth, _) in &mut self.pending[first_jump..] {
+                *depth = base;
+            }
+        }
+        self.nesting -= 1;
+        Ok(body)
+    }
+
+    #[cold]
+    fn finish_labels(
+        &mut self,
+        body: &Block,
+        labels: HashMap<String, (usize, usize)>,
+        base: usize,
+        first_jump: usize,
+    ) -> Parsed<()> {
         // Resolve in the innermost block first. A jump leaving this block
         // cannot use its locals to enter a new scope in the outer block.
         if self.pending.len() > first_jump {
@@ -614,11 +638,12 @@ impl Parser<'_> {
                 }
             }
         }
-        for name in labels.keys() {
-            self.labels.remove(name);
+        if let Some(visible) = self.labels.as_mut() {
+            for name in labels.keys() {
+                visible.remove(name);
+            }
         }
-        self.nesting -= 1;
-        Ok(body)
+        Ok(())
     }
 
     fn loop_body(&mut self, terminator: &'static str) -> Parsed<Block> {
@@ -1069,7 +1094,7 @@ impl Parser<'_> {
         let old = (self.loops, self.vararg);
         self.loops = 0;
         self.vararg = vararg.is_some();
-        let labels = std::mem::take(&mut self.labels);
+        let labels = self.labels.take();
         let pending = std::mem::take(&mut self.pending);
         let outer = std::mem::take(&mut self.lines);
         let body = self.block()?;
@@ -1446,6 +1471,7 @@ mod tests {
             "::a:: do ::a:: end",
             "goto a local x ::a:: return x",
             "do local x goto a end local y ::a:: return y",
+            "do do local x goto a end end local y ::a:: return y",
             "goto a global x ::a:: return",
             "for i=1,2 do goto l end local x ::l:: return x",
             "repeat goto a local x ::a:: until true",

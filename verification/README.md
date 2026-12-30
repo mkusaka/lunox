@@ -214,7 +214,20 @@ lifetimes remain outside these results.
 helper. Refused entries return the sentinel that preserves the caller's
 count. A yield reports its result suffix and a completed call counts the
 entire visible frame. The helper rejects oversized counts and suffixes
-longer than the frame. A separate sequence model verifies that exposing
+longer than the frame. For a failed direct entry, `direct_failure` appends
+the target and arguments to the caller prefix. An ordinary failure keeps
+the generated diagnostic on that frame. An allocation failure skips it.
+Both paths append the reported error and count the complete result.
+The model takes the allocation outcome as input.
+For callbacks, `retain_callback` distinguishes the first failed frame from
+outer frames forwarding an error. It removes a temporary transport slot
+for a known allocation failure before deferring the frame. Explicitly
+throwing the same text can change the error classification only after
+that decision. A self-reset retains just frames with close work.
+`expose_callback` swaps the innermost frame with the supplied base,
+preserves the other frames and appends the error result before counting.
+The model assumes the thread and protection boundary have matched.
+A separate sequence model verifies that exposing
 the callback frame and yielded suffix keeps the caller prefix separate,
 preserves root membership and splits edited slots from new arguments on
 resume. The model assumes correct enumeration of the prefix and visible
@@ -954,7 +967,7 @@ thread or the error and activation values for a failed one. Suspended
 threads visit activation values without an error prefix. The source
 checker pins these dispatch sites and both frame visitors. `trace_stack`
 constructs the activation sequence in order, including owner, registers,
-direct captures, pending results, varargs, closers, API slots and protected
+direct captures, varargs, closers, API slots and protected
 handlers. An owned Lua frame traces its owner and skips the frame's saved
 capture slice. An unowned frame visits the entire slice. The owner supplies
 the current captures through its function row. This assumes the supplied slices represent each borrowed
@@ -1093,8 +1106,18 @@ obtains those deltas by calling the executable string census for each
 guest-visible row in order, then passes them to `table_bytes`. Private
 templates leave the census unchanged. Userdata still contributes strings
 from its user values. Stored string occurrences, prior non-table costs
-and the external owner set are inputs. The model excludes the final
-conversion to a Lua number.
+and the external owner set are inputs. The Verus model stops before the
+conversion to a Lua number. `guest_bytes` combines this table walk with
+the closure census and host prefix. Its integer result includes each
+visible table header, storage or userdata layout, string charge, shared
+upvalue, closure and host contribution. The proof assumes that the input
+snapshots represent the same pass, thread presence matches the inventory
+and the positive charges fit before header deductions.
+The Kani harness `gc_count_round_trips_both_replies` checks the final
+binary64 conversion and both C query results for every whole KiB count
+from zero through `INT_MAX` and all ten-bit remainders. It assumes a
+single byte count for both queries. Counts whose whole part is outside
+the nonnegative C `int` range are outside this equivalence check.
 Detaching a function removes its callback, slots, API flag, coroutine
 wrapper and bytecode, leaving the table maps unchanged even when the
 same integer names a table. The mutable release
@@ -1782,6 +1805,11 @@ a non-function without a handler raises a type error, and a sixteenth
 redirect exceeds the limit. The checker compares the counter body
 verbatim and pins handler lookup and receiver insertion in both dispatch
 paths. The path proof assumes stable raw handlers before invocation.
+When a direct resume fails before entering a frame, `failed_resume`
+checks the target and the positions of all earlier receivers, original
+arguments and the one or two error slots above the saved base. The source checker pins
+both the failed dispatch and restoration of its slots. The proof assumes
+the stored prefix belongs to the active thread.
 For the same heap, the preflight proof shows that omitting receiver
 insertion still selects exactly the C callback reached by dispatch,
 including failed lookups and overlong chains. The checker pins the
@@ -2118,10 +2146,14 @@ set without changing either history of charged strings. Each registration
 adds the 32- or 48-byte header from `external_bytes`, even when two owner
 tokens coincide. The checker guards export processing before this step.
 `seed_strings` starts with three empty sets and no charges. With a host,
-it includes the state block, the initial string table, the supplied thread
-charge, extra string storage and the out-of-memory diagnostic. It then
+it includes the state block, the initial string table, the checked thread
+census, extra string storage and the out-of-memory diagnostic. It then
 processes exports and external owners in order. The diagnostic's content
 token and the host inventories are supplied by the caller.
+`charge_stacks` calls the stack census on the host's live child count
+and overrides. The supplied inventory must include the main thread and
+agree with every presence flag. Dead overrides are ignored. Live ones
+replace exactly one default stack with the reported stack and frame bytes.
 The model assumes accurate identity tokens and separate domains for short
 and long strings. It does not verify pointer provenance, set internals,
 source closure slot enumeration or the total returned to Lua by GC.
@@ -2415,7 +2447,11 @@ call on the failed thread itself, and direct `lua_setupvalue` before GC.
 
 When GC visits a failed Lua thread at the atomic phase, it clears the
 register suffix beyond the last committed API top. This preserves the
-visible row and is idempotent. `bitmap.rs` reasons about the resulting
+visible row and is idempotent. For any non-nil token, `committed_roots`
+shows that the cleared registers, API slots and saved error together
+contain the token exactly when it appears in the visible row or is a
+retained memory error. Clearing also preserves the error selected at
+close. `bitmap.rs` reasons about the resulting
 thread snapshot. A closure already scanned separately may keep a
 previous value marked for the current collection.
 
@@ -2449,7 +2485,10 @@ For two distinct failed register frames, `transfer_and_collect` in
 `failed_slots.rs` composes draining, appending, synchronization and
 atomic clearing. It reconstructs both visible rows and verifies the
 contents of every new destination register and every cleared source
-cell. It assumes disjoint register banks with no intervening guest code.
+cell. `transfer_roots` shows that, when both failed threads remain
+reachable, the two rows together preserve exactly the same non-nil
+identities, including any retained memory errors. This assumes disjoint
+register banks with no intervening guest code.
 
 ### Errors during ordinary scope unwinding
 
@@ -2477,3 +2516,29 @@ preserves old entries on successful moves and the original allocation
 on refusal. This harness checks handle stability and publication
 under those assumptions. The separate allocator tests use the full
 40-entry inline array and the actual Lua allocator interface.
+
+### Lexical close markers
+
+The [thread model](host_threads.rs) checks the cursor used when
+`detach_scope` walks the leaving suffix of a lexical scope. Given distinct
+binding cells and a strictly ordered subsequence of close positions, the
+cursor starts at zero, consumes a marker exactly at its position and
+ends with none left. The separate heap lemma models a fresh cell per
+copied binding. Debugger writes and writes through the original capture
+then affect different cells. The source guard pins the loop. Establishing
+the input invariants from arbitrary control flow and modeling allocation
+and borrow failures remain open.
+
+### Finalizer reservation arithmetic
+
+The Verus job also runs Z3 on [finalizer_reservation.smt2](finalizer_reservation.smt2).
+Four counterexample queries check the spare-frame count and allocation
+outcomes, preservation of live slots and callback storage across shrink,
+the 40-slot acceptance boundary and refusal path, and recovery after one
+more sweep with successful allocations. Inputs range over LP64 frame
+counts with 64 bytes per record fitting in a signed pointer difference,
+and stacks of 21 through 1,000,000 slots. Retry assumes the same active
+prefix, top and frame limit. These arithmetic results assume an acyclic
+list with the modeled sweep count and a realloc that preserves the live
+prefix on success and the old block on failure. They do not establish
+those pointer properties or execution of the finalizers themselves.

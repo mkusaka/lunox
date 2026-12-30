@@ -287,6 +287,42 @@ verus! {
         assert(entries@.take(i as int) =~= entries@);
         total
     }
+    // The inventory is used only to specify the count and the presence
+    // flags. The charge loop reads just the child count and overrides.
+    pub(crate) struct StackSnapshot {
+        children:usize,
+        entries:Vec<(usize,usize,usize)>,
+        present:Vec<bool>,
+        inventory:Vec<usize>,
+    }
+
+    pub(crate) closed spec fn stack_ok(s:&StackSnapshot) -> bool {
+        let live=s.inventory@.to_set();
+        &&& live.contains(0)
+        &&& live.len()==s.children+1
+        &&& s.children<=u64::MAX
+        &&& s.entries.len()==s.present.len()
+        &&& forall |j:int| 0<=j<s.entries.len() ==> (#[trigger] s.entries@[j]).1<=16000080
+            && s.entries@[j].2<=i64::MAX
+        &&& forall |j:int| 0<=j<s.entries.len() ==>
+            #[trigger] s.present@[j]==live.contains(s.entries@[j].0)
+        &&& forall |i:int,j:int| 0<=i<j<s.entries.len() ==>
+            (#[trigger] s.entries@[i]).0!=(#[trigger] s.entries@[j]).0
+    }
+
+    pub(crate) closed spec fn stack_cost(s:&StackSnapshot) -> int {
+        let live=s.inventory@.to_set();
+        s.children*216+remaining(s.entries@,live).len()*720+charged(s.entries@,live)
+    }
+
+    pub(crate) fn charge_stacks(s:&StackSnapshot) -> (total:u128)
+        requires stack_ok(s),
+        ensures total==stack_cost(s),
+    {
+        let ghost live=s.inventory@.to_set();
+        census(s.children,s.entries.as_slice(),s.present.as_slice(),Ghost(live))
+    }
+
 }
 
 // Model Vec's fallible reservation by an arbitrary success flag. The

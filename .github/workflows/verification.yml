@@ -38,6 +38,8 @@ jobs:
           curl -fsSL --retry 3 'https://github.com/verus-lang/verus/releases/download/release/0.2026.12.27.fb52791/verus-0.2026.12.27.fb52791-x86-linux.zip' -o verus.zip
           echo '5ba9497f2f90cf652b3aced4b5cb259cac6345b69f47c4c704c6a8702e78ac75  verus.zip' | sha256sum -c -
           unzip -q verus.zip
+          ./verus-x86-linux/z3 -smt2 verification/finalizer_reservation.smt2 > "$RUNNER_TEMP/reservations"
+          diff -u <(printf 'unsat\n%.0s' {1..4}) "$RUNNER_TEMP/reservations"
           python3 scripts/check_proof_bodies.py
           status=0
           for unit in verification/*.rs; do

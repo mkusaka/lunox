@@ -26,6 +26,77 @@ verus! {
         }
         // END RUST
     }
+
+    // The generated diagnostic is already present in a failed base
+    // unless its allocation failed. lua_resume adds one result in both
+    // cases. All earlier receiver tokens are part of the argument vector.
+    fn direct_failure(mut prefix:Vec<u64>,target:u64,mut args:Vec<u64>,
+                      error:u64,allocation_error:bool) -> (out:(Vec<u64>,Option<i64>))
+        requires
+            prefix.len()+args.len()+(if allocation_error {2int} else {3int})<=usize::MAX,
+        ensures ({
+            let base=prefix@.push(target)+args@;
+            let visible=if allocation_error {base.push(error)} else {base.push(error).push(error)};
+            &&& out.0@==visible
+            &&& out.1.is_some()==(visible.len()<=i32::MAX)
+            &&& (out.1.is_some() ==> out.1.unwrap()==visible.len())
+        }),
+    {
+        prefix.push(target);
+        prefix.append(&mut args);
+        if !allocation_error { prefix.push(error); }
+        prefix.push(error);
+        let count=resume_count(true,false,prefix.len(),prefix.len());
+        (prefix,count)
+    }
+
+    // The caller has matched the failing thread and unprotected depth.
+    // known_oom is read before an explicitly thrown message can change it.
+    fn retain_callback(deferred:&mut Vec<Vec<u64>>,mut frame:Vec<u64>,results:i64,
+                       known_oom:bool,resetting:bool,closing:bool)
+        requires results<0,old(deferred).len()<usize::MAX,
+        ensures ({
+            let n=old(deferred).len();
+            let discard=!resetting && (n>0 || results == -5 || known_oom);
+            let kept=if discard && frame.len()>0 {frame@.drop_last()} else {frame@};
+            &&& final(deferred).len()==n+if resetting && !closing {0int} else {1int}
+            &&& forall |i:int| 0<=i<n ==> (#[trigger] final(deferred)@[i])@==old(deferred)@[i]@
+            &&& (final(deferred).len()>n ==> final(deferred)@[n as int]@==kept)
+        }),
+    {
+        let allocation_failed=results == -5 || (results<0 && known_oom);
+        let expose=!resetting && deferred.is_empty();
+        if !resetting {
+            if !expose || allocation_failed {
+                frame.pop();
+            }
+        }
+        if !resetting || closing {
+            deferred.push(frame);
+        }
+    }
+
+    // On ordinary failure resume_target exchanges only the first frame.
+    // host_resume appends its one error result after that exchange.
+    fn expose_callback(deferred:&mut [Vec<u64>],mut base:Vec<u64>,error:u64)
+        -> (out:(Vec<u64>,Option<i64>))
+        requires old(deferred).len()>0,old(deferred)@[0].len()<usize::MAX,
+        ensures
+            final(deferred).len()==old(deferred).len(),
+            final(deferred)@[0]@==base@,
+            forall |i:int| 0<i<old(deferred).len() ==>
+                (#[trigger] final(deferred)@[i])@==old(deferred)@[i]@,
+            out.0@==old(deferred)@[0]@.push(error),
+            out.1.is_some()==(out.0.len()<=i32::MAX),
+            out.1.is_some() ==> out.1.unwrap()==out.0.len(),
+    {
+        if let Some(inner)=deferred.first_mut() {
+            std::mem::swap(inner,&mut base);
+        }
+        base.push(error);
+        let count=resume_count(true,false,base.len(),base.len());
+        (base,count)
+    }
 }
 
 // Project API values to opaque identities. Each suspended caller retains
@@ -227,6 +298,74 @@ verus! {
             (saved.is_some() ==> done[caller] == saved.unwrap()) &&
             (forall |t: usize| t != caller && t != target && m.dom().contains(t)
                 ==> #[trigger] done[t] == m[t])
+        }),
+    {}
+}
+
+// Project Rc::ptr_eq to equality of cell identities. The input markers
+// are a strictly ordered subsequence of the leaving bindings.
+verus! {
+    spec fn close_indices(pos: Seq<int>, base: int, end: int) -> bool {
+        &&& 0 <= base <= end
+        &&& forall |k:int| 0 <= k < pos.len() ==> base <= #[trigger] pos[k] < end
+        &&& forall |k:int,l:int| 0 <= k < l < pos.len() ==>
+            #[trigger] pos[k] < #[trigger] pos[l]
+    }
+
+    spec fn cursor(pos: Seq<int>, i: int, j: int) -> bool {
+        &&& 0 <= j <= pos.len()
+        &&& forall |k:int| 0 <= k < pos.len() ==>
+            ((#[trigger] pos[k] < i) == (k < j))
+    }
+
+    proof fn detach_start(pos: Seq<int>, base: int, end: int)
+        requires close_indices(pos,base,end),
+        ensures cursor(pos,base,0),
+    {}
+
+    // The pending iterator consumes a marker precisely when the copied
+    // cell is its original cell. No later marker can match that position.
+    proof fn detach_step(ids: Seq<int>, pos: Seq<int>, base: int, i:int, j:int)
+        requires ids.no_duplicates(), close_indices(pos,base,ids.len()),
+                 base <= i < ids.len(), cursor(pos,i,j),
+        ensures ({
+            let hit = j < pos.len() && ids[pos[j]] == ids[i];
+            (hit == (j < pos.len() && pos[j] == i)) &&
+            cursor(pos,i+1,if hit {j+1} else {j})
+        }),
+    {
+        let hit = j < pos.len() && ids[pos[j]] == ids[i];
+        if j < pos.len() {
+            assert(i <= pos[j] < ids.len());
+            if i != pos[j] { assert(ids[pos[j]] != ids[i]); }
+        }
+        let next = if hit {j+1} else {j};
+        assert forall |k:int| 0 <= k < pos.len() implies
+            ((#[trigger] pos[k] < i+1) == (k < next)) by {
+            if k > j { assert(pos[j] < pos[k]); }
+        }
+    }
+
+    proof fn detach_end(pos: Seq<int>, base: int, end: int, j:int)
+        requires close_indices(pos,base,end), cursor(pos,end,j),
+        ensures j == pos.len(),
+    {
+        if j < pos.len() { assert(pos[j] < end); }
+    }
+
+    // The debugger and marker use the same new suffix cell. Captures
+    // still use the old one, and outer locals keep sharing their cells.
+    proof fn detached_writes(heap:Map<int,int>, old_id:int, new_id:int,
+                             outer:int, captured:int, debug:int)
+        requires old_id != new_id, outer != old_id, outer != new_id,
+            heap.dom().contains(old_id), heap.dom().contains(outer),
+            !heap.dom().contains(new_id),
+        ensures ({
+            let copy = heap.insert(new_id,heap[old_id]);
+            let closure = copy.insert(old_id,captured);
+            let done = closure.insert(new_id,debug);
+            closure[new_id] == heap[old_id] && done[old_id] == captured &&
+            done[new_id] == debug && done[outer] == heap[outer]
         }),
     {}
 }
