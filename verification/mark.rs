@@ -6,7 +6,7 @@ use vstd::prelude::*;
 mod gc_graph;
 #[path = "fragments/queue_step.rs"]
 mod queue_step;
-use gc_graph::{Heap,enqueues,outgoing,Edges,precise};
+use gc_graph::{Heap,enqueues,outgoing,Edges,precise,ids};
 
 verus! {
     spec fn round(h:Heap, m:ISet<int>) -> ISet<int> {
@@ -628,10 +628,6 @@ verus! {
 // The abstract map may distinguish empty buckets from absent ones; both
 // give the same sequence. Key injectivity is needed when removing a bucket.
 verus! {
-    spec fn ids<K>(code:spec_fn(K)->int, xs:Seq<K>) -> Seq<int> {
-        Seq::new(xs.len(),|i:int| code(xs[i]))
-    }
-
     spec fn reflects<K>(code:spec_fn(K)->int,k:K,m:ISet<int>,p:Pending,
                         seen:Set<K>,wait:Map<K,Vec<K>>) -> bool {
         &&& m.contains(code(k))==seen.contains(k)
@@ -705,6 +701,122 @@ verus! {
             assert(ids(code,next)==xs.drop_last()+bucket(p,u));
         }
         lifo_refines(h,m,xs,p,ready,list);
+    }
+}
+
+// A record gives the pre-insertion map and the key and value in a Wait
+// event. Model entry(k).or_default().push(v) by the new bucket's content,
+// leaving its capacity and the map's internal node representation free.
+verus! {
+    type WaitTrace<K> = Seq<(Map<K,Vec<K>>,K,K)>;
+
+    spec fn values_for<K>(wait:Map<K,Vec<K>>,key:K) -> Seq<K> {
+        if wait.contains_key(key) { wait[key]@ } else { Seq::empty() }
+    }
+
+    spec fn wait_steps<K>(start:Map<K,Vec<K>>,steps:WaitTrace<K>,end:Map<K,Vec<K>>) -> bool
+        decreases steps.len(),
+    {
+        if steps.len()==0 { start==end }
+        else {
+            let (prior,key,value)=steps.last();
+            &&& wait_steps(start,steps.drop_last(),prior)
+            &&& end.contains_key(key)
+            &&& end==prior.insert(key,end[key])
+            &&& end[key]@==values_for(prior,key).push(value)
+        }
+    }
+
+    spec fn wait_labels<K>(code:spec_fn(K)->int,steps:WaitTrace<K>) -> Seq<(int,int)>
+        decreases steps.len(),
+    {
+        if steps.len()==0 { Seq::empty() }
+        else {
+            let (_,key,value)=steps.last();
+            wait_labels(code,steps.drop_last()).push((code(key),code(value)))
+        }
+    }
+
+    spec fn wait_pairs<K>(steps:WaitTrace<K>) -> Seq<(K,K)>
+        decreases steps.len(),
+    {
+        if steps.len()==0 { Seq::empty() }
+        else {
+            let (_,key,value)=steps.last();
+            wait_pairs(steps.drop_last()).push((key,value))
+        }
+    }
+
+    proof fn wait_encoding<K>(code:spec_fn(K)->int,steps:WaitTrace<K>)
+        ensures gc_graph::pair_ids(code,wait_pairs(steps))==wait_labels(code,steps),
+        decreases steps.len(),
+    {
+        let pairs=wait_pairs(steps);
+        if steps.len()>0 {
+            let rest=steps.drop_last();
+            let (_,key,value)=steps.last();
+            wait_encoding(code,rest);
+            assert(pairs.len()>0);
+            assert(pairs.drop_last() =~= wait_pairs(rest));
+            assert(pairs.last()==(key,value));
+        }
+    }
+
+    proof fn wait_refines<K>(code:spec_fn(K)->int,m:ISet<int>,p:Pending,seen:Set<K>,
+                             start:Map<K,Vec<K>>,steps:WaitTrace<K>,end:Map<K,Vec<K>>,k:K)
+        requires
+            wait_steps(start,steps,end),
+            reflects(code,k,m,p,seen,start),
+            forall |other:K| #[trigger] code(other)==code(k) ==> other==k,
+        ensures
+            reflects(code,k,m,append_all(p,wait_labels(code,steps)),seen,end),
+        decreases steps.len(),
+    {
+        if steps.len()>0 {
+            let (prior,key,value)=steps.last();
+            let rest=steps.drop_last();
+            wait_refines(code,m,p,seen,start,rest,prior,k);
+            let labels=wait_labels(code,rest);
+            let before=append_all(p,labels);
+            let list=wait_labels(code,steps);
+            assert(list.len()>0);
+            assert(list.drop_last() =~= labels);
+            assert(list.last()==(code(key),code(value)));
+            let after=append_all(p,list);
+            assert(after==before.insert(code(key),bucket(before,code(key)).push(code(value))));
+            if key==k {
+                let old_values=values_for(prior,k);
+                assert(bucket(before,code(k))==ids(code,old_values)) by {
+                    if !prior.contains_key(k) {
+                        assert(ids(code,old_values) =~= Seq::<int>::empty());
+                    }
+                }
+                assert(ids(code,end[k]@) =~= ids(code,old_values).push(code(value)));
+            } else {
+                assert(code(key)!=code(k));
+                assert(bucket(after,code(k))==bucket(before,code(k)));
+            }
+        }
+    }
+
+    proof fn waiting_after_scan<K>(
+        code:spec_fn(K)->int,m:ISet<int>,u:int,p:Pending,seen:Set<K>,
+        start:Map<K,Vec<K>>,steps:WaitTrace<K>,end:Map<K,Vec<K>>,
+    )
+        requires
+            wait_steps(start,steps,end),
+            forall |k:K| #[trigger] reflects(code,k,m.insert(u),p.remove(u),seen,start),
+            forall |k:K,j:K| #![trigger code(k),code(j)] code(k)==code(j) ==> k==j,
+        ensures
+            forall |k:K| #[trigger] reflects(code,k,m.insert(u),
+                consume(p,u,wait_labels(code,steps)),seen,end),
+    {
+        assert forall |k:K| #[trigger] reflects(code,k,m.insert(u),
+            consume(p,u,wait_labels(code,steps)),seen,end) by {
+            assert(reflects(code,k,m.insert(u),p.remove(u),seen,start));
+            assert forall |other:K| #[trigger] code(other)==code(k) implies other==k by {}
+            wait_refines(code,m.insert(u),p.remove(u),seen,start,steps,end,k);
+        }
     }
 }
 
@@ -957,6 +1069,151 @@ verus! {
         assert(m.subset_of(b));
         assert forall |v:int| registered.contains(v) implies b.contains(v) by {
             if !m.contains(v) { assert(extra.contains(v)); }
+        }
+    }
+}
+
+// A runtime trace records the actual collection views before each pop,
+// immediately after waking a key and at the end of the scan. The marked
+// identities and integer pending map are ghost state, initially empty.
+verus! {
+    struct Snapshot<K> {
+        stack:Seq<K>,
+        seen:Set<K>,
+        wait:Map<K,Vec<K>>,
+        marked:ISet<int>,
+        pending:Pending,
+    }
+
+    struct Visit<K> {
+        before:Snapshot<K>,
+        fresh:bool,
+        woken:Seq<K>,
+        left:Map<K,Vec<K>>,
+        ready:Seq<K>,
+        deferred:WaitTrace<K>,
+    }
+
+    spec fn work_view<K>(code:spec_fn(K)->int,s:Snapshot<K>) -> Work {
+        (true,s.marked,discovered(s.marked,ids(code,s.stack)),s.pending)
+    }
+
+    spec fn aligned<K>(code:spec_fn(K)->int,s:Snapshot<K>) -> bool {
+        forall |k:K| #[trigger] reflects(code,k,s.marked,s.pending,s.seen,s.wait)
+    }
+
+    spec fn pop_scan<K>(h:Heap,code:spec_fn(K)->int,v:Visit<K>,end:Snapshot<K>) -> bool {
+        let s=v.before;
+        let top=s.stack.last();
+        let u=code(top);
+        let list=wait_labels(code,v.deferred);
+        &&& s.stack.len()>0
+        &&& queue_step::popped(s.stack,s.seen,s.wait,Some((top,v.fresh)),v.woken,end.seen,v.left)
+        &&& end.marked==s.marked.insert(u)
+        &&& if v.fresh {
+            &&& gc_graph::scan(h,s.marked,code,top,v.ready,wait_pairs(v.deferred))
+            &&& end.stack==v.woken+v.ready
+            &&& wait_steps(v.left,v.deferred,end.wait)
+            &&& end.pending==consume(s.pending,u,list)
+        } else {
+            &&& end.stack==v.woken
+            &&& end.wait==v.left
+            &&& end.pending==s.pending
+        }
+    }
+
+    proof fn preserve_scan<K>(h:Heap,code:spec_fn(K)->int,v:Visit<K>,end:Snapshot<K>,closed:ISet<int>)
+        requires
+            forall |k:K,j:K| #![trigger code(k),code(j)] code(k)==code(j) ==> k==j,
+            round(h,closed)==closed,
+            aligned(code,v.before),
+            invariant_at(h,work_view(code,v.before),closed),
+            pop_scan(h,code,v,end),
+        ensures aligned(code,end), invariant_at(h,work_view(code,end),closed),
+    {
+        let s=v.before;
+        let top=s.stack.last();
+        let u=code(top);
+        let list=wait_labels(code,v.deferred);
+        let out=Some((top,v.fresh));
+        assert(reflects(code,top,s.marked,s.pending,s.seen,s.wait));
+        assert(v.fresh==!s.marked.contains(u));
+        wait_encoding(code,v.deferred);
+        assert forall |k:K| #[trigger] code(k)==code(top) implies k==top by {}
+        pop_refines(code,s.marked,s.pending,s.stack,s.seen,s.wait,out,v.woken,end.seen,v.left,
+                    h,ids(code,v.ready),list);
+        if v.fresh {
+            ids_concat(code,v.woken,v.ready);
+            waiting_after_scan(code,s.marked,u,s.pending,end.seen,v.left,v.deferred,end.wait);
+        }
+        assert forall |k:K| #[trigger] reflects(code,k,end.marked,end.pending,end.seen,end.wait) by {
+            if v.fresh {
+                assert(reflects(code,k,s.marked.insert(u),consume(s.pending,u,list),end.seen,end.wait));
+            } else {
+                assert(reflects(code,k,s.marked.insert(u),s.pending,end.seen,v.left));
+            }
+        }
+        let visits=seq![(u,list)];
+        assert(progress(h,work_view(code,s),visits)==work_view(code,end));
+        run(h,work_view(code,s),visits,closed);
+    }
+
+    spec fn pass_trace<K>(h:Heap,code:spec_fn(K)->int,roots:Seq<K>,
+                          steps:Seq<Visit<K>>,end:Snapshot<K>) -> bool
+        decreases steps.len(),
+    {
+        if steps.len()==0 {
+            &&& end.stack==roots
+            &&& end.seen==Set::empty()
+            &&& end.wait==Map::empty()
+            &&& end.marked==ISet::empty()
+            &&& end.pending==Map::empty()
+        } else {
+            &&& pass_trace(h,code,roots,steps.drop_last(),steps.last().before)
+            &&& pop_scan(h,code,steps.last(),end)
+        }
+    }
+
+    proof fn pass_invariant<K>(h:Heap,code:spec_fn(K)->int,roots:Seq<K>,
+                               steps:Seq<Visit<K>>,end:Snapshot<K>,closed:ISet<int>)
+        requires
+            forall |k:K,j:K| #![trigger code(k),code(j)] code(k)==code(j) ==> k==j,
+            forall |x:int| #[trigger] ids(code,roots).contains(x)==h.roots.contains(x),
+            pass_trace(h,code,roots,steps,end),
+            round(h,closed)==closed,
+            h.roots.subset_of(closed),
+        ensures aligned(code,end), invariant_at(h,work_view(code,end),closed),
+        decreases steps.len(),
+    {
+        if steps.len()==0 {
+            assert forall |k:K| #[trigger] reflects(code,k,end.marked,end.pending,end.seen,end.wait) by {}
+            assert(discovered(end.marked,ids(code,roots)) =~= h.roots);
+            queue_initial(h,closed);
+            assert(indexed(h,end.marked,end.pending));
+        } else {
+            pass_invariant(h,code,roots,steps.drop_last(),steps.last().before,closed);
+            preserve_scan(h,code,steps.last(),end,closed);
+        }
+    }
+
+    proof fn drained_pass<K>(h:Heap,code:spec_fn(K)->int,roots:Seq<K>,
+                             steps:Seq<Visit<K>>,end:Snapshot<K>,n:nat)
+        requires
+            forall |k:K,j:K| #![trigger code(k),code(j)] code(k)==code(j) ==> k==j,
+            forall |x:int| #[trigger] ids(code,roots).contains(x)==h.roots.contains(x),
+            pass_trace(h,code,roots,steps,end),
+            end.stack.len()==0,
+            reach(h,n+1)==reach(h,n),
+        ensures
+            forall |k:K| #[trigger] end.seen.contains(k)==reach(h,n).contains(code(k)),
+    {
+        keeps_roots(h,n);
+        pass_invariant(h,code,roots,steps,end,reach(h,n));
+        assert(ids(code,end.stack) =~= Seq::<int>::empty());
+        empty_stack(end.marked,end.pending);
+        drained_is_least(h,work_view(code,end),n);
+        assert forall |k:K| #[trigger] end.seen.contains(k)==reach(h,n).contains(code(k)) by {
+            assert(reflects(code,k,end.marked,end.pending,end.seen,end.wait));
         }
     }
 }

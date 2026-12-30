@@ -226,7 +226,43 @@ For a separate GNU/Linux profile-guided experiment install the matching
 `llvm-tools-preview` component (or set `LLVM_PROFDATA`) and run
 `python3 scripts/profile_cli.py --pgo` after building the reference.
 The optional CI marker is `[pgo-cli]`. The standalone experiment uses fat
-LTO, abort on panic and cold code splitting. Only the compatibility corpus
+LTO, panic unwinding and cold code splitting. Only the compatibility corpus
 feeds the profile. The trained binary repeats compatibility and ELF checks
 before any timings. Neither the C adapter nor the qualification binary
 inherits these settings. These results cannot replace a qualifying round.
+
+### Linux startup diagnostics
+
+Run `python3 scripts/profile_cli.py` after building the reference, or
+include `[profile-cli]` in the CI commit message. This compares the control,
+fat LTO, size optimization and safe identical code folding in separate
+target directories. Each candidate must pass compatibility, match the
+reference's dynamic dependencies and retain PIE, immediate binding, full
+RELRO and packed relative relocations. The separate `pgo-unwind` experiment
+retains the same protections. Earlier logs labeled `pgo` used panic abort.
+
+The additional probes run after timing. `Diagnostic launches` records all
+four ABBA cycles for each invocation, with 0 for Lua and 1 for Lunox.
+Each row reports wall and child CPU microseconds, minor and major faults,
+then voluntary and involuntary context switches. The version banners
+differ, so use `-v` only to inspect the cost before running a script.
+`Diagnostic footprint KiB` samples a child waiting for stdin, with and
+without a preceding `-e` chunk. Restricted runners may report null.
+Private dirty memory can include recently written executable pages.
+Check the anonymous portion of a file mapping when estimating private
+copies. The GNU RELRO segment size alone does not measure those copies.
+
+In [run 52708116439](https://github.com/mkusaka/lunox/actions/runs/52708116439/job/163123403992)
+on `936af99`, startup was the only matched case below parity. These are
+historical measurements rounded after taking the medians over three rounds.
+
+| Mode | Geometric mean | Startup | Sum | Table | Calls | Strings |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Source | 1.0923 | 0.9104 | 1.1770 | 1.1196 | 1.1009 | 1.1736 |
+| Registers | 1.0617 | 0.8933 | 1.1369 | 1.0809 | 1.0824 | 1.1426 |
+
+The empty-stdin median was 83 minor faults for Lua and 112 for Lunox.
+The control's code mapping at the stdin probe occupied 196 KiB and
+1,028 KiB respectively. Fat LTO reduced Lunox's code residency to
+788 KiB while its startup ratios fell to 0.8823 and 0.8656. Compare
+wall times as well as memory before selecting a profile.

@@ -23,6 +23,7 @@ pub(super) struct Peer {
     allocation_error: std::rc::Weak<Vec<u8>>,
     external: Vec<(Handle, std::rc::Weak<Vec<u8>>, bool)>,
     copies: host_copies::Copies,
+    custom_allocator: bool,
     streams: std::collections::HashMap<i64, host_random::Stream>,
     thread_handles: std::collections::HashSet<usize>,
     identities: std::collections::BTreeMap<super::gc::Object, i64>,
@@ -278,6 +279,7 @@ impl Lua {
             allocation_error: std::rc::Weak::new(),
             external: vec![],
             copies: Default::default(),
+            custom_allocator: false,
             streams: Default::default(),
             thread_handles: Default::default(),
             // The client reserves these two addresses before publishing
@@ -586,7 +588,57 @@ impl Lua {
         let mut payload = [0; 16];
         payload[..8].copy_from_slice(&layout[0].to_le_bytes());
         payload[8..].copy_from_slice(&layout[1].to_le_bytes());
-        send(status, wire, &payload)?;
+        Self::host_reserve(status, wire, &payload)
+    }
+
+    // Native calls run inside the guest's protected call. Publish only
+    // newly created string results, without charging for borrowed values
+    // returned by functions such as assert or select.
+    #[cfg(target_os = "linux")]
+    pub(super) fn host_native_result(&mut self, name: &str, values: &[Value]) -> Result<()> {
+        if self.peer.is_none()
+            || !matches!(
+                name,
+                "string.rep"
+                    | "string.char"
+                    | "string.sub"
+                    | "string.reverse"
+                    | "string.lower"
+                    | "string.upper"
+                    | "string.format"
+                    | "string.pack"
+                    | "string.dump"
+                    | "utf8.char"
+                    | "table.concat"
+            )
+        {
+            return Ok(());
+        }
+        if let [value] = values {
+            self.host_string_result(value)?;
+        }
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) fn host_string_result(&mut self, value: &Value) -> Result<()> {
+        let (Some(peer), Bytes(text)) = (&mut self.peer, value) else {
+            return Ok(());
+        };
+        if !peer.custom_allocator || peer.is_external(text) {
+            return Ok(());
+        }
+        let (wire, payload) = peer.copies.expose(text)?;
+        if !payload.is_empty() && !Self::host_reserve(124, wire, &payload)? {
+            peer.copies.forget(wire);
+            return self.host_quota_error();
+        }
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    fn host_reserve(status: i64, wire: i64, payload: &[u8]) -> Result<bool> {
+        send(status, wire, payload)?;
         let (op, accepted, _, data) = receive().map_err(|e| e.to_string())?;
         if op != "objectready" || !data.is_empty() || (accepted != 0 && accepted != wire) {
             return Err("invalid object reply".into());
@@ -684,6 +736,7 @@ impl Lua {
             let (mut op, mut a, mut b, mut data) = receive().map_err(|e| e.to_string())?;
             let mut id = 0;
             if op == "context" {
+                self.peer.as_mut().ok_or("no host")?.custom_allocator = b != 0;
                 id = usize::try_from(a).map_err(|_| "bad thread")?;
                 (op, a, b, data) = receive().map_err(|e| e.to_string())?;
             }

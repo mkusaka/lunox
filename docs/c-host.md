@@ -149,6 +149,11 @@ and control flow through callbacks.
   it releases partial reservations and reports a memory error to the VM.
   This exchange cannot enter the collector while a constructor is pending.
   C closures with upvalues reserve space for the captured slots.
+  With a custom allocator, the same local retry and acknowledgement
+  apply to fresh results of `string.rep`, `char`, `sub`, `reverse`, `lower`,
+  `upper`, `format`, `pack` and `dump` in the string library, plus
+  `utf8.char` and `table.concat`. The client stores the completed bytes
+  before the call succeeds. Intermediate Rust buffers remain independent.
   For table constructors, `table.create`, `table.pack` and explicit
   `lua_createtable` capacity hints,
   a custom allocator reserves Lua-sized hash and array
@@ -183,8 +188,10 @@ and control flow through callbacks.
   two-entry cache. Explicit-length pushes bypass it. Collection clears
   entries whose only owner is the cache. For `lua_concat`, an ordinary
   empty string preserves the opposite string's address, while an external
-  empty string participates in copying. A new concatenation result requests
-  custom-allocator storage before the call returns.
+  empty string participates in copying. Both interpreter paths and the C
+  API request custom-allocator storage for fresh concatenation results
+  before returning. Guest expressions combine pairs from right to left,
+  so intermediate allocation counts can differ from Lua's grouped copies.
   The same check applies to `luaL_where` and `luaL_traceback`. For threads
   of one state the traceback moves to the caller before this check, so a
   refused allocation raises on the caller and preserves the inspected stack.

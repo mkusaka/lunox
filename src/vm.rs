@@ -2266,7 +2266,17 @@ impl Lua {
         Ok(vec![Value::Function(id)])
     }
 
-    fn native(&mut self, name: &str, mut args: Values) -> Result<Values> {
+    // Direct entries, redirected calls and C builtins share one result
+    // boundary. A fast entry must not bypass the host allocator.
+    #[inline]
+    fn native(&mut self, name: &str, args: Values) -> Result<Values> {
+        let results = self.native_inner(name, args)?;
+        #[cfg(all(feature = "c-host", target_os = "linux"))]
+        self.host_native_result(name, &results)?;
+        Ok(results)
+    }
+
+    fn native_inner(&mut self, name: &str, mut args: Values) -> Result<Values> {
         let first = at(&args, 0);
         let v = match name {
             "T.listcode" | "T.listk" | "T.limits" => self.inspect_prototype(name, first)?,

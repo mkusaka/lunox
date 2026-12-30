@@ -136,6 +136,48 @@ KERNELS = [
 def check(module, model, name):
     rust = (ROOT / "src" / f"{module}.rs").read_text(encoding="utf8")
     verus = (ROOT / "verification" / f"{model}.rs").read_text(encoding="utf8")
+    if name == "pop_mark":
+        # Scan order, before/after marking and the pending-map update
+        # are part of the bridge to the runtime trace in mark.rs.
+        wiring = """            while let Some((obj, fresh)) = pop_mark(&mut queue, &mut marked, &mut pending) {
+                if !fresh {
+                    continue;
+                }
+                match obj {
+                    Object::Table(id) => {
+                        let mut weak_keys = false;
+                        let mut weak_values = false;
+                        if let Some(&mt) = self.metatables.get(&id) {
+                            queue.push(Object::Table(mt));
+                            if let Some(Value::Bytes(mode)) = self.tables[mt].get(&mode_key) {
+                                (weak_keys, weak_values) = edges::weak_mode(&mode);
+                            }
+                        }
+                        let Some(table) = TableSlot::get(&self.tables[id]) else {
+                            continue;
+                        };
+                        if weak_keys || weak_values {
+                            weak_tables.push((id, weak_values));
+                        }
+                        for (key, value) in table.stored_entries() {
+                            let (strong, target) = edges::entry_edges(
+                                weak_keys,
+                                weak_values,
+                                Object::from_key(&key),
+                                Object::from_value(value),
+                                |k| marked.contains(&k),
+                            );
+                            queue.extend(strong);
+                            match target {
+                                edges::Target::Skip => {}
+                                edges::Target::Ready(v) => queue.push(v),
+                                edges::Target::Wait(k, v) => pending.entry(k).or_default().push(v),
+                            }
+                        }
+                    }"""
+        code = re.sub(r"(?m)^ *//[^\n]*\n", "", rust)
+        if code.count(wiring) != 1:
+            raise ValueError("collector pop or table edge dispatch changed")
     if name == "bind_slots":
         clauses = """        while slots.len() < items.len()
             invariant

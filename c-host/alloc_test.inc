@@ -430,6 +430,60 @@ static int save_constructor(lua_State *L,const void *p,size_t n,void *context) {
     return 0;
 }
 
+/* Changing the allocator can be a callback's final operation. There
+ * need not be another C request before the next guest string result. */
+static void *reject_new_text(void *ud,void *p,size_t old,size_t size) {
+    if (!p && old==LUA_TSTRING && size) return NULL;
+    return luaL_alloc(ud,p,old,size);
+}
+
+static int arm_text_quota(lua_State *L) {
+    lua_setallocf(L,reject_new_text,NULL);
+    return 0;
+}
+
+static void arm_text_warning(void *ud,const char *message,int more) {
+    assert(!more && !strcmp(message,"arm"));
+    arm_text_quota(ud);
+}
+
+static void arm_text_hook(lua_State *L,lua_Debug *ar) {
+    assert(ar->event==LUA_HOOKCOUNT);
+    lua_sethook(L,NULL,0,0);
+    arm_text_quota(L);
+}
+
+static void callback_text_quota(void) {
+    lua_State *L=luaL_newstate();
+    assert(L);
+    luaL_openselectedlibs(L,LUA_GLIBK|LUA_STRLIBK,0);
+    lua_setwarnf(L,arm_text_warning,L);
+    static const char *const scripts[]={
+        "local change=...; change(); return string.rep('ab',64)",
+        "warn('arm'); return string.rep('ab',64)",
+        "return string.rep('ab',64)"
+    };
+    for (int mode=0;mode<3;mode++) {
+        assert(!luaL_loadstring(L,scripts[mode]));
+        ConstructorChunk chunk={0};
+        assert(!lua_dump(L,save_constructor,&chunk,1));
+        assert(!luaL_loadbufferx(L,chunk.bytes,chunk.used,"=callback","b"));
+        for (int i=1;i<=2;i++) {
+            lua_pushvalue(L,i);
+            if (!mode) lua_pushcfunction(L,arm_text_quota);
+            if (mode==2) lua_sethook(L,arm_text_hook,LUA_MASKCOUNT,1);
+            int status=lua_pcall(L,!mode,1,0);
+            assert(lua_getallocf(L,NULL)==reject_new_text);
+            lua_setallocf(L,luaL_alloc,NULL);
+            assert(status==LUA_ERRMEM && lua_gettop(L)==3);
+            assert(!strcmp(lua_tostring(L,-1),"not enough memory"));
+            lua_pop(L,1);
+        }
+        lua_settop(L,0);
+    }
+    lua_close(L);
+}
+
 static void loop_quota(lua_State *L, Ledger *state) {
     assert(!lua_gettop(L));
     for (int offset=0; offset<=1; ++offset) {
@@ -1714,9 +1768,91 @@ static void startup_quota(void) {
     assert(!state.live);
 }
 
+static void guest_concat_quota(void) {
+    static const char data[]="abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ";
+    Ledger state={0};
+    lua_State *L=lua_newstate(tracked_alloc,&state,1);
+    assert(L && !luaL_loadstring(L,"local a,b=...; return a..b"));
+    ConstructorChunk chunk={0};
+    assert(!lua_dump(L,save_constructor,&chunk,1));
+    assert(!luaL_loadbufferx(L,chunk.bytes,chunk.used,"=concat","b"));
+    const char *original=lua_pushexternalstring(L,data,sizeof(data)-1,NULL,NULL);
+    for (int index=1;index<=2;index++) {
+        for (int mode=0;mode<4;mode++) {
+            int alias=mode<2;
+            for (int trial=0;trial<2;trial++) {
+                lua_pushvalue(L,index);
+                if (mode==1) lua_pushliteral(L,"");
+                lua_pushvalue(L,3);
+                if (!mode) lua_pushliteral(L,"");
+                if (mode==2) lua_pushexternalstring(L,"",0,NULL,NULL);
+                if (mode==3) lua_pushliteral(L,"!");
+                state.reject_tag=trial ? 0 : LUA_TSTRING;
+                int status=lua_pcall(L,2,1,0);
+                state.reject_tag=0;
+                if (!alias && !trial) assert(status==LUA_ERRMEM);
+                else {
+                    assert(status==LUA_OK);
+                    state.reject=1;
+                    size_t len;
+                    const char *out=lua_tolstring(L,4,&len);
+                    assert(out && (out==original)==alias);
+                    assert(len==sizeof(data)-1+(mode==3) && !memcmp(out,data,sizeof(data)-1));
+                    if (mode==3) assert(out[len-1]=='!');
+                    state.reject=0;
+                }
+                lua_pop(L,1);
+                assert(lua_tostring(L,3)==original);
+            }
+        }
+    }
+    lua_close(L);
+    assert(!state.live);
+}
+
+static void native_string_quota(void) {
+    guest_concat_quota();
+    Ledger state={0};
+    lua_State *L=lua_newstate(tracked_alloc,&state,1);
+    assert(L);
+    luaL_openselectedlibs(L,LUA_STRLIBK|LUA_TABLIBK,0);
+    static const char *const scripts[]={
+        "return string.rep('a',128)",
+        "return string.reverse('abcdefghijklmnopqrstuvwxyz0123456789ABCDEF')",
+        "return string.sub('abcdefghijklmnopqrstuvwxyz0123456789ABCDEF',2)",
+        "return table.concat({'abcdefghijklmnopqrstuv','wxyz0123456789ABCDEF'})"
+    };
+    for (size_t i=0;i<sizeof(scripts)/sizeof(*scripts);++i) {
+        assert(!luaL_loadstring(L,scripts[i]));
+        for (int trial=0;trial<2;++trial) {
+            lua_pushvalue(L,1);
+            state.reject_tag=trial ? 0 : LUA_TSTRING;
+            int status=lua_pcall(L,0,1,0);
+            state.reject_tag=0;
+            if (!trial) assert(status==LUA_ERRMEM);
+            else {
+                assert(status==LUA_OK);
+                state.reject=1;
+                size_t len;
+                const char *text=lua_tolstring(L,2,&len);
+                assert(text && len==(i==0 ? 128u : i==2 ? 41u : 42u));
+                assert(text==lua_tostring(L,2));
+                state.reject=0;
+            }
+            lua_pop(L,1);
+        }
+        lua_pop(L,1);
+        lua_gc(L,LUA_GCCOLLECT);
+    }
+    lua_close(L);
+    assert(!state.live);
+}
+
 static void alloc_test(void) {
+    native_string_quota();
     native_cursor_quota();
     startup_quota();
+    callback_text_quota();
     fresh_library_quotas();
     alternate_callers();
     base_rawset_quota();

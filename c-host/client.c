@@ -83,7 +83,7 @@ struct lua_State {
     size_t callback_capacity, pointer_capacity;
     size_t npointers;
     size_t count;
-    int reading;
+    int reading, peer_custom;
     int yieldable_hook, hook_yielded;
     int64_t yield_count, resume_count;
     int64_t continuation, next_handle;
@@ -390,6 +390,19 @@ static void release(lua_State *L) {
     client_resize(L,lua_getextraspace(L),sizeof(StateBox),0);
 }
 
+/* Announce a change of allocator class on the next request, or when
+ * returning directly from a callback that called lua_setallocf. */
+static void send_context(lua_State *L,int64_t tid) {
+    lua_State *main=owner(L);
+    int64_t custom=main->alloc!=luaL_alloc;
+    if (!tid && custom==main->peer_custom) return;
+    unsigned char context[40]="context";
+    memcpy(context+16,&tid,8);
+    memcpy(context+24,&custom,8);
+    if (!transfer(L->fd,context,sizeof(context),1)) abort();
+    main->peer_custom=(int)custom;
+}
+
 static int dispatch_hook(lua_State *L, int64_t handle);
 
 static void invoke(lua_State *L, int64_t handle, int resuming) {
@@ -422,6 +435,7 @@ static void invoke(lua_State *L, int64_t handle, int resuming) {
     }
     L->yieldable_hook = previous_hook;
     L->hook_yielded = previous_yield;
+    if (result!=-4) send_context(L,0);
     unsigned char header[40] = "finish";
     int64_t value = result;
     memcpy(header+16,&value,8);
@@ -450,6 +464,7 @@ static void warning_reply(lua_State *L, const char *message, int more) {
         memcpy(reply + 16, &error, sizeof(error));
     }
     L->handler = previous;
+    send_context(L,0);
     if (!transfer(L->fd, reply, sizeof(reply), 1)) abort();
 }
 
@@ -514,10 +529,8 @@ static int64_t exchange(lua_State *L, const char *op, int64_t a, int64_t b,
     size_t namesize=name ? (size_t)a : 0, modesize=mode ? (size_t)b : 0;
     if (!load_fits(len,namesize,modesize,LUNOX_PAYLOAD_LIMIT)) client_oom(L);
     if (strlen(op) >= 16) abort();
-    unsigned char context[40]="context";
 retry_request:
-    memcpy(context+16,&L->tid,8);
-    if (L->tid && !transfer(L->fd,context,sizeof(context),1)) abort();
+    send_context(L,L->tid);
     memcpy(header,op,strlen(op));
     int64_t words[] = {a,b,(int64_t)(len+namesize+modesize)};
     memcpy(header+16,words,sizeof(words));
@@ -616,6 +629,27 @@ retry_request:
                 if (n!=32 || !transfer(L->fd,words,32,0)) abort();
                 if (!status) return value;
             }
+            continue;
+        }
+        if (status == 124) {
+            /* The VM is still inside a native call. A refusal must drain
+             * the bytes and reply before guest error handling can run. */
+            if (!n || *copy_slot(L,value)) abort();
+            unsigned char reply[40]="objectready";
+            size_t size=string_allocation((size_t)n);
+            Buffer *buf=size ? constructor_alloc(L,LUA_TSTRING,size) : NULL;
+            if (buf) {
+                size_t prefix=copy_prefix((size_t)n);
+                if (!transfer(L->fd,buf->bytes+prefix,n,0)) abort();
+                buf->bytes[prefix+n]=0;
+                Buffer **head=&owner(L)->copies[value%256];
+                buf->id=value;
+                buf->len=n;
+                buf->next=*head;
+                *head=buf;
+                memcpy(reply+16,&value,8);
+            } else drain_payload(L,(size_t)n,0);
+            if (!transfer(L->fd,reply,sizeof(reply),1)) abort();
             continue;
         }
         if (status == 117 || status == 118 || status == 119) {

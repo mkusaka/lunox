@@ -21,6 +21,28 @@ verus! {
             || (exists |k:int| #[trigger] h.weak_keys.contains((u,k,v)) && m.insert(u).contains(k))
     }
 
+    // The scan and mark models use the same object-level streams. A
+    // metatable, if any, is the first object in the ready sequence.
+    pub open spec fn ids<K>(code:spec_fn(K)->int, xs:Seq<K>) -> Seq<int> {
+        Seq::new(xs.len(),|i:int| code(xs[i]))
+    }
+
+    pub open spec fn pair_ids<K>(code:spec_fn(K)->int,pairs:Seq<(K,K)>) -> Seq<(int,int)>
+        decreases pairs.len(),
+    {
+        if pairs.len()==0 { Seq::empty() }
+        else {
+            let (key,value)=pairs.last();
+            pair_ids(code,pairs.drop_last()).push((code(key),code(value)))
+        }
+    }
+
+    pub open spec fn scan<K>(h:Heap,m:ISet<int>,code:spec_fn(K)->int,
+                             top:K,ready:Seq<K>,pairs:Seq<(K,K)>) -> bool {
+        &&& enqueues(h,m,code(top),pair_ids(code,pairs))
+        &&& forall |x:int| #[trigger] ids(code,ready).contains(x)==outgoing(h,m,code(top),x)
+    }
+
     pub type Edges = spec_fn(ISet<int>,int) -> (Seq<int>,Seq<(int,int)>);
 
     pub open spec fn precise(h:Heap,heap:ISet<int>,edges:Edges) -> bool {

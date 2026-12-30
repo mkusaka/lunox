@@ -685,7 +685,10 @@ mark set and the current object. The executable model `scan_table`
 takes initialized array and sparse slots, mode bytes and a slice of
 previously marked objects. It filters holes, recomputes all key bits,
 including self-keys, and checks both `outgoing` and `enqueues` for the
-result. A linear scan represents marked-set membership. This assumes
+result. Its shared `gc_graph::scan` postcondition is the first-visit
+premise of `pop_scan` in `mark.rs`. The encoding proofs retain the
+metatable prefix and the order and multiplicity of both object streams.
+A linear scan represents marked-set membership. This assumes
 the supplied row describes the relevant heap edges and that the slices
 match the live runtime state. In particular it does not extract thread stacks,
 function environments or the complete set of roots from the real VM.
@@ -700,10 +703,17 @@ contracts, valid trees and a key order consistent with equality.
 to show that a nonempty pop, followed by the two specified edge streams,
 gives the graph's `progress` step. It assumes injective object identities
 and matching marked membership and waiting buckets before the pop. It
-establishes that correspondence immediately after waking the key. Connecting
-the production bucket inserts and all object scans to the graph invariant
-remains open, as do iterator internals, arena bounds, bitmap allocation
-and the final contents of the mark and free sets.
+establishes that correspondence immediately after waking the key.
+`waiting_after_scan` extends it over an arbitrary sequence of deferred
+insertions, retaining order and duplicates in every bucket. It assumes
+each map update has the semantics of `entry(k).or_default().push(v)`.
+For a complete trace of these operations, `drained_pass` relates the
+final runtime set view to graph reachability for every object identity
+once the graph reaches a fixed point. It assumes that the initial stack
+encodes the roots and each first visit enumerates the graph's outgoing
+and deferred edges. It does not establish those hypotheses for the full
+VM, verify the library entry operation, or cover iterator internals,
+arena bounds, bitmap allocation or the sweep into free sets.
 
 ## Loop optimizations and frame bounds
 

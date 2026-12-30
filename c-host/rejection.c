@@ -51,6 +51,22 @@ void run_vm(void (*ready)(uintptr_t,int), uintptr_t token,
         int64_t words[3];
         assert(transfer(fd,op,sizeof(op),0) && transfer(fd,words,sizeof(words),0));
         if (!strcmp(op,"finish")) break;
+        if (!strcmp(op,"context")) {
+            assert(!words[0] && words[1]==1 && !words[2]);
+            continue;
+        }
+        if (!strcmp(op,"produce")) {
+            int64_t id=words[0];
+            int64_t plan[]={124,id,sizeof(error)};
+            assert(transfer(fd,plan,sizeof(plan),1));
+            assert(transfer(fd,error,sizeof(error),1));
+            assert(transfer(fd,op,sizeof(op),0) && transfer(fd,words,sizeof(words),0));
+            assert(!strcmp(op,"objectready") && !words[1] && !words[2]);
+            assert(!words[0] || words[0]==id);
+            int64_t done[]={0,words[0],0};
+            assert(transfer(fd,done,sizeof(done),1));
+            continue;
+        }
         if (!strcmp(op,"rehash")) {
             int64_t id=words[0], commit=words[1];
             int64_t plan[]={119,id,16,96,40};
@@ -139,6 +155,17 @@ int main(void) {
     Identity *roots[256];
     memcpy(roots,L->identities,sizeof(roots));
     rehash(L);
+    size_t before=live;
+    deny=string_allocation(8193);
+    assert(!request(L,"produce",2,0,NULL,0) && live==before && !*copy_slot(L,2));
+    deny=0;
+    assert(request(L,"produce",258,0,NULL,0)==258 && live==before+1);
+    Buffer *copy=*copy_slot(L,258);
+    assert(copy && copy->len==8193);
+    const char *bytes=copy->bytes+copy_prefix(copy->len);
+    assert(bytes[0]=='!' && bytes[8192]=='!' && !bytes[8193]);
+    release_copy(L,copy_slot(L,258));
+    assert(live==before);
     /* Force bucket reuse even for monotonically increasing handles. */
     for (size_t i=1; i<=300; ++i) {
         rejected(L,LUA_TSTRING);

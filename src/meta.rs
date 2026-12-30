@@ -301,10 +301,21 @@ impl Lua {
         })
     }
 
-    pub(super) fn prepare_binary(&self, op: &str, a: Value, b: Value) -> Result<Operation> {
+    pub(super) fn prepare_binary(&mut self, op: &str, a: Value, b: Value) -> Result<Operation> {
         let number = |v: &Value| matches!(v, Value::Int(_) | Value::Float(_));
         let stringlike = |v: &Value| number(v) || matches!(v, Value::Bytes(_));
         if op == ".." && stringlike(&a) && stringlike(&b) {
+            // A short empty string preserves the other operand, including
+            // an external string's owner. External empties are long strings.
+            #[cfg(feature = "c-host")]
+            if let (Value::Bytes(x), Value::Bytes(y), Some(peer)) = (&a, &b, &self.peer) {
+                if y.is_empty() && !peer.is_external(y) {
+                    return Ok(Operation::Ready(a));
+                }
+                if x.is_empty() && !peer.is_external(x) {
+                    return Ok(Operation::Ready(b));
+                }
+            }
             let left = super::table::as_string(&a)?;
             let right = super::table::as_string(&b)?;
             let len = left
@@ -314,7 +325,10 @@ impl Lua {
             let mut out = crate::stdlib::string_buffer(len, |n| self.test_alloc(n))?;
             out.extend_from_slice(&left);
             out.extend_from_slice(&right);
-            return Ok(Operation::Ready(Value::bytes(out)));
+            let value = Value::bytes(out);
+            #[cfg(all(feature = "c-host", target_os = "linux"))]
+            self.host_string_result(&value)?;
+            return Ok(Operation::Ready(value));
         }
         if numeric_primitive(op, &a, &b)
             || (matches!(op, "<" | "<=" | ">" | ">=")

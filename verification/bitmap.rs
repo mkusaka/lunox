@@ -898,6 +898,48 @@ spec fn storage_row(mode:Seq<u8>,a:Seq<Value>,sparse:Seq<Entry>,
         appears(mode,0,b'k'),appears(mode,0,b'v'))
 }
 
+spec fn object_code() -> spec_fn(Object)->int {
+    |o:Object| label(o)
+}
+
+spec fn ready_objects(mt:Option<Object>,xs:Seq<Object>) -> Seq<Object> {
+    match mt { None => xs, Some(t) => seq![t]+xs }
+}
+
+proof fn ready_ids(mt:Option<Object>,xs:Seq<Object>)
+    ensures gc_graph::ids(object_code(),ready_objects(mt,xs))==ids(mt,xs),
+    decreases xs.len(),
+{
+    let objects=ready_objects(mt,xs);
+    if xs.len()==0 {
+        match mt {
+            None => { assert(gc_graph::ids(object_code(),objects) =~= Seq::<int>::empty()); }
+            Some(t) => { assert(gc_graph::ids(object_code(),objects) =~= seq![label(t)]); }
+        }
+    } else {
+        let rest=xs.drop_last();
+        let prior=ready_objects(mt,rest);
+        ready_ids(mt,rest);
+        assert(rest.push(xs.last()) =~= xs);
+        match mt {
+            None => {}
+            Some(t) => { assert((seq![t]+rest).push(xs.last()) =~= seq![t]+xs); }
+        }
+        assert(objects==prior.push(xs.last()));
+        assert(gc_graph::ids(object_code(),objects) =~=
+            gc_graph::ids(object_code(),prior).push(label(xs.last())));
+    }
+}
+
+proof fn deferred_ids(pairs:Seq<(Object,Object)>)
+    ensures gc_graph::pair_ids(object_code(),pairs)==encoded(pairs),
+    decreases pairs.len(),
+{
+    if pairs.len()>0 {
+        deferred_ids(pairs.drop_last());
+    }
+}
+
 // Both guarantees use the heap predicates consumed by the LIFO proof.
 // The metatable is already enqueued separately in the collector.
 fn scan_table(mode:&[u8],a:&[Value],sparse:&[Entry],table:Object,mt:Option<Object>,
@@ -906,6 +948,7 @@ fn scan_table(mode:&[u8],a:&[Value],sparse:&[Entry],table:Object,mt:Option<Objec
         a.len()+sparse.len() <= usize::MAX,
         describes(h,label(table),storage_row(mode@,a@,sparse@,table,mt)),
     ensures
+        gc_graph::scan(h,mark_ids(ms@),object_code(),table,ready_objects(mt,out.0@),out.1@),
         enqueues(h,mark_ids(ms@),label(table),encoded(out.1@)),
         forall |v:int| #[trigger] ids(mt,out.0@).contains(v)
             == outgoing(h,mark_ids(ms@),label(table),v),
@@ -923,6 +966,14 @@ fn scan_table(mode:&[u8],a:&[Value],sparse:&[Entry],table:Object,mt:Option<Objec
             == outgoing(h,m,label(table),v) by {
             assert(streams(r,m).0.contains(v)==outgoing(h,m,label(table),v));
         }
+        ready_ids(mt,out.0@);
+        deferred_ids(out.1@);
+        let ready=ready_objects(mt,out.0@);
+        assert forall |v:int| #[trigger] gc_graph::ids(object_code(),ready).contains(v)
+            == outgoing(h,m,label(table),v) by {
+            assert(ids(mt,out.0@).contains(v)==outgoing(h,m,label(table),v));
+        }
+        assert(gc_graph::scan(h,m,object_code(),table,ready,out.1@));
     }
     out
 }
