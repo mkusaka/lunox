@@ -275,13 +275,14 @@ verus! {
     // in addition to checking the executable threshold function above.
     // BEGIN SPARSE INSERT
     // self.ensure_index();
+    // let index = self.index.get_mut().expect("initialized index");
     // // Compact only for a new key. Reviving a deleted slot must
     // // preserve its old iteration position. Outside this cold path
     // // a single probe both finds and inserts the index entry.
-    // if compact_sparse(self.holes, self.sparse.len()) && !self.index.contains_key(&key) {
-    //     self.index.clear();
+    // if compact_sparse(self.holes, self.sparse.len()) && !index.contains_key(&key) {
+    //     index.clear();
     //     self.sparse.retain(|(_, v)| *v != Value::Nil);
-    //     self.index.extend(
+    //     index.extend(
     //         self.sparse
     //             .iter()
     //             .enumerate()
@@ -289,7 +290,7 @@ verus! {
     //     );
     //     self.holes = 0;
     // }
-    // let i = *self.index.entry(key.clone()).or_insert(self.sparse.len());
+    // let i = *index.entry(key.clone()).or_insert(self.sparse.len());
     // if i == self.sparse.len() {
     //     self.newindex_unknown = true;
     //     self.sparse.push((key, value));
@@ -1464,7 +1465,7 @@ verus! {
     //         (
     //             self.sparse.len(),
     //             self.sparse.capacity(),
-    //             self.index.capacity(),
+    //             self.index_capacity(),
     //         ),
     //         !erase && bytes.is_some() && self.sparse_slot(key).is_none(),
     //     )

@@ -125,7 +125,7 @@ static void check_string_handles(void) {
     } else {
         assert(id.handle==0);
     }
-    assert(id.handle%256>=0 && id.handle%256<256);
+    assert(id.handle%HOST_BUCKETS>=0 && id.handle%HOST_BUCKETS<HOST_BUCKETS);
     assert(id.handle%128>=0 && id.handle%128<128);
 }
 

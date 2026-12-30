@@ -948,6 +948,20 @@ partition and domain support another sweep step. The checker
 matches the dispatch, removal order and `forget_wrapper` implementation. The
 proof excludes reader effects, test-heap bookkeeping and peer disposal.
 
+For the final sweep in `collect_live`, `full_after_drain` builds either
+the sparse or dense complement from the completed mark snapshot, then
+repeats the mutable release under a single `usize::MAX` budget. The
+remaining mathematical cost stays within the residual credit. At exit
+the worklist is empty, the free lists represent exactly the dead slots,
+surviving table lengths and closure payloads are unchanged, and the
+map invariants required by `allocate_clean` still hold. For every live
+owner, `records` also preserves the complete key and value in all six
+metadata maps, including when a dead object in the other arena shares
+the same numeric index. This assumes
+an accurate mark iterator, valid initial maps and free lists, a total
+arena cost that fits the budget, and no intervening finalizer mutations.
+The source checker pins the ordering of the full mark and sweep calls.
+
 `allocate_id` models the shared last-in, first-out rule of the table and
 function allocators. `reuse_during_sweep` proves that a successful pop
 or growth cannot select an unswept or live identity. Adding the new
@@ -1736,6 +1750,7 @@ and continuation on the pairwise path. The grouped path instead
 writes only the first slot. The `grouped` loop proves that copying a
 selected run forward into a single buffer yields the same suffix at
 that slot. On a stable snapshot of reads and external-string flags,
+with numeric operands represented by their rendered bytes,
 `select_group` proves maximal suffix selection, the rightmost-pair
 empty-string exceptions and the first overflowing length addition.
 A fallback identifies an ineligible operand among the final three or
@@ -1748,8 +1763,23 @@ state unchanged. On an admitted instruction, the source-checked
 group or the rightmost pair, preserving the concatenation represented by
 the shrinking window. `execute` terminates with the complete byte string
 in register A and unchanged registers outside the original window.
+The same loop tracks the exact saturating GC debt with the production
+`Collector::charge`. The `balance` recurrence charges the accumulated
+right operand plus the next string and 24 bytes on each pair, or the
+entire window plus 24 for a group. On a selected mixed run, `mixed_buffer`
+models the reverse stack of rendered numbers. Each forward copy pops
+exactly when the stored index matches and consumes the entire stack.
+`mixed_run` ties that copy to the selected range and checked byte count.
+Rendering itself and publication to a host allocator remain assumptions.
 The checker pins the opcode number, validator arm, fetch, ordinary
-byte-string conversion, pair and group dispatch, and ready write.
+byte-string conversion, pair and group dispatch, ready write and the
+C stack call site. `host_window` applies the mixed scan to a projected
+stack, truncating or popping operands and pushing one result. It proves
+the prefix stays intact, zero operands push an empty string, one keeps
+the original numeric tag and a longer window yields the concatenated
+bytes. An excessive count leaves the operands untouched. External
+owners, host allocation and the ABI representation remain outside this
+check.
 This slice assumes ordinary byte-string operands, disjoint register cells,
 a representable total length and no intervening hook or collection effect.
 The proof uses vectors for strings and assumes successful reads and

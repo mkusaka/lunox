@@ -28,10 +28,27 @@ static int dbgint(lua_State *L, int t, const char *k) {
 }
 static const char *dbgstr(lua_State *L, int t, const char *k, size_t *len) {
     debug_field(L,t,k);
-    const char *value = R("dbtext",-1,0) ? L->data : NULL;
-    if (len) *len = L->length;
+    int64_t id=R("dbtext",-1,len!=NULL);
+    const char *value=id ? L->data : NULL;
+    if (id>1) {
+        Buffer *copy=*copy_slot(L,id);
+        if (!copy) abort();
+        value=copy->bytes+copy_prefix(copy->len);
+        if (len) *len=copy->len;
+    } else if (len) *len=L->length;
     lua_pop(L,1);
     return value;
+}
+
+/* Bounded, caller-owned fields do not occupy the persistent name pool. */
+static void debug_text(lua_State *L,int t,const char *key,char *out,size_t cap) {
+    debug_field(L,t,key);
+    size_t n=(size_t)lua_rawlen(L,-1);
+    if (n>=cap) abort();
+    TextTarget target={out,n};
+    exchange_into(L,"dbtext",-1,0,NULL,0,NULL,NULL,NULL,&target);
+    out[n]=0;
+    lua_pop(L,1);
 }
 
 int lua_getinfo(lua_State *L, const char *what, lua_Debug *ar) {
@@ -40,12 +57,19 @@ int lua_getinfo(lua_State *L, const char *what, lua_Debug *ar) {
     if (*what=='>') ++what;
     int t=lua_gettop(L);
     if (strchr(what,'S')) {
-        ar->source=dbgstr(L,t,"source",&ar->srclen);
-        ar->what=dbgstr(L,t,"what",NULL);
+        char kind[8];
+        debug_text(L,t,"what",kind,sizeof(kind));
+        if (!strcmp(kind,"C")) {
+            ar->what="C";
+            ar->source="=[C]";
+            ar->srclen=4;
+        } else {
+            ar->what=!strcmp(kind,"main") ? "main" : "Lua";
+            ar->source=dbgstr(L,t,"source",&ar->srclen);
+        }
         ar->linedefined=dbgint(L,t,"linedefined");
         ar->lastlinedefined=dbgint(L,t,"lastlinedefined");
-        const char *s=dbgstr(L,t,"short_src",NULL);
-        snprintf(ar->short_src,sizeof(ar->short_src),"%s",s?s:"");
+        debug_text(L,t,"short_src",ar->short_src,sizeof(ar->short_src));
     }
     if (strchr(what,'n')) {
         ar->name=dbgstr(L,t,"name",NULL);
@@ -111,8 +135,8 @@ int lua_isyieldable(lua_State *L) { return !L->reading && R("dbyield",0,0); }
 /* The ordinary C callback protocol transports events and Lua values.
  * The actual hook function stays entirely in this process. */
 static int dispatch_hook(lua_State *L, int64_t handle) {
-    if (handle<=0 || (uint64_t)handle>owner(L)->nhooks) abort();
-    lua_Hook hook=owner(L)->hooks[handle-1];
+    if (handle<=0 || (uint64_t)handle>shared(L)->nhooks) abort();
+    lua_Hook hook=shared(L)->hooks[handle-1];
     lua_Debug ar;
     const char *event=lua_tostring(L,-2);
     if (!event || !lua_getstack(L,0,&ar)) return 0;
@@ -140,15 +164,15 @@ static int64_t hook_handle(lua_State *L,lua_Hook hook) {
     if (hook==guest_hook) return -1;
     lua_State *main=owner(L);
     size_t i=0;
-    while (i<main->nhooks && main->hooks[i]!=hook) ++i;
-    if (i==main->nhooks) {
-        if (i==main->hook_capacity) {
-            lua_Hook *hooks=grow_catalog(L,main->hooks,i,INITIAL_HOOKS,sizeof(hook));
+    while (i<shared(main)->nhooks && shared(main)->hooks[i]!=hook) ++i;
+    if (i==shared(main)->nhooks) {
+        if (i==shared(main)->hook_capacity) {
+            lua_Hook *hooks=grow_catalog(L,shared(main)->hooks,i,INITIAL_HOOKS,sizeof(hook));
             if (!hooks) return INT64_MIN;
-            main->hooks=hooks;
-            main->hook_capacity=2*i;
+            shared(main)->hooks=hooks;
+            shared(main)->hook_capacity=2*i;
         }
-        main->hooks[main->nhooks++]=hook;
+        shared(main)->hooks[shared(main)->nhooks++]=hook;
     }
     return (int64_t)i+1;
 }
@@ -190,8 +214,8 @@ lua_Hook lua_gethook(lua_State *L) {
     int64_t handle=R("dbgethook",0,0);
     if (handle==-1) return guest_hook;
     if (!handle) return NULL;
-    if ((uint64_t)handle>owner(L)->nhooks) abort();
-    return owner(L)->hooks[handle-1];
+    if ((uint64_t)handle>shared(L)->nhooks) abort();
+    return shared(L)->hooks[handle-1];
 }
 int lua_gethookmask(lua_State *L) { return (int)R("dbmask",0,0); }
 int lua_gethookcount(lua_State *L) { return (int)R("dbcount",0,0); }

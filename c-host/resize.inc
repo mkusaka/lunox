@@ -38,7 +38,7 @@ static int begin_resize(lua_State *L,PendingResize *pending,int64_t id,uint64_t 
     }
     if (address->identity.id!=id) abort();
     *pending=(PendingResize){.address=address,.id=id,.fresh=fresh};
-    if (owner(L)->alloc==luaL_alloc) return 1;
+    if (shared(L)->alloc==luaL_alloc) return 1;
     for (int i=0; i<2; ++i) {
         if (!layout[i]) continue;
         if (i==1 && layout[i]==address->capacity[i].bytes) {

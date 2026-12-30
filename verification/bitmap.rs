@@ -2404,6 +2404,8 @@ fn sweep_after_drain(
 // membership only from maps keyed by that kind of object.
 mod cleanup {
 use super::{Object,work_partition,free_ok,release,label,sweep_cut,sweep_cost,pick,
+            mark_ids,object_code,in_range,arena_cost,bounded_marks,narrow_free,sweep_from_mark,
+            cost_lower_bound,empty_work,reclaimed,gc_graph,arena_id,
             release_step,clear_off_stack,sweep_debit,allocate_between_slices,arena_bound};
 use std::collections::HashMap;
 use vstd::prelude::*;
@@ -2436,7 +2438,7 @@ impl Threads {
         byte_functions:HashMap<usize,F>,
     }
 
-    spec fn valid<C,S,F>(m:&Metadata<C,S,F>) -> bool {
+    spec fn valid_maps<C,S,F>(m:&Metadata<C,S,F>) -> bool {
         &&& hash_map_inv(&m.metatables)
         &&& hash_map_inv(&m.callbacks)
         &&& hash_map_inv(&m.callback_slots)
@@ -2462,6 +2464,60 @@ impl Threads {
         &&& after.api_closures@==without(before.api_closures@,obj)
         &&& after.threads.wrappers@==without(before.threads.wrappers@,obj)
         &&& after.byte_functions@==without(before.byte_functions@,obj)
+    }
+
+    // The complete binding, including its value, must survive if its
+    // owning identity is live. The kind disambiguates overlapping indices.
+    spec fn retained<V>(m:Map<usize,V>,live:ISet<int>,functions:bool) -> ISet<(usize,V)> {
+        ISet::new(|pair:(usize,V)| m.contains_key(pair.0) && m[pair.0]==pair.1
+            && live.contains(label(arena_id(functions,pair.0))))
+    }
+
+    spec fn records<C,S,F>(m:&Metadata<C,S,F>,live:ISet<int>) ->
+        (ISet<(usize,usize)>,ISet<(usize,C)>,ISet<(usize,Vec<S>)>,
+         ISet<(usize,bool)>,ISet<(usize,usize)>,ISet<(usize,F)>)
+    {
+        (retained(m.metatables@,live,false),
+         retained(m.callbacks@,live,true),
+         retained(m.callback_slots@,live,true),
+         retained(m.api_closures@,live,true),
+         retained(m.threads.wrappers@,live,true),
+         retained(m.byte_functions@,live,true))
+    }
+
+    proof fn erase_dead<V>(m:Map<usize,V>,live:ISet<int>,functions:bool,id:usize)
+        requires !live.contains(label(arena_id(functions,id))),
+        ensures retained(m.remove(id),live,functions)==retained(m,live,functions),
+    {
+        let before=retained(m,live,functions);
+        let after=retained(m.remove(id),live,functions);
+        assert forall |p:(usize,V)| #[trigger] after.contains(p)==before.contains(p) by {
+            if p.0==id {
+                assert(!live.contains(label(arena_id(functions,p.0))));
+            } else {
+                assert(m.remove(id).contains_key(p.0)==m.contains_key(p.0));
+                if m.contains_key(p.0) { assert(m.remove(id)[p.0]==m[p.0]); }
+            }
+        }
+        assert(after =~= before);
+    }
+
+    proof fn preserve_records<C,S,F>(before:&Metadata<C,S,F>,after:&Metadata<C,S,F>,
+                                      live:ISet<int>,obj:Object)
+        requires detached(before,after,obj),!live.contains(label(obj)),
+        ensures records(after,live)==records(before,live),
+    {
+        match obj {
+            Object::Table(id) => { erase_dead(before.metatables@,live,false,id); }
+            Object::Function(id) => {
+                erase_dead(before.callbacks@,live,true,id);
+                erase_dead(before.callback_slots@,live,true,id);
+                erase_dead(before.api_closures@,live,true,id);
+                erase_dead(before.threads.wrappers@,live,true,id);
+                erase_dead(before.byte_functions@,live,true,id);
+            }
+            Object::Thread(_) => {}
+        }
     }
 
     spec fn vacant<C,S,F>(m:&Metadata<C,S,F>,functions:bool,id:usize) -> bool {
@@ -2612,9 +2668,9 @@ impl Threads {
 
 impl<C,S,F> Metadata<C,S,F> {
     fn detach(&mut self,obj:Object)
-        requires valid(old(self)),
+        requires valid_maps(old(self)),
         ensures
-            valid(final(self)),
+            valid_maps(final(self)),
             detached(old(self),final(self),obj),
     {
         broadcast use {group_hash_axioms,vstd::laws_eq::group_laws_eq};
@@ -2641,14 +2697,15 @@ fn release_payload<K,C,S,F>(metadata:&mut Metadata<C,S,F>,
                       sizes:&mut Vec<usize>,closures:&mut Vec<Option<K>>,
                       credit:usize,Ghost(live):Ghost<ISet<int>>) -> (left:usize)
     requires
-        credit>0, old(work).len()>0, valid(old(metadata)),
+        credit>0, old(work).len()>0, valid_maps(old(metadata)),
         work_partition(old(sizes).len(),old(closures).len(),live,
                        old(work)@,old(tables)@,old(functions)@),
         free_ok(old(sizes).len(),false,live,old(tables)@),
         free_ok(old(closures).len(),true,live,old(functions)@),
     ensures
-        valid(final(metadata)),
+        valid_maps(final(metadata)),
         detached(old(metadata),final(metadata),old(work)@.last()),
+        records(final(metadata),live)==records(old(metadata),live),
         final(sizes).len()==old(sizes).len(), final(closures).len()==old(closures).len(),
         confined(old(metadata),false,old(sizes).len()) ==>
             confined(final(metadata),false,final(sizes).len()),
@@ -2664,6 +2721,7 @@ fn release_payload<K,C,S,F>(metadata:&mut Metadata<C,S,F>,
         free_ok(final(sizes).len(),false,live,final(tables)@),
         free_ok(final(closures).len(),true,live,final(functions)@),
         !live.contains(label(old(work)@.last())),
+        super::valid(old(sizes).len(),old(closures).len(),old(work)@.last()),
         match old(work)@.last() {
             Object::Table(id) => final(sizes)@==old(sizes)@.update(id as int,0)
                 && final(closures)@==old(closures)@,
@@ -2700,6 +2758,7 @@ fn release_payload<K,C,S,F>(metadata:&mut Metadata<C,S,F>,
     }
     proof {
         sweep_debit(before,before,original,credit,credit,remaining);
+        preserve_records(old(metadata),metadata,live,obj);
         if confined(old(metadata),false,old(sizes).len()) {
             detached_domain(old(metadata),metadata,obj,false,old(sizes).len());
         }
@@ -2716,6 +2775,127 @@ fn release_payload<K,C,S,F>(metadata:&mut Metadata<C,S,F>,
     remaining
 }
 
+
+// A row is the live-count projection of one table or the complete
+// option-valued payload of one closure. A step may affect only a dead row.
+spec fn keeps<V>(before:Seq<V>,after:Seq<V>,live:ISet<int>,functions:bool) -> bool {
+    &&& after.len()==before.len()
+    &&& forall |i:int| 0<=i<after.len() && live.contains(label(
+        if functions {Object::Function(i as usize)} else {Object::Table(i as usize)}))
+        ==> #[trigger] after[i]==before[i]
+}
+
+proof fn keeps_update<V>(initial:Seq<V>,before:Seq<V>,live:ISet<int>,functions:bool,
+                         id:usize,value:V)
+    requires keeps(initial,before,live,functions), id<before.len(),
+        !live.contains(label(if functions {Object::Function(id)} else {Object::Table(id)})),
+    ensures keeps(initial,before.update(id as int,value),live,functions),
+{
+    let after=before.update(id as int,value);
+    assert forall |i:int| 0<=i<after.len() && live.contains(label(
+        if functions {Object::Function(i as usize)} else {Object::Table(i as usize)}))
+        implies #[trigger] after[i]==initial[i] by {
+        assert(i!=id);
+        assert(before[i]==initial[i]);
+    }
+}
+
+// Debit arithmetic for one mutable release. The comparison is over
+// unbounded integers and uses the old length even though the slot was reset.
+proof fn residual(before:Seq<Object>,sizes:Seq<usize>,after:Seq<Object>,now:Seq<usize>,
+                  credit:usize,left:usize)
+    requires
+        sweep_cost(before,sizes)<=credit,
+        sweep_cut(before,after,sizes,credit,left),
+        sweep_cost(after,now)==sweep_cost(after,sizes),
+    ensures sweep_cost(after,now)<=left,
+{
+    cost_lower_bound(after,sizes);
+}
+
+// The concluding collect_live sweep. Inputs are the post-mark snapshots
+// with no intervening finalizer edits. The aggregate bound is sufficient
+// even if every slot is a victim.
+fn full_after_drain<K,C,S,F>(
+    m:&mut Metadata<C,S,F>,sizes:&mut Vec<usize>,closures:&mut Vec<Option<K>>,
+    tables:&mut Vec<usize>,functions:&mut Vec<usize>,marks:&[Object],
+    Ghost(arena):Ghost<Seq<Object>>,Ghost(seen):Ghost<Set<Object>>,Ghost(live):Ghost<ISet<int>>,
+)
+    requires
+        valid_maps(old(m)),
+        clean(old(m),false,old(tables)@),clean(old(m),true,old(functions)@),
+        confined(old(m),false,old(sizes).len()),confined(old(m),true,old(closures).len()),
+        old(sizes).len()+old(closures).len()<=usize::MAX,
+        old(tables).len()+old(functions).len()<=usize::MAX,
+        arena_cost(old(sizes)@,(old(sizes).len()+old(closures).len()) as nat)<=usize::MAX,
+        in_range(old(sizes).len(),old(closures).len(),arena),live.subset_of(mark_ids(arena)),
+        gc_graph::marked_exact(object_code(),seen,live),
+        forall |o:Object| #[trigger] marks@.contains(o)==seen.contains(o),
+        free_ok(old(sizes).len(),false,mark_ids(arena),old(tables)@),
+        free_ok(old(closures).len(),true,mark_ids(arena),old(functions)@),
+    ensures
+        valid_maps(final(m)),records(final(m),live)==records(old(m),live),
+        clean(final(m),false,final(tables)@),clean(final(m),true,final(functions)@),
+        confined(final(m),false,final(sizes).len()),confined(final(m),true,final(closures).len()),
+        keeps(old(sizes)@,final(sizes)@,live,false),
+        keeps(old(closures)@,final(closures)@,live,true),
+        arena_bound(final(sizes).len(),final(closures).len(),live),
+        free_ok(final(sizes).len(),false,live,final(tables)@),
+        free_ok(final(closures).len(),true,live,final(functions)@),
+        reclaimed(final(sizes).len(),final(closures).len(),live,final(tables)@,final(functions)@),
+        work_partition(final(sizes).len(),final(closures).len(),live,
+                       Seq::<Object>::empty(),final(tables)@,final(functions)@),
+{
+    let t=sizes.len();
+    let f=closures.len();
+    proof {
+        bounded_marks(t,f,arena,live,seen,marks@);
+        narrow_free(t,false,tables@,mark_ids(arena),live);
+        narrow_free(f,true,functions@,mark_ids(arena),live);
+        assert forall |i:int| 0<=i<tables.len() implies #[trigger] tables@[i]<t by {}
+        assert forall |i:int| 0<=i<functions.len() implies #[trigger] functions@[i]<f by {}
+    }
+    let mut work=sweep_from_mark(t,f,tables.as_slice(),functions.as_slice(),marks,
+                                 Ghost(seen),Ghost(live));
+    assert(sweep_cost(work@,sizes@)<=arena_cost(sizes@,(t+f) as nat));
+    let mut remaining=usize::MAX;
+    while remaining!=0 && work.len()>0
+        invariant
+            t==sizes.len(),f==closures.len(),valid_maps(m),
+            records(m,live)==records(old(m),live),
+            keeps(old(sizes)@,sizes@,live,false),keeps(old(closures)@,closures@,live,true),
+            clean(m,false,tables@),clean(m,true,functions@),
+            confined(m,false,t),confined(m,true,f),
+            arena_bound(t,f,live),
+            free_ok(t,false,live,tables@),free_ok(f,true,live,functions@),
+            work_partition(t,f,live,work@,tables@,functions@),
+            sweep_cost(work@,sizes@)<=remaining,
+        decreases work.len(),
+    {
+        let ghost pending=work@;
+        let ghost lengths=sizes@;
+        let ghost slots=closures@;
+        let ghost credit=remaining;
+        remaining=release_payload(m,&mut work,tables,functions,sizes,closures,remaining,Ghost(live));
+        proof {
+            residual(pending,lengths,work@,sizes@,credit,remaining);
+            match pending.last() {
+                Object::Table(id) => {
+                    keeps_update(old(sizes)@,lengths,live,false,id,0usize);
+                }
+                Object::Function(id) => {
+                    keeps_update(old(closures)@,slots,live,true,id,None::<K>);
+                }
+                Object::Thread(_) => { assert(false); }
+            }
+        }
+    }
+    proof {
+        cost_lower_bound(work@,sizes@);
+        assert(work@ =~= Seq::<Object>::empty());
+        empty_work(t,f,live,work@,tables@,functions@);
+    }
+}
 }
 }
 }

@@ -1258,53 +1258,29 @@ impl Lua {
         self.get(self.registry, Int(2))
     }
 
-    // The C API concatenates from the right. A short empty string
-    // returns the other string unchanged, including an external owner.
-    // External strings of length zero do not have that shortcut.
-    fn host_concat(&mut self, s: &mut ApiStack, count: usize) -> Result<bool> {
+    // Keep the C stack prefix intact. Use the same run selection,
+    // number interning and empty-string shortcuts as the interpreters.
+    fn host_concat(&mut self, s: &mut ApiStack, count: usize) -> Result<()> {
         let base = s.values.len().checked_sub(count).ok_or("missing values")?;
-        let mut value = if count == 0 { bytes("") } else { s.pop()? };
-        let mut fresh = false;
-        while s.values.len() > base {
-            let left = s.pop()?;
-            if let (Bytes(a), Bytes(b)) = (&left, &value) {
-                let peer = self.peer.as_ref().ok_or("no host")?;
-                if b.is_empty() && !peer.is_external(b) {
-                    value = left;
-                    fresh = false;
-                    continue;
-                }
-                if a.is_empty() && !peer.is_external(a) {
-                    continue;
-                }
-                // Gather the adjacent byte strings in a single copy.
-                let mut start = s.values.len();
-                let add = |n: usize, m| n.checked_add(m).ok_or("string length overflow");
-                let mut len = add(a.len(), b.len())?;
-                while start > base
-                    && let Bytes(prefix) = &s.values[start - 1]
-                {
-                    len = add(len, prefix.len())?;
-                    start -= 1;
-                }
-                let mut out = crate::stdlib::string_buffer(len, |n| self.test_alloc(n))?;
-                for part in s.values.drain(start..) {
-                    if let Bytes(text) = part {
-                        out.extend_from_slice(&text);
-                    }
-                }
-                out.extend_from_slice(a);
-                out.extend_from_slice(b);
-                value = Value::bytes(out);
-                fresh = true;
+        if count == 0 {
+            let value = bytes("");
+            #[cfg(target_os = "linux")]
+            self.host_string_result(&value)?;
+            s.values.push(value);
+        }
+        while s.values.len() - base > 1 {
+            if let Some((start, value)) =
+                self.concat_run(base, s.values.len(), |i| Ok(s.values[i].clone()))?
+            {
+                s.values.truncate(start);
+                s.values.push(value);
             } else {
-                let textual = |v: &Value| matches!(v, Bytes(_) | Int(_) | Float(_));
-                fresh = textual(&left) && textual(&value);
-                value = self.binary_op("..", left, value)?;
+                let right = s.pop()?;
+                let left = s.pop()?;
+                s.values.push(self.binary_op("..", left, right)?);
             }
         }
-        s.values.push(value);
-        Ok(fresh)
+        Ok(())
     }
 
     fn host_step(
@@ -1809,10 +1785,7 @@ impl Lua {
                 };
                 s.values.push(v);
             }
-            "concat" => {
-                let fresh = self.host_concat(s, count(a)?)?;
-                n = i64::from(fresh && b != 0);
-            }
+            "concat" => self.host_concat(s, count(a)?)?,
             "gc" | "gcparam" | "setwarn" => n = self.host_control(op, a, b, data)?,
             "dump" if b != 0 => match self.dump_blocks(s.get(-1), a != 0) {
                 Ok(blocks) => payload = blocks,

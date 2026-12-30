@@ -1,6 +1,7 @@
 /* Pure size and handle computations shared with the CBMC harness. */
 #ifndef LUNOX_HOST_BOUNDS_H
 #define LUNOX_HOST_BOUNDS_H
+enum { HOST_BUCKETS=8 };
 #include <stddef.h>
 #include <stdint.h>
 

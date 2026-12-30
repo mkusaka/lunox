@@ -122,6 +122,7 @@ KERNELS = [
     ("bytevm", "fragments/constructor", "list_key"),
     ("bytevm", "concat", "concat_pair"),
     ("bytevm", "concat", "fetch_word"),
+    ("gc", "concat", "charge"),
     ("validate", "concat", "register_span"),
     ("vm", "selection", "select_offset"),
     ("table_growth", "identity", "slot_key"),
@@ -332,9 +333,16 @@ def check(module, model, name):
         }
         let mut start = end;
         let mut len = 0usize;
+        let mut numbers = Vec::new();
         while start > base {
-            let Value::Bytes(text) = read(start - 1)? else {
-                break;
+            let text = match read(start - 1)? {
+                Value::Bytes(text) => text,
+                n @ (Value::Int(_) | Value::Float(_)) => {
+                    let text = std::rc::Rc::new(render(&n));
+                    numbers.push((start - 1, text.clone()));
+                    text
+                }
+                _ => break,
             };
             if start >= end - 1 && text.is_empty() {
                 #[cfg(feature = "c-host")]
@@ -353,9 +361,17 @@ def check(module, model, name):
         if end - start < 3 {
             return Ok(None);
         }
+        #[cfg(all(feature = "c-host", target_os = "linux"))]
+        for (_, text) in &numbers {
+            self.host_string_result(&Value::Bytes(text.clone()))?;
+        }
         let mut out = crate::stdlib::string_buffer(len, |n| self.test_alloc(n))?;
         for i in start..end {
-            let Value::Bytes(text) = read(i)? else {
+            let text = if let Some((_, text)) = numbers.pop_if(|(at, _)| *at == i) {
+                text
+            } else if let Value::Bytes(text) = read(i)? {
+                text
+            } else {
                 return Err("invalid concat operand".into());
             };
             out.extend_from_slice(&text);
@@ -432,6 +448,20 @@ def check(module, model, name):
         let number = |v: &Value| matches!(v, Value::Int(_) | Value::Float(_));
         let stringlike = |v: &Value| number(v) || matches!(v, Value::Bytes(_));
         if op == ".." && stringlike(&a) && stringlike(&b) {
+            #[cfg(all(feature = "c-host", target_os = "linux"))]
+            let (b, a) = if self.peer.as_ref().is_some_and(|p| p.custom_allocator) {
+                let mut convert = |v: Value| -> Result<Value> {
+                    if !number(&v) {
+                        return Ok(v);
+                    }
+                    let text = Value::bytes(render(&v));
+                    self.host_string_result(&text)?;
+                    Ok(text)
+                };
+                (convert(b)?, convert(a)?)
+            } else {
+                (b, a)
+            };
             // A short empty string preserves the other operand, including
             // an external string's owner. External empties are long strings.
             #[cfg(feature = "c-host")]
@@ -471,6 +501,31 @@ def check(module, model, name):
                 or meta.count(pair) != 1
                 or "Value::Bytes(bytes) => Ok(std::borrow::Cow::Borrowed(bytes))," not in table):
             raise ValueError("review CONCAT validation, fetch and ready register write")
+        host = (ROOT / "src/host_api.rs").read_text(encoding="utf8")
+        host_stack = """    fn host_concat(&mut self, s: &mut ApiStack, count: usize) -> Result<()> {
+        let base = s.values.len().checked_sub(count).ok_or("missing values")?;
+        if count == 0 {
+            let value = bytes("");
+            #[cfg(target_os = "linux")]
+            self.host_string_result(&value)?;
+            s.values.push(value);
+        }
+        while s.values.len() - base > 1 {
+            if let Some((start, value)) =
+                self.concat_run(base, s.values.len(), |i| Ok(s.values[i].clone()))?
+            {
+                s.values.truncate(start);
+                s.values.push(value);
+            } else {
+                let right = s.pop()?;
+                let left = s.pop()?;
+                s.values.push(self.binary_op("..", left, right)?);
+            }
+        }
+        Ok(())
+    }"""
+        if host.count(host_stack) != 1:
+            raise ValueError("review C stack concatenation and empty result")
         tree = """                while values.len() > 1 {
                     if let Some((start, value)) =
                         self.concat_run(0, values.len(), |i| Ok(values[i].clone()))?
@@ -749,6 +804,12 @@ def check(module, model, name):
             peer.swept = true;
         }
     }"""
+        collect = """        self.sweep(usize::MAX);
+        self.collector.debt = 0;
+        self.mark_live(true);
+        self.sweep(usize::MAX);"""
+        if code.count(collect) != 1:
+            raise ValueError("review full collection mark and sweep ordering")
         if code.count(sweep) != 1:
             raise ValueError("sweep budget, cleanup or free-list transfer changed")
         storage = (ROOT / "src/storage.rs").read_text(encoding="utf8")
@@ -1686,6 +1747,14 @@ def check(module, model, name):
             raise ValueError("stable string-loop checkpoint changed")
         signature = "fn finish_mark(&mut self, full: bool, minor: bool, live: usize)"
         rust = rust.replace(signature + " {", signature + " -> () {")
+    if name == "charge":
+        # The other charge method belongs to the string accounting helper.
+        signature = "pub(super) fn charge(&mut self, bytes: usize) {"
+        if rust.count(signature) != 1 or signature not in rust.split("impl Collector {", 1)[-1]:
+            raise ValueError("review collector debt method")
+        start = rust.index(signature)
+        rust = dedent(rust[start - 4:rust.index("\n    }", start) + 6])
+        rust = rust.replace(signature, "fn charge(&mut self, bytes: usize) -> () {")
     if name == "forget_wrapper":
         rust = rust.replace("fn forget_wrapper(&mut self, id: usize) {",
                             "fn forget_wrapper(&mut self, id: usize) -> () {")

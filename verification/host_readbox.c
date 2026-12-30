@@ -20,8 +20,9 @@ typedef struct {
     int fd, alloc;
     void *alloc_ud;
     int64_t next_external;
-    External *external[256];
+    External *external[HOST_BUCKETS];
 } lua_State;
+#define shared(L) (L)
 
 static lua_State *owner(lua_State *L) { return L; }
 static void *constructor_alloc(lua_State *,int,size_t);

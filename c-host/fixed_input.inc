@@ -19,11 +19,11 @@ static int64_t fixed_literal(lua_State *L,const FixedInput *part,size_t start,si
     const char *p=part->data+offset;
     if (p[len]) return -1;
     lua_State *main=owner(L);
-    if (main->next_external==INT64_MAX) return 0;
+    if (shared(main)->next_external==INT64_MAX) return 0;
     External *entry=constructor_alloc(L,LUA_TSTRING,sizeof(*entry));
     if (!entry) return 0;
-    int64_t id=++main->next_external;
-    External **head=&main->external[id%256];
+    int64_t id=++shared(main)->next_external;
+    External **head=&shared(main)->external[id%HOST_BUCKETS];
     *entry=(External){*head,id,p,len};
     *head=entry;
     return id;

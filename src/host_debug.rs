@@ -150,6 +150,12 @@ pub(super) fn step(
         // info table has gone away. Use the client's debug-name storage.
         "dbtext" => {
             if let Bytes(bytes) = s.get(a) {
+                if b != 0
+                    && let Some(peer) = &vm.peer
+                    && let Some(id) = peer.copies.published(&bytes)
+                {
+                    return Ok((id, vec![]));
+                }
                 return Ok((1, Rc::unwrap_or_clone(bytes)));
             }
             0

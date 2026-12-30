@@ -13,6 +13,7 @@ typedef struct {
     Buffer **copies;
     size_t copy_count, copy_capacity;
 } lua_State;
+#define shared(L) (L)
 enum { COPY_BUCKETS=2 };
 static Buffer *a[2], *b[4];
 static unsigned failures, attempts;

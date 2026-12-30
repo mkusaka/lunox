@@ -61,26 +61,40 @@ enum { INITIAL_HOOKS = 8, INITIAL_HANDLES = LUA_MINSTACK };
 
 typedef struct {
     size_t used;
-    unsigned char bytes[1024];
+    unsigned char bytes[112];
 } DebugPool;
 
 struct lua_State {
-    struct VirtualFile *virtual_files;
     lua_State *main;
     lua_State *next_thread;
     int64_t tid;
+    int fd;
+    unsigned char reading, yieldable_hook, hook_yielded, callback_growth;
+    HookSlot updates[HOOK_SLOTS];
+    atomic_int latest, pending_hooks;
+    int64_t yield_count, resume_count;
+    int64_t continuation;
+    jmp_buf *handler;
+    Capacity stack;
+    size_t base_limit;
+    size_t length;
+    const char *data;
+};
+
+/* Only coroutine-local data belongs in the allocation returned as a
+ * thread. The registry, allocator, catalogs and wire scratch are shared
+ * by all threads and live in the main block until lua_close. */
+typedef struct {
+    struct VirtualFile *virtual_files;
     lua_Alloc alloc;
     void *alloc_ud;
     unsigned seed;
-    struct External **external;
+    int peer_custom;
     int64_t next_external;
-    int fd;
     pthread_t vm_thread;
     lua_CFunction panic;
     lua_Hook *hooks;
     size_t nhooks, hook_capacity;
-    HookSlot updates[HOOK_SLOTS];
-    atomic_int latest, pending_hooks;
     lua_WarnFunction warn_fn;
     void *warn_ud;
     int warn_forward, warn_enabled, warn_cont;
@@ -89,31 +103,23 @@ struct lua_State {
     size_t callback_capacity, pointer_capacity;
     size_t npointers;
     size_t count;
-    int reading, peer_custom;
-    int yieldable_hook, hook_yielded;
-    int64_t yield_count, resume_count;
-    int64_t continuation, next_handle;
+    int64_t next_handle;
     Continuation *pending;
-    jmp_buf *handler;
-    DebugPool *debug_pool;
-    Buffer **strings;
     Buffer **copies;
     size_t copy_count, copy_capacity;
-    Capacity stack;
-    size_t base_limit;
-    int callback_growth;
     uint64_t table_layout[2];
-    Identity **identities;
     Identity *upvalues, *spare_upvalues;
     size_t remaining_upvalues;
     Buffer *dump;
-    HostObject **objects;
     int64_t next_object;
-    size_t length;
     char numeral[LUA_N2SBUFFSZ];
     Buffer *memory_error;
-    const char *data;
-};
+    DebugPool debug_pool;
+    Buffer *strings[HOST_BUCKETS];
+    Identity *identities[HOST_BUCKETS];
+    struct External *external[HOST_BUCKETS];
+    HostObject *objects[HOST_BUCKETS];
+} GlobalState;
 
 /* lua_getextraspace is a macro in the public Lua header. Each thread
  * has its own prefix, initialized from the main thread on creation. */
@@ -128,15 +134,16 @@ typedef struct {
     lua_Hook initial_hooks[INITIAL_HOOKS];
     lua_CFunction initial_callbacks[INITIAL_HANDLES];
     uintptr_t initial_pointers[INITIAL_HANDLES];
-    DebugPool debug_pool;
-    Buffer *strings[256];
-    Identity *identities[256];
     Identity initial_upvalues[INITIAL_HANDLES];
-    struct External *external[256];
-    HostObject *objects[256];
+    GlobalState global;
 } StateBox;
+_Static_assert(sizeof(ThreadBox)==216 && sizeof(StateBox)==1624,"LP64 Lua state allocations");
 
 static lua_State *owner(lua_State *L) { return L->main; }
+static GlobalState *shared(lua_State *L) {
+    StateBox *box=lua_getextraspace(owner(L));
+    return &box->global;
+}
 
 static void init_hook_updates(lua_State *L) {
     atomic_init(&L->latest,0);
@@ -177,17 +184,17 @@ static int transfer(int fd, void *buf, size_t len, int writing) {
 
 static int64_t save_k(lua_State *L,lua_KFunction k,lua_KContext ctx) {
     lua_State *main=owner(L);
-    if(main->next_handle==INT64_MAX) abort();
+    if(shared(main)->next_handle==INT64_MAX) abort();
     Continuation *entry=client_resize(main,NULL,0,sizeof(*entry));
     if(!entry) client_oom(L);
-    *entry=(Continuation){main->pending,++main->next_handle,L->tid,ctx,k};
-    main->pending=entry;
+    *entry=(Continuation){shared(main)->pending,++shared(main)->next_handle,L->tid,ctx,k};
+    shared(main)->pending=entry;
     return entry->handle;
 }
 
 static Continuation take_k(lua_State *L,int64_t handle) {
     lua_State *main=owner(L);
-    Continuation **link=&main->pending;
+    Continuation **link=&shared(main)->pending;
     while(*link && (*link)->handle!=handle) link=&(*link)->next;
     if(!*link) abort();
     Continuation *entry=*link, value=*entry;
@@ -199,7 +206,7 @@ static Continuation take_k(lua_State *L,int64_t handle) {
 /* Drop frames unwound by an error or a reset. Older frames can still be
  * live when a nested callback raises inside a protected call. */
 static void cancel_continuations(lua_State *L, int64_t after) {
-    Continuation **link=&owner(L)->pending;
+    Continuation **link=&shared(L)->pending;
     while (*link && (*link)->handle>after) {
         Continuation *entry=*link;
         if (entry->tid==L->tid) {
@@ -240,7 +247,7 @@ static void release_thread(lua_State *L, int64_t id) {
 static Buffer **copy_slot(lua_State *L, int64_t id) {
     if (id <= 1) abort();
     L=owner(L);
-    Buffer **slot = &L->copies[id % L->copy_capacity];
+    Buffer **slot = &shared(L)->copies[id % shared(L)->copy_capacity];
     while (*slot && (*slot)->id != id) slot = &(*slot)->next;
     return slot;
 }
@@ -253,7 +260,7 @@ static void release_copy(lua_State *L, Buffer **slot) {
     Buffer *buf = *slot;
     if (!buf) abort();
     *slot = buf->next;
-    if (!copy_prefix(buf->len)) --owner(L)->copy_count;
+    if (!copy_prefix(buf->len)) --shared(L)->copy_count;
     client_resize(L,buf,string_allocation(buf->len),0);
 }
 
@@ -263,7 +270,7 @@ static void release_copy(lua_State *L, Buffer **slot) {
  * that address at creation time, so lookup cannot trigger allocation. */
 static Identity **identity_slot(lua_State *L, int64_t id) {
     if (id < 3) abort();
-    Identity **slot=&owner(L)->identities[id % 256];
+    Identity **slot=&shared(L)->identities[id % HOST_BUCKETS];
     while (*slot && (*slot)->id != id && (*slot)->id != -id) slot=&(*slot)->next;
     return slot;
 }
@@ -329,7 +336,7 @@ static int register_constructor(lua_State *L,int64_t id,int function,uint64_t la
     if (!address) return 0;
     *address=(ObjectAddress){.identity={NULL,id}};
     *slot=&address->identity;
-    if (owner(L)->alloc!=luaL_alloc) {
+    if (shared(L)->alloc!=luaL_alloc) {
         for (int i=0; i<2; ++i) {
             if (!layout[i]) continue;
             void *part=layout[i]<=SIZE_MAX ? constructor_alloc(L,0,(size_t)layout[i]) : NULL;
@@ -347,29 +354,29 @@ static int register_constructor(lua_State *L,int64_t id,int function,uint64_t la
 
 static void release(lua_State *L) {
     close(L->fd);
-    if (pthread_join(L->vm_thread,NULL)) abort();
+    if (pthread_join(shared(L)->vm_thread,NULL)) abort();
     release_external(L);
-    for (size_t i=0;i<256;i++) {
-        while (L->objects[i]) dispose_object(L,&L->objects[i]);
-        while (L->identities[i]) release_identity(L,&L->identities[i]);
-        while (L->strings[i]) {
-            Buffer *next = L->strings[i]->next;
-            client_resize(L,L->strings[i],sizeof(Buffer)+L->strings[i]->len+1,0);
-            L->strings[i] = next;
+    for (size_t i=0;i<HOST_BUCKETS;i++) {
+        while (shared(L)->objects[i]) dispose_object(L,&shared(L)->objects[i]);
+        while (shared(L)->identities[i]) release_identity(L,&shared(L)->identities[i]);
+        while (shared(L)->strings[i]) {
+            Buffer *next = shared(L)->strings[i]->next;
+            client_resize(L,shared(L)->strings[i],sizeof(Buffer)+shared(L)->strings[i]->len+1,0);
+            shared(L)->strings[i] = next;
         }
     }
-    while (L->upvalues) {
-        Identity *node=L->upvalues;
-        L->upvalues=node->next;
+    while (shared(L)->upvalues) {
+        Identity *node=shared(L)->upvalues;
+        shared(L)->upvalues=node->next;
         if (node->id<0) client_resize(L,node,sizeof(*node),0);
     }
-    if (L->hook_capacity > INITIAL_HOOKS)
-        client_resize(L,L->hooks,L->hook_capacity*sizeof(*L->hooks),0);
-    if (L->callback_capacity > INITIAL_HANDLES)
-        client_resize(L,L->callbacks,L->callback_capacity*sizeof(*L->callbacks),0);
-    if (L->pointer_capacity > INITIAL_HANDLES)
-        client_resize(L,L->pointers,L->pointer_capacity*sizeof(*L->pointers),0);
-    while(L->pending) take_k(L,L->pending->handle);
+    if (shared(L)->hook_capacity > INITIAL_HOOKS)
+        client_resize(L,shared(L)->hooks,shared(L)->hook_capacity*sizeof(*shared(L)->hooks),0);
+    if (shared(L)->callback_capacity > INITIAL_HANDLES)
+        client_resize(L,shared(L)->callbacks,shared(L)->callback_capacity*sizeof(*shared(L)->callbacks),0);
+    if (shared(L)->pointer_capacity > INITIAL_HANDLES)
+        client_resize(L,shared(L)->pointers,shared(L)->pointer_capacity*sizeof(*shared(L)->pointers),0);
+    while(shared(L)->pending) take_k(L,shared(L)->pending->handle);
     while (L->next_thread) {
         lua_State *t = L->next_thread;
         L->next_thread = t->next_thread;
@@ -387,24 +394,24 @@ static void send_context(lua_State *L,int64_t tid) {
     lua_State *main=owner(L);
     /* Bit zero selects the allocator. The upper bits count additional
      * KiB of short-string buckets beyond the initial 128 pointers. */
-    int64_t custom=(main->alloc!=luaL_alloc)+2*(main->copy_capacity/COPY_BUCKETS-1);
-    if (!tid && custom==main->peer_custom) return;
+    int64_t custom=(shared(main)->alloc!=luaL_alloc)+2*(shared(main)->copy_capacity/COPY_BUCKETS-1);
+    if (!tid && custom==shared(main)->peer_custom) return;
     unsigned char context[40]="context";
     memcpy(context+16,&tid,8);
     memcpy(context+24,&custom,8);
     if (!transfer(L->fd,context,sizeof(context),1)) abort();
-    main->peer_custom=(int)custom;
+    shared(main)->peer_custom=(int)custom;
 }
 
 static int dispatch_hook(lua_State *L, int64_t handle);
 static int foreign_close(lua_State *,int64_t);
 
 static void invoke(lua_State *L, int64_t handle, int resuming) {
-    if (!resuming && (handle <= 0 || (uint64_t)handle > owner(L)->count)) abort();
+    if (!resuming && (handle <= 0 || (uint64_t)handle > shared(L)->count)) abort();
     jmp_buf scope;
     jmp_buf *previous = L->handler;
     L->handler = &scope;
-    int64_t checkpoint=owner(L)->next_handle;
+    int64_t checkpoint=shared(L)->next_handle;
     int previous_hook = L->yieldable_hook;
     int previous_yield = L->hook_yielded;
     L->yieldable_hook = L->hook_yielded = 0;
@@ -416,7 +423,7 @@ static void invoke(lua_State *L, int64_t handle, int resuming) {
             else if (resuming) {
                 Continuation k=take_k(L,handle);
                 result=k.resume(L,resuming,k.ctx);
-            } else result=owner(L)->callbacks[handle-1](L);
+            } else result=shared(L)->callbacks[handle-1](L);
             break;
         case 1: cancel_continuations(L,checkpoint); break;
         case 4: cancel_continuations(L,checkpoint); result=-5; break;
@@ -448,7 +455,7 @@ static void invoke(lua_State *L, int64_t handle, int resuming) {
 static void warning_reply(lua_State *L, const char *message, int more) {
     jmp_buf scope;
     jmp_buf *previous = L->handler;
-    int64_t checkpoint = owner(L)->next_handle;
+    int64_t checkpoint = shared(L)->next_handle;
     unsigned char reply[40] = "finish";
     L->handler = &scope;
     if (setjmp(scope) == 0) {
@@ -469,7 +476,7 @@ static void warning_reply(lua_State *L, const char *message, int more) {
 static const char *small_metadata(lua_State *L, size_t n) {
     unsigned char data[UINT8_MAX];
     if (!transfer(L->fd,data,n,0)) abort();
-    DebugPool *pool=owner(L)->debug_pool;
+    DebugPool *pool=&shared(L)->debug_pool;
     for (size_t i=0; i<pool->used; i+=pool->bytes[i]+2) {
         if (pool->bytes[i]==n && !memcmp(pool->bytes+i+1,data,n))
             return (const char *)pool->bytes+i+1;
@@ -483,7 +490,7 @@ static const char *small_metadata(lua_State *L, size_t n) {
         return (const char *)p+1;
     }
     unsigned bucket=string_bucket(L,(const char *)data,n);
-    Buffer **head=&owner(L)->strings[bucket];
+    Buffer **head=&shared(L)->strings[bucket];
     for (Buffer *it=*head; it; it=it->next) {
         if (it->len==n && !memcmp(it->bytes,data,n)) return it->bytes;
     }
@@ -561,8 +568,8 @@ static int standard_noclose(lua_State *L) {
 
 static int64_t publish_userdata(lua_State *L,HostObject *obj,size_t bytes,size_t offset) {
     lua_State *main=owner(L);
-    int64_t id=++main->next_object;
-    HostObject **head=&main->objects[id%256];
+    int64_t id=++shared(main)->next_object;
+    HostObject **head=&shared(main)->objects[id%HOST_BUCKETS];
     *obj=(HostObject){*head,id,bytes,offset};
     *head=obj;
     return id;
@@ -574,9 +581,11 @@ static int64_t publish_userdata(lua_State *L,HostObject *obj,size_t bytes,size_t
 
 static void pointer_reply(lua_State *L,int64_t id,unsigned tag);
 
-static int64_t exchange(lua_State *L, const char *op, int64_t a, int64_t b,
-                        const char *data, size_t len, const char *name, const char *mode,
-                        const FixedInput *fixed_input) {
+typedef struct { char *bytes; size_t size; } TextTarget;
+
+static int64_t exchange_into(lua_State *L, const char *op, int64_t a, int64_t b,
+                             const char *data, size_t len, const char *name, const char *mode,
+                             const FixedInput *fixed_input, const TextTarget *target) {
     PendingResize pending={0};
     ReadBox *read_box=NULL;
     int retried=0;
@@ -639,16 +648,23 @@ retry_request:
         /* lua_numbertocstring must also work while the Lua allocator
          * refuses all allocations. The caller copies these bytes at once. */
         if (status == LX_DONE && n && !strcmp(op,"numstr")) {
-            if ((size_t)n>=sizeof(L->numeral) || !transfer(L->fd,L->numeral,n,0)) abort();
-            L->data=L->numeral;
+            if ((size_t)n>=sizeof(shared(L)->numeral) || !transfer(L->fd,shared(L)->numeral,n,0)) abort();
+            L->data=shared(L)->numeral;
             return value;
         }
-        if (status == LX_DONE && n==sizeof(L->table_layout) && !strcmp(op,"tablelayout")) {
-            if (!transfer(L->fd,L->table_layout,sizeof(L->table_layout),0)) abort();
+        if (status == LX_DONE && n==sizeof(shared(L)->table_layout) && !strcmp(op,"tablelayout")) {
+            if (!transfer(L->fd,shared(L)->table_layout,sizeof(shared(L)->table_layout),0)) abort();
             return value;
         }
         if (status == LX_DONE && !strcmp(op,"resume")) {
             if (n!=8 || !transfer(L->fd,&L->resume_count,8,0)) abort();
+            return value;
+        }
+        if (status == LX_DONE && target) {
+            /* A traceback for an independent state has a destination
+             * buffer already. The source must not export a string. */
+            if (value!=1 || (size_t)n!=target->size || strcmp(op,"dbtext")) abort();
+            if (!transfer(L->fd,target->bytes,target->size,0)) abort();
             return value;
         }
         if (status == LX_DONE && n && n <= UINT8_MAX && !strncmp(op,"db",2)) {
@@ -736,7 +752,7 @@ retry_request:
             int64_t id=0, size=sizeof(luaL_Stream);
             size_t offset=userdata_offset(0,_Alignof(HostAlign));
             size_t bytes=userdata_bytes(0,_Alignof(HostAlign),sizeof(luaL_Stream));
-            HostObject *obj=owner(L)->next_object==INT64_MAX ? NULL :
+            HostObject *obj=shared(L)->next_object==INT64_MAX ? NULL :
                 constructor_alloc(L,LUA_TUSERDATA,bytes);
             if (obj) {
                 id=publish_userdata(L,obj,bytes,offset);
@@ -768,7 +784,7 @@ retry_request:
             unsigned char reply[40]="matchready";
             size_t offset=userdata_offset(0,_Alignof(HostAlign));
             size_t bytes=userdata_bytes(0,_Alignof(HostAlign),(size_t)value);
-            HostObject *obj=owner(L)->next_object==INT64_MAX ? NULL :
+            HostObject *obj=shared(L)->next_object==INT64_MAX ? NULL :
                 constructor_alloc(L,LUA_TUSERDATA,bytes);
             int64_t id=0;
             if (obj) {
@@ -784,7 +800,7 @@ retry_request:
             if (n!=32 || !transfer(L->fd,initial,32,0)) abort();
             size_t offset=userdata_offset(0,_Alignof(HostAlign));
             size_t bytes=userdata_bytes(0,_Alignof(HostAlign),32);
-            HostObject *obj=owner(L)->next_object==INT64_MAX ? NULL :
+            HostObject *obj=shared(L)->next_object==INT64_MAX ? NULL :
                 constructor_alloc(L,LUA_TUSERDATA,bytes);
             int64_t id=0;
             if (obj) {
@@ -916,7 +932,7 @@ retry_request:
             }
             if (status == LX_DONE && !strcmp(op,"dump")) {
                 buf->len = n;
-                L->dump = buf;
+                shared(L)->dump = buf;
                 return value;
             }
             if (ordinary) {
@@ -926,21 +942,27 @@ retry_request:
             }
             /* Debug metadata may remain visible after the next API call. */
             unsigned bucket=string_bucket(L,buf->bytes,(size_t)n);
-            Buffer *it=owner(L)->strings[bucket];
+            Buffer *it=shared(L)->strings[bucket];
             while (it && (it->len!=(size_t)n || memcmp(it->bytes,buf->bytes,n))) it=it->next;
             if (it) {
                 client_resize(L,buf,size,0);
                 L->data=it->bytes;
             } else {
                 buf->len=n;
-                buf->next=owner(L)->strings[bucket];
-                owner(L)->strings[bucket]=buf;
+                buf->next=shared(L)->strings[bucket];
+                shared(L)->strings[bucket]=buf;
                 L->data=buf->bytes;
             }
         }
         if (status != LX_DONE) lua_error(L);
         return value;
     }
+}
+
+static int64_t exchange(lua_State *L, const char *op, int64_t a, int64_t b,
+                        const char *data, size_t len, const char *name, const char *mode,
+                        const FixedInput *fixed_input) {
+    return exchange_into(L,op,a,b,data,len,name,mode,fixed_input,NULL);
 }
 
 static int64_t request(lua_State *L, const char *op, int64_t a, int64_t b,
@@ -1039,6 +1061,15 @@ lua_Number lua_tonumberx(lua_State *L,int i,int *ok) {
     double n; memcpy(&n,&bits,8); return n;
 }
 const char *lua_tolstring(lua_State *L,int i,size_t *len) {
+    /* A C upvalue outlives a failed protected call. Convert a stack
+     * copy first so an allocation failure leaves the original number
+     * in its slot. Only a successful export can replace the upvalue. */
+    if (i<LUA_REGISTRYINDEX && lua_type(L,i)==LUA_TNUMBER) {
+        lua_pushvalue(L,i);
+        const char *text=lua_tolstring(L,-1,len);
+        lua_replace(L,i);
+        return text;
+    }
     StringId result=string_id(R("tostring",i,0));
     if (result.kind==STRING_OOM) return memory_error_text(L,len);
     if (result.kind==STRING_EXTERNAL) {
@@ -1080,7 +1111,7 @@ static void push_field_key(lua_State *L,const char *key) {
     push_cstring(L,key);
     /* Enforce a custom allocator's quota for the lookup key. The
      * default allocator needs no C-visible copy of temporary keys. */
-    if (owner(L)->alloc!=luaL_alloc) (void)lua_tostring(L,-1);
+    if (shared(L)->alloc!=luaL_alloc) (void)lua_tostring(L,-1);
 }
 /* Every builtin needs its own real, callable C address. IDs are determined
  * by the VM's initial sorted catalog, independent of client lookup order,
@@ -1120,15 +1151,15 @@ void lua_pushcclosure(lua_State *L,lua_CFunction fn,int n) {
     }
     lua_State *main=owner(L);
     size_t i=0;
-    while (i<main->count && main->callbacks[i]!=fn) ++i;
-    if (i==main->count) {
-        if (i==main->callback_capacity) {
-            lua_CFunction *p=grow_catalog(L,main->callbacks,i,INITIAL_HANDLES,sizeof(fn));
+    while (i<shared(main)->count && shared(main)->callbacks[i]!=fn) ++i;
+    if (i==shared(main)->count) {
+        if (i==shared(main)->callback_capacity) {
+            lua_CFunction *p=grow_catalog(L,shared(main)->callbacks,i,INITIAL_HANDLES,sizeof(fn));
             if (!p) client_oom(L);
-            main->callbacks=p;
-            main->callback_capacity=2*i;
+            shared(main)->callbacks=p;
+            shared(main)->callback_capacity=2*i;
         }
-        main->callbacks[main->count++]=fn;
+        shared(main)->callbacks[shared(main)->count++]=fn;
     }
     int64_t id=R("closure",i+1,n);
     if (n) {
@@ -1144,7 +1175,7 @@ static lua_CFunction callback_address(lua_State *L,int64_t h) {
         uint64_t index=pointer_index(h);
         return index<sizeof(natives)/sizeof(*natives) ? natives[index] : NULL;
     }
-    return h && (uint64_t)h<=owner(L)->count ? owner(L)->callbacks[h-1] : NULL;
+    return h && (uint64_t)h<=shared(L)->count ? shared(L)->callbacks[h-1] : NULL;
 }
 lua_CFunction lua_tocfunction(lua_State *L,int i) {
     return callback_address(L,R("cfunc",i,0));
@@ -1177,7 +1208,7 @@ void lua_rawseti(lua_State *L,int i,lua_Integer k) {
 void lua_createtable(lua_State *L,int narr,int nrec) {
     if (narr<0) narr=0;
     if (nrec<0) nrec=0;
-    if ((!narr && !nrec) || owner(L)->alloc==luaL_alloc) {
+    if ((!narr && !nrec) || shared(L)->alloc==luaL_alloc) {
         identity(L,R("createtable",narr,nrec),LUA_TTABLE);
         return;
     }
@@ -1187,7 +1218,7 @@ void lua_createtable(lua_State *L,int narr,int nrec) {
     int64_t id=R("tablelayout",narr,nrec);
     ObjectAddress *address=(ObjectAddress *)identity(L,id,LUA_TTABLE);
     for (int i=0; i<2; ++i) {
-        uint64_t bytes=L->table_layout[i];
+        uint64_t bytes=shared(L)->table_layout[i];
         if (!bytes) continue;
         void *part=bytes<=SIZE_MAX ? retry_resize(L,NULL,0,(size_t)bytes) : NULL;
         if (!part) {
@@ -1204,11 +1235,7 @@ int lua_next(lua_State *L,int i) { return R("next",i,0); }
 int lua_rawequal(lua_State *L,int a,int b) { return R("equal",a,b); }
 int lua_compare(lua_State *L,int a,int b,int op) { return R(op==LUA_OPEQ?"eq":op==LUA_OPLT?"lt":"le",a,b); }
 void lua_arith(lua_State *L,int op) { R("arith",op,0); }
-void lua_concat(lua_State *L,int n) {
-    /* Only a newly built string requires a custom allocation here.
-     * An empty-string shortcut or __concat may return an existing value. */
-    if (R("concat",n,owner(L)->alloc!=luaL_alloc)) (void)lua_tostring(L,-1);
-}
+void lua_concat(lua_State *L,int n) { R("concat",n,0); }
 void lua_len(lua_State *L,int i) { R("len",i,0); }
 int luaL_ref(lua_State *L,int i) { return R("ref",i,0); }
 void luaL_unref(lua_State *L,int i,int n) { if(n>=0) R("unref",i,n); }
@@ -1250,33 +1277,33 @@ int lua_gc(lua_State *L,int op,...) {
 
 void lua_setwarnf(lua_State *L, lua_WarnFunction fn, void *ud) {
     lua_State *main = owner(L);
-    main->warn_fn = fn;
-    main->warn_ud = ud;
+    shared(main)->warn_fn = fn;
+    shared(main)->warn_ud = ud;
     /* Forward once per state. Replacing or disabling a callback, even
      * from inside the warning callback itself, stays local. */
-    if (fn && !main->warn_forward) {
+    if (fn && !shared(main)->warn_forward) {
         R("setwarn",1,0);
-        main->warn_forward = 1;
+        shared(main)->warn_forward = 1;
     }
 }
 
 void lua_warning(lua_State *L, const char *msg, int more) {
     lua_State *main = owner(L);
-    if (main->warn_fn) main->warn_fn(main->warn_ud, msg, more);
+    if (shared(main)->warn_fn) shared(main)->warn_fn(shared(main)->warn_ud, msg, more);
 }
 
 static void default_warning(void *ud, const char *msg, int more) {
     lua_State *L = ud;
-    if (!L->warn_cont && !more && *msg == '@') {
-        if (!strcmp(msg, "@off")) L->warn_enabled = 0;
-        else if (!strcmp(msg, "@on")) L->warn_enabled = 1;
+    if (!shared(L)->warn_cont && !more && *msg == '@') {
+        if (!strcmp(msg, "@off")) shared(L)->warn_enabled = 0;
+        else if (!strcmp(msg, "@on")) shared(L)->warn_enabled = 1;
         return;
     }
-    if (!L->warn_enabled) return;
-    if (!L->warn_cont) fputs("Lua warning: ", stderr);
+    if (!shared(L)->warn_enabled) return;
+    if (!shared(L)->warn_cont) fputs("Lua warning: ", stderr);
     fputs(msg, stderr);
     if (!more) fputc('\n', stderr);
-    L->warn_cont = more;
+    shared(L)->warn_cont = more;
 }
 
 static void init_default_warning(lua_State *L) {
@@ -1341,9 +1368,9 @@ static int write_dump(lua_State *L, lua_Writer write, void *ud, Buffer *block) {
 int lua_dump(lua_State *L,lua_Writer write,void *ud,int strip) {
     int top=lua_gettop(L);
     if (R("dump",strip,1)) return 1;
-    Buffer *block=L->dump;
+    Buffer *block=shared(L)->dump;
     if (!block) abort();
-    L->dump=NULL;
+    shared(L)->dump=NULL;
     int rc=write_dump(L,write,ud,block);
     lua_settop(L,top);
     return rc;
@@ -1367,11 +1394,11 @@ void lua_callk(lua_State *L,int nargs,int results,lua_KContext ctx,lua_KFunction
     if (status) lua_error(L);
 }
 lua_CFunction lua_atpanic(lua_State *L,lua_CFunction fn) {
-    lua_CFunction old=owner(L)->panic; owner(L)->panic=fn; return old;
+    lua_CFunction old=shared(L)->panic; shared(L)->panic=fn; return old;
 }
 int lua_error(lua_State *L) {
     if(L->handler) longjmp(*L->handler,1);
-    if(owner(L)->panic) owner(L)->panic(L);
+    if(shared(L)->panic) shared(L)->panic(L);
     abort();
 }
 void luaL_checktype(lua_State *L,int i,int t) {
@@ -1403,18 +1430,18 @@ const char *luaL_checklstring(lua_State *L,int i,size_t *n) {
 static void *try_upvalue_address(lua_State *L, int64_t id) {
     if (!id) return NULL;
     lua_State *main=owner(L);
-    for (Identity *node=main->upvalues; node; node=node->next)
+    for (Identity *node=shared(main)->upvalues; node; node=node->next)
         if (node->id==id || node->id==-id) return node;
     Identity *node;
-    if (main->remaining_upvalues) {
-        node=&main->spare_upvalues[--main->remaining_upvalues];
+    if (shared(main)->remaining_upvalues) {
+        node=&shared(main)->spare_upvalues[--shared(main)->remaining_upvalues];
     } else {
         node=client_resize(L,NULL,0,sizeof(*node));
         if (!node) return NULL;
         id=-id;
     }
-    *node=(Identity){main->upvalues,id};
-    main->upvalues=node;
+    *node=(Identity){shared(main)->upvalues,id};
+    shared(main)->upvalues=node;
     return node;
 }
 
@@ -1430,8 +1457,8 @@ static void *string_identity(lua_State *L,int64_t wire) {
     StringId id=string_id(wire);
     switch (id.kind) {
     case STRING_MISSING: return NULL;
-    case STRING_EMPTY: return &owner(L)->copies;
-    case STRING_OOM: return owner(L)->memory_error;
+    case STRING_EMPTY: return &shared(L)->copies;
+    case STRING_OOM: return shared(L)->memory_error;
     case STRING_EXTERNAL: return *external_slot(L,id.handle);
     case STRING_COPY: return *copy_slot(L,id.handle);
     }
@@ -1448,8 +1475,8 @@ static void pointer_reply(lua_State *L,int64_t id,unsigned tag) {
     case LUA_TLIGHTUSERDATA:
         if (id<0) {
             uint64_t i=pointer_index(id);
-            if (i>=owner(L)->npointers) abort();
-            p=(void *)owner(L)->pointers[i];
+            if (i>=shared(L)->npointers) abort();
+            p=(void *)shared(L)->pointers[i];
         } else if (id) {
             p=try_upvalue_address(L,id);
             ok=p!=NULL;
@@ -1504,21 +1531,21 @@ static void pointer_reply(lua_State *L,int64_t id,unsigned tag) {
 void lua_pushlightuserdata(lua_State *L,void *p) {
     lua_State *main=owner(L);
     size_t i=0;
-    for (Identity *node=main->upvalues; node; node=node->next) {
+    for (Identity *node=shared(main)->upvalues; node; node=node->next) {
         if (node==p) {
             R("push",2,node->id<0 ? -node->id : node->id);
             return;
         }
     }
-    while (i<main->npointers && main->pointers[i]!=(uintptr_t)p) ++i;
-    if (i==main->npointers) {
-        if (i==main->pointer_capacity) {
-            uintptr_t *ptrs=grow_catalog(L,main->pointers,i,INITIAL_HANDLES,sizeof(*ptrs));
+    while (i<shared(main)->npointers && shared(main)->pointers[i]!=(uintptr_t)p) ++i;
+    if (i==shared(main)->npointers) {
+        if (i==shared(main)->pointer_capacity) {
+            uintptr_t *ptrs=grow_catalog(L,shared(main)->pointers,i,INITIAL_HANDLES,sizeof(*ptrs));
             if (!ptrs) client_oom(L);
-            main->pointers=ptrs;
-            main->pointer_capacity=2*i;
+            shared(main)->pointers=ptrs;
+            shared(main)->pointer_capacity=2*i;
         }
-        main->pointers[main->npointers++]=(uintptr_t)p;
+        shared(main)->pointers[shared(main)->npointers++]=(uintptr_t)p;
     }
     R("push",2,pointer_handle(i));
 }
@@ -1532,7 +1559,7 @@ void *lua_touserdata(lua_State *L,int i) {
     int64_t h=R("ptr",i,0);
     if (h>=0) return upvalue_address(L,h);
     uint64_t index=pointer_index(h);
-    return index<owner(L)->npointers ? (void *)owner(L)->pointers[index] : NULL;
+    return index<shared(L)->npointers ? (void *)shared(L)->pointers[index] : NULL;
 }
 int lua_rawgetp(lua_State *L,int i,const void *key) {
     i=lua_absindex(L,i); lua_pushlightuserdata(L,(void*)key); return lua_rawget(L,i);
@@ -1646,7 +1673,7 @@ static int protected_load(lua_State *L,lua_Reader read_fn,void *ud,
         int fixed=0;
         /* Lua publishes a parser anchor before entering the first reader.
          * Its table allocation can fail even for a contiguous input. */
-        if (read_fn || owner(L)->alloc!=luaL_alloc) lua_newtable(L);
+        if (read_fn || shared(L)->alloc!=luaL_alloc) lua_newtable(L);
         const char *source=read_fn ? NULL : input;
         while (read_fn) {
             size_t len=0;
@@ -1755,7 +1782,7 @@ int luaL_loadstring(lua_State *L,const char *s) {
  * user values, reachability and finalizer scheduling. */
 void *lua_newuserdatauv(lua_State *L,size_t size,int slots) {
     lua_State *main=owner(L);
-    if (slots<0 || slots>65535 || main->next_object==INT64_MAX) {
+    if (slots<0 || slots>65535 || shared(main)->next_object==INT64_MAX) {
         lua_pushliteral(L,"invalid userdata size");lua_error(L);
     }
     size_t offset=userdata_offset((uint16_t)slots,_Alignof(HostAlign));

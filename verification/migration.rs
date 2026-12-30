@@ -136,7 +136,7 @@ spec fn write_slot(a: Seq<Option<int>>, k: int, v: Option<int>) -> Seq<Option<in
 //     }
 //     fresh.array[i] = v;
 // } else {
-//     fresh.index.insert(k.clone(), fresh.sparse.len());
+//     index.insert(k.clone(), fresh.sparse.len());
 //     fresh.sparse.push((k, v));
 // }
 // fresh.live += 1;

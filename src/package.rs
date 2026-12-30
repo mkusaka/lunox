@@ -169,7 +169,14 @@ impl Lua {
         let package = self.alloc();
         let preload = self.alloc();
         let loaded = self.alloc();
-        let searchers = self.alloc();
+        // The preloader is a native scalar without any GC references.
+        // Cached require calls need only package.loaded.
+        let searchers = self.tables.len();
+        self.tables.push(super::TableSlot::new(|| {
+            let mut table = super::Table::new();
+            table.install_array([Value::Native("package.preloader")]);
+            table
+        }));
         let table: &mut super::Table = &mut self.tables[package];
         table.reserve_fields(7);
         for (name, id) in [
@@ -203,7 +210,6 @@ impl Lua {
         ] {
             cache.install_field(name.as_bytes(), Value::Table(id));
         }
-        self.tables[searchers].install_array([Value::Native("package.preloader")]);
         self.modules = [package, preload, loaded];
     }
 
@@ -292,6 +298,27 @@ mod tests {
         let expected = format!("{}\n;\n?\n!\n-\n", std::path::MAIN_SEPARATOR);
         let values = Lua::new().run(b"return package.config, ('abc'):upper()")?;
         assert_eq!(values, [bytes(&expected), bytes("ABC")]);
+        Ok(())
+    }
+
+    #[test]
+    fn searchers_stay_unopened_until_first_use() -> Result<()> {
+        let mut vm = Lua::new();
+        let Value::Table(id) = vm.get_literal(vm.modules[0], b"searchers") else {
+            panic!("missing searchers")
+        };
+        vm.run(b"assert(require('math') == math); collectgarbage()")?;
+        assert!(super::super::TableSlot::get(&vm.tables[id]).is_none());
+        vm.run(
+            br#"
+            local searchers = package.searchers
+            assert(type(searchers[1]) == "function")
+            package.preload.first = function() return 17 end
+            assert(require("first") == 17)
+            searchers[1] = function() return function() return 23 end end
+            assert(require("second") == 23)
+            "#,
+        )?;
         Ok(())
     }
 

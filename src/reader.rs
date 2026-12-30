@@ -678,6 +678,7 @@ fn temporary_error(code: i64) -> Values {
 }
 
 #[cfg(all(feature = "c-host", target_os = "linux"))]
+#[allow(clippy::manual_unwrap_or)] // Keep the exhaustive match shared with Verus.
 fn host_buffer_size(size: Option<i64>) -> i64 {
     match size {
         Some(n) => n,

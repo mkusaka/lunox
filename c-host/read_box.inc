@@ -58,14 +58,14 @@ static int64_t finish_read(lua_State *L,ReadBox **slot,size_t len) {
         else result=-1;
     }
     lua_State *main=owner(L);
-    if (!result && main->next_external<INT64_MAX) {
+    if (!result && shared(main)->next_external<INT64_MAX) {
         OwnedExternal *e=constructor_alloc(L,LUA_TSTRING,sizeof(*e));
         if (e) {
-            result=++main->next_external;
-            External **head=&main->external[result%256];
+            result=++shared(main)->next_external;
+            External **head=&shared(main)->external[result%HOST_BUCKETS];
             char *data=buffer->data;
             data[len]=0;
-            *e=(OwnedExternal){{*head,-result,data,len},main->alloc,main->alloc_ud};
+            *e=(OwnedExternal){{*head,-result,data,len},shared(main)->alloc,shared(main)->alloc_ud};
             *head=&e->base;
             buffer->data=NULL;
         }

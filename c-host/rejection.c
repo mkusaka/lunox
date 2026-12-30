@@ -217,8 +217,8 @@ int main(void) {
         release_thread(L,i);
         assert(live==initial);
     }
-    Identity *roots[256];
-    memcpy(roots,L->identities,sizeof(roots));
+    Identity *roots[HOST_BUCKETS];
+    memcpy(roots,shared(L)->identities,sizeof(roots));
     rehash(L);
     size_t before=live;
     static const char payload[]="xxabcdefghijklmnopqrstuvwxyz0123456789ABCDEF";
@@ -270,8 +270,8 @@ int main(void) {
         rejected(L,LUA_TUSERDATA);
         rejected(L,LUA_TTABLE);
         assert(disposals==i);
-        for (size_t j=0; j<256; ++j)
-            assert(!L->objects[j] && !L->external[j] && L->identities[j]==roots[j]);
+        for (size_t j=0; j<HOST_BUCKETS; ++j)
+            assert(!shared(L)->objects[j] && !shared(L)->external[j] && shared(L)->identities[j]==roots[j]);
     }
     lua_close(L);
     assert(!live);

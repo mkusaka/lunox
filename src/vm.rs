@@ -522,6 +522,21 @@ impl Lua {
         lua
     }
 
+    // Once per library during construction. Keep arena growth and field
+    // installation in a single copy, independent of the lazy initializer.
+    #[inline(never)]
+    fn install_library(
+        &mut self,
+        globals: &mut Table,
+        name: &'static [u8],
+        init: fn() -> Table,
+    ) -> usize {
+        let id = self.tables.len();
+        self.tables.push(TableSlot::new(init));
+        globals.install_field(name, Value::Table(id));
+        id
+    }
+
     fn init(&mut self) -> BuiltinIds {
         // Only the global placeholder exists at this point. Populate it
         // outside the arena so appending lazy libraries cannot invalidate
@@ -529,7 +544,8 @@ impl Lua {
         debug_assert_eq!(self.tables.len(), 1);
         let mut slot = TableSlot::default();
         let globals: &mut Table = &mut slot;
-        globals.reserve(0, 40).expect("small global table");
+        // The original hint of 40 rounds to 64 slots for both stores.
+        globals.reserve_fields(64);
         globals.install_field(b"_G", Value::Table(0));
         globals.install_field(b"_VERSION", bytes("Lua 5.5"));
         fn utf8_constants(table: &mut Table) {
@@ -549,12 +565,11 @@ impl Lua {
         }
         // Reserve the IDs immediately, including aliases in package.loaded
         // and the string metatable. Initialize the contents on first field
-        // access, iteration, memory accounting or collection. Initializers
+        // access, iteration or memory accounting. Initializers
         // have no VM references and cannot run guest code.
         macro_rules! library {
             ($module:literal, $hint:literal, $($field:literal),+ $(; $finish:ident)?) => {{
-                let id = self.tables.len();
-                self.tables.push(TableSlot::new(|| {
+                self.install_library(globals, $module.as_bytes(), || {
                     let mut table = Table::new();
                     table.reserve_fields($hint);
                     table.install_natives(
@@ -563,9 +578,7 @@ impl Lua {
                     );
                     $($finish(&mut table);)?
                     table
-                }));
-                globals.install_field($module.as_bytes(), Value::Table(id));
-                id
+                })
             }};
         }
         let math = library!(
@@ -1501,6 +1514,9 @@ impl Lua {
         Ok(vec![v])
     }
 
+    // eval_scoped restores the temporary roots before eval roots the
+    // returned values. Between those steps only byte debt is updated;
+    // neither guest code nor a collection checkpoint can run.
     fn eval_call(&mut self, env: &Env, expr: &Expr) -> Result<Values> {
         if let Expr::Call(target, args, line) = expr
             && !self.debug_state.hook_enabled
@@ -1538,14 +1554,14 @@ impl Lua {
             self.debug_state.source_line(*line);
             self.check_callable(&f)
                 .map_err(|err| self.context_at(err, env, target, Some(*line)))?;
-            return self.call_named(f, argv, symbol(env, target));
+            return self.invoke_named(f, argv, symbol(env, target));
         }
         let (f, args) = self.prepare_call(env, expr)?;
         let name = match expr {
             Expr::Call(target, _, _) => symbol(env, target),
             _ => symbol(env, expr),
         };
-        self.call_named(f, args, name)
+        self.invoke_named(f, args, name)
     }
 
     // Evaluate the receiver and arguments in the caller's lexical scope
@@ -3606,6 +3622,35 @@ mod tests {
             local values = object:method(1, d, pair())
             check(values.n == 4 and values[2] == "d" and values[3] == 8)
             check(object:method().n == 0 and count == 5)
+            "#,
+        )?;
+        Ok(())
+    }
+
+    #[test]
+    fn call_values_survive_collection_in_later_arguments() -> Result<()> {
+        Lua::new().run(
+            br#"
+            local function make(n)
+                return { marker = n }, function() return n end
+            end
+            local function drain()
+                collectgarbage()
+                return 99
+            end
+            local function check(t, n)
+                assert(t.marker == 42 and n == 99)
+            end
+            check(make(42), drain())
+            local chain = setmetatable({}, { __call = function(_, ...) return make(...) end })
+            check(chain(42), drain())
+            local t, f = chain(7)
+            collectgarbage()
+            assert(t.marker == 7 and f() == 7)
+            local function forward(...)
+                return (function(index, ...) return select(index, ...) end)(1, ...)
+            end
+            check(forward(chain(42)), drain())
             "#,
         )?;
         Ok(())

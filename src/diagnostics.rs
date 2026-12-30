@@ -177,6 +177,7 @@ impl Lua {
         self.context_at(message, env, expr, None)
     }
 
+    #[cold]
     pub(super) fn context_at(
         &mut self,
         message: String,
@@ -212,6 +213,7 @@ impl Lua {
         type_name(value).into()
     }
 
+    #[cold]
     pub(super) fn bad_argument(
         &self,
         name: &str,
@@ -223,6 +225,7 @@ impl Lua {
         self.argument_error(name, index, &format!("{expected} expected, got {kind}"))
     }
 
+    #[cold]
     pub(super) fn argument_error(&self, name: &str, index: usize, detail: &str) -> String {
         let extra = self
             .debug_state
@@ -241,6 +244,7 @@ impl Lua {
         format!("bad argument #{arg} to '{name}' ({detail})")
     }
 
+    #[cold]
     pub(super) fn operand_message(&self, message: String, value: &Value) -> String {
         if message.ends_with(" value")
             && matches!(
@@ -271,10 +275,16 @@ impl Lua {
     // transfer discards the line and symbol. Raw handler lookup never
     // invokes guest code. The dispatcher still roots and passes each
     // receiver when it builds the actual argument sequence.
+    #[inline]
     pub(super) fn check_callable(&self, value: &Value) -> Result<(), String> {
-        if matches!(value, Value::Function(_) | Value::Native(_)) {
-            return Ok(());
+        match value {
+            Value::Function(_) | Value::Native(_) => Ok(()),
+            _ => self.check_call_chain(value),
         }
+    }
+
+    #[inline(never)]
+    fn check_call_chain(&self, value: &Value) -> Result<(), String> {
         let mut redirects = 0;
         let mut receiver = self.call_redirect(value, &mut redirects)?;
         while !matches!(receiver, Value::Function(_) | Value::Native(_)) {
@@ -423,5 +433,25 @@ for i=1,7 do run(i);coroutine.wrap(run)(i) end
     let p = crate::codegen::compile_chunk(source, b"=origin")?;
     crate::validate::validate(&p)?;
     Lua::new().run_bytecode(&crate::chunk::dump(&p, false)?)?;
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn callable_preflight_keeps_redirect_order_and_error_precedence() -> super::Result<()> {
+    Lua::new().run(
+        br#"
+        local function f(a, b, n)
+            assert(a.tag == 1 and b.tag == 2)
+            return n + 1
+        end
+        local a = setmetatable({tag = 1}, { __call = f })
+        local b = setmetatable({tag = 2}, { __call = a })
+        assert(b(9) == 10)
+        local bad = setmetatable({}, { __call = {} })
+        local ok, message = pcall(function() bad(1) end)
+        assert(not ok and message:find("attempt to call a table value", 1, true))
+        "#,
+    )?;
     Ok(())
 }

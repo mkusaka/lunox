@@ -57,6 +57,7 @@ static void release_identity(lua_State *L, Identity **slot) {
     *slot = NULL;
 }
 
+#define shared(L) owner(L)
 #include "../c-host/resize.inc"
 
 static void transaction(size_t hash, size_t array, size_t h, size_t a,

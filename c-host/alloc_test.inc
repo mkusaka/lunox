@@ -129,6 +129,42 @@ static int alloc_callback(lua_State *L) {
     return 1;
 }
 
+static int inspect_source(lua_State *L) {
+    void *ud;
+    lua_getallocf(L,&ud);
+    Ledger *state=ud;
+    const char *label=lua_touserdata(L,2);
+    lua_Debug ar;
+    lua_pushvalue(L,1);
+    state->reject=1;
+    assert(lua_getinfo(L,">S",&ar));
+    state->reject=0;
+    assert(ar.srclen==strlen(label) && !strcmp(ar.source,label));
+    assert(!strcmp(ar.what,"main") && strlen(ar.short_src)==LUA_IDSIZE-1);
+    assert(!strncmp(ar.short_src,"...",3));
+    assert(!strcmp(ar.short_src+3,label+ar.srclen-(LUA_IDSIZE-4)));
+    return 0;
+}
+
+static void source_quota(void) {
+    Ledger state={0};
+    lua_State *L=lua_newstate(tracked_alloc,&state,1);
+    assert(L);
+    char label[512];
+    for (int i=0;i<5;i++) {
+        memset(label,'a'+i,sizeof(label)-1);
+        label[0]='@';
+        label[sizeof(label)-1]=0;
+        lua_pushcfunction(L,inspect_source);
+        assert(!luaL_loadbufferx(L,"return 11",9,label,"t"));
+        lua_pushlightuserdata(L,label);
+        assert(lua_pcall(L,2,0,0)==LUA_OK);
+        lua_gc(L,LUA_GCCOLLECT);
+    }
+    lua_close(L);
+    assert(!state.live);
+}
+
 static int scalar_handles(lua_State *L) {
     void *ud = NULL;
     lua_getallocf(L, &ud);
@@ -520,6 +556,45 @@ static void arm_text_hook(lua_State *L,lua_Debug *ar) {
     arm_text_quota(L);
 }
 
+static int convert_upvalue(lua_State *L) {
+    size_t n;
+    const char *s=lua_tolstring(L,lua_upvalueindex(1),&n);
+    assert(s && n==strlen(s) && !lua_gettop(L));
+    assert(lua_type(L,lua_upvalueindex(1))==LUA_TSTRING);
+    lua_pushvalue(L,lua_upvalueindex(1));
+    assert(lua_tostring(L,-1)==s);
+    return 1;
+}
+
+static void upvalue_conversion_quota(void) {
+    Ledger state={0};
+    lua_State *L=lua_newstate(tracked_alloc,&state,1);
+    assert(L);
+    for (int integral=0;integral<=1;integral++) {
+        if (integral) lua_pushinteger(L,52698741);
+        else lua_pushnumber(L,92486.25);
+        lua_pushcclosure(L,convert_upvalue,1);
+        lua_pushvalue(L,1);
+        state.reject_tag=LUA_TSTRING;
+        int status=lua_pcall(L,0,1,0);
+        state.reject_tag=0;
+        assert(status==LUA_ERRMEM);
+        lua_pop(L,1);
+        assert(lua_getupvalue(L,1,1));
+        assert(lua_type(L,-1)==LUA_TNUMBER && lua_isinteger(L,-1)==integral);
+        assert(lua_tonumber(L,-1)==(integral ? 52698741 : 92486.25));
+        lua_pop(L,1);
+        lua_pushvalue(L,1);
+        assert(!lua_pcall(L,0,1,0));
+        assert(lua_getupvalue(L,1,1));
+        assert(lua_type(L,-1)==LUA_TSTRING && lua_rawequal(L,-1,-2));
+        assert(!strcmp(lua_tostring(L,-1),integral ? "52698741" : "92486.25"));
+        lua_settop(L,0);
+    }
+    lua_close(L);
+    assert(!state.live);
+}
+
 static void callback_text_quota(void) {
     lua_State *L=luaL_newstate();
     assert(L);
@@ -770,10 +845,66 @@ static int traced_location(lua_State *L) {
     return 1;
 }
 
+static int buffered_trace(lua_State *L) {
+    char note[2*LUAL_BUFFERSIZE+1];
+    memset(note,'q',sizeof(note)-1);
+    note[sizeof(note)-1]=0;
+    lua_State *from=lua_isthread(L,1) ? lua_tothread(L,1) : lua_touserdata(L,1);
+    luaL_traceback(L,from ? from : L,lua_toboolean(L,2) ? note : "here",0);
+    return 1;
+}
+
+static void independent_trace_quota(void) {
+    Ledger source={0}, target={0};
+    lua_State *from=lua_newstate(tracked_alloc,&source,1);
+    lua_State *L=lua_newstate(tracked_alloc,&target,1);
+    assert(L && from);
+    lua_pushinteger(from,77);
+    size_t before=source.string_calls;
+    for (int large=0;large<=1;large++) {
+        for (int pass=0;pass<3;pass++) {
+            lua_pushcfunction(L,buffered_trace);
+            lua_pushlightuserdata(L,from);
+            lua_pushboolean(L,large);
+            target.reject_tag=pass==1 ? LUA_TSTRING : pass==2 && large ? LUA_TUSERDATA : 0;
+            int status=lua_pcall(L,2,1,0);
+            int denied=target.reject_tag;
+            target.reject_tag=0;
+            assert(lua_gettop(from)==1 && lua_tointeger(from,1)==77);
+            assert(source.string_calls==before);
+            if (denied) assert(status==LUA_ERRMEM);
+            else {
+                assert(status==LUA_OK);
+                assert(lua_rawlen(L,1)==(large ? 2*LUAL_BUFFERSIZE : 4)+17);
+            }
+            lua_pop(L,1);
+            lua_gc(L,LUA_GCCOLLECT);
+        }
+    }
+    lua_close(L);
+    lua_close(from);
+    assert(!source.live && !target.live);
+}
+
 static void diagnostic_quota(lua_State *L, Ledger *state) {
+    independent_trace_quota();
     assert(!lua_gettop(L));
     lua_State *co=lua_newthread(L);
     lua_pushinteger(co,433);
+    for (int thread=0;thread<=1;thread++) {
+        for (int pass=0;pass<2;pass++) {
+            lua_pushcfunction(L,buffered_trace);
+            if (thread) lua_pushvalue(L,1); else lua_pushnil(L);
+            lua_pushboolean(L,1);
+            state->reject_tag=pass ? 0 : LUA_TUSERDATA;
+            int status=lua_pcall(L,2,1,0);
+            state->reject_tag=0;
+            assert(lua_gettop(co)==1 && lua_tointeger(co,1)==433);
+            if (!pass) assert(status==LUA_ERRMEM);
+            else assert(status==LUA_OK && lua_rawlen(L,-1)>2*LUAL_BUFFERSIZE);
+            lua_pop(L,1);
+        }
+    }
     for (int mode=0; mode<3; ++mode) {
         for (int retry=0; retry<=1; ++retry) {
             if (!mode) {
@@ -2085,6 +2216,30 @@ static void grouped_concat_quota(void) {
         assert(out && n==4*width && state.string_calls==before+1);
         for (int i=0;i<4;i++) assert(!memcmp(out+i*width,part,width));
         lua_pop(L,1);
+
+        /* Intern each numeric conversion exactly once, then allocate
+         * only the complete long string. Reusing both conversions
+         * requires only the long allocation on a second pass. */
+        char middle[64];
+        int size=snprintf(middle,sizeof(middle),"%d%.2f",-87654320-index,17.25+index);
+        assert(size>0 && (size_t)size<sizeof(middle));
+        lua_gc(L,LUA_GCSTOP);
+        for (int pass=0;pass<2;pass++) {
+            lua_pushvalue(L,index);
+            lua_pushvalue(L,4);
+            lua_pushinteger(L,-87654320-index);
+            lua_pushnumber(L,17.25+index);
+            lua_pushvalue(L,4);
+            before=state.string_calls;
+            assert(!lua_pcall(L,4,1,0));
+            out=lua_tolstring(L,5,&n);
+            assert(out && n==2*width+(size_t)size);
+            assert(!memcmp(out,part,width) && !memcmp(out+width,middle,(size_t)size));
+            assert(!memcmp(out+width+size,part,width));
+            assert(state.string_calls==before+(pass ? 1 : 3));
+            lua_pop(L,1);
+        }
+        lua_gc(L,LUA_GCRESTART);
     }
     lua_close(L);
     assert(!state.live);
@@ -2506,11 +2661,14 @@ static void empty_identity(void) {
     assert(state.shrink==1 && lua_topointer(L,1)==id && lua_tostring(L,1)==data);
     lua_pop(L,1);
     lua_gc(L,LUA_GCCOLLECT);
-    lua_pushcfunction(L,push_empty);
-    state.reject_tag=LUA_TSTRING;
-    int status=lua_pcall(L,0,1,0);
-    state.reject_tag=0;
-    assert(status==LUA_ERRMEM);
+    for (int via_concat=0;via_concat<=1;via_concat++) {
+        lua_pushcfunction(L,via_concat ? concatenate : push_empty);
+        state.reject_tag=LUA_TSTRING;
+        int status=lua_pcall(L,0,1,0);
+        state.reject_tag=0;
+        assert(status==LUA_ERRMEM);
+        lua_pop(L,1);
+    }
     lua_close(L);
     assert(!state.live);
 }
@@ -2551,7 +2709,38 @@ static void short_bucket_pressure(void) {
     }
 }
 
+typedef struct { size_t bytes, requests, handles; } StartupLedger;
+static void *startup_alloc(void *ud, void *ptr, size_t old, size_t size) {
+    StartupLedger *log=ud;
+    if (ptr) {
+        assert(log->bytes>=old);
+        log->bytes-=old;
+    } else if (old==LUA_TTHREAD) {
+        assert(size==(log->handles ? 216 : 1624));
+        log->handles++;
+    }
+    if (!size) { free(ptr); return NULL; }
+    log->bytes+=size;
+    log->requests++;
+    void *block=realloc(ptr,size);
+    assert(block);
+    return block;
+}
+static void state_layout(void) {
+    StartupLedger log={0};
+    lua_State *main=lua_newstate(startup_alloc,&log,1);
+    assert(main && log.bytes==5001 && log.requests==56 && log.handles==1);
+    memset(lua_getextraspace(main),0xa5,LUA_EXTRASPACE);
+    lua_State *child=lua_newthread(main);
+    assert(child && log.bytes==5937 && log.requests==58 && log.handles==2);
+    assert(memcmp(lua_getextraspace(main),lua_getextraspace(child),LUA_EXTRASPACE)==0);
+    memset(lua_getextraspace(child),0,LUA_EXTRASPACE);
+    assert(*(unsigned char *)lua_getextraspace(main)==0xa5);
+    lua_close(child);
+    assert(!log.bytes);
+}
 static void alloc_test(void) {
+    state_layout();
     callback_capacity();
     empty_identity();
     short_bucket_pressure();
@@ -2560,6 +2749,8 @@ static void alloc_test(void) {
     startup_quota();
     child_pressure();
     callback_text_quota();
+    upvalue_conversion_quota();
+    source_quota();
     fresh_library_quotas();
     alternate_callers();
     base_rawset_quota();

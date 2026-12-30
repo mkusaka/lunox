@@ -230,7 +230,12 @@ and control flow through callbacks.
   49 share an ordered manifest with the Rust worker. Their addresses
   survive a collection without requiring another allocation. On the
   default Linux LP64 build a fresh guest reports 5,001 bytes including
-  the main state, stack and registry. Private library templates are
+  the main state, stack and registry. The allocator test separately checks
+  56 requests totaling 5,001 bytes, including a 1,624-byte main block.
+  A child adds a 216-byte thread and a 720-byte stack. Shared fields
+  reside after the main thread, including eight inline chains per handle
+  catalog and a small debug arena. Each thread keeps its own extraspace.
+  Private library templates are
   excluded. This is a guest layout count, not the worker's resident size.
   A refusal releases already acquired blocks before returning a null state.
   On 64-bit Linux userdata uses one client allocation for the handle,
@@ -292,7 +297,8 @@ and control flow through callbacks.
   cursor and does not interpret writes to its C storage.
   Tables returned by `os.date("*t")` and `debug.getinfo` also reserve
   client storage. C `lua_getinfo` can inspect a descriptor without a
-  guest allocation. Its `L` option reserves the active line table for a
+  guest allocation. The `S` option reuses published source labels and
+  writes short descriptions directly into the caller's record. Its `L` option reserves the active line table for a
   Lua function and returns nil for a C function.
   For table constructors, `table.create`, `table.pack` and explicit
   `lua_createtable` capacity hints,
@@ -319,7 +325,9 @@ and control flow through callbacks.
   and as many light userdata pointers. Further distinct addresses may
   require catalog growth. Pushing a known address reuses its handle.
   Handles and copied bytes cross the channel. Returned strings retain
-  stable storage while live. After sweep the next response frees discarded
+  stable storage while live. Converting a numeric C upvalue through
+  `lua_tolstring` replaces its slot only after the string allocation
+  succeeds. After sweep the next response frees discarded
   userdata, external strings and exported ordinary strings without remaining
   VM references. Repeated reads of an exported string reuse its pointer
   without asking the client allocator for memory. Equal ordinary strings
@@ -338,12 +346,18 @@ and control flow through callbacks.
   empty string preserves the opposite string's address, while an external
   empty string participates in copying. Both interpreter paths and the C
   API request custom-allocator storage for fresh concatenation results
-  before returning. Both guest execution paths group adjacent byte strings into
-  one allocation, preserving empty-string shortcuts at the right edge.
-  Numeric conversions can still split a group.
+  before returning. Both guest execution paths and the C API group
+  adjacent strings and numbers into one result allocation, preserving
+  empty-string shortcuts at the right edge. Numeric operands request
+  their own interned strings in right-to-left order. Concatenating zero
+  operands also checks the allocator for the ordinary empty string.
   The same check applies to `luaL_where` and `luaL_traceback`. For threads
   of one state the traceback moves to the caller before this check, so a
   refused allocation raises on the caller and preserves the inspected stack.
+  For independent states the caller's buffer receives the trace directly.
+  The inspected state does not need to allocate a C string. Traces
+  longer than the inline buffer reserve closeable userdata on the
+  caller, including when both threads share one state.
   The guest memory count includes ordinary exports until sweep. For
   example, two equal 40-byte strings share one 65-byte allocation. Two
   independent 41-byte strings consume 148 bytes while both survive.

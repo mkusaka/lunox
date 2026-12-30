@@ -2,6 +2,7 @@
 //! index and an iteration vector. Deleted keys are retained until insertion,
 //! so clearing the current field during next/pairs remains well-defined.
 use super::{HashMap, Key, KeyRef, Result, Value};
+use std::cell::OnceCell;
 
 #[path = "table_growth.rs"]
 mod growth;
@@ -18,7 +19,10 @@ pub(super) struct Table {
     // Positive integer keys are implicit in the slot index.
     array: Vec<Value>,
     sparse: Vec<Entry>,
-    index: HashMap<Key, usize>,
+    index: OnceCell<HashMap<Key, usize>>,
+    // Only trusted bootstrap hints can be delayed. Guest reservations
+    // remain fallible and are completed before any entry is moved.
+    index_hint: u8,
     holes: usize,
     live: usize,
     // The negative __newindex cache belongs to the metatable itself.
@@ -286,16 +290,16 @@ impl Table {
         // The initial field list is short and immutable until a guest
         // writes into it. Retain the exact capacity but defer hashing.
         // Previously indexed tables keep their index.
-        if self.index.is_empty() {
+        let Some(index) = self.index.get_mut().filter(|map| !map.is_empty()) else {
             return;
-        }
-        self.index.extend(
+        };
+        index.extend(
             self.sparse[start..]
                 .iter()
                 .enumerate()
                 .map(|(i, (key, _))| (key.clone(), start + i)),
         );
-        debug_assert_eq!(self.index.len(), self.sparse.len());
+        debug_assert_eq!(index.len(), self.sparse.len());
     }
 
     // During bootstrap or after checking for prior writes and guest
@@ -304,7 +308,7 @@ impl Table {
     pub(super) fn install_field(&mut self, field: &'static [u8], value: Value) {
         self.newindex_unknown = true;
         let key = Key::literal(field);
-        debug_assert!(self.index.is_empty() && self.array.is_empty());
+        debug_assert!(self.unindexed() && self.array.is_empty());
         debug_assert!(self.sparse_slot(&key).is_none());
         debug_assert_ne!(value, Value::Nil);
         self.sparse.push((key, value));
@@ -314,7 +318,7 @@ impl Table {
     // Finish a new bootstrap table with a dense prefix. Its integer keys
     // cannot overlap any deferred byte fields. Keep ordinary Vec growth.
     pub(super) fn install_array<const N: usize>(&mut self, values: [Value; N]) {
-        debug_assert!(self.array.is_empty() && self.index.is_empty() && !self.is_range());
+        debug_assert!(self.array.is_empty() && self.unindexed() && !self.is_range());
         debug_assert!(self.sparse.iter().all(|(k, _)| matches!(k, Key::Bytes(_))));
         debug_assert!(!values.contains(&Value::Nil));
         self.array.extend(values);
@@ -327,13 +331,13 @@ impl Table {
     // array. Later keys stay sparse until the first vector fills up.
     pub(super) fn install_argument(&mut self, position: i64, value: Value) {
         let key = Key::Int(position);
-        if self.array.capacity() == 0 && self.index.is_empty() {
+        if self.array.capacity() == 0 && self.unindexed() {
             if self.sparse.is_empty() && position != 1 {
-                self.index.reserve(1);
+                self.index_mut().reserve(1);
                 self.sparse.reserve(1);
             }
             let n = self.sparse.len();
-            if n < self.sparse.capacity() && n < self.index.capacity() {
+            if n < self.sparse.capacity() && n < self.index_capacity() {
                 debug_assert!(self.sparse_slot(&key).is_none());
                 self.newindex_unknown = true;
                 self.sparse.push((key, value));
@@ -348,8 +352,8 @@ impl Table {
     // without an index. The slots remain the ordinary iteration vector,
     // so next, weak references and deletion see the same positions.
     fn sparse_slot<'a>(&self, key: &KeyRef<'a>) -> Option<usize> {
-        if !self.index.is_empty() {
-            let index: &HashMap<KeyRef<'a>, usize> = &self.index;
+        if let Some(map) = self.index.get().filter(|map| !map.is_empty()) {
+            let index: &HashMap<KeyRef<'a>, usize> = map;
             return index.get(key).copied();
         }
         if let KeyRef::Int(i) = key {
@@ -369,15 +373,39 @@ impl Table {
     }
 
     #[inline]
+    fn unindexed(&self) -> bool {
+        self.index.get().is_none_or(HashMap::is_empty)
+    }
+
+    // Materialize a reservation only on mutation or when the exact
+    // physical capacity is needed. Do not assume a hash load factor.
+    fn index_capacity(&self) -> usize {
+        if self.index_hint == 0 {
+            return self.index.get().map_or(0, HashMap::capacity);
+        }
+        self.index
+            .get_or_init(|| HashMap::with_capacity(usize::from(self.index_hint)))
+            .capacity()
+    }
+
+    fn index_mut(&mut self) -> &mut HashMap<Key, usize> {
+        self.index
+            .get_or_init(|| HashMap::with_capacity(usize::from(self.index_hint)));
+        self.index.get_mut().expect("initialized index")
+    }
+
+    #[inline]
     fn ensure_index(&mut self) {
-        if !self.sparse.is_empty() && self.index.is_empty() {
-            self.index.extend(
+        self.index_mut();
+        let index = self.index.get_mut().expect("initialized index");
+        if !self.sparse.is_empty() && index.is_empty() {
+            index.extend(
                 self.sparse
                     .iter()
                     .enumerate()
                     .map(|(i, (key, _))| (key.clone(), i)),
             );
-            debug_assert_eq!(self.index.len(), self.sparse.len());
+            debug_assert_eq!(index.len(), self.sparse.len());
         }
     }
 
@@ -386,7 +414,13 @@ impl Table {
     pub(super) fn reserve_fields(&mut self, count: usize) {
         debug_assert!(self.sparse.is_empty());
         self.sparse.reserve_exact(count.max(4).next_power_of_two());
-        self.index.reserve(count);
+        if let Ok(hint) = u8::try_from(count)
+            && self.index.get().is_none()
+        {
+            self.index_hint = self.index_hint.max(hint);
+        } else {
+            self.index_mut().reserve(count);
+        }
     }
 
     pub(super) fn reserve(&mut self, array: usize, hash: usize) -> Result<()> {
@@ -397,7 +431,9 @@ impl Table {
         self.sparse
             .try_reserve_exact(hash)
             .map_err(|_| "table overflow")?;
-        self.index.try_reserve(hash).map_err(|_| "table overflow")?;
+        self.index_mut()
+            .try_reserve(hash)
+            .map_err(|_| "table overflow")?;
         Ok(())
     }
 
@@ -494,8 +530,9 @@ impl Table {
         sparse = growth::round_slots(sparse, self.holes != 0).ok_or("table overflow")?;
         approve(capacity, sparse)?;
         if capacity == self.array.capacity() && self.holes == 0 && sparse >= self.sparse.len() {
-            self.index
-                .try_reserve(sparse - self.sparse.len())
+            let additional = sparse - self.sparse.len();
+            self.index_mut()
+                .try_reserve(additional)
                 .map_err(|_| "not enough memory")?;
             self.sparse
                 .try_reserve_exact(sparse - self.sparse.len())
@@ -515,6 +552,7 @@ impl Table {
         let mut fresh = Self::new();
         reserve(&mut fresh, capacity, sparse)?;
         fresh.newindex_unknown = self.newindex_unknown;
+        let index = fresh.index.get_mut().expect("reserved index");
         self.materialize();
         for (k, v) in self
             .array
@@ -534,14 +572,14 @@ impl Table {
                 }
                 fresh.array[i] = v;
             } else {
-                fresh.index.insert(k.clone(), fresh.sparse.len());
+                index.insert(k.clone(), fresh.sparse.len());
                 fresh.sparse.push((k, v));
             }
             fresh.live += 1;
         }
         debug_assert!(fresh.array.len() <= capacity);
         debug_assert!(fresh.sparse.len() <= sparse);
-        debug_assert_eq!(fresh.sparse.len(), fresh.index.len());
+        debug_assert_eq!(fresh.sparse.len(), index.len());
         debug_assert_eq!(fresh.live, self.live);
         *self = fresh;
         Ok(())
@@ -618,7 +656,7 @@ impl Table {
     pub(super) fn storage_bytes(&self) -> usize {
         self.array.capacity() * size_of::<Value>()
             + self.sparse.capacity() * size_of::<Entry>()
-            + self.index.capacity() * size_of::<(Key, usize)>()
+            + self.index_capacity() * size_of::<(Key, usize)>()
     }
 
     pub(super) fn clear(&mut self) {
@@ -656,7 +694,7 @@ impl Table {
             (
                 self.sparse.len(),
                 self.sparse.capacity(),
-                self.index.capacity(),
+                self.index_capacity(),
             ),
             !erase && bytes.is_some() && self.sparse_slot(key).is_none(),
         )
@@ -694,8 +732,9 @@ impl Table {
         if self.sparse_slot(key).is_some() {
             return 0;
         }
-        let index = if self.sparse.len() == self.index.capacity() {
-            self.index.capacity().max(3) * size_of::<(Key, usize)>()
+        let capacity = self.index_capacity();
+        let index = if self.sparse.len() == capacity {
+            capacity.max(3) * size_of::<(Key, usize)>()
         } else {
             0
         };
@@ -813,13 +852,14 @@ impl Table {
             }
         }
         self.ensure_index();
+        let index = self.index.get_mut().expect("initialized index");
         // Compact only for a new key. Reviving a deleted slot must
         // preserve its old iteration position. Outside this cold path
         // a single probe both finds and inserts the index entry.
-        if compact_sparse(self.holes, self.sparse.len()) && !self.index.contains_key(&key) {
-            self.index.clear();
+        if compact_sparse(self.holes, self.sparse.len()) && !index.contains_key(&key) {
+            index.clear();
             self.sparse.retain(|(_, v)| *v != Value::Nil);
-            self.index.extend(
+            index.extend(
                 self.sparse
                     .iter()
                     .enumerate()
@@ -827,7 +867,7 @@ impl Table {
             );
             self.holes = 0;
         }
-        let i = *self.index.entry(key.clone()).or_insert(self.sparse.len());
+        let i = *index.entry(key.clone()).or_insert(self.sparse.len());
         if i == self.sparse.len() {
             self.newindex_unknown = true;
             self.sparse.push((key, value));
@@ -959,7 +999,7 @@ impl super::Lua {
     pub(super) fn publish_field(&mut self, id: usize, name: &'static [u8], value: Value) {
         let key = Key::literal(name);
         let table = &self.tables[id];
-        if table.index.is_empty()
+        if table.unindexed()
             && table.array.is_empty()
             && table.holes == 0
             && table.sparse.len() < table.sparse.capacity()
@@ -981,7 +1021,7 @@ mod tests {
     #[test]
     fn bootstrap_registry_keeps_dense_roots_and_mutable_aliases() -> Result<()> {
         let mut vm = super::super::Lua::new();
-        assert!(vm.tables[vm.registry].index.is_empty());
+        assert!(vm.tables[vm.registry].unindexed());
         assert_eq!(vm.tables[vm.registry].array.len(), 3);
         vm.run(
             br#"
@@ -1002,7 +1042,7 @@ mod tests {
             assert(require("test") == _G and r._LOADED.test == _G)
         "#,
         )?;
-        assert!(!vm.tables[vm.registry].index.is_empty());
+        assert!(!vm.tables[vm.registry].unindexed());
         Ok(())
     }
 
@@ -1028,7 +1068,7 @@ mod tests {
         let Value::Table(id) = vm.get_literal(0, b"arg") else {
             panic!("missing arguments");
         };
-        assert!(vm.tables[id].index.is_empty());
+        assert!(vm.tables[id].unindexed());
         vm.run(
             br#"
             assert(arg[-1.0] == "lua" and arg[-0.0] == "-" and arg[1.0] == "hi")
@@ -1041,7 +1081,28 @@ mod tests {
             assert(arg.extra == 4 and #arg == 1)
             "#,
         )?;
-        assert!(!vm.tables[id].index.is_empty());
+        assert!(!vm.tables[id].unindexed());
+        Ok(())
+    }
+
+    #[test]
+    fn bootstrap_reservations_materialize_only_when_observed() -> Result<()> {
+        let mut vm = super::super::Lua::new();
+        vm.enable_os();
+        vm.set_arg_bytes([b"lua".as_slice()].into_iter(), 0);
+        let [package, _, loaded] = vm.modules;
+        for id in [0, package, loaded, vm.registry] {
+            let table = &vm.tables[id];
+            assert!(table.index.get().is_none());
+            let _ = table.get_name(b"missing");
+            assert!(table.index.get().is_none());
+            let reserved = HashMap::<Key, usize>::with_capacity(usize::from(table.index_hint));
+            assert_eq!(table.index_capacity(), reserved.capacity());
+            assert!(table.index.get().unwrap().is_empty());
+        }
+        vm.run(b"package.loaded.x = 5; x = 9; assert(x + package.loaded.x == 14)")?;
+        assert!(!vm.tables[0].unindexed());
+        assert!(!vm.tables[loaded].unindexed());
         Ok(())
     }
 
@@ -1050,8 +1111,8 @@ mod tests {
         let mut vm = super::super::Lua::new();
         vm.enable_os();
         vm.set_arg_bytes([b"lua".as_slice(), b"-", b"first"].into_iter(), 1);
-        assert!(vm.tables[0].index.is_empty());
-        assert!(vm.tables[vm.modules[2]].index.is_empty());
+        assert!(vm.tables[0].unindexed());
+        assert!(vm.tables[vm.modules[2]].unindexed());
         vm.run(
             br#"
             assert(_G._G == _G and type(print) == "function")
@@ -1068,7 +1129,7 @@ mod tests {
         vm.enable_os();
         vm.set_arg_bytes([b"again".as_slice()].into_iter(), 0);
         vm.run(b"assert(arg[0]=='again' and os==package.loaded.os and os.date)")?;
-        assert!(!vm.tables[0].index.is_empty());
+        assert!(!vm.tables[0].unindexed());
         Ok(())
     }
 
@@ -1125,7 +1186,7 @@ mod tests {
                     assert_eq!(visited, if pass == 0 { 7 } else { live });
                     assert_eq!(t.len(), live);
                     assert_eq!(t.holes, (2..8).filter(|&i| !keep(i)).count());
-                    assert_eq!(t.index.is_empty(), !indexed);
+                    assert_eq!(t.unindexed(), !indexed);
                     for i in 0..2 {
                         assert_eq!(
                             t.get(&Key::Int(i as i64 + 1)),
@@ -1213,7 +1274,7 @@ mod tests {
         let cursor = Key::bytes(b"b".to_vec());
         let new = Key::bytes(b"fresh".to_vec());
         table.remove(&cursor);
-        assert!(table.index.is_empty());
+        assert!(table.unindexed());
         let storage = (table.guest_storage_bytes(), table.storage_bytes());
         let next = table.next(Some(cursor.clone()))?.unwrap();
         let denied = table.prepare_with(Growth::Insert(&new), |array, hash| {
@@ -1226,7 +1287,7 @@ mod tests {
             storage,
             (table.guest_storage_bytes(), table.storage_bytes())
         );
-        assert_eq!(table.index.len(), names.len());
+        assert_eq!(table.index.get().unwrap().len(), names.len());
         assert_eq!(table.len(), names.len() - 1);
         assert!(table.next(Some(cursor.clone()))?.unwrap() == next);
         assert_eq!(next.1, Value::Int(2));
@@ -1235,7 +1296,7 @@ mod tests {
         table.insert(new.clone(), Value::Int(90));
         assert_eq!(table.len(), names.len());
         assert_eq!(table.get(&new), Some(Value::Int(90)));
-        assert!(!table.index.contains_key(&cursor));
+        assert!(!table.index.get().unwrap().contains_key(&cursor));
         assert_eq!(table.holes, 0);
         Ok(())
     }
@@ -1255,16 +1316,16 @@ mod tests {
         for field in &fields[..20] {
             table.remove(&Key::bytes(field.as_bytes().to_vec()));
         }
-        assert!(table.index.is_empty());
+        assert!(table.unindexed());
         let first = Key::literal(b"a");
         assert_eq!(table.next(Some(first.clone()))?.unwrap().1, Value::Int(20));
         table.insert(first.clone(), Value::Int(100));
         assert!(table.next(None)?.unwrap().0 == first);
         assert_eq!(table.holes, 19);
-        assert_eq!(table.index.len(), fields.len());
+        assert_eq!(table.index.get().unwrap().len(), fields.len());
         table.insert(Key::literal(b"new"), Value::Int(200));
         assert_eq!(table.holes, 0);
-        assert_eq!(table.index.len(), 18);
+        assert_eq!(table.index.get().unwrap().len(), 18);
         assert!(table.next(Some(Key::literal(b"b"))).is_err());
         let expected = std::iter::once(100)
             .chain(20..36)
@@ -1290,7 +1351,7 @@ mod tests {
             normal.insert(Key::literal(&field.as_bytes()[2..]), Value::Native(field));
         }
         let key = Key::bytes(b"b".to_vec());
-        assert!(lazy.index.is_empty());
+        assert!(lazy.unindexed());
         assert_eq!(lazy.get(&key), normal.get(&key));
         for absent in [b"".as_slice(), b"ba", b"b\0", b"\xff"] {
             assert!(lazy.get(&Key::bytes(absent.to_vec())).is_none());
@@ -1299,7 +1360,7 @@ mod tests {
             table.prepare_with(Growth::List(8), |_, _| Ok(()))?;
             table.insert(Key::Int(7), Value::Int(42));
         }
-        assert!(lazy.index.is_empty());
+        assert!(lazy.unindexed());
         assert_eq!(lazy.get(&Key::Int(7)), Some(Value::Int(42)));
         for table in [&mut lazy, &mut normal] {
             table.remove(&key);

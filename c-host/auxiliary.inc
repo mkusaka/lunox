@@ -154,7 +154,36 @@ const char *lua_pushfstring(lua_State *L, const char *fmt, ...) {
 
 void luaL_where(lua_State *L, int level) {
     R("where", level, 0);
-    if (owner(L)->alloc!=luaL_alloc) (void)lua_tostring(L,-1);
+    if (shared(L)->alloc!=luaL_alloc) (void)lua_tostring(L,-1);
+}
+
+/* The source's temporary traceback must be popped even when preparing
+ * the destination buffer throws. No transfer is pending during growth. */
+static void copy_traceback(lua_State *L,lua_State *from) {
+    size_t length=(size_t)lua_rawlen(from,-1);
+    jmp_buf scope;
+    jmp_buf *previous=L->handler;
+    if (previous) L->handler=&scope;
+    int error;
+    switch (setjmp(scope)) {
+    case 0: {
+        luaL_Buffer buffer;
+        TextTarget target={luaL_buffinitsize(L,&buffer,length),length};
+        L->handler=previous;
+        exchange_into(from,"dbtext",-1,0,NULL,0,NULL,NULL,NULL,&target);
+        lua_pop(from,1);
+        luaL_pushresultsize(&buffer,length);
+        return;
+    }
+    case 1: error=1; break;
+    case 2: error=2; break;
+    case 3: error=3; break;
+    case 4: error=4; break;
+    default: abort();
+    }
+    L->handler=previous;
+    lua_pop(from,1);
+    longjmp(*previous,error);
 }
 
 void luaL_traceback(lua_State *L, lua_State *from, const char *msg, int level) {
@@ -164,13 +193,16 @@ void luaL_traceback(lua_State *L, lua_State *from, const char *msg, int level) {
          * failure must use the destination's protected call, even when
          * the inspected coroutine is suspended without a handler. */
         lua_xmove(from,L,1);
-        if (owner(L)->alloc!=luaL_alloc) (void)lua_tostring(L,-1);
+        size_t length=(size_t)lua_rawlen(L,-1);
+        if (length>LUAL_BUFFERSIZE) {
+            luaL_Buffer buffer;
+            TextTarget target={luaL_buffinitsize(L,&buffer,length),length};
+            exchange_into(L,"dbtext",-2,0,NULL,0,NULL,NULL,NULL,&target);
+            luaL_pushresultsize(&buffer,length);
+            lua_remove(L,-2);
+        } else if (shared(L)->alloc!=luaL_alloc) (void)lua_tostring(L,-1);
     } else {
-        size_t length;
-        const char *s = lua_tolstring(from, -1, &length);
-        lua_pop(from, 1);
-        /* The independent source state cannot sweep during this push. */
-        lua_pushlstring(L, s, length);
+        copy_traceback(L,from);
     }
 }
 

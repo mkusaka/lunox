@@ -99,6 +99,17 @@ impl Copies {
         Ok(text)
     }
 
+    // Debug descriptors can borrow an already published source label.
+    // A miss must not allocate a new guest string during inspection.
+    pub(super) fn published(&self, bytes: &Rc<Vec<u8>>) -> Option<i64> {
+        let key = if shared_identity(bytes.len()) {
+            Identity::Short(bytes.as_ref().clone())
+        } else {
+            Identity::Long(Rc::as_ptr(bytes))
+        };
+        self.entries.get(&key).map(|copy| copy.id)
+    }
+
     pub(super) fn expose(&mut self, bytes: &Rc<Vec<u8>>) -> super::Result<(i64, Vec<u8>)> {
         self.expose_bytes(bytes, Some(bytes))
             .map(|(wire, payload, _)| (wire, payload))
@@ -246,7 +257,10 @@ fn copy_identity_tracks_every_owner_and_retries_failed_exports() -> super::Resul
         let mut copies = Copies::default();
         let a = Rc::new(vec![0; len]);
         let b = Rc::new(vec![0; len]);
+        assert_eq!(copies.published(&a), None);
         let (failed, _) = copies.expose(&a)?;
+        assert_eq!(copies.published(&a), Some(failed));
+        assert_eq!(copies.published(&b), (len <= 40).then_some(failed));
         copies.forget(failed);
         let (first, data) = copies.expose(&a)?;
         assert_ne!(first, failed);

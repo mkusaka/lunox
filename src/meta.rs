@@ -409,9 +409,9 @@ impl Lua {
         })
     }
 
-    // Join a run of three or more strings in one allocation. Only the
-    // rightmost pair gets empty-string shortcuts. A non-string boundary
-    // stays in place for numeric conversion or a yielding metamethod.
+    // Only the rightmost pair gets empty-string shortcuts. Buffer
+    // numeric conversions in right-to-left order and publish them only
+    // after selecting a run. A metamethod must see its original operands.
     pub(super) fn concat_run(
         &mut self,
         base: usize,
@@ -423,9 +423,16 @@ impl Lua {
         }
         let mut start = end;
         let mut len = 0usize;
+        let mut numbers = Vec::new();
         while start > base {
-            let Value::Bytes(text) = read(start - 1)? else {
-                break;
+            let text = match read(start - 1)? {
+                Value::Bytes(text) => text,
+                n @ (Value::Int(_) | Value::Float(_)) => {
+                    let text = std::rc::Rc::new(render(&n));
+                    numbers.push((start - 1, text.clone()));
+                    text
+                }
+                _ => break,
             };
             if start >= end - 1 && text.is_empty() {
                 #[cfg(feature = "c-host")]
@@ -444,9 +451,17 @@ impl Lua {
         if end - start < 3 {
             return Ok(None);
         }
+        #[cfg(all(feature = "c-host", target_os = "linux"))]
+        for (_, text) in &numbers {
+            self.host_string_result(&Value::Bytes(text.clone()))?;
+        }
         let mut out = crate::stdlib::string_buffer(len, |n| self.test_alloc(n))?;
         for i in start..end {
-            let Value::Bytes(text) = read(i)? else {
+            let text = if let Some((_, text)) = numbers.pop_if(|(at, _)| *at == i) {
+                text
+            } else if let Value::Bytes(text) = read(i)? {
+                text
+            } else {
                 return Err("invalid concat operand".into());
             };
             out.extend_from_slice(&text);
@@ -461,6 +476,20 @@ impl Lua {
         let number = |v: &Value| matches!(v, Value::Int(_) | Value::Float(_));
         let stringlike = |v: &Value| number(v) || matches!(v, Value::Bytes(_));
         if op == ".." && stringlike(&a) && stringlike(&b) {
+            #[cfg(all(feature = "c-host", target_os = "linux"))]
+            let (b, a) = if self.peer.as_ref().is_some_and(|p| p.custom_allocator) {
+                let mut convert = |v: Value| -> Result<Value> {
+                    if !number(&v) {
+                        return Ok(v);
+                    }
+                    let text = Value::bytes(render(&v));
+                    self.host_string_result(&text)?;
+                    Ok(text)
+                };
+                (convert(b)?, convert(a)?)
+            } else {
+                (b, a)
+            };
             // A short empty string preserves the other operand, including
             // an external string's owner. External empties are long strings.
             #[cfg(feature = "c-host")]

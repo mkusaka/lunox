@@ -68,7 +68,7 @@ static int file_close(void *cookie) {
 static int file_closef(lua_State *L) {
     luaL_Stream *view=luaL_checkudata(L,1,LUA_FILEHANDLE);
     if (!view->f) return luaL_error(L,"attempt to use a closed file");
-    for (VirtualFile *f=owner(L)->virtual_files; f; f=f->next) {
+    for (VirtualFile *f=shared(L)->virtual_files; f; f=f->next) {
         if (f->view==view && f->temporary) {
             int result=fclose(f->file), error=errno;
             f->file=NULL;
@@ -86,7 +86,7 @@ static int file_closef(lua_State *L) {
 /* A detach can happen while the worker is awaiting an acknowledgement,
  * or after its transport has closed. Never start a request here. */
 static void detach_file(lua_State *L,int64_t id) {
-    VirtualFile **slot=&owner(L)->virtual_files;
+    VirtualFile **slot=&shared(L)->virtual_files;
     while (*slot && (*slot)->id!=id) slot=&(*slot)->next;
     if (!*slot) return;
     VirtualFile *f=*slot;
@@ -102,8 +102,8 @@ static int attach_file(lua_State *L,int64_t id,luaL_Stream *view,int temporary) 
     VirtualFile *f=constructor_alloc(L,0,sizeof(*f));
     if (!f) return 0;
     lua_State *main=owner(L);
-    *f=(VirtualFile){main->virtual_files,main,id,view,NULL,0,temporary};
-    main->virtual_files=f;
+    *f=(VirtualFile){shared(main)->virtual_files,main,id,view,NULL,0,temporary};
+    shared(main)->virtual_files=f;
     if (temporary) {
         /* A pathless, state-local descriptor. Using stdio directly lets
          * unchanged plugins mix Lua calls with fileno, read and lseek. */
@@ -159,7 +159,7 @@ static FILE *temporary_stream(lua_State *L,int64_t id) {
         if (!view->f || !view->closef) abort();
         return view->f;
     }
-    for (VirtualFile *f=owner(L)->virtual_files; f; f=f->next) {
+    for (VirtualFile *f=shared(L)->virtual_files; f; f=f->next) {
         if (f->id==id && f->temporary && f->file) return f->file;
     }
     abort();

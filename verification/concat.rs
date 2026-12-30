@@ -84,8 +84,9 @@ verus! {
 }
 
 verus! {
-    // Snapshot of read(i): strings[i] distinguishes a byte string from
-    // an operand that must be left to the pairwise dispatch.
+    // Snapshot of read(i). strings[i] means byte data is available,
+    // either directly or from rendering a number. Other operands end
+    // the group. The instruction theorem uses ordinary byte strings.
     spec fn admitted(r:Seq<Vec<u8>>, strings:Seq<bool>, external_flags:Seq<bool>,
                      i:int, end:int) -> bool {
         strings[i] && (i+2<end || r[i]@.len()>0 || external_flags[i])
@@ -219,7 +220,7 @@ verus! {
 // the whole open CONCAT window, including all unevaluated operands.
 proof fn collapse(before:Seq<Vec<u8>>,after:Seq<Vec<u8>>,base:int,first:int,end:int)
     requires
-        0<=base<=first<end<=before.len(), after.len()==before.len(),
+        0<=base<=first<end<=before.len(), first<after.len(),
         after[first]@==suffix(before,first,end),
         forall |i:int| base<=i<first ==> #[trigger] after[i]==before[i],
     ensures suffix(after,base,first+1)==suffix(before,base,end),
@@ -246,6 +247,77 @@ spec fn ordinary(strings:Seq<bool>,flags:Seq<bool>,base:int,end:int) -> bool {
     forall |i:int| base<=i<end ==> (#[trigger] strings[i] && !flags[i])
 }
 
+// Ordinary empty strings at either of the last two positions force
+// the pair path. Otherwise the scan includes the entire byte window.
+spec fn pair_path(r:Seq<Vec<u8>>,base:int,end:int) -> bool {
+    end==base+2 || r[end-2]@.len()==0 || r[end-1]@.len()==0
+}
+
+proof fn decide(r:Seq<Vec<u8>>,strings:Seq<bool>,flags:Seq<bool>,base:int,end:int,scan:Scan)
+    requires
+        base>=0, base+3<=end<=r.len(), strings.len()==r.len(), flags.len()==r.len(),
+        ordinary(strings,flags,base,end),selected(r,strings,flags,base,end,scan),
+    ensures match scan {
+        Scan::Pair(_) => pair_path(r,base,end),
+        Scan::Group(i,_) => !pair_path(r,base,end) && i==base,
+        Scan::Overflow(_) => true,
+    },
+{
+    match scan {
+        Scan::Pair(i) => {
+            assert(strings[i as int]);
+            assert(!admitted(r,strings,flags,i as int,end));
+            assert(i==end-1 || i==end-2);
+        }
+        Scan::Group(i,_) => {
+            if i>base {
+                assert(strings[i-1]);
+                assert(admitted(r,strings,flags,i-1,end));
+            }
+            assert(strings[end-2] && strings[end-1]);
+            assert(admitted(r,strings,flags,end-2,end));
+            assert(admitted(r,strings,flags,end-1,end));
+        }
+        Scan::Overflow(_) => {}
+    }
+}
+
+struct Collector {
+    debt:usize,
+}
+
+spec fn sat(n:int) -> int {
+    if n>usize::MAX {usize::MAX as int} else {n}
+}
+
+impl Collector {
+    fn charge(&mut self, bytes: usize) -> (out: ())
+        ensures final(self).debt==sat(old(self).debt+bytes),
+    {
+        // START RUST
+        self.debt = self.debt.saturating_add(bytes);
+        // END RUST
+    }
+}
+
+// Each remaining pair has the previous result as its right operand.
+// A single grouped result instead charges the complete target once.
+spec fn balance(r:Seq<Vec<u8>>,base:int,top:int,right:int,total:int,debt:int) -> int
+    decreases top-base,
+{
+    if top<=base+1 {debt}
+    else if top==base+2 || right==0 || r[top-2]@.len()==0 {
+        let joined=r[top-2]@.len()+right;
+        balance(r,base,top-1,joined,total,sat(debt+joined+24))
+    } else {
+        sat(debt+total+24)
+    }
+}
+
+spec fn final_debt(r:Seq<Vec<u8>>,base:int,end:int,debt:int) -> int {
+    balance(r,base,end,r[end-1]@.len() as int,suffix(r,base,end).len() as int,debt)
+}
+
 // One visit to the continuation. Its cursor is the exclusive end of
 // the active window. base+1 denotes no further pending operation.
 fn visit(r:&mut Vec<Vec<u8>>,strings:&Vec<bool>,flags:&Vec<bool>,base:usize,end:usize)
@@ -256,13 +328,20 @@ fn visit(r:&mut Vec<Vec<u8>>,strings:&Vec<bool>,flags:&Vec<bool>,base:usize,end:
         suffix(old(r)@,base as int,end as int).len()<=usize::MAX,
     ensures
         base<next<end, final(r).len()==old(r).len(),
+        if pair_path(old(r)@,base as int,end as int) {
+            &&& next+1==end
+            &&& final(r)@[next-1]@.len()==old(r)@[end-2]@.len()+old(r)@[end-1]@.len()
+        } else {next==base+1},
+        forall |i:int| 0<=i<next-1 ==> #[trigger] final(r)@[i]==old(r)@[i],
         suffix(final(r)@,base as int,next as int)==suffix(old(r)@,base as int,end as int),
         forall |i:int| 0<=i<old(r).len() && (i<base || i>=end) ==>
             #[trigger] final(r)@[i]==old(r)@[i],
 {
     let ghost init=r@;
     if end-base>2 {
-        match grouped_step(r,strings,flags,base,end) {
+        let scan=grouped_step(r,strings,flags,base,end);
+        proof { decide(init,strings@,flags@,base as int,end as int,scan); }
+        match scan {
             Scan::Group(first,_) => {
                 proof {
                     assert forall |i:int| base<=i<first implies #[trigger] r@[i]==init[i] by {}
@@ -278,6 +357,7 @@ fn visit(r:&mut Vec<Vec<u8>>,strings:&Vec<bool>,flags:&Vec<bool>,base:usize,end:
             Scan::Pair(_) => { assert(r@==init); }
         }
     }
+    assert(pair_path(init,base as int,end as int));
     let (left,right,more)=concat_pair(base,end);
     assert(r@==init);
     proof {
@@ -297,7 +377,7 @@ fn visit(r:&mut Vec<Vec<u8>>,strings:&Vec<bool>,flags:&Vec<bool>,base:usize,end:
     if more {right} else {base+1}
 }
 
-fn execute(r:&mut Vec<Vec<u8>>,strings:&Vec<bool>,flags:&Vec<bool>,base:usize,end:usize)
+fn execute(c:&mut Collector,r:&mut Vec<Vec<u8>>,strings:&Vec<bool>,flags:&Vec<bool>,base:usize,end:usize)
     requires
         base+2<=end<=old(r).len(), strings.len()==old(r).len(), flags.len()==old(r).len(),
         ordinary(strings@,flags@,base as int,end as int),
@@ -305,11 +385,13 @@ fn execute(r:&mut Vec<Vec<u8>>,strings:&Vec<bool>,flags:&Vec<bool>,base:usize,en
     ensures
         final(r).len()==old(r).len(),
         final(r)@[base as int]@==suffix(old(r)@,base as int,end as int),
+        final(c).debt==final_debt(old(r)@,base as int,end as int,old(c).debt as int),
         forall |i:int| 0<=i<old(r).len() && (i<base || i>=end) ==>
             #[trigger] final(r)@[i]==old(r)@[i],
 {
     let ghost init=r@;
     let ghost target=suffix(init,base as int,end as int);
+    let ghost bill=final_debt(init,base as int,end as int,c.debt as int);
     let mut top=end;
     while top>base+1
         invariant
@@ -318,12 +400,39 @@ fn execute(r:&mut Vec<Vec<u8>>,strings:&Vec<bool>,flags:&Vec<bool>,base:usize,en
             ordinary(strings@,flags@,base as int,end as int),
             target==suffix(init,base as int,end as int), target.len()<=usize::MAX,
             suffix(r@,base as int,top as int)==target,
+            bill==final_debt(init,base as int,end as int,old(c).debt as int),
+            bill==balance(init,base as int,top as int,r@[top-1]@.len() as int,
+                          target.len() as int,c.debt as int),
+            forall |i:int| 0<=i<top-1 ==> #[trigger] r@[i]==init[i],
             forall |i:int| 0<=i<init.len() && (i<base || i>=end) ==> #[trigger] r@[i]==init[i],
         decreases top,
     {
         assert(ordinary(strings@,flags@,base as int,top as int));
         let ghost prior=r@;
+        let ghost debt=c.debt as int;
+        let ghost old_top=top as int;
+        assert(prior[old_top-2]==init[old_top-2]);
         top=visit(r,strings,flags,base,top);
+        let len=r[top-1].len();
+        c.charge(len.saturating_add(24));
+        proof {
+            assert(c.debt==sat(debt+len+24));
+            let right=prior[old_top-1]@.len() as int;
+            if pair_path(prior,base as int,old_top) {
+                assert(top==old_top-1);
+                assert(len==init[old_top-2]@.len()+right);
+                assert(bill==balance(init,base as int,old_top-1,len as int,
+                                     target.len() as int,c.debt as int));
+            } else {
+                assert(top==base+1);
+                assert(target==r@[top-1]@);
+                assert(bill==c.debt);
+            }
+            assert forall |i:int| 0<=i<top-1 implies #[trigger] r@[i]==init[i] by {
+                assert(r@[i]==prior[i]);
+                assert(prior[i]==init[i]);
+            }
+        }
         assert forall |i:int| 0<=i<init.len() && (i<base || i>=end) implies
             #[trigger] r@[i]==init[i] by {
             assert(r@[i]==prior[i]);
@@ -331,6 +440,7 @@ fn execute(r:&mut Vec<Vec<u8>>,strings:&Vec<bool>,flags:&Vec<bool>,base:usize,en
         }
     }
     assert(top==base+1);
+    assert(bill==c.debt);
     assert(suffix(r@,base as int,top as int)==r@[base as int]@);
 }
 }
@@ -383,7 +493,7 @@ spec fn admitted_word(word:u32,top:int) -> bool {
 
 // Validation precedes execution. A rejected word does not enter the
 // dispatch loop. An admitted word is fetched exactly once.
-fn checked_concat(code:&[u32],pc:&mut usize,r:&mut Vec<Vec<u8>>,
+fn checked_concat(code:&[u32],pc:&mut usize,c:&mut Collector,r:&mut Vec<Vec<u8>>,
                   strings:&Vec<bool>,flags:&Vec<bool>) -> (ok:bool)
     requires
         *old(pc)<code.len(), strings.len()==old(r).len(), flags.len()==old(r).len(),
@@ -402,7 +512,8 @@ fn checked_concat(code:&[u32],pc:&mut usize,r:&mut Vec<Vec<u8>>,
         &&& ok==admitted_word(w,old(r).len() as int)
         &&& *final(pc)==*old(pc)+(if ok {1int} else {0int})
         &&& final(r).len()==old(r).len()
-        &&& !ok ==> final(r)@==old(r)@
+        &&& !ok ==> final(r)@==old(r)@ && final(c).debt==old(c).debt
+        &&& ok ==> final(c).debt==final_debt(old(r)@,a,end,old(c).debt as int)
         &&& ok ==> final(r)@[a]@==suffix(old(r)@,a,end)
         &&& forall |i:int| 0<=i<old(r).len() && (i<a || i>=end) ==>
             #[trigger] final(r)@[i]==old(r)@[i]
@@ -417,7 +528,240 @@ fn checked_concat(code:&[u32],pc:&mut usize,r:&mut Vec<Vec<u8>>,
     assert(ins.0==w);
     let a=ins.a();
     let b=ins.b();
-    execute(r,strings,flags,a,a+b);
+    execute(c,r,strings,flags,a,a+b);
+    true
+}
+}
+
+verus! {
+// Snapshot of a selected run. Numeric entries are the bytes supplied
+// by render. The stack is built in descending register order.
+spec fn buffered(r:Seq<Vec<u8>>,numeric:Seq<bool>,cache:Seq<(usize,Vec<u8>)>,i:int,end:int) -> bool
+    decreases end-i,
+{
+    if i>=end { cache.len()==0 } else {
+        &&& cache.len()>0 ==> i<=cache.last().0<end
+        &&& if numeric[i] {
+            &&& cache.len()>0
+            &&& cache.last().0==i
+            &&& cache.last().1@==r[i]@
+            &&& buffered(r,numeric,cache.drop_last(),i+1,end)
+        } else {
+            buffered(r,numeric,cache,i+1,end)
+        }
+    }
+}
+
+fn mixed_buffer(r:&Vec<Vec<u8>>,numeric:&Vec<bool>,first:usize,end:usize) -> (out:Vec<u8>)
+    requires first<end<=r.len(),numeric.len()==r.len(),
+    ensures out@==suffix(r@,first as int,end as int),
+{
+    let mut cache=Vec::<(usize,Vec<u8>)>::new();
+    let mut i=end;
+    while i>first
+        invariant
+            first<=i<=end<=r.len(),numeric.len()==r.len(),
+            buffered(r@,numeric@,cache@,i as int,end as int),
+        decreases i-first,
+    {
+        i-=1;
+        if numeric[i] {
+            let ghost prior=cache@;
+            cache.push((i,r[i].clone()));
+            assert(cache@.drop_last() =~= prior);
+            assert(cache@.last().0==i);
+            assert(cache@.last().1@==r@[i as int]@);
+        } else {
+            assert(buffered(r@,numeric@,cache@,i+1,end as int));
+            if cache.len()>0 { assert(cache@.last().0>i); }
+        }
+        assert(buffered(r@,numeric@,cache@,i as int,end as int));
+    }
+    let mut out=Vec::<u8>::new();
+    assert(out@+suffix(r@,first as int,end as int) =~= suffix(r@,first as int,end as int));
+    while i<end
+        invariant
+            first<=i<=end<=r.len(),numeric.len()==r.len(),
+            buffered(r@,numeric@,cache@,i as int,end as int),
+            out@+suffix(r@,i as int,end as int)==suffix(r@,first as int,end as int),
+        decreases end-i,
+    {
+        let ghost prior=cache@;
+        let ghost prefix=out@;
+        let ghost rest=suffix(r@,i+1,end as int);
+        proof {
+            if !numeric@[i as int] {
+                assert(buffered(r@,numeric@,prior,i+1,end as int));
+                if prior.len()>0 { assert(prior.last().0>i); }
+            }
+            if i+1==end {
+                assert(rest==Seq::<u8>::empty());
+                assert(r@[i as int]@+rest =~= r@[i as int]@);
+            }
+            assert(suffix(r@,i as int,end as int)==r@[i as int]@+rest);
+            vstd::seq_lib::lemma_concat_associative(prefix,r@[i as int]@,rest);
+        }
+        // Equivalent to pop_if on a matching index. An unmatched entry
+        // stays in place while an ordinary byte string is read.
+        if cache.len()>0 && cache[cache.len()-1].0==i {
+            assert(numeric@[i as int]);
+            let (_,text)=cache.pop().unwrap();
+            assert(text@==r@[i as int]@);
+            assert(cache@==prior.drop_last());
+            out.extend_from_slice(&text);
+        } else {
+            assert(!numeric@[i as int]);
+            out.extend_from_slice(&r[i]);
+        }
+        assert(out@==prefix+r@[i as int]@);
+        assert(buffered(r@,numeric@,cache@,i+1,end as int));
+        i+=1;
+    }
+    assert(cache.len()==0);
+    assert(suffix(r@,end as int,end as int)==Seq::<u8>::empty());
+    assert(out@+Seq::<u8>::empty() =~= out@);
+    out
+}
+
+// The selection and the buffered copy agree on the range and length.
+// The model does not publish any intermediate conversions on fallback.
+fn mixed_run(r:&Vec<Vec<u8>>,strings:&Vec<bool>,flags:&Vec<bool>,numeric:&Vec<bool>,
+             base:usize,end:usize) -> (out:(Scan,Option<Vec<u8>>))
+    requires
+        base<=end<=r.len(),strings.len()==r.len(),flags.len()==r.len(),numeric.len()==r.len(),
+    ensures
+        selected(r@,strings@,flags@,base as int,end as int,out.0),
+        match out.0 {
+            Scan::Group(first,len) => out.1.is_some() && out.1.unwrap()@.len()==len
+                && out.1.unwrap()@==suffix(r@,first as int,end as int),
+            _ => out.1.is_none(),
+        },
+{
+    let scan=select_group(r,strings,flags,base,end);
+    match scan {
+        Scan::Group(first,_) => (scan,Some(mixed_buffer(r,numeric,first,end))),
+        _ => (scan,None),
+    }
+}
+}
+
+verus! {
+// API stack projection. Values are bytes or pre-rendered numbers;
+// numeric distinguishes an untouched number from its byte spelling.
+// strings and flags are the scan projections for ordinary operands.
+fn host_window(values:&mut Vec<Vec<u8>>,numeric:&mut Vec<bool>,
+               strings:&mut Vec<bool>,flags:&mut Vec<bool>,count:usize) -> (ok:bool)
+    requires
+        old(values).len()==old(numeric).len(), old(strings).len()==old(values).len(),
+        old(flags).len()==old(values).len(), count==0 ==> old(values).len()<usize::MAX,
+        count<=old(values).len() ==> ({
+            let end=old(values)@.len() as int;
+            &&& ordinary(old(strings)@,old(flags)@,end-count,end)
+            &&& suffix(old(values)@,end-count,end).len()<=usize::MAX
+        }),
+    ensures
+        ok==(count<=old(values).len()),
+        final(values).len()==final(numeric).len(),final(values).len()==final(strings).len(),
+        final(values).len()==final(flags).len(),
+        !ok ==> final(values)@==old(values)@ && final(numeric)@==old(numeric)@,
+        ok ==> ({
+            let end=old(values)@.len() as int;
+            let base=end-count;
+            &&& final(values).len()==base+1
+            &&& final(values)@[base]@==suffix(old(values)@,base,end)
+            &&& final(numeric)@[base]==(count==1 && old(numeric)@[base])
+            &&& final(values)@.take(base)==old(values)@.take(base)
+            &&& final(numeric)@.take(base)==old(numeric)@.take(base)
+        }),
+{
+    let Some(base)=values.len().checked_sub(count) else { return false; };
+    let ghost init=values@;
+    let ghost tags=numeric@;
+    let ghost target=suffix(init,base as int,init.len() as int);
+    if count==0 {
+        values.push(Vec::<u8>::new());
+        numeric.push(false);
+        strings.push(true);
+        flags.push(false);
+        assert(values@.take(base as int) =~= init);
+        assert(numeric@.take(base as int) =~= tags);
+        assert(ordinary(strings@,flags@,base as int,values@.len() as int)) by {
+            assert forall |i:int| base<=i<values.len() implies
+                (#[trigger] strings@[i] && !flags@[i]) by { assert(i==base); }
+        }
+    }
+    assert(values@.take(base as int) =~= init.take(base as int));
+    assert(numeric@.take(base as int) =~= tags.take(base as int));
+    assert(suffix(values@,base as int,values@.len() as int)==target);
+    while values.len()-base>1
+        invariant
+            init==old(values)@, tags==old(numeric)@, base+count==init.len(),
+            base<values.len(), values.len()==numeric.len(),
+            strings.len()==values.len(),flags.len()==values.len(),
+            ordinary(strings@,flags@,base as int,values@.len() as int),
+            target==suffix(init,base as int,init.len() as int), target.len()<=usize::MAX,
+            suffix(values@,base as int,values@.len() as int)==target,
+            values@.take(base as int)==init.take(base as int),
+            numeric@.take(base as int)==tags.take(base as int),
+            count==1 ==> values.len()==base+1,
+            values.len()==base+1 ==> numeric@[base as int]==(count==1 && tags[base as int]),
+        decreases values.len(),
+    {
+        let end=values.len();
+        let ghost before=values@;
+        let ghost old_tags=numeric@;
+        let ghost old_strings=strings@;
+        let ghost old_flags=flags@;
+        let (scan,run)=mixed_run(values,strings,flags,numeric,base,end);
+        let (first,bytes)=match scan {
+            Scan::Group(first,_) => {
+                values.truncate(first);
+                (first,run.unwrap())
+            }
+            Scan::Pair(_) => {
+                let right=values.pop().unwrap();
+                let mut left=values.pop().unwrap();
+                assert(right==before[end-1]);
+                assert(left==before[end-2]);
+                left.extend_from_slice(&right);
+                assert(suffix(before,end-1,end as int)==before[end-1]@);
+                assert(left@==suffix(before,end-2,end as int));
+                (end-2,left)
+            }
+            Scan::Overflow(i) => {
+                proof { shorter(before,base as int,i as int,end as int); }
+                assert(false);
+                return false;
+            }
+        };
+        assert(base<=first && first+2<=end);
+        assert(values@ =~= before.take(first as int));
+        assert(bytes@==suffix(before,first as int,end as int));
+        values.push(bytes);
+        assert(values@[first as int]@==suffix(before,first as int,end as int));
+        numeric.truncate(first);
+        numeric.push(false);
+        strings.truncate(first);
+        strings.push(true);
+        flags.truncate(first);
+        flags.push(false);
+        proof {
+            assert forall |i:int| base<=i<first implies #[trigger] values@[i]==before[i] by {}
+            collapse(before,values@,base as int,first as int,end as int);
+            assert(values@.take(base as int) =~= before.take(base as int));
+            assert(numeric@.take(base as int) =~= old_tags.take(base as int));
+            assert forall |i:int| base<=i<values.len() implies
+                (#[trigger] strings@[i] && !flags@[i]) by {
+                if i<first {
+                    assert(old_strings[i] && !old_flags[i]);
+                } else {
+                    assert(i==first);
+                }
+            }
+        }
+    }
+    assert(values.len()==base+1);
+    assert(values@[base as int]@==target);
     true
 }
 }
