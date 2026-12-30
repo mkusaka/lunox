@@ -341,13 +341,24 @@ impl Lua {
         args: &[Value],
         promoting: Option<Value>,
     ) -> Result<()> {
+        self.host_reserved_buffer(value, args, promoting, 0)
+    }
+
+    pub(in crate::vm) fn host_reserved_buffer(
+        &mut self,
+        value: &Value,
+        args: &[Value],
+        promoting: Option<Value>,
+        minimum: usize,
+    ) -> Result<()> {
         let Bytes(text) = value else {
             return Err("invalid buffer result".into());
         };
-        if text.len() <= FILE_BLOCK || !CHANNEL.with(|ch| ch.get().is_some()) {
+        let size = text.len().max(minimum);
+        if size <= FILE_BLOCK || !CHANNEL.with(|ch| ch.get().is_some()) {
             return self.host_buffer_string(value, args, None);
         }
-        self.host_boxed_result(text.len(), Some(text), args, promoting)
+        self.host_boxed_result(size, Some(text), args, promoting)
     }
 
     pub(in crate::vm) fn host_scratch_buffer(&mut self, size: usize, args: &[Value]) -> Result<()> {
@@ -401,7 +412,9 @@ impl Lua {
             // ScratchResult has already dropped the payload. Its header
             // follows the same userdata lifetime as a published box.
             let Some(text) = text else { return Ok(()) };
-            send(Reply::PublishRead, count, text)?;
+            // A formatter can request more scratch space than it writes.
+            // Transfer and shrink to the actual text length.
+            send(Reply::PublishRead, text.len() as i64, text)?;
             let owner = Self::read_box_status()?;
             if owner > 0 {
                 return self.own_buffer(text, owner);

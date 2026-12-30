@@ -10,6 +10,22 @@ fn unpack_offset(start: i64, index: i64) -> usize {
     start.abs_diff(index) as usize
 }
 
+// Poll before each write, including the first and last slots. On an
+// interrupt, the caller drops the private prefix without reading any keys.
+fn unpack_holes(
+    values: &mut Values,
+    count: usize,
+    mut interrupted: impl FnMut() -> bool,
+) -> Result<()> {
+    for _ in 0..count {
+        if interrupted() {
+            return Err("interrupted!".into());
+        }
+        values.push(Value::Nil);
+    }
+    Ok(())
+}
+
 // Validate both inclusive endpoints before running an equality handler
 // or performing any reads. The error carries the Lua argument number.
 fn move_count(first: i64, last: i64, target: i64) -> std::result::Result<i64, u8> {
@@ -100,6 +116,32 @@ impl Lua {
             }
         }
         None
+    }
+
+    fn unpack_buffer(&mut self, count: usize) -> Result<Values> {
+        debug_assert!(count > 0 && self.budget.is_none());
+        let mut values = Vec::new();
+        values
+            .try_reserve_exact(count)
+            .map_err(|_| "not enough memory")?;
+        #[cfg(feature = "c-host")]
+        if self.peer.is_some() {
+            // A peer can observe each tick and can itself request exit.
+            for _ in 0..count {
+                self.tick()?;
+                values.push(Value::Nil);
+            }
+            return Ok(values);
+        }
+        // With no peer, budget or guest callback only an interrupt can
+        // change the outcome of a tick while this buffer is being filled.
+        self.check_exit()?;
+        if self.command_diagnostics {
+            unpack_holes(&mut values, count, crate::interrupt_pending)?;
+        } else {
+            values.resize_with(count, || Value::Nil);
+        }
+        Ok(values)
     }
 
     fn less(&mut self, cmp: &Value, a: &Value, b: &Value) -> Result<bool> {
@@ -504,6 +546,20 @@ impl Lua {
         Ok(vec![value])
     }
 
+    fn reserve_sequence(
+        &mut self,
+        id: usize,
+        array: usize,
+        hash: usize,
+        _args: &[Value],
+    ) -> Result<()> {
+        #[cfg(all(feature = "c-host", target_os = "linux"))]
+        if self.peer.is_some() {
+            return self.host_create_table(id, array, hash, _args);
+        }
+        self.tables[id].reserve(array, hash)
+    }
+
     pub(super) fn table_lib(&mut self, name: &str, args: Values) -> Result<Values> {
         if name == "table.create" {
             // Convert both dimensions before checking either bound.
@@ -525,32 +581,27 @@ impl Lua {
                 }
             }
             let id = self.guest_table()?;
-            #[cfg(all(feature = "c-host", target_os = "linux"))]
-            if self.peer.is_some()
-                && let Err(message) = self.host_new_table(id, array as usize, hash as usize)
-            {
-                return self.primitive_failure(args, message);
-            }
-            self.tables[id].reserve(array as usize, hash as usize)?;
+            self.reserve_sequence(id, array as usize, hash as usize, &args)?;
             return Ok(vec![Value::Table(id)]);
         }
         if name == "table.pack" {
             let id = self.guest_table()?;
-            #[cfg(all(feature = "c-host", target_os = "linux"))]
-            if self.peer.is_some()
-                && let Err(message) = self.host_new_table(id, args.len(), 1)
-            {
-                return self.primitive_failure(args, message);
-            }
             if self.test_limits_active() {
                 self.test_alloc(args.len() * size_of::<Value>())?;
                 self.test_alloc(size_of::<(Key, Value)>())?;
             }
-            self.tables[id].reserve(args.len(), 1)?;
-            self.set(id, Key::bytes(b"n".to_vec()), Value::Int(args.len() as i64));
+            self.reserve_sequence(id, args.len(), 1, &args)?;
+            let count = Value::Int(args.len() as i64);
             for (index, value) in args.into_iter().enumerate() {
                 self.set(id, Key::Int(index as i64 + 1), value);
             }
+            // The input slots are consumed by the time lua_setfield
+            // interns "n". A refusal exposes the populated array and
+            // original integer count, with no count field yet.
+            let key = Key::bytes(b"n".to_vec());
+            #[cfg(all(feature = "c-host", target_os = "linux"))]
+            self.host_error_part(&key.value(), || vec![Value::Table(id), count.clone()])?;
+            self.set(id, key, count);
             return Ok(vec![Value::Table(id)]);
         }
         if name == "table.unpack" {
@@ -590,16 +641,7 @@ impl Lua {
                 && self.budget.is_none()
                 && let Some(tables) = self.sparse_unpack_chain(id, count, &mut chain)
             {
-                let mut values = Vec::new();
-                values
-                    .try_reserve_exact(count)
-                    .map_err(|_| "not enough memory")?;
-                // No guest code can run between the raw reads. Preserve
-                // interrupt polls and populate holes without hash lookups.
-                for _ in 0..count {
-                    self.tick()?;
-                    values.push(Value::Nil);
-                }
+                let mut values = self.unpack_buffer(count)?;
                 // Visit the source first. Only nil falls through to the
                 // next table; false and zero are ordinary overrides.
                 for &table in tables {
@@ -806,6 +848,28 @@ mod tests {
         "#,
         )?;
         Ok(())
+    }
+
+    #[test]
+    fn sparse_unpack_polls_before_every_result() {
+        for stop in [1, 2, 257, 513, 514] {
+            let mut polls = 0;
+            let mut values = Vec::with_capacity(513);
+            let result = unpack_holes(&mut values, 513, || {
+                polls += 1;
+                polls == stop
+            });
+            assert_eq!(polls, stop.min(513));
+            assert_eq!(values, vec![Value::Nil; stop - 1]);
+            assert_eq!(
+                result,
+                if stop <= 513 {
+                    Err("interrupted!".into())
+                } else {
+                    Ok(())
+                }
+            );
+        }
     }
 
     #[test]

@@ -23,6 +23,13 @@ mod host_files;
 
 const WRAP_ENTRY: &str = "coroutine.wrap closure";
 
+// An approved resize has exactly one outstanding positive identity.
+// Echo it on commit and negate it on rollback.
+#[cfg(target_os = "linux")]
+fn resize_token(wire: i64, committed: bool) -> i64 {
+    if committed { wire } else { -wire }
+}
+
 // One private C entry per native, before any closure adds its own cells.
 fn native_handle(index: usize) -> Option<i64> {
     if index < 256 {
@@ -1184,11 +1191,7 @@ impl Lua {
             Some((_, false)) => return self.host_quota_error(),
             // No guest code runs during migration. The client retains
             // both allocations until we confirm the Rust reservation.
-            Some((wire, true)) => send(
-                Reply::EndResize,
-                if result.is_ok() { wire } else { -wire },
-                &[],
-            )?,
+            Some((wire, true)) => send(Reply::EndResize, resize_token(wire, result.is_ok()), &[])?,
         }
         result
     }

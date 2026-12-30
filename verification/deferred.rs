@@ -1527,6 +1527,68 @@ verus! {
         }
     }
 
+    spec fn probe_gap(keys:Seq<bool>,hi:int) -> int
+        decreases hi,
+    {
+        if hi<=1 || !keys[hi] { hi } else { probe_gap(keys,hi-1) }
+    }
+
+    spec fn probe_border(keys:Seq<bool>,lo:int,hi:int) -> int
+        decreases hi-lo,
+    {
+        if hi-lo<=1 { lo } else {
+            let mid=lo+(hi-lo)/2;
+            if keys[mid] { probe_border(keys,mid,hi) }
+            else { probe_border(keys,lo,mid) }
+        }
+    }
+
+    proof fn probe_gap_matches(t:Mixed,keys:Seq<bool>,hi:int)
+        requires 1<=hi<=i64::MAX,hi<keys.len(),
+            forall|i:int| 1<=i<=hi ==> #[trigger] keys[i]==stored(t,i),
+        ensures probe_gap(keys,hi)==gap(t,hi),
+        decreases hi,
+    {
+        assert(keys[hi]==stored(t,hi));
+        if hi>1 && keys[hi] { probe_gap_matches(t,keys,hi-1); }
+    }
+
+    proof fn probe_border_matches(t:Mixed,keys:Seq<bool>,lo:int,hi:int)
+        requires 0<=lo<hi<=i64::MAX,hi<keys.len(),
+            forall|i:int| 1<=i<=hi ==> #[trigger] keys[i]==stored(t,i),
+        ensures probe_border(keys,lo,hi)==border(t,lo,hi),
+        decreases hi-lo,
+    {
+        if hi-lo>1 {
+            let mid=lo+(hi-lo)/2;
+            assert(lo<mid<hi);
+            assert(keys[mid]==stored(t,mid));
+            if keys[mid] { probe_border_matches(t,keys,mid,hi); }
+            else { probe_border_matches(t,keys,lo,mid); }
+        }
+    }
+
+    proof fn trace_sparse_result(t:Mixed,ops:Seq<Update>,keys:Seq<bool>)
+        requires
+            coherent(t),tally(t,ops)<i64::MAX,tally(t,ops)+1<keys.len(),
+            forall|i:int| 1<=i<=tally(t,ops)+1 ==>
+                #[trigger] keys[i]==stored(replay(t,ops),i),
+        ensures
+            prefix_occupied(keys,tally(t,ops)+1)<=tally(t,ops),
+            probe_border(keys,0,probe_gap(keys,tally(t,ops)+1))==raw_len(replay(t,ops)),
+    {
+        let out=replay(t,ops);
+        mixed_trace(t,ops,Key::Bool(false));
+        count_trace(t,ops);
+        count_bounds(out.array);
+        count_bounds(out.sparse.values);
+        trace_prefix_bound(t,ops,keys);
+        let upper=live(out)+1;
+        gap_exists(out,upper);
+        probe_gap_matches(out,keys,upper);
+        probe_border_matches(out,keys,0,gap(out,upper));
+    }
+
     proof fn trace_border(t:Mixed,ops:Seq<Update>)
         requires coherent(t),tally(t,ops)<i64::MAX,
         ensures ({

@@ -146,6 +146,7 @@ KERNELS = [
     ("coroutine", "host_threads", "resume_count"),
     ("chunk", "fragments/constants", "string_budget"),
     ("chunk", "fragments/constants", "string_field"),
+    ("host_api", "host_entries", "resize_token"),
     ("host_api", "host_entries", "native_handle"),
     ("host_libraries", "host_entries", "search_thread"),
     ("debug", "host_upvalues", "next_upvalue"),
@@ -325,6 +326,67 @@ def check(module, model, name):
             let word = str::from_utf8(name).map_err(|_| "invalid identifier")?;"""
         if rust.count(scan) != 1:
             raise ValueError("review the identifier prefix and suffix")
+    if name == "unpack_offset":
+        vm = (ROOT / "src/vm.rs").read_text(encoding="utf8")
+        tick = """    fn tick(&mut self) -> Result<()> {
+        self.check_exit()?;
+        #[cfg(feature = "c-host")]
+        if self.peer.is_some() && !self.host_poll_hooks()? {
+            return Err("not enough memory".into());
+        }
+        if self.command_diagnostics && crate::interrupt_pending() {
+            return Err("interrupted!".into());
+        }
+        if let Some(n) = &mut self.budget {
+            *n = n.checked_sub(1).ok_or("execution budget exceeded")?;
+        }
+        Ok(())
+    }"""
+        fill = """fn unpack_holes(
+    values: &mut Values,
+    count: usize,
+    mut interrupted: impl FnMut() -> bool,
+) -> Result<()> {
+    for _ in 0..count {
+        if interrupted() {
+            return Err("interrupted!".into());
+        }
+        values.push(Value::Nil);
+    }
+    Ok(())
+}"""
+        buffer = """    fn unpack_buffer(&mut self, count: usize) -> Result<Values> {
+        debug_assert!(count > 0 && self.budget.is_none());
+        let mut values = Vec::new();
+        values
+            .try_reserve_exact(count)
+            .map_err(|_| "not enough memory")?;
+        #[cfg(feature = "c-host")]
+        if self.peer.is_some() {
+            // A peer can observe each tick and can itself request exit.
+            for _ in 0..count {
+                self.tick()?;
+                values.push(Value::Nil);
+            }
+            return Ok(values);
+        }
+        // With no peer, budget or guest callback only an interrupt can
+        // change the outcome of a tick while this buffer is being filled.
+        self.check_exit()?;
+        if self.command_diagnostics {
+            unpack_holes(&mut values, count, crate::interrupt_pending)?;
+        } else {
+            values.resize_with(count, || Value::Nil);
+        }
+        Ok(values)
+    }"""
+        branch = """            if let Value::Table(id) = source
+                && self.budget.is_none()
+                && let Some(tables) = self.sparse_unpack_chain(id, count, &mut chain)
+            {
+                let mut values = self.unpack_buffer(count)?;"""
+        if vm.count(tick) != 1 or any(rust.count(part) != 1 for part in (fill, buffer, branch)):
+            raise ValueError("review sparse unpack interrupt and exit checks")
     if name == "stream_binding":
         gc = (ROOT / "src/gc.rs").read_text(encoding="utf8")
         streams = """const STREAMS: [(usize, usize); 2] = [
@@ -1211,13 +1273,14 @@ def check(module, model, name):
             if source.count(edge) != 1:
                 raise ValueError("review lexical and decoded prototype identities")
     if name == "sparse_border":
-        def prefix_model(unit):
+        def prefix_model(unit, name):
             text = (ROOT / f"verification/{unit}.rs").read_text()
-            start = text.index("    spec fn prefix_occupied(")
+            start = text.index(f"    spec fn {name}(")
             return text[start:text.index("\n    }", start) + 6]
 
-        if prefix_model("border") != prefix_model("deferred"):
-            raise ValueError("trace and executable border count definitions differ")
+        for spec in ("prefix_occupied", "probe_gap", "probe_border"):
+            if prefix_model("border", spec) != prefix_model("deferred", spec):
+                raise ValueError(f"table trace and search disagree on {spec}")
         # Remove exactly the two checked annotations, including the
         # cardinality descent. Do not rewrite either membership query.
         for annotation in ("""            invariant
@@ -1225,6 +1288,7 @@ def check(module, model, name):
                 table.live < i64::MAX,
                 table.live + 1 < table.keys.len(),
                 prefix_occupied(table.keys@, hi as int) < hi,
+                probe_gap(table.keys@, hi as int) == probe_gap(table.keys@, table.live + 1),
                 lo == 0,
             decreases hi,
         {
@@ -1238,6 +1302,8 @@ def check(module, model, name):
                 table.live + 1 < table.keys.len(),
                 lo == 0 || table.keys@[lo as int],
                 !table.keys@[hi as int],
+                probe_border(table.keys@, lo as int, hi as int)
+                    == probe_border(table.keys@, 0, probe_gap(table.keys@, table.live + 1)),
             decreases hi - lo,
         {"""):
             if verus.count(annotation) != 1:
@@ -1322,6 +1388,13 @@ def check(module, model, name):
         if any(locals_source.count(part) != 1 for part in (host_slots, source_hidden, register_hidden)):
             raise ValueError("review active register limits and readable lexical bindings")
         coroutine = (ROOT / "src/coroutine.rs").read_text(encoding="utf8")
+        saved_values = """    #[cfg(feature = "c-host")]
+    pub(super) fn saved_peer_values(&self) -> &[Value] {
+        &self.slots.values
+    }"""
+        api = (ROOT / "src/test_api.rs").read_text(encoding="utf8")
+        if api.count(saved_values) != 1:
+            raise ValueError("review suspended C caller stack projection")
         thread_row = """    pub(super) fn host_step_row(
         &self,
         id: usize,
@@ -1335,16 +1408,32 @@ def check(module, model, name):
                 visit(value);
                 active = 1;
             }
-            Some(State::Suspended(_)) if self.visible_callback(id) => {
+            Some(State::Suspended(stack)) if self.visible_callback(id) => {
                 if let Some(debug) = self.debug.get(&id) {
+                    // Each nested host call parks its caller immediately
+                    // before a protection boundary tagged by debug depth.
+                    let mut parents = stack
+                        .windows(2)
+                        .filter_map(|pair| match pair {
+                            [
+                                Activation::Api(frame),
+                                Activation::Protected(_, Some(depth)),
+                            ] => Some((*depth, frame.saved_peer_values())),
+                            _ => None,
+                        })
+                        .peekable();
                     for (i, function) in debug.stack.iter().enumerate() {
                         visit(function);
                         active += 1;
                         // Only the innermost callback exposes its slots
                         // in the editable API row below.
-                        if i + 1 < debug.stack.len()
-                            && let Some(frame) = debug.locals.get(i)
-                        {
+                        if i + 1 == debug.stack.len() {
+                            break;
+                        }
+                        if let Some((_, slots)) = parents.next_if(|(depth, _)| *depth == i + 1) {
+                            slots.iter().for_each(&mut visit);
+                            active += slots.len();
+                        } else if let Some(frame) = debug.locals.get(i) {
                             frame.visit_host_slots(function, |value| {
                                 visit(value);
                                 active += 1;
@@ -2375,6 +2464,15 @@ impl HostStrings {
                 or package.count("let data = self.require_slot(at(&found, 1));") != 1
                 or package.count("let loaded = || frame.loaded.borrow().clone();") != 1):
             raise ValueError("review require's live slots and scoped buffer exchange")
+    if name == "resize_token":
+        checked = (ROOT / "c-host/reply_frame.h").read_text()
+        client = (ROOT / "c-host/client.c").read_text()
+        if (rust.count("resize_token(wire, result.is_ok())") != 1
+                or rust.count("Reply::EndResize,") != 1
+                or checked.count("pending > 0 && status == LX_END_RESIZE && !n &&") != 1
+                or checked.count("(value == pending || value == -pending)") != 1
+                or client.count("finish_resize(L,&pending,value>0);") != 1):
+            raise ValueError("review C resize reply validation and commit selection")
     if name == "native_handle":
         client = (ROOT / "c-host/client.c").read_text(encoding="utf8")
         library = (ROOT / "src/host_libraries.rs").read_text(encoding="utf8")

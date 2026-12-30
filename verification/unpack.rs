@@ -13,6 +13,32 @@ verus! {
         // END RUST
     }
 
+    // Project interrupt_pending to the successive poll outcomes. Each
+    // successful poll contributes one nil slot. A failed poll contributes
+    // no slot and leaves all subsequent outcomes unobserved.
+    fn poll_prefix(polls: &[bool], count: usize) -> (out: (usize, usize))
+        requires count <= polls.len(),
+        ensures
+            out.1 <= count,
+            forall |k:int| 0 <= k < out.1 ==> !(#[trigger] polls@[k]),
+            out.1 == count ==> out.0 == count,
+            out.1 < count ==> out.0 == out.1 + 1 && polls@[out.1 as int],
+    {
+        let mut written = 0usize;
+        while written < count
+            invariant
+                written <= count <= polls.len(),
+                forall |k:int| 0 <= k < written ==> !(#[trigger] polls@[k]),
+            decreases count - written,
+        {
+            if polls[written] {
+                return (written + 1, written);
+            }
+            written += 1;
+        }
+        (written, written)
+    }
+
     fn admitted_offset(start:i64, end:i64, index:i64) -> (slot:usize)
         requires start <= index <= end, end - start < 999999,
         ensures slot < end - start + 1, start + slot == index,

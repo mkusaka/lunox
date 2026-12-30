@@ -397,16 +397,32 @@ impl Threads {
                 visit(value);
                 active = 1;
             }
-            Some(State::Suspended(_)) if self.visible_callback(id) => {
+            Some(State::Suspended(stack)) if self.visible_callback(id) => {
                 if let Some(debug) = self.debug.get(&id) {
+                    // Each nested host call parks its caller immediately
+                    // before a protection boundary tagged by debug depth.
+                    let mut parents = stack
+                        .windows(2)
+                        .filter_map(|pair| match pair {
+                            [
+                                Activation::Api(frame),
+                                Activation::Protected(_, Some(depth)),
+                            ] => Some((*depth, frame.saved_peer_values())),
+                            _ => None,
+                        })
+                        .peekable();
                     for (i, function) in debug.stack.iter().enumerate() {
                         visit(function);
                         active += 1;
                         // Only the innermost callback exposes its slots
                         // in the editable API row below.
-                        if i + 1 < debug.stack.len()
-                            && let Some(frame) = debug.locals.get(i)
-                        {
+                        if i + 1 == debug.stack.len() {
+                            break;
+                        }
+                        if let Some((_, slots)) = parents.next_if(|(depth, _)| *depth == i + 1) {
+                            slots.iter().for_each(&mut visit);
+                            active += slots.len();
+                        } else if let Some(frame) = debug.locals.get(i) {
                             frame.visit_host_slots(function, |value| {
                                 visit(value);
                                 active += 1;

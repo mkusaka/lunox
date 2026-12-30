@@ -53,6 +53,22 @@ verus! {
         }
     }
 
+    spec fn probe_gap(keys:Seq<bool>,hi:int) -> int
+        decreases hi,
+    {
+        if hi<=1 || !keys[hi] { hi } else { probe_gap(keys,hi-1) }
+    }
+
+    spec fn probe_border(keys:Seq<bool>,lo:int,hi:int) -> int
+        decreases hi-lo,
+    {
+        if hi-lo<=1 { lo } else {
+            let mid=lo+(hi-lo)/2;
+            if keys[mid] { probe_border(keys,mid,hi) }
+            else { probe_border(keys,lo,mid) }
+        }
+    }
+
     #[derive(Clone, Copy)]
     enum Key { Int(i64) }
     struct Table { live: usize, keys: Vec<bool> }
@@ -82,6 +98,7 @@ verus! {
             table.live + 1 < table.keys.len(),
             prefix_occupied(table.keys@, table.live + 1) <= table.live,
         ensures
+            n == probe_border(table.keys@, 0, probe_gap(table.keys@, table.live + 1)),
             0 <= n <= table.live,
             n == 0 || table.keys@[n as int],
             !table.keys@[n + 1],
@@ -97,6 +114,7 @@ verus! {
                 table.live < i64::MAX,
                 table.live + 1 < table.keys.len(),
                 prefix_occupied(table.keys@, hi as int) < hi,
+                probe_gap(table.keys@, hi as int) == probe_gap(table.keys@, table.live + 1),
                 lo == 0,
             decreases hi,
         {
@@ -114,6 +132,8 @@ verus! {
                 table.live + 1 < table.keys.len(),
                 lo == 0 || table.keys@[lo as int],
                 !table.keys@[hi as int],
+                probe_border(table.keys@, lo as int, hi as int)
+                    == probe_border(table.keys@, 0, probe_gap(table.keys@, table.live + 1)),
             decreases hi - lo,
         {
             let mid = lo + (hi - lo) / 2;

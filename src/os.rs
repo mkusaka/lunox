@@ -168,7 +168,7 @@ impl Date {
         &self,
         mut format: &'a [u8],
         utc: bool,
-    ) -> std::result::Result<Vec<u8>, &'a [u8]> {
+    ) -> std::result::Result<(Vec<u8>, usize), &'a [u8]> {
         let Self {
             year: y,
             month: m,
@@ -194,12 +194,16 @@ impl Date {
             y
         };
         let mut out = Vec::new();
+        let mut reserve = 0;
         while let Some((&byte, tail)) = format.split_first() {
             format = tail;
             if byte != b'%' {
                 out.push(byte);
                 continue;
             }
+            // loslib prepares a 250-byte strftime destination at
+            // every conversion. The last one is always the largest.
+            reserve = out.len() + 250;
             let conversion = format;
             let (&first, tail) = format.split_first().ok_or(conversion)?;
             let mut code = first;
@@ -260,7 +264,7 @@ impl Date {
             };
             out.extend_from_slice(field.as_bytes());
         }
-        Ok(out)
+        Ok((out, reserve))
     }
 }
 
@@ -502,8 +506,8 @@ impl Lua {
                     date.write_table(self, id, &args)?;
                     Value::Table(id)
                 } else {
-                    let text = match date.format(format, utc) {
-                        Ok(bytes) => Value::bytes(bytes),
+                    let (text, _reserve) = match date.format(format, utc) {
+                        Ok((bytes, reserve)) => (Value::bytes(bytes), reserve),
                         Err(conversion) => {
                             let detail = [
                                 b"invalid conversion specifier '%".as_slice(),
@@ -515,7 +519,7 @@ impl Lua {
                         }
                     };
                     #[cfg(all(feature = "c-host", target_os = "linux"))]
-                    self.host_fixed_buffer(&text, &args)?;
+                    self.host_reserved_buffer(&text, &args, None, _reserve)?;
                     text
                 }
             }

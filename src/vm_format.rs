@@ -135,7 +135,9 @@ impl Lua {
             unreachable!()
         };
         let mut temporary = None;
-        let output = apply_converting(template, &args[1..top], |kind, v, malformed| {
+        #[cfg(all(feature = "c-host", target_os = "linux"))]
+        let mut promoting = None;
+        let output = apply_converting(template, &args[1..top], |kind, v, malformed, _inline| {
             if kind == b'p' {
                 #[cfg(all(feature = "c-host", target_os = "linux"))]
                 if self.peer.is_some()
@@ -148,6 +150,12 @@ impl Lua {
             let Value::Bytes(text) = self.tostring_result(v.clone(), Some(&args))? else {
                 unreachable!()
             };
+            #[cfg(all(feature = "c-host", target_os = "linux"))]
+            if self.peer.is_some() && _inline.is_some_and(|offset| text.len() > 1024 - offset) {
+                let operand = Value::Bytes(text.clone());
+                self.roots.value(&operand);
+                promoting = Some(operand);
+            }
             // A modified %s checks for embedded zeros before popping its
             // converted value. Leave it available for a rejected argument.
             if malformed || text.contains(&0) {
@@ -155,8 +163,8 @@ impl Lua {
             }
             Ok(std::rc::Rc::unwrap_or_clone(text))
         });
-        let value = match output {
-            Ok(bytes) => Value::bytes(bytes),
+        let (value, _minimum) = match output {
+            Ok((bytes, minimum)) => (Value::bytes(bytes), minimum),
             Err(FormatError::Nested(message)) => return Err(message),
             Err(FormatError::Syntax(body)) => {
                 if let Some((text, true)) = temporary {
@@ -182,7 +190,7 @@ impl Lua {
         #[cfg(all(feature = "c-host", target_os = "linux"))]
         {
             args.truncate(top);
-            self.host_fixed_buffer(&value, &args)?;
+            self.host_reserved_buffer(&value, &args, promoting, _minimum)?;
         }
         Ok(vec![value])
     }

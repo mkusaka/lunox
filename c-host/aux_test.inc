@@ -1007,7 +1007,49 @@ static void suspended_lua_collector_steps(void) {
     }
 }
 
+static int parked_gc_return(lua_State *L, int status, lua_KContext ctx) {
+    (void)L;
+    (void)status;
+    (void)ctx;
+    return 0;
+}
+
+static int park_gc_parent(lua_State *L) {
+    int protected_call=lua_gettop(L)==6;
+    lua_pushcfunction(L,park_gc_callback);
+    if (protected_call) {
+        int status=lua_pcallk(L,0,0,0,0,parked_gc_return);
+        return parked_gc_return(L,status,0);
+    }
+    lua_callk(L,0,0,0,parked_gc_return);
+    return 0;
+}
+
+static void suspended_c_collector_steps(void) {
+    /* The innermost callback exposes no slots. All table arguments
+     * are still held by its parent across lua_callk or lua_pcallk. */
+    for (int count=3;count<=6;count+=3) {
+        lua_State *L=luaL_newstate();
+        assert(L);
+        lua_gc(L,LUA_GCINC);
+        lua_gc(L,LUA_GCSTOP);
+        lua_gc(L,LUA_GCPARAM,LUA_GCPSTEPMUL,100);
+        lua_State *T=lua_newthread(L);
+        lua_pushcfunction(T,park_gc_parent);
+        for (int j=0;j<count;++j) lua_createtable(T,j*3,0);
+        int n=0;
+        assert(lua_resume(T,L,count,&n)==LUA_YIELD && !n);
+        lua_gc(L,LUA_GCPARAM,LUA_GCPSTEPSIZE,8);
+        lua_gc(L,LUA_GCCOLLECT);
+        assert(forced_cycle(L)==15+count);
+        assert(lua_status(T)==LUA_YIELD && !lua_gettop(T));
+        assert(lua_resume(T,L,0,&n)==LUA_OK && !n);
+        lua_close(L);
+    }
+}
+
 static void collector_steps(void) {
+    suspended_c_collector_steps();
     suspended_lua_collector_steps();
     suspended_collector_steps();
     resumed_collector_steps();

@@ -105,7 +105,7 @@ verus! {
     spec fn direct_calls(bases:Seq<(usize,usize)>,id:usize,n:int) -> int
         decreases n
     {
-        if n<=0 {0} else {direct_calls(bases,id,n-1)+if bases[n-1].0==id {1} else {0}}
+        if n<=0 {0} else {direct_calls(bases,id,n-1)+if bases[n-1].0==id {1int} else {0int}}
     }
 
     fn caller_slots(bases: &[(usize, usize)], id: usize, prefix: usize, frames: usize) -> (out: usize)

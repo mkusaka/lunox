@@ -140,6 +140,11 @@ pub(super) struct ApiContinuation {
 
 impl ApiContinuation {
     #[cfg(feature = "c-host")]
+    pub(super) fn saved_peer_values(&self) -> &[Value] {
+        &self.slots.values
+    }
+
+    #[cfg(feature = "c-host")]
     pub(super) fn peer_values(&mut self) -> &mut Values {
         &mut self.slots.values
     }

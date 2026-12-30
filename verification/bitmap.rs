@@ -4408,19 +4408,85 @@ fn sweep_after_drain(
         }
     }
 
-    // The flattened caller row contains the functions and readable
-    // register prefixes strictly below the direct callback. Its own
-    // mutable arguments are supplied separately through the public row.
+    // functions excludes the exposed callback. For every caller,
+    // append its function before any hidden and visible local slots.
+    spec fn suspended_slots(functions:Seq<Value>,frames:Seq<HostLocals>,
+                            parents:Seq<(usize,Vec<Value>)>,n:int) -> (int,Seq<Value>)
+        decreases n
+    {
+        if n<=0 {(0int,Seq::empty())} else {
+            let prior=suspended_slots(functions,frames,parents,n-1);
+            let base=prior.1.push(functions[n-1]);
+            if 0<=prior.0<parents.len() && parents[prior.0].0==n {
+                (prior.0+1,base+parents[prior.0].1@)
+            } else if n<=frames.len() {
+                (prior.0,host_local_values(hidden_row(base,functions[n-1],frames[n-1]),frames[n-1]))
+            } else {(prior.0,base)}
+        }
+    }
+
+    spec fn caller_cells(functions:Seq<Value>,frames:Seq<HostLocals>,
+                         parents:Seq<(usize,Vec<Value>)>,widths:Seq<usize>)
+        -> Seq<(Value,usize)>
+    {
+        let raw=suspended_slots(functions,frames,parents,functions.len() as int).1;
+        Seq::new(raw.len(),|i:int| (raw[i],widths[i]))
+    }
+
+    fn suspended_callers(functions:&[Value],frames:&[HostLocals],
+                       parents:&[(usize,Vec<Value>)],widths:&[usize])
+        -> (cells:Vec<(Value,usize)>)
+        requires widths.len()==suspended_slots(functions@,frames@,parents@,functions.len() as int).1.len(),
+        ensures cells.len()==widths.len(),cells@==caller_cells(functions@,frames@,parents@,widths@),
+    {
+        let mut raw=Vec::new();
+        let mut i=0usize;
+        let mut used=0usize;
+        while i<functions.len()
+            invariant
+                i<=functions.len(),used<=parents.len(),
+                (used as int,raw@)==suspended_slots(functions@,frames@,parents@,i as int),
+            decreases functions.len()-i
+        {
+            raw.push(functions[i]);
+            if used<parents.len() && parents[used].0==i+1 {
+                append_frame_group(&mut raw,parents[used].1.as_slice());
+                used+=1;
+            } else if i<frames.len() {
+                read_hidden(&mut raw,functions[i],&frames[i]);
+                read_frame_slots(&mut raw,&frames[i]);
+            }
+            assert((used as int,raw@)==suspended_slots(functions@,frames@,parents@,i+1));
+            i+=1;
+        }
+        let mut out=Vec::new();
+        let mut j=0usize;
+        while j<raw.len()
+            invariant
+                out.len()==j<=raw.len(),raw.len()==widths.len(),
+                raw@==suspended_slots(functions@,frames@,parents@,functions.len() as int).1,
+                forall |k:int| 0<=k<j ==> #[trigger] out@[k]==(raw@[k],widths@[k]),
+            decreases raw.len()-j
+        {
+            out.push((raw[j],widths[j]));
+            j+=1;
+        }
+        assert(out@ =~= caller_cells(functions@,frames@,parents@,widths@));
+        out
+    }
+
     fn thread_snapshot(t:usize,f:usize,id:usize,base:Vec<(Value,usize)>,
-                       state:SavedThread,mut callers:Vec<(Value,usize)>,
+                       state:SavedThread,functions:&[Value],frames:&[HostLocals],
+                       parents:&[(usize,Vec<Value>)],widths:&[usize],
                        mut api:Vec<(Value,usize)>) -> (row:HostRow)
         requires
             id>0,t+f+id<=usize::MAX,
-            base.len()+api.len()+callers.len()+thread_prefix(state).len()+2<=usize::MAX,
-            callers.len()==0 || has_suspended_parent(state),
-            capture_ok(t,f,base@+callers@+thread_prefix(state)+api@),
+            base.len()+api.len()+widths.len()+thread_prefix(state).len()+2<=usize::MAX,
+            functions.len()==0 || has_suspended_parent(state),
+            widths.len()==suspended_slots(functions@,frames@,parents@,functions.len() as int).1.len(),
+            capture_ok(t,f,base@+caller_cells(functions@,frames@,parents@,widths@)+thread_prefix(state)+api@),
         ensures ({
-            let cells=base@+callers@+thread_prefix(state)+api@;
+            let cells=base@+caller_cells(functions@,frames@,parents@,widths@)+thread_prefix(state)+api@;
             &&& row.id==t+f+id-1
             &&& gray_decode(t,f,row.id)==Object::Thread(id)
             &&& row.array==0 && row.nodes==0 && row.mt.is_none() && !row.range
@@ -4432,6 +4498,7 @@ fn sweep_after_drain(
         }),
     {
         let token=gray_token(t,f,Some(Object::Thread(id)),0).unwrap();
+        let mut callers=suspended_callers(functions,frames,parents,widths);
         let ghost before=base@+callers@;
         let body=saved_body(state);
         let width=if body.is_some() {1usize} else {0usize};
@@ -4552,7 +4619,7 @@ fn sweep_after_drain(
         &&& states[0]==seed_prefix(registry,primitive,7)
         &&& states[cut as int].1.len()==0
         &&& states[cut+1]==stack_plan(states[cut as int].0,stack,stack.len() as int)
-        &&& states[rows.len()+1].1.len()==0
+        &&& states[rows.len() as int+1].1.len()==0
         &&& forall |i:int| 0<=i<rows.len() ==> ({
             let j=if i<cut {i} else {i+1};
             planned_row(states[j],#[trigger] rows[i],states[j+1])

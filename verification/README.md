@@ -1556,7 +1556,8 @@ capture widths. It does not reconstruct unrelated suspended frames.
 `thread_snapshot` projects a child thread to an ordered strong row.
 The pre-resume prefix precedes suspended caller slots, the saved function
 and public API slots. Each caller contributes its function followed by
-`visit_host_slots` in stack order. The innermost callback contributes its
+its slots in stack order. A matching nested host protection boundary
+selects the parked C arguments. Other callers use `visit_host_slots`. The innermost callback contributes its
 function and the editable API row, so its arguments occur once.
 A dormant body or the saved function of a directly yielded C callback
 occupies that slot. After a dormant body moves to the public stack, a
@@ -1568,8 +1569,12 @@ prefix length, caller and function width, and public API length separately.
 The combined charge is two units plus the resulting length. Both callbacks and
 threads use `strong_entries` to preserve edge and byte occurrence order.
 The checker pins the body and API lookup in `host_step_row`. This
-projection takes the flattened caller slots and representable token
-bounds as inputs. It does not establish completeness of the debug view.
+projection uses `suspended_callers` to flatten the saved functions below
+the callback, append hidden varargs and readable caller locals, and pair
+each slot with its supplied capture width. At a matching one-based depth
+the proof consumes one saved C row instead of the lexical bindings.
+It assumes the debug snapshot and capture widths are complete, the
+supplied protection boundaries are in stack order and projected tokens fit.
 
 `host_transcript` replays a sequence of table snapshots. The next ID
 must match the top of the pending stack. The initial graph must drain
@@ -2257,7 +2262,9 @@ byte-key query, and requires stored keys to have static lifetime.
 A border need not be unique for tables with holes.
 For the same traces, `trace_prefix_bound` establishes the cardinality
 precondition of the executable sparse search by removing each observed
-integer key once. The source check compares the two count definitions.
+integer key once. For non-unique borders, `trace_sparse_result`
+relates the exact descending search and midpoint choices to `raw_len`.
+The source check compares the count and both search definitions.
 This link assumes the membership observations agree with the mixed
 representation. It does not verify the underlying hash table.
 
@@ -2586,6 +2593,14 @@ cycles, non-table fallbacks, large scans and budgeted execution.
 callbacks. The seeded differential tests compare overlapping layers,
 false values and both extremes of the signed index range.
 
+For a nonbudgeted call without a C peer or guest callbacks, the exit
+request cannot change during buffer initialization. The checker pins
+the ordinary tick, buffer dispatch and per-slot interrupt loop.
+`poll_prefix` models any sequence of poll outcomes and establishes
+the exact nil prefix and number of polls before an interruption or
+successful completion. It assumes successful reservation and does not
+model signal delivery or the C peer.
+
 ## Byte-string concatenation
 
 A pending CONCAT saves its start and exclusive end in two 16-bit
@@ -2828,6 +2843,13 @@ line hooks enabled on both a reference chunk and source. The proof does
 not establish identical instruction selection across the two compilers.
 
 ## Two-part capacity replacement
+
+For a positive outstanding identity, `resize_token` in
+[host_entries.rs](host_entries.rs) verifies the Rust reply including
+the largest signed identity. `resize_pair` proves the C comparison
+accepts exactly the matching identity and the sign selects commit
+exactly on success. The checker pins both C predicates and the Rust
+call. This assumes delivery of the reply and a positive identity.
 
 `host_resize.c` includes the production `begin_resize` and `finish_resize`
 from the C adapter. It checks the two parts of a rehash, rejection at

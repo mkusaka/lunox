@@ -489,7 +489,12 @@ and control flow through callbacks.
   or allocating a new string. A limit or anchor may shorten this prefix.
   `table.concat`, `utf8.char`, `string.dump`, `string.format`, `string.gsub`
   and `string.pack` use one reservation
-  based on the final byte count. Lua can grow its buffer in several
+  based on the final byte count and any larger formatting requirement.
+  `os.date` requests 250 bytes at each conversion. `string.format`
+  requests 120 bytes per item and 418 for `%f`. If this request already
+  promoted the buffer, a failed reservation shows no `%s` operand.
+  Publication shrinks the buffer to the bytes actually written plus
+  a terminator. Lua can grow its buffer in several
   stages, so the size and timing of allocator calls can differ. The
   dump writer records the first index of each distinct saved string
   in its scratch table. If publication fails, the table is visible

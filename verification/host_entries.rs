@@ -3,6 +3,28 @@
 use vstd::prelude::*;
 
 verus! {
+    fn resize_token(wire: i64, committed: bool) -> (value: i64)
+        requires wire > 0,
+        ensures
+            value == wire || value == -wire,
+            (value > 0) == committed,
+            (value < 0) == !committed,
+            value != i64::MIN,
+    {
+        // START RUST
+        if committed { wire } else { -wire }
+        // END RUST
+    }
+
+    // A receiver with any different outstanding id rejects this reply.
+    proof fn resize_pair(wire:i64,pending:i64,value:i64,ok:bool)
+        requires wire>0,pending>0,value==wire || value== -wire,(value>0)==ok,
+        ensures
+            (value==pending || value== -pending)==(pending==wire),
+            (value==pending)==(pending==wire && ok),
+            (value== -pending)==(pending==wire && !ok),
+    {}
+
     fn native_handle(index: usize) -> (out: Option<i64>)
         ensures
             out.is_some() == (index < 256),

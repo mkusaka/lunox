@@ -323,10 +323,11 @@ pub(crate) fn apply_with(
     args: &[Value],
     mut stringify: impl FnMut(&Value) -> Result<Vec<u8>, String>,
 ) -> Result<Vec<u8>, String> {
-    apply_converting(template, args, |kind, value, _| match kind {
+    apply_converting(template, args, |kind, value, _, _| match kind {
         b'p' => Ok(opaque_pointer(value)),
         _ => stringify(value),
     })
+    .map(|(bytes, _)| bytes)
     .map_err(|failure| match failure {
         FormatError::Syntax(raw) => String::from_utf8_lossy(&raw).into_owned(),
         FormatError::Argument(_, reason) | FormatError::Nested(reason) => reason,
@@ -396,9 +397,10 @@ fn invalid_spec(
 pub(crate) fn apply_converting(
     mut template: &[u8],
     args: &[Value],
-    mut convert: impl FnMut(u8, &Value, bool) -> Result<Vec<u8>, String>,
-) -> Result<Vec<u8>, FormatError> {
+    mut convert: impl FnMut(u8, &Value, bool, Option<usize>) -> Result<Vec<u8>, String>,
+) -> Result<(Vec<u8>, usize), FormatError> {
     let mut out = Vec::new();
+    let mut minimum = 0;
     let mut values = args.iter();
     while let Some((&b, rest)) = template.split_first() {
         template = rest;
@@ -413,14 +415,23 @@ pub(crate) fn apply_converting(
                 .next()
                 .ok_or_else(|| FormatError::Argument(position, "no value".into()))?;
             let original = template;
-            let spec = Spec::parse(&mut template)
-                .map_err(|_| invalid_spec(original, position, arg, &mut convert))?;
+            let spec = Spec::parse(&mut template).map_err(|_| {
+                invalid_spec(original, position, arg, &mut |kind, value, malformed| {
+                    convert(kind, value, malformed, None)
+                })
+            })?;
+            // Lua prepares 120 bytes for every item, or 110 plus
+            // DBL_MAX_10_EXP for %f. Only an untruncated string can
+            // outgrow that space in luaL_addvalue.
+            let item = if spec.kind == b'f' { 418 } else { 120 };
+            minimum = minimum.max(out.len() + item);
+            let inline = (minimum <= 1024 && spec.precision.is_none()).then_some(out.len());
             // An error thrown by __tostring belongs to that call, even if
             // its text coincides with a formatter diagnostic.
             let mut nested = false;
             let value = spec
                 .value(arg, &mut |kind, input| {
-                    convert(kind, input, false).inspect_err(|_| nested = true)
+                    convert(kind, input, false, inline).inspect_err(|_| nested = true)
                 })
                 .map_err(|reason| {
                     if nested {
@@ -438,7 +449,7 @@ pub(crate) fn apply_converting(
             return Err(FormatError::Syntax(b"formatted string too large".to_vec()));
         }
     }
-    Ok(out)
+    Ok((out, minimum))
 }
 
 #[cfg(test)]
