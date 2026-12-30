@@ -9891,6 +9891,90 @@ static void check_yield_external_prefix(void) {
     assert(disposed==1);
 }
 
+typedef struct {
+    int protected, external, disposed;
+} LivePrefixRelease;
+
+static void *dispose_live_external(void *ud, void *ptr, size_t old, size_t new_size) {
+    LivePrefixRelease *probe=ud;
+    assert(old==5 && new_size==0);
+    ++probe->disposed;
+    free(ptr);
+    return NULL;
+}
+
+static int dispose_live_table(lua_State *L) {
+    LivePrefixRelease *probe=lua_touserdata(L,lua_upvalueindex(1));
+    assert(probe && lua_istable(L,1));
+    ++probe->disposed;
+    return 0;
+}
+
+static int clear_live_prefix(lua_State *L) {
+    LivePrefixRelease *probe=lua_touserdata(L,lua_upvalueindex(1));
+    assert(probe && !probe->disposed);
+    lua_Debug caller;
+    assert(lua_getstack(L,probe->protected ? 2 : 1,&caller));
+    assert(lua_getlocal(L,&caller,1));
+    assert(lua_type(L,-1)==(probe->external ? LUA_TSTRING : LUA_TTABLE));
+    lua_pop(L,1);
+    lua_pushnil(L);
+    assert(lua_setlocal(L,&caller,1));
+    assert(lua_gc(L,LUA_GCCOLLECT)==0 && probe->disposed==1);
+    lua_pushinteger(L,99);
+    return 1;
+}
+
+static int collect_live_prefix(lua_State *L) {
+    LivePrefixRelease *probe=lua_touserdata(L,lua_upvalueindex(1));
+    assert(probe);
+    if (probe->external) {
+        char *buffer=malloc(5);
+        assert(buffer);
+        memcpy(buffer,"held",5);
+        assert(lua_pushexternalstring(L,buffer,4,dispose_live_external,probe)==buffer);
+    } else {
+        lua_newtable(L);
+        lua_newtable(L);
+        lua_pushlightuserdata(L,probe);
+        lua_pushcclosure(L,dispose_live_table,1);
+        lua_setfield(L,-2,"__gc");
+        lua_setmetatable(L,1);
+    }
+    if (probe->protected) {
+        assert(luaL_loadstring(L,"local value=clear_live_prefix(); return value")==LUA_OK);
+        assert(lua_pcall(L,0,1,0)==LUA_OK);
+    } else {
+        lua_newtable(L);
+        lua_newtable(L);
+        lua_getglobal(L,"clear_live_prefix");
+        lua_setfield(L,-2,"__len");
+        lua_setmetatable(L,2);
+        lua_len(L,2);
+    }
+    assert(lua_isnil(L,1) && lua_tointeger(L,-1)==99);
+    assert(lua_gc(L,LUA_GCCOLLECT)==0 && probe->disposed==1);
+    return 0;
+}
+
+static void check_live_prefix_release(void) {
+    for (int protected=0;protected<=1;++protected) {
+        for (int external=0;external<=1;++external) {
+            LivePrefixRelease probe={protected,external,0};
+            lua_State *L=luaL_newstate();
+            assert(L);
+            lua_pushlightuserdata(L,&probe);
+            lua_pushcclosure(L,clear_live_prefix,1);
+            lua_setglobal(L,"clear_live_prefix");
+            lua_pushlightuserdata(L,&probe);
+            lua_pushcclosure(L,collect_live_prefix,1);
+            lua_call(L,0,0);
+            lua_close(L);
+            assert(probe.disposed==1);
+        }
+    }
+}
+
 static void guest_finalizer_reservation(void) {
     FinalLedger log={0};
     lua_State *L=lua_newstate(guest_final_alloc,&log,1);
@@ -10037,6 +10121,7 @@ static void alloc_test(void) {
     check_sync_call_slots();
     check_yield_call_slots();
     check_yield_external_prefix();
+    check_live_prefix_release();
     check_sync_live_handler();
     for (int count=2;count<=3;++count)
         for (int converted=0;converted<=count;++converted)

@@ -280,6 +280,14 @@ pub(super) struct Roots {
     slots: Vec<Slot>,
     extras: Vec<super::locals::Extra>,
     objects: Vec<Object>,
+    #[cfg(feature = "c-host")]
+    host_stacks: Vec<HostStackRoots>,
+}
+
+#[cfg(feature = "c-host")]
+struct HostStackRoots {
+    stack: *const super::test_stack::ApiStack,
+    objects: Vec<Object>,
 }
 
 // A synchronous caller can retain live to-be-closed variables while
@@ -311,6 +319,8 @@ pub(super) struct Mark {
     slots: usize,
     extras: usize,
     objects: usize,
+    #[cfg(feature = "c-host")]
+    host_stacks: usize,
 }
 
 // A nested call can replace the value inside a register without
@@ -357,6 +367,8 @@ impl Roots {
         if let Some(mark) = previous {
             self.extras.truncate(mark.extras);
             self.objects.truncate(mark.objects);
+            #[cfg(feature = "c-host")]
+            self.host_stacks.truncate(mark.host_stacks);
             base = self.mark();
             base.slots = base.slots.min(mark.slots);
         }
@@ -369,6 +381,8 @@ impl Roots {
             slots: self.slots.len(),
             extras: self.extras.len(),
             objects: self.objects.len(),
+            #[cfg(feature = "c-host")]
+            host_stacks: self.host_stacks.len(),
         }
     }
 
@@ -376,6 +390,8 @@ impl Roots {
         self.slots.truncate(mark.slots);
         self.extras.truncate(mark.extras);
         self.objects.truncate(mark.objects);
+        #[cfg(feature = "c-host")]
+        self.host_stacks.truncate(mark.host_stacks);
     }
 
     // The active register and its matching root are the only two
@@ -443,6 +459,43 @@ impl Roots {
     pub(super) fn values(&mut self, values: &[Value]) {
         self.objects
             .extend(values.iter().filter_map(Object::from_value));
+    }
+
+    // Root an API row until the request ends or a callback needs to
+    // edit it. Only the shared cells are roots during that callback.
+    #[cfg(feature = "c-host")]
+    pub(super) fn host_stack(&mut self, stack: &super::test_stack::ApiStack) {
+        self.host_stacks.push(HostStackRoots {
+            stack: std::ptr::from_ref(stack),
+            objects: stack.values.iter().filter_map(Object::from_value).collect(),
+        });
+    }
+
+    #[cfg(feature = "c-host")]
+    pub(super) fn clear_host_stack(&mut self, stack: &super::test_stack::ApiStack) {
+        let identity = std::ptr::from_ref(stack);
+        for roots in self
+            .host_stacks
+            .iter_mut()
+            .filter(|roots| roots.stack == identity)
+        {
+            roots.objects.clear();
+        }
+    }
+
+    #[cfg(feature = "c-host")]
+    pub(super) fn update_host_stack(&mut self, stack: &super::test_stack::ApiStack) {
+        let identity = std::ptr::from_ref(stack);
+        for roots in self
+            .host_stacks
+            .iter_mut()
+            .filter(|roots| roots.stack == identity)
+        {
+            roots.objects.clear();
+            roots
+                .objects
+                .extend(stack.values.iter().filter_map(Object::from_value));
+        }
     }
 
     pub(super) fn env(&mut self, env: &Env, owner: Option<usize>) {
@@ -1965,6 +2018,10 @@ impl Lua {
         }
         let mut queue: Vec<_> = self.exported.iter().copied().collect();
         queue.extend(self.roots.objects.iter().copied());
+        #[cfg(feature = "c-host")]
+        for stack in &self.roots.host_stacks {
+            queue.extend(stack.objects.iter().copied());
+        }
         for extra in &self.roots.extras {
             queue.extend(extra.borrow().iter().filter_map(Object::from_value));
         }

@@ -1425,6 +1425,76 @@ fn stage_held_resume_results(
     }
 }
 
+// Identity tokens denote stack addresses for the lifetime of the active
+// registration. Values are the projection to GC object identities.
+spec fn replace_host_stack_roots(
+    rows: Seq<(usize, Seq<usize>)>, stack: usize, values: Seq<usize>,
+) -> Seq<(usize, Seq<usize>)> {
+    Seq::new(rows.len(), |i: int|
+        if rows[i].0 == stack { (stack, values) } else { rows[i] })
+}
+
+spec fn retire_saved_call_roots(
+    rows: Seq<(usize, usize, Option<usize>)>, thread: usize, depth: usize,
+) -> Seq<(usize, usize, Option<usize>)> {
+    Seq::new(rows.len(), |i: int|
+        if rows[i].0 == thread && rows[i].1 == depth {
+            (thread, depth, None)
+        } else {
+            rows[i]
+        })
+}
+
+proof fn active_root_source_handoff(
+    rows: Seq<(usize, Seq<usize>)>, callers: Seq<(usize, usize, Option<usize>)>,
+    stack: usize, thread: usize, depth: usize, cells: Seq<usize>,
+)
+    ensures ({
+        let cleared = replace_host_stack_roots(rows, stack, Seq::empty());
+        let active_callers = retire_saved_call_roots(callers, thread, depth);
+        let restored = replace_host_stack_roots(cleared, stack, cells);
+        &&& cleared.len() == rows.len() && restored.len() == rows.len()
+        &&& active_callers.len() == callers.len()
+        &&& forall|i: int| 0 <= i < rows.len() ==> {
+            &&& (#[trigger] cleared[i]).0 == rows[i].0
+            &&& restored[i].0 == rows[i].0
+            &&& rows[i].0 == stack ==> cleared[i].1.len() == 0 && restored[i].1 == cells
+            &&& rows[i].0 != stack ==> cleared[i] == rows[i] && restored[i] == rows[i]
+        }
+        &&& forall|i: int| 0 <= i < callers.len() ==> {
+            &&& (#[trigger] active_callers[i]).0 == callers[i].0
+            &&& active_callers[i].1 == callers[i].1
+            &&& callers[i].0 == thread && callers[i].1 == depth ==> active_callers[i].2.is_none()
+            &&& (callers[i].0 != thread || callers[i].1 != depth) ==> active_callers[i] == callers[i]
+        }
+    }),
+{}
+
+// Truncating registrations made inside the callback does not restore
+// the cleared contents. Rebuild only the original matching rows from
+// the cells, after the callback edits have been written back.
+proof fn rebuild_after_root_mark(
+    original: Seq<(usize, Seq<usize>)>, nested: Seq<(usize, Seq<usize>)>,
+    stack: usize, cells: Seq<usize>,
+)
+    ensures ({
+        let cleared = replace_host_stack_roots(original, stack, Seq::empty());
+        let active = cleared + nested;
+        let surviving = active.take(original.len() as int);
+        let restored = replace_host_stack_roots(surviving, stack, cells);
+        &&& surviving =~= cleared
+        &&& restored =~= replace_host_stack_roots(original, stack, cells)
+    }),
+{
+    let cleared = replace_host_stack_roots(original, stack, Seq::empty());
+    let surviving = (cleared + nested).take(original.len() as int);
+    assert(surviving =~= cleared);
+    let restored = replace_host_stack_roots(surviving, stack, cells);
+    let expected = replace_host_stack_roots(original, stack, cells);
+    assert forall|i: int| 0 <= i < restored.len()
+        implies (#[trigger] restored[i]) == expected[i] by {};
+}
+
 // Unary arithmetic publishes both the original operand and its duplicate
 // before dispatch. Failure keeps both slots, including callback edits.
 fn duplicate_operator_operand(slots: &mut Vec<usize>)

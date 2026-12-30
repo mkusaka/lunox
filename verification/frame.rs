@@ -141,6 +141,7 @@ pub(super) struct Roots {
     pub(super) slots: Vec<Slot>,
     pub(super) extras: Vec<u64>,
     pub(super) objects: Vec<u64>,
+    pub(super) host_stacks: Vec<usize>,
 }
 
 #[derive(Clone, Copy)]
@@ -148,6 +149,7 @@ pub(super) struct Mark {
     pub(super) slots: usize,
     pub(super) extras: usize,
     pub(super) objects: usize,
+    pub(super) host_stacks: usize,
 }
 
 pub(super) open spec fn clip(n:nat,b:usize) -> int {
@@ -179,6 +181,11 @@ impl Roots {
                 None => old(self).objects@.len() as int,
                 Some(b) => clip(old(self).objects@.len(),b.objects),
             }),
+            out.host_stacks==(match previous {
+                None => old(self).host_stacks@.len() as int,
+                Some(b) => clip(old(self).host_stacks@.len(),b.host_stacks),
+            }),
+            final(self).host_stacks@==old(self).host_stacks@.take(out.host_stacks as int),
             final(self).slots@==old(self).slots@.take(out.slots as int)+regs@+captures@,
             final(self).extras@==old(self).extras@.take(out.extras as int),
             final(self).objects@==old(self).objects@.take(out.objects as int),
@@ -188,6 +195,7 @@ impl Roots {
         if let Some(mark) = previous {
             self.extras.truncate(mark.extras);
             self.objects.truncate(mark.objects);
+            self.host_stacks.truncate(mark.host_stacks);
             base = self.mark();
             base.slots = base.slots.min(mark.slots);
         }
@@ -198,13 +206,14 @@ impl Roots {
 
     pub(super) fn mark(&self) -> (out: Mark)
         ensures out.slots==self.slots@.len(), out.extras==self.extras@.len(),
-            out.objects==self.objects@.len(),
+            out.objects==self.objects@.len(), out.host_stacks==self.host_stacks@.len(),
     {
         // START RUST
         Mark {
             slots: self.slots.len(),
             extras: self.extras.len(),
             objects: self.objects.len(),
+            host_stacks: self.host_stacks.len(),
         }
         // END RUST
     }
@@ -214,11 +223,13 @@ impl Roots {
             final(self).slots@==old(self).slots@.take(clip(old(self).slots@.len(),mark.slots)),
             final(self).extras@==old(self).extras@.take(clip(old(self).extras@.len(),mark.extras)),
             final(self).objects@==old(self).objects@.take(clip(old(self).objects@.len(),mark.objects)),
+            final(self).host_stacks@==old(self).host_stacks@.take(clip(old(self).host_stacks@.len(),mark.host_stacks)),
     {
         // START RUST
         self.slots.truncate(mark.slots);
         self.extras.truncate(mark.extras);
         self.objects.truncate(mark.objects);
+        self.host_stacks.truncate(mark.host_stacks);
         // END RUST
     }
 }

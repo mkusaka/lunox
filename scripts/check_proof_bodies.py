@@ -1113,7 +1113,7 @@ impl FailedCallback {
             } else {
                 other.registry = Table(self.registry);
                 other.values = std::mem::take(self.host_slots(id));
-                self.roots.values(&other.values);
+                self.roots.host_stack(&other);
                 if let Some(v) = self.peer.as_mut().unwrap().closing.remove(&id) {
                     markers = v
                 }
@@ -1857,9 +1857,9 @@ impl FailedCallback {
         let name = Rc::<str>::from("(C temporary)");
         let slots: super::locals::Bindings = Rc::new(
             s.values
-                .iter()
+                .iter_mut()
                 .map(|value| {
-                    let slot = Rc::new(RefCell::new(value.clone()));
+                    let slot = Rc::new(RefCell::new(std::mem::replace(value, Nil)));
                     self.roots.slot(&slot);
                     (name.clone(), slot)
                 })
@@ -1867,6 +1867,16 @@ impl FailedCallback {
         );
         let previous =
             std::mem::replace(&mut self.debug_state.locals[index].bindings, slots.clone());
+        self.roots.clear_host_stack(s);
+        // The collector can now read the caller directly from the
+        // debug view instead of the saved direct-call projection.
+        if let Some(peer) = &mut self.peer {
+            for (thread, depth, value) in &mut peer.call_roots {
+                if *thread == self.threads.current && *depth == index + 1 {
+                    *value = Nil;
+                }
+            }
+        }
         let result = run(self, Some(&slots));
         for (value, (_, slot)) in s.values.iter_mut().zip(slots.iter()) {
             *value = slot.borrow().clone();
@@ -1875,6 +1885,7 @@ impl FailedCallback {
             frame.bindings = previous;
         }
         self.roots.restore(mark);
+        self.roots.update_host_stack(s);
         result
     }
 
@@ -2013,6 +2024,48 @@ impl FailedCallback {
         if host.count(host_stack) != 1 or host.count(host_prepare) != 1:
             raise ValueError("review C stack concatenation and empty result")
         gc = (ROOT / "src/gc.rs").read_text(encoding="utf8")
+        host_root_rows = """    // Root an API row until the request ends or a callback needs to
+    // edit it. Only the shared cells are roots during that callback.
+    #[cfg(feature = "c-host")]
+    pub(super) fn host_stack(&mut self, stack: &super::test_stack::ApiStack) {
+        self.host_stacks.push(HostStackRoots {
+            stack: std::ptr::from_ref(stack),
+            objects: stack.values.iter().filter_map(Object::from_value).collect(),
+        });
+    }
+
+    #[cfg(feature = "c-host")]
+    pub(super) fn clear_host_stack(&mut self, stack: &super::test_stack::ApiStack) {
+        let identity = std::ptr::from_ref(stack);
+        for roots in self
+            .host_stacks
+            .iter_mut()
+            .filter(|roots| roots.stack == identity)
+        {
+            roots.objects.clear();
+        }
+    }
+
+    #[cfg(feature = "c-host")]
+    pub(super) fn update_host_stack(&mut self, stack: &super::test_stack::ApiStack) {
+        let identity = std::ptr::from_ref(stack);
+        for roots in self
+            .host_stacks
+            .iter_mut()
+            .filter(|roots| roots.stack == identity)
+        {
+            roots.objects.clear();
+            roots
+                .objects
+                .extend(stack.values.iter().filter_map(Object::from_value));
+        }
+    }"""
+        if (gc.count(host_root_rows) != 1
+                or gc.count("self.host_stacks.truncate(mark.host_stacks);") != 2
+                or gc.count("host_stacks: self.host_stacks.len(),") != 1
+                or host.count("self.roots.host_stack(s);") != 2
+                or host.count("self.roots.host_stack(&other);") != 1):
+            raise ValueError("review host root registrations, update and scope rollback")
         locals_rs = (ROOT / "src/locals.rs").read_text(encoding="utf8")
         finish = """    pub(super) fn finish(self, vm: &mut Lua) -> Result<Value> {
         match self {
@@ -3536,6 +3589,10 @@ impl HostStrings {
         }
         let mut queue: Vec<_> = self.exported.iter().copied().collect();
         queue.extend(self.roots.objects.iter().copied());
+        #[cfg(feature = "c-host")]
+        for stack in &self.roots.host_stacks {
+            queue.extend(stack.objects.iter().copied());
+        }
         for extra in &self.roots.extras {
             queue.extend(extra.borrow().iter().filter_map(Object::from_value));
         }
@@ -8051,6 +8108,10 @@ fn publish_integer(cell: &Slot, value: i64) {
             raise ValueError("review spill extent and hook visibility after CALL")
         rust = rust.replace("fn truncate(&mut self, len: usize) {",
                             "fn truncate(&mut self, len: usize) -> () {")
+    if model == "frame" and name in ("mark", "frame", "restore"):
+        # The projection models the c-host-enabled branch.
+        field = r'^([ ]*)#\[cfg\(feature = "c-host"\)\]\n(?=\1(?:self\.)?host_stacks)'
+        rust = re.sub(field, "", rust, flags=re.M)
     if name == "restore":
         rust = rust.replace("fn restore(&mut self, mark: Mark) {",
                             "fn restore(&mut self, mark: Mark) -> () {")

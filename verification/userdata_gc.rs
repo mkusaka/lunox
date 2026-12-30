@@ -1315,7 +1315,7 @@ verus! {
 //     let prefix = super::thread_prefix(&peer.call_bases, thread);
 //     let previous = peer.gc_top.replace((prefix + 1 + stack.len(), false));
 //     let mark = self.roots.mark();
-//     self.roots.values(stack);
+//     self.roots.host_stack(caller);
 //     self.plan_host_step(stack);
 //     // The finalizer can inspect and replace temporaries in the
 //     // allocating C frame, including the newly published result.

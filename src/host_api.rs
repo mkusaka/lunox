@@ -957,7 +957,7 @@ impl Lua {
         }
         // Preserve the return list even if a closer calls the collector.
         let mark = self.roots.mark();
-        self.roots.values(&s.values);
+        self.roots.host_stack(s);
         let result = if results >= 0
             && (self.threads.yield_depth != Some(self.depth) || self.debug_state.busy)
         {
@@ -1577,7 +1577,7 @@ impl Lua {
             // Hold the request target across reentrant calls and GC.
             // Between calls the client must root the thread in Lua.
             self.roots.value(&Thread(id));
-            self.roots.values(&s.values);
+            self.roots.host_stack(s);
             for cell in &s.upvalues {
                 self.roots.slot(cell)
             }
@@ -1613,7 +1613,7 @@ impl Lua {
             } else {
                 other.registry = Table(self.registry);
                 other.values = std::mem::take(self.host_slots(id));
-                self.roots.values(&other.values);
+                self.roots.host_stack(&other);
                 if let Some(v) = self.peer.as_mut().unwrap().closing.remove(&id) {
                     markers = v
                 }
@@ -2098,9 +2098,9 @@ impl Lua {
         let name = Rc::<str>::from("(C temporary)");
         let slots: super::locals::Bindings = Rc::new(
             s.values
-                .iter()
+                .iter_mut()
                 .map(|value| {
-                    let slot = Rc::new(RefCell::new(value.clone()));
+                    let slot = Rc::new(RefCell::new(std::mem::replace(value, Nil)));
                     self.roots.slot(&slot);
                     (name.clone(), slot)
                 })
@@ -2108,6 +2108,16 @@ impl Lua {
         );
         let previous =
             std::mem::replace(&mut self.debug_state.locals[index].bindings, slots.clone());
+        self.roots.clear_host_stack(s);
+        // The collector can now read the caller directly from the
+        // debug view instead of the saved direct-call projection.
+        if let Some(peer) = &mut self.peer {
+            for (thread, depth, value) in &mut peer.call_roots {
+                if *thread == self.threads.current && *depth == index + 1 {
+                    *value = Nil;
+                }
+            }
+        }
         let result = run(self, Some(&slots));
         for (value, (_, slot)) in s.values.iter_mut().zip(slots.iter()) {
             *value = slot.borrow().clone();
@@ -2116,6 +2126,7 @@ impl Lua {
             frame.bindings = previous;
         }
         self.roots.restore(mark);
+        self.roots.update_host_stack(s);
         result
     }
 

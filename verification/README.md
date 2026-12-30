@@ -3314,6 +3314,16 @@ read at the same width by the existing suffix refresh. The checker
 follows the direct return branch and preservation of that return list
 by the next close continuation.
 
+An active shared C slot view removes the older object snapshots for
+the matching API stack and disables saved direct-call values only at
+the matching thread and debug depth. The collector traces the live
+cells during this scope. On return, surviving stack registrations
+are repopulated from the edited values after nested registrations
+are truncated. The model projects stack addresses as stable identity
+tokens during registrations and checks the selective replacement.
+Other roots and the actual lifetime of registered API stack addresses
+remain assumptions of the projection.
+
 This slice assumes ordinary byte-string operands, disjoint register cells,
 a representable total length and no intervening hook or collection effect.
 The proof uses vectors for strings and assumes successful reads and
