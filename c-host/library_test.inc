@@ -5,10 +5,41 @@ static int open_math_selected(lua_State *L) {
     return 0;
 }
 
+static size_t reported_bytes(lua_State *L) {
+    size_t kb=(size_t)lua_gc(L,LUA_GCCOUNT);
+    return kb*1024+(size_t)lua_gc(L,LUA_GCCOUNTB);
+}
+
+/* The user-value array is part of the original block. Assigning the
+ * last slot must not charge an extra table or any new array storage. */
+static void userdata_counts(lua_State *L, Ledger *ledger) {
+    typedef union { LUAI_MAXALIGN; } Alignment;
+    if (sizeof(void *)!=8 || _Alignof(Alignment)!=16) return;
+    lua_gc(L,LUA_GCSTOP);
+    const int slots[]={0,1,2,257,65535};
+    for (size_t i=0; i<sizeof(slots)/sizeof(*slots); ++i) {
+        size_t before=reported_bytes(L);
+        assert(lua_newuserdatauv(L,i*13,slots[i]));
+        size_t cost=ledger->userdata_bytes;
+        assert(reported_bytes(L)==before+cost);
+        if (slots[i]) {
+            lua_pushinteger(L,73);
+            assert(lua_setiuservalue(L,-2,slots[i]));
+            assert(reported_bytes(L)==before+cost);
+        }
+        lua_pop(L,1);
+        lua_gc(L,LUA_GCCOLLECT);
+        assert(reported_bytes(L)==before);
+    }
+    lua_gc(L,LUA_GCRESTART);
+}
+
 static void fresh_library_quotas(void) {
     Ledger ledger={0};
     lua_State *L=lua_newstate(tracked_alloc,&ledger,1);
     assert(L);
+    lua_gc(L,LUA_GCCOLLECT);
+    userdata_counts(L,&ledger);
     lua_pushliteral(L,"fresh");
     assert(!lua_getmetatable(L,-1));
     lua_pop(L,1);

@@ -78,6 +78,9 @@ def profile(tool, name, settings, extra=(), *, pgo=False):
         results["source"].append(bench.main(args))
         results["registers"].append(bench.main([*args, "--registers"]))
     print("Diagnostic timings " + name + " " + json.dumps(results, allow_nan=False))
+    # Never probe /proc during a timed sample or in the qualification path.
+    memory = {"lua": launch.footprint(reference), "lunox": launch.footprint(candidate)}
+    print("Diagnostic footprint KiB " + name + " " + json.dumps(memory, sort_keys=True))
 
 
 if __name__ == "__main__":

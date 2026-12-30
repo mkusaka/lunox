@@ -37,6 +37,28 @@ struct StringCensus {
     long: BTreeSet<*const u8>,
 }
 
+// Default LP64 Lua build with 16-byte LUAI_MAXALIGN. User values
+// are inline, even if our backing table has never stored a value.
+fn userdata_bytes(payload: usize, slots: usize) -> u128 {
+    let prefix = if slots == 0 {
+        32
+    } else {
+        48 + 16 * slots as u128
+    };
+    prefix + payload as u128
+}
+
+#[cfg(kani)]
+#[kani::proof]
+fn guest_userdata_layout() {
+    let payload = kani::any::<usize>();
+    let slots = usize::from(kani::any::<u16>());
+    let offset = userdata_bytes(payload, slots) - payload as u128;
+    assert_eq!(offset % 16, 0);
+    let units = if slots == 0 { 2 } else { slots + 3 };
+    assert_eq!(offset / 16, units as u128);
+}
+
 fn string_bytes(len: usize, fresh: bool) -> u128 {
     if !fresh {
         return 0;
@@ -590,14 +612,16 @@ impl Lua {
                 for slots in self.callback_slots.values() {
                     bytes += closure_bytes(true, slots.len());
                 }
-                if self.test_heap.is_some() {
-                    bytes += (0..self.tables.len())
-                        .filter_map(|id| self.test_userdata_len(id))
-                        .sum::<usize>() as u128;
-                }
                 let mut strings = StringCensus::default();
-                for table in &self.tables {
-                    bytes += table.guest_storage_bytes();
+                for (id, table) in self.tables.iter().enumerate() {
+                    if let Some(payload) = self.test_userdata_len(id) {
+                        let slots = self.test_user_slots(id).unwrap_or(0);
+                        // Replace the placeholder table header and exclude
+                        // its storage, but still visit strings in user values.
+                        bytes = bytes - 48 + userdata_bytes(payload, slots);
+                    } else {
+                        bytes += table.guest_storage_bytes();
+                    }
                     for (key, value) in table.stored_entries() {
                         if let Key::Bytes(s) = key {
                             bytes += strings.charge(s);

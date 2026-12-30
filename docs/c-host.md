@@ -156,8 +156,10 @@ and control flow through callbacks.
   collecting. The checks also cover library registration, rawset, table.move
   and reference slots. A final call or vararg in a table constructor can exceed the
   original array hint. Both interpreters request the final list size before
-  storing those results. Optimized loop stores, internal library objects and
-  tables without host identities can still grow using only the Rust allocator.
+  storing those results. Counted loops split dense writes at the next
+  allocation boundary so a refused resize preserves completed writes.
+  Internal library objects and tables without host identities can still
+  grow using only the Rust allocator.
   Objects without a constructor reservation can allocate on first pointer
   lookup.
   The state has inline space for `LUA_MINSTACK` distinct C functions

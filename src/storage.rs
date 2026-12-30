@@ -129,6 +129,65 @@ pub(super) fn host_capacity(array: usize, hash: usize) -> Result<[u64; 2]> {
     Ok(capacity_blocks(array, slots))
 }
 
+// Only a dense prefix can safely share one approval. Other keys may
+// change the layout on any insertion, including the very next one.
+#[cfg(any(all(feature = "c-host", target_os = "linux"), kani))]
+fn approved_batch(index: i64, left: usize, capacity: usize) -> usize {
+    let room = growth::array_offset(index).map_or(0, |i| capacity.saturating_sub(i));
+    left.min(room.max(1))
+}
+
+#[cfg(kani)]
+#[kani::proof]
+fn approved_batch_stops_before_unreserved_key() {
+    let index = kani::any::<i64>();
+    let left = kani::any::<usize>();
+    let capacity = kani::any::<usize>();
+    kani::assume(capacity <= isize::MAX as usize / size_of::<Value>());
+    let n = approved_batch(index, left, capacity);
+    assert_eq!(n == 0, left == 0);
+    assert!(n <= left);
+    if n > 1 {
+        let offset = kani::any::<usize>();
+        if offset < n {
+            let key = index + offset as i64;
+            assert!(key > 0 && key as usize <= capacity);
+        }
+        assert!(n == left || index + n as i64 == capacity as i64 + 1);
+    }
+}
+
+// Fast integer loops have already excluded metatables and weak stores.
+// A C peer still needs a chance to refuse growth before each migration.
+impl super::Lua {
+    #[inline]
+    pub(super) fn loop_store(&mut self, id: usize, index: i64, value: i64) -> Result<()> {
+        #[cfg(all(feature = "c-host", target_os = "linux"))]
+        if self.peer.is_some() {
+            self.host_prepare_growth(id, Growth::Insert(&Key::Int(index)))?;
+        }
+        self.tables[id].store_integer(index, value)
+    }
+
+    #[inline]
+    pub(super) fn loop_store_run(&mut self, id: usize, index: i64, count: usize) -> Result<()> {
+        #[cfg(all(feature = "c-host", target_os = "linux"))]
+        if self.peer.is_some() {
+            let mut next = index;
+            let mut left = count;
+            while left != 0 {
+                self.host_prepare_growth(id, Growth::Insert(&Key::Int(next)))?;
+                let batch = approved_batch(next, left, self.tables[id].array.capacity());
+                self.tables[id].store_identity_run(next, batch)?;
+                next = next.wrapping_add(batch as i64);
+                left -= batch;
+            }
+            return Ok(());
+        }
+        self.tables[id].store_identity_run(index, count)
+    }
+}
+
 impl Table {
     // Keep allocation limits and the host memory API in real Rust bytes.
     pub(super) fn guest_storage_bytes(&self) -> u128 {

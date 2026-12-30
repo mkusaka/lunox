@@ -6,14 +6,14 @@ on:
     paths: ['.github/workflows/verification.yml', 'verification/**', 'fuzz/**', 'src/**', 'tests/**', 'examples/**', 'scripts/**', 'c-host/**', 'Cargo.*', '.cargo/**', '.config/nextest.toml']
   schedule:
     - cron: '43 3 * * 1'
-concurrency:
-  group: extended-${{ github.ref }}
-  # Keep an active main run alive across pushes. Only the newest pending SHA queues.
-  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 permissions:
   contents: read
 jobs:
   verify:
+    # A busy runner or slow suite must not hold up unrelated feedback.
+    concurrency:
+      group: verification-verify-${{ github.ref }}-${{ matrix.suite }}
+      cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     strategy:

@@ -25,6 +25,20 @@ spec fn string_cost(n:usize) -> int {
         // END RUST
     }
 
+    fn userdata_bytes(payload: usize, slots: usize) -> (out: u128)
+        requires payload <= u64::MAX, slots <= u64::MAX,
+        ensures out == payload + 16 * (if slots == 0 { 2int } else { slots + 3 }),
+    {
+        // START RUST
+        let prefix = if slots == 0 {
+            32
+        } else {
+            48 + 16 * slots as u128
+        };
+        prefix + payload as u128
+        // END RUST
+    }
+
     fn string_bytes(len: usize, fresh: bool) -> (out: u128)
         requires len <= u64::MAX,
         ensures out == if fresh { string_cost(len) } else { 0int },

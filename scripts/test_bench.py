@@ -11,6 +11,33 @@ import launch
 import matched
 
 
+class FootprintTests(unittest.TestCase):
+    def test_groups_and_sums_segments_without_paths(self):
+        rows = [
+            ("r-xp", "/bin/my cli", 32, 0),
+            ("r--p", "/bin/my cli", 12, 0),
+            ("r--p", "/bin/my cli", 8, 4),
+            ("rw-p", "/bin/my cli", 4, 4),
+            ("rw-p", "[heap]", 12, 12),
+            ("rw-p", "[stack]", 8, 8),
+            ("r-xp", "/lib/libc.so", 128, 0),
+            ("rw-p", "", 4, 4),
+        ]
+        smaps = "".join(f"a000-d000 {mode} 0000 08:01 1 {path}\n"
+                        f"Rss: {size} kB\nPrivate_Dirty: {dirty} kB\n"
+                        for mode, path, size, dirty in rows)
+        groups = launch.resident_kib(smaps, "/bin/my cli")
+        self.assertEqual(groups["readonly"], {"rss": 20, "private_dirty": 4})
+        for label, size in [("code", 32), ("writable", 4), ("heap", 12), ("stack", 8),
+                            ("libraries", 128), ("other", 4)]:
+            self.assertEqual(groups[label]["rss"], size)
+        self.assertIsNone(launch.resident_kib(smaps, "/missing"))
+
+    def test_unavailable_procfs(self):
+        with patch.object(launch, "snapshot", side_effect=PermissionError):
+            self.assertIsNone(launch.footprint(None))
+
+
 class RelroTests(unittest.TestCase):
     image = """
   [ 8] .dynamic DYNAMIC 0000000000002810 001810 000210 10 WA 0 0 8

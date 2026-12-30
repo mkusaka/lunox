@@ -365,11 +365,12 @@ spec fn array_entries(a:Seq<Value>) -> Seq<Entry>
 
 spec fn live_entry(e:Entry) -> bool { !(e.1 is Nil) }
 
-fn table_edges(mode:&[u8], a:&[Value], sparse:&[Entry]) -> (out:(Vec<Object>,Vec<(Object,Object)>))
+fn table_edges(mode:&[u8], a:&[Value], sparse:&[Entry], table:Object, ms:&[Object]) -> (out:(Vec<Object>,Vec<(Object,Object)>))
     requires a.len()+sparse.len() <= usize::MAX,
     ensures ({
         let stream=array_entries(a@)+sparse@.filter(|e:Entry| live_entry(e));
-        (out.0@,out.1@) == expand(stream,appears(mode@,0,b'k'),appears(mode@,0,b'v'))
+        let current=snapshot(stream,table,projection(mark_ids(ms@)));
+        (out.0@,out.1@) == expand(current,appears(mode@,0,b'k'),appears(mode@,0,b'v'))
     }),
 {
     let mut entries:Vec<Entry> = Vec::new();
@@ -416,7 +417,8 @@ fn table_edges(mode:&[u8], a:&[Value], sparse:&[Entry]) -> (out:(Vec<Object>,Vec
         j+=1;
     }
     assert(sparse@.take(j as int) =~= sparse@);
-    enumerate(mode,entries.as_slice())
+    let current=refresh_row(entries.as_slice(),table,ms);
+    enumerate(mode,current.as_slice())
 }
 
 // A compact identity range stores no entries. Appending any number of
@@ -821,6 +823,101 @@ proof fn enumeration(h:Heap,heap:ISet<int>,rows:spec_fn(int)->Row)
         }) by {
         row_streams(h,u,rows(u),m);
     }
+}
+
+// A fixed slice models membership in the live set just before the
+// current object was inserted. Snapshot recomputation ignores every
+// mark bit carried by the input rows.
+spec fn mark_ids(ms:Seq<Object>) -> ISet<int> {
+    ISet::new(|id:int| label(original(id))==id && ms.contains(original(id)))
+}
+
+fn same(x:Object,y:Object) -> (yes:bool)
+    ensures yes == (x==y),
+{
+    match (x,y) {
+        (Object::Table(a),Object::Table(b)) => a==b,
+        (Object::Function(a),Object::Function(b)) => a==b,
+        (Object::Thread(a),Object::Thread(b)) => a==b,
+        _ => false,
+    }
+}
+
+fn marked_before(ms:&[Object],obj:Object) -> (found:bool)
+    ensures found == projection(mark_ids(ms@)).contains(obj),
+{
+    proof { decode_identity(obj); }
+    let mut i=ms.len();
+    assert(ms@.take(i as int) =~= ms@);
+    while i>0
+        invariant
+            i<=ms.len(),
+            ms@.take(i as int).contains(obj) == ms@.contains(obj),
+            projection(mark_ids(ms@)).contains(obj) == ms@.contains(obj),
+        decreases i,
+    {
+        let ghost prior=ms@.take(i as int);
+        i-=1;
+        assert(ms@.take(i as int).push(ms@[i as int]) =~= prior);
+        proof { pushed(ms@.take(i as int),ms@[i as int],obj); }
+        if same(ms[i],obj) { return true; }
+    }
+    false
+}
+
+fn refresh_row(row:&[Entry],table:Object,ms:&[Object]) -> (out:Vec<Entry>)
+    ensures out@ == snapshot(row@,table,projection(mark_ids(ms@))),
+{
+    let mut entries=Vec::new();
+    let mut i=0usize;
+    while i<row.len()
+        invariant
+            i<=row.len(),
+            entries.len()==i,
+            entries@ == snapshot(row@.take(i as int),table,projection(mark_ids(ms@))),
+        decreases row.len()-i,
+    {
+        let (key,v,_)=row[i];
+        let bit=match Object::from_key(&key) {
+            None => true,
+            Some(id) => same(id,table) || marked_before(ms,id),
+        };
+        let ghost next=row@.take(i+1);
+        assert(next.last()==row@[i as int]);
+        assert(next.drop_last() =~= row@.take(i as int));
+        entries.push((key,v,bit));
+        i+=1;
+    }
+    assert(row@.take(i as int) =~= row@);
+    entries
+}
+
+spec fn storage_row(mode:Seq<u8>,a:Seq<Value>,sparse:Seq<Entry>,
+                    table:Object,mt:Option<Object>) -> Row {
+    (table,mt,array_entries(a)+sparse.filter(|e:Entry| live_entry(e)),
+        appears(mode,0,b'k'),appears(mode,0,b'v'))
+}
+
+// Both guarantees use the heap predicates consumed by the LIFO proof.
+// The metatable is already enqueued separately in the collector.
+fn scan_table(mode:&[u8],a:&[Value],sparse:&[Entry],table:Object,mt:Option<Object>,
+              ms:&[Object],Ghost(h):Ghost<Heap>) -> (out:(Vec<Object>,Vec<(Object,Object)>))
+    requires
+        a.len()+sparse.len() <= usize::MAX,
+        describes(h,label(table),storage_row(mode@,a@,sparse@,table,mt)),
+    ensures
+        enqueues(h,mark_ids(ms@),label(table),encoded(out.1@)),
+        forall |v:int| #[trigger] ids(mt,out.0@).contains(v)
+            == outgoing(h,mark_ids(ms@),label(table),v),
+{
+    let out=table_edges(mode,a,sparse,table,ms);
+    proof {
+        let r=storage_row(mode@,a@,sparse@,table,mt);
+        let m=mark_ids(ms@);
+        assert((ids(mt,out.0@),encoded(out.1@)) == streams(r,m));
+        row_streams(h,label(table),r,m);
+    }
+    out
 }
 }
 }

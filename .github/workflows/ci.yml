@@ -1,13 +1,13 @@
 name: CI
 on: [push, pull_request, workflow_dispatch]
-concurrency:
-  group: build-${{ github.ref }}
-  # Keep an active main run alive across pushes. Only the newest pending SHA queues.
-  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 permissions:
   contents: read
 jobs:
   pins:
+    # A busy runner or slow suite must not hold up unrelated feedback.
+    concurrency:
+      group: ci-pins-${{ github.ref }}
+      cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -26,6 +26,10 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ github.token }}
   test:
+    # A busy runner or slow suite must not hold up unrelated feedback.
+    concurrency:
+      group: ci-test-${{ github.ref }}
+      cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
     runs-on: ubuntu-latest
     timeout-minutes: 35
     steps:
@@ -79,6 +83,10 @@ jobs:
       - if: ${{ !cancelled() }}
         run: python3 scripts/upstream.py
   portable:
+    # A busy runner or slow suite must not hold up unrelated feedback.
+    concurrency:
+      group: ci-portable-${{ github.ref }}-${{ matrix.os }}
+      cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
     strategy:
       fail-fast: false
       matrix:

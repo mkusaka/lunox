@@ -85,6 +85,68 @@ def sample(path, source, trace):
     }
 
 
+def resident_kib(smaps, executable):
+    """Classify resident pages without logging addresses or other paths."""
+    groups = {}
+    group = None
+    for line in smaps.splitlines():
+        if re.match(r"^[0-9a-f]+-[0-9a-f]+ ", line):
+            row = line.split(None, 5)
+            path = row[5] if len(row) == 6 else ""
+            if path == executable:
+                group = "code" if "x" in row[1] else "writable" if "w" in row[1] else "readonly"
+            elif path in ("[heap]", "[stack]"):
+                group = path[1:-1]
+            else:
+                group = "libraries" if path.startswith("/") else "other"
+            groups.setdefault(group, {"rss": 0, "private_dirty": 0})
+        elif group and line.startswith(("Rss:", "Private_Dirty:")):
+            key, number, unit = line.split()
+            if unit != "kB":
+                raise ValueError("unknown smaps unit")
+            groups[group][key[:-1].lower()] += int(number)
+    return groups if "code" in groups else None
+
+
+def snapshot(path, evaluate):
+    """Hold a child at stdin, optionally after one completed -e chunk."""
+    import select
+    import time
+    args = [path, "-e", "print(1)", "-"] if evaluate else [path, "-"]
+    with subprocess.Popen(args, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                          stderr=subprocess.DEVNULL, env=dict(os.environ, LC_ALL="C")) as child:
+        try:
+            # A partial or unflushed line must not stall the profile run.
+            if evaluate and (not select.select([child.stdout], [], [], 2)[0]
+                             or os.read(child.stdout.fileno(), 2) != b"1\n"):
+                return None
+            proc = Path("/proc") / str(child.pid)
+            deadline = time.monotonic() + 2
+            while time.monotonic() < deadline and child.poll() is None:
+                if re.search(r"^State:\s+S\b", (proc / "status").read_text(), re.M):
+                    data = (proc / "smaps").read_text(errors="replace")
+                    return resident_kib(data, str(path.resolve()))
+                time.sleep(0.002)
+            return None
+        finally:
+            try:
+                child.communicate(timeout=2)
+            except subprocess.TimeoutExpired:
+                child.kill()
+                child.communicate()
+
+
+def footprint(path):
+    import sys
+    if sys.platform != "linux":
+        return None
+    try:
+        return {"stdin": snapshot(path, False), "after_eval": snapshot(path, True)}
+    except (OSError, ValueError):
+        # Hardened runners can deny access even for our own child.
+        return None
+
+
 def report():
     programs = [("lua", Path("target/reference/lua-5.5.1/src/lua")),
                 ("lunox", Path("target/release/lunox"))]

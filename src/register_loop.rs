@@ -297,12 +297,12 @@ pub(super) fn accelerate(vm: &mut Lua, r: &Frame, a: usize, len: usize) -> Resul
                 }
             }
             Plan::Store(id, Update::Index(0)) if step == 1 => {
-                vm.tables[*id].store_identity_run(x, n as usize)?;
+                vm.loop_store_run(*id, x, n as usize)?;
             }
             Plan::Store(id, source) => {
                 for offset in 0..n {
                     let index = x.wrapping_add(offset.wrapping_mul(step));
-                    vm.tables[*id].store_integer(index, source.batch(0, index, 0, 1))?;
+                    vm.loop_store(*id, index, source.batch(0, index, 0, 1))?;
                 }
             }
             Plan::Reverse => {

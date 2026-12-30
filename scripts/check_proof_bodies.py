@@ -101,6 +101,7 @@ KERNELS = [
     ("ops", "floor", "floor_pair"),
     ("gc", "guest_layout", "closure_bytes"),
     ("gc", "guest_layout", "string_bytes"),
+    ("gc", "guest_layout", "userdata_bytes"),
     ("gc", "finalization", "pend_finalizer"),
     ("reader", "finalization", "standard_stream"),
     ("reader", "finalization", "plain_stream"),

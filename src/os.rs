@@ -257,27 +257,36 @@ impl Lua {
     /// os.clock measures monotonic elapsed seconds since installation.
     /// No shell, environment, locale mutation, or filesystem access is granted.
     pub fn enable_os(&mut self) {
-        let id = match self.get_literal(0, b"os") {
-            Value::Table(id) => id,
-            _ => {
-                let id = self.alloc();
-                self.tables[id].reserve_fields(6);
-                id
-            }
-        };
-        self.clock_origin = Some(Instant::now());
-        for table in [0, self.modules[2]] {
-            self.set(table, Key::literal(b"os"), Value::Table(id));
-        }
-        for name in [
+        const NAMES: &[&str] = &[
             "os.clock",
             "os.exit",
             "os.date",
             "os.time",
             "os.difftime",
             "os.setlocale",
-        ] {
-            self.set(id, Key::literal(&name.as_bytes()[3..]), Value::Native(name));
+        ];
+        let (id, refresh) = match self.get_literal(0, b"os") {
+            Value::Table(id) => (id, true),
+            _ => {
+                let id = self.alloc();
+                self.tables[id] = super::TableSlot::new(|| {
+                    let mut table = super::Table::new();
+                    table.reserve_fields(NAMES.len());
+                    table.install_natives("os.".len(), NAMES);
+                    table
+                });
+                (id, false)
+            }
+        };
+        self.clock_origin = Some(Instant::now());
+        for table in [0, self.modules[2]] {
+            self.set(table, Key::literal(b"os"), Value::Table(id));
+        }
+        // Existing tables can contain guest changes and extra host entries.
+        if refresh {
+            for &name in NAMES {
+                self.set(id, Key::literal(&name.as_bytes()[3..]), Value::Native(name));
+            }
         }
     }
 
@@ -414,6 +423,10 @@ mod tests {
     fn enabling_os_twice_refreshes_existing_fields_without_replacing_the_table() -> Result<()> {
         let mut vm = Lua::new();
         vm.enable_os();
+        let Value::Table(id) = vm.get_literal(0, b"os") else {
+            panic!("missing os library")
+        };
+        assert!(super::super::TableSlot::get(&vm.tables[id]).is_none());
         vm.run(b"saved = os; os.time = false; os.custom = 17")?;
         vm.enable_os();
         vm.run(

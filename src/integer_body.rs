@@ -266,7 +266,7 @@ impl<'a> Store<'a> {
                 slot.replace(Value::Int(value));
             }
             Dest::Indexed(id) => {
-                vm.tables[id].store_integer(index, value)?;
+                vm.loop_store(id, index, value)?;
             }
         }
         Ok(())
@@ -334,13 +334,13 @@ pub(super) fn execute(
         && step == 1
     {
         while let Some((n, next, tail)) = identity_batch(x, remaining) {
-            vm.tables[*id].store_identity_run(x, n)?;
+            vm.loop_store_run(*id, x, n)?;
             (x, remaining) = (next, tail);
             if poll(vm, control, remaining)? {
                 return Ok(false);
             }
         }
-        vm.tables[*id].store_integer(x, x)?;
+        vm.loop_store(*id, x, x)?;
         return Ok(true);
     }
     // One projection has no intermediate observers. Even when the input

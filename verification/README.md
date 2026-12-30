@@ -667,8 +667,13 @@ the outgoing predicate used by `wake`, including the unconditional
 metatable edge and immediate keys. The `enumeration` theorem proves
 the shared `precise` condition for any immutable rows describing those
 strong and weak relations. It constructs the key bits from the evolving
-mark set and the current object. It assumes faithful heap rows and
-runtime lookups. In particular it does not extract thread stacks,
+mark set and the current object. The executable model `scan_table`
+takes initialized array and sparse slots, mode bytes and a slice of
+previously marked objects. It filters holes, recomputes all key bits,
+including self-keys, and checks both `outgoing` and `enqueues` for the
+result. A linear scan represents marked-set membership. This assumes
+the supplied row describes the relevant heap edges and that the slices
+match the live runtime state. In particular it does not extract thread stacks,
 function environments or the complete set of roots from the real VM. The model does not verify Rust iterator internals,
 the map used to store pending pairs, arena bounds, bitmap allocation
 or the contents of the mark and free sets.
@@ -1280,3 +1285,13 @@ byte codes and signed 64-bit inputs with a widened specification, including
 the fallback that shifts before multiplication. For negative inputs with
 overflow or a left shift, the specification describes Rust wrapping
 behavior. It makes no claim about undefined C behavior.
+
+## Full userdata accounting
+
+The source-matched `userdata_bytes` function and Kani's
+`guest_userdata_layout` use a 16-byte aligned LP64 guest. The zero-slot
+case omits the GC list link and user values. The C differential checks
+the reported change against the block actually requested from the client
+allocator at 0, 1, 2, 257 and 65,535 slots, including a write and sweep.
+This excludes the separate file-handle representation and does not
+establish equality of absolute VM memory counts.

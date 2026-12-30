@@ -427,6 +427,46 @@ static int save_constructor(lua_State *L,const void *p,size_t n,void *context) {
     return 0;
 }
 
+static void loop_quota(lua_State *L, Ledger *state) {
+    assert(!lua_gettop(L));
+    for (int offset=0; offset<=1; ++offset) {
+        const char *src=offset ? "local t=...; for i=1,65 do t[i]=i+7 end"
+                               : "local t=...; for i=1,65 do t[i]=i end";
+        assert(!luaL_loadstring(L,src));
+        ConstructorChunk chunk={0};
+        assert(!lua_dump(L,save_constructor,&chunk,1));
+        assert(!luaL_loadbufferx(L,chunk.bytes,chunk.used,"=store","b"));
+        for (int index=1; index<=2; ++index) {
+            lua_newtable(L);
+            for (int retry=0; retry<=1; ++retry) {
+                lua_pushvalue(L,index);
+                lua_pushvalue(L,3);
+                state->denied=0;
+                state->deny_part=retry ? 0 : 16*9+4;
+                int status=lua_pcall(L,1,0,0);
+                state->deny_part=0;
+                if (retry) assert(status==LUA_OK);
+                else {
+                    assert(status==LUA_ERRMEM && state->denied==16*9+4);
+                    lua_pop(L,1);
+                }
+                int last=retry ? 65 : 8;
+                assert(lua_rawlen(L,3)==(lua_Unsigned)last);
+                for (int i=1; i<=last; ++i) {
+                    assert(lua_rawgeti(L,3,i)==LUA_TNUMBER);
+                    assert(lua_tointeger(L,-1)==i+offset*7);
+                    lua_pop(L,1);
+                }
+                assert(lua_rawgeti(L,3,last+1)==LUA_TNIL);
+                lua_pop(L,1);
+            }
+            lua_pop(L,1);
+        }
+        lua_settop(L,0);
+        lua_gc(L,LUA_GCCOLLECT);
+    }
+}
+
 static void list_quota(lua_State *L, Ledger *state) {
     assert(!lua_gettop(L));
     assert(!luaL_loadstring(L,"return {71,...}"));
@@ -1300,6 +1340,7 @@ static void alloc_test(void) {
     object_lifetimes(L, &state);
     script_allocations(L, &state);
     list_quota(L, &state);
+    loop_quota(L, &state);
     table_quotas(L, &state);
     rehash_quotas(L, &state);
     reference_quota(L, &state);

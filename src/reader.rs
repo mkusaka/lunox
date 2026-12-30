@@ -717,21 +717,25 @@ impl Lua {
         let mt = self.alloc();
         self.tables[mt].reserve_fields(5);
         let methods = self.alloc();
-        self.tables[methods].reserve_fields(7);
+        self.tables[methods] = super::TableSlot::new(|| {
+            let mut table = super::Table::new();
+            table.reserve_fields(7);
+            table.install_natives(
+                "reader.".len(),
+                &[
+                    "reader.read",
+                    "reader.lines",
+                    "reader.seek",
+                    "reader.write",
+                    "reader.flush",
+                    "reader.setvbuf",
+                    "reader.close",
+                ],
+            );
+            table
+        });
         self.set(mt, Key::literal(b"__index"), Value::Table(methods));
         self.set(mt, Key::literal(b"__name"), bytes("FILE*"));
-        self.tables[methods].install_natives(
-            "reader.".len(),
-            &[
-                "reader.read",
-                "reader.lines",
-                "reader.seek",
-                "reader.write",
-                "reader.flush",
-                "reader.setvbuf",
-                "reader.close",
-            ],
-        );
         self.set(mt, Key::literal(b"__close"), Value::Native("reader.finish"));
         self.set(
             mt,
@@ -1378,6 +1382,25 @@ mod tests {
             None => Ok(b"x\ny\nz".to_vec()),
             _ => Err("denied".into()),
         }
+    }
+
+    #[test]
+    fn file_methods_are_shared_and_writable_on_first_use() -> Result<()> {
+        let mut vm = Lua::new();
+        let mt = vm.readers.file_metatable.unwrap();
+        let Value::Table(id) = vm.get_literal(mt, b"__index") else {
+            panic!("missing file methods")
+        };
+        assert!(super::super::TableSlot::get(&vm.tables[id]).is_none());
+        vm.run(
+            br#"
+            local methods = debug.getmetatable(io.stdout).__index
+            methods.read = nil
+            assert(io.stderr.read == nil)
+            assert(type(io.stdout.write) == "function")
+            "#,
+        )?;
+        Ok(())
     }
 
     #[test]
