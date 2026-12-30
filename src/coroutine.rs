@@ -61,6 +61,8 @@ pub(super) struct Threads {
     // At a yield, splice the suspended callee above the C continuation.
     #[cfg(feature = "c-host")]
     peer_callee: Stack,
+    #[cfg(feature = "c-host")]
+    pub(super) peer_failure: Option<(usize, Values)>,
     pub(super) api_request: Option<(Option<Value>, Box<super::test_api::ApiContinuation>)>,
 }
 
@@ -777,6 +779,8 @@ impl Lua {
             Err(msg) => {
                 let memory_error = self.pending_error.is_none() && msg == "not enough memory";
                 let error = self.take_protected_error(&msg);
+                #[cfg(feature = "c-host")]
+                let memory_error = memory_error || self.host_allocation_error(&error);
                 (
                     State::Failed(stack, error.clone(), memory_error),
                     Err(error),
@@ -808,14 +812,18 @@ impl Lua {
     }
 
     fn close_thread(&mut self, id: usize) -> Result<Option<Value>> {
-        if id == self.threads.current {
+        self.close_target(id, false)
+    }
+
+    fn close_target(&mut self, id: usize, remote_main: bool) -> Result<Option<Value>> {
+        if !remote_main && id == self.threads.current {
             if id == 0 {
                 return Err("cannot close main thread".into());
             }
             self.threads.self_close = Some(id);
             return Err("coroutine closed itself".into());
         }
-        if id == 0 {
+        if !remote_main && id == 0 {
             return Err("cannot close a normal coroutine".into());
         }
         if matches!(self.threads.states.get(&id), Some(State::Active { .. })) {
@@ -1468,6 +1476,21 @@ fn protected_overflow_restores_the_full_caller_stack() -> Result<()> {
     Ok(())
 }
 
+// Lua 5.5 leaves the output parameter untouched on a resume
+// precondition failure. Only yields count a suffix of the visible stack.
+#[cfg(feature = "c-host")]
+fn resume_count(entered: bool, yielded: bool, top: usize, n: usize) -> Option<i64> {
+    if !entered {
+        return Some(-1);
+    }
+    let count = if yielded { n } else { top };
+    if count > i32::MAX as usize || count > top {
+        None
+    } else {
+        Some(count as i64)
+    }
+}
+
 #[cfg(feature = "c-host")]
 impl Lua {
     pub(super) fn host_nested_call(
@@ -1504,6 +1527,7 @@ impl Lua {
     pub(super) fn host_status(&self, id: usize) -> i64 {
         match self.threads.states.get(&id) {
             Some(State::Suspended(_)) => 1,
+            Some(State::Failed(_, _, true)) => 4,
             Some(State::Failed(..)) => 2,
             _ => 0,
         }
@@ -1517,29 +1541,68 @@ impl Lua {
         let i = slots.len().checked_sub(nargs).ok_or("stack underflow")?;
         let args = slots.split_off(i);
         let main = id == 0 && self.depth == 0;
-        if (main || id != self.threads.current)
-            && matches!(
-                self.threads.states.get(&id),
-                None | Some(State::New(Value::Nil) | State::Dead)
-            )
-            && let Some(body) = slots.pop()
+        let state = self.threads.states.get(&id);
+        let needs_body = matches!(state, None | Some(State::New(Value::Nil) | State::Dead));
+        let refusal = if (!main && id == self.threads.current)
+            || matches!(state, Some(State::Active { .. }))
         {
+            Some("cannot resume non-suspended coroutine")
+        } else if matches!(state, Some(State::Failed(..))) || (needs_body && slots.is_empty()) {
+            Some("cannot resume dead coroutine")
+        } else {
+            None
+        };
+        if let Some(message) = refusal {
+            slots.push(bytes(message));
+            let count = resume_count(false, false, slots.len(), 0).unwrap();
+            return Ok((2, count.to_le_bytes().to_vec()));
+        }
+        if needs_body && let Some(body) = slots.pop() {
             self.threads.states.insert(id, State::New(body));
         }
-        let (status, values) = match self.resume_target(id, args, main) {
+        let saved = self.threads.peer_failure.replace((id, Vec::new()));
+        let outcome = self.resume_target(id, args, main);
+        let (_, mut frame) = std::mem::replace(&mut self.threads.peer_failure, saved).unwrap();
+        let (status, values) = match outcome {
             Ok(out) => (self.host_status(id), out),
-            Err(err) => (2, vec![err]),
+            Err(err) => {
+                let status = self.host_status(id);
+                slots.clear();
+                frame.push(err);
+                (status, frame)
+            }
         };
-        let n = values.len() as i64;
+        let yielded = values.len();
         slots.extend(values);
+        let n = resume_count(true, status == 1, slots.len(), yielded).ok_or("stack overflow")?;
         Ok((status, n.to_le_bytes().to_vec()))
     }
     pub(super) fn host_reset(&mut self, id: usize, slots: &mut Values) -> Result<i64> {
-        let err = self.close_thread(id)?;
+        let failed = match self.threads.states.get_mut(&id) {
+            Some(State::Failed(_, Value::Bytes(s), true)) => Some(s.clone()),
+            Some(State::Failed(_, error, false)) => {
+                // luaD_seterrorobj reads the current top for LUA_ERRRUN.
+                if let Some(value) = slots.last() {
+                    *error = value.clone();
+                }
+                None
+            }
+            _ => None,
+        };
+        let err = self.close_target(id, id == 0 && self.depth == 0)?;
         *slots = Vec::new();
         if let Some(e) = err {
+            // A closer can replace the original error. Preserve the
+            // allocator status only if the same object survived.
+            let same = matches!(&e, Value::Bytes(s)
+                if failed.is_some_and(|original| Rc::ptr_eq(&original, s)));
+            let status = if same || self.host_allocation_error(&e) {
+                4
+            } else {
+                2
+            };
             slots.push(e);
-            Ok(2)
+            Ok(status)
         } else {
             Ok(0)
         }

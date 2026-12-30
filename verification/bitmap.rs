@@ -703,5 +703,124 @@ proof fn ready_projection(h:Heap, m:ISet<int>, table:Object, mt:Option<Object>,
         assert(activated(es,wk,wv,table,projection(m),obj));
     }
 }
+
+// Materialize the current mark bit from an immutable row. Replaying
+// a different marking order changes the stream but not the graph.
+spec fn snapshot(row:Seq<Entry>,table:Object,m:ISet<Object>) -> Seq<Entry>
+    decreases row.len(),
+{
+    if row.len()==0 { Seq::empty() }
+    else {
+        let (key,v,_)=row.last();
+        let bit=match key_object(key) {
+            None => true,
+            Some(id) => id==table || m.contains(id),
+        };
+        snapshot(row.drop_last(),table,m).push((key,v,bit))
+    }
+}
+
+proof fn freeze_row(row:Seq<Entry>,table:Object,m:ISet<Object>,wk:bool,wv:bool,k:Object,v:Object)
+    ensures
+        accurate(snapshot(row,table,m),table,m),
+        strong(snapshot(row,table,m),wk,wv,v)==strong(row,wk,wv,v),
+        ephemeron(snapshot(row,table,m),wk,wv,k,v)==ephemeron(row,wk,wv,k,v),
+    decreases row.len(),
+{
+    if row.len()>0 {
+        freeze_row(row.drop_last(),table,m,wk,wv,k,v);
+        let es=snapshot(row,table,m);
+        assert(es.drop_last() =~= snapshot(row.drop_last(),table,m));
+    }
+}
+
+spec fn ids(mt:Option<Object>,xs:Seq<Object>) -> Seq<int>
+    decreases xs.len(),
+{
+    if xs.len()==0 {
+        match mt { None => Seq::empty(), Some(t) => seq![label(t)] }
+    } else { ids(mt,xs.drop_last()).push(label(xs.last())) }
+}
+
+proof fn ids_member(mt:Option<Object>,xs:Seq<Object>,v:int)
+    ensures ids(mt,xs).contains(v)==(label(original(v))==v &&
+        (mt==Some(original(v)) || xs.contains(original(v)))),
+    decreases xs.len(),
+{
+    if xs.len()==0 {
+        if let Some(t)=mt {
+            decode_identity(t);
+            pushed(Seq::empty(),label(t),v);
+        }
+    } else {
+        let ys=xs.drop_last();
+        ids_member(mt,ys,v);
+        decode_identity(xs.last());
+        assert(ys.push(xs.last()) =~= xs);
+        pushed(ys,xs.last(),original(v));
+        pushed(ids(mt,ys),label(xs.last()),v);
+    }
+}
+
+// A row is immutable during marking. A non-table object is represented
+// by ordinary strong values with no weak mode or metatable.
+type Row = (Object,Option<Object>,Seq<Entry>,bool,bool);
+
+spec fn describes(h:Heap,u:int,r:Row) -> bool {
+    let (table,mt,row,wk,wv)=r;
+    &&& label(table)==u
+    &&& forall |v:int| #[trigger] h.edges.contains((u,v)) ==
+        (label(original(v))==v && (mt==Some(original(v)) || strong(row,wk,wv,original(v))))
+    &&& forall |k:int,v:int| #[trigger] h.weak_keys.contains((u,k,v)) ==
+        (label(original(k))==k && label(original(v))==v &&
+            ephemeron(row,wk,wv,original(k),original(v)))
+}
+
+spec fn streams(r:Row,m:ISet<int>) -> (Seq<int>,Seq<(int,int)>) {
+    let (table,mt,row,wk,wv)=r;
+    let es=snapshot(row,table,projection(m));
+    let (ready,wait)=expand(es,wk,wv);
+    (ids(mt,ready),encoded(wait))
+}
+
+proof fn row_streams(h:Heap,u:int,r:Row,m:ISet<int>)
+    requires describes(h,u,r),
+    ensures
+        enqueues(h,m,u,streams(r,m).1),
+        forall |v:int| #[trigger] streams(r,m).0.contains(v)==outgoing(h,m,u,v),
+{
+    let (table,mt,row,wk,wv)=r;
+    let es=snapshot(row,table,projection(m));
+    freeze_row(row,table,projection(m),wk,wv,table,table);
+    assert forall |k:int,v:int| #[trigger] h.weak_keys.contains((u,k,v)) ==
+        (label(original(k))==k && label(original(v))==v &&
+            ephemeron(es,wk,wv,original(k),original(v))) by {
+        freeze_row(row,table,projection(m),wk,wv,original(k),original(v));
+    }
+    pending_projection(h,m,table,es,wk,wv);
+    assert forall |v:int| #[trigger] streams(r,m).0.contains(v)==outgoing(h,m,u,v) by {
+        ids_member(mt,expand(es,wk,wv).0,v);
+        if label(original(v))==v {
+            freeze_row(row,table,projection(m),wk,wv,table,original(v));
+            ready_projection(h,m,table,mt,es,wk,wv,original(v));
+        } else {
+            assert forall |k:int| !h.weak_keys.contains((u,k,v)) by {}
+        }
+    }
+}
+
+proof fn enumeration(h:Heap,heap:ISet<int>,rows:spec_fn(int)->Row)
+    requires forall |u:int| heap.contains(u) ==> describes(h,u,rows(u)),
+    ensures gc_graph::precise(h,heap,|m:ISet<int>,u:int| streams(rows(u),m)),
+{
+    assert forall |m:ISet<int>,u:int| m.subset_of(heap) && heap.contains(u) && !m.contains(u)
+        implies ({
+            let (ready,list)=#[trigger] streams(rows(u),m);
+            &&& enqueues(h,m,u,list)
+            &&& forall |v:int| #[trigger] ready.contains(v)==outgoing(h,m,u,v)
+        }) by {
+        row_streams(h,u,rows(u),m);
+    }
+}
 }
 }

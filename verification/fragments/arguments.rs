@@ -1,6 +1,10 @@
 //! Fresh parameter registers and the owned variadic suffix.
 use super::*;
 
+#[path = "abc.rs"]
+mod encoding;
+use encoding::encode as abc_bits;
+
 verus! {
     fn argument_gap(fixed: usize, holes: usize) -> (gap: std::ops::Range<usize>)
         requires fixed+holes <= usize::MAX,
@@ -222,30 +226,6 @@ fn forward(mut caller:Frame,body:Vec<u32>,fixed:usize,size:usize) -> (out:Result
     assert(out@ =~= prefix(original) + extra@);
     Ok(out)
 }
-
-    fn abc_bits(op: u8, a: u8, b: u8, c: u8, k: bool) -> (word: u32)
-        requires op < 128,
-        ensures
-            tag(word)==op, base(word)==a,
-            ((word>>16)&255u32)==b, ((word>>24)&255u32)==c,
-            (word & 32768u32 != 0)==k,
-    {
-        proof {
-            assert(((a as u32)<<7) <= 32640u32 && ((k as u32)<<15) <= 32768u32
-                && ((b as u32)<<16) <= 16711680u32 && ((c as u32)<<24) <= 4278190080u32)
-                by(bit_vector);
-            let w = ((op as u32) + ((a as u32)<<7) + ((k as u32)<<15)
-                + ((b as u32)<<16) + ((c as u32)<<24)) as u32;
-            assert(w & 127u32 == op as u32 && (w>>7) & 255u32 == a as u32
-                && (w>>16) & 255u32 == b as u32 && (w>>24) & 255u32 == c as u32
-                && (w & 32768u32 != 0u32) == k) by(bit_vector)
-                requires w == ((op as u32) + ((a as u32)<<7) + ((k as u32)<<15)
-                    + ((b as u32)<<16) + ((c as u32)<<24)) as u32, op < 128u8;
-        }
-        // START RUST
-        (op as u32) + ((a as u32) << 7) + ((k as u32) << 15) + ((b as u32) << 16) + ((c as u32) << 24)
-        // END RUST
-    }
 
 // Generate and immediately execute both word streams. The callee is
 // already resolved. No output, branch decision or returned count is an

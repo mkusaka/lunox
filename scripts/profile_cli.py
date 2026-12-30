@@ -26,7 +26,7 @@ def verify(path, needed):
     if not needed or dependencies(path) != needed:
         raise SystemExit("dynamic dependencies differ from reference")
     image = launch.elf(path)
-    if not (image["relro"] and image["bind_now"]):
+    if not (image["protected_relocations"] and image["bind_now"]):
         raise SystemExit("candidate lacks full RELRO")
     if "RELRSZ" not in image["relocation_bytes"]:
         raise SystemExit("candidate is missing packed relative relocations")

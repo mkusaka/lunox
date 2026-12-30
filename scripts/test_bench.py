@@ -7,7 +7,30 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 import bench
+import launch
 import matched
+
+
+class RelroTests(unittest.TestCase):
+    image = """
+  [ 8] .dynamic DYNAMIC 0000000000002810 001810 000210 10 WA 0 0 8
+  [10] .got PROGBITS 0000000000002f00 001f00 000100 00 WA 0 0 8
+  GNU_RELRO 0x001810 0x00002810 0x00002810 0x0007f0 0x0007f0 R 0x1
+  0x000000000000001e (FLAGS) BIND_NOW
+"""
+
+    def test_got_fits_exactly(self):
+        self.assertTrue(launch.protected_relocations(self.image, 4096))
+        self.assertFalse(launch.protected_relocations(self.image, 65536))
+
+    def test_partial_trailing_page_is_writable(self):
+        got_plt = "  [11] .got.plt PROGBITS 00003000 002000 000040 00 WA 0 0 8"
+        self.assertFalse(launch.protected_relocations(self.image + got_plt, 4096))
+
+    def test_fail_closed_without_segment_or_required_sections(self):
+        for name in ("GNU_RELRO", ".got", ".dynamic"):
+            with self.subTest(name=name):
+                self.assertFalse(launch.protected_relocations(self.image.replace(name, ""), 4096))
 
 
 def run_bench(sample, *args):

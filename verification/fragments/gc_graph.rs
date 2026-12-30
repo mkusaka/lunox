@@ -20,4 +20,15 @@ verus! {
         h.edges.contains((u,v))
             || (exists |k:int| #[trigger] h.weak_keys.contains((u,k,v)) && m.insert(u).contains(k))
     }
+
+    pub type Edges = spec_fn(ISet<int>,int) -> (Seq<int>,Seq<(int,int)>);
+
+    pub open spec fn precise(h:Heap,heap:ISet<int>,edges:Edges) -> bool {
+        forall |m:ISet<int>,u:int| m.subset_of(heap) && heap.contains(u) && !m.contains(u)
+            ==> ({
+                let (ready,list)=#[trigger] edges(m,u);
+                &&& enqueues(h,m,u,list)
+                &&& forall |v:int| #[trigger] ready.contains(v)==outgoing(h,m,u,v)
+            })
+    }
 }

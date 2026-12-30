@@ -301,11 +301,17 @@ impl Lua {
         send(100, handle, &(self.threads.current as i64).to_le_bytes())?;
         self.host_session(&mut s)
     }
+    pub(super) fn host_allocation_error(&self, error: &Value) -> bool {
+        matches!(error, Bytes(s) if self.peer.as_ref().is_some_and(|peer| {
+            peer.allocation_error.as_ptr() == Rc::as_ptr(s)
+        }))
+    }
     fn host_error_status(&mut self, error: &Value, exhausted: bool) -> i64 {
-        let oom = std::mem::take(&mut self.peer.as_mut().unwrap().allocation_error);
+        let oom = self.host_allocation_error(error);
+        self.peer.as_mut().unwrap().allocation_error = std::rc::Weak::new();
         if exhausted {
             5
-        } else if matches!(error, Bytes(s) if oom.as_ptr() == Rc::as_ptr(s)) {
+        } else if oom {
             4
         } else {
             2
@@ -353,6 +359,19 @@ impl Lua {
             Ok(s.values[start..].to_vec())
         };
         if closing.is_empty() {
+            if results < 0
+                && self.debug_state.stack.len() == 1
+                && let Some((target, slots)) = &mut self.threads.peer_failure
+                && *target == self.threads.current
+            {
+                // lua_resume leaves the failed C frame visible below
+                // the error object. -5 denotes the synthetic slot used
+                // by client_oom, not a value pushed by the callback.
+                if results == -5 {
+                    s.values.pop();
+                }
+                *slots = std::mem::take(&mut s.values);
+            }
             return outcome;
         }
         // Preserve the return list even if a closer calls the collector.

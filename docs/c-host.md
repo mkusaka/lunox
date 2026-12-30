@@ -184,7 +184,11 @@ and control flow through callbacks.
   for hidden frames on the Rust stack. Unprotected
   errors invoke the panic function and abort if it returns. A protected
   callback can return `LUA_ERRMEM` after the client allocator refuses
-  a request. Transport failure and process-wide exhaustion can still
+  a request. A failed `lua_resume` retains that status through
+  `lua_status` and `lua_closethread`. A direct C callback without
+  pending closers exposes its failed frame below the error object.
+  Refused resume attempts leave the result count untouched.
+  Transport failure and process-wide exhaustion can still
   abort the process. The adapter distinguishes the interned memory-error
   message passed to `lua_error` from an external string with the same bytes.
   See [formatting under allocation failure](porting.md#formatting-under-allocation-failure)

@@ -3,14 +3,43 @@ import json
 import os
 from pathlib import Path
 import re
-import resource
 import statistics
 import subprocess
 
 
+def protected_relocations(output, page_size):
+    """Check the effective GNU/Linux RELRO range for the measured CLI."""
+    segments = [line.split() for line in output.splitlines()
+                if line.lstrip().startswith("GNU_RELRO ")]
+    if len(segments) != 1:
+        return False
+    # glibc rounds both addresses down. A partial trailing page can
+    # contain GOT entries even when the segment advertises full coverage.
+    address = int(segments[0][2], 16)
+    size = int(segments[0][5], 16)
+    start = address // page_size * page_size
+    end = (address + size) // page_size * page_size
+    required = {".got", ".dynamic"}
+    protected = required | {".got.plt", ".data.rel.ro", ".data.rel.ro.local",
+                            ".preinit_array", ".init_array", ".fini_array"}
+    for line in output.splitlines():
+        if not line.lstrip().startswith("[") or "]" not in line:
+            continue
+        row = line.split("]", 1)[1].split()
+        if not row or row[0] not in protected:
+            continue
+        address = int(row[2], 16)
+        size = int(row[4], 16)
+        if size:
+            if not (start <= address and address + size <= end):
+                return False
+            required.discard(row[0])
+    return not required
+
+
 def elf(path):
     output = subprocess.check_output(
-        ["readelf", "-W", "-l", "-d", str(path)], text=True, env=dict(os.environ, LC_ALL="C")
+        ["readelf", "-W", "-S", "-l", "-d", str(path)], text=True, env=dict(os.environ, LC_ALL="C")
     )
     loads = [row.split() for row in output.splitlines() if row.lstrip().startswith("LOAD ")]
     sizes = {tag: int(n) for tag, n in re.findall(r"\((RELASZ|RELRSZ|PLTRELSZ)\)\s+(\d+)", output)}
@@ -21,6 +50,7 @@ def elf(path):
         "relocation_bytes": sizes,
         "bind_now": "BIND_NOW" in output or bool(re.search(r"\(FLAGS_1\).*\bNOW\b", output)),
         "relro": "GNU_RELRO" in output,
+        "protected_relocations": protected_relocations(output, os.sysconf("SC_PAGE_SIZE")),
     }
 
 
@@ -37,6 +67,7 @@ def loader(stderr):
 
 
 def sample(path, source, trace):
+    import resource
     env = dict(os.environ, LC_ALL="C")
     if trace:
         env["LD_DEBUG"] = "statistics"

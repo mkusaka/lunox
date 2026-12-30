@@ -1,6 +1,7 @@
 """Capture all standard dynamic rounds after CI verifies the ELF dependencies."""
 import json
 import os
+from pathlib import Path
 
 import bench
 import qualify
@@ -19,6 +20,9 @@ def measure():
 
 
 if __name__ == "__main__":
+    import profile_cli
+    reference = Path("target/reference/lua-5.5.1/src/lua")
+    profile_cli.verify(Path("target/release/lunox"), profile_cli.dependencies(reference))
     results = measure()
     report = {"revision": os.environ["GITHUB_SHA"],
               "run_id": int(os.environ["GITHUB_RUN_ID"]),

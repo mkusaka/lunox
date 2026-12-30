@@ -480,7 +480,8 @@ static void invoke(lua_State *L, int64_t handle, int resuming) {
                 result=k.resume(L,resuming,k.ctx);
             } else result=owner(L)->callbacks[handle-1](L);
             break;
-        case 1: case 4: cancel_continuations(L,checkpoint); break;
+        case 1: cancel_continuations(L,checkpoint); break;
+        case 4: cancel_continuations(L,checkpoint); result=-5; break;
         case 2: result=L->continuation ? -3 : -2; break;
         case 3: result=-4; break;
     }

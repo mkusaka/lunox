@@ -559,3 +559,6 @@ fn compile_indexed(r:&mut Frame,event:usize,flip:bool,dest:u8,reg:u8,index:u8) -
     step(r)
 }
 }
+
+#[path = "fixed.rs"]
+mod fixed;

@@ -11,7 +11,7 @@ from textwrap import dedent, indent
 
 ROOT = Path(__file__).resolve().parents[1]
 KERNELS = [
-    ("opcode", "fragments/arguments", "abc_bits"),
+    ("opcode", "fragments/abc", "abc_bits"),
     ("bytevm", "fragments/arguments", "hole_prefix"),
     ("bytevm", "fragments/arguments", "argument_gap"),
     ("vm", "fragments/continuation", "at"),
@@ -35,6 +35,7 @@ KERNELS = [
     ("lowering", "fragments/lowering", "indexed_event"),
     ("lowering", "fragments/lowering", "indexed_pair"),
     ("host_api", "host_stack", "stack_target"),
+    ("coroutine", "host_threads", "resume_count"),
     ("chunk", "fragments/constants", "string_budget"),
     ("chunk", "fragments/constants", "string_field"),
     ("debug", "host_upvalues", "next_upvalue"),

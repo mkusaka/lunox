@@ -4,7 +4,7 @@ use vstd::prelude::*;
 
 #[path = "fragments/gc_graph.rs"]
 mod gc_graph;
-use gc_graph::{Heap,enqueues,outgoing};
+use gc_graph::{Heap,enqueues,outgoing,Edges,precise};
 
 verus! {
     spec fn round(h:Heap, m:ISet<int>) -> ISet<int> {
@@ -683,5 +683,194 @@ verus! {
         preserves(h,(ISet::empty(),roots,Map::empty()),steps,end,reach(h,n));
         empty_stack(m,p);
         drained_is_least(h,view(end),n);
+    }
+}
+
+verus! {
+    // Fresh pops reduce the number of unmarked identities even if they
+    // queue many edges. Duplicate pops strictly shorten the stack.
+    proof fn decreases_rank(h:Heap,universe:Seq<int>,heap:ISet<int>,s:State,
+                            ready:Seq<int>,list:Seq<(int,int)>,t:State)
+        requires
+            forall |v:int| heap.contains(v) ==> universe.contains(v),
+            invariant_at(h,view(s),heap),
+            stack_trace(h,s,seq![(s,ready,list)],t),
+        ensures
+            missing(universe,t.0)<missing(universe,s.0)
+            || (missing(universe,t.0)==missing(universe,s.0) && t.1.len()<s.1.len()),
+    {
+        let u=s.1.last();
+        assert(s.1.contains(u)) by { assert(s.1[s.1.len()-1]==u); }
+        assert(heap.contains(u));
+        if s.0.contains(u) {
+            assert(t.0 =~= s.0);
+        } else {
+            assert(s.0.subset_of(t.0));
+            count_change(universe,s.0,t.0,u);
+        }
+    }
+
+    // A finite heap removes the need to supply a stabilization index.
+    proof fn finite_collection(h:Heap,universe:Seq<int>,heap:ISet<int>,
+                               roots:Seq<int>,steps:Trace,m:ISet<int>,p:Pending)
+        requires
+            h.roots.subset_of(heap), round(h,heap)==heap,
+            forall |v:int| heap.contains(v) ==> universe.contains(v),
+            forall |v:int| #[trigger] roots.contains(v)==h.roots.contains(v),
+            stack_trace(h,(ISet::empty(),roots,Map::empty()),steps,(m,Seq::empty(),p)),
+        ensures
+            round(h,m)==m, h.roots.subset_of(m), indexed(h,m,p),
+            forall |c:ISet<int>| h.roots.subset_of(c) && #[trigger] round(h,c)==c
+                ==> m.subset_of(c),
+    {
+        converge(h,universe,heap,0);
+        let j=choose |j:nat| 0<=j<=0+missing(universe,reach(h,0))
+            && #[trigger] reach(h,j)==reach(h,j+1);
+        collect(h,roots,steps,m,p,j);
+        assert forall |c:ISet<int>| h.roots.subset_of(c) && #[trigger] round(h,c)==c
+            implies m.subset_of(c) by {
+            stable_is_least(h,j,c);
+        }
+    }
+}
+
+verus! {
+    // Consume a concrete stack using the supplied finite edge streams.
+    // No bound on the number of duplicates or traversal depth is needed.
+    proof fn finish(h:Heap,universe:Seq<int>,heap:ISet<int>,edges:Edges,
+                    start:State,steps:Trace,s:State)
+        requires
+            forall |v:int| heap.contains(v) ==> universe.contains(v),
+            round(h,heap)==heap, precise(h,heap,edges),
+            invariant_at(h,view(s),heap), stack_trace(h,start,steps,s),
+        ensures exists |trace:Trace,m:ISet<int>,p:Pending|
+            stack_trace(h,start,trace,(m,Seq::empty(),p)),
+        decreases missing(universe,s.0), s.1.len(),
+    {
+        let (m,stack,p)=s;
+        if stack.len()==0 {
+            assert(stack =~= Seq::<int>::empty());
+            assert(stack_trace(h,start,steps,(m,Seq::empty(),p)));
+        } else {
+            let u=stack.last();
+            assert(stack.contains(u)) by { assert(stack[stack.len()-1]==u); }
+            assert(heap.contains(u));
+            assert forall |v:int| m.contains(v) implies heap.contains(v) by {
+                assert(discovered(m,stack).contains(v));
+            }
+            assert(m.subset_of(heap));
+            let (ready,list)=if m.contains(u) { (Seq::empty(),Seq::empty()) } else { edges(m,u) };
+            let record=(s,ready,list);
+            let t=(m.insert(u),lifo(h,m,stack,p,ready),
+                if m.contains(u) { p } else { consume(p,u,list) });
+            assert(steps.push(record).drop_last() =~= steps);
+            assert(stack_trace(h,start,steps.push(record),t));
+            assert(seq![record].drop_last() =~= Trace::empty());
+            reveal_with_fuel(stack_trace,2);
+            assert(stack_trace(h,s,seq![record],t));
+            decreases_rank(h,universe,heap,s,ready,list,t);
+            preserves(h,s,seq![record],t,heap);
+            finish(h,universe,heap,edges,start,steps.push(record),t);
+        }
+    }
+}
+
+verus! {
+    spec fn least(h:Heap,m:ISet<int>) -> bool {
+        &&& round(h,m)==m
+        &&& h.roots.subset_of(m)
+        &&& forall |c:ISet<int>| h.roots.subset_of(c) && #[trigger] round(h,c)==c
+            ==> m.subset_of(c)
+    }
+
+    proof fn complete_pass(h:Heap,universe:Seq<int>,heap:ISet<int>,edges:Edges,start:State)
+        requires
+            forall |v:int| heap.contains(v) ==> universe.contains(v),
+            h.roots.subset_of(heap), round(h,heap)==heap, precise(h,heap,edges),
+            forall |c:ISet<int>| h.roots.subset_of(c) && #[trigger] round(h,c)==c
+                ==> invariant_at(h,view(start),c),
+        ensures
+            exists |trace:Trace,m:ISet<int>,p:Pending|
+                #[trigger] stack_trace(h,start,trace,(m,Seq::empty(),p))
+                    && least(h,m) && indexed(h,m,p),
+    {
+        finish(h,universe,heap,edges,start,Trace::empty(),start);
+        let (trace,m,p)=choose |trace:Trace,m:ISet<int>,p:Pending|
+            stack_trace(h,start,trace,(m,Seq::empty(),p));
+        converge(h,universe,heap,0);
+        let j=choose |j:nat| 0<=j<=0+missing(universe,reach(h,0))
+            && #[trigger] reach(h,j)==reach(h,j+1);
+        keeps_roots(h,j);
+        let end=(m,Seq::<int>::empty(),p);
+        preserves(h,start,trace,end,reach(h,j));
+        empty_stack(m,p);
+        drained_is_least(h,view(end),j);
+        assert forall |c:ISet<int>| h.roots.subset_of(c) && #[trigger] round(h,c)==c
+            implies m.subset_of(c) by { stable_is_least(h,j,c); }
+        assert(least(h,m));
+    }
+
+    proof fn from_roots(h:Heap,universe:Seq<int>,heap:ISet<int>,edges:Edges,roots:Seq<int>)
+        requires
+            forall |v:int| heap.contains(v) ==> universe.contains(v),
+            h.roots.subset_of(heap), round(h,heap)==heap, precise(h,heap,edges),
+            forall |v:int| #[trigger] roots.contains(v)==h.roots.contains(v),
+        ensures
+            exists |trace:Trace,m:ISet<int>,p:Pending|
+                #[trigger] stack_trace(h,(ISet::empty(),roots,Map::empty()),trace,(m,Seq::empty(),p))
+                    && least(h,m) && indexed(h,m,p),
+    {
+        let start=(ISet::<int>::empty(),roots,Map::<int,Seq<int>>::empty());
+        assert(discovered(ISet::empty(),roots) =~= h.roots);
+        assert(indexed(h,ISet::empty(),Map::empty()));
+        assert forall |c:ISet<int>| h.roots.subset_of(c) && #[trigger] round(h,c)==c
+            implies invariant_at(h,view(start),c) by { queue_initial(h,c); }
+        complete_pass(h,universe,heap,edges,start);
+    }
+}
+
+verus! {
+    // Atomic marking reuses the old buckets. A previously unmarked key
+    // may now release values in a table visited only in the first pass.
+    proof fn from_finalizers(h:Heap,universe:Seq<int>,heap:ISet<int>,edges:Edges,
+                             m:ISet<int>,p:Pending,registered:ISet<int>,roots:Seq<int>)
+        requires
+            forall |v:int| heap.contains(v) ==> universe.contains(v),
+            h.roots.subset_of(heap), round(h,heap)==heap, precise(h,heap,edges),
+            least(h,m), indexed(h,m,p), registered.subset_of(heap),
+            forall |v:int| #[trigger] roots.contains(v)==batch(registered,m).contains(v),
+        ensures ({
+            let h2=augmented(h,batch(registered,m));
+            exists |trace:Trace,b:ISet<int>,pending:Pending|
+                #[trigger] stack_trace(h2,(m,roots,p),trace,(b,Seq::empty(),pending))
+                    && least(h2,b) && indexed(h2,b,pending)
+                    && m.subset_of(b) && registered.subset_of(b)
+        }),
+    {
+        let extra=batch(registered,m);
+        let h2=augmented(h,extra);
+        let start=(m,roots,p);
+        assert(extra.subset_of(heap));
+        assert(h2.roots.subset_of(heap));
+        assert(round(h2,heap) =~= round(h,heap));
+        assert(precise(h2,heap,edges));
+        assert(discovered(m,roots) =~= m.union(extra));
+        assert forall |c:ISet<int>| h2.roots.subset_of(c) && #[trigger] round(h2,c)==c
+            implies invariant_at(h2,view(start),c) by {
+            assert(round(h,c) =~= round(h2,c));
+            assert(h.roots.subset_of(c));
+            assert(extra.subset_of(c));
+            restart(h,(true,m,m,p),extra,c);
+        }
+        complete_pass(h2,universe,heap,edges,start);
+        let (trace,b,pending)=choose |trace:Trace,b:ISet<int>,pending:Pending|
+            #[trigger] stack_trace(h2,start,trace,(b,Seq::empty(),pending))
+                && least(h2,b) && indexed(h2,b,pending);
+        assert(round(h,b) =~= round(h2,b));
+        assert(h.roots.subset_of(b));
+        assert(m.subset_of(b));
+        assert forall |v:int| registered.contains(v) implies b.contains(v) by {
+            if !m.contains(v) { assert(extra.contains(v)); }
+        }
     }
 }

@@ -149,6 +149,13 @@ positive IDs disjoint from negative C handles. Both representations
 round trip through signed and unsigned conversion. The C catalog and
 pointer lifetimes remain outside these results.
 
+[host_threads.rs](host_threads.rs) verifies the production `resume_count`
+helper. Refused entries return the sentinel that preserves the caller's
+count. A yield reports its result suffix and a completed call counts the
+entire visible frame. The helper rejects oversized counts and suffixes
+longer than the frame. Frame construction and the C write are tested
+separately against Lua 5.5.1.
+
 [host_stack.rs](host_stack.rs) checks explicit C API stack requests
 against the one-million-slot limit, including the private function
 position, 1.5× growth and byte accounting for five emergency slots. This
@@ -576,6 +583,13 @@ implements one abstract step. An empty stack implies a drained state.
 For any finite trace of these steps starting with the root sequence
 and ending with an empty stack, the marked set equals the stabilized
 round result. The trace need not deduplicate the stack or the roots.
+The lexicographic rank counts unmarked positions in an enumeration of
+the finite heap, then stack length. A first visit decreases the former
+even when it pushes many duplicates. A duplicate decreases the latter.
+Given finite precise streams, the recursive construction supplies a
+drained trace starting from roots. It also supplies one starting from
+the finalizer batch and the old buckets. Both end at the least closed
+superset of their respective root sets without a supplied round bound.
 These results assume accurate edge enumeration for each expansion and
 a fixed graph of strong and ephemeron edges during the atomic pass.
 The model does not prove the BTreeMap implementation or enumerate roots.
@@ -646,9 +660,12 @@ shared [pending-list predicate](fragments/gc_graph.rs) used by
 `mark.rs` for the encoded pairs, assuming the table’s weak-edge row
 matches its entries. `ready_projection` compares the ready stream with
 the outgoing predicate used by `wake`, including the unconditional
-metatable edge and immediate keys. This does not establish completeness of the
-whole-heap snapshot. This assumes accurate snapshots of initialized slots
-and key mark bits. The model does not verify Rust iterator internals,
+metatable edge and immediate keys. The `enumeration` theorem proves
+the shared `precise` condition for any immutable rows describing those
+strong and weak relations. It constructs the key bits from the evolving
+mark set and the current object. It assumes faithful heap rows and
+runtime lookups. In particular it does not extract thread stacks,
+function environments or the complete set of roots from the real VM. The model does not verify Rust iterator internals,
 the map used to store pending pairs, arena bounds, bitmap allocation
 or the contents of the mark and free sets.
 

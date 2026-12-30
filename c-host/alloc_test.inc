@@ -546,6 +546,65 @@ static int same_error_text(lua_State *L) {
     return lua_error(L);
 }
 
+static int denied_in_thread(lua_State *L) {
+    void *ud;
+    lua_getallocf(L,&ud);
+    lua_pushinteger(L,123);
+    ((Ledger *)ud)->reject=1;
+    lua_newuserdatauv(L,12,0);
+    return 1;
+}
+
+static int return_number(lua_State *L) {
+    lua_pushinteger(L,99);
+    return 1;
+}
+
+static void failed_threads(lua_State *L, Ledger *ledger) {
+    for (int mode=0; mode<3; ++mode) {
+        lua_State *t=lua_newthread(L);
+        int n=77;
+        assert(lua_resume(t,L,0,&n)==LUA_ERRRUN && n==77);
+        assert(lua_status(t)==LUA_OK && lua_gettop(t)==1);
+        lua_pop(t,1);
+        lua_pushcfunction(t, mode==0 ? denied_in_thread : same_error_text);
+        lua_pushboolean(t, mode==2);
+        int status=lua_resume(t,L,1,&n);
+        ledger->reject=0;
+        assert(status==(mode==2 ? LUA_ERRRUN : LUA_ERRMEM));
+        assert(lua_status(t)==status && n==3 && lua_gettop(t)==3);
+        assert(lua_toboolean(t,1)==(mode==2));
+        if (!mode) assert(lua_tointeger(t,2)==123);
+        else assert(lua_rawequal(t,2,3));
+        assert(!strcmp(lua_tostring(t,3),"not enough memory"));
+        n=88;
+        lua_pushinteger(t,45);
+        assert(lua_resume(t,L,1,&n)==LUA_ERRRUN && n==88);
+        assert(lua_status(t)==status && lua_gettop(t)==4);
+        assert(!strcmp(lua_tostring(t,-1),"cannot resume dead coroutine"));
+        assert(lua_closethread(t,L)==status && lua_status(t)==LUA_OK);
+        assert(lua_gettop(t)==1);
+        assert(!strcmp(lua_tostring(t,1),mode==2
+            ? "cannot resume dead coroutine" : "not enough memory"));
+        assert(lua_closethread(t,L)==LUA_OK && !lua_gettop(t));
+        lua_pop(L,1);
+    }
+    /* A host can drive and reset the main thread at its base frame. */
+    int n=0;
+    lua_pushcfunction(L,denied_in_thread);
+    assert(lua_resume(L,NULL,0,&n)==LUA_ERRMEM);
+    ledger->reject=0;
+    assert(n==2 && lua_status(L)==LUA_ERRMEM);
+    assert(lua_closethread(L,NULL)==LUA_ERRMEM && lua_status(L)==LUA_OK);
+    assert(lua_gettop(L)==1 && !strcmp(lua_tostring(L,1),"not enough memory"));
+    lua_pop(L,1);
+    lua_pushinteger(L,43);
+    lua_pushcfunction(L,return_number);
+    assert(lua_resume(L,NULL,0,&n)==LUA_OK && n==2);
+    assert(lua_tointeger(L,1)==43 && lua_tointeger(L,2)==99);
+    assert(lua_closethread(L,NULL)==LUA_OK && !lua_gettop(L));
+}
+
 static int fail_external(lua_State *L) {
     void *ud = NULL;
     lua_getallocf(L, &ud);
@@ -1052,6 +1111,7 @@ static void alloc_test(void) {
     void *raw = luaL_alloc(NULL, NULL, 0, 24);
     assert(raw && !luaL_alloc(NULL, raw, 24, 0));
 
+    failed_threads(L, &state);
     lua_pushcfunction(L, scalar_handles);
     assert(lua_pcall(L, 0, 0, 0) == LUA_OK);
     /* Grow past the inline upvalue catalog. Keep all closures live

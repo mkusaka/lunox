@@ -11,6 +11,7 @@ void lua_xmove(lua_State *from,lua_State *to,int n) {
 int lua_resume(lua_State *L,lua_State *from,int nargs,int *nresults) {
     if(from && owner(from)!=owner(L)) abort();
     int status=(int)R("resume",nargs,0);
+    if (L->resume_count==-1 && status==LUA_ERRRUN) return status;
     if (L->resume_count<0 || L->resume_count>INT_MAX) abort();
     *nresults=(int)L->resume_count;
     return status;

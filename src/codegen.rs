@@ -2402,6 +2402,59 @@ a=1
     }
 
     #[test]
+    fn fixed_caller_and_aliased_returns_match_proof_words() -> Result<()> {
+        for (op, name, event) in [
+            ("+", "ADD", 6),
+            ("-", "SUB", 7),
+            ("*", "MUL", 8),
+            ("%", "MOD", 9),
+            ("//", "IDIV", 12),
+            ("&", "BAND", 13),
+            ("|", "BOR", 14),
+            ("~", "BXOR", 15),
+            ("<<", "SHL", 16),
+            (">>", "SHR", 17),
+        ] {
+            for (expr, result) in [
+                (format!("x=x{op}y; return x"), 0),
+                (format!("y=x{op}y; return y"), 1),
+                (format!("return x{op}y"), 2),
+            ] {
+                let source = format!("return function(x,y) {expr} end");
+                let p = compile_chunk(source.as_bytes(), b"=fixed")?;
+                assert_eq!(
+                    p.protos[0].code,
+                    [
+                        Instruction::abc(name, result, 0, 1, false)?.0,
+                        Instruction::abc("MMBIN", 0, 1, event, false)?.0,
+                        Instruction::abc("RETURN1", result, 2, 0, false)?.0,
+                        Instruction::abc("RETURN0", 0, 1, 0, false)?.0,
+                    ],
+                    "{source}"
+                );
+            }
+        }
+        for (dest, reg) in [("x", 1), ("y", 2)] {
+            let source = format!("return function(f,x,y) {dest}=f(x,y); return {dest} end");
+            let p = compile_chunk(source.as_bytes(), b"=alias")?;
+            assert_eq!(
+                p.protos[0].code,
+                [
+                    Instruction::abc("MOVE", 3, 0, 0, false)?.0,
+                    Instruction::abc("MOVE", 4, 1, 0, false)?.0,
+                    Instruction::abc("MOVE", 5, 2, 0, false)?.0,
+                    Instruction::abc("CALL", 3, 3, 2, false)?.0,
+                    Instruction::abc("MOVE", reg, 3, 0, false)?.0,
+                    Instruction::abc("RETURN1", reg, 2, 0, false)?.0,
+                    Instruction::abc("RETURN0", 0, 1, 0, false)?.0,
+                ],
+                "{source}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
     fn tailcall_only_for_unadjusted_final_calls() -> Result<()> {
         for (source, expected) in [
             ("return f(...)", true),
