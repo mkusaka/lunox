@@ -150,6 +150,11 @@ impl<'a> Spec<'a> {
         convert: &mut impl FnMut(u8, &Value) -> Result<Vec<u8>, String>,
     ) -> Result<Vec<u8>, String> {
         Ok(match self.kind {
+            // addliteral delegates only nil and booleans to
+            // luaL_tolstring, so their __tostring result is not quoted.
+            b'q' if matches!(value, Value::Nil | Value::Bool(_)) => {
+                return convert(self.kind, value);
+            }
             b'q' => return quoted(value),
             b'p' => self.padded("", &convert(self.kind, value)?, false),
             b's' => {
@@ -278,7 +283,7 @@ fn quoted(value: &Value) -> Result<Vec<u8>, String> {
             Ok(output)
         }
         Value::Int(i64::MIN) => Ok(b"0x8000000000000000".to_vec()),
-        Value::Int(_) | Value::Bool(_) | Value::Nil => Ok(render(value)),
+        Value::Int(_) => Ok(render(value)),
         Value::Float(f) => {
             let sign = if f.is_sign_negative() { "-" } else { "" };
             let s = if f.is_nan() {
@@ -493,8 +498,8 @@ pub(crate) fn apply_converting(
             }
             // addquoted appends one character or a short escape at a
             // time. Every growth therefore uses the geometric capacity,
-            // unlike luaL_addvalue which adds a whole %s in one call.
-            if spec.kind == b'q' {
+            // unlike luaL_addvalue for %s and nil/boolean %q values.
+            if spec.kind == b'q' && matches!(arg, Value::Bytes(_)) {
                 while out.len() + value.len() > capacity {
                     prepare_format(capacity + 1, &mut capacity, &mut convert)?;
                 }

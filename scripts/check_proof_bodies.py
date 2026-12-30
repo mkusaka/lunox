@@ -4067,16 +4067,77 @@ impl HostStrings {
                 or compiler.count(deferred) != 1 or parser.count(literal) != 1
                 or rust.count("self.field_value(env, target, rhs, &mut base, &mut key, mark)?;") != 1):
             raise ValueError("review assignment operand order during key and value evaluation")
-        protect = """                let upvalue = env.captured_slot(name, written).then_some(name.as_str());
+        protect = """    fn protect(&mut self, written: &Slot, upvalue: Option<&str>, index: usize) -> bool {
+        if assignment_conflict(self, written, upvalue) {
+            *self = Self::Staged(index);
+            true
+        } else {
+            false
+        }
+    }
+
+    fn read(self, vm: &Lua, env: &Env) -> Value {
+        match self {
+            Self::Captured(name, slot) => env.resolve(vm, &name, &slot).borrow().clone(),
+            Self::Live(slot) => slot.borrow().clone(),
+            Self::Saved(value) => value,
+            Self::Staged(index) => vm.debug_state.operands[index].1.clone(),
+        }
+    }"""
+        places = """        // The places and their absolute slot indices are scoped to
+        // assign_many. Nested evaluations drain only their own suffix.
+        let start = self.debug_state.operands.len();
+        let result = self.assign_many(env, targets, exprs);
+        if result.is_err() {
+            self.capture_operands();
+        }
+        self.debug_state.operands.truncate(start);
+        result
+    }
+
+    fn assign_many(&mut self, env: &Env, targets: &[Expr], exprs: &[Expr]) -> Result<()> {
+        let mut places = Vec::with_capacity(targets.len());
+        let depth = self.debug_state.stack.len();
+        let mark = self.roots.mark();
+        for expr in targets {
+            let mut place = self.target(env, expr)?;
+            if let Target::Field(base, key) = &mut place {
+                let (first, last) = Self::field_prefix(env, expr, Some(base), Some(key));
+                let slots = &mut self.debug_state.operands;
+                for operand in first.into_iter().chain(last) {
+                    if let Operand::Saved(value) = operand {
+                        let index = slots.len();
+                        slots.push((depth, std::mem::replace(value, Value::Nil)));
+                        *operand = Operand::Staged(index);
+                    }
+                }
+                self.roots.restore(mark);
+            }
+            // Stores run right to left. For t[i], i = f(), g(), capture
+            // the original i before evaluating either right-hand expression.
+            if let (Target::Local(written), Expr::Var(name)) = (&place, expr)
+                && !places.is_empty()
+            {
+                let upvalue = env.captured_slot(name, written).then_some(name.as_str());
                 let written = env.resolve(self, name, written).clone();
+                let index = self.debug_state.operands.len();
                 let mut saved = false;
                 for earlier in &mut places {
                     if let Target::Field(base, key) = earlier {
-                        saved |= base.protect(&written, upvalue);
-                        saved |= key.protect(&written, upvalue);
+                        saved |= base.protect(&written, upvalue, index);
+                        saved |= key.protect(&written, upvalue, index);
                     }
-                }"""
-        if (rust.count(protect) != 1
+                }
+                if saved {
+                    // One MOVE or GETUPVAL protects every alias.
+                    self.debug_state
+                        .operands
+                        .push((depth, written.borrow().clone()));
+                }
+            }
+            places.push(place);
+        }"""
+        if (rust.count(protect) != 1 or rust.count(places) != 1
                 or rust.count("if assignment_conflict(self, written, upvalue) {") != 1
                 or compiler.count("(Place::Local(r), Place::Index(table, key)) if r == table || r == key") != 1
                 or compiler.count("(Place::Local(r), Place::Integer(table, key)) if r == table") != 1
@@ -5922,6 +5983,7 @@ let method = method?;
             ("MATH CONSTANTS", vm, r"^fn math_fields\(.*?^\}"),
             ("MATH INSTALL", vm, r"^        fn math_constants\(.*?^        \}"),
             ("NATIVE READ", vm, r"^    fn lookup_field\(.*?^    \}"),
+            ("RAW READ", vm, r"^    fn get\(&self, id: usize, key: Value\).*?^    \}"),
             ("RECYCLE", vm, r"^    fn alloc\(.*?^    \}"),
             ("IDENTIFIER", vm, r"^    (?:pub\(super\) )?fn lookup_identifier\(.*?^    \}"),
             ("FAST VACANCY", rust, r"^    (?:pub\(super\) )?fn fast_vacancy\(.*?^    \}"),

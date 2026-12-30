@@ -268,7 +268,7 @@ impl Lua {
             }
             // A modified %s checks for embedded zeros before popping its
             // converted value. Leave it available for a rejected argument.
-            if malformed || text.contains(&0) {
+            if kind == b's' && (malformed || text.contains(&0)) {
                 temporary = Some((Value::Bytes(text.clone()), malformed));
             }
             Ok(std::rc::Rc::unwrap_or_clone(text))

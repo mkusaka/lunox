@@ -1488,52 +1488,6 @@ verus! {
         }
     }
 
-    // Each bit after the first probe can be chosen independently.
-    // This includes all seed streams and assumes only a stable table.
-    spec fn hash_step(hi:int,bit:bool) -> int {
-        if hi < 4611686018427387903 { 2*hi + (if bit { 1int } else { 0int }) }
-        else { i64::MAX as int }
-    }
-
-    spec fn hash_end(t:Mixed,lo:int,hi:int,bits:Seq<bool>) -> int
-        decreases i64::MAX-hi,
-    {
-        if !stored(t,hi) { border(t,lo,hi) }
-        else if hi<=0 || hi>=i64::MAX { hi }
-        else {
-            let bit=bits.len()>0 && bits[0];
-            hash_end(t,hi,hash_step(hi,bit),
-                if bits.len()>0 { bits.drop_first() } else { bits })
-        }
-    }
-
-    proof fn hash_end_valid(t:Mixed,lo:int,hi:int,bits:Seq<bool>)
-        requires 0<lo<hi<=i64::MAX, stored(t,lo),
-        ensures ({
-            let n=hash_end(t,lo,hi,bits);
-            lo<=n<=i64::MAX && stored(t,n) && (n==i64::MAX || !stored(t,n+1))
-        }),
-        decreases i64::MAX-hi,
-    {
-        if !stored(t,hi) { binary_border(t,lo,hi); }
-        else if hi<i64::MAX {
-            let bit=bits.len()>0 && bits[0];
-            assert(hi<hash_step(hi,bit)<=i64::MAX);
-            hash_end_valid(t,hi,hash_step(hi,bit),
-                if bits.len()>0 { bits.drop_first() } else { bits });
-        }
-    }
-
-    proof fn hash_window(t:Mixed,size:u32,offset:u32,bits:Seq<bool>)
-        requires stored(t,size+1),
-        ensures ({
-            let n=hash_end(t,size+1,size+2+offset,bits);
-            size<n<=i64::MAX && stored(t,n) && (n==i64::MAX || !stored(t,n+1))
-        }),
-    {
-        hash_end_valid(t,size+1,size+2+offset,bits);
-    }
-
     spec fn raw_len(t:Mixed) -> int {
         border(t,0,gap(t,live(t)+1))
     }
@@ -2047,6 +2001,18 @@ verus! {
     //     slot.get_name(key)
     // }
     // END NATIVE READ
+    // BEGIN RAW READ
+    // fn get(&self, id: usize, key: Value) -> Value {
+    //     // Raw reads share the same deferred fields as a first __index
+    //     // probe. Never follow a metatable after a miss.
+    //     if let Value::Bytes(text) = &key {
+    //         return self.lookup_field(id, text).unwrap_or(Value::Nil);
+    //     }
+    //     Key::new(key)
+    //         .and_then(|k| self.tables[id].get(&k))
+    //         .unwrap_or(Value::Nil)
+    // }
+    // END RAW READ
 
     // BEGIN RECYCLE
     // fn alloc(&mut self) -> usize {

@@ -2862,6 +2862,14 @@ order, while the setter sees a separate copy with the final redirected
 receiver. Editing any of the three caller slots leaves those arguments
 intact. This assumes the supplied register and argument classification
 and excludes unused scratch cells and constant pool overflow.
+Multiple assignments retain copied destinations across later keys,
+the RHS and each setter. Conflicts protecting the same lexical slot
+share an index. `assignment_suffix` proves that a nested suffix can
+be discarded without losing an edit to a saved destination, and that
+discarding the whole assignment restores the prior prefix. A failed
+transfer snapshots the edited row before cleanup. This models one edit
+at a time and assumes the index and alias selection. The setter fixture
+covers nested assignments, shared conflict slots and a protected error.
 `argument_position` filters these slots by frame depth in order.
 `preserve_operands` appends the current depth's operands to the
 binding row at the first failed protected transfer. `nested_failure`

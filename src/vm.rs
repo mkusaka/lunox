@@ -550,6 +550,8 @@ enum Operand {
     Live(Slot),
     Captured(Rc<str>, Slot),
     Saved(Value),
+    // Absolute index in the current assignment's operand suffix.
+    Staged(usize),
 }
 
 // Lua protects an earlier indexed operand only for the same lexical
@@ -563,9 +565,9 @@ fn assignment_conflict(operand: &Operand, written: &Slot, upvalue: Option<&str>)
 }
 
 impl Operand {
-    fn protect(&mut self, written: &Slot, upvalue: Option<&str>) -> bool {
+    fn protect(&mut self, written: &Slot, upvalue: Option<&str>, index: usize) -> bool {
         if assignment_conflict(self, written, upvalue) {
-            *self = Self::Saved(written.borrow().clone());
+            *self = Self::Staged(index);
             true
         } else {
             false
@@ -577,6 +579,7 @@ impl Operand {
             Self::Captured(name, slot) => env.resolve(vm, &name, &slot).borrow().clone(),
             Self::Live(slot) => slot.borrow().clone(),
             Self::Saved(value) => value,
+            Self::Staged(index) => vm.debug_state.operands[index].1.clone(),
         }
     }
 }
@@ -1288,6 +1291,11 @@ impl Lua {
     }
 
     fn get(&self, id: usize, key: Value) -> Value {
+        // Raw reads share the same deferred fields as a first __index
+        // probe. Never follow a metatable after a miss.
+        if let Value::Bytes(text) = &key {
+            return self.lookup_field(id, text).unwrap_or(Value::Nil);
+        }
         Key::new(key)
             .and_then(|k| self.tables[id].get(&k))
             .unwrap_or(Value::Nil)
@@ -1569,9 +1577,35 @@ impl Lua {
             }
             return Ok(());
         }
+        // The places and their absolute slot indices are scoped to
+        // assign_many. Nested evaluations drain only their own suffix.
+        let start = self.debug_state.operands.len();
+        let result = self.assign_many(env, targets, exprs);
+        if result.is_err() {
+            self.capture_operands();
+        }
+        self.debug_state.operands.truncate(start);
+        result
+    }
+
+    fn assign_many(&mut self, env: &Env, targets: &[Expr], exprs: &[Expr]) -> Result<()> {
         let mut places = Vec::with_capacity(targets.len());
+        let depth = self.debug_state.stack.len();
+        let mark = self.roots.mark();
         for expr in targets {
-            let place = self.target(env, expr)?;
+            let mut place = self.target(env, expr)?;
+            if let Target::Field(base, key) = &mut place {
+                let (first, last) = Self::field_prefix(env, expr, Some(base), Some(key));
+                let slots = &mut self.debug_state.operands;
+                for operand in first.into_iter().chain(last) {
+                    if let Operand::Saved(value) = operand {
+                        let index = slots.len();
+                        slots.push((depth, std::mem::replace(value, Value::Nil)));
+                        *operand = Operand::Staged(index);
+                    }
+                }
+                self.roots.restore(mark);
+            }
             // Stores run right to left. For t[i], i = f(), g(), capture
             // the original i before evaluating either right-hand expression.
             if let (Target::Local(written), Expr::Var(name)) = (&place, expr)
@@ -1579,15 +1613,19 @@ impl Lua {
             {
                 let upvalue = env.captured_slot(name, written).then_some(name.as_str());
                 let written = env.resolve(self, name, written).clone();
+                let index = self.debug_state.operands.len();
                 let mut saved = false;
                 for earlier in &mut places {
                     if let Target::Field(base, key) = earlier {
-                        saved |= base.protect(&written, upvalue);
-                        saved |= key.protect(&written, upvalue);
+                        saved |= base.protect(&written, upvalue, index);
+                        saved |= key.protect(&written, upvalue, index);
                     }
                 }
                 if saved {
-                    self.roots.value(&written.borrow());
+                    // One MOVE or GETUPVAL protects every alias.
+                    self.debug_state
+                        .operands
+                        .push((depth, written.borrow().clone()));
                 }
             }
             places.push(place);
@@ -5562,6 +5600,38 @@ print(temps())
             vm.set_args(&[b"-".to_vec()], 0);
             vm.run_command_script(input, b"=streams")?;
         }
+        Ok(())
+    }
+
+    #[test]
+    fn raw_reads_keep_deferred_tables_and_never_call_index() -> Result<()> {
+        let source = br#"
+            assert(rawget(_G, "math") == math)
+            assert(rawget(_G, "rawget") == rawget)
+            assert(rawget(math, "abs") == math.abs)
+            assert(rawget(math, "maxinteger") == math.maxinteger)
+            assert(rawget(math, "abs\0") == nil)
+        "#;
+        let proto = crate::codegen::compile_chunk(source, b"=raw")?;
+        let chunk = crate::chunk::dump(&proto, false)?;
+        for input in [source.as_slice(), chunk.as_slice()] {
+            let mut vm = Lua::new_command();
+            vm.set_args(&[b"-".to_vec()], 0);
+            vm.mark_final_script();
+            vm.run_command_script(input, b"=raw")?;
+            for id in [0, Builtin::Math.id()] {
+                assert!(TableSlot::get(&vm.tables[id]).is_none());
+            }
+        }
+        Lua::new().run(
+            br#"
+            local t = setmetatable({}, {__index = function() error("unexpected") end})
+            rawset(t, "a\0b", 42)
+            assert(rawget(t, "a\0b") == 42 and rawget(t, "a") == nil)
+            rawset(t, "a\0b", nil)
+            assert(rawget(t, "a\0b") == nil)
+        "#,
+        )?;
         Ok(())
     }
 

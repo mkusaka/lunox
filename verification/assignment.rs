@@ -27,6 +27,7 @@ enum Operand {
     Live(Slot),
     Captured(Label,Slot),
     Saved(u64),
+    Staged(usize),
 }
 
 spec fn conflict(op:Operand,written:Slot,upvalue:Option<&str>) -> bool {
@@ -63,6 +64,7 @@ spec fn location(op:Operand,names:Seq<String>,locals:Seq<Slot>,i:int) -> bool {
         Operand::Live(cell)=>0<=i<locals.len() && locals[i]==cell,
         Operand::Captured(label,_)=>0<=i<names.len() && names[i]@==label.text@,
         Operand::Saved(_)=>true,
+        Operand::Staged(_)=>true,
     }
 }
 
@@ -78,6 +80,7 @@ spec fn copy(op:Operand,captured:bool,i:int,j:int) -> bool {
         Operand::Live(_)=>!captured && i==j,
         Operand::Captured(_,_)=>captured && i==j,
         Operand::Saved(_)=>false,
+        Operand::Staged(_)=>false,
     }
 }
 
@@ -190,6 +193,7 @@ spec fn denotes(op:Operand,src:Source,names:Seq<String>,locals:Seq<Slot>) -> boo
         (Operand::Live(slot),Source::Reg(i))=>i<locals.len() && locals[i as int]==slot,
         (Operand::Captured(label,_),Source::Up(i))=>i<names.len() && names[i as int]@==label.text@,
         (Operand::Saved(_),Source::Reg(i))=>i>=locals.len(),
+        (Operand::Staged(_),Source::Reg(i))=>i>=locals.len(),
         (Operand::Saved(_),Source::Literal(_))=>true,
         (Operand::Saved(_),Source::Text(_))=>true,
         _=>false,
@@ -696,5 +700,34 @@ fn setter_copy(receiver:u64,redirect:u64,key:u64,value:u64,key_first:bool,
     caller.set(slot,replacement);
     assert(callback@ =~= seq![redirect,key,value]);
     (caller,callback)
+}
+}
+
+
+verus! {
+// 'index' belongs to the current destination list. Later operands and
+// a nested assignment can grow the suffix but cannot reuse that index.
+// Conflict aliases point at the same index, so they observe one edit.
+proof fn assignment_suffix(outer:Seq<u64>,places:Seq<u64>,nested:Seq<u64>,
+                           index:int,alias:int,edit:u64,failed:bool)
+    requires outer.len()<=index<outer.len()+places.len(),alias==index,
+    ensures ({
+        let live=outer+places;
+        let changed=(live+nested).update(index,edit);
+        let restored=changed.take(live.len() as int);
+        let snapshot=if failed {Some(restored)} else {None};
+        let read=if failed {None} else {Some(restored[alias])};
+        &&& restored==live.update(index,edit)
+        &&& restored.take(outer.len() as int)==outer
+        &&& failed ==> snapshot==Some(live.update(index,edit)) && read.is_none()
+        &&& !failed ==> read==Some(edit) && snapshot.is_none()
+        &&& forall|k:int| 0<=k<live.len() && k!=index ==> #[trigger] restored[k]==live[k]
+    }),
+{
+    let live=outer+places;
+    let changed=(live+nested).update(index,edit);
+    let restored=changed.take(live.len() as int);
+    assert(restored =~= live.update(index,edit));
+    assert(restored.take(outer.len() as int) =~= outer);
 }
 }

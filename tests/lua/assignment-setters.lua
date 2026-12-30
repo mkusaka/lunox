@@ -79,3 +79,70 @@ do
     store()
     assert(seen==1)
 end
+
+-- A computed destination lives across later targets, the RHS and
+-- setters. Nested writes must drain only their own operand suffix.
+do
+    local original, first, final = {}, {}, {}
+    local function receiver() return original end
+    local function key() return 7 end
+    local function nested()
+        local function cells() return first end
+        local function pair()
+            assert(select(2,debug.getlocal(2,3))==first)
+            return 11,12
+        end
+        cells().x, cells().y = pair()
+    end
+    local later = setmetatable({}, {__newindex=function(_, name, v)
+        assert(name=="last" and v==2)
+        assert(select(2,debug.getlocal(2,1))==first)
+        assert(select(2,debug.getlocal(2,2))==8)
+        assert(debug.setlocal(2,1,final))
+        assert(debug.setlocal(2,2,9))
+        nested()
+        collectgarbage()
+        assert(select(2,debug.getlocal(2,1))==final)
+        assert(debug.setlocal(2,3,42))
+    end})
+    local function rhs()
+        assert(select(2,debug.getlocal(2,1))==original)
+        assert(select(2,debug.getlocal(2,2))==7)
+        assert(debug.setlocal(2,1,first))
+        assert(debug.setlocal(2,2,8))
+        return 1,2
+    end
+    local function store() receiver()[key()], later.last = rhs() end
+    store()
+    assert(next(original)==nil and first.x==11 and first.y==12 and final[9]==42)
+
+    local function bad() error("stop",0) end
+    local function abort() receiver()[key()],later.last=bad() end
+    local function handler(message)
+        assert(select(2,debug.getlocal(4,1))==original)
+        assert(select(2,debug.getlocal(4,2))==7)
+        assert(debug.setlocal(4,1,final))
+        collectgarbage()
+        assert(select(2,debug.getlocal(4,1))==final)
+        return message
+    end
+    local ok,message=xpcall(abort,handler)
+    assert(not ok and message=="stop")
+    store()
+end
+
+-- Both indexed destinations reuse the one slot protecting i.
+do
+    local a,b={},{}
+    local function edit()
+        assert(select(2,debug.getlocal(2,4))==1)
+        assert(debug.setlocal(2,4,4))
+        return 10,20,3
+    end
+    local function assign(a,b)
+        local i=1
+        a[i],b[i],i=edit()
+        return i
+    end
+    assert(assign(a,b)==3 and a[4]==10 and b[4]==20)
+end
