@@ -9,7 +9,7 @@ enum Activation {
     Api(Box<super::test_api::ApiContinuation>),
     // A host protection boundary belongs to the already active callback.
     // Only a Lua pcall/xpcall owns a separate debug frame.
-    Protected(Option<Value>, Option<usize>),
+    Protected(Option<ProtectedHandler>, Option<usize>),
     // A suspended lua_callk keeps its return depth but cannot catch.
     #[cfg(feature = "c-host")]
     Call(usize),
@@ -19,6 +19,38 @@ enum Activation {
 }
 
 type Stack = Vec<Activation>;
+
+enum ProtectedHandler {
+    Value(Value),
+    #[cfg(feature = "c-host")]
+    Slot(super::Slot),
+}
+
+impl ProtectedHandler {
+    fn trace(&self, mut visit: impl FnMut(&Value)) {
+        match self {
+            Self::Value(value) => visit(value),
+            #[cfg(feature = "c-host")]
+            Self::Slot(cell) => visit(&cell.borrow()),
+        }
+    }
+
+    fn resolve(&self) -> (Value, Option<super::Slot>) {
+        match self {
+            Self::Value(value) => (value.clone(), None),
+            #[cfg(feature = "c-host")]
+            Self::Slot(cell) => (cell.borrow().clone(), Some(cell.clone())),
+        }
+    }
+
+    fn activate(&self, roots: &mut super::gc::Roots) {
+        match self {
+            Self::Value(value) => roots.value(value),
+            #[cfg(feature = "c-host")]
+            Self::Slot(cell) => roots.slot(cell),
+        }
+    }
+}
 
 // With a positive level luaB_error retains the original string below
 // the concatenated one, even when luaL_where supplies an empty prefix.
@@ -93,12 +125,12 @@ fn normal_close_depth(stack: &[Activation]) -> usize {
     count
 }
 
-fn recovery_handler(frame: &Activation, resumed: bool) -> Option<Value> {
+fn recovery_handler(frame: &Activation, resumed: bool) -> Option<&ProtectedHandler> {
     if resumed {
         return None;
     }
     match frame {
-        Activation::Protected(handler, _) => handler.clone(),
+        Activation::Protected(handler, _) => handler.as_ref(),
         _ => None,
     }
 }
@@ -583,9 +615,8 @@ impl Threads {
             match activation {
                 Activation::Lua(f) => f.trace(&mut visit),
                 Activation::Api(f) => f.trace(&mut visit),
-                Activation::Closing(handler, _) | Activation::Protected(Some(handler), _) => {
-                    visit(handler)
-                }
+                Activation::Closing(handler, _) => visit(handler),
+                Activation::Protected(Some(handler), _) => handler.trace(&mut visit),
                 Activation::Pairs | Activation::Forward | Activation::Protected(None, _) => {}
                 #[cfg(feature = "c-host")]
                 Activation::Call(_) => {}
@@ -805,9 +836,8 @@ impl Lua {
             match activation {
                 Activation::Lua(frame) => frame.activate(self),
                 Activation::Api(frame) => frame.activate(&mut self.roots),
-                Activation::Closing(handler, _) | Activation::Protected(Some(handler), _) => {
-                    self.roots.value(handler)
-                }
+                Activation::Closing(handler, _) => self.roots.value(handler),
+                Activation::Protected(Some(handler), _) => handler.activate(&mut self.roots),
                 Activation::Pairs | Activation::Forward | Activation::Protected(None, _) => {}
                 #[cfg(feature = "c-host")]
                 Activation::Call(_) => {}
@@ -996,7 +1026,10 @@ impl Lua {
                         action = ByteExit::Return(values);
                         continue;
                     }
-                    stack.push(Activation::Protected(handler, None));
+                    stack.push(Activation::Protected(
+                        handler.map(ProtectedHandler::Value),
+                        None,
+                    ));
                     action = ByteExit::TailCall(target, args.collect());
                     continue;
                 }
@@ -1089,7 +1122,14 @@ impl Lua {
                                 };
                                 let lua = base.is_none()
                                     && self.threads.yield_depth == Some(self.depth + 1);
-                                let active = handler.clone().map(|f| self.active_handler(f, lua));
+                                let active = handler.as_ref().map(|handler| {
+                                    let (value, slot) = handler.resolve();
+                                    let mut active = self.active_handler(value, lua);
+                                    if slot.is_some() {
+                                        active.slot = slot;
+                                    }
+                                    active
+                                });
                                 Some(std::mem::replace(&mut self.close_handler, active))
                             })
                         } else {
@@ -1425,11 +1465,14 @@ impl Lua {
                     .is_some_and(|e| self.host_allocation_error(e));
             if let Some(handler) = recovery_handler(&stack[index], resumed_error) {
                 // API protection has no Lua xpcall frame of its own.
-                let slot = if base.is_none() && self.threads.yield_depth == Some(self.depth + 1) {
-                    self.debug_state.handler_slot()
-                } else {
-                    None
-                };
+                let (handler, slot) = handler.resolve();
+                let slot = slot.or_else(|| {
+                    if base.is_none() && self.threads.yield_depth == Some(self.depth + 1) {
+                        self.debug_state.handler_slot()
+                    } else {
+                        None
+                    }
+                });
                 let outer = self.native_depth;
                 if !coroutine_resume {
                     self.native_depth += normal_close_depth(stack);
@@ -3186,12 +3229,17 @@ impl Lua {
         target: Value,
         args: Values,
         handler: Option<Value>,
+        handler_slot: Option<super::Slot>,
         protected: bool,
     ) -> Result<(bool, Values)> {
         if self.native_depth + 1 >= super::NATIVE_LIMIT {
             return Ok((false, vec![Value::Bool(false), bytes("C stack overflow")]));
         }
         let original = self.debug_state.stack.len();
+        let handler = match handler_slot {
+            Some(cell) => Some(ProtectedHandler::Slot(cell)),
+            None => handler.map(ProtectedHandler::Value),
+        };
         let mut frames = vec![Activation::Protected(handler, Some(original))];
         let depth = self.threads.yield_depth.replace(self.depth + 1);
         let result = self.run_protected_stack(&mut frames, ByteExit::TailCall(target, args));

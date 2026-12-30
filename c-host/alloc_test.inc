@@ -9975,6 +9975,72 @@ static void check_live_prefix_release(void) {
     }
 }
 
+static void replace_yield_handler_slot(lua_State *L, int index) {
+    lua_Debug caller;
+    assert(lua_getstack(L,2,&caller));
+    assert(lua_getlocal(L,&caller,index) && lua_tocfunction(L,-1)==sync_call_handler);
+    lua_pop(L,1);
+    lua_pushboolean(L,1);
+    lua_pushcclosure(L,replaced_sync_handler,1);
+    assert(lua_setlocal(L,&caller,index));
+    assert(lua_gc(L,LUA_GCCOLLECT)==0);
+}
+
+static int fail_yield_handler(lua_State *L) {
+    int index=(int)lua_tointeger(L,1);
+    if (index) replace_yield_handler_slot(L,index);
+    lua_pushliteral(L,"sync call error");
+    return lua_error(L);
+}
+
+static int yield_live_handler_finish(lua_State *L, int status, lua_KContext context) {
+    int index=(int)context;
+    assert(status==LUA_ERRRUN && lua_gettop(L)==3);
+    assert(lua_type(L,3)==LUA_TSTRING && !strcmp(lua_tostring(L,3),"replacement handled the error"));
+    assert(lua_tocfunction(L,index)==replaced_sync_handler);
+    assert(lua_tocfunction(L,3-index)==sync_call_handler);
+    return 0;
+}
+
+static int yield_live_handler_outer(lua_State *L) {
+    int mode=(int)lua_tointeger(L,1);
+    int index=mode%2+1;
+    assert(lua_isyieldable(L));
+    lua_settop(L,0);
+    lua_pushcfunction(L,sync_call_handler);
+    lua_pushvalue(L,1);
+    const char *source=mode<2 ? "local result=fail_yield_handler(...); return result" :
+        "coroutine.yield(99); local result=fail_yield_handler(0); return result";
+    assert(luaL_loadstring(L,source)==LUA_OK);
+    lua_pushinteger(L,index);
+    int status=lua_pcallk(L,1,1,index==1 ? 1 : -3,index,yield_live_handler_finish);
+    return yield_live_handler_finish(L,status,index);
+}
+
+static void check_yield_live_handler(void) {
+    lua_State *L=luaL_newstate();
+    assert(L);
+    luaL_openselectedlibs(L,LUA_COLIBK,0);
+    lua_pushcfunction(L,fail_yield_handler);
+    lua_setglobal(L,"fail_yield_handler");
+    for (int mode=0;mode<=3;++mode) {
+        lua_State *T=lua_newthread(L);
+        lua_pushcfunction(T,yield_live_handler_outer);
+        lua_pushinteger(T,mode);
+        int n=-1;
+        int status=lua_resume(T,L,1,&n);
+        if (mode>=2) {
+            assert(status==LUA_YIELD && n==1 && lua_tointeger(T,-1)==99);
+            lua_pop(T,n);
+            replace_yield_handler_slot(T,mode%2+1);
+            status=lua_resume(T,L,0,&n);
+        }
+        assert(status==LUA_OK && n==0);
+        lua_pop(L,1);
+    }
+    lua_close(L);
+}
+
 static void guest_finalizer_reservation(void) {
     FinalLedger log={0};
     lua_State *L=lua_newstate(guest_final_alloc,&log,1);
@@ -10122,6 +10188,7 @@ static void alloc_test(void) {
     check_yield_call_slots();
     check_yield_external_prefix();
     check_live_prefix_release();
+    check_yield_live_handler();
     check_sync_live_handler();
     for (int count=2;count<=3;++count)
         for (int converted=0;converted<=count;++converted)

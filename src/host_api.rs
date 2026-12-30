@@ -1045,8 +1045,9 @@ impl Lua {
         protected: bool,
         nargs: i64,
         results: i64,
-        handle: i64,
+        continuation: (i64, i64),
     ) -> Result<(i64, Values)> {
+        let (handle, errslot) = continuation;
         if handle <= 0 {
             return Err("invalid continuation".into());
         }
@@ -1065,7 +1066,12 @@ impl Lua {
         let previous = std::mem::take(&mut self.handler_exhausted);
         let call = |vm: &mut Self, slots: Option<&super::locals::Bindings>| {
             let prefix = slots.map(|slots| (vm.debug_state.locals.len() - 1, slots.clone()));
-            let result = vm.host_nested_call(target, args, handler, protected)?;
+            let handler_slot = count(errslot)
+                .ok()
+                .and_then(|ordinal| ordinal.checked_sub(1))
+                .and_then(|index| slots?.get(index))
+                .map(|(_, cell)| cell.clone());
+            let result = vm.host_nested_call(target, args, handler, handler_slot, protected)?;
             Ok((result, prefix))
         };
         let result = if s.values.is_empty() {
@@ -1751,13 +1757,27 @@ impl Lua {
                         && self.threads.yield_depth == Some(self.depth)
                         && !self.debug_state.busy =>
                 {
-                    let handle =
-                        i64::from_le_bytes(data.try_into().map_err(|_| "invalid continuation")?);
+                    let (handle_bytes, handler_bytes) =
+                        data.split_at_checked(8).ok_or("invalid continuation")?;
+                    let handle = i64::from_le_bytes(
+                        handle_bytes
+                            .try_into()
+                            .map_err(|_| "invalid continuation")?,
+                    );
+                    let errslot = if handler_bytes.is_empty() {
+                        0
+                    } else {
+                        i64::from_le_bytes(
+                            handler_bytes
+                                .try_into()
+                                .map_err(|_| "invalid handler index")?,
+                        )
+                    };
                     let protected = op == "pcallk";
                     // A fresh call from inside a recovering continuation
                     // must not inherit its caller's unwind.
                     let outer = std::mem::take(&mut self.threads.peer_recovered);
-                    let call = self.host_callk(stack, close, protected, a, b, handle);
+                    let call = self.host_callk(stack, close, protected, a, b, (handle, errslot));
                     let recovered = std::mem::replace(&mut self.threads.peer_recovered, outer);
                     call.map(|(status, values)| {
                         if continuation_boundary(status, protected, recovered) {
@@ -1769,7 +1789,8 @@ impl Lua {
                     })
                 }
                 "pcallk" | "callk" => {
-                    self.on_host_thread(id, |vm| vm.host_step(stack, "pcall", a, b, vec![], close))
+                    let handler = data.get(8..).unwrap_or_default().to_vec();
+                    self.on_host_thread(id, |vm| vm.host_step(stack, "pcall", a, b, handler, close))
                 }
                 "xmove" => self
                     .host_move(id, &mut stack.values, count(b)?, count(a)?)

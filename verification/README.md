@@ -3926,6 +3926,14 @@ recovery path. This is a logical native-depth invariant.
 `resumed-protection.lua` compares depth limits before and after yields,
 handler and close calls, and resumers with different active depths.
 
+Yieldable C protection can carry an absolute error-handler ordinal
+alongside its continuation handle. A valid ordinal in a shared prefix
+retains the cell identity across suspension. Activation roots the cell,
+the suspended visitor reads it, and recovery reads its current value.
+A request without a usable shared cell retains the copied handler.
+This projection checks packet width and identity selection and takes
+decoded values, stable cell identities and callback execution as inputs.
+
 When ordinary Lua `xpcall` recovery starts, the runtime keeps the
 original handler slot rooted and reads it again before each attempt.
 The debug library can replace that function between attempts.

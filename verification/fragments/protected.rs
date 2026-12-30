@@ -558,6 +558,68 @@ proof fn extend_failed_dispatch_count(markers: Seq<bool>, start: int, mid: int, 
     }
 }
 
+// The worker receives an eight-byte handle, optionally followed by an
+// eight-byte absolute handler ordinal. Payload contents are decoded
+// separately from this shape check.
+fn continuation_packet_shape(bytes: usize) -> (out: Option<bool>)
+    ensures out == if bytes == 8 { Some(false) } else if bytes == 16 { Some(true) } else { None },
+{
+    if bytes < 8 {
+        None
+    } else if bytes - 8 == 0 {
+        Some(false)
+    } else if bytes - 8 == 8 {
+        Some(true)
+    } else {
+        None
+    }
+}
+
+enum YieldHandler {
+    Fixed(usize),
+    Cell(usize),
+}
+
+fn select_yield_handler(
+    fallback: Option<usize>, ordinal: i64, prefix: usize, view: bool,
+) -> (handler: Option<YieldHandler>)
+    ensures
+        handler == if view && 1 <= ordinal <= prefix && ordinal <= 1_000_000 {
+            Some(YieldHandler::Cell((ordinal - 1) as usize))
+        } else {
+            match fallback { Some(value) => Some(YieldHandler::Fixed(value)), None => None }
+        },
+{
+    if view && ordinal > 0 && ordinal <= 1_000_000 && ordinal as u128 <= prefix as u128 {
+        Some(YieldHandler::Cell((ordinal - 1) as usize))
+    } else {
+        match fallback { Some(value) => Some(YieldHandler::Fixed(value)), None => None }
+    }
+}
+
+spec fn handler_value(handler: YieldHandler, cells: Seq<usize>) -> usize {
+    match handler {
+        YieldHandler::Fixed(value) => value,
+        YieldHandler::Cell(index) => cells[index as int],
+    }
+}
+
+// The root visitor and recovery resolve the same identity after any
+// suspended edit. An already-transformed close error skips the handler.
+proof fn suspended_handler_update(
+    cells: Seq<usize>, index: usize, other: usize, replacement: usize, resumed_error: bool,
+)
+    requires index < cells.len(), other < cells.len(), index != other,
+    ensures ({
+        let updated = cells.update(index as int, replacement);
+        let handler = YieldHandler::Cell(index);
+        let invoke = if resumed_error { None } else { Some(handler_value(handler, updated)) };
+        &&& handler_value(handler, updated) == replacement
+        &&& invoke == if resumed_error { None } else { Some(replacement) }
+        &&& handler_value(YieldHandler::Cell(other), updated) == cells[other as int]
+    }),
+{}
+
 // Charge-eligible records in activation order. Uncharged Lua, API, pair,
 // and forwarding records are omitted. Older unpaid records form a prefix.
 enum NativeOwner {

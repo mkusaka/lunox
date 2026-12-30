@@ -2915,6 +2915,10 @@ void lua_rawseti(lua_State *L,int i,lua_Integer k) {
                 or api.count(bare_resume_return) != 1 or api.count(pending_return) != 1):
             raise ValueError("review suspended C caller stack projection")
         parent_depth = """        let original = self.debug_state.stack.len();
+        let handler = match handler_slot {
+            Some(cell) => Some(ProtectedHandler::Slot(cell)),
+            None => handler.map(ProtectedHandler::Value),
+        };
         let mut frames = vec![Activation::Protected(handler, Some(original))];
         let depth = self.threads.yield_depth.replace(self.depth + 1);
         let result = self.run_protected_stack(&mut frames, ByteExit::TailCall(target, args));
@@ -2943,7 +2947,12 @@ void lua_rawseti(lua_State *L,int i,lua_Integer k) {
         let previous = std::mem::take(&mut self.handler_exhausted);
         let call = |vm: &mut Self, slots: Option<&super::locals::Bindings>| {
             let prefix = slots.map(|slots| (vm.debug_state.locals.len() - 1, slots.clone()));
-            let result = vm.host_nested_call(target, args, handler, protected)?;
+            let handler_slot = count(errslot)
+                .ok()
+                .and_then(|ordinal| ordinal.checked_sub(1))
+                .and_then(|index| slots?.get(index))
+                .map(|(_, cell)| cell.clone());
+            let result = vm.host_nested_call(target, args, handler, handler_slot, protected)?;
             Ok((result, prefix))
         };
         let result = if s.values.is_empty() {
@@ -3936,9 +3945,8 @@ impl HostStrings {
             match activation {
                 Activation::Lua(f) => f.trace(&mut visit),
                 Activation::Api(f) => f.trace(&mut visit),
-                Activation::Closing(handler, _) | Activation::Protected(Some(handler), _) => {
-                    visit(handler)
-                }
+                Activation::Closing(handler, _) => visit(handler),
+                Activation::Protected(Some(handler), _) => handler.trace(&mut visit),
                 Activation::Pairs | Activation::Forward | Activation::Protected(None, _) => {}
                 #[cfg(feature = "c-host")]
                 Activation::Call(_) => {}
@@ -5612,7 +5620,14 @@ impl HostStrings {
             Some(f) => Ok(ByteExit::TailCall(f, args)),
             None => Err(Stop::Yield(args)),
         })"""
-        nested_yield = """        let result = self.run_protected_stack(&mut frames, ByteExit::TailCall(target, args));
+        nested_yield = """        let original = self.debug_state.stack.len();
+        let handler = match handler_slot {
+            Some(cell) => Some(ProtectedHandler::Slot(cell)),
+            None => handler.map(ProtectedHandler::Value),
+        };
+        let mut frames = vec![Activation::Protected(handler, Some(original))];
+        let depth = self.threads.yield_depth.replace(self.depth + 1);
+        let result = self.run_protected_stack(&mut frames, ByteExit::TailCall(target, args));
         self.threads.yield_depth = depth;
         match result {
             Ok(Stop::Yield(values)) => {
@@ -5647,7 +5662,10 @@ impl HostStrings {
                             .ok_or("missing close continuation")?;
                         return Err(message);
                     }"""
-        protect = """                    stack.push(Activation::Protected(handler, None));
+        protect = """                    stack.push(Activation::Protected(
+                        handler.map(ProtectedHandler::Value),
+                        None,
+                    ));
                     action = ByteExit::TailCall(target, args.collect());"""
         charge_protect = """                    self.native_depth += 1;
                     if let Some(f) = &handler {
@@ -5661,12 +5679,93 @@ impl HostStrings {
                 or rust.count("Err(stop) => return Ok(stop),") != 2
                 or rust.count("if std::mem::take(&mut self.debug_state.native_yield) {") != 2
                 or host.count(peer_request) != 1 or host.count(peer_recovery) != 1
-                or host.count("vm.host_nested_call(target, args, handler, protected)?") != 1
+                or host.count("vm.host_nested_call(target, args, handler, handler_slot, protected)?") != 1
                 or client.count("if(status==LUA_YIELD) longjmp(*L->handler,3);") != 1
                 or test_api.count("self.threads.api_request = Some((Some(method), Box::new(next)));") != 1
                 or test_api.count("self.threads.api_request = Some((\n                        target,") != 1):
             raise ValueError("review dispatch charge parking and continuation ownership")
         verus = verus.replace(clauses, "        while i != 0 {")
+        handler_storage = """enum ProtectedHandler {
+    Value(Value),
+    #[cfg(feature = "c-host")]
+    Slot(super::Slot),
+}
+
+impl ProtectedHandler {
+    fn trace(&self, mut visit: impl FnMut(&Value)) {
+        match self {
+            Self::Value(value) => visit(value),
+            #[cfg(feature = "c-host")]
+            Self::Slot(cell) => visit(&cell.borrow()),
+        }
+    }
+
+    fn resolve(&self) -> (Value, Option<super::Slot>) {
+        match self {
+            Self::Value(value) => (value.clone(), None),
+            #[cfg(feature = "c-host")]
+            Self::Slot(cell) => (cell.borrow().clone(), Some(cell.clone())),
+        }
+    }
+
+    fn activate(&self, roots: &mut super::gc::Roots) {
+        match self {
+            Self::Value(value) => roots.value(value),
+            #[cfg(feature = "c-host")]
+            Self::Slot(cell) => roots.slot(cell),
+        }
+    }
+}"""
+        handler_recovery = """                let (handler, slot) = handler.resolve();
+                let slot = slot.or_else(|| {
+                    if base.is_none() && self.threads.yield_depth == Some(self.depth + 1) {
+                        self.debug_state.handler_slot()
+                    } else {
+                        None
+                    }
+                });"""
+        handler_direct = """                                let active = handler.as_ref().map(|handler| {
+                                    let (value, slot) = handler.resolve();
+                                    let mut active = self.active_handler(value, lua);
+                                    if slot.is_some() {
+                                        active.slot = slot;
+                                    }
+                                    active
+                                });"""
+        handler_activate = """                Activation::Closing(handler, _) => self.roots.value(handler),
+                Activation::Protected(Some(handler), _) => handler.activate(&mut self.roots),"""
+        handler_wire = """                    let (handle_bytes, handler_bytes) =
+                        data.split_at_checked(8).ok_or("invalid continuation")?;
+                    let handle = i64::from_le_bytes(
+                        handle_bytes
+                            .try_into()
+                            .map_err(|_| "invalid continuation")?,
+                    );
+                    let errslot = if handler_bytes.is_empty() {
+                        0
+                    } else {
+                        i64::from_le_bytes(
+                            handler_bytes
+                                .try_into()
+                                .map_err(|_| "invalid handler index")?,
+                        )
+                    };"""
+        handler_client = """    int64_t boundary[]={handle,errslot};
+    int status=(int)request(L,op,nargs,results,(const char *)boundary,
+                            errslot ? sizeof(boundary) : sizeof(handle));"""
+        handler_fallback = """                    let handler = data.get(8..).unwrap_or_default().to_vec();
+                    self.on_host_thread(id, |vm| vm.host_step(stack, "pcall", a, b, handler, close))
+                }"""
+        if (any(rust.count(piece) != 1 for piece in
+                (handler_storage, handler_recovery, handler_direct, handler_activate))
+                or host.count(handler_wire) != 1 or host.count(handler_fallback) != 1
+                or client.count(handler_client) != 1):
+            raise ValueError("review yieldable C handler identity and continuation packet")
+    if name == "recovery_handler":
+        # The existing scalar unwind proof projects a live handler token.
+        rust = rust.replace("Option<&ProtectedHandler>", "Option<Value>")
+        rust = rust.replace("Activation::Protected(handler, _) => handler.as_ref(),",
+                            "Activation::Protected(handler, _) => handler.clone(),")
     if name == "protected_boundary":
         charged = """// A fresh host request starts at index zero. Once parked behind an
 // API record it has left the native stack, even when it still catches.
@@ -6265,7 +6364,7 @@ fn charged_boundary(index: usize, base: Option<usize>) -> bool {
     if name == "continuation_boundary":
         coroutine = (ROOT / "src/coroutine.rs").read_text(encoding="utf8")
         child = """                    let outer = std::mem::take(&mut self.threads.peer_recovered);
-                    let call = self.host_callk(stack, close, protected, a, b, handle);
+                    let call = self.host_callk(stack, close, protected, a, b, (handle, errslot));
                     let recovered = std::mem::replace(&mut self.threads.peer_recovered, outer);
                     call.map(|(status, values)| {
                         if continuation_boundary(status, protected, recovered) {

@@ -822,6 +822,10 @@ and control flow through callbacks.
   changes on return or protected failure. A handler in the caller prefix
   follows its absolute stack position, so replacing the selected slot
   takes effect even if a second slot held the same function.
+  For `lua_pcallk`, replacing the handler also takes effect while the
+  protected call is suspended. The collector follows the current slot
+  contents during callbacks, so replacing the last reference can release
+  an external string or finalize a table before the callback returns.
   When a direct C callback yields or fails, its stack slots are visible
   through the thread and debug APIs. An edited to-be-closed slot uses
   its replacement value on resume or reset. On that exposed frame,

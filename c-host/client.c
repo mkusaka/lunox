@@ -1958,7 +1958,9 @@ static int call_client(lua_State *L,int nargs,int results,int err,
         return request(L,command,nargs,results,(const char *)&errslot,sizeof(errslot));
     }
     int64_t handle=save_k(L,k,ctx);
-    int status=(int)request(L,op,nargs,results,(const char *)&handle,8);
+    int64_t boundary[]={handle,errslot};
+    int status=(int)request(L,op,nargs,results,(const char *)boundary,
+                            errslot ? sizeof(boundary) : sizeof(handle));
     if(status==LUA_YIELD) longjmp(*L->handler,3);
     take_k(L,handle,unpark_frame(L->frames,handle));
     return status;
