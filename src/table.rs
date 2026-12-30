@@ -98,9 +98,13 @@ impl Lua {
                 .ok_or("too many elements to move")?;
             let end = target.checked_add(span).ok_or("destination wrap around")?;
 
-            if self.metamethod(&source, "__index").is_some()
-                || self.metamethod(&dest, "__newindex").is_some()
-            {
+            let ordered = self.metamethod(&source, "__index").is_some()
+                || self.metamethod(&dest, "__newindex").is_some();
+            // A host allocator may refuse growth partway through the
+            // move. Keep the same writes visible as the scalar loop.
+            #[cfg(feature = "c-host")]
+            let ordered = ordered || self.peer.is_some();
+            if ordered {
                 let reverse = target > first
                     && target <= last
                     && truth(&self.binary_op("==", source.clone(), dest.clone())?);

@@ -1003,7 +1003,7 @@ impl Lua {
                     if !values.is_empty() {
                         let size = usize::try_from(base + values.len() as i64)
                             .map_err(|_| "table overflow")?;
-                        self.tables[id].ensure_array_size(size)?;
+                        self.reserve_list(id, size)?;
                     }
                     for (i, v) in values.into_iter().enumerate() {
                         self.checked_set(id, Key::Int(list_key(base, i)), v)?;

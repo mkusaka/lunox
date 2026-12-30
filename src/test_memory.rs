@@ -1,7 +1,8 @@
 //! Optional fault injection at guest allocation boundaries. Rust allocator
 //! metadata and temporary compiler/host allocations are outside this model.
 //! State handles share the caller's fault budget, never its object IDs.
-use super::{HashMap, Key, Lua, Rc, RefCell, Result, Table, Value, Values, at, bytes};
+use super::storage::Growth;
+use super::{HashMap, Key, Lua, Rc, RefCell, Result, TableSlot, Value, Values, at, bytes};
 
 use crate::stdlib::integer;
 pub(super) const LIBRARIES: &[&[u8]] = &[
@@ -67,16 +68,25 @@ impl Lua {
             }
         }
         if value != Value::Nil {
-            #[cfg(all(feature = "c-host", target_os = "linux"))]
-            if self.peer.is_some() {
-                self.host_prepare_insert(id, &key)?;
-                self.set(id, key, value);
-                return Ok(());
-            }
-            self.tables[id].prepare_insert(&key)?;
+            self.prepare_growth(id, Growth::Insert(&key))?;
         }
         self.set(id, key, value);
         Ok(())
+    }
+
+    // A final call or vararg can extend the constructor beyond its
+    // static array hint. SETLIST reserves the exact final size once.
+    pub(super) fn reserve_list(&mut self, id: usize, size: usize) -> Result<()> {
+        self.prepare_growth(id, Growth::List(size))
+    }
+
+    #[inline]
+    fn prepare_growth(&mut self, id: usize, change: Growth<'_>) -> Result<()> {
+        #[cfg(all(feature = "c-host", target_os = "linux"))]
+        if self.peer.is_some() {
+            return self.host_prepare_growth(id, change);
+        }
+        self.tables[id].prepare_with(change, |_, _| Ok(()))
     }
 
     // Call only at points with complete roots. An allocation count is a
@@ -180,14 +190,14 @@ impl Lua {
 
     pub(super) fn test_userdata(&mut self, size: usize, nuv: usize) -> Result<Value> {
         if nuv > u16::MAX as usize
-            || size > isize::MAX as usize - size_of::<Table>() - nuv * size_of::<Value>()
+            || size > isize::MAX as usize - size_of::<TableSlot>() - nuv * size_of::<Value>()
         {
             return Err(HUGE.into());
         }
         if size > MAX_TEST_BLOCK {
             return Err(OOM.into());
         }
-        let total = size + size_of::<Table>() + nuv * size_of::<Value>();
+        let total = size + size_of::<TableSlot>() + nuv * size_of::<Value>();
         self.test_alloc(total)?;
         let mut data = Vec::new();
         data.try_reserve_exact(size).map_err(|_| OOM)?;
@@ -227,7 +237,7 @@ impl Lua {
         self.tables.swap(0, catalog);
         self.exported.insert(super::gc::Object::Table(catalog));
         self.test_heap_mut().libraries = Some(catalog);
-        self.tables[self.modules[2]] = Table::default();
+        self.tables[self.modules[2]] = TableSlot::default();
     }
 
     fn open_library(&mut self, name: &[u8]) -> Result<Value> {
@@ -323,7 +333,7 @@ impl Lua {
     fn test_usage(&self) -> (usize, usize, usize) {
         let ntables = self.tables.len() - self.free_tables.len();
         let nfunc = self.functions.len() - self.free_functions.len();
-        let mut total = ntables * size_of::<Table>() + nfunc * size_of::<super::Closure>();
+        let mut total = ntables * size_of::<TableSlot>() + nfunc * size_of::<super::Closure>();
         let mut objects = ntables + nfunc;
         let mut strings = std::collections::HashSet::new();
         for table in &self.tables {

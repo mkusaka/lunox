@@ -286,6 +286,127 @@ static void rehash_quotas(lua_State *L, Ledger *state) {
     lua_gc(L,LUA_GCCOLLECT);
 }
 
+/* The base library primitive is dispatched separately from lua_rawseti.
+ * Refusing the new array must leave the old hash and its contents intact. */
+static void base_rawset_quota(void) {
+    Ledger state={0};
+    lua_State *L=lua_newstate(tracked_alloc,&state,1);
+    assert(L);
+    luaL_requiref(L,LUA_GNAME,luaopen_base,1);
+    lua_pop(L,1);
+    lua_createtable(L,0,1);
+    lua_pushinteger(L,12);
+    lua_rawseti(L,1,-1);
+    const void *address=lua_topointer(L,1);
+    for (int retry=0; retry<=1; ++retry) {
+        assert(lua_getglobal(L,"rawset")==LUA_TFUNCTION);
+        lua_pushvalue(L,1);
+        lua_pushinteger(L,1);
+        lua_pushinteger(L,23);
+        state.deny_part=retry ? 0 : 13;
+        int status=lua_pcall(L,3,1,0);
+        state.deny_part=0;
+        if (!retry) {
+            assert(status==LUA_ERRMEM && state.denied==13);
+            assert(!strcmp(lua_tostring(L,-1),"not enough memory"));
+            assert(lua_rawgeti(L,1,1)==LUA_TNIL);
+        } else {
+            assert(status==LUA_OK && lua_rawequal(L,1,2));
+            assert(lua_rawgeti(L,1,1)==LUA_TNUMBER && lua_tointeger(L,-1)==23);
+        }
+        lua_pop(L,2);
+        assert(lua_topointer(L,1)==address);
+        assert(lua_rawgeti(L,1,-1)==LUA_TNUMBER && lua_tointeger(L,-1)==12);
+        lua_pop(L,1);
+    }
+    lua_close(L);
+    assert(!state.live);
+}
+
+static void move_quota(void) {
+    Ledger state={0};
+    lua_State *L=lua_newstate(tracked_alloc,&state,1);
+    assert(L);
+    luaL_requiref(L,LUA_TABLIBNAME,luaopen_table,1);
+    for (int overlap=0; overlap<=1; ++overlap) {
+        lua_createtable(L,4,0);
+        for (int i=1; i<=4; ++i) {
+            lua_pushinteger(L,11*i);
+            lua_rawseti(L,2,i);
+        }
+        /* A right shift writes the highest key first. A disjoint move
+         * to 4..6 overwrites 4 before the first allocation at key 5. */
+        for (int retry=0; retry<=1; ++retry) {
+            assert(lua_getfield(L,1,"move")==LUA_TFUNCTION);
+            lua_pushvalue(L,2);
+            lua_pushinteger(L,1);
+            lua_pushinteger(L,overlap ? 4 : 3);
+            lua_pushinteger(L,overlap ? 2 : 4);
+            state.deny_part=retry ? 0 : 76;
+            int status=lua_pcall(L,4,1,0);
+            state.deny_part=0;
+            if (retry) assert(status==LUA_OK && lua_rawequal(L,2,3));
+            else assert(status==LUA_ERRMEM && state.denied==76);
+            lua_pop(L,1);
+            for (int key=1; key<=6; ++key) {
+                int expected=key<=4 ? key*11 : 0;
+                if (overlap && retry && key>=2 && key<=5) expected=(key-1)*11;
+                if (!overlap && key>=4 && (retry || key==4)) expected=(key-3)*11;
+                int tag=lua_rawgeti(L,2,key);
+                if (expected) assert(tag==LUA_TNUMBER && lua_tointeger(L,-1)==expected);
+                else assert(tag==LUA_TNIL);
+                lua_pop(L,1);
+            }
+        }
+        lua_pop(L,1);
+    }
+    lua_close(L);
+    assert(!state.live);
+}
+
+static int store_reference(lua_State *L) {
+    lua_pushinteger(L,71);
+    int id=luaL_ref(L,1);
+    lua_pushinteger(L,id);
+    return 1;
+}
+
+static void reference_quota(lua_State *L,Ledger *state) {
+    assert(!lua_gettop(L));
+    lua_newtable(L);
+    const void *address=lua_topointer(L,1);
+    /* First refuse the free-list head, then refuse the value slot.
+     * A retry must pick up the committed head and start at key 2. */
+    for (int i=0; i<2; ++i) {
+        lua_pushcfunction(L,store_reference);
+        lua_pushvalue(L,1);
+        state->denied=0;
+        state->deny_part=i ? 22 : 13;
+        int status=lua_pcall(L,1,1,0);
+        state->deny_part=0;
+        assert(status==LUA_ERRMEM && state->denied==(i ? 22u : 13u));
+        lua_pop(L,1);
+        assert(lua_topointer(L,1)==address && lua_rawlen(L,1)==(lua_Unsigned)i);
+        if (i) {
+            assert(lua_rawgeti(L,1,1)==LUA_TNUMBER && lua_tointeger(L,-1)==0);
+            lua_pop(L,1);
+        }
+    }
+    lua_pushcfunction(L,store_reference);
+    lua_pushvalue(L,1);
+    assert(!lua_pcall(L,1,1,0) && lua_tointeger(L,-1)==2);
+    lua_pop(L,1);
+    assert(lua_rawgeti(L,1,2)==LUA_TNUMBER && lua_tointeger(L,-1)==71);
+    lua_pop(L,1);
+    state->reject=1;
+    luaL_unref(L,1,2);
+    lua_pushinteger(L,83);
+    assert(luaL_ref(L,1)==2);
+    state->reject=0;
+    assert(lua_rawgeti(L,1,2)==LUA_TNUMBER && lua_tointeger(L,-1)==83);
+    lua_pop(L,2);
+}
+
 static int rejected_object(lua_State *L) {
     void *ud = NULL;
     lua_getallocf(L, &ud);
@@ -304,6 +425,36 @@ static int save_constructor(lua_State *L,const void *p,size_t n,void *context) {
     if (n) memcpy(chunk->bytes+chunk->used,p,n);
     chunk->used+=n;
     return 0;
+}
+
+static void list_quota(lua_State *L, Ledger *state) {
+    assert(!lua_gettop(L));
+    assert(!luaL_loadstring(L,"return {71,...}"));
+    ConstructorChunk chunk={0};
+    assert(!lua_dump(L,save_constructor,&chunk,1));
+    assert(!luaL_loadbufferx(L,chunk.bytes,chunk.used,"=list","b"));
+    for (int index=1; index<=2; ++index) {
+        for (int retry=0; retry<=1; ++retry) {
+            lua_pushvalue(L,index);
+            lua_pushinteger(L,72);
+            lua_pushinteger(L,73);
+            state->denied=0;
+            state->deny_part=retry ? 0 : 31;  /* 3 slots, no power-of-two rounding */
+            int status=lua_pcall(L,2,1,0);
+            state->deny_part=0;
+            if (!retry) assert(status==LUA_ERRMEM && state->denied==31);
+            else {
+                assert(status==LUA_OK && lua_rawlen(L,3)==3);
+                for (int i=1; i<=3; ++i) {
+                    assert(lua_rawgeti(L,3,i)==LUA_TNUMBER && lua_tointeger(L,-1)==70+i);
+                    lua_pop(L,1);
+                }
+            }
+            lua_pop(L,1);
+        }
+    }
+    lua_settop(L,0);
+    lua_gc(L,LUA_GCCOLLECT);
 }
 
 static void script_allocations(lua_State *L, Ledger *state) {
@@ -1093,6 +1244,8 @@ static void lua_thread_handles(lua_State *L, Ledger *state) {
 
 static void alloc_test(void) {
     fresh_library_quotas();
+    base_rawset_quota();
+    move_quota();
     Ledger state = {.reject=1}, strings = {0};
     unsigned seed = luaL_makeseed(NULL);
     assert(!lua_newstate(tracked_alloc, &state, seed));
@@ -1146,8 +1299,10 @@ static void alloc_test(void) {
     dump_lifetimes(L, &state);
     object_lifetimes(L, &state);
     script_allocations(L, &state);
+    list_quota(L, &state);
     table_quotas(L, &state);
     rehash_quotas(L, &state);
+    reference_quota(L, &state);
     weak_table_retry(L, &state);
     library_quotas(L, &state);
     string_quota(L, &state);

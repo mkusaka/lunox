@@ -58,6 +58,21 @@ static void fresh_library_quotas(void) {
     lua_newtable(L);
     lua_pushvalue(L,1);
     lua_rawseti(L,LUA_REGISTRYINDEX,LUA_RIDX_GLOBALS);
+    /* The cached module still needs a slot in the new globals.
+     * Refusing its first hash node must leave the module reusable. */
+    if (sizeof(void *)==8) {
+        lua_pushcfunction(L,open_math_selected);
+        ledger.deny_part=24;
+        assert(lua_pcall(L,0,0,0)==LUA_ERRMEM);
+        ledger.deny_part=0;
+        assert(ledger.denied==24);
+        lua_pop(L,1);
+        assert(lua_getglobal(L,"math")==LUA_TNIL);
+        lua_pop(L,1);
+        luaL_openselectedlibs(L,LUA_MATHLIBK,0);
+        assert(lua_getglobal(L,"math")==LUA_TTABLE && lua_topointer(L,-1)==module);
+        lua_pop(L,1);
+    }
     luaL_openselectedlibs(L,LUA_GLIBK|LUA_LOADLIBK,0);
     assert(lua_getglobal(L,"_G")==LUA_TTABLE && lua_rawequal(L,1,-1));
     assert(lua_getglobal(L,"require")==LUA_TFUNCTION);

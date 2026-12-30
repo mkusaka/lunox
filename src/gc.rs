@@ -240,6 +240,38 @@ pub(super) fn apply(code: u8, x: i64) -> i64 {
     }
 }
 
+// Reference order matters: the overflow guards use the maximum
+// mantissa even when this particular ratio would still fit. For negative
+// inputs specify the VM's two's-complement extension independently of C.
+#[cfg(kani)]
+#[kani::proof]
+fn apply_parameter_order_and_saturation() {
+    let code = kani::any::<u8>();
+    let x = kani::any::<i64>();
+    let exponent = i32::from(code / 16).max(1) - 8;
+    let mantissa = i128::from(if code < 16 { code } else { 16 + code % 16 });
+    let limit = i128::from(i64::MAX) / 31;
+    let input = i128::from(x);
+    let product = input * mantissa;
+    let expected = if exponent >= 0 {
+        if input < limit >> exponent {
+            (product << exponent) as i64
+        } else {
+            i64::MAX
+        }
+    } else if input < limit {
+        (product as i64) >> -exponent
+    } else {
+        let reduced = input >> -exponent;
+        if reduced < limit {
+            i64::try_from(reduced * mantissa).unwrap()
+        } else {
+            i64::MAX
+        }
+    };
+    assert_eq!(apply(code, x), expected);
+}
+
 fn parameter(value: u32) -> usize {
     apply(encode(value), 100) as usize
 }

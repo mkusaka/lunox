@@ -153,8 +153,11 @@ and control flow through callbacks.
   blocks before a rehash. The client retains the old layout until the VM
   confirms migration, and reuses an unchanged array. A refusal leaves the
   original keys and address intact. This path retries locally without
-  collecting. Bulk stores, internal library objects and tables without host
-  identities can still grow using only the Rust allocator.
+  collecting. The checks also cover library registration, rawset, table.move
+  and reference slots. A final call or vararg in a table constructor can exceed the
+  original array hint. Both interpreters request the final list size before
+  storing those results. Optimized loop stores, internal library objects and
+  tables without host identities can still grow using only the Rust allocator.
   Objects without a constructor reservation can allocate on first pointer
   lookup.
   The state has inline space for `LUA_MINSTACK` distinct C functions

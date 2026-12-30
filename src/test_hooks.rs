@@ -133,7 +133,7 @@ impl Lua {
                 // chain. The ordinary registry already uses slots 2 and 3.
                 let head = match self.get(table, Int(1)) {
                     Nil | Bool(false) => {
-                        self.set(table, Key::Int(1), Int(0));
+                        self.checked_set(table, Key::Int(1), Int(0))?;
                         0
                     }
                     Int(n) if n >= 0 => n,
@@ -148,10 +148,10 @@ impl Lua {
                     if !matches!(next, Int(n) if n >= 0) {
                         return Err("invalid reference list".into());
                     }
-                    self.set(table, Key::Int(1), next);
+                    self.checked_set(table, Key::Int(1), next)?;
                     head
                 };
-                self.set(table, Key::Int(id), first.clone());
+                self.checked_set(table, Key::Int(id), first.clone())?;
                 Ok(vec![Int(id)])
             }
             "T.unref" => {
@@ -161,8 +161,8 @@ impl Lua {
                     if !matches!(head, Int(n) if n >= 0) {
                         return Err("invalid reference list".into());
                     }
-                    self.set(table, Key::Int(id), head);
-                    self.set(table, Key::Int(1), Int(id));
+                    self.checked_set(table, Key::Int(id), head)?;
+                    self.checked_set(table, Key::Int(1), Int(id))?;
                 }
                 Ok(vec![])
             }

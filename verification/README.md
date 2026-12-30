@@ -1267,4 +1267,8 @@ interval selected by the exponent. The ordinary Rust test enumerates
 all 396,801 in-range integers with an independent grid, checks
 monotonicity and a 16/17 lower bound, and exercises the upper tail.
 Integer percentages can lose precision twice, as in 33 → 32 → 31.
-Application to arbitrary signed values remains outside this check.
+The separate `apply_parameter_order_and_saturation` harness compares all
+byte codes and signed 64-bit inputs with a widened specification, including
+the fallback that shifts before multiplication. For negative inputs with
+overflow or a left shift, the specification describes Rust wrapping
+behavior. It makes no claim about undefined C behavior.

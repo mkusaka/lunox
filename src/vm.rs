@@ -115,6 +115,9 @@ mod string_call;
 #[path = "test_memory.rs"]
 mod test_memory;
 use storage::Table;
+
+type TableSlot = std::cell::LazyCell<Table>;
+
 // A closure captures bindings at declaration, sharing the cells of those
 // bindings. Objects only contain numeric references into the owning VM.
 type Slot = Rc<RefCell<Value>>;
@@ -275,7 +278,7 @@ struct CloseHandler {
 pub struct Lua {
     modules: [usize; 3],
     registry: usize,
-    tables: Vec<Table>,
+    tables: Vec<TableSlot>,
     metatables: HashMap<usize, usize>,
     primitive_metatables: [Option<usize>; 7],
     functions: Vec<Option<Rc<Closure>>>,
@@ -336,7 +339,7 @@ impl Lua {
             registry: 0,
             tables: {
                 let mut tables = Vec::with_capacity(32);
-                tables.push(Table::new());
+                tables.push(TableSlot::default());
                 tables
             },
             metatables: HashMap::new(),
@@ -399,15 +402,39 @@ impl Lua {
         self.tables[0].reserve(0, 40).expect("small global table");
         self.tables[0].insert(Key::literal(b"_G"), Value::Table(0));
         self.tables[0].insert(Key::literal(b"_VERSION"), bytes("Lua 5.5"));
-        // Bind each library in one pass. Keep the global and per-library
-        // iteration orders independent of the hash builder and preserve
-        // the original allocation order for registry and metatable IDs.
+        fn utf8_constants(table: &mut Table) {
+            let pattern = b"[\0-\x7f\xc2-\xfd][\x80-\xbf]*";
+            let key = Key::literal(b"charpattern");
+            table.insert(key, Value::bytes(pattern.to_vec()));
+        }
+        fn math_constants(table: &mut Table) {
+            for (field, value) in [
+                ("pi", Value::Float(std::f64::consts::PI)),
+                ("huge", Value::Float(f64::INFINITY)),
+                ("maxinteger", Value::Int(i64::MAX)),
+                ("mininteger", Value::Int(i64::MIN)),
+            ] {
+                table.insert(Key::literal(field.as_bytes()), value);
+            }
+        }
+        // Reserve the IDs immediately, including aliases in package.loaded
+        // and the string metatable. Initialize the contents on first field
+        // access, iteration, memory accounting or collection. Initializers
+        // have no VM references and cannot run guest code.
         macro_rules! library {
-            ($module:literal, $hint:literal, $($field:literal),+ $(,)?) => {{
+            ($module:literal, $hint:literal, $($field:literal),+ $(; $finish:ident)?) => {{
                 let id = self.alloc();
-                self.tables[id].reserve_fields($hint);
+                self.tables[id] = TableSlot::new(|| {
+                    let mut table = Table::new();
+                    table.reserve_fields($hint);
+                    table.install_natives(
+                        $module.len() + 1,
+                        &[$(concat!($module, ".", $field)),+],
+                    );
+                    $($finish(&mut table);)?
+                    table
+                });
                 self.tables[0].insert(Key::literal($module.as_bytes()), Value::Table(id));
-                self.tables[id].install_natives($module.len() + 1, &[$(concat!($module, ".", $field)),+]);
             }};
         }
         library!(
@@ -437,7 +464,7 @@ impl Lua {
             "tan",
             "tointeger",
             "type",
-            "ult"
+            "ult"; math_constants
         );
         library!(
             "debug",
@@ -503,25 +530,7 @@ impl Lua {
             "table", 8, "insert", "remove", "concat", "unpack", "pack", "move", "sort", "create"
         );
         self.tables[0].install_natives(0, &["type", "tonumber"]);
-        library!("utf8", 8, "char", "codes", "codepoint", "len", "offset");
-        if let Value::Table(utf8) = self.get_literal(0, b"utf8") {
-            let pattern = b"[\0-\x7f\xc2-\xfd][\x80-\xbf]*";
-            self.set(
-                utf8,
-                Key::literal(b"charpattern"),
-                Value::bytes(pattern.to_vec()),
-            );
-        }
-        if let Value::Table(math) = self.get_literal(0, b"math") {
-            for (field, value) in [
-                ("pi", Value::Float(std::f64::consts::PI)),
-                ("huge", Value::Float(f64::INFINITY)),
-                ("maxinteger", Value::Int(i64::MAX)),
-                ("mininteger", Value::Int(i64::MIN)),
-            ] {
-                self.set(math, Key::literal(field.as_bytes()), value);
-            }
-        }
+        library!("utf8", 8, "char", "codes", "codepoint", "len", "offset"; utf8_constants);
     }
 
     /// Bind a Rust callback as a global Lua function.
@@ -662,7 +671,7 @@ impl Lua {
     }
 
     fn guest_table(&mut self) -> Result<usize> {
-        self.test_table_alloc(size_of::<Table>())?;
+        self.test_table_alloc(size_of::<TableSlot>())?;
         self.allocate_guest_slot()
     }
 
@@ -724,7 +733,7 @@ impl Lua {
             return id;
         }
         let id = self.tables.len();
-        self.tables.push(Table::new());
+        self.tables.push(TableSlot::default());
         id
     }
 
@@ -1190,7 +1199,7 @@ impl Lua {
                             vec![self.one(env, e)?]
                         };
                         if i + 1 == fields.len() && !vals.is_empty() {
-                            self.tables[id].ensure_array_size(seq as usize - 1 + vals.len())?;
+                            self.reserve_list(id, seq as usize - 1 + vals.len())?;
                         }
                         for v in vals {
                             self.checked_set(id, Key::Int(seq), v)?;
@@ -2435,7 +2444,7 @@ impl Lua {
             "rawset" => {
                 let id = table_id(first)?;
                 let key = Key::new(at(&args, 1)).ok_or("invalid table key")?;
-                self.set(id, key, at(&args, 2));
+                self.checked_set(id, key, at(&args, 2))?;
                 Value::Table(id)
             }
             _ if name.starts_with("table.") => return self.table_lib(name, args),
@@ -2574,6 +2583,39 @@ mod warnings;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unused_modules_keep_their_identity_without_building_fields() -> Result<()> {
+        let mut vm = Lua::new();
+        vm.mark_final_script();
+        assert_eq!(vm.run(b"return 2 + 3")?, vec![Value::Int(5)]);
+        for name in ["math", "debug", "string", "coroutine", "table", "utf8"] {
+            let module = vm.get_literal(0, name.as_bytes());
+            let Value::Table(id) = module else {
+                panic!("missing library {name}")
+            };
+            assert_eq!(vm.get_literal(vm.modules[2], name.as_bytes()), module);
+            assert!(TableSlot::get(&vm.tables[id]).is_none(), "{name}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn first_write_through_loaded_survives_collection() -> Result<()> {
+        let mut vm = Lua::new();
+        vm.run(
+            br#"
+            package.loaded.math.pi = 7
+            rawset(package.loaded.utf8, "charpattern", nil)
+            package.loaded.string.upper = function() return "custom" end
+            collectgarbage()
+            assert(math.pi == 7 and math.mininteger < 0 and math.abs(-1) == 1)
+            assert(utf8.charpattern == nil and utf8.len("x") == 1)
+            assert(("x"):upper() == "custom")
+            "#,
+        )?;
+        Ok(())
+    }
 
     #[test]
     fn bootstrap_preserves_scalar_storage_and_guest_accounting() -> Result<()> {

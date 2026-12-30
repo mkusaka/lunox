@@ -18,7 +18,7 @@ impl Lua {
             .collect();
         let table = self.library_table(entries.len())?;
         for (key, value) in entries {
-            self.set(table, key, value);
+            self.checked_set(table, key, value)?;
         }
         Ok(table)
     }
@@ -28,7 +28,7 @@ impl Lua {
             id
         } else {
             let id = self.library_table(0)?;
-            self.set(self.registry, Key::literal(field), Table(id));
+            self.checked_set(self.registry, Key::literal(field), Table(id))?;
             id
         };
         self.modules[index] = table;
@@ -62,7 +62,7 @@ impl Lua {
             self.host_new_table(globals, 0, base.len())?;
         }
         for (key, value) in base {
-            self.set(globals, key, value);
+            self.checked_set(globals, key, value)?;
         }
         Ok(Table(globals))
     }
@@ -84,31 +84,31 @@ impl Lua {
         match key.as_slice() {
             b"string" => {
                 let mt = self.copy_library(string_mt)?;
-                self.set(mt, Key::literal(b"__index"), Table(table));
+                self.checked_set(mt, Key::literal(b"__index"), Table(table))?;
                 self.set_raw_metatable(&bytes(""), Some(mt));
             }
             b"package" => {
                 let loaded = self.module_registry(2, b"_LOADED")?;
                 let preload = self.module_registry(1, b"_PRELOAD")?;
-                self.set(table, Key::literal(b"loaded"), Table(loaded));
-                self.set(table, Key::literal(b"preload"), Table(preload));
+                self.checked_set(table, Key::literal(b"loaded"), Table(loaded))?;
+                self.checked_set(table, Key::literal(b"preload"), Table(preload))?;
                 if let Table(original) = self.get_literal(template, b"searchers") {
                     let searchers = self.copy_library(original)?;
-                    self.set(table, Key::literal(b"searchers"), Table(searchers));
+                    self.checked_set(table, Key::literal(b"searchers"), Table(searchers))?;
                 }
                 self.modules[0] = table;
-                self.set(
+                self.checked_set(
                     table_id(self.host_globals())?,
                     Key::literal(b"require"),
                     Native("require"),
-                );
+                )?;
             }
             b"io" => {
-                self.set(
+                self.checked_set(
                     self.registry,
                     Key::literal(b"_IO_output"),
                     Userdata(self.stdout_id),
-                );
+                )?;
             }
             _ => {}
         }
@@ -128,9 +128,9 @@ impl Lua {
             let mut value = self.get_literal(loaded, name);
             if !truth(&value) {
                 value = self.peer_library(Value::bytes(name.to_vec()))?;
-                self.set(loaded, Key::literal(name), value.clone());
+                self.checked_set(loaded, Key::literal(name), value.clone())?;
             }
-            self.set(table_id(self.host_globals())?, Key::literal(name), value);
+            self.checked_set(table_id(self.host_globals())?, Key::literal(name), value)?;
         }
         Ok(())
     }

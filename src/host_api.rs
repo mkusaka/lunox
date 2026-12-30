@@ -266,7 +266,7 @@ impl Lua {
             closing: Default::default(),
             objects: Default::default(),
         }));
-        vm.tables[vm.modules[2]] = super::Table::new();
+        vm.tables[vm.modules[2]] = super::TableSlot::default();
         vm.tables.swap(0, saved);
         vm.roots.value(&Table(saved));
         for k in ["_LOADED", "_PRELOAD", "_IO_output"] {
@@ -541,10 +541,14 @@ impl Lua {
     }
 
     #[cfg(target_os = "linux")]
-    pub(super) fn host_prepare_insert(&mut self, id: usize, key: &Key) -> Result<()> {
+    pub(super) fn host_prepare_growth(
+        &mut self,
+        id: usize,
+        change: super::storage::Growth<'_>,
+    ) -> Result<()> {
         let peer = self.peer.as_ref().ok_or("no host")?;
         let mut approved = None;
-        let result = self.tables[id].prepare_with(key, |array, slots| {
+        let result = self.tables[id].prepare_with(change, |array, slots| {
             let table = super::gc::Object::Table(id);
             let Some(&wire) = peer.identities.get(&table) else {
                 return Ok(());

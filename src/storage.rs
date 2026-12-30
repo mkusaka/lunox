@@ -8,6 +8,11 @@ mod growth;
 
 type Entry = (Key, Value);
 
+pub(super) enum Growth<'a> {
+    Insert(&'a Key),
+    List(usize),
+}
+
 #[derive(Default)]
 pub(super) struct Table {
     // Positive integer keys are implicit in the slot index.
@@ -241,7 +246,7 @@ impl Table {
     // place; appends do not scan or rebuild the existing entries.
     #[inline]
     pub(super) fn prepare_insert(&mut self, key: &Key) -> Result<()> {
-        self.prepare_with(key, |_, _| Ok(()))
+        self.prepare_with(Growth::Insert(key), |_, _| Ok(()))
     }
 
     // Approval must precede any migration. A rejected plan leaves the
@@ -249,9 +254,13 @@ impl Table {
     #[inline]
     pub(super) fn prepare_with(
         &mut self,
-        key: &Key,
+        change: Growth<'_>,
         approve: impl FnOnce(usize, usize) -> Result<()>,
     ) -> Result<()> {
+        let key = match change {
+            Growth::List(size) => return self.ensure_array_size(size, approve),
+            Growth::Insert(key) => key,
+        };
         let offset = Self::offset(key);
         if offset.is_some_and(|i| i < self.array.capacity())
             || self.sparse.len() < self.sparse.capacity()
@@ -391,12 +400,17 @@ impl Table {
         }
     }
 
-    pub(super) fn ensure_array_size(&mut self, size: usize) -> Result<()> {
+    fn ensure_array_size(
+        &mut self,
+        size: usize,
+        approve: impl FnOnce(usize, usize) -> Result<()>,
+    ) -> Result<()> {
         self.materialize();
         if size > self.array.capacity() {
             if size > growth::MAX_HINT {
                 return Err("table overflow".into());
             }
+            approve(size, self.sparse.capacity())?;
             self.array
                 .try_reserve_exact(size - self.array.len())
                 .map_err(|_| "not enough memory")?;
@@ -753,6 +767,28 @@ mod tests {
     use std::collections::BTreeMap;
 
     #[test]
+    fn denied_list_growth_preserves_capacity_and_sparse_keys() -> Result<()> {
+        let mut table = Table::new();
+        table.reserve(1, 2)?;
+        table.insert(Key::Int(1), Value::Int(71));
+        table.insert(Key::Int(3), Value::Int(73));
+        let before = table.guest_storage_bytes();
+        let denied = table.prepare_with(Growth::List(3), |size, slots| {
+            assert_eq!((size, slots), (3, 2));
+            Err("denied".into())
+        });
+        assert_eq!(denied, Err("denied".into()));
+        assert_eq!(table.guest_storage_bytes(), before);
+        assert_eq!(table.get(&Key::Int(1)), Some(Value::Int(71)));
+        assert_eq!(table.get(&Key::Int(3)), Some(Value::Int(73)));
+        table.prepare_with(Growth::List(3), |_, _| Ok(()))?;
+        table.prepare_with(Growth::List(3), |_, _| panic!("already reserved"))?;
+        assert_eq!(table.get(&Key::Int(3)), Some(Value::Int(73)));
+        assert_eq!(table.len(), 2);
+        Ok(())
+    }
+
+    #[test]
     fn deferred_native_index_preserves_deletions_revival_and_growth() -> Result<()> {
         let fields = ["m.a", "m.b", "m.c", "m.d"];
         let mut lazy = Table::new();
@@ -771,7 +807,7 @@ mod tests {
             assert!(lazy.get(&Key::bytes(absent.to_vec())).is_none());
         }
         for table in [&mut lazy, &mut normal] {
-            table.ensure_array_size(8)?;
+            table.prepare_with(Growth::List(8), |_, _| Ok(()))?;
             table.insert(Key::Int(7), Value::Int(42));
         }
         assert!(lazy.index.is_empty());
