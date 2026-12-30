@@ -2816,9 +2816,19 @@ impl Lua {
         self.check_exit()?;
         let mark = self.roots.mark();
         self.roots.value(&f);
+        // A direct C callback takes ownership of its arguments once its
+        // editable API stack is installed. Keep the function itself live.
+        #[cfg(feature = "c-host")]
+        let callback = match &f {
+            Value::Function(id) if matches!(self.callbacks.get(id), Some(Callback::Peer(handle)) if *handle >= 0) => {
+                Some(self.roots.mark())
+            }
+            _ => None,
+        };
         self.roots.values(&args);
-        // Generic, protected and host invocations retain their inputs.
         let retained = self.roots.mark();
+        #[cfg(feature = "c-host")]
+        let retained = callback.unwrap_or(retained);
         let limit = 64;
         #[cfg(all(feature = "c-host", target_os = "linux"))]
         let limit = if self.depth >= limit {

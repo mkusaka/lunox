@@ -1082,9 +1082,7 @@ impl FailedCallback {
                 or host.index(nested_begin) >= host.index(nested_end)
                 or rust.count(restore_failed) != 1 or rust.index(expose) >= rust.index(restore_failed)):
             raise ValueError("review resumed native depth and failed callback order")
-        publish = """            let caller = self.threads.current;
-            let current = id == caller;
-            let mut markers = vec![];
+        publish = """            let mut markers = vec![];
             let mut borrowed = false;
             let mut saved_close = None;
             // A call on another Lua thread can enter a native callback,
@@ -1123,6 +1121,7 @@ impl FailedCallback {
         restore = """            if !current {
                 *self.host_slots(id) = std::mem::take(&mut other.values);
                 std::mem::swap(self.host_slots(caller), &mut s.values);
+                self.roots.update_host_stack(s);
                 let peer = self.peer.as_mut().unwrap();
                 peer.closing.insert(id, markers);
                 closing = peer.closing.remove(&caller).unwrap_or_default();
@@ -2242,6 +2241,71 @@ void lua_rawseti(lua_State *L,int i,lua_Integer k) {
                 or call_vm.count("let mut active = self.active_handler(function, caller.is_some());") != 1
                 or call_vm.count("let success = if caller.is_some() && !self.debug_state.hook_enabled {\n                    self.debug_state.pop_success(name)") != 1):
             raise ValueError("review synchronous C prefix and Lua protected call slots")
+        invoke = (ROOT / "src/vm.rs").read_text(encoding="utf8")
+        direct_retain = """        let mark = self.roots.mark();
+        self.roots.value(&f);
+        // A direct C callback takes ownership of its arguments once its
+        // editable API stack is installed. Keep the function itself live.
+        #[cfg(feature = "c-host")]
+        let callback = match &f {
+            Value::Function(id) if matches!(self.callbacks.get(id), Some(Callback::Peer(handle)) if *handle >= 0) => {
+                Some(self.roots.mark())
+            }
+            _ => None,
+        };
+        self.roots.values(&args);
+        let retained = self.roots.mark();
+        #[cfg(feature = "c-host")]
+        let retained = callback.unwrap_or(retained);"""
+        direct_setup = """        s.values = args;
+        s.registry = Table(self.registry);
+        s.upvalues = self.callback_slots[&id].clone();
+        send(
+            Reply::Call,
+            handle,
+            &(self.threads.current as i64).to_le_bytes(),
+        )?;"""
+        direct_handoff = """        // Each request now traces the current row, including any edits.
+        self.roots.restore(caller);
+        self.roots.value(&Function(id));
+        let result = self.host_callback_session(&mut s, vec![]);"""
+        request_root = """            let mark = self.roots.mark();
+            // Hold the request target across reentrant calls and GC.
+            // Between calls the client must root the thread in Lua.
+            self.roots.value(&Thread(id));
+            let caller = self.threads.current;
+            let current = id == caller;
+            if current {
+                self.roots.host_stack(s);
+            } else {
+                // The parked thread traces its own editable row below.
+                // A snapshot would retain values replaced by reentry.
+                self.roots.value(&Thread(caller));
+                self.roots.clear_host_stack(s);
+            }
+            for cell in &s.upvalues {
+                self.roots.slot(cell)
+            }"""
+        direct_entry = """    pub(super) fn host_callback(
+        &mut self,
+        handle: i64,
+        id: usize,
+        args: Values,
+        caller: super::gc::Mark,
+    ) -> Result<Values> {
+        if handle < 0 {"""
+        threads = (ROOT / "src/coroutine.rs").read_text(encoding="utf8")
+        if (threads.count("if let Some(values) = self.test_slots.get(&id) {\n            values.iter().for_each(&mut visit);") != 1
+                or gc.count(".trace(id, |v| queue.extend(Object::from_value(v)));") != 1):
+            raise ValueError("review parked caller row collection roots")
+        if (invoke.count(direct_retain) != 1
+                or host.count(direct_setup) != 1
+                or host.count(direct_handoff) != 1
+                or host.count(request_root) != 1
+                or host.index(direct_setup) >= host.index(direct_handoff)
+                or host.count(direct_entry) != 1
+                or host.index(direct_entry) >= host.index(direct_setup)):
+            raise ValueError("review direct callback request root handoff")
         tree = """            Expr::Concat(parts) => {
                 // Evaluate left to right before invoking any __concat
                 // handlers, then combine the values right to left.
@@ -9803,6 +9867,125 @@ fn primitive_math_with_mul(
             or source.count(load_pool) != 1
             or validate.count(load_validation) != 1):
         raise ValueError("review register loads, pool conversion and literal PC advancement")
+    numeric_loop = (ROOT / "src/numeric_loop.rs").read_text(encoding="utf8")
+    register_loop = (ROOT / "src/register_loop.rs").read_text(encoding="utf8")
+    for_prepare = """                Opcode::Forprep => {
+                    if let Some(control) = crate::numeric_loop::Control::prepare(
+                        r.read(a)?,
+                        r.read(a + 1)?,
+                        r.read(a + 2)?,
+                    )
+                    .map_err(|err| {
+                        let mut prefix = self.instruction_prefix(r);
+                        if prefix.is_none() && r.function.proto.source.is_none() {
+                            prefix = Some(b"?:?: ".to_vec());
+                        }
+                        self.for_error(prefix, err)
+                    })? {
+                        r.write(a, control.counter)?;
+                        r.write(a + 1, control.step)?;
+                        r.write(a + 2, control.index)?;
+                        register_loop::accelerate(self, r, a, ins.bx())?;
+                    } else {
+                        r.jump(ins.bx() as i64 + 1)?;
+                    }
+                }"""
+    for_control = """    pub fn from_slots([counter, step, index]: [Value; 3]) -> Self {
+        Self {
+            counter,
+            step,
+            index,
+        }
+    }
+
+    pub fn prepare(
+        initial: Value,
+        limit: Value,
+        step: Value,
+    ) -> Result<Option<Self>, crate::ops::ForError> {
+        let (index, limit, step) = crate::ops::numeric_for(initial, limit, step)?;
+        let counter = match (&index, limit, &step) {
+            (Int(start), bound, Int(delta)) => {
+                let end = match bound {
+                    Int(i) => i,
+                    Float(f) => {
+                        let Some(end) = float_limit(f, *delta > 0) else {
+                            return Ok(None);
+                        };
+                        end
+                    }
+                    _ => return Err(crate::ops::ForError::InvalidLimit),
+                };
+                let Some(remaining) = integer_remaining(*start, end, *delta) else {
+                    return Ok(None);
+                };
+                Int(remaining as i64)
+            }
+            (Float(x), Float(end), Float(delta)) => {
+                if if *delta > 0.0 { end < *x } else { *x < end } {
+                    return Ok(None);
+                }
+                Float(end)
+            }
+            _ => return Err(crate::ops::ForError::InvalidLoop),
+        };
+        Ok(Some(Self {
+            counter,
+            step,
+            index,
+        }))
+    }"""
+    for_control_advance = """    pub fn advance(&mut self) -> Result<bool, String> {
+        match (&mut self.counter, &self.step, &mut self.index) {
+            (Int(count), Int(delta), Int(x)) => {
+                let Some((remaining, next)) = integer_next(*count as u64, *x, *delta) else {
+                    return Ok(false);
+                };
+                *count = remaining as i64;
+                *x = next;
+            }"""
+    for_numeric_conversion = """    if matches!((&initial, &step), (Int(_), Int(_))) {
+        if matches!(step, Int(0)) {
+            return Err(ForError::ZeroStep);
+        }
+        let bound = number(&limit).ok_or(ForError::Limit(limit))?;
+        return Ok((initial, bound, step));
+    }
+    let bound = to_float(&limit).ok_or(ForError::Limit(limit))?;
+    let delta = to_float(&step).ok_or(ForError::Step(step))?;"""
+    for_validate = """        Forprep => {
+            span(a, 3)?;
+            let tail = require(p, next + ins.bx(), Forloop)?;
+            if !loop_matches(ins, tail, false) {
+                return Err("numeric loop uses different registers".into());
+            }
+        }"""
+    for_tail_validate = """        Forloop | Tforloop => {
+            span(a, if name == Forloop { 3 } else { 4 })?;
+            loop_header(p, pc, ins, name == Tforloop)?;"""
+    for_acceleration_guard = """pub(super) fn accelerate(vm: &mut Lua, r: &Frame, a: usize, len: usize) -> Result<()> {
+    if vm.budget.is_some()
+        || vm.debug_state.hook_enabled
+        || vm.collector.due()
+        || vm.depth >= 16
+        || vm.test_heap.is_some()
+        // Both ordinary and suspendable frames now have closure owners.
+        // A host can also resume thread zero. Its yield depth stays set.
+        || vm.threads.current != 0
+        || vm.threads.yield_depth.is_some()
+        || !vm.upvalue_ids.joined.is_empty()
+        || r.top.is_some()
+    {
+        return Ok(());
+    }"""
+    if (source.count(for_prepare) != 1
+            or numeric_loop.count(for_control) != 1
+            or numeric_loop.count(for_control_advance) != 1
+            or ops.count(for_numeric_conversion) != 1
+            or validate.count(for_validate) != 1
+            or validate.count(for_tail_validate) != 1
+            or register_loop.count(for_acceleration_guard) != 1):
+        raise ValueError("review scalar numeric FORPREP and FORLOOP dispatch")
     print("register wire tags, operand methods and selected dispatch arms match")
 
 

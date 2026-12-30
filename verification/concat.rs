@@ -1495,6 +1495,62 @@ proof fn rebuild_after_root_mark(
         implies (#[trigger] restored[i]) == expected[i] by {};
 }
 
+// The caller's root prefix is owned by an enclosing scope. Only roots
+// added after its mark are subject to the handoff or final rollback.
+spec fn peer_argument_root_scope(
+    caller: Seq<usize>, function: usize, arguments: Seq<usize>, direct: bool,
+) -> Seq<usize> {
+    if direct { caller.push(function) } else { caller.push(function) + arguments }
+}
+
+fn handoff_direct_callback_roots(
+    roots: &mut Vec<usize>, caller_mark: usize, callback: usize,
+)
+    requires caller_mark <= old(roots)@.len(), caller_mark < usize::MAX,
+    ensures final(roots)@ =~= old(roots)@.take(caller_mark as int).push(callback),
+{
+    roots.truncate(caller_mark);
+    roots.push(callback);
+}
+
+// The worker has no guest checkpoint at the transport wait. Reentrant
+// request scopes trace the row currently installed, not its entry copy.
+proof fn direct_request_uses_live_row(
+    caller: Seq<usize>, callback: usize, arguments: Seq<usize>,
+    row: Seq<usize>, upvalues: Seq<usize>, thread: usize,
+)
+    ensures ({
+        let before = peer_argument_root_scope(caller, callback, arguments, false);
+        let retained = peer_argument_root_scope(caller, callback, arguments, true);
+        let request = retained.push(thread) + row + upvalues;
+        &&& before.take((caller.len() + 1) as int) =~= retained
+        &&& retained.take(caller.len() as int) =~= caller
+        &&& request.subrange((retained.len() + 1) as int,
+            (retained.len() + 1 + row.len()) as int) =~= row
+        &&& request.take(retained.len() as int) =~= retained
+    }),
+{}
+
+// During cross-thread dispatch the caller's mutable row belongs to
+// the parked thread; the other row is rooted as the request stack.
+fn park_cross_thread_rows(
+    caller: Vec<usize>, other: Vec<usize>, parked_caller: Vec<usize>,
+) -> (out: (Vec<usize>, Vec<usize>, Vec<usize>))
+    ensures out.0@ == parked_caller@, out.1@ == caller@, out.2@ == other@,
+{
+    (parked_caller, caller, other)
+}
+
+// Edits made through the parked caller's row return to its active
+// stack. The refreshed snapshot uses that row, after the exchange.
+fn restore_cross_thread_rows(
+    parked_caller: Vec<usize>, caller_stash: Vec<usize>, other: Vec<usize>,
+) -> (out: (Vec<usize>, Vec<usize>, Vec<usize>))
+    ensures out.0@ == parked_caller@, out.1@ == caller_stash@, out.2@ == other@,
+{
+    (parked_caller, caller_stash, other)
+}
+
 // Unary arithmetic publishes both the original operand and its duplicate
 // before dispatch. Failure keeps both slots, including callback edits.
 fn duplicate_operator_operand(slots: &mut Vec<usize>)

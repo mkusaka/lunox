@@ -1053,6 +1053,16 @@ pin the load arms, validated slot spans, pool access and EXTRAARG
 decoding. The scalar proof abstracts literal materialization from the
 pool and represents the exact signed input to the LOADF cast.
 
+The `execute_integer_for` specialization connects FORPREP and
+FORLOOP to the integer control kernels. FORPREP stores the count,
+step and initial index or skips an empty loop. FORLOOP reads the
+current control values, writes back only the decremented count and
+next index when active, and selects the encoded back edge. The
+checker pins conversion, slot order, validation and the guard that
+can bypass acceleration. This projection assumes an admitted
+instruction, all-integer controls, a nonzero initial step and that
+FORPREP does not accelerate, for example when a budget is set.
+
 ## Arithmetic and runtime models
 
 [`floor.rs`](floor.rs) verifies the signed `floor_pair` kernel from
@@ -3323,6 +3333,26 @@ are truncated. The model projects stack addresses as stable identity
 tokens during registrations and checks the selective replacement.
 Other roots and the actual lifetime of registered API stack addresses
 remain assumptions of the projection.
+
+A direct C callback retains its input roots through setup and the
+entry hook. After installing its API stack the worker restores the
+caller's mark and roots the callback itself. While waiting for a
+request the worker does not run guest code. Each reentrant request
+roots the current API row and its upvalues before invoking guest
+operations. The projection preserves the enclosing root prefix and
+selects the live row rather than the original argument snapshot.
+It assumes the transport wait has no guest checkpoint and other
+owners independently retain any aliased arguments.
+
+For a cross-thread request, both thread identities are rooted and
+the caller's current row becomes its parked thread row. The stale
+caller snapshot is cleared before guest operations. The collector
+traces the rooted thread's parked row alongside the other request
+row. Common cleanup swaps the edited caller row back and refreshes
+matching root registrations. This model covers dispatch that reaches
+the common cleanup, including a guest error returned through the
+request result. Fatal protocol or transport exits are outside that
+scope.
 
 This slice assumes ordinary byte-string operands, disjoint register cells,
 a representable total length and no intervening hook or collection effect.

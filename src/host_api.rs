@@ -810,6 +810,9 @@ impl Lua {
         } else {
             None
         };
+        // Each request now traces the current row, including any edits.
+        self.roots.restore(caller);
+        self.roots.value(&Function(id));
         let result = self.host_callback_session(&mut s, vec![]);
         if let Some(previous) = saved
             && let Some(failure) = &mut self.threads.peer_failure
@@ -1583,13 +1586,20 @@ impl Lua {
             // Hold the request target across reentrant calls and GC.
             // Between calls the client must root the thread in Lua.
             self.roots.value(&Thread(id));
-            self.roots.host_stack(s);
+            let caller = self.threads.current;
+            let current = id == caller;
+            if current {
+                self.roots.host_stack(s);
+            } else {
+                // The parked thread traces its own editable row below.
+                // A snapshot would retain values replaced by reentry.
+                self.roots.value(&Thread(caller));
+                self.roots.clear_host_stack(s);
+            }
             for cell in &s.upvalues {
                 self.roots.slot(cell)
             }
 
-            let caller = self.threads.current;
-            let current = id == caller;
             let mut markers = vec![];
             let mut borrowed = false;
             let mut saved_close = None;
@@ -1864,6 +1874,7 @@ impl Lua {
             if !current {
                 *self.host_slots(id) = std::mem::take(&mut other.values);
                 std::mem::swap(self.host_slots(caller), &mut s.values);
+                self.roots.update_host_stack(s);
                 let peer = self.peer.as_mut().unwrap();
                 peer.closing.insert(id, markers);
                 closing = peer.closing.remove(&caller).unwrap_or_default();

@@ -796,6 +796,39 @@ fn execute_register_load(r: &mut Frame) -> (out: Result<()>)
     step(r)
 }
 
+// The scalar path assumes FORPREP did not enter the accelerator.
+// FORLOOP reads the live control registers, including an edited step.
+fn execute_integer_for(r: &mut Frame) -> (out: Result<()>)
+    requires
+        old(r).pc < old(r).code.len(),
+        tag(old(r).code@[old(r).pc as int]) == 73 || tag(old(r).code@[old(r).pc as int]) == 74,
+        valid(old(r).code@[old(r).pc as int], old(r).regs@,
+            old(r).constants@, old(r).pc as int, old(r).code@),
+    ensures
+        out.is_ok(),
+        final(r).code@ == old(r).code@,
+        final(r).constants@ == old(r).constants@,
+        ({
+            let w = old(r).code@[old(r).pc as int];
+            let a = a_of(w);
+            let pc = old(r).pc as int;
+            let regs = old(r).regs@;
+            if tag(w) == 74 {
+                &&& final(r).regs@ == prepare_regs(regs, a)
+                &&& final(r).pc == if prepared(regs, a).is_none() {
+                    pc + 2 + bx_of(w)
+                } else { pc + 1 }
+            } else {
+                &&& final(r).regs@ == advance_regs(regs, a)
+                &&& final(r).pc == if regs[a]->Int_0 as u64 == 0 {
+                    pc + 1
+                } else { pc + 1 - bx_of(w) }
+            }
+        }),
+{
+    step(r)
+}
+
 fn step(r:&mut Frame) -> (out:Result<()>)
     requires
         old(r).pc < old(r).code.len(),

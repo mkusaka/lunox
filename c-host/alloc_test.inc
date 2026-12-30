@@ -9891,8 +9891,10 @@ static void check_yield_external_prefix(void) {
     assert(disposed==1);
 }
 
+enum { LIVE_LEN, LIVE_PCALL, LIVE_ARGUMENT, LIVE_USERVALUE, LIVE_UPVALUE };
+
 typedef struct {
-    int protected, external, disposed;
+    int route, external, disposed;
 } LivePrefixRelease;
 
 static void *dispose_live_external(void *ud, void *ptr, size_t old, size_t new_size) {
@@ -9914,12 +9916,26 @@ static int clear_live_prefix(lua_State *L) {
     LivePrefixRelease *probe=lua_touserdata(L,lua_upvalueindex(1));
     assert(probe && !probe->disposed);
     lua_Debug caller;
-    assert(lua_getstack(L,probe->protected ? 2 : 1,&caller));
+    assert(lua_getstack(L,probe->route==LIVE_PCALL ? 2 : 1,&caller));
     assert(lua_getlocal(L,&caller,1));
     assert(lua_type(L,-1)==(probe->external ? LUA_TSTRING : LUA_TTABLE));
     lua_pop(L,1);
     lua_pushnil(L);
     assert(lua_setlocal(L,&caller,1));
+    if (probe->route>=LIVE_ARGUMENT) {
+        /* Only the callee argument, user value or upvalue still owns it. */
+        assert(lua_gc(L,LUA_GCCOLLECT)==0 && probe->disposed==0);
+        if (probe->route==LIVE_ARGUMENT) {
+            assert(lua_gettop(L)==1);
+            lua_pop(L,1);
+        } else if (probe->route==LIVE_USERVALUE) {
+            lua_pushnil(L);
+            assert(lua_setiuservalue(L,1,1));
+        } else {
+            lua_pushnil(L);
+            lua_replace(L,lua_upvalueindex(2));
+        }
+    }
     assert(lua_gc(L,LUA_GCCOLLECT)==0 && probe->disposed==1);
     lua_pushinteger(L,99);
     return 1;
@@ -9941,7 +9957,18 @@ static int collect_live_prefix(lua_State *L) {
         lua_setfield(L,-2,"__gc");
         lua_setmetatable(L,1);
     }
-    if (probe->protected) {
+    if (probe->route==LIVE_UPVALUE) {
+        lua_pushlightuserdata(L,probe);
+        lua_pushvalue(L,1);
+        lua_pushcclosure(L,clear_live_prefix,2);
+        lua_call(L,0,1);
+    } else if (probe->route>=LIVE_ARGUMENT) {
+        lua_getglobal(L,"clear_live_prefix");
+        if (probe->route==LIVE_USERVALUE) lua_newuserdatauv(L,1,1);
+        lua_pushvalue(L,1);
+        if (probe->route==LIVE_USERVALUE) assert(lua_setiuservalue(L,-2,1));
+        lua_call(L,1,1);
+    } else if (probe->route==LIVE_PCALL) {
         assert(luaL_loadstring(L,"local value=clear_live_prefix(); return value")==LUA_OK);
         assert(lua_pcall(L,0,1,0)==LUA_OK);
     } else {
@@ -9958,9 +9985,9 @@ static int collect_live_prefix(lua_State *L) {
 }
 
 static void check_live_prefix_release(void) {
-    for (int protected=0;protected<=1;++protected) {
+    for (int route=LIVE_LEN;route<=LIVE_UPVALUE;++route) {
         for (int external=0;external<=1;++external) {
-            LivePrefixRelease probe={protected,external,0};
+            LivePrefixRelease probe={route,external,0};
             lua_State *L=luaL_newstate();
             assert(L);
             lua_pushlightuserdata(L,&probe);
@@ -10039,6 +10066,84 @@ static void check_yield_live_handler(void) {
         lua_pop(L,1);
     }
     lua_close(L);
+}
+
+typedef struct {
+    LivePrefixRelease release;
+    lua_State *caller;
+    int alias;
+} CrossThreadPrefix;
+
+static int edit_cross_thread_prefix(lua_State *L) {
+    CrossThreadPrefix *probe=lua_touserdata(L,lua_upvalueindex(1));
+    lua_State *caller=probe->caller;
+    int top=probe->alias==1 ? 3 : 2;
+    assert(L!=caller && lua_gettop(caller)==top);
+    assert(lua_type(caller,1)==(probe->release.external ? LUA_TSTRING : LUA_TTABLE));
+    assert(lua_gc(L,LUA_GCCOLLECT)==0 && !probe->release.disposed);
+    lua_pushnil(caller);
+    lua_replace(caller,1);
+    assert(lua_isnil(caller,1) && lua_gettop(caller)==top);
+    assert(lua_gc(L,LUA_GCCOLLECT)==0 && probe->release.disposed==(probe->alias==0));
+    if (probe->alias==1) {
+        lua_pushnil(caller);
+        lua_replace(caller,2);
+    } else if (probe->alias==2) {
+        lua_pushnil(caller);
+        lua_rawsetp(caller,LUA_REGISTRYINDEX,probe);
+    }
+    assert(lua_gc(L,LUA_GCCOLLECT)==0 && probe->release.disposed==1);
+    return 0;
+}
+
+static int cross_thread_prefix_outer(lua_State *L) {
+    CrossThreadPrefix *probe=lua_touserdata(L,lua_upvalueindex(1));
+    assert(L==probe->caller);
+    if (probe->release.external) {
+        char *buffer=malloc(5);
+        assert(buffer);
+        memcpy(buffer,"held",5);
+        assert(lua_pushexternalstring(L,buffer,4,dispose_live_external,&probe->release)==buffer);
+    } else {
+        lua_newtable(L);
+        lua_newtable(L);
+        lua_pushlightuserdata(L,&probe->release);
+        lua_pushcclosure(L,dispose_live_table,1);
+        lua_setfield(L,-2,"__gc");
+        lua_setmetatable(L,1);
+    }
+    if (probe->alias==1) lua_pushvalue(L,1);
+    else if (probe->alias==2) {
+        lua_pushvalue(L,1);
+        lua_rawsetp(L,LUA_REGISTRYINDEX,probe);
+    }
+    lua_State *T=lua_newthread(L);
+    lua_pushlightuserdata(T,probe);
+    lua_pushcclosure(T,edit_cross_thread_prefix,1);
+    lua_call(T,0,0);
+    assert(lua_isnil(L,1) && lua_gc(L,LUA_GCCOLLECT)==0 && probe->release.disposed==1);
+    return 0;
+}
+
+static void check_cross_thread_prefix(void) {
+    for (int child=0;child<=1;++child) {
+        for (int external=0;external<=1;++external) {
+            for (int alias=0;alias<=2;++alias) {
+                lua_State *L=luaL_newstate();
+                assert(L);
+                lua_State *caller=child ? lua_newthread(L) : L;
+                CrossThreadPrefix probe={{0,external,0},caller,alias};
+                lua_pushlightuserdata(caller,&probe);
+                lua_pushcclosure(caller,cross_thread_prefix_outer,1);
+                if (child) {
+                    int n=-1;
+                    assert(lua_resume(caller,L,0,&n)==LUA_OK && n==0);
+                } else lua_call(caller,0,0);
+                lua_close(L);
+                assert(probe.release.disposed==1);
+            }
+        }
+    }
 }
 
 static void guest_finalizer_reservation(void) {
@@ -10189,6 +10294,7 @@ static void alloc_test(void) {
     check_yield_external_prefix();
     check_live_prefix_release();
     check_yield_live_handler();
+    check_cross_thread_prefix();
     check_sync_live_handler();
     for (int count=2;count<=3;++count)
         for (int converted=0;converted<=count;++converted)

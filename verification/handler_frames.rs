@@ -1339,6 +1339,9 @@ verus! {
 //     } else {
 //         None
 //     };
+//     // Each request now traces the current row, including any edits.
+//     self.roots.restore(caller);
+//     self.roots.value(&Function(id));
 //     let result = self.host_callback_session(&mut s, vec![]);
 //     if let Some(previous) = saved
 //         && let Some(failure) = &mut self.threads.peer_failure

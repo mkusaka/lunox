@@ -826,6 +826,9 @@ and control flow through callbacks.
   protected call is suspended. The collector follows the current slot
   contents during callbacks, so replacing the last reference can release
   an external string or finalize a table before the callback returns.
+  This includes popped arguments and edits made from a callback on
+  another thread. A second reference in a stack slot or the registry
+  still keeps the object alive.
   When a direct C callback yields or fails, its stack slots are visible
   through the thread and debug APIs. An edited to-be-closed slot uses
   its replacement value on resume or reset. On that exposed frame,
