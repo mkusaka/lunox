@@ -1245,6 +1245,10 @@ impl Lua {
         {
             self.failed_normal_close(message);
         }
+        #[cfg(all(feature = "c-host", target_os = "linux"))]
+        if result.is_err() && !frame.normal_close() {
+            self.retain_loader_closers(&mut frame.closers.values);
+        }
         frame.close(self, result)
     }
 

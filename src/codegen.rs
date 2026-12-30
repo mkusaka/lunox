@@ -245,6 +245,12 @@ fn frame_size(current: u8, dest: usize) -> Option<u8> {
     Some(current.max(end))
 }
 
+// Fixed CALL and VARARG counts are one-based. Even a discarded tail
+// must execute, with C=1 rather than the open-results sentinel C=0.
+fn adjusted_arity(total: usize, prefix: usize) -> Option<usize> {
+    total.saturating_sub(prefix).checked_add(1)
+}
+
 // Unlike registers, constant operands can use every eight-bit value.
 fn short_constant(index: usize) -> bool {
     u8::try_from(index).is_ok()
@@ -1551,8 +1557,11 @@ impl Generator<'_> {
             self.register(base + count - 1)?;
         }
         for (i, expr) in exprs.iter().enumerate() {
-            if i + 1 == exprs.len() && self.multiple(expr, base + i, count.saturating_sub(i) + 1)? {
-                return Ok(());
+            if i + 1 == exprs.len() {
+                let arity = adjusted_arity(count, i).ok_or("bytecode operand overflow")?;
+                if self.multiple(expr, base + i, arity)? {
+                    return Ok(());
+                }
             }
             self.expr(expr, base + i)?;
         }
@@ -3207,6 +3216,26 @@ print(obj:sum(1),get():sum(2),obj:abcdefghijklmnopqrstuvwxyz0123456789abcdef(3),
             let mut vm = crate::Lua::new();
             vm.run_bytecode(&chunk)?;
             assert_eq!(vm.take_output(), expected.as_bytes(), "{source}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn fixed_tail_adjustment_and_reverse_store_order() -> Result<()> {
+        for (total, prefix, encoded) in [
+            (0, 0, Some(1)),
+            (1, 2, Some(1)),
+            (254, 0, Some(255)),
+            (usize::MAX, usize::MAX, Some(1)),
+            (usize::MAX, 0, None),
+        ] {
+            assert_eq!(adjusted_arity(total, prefix), encoded);
+        }
+        let source = include_bytes!("../tests/lua/assignment-order.lua");
+        crate::Lua::new().run(source)?;
+        let proto = compile_chunk(source, b"=order")?;
+        for strip in [false, true] {
+            crate::Lua::new().run_bytecode(&crate::chunk::dump(&proto, strip)?)?;
         }
         Ok(())
     }

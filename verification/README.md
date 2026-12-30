@@ -3532,6 +3532,18 @@ collection, the error return, and updates to a parent's captured cell.
 
 ## Indexed assignment conflicts
 
+For fixed result lists, `fixed_value` compares the source-linked
+`vararg_width` and `adjusted_arity` kernels. Up to 254 destinations,
+the one-based count fits the CALL or VARARG operand, including a
+discarded suffix. `commit_suffix` checks arbitrary aliases and a possible
+interrupted reverse store loop. For any selected destination the first
+matching index in the completed suffix wins, or its original value
+survives. The model assumes evaluated scalar prefixes, tail results
+and resolved targets. It treats nil as zero and excludes callback
+writes to other locations. Source guards check the assignment loops
+and nil fill. The regression fixture covers mutable earlier results,
+weak collection, parenthesized calls and failing setters.
+
 The declaration projection in [assignment.rs](assignment.rs) distinguishes
 the receiver before initialization, the one checked after the RHS and
 the one selected after a successful lookup. These identities may

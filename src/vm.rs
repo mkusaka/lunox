@@ -2526,11 +2526,37 @@ impl Lua {
         self.finish_targets(closers, outcome)
     }
 
+    // A loader may call another loader before returning to require.
+    // The native call stack disappears now, but the failed coroutine
+    // still owns each closeable cell until reset. Preserve cell identity
+    // for debug.setlocal and append in actual close order.
+    #[cfg(all(feature = "c-host", target_os = "linux"))]
+    fn retain_loader_closers(&mut self, slots: &mut Vec<Slot>) {
+        if !slots.is_empty()
+            && self.pending_error.is_some()
+            && self.debug_state.require_base.is_some()
+            && self.debug_state.retry_depth == Some(self.native_depth)
+            && (self.debug_state.sole_base_throw() || self.debug_state.nested_base_throw())
+            && !self.threads.closing_self()
+            && self.threads.peer_failure.as_ref().is_some_and(|failure| {
+                failure.id == self.threads.current && failure.deferred.is_empty()
+            })
+        {
+            self.debug_state
+                .require_closers
+                .extend(slots.drain(..).rev());
+        }
+    }
+
     fn close_targets(&mut self, mut closers: Vec<Slot>, outcome: Result<Flow>) -> Result<Flow> {
         if !closers.is_empty()
             && let Ok(Flow::Returning(view)) = &outcome
         {
             view.publish(self, &mut closers);
+        }
+        #[cfg(all(feature = "c-host", target_os = "linux"))]
+        if outcome.is_err() {
+            self.retain_loader_closers(&mut closers);
         }
         self.finish_targets(closers, outcome)
     }

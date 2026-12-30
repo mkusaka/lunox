@@ -442,3 +442,92 @@ fn declaration(captured:bool, length:usize, before:u64, after_rhs:u64,
     (after_rhs, Some(receiver))
 }
 }
+
+verus! {
+    fn vararg_width(total: usize, prefix: usize) -> (width: usize)
+        ensures width == if prefix < total {total-prefix} else {0},
+    {
+        // START RUST
+        total.saturating_sub(prefix)
+        // END RUST
+    }
+
+    fn adjusted_arity(total: usize, prefix: usize) -> (arity: Option<usize>)
+        ensures
+            match arity {
+                Some(c) => c == (if prefix < total {total-prefix+1} else {1}) && c > 0,
+                None => total == usize::MAX && prefix == 0,
+            },
+    {
+        // START RUST
+        total.saturating_sub(prefix).checked_add(1)
+        // END RUST
+    }
+
+// Zero represents nil. Earlier expressions have each already been
+// adjusted to one value; tail contains all results of the last expression.
+spec fn adjusted(prefix:Seq<u64>, tail:Seq<u64>, i:int) -> u64 {
+    if 0 <= i < prefix.len() { prefix[i] }
+    else if prefix.len() <= i < prefix.len() + tail.len() { tail[i-prefix.len()] }
+    else { 0 }
+}
+
+fn fixed_value(prefix:&[u64], tail:&[u64], total:usize, i:usize) -> (value:u64)
+    requires i < total, total <= 254,
+    ensures value == adjusted(prefix@, tail@, i as int),
+{
+    let width = vararg_width(total, prefix.len());
+    let encoded = adjusted_arity(total, prefix.len()).unwrap();
+    assert(1 <= encoded <= 255 && encoded == width + 1);
+    if i < prefix.len() {
+        return prefix[i];
+    }
+    let offset = i - prefix.len();
+    assert(offset < width);
+    if offset < tail.len() {tail[offset]} else {0}
+}
+
+// Observe one arbitrary destination. Earlier indices overwrite later
+// aliases. An error can interrupt the stores at any suffix boundary.
+spec fn winner(targets:Seq<u64>, key:u64, first:int, hit:Option<usize>) -> bool {
+    match hit {
+        Some(k) => first <= k < targets.len() && targets[k as int] == key &&
+            (forall |j:int| first <= j < k ==> #[trigger] targets[j] != key),
+        None => forall |j:int| first <= j < targets.len() ==> #[trigger] targets[j] != key,
+    }
+}
+
+spec fn observation(prefix:Seq<u64>, tail:Seq<u64>, initial:u64, hit:Option<usize>) -> u64 {
+    match hit {
+        Some(k) => adjusted(prefix, tail, k as int),
+        None => initial,
+    }
+}
+
+fn commit_suffix(prefix:&[u64], tail:&[u64], targets:&[u64], stop:usize,
+                 key:u64, initial:u64) -> (out:(Option<usize>,u64))
+    requires stop <= targets.len(), targets.len() <= 254,
+    ensures
+        winner(targets@, key, stop as int, out.0),
+        out.1 == observation(prefix@, tail@, initial, out.0),
+{
+    let mut hit:Option<usize> = None;
+    let mut value = initial;
+    let mut i = targets.len();
+    while i > stop
+        invariant
+            stop <= i <= targets.len(),
+            targets.len() <= 254,
+            winner(targets@, key, i as int, hit),
+            value == observation(prefix@, tail@, initial, hit),
+        decreases i,
+    {
+        i -= 1;
+        if targets[i] == key {
+            hit = Some(i);
+            value = fixed_value(prefix, tail, targets.len(), i);
+        }
+    }
+    (hit, value)
+}
+}

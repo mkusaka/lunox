@@ -261,7 +261,7 @@ verus! {
             related(x,stored,left+1),
         ensures
             i64::MIN<=adjust(stored,point,lost)<=i64::MAX,
-            related(x-(if point {4} else {0})+(if lost {4} else {0}),
+            related(x-(if point {4int} else {0int})+(if lost {4int} else {0int}),
                     adjust(stored,point,lost),left),
     {
     }

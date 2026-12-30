@@ -1576,6 +1576,67 @@ static void package_peer_failure(void) {
     }
 }
 
+/* Failed nested loaders keep closeable locals until reset. A pcall
+ * between the two loaders catches and closes only the inner scope. */
+static void package_nested_closers(void) {
+    lua_State *L=luaL_newstate();
+    assert(L);
+    luaL_openlibs(L);
+    assert(luaL_dostring(L,
+        "local function test(mode, caught, replace)\n"
+        "    local seen, marker, newer = {}, {}, {}\n"
+        "    local function record(name)\n"
+        "        return setmetatable({name=name}, {__close=function(self,e)\n"
+        "            seen[#seen+1]=self.name..(e==marker and 'x' or e==newer and 'y' or e==nil and '-' or '?')\n"
+        "            if replace and self.name=='inner' then error(newer,0) end\n"
+        "        end})\n"
+        "    end\n"
+        "    local function factory(record,marker,caught)\n"
+        "        return function(name, data)\n"
+        "            local guard <close> = record(name)\n"
+        "            if name=='inner' then error(marker,0) end\n"
+        "            if caught then\n"
+        "                local ok,e=pcall(require,'inner')\n"
+        "                assert(not ok)\n"
+        "                return e\n"
+        "            end\n"
+        "            local v = require('inner')\n"
+        "            return v\n"
+        "        end\n"
+        "    end\n"
+        "    if mode~='source' then factory=assert(load(string.dump(factory,mode=='stripped'))) end\n"
+        "    local loader=factory(record,marker,caught)\n"
+        "    local save=package.searchers\n"
+        "    package.searchers={function(name) return loader, name..'!' end}\n"
+        "    local co=coroutine.create(require)\n"
+        "    local ok, result=coroutine.resume(co,'outer')\n"
+        "    local snapshot=table.concat(seen,',')\n"
+        "    collectgarbage('collect')\n"
+        "    local closed,why=coroutine.close(co)\n"
+        "    local final = replace and newer or marker\n"
+        "    assert(ok==caught and closed==caught)\n"
+        "    if caught then\n"
+        "        assert(result==final and why==nil)\n"
+        "        assert(snapshot=='innerx,outer-')\n"
+        "        assert(table.concat(seen,',')==snapshot)\n"
+        "    else\n"
+        "        assert(result==marker and why==final)\n"
+        "        assert(snapshot=='')\n"
+        "        assert(table.concat(seen,',')==(replace and 'innerx,outery' or 'innerx,outerx'))\n"
+        "    end\n"
+        "    package.searchers=save\n"
+        "    package.loaded.outer=nil\n"
+        "    package.loaded.inner=nil\n"
+        "end\n"
+        "for _,mode in ipairs({'source','debug','stripped'}) do\n"
+        "    for _,caught in ipairs({false,true}) do\n"
+        "        for _,replace in ipairs({false,true}) do test(mode,caught,replace) end\n"
+        "    end\n"
+        "end\n"
+    )==LUA_OK);
+    lua_close(L);
+}
+
 static void package_loader_callbacks(void) {
     lua_State *L=luaL_newstate();
     assert(L);
@@ -2167,6 +2228,7 @@ static void fresh_library_quotas(void) {
     math_comparison_slots();
     package_peer_failure();
     package_loader_callbacks();
+    package_nested_closers();
     package_lua_frame();
     resume_binary_type();
     resume_call_limit();

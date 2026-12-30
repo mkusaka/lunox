@@ -201,6 +201,8 @@ KERNELS = [
     ("vm", "selection", "selector_prefix"),
     ("vm", "assignment", "assignment_conflict"),
     ("vm", "assignment", "save_environment"),
+    ("vm", "assignment", "vararg_width"),
+    ("codegen", "assignment", "adjusted_arity"),
     ("codegen", "assignment", "rewrite_conflict"),
     ("codegen", "assignment", "frame_size"),
     ("table_growth", "identity", "slot_key"),
@@ -3582,6 +3584,19 @@ impl HostStrings {
                 or bytevm.count(capture) != 1
                 or bytevm.count("Opcode::Move => r.write(a, r.read(b)?)?,") != 1):
             raise ValueError("review shared assignment temporary emission and dispatch")
+    if name == "adjusted_arity":
+        vm = "".join((ROOT / "src/vm.rs").read_text().split())
+        emitter = "".join(rust.split())
+        if (vm.count("letvalues=self.fixed_list(env,exprs,targets.len())?;") != 1
+                or vm.count("for(i,place)inplaces.into_iter().enumerate().rev(){letvalue=at(&values,i);") != 1
+                or vm.count("self.scalar_argument(env,expr,None,&mutout,base)?") != 1
+                or emitter.count("letarity=adjusted_arity(count,i).ok_or(") != 1
+                or emitter.count("ifself.multiple(expr,base+i,arity)?{returnOk(());}") != 1
+                or emitter.count("self.adjust(values,next,places.len())?;") != 1
+                or emitter.count("for(i,&place)inplaces.iter().enumerate().rev(){") != 2
+                or emitter.count("letvalue=next+i;self.store(place,value)?;") != 1
+                or emitter.count("self.emit(Op::Loadnil,base+exprs.len(),count-exprs.len()-1,0)?;") != 1):
+            raise ValueError("review fixed arity, nil fill or reverse assignment stores")
     if name == "save_environment":
         compact = "".join(rust.split())
         emitter = "".join((ROOT / "src/codegen.rs").read_text().split())
