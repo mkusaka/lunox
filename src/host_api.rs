@@ -58,6 +58,9 @@ pub(super) struct Peer {
     pub(super) swept: bool,
     pub(super) disposed: Vec<i64>,
     closing: std::collections::HashMap<usize, Vec<usize>>,
+    // Values use the GC-visible thread slot map. The remaining metadata
+    // shares the lifetime of the enclosing, suspended C request.
+    parked: std::collections::HashMap<usize, (String, Vec<super::Slot>)>,
     pub(super) objects: std::collections::HashMap<usize, (Handle, usize, usize)>,
 }
 
@@ -466,6 +469,7 @@ impl Lua {
             swept: false,
             disposed: vec![],
             closing: Default::default(),
+            parked: Default::default(),
             objects: Default::default(),
         }));
         vm.tables[vm.modules[2]] = super::TableSlot::default();
@@ -1084,8 +1088,32 @@ impl Lua {
                 self.roots.slot(cell)
             }
 
-            let current = id == self.threads.current;
+            let caller = self.threads.current;
+            let current = id == caller;
             let mut markers = vec![];
+            let mut borrowed = false;
+            let mut saved_close = None;
+            // A call on another Lua thread can enter a native callback,
+            // which can use the original lua_State again before we return.
+            // Publish the caller's live stack, including its close markers,
+            // and exchange it back after any reentrant writes.
+            if !current {
+                std::mem::swap(self.host_slots(caller), &mut s.values);
+                let peer = self.peer.as_mut().unwrap();
+                saved_close = peer.closing.insert(caller, std::mem::take(&mut closing));
+                peer.parked.insert(
+                    caller,
+                    (
+                        std::mem::take(&mut s.status),
+                        std::mem::take(&mut s.upvalues),
+                    ),
+                );
+                if let Some((status, cells)) = peer.parked.remove(&id) {
+                    borrowed = true;
+                    other.status = status;
+                    other.upvalues = cells;
+                }
+            }
             let (stack, close) = if current {
                 (&mut *s, &mut closing)
             } else {
@@ -1122,6 +1150,20 @@ impl Lua {
             } else {
                 false
             };
+            // Moving or closing an exposed slot also changes the saved
+            // callback's pending closes. A reentrant close method has
+            // its own stack and must use its own markers.
+            let mut exposed = if matches!(op.as_str(), "resize" | "toclose" | "closeslot")
+                && (!current || self.depth == 0)
+                && self.threads.visible_callback(id)
+            {
+                self.threads
+                    .direct_frame(id)
+                    .map(|frame| frame.take_peer_closing())
+            } else {
+                None
+            };
+            let close = exposed.as_mut().unwrap_or(close);
             let result = match op.as_str() {
                 // The caller has drained its previous reply. Keep both
                 // stacks rooted, skip hooks and defer guest finalizers.
@@ -1209,6 +1251,11 @@ impl Lua {
                 "checkstack" => Ok((reserve_stack(stack, prefix, a, b), vec![])),
                 _ => self.on_host_thread(id, |vm| vm.host_step(stack, &op, a, b, data, close)),
             };
+            if let Some(indices) = exposed
+                && let Some(frame) = self.threads.direct_frame(id)
+            {
+                frame.restore_peer_closing(indices);
+            }
             if unprotected {
                 self.threads.peer_failure.as_mut().unwrap().unprotected -= 1;
             }
@@ -1220,7 +1267,24 @@ impl Lua {
             }
             if !current {
                 *self.host_slots(id) = std::mem::take(&mut other.values);
-                self.peer.as_mut().unwrap().closing.insert(id, markers);
+                std::mem::swap(self.host_slots(caller), &mut s.values);
+                let peer = self.peer.as_mut().unwrap();
+                peer.closing.insert(id, markers);
+                closing = peer.closing.remove(&caller).unwrap_or_default();
+                if let Some(saved) = saved_close {
+                    peer.closing.insert(caller, saved);
+                }
+                (s.status, s.upvalues) =
+                    peer.parked.remove(&caller).ok_or("missing caller frame")?;
+                if borrowed {
+                    peer.parked.insert(
+                        id,
+                        (
+                            std::mem::take(&mut other.status),
+                            std::mem::take(&mut other.upvalues),
+                        ),
+                    );
+                }
             }
             if let Some(hook) = &mut hook {
                 hook.sync(s);

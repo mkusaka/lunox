@@ -296,6 +296,11 @@ enum Place {
     Upfield(usize, usize),
 }
 
+enum TableSource {
+    Register(usize),
+    Upvalue(usize),
+}
+
 struct Label {
     level: usize,
     pc: usize,
@@ -350,16 +355,32 @@ impl Generator<'_> {
             return;
         }
         let debug = &mut self.proto.debug;
-        for pc in debug.line_deltas.len()..self.proto.code.len() {
-            let delta = i64::from(self.line) - i64::from(self.previous_line);
-            if !(-127..=127).contains(&delta) || (pc > 0 && pc % 128 == 0) {
+        let end = self.proto.code.len();
+        let mut pc = debug.line_deltas.len();
+        if pc == end {
+            return;
+        }
+        // savelineinfo restarts its 128-instruction counter after *any*
+        // absolute record, including one forced by a large line jump.
+        let mut anchor = debug
+            .absolute_lines
+            .last()
+            .map_or(0, |&(at, _)| at as usize);
+        let mut delta = i64::from(self.line) - i64::from(self.previous_line);
+        while pc < end {
+            if !(-127..=127).contains(&delta) || pc - anchor >= 128 {
                 debug.absolute_lines.push((pc as u32, self.line));
                 debug.line_deltas.push(i8::MIN);
-            } else {
+                anchor = pc;
+            } else if delta != 0 {
                 debug.line_deltas.push(delta as i8);
             }
-            self.previous_line = self.line;
+            // All remaining instructions in this flush share the line.
+            pc = end.min(anchor + 128);
+            debug.line_deltas.resize(pc, 0);
+            delta = 0;
         }
+        self.previous_line = self.line;
     }
 
     fn begin_locals(&mut self) {
@@ -785,19 +806,18 @@ impl Generator<'_> {
                 }
             }
             Expr::Index(table, key) => {
-                if let Expr::Bytes(bytes) = key.as_ref()
-                    && bytes.len() <= crate::chunk::MAX_SHORT_STRING
-                {
-                    let k = self.constant(Constant::Bytes(bytes.clone()));
-                    if short_constant(k) {
-                        if let Expr::Var(name) = table.as_ref()
-                            && self.local(name).is_none()
-                            && let Some(id) = self.upvalue(name)
-                        {
-                            return Ok(Place::Upfield(id, k));
-                        }
-                        return Ok(Place::Field(self.operand(table, next)?, k));
-                    }
+                if let Expr::Bytes(bytes) = key.as_ref() {
+                    // Lower the receiver before interning the key. At the
+                    // 255/256 boundary this determines which access fits.
+                    let source = if let Expr::Var(name) = table.as_ref()
+                        && self.local(name).is_none()
+                        && let Some(id) = self.upvalue(name)
+                    {
+                        TableSource::Upvalue(id)
+                    } else {
+                        TableSource::Register(self.operand(table, next)?)
+                    };
+                    return Ok(self.string_field(source, bytes.clone(), next)?.0);
                 }
                 if let Expr::Int(i) = key.as_ref()
                     && let Ok(index) = u8::try_from(*i)
@@ -947,23 +967,38 @@ impl Generator<'_> {
     // Resolve the lexical _ENV for each global access. Direct field opcodes
     // require a short string constant whose index fits in the C or B operand.
     fn global(&mut self, name: &str, next: &mut usize) -> Result<(Place, usize)> {
-        let k = self.constant(Constant::Bytes(name.as_bytes().to_vec().into()));
-        let field = name.len() <= crate::chunk::MAX_SHORT_STRING && short_constant(k);
-        let table = if let Some(reg) = self.local("_ENV") {
-            if field {
-                return Ok((Place::Field(reg, k), k));
-            }
-            reg
+        let source = if let Some(reg) = self.local("_ENV") {
+            TableSource::Register(reg)
         } else {
-            let id = self.upvalue("_ENV").ok_or("missing environment")?;
-            if field {
-                return Ok((Place::Upfield(id, k), k));
+            TableSource::Upvalue(self.upvalue("_ENV").ok_or("missing environment")?)
+        };
+        self.string_field(source, name.as_bytes().to_vec().into(), next)
+    }
+
+    fn string_field(
+        &mut self,
+        source: TableSource,
+        name: std::rc::Rc<Vec<u8>>,
+        next: &mut usize,
+    ) -> Result<(Place, usize)> {
+        let short = name.len() <= crate::chunk::MAX_SHORT_STRING;
+        let k = self.constant(Constant::Bytes(name));
+        if short && short_constant(k) {
+            let place = match source {
+                TableSource::Register(reg) => Place::Field(reg, k),
+                TableSource::Upvalue(id) => Place::Upfield(id, k),
+            };
+            return Ok((place, k));
+        }
+        let table = match source {
+            TableSource::Register(reg) => reg,
+            TableSource::Upvalue(id) => {
+                let reg = *next;
+                self.register(reg)?;
+                self.emit("GETUPVAL", reg, id, 0)?;
+                *next += 1;
+                reg
             }
-            let reg = *next;
-            self.register(reg)?;
-            self.emit("GETUPVAL", reg, id, 0)?;
-            *next += 1;
-            reg
         };
         let key = *next;
         self.register(key)?;
@@ -1363,15 +1398,18 @@ impl Generator<'_> {
                 (args, 1)
             }
             Expr::Method(obj, key, args, _) => {
-                self.expr(obj, base + 1)?;
+                let mut next = base;
+                let receiver = self.operand(obj, &mut next)?;
+                self.register(base + 1)?;
                 let k = self.constant(Constant::Bytes(key.as_bytes().to_vec().into()));
                 if key.len() <= crate::chunk::MAX_SHORT_STRING && short_constant(k) {
-                    // Keep the receiver in A+1 and preserve method identity
-                    // for argument diagnostics, hooks and debug.getinfo.
-                    self.emit("SELF", base, base + 1, k)?;
+                    self.emit("SELF", base, receiver, k)?;
                 } else {
-                    self.load_index(base, k)?;
-                    self.emit("GETTABLE", base, base + 1, base)?;
+                    // Keep the receiver intact if evaluating it used the call base.
+                    self.register(base + 2)?;
+                    self.load_index(base + 2, k)?;
+                    self.emit("MOVE", base + 1, receiver, 0)?;
+                    self.emit("GETTABLE", base, receiver, base + 2)?;
                 }
                 (args, 2)
             }
@@ -2425,6 +2463,44 @@ a=1
     }
 
     #[test]
+    fn self_keeps_local_and_temporary_receivers_and_method_names() -> Result<()> {
+        let src = br#"local t={}
+local ok,msg=pcall(function() return t:missing() end)
+print(ok,msg:match("method 'missing'") ~= nil)
+ok,msg=pcall(function() return t:abcdefghijklmnopqrstuvwxyz0123456789abcdef() end)
+print(ok,msg:match("field 'abcdefghijklmnopqrstuvwxyz0123456789abcdef'") ~= nil)
+local count=0
+local function get()
+ count=count+1
+ return setmetatable({value=41},{__index=function(t,k)
+   return function(self,n) assert(self==t) return self.value+n end
+ end})
+end
+local obj=get()
+print(obj:sum(1),get():sum(2),obj:abcdefghijklmnopqrstuvwxyz0123456789abcdef(3),count)
+"#;
+        let p = compile_chunk(src, b"=method")?;
+        crate::validate::validate(&p)?;
+        let calls: Vec<_> = p
+            .code
+            .iter()
+            .copied()
+            .map(Instruction)
+            .filter(|i| i.name() == Ok("SELF"))
+            .collect();
+        assert_eq!(calls.len(), 4);
+        assert_ne!(calls[2].a(), calls[2].b());
+        assert_eq!(calls[3].a(), calls[3].b());
+        let mut vm = crate::Lua::new();
+        vm.run_bytecode(&crate::chunk::dump(&p, false)?)?;
+        assert_eq!(
+            vm.take_output(),
+            b"false\ttrue\nfalse\ttrue\n42\t43\t44\t2\n"
+        );
+        Ok(())
+    }
+
+    #[test]
     fn literal_keys_use_specialized_ops_only_when_they_fit() -> Result<()> {
         let src = b"local t={x=1, [255]=2, [256]=3} return t.x,t[255],t[256]";
         let p = compile_chunk(src, b"=fields")?;
@@ -2488,6 +2564,58 @@ a=1
         }
         assert_eq!(g.constant(Constant::Bytes(vec![0, 255].into())), 7);
         assert_eq!(g.proto.constants.len(), items.len());
+    }
+
+    #[test]
+    fn large_line_jumps_reset_the_absolute_record_interval() -> Result<()> {
+        let source = format!(
+            "return function(x) x=x+1; {}{}end",
+            "\n".repeat(150),
+            "x=x+1;".repeat(130)
+        );
+        let p = compile_chunk(source.as_bytes(), b"=lines")?;
+        crate::validate::validate(&p)?;
+        let debug = &p.protos[0].debug;
+        // Decoded from Lua 5.5.1 string.dump for this function.
+        assert_eq!(debug.absolute_lines, [(2, 151), (130, 151), (258, 151)]);
+        for (i, &delta) in debug.line_deltas.iter().enumerate() {
+            assert_eq!(
+                delta,
+                if matches!(i, 2 | 130 | 258) {
+                    i8::MIN
+                } else {
+                    0
+                }
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn nested_field_assigns_the_last_short_index_to_its_receiver() -> Result<()> {
+        let fields = (0..255)
+            .map(|i| format!("'x{i}'"))
+            .collect::<Vec<_>>()
+            .join(",");
+        let src = format!("local t={{{fields}}}; return string.reverse(t[1])");
+        let p = compile_chunk(src.as_bytes(), b"=boundary")?;
+        crate::validate::validate(&p)?;
+        assert_eq!(p.constants[255], Constant::Bytes(b"string".to_vec().into()));
+        assert_eq!(
+            p.constants[256],
+            Constant::Bytes(b"reverse".to_vec().into())
+        );
+        assert!(
+            p.code
+                .iter()
+                .copied()
+                .map(Instruction)
+                .any(|i| i.name() == Ok("GETTABUP") && i.c() == 255)
+        );
+        let chunk = crate::chunk::dump(&p, false)?;
+        let actual = crate::Lua::new().run_bytecode(&chunk)?;
+        assert_eq!(actual, crate::Lua::new().run(src.as_bytes())?);
+        Ok(())
     }
 
     #[test]

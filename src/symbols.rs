@@ -134,6 +134,16 @@ fn register(p: &Proto, mut pc: usize, mut reg: usize) -> Option<(&[u8], &'static
                 // Wide global accesses materialize both _ENV and the key.
                 // LOADKX stores its full index in the following EXTRAARG.
                 let mut start = pos.checked_sub(1)?;
+                // Wide method calls copy the receiver between the key load
+                // and the lookup. That move does not overwrite the key.
+                let copy = Instruction(p.code[start]);
+                let method = copy.name() == Ok("MOVE")
+                    && copy.a() == ins.a() + 1
+                    && copy.b() == ins.b()
+                    && ins.c() == ins.a() + 2;
+                if method {
+                    start = start.checked_sub(1)?;
+                }
                 let last = Instruction(p.code[start]);
                 let index = match last.name().ok()? {
                     "LOADK" if last.a() == ins.c() => last.bx(),
@@ -147,18 +157,19 @@ fn register(p: &Proto, mut pc: usize, mut reg: usize) -> Option<(&[u8], &'static
                     }
                     _ => return Some((b"?", "field")),
                 };
-                let env = start
-                    .checked_sub(1)
-                    .map(|i| Instruction(p.code[i]))
-                    .is_some_and(|load| {
-                        load.name() == Ok("GETUPVAL")
-                            && load.a() == ins.b()
-                            && p.debug
-                                .upvalue_names
-                                .get(load.b())
-                                .and_then(Option::as_deref)
-                                == Some(b"_ENV")
-                    });
+                let env = !method
+                    && start
+                        .checked_sub(1)
+                        .map(|i| Instruction(p.code[i]))
+                        .is_some_and(|load| {
+                            load.name() == Ok("GETUPVAL")
+                                && load.a() == ins.b()
+                                && p.debug
+                                    .upvalue_names
+                                    .get(load.b())
+                                    .and_then(Option::as_deref)
+                                    == Some(b"_ENV")
+                        });
                 Some((
                     field(p, index).unwrap_or(b"?"),
                     if env { "global" } else { "field" },

@@ -187,11 +187,22 @@ impl Threads {
     }
 
     #[cfg(feature = "c-host")]
+    pub(super) fn direct_frame(
+        &mut self,
+        id: usize,
+    ) -> Option<&mut super::test_api::ApiContinuation> {
+        let (State::Suspended(stack) | State::Failed(stack, ..)) = self.states.get_mut(&id)? else {
+            return None;
+        };
+        let Activation::Api(frame) = stack.last_mut()? else {
+            return None;
+        };
+        frame.direct.then_some(frame.as_mut())
+    }
+
+    #[cfg(feature = "c-host")]
     fn swap_peer_slots(&mut self, id: usize, slots: &mut Values) {
-        if let Some(State::Suspended(stack)) = self.states.get_mut(&id)
-            && let Some(Activation::Api(frame)) = stack.last_mut()
-            && frame.direct
-        {
+        if let Some(frame) = self.direct_frame(id) {
             frame.swap_peer_slots(slots);
         }
     }
@@ -1025,6 +1036,14 @@ impl Lua {
     }
 
     fn close_thread(&mut self, id: usize) -> Result<Option<Value>> {
+        #[cfg(feature = "c-host")]
+        if id != 0
+            && self.peer.is_some()
+            && self.threads.visible_callback(id)
+            && let Some(mut slots) = self.threads.test_slots.remove(&id)
+        {
+            self.threads.swap_peer_slots(id, &mut slots);
+        }
         self.close_target(id, false)
     }
 
@@ -2062,6 +2081,9 @@ impl Lua {
             }
             _ => None,
         };
+        if self.threads.visible_callback(id) {
+            self.threads.swap_peer_slots(id, slots);
+        }
         let err = self.close_target(id, id == 0 && self.depth == 0)?;
         *slots = Vec::new();
         if let Some(e) = err {

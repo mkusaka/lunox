@@ -3189,17 +3189,113 @@ proof fn keeps_update<V>(initial:Seq<V>,before:Seq<V>,live:ISet<int>,functions:b
     }
 }
 
-// Debit arithmetic for one mutable release. The comparison is over
-// unbounded integers and uses the old length even though the slot was reset.
-proof fn residual(before:Seq<Object>,sizes:Seq<usize>,after:Seq<Object>,now:Seq<usize>,
-                  credit:usize,left:usize)
+// The initial cost is frozen before any table is cleared. The current
+// cost uses the updated rows, so a reset cannot refund charged work.
+spec fn accounted(total:int,current:int,budget:usize,left:usize) -> bool {
+    let spent=total-current;
+    &&& spent>=0
+    &&& left==(if spent<budget { budget-spent } else { 0int })
+}
+
+proof fn debit_chain(total:int,before:Seq<Object>,sizes:Seq<usize>,after:Seq<Object>,
+                     now:Seq<usize>,budget:usize,credit:usize,left:usize)
     requires
-        sweep_cost(before,sizes)<=credit,
+        credit>0,accounted(total,sweep_cost(before,sizes),budget,credit),
         sweep_cut(before,after,sizes,credit,left),
         sweep_cost(after,now)==sweep_cost(after,sizes),
-    ensures sweep_cost(after,now)<=left,
+    ensures accounted(total,sweep_cost(after,now),budget,left),
+{}
+
+// Also handles the outstanding sweep at collect_live entry. This loop
+// can stop at zero credit, without requiring an aggregate size bound.
+fn payload_slice<K,C,S,F>(
+    m:&mut Metadata<C,S,F>,sizes:&mut Vec<usize>,closures:&mut Vec<Option<K>>,
+    tables:&mut Vec<usize>,functions:&mut Vec<usize>,work:&mut Vec<Object>,
+    budget:usize,Ghost(live):Ghost<ISet<int>>,
+) -> (left:usize)
+    requires
+        valid_maps(old(m)),
+        clean(old(m),false,old(tables)@),clean(old(m),true,old(functions)@),
+        confined(old(m),false,old(sizes).len()),confined(old(m),true,old(closures).len()),
+        arena_bound(old(sizes).len(),old(closures).len(),live),
+        free_ok(old(sizes).len(),false,live,old(tables)@),
+        free_ok(old(closures).len(),true,live,old(functions)@),
+        work_partition(old(sizes).len(),old(closures).len(),live,
+                       old(work)@,old(tables)@,old(functions)@),
+    ensures
+        valid_maps(final(m)),records(final(m),live)==records(old(m),live),
+        reset_rows(old(sizes)@,old(tables)@,0usize) ==>
+            reset_rows(final(sizes)@,final(tables)@,0usize),
+        reset_rows(old(closures)@,old(functions)@,None::<K>) ==>
+            reset_rows(final(closures)@,final(functions)@,None::<K>),
+        clean(final(m),false,final(tables)@),clean(final(m),true,final(functions)@),
+        confined(final(m),false,final(sizes).len()),confined(final(m),true,final(closures).len()),
+        keeps(old(sizes)@,final(sizes)@,live,false),
+        keeps(old(closures)@,final(closures)@,live,true),
+        arena_bound(final(sizes).len(),final(closures).len(),live),
+        free_ok(final(sizes).len(),false,live,final(tables)@),
+        free_ok(final(closures).len(),true,live,final(functions)@),
+        work_partition(final(sizes).len(),final(closures).len(),live,
+                       final(work)@,final(tables)@,final(functions)@),
+        final(work).len()<=old(work).len(),
+        final(work)@==old(work)@.take(final(work).len() as int),
+        accounted(sweep_cost(old(work)@,old(sizes)@),sweep_cost(final(work)@,final(sizes)@),budget,left),
+        left==0 || final(work).len()==0,
+        budget>0 && old(work).len()>0 ==> final(work).len()<old(work).len(),
+        sweep_cost(old(work)@,old(sizes)@)<=budget ==> final(work).len()==0,
+        final(work).len()==0 ==> reclaimed(final(sizes).len(),final(closures).len(),live,
+                                          final(tables)@,final(functions)@),
 {
-    cost_lower_bound(after,sizes);
+    let t=sizes.len();
+    let f=closures.len();
+    let ghost total=sweep_cost(work@,sizes@);
+    let mut remaining=budget;
+    assert(work@.take(work.len() as int) =~= work@);
+    while remaining!=0 && work.len()>0
+        invariant
+            t==sizes.len(),f==closures.len(),valid_maps(m),
+            records(m,live)==records(old(m),live),
+            reset_rows(old(sizes)@,old(tables)@,0usize) ==> reset_rows(sizes@,tables@,0usize),
+            reset_rows(old(closures)@,old(functions)@,None::<K>) ==>
+                reset_rows(closures@,functions@,None::<K>),
+            keeps(old(sizes)@,sizes@,live,false),keeps(old(closures)@,closures@,live,true),
+            clean(m,false,tables@),clean(m,true,functions@),
+            confined(m,false,t),confined(m,true,f),
+            arena_bound(t,f,live),
+            free_ok(t,false,live,tables@),free_ok(f,true,live,functions@),
+            work_partition(t,f,live,work@,tables@,functions@),
+            work.len()<=old(work).len(),
+            work.len()==old(work).len() ==> remaining==budget,
+            work@==old(work)@.take(work.len() as int),
+            accounted(total,sweep_cost(work@,sizes@),budget,remaining),
+        decreases work.len(),
+    {
+        let ghost pending=work@;
+        let ghost lengths=sizes@;
+        let ghost slots=closures@;
+        let ghost credit=remaining;
+        remaining=release_payload(m,work,tables,functions,sizes,closures,remaining,Ghost(live));
+        proof {
+            debit_chain(total,pending,lengths,work@,sizes@,budget,credit,remaining);
+            assert(work@ =~= old(work)@.take(work.len() as int));
+            match pending.last() {
+                Object::Table(id) => {
+                    keeps_update(old(sizes)@,lengths,live,false,id,0usize);
+                }
+                Object::Function(id) => {
+                    keeps_update(old(closures)@,slots,live,true,id,None::<K>);
+                }
+                Object::Thread(_) => { assert(false); }
+            }
+        }
+    }
+    proof {
+        cost_lower_bound(work@,sizes@);
+        if work.len()==0 {
+            empty_work(t,f,live,work@,tables@,functions@);
+        }
+    }
+    remaining
 }
 
 // The concluding collect_live sweep. Inputs are the post-mark snapshots
@@ -3251,46 +3347,8 @@ fn full_after_drain<K,C,S,F>(
     let mut work=sweep_from_mark(t,f,tables.as_slice(),functions.as_slice(),marks,
                                  Ghost(seen),Ghost(live));
     assert(sweep_cost(work@,sizes@)<=arena_cost(sizes@,(t+f) as nat));
-    let mut remaining=usize::MAX;
-    while remaining!=0 && work.len()>0
-        invariant
-            t==sizes.len(),f==closures.len(),valid_maps(m),
-            records(m,live)==records(old(m),live),
-            reset_rows(old(sizes)@,old(tables)@,0usize) ==> reset_rows(sizes@,tables@,0usize),
-            reset_rows(old(closures)@,old(functions)@,None::<K>) ==>
-                reset_rows(closures@,functions@,None::<K>),
-            keeps(old(sizes)@,sizes@,live,false),keeps(old(closures)@,closures@,live,true),
-            clean(m,false,tables@),clean(m,true,functions@),
-            confined(m,false,t),confined(m,true,f),
-            arena_bound(t,f,live),
-            free_ok(t,false,live,tables@),free_ok(f,true,live,functions@),
-            work_partition(t,f,live,work@,tables@,functions@),
-            sweep_cost(work@,sizes@)<=remaining,
-        decreases work.len(),
-    {
-        let ghost pending=work@;
-        let ghost lengths=sizes@;
-        let ghost slots=closures@;
-        let ghost credit=remaining;
-        remaining=release_payload(m,&mut work,tables,functions,sizes,closures,remaining,Ghost(live));
-        proof {
-            residual(pending,lengths,work@,sizes@,credit,remaining);
-            match pending.last() {
-                Object::Table(id) => {
-                    keeps_update(old(sizes)@,lengths,live,false,id,0usize);
-                }
-                Object::Function(id) => {
-                    keeps_update(old(closures)@,slots,live,true,id,None::<K>);
-                }
-                Object::Thread(_) => { assert(false); }
-            }
-        }
-    }
-    proof {
-        cost_lower_bound(work@,sizes@);
-        assert(work@ =~= Seq::<Object>::empty());
-        empty_work(t,f,live,work@,tables@,functions@);
-    }
+    let _=payload_slice(m,sizes,closures,tables,functions,&mut work,usize::MAX,Ghost(live));
+    assert(work@ =~= Seq::<Object>::empty());
 }
 
 // Growth may increase one arena length. The survivor guarantee still

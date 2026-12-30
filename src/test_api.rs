@@ -145,16 +145,29 @@ impl ApiContinuation {
     }
 
     #[cfg(feature = "c-host")]
+    pub(super) fn take_peer_closing(&mut self) -> Vec<usize> {
+        self.close
+            .drain(..)
+            .map(|(slot, _)| slot as usize)
+            .collect()
+    }
+
+    #[cfg(feature = "c-host")]
+    pub(super) fn restore_peer_closing(&mut self, indices: Vec<usize>) {
+        self.close
+            .extend(indices.into_iter().map(|slot| (slot as i64, Nil)));
+    }
+
+    #[cfg(feature = "c-host")]
     pub(super) fn swap_peer_slots(&mut self, slots: &mut Values) {
         std::mem::swap(&mut self.slots.values, slots);
     }
 
     #[cfg(feature = "c-host")]
     pub(super) fn peer(slots: ApiStack, closing: Vec<usize>, peer: Option<i64>) -> Self {
-        let close = closing
-            .into_iter()
-            .map(|i| (i as i64, slots.get(i as i64)))
-            .collect();
+        // The caller can edit these slots while the coroutine is
+        // suspended or failed. Keep indices without stale value roots.
+        let close = closing.into_iter().map(|i| (i as i64, Nil)).collect();
         Self {
             resume_with: Self::resume_inner,
             slots,
@@ -204,12 +217,27 @@ impl ApiContinuation {
         }
     }
 
+    fn into_active(self, _lua: &Lua) -> Self {
+        #[cfg(feature = "c-host")]
+        if _lua.peer.is_some() {
+            let mut frame = self;
+            for (index, value) in &mut frame.close {
+                *value = frame.slots.get(*index);
+            }
+            return frame;
+        }
+        self
+    }
+
     pub(super) fn close(self, lua: &mut Lua, result: Result<()>) -> Result<()> {
-        self.finish(lua, result.map(|()| vec![])).map(|_| ())
+        self.into_active(lua)
+            .finish(lua, result.map(|()| vec![]))
+            .map(|_| ())
     }
 
     pub(super) fn resume(self, lua: &mut Lua, values: Values) -> Result<Values> {
-        (self.resume_with)(self, lua, values)
+        let frame = self.into_active(lua);
+        (frame.resume_with)(frame, lua, values)
     }
 
     fn resume_inner(mut self, lua: &mut Lua, mut values: Values) -> Result<Values> {

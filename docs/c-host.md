@@ -401,7 +401,10 @@ and control flow through callbacks.
   An explicit full collection visits each surviving thread, keeps
   its first unused record and frees every second unused record.
   A direct call on a child selects its callback pointer, running thread
-  and debug state, and restores the caller on success or error. The test compares six nested
+  and debug state, and restores the caller on success or error.
+  During the call, the child can read and write the parent's C stack
+  and upvalue cells. Caller values remain in the thread root set across
+  nested collections. Tests include edits followed by a child error. The test compares six nested
   callbacks and four collections with the reference. Hook dispatch,
   suspended continuations and Lua frames have separate representations.
   After a callback grows the stack, an explicit full collection on the
@@ -425,7 +428,10 @@ and control flow through callbacks.
   reset base and as the error result of `lua_resume`.
   Refused resume attempts leave the result count untouched.
   When a direct C callback yields or fails, its stack slots are visible
-  through the thread and debug APIs. The caller's prefix stays rooted
+  through the thread and debug APIs. An edited to-be-closed slot uses
+  its replacement value on resume or reset. On that exposed frame,
+  `lua_settop`, `lua_toclose` and `lua_closeslot` update which slots
+  remain to be closed. The caller's prefix stays rooted
   until it reappears on return or the thread is closed.
   Transport failure and process-wide exhaustion can still
   abort the process. The adapter distinguishes the interned memory-error

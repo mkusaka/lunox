@@ -975,6 +975,15 @@ partition and domain support another sweep step. The checker
 matches the dispatch, removal order and `forget_wrapper` implementation. The
 proof excludes reader effects, test-heap bookkeeping and peer disposal.
 
+The mutable `payload_slice` loop also accepts a pending worklist from
+an earlier pass, as at entry to `collect_live`. For any budget it
+preserves the surviving rows and metadata and leaves a prefix of the
+pending work. The returned credit is the original budget minus the
+difference between initial and remaining cost, saturated at zero.
+Every positive budget with work makes progress, and enough credit
+empties the list. The cost comparison includes the original lengths
+of tables cleared in this slice.
+
 For the final sweep in `collect_live`, `full_after_drain` builds either
 the sparse or dense complement from the completed mark snapshot, then
 repeats the mutable release under a single `usize::MAX` budget. The
@@ -2103,3 +2112,17 @@ Given valid closure addresses, the selected cell receives the last
 argument and every other address stays unchanged. Absent upvalues
 and argument errors preserve the heap. Upvalue name lookup and
 closure resolution remain outside this projection.
+
+
+### Reentrant API calls between threads
+
+[host_threads.rs](host_threads.rs) models the value-stack exchanges in
+`host_run`. A direct call moves the caller's visible values into its
+thread row. A child can reenter the parent and replace these values.
+The model follows both transfers, including the saved backing row, and
+allows arbitrary result and error contents. It uses distinct thread IDs
+and projects missing rows to empty vectors. The checker pins both
+exchange sites. The model assumes normal transport and completed swaps.
+It does not prove hook delivery, rooting, close marker validity, or
+upvalue mutation. C differential tests exercise these stack edits,
+collection, the error return, and updates to a parent's captured cell.

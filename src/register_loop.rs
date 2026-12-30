@@ -87,6 +87,24 @@ fn call(vm: &Lua, r: &Frame, a: usize, body: &[u32]) -> Option<Plan> {
     if I(head).a() != temp {
         return None;
     }
+    // SELF saves a copy of the receiver before fetching the method.
+    // Both it and the CALL result live above the loop control registers.
+    #[cfg(feature = "c-host")]
+    if matches!(I(head).opcode().ok()?, SelfOp | Gettabup)
+        && vm.peer.as_ref().is_some_and(|peer| peer.custom_allocator)
+    {
+        return None;
+    }
+    if args.is_empty() && I(head).opcode().ok()? == SelfOp && I(head).b() == dst && call.b() == 2 {
+        let Value::Bytes(name) = r.constant(I(head).c()).ok()? else {
+            return None;
+        };
+        return matches!(
+            vm.raw_string_method(&r.read(dst).ok()?, &name),
+            Some(Value::Native("string.reverse"))
+        )
+        .then_some(Plan::Reverse);
+    }
     // A pair of raw hits resolving an actual native involution. An even
     // number of calls preserves the byte string, including embedded NULs.
     if let [field, arg] = args

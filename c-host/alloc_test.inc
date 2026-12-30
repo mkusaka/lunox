@@ -1313,6 +1313,74 @@ static void nested_self_close(lua_State *L, int main_thread) {
     }
 }
 
+static int replaced_slot, pause_slot;
+
+static int edited_close(lua_State *L) {
+    replaced_slot=replaced_slot*10+(int)lua_tointeger(L,lua_upvalueindex(1));
+    return 0;
+}
+
+static void editable_slot(lua_State *L, int marker) {
+    lua_newtable(L);
+    lua_newtable(L);
+    lua_pushinteger(L,marker);
+    lua_pushcclosure(L,edited_close,1);
+    lua_setfield(L,-2,"__close");
+    lua_setmetatable(L,-2);
+}
+
+static int expose_close_slot(lua_State *L) {
+    editable_slot(L,1);
+    lua_toclose(L,-1);
+    if (pause_slot) return lua_yield(L,0);
+    lua_pushliteral(L,"failed");
+    return lua_error(L);
+}
+
+static void edit_close_slot(lua_State *L) {
+    for (pause_slot=0; pause_slot<3; ++pause_slot) {
+        lua_State *t=lua_newthread(L);
+        lua_pushcfunction(t,expose_close_slot);
+        int n;
+        assert(lua_resume(t,L,0,&n)==(pause_slot ? LUA_YIELD : LUA_ERRRUN));
+        lua_Debug ar;
+        assert(lua_getstack(t,0,&ar));
+        editable_slot(t,2);
+        assert(lua_setlocal(t,&ar,1));
+        replaced_slot=0;
+        lua_gc(L,LUA_GCCOLLECT);
+        assert(replaced_slot==0);
+        int status=pause_slot==2 ? lua_resume(t,L,0,&n) : lua_closethread(t,L);
+        assert(status==(pause_slot ? LUA_OK : LUA_ERRRUN));
+        assert(replaced_slot==2);
+        lua_pop(L,1);
+    }
+}
+
+static void exposed_close_markers(lua_State *L) {
+    pause_slot=1;
+    for (int mode=0; mode<3; ++mode) {
+        lua_State *t=lua_newthread(L);
+        lua_pushcfunction(t,expose_close_slot);
+        int n;
+        assert(lua_resume(t,L,0,&n)==LUA_YIELD && n==0);
+        replaced_slot=0;
+        if (mode==0) lua_settop(t,0);
+        else if (mode==1) {
+            editable_slot(t,2);
+            lua_toclose(t,2);
+        } else {
+            lua_closeslot(t,1);
+            assert(lua_isnil(t,1));
+        }
+        lua_gc(L,LUA_GCCOLLECT);
+        assert(replaced_slot==(mode==1 ? 0 : 1));
+        assert(lua_closethread(t,L)==LUA_OK);
+        assert(replaced_slot==(mode==1 ? 21 : 1));
+        lua_pop(L,1);
+    }
+}
+
 static int late_closes, replace_error;
 
 static int late_close(lua_State *L) {
@@ -2886,6 +2954,59 @@ static int identify_caller(lua_State *L) {
     assert(lua_tothread(L,-1)==L);
     return 1;
 }
+static int access_parent(lua_State *L) {
+    lua_State *parent=lua_touserdata(L,1);
+    assert(parent && parent!=L && lua_gettop(parent)==2);
+    assert(lua_tointeger(parent,1)==11 && lua_tothread(parent,2)==L);
+    lua_pushliteral(parent,"kept across child collection");
+    lua_gc(L,LUA_GCCOLLECT);
+    assert(!strcmp(lua_tostring(parent,-1),"kept across child collection"));
+    lua_pushinteger(parent,33);
+    if (lua_toboolean(L,2)) return luaL_error(L,"child failure");
+    return 0;
+}
+static int edit_parent_capture(lua_State *T) {
+    lua_State *parent=lua_touserdata(T,1);
+    int index=lua_upvalueindex(1);
+    assert(lua_gettop(parent)==2 && lua_tointeger(parent,1)==11);
+    assert(lua_tointeger(parent,index)==22);
+    lua_pushinteger(parent,88);
+    lua_replace(parent,index);
+    lua_pushinteger(parent,33);
+    lua_gc(T,LUA_GCCOLLECT);
+    return 0;
+}
+static int captured_parent(lua_State *L) {
+    lua_State *T=lua_newthread(L);
+    lua_pushcfunction(T,edit_parent_capture);
+    lua_pushlightuserdata(T,L);
+    lua_call(T,1,0);
+    assert(lua_tointeger(L,-1)==33);
+    assert(lua_tointeger(L,lua_upvalueindex(1))==88);
+    return 0;
+}
+static void reenter_parent(void) {
+    lua_State *main=luaL_newstate();
+    assert(main);
+    lua_pushinteger(main,11);
+    lua_State *T=lua_newthread(main);
+    for (int fail=0;fail<=1;fail++) {
+        lua_pushcfunction(T,access_parent);
+        lua_pushlightuserdata(T,main);
+        lua_pushboolean(T,fail);
+        assert(lua_pcall(T,2,0,0)==(fail ? LUA_ERRRUN : LUA_OK));
+        assert(lua_gettop(main)==4 && lua_tointeger(main,4)==33);
+        assert(!strcmp(lua_tostring(main,3),"kept across child collection"));
+        lua_settop(main,2);
+        lua_settop(T,0);
+    }
+    lua_pushinteger(main,22);
+    lua_pushcclosure(main,captured_parent,1);
+    lua_pushinteger(main,11);
+    lua_call(main,1,0);
+    assert(lua_gettop(main)==2);
+    lua_close(main);
+}
 static void direct_child_call(void) {
     lua_State *main=luaL_newstate();
     assert(main);
@@ -2942,6 +3063,7 @@ static void alloc_test(void) {
     frame_layout(0);
     frame_layout(1);
     direct_child_call();
+    reenter_parent();
     callback_capacity();
     empty_identity();
     short_bucket_pressure();
@@ -2976,6 +3098,8 @@ static void alloc_test(void) {
 
     failed_threads(L, &state);
     edit_suspended(L);
+    edit_close_slot(L);
+    exposed_close_markers(L);
     deferred_closing(L);
     deferred_nested_closing(L,0);
     deferred_nested_closing(L,1);

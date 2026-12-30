@@ -26,55 +26,59 @@ verus! {
         }
         // END RUST
     }
+}
 
-    // This model treats slots as opaque values. A yield publishes the
-    // callback's frame and result suffix. The caller prefix is hidden.
-    struct Suspended<T> {
-        prefix: Seq<T>,
-        visible: Seq<T>,
+// Project API values to opaque identities. Each suspended caller retains
+// an independent saved row while the public row can be edited by a child.
+verus! {
+    type Slots = Map<usize, Seq<int>>;
+
+    spec fn publish(rows:Slots, caller:usize, child:usize, visible:Seq<int>) -> Slots {
+        rows.insert(caller,visible).insert(child,Seq::empty())
     }
 
-    spec fn expose<T>(prefix: Seq<T>, frame: Seq<T>, yielded: Seq<T>) -> Suspended<T> {
-        Suspended { prefix, visible: frame + yielded }
+    spec fn finish(rows:Slots, caller:usize, child:usize, saved:Seq<int>,
+                   returned:Seq<int>) -> Slots {
+        rows.insert(child,returned).insert(caller,saved)
     }
 
-    spec fn resume<T>(s: Suspended<T>, nargs: nat) -> (Seq<T>, Seq<T>, Seq<T>)
-        recommends nargs <= s.visible.len(),
-    {
-        let i = s.visible.len() - nargs;
-        (s.prefix, s.visible.take(i), s.visible.skip(i))
-    }
-
-    proof fn resume_after_edit<T>(prefix: Seq<T>, frame: Seq<T>, yielded: Seq<T>,
-                                  edited: Seq<T>, args: Seq<T>)
+    proof fn direct_handoff(rows:Slots, caller:usize, child:usize, visible:Seq<int>)
+        requires caller!=child,
         ensures
-            expose(prefix, frame, yielded).visible.take(frame.len() as int) == frame,
-            expose(prefix, frame, yielded).visible.skip(frame.len() as int) == yielded,
-            forall|v:T| #[trigger] (prefix + frame + yielded).contains(v) ==
-                (prefix.contains(v) || (frame + yielded).contains(v)),
-            resume(Suspended {prefix: expose(prefix, frame, yielded).prefix,
-                visible: edited + args}, args.len()) == (prefix, edited, args),
-    {
-        assert((frame + yielded).take(frame.len() as int) =~= frame);
-        assert((frame + yielded).skip(frame.len() as int) =~= yielded);
-        assert((edited + args).take(edited.len() as int) =~= edited);
-        assert((edited + args).skip(edited.len() as int) =~= args);
-        assert(prefix + frame + yielded =~= prefix + (frame + yielded));
-        assert forall|v:T| #[trigger] (prefix + frame + yielded).contains(v) ==
-            (prefix.contains(v) || (frame + yielded).contains(v)) by {
-            if (prefix + frame + yielded).contains(v) {
-                let i = choose|i:int| 0 <= i < (prefix + frame + yielded).len()
-                    && (prefix + frame + yielded)[i] == v;
-                if i < prefix.len() { assert(prefix[i] == v); }
-                else { assert((frame + yielded)[i - prefix.len()] == v); }
-            } else if prefix.contains(v) {
-                let i = choose|i:int| 0 <= i < prefix.len() && prefix[i] == v;
-                assert((prefix + frame + yielded)[i] == v);
-            } else if (frame + yielded).contains(v) {
-                let i = choose|i:int| 0 <= i < (frame + yielded).len()
-                    && (frame + yielded)[i] == v;
-                assert((prefix + frame + yielded)[i + prefix.len()] == v);
-            }
-        }
-    }
+            publish(rows,caller,child,visible)[caller]==visible,
+            publish(rows,caller,child,visible)[child].len()==0,
+            forall |i:usize| rows.dom().contains(i) && i!=caller && i!=child ==>
+                #[trigger] publish(rows,caller,child,visible)[i]==rows[i],
+    {}
+
+    // An arbitrary sequence of reentrant writes can change both the
+    // caller and unrelated slots. Returning the child cannot overwrite
+    // the updated caller before the swap, even if the child failed.
+    proof fn restore_handoff(rows:Slots, caller:usize, child:usize,
+                             saved:Seq<int>, returned:Seq<int>)
+        requires caller!=child, rows.dom().contains(caller),
+        ensures
+            rows.insert(child,returned)[caller]==rows[caller],
+            finish(rows,caller,child,saved,returned)[caller]==saved,
+            finish(rows,caller,child,saved,returned)[child]==returned,
+            forall |i:usize| rows.dom().contains(i) && i!=caller && i!=child ==>
+                #[trigger] finish(rows,caller,child,saved,returned)[i]==rows[i],
+    {}
+
+    // A child calls back into the parent, changes its stack and returns.
+    // The original thread's backing row is restored independently of
+    // the new visible contents. Both rows include any error payloads.
+    proof fn round_trip(rows:Slots, caller:usize, child:usize, visible:Seq<int>,
+                        active:Seq<int>, edits:Seq<int>, results:Seq<int>)
+        requires caller!=child, rows.dom().contains(caller),
+        ensures ({
+            let outer=publish(rows,caller,child,visible);
+            let inner=publish(outer,child,caller,active);
+            let back=finish(inner,child,caller,outer[child],edits);
+            let done=finish(back,caller,child,rows[caller],results);
+            outer[caller]==visible && inner[child]==active &&
+            back.insert(child,results)[caller]==edits &&
+            done[caller]==rows[caller] && done[child]==results
+        }),
+    {}
 }

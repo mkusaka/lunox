@@ -2,7 +2,7 @@
 mod limit;
 use lunox::{Lua, compiler::compile};
 use std::ffi::OsString;
-use std::io::{self, BufRead, IsTerminal, Read, Write};
+use std::io::{self, BufRead, IsTerminal, Write};
 use std::process::ExitCode;
 use std::rc::Rc;
 
@@ -172,6 +172,35 @@ fn configure_files(
         lua.enable_native_host(host)?;
     }
     Ok(())
+}
+
+// A pipe can split even a short script over several writes. Keep the
+// prefix on the stack until we see EOF or genuinely need more storage.
+fn stdin_script(
+    mut input: impl BufRead,
+    prefix: &mut [u8],
+) -> io::Result<std::borrow::Cow<'_, [u8]>> {
+    use std::borrow::Cow;
+    let mut used = 0;
+    loop {
+        let bytes = match input.fill_buf() {
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            result => result?,
+        };
+        if bytes.is_empty() {
+            return Ok(Cow::Borrowed(&prefix[..used]));
+        }
+        if bytes.len() > prefix.len() - used {
+            let mut all = Vec::with_capacity(used + bytes.len());
+            all.extend_from_slice(&prefix[..used]);
+            input.read_to_end(&mut all)?;
+            return Ok(Cow::Owned(all));
+        }
+        let len = bytes.len();
+        prefix[used..used + len].copy_from_slice(bytes);
+        used += len;
+        input.consume(len);
+    }
 }
 
 fn run() -> Result<ExitCode, String> {
@@ -406,6 +435,7 @@ fn run() -> Result<ExitCode, String> {
         }
         if index < argc || implicit_stdin {
             let mut filename;
+            let mut prefix = [0u8; 512];
             let (bytes, name) = if let Some(path) = &path {
                 let basename = std::path::Path::new(path).file_name().unwrap_or_default();
                 filename = Vec::with_capacity(1 + basename.len());
@@ -414,13 +444,10 @@ fn run() -> Result<ExitCode, String> {
                 let bytes = std::fs::read(path).map_err(|e| {
                     format!("cannot read script {}: {e}", basename.to_string_lossy())
                 })?;
-                (bytes, filename.as_slice())
+                (std::borrow::Cow::Owned(bytes), filename.as_slice())
             } else {
-                let mut bytes = Vec::with_capacity(256);
-                io::stdin()
-                    .lock()
-                    .read_to_end(&mut bytes)
-                    .map_err(|e| e.to_string())?;
+                let bytes =
+                    stdin_script(io::stdin().lock(), &mut prefix).map_err(|e| e.to_string())?;
                 (bytes, b"=stdin".as_slice())
             };
             if !interactive {
@@ -477,5 +504,25 @@ fn main() -> ExitCode {
     match run() {
         Ok(status) => status,
         Err(message) => report_error(&message),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn stdin_keeps_exact_prefix_and_spills_once() -> std::io::Result<()> {
+        use std::borrow::Cow;
+        use std::io::BufReader;
+        for len in [0usize, 1, 511, 512, 513, 8192, 8193] {
+            let data: Vec<_> = (0..len).map(|i| i as u8).collect();
+            for block in [1, 7, 512, 8192] {
+                let mut prefix = [0; 512];
+                let reader = BufReader::with_capacity(block, data.as_slice());
+                let bytes = super::stdin_script(reader, &mut prefix)?;
+                assert_eq!(matches!(bytes, Cow::Borrowed(_)), len <= 512);
+                assert_eq!(bytes.as_ref(), data);
+            }
+        }
+        Ok(())
     }
 }

@@ -36,6 +36,18 @@ impl Lua {
         crate::stdlib::call(op, vec![input.clone()]).ok()
     }
 
+    // A method can bypass lookup only when the current string metatable
+    // delegates to a table and the method is present in that table itself.
+    pub(super) fn raw_string_method(&self, receiver: &Value, name: &[u8]) -> Option<Value> {
+        if !matches!(receiver, Value::Bytes(_)) {
+            return None;
+        }
+        let Value::Table(id) = self.metamethod(receiver, "__index")? else {
+            return None;
+        };
+        self.tables[id].get_name(name)
+    }
+
     fn string_native(&self, env: &Env, target: &Expr) -> Option<&'static str> {
         // A custom allocator can refuse any individual result. Neither
         // the direct call nor an in-place loop may skip that boundary.
@@ -56,6 +68,12 @@ impl Lua {
         // ordinary path must invoke any metamethod exactly once.
         let callee = match target {
             Expr::Var(name) => raw(name)?,
+            Expr::Method(receiver, key, args, _) if args.is_empty() => {
+                let Expr::Var(name) = receiver.as_ref() else {
+                    return None;
+                };
+                self.raw_string_method(&raw(name)?, key.as_bytes())?
+            }
             Expr::Index(base, key) => {
                 let (Expr::Var(name), Expr::Bytes(field)) = (base.as_ref(), key.as_ref()) else {
                     return None;
@@ -88,8 +106,17 @@ impl<'a> Transform<'a> {
         let [Stmt::Assign(lhs, rhs)] = body else {
             return None;
         };
-        let ([Expr::Var(dest)], [Expr::Call(target, args, _)]) = (lhs.as_slice(), rhs.as_slice())
-        else {
+        let ([Expr::Var(dest)], [expr]) = (lhs.as_slice(), rhs.as_slice()) else {
+            return None;
+        };
+        if let Expr::Method(receiver, _, args, _) = expr {
+            let Expr::Var(arg) = receiver.as_ref() else {
+                return None;
+            };
+            return (args.is_empty() && dest == arg && dest != index && index != "_ENV")
+                .then_some(Self { arg, target: expr });
+        }
+        let Expr::Call(target, args, _) = expr else {
             return None;
         };
         let [Expr::Var(arg)] = args.as_slice() else {
@@ -194,4 +221,33 @@ impl<'a> Transform<'a> {
             stable = true;
         }
     }
+}
+
+#[test]
+fn method_loop_rechecks_primitive_index_and_preserves_lookup_effects() -> super::Result<()> {
+    let source = br#"local s='a\0bc'
+for i=1,1027 do s=s:reverse() end
+assert(s=='cb\0a')
+for i=1,1026 do s=s:reverse() end
+assert(s=='cb\0a')
+local old=getmetatable('')
+local n=0
+debug.setmetatable('', {__index=function(_,k)
+    n=n+1
+    return old.__index[k]
+end})
+for i=1,19 do s=s:reverse() end
+debug.setmetatable('',old)
+assert(n==19 and s=='a\0bc')
+print(n)
+"#;
+    let p = crate::codegen::compile_chunk(source, b"=methods")?;
+    crate::validate::validate(&p)?;
+    let mut source_vm = Lua::new();
+    source_vm.run(source)?;
+    assert_eq!(source_vm.take_output(), b"19\n");
+    let mut registers = Lua::new();
+    registers.run_bytecode(&crate::chunk::dump(&p, false)?)?;
+    assert_eq!(registers.take_output(), b"19\n");
+    Ok(())
 }

@@ -223,6 +223,70 @@ KERNELS = [
 def check(module, model, name):
     rust = (ROOT / "src" / f"{module}.rs").read_text(encoding="utf8")
     verus = (ROOT / "verification" / f"{model}.rs").read_text(encoding="utf8")
+    if name == "resume_count":
+        host = (ROOT / "src/host_api.rs").read_text(encoding="utf8")
+        publish = """            let caller = self.threads.current;
+            let current = id == caller;
+            let mut markers = vec![];
+            let mut borrowed = false;
+            let mut saved_close = None;
+            // A call on another Lua thread can enter a native callback,
+            // which can use the original lua_State again before we return.
+            // Publish the caller's live stack, including its close markers,
+            // and exchange it back after any reentrant writes.
+            if !current {
+                std::mem::swap(self.host_slots(caller), &mut s.values);
+                let peer = self.peer.as_mut().unwrap();
+                saved_close = peer.closing.insert(caller, std::mem::take(&mut closing));
+                peer.parked.insert(
+                    caller,
+                    (
+                        std::mem::take(&mut s.status),
+                        std::mem::take(&mut s.upvalues),
+                    ),
+                );
+                if let Some((status, cells)) = peer.parked.remove(&id) {
+                    borrowed = true;
+                    other.status = status;
+                    other.upvalues = cells;
+                }
+            }
+            let (stack, close) = if current {
+                (&mut *s, &mut closing)
+            } else {
+                other.registry = Table(self.registry);
+                other.values = std::mem::take(self.host_slots(id));
+                self.roots.values(&other.values);
+                if let Some(v) = self.peer.as_mut().unwrap().closing.remove(&id) {
+                    markers = v
+                }
+                (&mut other, &mut markers)
+            };
+"""
+        restore = """            if !current {
+                *self.host_slots(id) = std::mem::take(&mut other.values);
+                std::mem::swap(self.host_slots(caller), &mut s.values);
+                let peer = self.peer.as_mut().unwrap();
+                peer.closing.insert(id, markers);
+                closing = peer.closing.remove(&caller).unwrap_or_default();
+                if let Some(saved) = saved_close {
+                    peer.closing.insert(caller, saved);
+                }
+                (s.status, s.upvalues) =
+                    peer.parked.remove(&caller).ok_or("missing caller frame")?;
+                if borrowed {
+                    peer.parked.insert(
+                        id,
+                        (
+                            std::mem::take(&mut other.status),
+                            std::mem::take(&mut other.upvalues),
+                        ),
+                    );
+                }
+            }
+"""
+        if host.count(publish) != 1 or host.count(restore) != 1 or host.index(publish) >= host.index(restore):
+            raise ValueError("direct thread handoff changed")
     if name == "valid_captures":
         annotated = """        while i < items.len()
             invariant
