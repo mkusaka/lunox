@@ -1358,10 +1358,19 @@ static void pointer_reply(lua_State *L,int64_t id,unsigned tag) {
         ok=p!=NULL;
         break;
     case 9: p=(void *)(uintptr_t)callback_address(L,id);break;
+    case 10: { /* FILE* display uses the stream, not the userdata address. */
+        HostObject *obj=*object_slot(L,id);
+        if (obj->bytes<obj->offset || obj->bytes-obj->offset!=sizeof(luaL_Stream)) abort();
+        luaL_Stream *stream=(luaL_Stream *)((unsigned char *)obj+obj->offset);
+        if (stream->closef) p=stream->f;
+        break;
+    }
     default: abort();
     }
     char text[64];
-    int n=ok ? snprintf(text,sizeof(text),"%p",p) : 0;
+    int n=0;
+    if (tag==10 && !p) n=snprintf(text,sizeof(text),"closed");
+    else if (ok) n=snprintf(text,sizeof(text),"%p",p);
     if (n<0 || (size_t)n>=sizeof(text)) abort();
     unsigned char reply[40]="pointertext";
     int64_t len=n, null_pointer=ok && p==NULL;

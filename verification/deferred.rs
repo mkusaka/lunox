@@ -1317,4 +1317,325 @@ verus! {
         index_refines_scan(t.sparse.keys,Key::Bytes(name));
         deferred_read(t.sparse,Key::Bytes(name));
     }
+    // BEGIN LOOKUP
+    // pub(super) fn lookup_op(&self, mut base: Value, key: Value) -> Result<Operation> {
+    //     for _ in 0..2000 {
+    //         if let Value::Table(id) = base {
+    //             let raw = self.get(id, key.clone());
+    //             if raw != Value::Nil {
+    //                 return Ok(Operation::Ready(raw));
+    //             }
+    //         }
+    //         match self.metamethod(&base, "__index") {
+    //             None if matches!(base, Value::Table(_)) => return Ok(Operation::Ready(Value::Nil)),
+    //             None => return Err(index_error(&base)),
+    //             Some(f @ (Value::Function(_) | Value::Native(_))) => {
+    //                 return Ok(Operation::Call(f, vec![base, key], "index"));
+    //             }
+    //             Some(other) => base = other,
+    //         }
+    //     }
+    //     // Each redirect ends with a raw lookup. The final one can
+    //     // still hit, but cannot start another metamethod dispatch.
+    //     if let Value::Table(id) = base {
+    //         let raw = self.get(id, key);
+    //         if raw != Value::Nil {
+    //             return Ok(Operation::Ready(raw));
+    //         }
+    //     }
+    //     Err("'__index' chain too long; possible loop".into())
+    // }
+    // END LOOKUP
+
+    // BEGIN ASSIGN
+    // pub(super) fn assign_op(&mut self, base: Value, key: Value, value: Value) -> Result<Operation> {
+    //     let (slot, number) = assignment_key(key);
+    //     self.assign_slot(base, slot, number, value)
+    // }
+    // END ASSIGN
+
+    // BEGIN ASSIGN SLOT
+    // fn assign_slot(
+    //     &mut self,
+    //     mut base: Value,
+    //     slot: Slot,
+    //     number: Option<f64>,
+    //     value: Value,
+    // ) -> Result<Operation> {
+    //     for _ in 0..2000 {
+    //         if let Value::Table(id) = base
+    //             && slot
+    //                 .as_ref()
+    //                 .is_ok_and(|key| self.tables[id].contains_key(key))
+    //         {
+    //             self.set(id, slot?, value);
+    //             return Ok(Operation::Ready(Value::Nil));
+    //         }
+    //         match self.metamethod(&base, "__newindex") {
+    //             None => {
+    //                 let Value::Table(id) = base else {
+    //                     return Err(index_error(&base));
+    //                 };
+    //                 self.checked_set(id, slot?, value)?;
+    //                 return Ok(Operation::Ready(Value::Nil));
+    //             }
+    //             Some(f @ (Value::Function(_) | Value::Native(_))) => {
+    //                 let key = callback_key(&slot, number);
+    //                 return Ok(Operation::Call(f, vec![base, key, value], "newindex"));
+    //             }
+    //             Some(other) => base = other,
+    //         }
+    //     }
+    //     // The last redirect may complete a fast write, but it must
+    //     // neither invoke another handler nor grow the guest table.
+    //     if let (Value::Table(id), Ok(key)) = (base, slot) {
+    //         if self.tables[id].contains_key(&key) {
+    //             self.set(id, key, value);
+    //             return Ok(Operation::Ready(Value::Nil));
+    //         }
+    //         if self.metamethod(&Value::Table(id), "__newindex").is_none()
+    //             && self.tables[id].fast_vacancy(&key, value == Value::Nil)
+    //         {
+    //             self.checked_set(id, key, value)?;
+    //             return Ok(Operation::Ready(Value::Nil));
+    //         }
+    //     }
+    //     Err("'__newindex' chain too long; possible loop".into())
+    // }
+    // END ASSIGN SLOT
+
+    // BEGIN IDENTIFIER
+    // fn lookup_identifier(&self, base: Value, name: &str) -> Result<meta::Operation> {
+    //     if let Value::Table(id) = base {
+    //         let raw = self.get_literal(id, name.as_bytes());
+    //         if raw != Value::Nil || !self.metatables.contains_key(&id) {
+    //             return Ok(meta::Operation::Ready(raw));
+    //         }
+    //     }
+    //     // A metamethod may retain its key or suspend. Give it ordinary
+    //     // owned bytes and preserve the full __index chain limit.
+    //     self.lookup_op(base, bytes(name))
+    // }
+    // END IDENTIFIER
+
+    // BEGIN FAST VACANCY
+    // pub(super) fn fast_vacancy(&self, key: &Key, erase: bool) -> bool {
+    //     if let Some(i) = Self::offset(key) {
+    //         return i < self.array.capacity();
+    //     }
+    //     matches!(key, Key::Bytes(s) if s.as_slice().len() <= crate::chunk::MAX_SHORT_STRING)
+    //         && (erase
+    //             || (self.sparse.len() < self.sparse.capacity()
+    //                 && self.sparse.len() < self.index.capacity()
+    //                 && self.sparse_slot(key).is_none()))
+    // }
+    // END FAST VACANCY
+
+    // A target is a table or another value with its two raw handlers.
+    // Method selection does not execute guest code. The original key
+    // identity is separate from its optional normalized storage slot.
+    enum Handler { Missing, Callable(int), Forward(int) }
+    struct Target {
+        table:Option<Mixed>,
+        index:Handler,
+        newindex:Handler,
+        fast_vacancy:spec_fn(Key,Option<int>) -> bool,
+    }
+    type Targets = spec_fn(int) -> Target;
+    enum Access { Read, Write(Option<int>) }
+    struct Query { original:int, slot:Option<Key>, access:Access }
+    enum Reply {
+        Read(Option<int>),
+        Commit(int,Key,Option<int>),
+        Invoke(int,int,int,Access),
+        InvalidKey,
+        NotIndexable,
+        Limit,
+    }
+
+    spec fn handler(t:Target,q:Query) -> Handler {
+        if q.access is Read { t.index } else { t.newindex }
+    }
+
+    spec fn raw(t:Target,q:Query) -> Option<int> {
+        match (t.table,q.slot) {
+            (Some(table),Some(k)) => get(table,k),
+            _ => None,
+        }
+    }
+
+    spec fn redirect(t:Target,q:Query) -> bool {
+        raw(t,q).is_none() && handler(t,q) is Forward
+    }
+
+    spec fn next_target(t:Target,q:Query) -> int {
+        match handler(t,q) { Handler::Forward(id) => id, _ => 0 }
+    }
+
+    // One raw hit or a missing handler ends the lookup. In particular,
+    // a missing handler checks the receiver before rejecting a bad key.
+    spec fn direct(t:Target,id:int,q:Query) -> Reply {
+        if t.table.is_none() { Reply::NotIndexable }
+        else {
+            match q.access {
+                Access::Read => Reply::Read(raw(t,q)),
+                Access::Write(v) => match q.slot {
+                    Some(k) => Reply::Commit(id,k,v),
+                    None => Reply::InvalidKey,
+                },
+            }
+        }
+    }
+
+    spec fn terminal(t:Target,id:int,q:Query) -> Reply {
+        if raw(t,q).is_some() { direct(t,id,q) }
+        else {
+            match handler(t,q) {
+                Handler::Callable(f) => Reply::Invoke(f,id,q.original,q.access),
+                _ => direct(t,id,q),
+            }
+        }
+    }
+
+    // A redirect ends in a raw probe, even when no more handlers
+    // may be inspected. The physical fast-placement predicate is a
+    // parameter because the two allocators may have different space.
+    spec fn final_probe(t:Target,id:int,q:Query) -> Reply {
+        if raw(t,q).is_some() { direct(t,id,q) }
+        else {
+            match (t.table,t.newindex,q.slot,q.access) {
+                (Some(_),Handler::Missing,Some(k),Access::Write(v))
+                    if (t.fast_vacancy)(k,v) => Reply::Commit(id,k,v),
+                _ => Reply::Limit,
+            }
+        }
+    }
+
+    spec fn resolve(heap:Targets,id:int,q:Query,fuel:nat) -> Reply
+        decreases fuel,
+    {
+        let t=heap(id);
+        if fuel==0 { final_probe(t,id,q) }
+        else if raw(t,q).is_some() { direct(t,id,q) }
+        else {
+            match handler(t,q) {
+                Handler::Missing => direct(t,id,q),
+                Handler::Callable(f) => Reply::Invoke(f,id,q.original,q.access),
+                Handler::Forward(other) => resolve(heap,other,q,(fuel-1) as nat),
+            }
+        }
+    }
+
+    // An independent forward walk describes the receiver at probe n.
+    spec fn receiver(heap:Targets,id:int,q:Query,n:nat) -> int
+        decreases n,
+    {
+        if n==0 { id }
+        else { receiver(heap,next_target(heap(id),q),q,(n-1) as nat) }
+    }
+
+    spec fn forwarded(heap:Targets,id:int,q:Query,n:nat) -> bool {
+        forall|i:nat| i<n ==> redirect(heap(#[trigger] receiver(heap,id,q,i)),q)
+    }
+
+    proof fn tail_forwarded(heap:Targets,id:int,q:Query,n:nat)
+        requires n>0,forwarded(heap,id,q,n),
+        ensures
+            redirect(heap(id),q),
+            forwarded(heap,next_target(heap(id),q),q,(n-1) as nat),
+    {
+        assert(receiver(heap,id,q,0)==id);
+        let other=next_target(heap(id),q);
+        assert forall|i:nat| i<n-1 implies redirect(heap(#[trigger] receiver(heap,other,q,i)),q) by {
+            assert(receiver(heap,other,q,i)==receiver(heap,id,q,i+1));
+            assert(redirect(heap(receiver(heap,id,q,i+1)),q));
+        }
+    }
+
+    proof fn first_terminal(heap:Targets,id:int,q:Query,n:nat,fuel:nat)
+        requires
+            n<fuel,forwarded(heap,id,q,n),
+            !redirect(heap(receiver(heap,id,q,n)),q),
+        ensures ({
+            let final_id=receiver(heap,id,q,n);
+            resolve(heap,id,q,fuel)==terminal(heap(final_id),final_id,q)
+        }),
+        decreases n,
+    {
+        if n>0 {
+            tail_forwarded(heap,id,q,n);
+            first_terminal(heap,next_target(heap(id),q),q,(n-1) as nat,(fuel-1) as nat);
+        }
+    }
+
+    proof fn chain_limit(heap:Targets,id:int,q:Query,fuel:nat)
+        requires forwarded(heap,id,q,fuel),
+        ensures ({
+            let last=receiver(heap,id,q,fuel);
+            resolve(heap,id,q,fuel)==final_probe(heap(last),last,q)
+        }),
+        decreases fuel,
+    {
+        if fuel>0 {
+            tail_forwarded(heap,id,q,fuel);
+            chain_limit(heap,next_target(heap(id),q),q,(fuel-1) as nat);
+        }
+    }
+
+    proof fn last_read(heap:Targets,id:int,q:Query)
+        requires forwarded(heap,id,q,2000),q.access is Read,
+        ensures ({
+            let value=raw(heap(receiver(heap,id,q,2000)),q);
+            resolve(heap,id,q,2000)==if value.is_some() { Reply::Read(value) } else { Reply::Limit }
+        }),
+    {
+        chain_limit(heap,id,q,2000);
+    }
+
+    proof fn callback_before_error(heap:Targets,id:int,q:Query,n:nat,f:int)
+        requires
+            q.slot.is_none(),n<2000,forwarded(heap,id,q,n),
+            handler(heap(receiver(heap,id,q,n)),q)==Handler::Callable(f),
+        ensures resolve(heap,id,q,2000)==Reply::Invoke(f,receiver(heap,id,q,n),q.original,q.access),
+    {
+        first_terminal(heap,id,q,n,2000);
+    }
+
+    proof fn write_target(heap:Targets,id:int,q:Query,fuel:nat,target:int,k:Key,v:Option<int>)
+        requires resolve(heap,id,q,fuel)==Reply::Commit(target,k,v),
+        ensures
+            heap(target).table.is_some(),q.slot==Some(k),q.access==Access::Write(v),
+            raw(heap(target),q).is_some() || heap(target).newindex==Handler::Missing,
+        decreases fuel,
+    {
+        if fuel>0 && redirect(heap(id),q) {
+            write_target(heap,next_target(heap(id),q),q,(fuel-1) as nat,target,k,v);
+        }
+    }
+
+    proof fn committed_read(heap:Targets,id:int,q:Query,target:int,t:Mixed,k:Key,v:Option<int>,
+                             cap:nat,full:bool,h:nat,query:Key)
+        requires
+            resolve(heap,id,q,2000)==Reply::Commit(target,k,v),
+            heap(target).table==Some(t),coherent(t),
+        ensures
+            q.slot==Some(k),q.access==Access::Write(v),
+            get(advance(t,Update::Write(k,v,h,cap,full)),query)==
+                if query==k { v } else { get(t,query) },
+    {
+        write_target(heap,id,q,2000,target,k,v);
+        prepared(t,k,v,cap,full,query);
+        mixed_write(prepare_write(t,k,v,cap,full),k,v,h,query);
+    }
+
+    proof fn fast_identifier(heap:Targets,id:int,t:Mixed,name:Seq<u8>,original:int)
+        requires
+            heap(id).table==Some(t),coherent(t),
+            read(t.sparse.values,name_slot(t,name)).is_some() || heap(id).index==Handler::Missing,
+        ensures
+            resolve(heap,id,Query { original,slot:Some(Key::Bytes(name)),access:Access::Read },2000)
+                ==Reply::Read(read(t.sparse.values,name_slot(t,name))),
+    {
+        borrowed_read(t,name);
+    }
 }

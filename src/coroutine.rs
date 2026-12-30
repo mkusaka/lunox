@@ -559,17 +559,8 @@ impl Lua {
                 ByteExit::TailCall(target, mut args)
                     if !matches!(target, Value::Native(_) | Value::Function(_)) =>
                 {
-                    if redirects >= 15 {
-                        return Err("'__call' chain too long".into());
-                    }
-                    let method = self.metamethod(&target, "__call").ok_or_else(|| {
-                        format!(
-                            "attempt to call a {} value",
-                            crate::stdlib::type_name(&target)
-                        )
-                    })?;
+                    let method = self.call_redirect(&target, &mut redirects)?;
                     args.insert(0, target);
-                    redirects += 1;
                     action = ByteExit::TailCall(method, args);
                     continue;
                 }

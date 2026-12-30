@@ -74,10 +74,20 @@ composes skip or paired jump with target admission. The loop proof
 derives both post-fetch destinations from `loop_matches` for a matched
 header and tail with an in-bounds exit, including an empty body.
 
-`scan_raw` assumes a local contract for each successful `check_op`:
-it starts outside a suffix, reports the encoded width and, for a
-two-word instruction, has an in-bounds suffix. A zero width models
-rejection. The proof derives global suffix ownership and shows that
+[prototype.rs](prototype.rs) checks the Rust descriptor and child
+capture predicates. Its projected tree walk accepts exactly when every
+node through depth 100 has a nonempty body, valid argument layout,
+at most 255 upvalues, and every child capture refers to a parent slot
+or a parent upvalue in range. Root upvalues can come from the caller.
+Instruction-specific checks, including the variadic prologue, are
+separate and can reject a structurally valid tree.
+
+The source-checked `instruction_width` accepts only valid starts,
+reports the encoded width and requires the exact extension tag for a
+two-word operation. `checked_scan` derives the local contract for
+`scan_raw` for arbitrary operand-check decisions. A zero width models
+rejection. The model materializes these decisions while the validator
+visits instruction starts only. The proof derives global suffix ownership and shows that
 skipping suffixes preserves open-list acceptance over all raw words.
 This covers extended SETLIST and NEWTABLE without assuming that any
 other instruction passes the structural validator.
@@ -1278,6 +1288,28 @@ a populated lower bound (or zero) and a missing upper bound without
 assuming monotonicity. The checker pins `Lua::len` and the borrowed
 byte-key query, and requires stored keys to have static lifetime.
 A border need not be unique for tables with holes.
+
+The [call redirect proof](redirect.rs) checks the four-bit redirect
+counter and the ordering of all receivers before the original arguments.
+A path can include cycles. A function after fifteen redirects is callable,
+a non-function without a handler raises a type error, and a sixteenth
+redirect exceeds the limit. The checker compares the counter body
+verbatim and pins handler lookup and receiver insertion in both dispatch
+paths. The path proof assumes stable raw handlers before invocation.
+
+The same model resolves `__index` and `__newindex` against a fixed
+heap of raw handlers. It checks the first non-forwarding receiver,
+callbacks on invalid storage keys, the borrowed identifier shortcut,
+and reads after successful writes at the selected target. After 2,000
+forwards the final receiver still gets a raw probe but cannot dispatch
+another handler. Kani checks the actual assignment-key helpers for nil,
+arbitrary integers and every float bit pattern, including NaN payloads
+and negative zero. The model ends at callback dispatch. Fast placement
+of an absent key after the last redirect is a heap parameter. Matching
+Lua's hash layout, GC barrier state and cached absence flags in this
+case remains outside the proof. The checker pins the corresponding
+runtime paths. `chain-limit.lua` exercises source and dumped code.
+
 The allocator and container implementations remain trust boundaries.
 The tracked C allocator comparison
 deletes and revives each native library field during iteration, checking

@@ -1,6 +1,6 @@
 //! Structural checks for Lua 5.5 prototypes. This pass does not infer register
 //! types, prove termination or replace the VM's runtime bounds checks.
-use crate::chunk::{Constant, Proto};
+use crate::chunk::{Constant, Proto, Upvalue};
 use crate::opcode::{Instruction, Opcode};
 
 type Result<T> = std::result::Result<T, String>;
@@ -14,17 +14,51 @@ pub fn validate(proto: &Proto) -> Result<()> {
 const HIDDEN_ARGS: u8 = 1;
 const TABLE_ARGS: u8 = 2;
 
+fn valid_descriptor(
+    params: u8,
+    stack: u8,
+    flags: u8,
+    upvalues: usize,
+    words: usize,
+) -> std::result::Result<(), &'static str> {
+    if words == 0 || stack < params || upvalues > 255 {
+        return Err("invalid prototype descriptor");
+    }
+    if flags != 0 && (!matches!(flags, HIDDEN_ARGS | TABLE_ARGS) || stack <= params) {
+        return Err("invalid variadic frame");
+    }
+    Ok(())
+}
+
+fn valid_captures(items: &[Upvalue], registers: u8, inherited: usize) -> bool {
+    let mut i = 0;
+    while i < items.len() {
+        let up = &items[i];
+        let limit = if up.in_stack {
+            usize::from(registers)
+        } else {
+            inherited
+        };
+        if usize::from(up.index) >= limit {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
 fn check_proto(p: &Proto, depth: usize) -> Result<()> {
     if depth > 100 {
         return Err("function nesting limit".into());
     }
-    if p.code.is_empty() || p.max_stack < p.num_params || p.upvalues.len() > 255 {
-        return Err("invalid prototype descriptor".into());
-    }
+    valid_descriptor(
+        p.num_params,
+        p.max_stack,
+        p.flags,
+        p.upvalues.len(),
+        p.code.len(),
+    )?;
     if p.flags != 0 {
-        if !matches!(p.flags, HIDDEN_ARGS | TABLE_ARGS) || p.max_stack <= p.num_params {
-            return Err("invalid variadic frame".into());
-        }
         require(p, 0, Opcode::Varargprep)?;
     }
     let mut pc = 0;
@@ -38,19 +72,17 @@ fn check_proto(p: &Proto, depth: usize) -> Result<()> {
                 format!("instruction {pc}: {err}")
             }
         })?;
-        let consumed = check_op(p, pc).map_err(|err| format!("instruction {pc}: {err}"))?;
-        pc += consumed;
+        let fallthrough = check_op(p, pc).map_err(|err| format!("instruction {pc}: {err}"))?;
+        let width = instruction_width(&p.code, pc)
+            .ok_or_else(|| format!("instruction {pc}: invalid instruction width"))?;
+        if fallthrough && pc + width >= p.code.len() {
+            return Err(format!("instruction {pc}: missing fallthrough instruction"));
+        }
+        pc += width;
     }
     for (index, child) in p.protos.iter().enumerate() {
-        for up in &child.upvalues {
-            let limit = if up.in_stack {
-                usize::from(p.max_stack)
-            } else {
-                p.upvalues.len()
-            };
-            if usize::from(up.index) >= limit {
-                return Err(format!("prototype {index}: invalid captured variable"));
-            }
+        if !valid_captures(&child.upvalues, p.max_stack, p.upvalues.len()) {
+            return Err(format!("prototype {index}: invalid captured variable"));
         }
         check_proto(child, depth + 1).map_err(|err| format!("prototype {index}: {err}"))?;
     }
@@ -209,7 +241,28 @@ fn check_helper(name: Opcode, ins: Instruction, helper: Instruction) -> Result<(
     Ok(())
 }
 
-fn check_op(p: &Proto, pc: usize) -> Result<usize> {
+// Only a matching Lua 5.5 suffix can extend an instruction. The operand
+// checks below retain their specific diagnostics before we advance.
+fn instruction_width(code: &[u32], pc: usize) -> Option<usize> {
+    let word = *code.get(pc)?;
+    let tag = word & 127;
+    if tag >= 84 || matches!(tag, 46..=48) {
+        return None;
+    }
+    let suffix = match tag {
+        4 | 19 => 84,
+        78 if word & 32768 != 0 => 84,
+        21 | 32 | 33 => 47,
+        22..=31 => 48,
+        34..=45 => 46,
+        _ => return Some(1),
+    };
+    let next = *code.get(pc + 1)?;
+    if next & 127 == suffix { Some(2) } else { None }
+}
+
+// Return whether this operation requires a fallthrough instruction.
+fn check_op(p: &Proto, pc: usize) -> Result<bool> {
     let ins = Instruction(p.code[pc]);
     use Opcode::*;
     let name = ins.opcode()?;
@@ -253,7 +306,6 @@ fn check_op(p: &Proto, pc: usize) -> Result<usize> {
         }
         Ok(())
     };
-    let mut width = 1;
     if matches!(name, Return | Tailcall) {
         let adjustment = if p.flags == HIDDEN_ARGS {
             usize::from(p.num_params) + 1
@@ -265,20 +317,20 @@ fn check_op(p: &Proto, pc: usize) -> Result<usize> {
         }
     }
     match name {
-        Return0 => return Ok(1),
+        Return0 => return Ok(false),
         Return1 => {
             reg(a)?;
-            return Ok(1);
+            return Ok(false);
         }
         Return => {
             // Both an empty fixed return and an open result list can start
             // one past the last fixed register.
             span(a, b.saturating_sub(1))?;
-            return Ok(1);
+            return Ok(false);
         }
         Jmp => {
             target(p, next, ins.sj())?;
-            return Ok(1);
+            return Ok(false);
         }
         Move | Unm | Bnot | Not | Len | Geti => {
             reg(a)?;
@@ -292,7 +344,6 @@ fn check_op(p: &Proto, pc: usize) -> Result<usize> {
         Loadkx => {
             reg(a)?;
             constant(require(p, next, Extraarg)?.ax())?;
-            width = 2;
         }
         Loadnil => span(a, b + 1)?,
         Lfalseskip => {
@@ -349,7 +400,6 @@ fn check_op(p: &Proto, pc: usize) -> Result<usize> {
                 if high > (u32::MAX >> 10) as usize || ins.k() != (high != 0) {
                     return Err("inconsistent table extension".into());
                 }
-                width = 2;
             }
         }
         Addi | Shli | Shri | Addk | Subk | Mulk | Modk | Powk | Divk | Idivk | Bandk | Bork
@@ -381,7 +431,6 @@ fn check_op(p: &Proto, pc: usize) -> Result<usize> {
             };
             reg(helper.a())?;
             check_helper(name, ins, helper)?;
-            width = 2;
         }
         Mmbin | Mmbini | Mmbink | Extraarg => {
             return Err("orphan instruction suffix".into());
@@ -406,7 +455,7 @@ fn check_op(p: &Proto, pc: usize) -> Result<usize> {
         Call | Tailcall => {
             span(a, b.max(1))?;
             if name == Tailcall {
-                return Ok(1);
+                return Ok(false);
             }
             span(a, c.saturating_sub(1))?;
         }
@@ -473,10 +522,7 @@ fn check_op(p: &Proto, pc: usize) -> Result<usize> {
             }
         }
     }
-    if pc + width >= p.code.len() {
-        return Err("missing fallthrough instruction".into());
-    }
-    Ok(width)
+    Ok(true)
 }
 
 #[cfg(kani)]
@@ -486,7 +532,38 @@ mod verification;
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::chunk::Upvalue;
+
+    #[test]
+    fn width_matches_opcode_families_for_all_suffixes() {
+        use Opcode::*;
+        for tag in 0..128 {
+            for flag in [0, 1 << 15] {
+                let word = Instruction(tag | flag);
+                let expected = match word.opcode() {
+                    Err(_) | Ok(Extraarg | Mmbin | Mmbink | Mmbini) => None,
+                    Ok(Loadkx | Newtable) => Some(Extraarg),
+                    Ok(Setlist) if word.k() => Some(Extraarg),
+                    Ok(Addi | Shli | Shri) => Some(Mmbini),
+                    Ok(Addk | Subk | Mulk | Modk | Powk | Divk | Idivk | Bandk | Bork | Bxork) => {
+                        Some(Mmbink)
+                    }
+                    Ok(
+                        Add | Sub | Mul | Mod | Pow | Div | Idiv | Band | Bor | Bxor | Shl | Shr,
+                    ) => Some(Mmbin),
+                    _ => {
+                        assert_eq!(instruction_width(&[word.0], 0), Some(1));
+                        continue;
+                    }
+                };
+                assert_eq!(instruction_width(&[word.0], 0), None);
+                for next in 0..128 {
+                    let width = expected.filter(|&op| op as u32 == next).map(|_| 2);
+                    assert_eq!(instruction_width(&[0, word.0, next], 1), width);
+                }
+            }
+        }
+        assert_eq!(instruction_width(&[], usize::MAX), None);
+    }
 
     #[test]
     fn register_and_jump_boundaries() {

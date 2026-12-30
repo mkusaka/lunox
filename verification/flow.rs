@@ -252,6 +252,46 @@ spec fn checked(code:Seq<u32>,widths:Seq<usize>,i:int) -> bool {
     )
 }
 
+spec fn expected_extension(w:u32) -> u32 {
+    let op=tag(w);
+    if op==4 || op==19 || op==78 { 84 }
+    else if 34<=op<=45 { 46 }
+    else if 22<=op<=31 { 48 }
+    else { 47 }
+}
+
+    fn instruction_width(code: &[u32], pc: usize) -> (out: Option<usize>)
+        ensures
+            out.is_some()==(pc<code.len() && tag(code@[pc as int])<85
+                && !suffix(code@[pc as int])
+                && (!wide(code@[pc as int]) || (pc+1<code.len()
+                    && tag(code@[pc+1])==expected_extension(code@[pc as int])))),
+            out.is_some() ==> pc<code.len() && tag(code@[pc as int])<85
+                && !suffix(code@[pc as int]) &&
+                (if wide(code@[pc as int]) {
+                    out==Some(2usize) && pc+1<code.len() && suffix(code@[pc+1])
+                } else { out==Some(1usize) }),
+    {
+        assert(code.len()<=usize::MAX);
+        // START RUST
+        let word = *code.get(pc)?;
+        let tag = word & 127;
+        if tag >= 84 || matches!(tag, 46..=48) {
+            return None;
+        }
+        let suffix = match tag {
+            4 | 19 => 84,
+            78 if word & 32768 != 0 => 84,
+            21 | 32 | 33 => 47,
+            22..=31 => 48,
+            34..=45 => 46,
+            _ => return Some(1),
+        };
+        let next = *code.get(pc + 1)?;
+        if next & 127 == suffix { Some(2) } else { None }
+        // END RUST
+    }
+
 spec fn starts_ok(code:Seq<u32>,widths:Seq<usize>) -> bool {
     forall |i:int| 0<=i<code.len() && !suffix(code[i]) ==> #[trigger] widths[i]>0
 }
@@ -304,6 +344,41 @@ fn scan_raw(code:&Vec<u32>,widths:&Vec<usize>) -> (ok:bool)
         pc+=width;
     }
     true
+}
+
+// Success of the remaining operand checks can only restrict admission.
+// This model materializes local decisions for the proof. The runtime
+// computes widths only at PCs that the scanner actually visits.
+fn checked_scan(code:&Vec<u32>,operands:&Vec<bool>) -> (ok:bool)
+    requires operands.len()==code.len(),
+    ensures ok ==> admitted(code@,code.len() as int) && shaped(code@)
+        && (forall |i:int| 0<=i<code.len() && !suffix(code@[i]) ==> #[trigger] operands@[i]),
+{
+    let mut widths:Vec<usize>=Vec::new();
+    let mut i=0usize;
+    while i<code.len()
+        invariant
+            operands.len()==code.len(), widths.len()==i, i<=code.len(),
+            forall |j:int| 0<=j<i ==> #[trigger] checked(code@,widths@,j),
+            forall |j:int| 0<=j<i && #[trigger] widths@[j]>0 ==> operands@[j],
+        decreases code.len()-i,
+    {
+        let width=if operands[i] {
+            instruction_width(code.as_slice(),i).unwrap_or(0)
+        } else { 0 };
+        let ghost prior=widths@;
+        widths.push(width);
+        assert forall |j:int| 0<=j<=i implies #[trigger] checked(code@,widths@,j) by {
+            if j<i { assert(checked(code@,prior,j)); }
+        }
+        i+=1;
+    }
+    let result=scan_raw(code,&widths);
+    if result {
+        assert forall |j:int| 0<=j<code.len() && !suffix(code@[j]) implies
+            #[trigger] operands@[j] by { assert(widths@[j]>0); }
+    }
+    result
 }
 
 // An open producer always establishes a top at or beyond the requested

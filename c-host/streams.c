@@ -13,6 +13,15 @@ static void run(lua_State *L,const char *source) {
     }
 }
 
+static void check_description(lua_State *L) {
+    luaL_Stream *stream=luaL_checkudata(L,-1,LUA_FILEHANDLE);
+    char expected[64];
+    if (stream->closef) snprintf(expected,sizeof(expected),"file (%p)",(void *)stream->f);
+    else strcpy(expected,"file (closed)");
+    assert(!strcmp(luaL_tolstring(L,-1,NULL),expected));
+    lua_pop(L,1);
+}
+
 static void line_closures(lua_State *L) {
     run(L,"source=assert(io.tmpfile()); source:write('abcdef'); source:seek('set'); "
           "return source:lines(1),source:lines(2)");
@@ -51,6 +60,7 @@ static void virtual_streams(lua_State *L) {
     lua_getglobal(L,"tmp");
     luaL_Stream *s=luaL_checkudata(L,-1,LUA_FILEHANDLE);
     assert(lua_rawlen(L,-1)==sizeof(*s) && s->f && s->closef);
+    check_description(L);
     char pair[2];
     assert(fread(pair,1,2,s->f)==2 && !memcmp(pair,"ab",2));
     run(L,"assert(tmp:read(1)=='c')");
@@ -60,6 +70,7 @@ static void virtual_streams(lua_State *L) {
     assert(fseek(s->f,-2,SEEK_END)==0 && getc(s->f)=='y');
     run(L,"assert(tmp:read(1)=='z'); assert(tmp:close())");
     assert(!s->closef);
+    check_description(L);
     lua_pop(L,1);
     run(L,"tmp=assert(io.tmpfile())");
     lua_getglobal(L,"tmp");
@@ -78,6 +89,9 @@ int main(void) {
     lua_State *L=luaL_newstate();
     assert(L);
     luaL_openlibs(L);
+    run(L,"return io.stderr");
+    check_description(L);
+    lua_pop(L,1);
     run(L,"path=os.tmpname(); file=assert(io.open(path,'w+b'))");
     lua_getglobal(L,"file");
     luaL_Stream *file=luaL_checkudata(L,-1,LUA_FILEHANDLE);

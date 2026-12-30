@@ -1779,7 +1779,7 @@ spec fn sweep_cut(start:Seq<Object>,rest:Seq<Object>,sizes:Seq<usize>,
     &&& left==(if spent<budget { budget-spent } else { 0int })
     // The prefix just before the final pop still had positive credit.
     &&& rest.len()<start.len() ==> sweep_cost(start,sizes)
-        -sweep_cost(start.take(rest.len()+1),sizes)<budget
+        -sweep_cost(start.take(rest.len() as int+1),sizes)<budget
 }
 
 proof fn sweep_debit(start:Seq<Object>,before:Seq<Object>,sizes:Seq<usize>,
@@ -1795,7 +1795,7 @@ proof fn sweep_debit(start:Seq<Object>,before:Seq<Object>,sizes:Seq<usize>,
 {
     let after=before.drop_last();
     assert(after =~= start.take(after.len() as int));
-    assert(start.take(after.len()+1)==before);
+    assert(start.take(after.len() as int+1)==before);
     assert(sweep_cost(start,sizes)-sweep_cost(before,sizes)==budget-credit);
     match before.last() {
         Object::Table(_) => {}

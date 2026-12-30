@@ -1052,7 +1052,10 @@ impl Lua {
             Expr::Int(v) => Some(Value::Int(*v)),
             Expr::Float(v) => Some(Value::Float(*v)),
             Expr::Bytes(v) => Some(Value::Bytes(v.clone())),
-            Expr::Var(name) => env.locals.get(name.as_str()).map(|slot| slot.borrow().clone()),
+            Expr::Var(name) => env
+                .locals
+                .get(name.as_str())
+                .map(|slot| slot.borrow().clone()),
             _ => None,
         };
         if let Some(value) = simple {
@@ -1507,13 +1510,7 @@ impl Lua {
                 Value::Native(name) => return self.native(name, args),
                 Value::Function(id) => id,
                 _ => {
-                    if redirects >= 15 {
-                        return Err("'__call' chain too long".into());
-                    }
-                    let target = self.metamethod(&f, "__call").ok_or_else(|| {
-                        format!("attempt to call a {} value", crate::stdlib::type_name(&f))
-                    })?;
-                    redirects += 1;
+                    let target = self.call_redirect(&f, &mut redirects)?;
                     args.insert(0, f);
                     f = target;
                     continue;

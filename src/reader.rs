@@ -1208,6 +1208,12 @@ impl Lua {
         if !self.has_file_metatable(value) {
             return Err("file expected".into());
         }
+        #[cfg(all(feature = "c-host", target_os = "linux"))]
+        if name == "reader.describe"
+            && let Some(text) = self.host_file_description(*id)?
+        {
+            return Ok(vec![text]);
+        }
         #[cfg(feature = "c-host")]
         let channel = *self.readers.host_streams.get(id).unwrap_or(id);
         #[cfg(not(feature = "c-host"))]

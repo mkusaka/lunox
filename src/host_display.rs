@@ -64,20 +64,25 @@ impl Lua {
             _ if raw => return Ok(Some(b"(null)".to_vec())),
             _ => return Ok(Some(host_text(value))),
         };
+        self.host_suffix(wire, tag, raw).map(Some)
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) fn host_suffix(&mut self, wire: i64, tag: u8, raw: bool) -> Result<Vec<u8>> {
         send(129, wire, &[tag])?;
         let (op, id, null, suffix) = receive().map_err(|e| e.to_string())?;
         if op != "pointertext" || id != wire {
             return Err("invalid pointer display reply".into());
         }
         if suffix.is_empty() {
-            return self.host_quota_error().map(|_| None);
+            return self.host_quota_error().map(|_| vec![]);
         }
         // Lua spells a null %p as "(null)" in string.format but
         // tostring uses the platform representation from snprintf.
         if raw && null != 0 {
-            return Ok(Some(b"(null)".to_vec()));
+            return Ok(b"(null)".to_vec());
         }
-        Ok(Some(suffix))
+        Ok(suffix)
     }
 
     #[cfg(target_os = "linux")]

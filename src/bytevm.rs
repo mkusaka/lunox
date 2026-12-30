@@ -826,7 +826,13 @@ impl Lua {
 
     pub(super) fn step_frame(&mut self, r: &mut Frame) -> Result<Step> {
         self.step_frame_inner(r).map_err(|err| {
-            if err.starts_with("attempt to ") {
+            if err.starts_with("attempt to ")
+                || matches!(
+                    err.as_str(),
+                    "'__index' chain too long; possible loop"
+                        | "'__newindex' chain too long; possible loop"
+                )
+            {
                 self.instruction_error(r, err)
             } else {
                 err
@@ -1134,6 +1140,12 @@ impl Lua {
                     self.debug_state.byte_line(f.clone(), r.pc - 1);
                     let end = r.end(a + 1, b)?;
                     let callee = r.read(a)?;
+                    if !matches!(callee, Value::Native(_) | Value::Function(_)) {
+                        self.check_callable(&callee).map_err(|err| {
+                            let message = super::symbols::index_error(p, r.pc - 1, a, err);
+                            self.instruction_error(r, message)
+                        })?;
+                    }
                     // An open scalar spill lies above every fixed register.
                     // A pure select needs only its count or a borrowed suffix;
                     // leave the registers and remaining spill visible to hooks.

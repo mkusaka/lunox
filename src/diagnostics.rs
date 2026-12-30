@@ -67,6 +67,10 @@ fn describe(message: String, env: &Env, expr: &Expr) -> String {
     }
 }
 
+fn next_redirect(count: u8) -> Option<u8> {
+    if count >= 15 { None } else { Some(count + 1) }
+}
+
 impl Lua {
     // Lua passes the original object (even nil) into the message handler.
     // Only the final error returned from protection substitutes a missing value.
@@ -213,17 +217,31 @@ impl Lua {
         message
     }
 
+    // Test for a missing handler before consuming another redirect.
+    // Lua permits exactly fifteen successful __call links. A missing
+    // sixteenth handler still reports a type error, not a long chain.
+    pub(super) fn call_redirect(&self, value: &Value, redirects: &mut u8) -> Result<Value, String> {
+        let next = self
+            .metamethod(value, "__call")
+            .ok_or_else(|| format!("attempt to call a {} value", self.diagnostic_type(value)))?;
+        *redirects = next_redirect(*redirects).ok_or("'__call' chain too long")?;
+        Ok(next)
+    }
+
+    // Diagnose non-functions in the original caller before a tail
+    // transfer discards the line and symbol. Raw handler lookup never
+    // invokes guest code. The dispatcher still roots and passes each
+    // receiver when it builds the actual argument sequence.
     pub(super) fn check_callable(&self, value: &Value) -> Result<(), String> {
-        if matches!(value, Value::Function(_) | Value::Native(_))
-            || self.metamethod(value, "__call").is_some()
-        {
-            Ok(())
-        } else {
-            Err(format!(
-                "attempt to call a {} value",
-                self.diagnostic_type(value)
-            ))
+        if matches!(value, Value::Function(_) | Value::Native(_)) {
+            return Ok(());
         }
+        let mut redirects = 0;
+        let mut receiver = self.call_redirect(value, &mut redirects)?;
+        while !matches!(receiver, Value::Function(_) | Value::Native(_)) {
+            receiver = self.call_redirect(&receiver, &mut redirects)?;
+        }
+        Ok(())
     }
 }
 

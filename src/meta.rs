@@ -1,6 +1,23 @@
 //! Table metatables. Metamethod lookup itself must always use raw access.
 use super::{Key, Lua, Result, Value, at, binary, render, truth, unary};
 
+type Slot = std::result::Result<Key, &'static str>;
+
+fn assignment_key(key: Value) -> (Slot, Option<f64>) {
+    let number = match key {
+        Value::Float(x) => Some(x),
+        _ => None,
+    };
+    (Key::writable(key), number)
+}
+
+fn callback_key(slot: &Slot, number: Option<f64>) -> Value {
+    match number {
+        Some(x) => Value::Float(x),
+        None => slot.as_ref().map_or(Value::Nil, Key::value),
+    }
+}
+
 /// The register VM can suspend at a metamethod and continue the original
 /// instruction with its results. Tree evaluation resolves it immediately.
 pub(super) enum Operation {
@@ -230,7 +247,15 @@ impl Lua {
                 Some(other) => base = other,
             }
         }
-        Err("'__index' chain too long".into())
+        // Each redirect ends with a raw lookup. The final one can
+        // still hit, but cannot start another metamethod dispatch.
+        if let Value::Table(id) = base {
+            let raw = self.get(id, key);
+            if raw != Value::Nil {
+                return Ok(Operation::Ready(raw));
+            }
+        }
+        Err("'__index' chain too long; possible loop".into())
     }
 
     pub(super) fn assign(&mut self, id: usize, key: Key, value: Value) -> Result<()> {
@@ -246,17 +271,14 @@ impl Lua {
     // Lua normalizes integral numbers only for storage. A missing key
     // reaches __newindex unchanged, even for nil, NaN and signed zero.
     pub(super) fn assign_op(&mut self, base: Value, key: Value, value: Value) -> Result<Operation> {
-        let number = match key {
-            Value::Float(x) => Some(x),
-            _ => None,
-        };
-        self.assign_slot(base, Key::writable(key), number, value)
+        let (slot, number) = assignment_key(key);
+        self.assign_slot(base, slot, number, value)
     }
 
     fn assign_slot(
         &mut self,
         mut base: Value,
-        slot: std::result::Result<Key, &'static str>,
+        slot: Slot,
         number: Option<f64>,
         value: Value,
     ) -> Result<Operation> {
@@ -278,16 +300,27 @@ impl Lua {
                     return Ok(Operation::Ready(Value::Nil));
                 }
                 Some(f @ (Value::Function(_) | Value::Native(_))) => {
-                    let key = match number {
-                        Some(x) => Value::Float(x),
-                        None => slot.as_ref().map_or(Value::Nil, Key::value),
-                    };
+                    let key = callback_key(&slot, number);
                     return Ok(Operation::Call(f, vec![base, key, value], "newindex"));
                 }
                 Some(other) => base = other,
             }
         }
-        Err("'__newindex' chain too long".into())
+        // The last redirect may complete a fast write, but it must
+        // neither invoke another handler nor grow the guest table.
+        if let (Value::Table(id), Ok(key)) = (base, slot) {
+            if self.tables[id].contains_key(&key) {
+                self.set(id, key, value);
+                return Ok(Operation::Ready(Value::Nil));
+            }
+            if self.metamethod(&Value::Table(id), "__newindex").is_none()
+                && self.tables[id].fast_vacancy(&key, value == Value::Nil)
+            {
+                self.checked_set(id, key, value)?;
+                return Ok(Operation::Ready(Value::Nil));
+            }
+        }
+        Err("'__newindex' chain too long; possible loop".into())
     }
 
     pub(super) fn unary_op(&mut self, op: &str, value: Value) -> Result<Value> {
@@ -592,4 +625,24 @@ fn string_arithmetic_is_installed_and_replaceable() -> Result<()> {
     let p = crate::codegen::compile_chunk(source, b"=string-arithmetic")?;
     Lua::new().run_bytecode(&crate::chunk::dump(&p, false)?)?;
     Ok(())
+}
+
+#[cfg(kani)]
+#[kani::proof]
+#[kani::unwind(8)]
+fn assignment_preserves_callback_keys() {
+    let raw = kani::any::<u64>();
+    let (slot, n) = assignment_key(Value::Float(f64::from_bits(raw)));
+    let nan = (raw & 0x7fff_ffff_ffff_ffff) > 0x7ff0_0000_0000_0000;
+    assert!(slot.is_err() == nan);
+    assert!(matches!(callback_key(&slot, n), Value::Float(x) if x.to_bits() == raw));
+
+    let (slot, n) = assignment_key(Value::Nil);
+    assert!(slot.is_err());
+    assert!(matches!(callback_key(&slot, n), Value::Nil));
+
+    let i = kani::any::<i64>();
+    let (slot, n) = assignment_key(Value::Int(i));
+    assert!(matches!(slot, Ok(Key::Int(x)) if i == x));
+    assert!(matches!(callback_key(&slot, n), Value::Int(x) if x == i));
 }

@@ -11,6 +11,7 @@ from textwrap import dedent, indent
 
 ROOT = Path(__file__).resolve().parents[1]
 KERNELS = [
+    ("diagnostics", "redirect", "next_redirect"),
     ("vm", "fragments/ordinary", "begin_close_error"),
     ("vm", "fragments/ordinary", "record_close_success"),
     ("vm", "fragments/ordinary", "finish_close_error"),
@@ -106,6 +107,9 @@ KERNELS = [
     ("bytevm", "open_results", "return_len"),
     ("bytevm", "open_results", "split_holes"),
     ("validate", "register", "branch_target"),
+    ("validate", "prototype", "valid_descriptor"),
+    ("validate", "prototype", "valid_captures"),
+    ("validate", "flow", "instruction_width"),
     ("validate", "flow", "top_flow"),
     ("validate", "flow", "advance_top"),
     ("validate", "flow", "check_entry"),
@@ -155,6 +159,40 @@ KERNELS = [
 def check(module, model, name):
     rust = (ROOT / "src" / f"{module}.rs").read_text(encoding="utf8")
     verus = (ROOT / "verification" / f"{model}.rs").read_text(encoding="utf8")
+    if name == "valid_captures":
+        annotated = """        while i < items.len()
+            invariant
+                i<=items.len(),
+                forall |j:int| 0<=j<i ==> fits(#[trigger] items@[j],registers,inherited),
+            decreases items.len()-i,
+        {
+"""
+        if verus.count(annotated) != 1:
+            raise ValueError("capture iteration changed")
+        verus = verus.replace(annotated, "        while i < items.len() {\n")
+    if name == "instruction_width":
+        scan = """    let mut pc = 0;
+    let mut open = None;
+    while pc < p.code.len() {
+        let word = Instruction(p.code[pc]);
+        open = advance_top(open, word).map_err(|err| {
+            if err == "invalid opcode" {
+                err.to_owned()
+            } else {
+                format!("instruction {pc}: {err}")
+            }
+        })?;
+        let fallthrough = check_op(p, pc).map_err(|err| format!("instruction {pc}: {err}"))?;
+        let width = instruction_width(&p.code, pc)
+            .ok_or_else(|| format!("instruction {pc}: invalid instruction width"))?;
+        if fallthrough && pc + width >= p.code.len() {
+            return Err(format!("instruction {pc}: missing fallthrough instruction"));
+        }
+        pc += width;
+    }
+"""
+        if rust.count(scan) != 1:
+            raise ValueError("review validator PC advance and open-list scan")
     if name == "pop_mark":
         # Scan order, before/after marking and the pending-map update
         # are part of the bridge to the runtime trace in mark.rs.
@@ -711,6 +749,25 @@ def check(module, model, name):
             if verus.count(stmt) != 1:
                 raise ValueError("select_prefix proof statement changed")
             verus = verus.replace(stmt + "\n", "")
+    if name == "next_redirect":
+        blocks = re.findall(r"^    // BEGIN REDIRECT\n(.*?)^    // END REDIRECT$", verus, re.M | re.S)
+        methods = re.findall(r"^    pub\(super\) fn call_redirect\(.*?^    \}", rust, re.M | re.S)
+        if len(blocks) != 1 or len(methods) != 1:
+            raise ValueError("expected one call redirect and one model excerpt")
+        excerpt = "\n".join(line.removeprefix("    // ") for line in blocks[0].splitlines())
+        if dedent(methods[0]) != excerpt:
+            raise ValueError("review handler lookup and redirect error precedence")
+        for file, receiver, target, dispatch in (
+            ("vm", "f", "target", "f = target;"),
+            ("coroutine", "target", "method", "action = ByteExit::TailCall(method, args);"),
+        ):
+            path = (ROOT / f"src/{file}.rs").read_text()
+            transfer = (
+                f"let {target} = self.call_redirect(&{receiver}, &mut redirects)?;\n"
+                f"args.insert(0, {receiver});\n{dispatch}\ncontinue;"
+            )
+            if path.count(indent(transfer, " " * 20)) != 1:
+                raise ValueError(f"review {file} receiver insertion and redirect order")
     if name == "field_candidate":
         vm = (ROOT / "src/vm.rs").read_text()
         if "type Key = KeyRef<'static>;" not in vm:
@@ -723,7 +780,13 @@ def check(module, model, name):
         schema = schema.replace("Native(&'static str)", "Native(Seq<u8>)")
         if dedent(schema) != dedent(model[0]):
             raise ValueError("review deferred lookup and normalized key domains")
+        meta = (ROOT / "src/meta.rs").read_text()
         for label, source, pattern in (
+            ("LOOKUP", meta, r"^    (?:pub\(super\) )?fn lookup_op\(.*?^    \}"),
+            ("ASSIGN", meta, r"^    (?:pub\(super\) )?fn assign_op\(.*?^    \}"),
+            ("ASSIGN SLOT", meta, r"^    (?:pub\(super\) )?fn assign_slot\(.*?^    \}"),
+            ("IDENTIFIER", vm, r"^    (?:pub\(super\) )?fn lookup_identifier\(.*?^    \}"),
+            ("FAST VACANCY", rust, r"^    (?:pub\(super\) )?fn fast_vacancy\(.*?^    \}"),
             ("BORDER", vm, r"^    fn len\(&self, id: usize\).*?^    \}"),
             ("BORROWED QUERY", rust, r"^    pub\(super\) fn get_name\(.*?^    \}"),
             ("ARRAY PADDING", rust, r"^    fn pad_array\(.*?^    \}"),

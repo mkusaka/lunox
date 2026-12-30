@@ -3,6 +3,26 @@
 use super::*;
 
 impl Lua {
+    pub(in super::super) fn host_file_description(&mut self, id: usize) -> Result<Option<Value>> {
+        let Some(peer) = self.peer.as_ref() else {
+            return Ok(None);
+        };
+        let Some((handle, _, _)) = peer.objects.get(&id) else {
+            return Ok(None);
+        };
+        let raw = handle.wire(Kind::Userdata);
+        if !self.readers.host_streams.contains_key(&id) && peer.files.get(&raw) != Some(&id) {
+            return Ok(None);
+        }
+        let suffix = self.host_suffix(raw, 10, false)?;
+        let mut text = b"file (".to_vec();
+        text.extend_from_slice(&suffix);
+        text.push(b')');
+        let value = Value::bytes(text);
+        self.host_string_result(&value)?;
+        Ok(Some(value))
+    }
+
     pub(in super::super) fn host_file_handle(&self, file: &Value) -> Option<i64> {
         let Userdata(id) = file else {
             return None;

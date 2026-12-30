@@ -561,6 +561,20 @@ impl Table {
         self.stored(key).is_some()
     }
 
+    // Called only on a missing key after the final __newindex
+    // redirect to a table without a new-index handler. Lua can set an array
+    // cell or add a short string without entering another slow step.
+    pub(super) fn fast_vacancy(&self, key: &Key, erase: bool) -> bool {
+        if let Some(i) = Self::offset(key) {
+            return i < self.array.capacity();
+        }
+        matches!(key, Key::Bytes(s) if s.as_slice().len() <= crate::chunk::MAX_SHORT_STRING)
+            && (erase
+                || (self.sparse.len() < self.sparse.capacity()
+                    && self.sparse.len() < self.index.capacity()
+                    && self.sparse_slot(key).is_none()))
+    }
+
     pub(super) fn get_name(&self, name: &[u8]) -> Option<Value> {
         let key = KeyRef::Bytes(super::byte_key::ByteKey::Borrowed(name));
         let value = &self.sparse[self.sparse_slot(&key)?].1;
