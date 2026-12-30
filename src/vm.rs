@@ -3451,11 +3451,12 @@ impl Lua {
                     _ => Rc::new(b"=(load)".to_vec()),
                 },
             };
-            let parsed = crate::compiler::parse_bounded(
+            let parsed = crate::compiler::parse_runtime(
                 data,
                 Some(label.clone()),
                 self.depth < 10,
                 self.test_heap.is_some(),
+                Some(self.native_depth),
             );
             #[cfg(feature = "c-host")]
             if self.peer.is_some()
@@ -3484,6 +3485,19 @@ impl Lua {
                     let function = bytevm::ByteFn::with_origin(proto, env, origin);
                     self.byte_functions.insert(id, Rc::new(function));
                     return Ok(vec![Value::Function(id)]);
+                }
+                // Overflow is raised inside the protected parser. It
+                // has no chunk prefix and is not a syntax error.
+                Err(msg) if msg == "C stack overflow" => {
+                    if allow_fixed {
+                        return Err(msg);
+                    }
+                    let trace_len = self.debug_state.failed.as_ref().map_or(0, Vec::len);
+                    self.pending_error = Some(self.generated_diagnostic(&msg));
+                    return self.reader_error(msg, trace_len);
+                }
+                Err(msg) if msg == "error in error handling" => {
+                    return diagnostic(self, msg.into_bytes());
                 }
                 Err(msg) => return diagnostic(self, Self::parse_diagnostic(&label, &msg)),
             };

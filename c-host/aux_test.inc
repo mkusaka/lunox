@@ -1556,8 +1556,81 @@ static void load_modes(lua_State *L) {
         "assert(load('return 7','=test','t\\0B')()==7)"));
 }
 
+typedef struct {
+    const char *source;
+    size_t length;
+    int part;
+} DepthReader;
+
+static const char *depth_part(lua_State *L, void *ud, size_t *length) {
+    DepthReader *input = ud;
+    assert(!lua_isyieldable(L));
+    size_t split = input->length / 2;
+    switch (input->part++) {
+    case 0: *length = split; return input->source;
+    case 1: *length = input->length - split; return input->source + split;
+    default: *length = 0; return NULL;
+    }
+}
+
+static int aux_parser_depth(lua_State *L) {
+    static const struct {
+        const char *start, *step, *end;
+        int boundary;
+    } rows[] = {
+        {"return ", "x..", "x", 199},
+        {"return f(", "x..", "x)", 198},
+        {"return function() return ", "x..", "x end", 197},
+        {"do return ", "x..", "x end", 198},
+        {"return ", "x..", "x+1", 198},
+        {"", "x,", "x=1", 199},
+        {"global ", "x,", "x=1", 198},
+        {"return {", "x..", "x}", 198},
+    };
+    int base = lua_gettop(L);
+    /* A callback entered from lua_pcall already occupies one C frame. */
+    int extra = lua_toboolean(L, 1);
+    for (size_t i = 0; i < sizeof(rows)/sizeof(rows[0]); ++i) {
+        for (int overflow = 0; overflow <= 1; ++overflow) {
+            char source[700];
+            int count = rows[i].boundary - extra - 1 + overflow;
+            strcpy(source, rows[i].start);
+            for (int j = 1; j < count; ++j) strcat(source, rows[i].step);
+            strcat(source, rows[i].end);
+            DepthReader input = {source, strlen(source), 0};
+            int status;
+            switch (i % 3) {
+            case 0: status = luaL_loadbufferx(L, source, input.length, "=depth", "t"); break;
+            case 1: status = lua_load(L, depth_part, &input, "=depth", "t"); break;
+            default: status = luaL_loadstring(L, source); break;
+            }
+            assert(lua_gettop(L) == base + 1);
+            if (overflow) {
+                assert(status == LUA_ERRRUN);
+                assert(!strcmp(lua_tostring(L, -1), "C stack overflow"));
+            } else {
+                assert(status == LUA_OK && lua_isfunction(L, -1));
+            }
+            lua_pop(L, 1);
+        }
+    }
+    assert(luaL_loadstring(L, "x =") == LUA_ERRSYNTAX);
+    lua_pop(L, 1);
+    return 0;
+}
+
+static void aux_load_depth(lua_State *L) {
+    assert(!lua_gettop(L));
+    aux_parser_depth(L);
+    lua_pushcfunction(L, aux_parser_depth);
+    lua_pushboolean(L, 1);
+    assert(lua_pcall(L, 1, 0, 0) == LUA_OK);
+    assert(!lua_gettop(L));
+}
+
 static void aux_test(lua_State *L) {
     load_modes(L);
+    aux_load_depth(L);
     aux_check_errors(L);
     aux_controls(L);
     assert(!lua_gettop(L));

@@ -196,9 +196,20 @@ class Benchmark(unittest.TestCase):
         self.assertEqual(rows[1], "single,2.0000,4.0000,0.500,7.0000,11.0000")
         self.assertEqual(rows[2], "geometric mean speedup: 0.500")
 
+    def test_raw_measurements_exclude_warmups_and_oracle(self):
+        import qualify
+        samples = {"source": [], "registers": []}
+        with patch.object(bench, "sample", side_effect=lambda exe, body:
+                          (2.125001 if exe.name == "lua" else 1.3, b"ok")), redirect_stdout(io.StringIO()):
+            rounds = matched.measure(samples)
+        self.assertTrue(qualify.gate["reproduces"](rounds, samples))
+        self.assertEqual(samples["source"][1]["startup"], [[2125001] * 21, [1300000] * 21])
+
     def test_matched_evidence_uses_consecutive_pairs(self):
         with patch.object(bench, "main", side_effect=range(6)) as run, redirect_stdout(io.StringIO()):
-            result = matched.measure()
+            samples = {"source": [], "registers": []}
+            result = matched.measure(samples)
+        self.assertEqual(len({id(c.kwargs["wall_ns"]) for c in run.call_args_list}), 6)
         self.assertEqual(result, {"source": [0, 2, 4], "registers": [1, 3, 5]})
         args = ["--samples", "21", "--cpu"]
         self.assertEqual([call.args[0] for call in run.call_args_list],

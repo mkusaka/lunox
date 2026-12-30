@@ -62,6 +62,8 @@ KERNELS = [
     ("bytevm", "fragments/pending", "advance_close"),
     ("bytevm", "fragments/pending", "pending_count"),
     ("bytevm", "fragments/pending", "commit_return"),
+    ("coroutine", "fragments/protected", "charged_boundary"),
+    ("coroutine", "fragments/protected", "charged_depth"),
     ("coroutine", "fragments/protected", "protected_boundary"),
     ("coroutine", "fragments/protected", "recovery_handler"),
     ("coroutine", "fragments/protected", "suspend_closer"),
@@ -151,6 +153,7 @@ KERNELS = [
     ("host_input", "host_input", "pushback"),
     ("host_api", "host_input", "stdin_reply_fits"),
     ("host_api", "host_input", "stream_errno"),
+    ("host_api", "host_threads", "continuation_boundary"),
     ("coroutine", "host_threads", "resume_count"),
     ("chunk", "fragments/constants", "string_budget"),
     ("chunk", "fragments/constants", "string_field"),
@@ -218,6 +221,7 @@ KERNELS = [
     ("compiler", "prototype", "list_field"),
     ("compiler", "prototype", "binding_space"),
     ("compiler", "prototype", "register_overflow"),
+    ("compiler", "prototype", "parser_advance"),
     ("validate", "prototype", "vararg_adjustment"),
     ("validate", "prototype", "vararg_register"),
     ("validate", "prototype", "valid_descriptor"),
@@ -1077,6 +1081,24 @@ impl FailedCallback {
         emit = "".join((ROOT / "src/codegen.rs").read_text().split())
         if emit.count("letbatch=crate::compiler::constructor_batch(255-(dest+1));") != 1:
             raise ValueError("review emitter constructor batch capacity")
+    if name == "parser_advance":
+        compact = "".join(rust.split())
+        for site in (
+            "letSome(next)=parser_advance(depth,extra)else{",
+            "letdepth=self.parser_enter(preceding-1)?;",
+            "letdepth=self.parser_enter(names.len())?;",
+            "next=self.prefix(true)?;let_=self.parser_enter(1)?;",
+            "letdepth=self.parser_enter(1)?;letfirst=self.position;",
+            "letdepth=self.parser_enter(1)?;letmutbody=Vec::new();",
+        ):
+            if compact.count(site) != 1:
+                raise ValueError("review projected Lua parser call depth")
+        if compact.count("self.parser_depth=depth;") != 5:
+            raise ValueError("review parser call-depth restoration")
+        vm = "".join((ROOT / "src/vm.rs").read_text().split())
+        if (vm.count("constNATIVE_LIMIT:usize=200;") != 1 or
+                vm.count("self.test_heap.is_some(),Some(self.native_depth),") != 1):
+            raise ValueError("review protected parser native entry depth")
     if name == "binding_space":
         compact = "".join(rust.split())
         if compact.count("self.register_exprs(0,None)?") != 5:
@@ -4125,6 +4147,21 @@ impl HostStrings {
         ):
             if source.count(text) != 1:
                 raise ValueError("review native close depth or transformation timing")
+    if name == "charged_depth":
+        clauses = """        while i != 0
+            invariant
+                count+i<=stack.len(),
+                count+charges(stack@,i as nat)==charges(stack@,stack@.len()),
+            decreases i,
+        {"""
+        bracket = """        let outer = self.native_depth;
+        self.native_depth += charged_depth(stack);
+        let result = self.resume_protected(stack, action);
+        self.native_depth = outer;
+        result"""
+        if verus.count(clauses) != 1 or rust.count(bracket) != 1:
+            raise ValueError("review native protection accounting and depth restoration")
+        verus = verus.replace(clauses, "        while i != 0 {")
     if name == "protected_boundary":
         charged = """// A fresh host request starts at index zero. Once parked behind an
 // API record it has left the native stack, even when it still catches.
@@ -4132,9 +4169,9 @@ fn charged_boundary(index: usize, base: Option<usize>) -> bool {
     index == 0 || base.is_none()
 }"""
         if (rust.count(charged) != 1 or rust.count("charged_boundary(") != 4
-                or rust.count("if charged_boundary(stack.len(), base)") != 1
-                or rust.count("if charged_boundary(index, base)") != 1
-                or rust.count("if charged_boundary(*i, *base)") != 1):
+                or rust.count("if charged_boundary(stack.len(), base) {\n                                    self.native_depth -= 1;") != 1
+                or rust.count("if charged_boundary(index, base) {\n                self.native_depth -= 1;") != 1
+                or rust.count("if charged_boundary(i, *base)") != 1):
             raise ValueError("review active versus suspended protection charges")
         clauses = """        while i != 0
             invariant
@@ -4589,6 +4626,36 @@ fn charged_boundary(index: usize, base: Option<usize>) -> bool {
         if verus.count(clauses) != 1:
             raise ValueError("thread prefix loop annotations changed")
         verus = verus.replace(clauses, "        while i > 0 {")
+    if name == "continuation_boundary":
+        coroutine = (ROOT / "src/coroutine.rs").read_text(encoding="utf8")
+        child = """                    let outer = std::mem::take(&mut self.threads.peer_recovered);
+                    let call = self.host_callk(stack, close, protected, a, b, handle);
+                    let recovered = std::mem::replace(&mut self.threads.peer_recovered, outer);
+                    call.map(|(status, values)| {
+                        if continuation_boundary(status, protected, recovered) {
+                            paused = Some((status, handle, values));
+                            (1, vec![])
+                        } else {
+                            (status, vec![])
+                        }
+                    })"""
+        handoff = """                if status == 1 {
+                    return Ok(values);
+                }
+                // The C caller has unwound. A successful child recovered
+                // below this frame, so unroll the parent with LUA_YIELD.
+                self.threads.peer_recovered = true;
+                self.native_depth = self.threads.peer_resume_depth;
+                let dispatch = if status == 0 {
+                    Reply::ResumeYield
+                } else {
+                    Self::host_error_dispatch(status)
+                };
+                send(dispatch, handle, &(id as i64).to_le_bytes())?;"""
+        if (rust.count(child) != 1 or rust.count(handoff) != 1
+                or coroutine.count("(self.threads.peer_recovered, self.threads.peer_resume_depth) = parent;") != 1
+                or coroutine.count("std::mem::replace(&mut self.threads.peer_resume_depth, self.native_depth)") != 1):
+            raise ValueError("review continuation recovery and nested resume scopes")
     if model == "host_stack" and name == "worker_room":
         vm = (ROOT / "src/vm.rs").read_text(encoding="utf8")
         adapter = (ROOT / "c-host/alloc.inc").read_text(encoding="utf8")

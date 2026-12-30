@@ -196,7 +196,11 @@ decision against the new implementation and its evidence.
 Both `open` arrays must be present and empty to qualify. Preserve open
 items when evidence is incomplete. Copy the complete JSON after `Matched dynamic evidence` in the upstream
 job into the `matched-dynamic` decision and add an `evidence` link.
-The join verifies its revision, run ID and attempt. CI records unrounded
+The join verifies its revision, run ID and attempt.
+Preserve the `wall_ns` object alongside the ratios. Its mode, round and
+case keys mirror `rounds`. Each case contains two lists of 21 timed
+nanosecond measurements, first Lua then Lunox. Exclude warmups and the
+untimed oracle. Both checks recompute each ratio from the two medians. CI records unrounded
 speedups and warns on a miss so later checks still run. Qualification
 rejects that result. The `matched-dynamic` decision needs
 a `rounds` object with `source` and `registers` arrays. Each contains the

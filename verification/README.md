@@ -88,6 +88,12 @@ constants. `binding_space` proves the length-only shortcut and fallback
 equivalent to the exact count plus hidden slots and requested temporaries.
 The model preserves binding tags and abstracts name and string contents.
 It assumes the parser supplies the intended scope slice and counts.
+The loader's `parser_advance` models charging a batch of parser calls
+without crossing Lua's native depth limit or its error-handling reserve.
+Source checks pin the active statement and expression calls, flattened
+concatenation links, assignments and global initializers. This assumes
+the caller's native depth and excludes the independent Rust syntax
+nesting guard and the timing of lexical errors in unread source.
 `constructor_room` subtracts hidden slots, live bindings and the prefix
 including the table itself. The shared `constructor_batch` selects Lua's
 SETLIST thresholds and `list_field` checks one pending item. The

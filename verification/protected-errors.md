@@ -260,6 +260,25 @@ successful method or an empty tail without a second transformation.
 These facts do not prove a correspondence between all C and Rust
 activation stacks.
 
+The source-checked `charged_depth` scan counts active protected boundaries
+on entry. A Lua protected frame counts at every index. A C boundary parked
+behind an API continuation can still catch errors but no longer consumes a
+native call. The `discharge` induction shows that unwinding through the
+nearest protected activation removes exactly its charge from any prefix.
+The source checker also tracks both decrement sites and restoration of
+the outer depth on return, yield or failure. This assumes that the stack
+contains correctly classified activations and that the combined initial
+depth and local count are representable.
+
+For yieldable C calls, a synchronous error also unwinds the active
+C callers. The `continuation_boundary` kernel in
+[host_threads.rs](host_threads.rs) separates suspension, ordinary return,
+recovery and a fresh error. `unroll_recovery` proves that an error skips
+unprotected callers until the nearest protected call, then invokes
+every remaining continuation if each returns normally. The source checker
+tracks the status dispatch and nesting of recovery state. A continuation
+that itself yields or throws starts a separate transition.
+
 ### From raw failures to the final protected result
 
 `recover` in [retry.rs](fragments/retry.rs) composes handler retries

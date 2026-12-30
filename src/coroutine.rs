@@ -51,6 +51,21 @@ fn charged_boundary(index: usize, base: Option<usize>) -> bool {
     index == 0 || base.is_none()
 }
 
+fn charged_depth(stack: &[Activation]) -> usize {
+    let mut i = stack.len();
+    let mut count = 0;
+    while i != 0 {
+        i -= 1;
+        let Activation::Protected(_, base) = &stack[i] else {
+            continue;
+        };
+        if charged_boundary(i, *base) {
+            count += 1;
+        }
+    }
+    count
+}
+
 fn protected_boundary(stack: &[Activation]) -> Option<(usize, Option<usize>)> {
     let mut i = stack.len();
     while i != 0 {
@@ -195,6 +210,12 @@ pub(super) struct Threads {
     // At a yield, splice the suspended callee above the C continuation.
     #[cfg(feature = "c-host")]
     peer_callee: Stack,
+    // Recovery unwinds to the current lua_resume, even for a pcallk
+    // error raised before the first suspension.
+    #[cfg(feature = "c-host")]
+    pub(super) peer_recovered: bool,
+    #[cfg(feature = "c-host")]
+    pub(super) peer_resume_depth: usize,
     #[cfg(feature = "c-host")]
     pub(super) peer_failure: Option<FailedCallback>,
     // Slots below a resumed function are hidden while its activation
@@ -1294,13 +1315,7 @@ impl Lua {
         // Suspended pcall frames belong to this activation only. Restore
         // the caller's count on every exit, including yields and errors.
         let outer = self.native_depth;
-        self.native_depth += stack
-            .iter()
-            .enumerate()
-            .filter(
-                |(i, a)| matches!(a, Activation::Protected(_, base) if charged_boundary(*i, *base)),
-            )
-            .count();
+        self.native_depth += charged_depth(stack);
         let result = self.resume_protected(stack, action);
         self.native_depth = outer;
         result
@@ -1460,7 +1475,16 @@ impl Lua {
         // lua_resume enters one native level even on the remote main state.
         let outer_depth = self.native_depth;
         self.native_depth += 1;
+        #[cfg(feature = "c-host")]
+        let parent = (
+            std::mem::take(&mut self.threads.peer_recovered),
+            std::mem::replace(&mut self.threads.peer_resume_depth, self.native_depth),
+        );
         let mut outcome = start.and_then(|()| self.run_protected_stack(&mut stack, action));
+        #[cfg(feature = "c-host")]
+        {
+            (self.threads.peer_recovered, self.threads.peer_resume_depth) = parent;
+        }
         self.native_depth = outer_depth;
         #[cfg(feature = "c-host")]
         if let Some(saved) = saved {

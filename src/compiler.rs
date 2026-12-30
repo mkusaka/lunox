@@ -136,6 +136,19 @@ pub(crate) fn parse_bounded(
     allow_deep: bool,
     reserve_global: bool,
 ) -> Parsed<ParsedChunk> {
+    parse_runtime(source, name, allow_deep, reserve_global, None)
+}
+
+// Standalone compilation has no surrounding Lua C call stack. At a
+// protected loader boundary, account for Lua's parser recursion even
+// where this parser uses iterative lists instead of Rust recursion.
+pub(crate) fn parse_runtime(
+    source: &[u8],
+    name: Option<Rc<Vec<u8>>>,
+    allow_deep: bool,
+    reserve_global: bool,
+    parser_depth: Option<usize>,
+) -> Parsed<ParsedChunk> {
     let mut lines;
     let (mut tokens, token_lines) = if let Some(shared) = short_lines(source) {
         let tokens = crate::lexer::lex(source)?;
@@ -172,6 +185,7 @@ pub(crate) fn parse_bounded(
         loops: 0,
         vararg: true,
         expression_slots: 0,
+        parser_depth,
         labels: None,
         literals: LiteralPool::default(),
         identifiers: None,
@@ -518,6 +532,7 @@ struct Parser<'a> {
     loops: usize,
     vararg: bool,
     expression_slots: usize,
+    parser_depth: Option<usize>,
     bindings: Vec<Binding>,
     labels: Option<HashMap<String, VisibleLabel>>,
     literals: LiteralPool,
@@ -542,7 +557,30 @@ fn binding_power(op: &str) -> Option<(u8, u8)> {
     })
 }
 
+// Each increment would check luaE_incCstack. An iterative batch must
+// stop at the first threshold, even if it would cross both thresholds.
+fn parser_advance(depth: usize, extra: usize) -> Option<usize> {
+    let limit = if depth < 200 { 200 } else { 220 };
+    let next = depth.checked_add(extra)?;
+    if next < limit { Some(next) } else { None }
+}
+
 impl Parser<'_> {
+    fn parser_enter(&mut self, extra: usize) -> Parsed<Option<usize>> {
+        let saved = self.parser_depth;
+        if let Some(depth) = saved {
+            let Some(next) = parser_advance(depth, extra) else {
+                return Err(if depth < 200 {
+                    "C stack overflow".into()
+                } else {
+                    "error in error handling".into()
+                });
+            };
+            self.parser_depth = Some(next);
+        }
+        Ok(saved)
+    }
+
     // Globals and folded constants are lexical bindings without registers.
     // Only count them individually when the conservative bound fails.
     fn has_registers(&self, limit: usize, slots: usize) -> bool {
@@ -734,6 +772,7 @@ impl Parser<'_> {
         let first_jump = self.pending.len();
         let mut labeled = false;
         self.enter()?;
+        let depth = self.parser_enter(1)?;
         let mut body = Vec::new();
         while !self.at_end() {
             if self.eat(";") {
@@ -822,6 +861,7 @@ impl Parser<'_> {
             None
         };
         self.nesting -= 1;
+        self.parser_depth = depth;
         Ok((body, violation))
     }
 
@@ -1058,7 +1098,10 @@ impl Parser<'_> {
         let stmt = if self.eat("=") {
             self.check_environment(&names[0])?;
             self.check_capture("_ENV")?;
-            Stmt::Global(names, self.register_exprs(0, None)?)
+            let depth = self.parser_enter(names.len())?;
+            let values = self.register_exprs(0, None)?;
+            self.parser_depth = depth;
+            Stmt::Global(names, values)
         } else {
             Stmt::Do(Vec::new())
         };
@@ -1167,6 +1210,7 @@ impl Parser<'_> {
             return Ok(Stmt::Call(next));
         }
         let mut targets = Vec::new();
+        let depth = self.parser_depth;
         loop {
             if !matches!(next, Expr::Var(_) | Expr::Index(..)) {
                 return Err(self.error("syntax error"));
@@ -1179,12 +1223,15 @@ impl Parser<'_> {
                 break;
             }
             next = self.prefix(true)?;
+            let _ = self.parser_enter(1)?;
         }
         if targets.len() == 1 && self.peek() != &Token::Sym("=") {
             return Err(self.error("syntax error"));
         }
         self.expect("=")?;
-        Ok(Stmt::Assign(targets, self.register_exprs(0, None)?))
+        let values = self.register_exprs(0, None)?;
+        self.parser_depth = depth;
+        Ok(Stmt::Assign(targets, values))
     }
 
     fn do_statement(&mut self, line: u32) -> Parsed<Stmt> {
@@ -1517,7 +1564,11 @@ impl Parser<'_> {
         if self.register_overflow(live) {
             return Err(self.limit_error(self.position, "registers", 255));
         }
+        // The preceding links of Lua's right-associative subexpr
+        // calls are still active. expr itself charges the current link.
+        let depth = self.parser_enter(preceding - 1)?;
         let value = self.with_expression_slots(live, |p| p.expr(precedence))?;
+        self.parser_depth = depth;
         if self.register_overflow(live + 1) && self.peek() != &Token::Sym("..") {
             return Err(self.limit_error(self.position, "registers", 255));
         }
@@ -1527,6 +1578,7 @@ impl Parser<'_> {
     fn expr(&mut self, limit: u8) -> Parsed<Expr> {
         let saved = self.nesting;
         self.enter()?;
+        let depth = self.parser_enter(1)?;
         let first = self.position;
         let mut lhs = self.primary()?;
         while let Token::Sym(op) = *self.peek() {
@@ -1595,6 +1647,7 @@ impl Parser<'_> {
             }
         }
         self.nesting = saved;
+        self.parser_depth = depth;
         Ok(lhs)
     }
 
@@ -1871,6 +1924,30 @@ mod tests {
             panic!("missing repeated literal");
         };
         assert!(Rc::ptr_eq(first, last));
+        Ok(())
+    }
+
+    #[test]
+    fn protected_parser_counts_flattened_calls() -> Parsed<()> {
+        for depth in [0usize, 1, 2, 3] {
+            let parse = |src: &str| parse_runtime(src.as_bytes(), None, false, false, Some(depth));
+            let chain = format!("{}x", "x..".repeat(197 - depth));
+            parse(&format!("return {chain}"))?;
+            for source in [
+                format!("return {chain}..x"),
+                format!("return f({chain})"),
+                format!("return {chain}+1"),
+                format!("do return {chain} end"),
+            ] {
+                assert_eq!(parse(&source).err().as_deref(), Some("C stack overflow"));
+            }
+            parse(&format!("local x={chain}; return {chain}"))?;
+        }
+        assert_eq!(parser_advance(199, 1), None);
+        assert_eq!(parser_advance(198, 22), None);
+        assert_eq!(parser_advance(200, 19), Some(219));
+        assert_eq!(parser_advance(200, 20), None);
+        assert_eq!(parser_advance(1, usize::MAX), None);
         Ok(())
     }
 

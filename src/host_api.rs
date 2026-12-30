@@ -219,6 +219,10 @@ mod host_random;
 mod host_strings;
 const MAX: usize = 1_000_000;
 
+fn continuation_boundary(status: i64, protected: bool, recovered: bool) -> bool {
+    status == 1 || if status == 0 { recovered } else { protected }
+}
+
 #[cfg(target_os = "linux")]
 thread_local! {
     static HOOK_POLL: std::cell::OnceCell<HookPoll> = const { std::cell::OnceCell::new() };
@@ -950,10 +954,17 @@ impl Lua {
         self.host_callback_session(s, closing)
     }
 
+    fn host_callback_session(&mut self, s: &mut ApiStack, closing: Vec<usize>) -> Result<Values> {
+        let depth = self.native_depth;
+        let result = self.host_callback_scope(s, closing);
+        self.native_depth = depth;
+        result
+    }
+
     // Direct calls already park the callee's function slot. A resumed
     // callback instead gets its own base, including any pre-resume
     // values. A nested call sees this base even after a continuation.
-    fn host_callback_session(&mut self, s: &mut ApiStack, closing: Vec<usize>) -> Result<Values> {
+    fn host_callback_scope(&mut self, s: &mut ApiStack, closing: Vec<usize>) -> Result<Values> {
         let id = self.threads.current;
         let peer = self.peer.as_mut().ok_or("no host")?;
         if !matches!(&self.threads.peer_failure, Some(f) if f.id == id)
@@ -1705,16 +1716,19 @@ impl Lua {
                     let handle =
                         i64::from_le_bytes(data.try_into().map_err(|_| "invalid continuation")?);
                     let protected = op == "pcallk";
-                    self.host_callk(stack, close, protected, a, b, handle).map(
-                        |(status, values)| {
-                            if status == 1 || (protected && status != 0) {
-                                paused = Some((status, handle, values));
-                                (1, vec![])
-                            } else {
-                                (status, vec![])
-                            }
-                        },
-                    )
+                    // A fresh call from inside a recovering continuation
+                    // must not inherit its caller's unwind.
+                    let outer = std::mem::take(&mut self.threads.peer_recovered);
+                    let call = self.host_callk(stack, close, protected, a, b, handle);
+                    let recovered = std::mem::replace(&mut self.threads.peer_recovered, outer);
+                    call.map(|(status, values)| {
+                        if continuation_boundary(status, protected, recovered) {
+                            paused = Some((status, handle, values));
+                            (1, vec![])
+                        } else {
+                            (status, vec![])
+                        }
+                    })
                 }
                 "pcallk" | "callk" => {
                     self.on_host_thread(id, |vm| vm.host_step(stack, "pcall", a, b, data, close))
@@ -1875,11 +1889,16 @@ impl Lua {
                 if status == 1 {
                     return Ok(values);
                 }
-                send(
-                    Self::host_error_dispatch(status),
-                    handle,
-                    &(id as i64).to_le_bytes(),
-                )?;
+                // The C caller has unwound. A successful child recovered
+                // below this frame, so unroll the parent with LUA_YIELD.
+                self.threads.peer_recovered = true;
+                self.native_depth = self.threads.peer_resume_depth;
+                let dispatch = if status == 0 {
+                    Reply::ResumeYield
+                } else {
+                    Self::host_error_dispatch(status)
+                };
+                send(dispatch, handle, &(id as i64).to_le_bytes())?;
             }
         }
     }

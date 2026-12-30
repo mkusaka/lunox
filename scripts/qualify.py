@@ -98,6 +98,10 @@ def assemble(sha, ci, extended, review):
         if isinstance(decision, dict):
             checks[key][field] = decision.get(field)
             checks[key]["revision"] = decision.get("revision")
+            if key == "matched-dynamic":
+                checks[key]["wall_ns"] = decision.get("wall_ns")
+                if not gate["reproduces"](decision.get("rounds"), decision.get("wall_ns")):
+                    checks[key]["passed"] = False
             if decision.get("revision") != sha or (key == "matched-dynamic" and any(
                 type(decision.get(k)) is not int or decision[k] != upstream[k]
                 for k in ("run_id", "run_attempt")

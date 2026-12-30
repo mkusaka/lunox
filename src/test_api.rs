@@ -27,14 +27,21 @@ fn resume_target(context: Option<i64>, suspended: bool, failed: bool) -> ResumeT
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum FailureStatus {
+    Handler,
+    Runtime,
+    Memory,
+}
+
 // A handler may return the VM's own diagnostic text as an ordinary
 // result. Plain pcall also ignores handlers run by nested protected calls.
-fn failure_status(has_handler: bool, outcome: Option<bool>, memory: bool) -> &'static str {
+fn failure_status(has_handler: bool, outcome: Option<bool>, memory: bool) -> FailureStatus {
     match (has_handler, outcome) {
-        (true, Some(true)) => "ERRERR",
-        (true, Some(false)) => "ERRRUN",
-        _ if memory => "not enough memory",
-        _ => "ERRRUN",
+        (true, Some(true)) => FailureStatus::Handler,
+        (true, Some(false)) => FailureStatus::Runtime,
+        _ if memory => FailureStatus::Memory,
+        _ => FailureStatus::Runtime,
     }
 }
 
@@ -45,13 +52,16 @@ fn api_failure_status_depends_on_own_handler() {
     let outcome = kani::any::<Option<bool>>();
     let memory = kani::any::<bool>();
     let status = failure_status(installed, outcome, memory);
-    assert_eq!(status == "ERRERR", installed && outcome == Some(true));
     assert_eq!(
-        status == "not enough memory",
+        status == FailureStatus::Handler,
+        installed && outcome == Some(true)
+    );
+    assert_eq!(
+        status == FailureStatus::Memory,
         memory && (!installed || outcome.is_none())
     );
     assert_eq!(
-        status == "ERRRUN",
+        status == FailureStatus::Runtime,
         if installed && outcome.is_some() {
             outcome == Some(false)
         } else {
@@ -695,7 +705,12 @@ impl Lua {
             if r.first() != Some(&Bool(true)) {
                 let e = at(&r, 1);
                 let memory = matches!(&e, Bytes(s) if s.as_slice() == b"not enough memory");
-                s.status = failure_status(handler != 0, outcome, memory).into();
+                s.status = match failure_status(handler != 0, outcome, memory) {
+                    FailureStatus::Handler => "ERRERR",
+                    FailureStatus::Memory => "not enough memory",
+                    FailureStatus::Runtime => "ERRRUN",
+                }
+                .into();
                 s.values.push(e);
                 return Ok(());
             }

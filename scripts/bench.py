@@ -67,7 +67,7 @@ def sample(exe, source):
     return (time.perf_counter_ns() - start) / 1e6, result.stdout
 
 
-def main(argv=None):
+def main(argv=None, *, wall_ns=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--samples", type=int, default=11)
     parser.add_argument(
@@ -114,6 +114,8 @@ def main(argv=None):
                     raise SystemExit(f"result mismatch in {name}")
                 if i:
                     timings[j].append(elapsed)
+        if wall_ns is not None:
+            wall_ns[name] = [[round(ms * 1_000_000) for ms in series] for series in timings]
         ref, candidate = map(statistics.median, timings)
         ratios.append(ref / candidate)
         row = f"{name},{ref:.4f},{candidate:.4f},{ratios[-1]:.3f}"

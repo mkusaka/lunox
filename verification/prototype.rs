@@ -348,6 +348,20 @@ proof fn occupied_bound(live:Seq<Binding>, n:nat)
         // END RUST
     }
 
+    fn parser_advance(depth: usize, extra: usize) -> (next: Option<usize>)
+        ensures
+            match next {
+                Some(n) => n == depth + extra && n < 220 && (depth < 200 ==> n < 200),
+                None => depth + extra >= 220 || (depth < 200 && depth + extra >= 200),
+            },
+    {
+        // START RUST
+        let limit = if depth < 200 { 200 } else { 220 };
+        let next = depth.checked_add(extra)?;
+        if next < limit { Some(next) } else { None }
+        // END RUST
+    }
+
 // Project the active scope slice. The parser's local-limit check ensures
 // the named bindings and hidden parameters together use at most 200 slots.
 struct ScopeBudget {

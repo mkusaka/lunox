@@ -18,6 +18,11 @@ class Qualification(unittest.TestCase):
             self.rows[key]["revision"] = revision
         for key in ("in-process-abi", "vm-refinement"):
             self.rows[key]["open"] = []
+        self.rows["matched-dynamic"]["wall_ns"] = {
+            mode: [{case: [[1_200_000] * 21, [1_000_000] * 21]
+                    for case in ("startup", "sum", "table", "calls", "strings")}
+                   for _ in range(3)] for mode in ("source", "registers")
+        }
         self.rows["matched-dynamic"]["rounds"] = {
             mode: [dict.fromkeys(("startup", "sum", "table", "calls", "strings"), 1.2)
                    for _ in range(3)] for mode in ("source", "registers")
@@ -34,6 +39,18 @@ class Qualification(unittest.TestCase):
         self.assertEqual(missing(self.report, revision), ["matched-dynamic"])
         rounds["source"][0]["sum"] = 10**500
         self.assertFalse(gate["faster"](rounds))
+
+    def test_raw_pairs_required_even_for_winning_ratios(self):
+        perf = self.rows["matched-dynamic"]
+        wall = perf.pop("wall_ns")
+        self.assertEqual(missing(self.report, revision), ["matched-dynamic"])
+        perf["wall_ns"] = wall
+        pair = wall["source"][1]["calls"]
+        for bad in ([], [1] * 20, [1] * 22, [True] * 21, [0] * 21, [1_300_000] * 21):
+            pair[0] = bad
+            self.assertEqual(missing(self.report, revision), ["matched-dynamic"])
+        pair[0] = [2_000_000] * 10 + [1_200_000] + [1] * 10
+        self.assertEqual(missing(self.report, revision), [])
 
     def test_revision(self):
         self.assertEqual(missing(self.report, revision), [])

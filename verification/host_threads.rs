@@ -4,6 +4,56 @@
 use vstd::prelude::*;
 
 verus! {
+    fn continuation_boundary(status: i64, protected: bool, recovered: bool) -> (out: bool)
+        ensures
+            status==0 ==> out==recovered,
+            status==1 ==> out,
+            status!=0 && status!=1 ==> out==protected,
+    {
+        // START RUST
+        status == 1 || if status == 0 { recovered } else { protected }
+        // END RUST
+    }
+
+    // Innermost first. A thrown error bypasses callk until a pcallk
+    // catches it. If each invoked continuation returns normally, all
+    // remaining parents run too, irrespective of their protection bit.
+    fn unroll_recovery(parents: &[bool], thrown: i64) -> (out: (Option<usize>, usize))
+        requires thrown>=2,
+        ensures
+            out.1<=parents.len(),
+            out.0.is_none() ==> out.1==0,
+            out.0.is_some() ==> out.0.unwrap()<parents.len()
+                && parents@[out.0.unwrap() as int]
+                && out.1+out.0.unwrap()==parents.len(),
+            forall |j:int| 0<=j<parents.len() && #[trigger] parents@[j]
+                ==> out.0.is_some() && out.0.unwrap()<=j,
+    {
+        let mut caught:Option<usize> = None;
+        let mut calls:usize=0;
+        let mut i:usize=0;
+        while i<parents.len()
+            invariant
+                i<=parents.len(), calls<=i, thrown>=2,
+                caught.is_none() ==> calls==0,
+                caught.is_some() ==> caught.unwrap()<i
+                    && parents@[caught.unwrap() as int] && calls+caught.unwrap()==i,
+                forall |j:int| 0<=j<i && #[trigger] parents@[j]
+                    ==> caught.is_some() && caught.unwrap()<=j,
+            decreases parents.len()-i,
+        {
+            let status=if caught.is_some() {0} else {thrown};
+            if continuation_boundary(status,parents[i],caught.is_some()) {
+                if caught.is_none() {
+                    caught=Some(i);
+                }
+                calls+=1;
+            }
+            i+=1;
+        }
+        (caught,calls)
+    }
+
     fn resume_count(entered: bool, yielded: bool, top: usize, n: usize) -> (out: Option<i64>)
         ensures
             !entered ==> out == Some(-1i64),

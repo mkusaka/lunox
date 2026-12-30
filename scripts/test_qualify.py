@@ -22,6 +22,11 @@ class Report(unittest.TestCase):
         for key in ("in-process-abi", "vm-refinement"):
             self.review["checks"][key].update(open=[], revision=self.sha)
         self.review["checks"]["matched-dynamic"].update(revision=self.sha, run_id=202, run_attempt=1)
+        self.review["checks"]["matched-dynamic"]["wall_ns"] = {
+            mode: [{case: [[1_200_000] * 21, [1_000_000] * 21]
+                    for case in ("startup", "sum", "table", "calls", "strings")}
+                   for _ in range(3)] for mode in ("source", "registers")
+        }
         self.review["checks"]["matched-dynamic"]["rounds"] = {
             mode: [dict.fromkeys(("startup", "sum", "table", "calls", "strings"), 1.2)
                    for _ in range(3)] for mode in ("source", "registers")
@@ -60,8 +65,11 @@ class Report(unittest.TestCase):
             perf[key] = old
         rows = perf["rounds"]["registers"]
         rows[0]["startup"] = 0.9
+        self.assertEqual(self.failures(), ["matched-dynamic"])
+        perf["wall_ns"]["registers"][0]["startup"][0] = [900_000] * 21
         self.assertEqual(self.failures(), [])
         rows[1]["startup"] = 1
+        perf["wall_ns"]["registers"][1]["startup"][0] = [1_000_000] * 21
         self.assertEqual(self.failures(), ["matched-dynamic"])
         for value in (True, float("inf"), float("nan"), 0):
             rows[1]["startup"] = value

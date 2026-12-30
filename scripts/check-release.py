@@ -42,6 +42,33 @@ def performance_gaps(rounds):
     return gaps
 
 
+def reproduces(rounds, samples):
+    """Recompute every unrounded speedup from the same timed pairs as bench.py."""
+    if not isinstance(samples, dict) or set(samples) != {"source", "registers"}:
+        return False
+    if not isinstance(rounds, dict) or set(rounds) != set(samples):
+        return False
+    for mode, runs in samples.items():
+        if any(not isinstance(v, list) or len(v) != 3 for v in (runs, rounds[mode])):
+            return False
+        for run, ratios in zip(runs, rounds[mode], strict=True):
+            if not isinstance(run, dict) or not isinstance(ratios, dict):
+                return False
+            if set(run) != set(ratios) or set(run) != {"startup", "sum", "table", "calls", "strings"}:
+                return False
+            for case, pair in run.items():
+                if not isinstance(pair, list) or len(pair) != 2:
+                    return False
+                if any(not isinstance(row, list) or len(row) != 21 or any(
+                        type(ns) is not int or not 0 < ns <= sys.maxsize for ns in row)
+                       for row in pair):
+                    return False
+                ref, candidate = (median(row) / 1_000_000 for row in pair)
+                if type(ratios[case]) not in (int, float) or ref / candidate != ratios[case]:
+                    return False
+    return True
+
+
 def faster(rounds):
     return not performance_gaps(rounds)
 
@@ -60,7 +87,9 @@ def missing(report, sha):
              or rows[name].get("revision") == sha)
         and (name not in {"in-process-abi", "vm-refinement"}
              or rows[name].get("open") == [])
-        and (name != "matched-dynamic" or faster(rows[name].get("rounds")))
+        and (name != "matched-dynamic" or (
+            faster(rows[name].get("rounds"))
+            and reproduces(rows[name].get("rounds"), rows[name].get("wall_ns"))))
     )]
 
 

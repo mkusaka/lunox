@@ -50,6 +50,71 @@ spec fn boundary(stack:Seq<Activation>,n:nat) -> Option<(usize,Option<usize>)>
     } else { boundary(stack,(n-1) as nat) }
 }
 
+    fn charged_boundary(index: usize, base: Option<usize>) -> (out: bool)
+        ensures out==(index==0 || base.is_none()),
+    {
+        // START RUST
+        index == 0 || base.is_none()
+        // END RUST
+    }
+
+spec fn charges(stack:Seq<Activation>,n:nat) -> nat
+    decreases n,
+{
+    if n==0 || n>stack.len() {0}
+    else {
+        let prev=charges(stack,(n-1) as nat);
+        if let Activation::Protected(_,base)=stack[n-1] {
+            if n==1 || base.is_none() {prev+1} else {prev}
+        } else {prev}
+    }
+}
+
+    fn charged_depth(stack: &[Activation]) -> (out: usize)
+        ensures out==charges(stack@,stack@.len()), out<=stack.len(),
+    {
+        // START RUST
+        let mut i = stack.len();
+        let mut count = 0;
+        while i != 0
+            invariant
+                count+i<=stack.len(),
+                count+charges(stack@,i as nat)==charges(stack@,stack@.len()),
+            decreases i,
+        {
+            i -= 1;
+            let Activation::Protected(_, base) = &stack[i] else {
+                continue;
+            };
+            if charged_boundary(i, *base) {
+                count += 1;
+            }
+        }
+        count
+        // END RUST
+    }
+
+// The nearest protected activation is the only one removed when an
+// error unwinds a suffix. Its saved C base still catches after a yield,
+// but only a fresh request at index zero has a native charge.
+proof fn discharge(stack:Seq<Activation>,n:nat)
+    requires n<=stack.len(), stack.len()<=usize::MAX,
+    ensures match boundary(stack,n) {
+        None => charges(stack,n)==0,
+        Some((i,base)) => i<n && charges(stack,n)==charges(stack,i as nat)
+            + (if i==0 || base.is_none() {1nat} else {0nat}),
+    },
+    decreases n,
+{
+    if n>0 {
+        if let Activation::Protected(_,base)=stack[n-1] {
+            assert(((n-1) as usize) as int==n-1);
+        } else {
+            discharge(stack,(n-1) as nat);
+        }
+    }
+}
+
     fn protected_boundary(stack: &[Activation]) -> (out: Option<(usize, Option<usize>)>)
         ensures out==boundary(stack@,stack@.len()),
     {

@@ -5185,6 +5185,75 @@ static int peer_limit_layer(lua_State *L) {
     abort();
 }
 
+/* A yieldable pcallk error unwinds every active C caller, even if the
+ * callee did not suspend. The outer continuation receives LUA_YIELD. */
+static int recovery_outer, recovery_pause, recovery_calls;
+
+static int recovery_error(lua_State *L) {
+    lua_pushinteger(L,41);
+    return lua_error(L);
+}
+
+static int recovery_after(lua_State *L,int status,lua_KContext ctx) {
+    assert(status==LUA_YIELD && ctx==42);
+    assert(lua_gettop(L)==2 && lua_tointeger(L,1)==10 && lua_tointeger(L,2)==41);
+    ++recovery_calls;
+    lua_pushinteger(L,42);
+    return 1;
+}
+
+static int recovery_inner(lua_State *L,int status,lua_KContext ctx) {
+    assert(status==LUA_ERRRUN && ctx==41);
+    assert(lua_gettop(L)==2 && lua_tointeger(L,1)==10 && lua_tointeger(L,2)==41);
+    ++recovery_calls;
+    if (recovery_pause) return lua_yieldk(L,0,42,recovery_after);
+    lua_pushinteger(L,42);
+    return 1;
+}
+
+static int recovery_start(lua_State *L) {
+    lua_pushinteger(L,10);
+    lua_pushcfunction(L,recovery_error);
+    lua_pcallk(L,0,1,0,41,recovery_inner);
+    abort();
+}
+
+static int recovery_done(lua_State *L,int status,lua_KContext ctx) {
+    assert(status==LUA_YIELD && ctx==43);
+    assert(lua_gettop(L)==2 && lua_tointeger(L,1)==20 && lua_tointeger(L,2)==42);
+    ++recovery_calls;
+    lua_pushinteger(L,43);
+    return 1;
+}
+
+static int recovery_chain(lua_State *L) {
+    lua_pushinteger(L,20);
+    lua_pushcfunction(L,recovery_start);
+    if (recovery_outer) lua_pcallk(L,0,1,0,43,recovery_done);
+    else lua_callk(L,0,1,43,recovery_done);
+    abort();
+}
+
+static void immediate_recovery(void) {
+    for (recovery_outer=0;recovery_outer<2;++recovery_outer) {
+        for (recovery_pause=0;recovery_pause<2;++recovery_pause) {
+            lua_State *L=luaL_newstate();
+            assert(L);
+            int n=-1;
+            recovery_calls=0;
+            lua_pushcfunction(L,recovery_chain);
+            if (recovery_pause) {
+                assert(lua_resume(L,NULL,0,&n)==LUA_YIELD && n==0);
+                assert(recovery_calls==1);
+            }
+            assert(lua_resume(L,NULL,0,&n)==LUA_OK && n==1);
+            assert(recovery_calls==2+recovery_pause && lua_tointeger(L,-1)==43);
+            assert(lua_closethread(L,NULL)==LUA_OK && !lua_gettop(L));
+            lua_close(L);
+        }
+    }
+}
+
 static void native_depth_limits(void) {
     for (peer_protected=0;peer_protected<2;++peer_protected) {
         lua_State *L=luaL_newstate();
@@ -8473,6 +8542,7 @@ static void alloc_test(void) {
     implicit_close_errors();
     interrupted_call_chain();
     native_depth_limits();
+    immediate_recovery();
     reset_before_close_records();
     protected_record_counts();
     self_stack_counts();
