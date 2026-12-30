@@ -222,6 +222,7 @@ static void fallback_limit(unsigned long headroom) {
     assert(L);
     check_peer_limit(L,199);
     assert(lua_gettop(L)==0);
+    check_mixed_peer_limit(L);
     check_peer_continuations(L,1);
     lua_close(L);
 }

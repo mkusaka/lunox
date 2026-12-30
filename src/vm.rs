@@ -2796,18 +2796,11 @@ impl Lua {
         self.roots.values(&args);
         // Generic, protected and host invocations retain their inputs.
         let retained = self.roots.mark();
-        // Only a direct C peer on the dedicated worker may cross the
-        // generic limit. Count all mixed frames and check physical space
-        // again for every additional call.
         let limit = 64;
         #[cfg(all(feature = "c-host", target_os = "linux"))]
-        let limit = if self.depth >= limit
-            && let Value::Function(id) = &f
-            && matches!(self.callbacks.get(id), Some(Callback::Peer(h)) if *h > 0)
-            && self.peer.is_some()
-            && host_api::worker_has_room(std::ptr::from_ref(&mark).addr())
-        {
-            NATIVE_LIMIT
+        let limit = if self.depth >= limit {
+            self.host_worker_call_limit(&f, std::ptr::from_ref(&mark).addr())
+                .unwrap_or(limit)
         } else {
             limit
         };
@@ -2817,6 +2810,42 @@ impl Lua {
         self.roots.restore(mark);
         self.check_exit()?;
         result
+    }
+
+    #[cfg(all(feature = "c-host", target_os = "linux"))]
+    #[cold]
+    fn host_worker_call_limit(&self, target: &Value, here: usize) -> Option<usize> {
+        let Value::Function(id) = target else {
+            return None;
+        };
+        if self.peer.is_none() || !host_api::worker_has_room(here) {
+            return None;
+        }
+        let lua_closure = |id: &usize| {
+            self.byte_functions.contains_key(id)
+                || self.functions.get(*id).is_some_and(Option::is_some)
+        };
+        let callback = matches!(self.callbacks.get(id), Some(Callback::Peer(h)) if *h > 0);
+        let mixed = self.host_call_reentered()
+            && (lua_closure(id)
+                || callback
+                    && self.depth >= NATIVE_LIMIT
+                    && self
+                        .debug_state
+                        .stack
+                        .iter()
+                        .rev()
+                        .any(|frame| matches!(frame, Value::Function(id) if lua_closure(id))));
+        if mixed && self.native_depth < NATIVE_LIMIT {
+            // A C API call is charged once by its protected boundary,
+            // even when both a heap Lua frame and a C callback follow.
+            // Bound that extra VM nesting separately from native_depth.
+            Some(NATIVE_LIMIT * 2 + 64)
+        } else if callback {
+            Some(NATIVE_LIMIT)
+        } else {
+            None
+        }
     }
 
     // A native function retains its Lua caller even at TAILCALL.

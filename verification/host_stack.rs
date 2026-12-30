@@ -17,6 +17,144 @@ verus! {
         // END RUST
     }
 
+    const NORMAL_DEPTH: usize = 64;
+    const NATIVE_LIMIT: usize = 200;
+    const MIXED_DEPTH: usize = NATIVE_LIMIT * 2 + NORMAL_DEPTH;
+
+    spec fn reentered(bases: Seq<(usize, usize)>, current: usize) -> bool {
+        bases.len() > 1 && bases.last().0 == current
+    }
+
+    fn host_call_reentered(bases: &[(usize, usize)], current: usize) -> (out: bool)
+        ensures out == reentered(bases@, current),
+    {
+        bases.len() > 1 && bases[bases.len() - 1].0 == current
+    }
+
+    spec fn worker_admits(bounds: Option<(usize, usize)>, here: usize) -> bool {
+        bounds.is_some() && 0 < bounds.unwrap().0
+            && bounds.unwrap().0 + 4_194_304 <= here < bounds.unwrap().1
+    }
+
+    spec fn lua_frame_exists(frames: Seq<bool>) -> bool {
+        exists |i:int| 0 <= i < frames.len() && #[trigger] frames[i]
+    }
+
+    fn stack_has_lua_frame(frames: &[bool]) -> (found: bool)
+        ensures found == lua_frame_exists(frames@),
+    {
+        let mut i = frames.len();
+        while i > 0
+            invariant
+                i <= frames@.len(),
+                forall |j:int| i <= j < frames@.len() ==> !#[trigger] frames@[j],
+            decreases i,
+        {
+            i -= 1;
+            if frames[i] { return true; }
+        }
+        false
+    }
+
+    spec fn mixed_entry(
+        vm_depth: usize, native_depth: usize, callback: bool, lua_closure: bool,
+        frames: Seq<bool>, bases: Seq<(usize, usize)>, current: usize,
+    ) -> bool {
+        native_depth < NATIVE_LIMIT && reentered(bases, current)
+            && (lua_closure || (callback && vm_depth >= NATIVE_LIMIT && lua_frame_exists(frames)))
+    }
+
+    // The predicates over dispatch tables and live frames project the
+    // function classifications in host_worker_call_limit.
+    fn host_worker_call_limit(
+        vm_depth: usize, native_depth: usize, is_function: bool, peer_enabled: bool,
+        callback: bool, lua_closure: bool, frames: &[bool],
+        bases: &[(usize, usize)], current: usize, bounds: Option<(usize, usize)>, here: usize,
+    ) -> (limit: Option<usize>)
+        ensures
+            limit == if !is_function || !peer_enabled || !worker_admits(bounds, here) {
+                None
+            } else if mixed_entry(vm_depth, native_depth, callback, lua_closure, frames@,
+                bases@, current) {
+                Some(MIXED_DEPTH)
+            } else if callback {
+                Some(NATIVE_LIMIT)
+            } else {
+                None
+            },
+    {
+        let room = match bounds {
+            Some((low, high)) => worker_room(low, high, here),
+            None => false,
+        };
+        if !is_function || !peer_enabled || !room { return None; }
+        let mixed = host_call_reentered(bases, current)
+            && (lua_closure || (callback && vm_depth >= NATIVE_LIMIT && stack_has_lua_frame(frames)));
+        if mixed && native_depth < NATIVE_LIMIT {
+            Some(MIXED_DEPTH)
+        } else if callback {
+            Some(NATIVE_LIMIT)
+        } else {
+            None
+        }
+    }
+
+    fn begin_guarded(depth: usize, limit: usize) -> (entered: Option<usize>)
+        ensures
+            entered.is_some() == (depth < limit),
+            entered.is_some() ==> entered.unwrap() == depth + 1 && entered.unwrap() <= limit,
+    {
+        if depth >= limit { None } else { Some(depth + 1) }
+    }
+
+    // The worker check never consumes a native-depth allowance. Its two
+    // numeric limits bound the VM counter, independently of the
+    // native protected-call counter.
+    fn admit_mixed_call(
+        vm_depth: usize, native_depth: usize, is_function: bool, peer_enabled: bool,
+        callback: bool, lua_closure: bool, frames: &[bool],
+        bases: &[(usize, usize)], current: usize, bounds: Option<(usize, usize)>, here: usize,
+    ) -> (entered: Option<usize>)
+        ensures
+            entered.is_some() == (vm_depth < NORMAL_DEPTH
+                || (NORMAL_DEPTH <= vm_depth && is_function && peer_enabled
+                    && worker_admits(bounds, here) && (
+                    (callback && vm_depth < NATIVE_LIMIT)
+                    || (vm_depth < MIXED_DEPTH
+                        && mixed_entry(vm_depth, native_depth, callback, lua_closure,
+                            frames@, bases@, current))))),
+            entered.is_some() ==> entered.unwrap() == vm_depth + 1
+                && entered.unwrap() <= MIXED_DEPTH,
+            entered.is_some() && vm_depth >= NORMAL_DEPTH ==> worker_admits(bounds, here),
+            entered.is_some() && vm_depth >= NATIVE_LIMIT ==>
+                native_depth < NATIVE_LIMIT
+                    && mixed_entry(vm_depth, native_depth, callback, lua_closure,
+                        frames@, bases@, current),
+    {
+        let limit = if vm_depth >= NORMAL_DEPTH {
+            match host_worker_call_limit(vm_depth, native_depth, is_function, peer_enabled,
+                callback, lua_closure, frames, bases, current, bounds, here) {
+                Some(limit) => limit,
+                None => NORMAL_DEPTH,
+            }
+        } else {
+            NORMAL_DEPTH
+        };
+        begin_guarded(vm_depth, limit)
+    }
+
+    // A protected native call owns the separate charge. At 199 it
+    // refuses entry even if the current VM depth has room.
+    fn begin_protected_native(native_depth: usize) -> (entered: Option<usize>)
+        requires native_depth < usize::MAX,
+        ensures
+            entered.is_some() == (native_depth + 1 < NATIVE_LIMIT),
+            entered.is_some() ==> entered.unwrap() == native_depth + 1
+                && entered.unwrap() < NATIVE_LIMIT,
+    {
+        if native_depth + 1 >= NATIVE_LIMIT { None } else { Some(native_depth + 1) }
+    }
+
     fn stack_target(top: usize, n: usize, capacity: usize) -> (result: Option<usize>)
         ensures
             result.is_some() == (top + n + 1 <= MAX && capacity <= MAX),

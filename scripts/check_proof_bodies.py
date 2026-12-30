@@ -5358,25 +5358,87 @@ fn charged_boundary(index: usize, base: Option<usize>) -> bool {
         adapter = (ROOT / "c-host/alloc.inc").read_text(encoding="utf8")
         deeper = """        let limit = 64;
         #[cfg(all(feature = "c-host", target_os = "linux"))]
-        let limit = if self.depth >= limit
-            && let Value::Function(id) = &f
-            && matches!(self.callbacks.get(id), Some(Callback::Peer(h)) if *h > 0)
-            && self.peer.is_some()
-            && host_api::worker_has_room(std::ptr::from_ref(&mark).addr())
-        {
-            NATIVE_LIMIT
+        let limit = if self.depth >= limit {
+            self.host_worker_call_limit(&f, std::ptr::from_ref(&mark).addr())
+                .unwrap_or(limit)
         } else {
             limit
         };
         let result = self.guarded_to(limit, |vm| {
             vm.debug_call(f, args, name, retain_failure, retained)
         });"""
+        worker_limit = """    #[cfg(all(feature = "c-host", target_os = "linux"))]
+    #[cold]
+    fn host_worker_call_limit(&self, target: &Value, here: usize) -> Option<usize> {
+        let Value::Function(id) = target else {
+            return None;
+        };
+        if self.peer.is_none() || !host_api::worker_has_room(here) {
+            return None;
+        }
+        let lua_closure = |id: &usize| {
+            self.byte_functions.contains_key(id)
+                || self.functions.get(*id).is_some_and(Option::is_some)
+        };
+        let callback = matches!(self.callbacks.get(id), Some(Callback::Peer(h)) if *h > 0);
+        let mixed = self.host_call_reentered()
+            && (lua_closure(id)
+                || callback
+                    && self.depth >= NATIVE_LIMIT
+                    && self
+                        .debug_state
+                        .stack
+                        .iter()
+                        .rev()
+                        .any(|frame| matches!(frame, Value::Function(id) if lua_closure(id))));
+        if mixed && self.native_depth < NATIVE_LIMIT {
+            // A C API call is charged once by its protected boundary,
+            // even when both a heap Lua frame and a C callback follow.
+            // Bound that extra VM nesting separately from native_depth.
+            Some(NATIVE_LIMIT * 2 + 64)
+        } else if callback {
+            Some(NATIVE_LIMIT)
+        } else {
+            None
+        }
+    }"""
+        reentry = """    pub(super) fn host_call_reentered(&self) -> bool {
+        self.peer.as_ref().is_some_and(|peer| {
+            peer.call_bases.len() > 1
+                && peer
+                    .call_bases
+                    .last()
+                    .is_some_and(|(id, _)| *id == self.threads.current)
+        })
+    }"""
+        depth_guard = """    fn guarded_to<T>(&mut self, limit: usize, f: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
+        if self.depth >= limit {
+            return Err("C stack overflow".into());
+        }
+        self.depth += 1;
+        let result = f(self);
+        self.depth -= 1;
+        result
+    }"""
         bounds = """        if (!pthread_attr_getstack(&attr,&base,&size)
                 && worker_interval((uintptr_t)base,size,here)) {
             low=(uintptr_t)base;
             high=low+size;
         }"""
-        if (vm.count(deeper) != 1 or vm.count("if self.depth >= limit {") != 1
+        native_cutoff = """        if self.native_depth + 1 >= NATIVE_LIMIT {
+            return Ok(vec![Value::Bool(false), bytes("C stack overflow")]);
+        }
+        let previous_trace = self.debug_state.failed.take();
+        self.debug_state.failed = handler.as_ref().map(|_| Vec::new());
+        self.native_depth += 1;"""
+        coroutine = (ROOT / "src/coroutine.rs").read_text(encoding="utf8")
+        nested_cutoff = """        if self.native_depth + 1 >= super::NATIVE_LIMIT {
+            return Ok((false, vec![Value::Bool(false), bytes("C stack overflow")]));
+        }
+        let original = self.debug_state.stack.len();"""
+        if (vm.count(deeper) != 1 or vm.count(depth_guard) != 1 or vm.count(worker_limit) != 1
+                or vm.count(native_cutoff) != 1 or coroutine.count(nested_cutoff) != 1
+                or vm.count("const NATIVE_LIMIT: usize = 200;") != 1 or rust.count(reentry) != 1
                 or adapter.count(bounds) != 1
                 or adapter.count("run_vm(publish_fd,(uintptr_t)arg,hooks_pending,(uintptr_t)s->state,low,high);") != 1
                 or rust.count("cell.get().is_some_and(|p| worker_room(p.low, p.high, here))") != 1):
@@ -7865,6 +7927,22 @@ def check_handler_frames():
         excerpt = "\n".join(line.removeprefix("// ") for line in projection[0].splitlines())
         if dedent(code[0]) != excerpt:
             raise ValueError(f"review handler frame ordering, slot roots and cleanup in {name}")
+    for module, name in (
+        ("host_api", "host_finish_failure"),
+        ("host_api", "host_protection_step"),
+        ("coroutine", "protected_loader_capture"),
+    ):
+        rust = (ROOT / f"src/{module}.rs").read_text(encoding="utf8")
+        marker = rf"^// BEGIN {name}\n(.*?)^// END {name}$"
+        blocks = re.findall(marker, model, re.M | re.S)
+        if len(blocks) != 1:
+            raise ValueError(f"expected one protected peer excerpt for {name}")
+        excerpt = "\n".join(line.removeprefix("// ") if line != "//" else ""
+                            for line in blocks[0].splitlines())
+        if dedent(rust).count(excerpt) != 1 and not any(
+            rust.count(indent(excerpt, " " * width)) == 1 for width in (8, 12, 24)
+        ):
+            raise ValueError(f"review protected peer boundary in {name}")
     for module, branch in (
         ("vm", """        if outcome.is_err() {
             self.retain_loader_closers(&mut closers);

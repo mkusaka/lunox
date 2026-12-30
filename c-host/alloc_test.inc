@@ -5296,11 +5296,40 @@ static void check_peer_continuations(lua_State *L,int protect) {
     assert(lua_resume(t,from,0,&n)==LUA_OK && n==0);
 }
 
+static int recurse_mixed_peer(lua_State *L) {
+    ++peer_steps;
+    lua_getglobal(L,"mixed_lua");
+    lua_call(L,0,0);
+    return 0;
+}
+
+static void check_mixed_peer_limit(lua_State *L) {
+    int top=lua_gettop(L);
+    luaL_openselectedlibs(L,LUA_GLIBK,0);
+    lua_pushcfunction(L,recurse_mixed_peer);
+    lua_setglobal(L,"mixed_peer");
+
+    peer_steps=0;
+    assert(luaL_dostring(L,"function mixed_lua() mixed_peer() end")==LUA_OK);
+    lua_getglobal(L,"mixed_lua");
+    assert(lua_pcall(L,0,0,0)==LUA_ERRRUN);
+    assert(peer_steps==199 && lua_gettop(L)==top+1);
+    assert(!strcmp(lua_tostring(L,-1),"C stack overflow"));
+    lua_pop(L,1);
+
+    peer_steps=0;
+    assert(luaL_dostring(L,"function mixed_lua() pcall(mixed_peer) end")==LUA_OK);
+    lua_getglobal(L,"mixed_lua");
+    assert(lua_pcall(L,0,0,0)==LUA_OK);
+    assert(peer_steps==99 && lua_gettop(L)==top);
+}
+
 static void native_depth_limits(void) {
     for (int protect=0;protect<2;++protect) {
         lua_State *L=luaL_newstate();
         assert(L);
         check_peer_limit(L,199);
+        check_mixed_peer_limit(L);
         check_peer_continuations(L,protect);
         lua_close(L);
     }

@@ -40,13 +40,17 @@ executable, child process or standard stream is used for this channel.
 Closing the state joins its thread. Lua coroutines share that thread.
 The VM requests a 32 MiB stack reservation and retries with 16 MiB
 and then 8 MiB. The comparison forces both fallback paths and checks
-recursive C calls and protected continuations. Direct C callbacks can
-cross the usual 64-level interpreter recursion guard on a measured
-downward-growing worker stack of at least 8 MiB. Each extra entry checks
-for at least 4 MiB of headroom and counts mixed calls toward the 200-level
-limit. Fallback workers can report a stack overflow earlier. The client
-supplies its own callback stack, so recursive C code still needs
-sufficient space on that thread.
+recursive C calls, protected continuations, and recursion alternating
+between Lua and C. A C callback or a Lua closure entered by a nested C
+call can cross the usual 64-level interpreter recursion guard on a
+measured downward-growing worker stack of at least 8 MiB. Deep Lua
+closures use heap frames. Each extra entry checks for at least 4 MiB of
+headroom. Mixed reentry has a separate VM frame limit so an API call can
+use both a Lua frame and a C callback while counting once toward the
+200-level native call limit. The comparison reaches Lua's overflow
+boundary after 199 alternating callbacks, or 99 with an extra Lua
+protected call in each iteration. The client supplies its own callback
+stack, so recursive C code still needs sufficient space on that thread.
 
 Both `coroutine.create` and `coroutine.wrap` allocate the C thread handle
 and copy the main state's extraspace during creation. If the client
@@ -194,7 +198,8 @@ and control flow through callbacks.
   outer one. An intervening pcall closes the inner scope immediately.
   The regression exercises both routes as source and with debug and
   stripped loaders, including a collection before reset.
-  A failing native callback inside a nested Lua loader can also own a
+  A failing native callback called directly or through a Lua helper
+  inside a nested loader can also own a
   closeable slot. On an unprotected error the C slot closes before both
   Lua guards at reset. Changing either Lua guard through the debug API
   changes which value closes. With a protected inner require the C slot

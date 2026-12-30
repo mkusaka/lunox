@@ -122,10 +122,10 @@ verus! {
         }
     }
 
-    // Source classifications for the alternating require/Lua-loader
-    // segment between the retained base and the C callback.
+    // The retained base is require. Subsequent rows can be another
+    // require or a Lua closure, including ordinary Lua helpers.
     spec fn loader_row(row: (bool, bool), offset: int) -> bool {
-        if offset % 2 == 0 { row.0 } else { row.1 }
+        if offset == 0 { row.0 } else { row.0 || row.1 }
     }
 
     fn enter_nested_peer(
@@ -152,7 +152,7 @@ verus! {
             decreases rows.len() - i,
         {
             let row = rows[i];
-            if !(if i % 2 == 0 { row.0 } else { row.1 }) {
+            if !(if i == 0 { row.0 } else { row.0 || row.1 }) {
                 assert(!loader_row(rows@[i as int], i as int));
                 return None;
             }
@@ -179,6 +179,96 @@ verus! {
                 *require_peer = true;
             }
         }
+    }
+
+    // The native opcode's allowlist omits pcall and pcallk. Even an
+    // allowlisted operation deeper inside a protected caller must match
+    // the current unprotected depth before advancing it.
+    fn enter_host_step(
+        current: bool, unprotected_op: bool, owner: bool, stack_len: usize,
+        unprotected: &mut usize,
+    ) -> (advanced: bool)
+        requires *old(unprotected) < usize::MAX,
+        ensures
+            advanced == (current && unprotected_op && owner && stack_len == *old(unprotected) + 1),
+            *final(unprotected) == *old(unprotected) + if advanced { 1int } else { 0int },
+    {
+        if current && unprotected_op && owner && stack_len == *unprotected + 1 {
+            *unprotected += 1;
+            true
+        } else {
+            false
+        }
+    }
+
+    // Project only the failure bookkeeping performed by host_finish.
+    // Local unwinding and its callback effects are outside this result.
+    fn finish_host_failure(
+        failed: bool, resetting: bool, finalizing: bool, owner: bool,
+        stack_len: usize, unprotected: usize, resume_prefix: usize,
+        has_record: bool, has_function: bool, has_closers: bool,
+    ) -> (effects: (bool, bool, bool))
+        requires unprotected < usize::MAX,
+        ensures ({
+            let publish = failed && (resetting || !finalizing) && owner
+                && (resetting || stack_len == unprotected + 1);
+            &&& effects.0 == (publish && !resetting && has_record)
+            &&& effects.1 == (publish && !resetting && unprotected != resume_prefix && has_function)
+            &&& effects.2 == (publish && (!resetting || has_closers))
+        }),
+    {
+        if failed && (resetting || !finalizing) && owner
+            && (resetting || stack_len == unprotected + 1)
+        {
+            (
+                !resetting && has_record,
+                !resetting && unprotected != resume_prefix && has_function,
+                !resetting || has_closers,
+            )
+        } else {
+            (false, false, false)
+        }
+    }
+
+    fn capture_loader_entry(
+        native_target: bool, has_failure: bool, root_available: bool, protected_boundary: bool,
+    ) -> (capture: bool)
+        ensures capture == (native_target && has_failure && root_available && !protected_boundary),
+    {
+        native_target && has_failure && root_available && !protected_boundary
+    }
+
+    // Crossing pcall leaves the outer depth unchanged. The protected
+    // frame adds a level, and a deeper require cannot reset the depth
+    // through a row that fails the Lua-loader classification.
+    fn protected_peer_failure(
+        rows: &[(bool, bool)], Ghost(boundary): Ghost<int>,
+        unprotected: usize, protected_len: usize, inner_len: usize,
+        finalizing: bool, resume_prefix: usize,
+        has_record: bool, has_function: bool, has_closers: bool,
+    ) -> (effects: (bool, bool, bool))
+        requires
+            unprotected < usize::MAX,
+            unprotected + 1 < inner_len, protected_len <= inner_len,
+            0 <= boundary < rows@.len(),
+            !loader_row(rows@[boundary], boundary),
+        ensures effects == (false, false, false),
+    {
+        let mut depth = unprotected;
+        let captured = capture_loader_entry(true, true, true, true);
+        assert(!captured);
+        // The protected opcode does not advance the recorded depth.
+        let advanced = enter_host_step(true, false, true, protected_len, &mut depth);
+        assert(!advanced && depth == unprotected);
+        // A nested unprotected opcode still cannot cross the extra frame.
+        let advanced = enter_host_step(true, true, true, inner_len, &mut depth);
+        assert(!advanced && depth == unprotected);
+        // Even with an active retry, the protected frame blocks the path.
+        let saved = enter_nested_peer(rows, true, true, true, false, inner_len - 1, &mut depth);
+        assert(!loader_row(rows@[boundary], boundary));
+        assert(saved.is_none() && depth == unprotected);
+        finish_host_failure(true, false, finalizing, true, inner_len, depth, resume_prefix,
+            has_record, has_function, has_closers)
     }
 
     spec fn loader_trace(trace: Seq<Option<Frame>>, peer: bool) -> Seq<Option<Frame>> {
@@ -629,8 +719,8 @@ verus! {
 //         handle,
 //         &(self.threads.current as i64).to_le_bytes(),
 //     )?;
-//     // A resumed require can enter a Lua loader, another require and
-//     // finally a C callback. Only cross unprotected loader frames.
+//     // Loader helpers may call one another before reaching C. Cross
+//     // only Lua functions and require, never another native boundary.
 //     let depth = self.debug_state.stack.len().saturating_sub(1);
 //     let saved = if !self.debug_state.stack.is_empty()
 //         && let Some(base) = self.debug_state.require_base
@@ -641,12 +731,10 @@ verus! {
 //             .iter()
 //             .enumerate()
 //             .all(|(i, f)| {
-//                 if i % 2 == 0 {
-//                     self.host_require_target(f)
-//                 } else {
-//                     matches!(f, Function(id) if self.byte_functions.contains_key(id)
-//                     || self.functions.get(*id).is_some_and(Option::is_some))
-//                 }
+//                 self.host_require_target(f)
+//                     || (i > 0
+//                         && matches!(f, Function(id) if self.byte_functions.contains_key(id)
+//                         || self.functions.get(*id).is_some_and(Option::is_some)))
 //             })
 //         && let Some(failure) = &mut self.threads.peer_failure
 //         && failure.id == self.threads.current
@@ -668,3 +756,106 @@ verus! {
 //     result
 // }
 // END host_callback
+
+// BEGIN host_finish_failure
+// let resetting = self.threads.closing_self();
+// if results < 0
+//     && (resetting || !self.finalizing())
+//     && let Some(failure) = &mut self.threads.peer_failure
+//     && failure.id == self.threads.current
+//     && (resetting || self.debug_state.stack.len() == failure.unprotected + 1)
+// {
+//     // lua_resume exposes the innermost failed frame. Keep its
+//     // stack even when it has no pending close method. A self-close
+//     // bypasses every protection boundary and discards that stack.
+//     let expose = !resetting && failure.deferred.is_empty();
+//     if !resetting {
+//         if has_record {
+//             // Commit only unprotected errors. A pcall can recover and
+//             // immediately reuse the record of its failed callee.
+//             send(Reply::RetainFrame, failure.id as i64, &[])?;
+//         }
+//         if !expose || allocation_failed {
+//             // The forwarded callee error and client_oom's own
+//             // slot are not caller temporaries.
+//             s.values.pop();
+//         }
+//         if failure.unprotected != failure.resume_prefix
+//             && let Some(function) = self.debug_state.stack.last()
+//         {
+//             failure.failed_calls.push(function.clone());
+//         }
+//     }
+//     if !resetting || !closing.is_empty() {
+//         let stack = std::mem::replace(s, ApiStack::new(&[], vec![])?);
+//         failure
+//             .deferred
+//             .push(super::test_api::ApiContinuation::peer(stack, closing, None));
+//     }
+//     return outcome;
+// }
+// END host_finish_failure
+
+// BEGIN host_protection_step
+// // Operators and indexing can enter C metamethods directly.
+// // As with lua_call, there is no protection boundary between
+// // these callbacks and the caller. lua_pcall still unwinds.
+// let unprotected = if current
+//     && matches!(
+//         op.as_str(),
+//         "call"
+//             | "callk"
+//             | "arith"
+//             | "concat"
+//             | "len"
+//             | "eq"
+//             | "lt"
+//             | "le"
+//             | "get"
+//             | "set"
+//             | "geti"
+//             | "seti"
+//             | "setfield"
+//             | "closeslot"
+//             | "resize"
+//     )
+//     && let Some(failure) = &mut self.threads.peer_failure
+//     && failure.id == id
+//     && self.debug_state.stack.len() == failure.unprotected + 1
+// {
+//     failure.unprotected += 1;
+//     true
+// } else {
+//     false
+// };
+// END host_protection_step
+
+// BEGIN protected_loader_capture
+// // API-style native errors may leave a partial stack.
+// // Only the unprotected activation publishes it.
+// let capture = matches!(target, Value::Native(_) | Value::Function(_))
+//     && self.threads.peer_failure.is_some()
+//     && self.debug_state.require_base.is_none()
+//     && protected_boundary(stack).is_none();
+// #[cfg(feature = "c-host")]
+// if capture {
+//     self.threads.peer_failure.as_mut().unwrap().base_error_depth =
+//         Some(self.depth + 1);
+// }
+// #[cfg(feature = "c-host")]
+// let trace_nested = capture
+//     && self.threads.yield_depth == Some(self.depth + 1)
+//     && self.debug_state.failed.is_none()
+//     && self.debug_state.retry_depth.is_none()
+//     && (self.host_require_target(&target)
+//         || matches!(target, Value::Native("math.min" | "math.max")));
+// #[cfg(feature = "c-host")]
+// if trace_nested {
+//     // A loader or an ordering metamethod can throw from
+//     // a nested Lua activation. Retain the innermost error
+//     // or assert frame, respecting inner protected calls.
+//     self.debug_state.require_base = Some(self.debug_state.stack.len());
+//     self.debug_state.failed = Some(Vec::new());
+//     self.debug_state.retry_depth = Some(self.native_depth);
+// }
+// END protected_loader_capture

@@ -465,13 +465,26 @@ The stock stream fixture covers accepted and rejected extensions.
 This proof excludes filesystem behavior.
 
 The `worker_room` kernel in [host_stack.rs](host_stack.rs) proves the exact
-interval test for deep C callback admission, including unknown stack bounds,
-addresses outside the worker and arithmetic at the machine limits. The
-[CBMC harness](host_bounds.c) checks both worker sizes, containment and
-address wraparound on the C side. The source checker tracks the pthread
-bounds handoff and positive callback
-selection. The theorem assumes numeric addresses. It does not verify the
-pthread implementation, generated frame sizes or stack use of client code.
+numeric interval test, including unknown bounds, addresses outside the
+worker and machine limits. `admit_mixed_call` proves the Linux host VM
+admission rules. Calls starting below depth 64 do not require the worker
+guard. A positive C peer can use a VM limit of 200 if the guard passes.
+A reentrant Lua closure can use a VM limit of 464 if the native depth
+is below 200 and the worker guard passes. A C peer can use that same
+additional VM limit at VM depth 200 or deeper if it is reentrant,
+the native depth is below 200, and a Lua frame is present. Reentry
+requires more than one call-base record and the current thread owning
+the last record. The separate native protected-call guard refuses a new
+entry when incrementing native depth would reach 200, even when VM
+depth remains available. The checker pins the runtime limit selection,
+both depth guards, reentry predicate and pthread bounds handoff. The
+[CBMC harness](host_bounds.c) separately checks the C-side interval
+arithmetic and both worker sizes.
+The proof assumes the pthread bounds identify the actual worker stack,
+the marker address belongs to the active frame, and the stack grows
+toward the lower bound. The 4 MiB threshold is an admission policy.
+The proof does not bound generated frame sizes, client C stack use or
+physical headroom during later callbacks, hooks or unwinding.
 
 [host_stack.rs](host_stack.rs) checks explicit C API stack requests
 against the one-million-slot limit, including the private function
@@ -3188,7 +3201,8 @@ sparse vector and index fit independently in their reserved capacities.
 Before any sparse insertion, both the vector and index have a free slot,
 and the index contains exactly as many entries as the sparse vector.
 For the final layout, every key retains its value and every sparse
-position maps back to itself. The proof assumes successful reservation,
+position maps back to itself. The published layout satisfies the same
+indexed-source invariant for later updates or migrations. The proof assumes successful reservation,
 monotone rounding and a valid source index snapshot. The checker pins the
 growth route from rounding through the call to physical migration.
 
@@ -3575,11 +3589,21 @@ to restore a nested `error` or `assert` trace, a direct Lua register
 failure or the parents of a failed native callback. A direct peer
 keeps the single require row. A nested peer drops only the C callee
 already represented by the separate failure chain and retains every
-remaining Lua and require row. The peer entry proof checks the alternating
-require and Lua-loader path, thread ownership and retry state. Its exit
+remaining Lua and require row. The peer entry proof requires a require
+row at the base and accepts require or Lua closure rows above it. This
+includes ordinary Lua helpers. It also checks thread ownership and retry state. Its exit
 restores the unprotected depth and records the peer when both deferred
 slots and failed C calls exist. The checker compares the host callback,
 closer capture and failure publication paths with their excerpts.
+`protected_peer_failure` composes the protected opcode boundary with
+the nested-loader gate and callback return. Under its depth and
+frame-classification premises, a protected failure leaves the outer
+peer record, failed call list and deferred stack unpublished. The
+model excludes self-reset, which deliberately bypasses protection.
+The checker pins the opcode allowlist, the loader capture guard
+and the host failure publication conditions. Local cleanup, side
+effects of closers and the completeness of the depth snapshot are
+outside this proof.
 The model proves that every level
 between the throwing frame and the original callers maps to the captured
 row at that level, and exactly those rows are in the additional range

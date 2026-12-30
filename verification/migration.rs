@@ -1159,6 +1159,34 @@ proof fn indexed_source_distinct(array: Items, sparse: Items, index: Map<Key, in
     distinct_from_positions(src);
 }
 
+spec fn physical_array(layout: Layout) -> Items {
+    Seq::new(layout.array.len(), |i:int| (i, layout.array[i]))
+}
+
+// The published layout itself can be used as the source of a later
+// overwrite, retain, padding step, or migration.
+proof fn migration_publishes_indexed_source(entries: Items, capacity: nat)
+    requires distinct_live(entries),
+    ensures ({
+        let fresh = drain(entries, capacity);
+        indexed_source(physical_array(fresh), fresh.sparse, fresh.index)
+    }),
+{
+    let fresh = drain(entries, capacity);
+    let array = physical_array(fresh);
+    assert forall |i:int| 0 <= i < array.len() implies #[trigger] array[i].0 == i by {}
+    assert forall |key:Key| (#[trigger] fresh.index.dom().contains(key)) implies
+        0 <= fresh.index[key] < fresh.sparse.len() && fresh.sparse[fresh.index[key]].0 == key by {
+        layout_refines(entries, capacity, key);
+    }
+    assert forall |i:int| 0 <= i < fresh.sparse.len() && (#[trigger] fresh.sparse[i]).1.is_some()
+        implies !(0 <= fresh.sparse[i].0 < array.len())
+            && fresh.index.dom().contains(fresh.sparse[i].0) && fresh.index[fresh.sparse[i].0] == i by {
+        reverse_index(entries, capacity, i);
+        layout_refines(entries, capacity, fresh.sparse[i].0);
+    }
+}
+
 spec fn published_value(layout: Layout, key: Key) -> Option<int> {
     if 0 <= key < layout.array.len() { layout.array[key] } else { indexed(layout, key) }
 }
@@ -1224,6 +1252,7 @@ proof fn reserved_indexed_migration(
     ensures ({
         let old = array + sparse;
         let fresh = drain(old, capacity);
+        &&& indexed_source(physical_array(fresh), fresh.sparse, fresh.index)
         &&& fresh.live == live(old)
         &&& forall |prefix:nat| prefix <= old.len() ==>
             #[trigger] room_for_layout(drain(old.take(prefix as int), capacity),
@@ -1244,6 +1273,7 @@ proof fn reserved_indexed_migration(
     let fresh = drain(old, capacity);
     table_read_after_drain(old, capacity, pending);
     indexed_source_distinct(array, sparse, index);
+    migration_publishes_indexed_source(old, capacity);
     assert forall |prefix:nat| prefix <= old.len() implies
         #[trigger] room_for_layout(drain(old.take(prefix as int), capacity),
             array_room, slot_room, index_room) by {

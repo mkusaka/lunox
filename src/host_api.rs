@@ -688,6 +688,17 @@ impl Lua {
         self.grow_host_stack(id, target)
     }
 
+    #[cfg(target_os = "linux")]
+    pub(super) fn host_call_reentered(&self) -> bool {
+        self.peer.as_ref().is_some_and(|peer| {
+            peer.call_bases.len() > 1
+                && peer
+                    .call_bases
+                    .last()
+                    .is_some_and(|(id, _)| *id == self.threads.current)
+        })
+    }
+
     pub(super) fn host_callback(
         &mut self,
         handle: i64,
@@ -769,8 +780,8 @@ impl Lua {
             handle,
             &(self.threads.current as i64).to_le_bytes(),
         )?;
-        // A resumed require can enter a Lua loader, another require and
-        // finally a C callback. Only cross unprotected loader frames.
+        // Loader helpers may call one another before reaching C. Cross
+        // only Lua functions and require, never another native boundary.
         let depth = self.debug_state.stack.len().saturating_sub(1);
         let saved = if !self.debug_state.stack.is_empty()
             && let Some(base) = self.debug_state.require_base
@@ -781,12 +792,10 @@ impl Lua {
                 .iter()
                 .enumerate()
                 .all(|(i, f)| {
-                    if i % 2 == 0 {
-                        self.host_require_target(f)
-                    } else {
-                        matches!(f, Function(id) if self.byte_functions.contains_key(id)
-                        || self.functions.get(*id).is_some_and(Option::is_some))
-                    }
+                    self.host_require_target(f)
+                        || (i > 0
+                            && matches!(f, Function(id) if self.byte_functions.contains_key(id)
+                            || self.functions.get(*id).is_some_and(Option::is_some)))
                 })
             && let Some(failure) = &mut self.threads.peer_failure
             && failure.id == self.threads.current
