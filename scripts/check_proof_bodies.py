@@ -139,6 +139,7 @@ KERNELS = [
     ("bytevm", "flow", "fetch_arithmetic"),
     ("bytevm", "flow", "jump_pc"),
     ("bytevm", "flow", "paired_jump"),
+    ("bytevm", "flow", "native_tail_return"),
     ("validate", "frame", "register_span"),
     ("gc", "frame", "slot_prefix"),
     ("gc", "frame", "root_slots"),

@@ -416,3 +416,96 @@ fn release(frame:&mut Frame,callee:usize,operands:usize,error:Value,pending:Valu
     pending
 }
 }
+
+verus! {
+// A validated comparison has both usable successors, even if its
+// metamethod suspends. Start immediately after fetching the comparison.
+// No hypothesis about the JMP, destination or returned arity is needed.
+fn compare_after_call(node:&Node,start:usize,r:&mut Frame,f:Value,args:Values,
+                      name:&'static str,values:Values) -> (issued:Step)
+    requires
+        body_ok(node), start<node.code.len(), old(r).code@==node.code@,
+        57<=tag(node.code@[start as int])<=65, old(r).pc==start+1,
+        old(r).suspension.waiting.is_none(),
+    ensures
+        issued==Step::Call(f,args,Some((name,"metamethod"))),
+        final(r).code@==node.code@, final(r).regs@==old(r).regs@,
+        final(r).top==old(r).top, final(r).suspension==old(r).suspension,
+        final(r).pc<node.code.len() && entry(node.code@[final(r).pc as int]),
+        transfers(node.code@,start as int,final(r).pc as int),
+        final(r).pc==start+2+(if live(item(values@,0))==
+            ((node.code@[start as int]&32768u32)!=0) {
+                delta(node.code@[start+1])
+            } else { 0int }),
+{
+    let ghost c=node.code@;
+    let ghost i=start as int;
+    let expected=node.code[start]&32768!=0;
+    let dest=Destination::Test(expected);
+    assert(local_edges(c,i));
+    assert(safe_edges(c,i));
+    assert(transfers(c,i,i+2));
+    assert(transfers(c,i,i+2+delta(c[i+1])));
+    assert(fits(*r,dest,values@));
+    let issued=named(r,f,args,name,dest,values,Vec::new());
+    assert(transfers(c,i,r.pc as int));
+    issued
+}
+}
+
+verus! {
+spec fn call_site(w:u32) -> Destination {
+    Destination::Results(base(w) as usize,if tag(w)==69 { 0 } else { ((w>>24)&255u32) as usize })
+}
+
+// The continuation starts at the post-fetch PC. Decode the result
+// placement from the actual CALL word. An open consumer may also take
+// a prefix of fixed arguments, which the store must leave unchanged.
+fn resume_call(node:&Node,start:usize,r:&mut Frame,values:Values)
+    requires
+        body_ok(node), start<node.code.len(), old(r).code@==node.code@,
+        tag(node.code@[start as int])==68 || (tag(node.code@[start as int])==69 &&
+            open_return(node.code@,start+1,base(node.code@[start as int]))),
+        old(r).pc==start+1,
+        old(r).suspension.waiting==Some(call_site(node.code@[start as int])),
+        fits(*old(r),call_site(node.code@[start as int]),values@),
+    ensures
+        final(r).pc==start+1, final(r).pc<node.code.len(),
+        !suffix(node.code@[start+1]), edge(node.code@,start as int,final(r).pc as int),
+        final(r).code@==node.code@, final(r).suspension.waiting.is_none(),
+        state(*final(r))==result(*old(r),call_site(node.code@[start as int]),values@),
+        final(r).top.is_some()==input(node.code@[start+1]).is_some(),
+        final(r).top.is_some() ==> {
+            let a=base(node.code@[start as int]);
+            let lo=input(node.code@[start+1]).unwrap() as int;
+            &&& lo<=a
+            &&& final(r).top.unwrap()==a+values.len()
+            &&& final(r).top.unwrap()<=final(r).regs.len()
+            &&& forall |j:int| lo<=j<a ==> #[trigger] final(r).regs@[j]==old(r).regs@[j]
+            &&& forall |j:int| 0<=j<values.len() ==> #[trigger] final(r).regs@[a+j]==values@[j]
+        },
+{
+    let ghost c=node.code@;
+    let ghost i=start as int;
+    let ghost a=base(c[i]);
+    let ghost vs=values@;
+    let ghost old_frame=*r;
+    assert(sequential(c,i));
+    assert(paired(c,i+1));
+    assert(linked(c,i+1));
+    assert(can_accept(*r,values@));
+    r.accept(values).unwrap();
+    if let Some(end)=r.top {
+        assert(output(c[i]).is_some());
+        let (consumer,_)=top_flow(Instruction(node.code[r.pc])).unwrap();
+        let lo=consumer.unwrap();
+        assert(lo<=a);
+        let mut top=r.top;
+        let limit=result_end(&mut top,lo,0).unwrap();
+        assert(limit==end && end-lo==a-lo+vs.len());
+        assert(r.regs@==placed(old_frame.regs@,a,vs.len() as int,vs));
+        assert forall |j:int| lo<=j<a implies #[trigger] r.regs@[j]==old_frame.regs@[j] by {}
+        assert forall |j:int| 0<=j<vs.len() implies #[trigger] r.regs@[a+j]==vs[j] by {}
+    }
+}
+}

@@ -417,6 +417,14 @@ fn jump_pc(pc: &mut usize, len: usize, offset: i64) -> Result<()> {
     Ok(())
 }
 
+fn native_tail_return(code: &[u32], pc: usize, base: usize) -> Result<bool> {
+    let Some(&word) = code.get(pc) else {
+        return Ok(false);
+    };
+    let ret = Instruction(word);
+    Ok(ret.opcode()? == Opcode::Return && ret.a() == base && ret.b() == 0)
+}
+
 fn paired_jump(code: &[u32], pc: &mut usize) -> Result<()> {
     let branch = fetch_word(code, pc).ok_or("missing instruction")?;
     if branch.opcode()? != Opcode::Jmp {
@@ -1261,10 +1269,7 @@ impl Lua {
                         // open RETURN. Its caller stays inspectable across
                         // a yield and receives a normal return hook.
                         if matches!(callee, Value::Native(_))
-                            && let Some(&word) = p.code.get(r.pc)
-                            && Instruction(word).opcode()? == Opcode::Return
-                            && Instruction(word).a() == a
-                            && Instruction(word).b() == 0
+                            && native_tail_return(&p.code, r.pc, a)?
                         {
                             r.suspension.waiting = Some(Destination::Results(a, 0));
                             return Ok(Step::Call(callee, argv, None));

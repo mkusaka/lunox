@@ -113,9 +113,10 @@ the target-entry property before applying `run_tops`. These checks assume
 successful operand validation and do not prove callback control flow.
 
 The unbatched control-flow projection `dispatch_pc` computes the next
-PC from a validated body and one branch decision. It invokes the same
-fetch and jump kernels and derives that the destination is an instruction
-start, or terminates at a return or tail call. `drive` constructs a trace
+PC from a validated body and one branch decision. It uses the
+validated extension tag to select `fetch_extra` or `fetch_arithmetic`.
+The shared fetch and jump kernels establish the next PC. The proof derives that the destination is an instruction
+start, or terminates at a return or a frame transfer. `drive` constructs a trace
 from an arbitrary finite sequence of branch decisions and result counts
 that leave space for an eight-bit base. `drive_tops` applies the top
 invariants directly to that trace. Guest decisions and result counts are
@@ -352,11 +353,23 @@ their results before fetching the paused word. Arithmetic hook yield
 followed by a second suspension in the metamethod consumes the helper
 only once and delivers its first result, or nil, to the saved register.
 
-The in-window result model includes open and fixed counts, padding,
-truncation and the logical top. It assumes valid result ranges and
-paired branches. Result vectors, callee resolution, hook writes, debug
-stack visibility, physical spill storage, unwinding and GC are outside
-this theorem.
+For a validated comparison site, `compare_after_call` derives both
+branch targets from the adjacent JMP and selects one using the first
+returned value and the K bit. Empty results count as nil. The proof
+applies the source-checked delivery path with no destination assumption.
+
+For CALL, `resume_call` derives the result destination from A and C.
+A native TAILCALL with a matching open RETURN uses a zero result count
+regardless of the encoded frame adjustment. The source-checked
+`native_tail_return` tests that condition at the post-fetch PC. This is
+the one case where the projection continues past a tail call. The proof
+preserves the fixed prefix and all received values of an open result
+list and connects the logical top to the next consumer.
+
+The result model assumes an in-window store and the correct saved
+destination. Result vectors, callee resolution, hook writes, debug stack
+visibility, physical spill storage, unwinding and GC are outside this
+theorem.
 
 [arguments.rs](fragments/arguments.rs) verifies the production
 `abc_bits` encoder for every seven-bit opcode and all operand bytes,

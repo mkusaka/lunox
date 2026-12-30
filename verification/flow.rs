@@ -940,17 +940,42 @@ proof fn compose_edges(code:Seq<u32>,i:int)
 // outcome of a test (possibly a resumed one) or loop is supplied by
 // the caller. No destination PC or instruction length is supplied.
 verus! {
+spec fn open_return(code:Seq<u32>,pc:int,a:int) -> bool {
+    &&& 0<=pc<code.len()
+    &&& tag(code[pc])==70
+    &&& base(code[pc])==a
+    &&& ((code[pc]>>16)&255u32)==0
+}
+
+    fn native_tail_return(code: &[u32], pc: usize, base: usize) -> (out: Result<bool>)
+        ensures
+            out.is_ok()==(pc>=code.len() || tag(code@[pc as int])<85),
+            out.is_ok() ==> out.unwrap()==open_return(code@,pc as int,base as int),
+    {
+        // START RUST
+        let Some(&word) = code.get(pc) else {
+            return Ok(false);
+        };
+        let ret = Instruction(word);
+        Ok(ret.opcode()? == Opcode::Return && ret.a() == base && ret.b() == 0)
+        // END RUST
+    }
+
 spec fn edge(code:Seq<u32>,i:int,j:int) -> bool {
     let op=tag(code[i]);
     let can_continue=op!=6 && !(56<=op<=67) && !(69<=op<=72) && op!=75;
     (can_continue && j==i+(if wide(code[i]) { 2int } else { 1int }))
+        || (op==69 && j==i+1 && open_return(code,j,base(code[i])))
         || transfers(code,i,j)
 }
 
 fn dispatch_pc(node:&Node,start:usize,take:bool) -> (dest:Option<usize>)
     requires body_ok(node), start<node.code.len(), !suffix(node.code@[start as int]),
     ensures
-        dest.is_none()==(69<=tag(node.code@[start as int])<=72),
+        dest.is_none()=={
+            let w=node.code@[start as int];
+            70<=tag(w)<=72 || (tag(w)==69 && !(take && open_return(node.code@,start+1,base(w))))
+        },
         dest.is_some() ==> edge(node.code@,start as int,dest.unwrap() as int),
         dest.is_some() ==> dest.unwrap()<node.code.len()
             && !suffix(node.code@[dest.unwrap() as int]),
@@ -965,7 +990,14 @@ fn dispatch_pc(node:&Node,start:usize,take:bool) -> (dest:Option<usize>)
     let ins=fetch_word(code,&mut pc).unwrap();
     let op=ins.0&127;
     match op {
-        69..=72 => return None,
+        70..=72 => return None,
+        69 => {
+            // For TAILCALL the decision denotes a native callee.
+            if !take { return None; }
+            if pc<code.len() { assert(linked(c,i+1)); }
+            if !native_tail_return(code,pc,ins.a()).unwrap() { return None; }
+            assert(open_return(c,i+1,base(ins.0)));
+        }
         6 => {
             assert(transfers(c,i,i+2));
             jump_pc(&mut pc,code.len(),1).unwrap();
