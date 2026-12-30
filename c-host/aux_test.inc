@@ -273,6 +273,17 @@ static void load_modes(lua_State *L) {
     assert(lua_load(L,mode_part,&r,"=split","B")==LUA_ERRSYNTAX && r.calls==1);
     assert(strstr(lua_tostring(L,-1),"truncated fixed buffer"));
     lua_pop(L,1);
+    /* Ordinary binary loads can split a literal. Neither mode needs an
+     * EOF callback after a complete prototype. */
+    r.calls=0;
+    assert(!lua_load(L,mode_part,&r,"=split","b") && r.calls==2);
+    lua_call(L,0,1);
+    assert(!strcmp(lua_tostring(L,-1),payload));
+    lua_pop(L,1);
+    r.calls=0;
+    r.split=chunk.used;
+    assert(!lua_load(L,mode_part,&r,"=binary",NULL) && r.calls==1);
+    lua_pop(L,1);
     r=(ModeReader){"return 7",8,1,0};
     assert(lua_load(L,mode_part,&r,"=text","B")==LUA_ERRSYNTAX && r.calls==1);
     assert(!strcmp(lua_tostring(L,-1),"attempt to load a text chunk (mode is 'B')"));

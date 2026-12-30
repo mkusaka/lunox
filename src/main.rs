@@ -4,6 +4,7 @@ use lunox::{Lua, compiler::compile};
 use std::ffi::OsString;
 use std::io::{self, BufRead, IsTerminal, Read, Write};
 use std::process::ExitCode;
+use std::rc::Rc;
 
 const VERSION: &str = concat!(
     "Lunox ",
@@ -183,9 +184,11 @@ fn run() -> Result<ExitCode, String> {
         return limit::supervise(spec, &argv[2..]);
     }
     let mut index = 1;
-    enum Command<'a> {
-        Eval(&'a [u8]),
-        Module(&'a [u8]),
+    // Store the original argv index and payload offset. Host flags
+    // disappear from guest arg, and a startup chunk can replace arg.
+    enum Command {
+        Eval(usize, usize),
+        Module(usize, usize),
         Warnings,
     }
     let mut commands = Vec::new();
@@ -251,24 +254,22 @@ fn run() -> Result<ExitCode, String> {
             b"-W" => commands.push(Command::Warnings),
             b"-l" => {
                 index += 1;
-                let module = argv
-                    .get(index)
+                argv.get(index)
                     .map(|arg| arg.as_encoded_bytes())
                     .filter(|arg| !arg.starts_with(b"-"))
                     .ok_or("missing argument for -l ('-l' needs argument)")?;
-                commands.push(Command::Module(module));
+                commands.push(Command::Module(index, 0));
             }
-            [b'-', b'l', module @ ..] => commands.push(Command::Module(module)),
+            [b'-', b'l', ..] => commands.push(Command::Module(index, 2)),
             b"-e" => {
                 index += 1;
-                let code = argv
-                    .get(index)
+                argv.get(index)
                     .map(|arg| arg.as_encoded_bytes())
                     .filter(|arg| !arg.starts_with(b"-"))
                     .ok_or("missing argument for -e ('-e' needs argument)")?;
-                commands.push(Command::Eval(code));
+                commands.push(Command::Eval(index, 0));
             }
-            [b'-', b'e', code @ ..] => commands.push(Command::Eval(code)),
+            [b'-', b'e', ..] => commands.push(Command::Eval(index, 2)),
             [b'-', ..] => {
                 let label = if option
                     .iter()
@@ -290,7 +291,7 @@ fn run() -> Result<ExitCode, String> {
     if native_host.is_some() && !files {
         return Err("--native-host requires --allow-files".into());
     }
-    let has_eval = commands.iter().any(|cmd| matches!(cmd, Command::Eval(_)));
+    let has_eval = commands.iter().any(|cmd| matches!(cmd, Command::Eval(..)));
     if index == argv.len() && !has_eval && !version && io::stdin().is_terminal() {
         interactive = true;
     }
@@ -340,13 +341,23 @@ fn run() -> Result<ExitCode, String> {
     } else {
         0
     };
+    // Keep only the script path in native form. Move all original byte
+    // buffers into shared strings so command data and arg can reuse them.
+    let path = argv
+        .get(index)
+        .filter(|p| literal || p.as_os_str() != std::ffi::OsStr::new("-"))
+        .cloned();
+    let argv: Vec<_> = argv
+        .into_iter()
+        .map(|arg| Rc::new(arg.into_encoded_bytes()))
+        .collect();
     let mut flags = host_flags.into_iter().peekable();
     let visible = argv
         .iter()
         .enumerate()
         .filter(|(i, _)| flags.next_if_eq(i).is_none())
-        .map(|(_, arg)| arg.as_encoded_bytes());
-    lua.set_arg_bytes(visible, script_index);
+        .map(|(_, arg)| Rc::clone(arg));
+    lua.set_arg_strings(visible, script_index);
     let status = (|| -> Result<(), String> {
         let implicit_stdin = !has_eval && !version && !interactive;
         if use_env {
@@ -355,14 +366,16 @@ fn run() -> Result<ExitCode, String> {
         let count = commands.len();
         for (i, cmd) in commands.into_iter().enumerate() {
             match cmd {
-                Command::Eval(code) => {
+                Command::Eval(at, offset) => {
+                    let code = &argv[at][offset..];
                     if i + 1 == count && index == argv.len() && !interactive {
                         lua.mark_final_script();
                     }
                     execute(&mut lua, code, false, false, b"=(command line)")?;
                 }
                 Command::Warnings => lua.enable_warnings(true),
-                Command::Module(spec) => {
+                Command::Module(at, offset) => {
+                    let spec = &argv[at][offset..];
                     let (global, module) = if let Some(pos) = spec.iter().position(|b| *b == b'=') {
                         (&spec[..pos], &spec[pos + 1..])
                     } else {
@@ -377,12 +390,10 @@ fn run() -> Result<ExitCode, String> {
             }
         }
         if index < argv.len() || implicit_stdin {
-            let mut filename = Vec::new();
-            let path = argv
-                .get(index)
-                .filter(|p| literal || p.as_os_str() != std::ffi::OsStr::new("-"));
-            let (bytes, name) = if let Some(path) = path {
+            let mut filename;
+            let (bytes, name) = if let Some(path) = &path {
                 let basename = std::path::Path::new(path).file_name().unwrap_or_default();
+                filename = Vec::with_capacity(1 + basename.len());
                 filename.push(b'@');
                 filename.extend_from_slice(basename.as_encoded_bytes());
                 let bytes = std::fs::read(path).map_err(|e| {

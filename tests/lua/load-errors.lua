@@ -1,3 +1,18 @@
+-- A binary reader ends at its prototype without a trailing EOF call.
+do
+  local binary=string.dump(function() return 7 end)
+  for _,step in ipairs({1, 7, #binary}) do
+    local at=1
+    local f=assert(load(function()
+      assert(at<=#binary, "binary reader called past end")
+      local block=binary:sub(at, at+step-1)
+      at=at+#block
+      return block
+    end))
+    assert(f()==7 and at==#binary+1)
+  end
+end
+
 -- A reader error becomes load's second result. The protected call itself succeeds.
 local original, replacement = {}, {}
 local function reader()

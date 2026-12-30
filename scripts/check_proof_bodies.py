@@ -119,6 +119,7 @@ KERNELS = [
     ("bytevm", "open_results", "adopt_prefix"),
     ("bytevm", "open_results", "return_len"),
     ("bytevm", "open_results", "split_holes"),
+    ("bytevm", "open_results", "truncate"),
     ("validate", "register", "branch_target"),
     ("validate", "prototype", "valid_descriptor"),
     ("validate", "prototype", "valid_captures"),
@@ -218,6 +219,151 @@ def check(module, model, name):
 """
         if rust.count(scan) != 1:
             raise ValueError("review validator PC advance and open-list scan")
+    if name == "select_offset":
+        bytevm = (ROOT / "src/bytevm.rs").read_text(encoding="utf8")
+        tail = """    fn select_tail(&self, index: &Value, len: usize, tail: &[Value]) -> Option<Values> {
+        if self.debug_state.hook_enabled
+            || self.budget.is_some()
+            || self.test_heap.is_some()
+            || self.depth >= 16
+        {
+            return None;
+        }
+        match index {
+            Value::Bytes(s) if s.starts_with(b"#") => Some(vec![Value::Int(len as i64)]),
+            Value::Int(i) => Some(tail[select_offset(*i, len, tail.len())?..].to_vec()),
+            _ => None,
+        }
+    }"""
+        view = """    fn tail(&self) -> &[Value] {
+        &self.buffer[self.prefix..]
+    }
+
+    fn len(&self) -> usize {
+        self.holes + self.tail().len()
+    }"""
+        expand = """    fn expand(&mut self) {
+        if self.holes != 0 {
+            let len = self.len();
+            self.buffer.resize(len, Value::Nil);
+            self.buffer.rotate_right(self.holes);
+            self.holes = 0;
+        }
+    }"""
+        overwrite = """    fn overwrite(&mut self, tail: &[Value], holes: usize) {
+        if self.len() > tail.len() {
+            self.expand();
+            self.buffer[self.prefix..][..tail.len()].clone_from_slice(tail);
+        } else {
+            self.prefix = 0;
+            self.holes = holes;
+            self.buffer.clear();
+            self.buffer.extend_from_slice(&tail[holes..]);
+        }
+    }"""
+        spill = """    fn select(&mut self, vm: &Lua, index: &Value, len: usize, used: usize) -> Option<Values> {
+        let (_, keep) = split_holes(used, self.holes);
+        let tail = self.tail().get(..keep)?;
+        let values = vm.select_tail(index, len, tail);
+        if values.is_some() || self.holes == 0 {
+            return values;
+        }
+        self.expand();
+        vm.select_tail(index, len, self.tail().get(..used)?)
+    }
+}"""
+        dispatch = """                    if name == Opcode::Call
+                        && b == 0
+                        && matches!(callee, Value::Native("select"))
+                        && a + 1 < r.regs.len()
+                        && end > r.regs.len()
+                        && let Some(values) =
+                            r.spill
+                                .select(self, &r.read(a + 1)?, end - a - 2, end - r.regs.len())
+                    {
+                        r.spill.truncate(end - r.regs.len());
+                        r.store_owned(a, c, values)?;
+                        r.refresh(self);
+                        continue;
+                    }"""
+        if (rust.count(tail) != 1 or
+                any(bytevm.count(s) != 1 for s in (view, expand, overwrite, spill, dispatch))):
+            raise ValueError("review open select guards, projection and expanded retry")
+    if name == "concat_pair":
+        meta = (ROOT / "src/meta.rs").read_text(encoding="utf8")
+        vm = (ROOT / "src/vm.rs").read_text(encoding="utf8")
+        scan = """    pub(super) fn concat_run(
+        &mut self,
+        base: usize,
+        end: usize,
+        read: impl Fn(usize) -> Result<Value>,
+    ) -> Result<Option<(usize, Value)>> {
+        if end - base < 3 {
+            return Ok(None);
+        }
+        let mut start = end;
+        let mut len = 0usize;
+        while start > base {
+            let Value::Bytes(text) = read(start - 1)? else {
+                break;
+            };
+            if start >= end - 1 && text.is_empty() {
+                #[cfg(feature = "c-host")]
+                let external = self.peer.as_ref().is_some_and(|p| p.is_external(&text));
+                #[cfg(not(feature = "c-host"))]
+                let external = false;
+                if !external {
+                    return Ok(None);
+                }
+            }
+            len = len
+                .checked_add(text.len())
+                .ok_or("string length overflow")?;
+            start -= 1;
+        }
+        if end - start < 3 {
+            return Ok(None);
+        }
+        let mut out = crate::stdlib::string_buffer(len, |n| self.test_alloc(n))?;
+        for i in start..end {
+            let Value::Bytes(text) = read(i)? else {
+                return Err("invalid concat operand".into());
+            };
+            out.extend_from_slice(&text);
+        }
+        let value = Value::bytes(out);
+        #[cfg(all(feature = "c-host", target_os = "linux"))]
+        self.host_string_result(&value)?;
+        Ok(Some((start, value)))
+    }"""
+        registers = """            if let Some((start, end)) = r.concat.take() {
+                if end - start > 2
+                    && let Some((first, value)) = self.concat_run(start, end, |i| r.read(i))?
+                {
+                    if let Value::Bytes(data) = &value {
+                        self.collector.charge(data.len().saturating_add(24));
+                    }
+                    r.write(first, value)?;
+                    if first > start {
+                        r.concat = Some((start, first + 1));
+                    }
+                    continue;
+                }
+                let (left, right, more) = concat_pair(start, end);"""
+        tree = """                while values.len() > 1 {
+                    if let Some((start, value)) =
+                        self.concat_run(0, values.len(), |i| Ok(values[i].clone()))?
+                    {
+                        values.truncate(start);
+                        values.push(value);
+                    } else {
+                        let right = values.pop().ok_or("empty concat")?;
+                        let left = values.pop().ok_or("empty concat")?;
+                        values.push(self.binary_op("..", left, right)?);
+                    }
+                }"""
+        if meta.count(scan) != 1 or rust.count(registers) != 1 or vm.count(tree) != 1:
+            raise ValueError("review grouped concatenation selection, publication and continuation")
     if name == "step_quota":
         gc_step = """    fn gc_step(&mut self, size: i64) -> bool {
         #[cfg(feature = "c-host")]
@@ -1278,11 +1424,14 @@ def check(module, model, name):
             raise ValueError("stable string-loop checkpoint changed")
         signature = "fn finish_mark(&mut self, full: bool, minor: bool, live: usize)"
         rust = rust.replace(signature + " {", signature + " -> () {")
+    if name == "truncate":
+        rust = rust.replace("fn truncate(&mut self, len: usize) {",
+                            "fn truncate(&mut self, len: usize) -> () {")
     if name == "restore":
         rust = rust.replace("fn restore(&mut self, mark: Mark) {",
                             "fn restore(&mut self, mark: Mark) -> () {")
     if name in ("protected_error", "set_host_hook", "frame", "mark", "restore", "finish_mark", "batch", "pop_from", "pause_hook", "take_destination",
-                "threshold", "due", "charges_until_due", "accept", "complete", "evaluate"):
+                "threshold", "due", "charges_until_due", "truncate", "accept", "complete", "evaluate"):
         methods = re.findall(rf"^    (?:pub\(super\) )?fn {name}\(.*?^    \}}$", rust, re.M | re.S)
         if len(methods) != 1:
             raise ValueError(f"expected exactly one {name} method")

@@ -96,6 +96,7 @@ struct lua_State {
     DebugPool *debug_pool;
     Buffer **strings;
     Buffer **copies;
+    size_t copy_count, copy_capacity;
     Capacity stack;
     uint64_t table_layout[2];
     Identity **identities;
@@ -234,7 +235,8 @@ static void release_thread(lua_State *L, int64_t id) {
  * on cache hits. Drop the copy after every corresponding owner is gone. */
 static Buffer **copy_slot(lua_State *L, int64_t id) {
     if (id <= 1) abort();
-    Buffer **slot = &owner(L)->copies[id % COPY_BUCKETS];
+    L=owner(L);
+    Buffer **slot = &L->copies[id % L->copy_capacity];
     while (*slot && (*slot)->id != id) slot = &(*slot)->next;
     return slot;
 }
@@ -247,8 +249,11 @@ static void release_copy(lua_State *L, Buffer **slot) {
     Buffer *buf = *slot;
     if (!buf) abort();
     *slot = buf->next;
+    if (!copy_prefix(buf->len)) --owner(L)->copy_count;
     client_resize(L,buf,string_allocation(buf->len),0);
 }
+
+#include "copy_table.inc"
 
 /* Keep a stable address for lua_topointer. Objects created by C receive
  * that address at creation time, so lookup cannot trigger allocation. */
@@ -376,7 +381,9 @@ static void release(lua_State *L) {
  * returning directly from a callback that called lua_setallocf. */
 static void send_context(lua_State *L,int64_t tid) {
     lua_State *main=owner(L);
-    int64_t custom=main->alloc!=luaL_alloc;
+    /* Bit zero selects the allocator. The upper bits count additional
+     * KiB of short-string buckets beyond the initial 128 pointers. */
+    int64_t custom=(main->alloc!=luaL_alloc)+2*(main->copy_capacity/COPY_BUCKETS-1);
     if (!tid && custom==main->peer_custom) return;
     unsigned char context[40]="context";
     memcpy(context+16,&tid,8);
@@ -786,16 +793,13 @@ retry_request:
             if (!n || *copy_slot(L,value)) abort();
             unsigned char reply[40]="objectready";
             size_t size=string_allocation((size_t)n);
+            reserve_copy(owner(L),(size_t)n);
             Buffer *buf=size ? constructor_alloc(L,LUA_TSTRING,size) : NULL;
             if (buf) {
                 size_t prefix=copy_prefix((size_t)n);
                 if (!transfer(L->fd,buf->bytes+prefix,n,0)) abort();
                 buf->bytes[prefix+n]=0;
-                Buffer **head=&owner(L)->copies[value%COPY_BUCKETS];
-                buf->id=value;
-                buf->len=n;
-                buf->next=*head;
-                *head=buf;
+                publish_copy(owner(L),buf,value,(size_t)n);
                 memcpy(reply+16,&value,8);
             } else drain_payload(L,(size_t)n,0);
             if (!transfer(L->fd,reply,sizeof(reply),1)) abort();
@@ -858,6 +862,7 @@ retry_request:
             size_t prefix = ordinary ? copy_prefix((size_t)n) : 0;
             size_t size = ordinary ? string_allocation((size_t)n) : sizeof(Buffer)+(size_t)n+1;
             if (!size) abort();
+            if (ordinary) reserve_copy(owner(L),(size_t)n);
             Buffer *buf = client_resize(L,NULL,ordinary ? LUA_TSTRING : 0,size);
             if (!buf) {
                 drain_payload(L,(size_t)n,status==101 ? stdout : NULL);
@@ -889,11 +894,7 @@ retry_request:
                 return value;
             }
             if (ordinary) {
-                Buffer **head = &owner(L)->copies[value % COPY_BUCKETS];
-                buf->id = value;
-                buf->len = n;
-                buf->next = *head;
-                *head = buf;
+                publish_copy(owner(L),buf,value,(size_t)n);
                 L->data = buf->bytes+prefix;
                 return value;
             }
@@ -1190,7 +1191,10 @@ int lua_gc(lua_State *L,int op,...) {
     }
     size_t amount = op == LUA_GCSTEP ? va_arg(ap, size_t) : 0;
     va_end(ap);
-    return R("gc",op,amount);
+    int result=R("gc",op,amount);
+    if ((op==LUA_GCCOLLECT && result>=0) || (op==LUA_GCSTEP && result>0))
+        shrink_copies(owner(L));
+    return result;
 }
 
 void lua_setwarnf(lua_State *L, lua_WarnFunction fn, void *ud) {
@@ -1228,6 +1232,37 @@ static void init_default_warning(lua_State *L) {
     lua_setwarnf(L, default_warning, L);
 }
 
+/* Rust appends callback boundaries to the serialized chunk. Only the
+ * prefix is public. A high bit identifies a newly saved string. */
+static int visit_dump(lua_State *L,lua_Writer write,void *ud,const Buffer *block) {
+    uint32_t count;
+    if (block->len<4) abort();
+    memcpy(&count,block->bytes+block->len-4,4);
+    size_t size=dump_payload(block->len,count), start=0;
+    if (!size) abort();
+    lua_newtable(L);
+    int anchor=lua_gettop(L);
+    lua_Integer saved=0;
+    for (size_t i=0;i<count;i++) {
+        uint32_t word;
+        memcpy(&word,block->bytes+size+i*4,4);
+        int literal=(int)(word>>31);
+        size_t end=word & UINT32_C(0x7fffffff);
+        if (!dump_range(size,start,end,literal)) abort();
+        int status=write(L,block->bytes+start,end-start,ud);
+        if (status) return status;
+        if (literal) {
+            if (block->bytes[end-1]) abort();
+            request(L,"push",LUA_TSTRING,0,block->bytes+start,end-start-1);
+            lua_pushinteger(L,++saved);
+            lua_rawset(L,anchor);
+        }
+        start=end;
+    }
+    if (start!=size) abort();
+    return write(L,NULL,0,ud);
+}
+
 /* A writer can call the API, dump a second function or raise to the
  * enclosing handler. Keep the current dump private to this invocation. */
 static int write_dump(lua_State *L, lua_Writer write, void *ud, Buffer *block) {
@@ -1238,8 +1273,7 @@ static int write_dump(lua_State *L, lua_Writer write, void *ud, Buffer *block) {
     if (previous) L->handler = &scope;
     switch (setjmp(scope)) {
     case 0:
-        rc = write(L,block->bytes,block->len,ud);
-        if (!rc) rc = write(L,NULL,0,ud);
+        rc = visit_dump(L,write,ud,block);
         break;
     case 1: raised = 1; break;
     case 2: raised = 2; break;
@@ -1255,7 +1289,7 @@ static int write_dump(lua_State *L, lua_Writer write, void *ud, Buffer *block) {
 
 int lua_dump(lua_State *L,lua_Writer write,void *ud,int strip) {
     int top=lua_gettop(L);
-    if (R("dump",strip,0)) return 1;
+    if (R("dump",strip,1)) return 1;
     Buffer *block=L->dump;
     if (!block) abort();
     L->dump=NULL;
@@ -1536,6 +1570,7 @@ static int protected_load(lua_State *L,lua_Reader read_fn,void *ud,
     default: status=LUA_ERRRUN; break;
     case 0: {
         size_t size=0;
+        size_t threshold=1;
         int fixed=0;
         /* Lua publishes a parser anchor before entering the first reader.
          * Its table allocation can fail even for a contiguous input. */
@@ -1577,7 +1612,12 @@ static int protected_load(lua_State *L,lua_Reader read_fn,void *ud,
             memcpy(bytes+size,chunk,len);
             size+=len;
             source=bytes;
-            if (fixed && !request(L,"fixedmore",0,0,source,size)) break;
+            if (fixed) {
+                if (!request(L,"fixedmore",0,0,source,size)) break;
+            } else if (source[0]==LUA_SIGNATURE[0] && size>=threshold) {
+                threshold=(size_t)request(L,"binarymore",0,0,source,size);
+                if (!threshold) break;
+            }
         }
         /* A name length of -1 reuses the
          * source (luaL_loadstring). A mode length of -1 denotes NULL. */

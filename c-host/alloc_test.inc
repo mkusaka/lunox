@@ -15,7 +15,7 @@ typedef struct {
     int reject;
     size_t userdata, limit, strings, threads;
     size_t arrays, hashes, denied;
-    int reject_threads, child_pressure;
+    int reject_threads, child_pressure, block_buckets, growth, shrink;
     size_t userdata_calls, userdata_bytes;
     int fail_userdata_once;
     size_t userdata_limit;
@@ -49,6 +49,11 @@ static void *tracked_alloc(void *ud, void *ptr, size_t old, size_t size) {
         return NULL;
     }
     if (!ptr && ledger->reject_initial_stack && size==(2*LUA_MINSTACK+5)*16) return NULL;
+    if (ptr && old==1024 && size==2048) {
+        ++ledger->growth;
+        if (ledger->block_buckets) return NULL;
+    }
+    if (ptr && old==2048 && size==1024) ++ledger->shrink;
     if (ptr && ledger->fail_growth_once && size>old) {
         ledger->fail_growth_once=0;
         return NULL;
@@ -186,6 +191,57 @@ static int exercise_dump(lua_State *L) {
     assert(mode == 1 || mode == -1);
     assert(lua_gettop(L) == 1);
     return 0;
+}
+
+typedef struct { int calls, stop, empty, ended, saved; const void *anchor; } DumpProbe;
+static int field_writer(lua_State *L, const void *ptr, size_t len, void *ud) {
+    DumpProbe *probe=ud;
+    static const size_t header[]={4,1,1,6,1,4,1,4,1,8,1,8,1};
+    assert(lua_gettop(L)==2 && lua_isfunction(L,1) && lua_istable(L,2));
+    if (!probe->calls) {
+        assert(len==4 && !memcmp(ptr,LUA_SIGNATURE,4));
+        probe->anchor=lua_topointer(L,2);
+    }
+    assert(probe->anchor && lua_topointer(L,2)==probe->anchor);
+    if (!ptr) {
+        assert(!len && !probe->ended);
+        probe->ended=1;
+        return 0;
+    }
+    if ((size_t)probe->calls<sizeof(header)/sizeof(*header))
+        assert(len==header[probe->calls]);
+    if (len==0) ++probe->empty;
+    if (lua_getfield(L,2,"quartz-marker")==LUA_TNUMBER) {
+        assert(lua_tointeger(L,-1)==1);
+        probe->saved=1;
+    }
+    lua_pop(L,1);
+    ++probe->calls;
+    return probe->calls==probe->stop ? 37 : 0;
+}
+
+static int inspect_dump(lua_State *L) {
+    DumpProbe probe={0};
+    int result=lua_dump(L,field_writer,&probe,1);
+    assert(!result && probe.calls>13 && probe.ended && probe.empty==1 && probe.saved);
+    assert(lua_gettop(L)==1);
+    probe=(DumpProbe){.stop=8};
+    result=lua_dump(L,field_writer,&probe,0);
+    assert(result==37 && probe.calls==8 && !probe.ended && lua_gettop(L)==1);
+    return 0;
+}
+
+static void writer_boundaries(lua_State *L, Ledger *state) {
+    for (int deny=1;deny>=0;--deny) {
+        lua_pushcfunction(L,inspect_dump);
+        assert(!luaL_loadstring(L,"return 'quartz-marker'"));
+        state->reject_tag=deny?LUA_TTABLE:0;
+        int status=lua_pcall(L,1,0,0);
+        state->reject_tag=0;
+        assert(status==(deny?LUA_ERRMEM:LUA_OK));
+        if (deny) lua_pop(L,1);
+    }
+    assert(!lua_gettop(L));
 }
 
 static void dump_lifetimes(lua_State *L, Ledger *state) {
@@ -2265,7 +2321,44 @@ static void native_string_quota(void) {
     assert(!state.live);
 }
 
+static void short_bucket_pressure(void) {
+    for (int block=0;block<=1;block++) {
+        Ledger state={0};
+        lua_State *L=lua_newstate(tracked_alloc,&state,1);
+        assert(L && lua_checkstack(L,100));
+        lua_gc(L,LUA_GCSTOP);
+        size_t before=reported_bytes(L);
+        const char *held[80];
+        state.block_buckets=block;
+        for (int i=0;i<80;++i) {
+            char key[8];
+            int n=snprintf(key,sizeof(key),"k%03d",i);
+            assert(n==4);
+            held[i]=lua_pushlstring(L,key,4);
+            if (i==77) assert(!state.growth);
+            if (i==78) {
+                assert(state.growth==(block ? 2 : 1));
+                state.block_buckets=0;
+            }
+        }
+        assert(state.growth==(block ? 3 : 1));
+        if (!block) assert(reported_bytes(L)==before+80*29+1024);
+        for (int i=0;i<80;++i) {
+            assert(lua_tolstring(L,i+1,NULL)==held[i]);
+            assert(lua_pushlstring(L,held[i],4)==held[i]);
+            lua_pop(L,1);
+        }
+        lua_settop(L,1);
+        lua_gc(L,LUA_GCCOLLECT);
+        assert(state.shrink==1 && lua_tostring(L,1)==held[0]);
+        assert(lua_pushliteral(L,"k000")==held[0]);
+        lua_close(L);
+        assert(!state.live);
+    }
+}
+
 static void alloc_test(void) {
+    short_bucket_pressure();
     native_string_quota();
     native_cursor_quota();
     startup_quota();
@@ -2328,6 +2421,7 @@ static void alloc_test(void) {
     thread_lifetimes(L, &state);
     unreachable_threads(L, &state);
     lua_thread_handles(L, &state);
+    writer_boundaries(L, &state);
     dump_lifetimes(L, &state);
     object_lifetimes(L, &state);
     script_allocations(L, &state);

@@ -149,6 +149,7 @@ struct Reader<'a> {
     exact: bool,
     data: &'a [u8],
     pos: usize,
+    needed: usize,
     strings: WireStrings<'a>,
     remaining_bytes: usize,
     remaining_entries: usize,
@@ -230,7 +231,10 @@ fn group(value: u64, shift: u32) -> u8 {
 
 impl<'a> Reader<'a> {
     fn take(&mut self, n: usize) -> Result<&'a [u8]> {
-        let end = field_end(self.pos, n, self.data.len()).ok_or("truncated chunk")?;
+        let Some(end) = field_end(self.pos, n, self.data.len()) else {
+            self.needed = self.pos.saturating_add(n);
+            return Err("truncated chunk".into());
+        };
         let bytes = &self.data[self.pos..end];
         self.pos = end;
         Ok(bytes)
@@ -289,6 +293,7 @@ impl<'a> Reader<'a> {
             .checked_sub(count)
             .ok_or("too many entries")?;
         if self.mode == BufferMode::Ordinary && count > self.data.len() - self.pos {
+            self.needed = self.pos + count;
             return Err("truncated vector".into());
         }
         Ok(count)
@@ -434,19 +439,19 @@ impl<'a> Reader<'a> {
 
 /// Decode exactly one standard Lua 5.5 chunk. Trailing data is rejected.
 pub fn load(data: &[u8]) -> Result<Proto> {
-    decode(data, true, BufferMode::Ordinary, None)
+    decode(data, true, BufferMode::Ordinary, None, None)
 }
 
 // lua_load stops at the end of the first prototype. The VM validates
 // all decoded instructions separately before evaluating that prototype.
 pub(crate) fn load_lua(data: &[u8]) -> Result<Proto> {
-    decode(data, false, BufferMode::Ordinary, None)
+    decode(data, false, BufferMode::Ordinary, None, None)
 }
 
 pub(crate) type FixedLiterals = Vec<(usize, Rc<Vec<u8>>)>;
 
 pub(crate) fn load_fixed(data: &[u8], literals: &mut FixedLiterals) -> Result<Proto> {
-    decode(data, false, BufferMode::Fixed, Some(literals))
+    decode(data, false, BufferMode::Fixed, Some(literals), None)
 }
 
 // Stop a fixed reader at the first complete prototype, at a malformed
@@ -454,9 +459,27 @@ pub(crate) fn load_fixed(data: &[u8], literals: &mut FixedLiterals) -> Result<Pr
 #[cfg(feature = "c-host")]
 pub(crate) fn fixed_needs_more(data: &[u8]) -> bool {
     matches!(
-        decode(data, false, BufferMode::Probe, None),
+        decode(data, false, BufferMode::Probe, None, None),
         Err(ref e) if e == "truncated chunk" || e == "truncated Lua chunk header"
     )
+}
+
+// Binary readers have no EOF call. Stop on the first complete prototype
+// or malformed field. When a vector or string spans many small callbacks,
+// wait for its declared extent before probing the accumulated prefix again.
+pub(crate) fn binary_threshold(data: &[u8]) -> usize {
+    let mut needed = data.len().saturating_add(1);
+    match decode(data, false, BufferMode::Ordinary, None, Some(&mut needed)) {
+        Err(e)
+            if matches!(
+                e.as_str(),
+                "truncated chunk" | "truncated vector" | "truncated Lua chunk header"
+            ) =>
+        {
+            needed.min(MAX_BYTES + 1)
+        }
+        _ => 0,
+    }
 }
 
 fn decode(
@@ -464,6 +487,7 @@ fn decode(
     exact: bool,
     mode: BufferMode,
     literals: Option<&mut FixedLiterals>,
+    threshold: Option<&mut usize>,
 ) -> Result<Proto> {
     if data.len() > MAX_BYTES {
         return Err("chunk too large".into());
@@ -479,12 +503,17 @@ fn decode(
         exact,
         data,
         pos: HEADER.len(),
+        needed: data.len() + 1,
         strings: WireStrings::default(),
         remaining_bytes: MAX_BYTES,
         remaining_entries: MAX_ENTRIES,
     };
     let n = reader.byte()?;
-    let proto = reader.proto(0)?;
+    let proto = reader.proto(0);
+    if let Some(next) = threshold {
+        *next = reader.needed;
+    }
+    let proto = proto?;
     if usize::from(n) != proto.upvalues.len() || (exact && reader.pos != data.len()) {
         return Err("inconsistent chunk".into());
     }
@@ -541,7 +570,8 @@ impl<'a> StringIds<'a> {
     }
 }
 
-struct Writer<'a> {
+struct Writer<'a, const FRAMED: bool> {
+    ends: Vec<u32>,
     data: Vec<u8>,
     strings: StringIds<'a>,
     strip: bool,
@@ -549,11 +579,28 @@ struct Writer<'a> {
     remaining_bytes: usize,
 }
 
-impl<'a> Writer<'a> {
+impl<'a, const FRAMED: bool> Writer<'a, FRAMED> {
+    // End offsets include zero-length writes. A high bit marks a fresh
+    // literal whose bytes become a key in the writer's scratch table.
+    #[inline]
+    fn end(&mut self, literal: bool) {
+        if FRAMED {
+            let mark = u32::from(literal) << 31;
+            self.ends.push(self.data.len() as u32 | mark);
+        }
+    }
+
+    #[inline]
+    fn byte(&mut self, byte: u8) {
+        self.data.push(byte);
+        self.end(false);
+    }
+
     fn var(&mut self, value: u64) {
         for shift in (0..group_count(value)).rev() {
             self.data.push(group(value, shift));
         }
+        self.end(false);
     }
 
     fn int(&mut self, n: u32) -> Result<()> {
@@ -574,42 +621,48 @@ impl<'a> Writer<'a> {
     }
 
     fn align(&mut self) {
-        self.data.resize(self.data.len().next_multiple_of(4), 0);
+        let next = self.data.len().next_multiple_of(4);
+        if next != self.data.len() {
+            self.data.resize(next, 0);
+            self.end(false);
+        }
     }
 
     fn string(&mut self, value: Option<&'a [u8]>) -> Result<()> {
         let Some(s) = value else {
-            self.data.extend_from_slice(&[0, 0]);
+            self.byte(0);
+            self.byte(0);
             return Ok(());
         };
         self.remaining_bytes =
             string_budget(self.remaining_bytes, s.len()).ok_or("string budget exceeded")?;
         if let Some(id) = self.strings.remember(s) {
-            self.data.push(0);
+            self.byte(0);
             self.var(id);
         } else {
             self.var(string_field(s.len()));
             self.data.extend_from_slice(s);
             self.data.push(0);
+            self.end(true);
         }
         Ok(())
     }
 
     fn constant(&mut self, constant: &'a Constant) -> Result<()> {
         match constant {
-            Constant::Nil => self.data.push(0),
-            Constant::Bool(flag) => self.data.push(if *flag { 17 } else { 1 }),
+            Constant::Nil => self.byte(0),
+            Constant::Bool(flag) => self.byte(if *flag { 17 } else { 1 }),
             Constant::Int(value) => {
-                self.data.push(3);
+                self.byte(3);
                 self.var(integer_code(*value));
             }
             Constant::Float(value) => {
-                self.data.push(19);
+                self.byte(19);
                 self.data.extend_from_slice(&value.to_le_bytes());
+                self.end(false);
             }
             Constant::Bytes(s) => {
-                self.data
-                    .push(if s.len() <= MAX_SHORT_STRING { 4 } else { 20 });
+                self.byte(if s.len() <= MAX_SHORT_STRING { 4 } else { 20 });
                 self.string(Some(s))?;
             }
         }
@@ -623,35 +676,48 @@ impl<'a> Writer<'a> {
         validate(p)?;
         self.int(p.line_defined)?;
         self.int(p.last_line_defined)?;
-        self.data
-            .extend_from_slice(&[p.num_params, p.flags & !4, p.max_stack]);
+        self.byte(p.num_params);
+        self.byte(p.flags & !4);
+        self.byte(p.max_stack);
         self.count(p.code.len())?;
         self.align();
         self.data.reserve(p.code.len() * 4);
         for word in &p.code {
             self.data.extend_from_slice(&word.to_le_bytes());
         }
+        self.end(false);
         self.count(p.constants.len())?;
         for constant in &p.constants {
             self.constant(constant)?;
         }
         self.count(p.upvalues.len())?;
         for up in &p.upvalues {
-            self.data
-                .extend_from_slice(&[u8::from(up.in_stack), up.index, up.kind]);
+            self.byte(u8::from(up.in_stack));
+            self.byte(up.index);
+            self.byte(up.kind);
         }
         self.count(p.protos.len())?;
         for child in &p.protos {
             self.proto(child, depth + 1)?;
         }
         if self.strip {
-            self.data.extend_from_slice(&[0; 6]);
+            self.string(None)?;
+            self.byte(0);
+            if !p.debug.line_deltas.is_empty() {
+                self.end(false);
+            }
+            self.byte(0);
+            self.byte(0);
+            self.byte(0);
             return Ok(());
         }
         self.string(p.source.as_deref())?;
         let d = &p.debug;
         self.count(d.line_deltas.len())?;
-        self.data.extend(d.line_deltas.iter().map(|v| *v as u8));
+        if !d.line_deltas.is_empty() {
+            self.data.extend(d.line_deltas.iter().map(|v| *v as u8));
+            self.end(false);
+        }
         self.count(d.absolute_lines.len())?;
         if !d.absolute_lines.is_empty() {
             self.align();
@@ -659,6 +725,7 @@ impl<'a> Writer<'a> {
                 self.data.extend_from_slice(&pc.to_le_bytes());
                 self.data.extend_from_slice(&line.to_le_bytes());
             }
+            self.end(false);
         }
         self.count(d.locals.len())?;
         for local in &d.locals {
@@ -676,21 +743,41 @@ impl<'a> Writer<'a> {
 
 /// Encode a prototype, optionally omitting source names and all debug records.
 pub fn dump(proto: &Proto, strip: bool) -> Result<Vec<u8>> {
+    encode::<false>(proto, strip)
+}
+
+#[cfg(feature = "c-host")]
+pub(crate) fn dump_blocks(proto: &Proto, strip: bool) -> Result<Vec<u8>> {
+    encode::<true>(proto, strip)
+}
+
+fn encode<const FRAMED: bool>(proto: &Proto, strip: bool) -> Result<Vec<u8>> {
     let mut data = Vec::with_capacity(128);
     data.extend_from_slice(HEADER);
-    let mut writer = Writer {
+    let mut writer = Writer::<FRAMED> {
+        ends: Vec::new(),
         data,
         strings: StringIds::default(),
         strip,
         remaining_entries: MAX_ENTRIES,
         remaining_bytes: MAX_BYTES,
     };
-    writer
-        .data
-        .push(u8::try_from(proto.upvalues.len()).map_err(|_| "too many upvalues")?);
+    if FRAMED {
+        // Signature, version, format, marker and four width/value pairs.
+        let header = [4, 5, 6, 12, 13, 17, 18, 22, 23, 31, 32, 40];
+        writer.ends.extend(header);
+    }
+    writer.byte(u8::try_from(proto.upvalues.len()).map_err(|_| "too many upvalues")?);
     writer.proto(proto, 0)?;
     if writer.data.len() > MAX_BYTES {
         return Err("chunk too large".into());
+    }
+    if FRAMED {
+        let count = u32::try_from(writer.ends.len()).map_err(|_| "too many writer blocks")?;
+        for end in writer.ends {
+            writer.data.extend_from_slice(&end.to_le_bytes());
+        }
+        writer.data.extend_from_slice(&count.to_le_bytes());
     }
     Ok(writer.data)
 }
@@ -807,6 +894,34 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "c-host")]
+    #[test]
+    fn writer_blocks_cover_the_exact_dump() -> Result<()> {
+        let mut p = fixture();
+        p.protos.push(fixture());
+        for strip in [false, true] {
+            let chunk = dump(&p, strip)?;
+            let framed = dump_blocks(&p, strip)?;
+            let blocks = framed.strip_prefix(chunk.as_slice()).unwrap();
+            let (words, rest) = blocks.as_chunks::<4>();
+            assert!(rest.is_empty());
+            let (count, ends) = words.split_last().unwrap();
+            assert_eq!(u32::from_le_bytes(*count) as usize, ends.len());
+            let mut start = 0;
+            for &word in ends {
+                let raw = u32::from_le_bytes(word);
+                let end = (raw & 0x7fff_ffff) as usize;
+                assert!(start <= end && end <= chunk.len());
+                if raw >> 31 != 0 {
+                    assert!(start < end && chunk[end - 1] == 0);
+                }
+                start = end;
+            }
+            assert_eq!(start, chunk.len());
+        }
+        Ok(())
+    }
+
     #[test]
     fn strip_is_recursive() -> Result<()> {
         let mut p = fixture();
@@ -850,6 +965,23 @@ mod tests {
         assert_eq!(load_fixed(&bytes, &mut literals)?, p);
         assert_eq!(literals.len(), 1);
         assert_eq!(literals[0].0, start);
+        Ok(())
+    }
+
+    #[test]
+    fn binary_reader_stops_at_first_complete_prototype() -> Result<()> {
+        let mut bytes = dump(&fixture(), false)?;
+        let end = bytes.len();
+        for i in 1..end {
+            assert!((i + 1..=end).contains(&binary_threshold(&bytes[..i])));
+        }
+        let start = bytes.windows(200).position(|w| w == [0; 200]).unwrap();
+        assert!(binary_threshold(&bytes[..start + 1]) >= start + 200);
+        assert_eq!(binary_threshold(&bytes), 0);
+        bytes.push(42);
+        assert_eq!(binary_threshold(&bytes), 0);
+        bytes[1] = 0;
+        assert_eq!(binary_threshold(&bytes), 0);
         Ok(())
     }
 

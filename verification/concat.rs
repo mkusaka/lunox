@@ -60,7 +60,7 @@ verus! {
     {
         let mut out = Vec::<u8>::new();
         let mut i = first;
-        assert(out@ + suffix(r@, i as int, end as int) == suffix(r@, first as int, end as int));
+        assert(out@ + suffix(r@, i as int, end as int) =~= suffix(r@, first as int, end as int));
         while i < end
             invariant
                 first <= i <= end <= r.len(),
@@ -70,14 +70,146 @@ verus! {
             let ghost rest = suffix(r@, i + 1, end as int);
             if i + 1 == end {
                 assert(rest == Seq::<u8>::empty());
-                assert(r@[i as int]@ + rest == r@[i as int]@);
+                assert(r@[i as int]@ + rest =~= r@[i as int]@);
             }
             assert(suffix(r@, i as int, end as int) == r@[i as int]@ + rest);
-            assert((out@ + r@[i as int]@) + rest == out@ + (r@[i as int]@ + rest));
+            proof { vstd::seq_lib::lemma_concat_associative(out@,r@[i as int]@,rest); }
             out.extend_from_slice(&r[i]);
             i += 1;
         }
         assert(suffix(r@, end as int, end as int) == Seq::<u8>::empty());
+        assert(out@ + Seq::<u8>::empty() =~= out@);
         out
+    }
+}
+
+verus! {
+    // Snapshot of read(i): strings[i] distinguishes a byte string from
+    // an operand that must be left to the pairwise dispatch.
+    spec fn admitted(r:Seq<Vec<u8>>, strings:Seq<bool>, external_flags:Seq<bool>,
+                     i:int, end:int) -> bool {
+        strings[i] && (i+2<end || r[i]@.len()>0 || external_flags[i])
+    }
+
+    spec fn run(r:Seq<Vec<u8>>, strings:Seq<bool>, external_flags:Seq<bool>,
+                start:int, end:int) -> bool {
+        forall |i:int| start<=i<end ==> #[trigger] admitted(r,strings,external_flags,i,end)
+    }
+
+    // Pair carries a witness for why the last triple could not be
+    // grouped. Overflow reports the index of the first failed addition.
+    #[derive(Clone,Copy)]
+    enum Scan {
+        Pair(usize),
+        Overflow(usize),
+        Group(usize,usize),
+    }
+
+    spec fn selected(r:Seq<Vec<u8>>, strings:Seq<bool>, external_flags:Seq<bool>,
+                     base:int, end:int, result:Scan) -> bool {
+        match result {
+            Scan::Pair(i) => end-base<3 || (end-3<=i<end
+                && !admitted(r,strings,external_flags,i as int,end)),
+            Scan::Overflow(i) => {
+                &&& base<=i<end
+                &&& run(r,strings,external_flags,i as int,end)
+                &&& suffix(r,i as int,end).len()>usize::MAX
+                &&& suffix(r,i+1,end).len()<=usize::MAX
+            }
+            Scan::Group(first,len) => {
+                &&& base<=first && first+3<=end
+                &&& run(r,strings,external_flags,first as int,end)
+                &&& first>base ==> !admitted(r,strings,external_flags,first-1,end)
+                &&& suffix(r,first as int,end).len()==len
+            }
+        }
+    }
+
+    fn select_group(r:&Vec<Vec<u8>>, strings:&Vec<bool>, external_flags:&Vec<bool>,
+                    base:usize, end:usize) -> (result:Scan)
+        requires base<=end<=r.len(), strings.len()==r.len(), external_flags.len()==r.len(),
+        ensures selected(r@,strings@,external_flags@,base as int,end as int,result),
+    {
+        if end-base<3 {
+            return Scan::Pair(base);
+        }
+        let mut start=end;
+        let mut len=0usize;
+        while start>base
+            invariant
+                base+3<=end<=r.len(), base<=start<=end,
+                strings.len()==r.len(), external_flags.len()==r.len(),
+                run(r@,strings@,external_flags@,start as int,end as int),
+                suffix(r@,start as int,end as int).len()==len,
+            decreases start,
+        {
+            let i=start-1;
+            if !strings[i] {
+                if end-start<3 {
+                    return Scan::Pair(i);
+                }
+                return Scan::Group(start,len);
+            }
+            let text=&r[i];
+            if start>=end-1 && text.is_empty() && !external_flags[i] {
+                return Scan::Pair(i);
+            }
+            proof {
+                assert(admitted(r@,strings@,external_flags@,i as int,end as int));
+                assert forall |j:int| i<=j<end implies
+                    #[trigger] admitted(r@,strings@,external_flags@,j,end as int) by {
+                    if j!=i {
+                        assert(start<=j);
+                    }
+                }
+                assert(run(r@,strings@,external_flags@,i as int,end as int));
+                if start==end {
+                    assert(suffix(r@,i as int,end as int)==text@);
+                } else {
+                    assert(suffix(r@,i as int,end as int)==text@+suffix(r@,start as int,end as int));
+                }
+                assert(suffix(r@,i as int,end as int).len()==len+text@.len());
+            }
+            let Some(next)=len.checked_add(text.len()) else {
+                return Scan::Overflow(i);
+            };
+            len=next;
+            start=i;
+        }
+        Scan::Group(start,len)
+    }
+
+    // Only the first slot is overwritten. A remaining prefix resumes
+    // with the grouped value on the right and a strictly smaller window.
+    fn grouped_step(r:&mut Vec<Vec<u8>>, strings:&Vec<bool>, external_flags:&Vec<bool>,
+                    base:usize, end:usize) -> (result:Scan)
+        requires base+2<=end<=old(r).len(),
+                 strings.len()==old(r).len(), external_flags.len()==old(r).len(),
+        ensures
+            selected(old(r)@,strings@,external_flags@,base as int,end as int,result),
+            final(r).len()==old(r).len(),
+            match result {
+                Scan::Group(first,len) => {
+                    &&& final(r)@[first as int]@==suffix(old(r)@,first as int,end as int)
+                    &&& final(r)@[first as int]@.len()==len
+                    &&& forall |i:int| 0<=i<old(r).len() && i!=first ==>
+                        #[trigger] final(r)@[i]==old(r)@[i]
+                    &&& first>base ==> base+2<=first+1<end
+                }
+                _ => final(r)@==old(r)@,
+            },
+    {
+        let ghost init=r@;
+        let result=select_group(r,strings,external_flags,base,end);
+        if let Scan::Group(first,len)=result {
+            assert(base<=first && first+3<=end);
+            let bytes=grouped(r,first,end);
+            assert(bytes@.len()==len);
+            r.set(first,bytes);
+            assert forall |i:int| 0<=i<init.len() && i!=first implies
+                #[trigger] r@[i]==init[i] by {}
+            assert(r@[first as int]==bytes);
+        }
+        result
     }
 }

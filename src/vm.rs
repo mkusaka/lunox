@@ -129,6 +129,8 @@ type Values = Vec<Value>;
 mod integer_body;
 #[path = "interactive.rs"]
 mod interactive;
+#[path = "scope.rs"]
+mod scope;
 #[path = "storage.rs"]
 mod storage;
 #[path = "string_call.rs"]
@@ -170,7 +172,7 @@ struct Env {
     // Compare slot identity with the declaring closure to distinguish
     // captures from same-named locals introduced in the current frame.
     captured: Option<Rc<Closure>>,
-    locals: HashMap<Rc<str>, Slot>,
+    locals: scope::Scope,
     varargs: Varargs,
 }
 
@@ -192,7 +194,7 @@ struct Closure {
     params: Vec<String>,
     variadic: Option<String>,
     body: Block,
-    locals: HashMap<Rc<str>, Slot>,
+    locals: scope::Scope,
 }
 
 // The native API can hand off a concrete value. Lua locals remain
@@ -668,10 +670,20 @@ impl Lua {
     /// Install borrowed arguments without an intermediate copy of argv.
     #[doc(hidden)]
     pub fn set_arg_bytes<'a>(&mut self, args: impl Iterator<Item = &'a [u8]>, script_index: usize) {
+        self.set_arg_strings(args.map(|arg| Rc::new(arg.to_vec())), script_index);
+    }
+
+    /// Share immutable CLI arguments with pending startup commands.
+    #[doc(hidden)]
+    pub fn set_arg_strings(
+        &mut self,
+        args: impl Iterator<Item = Rc<Vec<u8>>>,
+        script_index: usize,
+    ) {
         let id = self.alloc();
         for (index, arg) in args.enumerate() {
             let position = (index as i64).wrapping_sub(script_index as i64);
-            let value = Value::bytes(arg.to_vec());
+            let value = Value::Bytes(arg);
             self.collector.store(id, &Key::Int(position), &value);
             self.tables[id].install_argument(position, value);
         }
@@ -705,10 +717,9 @@ impl Lua {
     fn run_source_values(&mut self, source: &[u8], args: Values, name: &[u8]) -> Result<Values> {
         let mut env = Env {
             varargs: Varargs::Hidden(locals::shared_extra(args)),
+            locals: scope::Scope::environment(Value::Table(0)),
             ..Env::default()
         };
-        env.locals
-            .insert("_ENV".into(), Rc::new(RefCell::new(Value::Table(0))));
         let label = Rc::new(name.to_vec());
         let (body, lines) =
             crate::compiler::parse_named(source, Some(label.clone()), self.test_heap.is_some())?;
@@ -2385,6 +2396,7 @@ impl Lua {
             }
             Some(reader @ (Value::Function(_) | Value::Native(_))) => {
                 let trace_len = self.debug_state.failed.as_ref().map_or(0, Vec::len);
+                let mut threshold = 1;
                 loop {
                     self.tick()?;
                     let values = match self.call(reader.clone(), Vec::new()) {
@@ -2418,6 +2430,12 @@ impl Lua {
                         .try_reserve(next.len())
                         .map_err(|_| "reader allocation failed")?;
                     buffer.extend_from_slice(next);
+                    if buffer[0] == 0x1b && buffer.len() >= threshold {
+                        threshold = crate::chunk::binary_threshold(&buffer);
+                        if threshold == 0 {
+                            break;
+                        }
+                    }
                 }
                 &buffer
             }
@@ -2502,15 +2520,13 @@ impl Lua {
                     return Ok(vec![Value::Nil, bytes(&message)]);
                 }
             };
-            let mut scope = Env::default();
-            scope.bind("_ENV", env);
             self.guest_function(Some(Rc::new(Closure {
                 lines,
                 indexed_only: false,
                 params: Vec::new(),
                 variadic: Some(String::new()),
                 body,
-                locals: scope.locals,
+                locals: scope::Scope::environment(env),
             })))?
         };
         Ok(vec![Value::Function(id)])
@@ -3124,6 +3140,19 @@ mod tests {
             assert(("x"):upper() == "custom")
             "#,
         )?;
+        Ok(())
+    }
+
+    #[test]
+    fn command_bytes_are_shared_until_replaced() -> Result<()> {
+        let mut vm = Lua::new();
+        let name = Rc::new(vec![0xff, b'x']);
+        vm.set_arg_strings(std::iter::once(Rc::clone(&name)), 0);
+        let values = vm.run(b"local old=arg[0]; arg={}; collectgarbage(); return old")?;
+        let [Value::Bytes(original)] = values.as_slice() else {
+            panic!("missing script name");
+        };
+        assert!(Rc::ptr_eq(&name, original));
         Ok(())
     }
 

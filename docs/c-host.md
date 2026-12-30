@@ -113,6 +113,9 @@ and control flow through callbacks.
   nested function constants, before publishing the function. A reader
   raising the interned memory message returns `LUA_ERRMEM`. An external
   string containing the same bytes gives `LUA_ERRRUN`.
+  Ordinary binary readers in Lua and C stop after the first complete
+  prototype without requesting an extra block for EOF. They may split
+  instruction vectors and long strings across callbacks.
   C loaders accept fixed binary mode `B`. A fixed reader can split a
   header, but each instruction array, line array and long string must
   fit within a single reader block. Keep those blocks unchanged while
@@ -123,6 +126,12 @@ and control flow through callbacks.
   literal offsets including the trailing NUL. Mode
   rejection reads at most one nonempty reader block. Lua's `load` and
   `loadfile` reject `B` before invoking a reader.
+* `lua_dump` presents the writer with individual serialized fields and
+  keeps a temporary string index on the stack. A nonzero return stops
+  further callbacks. A successful dump ends with a null pointer and
+  zero bytes. A non-null, zero-byte line block can precede this marker
+  when stripping debug data. The [CBMC harness](../verification/host_bounds.c)
+  checks callback ranges and the private trailer containing block offsets.
 * Open libraries explicitly. A fresh state has no string metatable.
   Direct non-base `luaopen_*` calls construct fresh export tables.
   `luaL_openselectedlibs` reuses truthy registry entries, including
@@ -288,6 +297,11 @@ and control flow through callbacks.
   VM references. Repeated reads of an exported string reuse its pointer
   without asking the client allocator for memory. Equal ordinary strings
   of up to 40 bytes share an export. Longer strings use allocation identity.
+  Each new short export checks the intern table's load. Doubling
+  or halving the pointer array preserves string addresses, including
+  after a refused resize. Direct full collections and completed C steps
+  check for shrinkage. Resizes are reflected on the next host request.
+  Guest-only strings without client copies do not advance this counter.
   Zero-terminated pushes and field/global names share a per-state 53-row,
   two-entry cache. Explicit-length pushes bypass it. Collection clears
   entries whose only owner is the cache. For `lua_concat`, an ordinary

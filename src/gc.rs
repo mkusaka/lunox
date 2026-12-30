@@ -717,6 +717,7 @@ impl Lua {
                     // LP64 LG includes the main thread and global state.
                     // The initial string table has 128 pointer buckets.
                     bytes += 1624 + 128 * 8 + peer.thread_cost(&self.threads);
+                    bytes += u128::from(peer.extra_string_kib) * 1024;
                     bytes += strings.charge(super::ByteKey::Borrowed(b"not enough memory"));
                     for (length, key) in peer.string_exports() {
                         bytes += match key {

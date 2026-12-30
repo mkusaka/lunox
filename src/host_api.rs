@@ -35,6 +35,7 @@ pub(super) struct Peer {
     external: Vec<(Handle, std::rc::Weak<Vec<u8>>, bool)>,
     copies: host_copies::Copies,
     pub(super) custom_allocator: bool,
+    pub(super) extra_string_kib: u32,
     streams: std::collections::HashMap<i64, host_random::Stream>,
     patterns: std::collections::HashMap<i64, super::ScalarCallback>,
     thread_handles: std::collections::HashSet<usize>,
@@ -379,6 +380,7 @@ impl Lua {
             external: vec![],
             copies: host_copies::Copies::initial()?,
             custom_allocator: false,
+            extra_string_kib: 0,
             #[cfg(target_os = "linux")]
             files: Default::default(),
             #[cfg(target_os = "linux")]
@@ -917,7 +919,9 @@ impl Lua {
             let (mut op, mut a, mut b, mut data) = receive().map_err(|e| e.to_string())?;
             let mut id = 0;
             if op == "context" {
-                self.peer.as_mut().ok_or("no host")?.custom_allocator = b != 0;
+                let peer = self.peer.as_mut().ok_or("no host")?;
+                peer.custom_allocator = b & 1 != 0;
+                peer.extra_string_kib = u32::try_from(b >> 1).map_err(|_| "bad string table")?;
                 id = usize::try_from(a).map_err(|_| "bad thread")?;
                 (op, a, b, data) = receive().map_err(|e| e.to_string())?;
             }
@@ -1551,6 +1555,7 @@ impl Lua {
                     n = 1;
                 }
             }
+            "binarymore" => n = crate::chunk::binary_threshold(&data) as i64,
             "fixedmore" => n = i64::from(crate::chunk::fixed_needs_more(&data)),
             "load" | "loadbuffer" => {
                 let (source, name, mode) = if op == "load" {
@@ -1734,6 +1739,10 @@ impl Lua {
                 n = i64::from(fresh && b != 0);
             }
             "gc" | "gcparam" | "setwarn" => n = self.host_control(op, a, b, data)?,
+            "dump" if b != 0 => match self.dump_blocks(s.get(-1), a != 0) {
+                Ok(blocks) => payload = blocks,
+                Err(_) => n = 1,
+            },
             "dump" => match self.dump_function(s.get(-1), a != 0) {
                 Ok(Bytes(v)) => payload = (*v).clone(),
                 _ => n = 1,

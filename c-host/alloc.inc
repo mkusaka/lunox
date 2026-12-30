@@ -259,9 +259,9 @@ _Static_assert(sizeof(fixed_names)/sizeof(*fixed_names)==49,"Lua 5.5 fixed strin
 static void release_strings(lua_State *L) {
     if (L->memory_error) release_copy(L,&L->memory_error);
     if (L->copies) {
-        for (size_t i=0;i<COPY_BUCKETS;++i)
+        for (size_t i=0;i<L->copy_capacity;++i)
             while (L->copies[i]) release_copy(L,&L->copies[i]);
-        client_resize(L,L->copies,COPY_BUCKETS*sizeof(Buffer *),0);
+        client_resize(L,L->copies,L->copy_capacity*sizeof(Buffer *),0);
     }
 }
 
@@ -282,6 +282,7 @@ static int init_roots(lua_State *L) {
     L->copies=client_resize(L,NULL,0,table);
     if (!L->copies) return 0;
     memset(L->copies,0,table);
+    L->copy_capacity=COPY_BUCKETS;
     static const char text[]="not enough memory";
     size_t bytes=string_allocation(sizeof(text)-1);
     Buffer *message=client_resize(L,NULL,LUA_TSTRING,bytes);
@@ -289,6 +290,7 @@ static int init_roots(lua_State *L) {
     *message=(Buffer){NULL,sizeof(text)-1,INT64_MIN};
     memcpy(message->bytes,text,sizeof(text));
     L->memory_error=message;
+    ++L->copy_count;
     /* The worker seeds ordinary IDs from this same ordered list. */
     for (size_t i=0;i<sizeof(fixed_names)/sizeof(*fixed_names);++i) {
         size_t len=strlen(fixed_names[i]);
@@ -298,6 +300,7 @@ static int init_roots(lua_State *L) {
         *item=(Buffer){NULL,len,id};
         memcpy(item->bytes,fixed_names[i],len+1);
         L->copies[id]=item;
+        ++L->copy_count;
     }
     return 1;
 }

@@ -30,6 +30,17 @@ static inline size_t aux_capacity(size_t used, size_t len, size_t cap, size_t li
     return cap < need ? need : cap;
 }
 
+/* Framed dumps append one u32 per block and a final u32 count.
+ * Zero cannot denote a valid payload because every dump has a header. */
+static inline size_t dump_payload(size_t total, size_t count) {
+    if (!count || total <= 4 || count > (total - 5) / 4) return 0;
+    return total - 4 - count * 4;
+}
+
+static inline int dump_range(size_t size, size_t start, size_t end, int literal) {
+    return start <= end && end <= size && (!literal || start < end);
+}
+
 /* A long literal needs both the payload and a trailing NUL byte. */
 static inline size_t fixed_offset(size_t begin, size_t size, size_t start, size_t len) {
     if (start < begin) return SIZE_MAX;

@@ -40,7 +40,7 @@ spec fn eligible(start:usize,count:usize,registers:usize,old_len:usize) -> bool 
         // END RUST
     }
 
-type Slot = Option<u64>;
+pub type Slot = Option<u64>;
 
 // The incoming allocation overwrites all old active spill slots. The
 // register prefix of that allocation holds nil so it retains no roots.
@@ -138,11 +138,11 @@ fn roundtrip(regs:&mut Vec<Slot>,start:usize,buf:&mut Vec<Slot>,previous:usize)
         // END RUST
     }
 
-spec fn expanded(holes:nat,tail:Seq<Slot>) -> Seq<Slot> {
+pub open spec fn expanded(holes:nat,tail:Seq<Slot>) -> Seq<Slot> {
     Seq::new(holes,|i:int| None::<u64>)+tail
 }
 
-proof fn compact(values:Seq<Slot>,holes:nat)
+pub proof fn compact(values:Seq<Slot>,holes:nat)
     requires
         holes<=values.len(),
         forall |i:int| 0<=i<holes ==> #[trigger] values[i]==None,
@@ -153,16 +153,91 @@ proof fn compact(values:Seq<Slot>,holes:nat)
 
 // The requested range may end inside the compressed prefix. In that
 // case every visible value is nil and no stored slot is consumed.
-fn visible(used:usize,holes:usize,tail:&Vec<Slot>) -> (out:(usize,usize))
+pub fn visible(used:usize,holes:usize,tail:&Vec<Slot>) -> (out:(usize,usize))
     requires used<=holes+tail.len(),
     ensures
-        out.1<=tail.len(),
+        out.0+out.1==used, out.1<=tail.len(),
+        out.1==(if used>holes {used-holes} else {0int}),
+        expanded(holes as nat,tail@).take(used as int).skip(out.0 as int)==tail@.take(out.1 as int),
         expanded(out.0 as nat,tail@.take(out.1 as int))==
             expanded(holes as nat,tail@).take(used as int),
 {
     let pair=split_holes(used,holes);
     assert(expanded(pair.0 as nat,tail@.take(pair.1 as int)) =~=
         expanded(holes as nat,tail@).take(used as int));
+    assert(expanded(holes as nat,tail@).take(used as int).skip(pair.0 as int)
+        =~= tail@.take(pair.1 as int));
     pair
+}
+}
+
+verus! {
+struct SpillBuffer {
+    buffer:Vec<Slot>,
+    prefix:usize,
+    holes:usize,
+}
+
+spec fn valid_spill(s:&SpillBuffer) -> bool {
+    s.prefix<=s.buffer.len() && (s.holes>0 ==> s.prefix==0)
+}
+
+spec fn contents(s:&SpillBuffer) -> Seq<Slot> {
+    expanded(s.holes as nat,s.buffer@.skip(s.prefix as int))
+}
+
+impl SpillBuffer {
+    fn tail(&self) -> (out:&[Slot])
+        requires self.prefix<=self.buffer.len(),
+        ensures out@==self.buffer@.skip(self.prefix as int),
+    {
+        let out=vstd::slice::slice_subrange(self.buffer.as_slice(),self.prefix,self.buffer.len());
+        assert(out@ =~= self.buffer@.skip(self.prefix as int));
+        out
+    }
+
+    fn truncate(&mut self, len: usize) -> (out: ())
+        requires valid_spill(old(self)), len<=contents(old(self)).len(),
+        ensures
+            valid_spill(final(self)),
+            final(self).prefix==old(self).prefix,
+            final(self).holes==(if len<old(self).holes {len} else {old(self).holes}),
+            final(self).buffer.len()==old(self).prefix+len-final(self).holes,
+            forall |i:int| 0<=i<final(self).buffer.len() ==>
+                #[trigger] final(self).buffer@[i]==old(self).buffer@[i],
+    {
+        // START RUST
+        let (holes, keep) = split_holes(len, self.holes);
+        self.holes = holes;
+        if keep < self.tail().len() {
+            self.buffer.truncate(self.prefix + keep);
+        }
+        // END RUST
+    }
+}
+
+fn clip(spill:&mut SpillBuffer,len:usize)
+    requires valid_spill(old(spill)), len<=contents(old(spill)).len(),
+    ensures valid_spill(final(spill)),
+        contents(final(spill))==contents(old(spill)).take(len as int),
+        final(spill).buffer@.take(final(spill).prefix as int)==
+            old(spill).buffer@.take(old(spill).prefix as int),
+{
+    let ghost prior=contents(spill);
+    let ghost prefix=spill.prefix as int;
+    let ghost before=spill.buffer@;
+    let ghost holes=spill.holes as int;
+    spill.truncate(len);
+    assert(spill.buffer@.take(prefix) =~= before.take(prefix));
+    assert forall |i:int| 0<=i<len implies #[trigger] contents(spill)[i]==prior[i] by {
+        if i<holes {
+            assert(contents(spill)[i]==None);
+            assert(prior[i]==None);
+        } else {
+            assert(spill.holes==holes);
+            assert(spill.buffer@[prefix+i-holes]==before[prefix+i-holes]);
+        }
+    }
+    assert(contents(spill) =~= prior.take(len as int));
 }
 }

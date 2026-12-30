@@ -9,14 +9,28 @@ impl Lua {
         if let Some(function) = self.byte_functions.get(&id) {
             return function.dump(strip).map(Value::bytes);
         }
+        crate::chunk::dump(&self.source_proto(id)?, strip).map(Value::bytes)
+    }
+
+    #[cfg(feature = "c-host")]
+    pub(super) fn dump_blocks(&self, function: Value, strip: bool) -> Result<Vec<u8>> {
+        let Value::Function(id) = function else {
+            return Err("Lua function expected".into());
+        };
+        if let Some(f) = self.byte_functions.get(&id) {
+            return crate::chunk::dump_blocks(&f.proto, strip);
+        }
+        crate::chunk::dump_blocks(&self.source_proto(id)?, strip)
+    }
+
+    fn source_proto(&self, id: usize) -> Result<crate::chunk::Proto> {
         let closure = self
             .functions
             .get(id)
             .and_then(Option::as_ref)
             .ok_or("unable to dump given function")?;
 
-        let (proto, _) = closure.lower_frame()?;
-        crate::chunk::dump(&proto, strip).map(Value::bytes)
+        closure.lower_frame().map(|(proto, _)| proto)
     }
 }
 

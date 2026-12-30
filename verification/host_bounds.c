@@ -169,6 +169,23 @@ static void check_stream_payload(void) {
     }
 }
 
+static void check_dump(void) {
+    size_t total = arbitrary_size(), count = arbitrary_size();
+    size_t size = dump_payload(total, count);
+    unsigned __int128 trailer = (unsigned __int128)count * 4 + 4;
+    assert((size != 0) == (count != 0 && trailer < total));
+    if (!size) return;
+    assert(size + count * 4 + 4 == total);
+    size_t index = arbitrary_size(), start = arbitrary_size(), end = arbitrary_size();
+    if (index < count) assert(size + index * 4 + 4 <= total - 4);
+    if (dump_range(size, start, end, 0)) {
+        assert(start + (end - start) == end && end <= size);
+    }
+    if (dump_range(size, start, end, 1)) {
+        assert(start <= end - 1 && end - 1 < size);
+    }
+}
+
 static void check_load(void) {
     size_t source = arbitrary_size(), name = arbitrary_size();
     size_t mode = arbitrary_size(), limit = arbitrary_size();
@@ -228,6 +245,7 @@ int main(void) {
     check_catalog();
     check_decode();
     check_stack();
+    check_dump();
     check_load();
     check_stream_payload();
     check_userdata(8);

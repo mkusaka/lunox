@@ -1259,8 +1259,11 @@ portion of the suffix. With no intervening changes, a full readback
 reconstructs the original list. The compacted nil prefix proof assumes
 that all removed values were nil and shows that reconstruction preserves
 each visible slot, including when the requested end falls inside the
-nil run. Buffer ownership, slot borrowing and scalar eligibility are
-outside these proofs.
+nil run. `clip` calls the source-checked `Spill::truncate` body on a
+slot projection. For a valid requested end, it preserves the vacant
+register prefix and keeps exactly the logical prefix below the new top,
+even if no stored payload remains. Buffer ownership, slot borrowing and
+scalar eligibility are outside these proofs.
 
 A separate [validator harness](../src/validate_proofs.rs) compares the
 consumer and producer offsets returned by `top_flow` to the wire bits of
@@ -1313,9 +1316,19 @@ complete list, success requires a nonzero index and a requested suffix
 that fits in that tail. The returned offset exposes exactly those
 values. Positive indices beyond the end select an empty suffix. Zero,
 out-of-range negative indices and unavailable prefixes require fallback.
-Tests cover positive and negative positions, a count, an empty suffix and a rebound
-callee. The Kani and Verus checks do not prove tail storage, hook
-visibility, GC reachability or equivalence of this shortcut to a call.
+For eligible integer calls, `select_spill` combines the checked `split_holes`
+and `select_offset` helpers. It first tries the stored values below the
+open top, then retries with the nil prefix restored when needed. On
+success either view exposes the same requested suffix of the complete
+list. `expand_layout` treats resize as appending nils and rotation as
+moving that suffix to the front. `write_snapshot` shows how a shorter
+open write preserves all slots above the new top, while a longer write
+can compact a leading nil run. Both preserve the condition that a
+compressed spill has no register prefix. The checker pins the call guard,
+overwrite, slicing and retry. These results assume a valid spill snapshot, a zero
+buffer prefix when holes are present and sufficient space for expansion.
+Tests also cover counts and a rebound callee. Hook visibility, GC
+reachability and equivalence to an arbitrary native call remain open.
 
 ## Table layout and migration
 
@@ -1554,9 +1567,15 @@ the runtime `concat_pair` body used to choose the operands, destination
 and continuation on the pairwise path. The grouped path instead
 writes only the first slot. The `grouped` loop proves that copying a
 selected run forward into a single buffer yields the same suffix at
-that slot. Selection of the run and preservation of register lifetimes
-are separate obligations. The proof uses vectors for strings and assumes successful
-allocation. The actual reference-counted representation, conversion of
+that slot. On a stable snapshot of reads and external-string flags,
+`select_group` proves maximal suffix selection, the rightmost-pair
+empty-string exceptions and the first overflowing length addition.
+A fallback identifies an ineligible operand among the final three or
+a window too short to group. `grouped_step` proves the exact byte length,
+unchanged neighboring slots and a strictly smaller continuation window.
+The checker pins `concat_run` and the tree and register dispatch sites.
+The proof uses vectors for strings and assumes successful reads and
+allocation. Register lifetimes remain outside the model. The actual reference-counted representation, conversion of
 numbers, hooks, collection, yielding and `__concat` are outside this model.
 
 ## Chunk integer encoding
@@ -1738,3 +1757,11 @@ The harness projects state onto the fields used by these functions,
 models one existing sibling and an infallible returning transport, and
 assumes the parent and sibling remain rooted throughout the exchange.
 It does not establish the Rust collector's reachability invariants.
+
+[host_copies.c](host_copies.c) checks the production C string bucket
+resize with three distinct nodes, two and four buckets and arbitrary
+collision patterns. A long string shares the index but does not trigger
+growth. Growth can fail twice and shrinkage can fail independently.
+Rehashing must preserve all addresses, IDs and lengths, with every node
+in exactly one correct bucket. This finite check assumes a returning
+allocator and does not cover arbitrary chain lengths or Rust reachability.
