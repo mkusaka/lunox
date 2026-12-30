@@ -16,6 +16,7 @@ static void buffer_test(lua_State *L) {
     luaL_Buffer outer, inner;
     size_t len = 0;
     luaL_buffinit(L, &outer);
+    assert(lua_islightuserdata(L,-1) && lua_touserdata(L,-1)==&outer);
     assert(lua_gettop(L) == top + 1);
     luaL_addlstring(&outer, NULL, 0);
     luaL_addlstring(&outer, "a\0b", 3);
@@ -30,13 +31,20 @@ static void buffer_test(lua_State *L) {
 
     const size_t count = LUAL_BUFFERSIZE * 2 + 17;
     char *first = luaL_buffinitsize(L, &inner, count);
+    assert(lua_type(L,-1)==LUA_TUSERDATA);
+    assert(lua_rawlen(L,-1)==sizeof(void *)+sizeof(size_t));
+    assert(inner.size==count+1);
     memset(first, 'z', count);
     luaL_addsize(&inner, count);
     char *second = luaL_prepbuffsize(&inner, count);
+    assert(inner.size==2*count+1);
+    char *allocation=luaL_buffaddr(&inner);
     memset(second, 'x', count);
     luaL_pushresultsize(&inner, count);
+    assert(lua_tostring(L,-1)==allocation);
     assert(lua_gettop(L) == top + 2);
     luaL_addvalue(&outer);
+    assert(lua_type(L,-1)==LUA_TUSERDATA);
     luaL_pushresult(&outer);
     assert(lua_gettop(L) == top + 1);
     const char *s = lua_tolstring(L, -1, &len);

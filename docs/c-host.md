@@ -185,6 +185,10 @@ and control flow through callbacks.
   Short external string keys (up to 40 bytes) are copied into ordinary
   strings on insertion. Values and longer keys retain their external
   owners. The guest count includes the header, excluding client storage.
+  A growing `luaL_Buffer` replaces its light-userdata placeholder with
+  closeable userdata. The client resizes its bytes directly, releases them
+  on unwind, or transfers them to an external string at publication. A
+  failed transfer leaves no allocation owned by the buffer.
   Finalizers may resurrect objects. Deleted table keys may keep bytes alive
   until compaction. Dump buffers are released after the writer returns
   or raises an error. Keep a Lua reference to every coroutine in use.

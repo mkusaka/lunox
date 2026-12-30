@@ -134,9 +134,23 @@ static HostObject **object_slot(lua_State *L, int64_t handle) {
     return slot;
 }
 
+/* A normal payload offset is always at least sizeof(HostObject).
+ * Zero marks a private auxiliary-buffer payload just after the header.
+ * Unlike its metatable, the tag cannot be changed by a Lua script. */
+static void release_box(lua_State *L,HostObject *obj) {
+    if (obj->offset) return;
+    Capacity *part=(Capacity *)(obj+1);
+    if (part->data) {
+        Capacity old=*part;
+        *part=(Capacity){0};
+        client_resize(L,old.data,old.bytes,0);
+    }
+}
+
 static void dispose_object(lua_State *L, HostObject **slot) {
     HostObject *obj=*slot;
     *slot=obj->next;
+    release_box(L,obj);
     client_resize(L,obj,obj->bytes,0);
 }
 

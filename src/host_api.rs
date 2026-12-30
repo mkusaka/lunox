@@ -811,7 +811,12 @@ impl Lua {
                     handle.retain_external(bytes.strong_count(), |wire| peer.disposed.push(wire))
                 });
                 let mut released = vec![];
-                peer.copies.sweep(&mut released);
+                peer.copies.sweep(
+                    &mut released,
+                    &self.tables,
+                    &s.values,
+                    peer.external.iter().map(|(_, weak, _)| weak.as_ptr()),
+                );
                 for id in released {
                     send(112, id, &[])?;
                 }

@@ -134,6 +134,34 @@ static void external_keys(lua_State *L) {
     lua_gc(L,LUA_GCRESTART);
 }
 
+/* An ordinary alias can survive in a table even if only a different
+ * occurrence has ever crossed the C boundary. */
+static void short_aliases(lua_State *L, Ledger *ledger) {
+    static const char name[]="hidden\0alias";
+    for (int as_key=0; as_key<2; ++as_key) {
+        lua_newtable(L);
+        const char *exported=lua_pushlstring(L,name,sizeof(name)-1);
+        if (as_key) {
+            lua_pushexternalstring(L,name,sizeof(name)-1,NULL,NULL);
+            lua_pushinteger(L,47);
+            lua_rawset(L,1);
+        }
+        else {
+            assert(!luaL_dostring(L,"return 'hidden\\0alias'"));
+            lua_rawseti(L,1,1);
+        }
+        lua_pop(L,1);
+        lua_gc(L,LUA_GCCOLLECT);
+        lua_pushnil(L);
+        assert(lua_next(L,1));
+        ledger->reject=1;
+        assert(lua_tostring(L,as_key ? -2 : -1)==exported);
+        ledger->reject=0;
+        lua_settop(L,0);
+        lua_gc(L,LUA_GCCOLLECT);
+    }
+}
+
 static void fresh_library_quotas(void) {
     library_metatables();
     Ledger ledger={0};
@@ -142,6 +170,7 @@ static void fresh_library_quotas(void) {
     lua_gc(L,LUA_GCCOLLECT);
     userdata_counts(L,&ledger);
     external_keys(L);
+    short_aliases(L,&ledger);
     lua_pushliteral(L,"fresh");
     assert(!lua_getmetatable(L,-1));
     lua_pop(L,1);

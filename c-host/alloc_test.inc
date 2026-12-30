@@ -22,7 +22,7 @@ typedef struct {
     size_t string_calls, string_bytes;
     int fail_string_once, single_hash;
     int reject_tag, reject_initial_stack, fail_growth_once;
-    size_t function_bytes, deny_part;
+    size_t function_bytes, deny_part, buffers;
 } Ledger;
 
 static void *tracked_alloc(void *ud, void *ptr, size_t old, size_t size) {
@@ -33,6 +33,7 @@ static void *tracked_alloc(void *ud, void *ptr, size_t old, size_t size) {
         if (block) {
             assert(ledger->live);
             --ledger->live;
+            if (old == 2*LUAL_BUFFERSIZE+1) --ledger->buffers;
             if (old == ARRAY_BYTES) --ledger->arrays;
             if (old == HASH_BYTES) --ledger->hashes;
             if (block->userdata) --ledger->userdata;
@@ -95,6 +96,8 @@ static void *tracked_alloc(void *ud, void *ptr, size_t old, size_t size) {
     }
     if (!fresh && old == ARRAY_BYTES) --ledger->arrays;
     if (!fresh && old == HASH_BYTES) --ledger->hashes;
+    if (!fresh && old == 2*LUAL_BUFFERSIZE+1) --ledger->buffers;
+    if (size == 2*LUAL_BUFFERSIZE+1) ++ledger->buffers;
     if (size == ARRAY_BYTES) ++ledger->arrays;
     if (size == HASH_BYTES) ++ledger->hashes;
     p->size = size;
@@ -732,6 +735,45 @@ static int ordinary_strings(lua_State *L) {
     lua_gc(L, LUA_GCCOLLECT);
     assert(state->strings + 2 == held);
     return 0;
+}
+
+static int fail_buffer(lua_State *L) {
+    void *ud;
+    lua_getallocf(L,&ud);
+    Ledger *ledger=ud;
+    int mode=(int)lua_tointeger(L,1);
+    luaL_Buffer buffer;
+    size_t n=2*LUAL_BUFFERSIZE;
+    char *text=luaL_buffinitsize(L,&buffer,n);
+    memset(text,'s',n);
+    luaL_addsize(&buffer,n);
+    assert(ledger->buffers==1);
+    if (mode==0) return luaL_error(L,"abandoned");
+    if (mode==1) {
+        ledger->fail_growth_once=1;
+        luaL_prepbuffsize(&buffer,n);
+        abort();
+    }
+    if (mode==2) ledger->reject_tag=LUA_TSTRING;
+    luaL_pushresult(&buffer);
+    assert(lua_tostring(L,-1)==text);
+    return 1;
+}
+
+static void buffer_quota(lua_State *L, Ledger *ledger) {
+    assert(!lua_gettop(L) && !ledger->buffers);
+    for (int mode=0; mode<4; ++mode) {
+        lua_pushcfunction(L,fail_buffer);
+        lua_pushinteger(L,mode);
+        int status=lua_pcall(L,1,1,0);
+        ledger->reject_tag=0;
+        assert(status==(mode==0 ? LUA_ERRRUN : mode==3 ? LUA_OK : LUA_ERRMEM));
+        assert(ledger->buffers==(mode==3 ? 1u : 0u));
+        lua_pop(L,1);
+        lua_gc(L,LUA_GCCOLLECT);
+        lua_gc(L,LUA_GCCOLLECT);
+        assert(!ledger->buffers);
+    }
 }
 
 static int format_quota(lua_State *L) {
@@ -1650,6 +1692,7 @@ static void alloc_test(void) {
     int ordinary = lua_pcall(L, 0, 0, 0);
     state.reject = 0;
     assert(ordinary == LUA_OK);
+    buffer_quota(L,&state);
     lua_pushcfunction(L, format_quota);
     assert(!lua_pcall(L, 0, 0, 0));
     lua_pushcfunction(L, conversion_without_allocator);

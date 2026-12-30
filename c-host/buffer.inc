@@ -1,6 +1,5 @@
-/* Client-side Lua 5.5 auxiliary buffers. The worker sees one placeholder
- * on the stack. Each grown buffer also belongs to the state, so an error
- * unwinding a C callback never strands a pointer to its automatic storage. */
+/* Lua 5.5 buffer placeholders become closeable userdata on first growth.
+ * Only the caller owns the mutable bytes. The worker tracks stack slots. */
 #include <limits.h>
 #include <stdio.h>
 
@@ -12,17 +11,52 @@ static _Noreturn void buffer_error(lua_State *L, const char *message) {
     abort();
 }
 
-static void buffer_release(luaL_Buffer *b) {
-    if (b->b == b->init.b) return;
-    Buffer **link = &owner(b->L)->scratch;
-    while (*link && (*link)->bytes != b->b) link = &(*link)->next;
-    if (!*link) abort();
-    Buffer *node = *link;
-    *link = node->next;
-    client_resize(b->L, node, sizeof(*node) + node->len, 0);
-    b->b = b->init.b;
-    b->size = sizeof(b->init.b);
-    b->n = 0;
+/* The normal close path and the finalizer may both run. Sweeping a
+ * userdata whose metatable was removed also releases any remaining bytes. */
+static int close_buffer(lua_State *L) {
+    int64_t id=R("udid",1,0);
+    if (id>0) release_box(L,*object_slot(L,id));
+    return 0;
+}
+
+static Capacity *buffer_box(luaL_Buffer *b,int slot) {
+    lua_State *L=b->L;
+    if (b->b==b->init.b) {
+        slot=lua_absindex(L,slot);
+        Capacity *box=lua_newuserdatauv(L,sizeof(*box),0);
+        *box=(Capacity){0};
+        HostObject *obj=*object_slot(L,R("udid",-1,0));
+        if (obj->offset!=sizeof(*obj)) abort();
+        obj->offset=0;
+        if (luaL_getmetatable(L,"_UBOX*")!=LUA_TTABLE) {
+            lua_pop(L,1);
+            lua_createtable(L,0,2);
+            lua_pushcfunction(L,close_buffer);
+            lua_setfield(L,-2,"__close");
+            lua_pushcfunction(L,close_buffer);
+            lua_setfield(L,-2,"__gc");
+            lua_pushvalue(L,-1);
+            lua_setfield(L,LUA_REGISTRYINDEX,"_UBOX*");
+        }
+        lua_setmetatable(L,-2);
+        lua_replace(L,slot);
+        lua_toclose(L,slot);
+        return box;
+    }
+    int64_t id=R("udid",slot,0);
+    if (!id) buffer_error(L,"missing buffer");
+    HostObject *obj=*object_slot(L,id);
+    if (obj->offset) buffer_error(L,"invalid buffer");
+    return (Capacity *)(obj+1);
+}
+
+static char *buffer_resize(lua_State *L,Capacity *box,size_t size) {
+    if (box->bytes!=size) {
+        void *p=client_resize(L,box->data,box->bytes,size);
+        if (!p) client_oom(L);
+        *box=(Capacity){p,size};
+    }
+    return box->data;
 }
 
 void luaL_buffinit(lua_State *L, luaL_Buffer *b) {
@@ -30,42 +64,29 @@ void luaL_buffinit(lua_State *L, luaL_Buffer *b) {
     b->b = b->init.b;
     b->size = sizeof(b->init.b);
     b->n = 0;
-    /* Never retain the address of the caller's stack object. */
-    lua_pushlightuserdata(L, NULL);
+    lua_pushlightuserdata(L,b);
 }
 
-static char *buffer_reserve(luaL_Buffer *b, size_t extra, const char *src) {
-    if (b->n > b->size || b->size > LUNOX_BUFFER_LIMIT ||
-        extra > LUNOX_BUFFER_LIMIT - b->n)
-        buffer_error(b->L, "buffer too large");
-    size_t total = b->n + extra;
-    if (total > b->size) {
-        size_t capacity = b->size > LUNOX_BUFFER_LIMIT / 2
-                        ? LUNOX_BUFFER_LIMIT : b->size * 2;
-        if (capacity < total) capacity = total;
-        if (capacity > SIZE_MAX - sizeof(Buffer))
-            buffer_error(b->L, "buffer too large");
-        Buffer *node = client_resize(b->L, NULL, 0, sizeof(*node) + capacity);
-        if (!node) client_oom(b->L);
-        node->len = capacity;
-        size_t old = b->n;
-        memcpy(node->bytes, b->b, old);
-        /* Keep the old storage alive if the input aliases the buffer. */
-        if (src && extra) memcpy(node->bytes + old, src, extra);
-        buffer_release(b);
-        node->next = owner(b->L)->scratch;
-        owner(b->L)->scratch = node;
-        b->b = node->bytes;
-        b->size = capacity;
-        b->n = old;
-    } else if (src && extra) {
-        memmove(b->b + b->n, src, extra);
+static char *buffer_reserve(luaL_Buffer *b,size_t extra,int slot) {
+    if (b->n>b->size || b->size>LUNOX_BUFFER_LIMIT || extra>=LUNOX_BUFFER_LIMIT-b->n)
+        buffer_error(b->L,"resulting string too large");
+    if (extra>b->size-b->n) {
+        size_t capacity=b->size;
+        if (capacity<=LUNOX_BUFFER_LIMIT/3*2) capacity+=capacity/2;
+        size_t need=b->n+extra+1;
+        if (capacity<need) capacity=need;
+        int local=b->b==b->init.b;
+        Capacity *box=buffer_box(b,slot);
+        char *data=buffer_resize(b->L,box,capacity);
+        if (local) memcpy(data,b->init.b,b->n);
+        b->size=capacity;
+        b->b=data;
     }
-    return b->b + b->n;
+    return b->b+b->n;
 }
 
 char *luaL_prepbuffsize(luaL_Buffer *b, size_t size) {
-    return buffer_reserve(b, size, NULL);
+    return buffer_reserve(b,size,-1);
 }
 
 char *luaL_buffinitsize(lua_State *L, luaL_Buffer *b, size_t size) {
@@ -74,9 +95,14 @@ char *luaL_buffinitsize(lua_State *L, luaL_Buffer *b, size_t size) {
 }
 
 void luaL_addlstring(luaL_Buffer *b, const char *s, size_t n) {
-    if (n && !s) buffer_error(b->L, "missing input string");
-    buffer_reserve(b, n, s);
-    b->n += n;
+    if (!n) return;
+    if (!s) buffer_error(b->L,"missing input string");
+    uintptr_t source=(uintptr_t)s,base=(uintptr_t)b->b;
+    size_t offset=source>=base ? source-base : SIZE_MAX;
+    int alias=offset<b->size && n<=b->size-offset;
+    char *dst=buffer_reserve(b,n,-1);
+    memmove(dst,alias ? b->b+offset : s,n);
+    b->n+=n;
 }
 
 void luaL_addstring(luaL_Buffer *b, const char *s) {
@@ -86,16 +112,34 @@ void luaL_addstring(luaL_Buffer *b, const char *s) {
 void luaL_addvalue(luaL_Buffer *b) {
     size_t len = 0;
     const char *s = lua_tolstring(b->L, -1, &len);
-    luaL_addlstring(b, s, len);
+    if (len) {
+        char *dst=buffer_reserve(b,len,-2);
+        memcpy(dst,s,len);
+        b->n+=len;
+    }
     lua_pop(b->L, 1);
 }
 
 void luaL_pushresult(luaL_Buffer *b) {
     if (b->n > b->size || b->size > LUNOX_BUFFER_LIMIT)
         buffer_error(b->L, "invalid buffer length");
-    lua_pushlstring(b->L, b->b, b->n);
-    buffer_release(b);
-    lua_remove(b->L, -2);
+    lua_State *L=b->L;
+    if (b->b==b->init.b) {
+        lua_pushlstring(L,b->b,b->n);
+    } else {
+        Capacity *box=buffer_box(b,-1);
+        size_t len=b->n;
+        char *data=buffer_resize(L,box,len+1);
+        data[len]=0;
+        void *ud;
+        lua_Alloc dispose=lua_getallocf(L,&ud);
+        /* The external API owns the allocation even if it raises. */
+        *box=(Capacity){0};
+        lua_pushexternalstring(L,data,len,dispose,ud);
+        lua_closeslot(L,-2);
+        lua_gc(L,LUA_GCSTEP,len);
+    }
+    lua_remove(L,-2);
 }
 
 void luaL_pushresultsize(luaL_Buffer *b, size_t n) {

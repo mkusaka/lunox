@@ -79,7 +79,7 @@ struct lua_State {
     void *warn_ud;
     int warn_forward, warn_enabled, warn_cont;
     lua_CFunction *callbacks;
-    void **pointers;
+    uintptr_t *pointers;
     size_t callback_capacity, pointer_capacity;
     size_t npointers;
     size_t count;
@@ -97,7 +97,6 @@ struct lua_State {
     Identity **identities;
     Identity *upvalues, *spare_upvalues;
     size_t remaining_upvalues;
-    Buffer *scratch;
     Buffer *dump;
     HostObject **objects;
     int64_t next_object;
@@ -119,7 +118,7 @@ typedef struct {
     ThreadBox thread;
     lua_Hook initial_hooks[INITIAL_HOOKS];
     lua_CFunction initial_callbacks[INITIAL_HANDLES];
-    void *initial_pointers[INITIAL_HANDLES];
+    uintptr_t initial_pointers[INITIAL_HANDLES];
     DebugPool debug_pool;
     Buffer *strings[256];
     Buffer *copies[256];
@@ -366,11 +365,6 @@ static void release(lua_State *L) {
             client_resize(L,L->strings[i],sizeof(Buffer)+L->strings[i]->len+1,0);
             L->strings[i] = next;
         }
-    }
-    while (L->scratch) {
-        Buffer *next=L->scratch->next;
-        client_resize(L,L->scratch,sizeof(Buffer)+L->scratch->len,0);
-        L->scratch=next;
     }
     while (L->upvalues) {
         Identity *node=L->upvalues;
@@ -1120,15 +1114,15 @@ void lua_pushlightuserdata(lua_State *L,void *p) {
             return;
         }
     }
-    while (i<main->npointers && main->pointers[i]!=p) ++i;
+    while (i<main->npointers && main->pointers[i]!=(uintptr_t)p) ++i;
     if (i==main->npointers) {
         if (i==main->pointer_capacity) {
-            void **ptrs=grow_catalog(L,main->pointers,i,INITIAL_HANDLES,sizeof(p));
+            uintptr_t *ptrs=grow_catalog(L,main->pointers,i,INITIAL_HANDLES,sizeof(*ptrs));
             if (!ptrs) client_oom(L);
             main->pointers=ptrs;
             main->pointer_capacity=2*i;
         }
-        main->pointers[main->npointers++]=p;
+        main->pointers[main->npointers++]=(uintptr_t)p;
     }
     R("push",2,pointer_handle(i));
 }
@@ -1137,12 +1131,12 @@ void *lua_touserdata(lua_State *L,int i) {
         int64_t id=R("udid",i,0);
         if (!id) return NULL;
         HostObject *obj=*object_slot(L,id);
-        return (unsigned char *)obj+obj->offset;
+        return (unsigned char *)obj+(obj->offset ? obj->offset : sizeof(*obj));
     }
     int64_t h=R("ptr",i,0);
     if (h>=0) return upvalue_address(L,h);
     uint64_t index=pointer_index(h);
-    return index<owner(L)->npointers ? owner(L)->pointers[index] : NULL;
+    return index<owner(L)->npointers ? (void *)owner(L)->pointers[index] : NULL;
 }
 int lua_rawgetp(lua_State *L,int i,const void *key) {
     i=lua_absindex(L,i); lua_pushlightuserdata(L,(void*)key); return lua_rawget(L,i);

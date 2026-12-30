@@ -1,6 +1,7 @@
 //! Call/return hooks and inspection of active Lua functions.
 use super::{Key, Lua, Result, Slot, Value, Values, at, bytes, render};
 use crate::stdlib::integer;
+use std::borrow::Cow;
 
 #[path = "traceback.rs"]
 mod traceback;
@@ -36,6 +37,22 @@ impl UpvalueIds {
     }
 }
 
+type CallName = (Cow<'static, str>, &'static str);
+
+fn frame_name(function: Option<&Value>, name: &str) -> Cow<'static, str> {
+    if let Some(&Value::Native(full)) = function {
+        if name == full {
+            return Cow::Borrowed(full);
+        }
+        if let Some((_, field)) = full.rsplit_once('.')
+            && name == field
+        {
+            return Cow::Borrowed(field);
+        }
+    }
+    Cow::Owned(name.to_owned())
+}
+
 #[derive(Default)]
 pub(super) struct DebugState {
     pub(super) root_chunk: Option<std::rc::Rc<super::Closure>>,
@@ -59,7 +76,8 @@ pub(super) struct DebugState {
     pub(super) stack: Values,
     positions: Vec<Position>,
     pub(super) locals: Vec<super::locals::Locals>,
-    pub(super) names: Vec<Option<(String, &'static str)>>,
+    pub(super) names: Vec<Option<CallName>>,
+    empty_bindings: Option<super::locals::Bindings>,
     pub(super) failed: Option<Vec<Vec<u8>>>,
     pub(super) failed_at: Option<usize>,
 }
@@ -103,7 +121,7 @@ pub(super) struct SuspendedFrames {
     stack: Values,
     positions: Vec<Position>,
     pub(super) locals: Vec<super::locals::Locals>,
-    names: Vec<Option<(String, &'static str)>>,
+    names: Vec<Option<CallName>>,
 }
 
 impl DebugState {
@@ -159,13 +177,16 @@ impl DebugState {
     pub(super) fn push(&mut self, f: Value) {
         self.stack.push(f);
         self.positions.push(Position::Line(-1));
-        self.locals.push(Default::default());
+        // Most native and register frames never need any lexical slots.
+        // Keep one empty vector per active stack until inspection writes.
+        let bindings = self.empty_bindings.get_or_insert_default().clone();
+        self.locals.push(super::locals::Locals::empty(bindings));
         self.names.push(None);
     }
 
     pub(super) fn set_call_name(&mut self, name: Option<(&str, &'static str)>) {
         if let Some(slot) = self.names.last_mut() {
-            *slot = name.map(|(n, k)| (n.to_owned(), k));
+            *slot = name.map(|(n, k)| (frame_name(self.stack.last(), n), k));
         }
     }
 
@@ -1377,6 +1398,30 @@ fn register_hooks_count_paired_branches_as_one_instruction() -> Result<()> {
     let p = crate::codegen::compile_chunk(input, b"=paired")?;
     Lua::new().run_bytecode(&crate::chunk::dump(&p, false)?)?;
     Ok(())
+}
+
+#[test]
+fn empty_frames_share_storage_without_aliasing_writes_or_call_names() {
+    use std::rc::Rc;
+    let mut state = DebugState::default();
+    state.push(Value::Native("string.reverse"));
+    state.set_call_name(Some(("reverse", "field")));
+    let (name, _) = state.names[0].as_ref().unwrap();
+    assert!(matches!(name, Cow::Borrowed("reverse")));
+    state.push(Value::Native("print"));
+    let alias = String::from("display");
+    state.set_call_name(Some((&alias, "method")));
+    drop(alias);
+    assert_eq!(state.method_name(), Some("display"));
+    let [first, second] = state.locals.as_mut_slice() else {
+        panic!("missing frame")
+    };
+    assert!(Rc::ptr_eq(&first.bindings, &second.bindings));
+    let slot = Rc::new(std::cell::RefCell::new(Value::Int(1)));
+    Rc::make_mut(&mut second.bindings).push((Rc::from("x"), slot));
+    assert!(first.bindings.is_empty());
+    state.pop();
+    assert_eq!(state.names[0], Some((Cow::Borrowed("reverse"), "field")));
 }
 
 #[test]

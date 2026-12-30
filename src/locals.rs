@@ -24,6 +24,17 @@ pub(super) struct Locals {
 }
 
 impl Locals {
+    pub(super) fn empty(bindings: Bindings) -> Self {
+        Self {
+            redirects: 0,
+            tail_call: false,
+            transfer: (0, 0),
+            bindings,
+            extra: None,
+            view: None,
+        }
+    }
+
     pub(super) fn source(&mut self, env: &Env) {
         self.view = None;
         self.bindings = env.bindings.clone();
@@ -40,10 +51,10 @@ impl Locals {
         function: &Rc<super::bytevm::ByteFn>,
         pc: usize,
         regs: &Rc<Vec<Slot>>,
-        extra: &Extra,
+        extra: Option<&Extra>,
         limit: usize,
     ) {
-        self.extra = (function.proto.flags & 1 != 0).then(|| extra.clone());
+        self.extra = extra.filter(|_| function.proto.flags & 1 != 0).cloned();
         self.view = Some(RegisterView {
             function: function.clone(),
             pc,

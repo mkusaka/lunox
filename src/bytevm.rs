@@ -109,7 +109,7 @@ impl Suspension {
 pub(super) struct Frame {
     function: Rc<ByteFn>,
     pub(super) owner: Option<usize>,
-    varargs: super::locals::Extra,
+    varargs: Option<super::locals::Extra>,
     suspension: Suspension,
     concat: Option<(usize, usize)>,
     closers: CloseStack,
@@ -365,7 +365,9 @@ impl Frame {
         Ok(Self {
             function,
             owner: None,
-            varargs: Rc::new(RefCell::new(extra)),
+            // Fixed frames discard excess arguments. There is no hidden
+            // vararg list to root, inspect or share across suspensions.
+            varargs: variadic.then(|| Rc::new(RefCell::new(extra))),
             suspension: Suspension::default(),
             concat: None,
             closers: CloseStack::default(),
@@ -394,7 +396,9 @@ impl Frame {
         if let Some(id) = self.owner {
             vm.roots.value(&Value::Function(id));
         }
-        vm.roots.extra(&self.varargs);
+        if let Some(extra) = &self.varargs {
+            vm.roots.extra(extra);
+        }
         vm.roots.values(&self.closers.values);
         if let Some((_, Some(values))) = &self.closing {
             vm.roots.values(values);
@@ -411,9 +415,10 @@ impl Frame {
         if let Some((_, Some(values))) = &self.closing {
             values.iter().for_each(&mut *visit);
         }
-        for value in self.varargs.borrow().iter().chain(&self.closers.values) {
-            visit(value);
+        if let Some(extra) = &self.varargs {
+            extra.borrow().iter().for_each(&mut *visit);
         }
+        self.closers.values.iter().for_each(visit);
     }
 
     pub(super) fn paused_hook(&self) -> bool {
@@ -806,6 +811,7 @@ impl Lua {
         let p = &f.proto;
         let fixed = usize::from(p.num_params);
         let varargs = r.varargs.clone();
+        let extra = varargs.as_ref();
         let up = |i: usize| f.upvalues.get(i).ok_or("invalid upvalue");
         let mut skip_hook = match r.suspension.paused_hook.take() {
             Some(Pause::Arithmetic(helper, target)) => {
@@ -834,7 +840,7 @@ impl Lua {
                     // or RETURN, which need not match the preceding CALL.
                     let pc = r.pc - 1;
                     if let Some(locals) = self.debug_state.locals.last_mut() {
-                        locals.registers(&f, pc, &r.regs, &varargs, r.regs.len());
+                        locals.registers(&f, pc, &r.regs, extra, r.regs.len());
                     }
                     self.debug_state.byte_line(f.clone(), pc);
                     let handler = self
@@ -875,7 +881,7 @@ impl Lua {
             if self.debug_state.hook_enabled
                 && let Some(l) = self.debug_state.locals.last_mut()
             {
-                l.registers(&f, r.pc, &r.regs, &varargs, r.regs.len());
+                l.registers(&f, r.pc, &r.regs, extra, r.regs.len());
             }
             if std::mem::take(&mut skip_hook) {
                 // Already counted and inspected before the hook suspended.
@@ -893,7 +899,7 @@ impl Lua {
                 && let Some(locals) = self.debug_state.locals.last_mut()
             {
                 // The returned values begin at A, not at maxstacksize.
-                locals.registers(&f, r.pc - 1, &r.regs, &varargs, a);
+                locals.registers(&f, r.pc - 1, &r.regs, extra, a);
             }
             match name {
                 Opcode::Move => r.write(a, r.read(b)?)?,
@@ -1068,7 +1074,7 @@ impl Lua {
                 }
                 Opcode::Call | Opcode::Tailcall => {
                     if let Some(l) = self.debug_state.locals.last_mut() {
-                        l.registers(&f, r.pc - 1, &r.regs, &varargs, a);
+                        l.registers(&f, r.pc - 1, &r.regs, extra, a);
                     }
                     self.debug_state.byte_line(f.clone(), r.pc - 1);
                     let end = r.end(a + 1, b)?;
@@ -1134,25 +1140,28 @@ impl Lua {
                 Opcode::Varargprep => {
                     const PF_VATAB: u8 = 2;
                     if p.flags & PF_VATAB != 0 {
-                        let packed = self.table_lib("table.pack", varargs.borrow().to_vec())?;
+                        let args = extra.ok_or("missing varargs")?;
+                        let packed = self.table_lib("table.pack", args.borrow().to_vec())?;
                         r.write(fixed, at(&packed, 0))?;
                     }
                 }
                 Opcode::Getvarg => {
+                    let args = extra.ok_or("missing varargs")?.borrow();
                     let val = match Key::new(r.read(c)?) {
                         Some(Key::Int(n)) if n >= 1 => usize::try_from(n - 1)
                             .ok()
-                            .and_then(|index| varargs.borrow().get(index).cloned())
+                            .and_then(|index| args.get(index).cloned())
                             .unwrap_or(Value::Nil),
                         Some(Key::Bytes(s)) if s.as_slice() == b"n" => {
-                            Value::Int(varargs.borrow().len() as i64)
+                            Value::Int(args.len() as i64)
                         }
                         _ => Value::Nil,
                     };
                     r.write(a, val)?;
                 }
                 Opcode::Vararg if !ins.k() => {
-                    r.store_results(a, c, &varargs.borrow())?;
+                    let args = extra.ok_or("missing varargs")?;
+                    r.store_results(a, c, &args.borrow())?;
                     if c == 0 {
                         r.refresh(self);
                     }
@@ -1249,7 +1258,7 @@ impl Lua {
                 }
                 Opcode::Tforcall => {
                     if let Some(l) = self.debug_state.locals.last_mut() {
-                        l.registers(&f, r.pc - 1, &r.regs, &varargs, a);
+                        l.registers(&f, r.pc - 1, &r.regs, extra, a);
                     }
                     self.debug_state.byte_line(f.clone(), r.pc - 1);
                     r.suspension.waiting = Some(Destination::Results(a + 3, c + 1));
@@ -1296,7 +1305,7 @@ impl Lua {
                     let helper_hook = self.debug_state.hook_enabled && !primitive;
                     if helper_hook {
                         if let Some(locals) = self.debug_state.locals.last_mut() {
-                            locals.registers(&f, r.pc - 1, &r.regs, &varargs, r.regs.len());
+                            locals.registers(&f, r.pc - 1, &r.regs, extra, r.regs.len());
                         }
                         self.line_hook(&f, r.pc - 1)?;
                         if std::mem::take(&mut self.debug_state.hook_yield) {
@@ -1327,6 +1336,27 @@ impl Lua {
 mod tests {
     use super::*;
     use crate::chunk::{Upvalue, dump};
+
+    #[test]
+    fn fixed_frames_discard_surplus_roots_but_both_vararg_forms_keep_them() -> Result<()> {
+        for flags in [0, 1, 2] {
+            let proto = Proto {
+                flags,
+                max_stack: 3,
+                num_params: 1,
+                ..Proto::default()
+            };
+            let function = Rc::new(ByteFn::loaded(proto, Value::Nil));
+            let args = vec![Value::Int(1), Value::Nil, Value::Table(7)];
+            let frame = Frame::new(function, args)?;
+            assert_eq!(frame.varargs.is_some(), flags != 0);
+            assert_eq!(frame.read(0)?, Value::Int(1));
+            let mut retained = false;
+            frame.trace(&mut |value| retained |= *value == Value::Table(7));
+            assert_eq!(retained, flags != 0);
+        }
+        Ok(())
+    }
 
     #[test]
     fn open_scalar_tail_is_bounded_and_materializes_before_collectables() -> Result<()> {

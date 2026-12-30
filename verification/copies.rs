@@ -31,14 +31,14 @@ verus! {
         // END RUST
     }
 
-    fn retain_copy(released: &mut Vec<i64>, id: i64, live: usize) -> (keep: bool)
+    fn retain_copy(released: &mut Vec<i64>, id: i64, live: usize, alias: bool) -> (keep: bool)
         requires old(released).len()<usize::MAX,
         ensures
-            keep==(live!=0),
-            final(released)@==if live==0 { old(released)@.push(id) } else { old(released)@ },
+            keep==(live!=0 || alias),
+            final(released)@==if live==0 && !alias { old(released)@.push(id) } else { old(released)@ },
     {
         // START RUST
-        if live == 0 {
+        if live == 0 && !alias {
             released.push(id);
             false
         } else {
@@ -87,10 +87,10 @@ spec fn dead(counts:Seq<usize>,end:int) -> bool {
     forall |j:int| 0<=j<end ==> #[trigger] counts[j]==0
 }
 
-fn sweep(released:&mut Vec<i64>,id:i64,counts:&Vec<usize>) -> (keep:bool)
+fn sweep(released:&mut Vec<i64>,id:i64,counts:&Vec<usize>,alias:bool) -> (keep:bool)
     requires id>=2, old(released).len()<usize::MAX,
     ensures
-        keep==!dead(counts@,counts.len() as int),
+        keep==(alias || !dead(counts@,counts.len() as int)),
         final(released)@==if keep { old(released)@ } else { old(released)@.push(id) },
 {
     let mut i=0usize;
@@ -107,35 +107,35 @@ fn sweep(released:&mut Vec<i64>,id:i64,counts:&Vec<usize>) -> (keep:bool)
         if owner_alive(counts[i]) { live+=1; }
         i+=1;
     }
-    retain_copy(released,id,live)
+    retain_copy(released,id,live,alias)
 }
 
-spec fn retained(history:Seq<Vec<usize>>,n:int) -> bool {
-    forall |j:int| 0<=j<n ==> !dead(#[trigger] history[j]@,history[j].len() as int)
+spec fn retained(history:Seq<Vec<usize>>,aliases:Seq<bool>,n:int) -> bool {
+    forall |j:int| 0<=j<n ==> (aliases[j] || !dead(#[trigger] history[j]@,history[j].len() as int))
 }
 
 // Once the entry is removed it stops contributing notifications. Even
 // an arbitrarily long suffix of observations cannot release the ID twice.
-fn lifetime(released:&mut Vec<i64>,id:i64,history:&Vec<Vec<usize>>) -> (keep:bool)
-    requires id>=2, old(released).len()<usize::MAX,
+fn lifetime(released:&mut Vec<i64>,id:i64,history:&Vec<Vec<usize>>,aliases:&Vec<bool>) -> (keep:bool)
+    requires aliases.len()==history.len(), id>=2, old(released).len()<usize::MAX,
     ensures
-        keep==retained(history@,history.len() as int),
+        keep==retained(history@,aliases@,history.len() as int),
         final(released)@==if keep { old(released)@ } else { old(released)@.push(id) },
 {
     let mut i=0usize;
     let mut keep=true;
     while i<history.len()
         invariant
-            i<=history.len(), id>=2, old(released).len()<usize::MAX,
-            keep==retained(history@,i as int),
+            aliases.len()==history.len(), i<=history.len(), id>=2, old(released).len()<usize::MAX,
+            keep==retained(history@,aliases@,i as int),
             released@==if keep { old(released)@ } else { old(released)@.push(id) },
         decreases history.len()-i,
     {
         proof {
-            assert(retained(history@,i+1)==(retained(history@,i as int)
-                && !dead(history@[i as int]@,history@[i as int].len() as int)));
+            assert(retained(history@,aliases@,i+1)==(retained(history@,aliases@,i as int)
+                && (aliases@[i as int] || !dead(history@[i as int]@,history@[i as int].len() as int))));
         }
-        if keep { keep=sweep(released,id,&history[i]); }
+        if keep { keep=sweep(released,id,&history[i],aliases[i]); }
         i+=1;
     }
     keep

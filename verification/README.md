@@ -128,9 +128,12 @@ starting at 2, classify weak owners and release empty entries. Exhaustion
 at the largest i64 cannot wrap or reuse an ID. The map model compares
 nonempty short strings by bytes and long strings by allocation identity.
 It assumes a live allocation has immutable contents. For one export and
-every finite sequence of owner-count vectors, the model queues exactly
-one notification at the first sweep with no live owners and none before
-or after. Hash map iteration, reference counts, empty-string ID 1,
+every finite sequence of owner-count vectors and matching short-string
+alias flags, the model queues exactly one notification at the first
+sweep with neither live owners nor an alias, and none before or after.
+Alias discovery currently considers ordinary table keys, values and
+the active C stack. A short string stored solely inside another frame
+or a prototype can still be missed. Hash map iteration, reference counts, empty-string ID 1,
 transport and C deallocation are outside this model.
 
 [hook_mailbox.rs](hook_mailbox.rs) models one reader, a setter and an
