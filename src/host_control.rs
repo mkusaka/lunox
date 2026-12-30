@@ -69,12 +69,15 @@ impl Lua {
     }
 
     #[cfg(target_os = "linux")]
-    pub(super) fn host_string_allocation_due(&mut self, text: &std::rc::Rc<Vec<u8>>) -> bool {
+    pub(super) fn host_string_allocation_bytes(&self, text: &std::rc::Rc<Vec<u8>>) -> usize {
         let fresh = text.as_slice() != b"not enough memory"
             && self.peer.as_ref().unwrap().copies.published(text).is_none();
-        let bytes =
-            usize::try_from(crate::vm::gc::string_bytes(text.len(), fresh)).unwrap_or(usize::MAX);
-        self.host_allocation_due(bytes)
+        usize::try_from(crate::vm::gc::string_bytes(text.len(), fresh)).unwrap_or(usize::MAX)
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) fn host_string_allocation_due(&mut self, text: &std::rc::Rc<Vec<u8>>) -> bool {
+        self.host_allocation_due(self.host_string_allocation_bytes(text))
     }
 
     #[cfg(target_os = "linux")]

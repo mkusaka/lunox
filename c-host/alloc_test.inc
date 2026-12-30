@@ -8699,6 +8699,198 @@ static void checked_string_allocation(StringAllocation allocation,int fail) {
     assert(!probe.ledger.live);
 }
 
+typedef enum { BEFORE_THREAD, BEFORE_READER, BEFORE_BUFFER } Preallocation;
+typedef struct {
+    Ledger ledger;
+    Preallocation allocation;
+    int active, finalized, attempts, reads, fail;
+} BeforeCheckpoint;
+
+static void *before_checkpoint_alloc(void *ud,void *p,size_t old,size_t bytes) {
+    BeforeCheckpoint *probe=ud;
+    size_t kind=probe->allocation==BEFORE_THREAD ? LUA_TTHREAD : LUA_TTABLE;
+    if (probe->active && !p && bytes && old==kind) {
+        assert(probe->finalized==1);
+        ++probe->attempts;
+        if (probe->fail) return NULL;
+    }
+    return tracked_alloc(&probe->ledger,p,old,bytes);
+}
+
+static int before_checkpoint_finalizer(lua_State *L) {
+    void *ud;
+    lua_getallocf(L,&ud);
+    BeforeCheckpoint *probe=ud;
+    assert(probe->active && !probe->finalized && !probe->attempts && !probe->reads);
+    ++probe->finalized;
+    return 0;
+}
+
+static const char *before_checkpoint_reader(lua_State *L,void *ud,size_t *size) {
+    (void)L;
+    BeforeCheckpoint *probe=ud;
+    assert(probe->finalized==1 && probe->attempts>0);
+    if (probe->reads++) return NULL;
+    *size=8;
+    return "return 1";
+}
+
+static int allocate_after_checkpoint(lua_State *L) {
+    void *ud;
+    lua_getallocf(L,&ud);
+    BeforeCheckpoint *probe=ud;
+    probe->active=1;
+    lua_gc(L,LUA_GCRESTART);
+    if (probe->allocation==BEFORE_THREAD) {
+        lua_State *thread=lua_newthread(L);
+        assert(thread && lua_tothread(L,-1)==thread);
+        lua_pop(L,1);
+    } else {
+        int status=probe->allocation==BEFORE_READER ?
+            lua_load(L,before_checkpoint_reader,probe,"=checkpoint","t") :
+            luaL_loadstring(L,"return 1");
+        assert(status==(probe->fail ? LUA_ERRMEM : LUA_OK));
+        assert(lua_type(L,-1)==(probe->fail ? LUA_TSTRING : LUA_TFUNCTION));
+        lua_pop(L,1);
+    }
+    assert(probe->finalized==1);
+    return 0;
+}
+
+static void run_preallocation_checkpoint(Preallocation allocation,int fail) {
+    BeforeCheckpoint probe={.allocation=allocation,.fail=fail};
+    lua_State *L=lua_newstate(before_checkpoint_alloc,&probe,1);
+    assert(L);
+    lua_gc(L,LUA_GCSTOP);
+    lua_gc(L,LUA_GCPARAM,LUA_GCPSTEPSIZE,0);
+    lua_newtable(L);
+    lua_newtable(L);
+    lua_pushcfunction(L,before_checkpoint_finalizer);
+    lua_setfield(L,-2,"__gc");
+    lua_setmetatable(L,-2);
+    lua_pop(L,1);
+
+    lua_pushcfunction(L,allocate_after_checkpoint);
+    int status=lua_pcall(L,0,0,0);
+    assert(status==(fail && allocation==BEFORE_THREAD ? LUA_ERRMEM : LUA_OK));
+    assert(probe.finalized==1 && probe.attempts>0);
+    if (fail) assert(probe.attempts==2);
+    assert(probe.reads==(!fail && allocation==BEFORE_READER ? 2 : 0));
+    lua_close(L);
+    assert(!probe.ledger.live);
+}
+
+typedef enum { POST_CLOSURE, POST_CONCAT, POST_FORMAT, POST_VFORMAT } PostAllocation;
+typedef struct {
+    Ledger ledger;
+    PostAllocation allocation;
+    int finalized, active, fail;
+    char *input;
+    void *scratch;
+} AfterCheckpoint;
+
+static void *after_checkpoint_alloc(void *ud,void *p,size_t old,size_t bytes) {
+    AfterCheckpoint *probe=ud;
+    int refused=probe->fail==1 ? old==LUA_TSTRING : probe->fail==2 && old==0;
+    if (probe->active && refused && !p && bytes>(1u<<19)) {
+        ++probe->ledger.denied;
+        return NULL;
+    }
+    int scratch=(p && p==probe->scratch) || (!p && !old && bytes>(1u<<19));
+    void *result=tracked_alloc(&probe->ledger,p,old,bytes);
+    if (scratch && (!bytes || result)) probe->scratch=result;
+    return result;
+}
+
+static int after_checkpoint_finalizer(lua_State *L) {
+    void *ud;
+    lua_getallocf(L,&ud);
+    AfterCheckpoint *probe=ud;
+    assert(!probe->scratch && !probe->finalized);
+    ++probe->finalized;
+    return 0;
+}
+
+static int checked_closure(lua_State *L) {
+    lua_pushvalue(L,lua_upvalueindex(1));
+    return 1;
+}
+
+static const char *checked_vformat(lua_State *L,const char *fmt,...) {
+    va_list args;
+    va_start(args,fmt);
+    const char *result=lua_pushvfstring(L,fmt,args);
+    va_end(args);
+    return result;
+}
+
+static int allocate_before_postcheckpoint(lua_State *L) {
+    void *ud;
+    lua_getallocf(L,&ud);
+    AfterCheckpoint *probe=ud;
+    if (probe->allocation==POST_CONCAT) {
+        lua_pushlstring(L,probe->input,1u<<20);
+        lua_pushliteral(L,"!");
+    }
+    probe->active=1;
+    lua_gc(L,LUA_GCRESTART);
+    if (probe->allocation==POST_CLOSURE) {
+        lua_pushcfunction(L,checked_closure);
+        assert(!probe->finalized);
+        lua_pop(L,1);
+        lua_pushinteger(L,421);
+        lua_pushcclosure(L,checked_closure,1);
+        assert(probe->finalized==1 && lua_tocfunction(L,-1)==checked_closure);
+        lua_call(L,0,1);
+        assert(lua_tointeger(L,-1)==421);
+    } else if (probe->allocation==POST_CONCAT) {
+        lua_concat(L,0);
+        assert(!probe->finalized);
+        lua_pop(L,1);
+        lua_concat(L,2);
+        assert(probe->finalized==1 && lua_rawlen(L,-1)==(1u<<20)+1);
+    } else {
+        const char *result=probe->allocation==POST_FORMAT ?
+            lua_pushfstring(L,"%s",probe->input) : checked_vformat(L,"%s",probe->input);
+        assert(!probe->scratch);
+        if (probe->fail) {
+            assert(probe->finalized==(probe->fail==2) && !result && lua_gettop(L)==0);
+        } else {
+            assert(probe->finalized==1 && result && !memcmp(result,probe->input,(1u<<20)+1));
+        }
+    }
+    return 0;
+}
+
+static void run_postallocation_checkpoint(PostAllocation allocation,int fail) {
+    AfterCheckpoint probe={.allocation=allocation,.fail=fail};
+    probe.input=malloc((1u<<20)+1);
+    assert(probe.input);
+    memset(probe.input,'x',1u<<20);
+    probe.input[1u<<20]=0;
+    lua_State *L=lua_newstate(after_checkpoint_alloc,&probe,1);
+    assert(L);
+    lua_gc(L,LUA_GCSTOP);
+    lua_gc(L,LUA_GCPARAM,LUA_GCPSTEPSIZE,0);
+    lua_newtable(L);
+    lua_newtable(L);
+    lua_pushcfunction(L,after_checkpoint_finalizer);
+    lua_setfield(L,-2,"__gc");
+    lua_setmetatable(L,-2);
+    lua_pop(L,1);
+
+    lua_pushcfunction(L,allocate_before_postcheckpoint);
+    int status=lua_pcall(L,0,0,0);
+    int memory=fail && allocation==POST_FORMAT;
+    assert(status==(memory ? LUA_ERRMEM : LUA_OK));
+    int finalized=!fail || (fail==2 && allocation==POST_VFORMAT);
+    assert(!probe.scratch && probe.finalized==finalized);
+    assert(probe.ledger.denied==(fail ? 2u : 0u));
+    lua_close(L);
+    assert(probe.finalized==1 && !probe.ledger.live);
+    free(probe.input);
+}
+
 static void guest_finalizer_reservation(void) {
     FinalLedger log={0};
     lua_State *L=lua_newstate(guest_final_alloc,&log,1);
@@ -8827,6 +9019,17 @@ static void alloc_test(void) {
         checked_string_allocation(CHECK_FLOAT,failure);
         checked_string_allocation(CHECK_EXTERNAL,failure);
         checked_string_allocation(CHECK_BORROWED,failure);
+    }
+    for (int fail=0;fail<=1;++fail) {
+        run_preallocation_checkpoint(BEFORE_THREAD,fail);
+        run_preallocation_checkpoint(BEFORE_READER,fail);
+        run_preallocation_checkpoint(BEFORE_BUFFER,fail);
+    }
+    run_postallocation_checkpoint(POST_CLOSURE,0);
+    run_postallocation_checkpoint(POST_CONCAT,0);
+    for (int fail=0;fail<=2;++fail) {
+        run_postallocation_checkpoint(POST_FORMAT,fail);
+        run_postallocation_checkpoint(POST_VFORMAT,fail);
     }
     frame_layout(0);
     frame_layout(1);

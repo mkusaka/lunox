@@ -135,6 +135,255 @@ proof fn discharge(stack:Seq<Activation>,n:nat)
         // END RUST
     }
 
+// Suspended handlers still catch but cost no native call on resume.
+// Only a native call opened above the current floor can discharge a
+// count. The normal-return and error paths use this same transition.
+fn leave_native_boundary(
+    native_depth: &mut usize, floor: usize, index: usize, base: Option<usize>,
+)
+    requires floor <= *old(native_depth),
+    ensures
+        floor <= *final(native_depth) <= *old(native_depth),
+        *final(native_depth) == if *old(native_depth) > floor && (index == 0 || base.is_none()) {
+            *old(native_depth) - 1
+        } else {
+            *old(native_depth) as int
+        },
+{
+    if *native_depth > floor && charged_boundary(index, base) {
+        *native_depth -= 1;
+    }
+}
+
+// A successful admission increments the live charge. The new boundary
+// is charged, so returning or catching at it repays exactly that increment.
+fn complete_new_protected_boundary(
+    native_depth: &mut usize, floor: usize, index: usize, base: Option<usize>,
+) -> (entered: bool)
+    requires
+        floor <= *old(native_depth) < usize::MAX,
+        index == 0 || base.is_none(),
+    ensures
+        entered == (*old(native_depth) + 1 < 200),
+        *final(native_depth) == *old(native_depth),
+{
+    if *native_depth + 1 >= 200 {
+        false
+    } else {
+        *native_depth += 1;
+        leave_native_boundary(native_depth, floor, index, base);
+        true
+    }
+}
+
+// Replaying a parked stack begins at the resume frame's single native
+// charge. Unwinding any number of parked handlers at that floor cannot
+// reduce it, even for frames that were charged before suspending.
+fn unwind_parked_boundaries(
+    native_depth: &mut usize, floor: usize, parked: &[(usize, Option<usize>)],
+)
+    requires *old(native_depth) == floor,
+    ensures *final(native_depth) == floor,
+{
+    let mut i = parked.len();
+    while i != 0
+        invariant i <= parked.len(), *native_depth == floor,
+        decreases i,
+    {
+        i -= 1;
+        let (index, base) = parked[i];
+        leave_native_boundary(native_depth, floor, index, base);
+    }
+}
+
+fn protected_entry_depth(
+    native_depth: &mut usize, parked: &[Activation], synchronous: bool,
+) -> (floor: usize)
+    requires
+        synchronous ==> *old(native_depth) + parked@.len() <= usize::MAX,
+        !synchronous ==> *old(native_depth) < usize::MAX,
+    ensures
+        synchronous ==> floor == *old(native_depth)
+            && *final(native_depth) == floor + charges(parked@, parked@.len()),
+        !synchronous ==> floor == *old(native_depth) + 1
+            && *final(native_depth) == floor,
+{
+    if synchronous {
+        let outer = *native_depth;
+        *native_depth += charged_depth(parked);
+        outer
+    } else {
+        *native_depth += 1;
+        *native_depth
+    }
+}
+
+// Synchronous handlers project active normal closes into native depth.
+// Coroutine dispatch already charged those calls before the failure.
+fn protected_recovery_depth(
+    native_depth: &mut usize, floor: usize, normal_closes: usize,
+    message_handler: bool, coroutine_resume: bool, pending_closer: bool,
+) -> (handler_depth: Option<usize>)
+    requires
+        floor <= *old(native_depth),
+        message_handler && !coroutine_resume ==> *old(native_depth) + normal_closes <= usize::MAX,
+        coroutine_resume && pending_closer ==> floor < usize::MAX,
+    ensures
+        message_handler && !coroutine_resume
+            ==> handler_depth == Some((*old(native_depth) + normal_closes) as usize),
+        message_handler && coroutine_resume ==> handler_depth == Some(*old(native_depth)),
+        !message_handler ==> handler_depth.is_none(),
+        !coroutine_resume ==> *final(native_depth) == *old(native_depth),
+        coroutine_resume && !pending_closer ==> *final(native_depth) == floor,
+        coroutine_resume && pending_closer ==> *final(native_depth) == floor + 1,
+{
+    let handler_depth = if message_handler {
+        let failing_depth = *native_depth;
+        if !coroutine_resume {
+            *native_depth += normal_closes;
+        }
+        let observed = *native_depth;
+        *native_depth = failing_depth;
+        Some(observed)
+    } else {
+        None
+    };
+    if coroutine_resume {
+        *native_depth = floor;
+        if pending_closer {
+            *native_depth += 1;
+        }
+    }
+    handler_depth
+}
+
+// A named call contributes one logical native level only during coroutine
+// execution. A caller supplies the frame's single outstanding marker.
+fn begin_native_dispatch(
+    native_depth: &mut usize, marker: &mut bool, resumed: bool, named: bool,
+) -> (admitted: bool)
+    requires !*old(marker), *old(native_depth) < usize::MAX,
+    ensures
+        admitted == (!resumed || !named || *old(native_depth) + 1 < 200),
+        *final(marker) == (resumed && named && admitted),
+        *final(native_depth) == if *final(marker) {
+            *old(native_depth) + 1
+        } else {
+            *old(native_depth) as int
+        },
+{
+    if resumed && named {
+        if *native_depth + 1 >= 200 {
+            return false;
+        }
+        *native_depth += 1;
+        *marker = true;
+    }
+    true
+}
+
+fn end_native_dispatch(native_depth: &mut usize, marker: &mut bool, floor: usize)
+    requires floor <= *old(native_depth),
+    ensures
+        !*final(marker),
+        floor <= *final(native_depth),
+        *final(native_depth) == if *old(marker) && *old(native_depth) > floor {
+            *old(native_depth) - 1
+        } else {
+            *old(native_depth) as int
+        },
+{
+    let pending = *marker;
+    *marker = false;
+    if pending && *native_depth > floor {
+        *native_depth -= 1;
+    }
+}
+
+// A normal return to this same frame balances the dispatch charge
+// when the intervening callee has balanced its own native operations.
+fn balanced_native_dispatch(
+    native_depth: &mut usize, floor: usize, resumed: bool, named: bool,
+) -> (admitted: bool)
+    requires floor <= *old(native_depth) < usize::MAX,
+    ensures
+        admitted == (!resumed || !named || *old(native_depth) + 1 < 200),
+        *final(native_depth) == *old(native_depth),
+{
+    let mut pending = false;
+    let admitted = begin_native_dispatch(native_depth, &mut pending, resumed, named);
+    if admitted {
+        end_native_dispatch(native_depth, &mut pending, floor);
+    }
+    admitted
+}
+
+// A saved continuation can carry markers from many calls on the previous
+// native stack. Replaying their returns at the restored floor clears each
+// marker without charging or repaying any of those calls a second time.
+fn replay_parked_dispatch_returns(native_depth: &mut usize, floor: usize, markers: &mut [bool])
+    requires *old(native_depth) == floor,
+    ensures
+        *final(native_depth) == floor,
+        final(markers)@.len() == old(markers)@.len(),
+        forall|j: int| 0 <= j < final(markers)@.len() ==> !(#[trigger] final(markers)@[j]),
+{
+    let mut i = 0;
+    while i < markers.len()
+        invariant
+            i <= markers.len(),
+            markers@.len() == old(markers)@.len(),
+            *native_depth == floor,
+            forall|j: int| 0 <= j < i ==> !(#[trigger] markers@[j]),
+        decreases markers.len() - i,
+    {
+        let mut pending = markers[i];
+        end_native_dispatch(native_depth, &mut pending, floor);
+        markers[i] = pending;
+        i += 1;
+    }
+}
+
+enum ResumeExit {
+    Yield,
+    Return,
+    Failure,
+}
+
+enum DispatchStorage {
+    Suspended,
+    Discarded,
+    Failed,
+}
+
+// A stopped resume restores its caller's native depth before publishing
+// the coroutine state. Stored markers carry no native charges into it.
+fn leave_dispatch_resume(
+    native_depth: &mut usize, outer: usize, stop: ResumeExit,
+) -> (state: DispatchStorage)
+    ensures
+        *final(native_depth) == outer,
+        matches!(state, DispatchStorage::Suspended) == matches!(stop, ResumeExit::Yield),
+        matches!(state, DispatchStorage::Discarded) == matches!(stop, ResumeExit::Return),
+        matches!(state, DispatchStorage::Failed) == matches!(stop, ResumeExit::Failure),
+{
+    *native_depth = outer;
+    match stop {
+        ResumeExit::Yield => DispatchStorage::Suspended,
+        ResumeExit::Return => DispatchStorage::Discarded,
+        ResumeExit::Failure => DispatchStorage::Failed,
+    }
+}
+
+// The budget after resume depends on the floor, not on how many
+// suspended pcall/xpcall records are still available to catch errors.
+proof fn resumed_native_budget(outer: nat, parked: Seq<Activation>, extra: nat)
+    requires outer + 1 < 200,
+    ensures
+        (outer + 1 + extra < 200) <==> extra <= 198 - outer,
+        outer == 1 ==> ((outer + 1 + extra < 200) <==> extra <= 197),
+{}
+
 // Count the suffix of active normal closes. A protected failure
 // cancels the earlier native charge before any recovery callbacks.
 spec fn depth(stack:Seq<Activation>,n:nat) -> nat

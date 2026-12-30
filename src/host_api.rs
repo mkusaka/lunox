@@ -81,6 +81,8 @@ pub(super) struct Peer {
     thread_handles: std::collections::HashSet<usize>,
     // The bool identifies an active C lua_gc request.
     gc_top: Option<(usize, bool)>,
+    #[cfg(target_os = "linux")]
+    api_concat_depth: Option<usize>,
     stack_bytes: std::collections::HashMap<usize, (usize, usize)>,
     // Coroutine and stack prefix beneath a direct host call.
     call_bases: Vec<(usize, usize)>,
@@ -563,6 +565,8 @@ impl Lua {
             patterns: Default::default(),
             thread_handles: Default::default(),
             gc_top: None,
+            #[cfg(target_os = "linux")]
+            api_concat_depth: None,
             stack_bytes: Default::default(),
             call_bases: Vec::new(),
             call_roots: Vec::new(),
@@ -2023,8 +2027,22 @@ impl Lua {
     }
 
     #[cfg(target_os = "linux")]
+    fn host_concat_debt(&self, value: &Value) -> usize {
+        match (&self.peer, value) {
+            (Some(peer), Bytes(text)) if peer.api_concat_depth == Some(self.depth) => {
+                self.host_string_allocation_bytes(text)
+            }
+            _ => 0,
+        }
+    }
+
+    #[cfg(target_os = "linux")]
     pub(super) fn host_concat_operand(&mut self, text: &Value) -> Result<()> {
+        let bytes = self.host_concat_debt(text);
         self.host_string_result(text)?;
+        if bytes != 0 {
+            self.host_allocation_due(bytes);
+        }
         if self.peer.is_some()
             && let Bytes(bytes) = text
         {
@@ -2035,10 +2053,14 @@ impl Lua {
 
     #[cfg(target_os = "linux")]
     pub(super) fn host_concat_result(&mut self, value: &Value) -> Result<()> {
+        let bytes = self.host_concat_debt(value);
         let fresh = matches!(value, Bytes(text)
             if !self.collector.recent_slots.is_empty()
                 && self.peer.as_ref().is_some_and(|p| p.copies.published(text).is_none()));
         self.host_string_result(value)?;
+        if bytes != 0 {
+            self.host_allocation_due(bytes);
+        }
         if fresh {
             self.collector.recent_slots.clear();
         }
@@ -2128,7 +2150,7 @@ impl Lua {
         match op {
             "open" => self.host_open(a)?,
             "library" => s.values.push(self.peer_library(Value::bytes(data))?),
-            "createtable" | "tablelayout" | "tablecommit" => {
+            "createtable" | "parseranchor" | "tablelayout" | "tablecommit" => {
                 let array = usize::try_from(a).map_err(|_| "negative array size")?;
                 let hash = usize::try_from(b).map_err(|_| "negative hash size")?;
                 let layout = super::storage::host_capacity(array, hash)?;
@@ -2254,6 +2276,10 @@ impl Lua {
                 .push(self.traceback(&[if b == 0 { Nil } else { Value::bytes(data) }, Int(a)])?),
             "newthread" | "tothread" => {
                 let value = if op == "newthread" {
+                    #[cfg(target_os = "linux")]
+                    if self.host_allocation_due(0) {
+                        self.host_allocation_step(&s.values);
+                    }
                     self.api_thread(s, "newthread")?;
                     self.collector.recent_slots.clear();
                     s.get(-1)
@@ -2268,7 +2294,13 @@ impl Lua {
                     -1
                 }
             }
-            "top" => n = s.top(),
+            "top" | "loadtop" => {
+                #[cfg(target_os = "linux")]
+                if op == "loadtop" && self.host_allocation_due(0) {
+                    self.host_allocation_step(&s.values);
+                }
+                n = s.top();
+            }
             "toclose" | "closeslot" => {
                 let slot = count(if a < 0 { s.top() + 1 + a } else { a })?;
                 if slot == 0 || slot > s.values.len() {
@@ -2502,6 +2534,10 @@ impl Lua {
                     let peer = self.peer.as_mut().ok_or("no host")?;
                     n = peer.identity(super::gc::Object::Function(id))?;
                     self.collector.recent_slots.clear();
+                    #[cfg(target_os = "linux")]
+                    if self.host_allocation_due(32 + count(b)? * 16) {
+                        n = -n;
+                    }
                 }
             }
             "isloadmem" => {
@@ -2682,7 +2718,26 @@ impl Lua {
                 s.values.truncate(base);
                 s.values.push(v);
             }
-            "concat" => self.host_concat(s, count(a)?)?,
+            "concat" => {
+                let count = count(a)?;
+                #[cfg(target_os = "linux")]
+                let previous = self
+                    .peer
+                    .as_mut()
+                    .unwrap()
+                    .api_concat_depth
+                    .replace(self.depth);
+                let result = self.host_concat(s, count);
+                #[cfg(target_os = "linux")]
+                {
+                    self.peer.as_mut().unwrap().api_concat_depth = previous;
+                }
+                result?;
+                #[cfg(target_os = "linux")]
+                if count > 0 && self.host_allocation_due(0) {
+                    self.host_allocation_step(&s.values);
+                }
+            }
             "gc" => {
                 let peer = self.peer.as_mut().unwrap();
                 let prefix = thread_prefix(&peer.call_bases, self.threads.current);

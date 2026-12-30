@@ -232,6 +232,7 @@ pub(super) struct Frame {
     pub(super) exposed_error: Option<std::cell::Cell<usize>>,
     varargs: Option<super::locals::Extra>,
     suspension: Suspension,
+    pub(super) native_dispatch: bool,
     concat: Option<(u16, u16)>,
     closers: CloseStack,
     // A yielding __close may suspend either CLOSE or RETURN. The latter
@@ -694,6 +695,7 @@ impl Frame {
             // frame, even when no mutable vararg cells need to be shared.
             varargs: shared_extra(extra),
             suspension: Suspension::default(),
+            native_dispatch: false,
             concat: None,
             closers: CloseStack::default(),
             closing: None,

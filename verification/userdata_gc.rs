@@ -871,6 +871,290 @@ verus! {
         }
     }
 
+
+    enum PreallocationRequest {
+        NewThread,
+        ExistingThread,
+        LoadTop,
+        StackTop,
+        ParserAnchor,
+    }
+
+    // Only these public operations request the zero-charge checkpoint.
+    // Looking up an existing thread or publishing the private parser
+    // anchor must not start a second automatic collection.
+    fn check_preallocation(
+        op: PreallocationRequest, paused: bool, finalizing: bool, channel: bool,
+        debt: &mut usize, threshold: usize,
+    ) -> (step: bool)
+        ensures
+            *final(debt) == *old(debt),
+            step == (
+                matches!(op, PreallocationRequest::NewThread | PreallocationRequest::LoadTop)
+                && !paused && !finalizing && channel && *old(debt) >= threshold
+            ),
+    {
+        if matches!(op, PreallocationRequest::NewThread | PreallocationRequest::LoadTop) {
+            host_allocation_due(paused, finalizing, channel, debt, 0, threshold)
+        } else {
+            false
+        }
+    }
+
+    // Use the post-checkpoint thread counter and caller stack. A
+    // refused worker allocation never publishes a new thread ID.
+    fn allocate_thread_after_step(
+        stack: &mut Vec<u64>, next: &mut u64, accepted: bool,
+    ) -> (child: Option<u64>)
+        requires old(stack)@.len() < usize::MAX,
+        ensures
+            child.is_some() == (accepted && *old(next) < u64::MAX),
+            child.is_some() ==> child.unwrap() == *final(next)
+                && *final(next) == *old(next) + 1 && final(stack)@ == old(stack)@.push(child.unwrap()),
+            child.is_none() ==> *final(next) == *old(next) && final(stack)@ == old(stack)@,
+    {
+        if !accepted {
+            return None;
+        }
+        let id = next.checked_add(1)?;
+        *next = id;
+        stack.push(id);
+        Some(id)
+    }
+
+    // The C wrapper and its initial stack allocate separately.
+    // If the second operation is refused, the unpublished wrapper
+    // is freed; the worker's rooted thread identity has not changed.
+    fn finish_new_thread(
+        worker_id: Option<u64>, wrapper_ok: bool, initial_stack_ok: bool,
+    ) -> (out: (Option<u64>, bool))
+        ensures
+            out.0.is_some() == (worker_id.is_some() && wrapper_ok && initial_stack_ok),
+            out.0.is_some() ==> out.0 == worker_id,
+            out.1 == (worker_id.is_some() && wrapper_ok && !initial_stack_ok),
+    {
+        if worker_id.is_none() || !wrapper_ok {
+            return (None, false);
+        }
+        if !initial_stack_ok {
+            return (None, true);
+        }
+        (worker_id, false)
+    }
+
+    enum PreallocationEvent {
+        Checkpoint,
+        WorkerThread,
+        CThreadWrapper,
+        CThreadStack,
+        FreeThreadWrapper,
+        ProtectedParser,
+        ParserAnchor,
+        Reader,
+    }
+
+    fn newthread_preallocation(
+        stack: &mut Vec<u64>, next: &mut u64, paused: bool, finalizing: bool,
+        channel: bool, debt: &mut usize, threshold: usize,
+        worker_ok: bool, wrapper_ok: bool, initial_stack_ok: bool,
+    ) -> (out: (Option<u64>, Vec<PreallocationEvent>))
+        requires old(stack)@.len() < usize::MAX,
+        ensures ({
+            let step = !paused && !finalizing && channel && *old(debt) >= threshold;
+            let before = if step { seq![PreallocationEvent::Checkpoint] } else { Seq::empty() };
+            let worker = worker_ok && *old(next) < u64::MAX;
+            let wrapper = worker && wrapper_ok;
+            &&& *final(debt) == *old(debt)
+            &&& out.0.is_some() == (wrapper && initial_stack_ok)
+            &&& worker ==> final(stack)@ == old(stack)@.push(*final(next))
+                && *final(next) == *old(next) + 1
+            &&& !worker ==> final(stack)@ == old(stack)@ && *final(next) == *old(next)
+            &&& out.1@ == before + seq![PreallocationEvent::WorkerThread]
+                + (if worker { seq![PreallocationEvent::CThreadWrapper] } else { Seq::empty() })
+                + (if wrapper { seq![PreallocationEvent::CThreadStack] } else { Seq::empty() })
+                + (if wrapper && !initial_stack_ok { seq![PreallocationEvent::FreeThreadWrapper] }
+                   else { Seq::empty() })
+        }),
+    {
+        let mut events = Vec::new();
+        if check_preallocation(PreallocationRequest::NewThread, paused, finalizing, channel, debt, threshold) {
+            events.push(PreallocationEvent::Checkpoint);
+        }
+        events.push(PreallocationEvent::WorkerThread);
+        let worker_id = allocate_thread_after_step(stack, next, worker_ok);
+        if worker_id.is_some() {
+            events.push(PreallocationEvent::CThreadWrapper);
+            if wrapper_ok {
+                events.push(PreallocationEvent::CThreadStack);
+            }
+        }
+        let (result, free) = finish_new_thread(worker_id, wrapper_ok, initial_stack_ok);
+        if free {
+            events.push(PreallocationEvent::FreeThreadWrapper);
+        }
+        (result, events)
+    }
+
+    // The load base comes from the current stack after loadtop has
+    // completed. Opening the protected parser and reserving its anchor
+    // happen later, and a refusal cannot reach the first reader.
+    fn begin_protected_load(
+        previous_top: usize, post_step_top: usize, paused: bool, finalizing: bool,
+        channel: bool, debt: &mut usize, threshold: usize, anchor_ok: bool, reader: bool,
+    ) -> (out: (usize, Vec<PreallocationEvent>))
+        ensures ({
+            let step = !paused && !finalizing && channel && *old(debt) >= threshold;
+            let before = if step { seq![PreallocationEvent::Checkpoint] } else { Seq::empty() };
+            &&& *final(debt) == *old(debt)
+            &&& out.0 == if step { post_step_top } else { previous_top }
+            &&& out.1@ == before + seq![PreallocationEvent::ProtectedParser, PreallocationEvent::ParserAnchor]
+                + (if anchor_ok && reader { seq![PreallocationEvent::Reader] } else { Seq::empty() })
+        }),
+    {
+        let mut events = Vec::new();
+        let step = check_preallocation(PreallocationRequest::LoadTop, paused, finalizing, channel, debt, threshold);
+        let base = if step {
+            events.push(PreallocationEvent::Checkpoint);
+            post_step_top
+        } else {
+            previous_top
+        };
+        events.push(PreallocationEvent::ProtectedParser);
+        let repeat = check_preallocation(PreallocationRequest::ParserAnchor, paused, finalizing,
+            channel, debt, threshold);
+        assert(!repeat);
+        events.push(PreallocationEvent::ParserAnchor);
+        if anchor_ok && reader {
+            events.push(PreallocationEvent::Reader);
+        }
+        (base, events)
+    }
+
+    // Keep one function or diagnostic immediately above the captured
+    // post-checkpoint base, discarding any parser-owned excess slots.
+    fn finish_protected_load(stack: &mut Vec<u64>, base: usize)
+        requires base < old(stack)@.len(),
+        ensures final(stack)@ == old(stack)@.take(base as int).push(old(stack)@.last()),
+    {
+        if stack.len() > base + 1 {
+            let last = stack[stack.len() - 1];
+            stack.set(base, last);
+            stack.truncate(base + 1);
+        }
+        assert(stack@ =~= old(stack)@.take(base as int).push(old(stack)@.last()));
+    }
+
+
+    fn plan_closure_checkpoint(
+        upvalues: usize, identity: i64, paused: bool, finalizing: bool,
+        channel: bool, debt: &mut usize, threshold: usize,
+    ) -> (wire: i64)
+        requires upvalues <= 255, identity > 0, usize::MAX >= 4112,
+        ensures
+            upvalues == 0 ==> wire == 0 && *final(debt) == *old(debt),
+            upvalues != 0 ==> (wire == identity || wire == -identity),
+            upvalues != 0 ==> (wire < 0) == (!paused && !finalizing && channel
+                && *final(debt) >= threshold),
+            upvalues != 0 && !paused && !finalizing && channel
+                ==> *final(debt) == charged_debt(*old(debt), (32 + upvalues * 16) as usize),
+            upvalues != 0 && (paused || finalizing || !channel)
+                ==> *final(debt) == *old(debt),
+    {
+        if upvalues == 0 {
+            0
+        } else if host_allocation_due(paused, finalizing, channel, debt,
+            32 + upvalues * 16, threshold) {
+            -identity
+        } else {
+            identity
+        }
+    }
+
+    fn finish_closure_checkpoint(upvalues: usize, wire: i64, allocated: bool)
+        -> (out: (Option<i64>, bool))
+        ensures
+            out.0.is_some() == (upvalues > 0 && allocated && wire != 0 && wire != i64::MIN),
+            out.0.is_some() ==> out.0.unwrap() > 0,
+            out.0.is_some() && wire < 0 ==> out.0.unwrap() as int == -(wire as int),
+            out.0.is_some() && wire > 0 ==> out.0.unwrap() == wire,
+            out.1 == (out.0.is_some() && wire < 0),
+    {
+        if upvalues == 0 || !allocated || wire == 0 || wire == i64::MIN {
+            (None, false)
+        } else {
+            let published = if wire < 0 { -wire } else { wire };
+            (Some(published), wire < 0)
+        }
+    }
+
+    // Operand and result paths debit only after successfully publishing a
+    // string at the active C concat scope's depth. The returned hint is ignored.
+    fn concat_publication_debt(
+        scope: Option<usize>, depth: usize, is_string: bool, published: bool,
+        bytes: usize, paused: bool, finalizing: bool, channel: bool, debt: &mut usize,
+        threshold: usize,
+    )
+        ensures
+            *final(debt) == if scope == Some(depth) && is_string && published
+                && bytes != 0 && !paused && !finalizing && channel {
+                charged_debt(*old(debt), bytes)
+            } else {
+                *old(debt) as int
+            },
+    {
+        let charge = if scope == Some(depth) && is_string { bytes } else { 0 };
+        if published && charge != 0 {
+            host_allocation_due(paused, finalizing, channel, debt, charge, threshold);
+        }
+    }
+
+    fn finish_concat_checkpoint(
+        scope: &mut Option<usize>, saved: Option<usize>, count: usize, succeeded: bool,
+        paused: bool, finalizing: bool, channel: bool, debt: &mut usize, threshold: usize,
+    ) -> (step: bool)
+        ensures
+            *final(scope) == saved,
+            *final(debt) == *old(debt),
+            step == (succeeded && count > 0 && !paused && !finalizing && channel
+                && *old(debt) >= threshold),
+    {
+        *scope = saved;
+        succeeded && count > 0
+            && host_allocation_due(paused, finalizing, channel, debt, 0, threshold)
+    }
+
+    struct FormatScope {
+        scratch_live: bool,
+        local_handler: bool,
+        local_varargs: bool,
+        top: usize,
+    }
+
+    // The protected helper releases scratch and reinstates the enclosing
+    // handler before either wrapper can request GC or propagate refusal.
+    fn finish_format_checkpoint(
+        scope: &mut FormatScope, saved_top: usize, exported: bool, hint: bool, copy_started: bool, variadic: bool,
+    ) -> (out: (bool, bool))
+        requires old(scope).local_varargs == variadic,
+        ensures
+            !final(scope).scratch_live && !final(scope).local_handler && !final(scope).local_varargs,
+            !exported ==> final(scope).top == saved_top,
+            exported ==> final(scope).top == old(scope).top,
+            out.0 == ((exported && hint) || (!exported && !copy_started && !variadic)),
+            out.1 == (!exported && variadic),
+    {
+        scope.local_handler = false;
+        scope.scratch_live = false;
+        if !exported {
+            scope.top = saved_top;
+        }
+        if variadic {
+            scope.local_varargs = false;
+        }
+        ((exported && hint) || (!exported && !copy_started && !variadic),
+            !exported && variadic)
+    }
+
 }
 
 // BEGIN userdata_create
@@ -973,12 +1257,15 @@ verus! {
 // }
 //
 // #[cfg(target_os = "linux")]
-// pub(super) fn host_string_allocation_due(&mut self, text: &std::rc::Rc<Vec<u8>>) -> bool {
+// pub(super) fn host_string_allocation_bytes(&self, text: &std::rc::Rc<Vec<u8>>) -> usize {
 //     let fresh = text.as_slice() != b"not enough memory"
 //         && self.peer.as_ref().unwrap().copies.published(text).is_none();
-//     let bytes =
-//         usize::try_from(crate::vm::gc::string_bytes(text.len(), fresh)).unwrap_or(usize::MAX);
-//     self.host_allocation_due(bytes)
+//     usize::try_from(crate::vm::gc::string_bytes(text.len(), fresh)).unwrap_or(usize::MAX)
+// }
+//
+// #[cfg(target_os = "linux")]
+// pub(super) fn host_string_allocation_due(&mut self, text: &std::rc::Rc<Vec<u8>>) -> bool {
+//     self.host_allocation_due(self.host_string_allocation_bytes(text))
 // }
 //
 // #[cfg(target_os = "linux")]
@@ -1106,7 +1393,7 @@ verus! {
 // END userdata_dispose_reply
 
 // BEGIN worker_table
-// "createtable" | "tablelayout" | "tablecommit" => {
+// "createtable" | "parseranchor" | "tablelayout" | "tablecommit" => {
 //     let array = usize::try_from(a).map_err(|_| "negative array size")?;
 //     let hash = usize::try_from(b).map_err(|_| "negative hash size")?;
 //     let layout = super::storage::host_capacity(array, hash)?;
@@ -1230,12 +1517,17 @@ verus! {
 // END table_identity_decode
 
 // BEGIN client_string_push
-// const char *lua_pushlstring(lua_State *L,const char *s,size_t n) {
+// static const char *push_string_copy(lua_State *L,const char *s,size_t n,int *step) {
 //     if (!string_allocation(n)) {
 //         lua_pushliteral(L,"memory allocation error: block too big");lua_error(L);
 //     }
-//     int64_t step=request(L,"push",4,1,s,n);
-//     const char *text=lua_tostring(L,-1);
+//     *step=request(L,"push",4,1,s,n)!=0;
+//     return lua_tostring(L,-1);
+// }
+//
+// const char *lua_pushlstring(lua_State *L,const char *s,size_t n) {
+//     int step;
+//     const char *text=push_string_copy(L,s,n,&step);
 //     if (step) R("allocationgc",0,0);
 //     return text;
 // }
@@ -1614,3 +1906,281 @@ verus! {
 //     Ok(())
 // }
 // END numeric_stack_put
+
+// BEGIN thread_preallocation
+// "newthread" | "tothread" => {
+//     let value = if op == "newthread" {
+//         #[cfg(target_os = "linux")]
+//         if self.host_allocation_due(0) {
+//             self.host_allocation_step(&s.values);
+//         }
+//         self.api_thread(s, "newthread")?;
+//         self.collector.recent_slots.clear();
+//         s.get(-1)
+//     } else {
+//         x
+//     };
+//     n = if let Thread(id) = value {
+//         let peer = self.peer.as_mut().ok_or("no host")?;
+//         peer.thread_handles.insert(id);
+//         id as i64
+//     } else {
+//         -1
+//     }
+// }
+// END thread_preallocation
+
+// BEGIN load_preallocation
+// "top" | "loadtop" => {
+//     #[cfg(target_os = "linux")]
+//     if op == "loadtop" && self.host_allocation_due(0) {
+//         self.host_allocation_step(&s.values);
+//     }
+//     n = s.top();
+// }
+// END load_preallocation
+
+// BEGIN worker_thread_publish
+// if command == "newthread" {
+//     self.test_alloc(size_of::<State>())?;
+//     self.threads.next = self.threads.next.checked_add(1).ok_or("too many threads")?;
+//     let id = self.threads.next;
+//     self.threads.states.insert(id, State::New(Value::Nil));
+//     self.threads.inherit_hook(id, &self.debug_state);
+//     self.roots.value(&Value::Thread(id));
+//     s.values.push(Value::Thread(id));
+//     return Ok(());
+// }
+// END worker_thread_publish
+
+// BEGIN client_thread_allocate
+// lua_State *lua_newthread(lua_State *L) {
+//     /* The completed request has rooted the new child on L. Issue any
+//      * emergency request through L before publishing its C wrapper. */
+//     int64_t tid=R("newthread",0,0);
+//     lua_State *t=acquire_thread(L,tid,1);
+//     if (!t && tid>=0) client_oom(L);
+//     return t;
+// }
+// END client_thread_allocate
+
+// BEGIN client_thread_wrapper
+// static lua_State *acquire_thread(lua_State *L, int64_t tid, int between_requests) {
+//     lua_State *main = owner(L);
+//     if (!tid) return main;
+//     if (tid < 0) return NULL;
+//     for (lua_State *t=main->next_thread; t; t=t->next_thread)
+//         if (t->tid == tid) return t;
+//     ThreadBox *box = between_requests
+//         ? retry_resize(L,NULL,LUA_TTHREAD,sizeof(*box))
+//         : client_resize(L,NULL,LUA_TTHREAD,sizeof(*box));
+//     if (!box && !between_requests) box=client_resize(L,NULL,LUA_TTHREAD,sizeof(*box));
+//     if (!box) return NULL;
+//     memset(box,0,sizeof(*box));
+//     memcpy(box->extra,lua_getextraspace(main),LUA_EXTRASPACE);
+//     lua_State *t = &box->state;
+//     init_hook_updates(t);
+//     t->main = main;
+//     if (!init_stack(t,between_requests ? L : NULL)) {
+//         client_resize(L,box,sizeof(*box),0);
+//         return NULL;
+//     }
+//     t->fd = main->fd;
+//     t->tid = tid;
+//     t->next_thread = main->next_thread;
+//     main->next_thread = t;
+//     return t;
+// }
+// END client_thread_wrapper
+
+// BEGIN client_load_enter
+// static int protected_load(lua_State *L,lua_Reader read_fn,void *ud,
+//                           const char *input,size_t input_len,const char *name,const char *mode) {
+//     /* The checkpoint precedes the protected parser and its first
+//      * allocation. Re-read the caller top after any finalizer. */
+//     int base=(int)R("loadtop",0,0);
+//     int reading=L->reading;
+//     L->reading=1;
+//     jmp_buf scope;
+//     jmp_buf *previous=L->handler;
+//     char *volatile bytes=NULL;
+//     FixedInput *volatile parts=NULL;
+//     FunctionAddress *volatile pending=NULL;
+//     volatile size_t capacity=0;
+//     int status;
+//     L->handler=&scope;
+//     switch (setjmp(scope)) {
+//     case 4: status=LUA_ERRMEM; break;
+//     default: status=LUA_ERRRUN; break;
+//     case 0: {
+//         size_t size=0;
+//         size_t threshold=1;
+//         int fixed=0;
+//         /* Lua publishes a parser anchor before entering the first reader.
+//          * Its table allocation can fail even for a contiguous input. */
+//         identity(L,R("parseranchor",0,0),LUA_TTABLE);
+// END client_load_enter
+
+// BEGIN client_load_finish
+//     /* Keep only the new function or error above the caller's prefix. */
+//     if (lua_gettop(L)>base+1) {
+//         lua_replace(L,base+1);
+//         lua_settop(L,base+1);
+//     }
+//     return status;
+// }
+// END client_load_finish
+
+// BEGIN worker_closure_checkpoint
+// if b > 0 {
+//     let peer = self.peer.as_mut().ok_or("no host")?;
+//     n = peer.identity(super::gc::Object::Function(id))?;
+//     self.collector.recent_slots.clear();
+//     #[cfg(target_os = "linux")]
+//     if self.host_allocation_due(32 + count(b)? * 16) {
+//         n = -n;
+//     }
+// }
+// END worker_closure_checkpoint
+
+// BEGIN client_closure_checkpoint
+// void lua_pushcclosure(lua_State *L,lua_CFunction fn,int n) {
+//     if (n<0 || n>255) client_oom(L);
+//     if (!n) {
+//         for (size_t j=0;j<sizeof(natives)/sizeof(*natives);++j) {
+//             if (fn==natives[j]) { R("native",j,0); return; }
+//         }
+//     }
+//     int64_t handle=try_callback_handle(L,fn);
+//     if (!handle) client_oom(L);
+//     int64_t id=R("closure",handle,n);
+//     if (n) {
+//         size_t bytes=closure_extent((size_t)n,1);
+//         FunctionAddress *closure=retry_resize(L,NULL,LUA_TFUNCTION,bytes);
+//         if (!closure) client_oom(L);
+//         if (!id || id==INT64_MIN) abort();
+//         publish_function(L,id<0 ? -id : id,closure,bytes,fn);
+//         if (id<0) R("allocationgc",0,0);
+//     }
+// }
+// END client_closure_checkpoint
+
+// BEGIN worker_concat_debit
+// #[cfg(target_os = "linux")]
+// fn host_concat_debt(&self, value: &Value) -> usize {
+//     match (&self.peer, value) {
+//         (Some(peer), Bytes(text)) if peer.api_concat_depth == Some(self.depth) => {
+//             self.host_string_allocation_bytes(text)
+//         }
+//         _ => 0,
+//     }
+// }
+//
+// #[cfg(target_os = "linux")]
+// pub(super) fn host_concat_operand(&mut self, text: &Value) -> Result<()> {
+//     let bytes = self.host_concat_debt(text);
+//     self.host_string_result(text)?;
+//     if bytes != 0 {
+//         self.host_allocation_due(bytes);
+//     }
+//     if self.peer.is_some()
+//         && let Bytes(bytes) = text
+//     {
+//         self.collector.numeric_operand(bytes);
+//     }
+//     Ok(())
+// }
+//
+// #[cfg(target_os = "linux")]
+// pub(super) fn host_concat_result(&mut self, value: &Value) -> Result<()> {
+//     let bytes = self.host_concat_debt(value);
+//     let fresh = matches!(value, Bytes(text)
+//         if !self.collector.recent_slots.is_empty()
+//             && self.peer.as_ref().is_some_and(|p| p.copies.published(text).is_none()));
+//     self.host_string_result(value)?;
+//     if bytes != 0 {
+//         self.host_allocation_due(bytes);
+//     }
+//     if fresh {
+//         self.collector.recent_slots.clear();
+//     }
+//     Ok(())
+// }
+// END worker_concat_debit
+
+// BEGIN worker_concat_checkpoint
+// "concat" => {
+//     let count = count(a)?;
+//     #[cfg(target_os = "linux")]
+//     let previous = self
+//         .peer
+//         .as_mut()
+//         .unwrap()
+//         .api_concat_depth
+//         .replace(self.depth);
+//     let result = self.host_concat(s, count);
+//     #[cfg(target_os = "linux")]
+//     {
+//         self.peer.as_mut().unwrap().api_concat_depth = previous;
+//     }
+//     result?;
+//     #[cfg(target_os = "linux")]
+//     if count > 0 && self.host_allocation_due(0) {
+//         self.host_allocation_step(&s.values);
+//     }
+// }
+// END worker_concat_checkpoint
+
+// BEGIN client_format_checkpoint
+// static const char *aux_protected_format(lua_State *L, FormatBuffer *buffer,
+//                                         const char *fmt, va_list args) {
+//     int top = lua_gettop(L);
+//     jmp_buf scope;
+//     jmp_buf *previous = L->handler;
+//     L->handler = &scope;
+//     if (setjmp(scope)) {
+//         L->handler = previous;
+//         format_release(buffer);
+//         /* Lua 5.5.1 leaves the previous top intact on allocation failure. */
+//         lua_settop(L, top);
+//         return NULL;
+//     }
+//     const char *result = aux_format_into(L, buffer, fmt, args);
+//     L->handler = previous;
+//     format_release(buffer);
+//     return result;
+// }
+//
+// static const char *format_string(lua_State *L,const char *fmt,va_list args,int *step) {
+//     /* Keep the modified buffer outside the function that calls setjmp. */
+//     FormatBuffer buffer={.L=L};
+//     buffer.data=buffer.local;
+//     buffer.capacity=sizeof(buffer.local);
+//     const char *text=aux_protected_format(L,&buffer,fmt,args);
+//     *step=text ? buffer.step : !buffer.copy_started;
+//     return text;
+// }
+//
+// const char *lua_pushvfstring(lua_State *L,const char *fmt,va_list args) {
+//     int step;
+//     const char *text=format_string(L,fmt,args,&step);
+//     if (step) R("allocationgc",0,0);
+//     return text;
+// }
+//
+// const char *lua_pushfstring(lua_State *L,const char *fmt,...) {
+//     va_list args;
+//     int step;
+//     va_start(args,fmt);
+//     const char *text=format_string(L,fmt,args,&step);
+//     va_end(args);
+//     if (!text) client_oom(L);
+//     if (step) R("allocationgc",0,0);
+//     return text;
+// }
+// END client_format_checkpoint
+
+// BEGIN client_format_export
+// buffer->copy_started=1;
+// return push_string_copy(L,buffer->data,buffer->used,&buffer->step);
+// END client_format_export

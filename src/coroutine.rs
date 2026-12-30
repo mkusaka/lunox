@@ -827,6 +827,8 @@ impl Lua {
         stack: &mut Stack,
         mut action: ByteExit,
         resumed_error: &mut bool,
+        native_floor: usize,
+        coroutine_resume: bool,
     ) -> Result<Stop> {
         let mut redirects = 0;
         let mut tail = false;
@@ -1227,7 +1229,14 @@ impl Lua {
                     }
                 }
                 ByteExit::Return(mut values) => match stack.last_mut() {
-                    Some(Activation::Lua(frame)) => frame.accept(values)?,
+                    Some(Activation::Lua(frame)) => {
+                        if std::mem::take(&mut frame.native_dispatch)
+                            && self.native_depth > native_floor
+                        {
+                            self.native_depth -= 1;
+                        }
+                        frame.accept(values)?;
+                    }
                     Some(Activation::Api(_)) => {
                         let Some(Activation::Api(continuation)) = stack.pop() else {
                             return Err("missing API frame".into());
@@ -1273,7 +1282,9 @@ impl Lua {
                         match stack.pop() {
                             Some(Activation::Pairs) => values.resize(4, Value::Nil),
                             Some(Activation::Protected(_, base)) => {
-                                if charged_boundary(stack.len(), base) {
+                                if self.native_depth > native_floor
+                                    && charged_boundary(stack.len(), base)
+                                {
                                     self.native_depth -= 1;
                                 }
                                 values.insert(0, Value::Bool(true));
@@ -1307,6 +1318,24 @@ impl Lua {
             action = match self.step_frame(frame)? {
                 Step::HookYield => return Ok(Stop::Yield(vec![])),
                 Step::Call(target, args, call_name) => {
+                    // Lua enters metamethods and generic iterators through
+                    // luaD_call. Ordinary CALL (including __call redirects)
+                    // continues in the interpreter without that native level.
+                    if coroutine_resume && call_name.is_some() {
+                        if self.native_depth + 1 >= super::NATIVE_LIMIT {
+                            let mut site = self.error_location(0);
+                            if site.is_none()
+                                && frame
+                                    .last_instruction()
+                                    .is_some_and(|(f, _)| f.proto.source.is_none())
+                            {
+                                site = Some(b"?:?: ".to_vec());
+                            }
+                            return Err(self.operand_error(site, "C stack overflow".into(), None));
+                        }
+                        self.native_depth += 1;
+                        frame.native_dispatch = true;
+                    }
                     name = call_name;
                     ByteExit::TailCall(target, args)
                 }
@@ -1328,19 +1357,31 @@ impl Lua {
     }
 
     fn run_protected_stack(&mut self, stack: &mut Stack, action: ByteExit) -> Result<Stop> {
-        // Suspended pcall frames belong to this activation only. Restore
-        // the caller's count on every exit, including yields and errors.
+        // A fresh synchronous entry includes the host protection record.
+        // Only this native invocation pays for it.
         let outer = self.native_depth;
         self.native_depth += charged_depth(stack);
-        let result = self.resume_protected(stack, action);
+        let result = self.resume_protected(stack, action, outer, false);
         self.native_depth = outer;
         result
     }
 
-    fn resume_protected(&mut self, stack: &mut Stack, mut action: ByteExit) -> Result<Stop> {
+    fn resume_protected(
+        &mut self,
+        stack: &mut Stack,
+        mut action: ByteExit,
+        native_floor: usize,
+        coroutine_resume: bool,
+    ) -> Result<Stop> {
         'resume: loop {
             let mut resumed_error = false;
-            let mut message = match self.run_stack(stack, action, &mut resumed_error) {
+            let mut message = match self.run_stack(
+                stack,
+                action,
+                &mut resumed_error,
+                native_floor,
+                coroutine_resume,
+            ) {
                 Ok(stop) => return Ok(stop),
                 Err(msg) => msg,
             };
@@ -1367,9 +1408,17 @@ impl Lua {
                     None
                 };
                 let outer = self.native_depth;
-                self.native_depth += normal_close_depth(stack);
+                if !coroutine_resume {
+                    self.native_depth += normal_close_depth(stack);
+                }
                 self.pending_error = Some(self.retry_handler(handler, slot, &message));
                 self.native_depth = outer;
+            }
+            // lua_resume catches the throw outside the native calls. The
+            // message handler saw the failing depth, while recovery runs
+            // from the resumer's saved level, even without an earlier yield.
+            if coroutine_resume {
+                self.native_depth = native_floor;
             }
             // Keep the register frames for pending closers, but remove
             // failed activations from the debugger before entering __close.
@@ -1390,6 +1439,9 @@ impl Lua {
                     let method = self.metamethod(&value, "__close");
                     let error = self.take_protected_error(&message);
                     self.roots.value(&error);
+                    if coroutine_resume {
+                        self.native_depth += 1;
+                    }
                     action = suspend_closer(stack, method, value, error, message);
                     continue 'resume;
                 }
@@ -1417,7 +1469,7 @@ impl Lua {
             } else {
                 stack[index] = Activation::Forward;
             }
-            if charged_boundary(index, base) {
+            if self.native_depth > native_floor && charged_boundary(index, base) {
                 self.native_depth -= 1;
             }
             #[cfg(feature = "c-host")]
@@ -1496,7 +1548,12 @@ impl Lua {
             std::mem::take(&mut self.threads.peer_recovered),
             std::mem::replace(&mut self.threads.peer_resume_depth, self.native_depth),
         );
-        let mut outcome = start.and_then(|()| self.run_protected_stack(&mut stack, action));
+        // A yield has unwound the native calls of all parked handlers.
+        // They still catch errors, but only new calls above this floor
+        // can add or remove a native level during this resume.
+        let native_floor = self.native_depth;
+        let mut outcome =
+            start.and_then(|()| self.resume_protected(&mut stack, action, native_floor, true));
         #[cfg(feature = "c-host")]
         {
             (self.threads.peer_recovered, self.threads.peer_resume_depth) = parent;

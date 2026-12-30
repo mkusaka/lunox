@@ -1631,12 +1631,17 @@ void lua_pushinteger(lua_State *L,lua_Integer n) { R("push",3,n); }
 void lua_pushnumber(lua_State *L,lua_Number n) {
     R("push",5,number_bits(&n));
 }
-const char *lua_pushlstring(lua_State *L,const char *s,size_t n) {
+static const char *push_string_copy(lua_State *L,const char *s,size_t n,int *step) {
     if (!string_allocation(n)) {
         lua_pushliteral(L,"memory allocation error: block too big");lua_error(L);
     }
-    int64_t step=request(L,"push",4,1,s,n);
-    const char *text=lua_tostring(L,-1);
+    *step=request(L,"push",4,1,s,n)!=0;
+    return lua_tostring(L,-1);
+}
+
+const char *lua_pushlstring(lua_State *L,const char *s,size_t n) {
+    int step;
+    const char *text=push_string_copy(L,s,n,&step);
     if (step) R("allocationgc",0,0);
     return text;
 }
@@ -1709,7 +1714,9 @@ void lua_pushcclosure(lua_State *L,lua_CFunction fn,int n) {
         size_t bytes=closure_extent((size_t)n,1);
         FunctionAddress *closure=retry_resize(L,NULL,LUA_TFUNCTION,bytes);
         if (!closure) client_oom(L);
-        publish_function(L,id,closure,bytes,fn);
+        if (!id || id==INT64_MIN) abort();
+        publish_function(L,id<0 ? -id : id,closure,bytes,fn);
+        if (id<0) R("allocationgc",0,0);
     }
 }
 static lua_CFunction callback_address(lua_State *L,int64_t h) {
@@ -2200,7 +2207,9 @@ static FunctionAddress *parser_closure(lua_State *L,const char *source,size_t si
  * A borrowed contiguous buffer needs no second copy on the C side. */
 static int protected_load(lua_State *L,lua_Reader read_fn,void *ud,
                           const char *input,size_t input_len,const char *name,const char *mode) {
-    int base=lua_gettop(L);
+    /* The checkpoint precedes the protected parser and its first
+     * allocation. Re-read the caller top after any finalizer. */
+    int base=(int)R("loadtop",0,0);
     int reading=L->reading;
     L->reading=1;
     jmp_buf scope;
@@ -2220,7 +2229,7 @@ static int protected_load(lua_State *L,lua_Reader read_fn,void *ud,
         int fixed=0;
         /* Lua publishes a parser anchor before entering the first reader.
          * Its table allocation can fail even for a contiguous input. */
-        lua_newtable(L);
+        identity(L,R("parseranchor",0,0),LUA_TTABLE);
         const char *source=read_fn ? NULL : input;
         while (read_fn) {
             size_t len=0;

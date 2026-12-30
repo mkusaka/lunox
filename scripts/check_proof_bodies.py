@@ -4851,7 +4851,6 @@ impl HostStrings {
             (vm, "if outcome.is_ok() && shutdown.is_none() {\n                        self.failed_normal_close(&msg);"),
             (vm, "let transformed = self.transform_close_error(message, true);\n        record_close_success(&mut self.close_handler, transformed);"),
             (vm, "self.native_depth += usize::from(normal);\n                self.pending_error = Some(self.retry_handler(function, slot, message));\n                self.native_depth = outer;"),
-            (rust, "self.native_depth += normal_close_depth(stack);\n                self.pending_error = Some(self.retry_handler(handler, slot, &message));\n                self.native_depth = outer;"),
         ):
             if source.count(text) != 1:
                 raise ValueError("review native close depth or transformation timing")
@@ -4864,10 +4863,45 @@ impl HostStrings {
         {"""
         bracket = """        let outer = self.native_depth;
         self.native_depth += charged_depth(stack);
-        let result = self.resume_protected(stack, action);
+        let result = self.resume_protected(stack, action, outer, false);
         self.native_depth = outer;
         result"""
-        if verus.count(clauses) != 1 or rust.count(bracket) != 1:
+        replay = """        let native_floor = self.native_depth;
+        let mut outcome =
+            start.and_then(|()| self.resume_protected(&mut stack, action, native_floor, true));"""
+        resume_frame = """        let outer_depth = self.native_depth;
+        self.native_depth += 1;"""
+        handler = """                let outer = self.native_depth;
+                if !coroutine_resume {
+                    self.native_depth += normal_close_depth(stack);
+                }
+                self.pending_error = Some(self.retry_handler(handler, slot, &message));
+                self.native_depth = outer;"""
+        recover = """            if coroutine_resume {
+                self.native_depth = native_floor;
+            }"""
+        closer = """                    if coroutine_resume {
+                        self.native_depth += 1;
+                    }
+                    action = suspend_closer(stack, method, value, error, message);"""
+        if (any(rust.count(piece) != 1 for piece in (handler, recover, closer))
+                or not rust.index(handler) < rust.index(recover) < rust.index(closer)):
+            raise ValueError("review message handler and coroutine recovery depth")
+        exit_states = (
+            "let (state, result) = match outcome {",
+            "(State::Suspended(stack), Ok(values))",
+            "(State::Dead, Ok(values))",
+            "(State::Failed(stack, error.clone(), kind), Err(error))",
+        )
+        restore = "self.native_depth = outer_depth;"
+        if (any(rust.count(piece) != 1 for piece in (*exit_states, restore))
+                or not all(rust.index(restore) < rust.index(piece) for piece in exit_states)):
+            raise ValueError("review resume restoration before dispatch state publication")
+        if (verus.count(clauses) != 1 or rust.count(bracket) != 1
+                or rust.count(replay) != 1 or rust.count(resume_frame) != 1
+                or rust.count("self.native_depth = outer_depth;") != 1
+                or rust.index(resume_frame) >= rust.index(replay)
+                or rust.index(replay) >= rust.index("self.native_depth = outer_depth;")):
             raise ValueError("review native protection accounting and depth restoration")
         verus = verus.replace(clauses, "        while i != 0 {")
     if name == "protected_boundary":
@@ -4876,9 +4910,52 @@ impl HostStrings {
 fn charged_boundary(index: usize, base: Option<usize>) -> bool {
     index == 0 || base.is_none()
 }"""
+        run_stack = """            let mut message = match self.run_stack(
+                stack,
+                action,
+                &mut resumed_error,
+                native_floor,
+                coroutine_resume,
+            ) {"""
+        enter_dispatch = """                    if coroutine_resume && call_name.is_some() {
+                        if self.native_depth + 1 >= super::NATIVE_LIMIT {
+                            let mut site = self.error_location(0);
+                            if site.is_none()
+                                && frame
+                                    .last_instruction()
+                                    .is_some_and(|(f, _)| f.proto.source.is_none())
+                            {
+                                site = Some(b"?:?: ".to_vec());
+                            }
+                            return Err(self.operand_error(site, "C stack overflow".into(), None));
+                        }
+                        self.native_depth += 1;
+                        frame.native_dispatch = true;
+                    }
+                    name = call_name;"""
+        leave_dispatch = """                        if std::mem::take(&mut frame.native_dispatch)
+                            && self.native_depth > native_floor
+                        {
+                            self.native_depth -= 1;
+                        }
+                        frame.accept(values)?;"""
+        bytevm = (ROOT / "src/bytevm.rs").read_text(encoding="utf8")
+        vm = (ROOT / "src/vm.rs").read_text(encoding="utf8")
+        if (any(rust.count(piece) != 1 for piece in (enter_dispatch, leave_dispatch))
+                or vm.count("const NATIVE_LIMIT: usize = 200;") != 1
+                or bytevm.count("native_dispatch: false,") != 1
+                or bytevm.count('Step::Call(f, args, Some((event, "metamethod")))') != 1
+                or bytevm.count('Some(("close", "metamethod")),') != 1
+                or bytevm.count('Some(("for iterator", "for iterator")),') != 1
+                or bytevm.count("Step::Call(callee, argv, None)") != 2):
+            raise ValueError("review named native dispatch entry and repayment")
         if (rust.count(charged) != 1 or rust.count("charged_boundary(") != 4
-                or rust.count("if charged_boundary(stack.len(), base) {\n                                    self.native_depth -= 1;") != 1
-                or rust.count("if charged_boundary(index, base) {\n                self.native_depth -= 1;") != 1
+                or rust.count("if self.native_depth > native_floor\n"
+                              "                                    && charged_boundary(stack.len(), base)\n"
+                              "                                {\n                                    self.native_depth -= 1;") != 1
+                or rust.count("if self.native_depth > native_floor && charged_boundary(index, base) {\n"
+                              "                self.native_depth -= 1;") != 1
+                or rust.count(run_stack) != 1
                 or rust.count("if charged_boundary(i, *base)") != 1):
             raise ValueError("review active versus suspended protection charges")
         clauses = """        while i != 0
@@ -8223,6 +8300,13 @@ def check_userdata_gc():
         ("userdata_rejection", "c-host/client.c"),
         ("userdata_dispose_reply", "c-host/client.c"),
         ("worker_table", "src/host_api.rs"),
+        ("thread_preallocation", "src/host_api.rs"),
+        ("load_preallocation", "src/host_api.rs"),
+        ("worker_thread_publish", "src/coroutine.rs"),
+        ("client_thread_allocate", "c-host/threads.inc"),
+        ("client_thread_wrapper", "c-host/child_alloc.inc"),
+        ("client_load_enter", "c-host/client.c"),
+        ("client_load_finish", "c-host/client.c"),
         ("client_table", "c-host/client.c"),
         ("table_identity_decode", "c-host/reply_frame.h"),
         ("client_string_push", "c-host/client.c"),
@@ -8242,6 +8326,12 @@ def check_userdata_gc():
         ("numeric_stack_put", "src/test_stack.rs"),
         ("numeric_conversion_frame", "c-host/reply_frame.h"),
         ("numeric_conversion_tag", "src/host_reply.rs"),
+        ("worker_closure_checkpoint", "src/host_api.rs"),
+        ("client_closure_checkpoint", "c-host/client.c"),
+        ("worker_concat_debit", "src/host_api.rs"),
+        ("worker_concat_checkpoint", "src/host_api.rs"),
+        ("client_format_checkpoint", "c-host/auxiliary.inc"),
+        ("client_format_export", "c-host/auxiliary.inc"),
         ("collector_restart", "src/gc.rs"),
         ("string_layout", "src/gc.rs"),
         ("published_string_identity", "src/host_copies.rs"),

@@ -685,7 +685,18 @@ and control flow through callbacks.
   The comparison covers successful allocation, a transient refusal and
   permanent refusal for both number kinds and owned and borrowed strings.
   A finalizer can reenter C on these paths without recursively collecting.
-  Other allocation paths and shutdown have separate entry points.
+  The checkpoints for `lua_newthread` and `lua_load` run before creating a
+  child or opening the parser. The comparison observes finalizer order
+  before both the Lua reader and parser-anchor allocation, including
+  when the allocator refuses the new thread or anchor. Nonempty
+  concatenations and C closures with upvalues check GC after producing
+  their results. The format APIs run the checkpoint after releasing
+  their temporary buffer. In the allocation-refusal comparison,
+  `lua_pushvfstring` returns NULL and `lua_pushfstring` raises a memory
+  error. A refused temporary buffer can still allow the variadic-list
+  API's checkpoint to dispatch finalizers. When publication of the
+  result is refused, the next collection runs the finalizer. Shutdown
+  has a separate entry point.
   A direct call on a child selects its callback pointer, running thread
   and debug state, and restores the caller on success or error.
   During the call, the child can read and write the parent's C stack

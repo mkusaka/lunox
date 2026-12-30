@@ -3665,6 +3665,18 @@ rooted live slots.
 It does not prove capture completeness, GC reachability, or the
 availability of every failed activation during overflow.
 
+The [protected frame model](fragments/protected.rs) distinguishes
+fresh synchronous requests from parked handlers on a resumed thread.
+A resume adds one level to the caller's current native depth. Returning
+through old handlers cannot reduce that floor. On failure, a message
+handler sees the failing depth before recovery returns to the floor.
+A pending close then enters one native level. A VM-dispatched
+metamethod or iterator consumes a level until return or suspension.
+The model checks individual transitions and depth restoration.
+It assumes that the interpreter classifies the dispatch correctly.
+`resumed-protection.lua` compares depth limits before and after yields,
+handler and close calls, and resumers with different active depths.
+
 When ordinary Lua `xpcall` recovery starts, the runtime keeps the
 original handler slot rooted and reads it again before each attempt.
 The debug library can replace that function between attempts.
@@ -4304,6 +4316,31 @@ layout calculation, worker hint and client export ordering. It assumes
 the published copy remains rooted through the followup and abstracts
 pointer validity and allocator outcomes.
 
+For a C closure with upvalues, the worker charges 32 bytes plus 16 per
+upvalue and encodes the due hint in the sign of its positive identity.
+The client requests the checkpoint only after allocating and publishing
+that identity. Light C functions skip the charge and followup. The
+model assumes the underlying positive identity and abstracts allocation
+and publication outcomes.
+
+C API concatenation scopes string charges to the request's current VM
+depth. Successful operand or result publication can debit fresh string
+bytes. The request restores the prior scope before propagating an error
+or checking for a step. Positive successful counts check existing debt
+even if no new bytes were charged. The model takes string classification,
+freshness and publication success from the implementation and does not
+account for arbitrary callbacks during concatenation.
+
+The formatted-string path defers the string checkpoint until the C copy
+is available and scratch storage and the temporary handler are released.
+The variadic wrapper ends its own argument traversal before checkpoint
+or OOM. If formatting fails, the protected helper restores the old stack
+top. The va-list wrapper returns null and can recheck existing debt
+before returning when failure precedes copy startup. After copy startup,
+the va-list wrapper suppresses that followup. The variadic wrapper raises
+memory error without a followup. The model assumes protected cleanup
+completes.
+
 External-string publication charges the 32-byte borrowed or 48-byte
 owned wrapper after the value is on the worker stack. The byte span
 remains owned by the caller or its disposer. The rejection model calls
@@ -4326,6 +4363,19 @@ wrapper lifecycle, and restart. The proof assumes valid conversion
 targets and completed transport. It does not establish numeric
 formatting, pointer lifetime under an arbitrary callback or allocator
 progress.
+
+The `newthread` and protected load routes use a zero-charge
+checkpoint before allocating a child or opening the parser. The
+new-thread projection orders the checkpoint, worker publication,
+C wrapper and initial-stack allocation. If the initial stack is
+refused, it releases the unlinked wrapper while the worker thread
+remains rooted on the caller stack. The load records its base after
+the checkpoint and before opening its local protection boundary.
+The parser anchor makes no further automatic checkpoint, and a
+refused anchor cannot reach the first reader. On return, the cleanup
+keeps one Lua function or diagnostic at the recorded base. The
+proof takes the post-finalizer stack, allocator replies and completed
+request exchange as inputs and does not prove the parser or allocator.
 
 ### Pattern capture selection
 

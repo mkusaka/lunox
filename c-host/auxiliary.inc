@@ -3,6 +3,7 @@
 typedef struct {
     lua_State *L;
     size_t used, capacity;
+    int step,copy_started;
     char *data;
     char local[LUA_IDSIZE+LUA_N2SBUFFSZ+95];
 } FormatBuffer;
@@ -113,7 +114,8 @@ static const char *aux_format_into(lua_State *L, FormatBuffer *buffer,
         fmt = p + 2;
     }
     format_add(buffer,fmt,strlen(fmt));
-    return lua_pushlstring(L,buffer->data,buffer->used);
+    buffer->copy_started=1;
+    return push_string_copy(L,buffer->data,buffer->used,&buffer->step);
 }
 
 static const char *aux_protected_format(lua_State *L, FormatBuffer *buffer,
@@ -135,21 +137,32 @@ static const char *aux_protected_format(lua_State *L, FormatBuffer *buffer,
     return result;
 }
 
-const char *lua_pushvfstring(lua_State *L, const char *fmt, va_list args) {
+static const char *format_string(lua_State *L,const char *fmt,va_list args,int *step) {
     /* Keep the modified buffer outside the function that calls setjmp. */
     FormatBuffer buffer={.L=L};
     buffer.data=buffer.local;
     buffer.capacity=sizeof(buffer.local);
-    return aux_protected_format(L, &buffer, fmt, args);
+    const char *text=aux_protected_format(L,&buffer,fmt,args);
+    *step=text ? buffer.step : !buffer.copy_started;
+    return text;
 }
 
-const char *lua_pushfstring(lua_State *L, const char *fmt, ...) {
+const char *lua_pushvfstring(lua_State *L,const char *fmt,va_list args) {
+    int step;
+    const char *text=format_string(L,fmt,args,&step);
+    if (step) R("allocationgc",0,0);
+    return text;
+}
+
+const char *lua_pushfstring(lua_State *L,const char *fmt,...) {
     va_list args;
-    va_start(args, fmt);
-    const char *result = lua_pushvfstring(L, fmt, args);
+    int step;
+    va_start(args,fmt);
+    const char *text=format_string(L,fmt,args,&step);
     va_end(args);
-    if (!result) client_oom(L);
-    return result;
+    if (!text) client_oom(L);
+    if (step) R("allocationgc",0,0);
+    return text;
 }
 
 void luaL_where(lua_State *L, int level) {
