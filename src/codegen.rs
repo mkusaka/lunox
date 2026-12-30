@@ -1054,6 +1054,9 @@ impl Generator<'_> {
         Ok(())
     }
 
+    // Keep target resolution and conflict handling outside the dispatch
+    // loop shared by all statements, including call-only function bodies.
+    #[inline(never)]
     fn assign(&mut self, targets: &[Expr], values: &[Expr]) -> Result<()> {
         let mut next = self.top;
         if let ([Expr::Var(name)], [expr]) = (targets, values)
@@ -1092,27 +1095,37 @@ impl Generator<'_> {
                 return Ok(());
             }
         }
+        // With one destination no earlier operand needs protection.
+        // Use the same RHS adjustment and store order for both paths.
+        if let [expr] = targets {
+            let place = self.place(expr, &mut next)?;
+            return self.assign_places(&[place], values, next);
+        }
         let mut places = Vec::with_capacity(targets.len());
         for expr in targets {
             let place = self.place(expr, &mut next)?;
             self.protect(&mut places, place, &mut next)?;
             places.push(place);
         }
+        self.assign_places(&places, values, next)
+    }
+
+    fn assign_places(&mut self, places: &[Place], values: &[Expr], next: usize) -> Result<()> {
         // The final local RHS is read before the first store, even when
         // another LHS aliases that register. Earlier values need snapshots.
         if values.len() == places.len()
             && let Some((Expr::Var(name), earlier)) = values.split_last()
             && let Some(reg) = self.local(name)
         {
-            let place = places.pop().ok_or("missing assignment target")?;
+            let (&place, places) = places.split_last().ok_or("missing assignment target")?;
             self.adjust(earlier, next, earlier.len())?;
             self.store(place, reg)?;
-            for (i, place) in places.into_iter().enumerate().rev() {
+            for (i, &place) in places.iter().enumerate().rev() {
                 self.store(place, next + i)?;
             }
             return Ok(());
         }
-        if let ([place], [expr]) = (places.as_slice(), values) {
+        if let ([place], [expr]) = (places, values) {
             let table = match *place {
                 Place::Index(t, key) => Some((Op::Settable, t, key)),
                 Place::Integer(t, key) => Some((Op::Seti, t, key)),
@@ -1126,7 +1139,7 @@ impl Generator<'_> {
         }
         // Keep every table/key temporary below the entire RHS result list.
         self.adjust(values, next, places.len())?;
-        for (i, place) in places.into_iter().enumerate().rev() {
+        for (i, &place) in places.iter().enumerate().rev() {
             let value = next + i;
             self.store(place, value)?;
         }
@@ -1231,6 +1244,7 @@ impl Generator<'_> {
         }
     }
 
+    #[inline(never)]
     fn global_declaration(&mut self, names: &[String], exprs: &[Expr]) -> Result<()> {
         let base = self.top;
         let mut next = base;
@@ -1309,6 +1323,7 @@ impl Generator<'_> {
         Ok(())
     }
 
+    #[inline(never)]
     fn conditional(&mut self, branches: &[(Expr, Block)], fallback: &Block) -> Result<()> {
         let mut ends = Vec::new();
         for (index, (condition, body)) in branches.iter().enumerate() {
@@ -1374,6 +1389,7 @@ impl Generator<'_> {
         }
     }
 
+    #[inline(never)]
     fn while_loop(&mut self, condition: &Expr, body: &Block) -> Result<()> {
         let base = self.top;
         let outer = self.exits.len();
@@ -1399,6 +1415,7 @@ impl Generator<'_> {
         Ok(())
     }
 
+    #[inline(never)]
     fn repeat_loop(&mut self, body: &Block, condition: &Expr) -> Result<()> {
         let base = self.top;
         let outer = self.exits.len();
@@ -1436,6 +1453,7 @@ impl Generator<'_> {
         Ok(())
     }
 
+    #[inline(never)]
     fn numeric_loop(
         &mut self,
         name: &str,
@@ -1476,6 +1494,7 @@ impl Generator<'_> {
         Ok(())
     }
 
+    #[inline(never)]
     fn generic_loop(&mut self, names: &[String], values: &[Expr], body: &Block) -> Result<()> {
         let base = self.top;
         let outer = self.exits.len();
@@ -3361,6 +3380,32 @@ print(obj:sum(1),get():sum(2),obj:abcdefghijklmnopqrstuvwxyz0123456789abcdef(3),
                 ],
                 "{source}"
             );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn single_target_assignments_keep_operands_across_rhs_calls() -> Result<()> {
+        let source = br#"local t, i, n = {}, 1, 0
+local function rhs()
+  i = i + 1
+  n = n + 1
+  return 41, 42
+end
+t[i] = rhs()
+assert(t[1] == nil and t[2] == 41 and i == 2)
+local k = i
+t[k] = k
+t.name = k
+t[3] = k
+t[4] = 11, rhs()
+i = rhs()
+assert(t[2] == 2 and t.name == 2 and t[3] == 2 and t[4] == 11 and i == 41 and n == 3)"#;
+        let proto = compile_chunk(source, b"=single")?;
+        crate::validate::validate(&proto)?;
+        for strip in [false, true] {
+            let mut vm = crate::Lua::new();
+            vm.run_bytecode(&crate::chunk::dump(&proto, strip)?)?;
         }
         Ok(())
     }

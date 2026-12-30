@@ -714,6 +714,43 @@ mod tests {
     }
 
     #[test]
+    fn table_growth_keeps_protected_memory_status_in_named_chunks() -> Result<()> {
+        let source = br#"
+            local function check(store)
+                local failures = 0
+                for budget = 0, 64 do
+                    T.alloccount(budget)
+                    local result, status = T.testC("pcall 0 1 0; pushstatus; return 2", store)
+                    T.alloccount()
+                    if status == "OK" then
+                        assert(result and failures >= 2)
+                        return
+                    end
+                    assert(status == "not enough memory", status)
+                    assert(result == "not enough memory", result)
+                    failures = failures + 1
+                end
+                error("allocation budget exhausted")
+            end
+            check(function() local t = {} t[1] = 1 return t[1] == 1 end)
+            check(function() local t = {} t.x = 1 return t.x == 1 end)
+            check(function()
+                local t = {}
+                for i = 1, 10 do t[i] = i t[i .. "a"] = {} end
+                return t[10] == 10
+            end)
+        "#;
+        let mut vm = Lua::new();
+        vm.enable_test_api()?;
+        vm.run_script_named(source, &[], b"@growth.lua")?;
+        let proto = crate::codegen::compile_chunk(source, b"@growth.lua")?;
+        for strip in [false, true] {
+            vm.run_bytecode(&crate::chunk::dump(&proto, strip)?)?;
+        }
+        Ok(())
+    }
+
+    #[test]
     fn string_failure_does_not_publish_partial_results() -> Result<()> {
         let source = br#"
             local s=string.rep('x',100)

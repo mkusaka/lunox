@@ -1609,7 +1609,10 @@ impl Lua {
                         if matches!(err.as_str(), "table index is nil" | "table index is NaN") {
                             return self.instruction_error(r, err);
                         }
-                        if name == Opcode::Settabup {
+                        // A table resize can fail before any metamethod runs.
+                        // Adding a source location here changes the protected
+                        // call status from a memory error to a runtime error.
+                        if name == Opcode::Settabup || err == "not enough memory" {
                             err
                         } else {
                             self.register_error(r, a, err)
