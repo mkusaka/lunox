@@ -875,6 +875,11 @@ impl Lua {
     // Complete the selected bootstrap in the same frame. The standalone
     // constructor need not receive and then return a second full VM.
     fn bootstrap(command: bool) -> Self {
+        let mut primitive_metatables = [None; 7];
+        primitive_metatables[meta::STRING_PRIMITIVE] = Some(Builtin::StringMeta.id());
+        let mut readers = reader::Readers::default();
+        readers.file_metatable = Some(Builtin::FileMeta.id());
+        readers.stderr_id = Some(Builtin::Stderr.id());
         let mut lua = Self {
             original_libraries: true,
             initial_globals: if command {
@@ -882,11 +887,15 @@ impl Lua {
             } else {
                 storage::Globals::Embedded
             },
-            modules: [0; 3],
-            registry: 0,
+            modules: [
+                Builtin::Package.id(),
+                Builtin::Preload.id(),
+                Builtin::Loaded.id(),
+            ],
+            registry: Builtin::Registry.id(),
             tables: Vec::with_capacity(32),
             metatables: std::cell::LazyCell::new(|| HashMap::from(STREAMS)),
-            primitive_metatables: [None; 7],
+            primitive_metatables,
             functions: Vec::new(),
             callbacks: HashMap::new(),
             api_ids: None,
@@ -909,9 +918,9 @@ impl Lua {
             sync_dispatches: 0,
             budget: None,
             clock_origin: None,
-            stdout_id: 0,
+            stdout_id: Builtin::Stdout.id(),
             threads: Default::default(),
-            readers: Default::default(),
+            readers,
             debug_state: Default::default(),
             source_labels: Default::default(),
             upvalue_ids: Default::default(),
@@ -935,27 +944,73 @@ impl Lua {
             command_diagnostics: false,
             final_script: false,
         };
-        // Assemble the functions before writing the arena. A LazyCell
-        // contains space for a whole Table, and replacing one also needs
-        // to check whether the previous table requires a destructor.
-        let mut factories: TableFactories = [Table::new; Builtin::Os.id() + 1];
-        lua.init(&mut factories);
-        lua.init_string_metatable(&mut factories);
-        lua.open_io(&mut factories);
-        lua.open_package(&mut factories, command);
-        lua.open_registry(&mut factories);
         if command {
-            lua.install_command_defaults(&mut factories);
+            lua.clock_origin = Some(std::time::Instant::now());
+            lua.enable_command_diagnostics();
         }
-        let slots = Builtin::Os.id() + usize::from(command);
-        lua.tables
-            .extend(factories[..slots].iter().copied().map(TableSlot::new));
+        lua.install_boot_slots(command);
         lua
     }
 
-    #[inline]
-    fn init(&self, factories: &mut TableFactories) {
-        factories[0] = self.initial_globals.factory();
+    fn install_boot_slots(&mut self, command: bool) {
+        // Constant indices let codegen address the factories directly
+        // instead of loading pointers from a relocated static array.
+        macro_rules! install {
+            ($id:ident $(, $factory:expr)?) => {{
+                debug_assert_eq!(self.tables.len(), Builtin::$id.id());
+                let factory = Self::BOOT_FACTORIES[Builtin::$id.id()];
+                $(let factory = if command { $factory } else { factory };)?
+                self.tables.push(TableSlot::new(factory));
+            }};
+        }
+        install!(Global, Self::COMMAND_FACTORIES[0]);
+        install!(Math);
+        install!(Debug);
+        install!(StringLib);
+        install!(Coroutine);
+        install!(TableLib);
+        install!(Utf8);
+        install!(StringMeta);
+        install!(Io);
+        install!(Stdout);
+        install!(Stderr);
+        install!(FileMeta);
+        install!(FileMethods);
+        install!(Package);
+        install!(Preload);
+        install!(Loaded, Self::COMMAND_FACTORIES[1]);
+        install!(Searchers);
+        install!(Registry);
+        if command {
+            install!(Os);
+        }
+    }
+
+    const BOOT_FACTORIES: TableFactories = Self::builtin_factories(false);
+    // Only these two entries use a different factory in command mode.
+    const COMMAND_FACTORIES: [fn() -> Table; 2] = {
+        let command = Self::builtin_factories(true);
+        [command[Builtin::Global.id()], command[Builtin::Loaded.id()]]
+    };
+
+    const fn builtin_factories(command: bool) -> TableFactories {
+        let mut factories: TableFactories = [Table::new; Builtin::Os.id() + 1];
+        Self::init(&mut factories, command);
+        Self::init_string_metatable(&mut factories);
+        Self::open_io(&mut factories);
+        Self::open_package(&mut factories, command);
+        Self::open_registry(&mut factories);
+        Self::install_command_defaults(&mut factories);
+        factories
+    }
+
+    const fn init(factories: &mut TableFactories, command: bool) {
+        let globals = if command {
+            storage::Globals::Command
+        } else {
+            storage::Globals::Embedded
+        };
+        factories[0] = globals.factory();
         fn utf8_constants(table: &mut Table) {
             let pattern = b"[\0-\x7f\xc2-\xfd][\x80-\xbf]*";
             let key = Key::literal(b"charpattern");

@@ -1194,7 +1194,7 @@ impl Lua {
     // The registry keeps the canonical FILE* metatable alive even if
     // debug.setmetatable replaces it on every currently open stream.
     #[inline]
-    pub(super) fn create_file_metatable(&mut self, factories: &mut super::TableFactories) {
+    pub(super) const fn create_file_metatable(factories: &mut super::TableFactories) {
         let mt = super::Builtin::FileMeta.id();
         let methods = super::Builtin::FileMethods.id();
         factories[methods] = || {
@@ -1224,7 +1224,6 @@ impl Lua {
             table.install_field(b"__gc", Value::Native("reader.finish"));
             table
         };
-        self.readers.file_metatable = Some(mt);
     }
 
     // An untouched stream metatable has the registration and no-op

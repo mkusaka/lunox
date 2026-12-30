@@ -318,13 +318,11 @@ impl Lua {
     }
 
     #[inline]
-    pub(super) fn install_command_defaults(&mut self, factories: &mut super::TableFactories) {
+    pub(super) const fn install_command_defaults(factories: &mut super::TableFactories) {
         // The command global and package.loaded factories both refer to this slot.
         // Keep the same table ID and insertion order as a later enable_os.
         let id = super::Builtin::Os.id();
         factories[id] = os_table;
-        self.clock_origin = Some(Instant::now());
-        self.enable_command_diagnostics();
     }
 }
 

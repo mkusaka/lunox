@@ -68,7 +68,7 @@ fn index_error(v: &Value) -> String {
     format!("attempt to index a {kind} value")
 }
 
-const STRING_PRIMITIVE: usize = 3;
+pub(super) const STRING_PRIMITIVE: usize = 3;
 
 // A Lua state has one metatable per primitive type. Numbers and
 // functions each share one slot across both internal representations.
@@ -98,7 +98,7 @@ const STRING_ARITHMETIC: [(&str, &str); 8] = [
 
 impl Lua {
     #[inline]
-    pub(super) fn init_string_metatable(&mut self, factories: &mut super::TableFactories) {
+    pub(super) const fn init_string_metatable(factories: &mut super::TableFactories) {
         use super::Builtin;
         let mt = Builtin::StringMeta.id();
         factories[mt] = || {
@@ -110,7 +110,6 @@ impl Lua {
             }
             table
         };
-        self.primitive_metatables[STRING_PRIMITIVE] = Some(mt);
     }
 
     // Numeric coercion belongs to the string library. Replacing the

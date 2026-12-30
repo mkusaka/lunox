@@ -157,8 +157,6 @@ verus! {
 
 // BEGIN open_io
 // let module = Builtin::Io.id();
-// let stdout = Builtin::Stdout.id();
-// let stderr = Builtin::Stderr.id();
 // factories[module] = || {
 // table.install_field(b"stderr", Value::Userdata(Builtin::Stderr.id()));
 // table.install_field(b"stdout", Value::Userdata(Builtin::Stdout.id()));
@@ -188,14 +186,10 @@ verus! {
 // factories[Builtin::Loaded.id()] = if command {
 // || loaded(true)
 // || loaded(false)
-// Builtin::Package.id(),
-// Builtin::Preload.id(),
-// Builtin::Loaded.id(),
 // END open_package
 
 // BEGIN open_registry
-// self.registry = Builtin::Registry.id();
-// factories[self.registry] = || {
+// factories[Builtin::Registry.id()] = || {
 // ("_PRELOAD", Value::Table(Builtin::Preload.id())),
 // ("_LOADED", Value::Table(Builtin::Loaded.id())),
 // ("_IO_output", Value::Userdata(Builtin::Stdout.id())),

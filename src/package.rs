@@ -300,7 +300,7 @@ impl Lua {
 
 impl Lua {
     #[inline]
-    pub(super) fn open_package(&mut self, factories: &mut super::TableFactories, command: bool) {
+    pub(super) const fn open_package(factories: &mut super::TableFactories, command: bool) {
         use super::{Builtin, Table};
         fn loaded(command: bool) -> Table {
             let mut cache = Table::new();
@@ -352,11 +352,6 @@ impl Lua {
         } else {
             || loaded(false)
         };
-        self.modules = [
-            Builtin::Package.id(),
-            Builtin::Preload.id(),
-            Builtin::Loaded.id(),
-        ];
     }
 
     // Until the registry has been materialized its original cache IDs

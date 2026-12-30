@@ -675,10 +675,9 @@ impl DebugState {
 
 impl Lua {
     #[inline]
-    pub(super) fn open_registry(&mut self, factories: &mut super::TableFactories) {
+    pub(super) const fn open_registry(factories: &mut super::TableFactories) {
         use super::Builtin;
-        self.registry = Builtin::Registry.id();
-        factories[self.registry] = || {
+        factories[Builtin::Registry.id()] = || {
             let mut table = super::Table::new();
             table.reserve_fields(3);
             for (key, value) in [

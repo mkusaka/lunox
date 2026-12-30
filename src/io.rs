@@ -86,14 +86,10 @@ impl Lua {
     }
 
     #[inline]
-    pub(super) fn open_io(&mut self, factories: &mut super::TableFactories) {
+    pub(super) const fn open_io(factories: &mut super::TableFactories) {
         use super::Builtin;
         let module = Builtin::Io.id();
-        let stdout = Builtin::Stdout.id();
-        let stderr = Builtin::Stderr.id();
-        self.stdout_id = stdout;
-        self.readers.stderr_id = Some(stderr);
-        self.create_file_metatable(factories);
+        Self::create_file_metatable(factories);
         factories[module] = || {
             let mut table = super::Table::new();
             table.reserve_fields(IO_LIBRARY.hint);

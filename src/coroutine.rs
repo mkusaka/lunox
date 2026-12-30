@@ -961,24 +961,6 @@ impl Lua {
     fn run_stack(
         &mut self,
         stack: &mut Stack,
-        action: ByteExit,
-        resumed_error: &mut bool,
-        native_floor: usize,
-    ) -> Result<Stop> {
-        // The outer dispatcher owns the first synchronous debug slot.
-        // Track only extra slots created here, even if a hook turns itself
-        // off or a callback fails before execution reaches a return.
-        let mut traced = Vec::new();
-        let result = self.run_stack_inner(stack, action, resumed_error, native_floor, &mut traced);
-        for _ in traced {
-            self.debug_state.pop();
-        }
-        result
-    }
-
-    fn run_stack_inner(
-        &mut self,
-        stack: &mut Stack,
         mut action: ByteExit,
         resumed_error: &mut bool,
         native_floor: usize,
@@ -1074,7 +1056,15 @@ impl Lua {
                 ByteExit::TailCall(Value::Native(name @ ("pcall" | "xpcall")), mut args)
                     if Self::valid_protection(name, &args) =>
                 {
-                    if self.threads.yield_depth == Some(self.depth + 1) {
+                    let resumable = self.threads.yield_depth == Some(self.depth + 1);
+                    let trace_call = !resumable
+                        && self.debug_state.hook_enabled
+                        && !self.debug_state.busy
+                        && !stack.is_empty();
+                    if trace_call {
+                        traced.push(stack.len());
+                    }
+                    if resumable || trace_call {
                         self.debug_state.push(Value::Native(name));
                         self.transfer_hook("call", &mut args)?;
                         if name == "xpcall" {
@@ -1125,9 +1115,13 @@ impl Lua {
                         };
                         self.native_depth -= 1;
                         let mut values = vec![Value::Bool(false), error];
-                        if self.threads.yield_depth == Some(self.depth + 1) {
+                        let traced_return = traced.last() == Some(&stack.len());
+                        if self.threads.yield_depth == Some(self.depth + 1) || traced_return {
                             self.transfer_hook("return", &mut values)?;
                             self.debug_state.pop();
+                            if traced_return {
+                                traced.pop();
+                            }
                         }
                         action = ByteExit::Return(values);
                         continue;
@@ -1197,7 +1191,10 @@ impl Lua {
                         let trace_call = !resumable
                             && self.debug_state.hook_enabled
                             && !self.debug_state.busy
-                            && matches!(stack.last(), Some(Activation::Lua(_)));
+                            && matches!(
+                                stack.last(),
+                                Some(Activation::Lua(_) | Activation::Protected(_, None))
+                            );
                         if trace_call {
                             traced.push(stack.len());
                         }
@@ -1476,9 +1473,13 @@ impl Lua {
                             }
                             _ => {}
                         }
-                        if self.threads.yield_depth == Some(self.depth + 1) {
+                        let traced_return = traced.last() == Some(&stack.len());
+                        if self.threads.yield_depth == Some(self.depth + 1) || traced_return {
                             self.transfer_hook("return", &mut values)?;
                             self.debug_state.pop();
+                            if traced_return {
+                                traced.pop();
+                            }
                         }
                         action = ByteExit::Return(values);
                         continue;
@@ -1581,17 +1582,35 @@ impl Lua {
     fn resume_protected(
         &mut self,
         stack: &mut Stack,
-        mut action: ByteExit,
+        action: ByteExit,
         native_floor: usize,
         coroutine_resume: bool,
     ) -> Result<Stop> {
+        // Preserve traced callers across inner pcall recovery. Unwind
+        // only the slots owned by this synchronous dispatch at exit.
+        let mut traced = Vec::new();
+        let result = self.resume_traced(stack, action, native_floor, coroutine_resume, &mut traced);
+        for _ in traced {
+            self.debug_state.pop();
+        }
+        result
+    }
+
+    fn resume_traced(
+        &mut self,
+        stack: &mut Stack,
+        mut action: ByteExit,
+        native_floor: usize,
+        coroutine_resume: bool,
+        traced: &mut Vec<usize>,
+    ) -> Result<Stop> {
         'resume: loop {
             let mut resumed_error = false;
-            let mut message = match self.run_stack(stack, action, &mut resumed_error, native_floor)
-            {
-                Ok(stop) => return Ok(stop),
-                Err(msg) => msg,
-            };
+            let mut message =
+                match self.run_stack(stack, action, &mut resumed_error, native_floor, traced) {
+                    Ok(stop) => return Ok(stop),
+                    Err(msg) => msg,
+                };
             // Closing the running thread bypasses pcall recovery points.
             if self.threads.closing_self() {
                 return Err(message);
@@ -1641,6 +1660,10 @@ impl Lua {
             }
             // Keep the register frames for pending closers, but remove
             // failed activations from the debugger before entering __close.
+            while traced.last().is_some_and(|slot| *slot > index) {
+                traced.pop();
+                self.debug_state.pop();
+            }
             if let Some(depth) = base {
                 while self.debug_state.stack.len() > depth {
                     self.debug_state.pop()

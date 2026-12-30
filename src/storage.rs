@@ -320,7 +320,7 @@ impl Globals {
         super::TableSlot::new(self.factory())
     }
 
-    pub(super) fn factory(self) -> fn() -> Table {
+    pub(super) const fn factory(self) -> fn() -> Table {
         match self {
             Self::Embedded => || Self::Embedded.materialize(),
             Self::Command => || Self::Command.materialize(),

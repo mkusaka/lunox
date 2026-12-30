@@ -665,12 +665,21 @@ def check(module, model, name):
         model_slots, = re.findall(r"enum Builtin \{([^}]+)\}", verus)
         if ("=" in layout or not layout.strip().startswith("Global,")
                 or re.findall(r"\w+", layout) != re.findall(r"\w+", model_slots)
-                or "let slots = Builtin::Os.id() + usize::from(command);" not in vm
-                or "factories[0] = self.initial_globals.factory();" not in vm
+                or "lua.install_boot_slots(command);" not in vm
+                or "factories[0] = globals.factory();" not in vm
+                or "primitive_metatables[meta::STRING_PRIMITIVE] = Some(Builtin::StringMeta.id());" not in vm
+                or "readers.file_metatable = Some(Builtin::FileMeta.id());" not in vm
+                or "readers.stderr_id = Some(Builtin::Stderr.id());" not in vm
+                or "registry: Builtin::Registry.id()," not in vm
+                or "stdout_id: Builtin::Stdout.id()," not in vm
                 or "let mut factories: TableFactories = [Table::new; Builtin::Os.id() + 1];" not in vm
-                or "factories[..slots].iter().copied().map(TableSlot::new)" not in vm
-                or "lua.open_package(&mut factories, command);" not in vm
-                or "lua.install_command_defaults(&mut factories);" not in vm):
+                or "self.tables.push(TableSlot::new(factory));" not in vm
+                or re.findall(r"^ +install!\((\w+)", vm, re.M) != re.findall(r"\w+", model_slots)
+                or "if command {\n            install!(Os);\n        }" not in vm
+                or "Self::open_package(&mut factories, command);" not in vm
+                or "Self::install_command_defaults(&mut factories);" not in vm
+                or "install!(Global, Self::COMMAND_FACTORIES[0]);" not in vm
+                or "install!(Loaded, Self::COMMAND_FACTORIES[1]);" not in vm):
             raise ValueError("review reserved arena layout and command-only OS slot")
         storage = (ROOT / "src/storage.rs").read_text(encoding="utf8")
         fields, = re.findall(r"^const GLOBAL_FIELDS: .*?^\];", storage, re.S | re.M)
@@ -688,7 +697,7 @@ def check(module, model, name):
                                     ("reader", "create_file_metatable"),
                                     ("meta", "set_raw_metatable"), ("meta", "metamethod")):
             source = (ROOT / f"src/{module_name}.rs").read_text(encoding="utf8")
-            body, = re.findall(rf"^    pub\(super\) fn {method}\(.*?^    \}}", source, re.M | re.S)
+            body, = re.findall(rf"^    pub\(super\) (?:const )?fn {method}\(.*?^    \}}", source, re.M | re.S)
             projection = [line.strip() for line in body.splitlines()
                           if "Builtin::" in line or "Value::" in line or "TableSlot::" in line
                           or "factories[" in line or "|| loaded(" in line]
@@ -5954,8 +5963,8 @@ impl ProtectedHandler {
 fn charged_boundary(index: usize, base: Option<usize>) -> bool {
     index == 0 || base.is_none()
 }"""
-        run_stack = """            let mut message = match self.run_stack(stack, action, &mut resumed_error, native_floor)
-            {"""
+        run_stack = """            let mut message =
+                match self.run_stack(stack, action, &mut resumed_error, native_floor, traced) {"""
         enter_dispatch = """                    if call_name.is_some() {
                         if self.native_depth + self.sync_dispatches + 1 >= super::NATIVE_LIMIT {
                             if let Some((f, pc)) = frame.last_instruction() {
