@@ -224,10 +224,53 @@ fn digit(byte: u8) -> Option<u32> {
 // Long brackets have no escapes, so both stop bytes are ']'.
 #[inline]
 fn literal_run(bytes: &[u8], delimiter: u8, escape: u8) -> usize {
-    bytes
-        .iter()
-        .position(|&b| b == delimiter || b == escape || matches!(b, b'\r' | b'\n'))
-        .unwrap_or(bytes.len())
+    let mut n = 0;
+    while n < bytes.len() {
+        let b = bytes[n];
+        if b == delimiter || b == escape || matches!(b, b'\r' | b'\n') {
+            return n;
+        }
+        n += 1;
+    }
+    n
+}
+
+#[inline]
+fn identifier_len(bytes: &[u8]) -> usize {
+    let mut n = 0;
+    while n < bytes.len() {
+        match bytes[n] {
+            b'a'..=b'z' | b'A'..=b'Z' | b'_' => {}
+            b'0'..=b'9' if n != 0 => {}
+            _ => return n,
+        }
+        n += 1;
+    }
+    n
+}
+
+#[test]
+fn identifier_and_literal_prefixes_match_byte_scans() {
+    for a in 0..=u8::MAX {
+        for b in 0..=u8::MAX {
+            let bytes = [a, b, b'_', b'0'];
+            let name = bytes
+                .iter()
+                .enumerate()
+                .take_while(|&(i, &c)| {
+                    c == b'_' || c.is_ascii_alphabetic() || (i > 0 && c.is_ascii_digit())
+                })
+                .count();
+            assert_eq!(identifier_len(&bytes), name);
+            for (delimiter, escape) in [(b'"', b'\\'), (b']', b']')] {
+                let end = bytes
+                    .iter()
+                    .position(|&c| c == delimiter || c == escape || c == 10 || c == 13)
+                    .unwrap_or(bytes.len());
+                assert_eq!(literal_run(&bytes, delimiter, escape), end);
+            }
+        }
+    }
 }
 
 #[cfg(kani)]
@@ -330,16 +373,11 @@ impl Scanner<'_> {
             self.pop();
             return self.quoted(first).map(Token::Bytes);
         }
-        if first.is_ascii_alphabetic() || first == b'_' {
-            let input = self.rest;
-            while self
-                .peek()
-                .is_some_and(|b| b.is_ascii_alphanumeric() || b == b'_')
-            {
-                self.pop();
-            }
-            let word = str::from_utf8(&input[..input.len() - self.rest.len()])
-                .map_err(|_| "invalid identifier")?;
+        let n = identifier_len(self.rest);
+        if n != 0 {
+            let (name, tail) = self.rest.split_at(n);
+            self.rest = tail;
+            let word = str::from_utf8(name).map_err(|_| "invalid identifier")?;
             return Ok(match keyword(word) {
                 Some(keyword) => Token::Sym(keyword),
                 None => Token::Name(word.to_owned()),

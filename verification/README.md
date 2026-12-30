@@ -23,8 +23,15 @@ length zero through three, the maximum Lua symbol width. It compares the
 production byte patterns with independent single, paired and triple
 punctuation rules and checks the exact spelling returned. An exhaustive
 short-input test also compares the previous ordered symbol scan.
-Comment, numeric, string and identifier recognition run separately and
-are outside this proof.
+The [prefix scanner proofs](lexer.rs) check the executable loops on
+arbitrary byte slices. The identifier ends at the first invalid byte.
+Every consumed byte is ASCII and a digit can occur only after the first
+byte. The literal run stops before the first delimiter, escape, CR or LF,
+including when both stop bytes coincide. The source checker also anchors
+the identifier split before keyword lookup. Tests compare both loops
+with independent scans over every two-byte prefix followed by `_0`.
+Keyword classification, escape decoding and complete token sequencing
+remain outside these proofs.
 
 ## Instructions and validation
 

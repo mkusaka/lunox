@@ -234,6 +234,8 @@ KERNELS = [
     ("gc_edges", "bitmap", "slot"),
     ("gc_edges", "bitmap", "object"),
     ("register_loop", "batch", "batch"),
+    ("lexer", "lexer", "identifier_len"),
+    ("lexer", "lexer", "literal_run"),
     ("lexer", "loops", "signed_digit"),
     ("lexer", "loops", "decimal_integer"),
     ("numeric_loop", "loops", "integer_remaining"),
@@ -244,6 +246,27 @@ KERNELS = [
 def check(module, model, name):
     rust = (ROOT / "src" / f"{module}.rs").read_text(encoding="utf8")
     verus = (ROOT / "verification" / f"{model}.rs").read_text(encoding="utf8")
+    if name in ("identifier_len", "literal_run"):
+        # Strip only the exact loop annotations. All executed bytes, including
+        # both early returns, must still match the implementation.
+        invariant = """            invariant
+                n<=bytes.len(),
+                forall |i:int| 0<=i<n ==> name_byte(#[trigger] bytes@[i],i),
+                forall |i:int| 0<=i<n ==> #[trigger] bytes@[i]<128,
+            decreases bytes.len()-n,
+        {""" if name == "identifier_len" else """            invariant
+                n<=bytes.len(),
+                forall |i:int| 0<=i<n ==> !control(#[trigger] bytes@[i],delimiter,escape),
+            decreases bytes.len()-n,
+        {"""
+        verus = verus.replace("while n < bytes.len()\n" + invariant, "while n < bytes.len() {")
+        scan = """        let n = identifier_len(self.rest);
+        if n != 0 {
+            let (name, tail) = self.rest.split_at(n);
+            self.rest = tail;
+            let word = str::from_utf8(name).map_err(|_| "invalid identifier")?;"""
+        if rust.count(scan) != 1:
+            raise ValueError("review the identifier prefix and suffix")
     if name == "block_fits":
         constant = "const FILE_BLOCK: usize = 1024;"
         if rust.count(constant) != 1 or verus.count(constant) != 1:
