@@ -399,11 +399,10 @@ fn limit_rounding_at_every_binary_exponent() {
 
 // Invalid operands keep their identity until the VM resolves __name.
 // Include a failed conversion in each position and both zero signs.
-#[cfg(kani)]
-#[kani::proof]
-fn for_conversion_precedence() {
+#[cfg(any(test, kani))]
+fn check_conversion_precedence([a, b, c]: [u8; 3]) {
     use crate::Value::Table;
-    use crate::ops::{ForError, numeric_for};
+    use crate::ops::ForError;
     fn input(kind: u8, id: usize) -> Value {
         match kind {
             0 => Table(id),
@@ -413,8 +412,14 @@ fn for_conversion_precedence() {
             _ => Float(1.0),
         }
     }
-    let [a, b, c] = kani::any::<[u8; 3]>();
-    let result = numeric_for(input(a, 1), input(b, 2), input(c, 3));
+    let result = crate::ops::numeric_for_with(input(a, 1), input(b, 2), input(c, 3), |_| {
+        unreachable!("none of the five operand classes is a string")
+    });
+    #[cfg(test)]
+    assert_eq!(
+        result,
+        crate::ops::numeric_for(input(a, 1), input(b, 2), input(c, 3))
+    );
     let integer = (1..=2).contains(&a) && (1..=2).contains(&c);
     let expected = if integer && c == 1 {
         Some(ForError::Message("'for' step is zero"))
@@ -430,6 +435,42 @@ fn for_conversion_precedence() {
         None
     };
     assert_eq!(result.err(), expected);
+}
+
+#[cfg(kani)]
+#[kani::proof]
+fn for_conversion_precedence() {
+    check_conversion_precedence(kani::any());
+}
+
+#[test]
+fn conversion_classes_use_the_same_dispatch_as_numeric_strings() {
+    for a in 0..5 {
+        for b in 0..5 {
+            for c in 0..5 {
+                check_conversion_precedence([a, b, c]);
+            }
+        }
+    }
+    use crate::ops::{ForError, numeric_for};
+    let string = |s: &[u8]| Value::bytes(s.to_vec());
+    let bad = string(b"not a number");
+    assert_eq!(
+        numeric_for(Int(1), bad.clone(), Int(0)),
+        Err(ForError::Message("'for' step is zero"))
+    );
+    assert_eq!(
+        numeric_for(string(b"1"), bad.clone(), Int(0)),
+        Err(ForError::Operand("limit", bad))
+    );
+    assert_eq!(
+        numeric_for(Int(2), string(b"3"), Int(1)),
+        Ok((Int(2), Int(3), Int(1)))
+    );
+    assert_eq!(
+        numeric_for(Int(2), string(b"3"), string(b"-1.5")),
+        Ok((Float(2.0), Float(3.0), Float(-1.5)))
+    );
 }
 
 // Compare FORPREP against the IEEE encoding order independently of

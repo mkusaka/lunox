@@ -187,6 +187,8 @@ pub(crate) fn parse_runtime(
         expression_slots: 0,
         parser_depth,
         labels: None,
+        empty_names: None,
+        environment_names: None,
         literals: LiteralPool::default(),
         identifiers: None,
         pending: Vec::new(),
@@ -211,7 +213,7 @@ pub(crate) fn parse_runtime(
                 statements: Rc::new(parser.lines),
                 first: 0,
                 last: 0,
-                captures: Rc::default(),
+                captures: parser.empty_names.unwrap_or_default(),
             },
             parser.identifiers,
         ),
@@ -476,12 +478,12 @@ fn capture_route(scopes: &[FunctionScope], binding: Option<usize>) -> (usize, us
 #[derive(Default)]
 struct LiteralPool {
     inline: [Option<Rc<Vec<u8>>>; 4],
-    index: HashSet<Rc<Vec<u8>>>,
+    index: Option<HashSet<Rc<Vec<u8>>>>,
 }
 
 impl LiteralPool {
     fn intern(&mut self, bytes: Vec<u8>) -> Rc<Vec<u8>> {
-        if self.index.is_empty() {
+        if self.index.is_none() {
             for slot in &mut self.inline {
                 let Some(existing) = slot else {
                     let value = Rc::new(bytes);
@@ -492,15 +494,23 @@ impl LiteralPool {
                     return existing.clone();
                 }
             }
-            self.index.reserve(self.inline.len() + 1);
-            self.index
-                .extend(self.inline.iter_mut().filter_map(Option::take));
         }
-        if let Some(existing) = self.index.get(&bytes) {
+        self.indexed(bytes)
+    }
+
+    // Keep hashing and promotion off the first few literal reads.
+    #[inline(never)]
+    fn indexed(&mut self, bytes: Vec<u8>) -> Rc<Vec<u8>> {
+        let index = self.index.get_or_insert_with(|| {
+            let mut set = HashSet::with_capacity(self.inline.len() + 1);
+            set.extend(self.inline.iter_mut().filter_map(Option::take));
+            set
+        });
+        if let Some(existing) = index.get(&bytes) {
             return existing.clone();
         }
         let value = Rc::new(bytes);
-        self.index.insert(value.clone());
+        index.insert(value.clone());
         value
     }
 }
@@ -535,6 +545,8 @@ struct Parser<'a> {
     parser_depth: Option<usize>,
     bindings: Vec<Binding>,
     labels: Option<HashMap<String, VisibleLabel>>,
+    empty_names: Option<Rc<Vec<String>>>,
+    environment_names: Option<Rc<Vec<String>>>,
     literals: LiteralPool,
     identifiers: Identifiers,
     pending: Vec<(String, usize, u32)>,
@@ -1413,6 +1425,34 @@ impl Parser<'_> {
         Ok(names)
     }
 
+    // Share only the immutable lists of names. Actual upvalue slots
+    // are resolved in the environment where each closure is created.
+    fn capture_names(&mut self, captured: Captures) -> Rc<Vec<String>> {
+        if captured.high.is_empty() {
+            match captured.low {
+                0 => return self.empty_names.get_or_insert_default().clone(),
+                // Only bit zero denotes the implicit environment.
+                1 => {
+                    return self
+                        .environment_names
+                        .get_or_insert_with(|| Rc::new(vec!["_ENV".into()]))
+                        .clone();
+                }
+                _ => {}
+            }
+        }
+        let mut captures = Vec::with_capacity(captured.len());
+        for capture in captured.indices() {
+            if capture == 0 {
+                captures.push("_ENV".into());
+            } else if let Binding::Local(name, _) = &self.bindings[capture - 1] {
+                captures.push(name.clone());
+            }
+        }
+        captures.sort_unstable();
+        Rc::new(captures)
+    }
+
     fn function(&mut self, method: bool, first: u32) -> Parsed<Expr> {
         #[cfg(feature = "c-host")]
         {
@@ -1480,15 +1520,7 @@ impl Parser<'_> {
         let statements = Rc::new(std::mem::replace(&mut self.lines, outer));
         self.check_jumps()?;
         let scope = self.scopes.pop().expect("function scope");
-        let mut captures = Vec::with_capacity(scope.captured.len());
-        for capture in scope.captured.indices() {
-            if capture == 0 {
-                captures.push("_ENV".into());
-            } else if let Binding::Local(name, _) = &self.bindings[capture - 1] {
-                captures.push(name.clone());
-            }
-        }
-        captures.sort_unstable();
+        let captures = self.capture_names(scope.captured);
         self.labels = labels;
         self.pending = pending;
         self.bindings.truncate(saved);
@@ -1503,7 +1535,7 @@ impl Parser<'_> {
                 last,
                 return_line: last,
                 statements,
-                captures: Rc::new(captures),
+                captures,
                 source: self.source.clone(),
             },
         ))
@@ -1971,9 +2003,9 @@ assert(x == 1 and y == 2 and z == 3)"#;
             let first = pool.intern(vec![byte]);
             assert!(Rc::ptr_eq(&first, &pool.intern(vec![byte])));
         }
-        assert!(pool.index.is_empty());
+        assert!(pool.index.is_none());
         pool.intern(vec![0, 255]);
-        assert_eq!(pool.index.len(), 5);
+        assert_eq!(pool.index.as_ref().map(HashSet::len), Some(5));
         assert!(Rc::ptr_eq(&empty, &pool.intern(Vec::new())));
         let source = b"return 'a','b','c','d','e',function() return 'a' end";
         let chunk = compile(source)?;
@@ -2246,6 +2278,30 @@ assert(x == 1 and y == 2 and z == 3)"#;
                 assert_eq!(lines.captures.len(), 255);
             }
         }
+        Ok(())
+    }
+
+    #[test]
+    fn capture_names_are_shared_within_one_parse_only() -> Parsed<()> {
+        let source = b"return function() end, function() return 1 end,
+            function() return x end, function() return y end";
+        let (body, main) = parse(source)?;
+        let [Stmt::Return(items)] = body.as_slice() else {
+            panic!("expected return");
+        };
+        let names = |i: usize| {
+            let Expr::Function(_, _, _, lines) = &items[i] else {
+                panic!("expected function");
+            };
+            &lines.captures
+        };
+        assert!(Rc::ptr_eq(names(0), &main.captures));
+        assert!(Rc::ptr_eq(names(0), names(1)));
+        assert!(names(0).is_empty());
+        assert!(Rc::ptr_eq(names(2), names(3)));
+        assert_eq!(names(2).as_slice(), ["_ENV"]);
+        let (_, other) = parse(source)?;
+        assert!(!Rc::ptr_eq(names(0), &other.captures));
         Ok(())
     }
 

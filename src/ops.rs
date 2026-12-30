@@ -57,17 +57,38 @@ pub(crate) fn numeric_for(
     limit: Value,
     step: Value,
 ) -> Result<(Value, Value, Value), ForError> {
-    let invalid = |which, value: &Value| ForError::Operand(which, value.clone());
+    numeric_for_with(initial, limit, step, numeric)
+}
+
+// Only byte strings require a parser. Keep parsing lazy so an earlier
+// invalid operand wins and the integer zero-step case never reads limit.
+pub(crate) fn numeric_for_with(
+    initial: Value,
+    limit: Value,
+    step: Value,
+    parse_string: impl Fn(&Value) -> Option<Value>,
+) -> Result<(Value, Value, Value), ForError> {
+    let number = |value: &Value| match value {
+        Int(i) => Some(Int(*i)),
+        Float(x) => Some(Float(*x)),
+        Bytes(_) => parse_string(value),
+        _ => None,
+    };
+    let to_float = |which, value: &Value| match number(value) {
+        Some(Float(n)) => Ok(n),
+        Some(Int(n)) => Ok(n as f64),
+        _ => Err(ForError::Operand(which, value.clone())),
+    };
     if matches!((&initial, &step), (Int(_), Int(_))) {
-        if step == Int(0) {
+        if matches!(step, Int(0)) {
             return Err(ForError::Message("'for' step is zero"));
         }
-        let bound = numeric(&limit).ok_or_else(|| invalid("limit", &limit))?;
+        let bound = number(&limit).ok_or_else(|| ForError::Operand("limit", limit.clone()))?;
         return Ok((initial, bound, step));
     }
-    let bound = as_float(&limit).map_err(|_| invalid("limit", &limit))?;
-    let delta = as_float(&step).map_err(|_| invalid("step", &step))?;
-    let start = as_float(&initial).map_err(|_| invalid("initial value", &initial))?;
+    let bound = to_float("limit", &limit)?;
+    let delta = to_float("step", &step)?;
+    let start = to_float("initial value", &initial)?;
     if delta == 0.0 {
         return Err(ForError::Message("'for' step is zero"));
     }

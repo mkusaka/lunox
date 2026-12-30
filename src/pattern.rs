@@ -5,7 +5,7 @@ use std::rc::Rc;
 type Result<T> = std::result::Result<T, String>;
 pub(crate) const MAX_WORK: usize = 8_000_000;
 const MAX_OUTPUT: usize = 64 * 1024 * 1024;
-const MAX_CHOICES: usize = 200;
+const MAX_MATCH_DEPTH: usize = 200;
 const MAX_CAPTURES: usize = 32;
 
 #[derive(Clone, Copy)]
@@ -21,12 +21,19 @@ struct Hit {
     captures: Vec<Capture>,
 }
 
+enum Backref {
+    Invalid,
+    Retry,
+    Compare(usize, usize),
+}
+
 enum Retry {
     Shorter { min: usize },
     Longer { atom: usize, end: usize },
 }
 
 struct Choice {
+    retry_depth: usize,
     at: usize,
     resume: usize,
     retry: Retry,
@@ -134,7 +141,13 @@ impl Matcher<'_> {
         let mut i = 0;
         let mut captures = Vec::new();
         let mut stack: Vec<Choice> = Vec::new();
+        // Lua counts active calls to match(), including the initial
+        // call and capture boundaries. Tail transitions cost no depth.
+        let mut depth = 1;
         'scan: loop {
+            if depth > MAX_MATCH_DEPTH {
+                return Err("pattern too complex".into());
+            }
             self.spend(1)?;
             let Some(&b) = p.get(i) else {
                 return Ok(Some(Hit {
@@ -148,6 +161,7 @@ impl Matcher<'_> {
                     if captures.len() == MAX_CAPTURES {
                         return Err("too many captures".into());
                     }
+                    depth += 1;
                     if p.get(i + 1) == Some(&b')') {
                         captures.push(Capture::Position(at));
                         i += 2;
@@ -165,6 +179,7 @@ impl Matcher<'_> {
                     else {
                         return Err("invalid pattern capture".into());
                     };
+                    depth += 1;
                     if let Capture::Open(begin) = *slot {
                         *slot = Capture::Span(begin, at);
                     }
@@ -180,7 +195,7 @@ impl Matcher<'_> {
                 b'%' if p.get(i + 1) == Some(&b'b') => {
                     let pair = p
                         .get(i + 2..i + 4)
-                        .ok_or("malformed pattern (missing arguments to %b)")?;
+                        .ok_or("malformed pattern (missing arguments to '%b')")?;
                     if let Some(next) = self.balanced(at, pair[0], pair[1])? {
                         at = next;
                         i += 4;
@@ -189,7 +204,7 @@ impl Matcher<'_> {
                 }
                 b'%' if p.get(i + 1) == Some(&b'f') => {
                     if p.get(i + 2) != Some(&b'[') {
-                        return Err("missing '[' after %f".into());
+                        return Err("missing '[' after '%f' in pattern".into());
                     }
                     let end = set_end(p, i + 2)?;
                     self.spend(end - i)?;
@@ -203,16 +218,21 @@ impl Matcher<'_> {
                 }
                 b'%' if p.get(i + 1).is_some_and(u8::is_ascii_digit) => {
                     let number = usize::from(p[i + 1] - b'0');
-                    let Some(Capture::Span(a, z)) =
-                        number.checked_sub(1).and_then(|n| captures.get(n))
-                    else {
-                        return Err(format!("invalid capture index %{number}"));
-                    };
-                    self.spend(z - a)?;
-                    if s[at..].starts_with(&s[*a..*z]) {
-                        at += z - a;
-                        i += 2;
-                        continue;
+                    match backreference(&captures, number) {
+                        Backref::Compare(a, z) => {
+                            self.spend(z - a)?;
+                            if s[at..].starts_with(&s[a..z]) {
+                                at += z - a;
+                                i += 2;
+                                continue;
+                            }
+                        }
+                        // A position is a finished capture, but no string
+                        // can match it. Retry an earlier choice as usual.
+                        Backref::Retry => {}
+                        Backref::Invalid => {
+                            return Err(format!("invalid capture index %{number}"));
+                        }
                     }
                 }
                 _ => {
@@ -226,12 +246,16 @@ impl Matcher<'_> {
                     };
                     match p.get(end) {
                         Some(b'-') => {
-                            stack.push(Choice {
-                                at,
-                                resume: end + 1,
-                                retry: Retry::Longer { atom: i, end },
-                                captures: captures.clone(),
-                            });
+                            if self.accepts(at, i, end)? {
+                                depth += 1;
+                                stack.push(Choice {
+                                    retry_depth: depth,
+                                    at,
+                                    resume: end + 1,
+                                    retry: Retry::Longer { atom: i, end },
+                                    captures: captures.clone(),
+                                });
+                            }
                             i = end + 1;
                         }
                         Some(quantifier @ (b'+' | b'*' | b'?')) => {
@@ -244,8 +268,16 @@ impl Matcher<'_> {
                             }
                             let min = begin + usize::from(*quantifier == b'+');
                             if at >= min {
+                                if at > begin {
+                                    // Even an exact single '+' match calls
+                                    // the suffix with one more active level.
+                                    depth += 1;
+                                }
                                 if at > min {
                                     stack.push(Choice {
+                                        // '?' retries the empty alternative
+                                        // by a tail transition in its caller.
+                                        retry_depth: depth - usize::from(*quantifier == b'?'),
                                         at,
                                         resume: end + 1,
                                         retry: Retry::Shorter { min },
@@ -260,9 +292,6 @@ impl Matcher<'_> {
                             at += 1;
                         }
                         _ => {}
-                    }
-                    if stack.len() > MAX_CHOICES {
-                        return Err("pattern too complex".into());
                     }
                     if i >= end {
                         continue;
@@ -285,6 +314,10 @@ impl Matcher<'_> {
                     at = frame.at;
                     i = frame.resume;
                     captures.clone_from(&frame.captures);
+                    depth = frame.retry_depth;
+                    if matches!(frame.retry, Retry::Shorter { min } if at == min) {
+                        stack.pop();
+                    }
                     continue 'scan;
                 }
                 stack.pop();
@@ -300,6 +333,17 @@ fn extend(out: &mut Vec<u8>, value: &[u8]) -> Result<()> {
     }
     out.extend_from_slice(value);
     Ok(())
+}
+
+fn backreference(captures: &[Capture], number: usize) -> Backref {
+    if number == 0 || number > captures.len() {
+        return Backref::Invalid;
+    }
+    match captures[number - 1] {
+        Capture::Open(_) => Backref::Invalid,
+        Capture::Position(_) => Backref::Retry,
+        Capture::Span(a, b) => Backref::Compare(a, b),
+    }
 }
 
 fn capture_at(hit: &Hit, index: usize) -> Option<Capture> {

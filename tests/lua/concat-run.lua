@@ -77,3 +77,38 @@ do
     end
     assert(combine() == "A42cd")
 end
+
+assert(load([=[
+
+-- A line hook sees the copied left operand before the call on the
+-- next line. It can replace both inputs and then the reduced result.
+do
+    local function next_value() return "B" end
+    local function combine()
+        return "A" ..
+            next_value()
+    end
+    local progress = 0
+    local start = debug.getinfo(combine, "S").linedefined
+    debug.sethook(function(_, line)
+        if debug.getinfo(2,"f").func ~= combine then return end
+        if progress==0 and line==start+2 then
+            assert(select(2,debug.getlocal(2,1))=="A")
+            assert(debug.setlocal(2,1,"X")=="(temporary)")
+            progress=1
+        elseif progress==1 and line==start+1 then
+            assert(select(2,debug.getlocal(2,1))=="X")
+            assert(select(2,debug.getlocal(2,2))=="B")
+            assert(debug.setlocal(2,2,"Y")=="(temporary)")
+            progress=2
+        elseif progress==2 and line==start+2 then
+            assert(select(2,debug.getlocal(2,1))=="XY")
+            assert(debug.setlocal(2,1,"result")=="(temporary)")
+            progress=3
+        end
+    end, "l")
+    local result = combine()
+    debug.sethook()
+    assert(result=="result" and progress==3)
+end
+]=], "=line-edits"))()

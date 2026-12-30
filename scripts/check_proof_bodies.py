@@ -322,6 +322,7 @@ KERNELS = [
     ("lexer", "loops", "decimal_integer"),
     ("numeric_loop", "loops", "integer_remaining"),
     ("numeric_loop", "loops", "integer_next"),
+    ("pattern", "pattern_capture", "backreference"),
     ("pattern", "pattern_capture", "capture_at"),
     ("pattern", "pattern_capture", "capture_count"),
     ("pattern", "pattern_capture", "pattern_position"),
@@ -332,6 +333,25 @@ KERNELS = [
 def check(module, model, name):
     rust = (ROOT / "src" / f"{module}.rs").read_text(encoding="utf8")
     verus = (ROOT / "verification" / f"{model}.rs").read_text(encoding="utf8")
+    if name == "backreference":
+        dispatch = """                    match backreference(&captures, number) {
+                        Backref::Compare(a, z) => {
+                            self.spend(z - a)?;
+                            if s[at..].starts_with(&s[a..z]) {
+                                at += z - a;
+                                i += 2;
+                                continue;
+                            }
+                        }
+                        // A position is a finished capture, but no string
+                        // can match it. Retry an earlier choice as usual.
+                        Backref::Retry => {}
+                        Backref::Invalid => {
+                            return Err(format!("invalid capture index %{number}"));
+                        }
+                    }"""
+        if rust.count(dispatch) != 1:
+            raise ValueError("review position capture retry and span comparison")
     if name == "capture_at":
         projection = """    fn capture(&self, index: usize) -> Result<Capture> {
         capture_at(self, index).ok_or_else(|| format!("invalid capture index %{index}"))
@@ -1627,7 +1647,7 @@ impl FailedCallback {
                         // CONCAT first copies both operands into adjacent slots.
                         // Arithmetic and comparisons can read a local in place.
                         let base = self.roots.mark();
-                        let left = if *op == ".."
+                        let mut left = if *op == ".."
                             || matches!(
                                 b.as_ref(),
                                 Expr::Nil
@@ -1642,11 +1662,18 @@ impl FailedCallback {
                             self.operand(env, a, false)?
                         };
                         if let Some((_, end)) = lines {
-                            self.expression_hook(*end)?;
+                            if *op == ".."
+                                && self.debug_state.hook_enabled
+                                && let Operand::Saved(value) = &mut left
+                            {
+                                self.operand_line(*end, Some(value), &mut [], base)?;
+                            } else {
+                                self.expression_hook(*end)?;
+                            }
                         }
                         // CONCAT always copies its left operand. Arithmetic
                         // temporaries also precede the right-hand call.
-                        let (left, right) = if matches!(left, Operand::Saved(_))
+                        let (mut left, mut right) = if matches!(left, Operand::Saved(_))
                             && Self::argument_call(b)
                             && (*op == ".."
                                 || matches!(
@@ -1665,9 +1692,51 @@ impl FailedCallback {
                         } else {
                             (left, self.one(env, b)?)
                         };
-                        if let Some((op, _)) = lines {
-                            self.expression_hook(*op)?;
-                        }"""
+                        if let Some((line, _)) = lines {
+                            if *op == ".."
+                                && self.debug_state.hook_enabled
+                                && let Operand::Saved(value) = &mut left
+                            {
+                                self.operand_line(
+                                    *line,
+                                    Some(value),
+                                    std::slice::from_mut(&mut right),
+                                    base,
+                                )?;
+                            } else {
+                                self.expression_hook(*line)?;
+                            }
+                        }
+                        let left = left.read(self, env);
+                        let operand = match &left {
+                            Value::Int(_) => b,
+                            Value::Float(x)
+                                if matches!(*op, "&" | "|" | "~" | "<<" | ">>")
+                                    && matches!(right, Value::Int(_) | Value::Float(_))
+                                    && crate::stdlib::exact_int(*x).is_none() =>
+                            {
+                                a
+                            }
+                            Value::Float(_) => b,
+                            Value::Bytes(_) if *op == ".." => b,
+                            _ => a,
+                        };
+                        let operation = self.prepare_binary(op, left, right).map_err(|err| {
+                            self.context_at(err, env, operand, lines.map(|pair| pair.0))
+                        })?;
+                        let mut result = self.finish_binary(op, operation)?;
+                        if let Some((_, end)) = lines {
+                            if *op == ".." && self.debug_state.hook_enabled {
+                                self.operand_line(*end, Some(&mut result), &mut [], base)?;
+                            } else {
+                                self.roots.value(&result);
+                                self.expression_hook(*end)?;
+                            }
+                        }
+                        result
+                    }
+                }
+            }"""
         if meta.count(scan) != 1 or rust.count(registers) != 1 or vm.count(tree) != 1:
             raise ValueError("review grouped concatenation selection, publication and continuation")
     if name == "step_quota":
@@ -3811,24 +3880,8 @@ impl HostStrings {
             return Ok(edit_local(bytes("(vararg)"), slot, replacement));
         }
         let Some((name, slot)) = frame.bindings.get(index) else {
-            if n > 0
-                && let Some(window) = &mut state.hook_window
-                && let Some(cell) = hook_cell(
-                    state.stack.len(),
-                    level,
-                    window.depth,
-                    frame.bindings.len(),
-                    index,
-                )
-            {
-                window.expand(&self.functions, frame.bindings.len());
-                let mut cells = window.cells.borrow_mut();
-                if let Some(slot) = cells.get_mut(cell) {
-                    return Ok(edit_local(bytes("(temporary)"), slot, replacement));
-                }
-            }
             let mut live = frame.bindings.len();
-            if n > 0 && level > 0 {
+            if n > 0 {
                 for (depth, value) in &mut state.operands {
                     if Some(*depth) == state.stack.len().checked_sub(level) {
                         if index == live {
@@ -3837,6 +3890,18 @@ impl HostStrings {
                         live += 1;
                     }
                 }
+            }
+            if n > 0
+                && let Some(window) = &mut state.hook_window
+                && let Some(cell) = hook_cell(state.stack.len(), level, window.depth, live, index)
+            {
+                window.expand(&self.functions, live);
+                let mut cells = window.cells.borrow_mut();
+                if let Some(slot) = cells.get_mut(cell) {
+                    return Ok(edit_local(bytes("(temporary)"), slot, replacement));
+                }
+            }
+            if n > 0 && level > 0 {
                 let label = match state.stack.iter().rev().nth(level) {
                     Some(Value::Native(_)) => "(C temporary)",
                     _ => "(temporary)",
@@ -6321,6 +6386,30 @@ let method = method?;
     // A nested call can inspect or replace the target, receiver and any
     // earlier arguments. Store them once, in register order, in the
     // thread's reusable operand stack. Only the editable copies stay live.
+    fn stage_operands(
+        &mut self,
+        target: Option<&mut Value>,
+        values: &mut [Value],
+        base: gc::Mark,
+    ) -> usize {
+        let depth = self.debug_state.stack.len();
+        let slots = &mut self.debug_state.operands;
+        let start = slots.len();
+        for value in target.into_iter().chain(values) {
+            slots.push((depth, std::mem::replace(value, Value::Nil)));
+        }
+        self.roots.restore(base);
+        start
+    }
+
+    fn restore_operands(&mut self, start: usize, target: Option<&mut Value>, values: &mut [Value]) {
+        let saved = self.debug_state.operands.drain(start..);
+        for (slot, (_, value)) in target.into_iter().chain(values).zip(saved) {
+            self.roots.value(&value);
+            *slot = value;
+        }
+    }
+
     fn nested_argument(
         &mut self,
         env: &Env,
@@ -6329,19 +6418,34 @@ let method = method?;
         earlier: &mut [Value],
         base: gc::Mark,
     ) -> Result<Values> {
-        let depth = self.debug_state.stack.len();
-        let slots = &mut self.debug_state.operands;
-        let start = slots.len();
-        for value in target.as_deref_mut().into_iter().chain(earlier.iter_mut()) {
-            slots.push((depth, std::mem::replace(value, Value::Nil)));
+        let start = self.stage_operands(target.as_deref_mut(), earlier, base);
+        let event = if self.debug_state.hook_enabled
+            && let Expr::Call(_, _, line) | Expr::Method(_, _, _, line) = expr
+        {
+            self.expression_hook(*line)
+        } else {
+            Ok(())
+        };
+        let result = event.and_then(|()| self.eval(env, expr));
+        self.restore_operands(start, target, earlier);
+        result
+    }
+
+    // A line hook can read or rewrite every operand already evaluated.
+    // Restore the prefix even when the hook throws.
+    fn operand_line(
+        &mut self,
+        line: u32,
+        mut target: Option<&mut Value>,
+        values: &mut [Value],
+        base: gc::Mark,
+    ) -> Result<()> {
+        if !self.debug_state.operand_event(line) {
+            return Ok(());
         }
-        self.roots.restore(base);
-        let result = self.eval(env, expr);
-        let saved = self.debug_state.operands.drain(start..);
-        for (slot, (_, value)) in target.into_iter().chain(earlier).zip(saved) {
-            self.roots.value(&value);
-            *slot = value;
-        }
+        let start = self.stage_operands(target.as_deref_mut(), values, base);
+        let result = self.expression_hook(line);
+        self.restore_operands(start, target, values);
         result
     }
 
@@ -6508,6 +6612,55 @@ let method = method?;
                 or vm.count("return self.constructor_fields(env, fields, Value::Table(id), base, open);") != 1):
             raise ValueError("review constructor staging, records and SETLIST publication")
         debug = (ROOT / "src/debug.rs").read_text(encoding="utf8")
+        pending_line = """    pub(super) fn operand_event(&self, line: u32) -> bool {
+        self.hook_enabled
+            && !self.busy
+            && self.mask.contains(&b'l')
+            && self.sites.last().map_or(-1, CallSite::line) != i64::from(line)
+    }"""
+        prepare = """    fn prepare_call(&mut self, env: &Env, expr: &Expr) -> Result<(Value, Values)> {
+        match expr {
+            Expr::Call(f, args, line) => {
+                let mark = self.roots.mark();
+                let mut target = self.one(env, f)?;
+                let mut argv = self.argument_list(env, args, None, Some(&mut target), mark)?;
+                if self.debug_state.hook_enabled {
+                    self.operand_line(*line, Some(&mut target), &mut argv, mark)?;
+                }
+                let call = (target, argv);
+                if let Some(l) = self.debug_state.locals.last_mut() {
+                    l.source(env);
+                }
+                self.debug_state.source_line(*line);
+                self.check_callable(&call.0)
+                    .map_err(|err| self.context_at(err, env, f, Some(*line)))?;
+                Ok(call)
+            }
+            Expr::Method(base, name, args, line) => {
+                let mark = self.roots.mark();
+                let recv = self.one(env, base)?;
+                let mut f = self
+                    .lookup_identifier(recv.clone(), name)
+                    .map_err(|err| self.context(err, env, base))?
+                    .finish(self)?;
+                self.roots.value(&f);
+                let mut argv = self.argument_list(env, args, Some(recv), Some(&mut f), mark)?;
+                if self.debug_state.hook_enabled {
+                    self.operand_line(*line, Some(&mut f), &mut argv, mark)?;
+                }
+                if let Some(l) = self.debug_state.locals.last_mut() {
+                    l.source(env);
+                }
+                self.debug_state.source_line(*line);
+                self.check_callable(&f)
+                    .map_err(|err| self.context_at(err, env, expr, Some(*line)))?;
+                Ok((f, argv))
+            }
+            _ => Err("call expression expected".into()),
+        }
+    }"""
+        if debug.count(pending_line) != 1 or vm.count(prepare) != 1:
+            raise ValueError("review source line event and editable call positions")
         if (vm.count(staged) != 1
                 or vm.count("self.argument_list(env, exprs, None, None, self.roots.mark())") != 1
                 or vm.count("&& !Self::argument_call(index)") != 1
@@ -6542,10 +6695,6 @@ let method = method?;
                     "argv.extend(self.eval(env, &Expr::Vararg)?);",
                     "self.invoke_evaluated(f, argv, call_symbol(env, expr), caller)",
                     "self.invoke_evaluated(f, args, call_symbol(env, expr), caller)",
-                    "let mark = self.roots.mark();\n                let mut target = self.one(env, f)?;",
-                    "let argv = self.argument_list(env, args, None, Some(&mut target), mark)?;\n                let call = (target, argv);",
-                    "let mark = self.roots.mark();\n                let recv = self.one(env, base)?;",
-                    "self.roots.value(&f);\n                let argv = self.argument_list(env, args, Some(recv), Some(&mut f), mark)?;",
                     "self.guarded(|vm| vm.debug_call(f, args, name, false, caller))",
                 ))):
             raise ValueError("review source call operand root coverage")

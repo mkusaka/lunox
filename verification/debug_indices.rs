@@ -794,3 +794,27 @@ proof fn nested_operand_order(rows:Seq<(usize,Slot)>,d:usize,
     assert(left.take(left.len() as int) =~= left);
 }
 }
+
+verus! {
+// Once the ordinary binding row has missed, live expressions precede
+// any unused scratch cells. Only the hook's own frame has the latter.
+fn line_position(rows:&[(usize,Slot)],stack:usize,level:usize,owner:usize,
+                 live:usize,index:usize,suffix:&[Slot]) -> (out:Option<Slot>)
+    requires level<stack,live<=index,live+rows.len()<=usize::MAX,
+    ensures ({
+        let inputs=staged(rows@,(stack-level) as usize,rows.len() as int);
+        let end=live+inputs.len();
+        out==if index<end {Some(inputs[index-live])}
+            else if owner+level==stack && index<end+suffix.len() {Some(suffix@[index-end])}
+            else {None}
+    }),
+{
+    let (end,operand)=argument_position(rows,stack-level,live,index);
+    if operand.is_some() {return operand;}
+    if stack.checked_sub(level)==Some(owner) {
+        let gap=index-end;
+        if gap<suffix.len() {return Some(suffix[gap]);}
+    }
+    None
+}
+}

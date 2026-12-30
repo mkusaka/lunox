@@ -155,10 +155,32 @@ fn punctuation_matches_the_reference_scan() {
     }
 }
 
-// Keep the first token and line buffers in step. The cap avoids large
-// speculative allocations for comments or long single literals.
+// Keep token and line buffers in step. Short chunks often alternate
+// identifiers and punctuation. Allow one token per two bytes plus EOF
+// up to 64 slots, then let the more conservative long-input hint take
+// over. A single large literal must not trigger an unbounded reservation.
 pub(crate) fn token_capacity(source: &[u8]) -> usize {
-    (source.len() / 3 + 1).clamp(8, 128)
+    let short = (source.len() / 2 + 1).min(64);
+    let long = source.len() / 3 + 1;
+    short.max(long).clamp(8, 128)
+}
+
+#[test]
+fn token_hints_are_bounded_and_allow_dense_input_to_grow() -> Result<(), String> {
+    let input = [b';'; 512];
+    let mut prior = 0;
+    for end in 0..=input.len() {
+        let hint = token_capacity(&input[..end]);
+        assert!((8..=128).contains(&hint) && hint >= prior);
+        prior = hint;
+    }
+    let mut lines = Vec::with_capacity(token_capacity(&input));
+    let tokens = lex_with_lines(&input, |line| lines.push(line))?;
+    assert_eq!(tokens.len(), input.len() + 1);
+    assert_eq!(lines.len(), tokens.len());
+    assert!(lines.iter().all(|&line| line == 1));
+    assert_eq!(tokens.last(), Some(&Token::Eof));
+    Ok(())
 }
 
 pub fn lex(source: &[u8]) -> Result<Vec<Token>, String> {

@@ -495,7 +495,7 @@ impl Origin {
 
 struct Generator<'a> {
     children: Vec<Origin>,
-    literals: std::collections::HashMap<Literal, usize>,
+    literals: Option<std::collections::HashMap<Literal, usize>>,
     debug_slots: Vec<usize>,
     indexed_vararg: Option<String>,
     lines: Option<&'a [u32]>,
@@ -1656,7 +1656,7 @@ impl Generator<'_> {
     }
 
     fn name_constant(&mut self, name: &str) -> usize {
-        if self.literals.is_empty()
+        if self.literals.is_none()
             && let Some(index) = self.proto.constants.iter().position(
                 |v| matches!(v, Constant::Bytes(bytes) if bytes.as_slice() == name.as_bytes()),
             )
@@ -1667,7 +1667,7 @@ impl Generator<'_> {
     }
 
     fn constant(&mut self, value: Constant) -> usize {
-        if self.literals.is_empty()
+        if self.literals.is_none()
             && let Some(index) = self
                 .proto
                 .constants
@@ -1683,22 +1683,31 @@ impl Generator<'_> {
     // insertion. The indexed pool checks for duplicates at entry().
     fn intern(&mut self, value: Constant) -> usize {
         const SMALL: usize = 8;
-        if self.literals.is_empty() {
-            let pool = &mut self.proto.constants;
-            let index = pool.len();
-            if index < SMALL {
-                pool.push(value);
-                return index;
-            }
-            self.literals.reserve(index + 1);
-            for (i, v) in pool.iter().enumerate() {
-                self.literals.insert(Literal::from(v), i);
-            }
+        let pool = &mut self.proto.constants;
+        let index = pool.len();
+        if index < SMALL {
+            pool.push(value);
+            return index;
         }
+        self.intern_indexed(value)
+    }
+
+    // The constant pool never shrinks. Build a hash index once, when
+    // a distinct constant first exceeds the small linear search.
+    #[inline(never)]
+    fn intern_indexed(&mut self, value: Constant) -> usize {
+        let pool = &mut self.proto.constants;
+        let literals = self.literals.get_or_insert_with(|| {
+            let mut index = std::collections::HashMap::with_capacity(pool.len() + 1);
+            for (i, v) in pool.iter().enumerate() {
+                index.insert(Literal::from(v), i);
+            }
+            index
+        });
         let key = Literal::from(&value);
-        *self.literals.entry(key).or_insert_with(|| {
-            let index = self.proto.constants.len();
-            self.proto.constants.push(value);
+        *literals.entry(key).or_insert_with(|| {
+            let index = pool.len();
+            pool.push(value);
             index
         })
     }
@@ -3005,7 +3014,7 @@ print(obj:sum(1),get():sum(2),obj:abcdefghijklmnopqrstuvwxyz0123456789abcdef(3),
             assert_eq!(g.constant(value), i);
             assert_eq!(g.name_constant("name0"), 0);
             assert_eq!(g.proto.constants.len(), i + 1);
-            assert_eq!(g.literals.is_empty(), i < 8);
+            assert_eq!(g.literals.is_none(), i < 8);
         }
     }
 

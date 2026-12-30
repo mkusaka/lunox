@@ -2803,6 +2803,13 @@ after the first and pops independently. The concat-run fixture checks
 that nested writes change both a literal left operand and a run of
 earlier operands inside a call.
 `argument_position` filters these slots by frame depth in order.
+`line_position` places them after ordinary bindings and before the
+hook window. The suffix belongs only to the activation that triggered
+the hook. Source line callbacks can edit a copied left operand, both
+inputs to a pairwise concatenation and the result before return. The
+fixture checks these three events on separate lines. This assumes
+the parser's supplied line boundaries. Uninitialized spare slots use
+nil and do not reproduce incidental stale values on a C stack.
 `source_temporary` composes their visibility with the adjacent hidden
 vararg suffix. The source guards pin movement and tracing. This does
 not prove which other source expressions require temporary registers.
@@ -3940,3 +3947,26 @@ charge. This assumes the old length is charged once. Handle identity,
 the timing of the last drop after unlink or rename, and allocation
 failures are outside this arithmetic check. Rust tests exercise the
 shared counters and C-host tests compare what open handles read.
+
+### Numeric loop conversion order
+
+`for_conversion_precedence` calls the runtime's `numeric_for_with` with
+three arbitrary bytes selecting the five original input classes (table,
+integer zero and one, negative floating zero and floating one). The
+parser argument is unreachable and a call fails the proof. This lets
+Kani check the integer zero-step exception, limit, step and initial
+operand priority, and the original failing table's identity without
+unwinding the string parser. A Rust test checks the same 125 combinations
+through the production wrapper and exercises parsed bounds, fractional
+steps and the effect of a string initial value on error priority.
+Parsing arbitrary numeric strings is a separate obligation.
+
+### Pattern backreferences
+
+`backreference` selects an earlier capture by its one-based number.
+Zero, absent and unfinished references are invalid. A position capture
+requests backtracking, including when it is the only capture. A span
+selects the exact endpoints to compare. `comparison_range` bounds the
+selected slice and its work charge assuming valid capture records.
+The source check pins the three dispatch branches. Subject comparison,
+the search stack and the creation of the records remain separate.

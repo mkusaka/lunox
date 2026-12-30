@@ -15,6 +15,12 @@ verus! {
         captures: Vec<Capture>,
     }
 
+    enum Backref {
+        Invalid,
+        Retry,
+        Compare(usize, usize),
+    }
+
     spec fn selected(hit:&Hit,index:int) -> Option<Capture> {
         if index==0 || (index==1 && hit.captures.len()==0) {
             Some(Capture::Span(hit.start,hit.end))
@@ -78,6 +84,47 @@ verus! {
             Capture::Open(a) => a<=size,
             Capture::Position(at) => at<=size,
             Capture::Span(a,b) => a<=b<=size,
+        }
+    }
+
+    spec fn reference(captures: Seq<Capture>, n: int) -> Backref {
+        if 1 <= n <= captures.len() {
+            match captures[n-1] {
+                Capture::Span(a,b) => Backref::Compare(a,b),
+                Capture::Open(_) => Backref::Invalid,
+                Capture::Position(_) => Backref::Retry,
+            }
+        } else { Backref::Invalid }
+    }
+
+    fn backreference(captures: &[Capture], number: usize) -> (out: Backref)
+        ensures out == reference(captures@, number as int),
+    {
+        // START RUST
+        if number == 0 || number > captures.len() {
+            return Backref::Invalid;
+        }
+        match captures[number - 1] {
+            Capture::Open(_) => Backref::Invalid,
+            Capture::Position(_) => Backref::Retry,
+            Capture::Span(a, b) => Backref::Compare(a, b),
+        }
+        // END RUST
+    }
+
+    proof fn comparison_range(captures: Seq<Capture>, n: int, size: nat, a: usize, b: usize)
+        requires
+            reference(captures,n) == Backref::Compare(a,b),
+            forall |i:int| 0 <= i < captures.len() ==> #[trigger] valid(captures[i],size as int),
+        ensures 1 <= n <= captures.len(), a <= b <= size, b-a <= size,
+    {
+        if 1 <= n <= captures.len() {
+            assert(valid(captures[n-1],size as int));
+            match captures[n-1] {
+                Capture::Span(_,_) => {},
+                Capture::Open(_) => {},
+                Capture::Position(_) => {},
+            }
         }
     }
 

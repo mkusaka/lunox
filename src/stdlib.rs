@@ -253,7 +253,25 @@ pub(crate) fn less(a: &Value, b: &Value) -> Result<bool, String> {
     })
 }
 
+// GNU libc on x86-64 quiets a signaling NaN even on the paths that
+// return the original number without performing an exponent change.
+fn decomposition_nan(x: f64) -> Option<f64> {
+    if cfg!(all(
+        target_arch = "x86_64",
+        target_os = "linux",
+        target_env = "gnu"
+    )) && x.is_nan()
+    {
+        Some(f64::from_bits(x.to_bits() | (1 << 51)))
+    } else {
+        None
+    }
+}
+
 fn ldexp(mut x: f64, exponent: i64) -> f64 {
+    if let Some(nan) = decomposition_nan(x) {
+        return nan;
+    }
     // Lua converts to C int before scaling. Any remaining magnitude
     // above 4096 already forces overflow or underflow for finite x != 0.
     let mut n = (exponent as std::ffi::c_int).clamp(-4096, 4096);
@@ -267,6 +285,51 @@ fn ldexp(mut x: f64, exponent: i64) -> f64 {
         n -= step;
     }
     x
+}
+
+#[test]
+fn ldexp_subnormal_rounding() {
+    // A normalized significand scaled to the subnormal range is an
+    // integer number of 2^-1074 units after a rounded right shift.
+    let hidden = 1u64 << 52;
+    for biased in 1..=2046u64 {
+        for shift in 1..=54 {
+            let half = 1u64 << (shift - 1);
+            for tail in [half - 1, half, half + 1] {
+                for parity in [0, 1u64 << shift] {
+                    let fraction = (tail | parity) & (hidden - 1);
+                    let number = f64::from_bits((biased << 52) | fraction);
+                    let significand = hidden | fraction;
+                    let whole = significand >> shift;
+                    let remainder = significand & (2 * half - 1);
+                    let round_up = remainder > half || (remainder == half && whole & 1 == 1);
+                    let expected = whole + u64::from(round_up);
+                    let n = 1 - biased as i64 - i64::from(shift);
+                    assert_eq!(ldexp(number, n).to_bits(), expected);
+                }
+            }
+        }
+    }
+}
+
+#[cfg(all(test, target_arch = "x86_64", target_os = "linux", target_env = "gnu"))]
+#[test]
+fn decomposition_preserves_quiet_nan_payloads() {
+    for sign in [0, 1u64 << 63] {
+        for payload in [1, 0x123456789abc, 0x8000000000042] {
+            let bits = sign | 0x7ff0000000000000 | payload;
+            let expected = bits | (1 << 51);
+            let x = f64::from_bits(bits);
+            let results = math("math.frexp", &[Float(x)]).unwrap();
+            let [Float(mantissa), Int(0)] = results.as_slice() else {
+                panic!("expected a mantissa and exponent zero");
+            };
+            assert_eq!(mantissa.to_bits(), expected);
+            for n in [-1, 0, 1] {
+                assert_eq!(ldexp(x, n).to_bits(), expected);
+            }
+        }
+    }
 }
 
 pub(crate) fn math(name: &str, args: &[Value]) -> Result<Vec<Value>, String> {
@@ -330,7 +393,9 @@ pub(crate) fn math(name: &str, args: &[Value]) -> Result<Vec<Value>, String> {
         "math.frexp" => {
             let mut f = float()?;
             let mut exponent = 0;
-            if f != 0.0 && f.is_finite() {
+            if let Some(nan) = decomposition_nan(f) {
+                f = nan;
+            } else if f != 0.0 && f.is_finite() {
                 if f.is_subnormal() {
                     f *= 2_f64.powi(54);
                     exponent -= 54;

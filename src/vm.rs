@@ -1483,6 +1483,30 @@ impl Lua {
     // A nested call can inspect or replace the target, receiver and any
     // earlier arguments. Store them once, in register order, in the
     // thread's reusable operand stack. Only the editable copies stay live.
+    fn stage_operands(
+        &mut self,
+        target: Option<&mut Value>,
+        values: &mut [Value],
+        base: gc::Mark,
+    ) -> usize {
+        let depth = self.debug_state.stack.len();
+        let slots = &mut self.debug_state.operands;
+        let start = slots.len();
+        for value in target.into_iter().chain(values) {
+            slots.push((depth, std::mem::replace(value, Value::Nil)));
+        }
+        self.roots.restore(base);
+        start
+    }
+
+    fn restore_operands(&mut self, start: usize, target: Option<&mut Value>, values: &mut [Value]) {
+        let saved = self.debug_state.operands.drain(start..);
+        for (slot, (_, value)) in target.into_iter().chain(values).zip(saved) {
+            self.roots.value(&value);
+            *slot = value;
+        }
+    }
+
     fn nested_argument(
         &mut self,
         env: &Env,
@@ -1491,19 +1515,34 @@ impl Lua {
         earlier: &mut [Value],
         base: gc::Mark,
     ) -> Result<Values> {
-        let depth = self.debug_state.stack.len();
-        let slots = &mut self.debug_state.operands;
-        let start = slots.len();
-        for value in target.as_deref_mut().into_iter().chain(earlier.iter_mut()) {
-            slots.push((depth, std::mem::replace(value, Value::Nil)));
+        let start = self.stage_operands(target.as_deref_mut(), earlier, base);
+        let event = if self.debug_state.hook_enabled
+            && let Expr::Call(_, _, line) | Expr::Method(_, _, _, line) = expr
+        {
+            self.expression_hook(*line)
+        } else {
+            Ok(())
+        };
+        let result = event.and_then(|()| self.eval(env, expr));
+        self.restore_operands(start, target, earlier);
+        result
+    }
+
+    // A line hook can read or rewrite every operand already evaluated.
+    // Restore the prefix even when the hook throws.
+    fn operand_line(
+        &mut self,
+        line: u32,
+        mut target: Option<&mut Value>,
+        values: &mut [Value],
+        base: gc::Mark,
+    ) -> Result<()> {
+        if !self.debug_state.operand_event(line) {
+            return Ok(());
         }
-        self.roots.restore(base);
-        let result = self.eval(env, expr);
-        let saved = self.debug_state.operands.drain(start..);
-        for (slot, (_, value)) in target.into_iter().chain(earlier).zip(saved) {
-            self.roots.value(&value);
-            *slot = value;
-        }
+        let start = self.stage_operands(target.as_deref_mut(), values, base);
+        let result = self.expression_hook(line);
+        self.restore_operands(start, target, values);
         result
     }
 
@@ -1844,7 +1883,7 @@ impl Lua {
                         // CONCAT first copies both operands into adjacent slots.
                         // Arithmetic and comparisons can read a local in place.
                         let base = self.roots.mark();
-                        let left = if *op == ".."
+                        let mut left = if *op == ".."
                             || matches!(
                                 b.as_ref(),
                                 Expr::Nil
@@ -1859,11 +1898,18 @@ impl Lua {
                             self.operand(env, a, false)?
                         };
                         if let Some((_, end)) = lines {
-                            self.expression_hook(*end)?;
+                            if *op == ".."
+                                && self.debug_state.hook_enabled
+                                && let Operand::Saved(value) = &mut left
+                            {
+                                self.operand_line(*end, Some(value), &mut [], base)?;
+                            } else {
+                                self.expression_hook(*end)?;
+                            }
                         }
                         // CONCAT always copies its left operand. Arithmetic
                         // temporaries also precede the right-hand call.
-                        let (left, right) = if matches!(left, Operand::Saved(_))
+                        let (mut left, mut right) = if matches!(left, Operand::Saved(_))
                             && Self::argument_call(b)
                             && (*op == ".."
                                 || matches!(
@@ -1882,8 +1928,20 @@ impl Lua {
                         } else {
                             (left, self.one(env, b)?)
                         };
-                        if let Some((op, _)) = lines {
-                            self.expression_hook(*op)?;
+                        if let Some((line, _)) = lines {
+                            if *op == ".."
+                                && self.debug_state.hook_enabled
+                                && let Operand::Saved(value) = &mut left
+                            {
+                                self.operand_line(
+                                    *line,
+                                    Some(value),
+                                    std::slice::from_mut(&mut right),
+                                    base,
+                                )?;
+                            } else {
+                                self.expression_hook(*line)?;
+                            }
                         }
                         let left = left.read(self, env);
                         let operand = match &left {
@@ -1902,10 +1960,14 @@ impl Lua {
                         let operation = self.prepare_binary(op, left, right).map_err(|err| {
                             self.context_at(err, env, operand, lines.map(|pair| pair.0))
                         })?;
-                        let result = self.finish_binary(op, operation)?;
+                        let mut result = self.finish_binary(op, operation)?;
                         if let Some((_, end)) = lines {
-                            self.roots.value(&result);
-                            self.expression_hook(*end)?;
+                            if *op == ".." && self.debug_state.hook_enabled {
+                                self.operand_line(*end, Some(&mut result), &mut [], base)?;
+                            } else {
+                                self.roots.value(&result);
+                                self.expression_hook(*end)?;
+                            }
                         }
                         result
                     }
@@ -2173,7 +2235,10 @@ impl Lua {
             Expr::Call(f, args, line) => {
                 let mark = self.roots.mark();
                 let mut target = self.one(env, f)?;
-                let argv = self.argument_list(env, args, None, Some(&mut target), mark)?;
+                let mut argv = self.argument_list(env, args, None, Some(&mut target), mark)?;
+                if self.debug_state.hook_enabled {
+                    self.operand_line(*line, Some(&mut target), &mut argv, mark)?;
+                }
                 let call = (target, argv);
                 if let Some(l) = self.debug_state.locals.last_mut() {
                     l.source(env);
@@ -2191,7 +2256,10 @@ impl Lua {
                     .map_err(|err| self.context(err, env, base))?
                     .finish(self)?;
                 self.roots.value(&f);
-                let argv = self.argument_list(env, args, Some(recv), Some(&mut f), mark)?;
+                let mut argv = self.argument_list(env, args, Some(recv), Some(&mut f), mark)?;
+                if self.debug_state.hook_enabled {
+                    self.operand_line(*line, Some(&mut f), &mut argv, mark)?;
+                }
                 if let Some(l) = self.debug_state.locals.last_mut() {
                     l.source(env);
                 }

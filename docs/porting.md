@@ -109,6 +109,9 @@ On Linux, converting a number to text preserves the sign of a supplied
 NaN. This includes numeric format arguments to `os.date`, concatenation
 and the C API. The sign and payload produced by arithmetic can depend on
 the processor, so the regression test supplies both signs as packed bytes.
+On GNU Linux x86-64, `math.frexp` and `math.ldexp` set the quiet bit of a
+signaling NaN and retain the supplied sign and payload. Other targets
+keep their native floating-point behavior.
 
 The seeded property runner adds 2,500 hexadecimal inputs to 500 general
 programs by default. It compares exact packed floating-point bytes after

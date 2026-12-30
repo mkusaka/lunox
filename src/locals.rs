@@ -630,24 +630,8 @@ impl Lua {
             return Ok(edit_local(bytes("(vararg)"), slot, replacement));
         }
         let Some((name, slot)) = frame.bindings.get(index) else {
-            if n > 0
-                && let Some(window) = &mut state.hook_window
-                && let Some(cell) = hook_cell(
-                    state.stack.len(),
-                    level,
-                    window.depth,
-                    frame.bindings.len(),
-                    index,
-                )
-            {
-                window.expand(&self.functions, frame.bindings.len());
-                let mut cells = window.cells.borrow_mut();
-                if let Some(slot) = cells.get_mut(cell) {
-                    return Ok(edit_local(bytes("(temporary)"), slot, replacement));
-                }
-            }
             let mut live = frame.bindings.len();
-            if n > 0 && level > 0 {
+            if n > 0 {
                 for (depth, value) in &mut state.operands {
                     if Some(*depth) == state.stack.len().checked_sub(level) {
                         if index == live {
@@ -656,6 +640,18 @@ impl Lua {
                         live += 1;
                     }
                 }
+            }
+            if n > 0
+                && let Some(window) = &mut state.hook_window
+                && let Some(cell) = hook_cell(state.stack.len(), level, window.depth, live, index)
+            {
+                window.expand(&self.functions, live);
+                let mut cells = window.cells.borrow_mut();
+                if let Some(slot) = cells.get_mut(cell) {
+                    return Ok(edit_local(bytes("(temporary)"), slot, replacement));
+                }
+            }
+            if n > 0 && level > 0 {
                 let label = match state.stack.iter().rev().nth(level) {
                     Some(Value::Native(_)) => "(C temporary)",
                     _ => "(temporary)",

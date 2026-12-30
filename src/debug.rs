@@ -655,6 +655,13 @@ impl DebugState {
         }
     }
 
+    pub(super) fn operand_event(&self, line: u32) -> bool {
+        self.hook_enabled
+            && !self.busy
+            && self.mask.contains(&b'l')
+            && self.sites.last().map_or(-1, CallSite::line) != i64::from(line)
+    }
+
     pub(super) fn counting_callback(&self) -> bool {
         self.busy && self.count != 0
     }
