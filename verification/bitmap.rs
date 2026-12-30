@@ -1973,6 +1973,109 @@ proof fn parked_debug_live(h:Heap,arena:ISet<int>,seen:Set<Object>,thread:usize,
     }
 }
 
+// A direct root can be dropped without retaining an old self-cycle.
+// A strong predecessor other than the removed node, or an independently
+// enabled ephemeron, would invalidate the exclusion premise.
+spec fn no_external_edge(h:Heap,v:int) -> bool {
+    let live=gc_graph::reachable(h);
+    &&& forall|u:int| #[trigger] h.edges.contains((u,v)) ==> u==v || !live.contains(u)
+    &&& forall|u:int,k:int| #[trigger] h.weak_keys.contains((u,k,v))
+        ==> u==v || k==v || !live.contains(u) || !live.contains(k)
+}
+
+proof fn exclude_unrooted(h:Heap,v:int)
+    requires gc_graph::least(h,gc_graph::reachable(h)),
+        !h.roots.contains(v),no_external_edge(h,v),
+    ensures !gc_graph::reachable(h).contains(v),
+{
+    let live=gc_graph::reachable(h);
+    let rest=ISet::new(|u:int| live.contains(u) && u!=v);
+    assert(h.roots.subset_of(rest));
+    assert forall |x:int| gc_graph::round(h,rest).contains(x) implies rest.contains(x) by {
+        if !rest.contains(x) {
+            if exists|u:int| h.edges.contains((u,x)) && rest.contains(u) {
+                let u=choose|u:int| h.edges.contains((u,x)) && rest.contains(u);
+                assert(x!=v);
+                assert(exists|p:int| h.edges.contains((p,x)) && live.contains(p));
+            } else {
+                let (u,k)=choose|u:int,k:int| h.weak_keys.contains((u,k,x))
+                    && rest.contains(u) && rest.contains(k);
+                assert(x!=v);
+                assert(exists|p:int,j:int| h.weak_keys.contains((p,j,x))
+                    && live.contains(p) && live.contains(j));
+            }
+            assert(gc_graph::round(h,live).contains(x));
+            assert(live.contains(x));
+        }
+    }
+    assert(gc_graph::round(h,rest) =~= rest);
+    assert(live.subset_of(rest));
+}
+
+// The staged rows have no depth filter when marking. Exclude the old
+// identity by induction over the concrete prefix, not just its last slot.
+proof fn absent_staged(rows:Seq<(usize,Value)>,n:int,prior:Object)
+    requires 0<=n<=rows.len(),
+        forall|j:int| 0<=j<n ==> value_object((#[trigger] rows[j]).1)!=Some(prior),
+    ensures !carries(operand_prefix(Seq::empty(),rows,None,n),prior),
+    decreases n,
+{
+    let values=operand_prefix(Seq::empty(),rows,None,n);
+    if n>0 {
+        absent_staged(rows,n-1,prior);
+        let earlier=operand_prefix(Seq::empty(),rows,None,n-1);
+        assert(values==earlier.push(rows[n-1].1));
+        assert(values.last()==rows[n-1].1);
+        assert(values.drop_last() =~= earlier);
+    } else {
+        assert(values.len()==0);
+    }
+}
+
+// 'others' contains every seed outside the staged row. In particular
+// this theorem cannot discard an ordinary alias or a minor-pass seed.
+proof fn replaced_operand(h:Heap,arena:ISet<int>,seen:Set<Object>,r:&RootSnapshot,
+                          others:Seq<Object>,initial:Seq<(usize,Value)>,i:int,
+                          edit:Value,prior:Object,current:Object)
+    requires
+        gc_graph::completed(h,arena,object_code(),seen),
+        h.roots==mark_ids(root_objects(r)),
+        h.roots==mark_ids(others+slot_objects(operand_prefix(Seq::empty(),r.debug.operands@,
+            None,r.debug.operands.len() as int))),
+        0<=i<initial.len(),value_object(initial[i].1)==Some(prior),
+        r.debug.operands@==initial.update(i,(initial[i].0,edit)),
+        value_object(edit)==Some(current),prior!=current,
+        !others.contains(prior),no_external_edge(h,label(prior)),
+        forall|j:int| 0<=j<initial.len() && j!=i
+            ==> value_object((#[trigger] initial[j]).1)!=Some(prior),
+    ensures seen.contains(current),!seen.contains(prior),
+{
+    let rows=r.debug.operands@;
+    assert(rows[i].1==edit);
+    active_debug_live(h,arena,seen,r,None,false,i,edit,current);
+    assert forall|j:int| 0<=j<rows.len() implies value_object((#[trigger] rows[j]).1)!=Some(prior) by {
+        if j!=i {assert(rows[j]==initial[j]);}
+    }
+    let values=operand_prefix(Seq::empty(),rows,None,rows.len() as int);
+    absent_staged(rows,rows.len() as int,prior);
+    slot_member(values,prior);
+    let slots=slot_objects(values);
+    if (others+slots).contains(prior) {
+        let j=choose|j:int| 0<=j<(others+slots).len() && (others+slots)[j]==prior;
+        if j<others.len() {
+            assert(others[j]==prior);
+            assert(others.contains(prior));
+        } else {
+            assert(slots[j-others.len()]==prior);
+            assert(slots.contains(prior));
+        }
+    }
+    decode_identity(prior);
+    assert(!h.roots.contains(label(prior)));
+    exclude_unrooted(h,label(prior));
+    assert(!seen.contains(prior));
+}
+
 // A native wrapper captures its thread in the first callback cell. A
 // write during the call redirects future entries, while resume_target
 // keeps the originally selected thread in the explicit root list.

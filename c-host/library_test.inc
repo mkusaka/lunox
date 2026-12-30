@@ -2224,7 +2224,57 @@ static void file_workspace_aliases(void) {
     lua_close(L);
 }
 
+/* Length queries share the array hint. A __len result changes neither
+ * the table nor the preferred raw border. */
+static int hinted_length_method(lua_State *L) {
+    assert(lua_gettop(L)==2 && lua_rawequal(L,1,2));
+    lua_pushstring(L,"73");
+    return 1;
+}
+
+static void hinted_table_lengths(void) {
+    lua_State *L=luaL_newstate();
+    assert(L);
+    lua_createtable(L,16,4);
+    for (int i=1; i<=15; i+=7) {
+        lua_pushboolean(L,1);
+        lua_rawseti(L,1,i);
+    }
+    assert(lua_rawlen(L,1)==8);
+    lua_pushnil(L);
+    lua_rawseti(L,1,8);
+    lua_pushboolean(L,0);
+    lua_rawseti(L,1,7);
+    lua_len(L,1);
+    assert(lua_isinteger(L,-1) && lua_tointeger(L,-1)==7);
+    lua_pop(L,1);
+    assert(luaL_len(L,1)==7 && lua_gettop(L)==1);
+    lua_createtable(L,0,1);
+    lua_pushcfunction(L,hinted_length_method);
+    lua_setfield(L,2,"__len");
+    lua_setmetatable(L,1);
+    lua_len(L,1);
+    assert(lua_type(L,-1)==LUA_TSTRING && lua_tointeger(L,-1)==73);
+    lua_pop(L,1);
+    assert(luaL_len(L,1)==73 && lua_rawlen(L,1)==7 && lua_gettop(L)==1);
+    lua_pop(L,1);
+
+    /* A contiguous tail has just one border after the array, even
+     * though there is another before the first occupied slot. */
+    lua_createtable(L,8,16);
+    for (int i=4; i<=13; ++i) {
+        lua_pushinteger(L,i);
+        lua_rawseti(L,1,i);
+    }
+    assert(lua_rawlen(L,1)==13 && luaL_len(L,1)==13);
+    lua_pushnil(L);
+    lua_rawseti(L,1,13);
+    assert(lua_rawlen(L,1)==12 && lua_gettop(L)==1);
+    lua_close(L);
+}
+
 static void fresh_library_quotas(void) {
+    hinted_table_lengths();
     file_workspace_seeks();
     file_workspace_aliases();
     file_option_bytes();

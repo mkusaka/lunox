@@ -407,7 +407,10 @@ and control flow through callbacks.
   The `%p` conversion in `string.format` uses the same object address as
   `lua_topointer`, including ordinary and external strings. Lua formats
   null pointers as `(null)` for this conversion. The standalone VM keeps
-  opaque IDs. Only printable text returns to the worker. Avoid showing
+  opaque IDs. For tables, threads and functions, the default `tostring`
+  suffix agrees with `%p` in each mode. A string `__name` stops at the
+  first zero byte. A string returned by `__tostring` can contain zero
+  bytes. Only the printable address returns to the worker. Avoid showing
   those diagnostic strings to untrusted audiences.
   `coroutine.wrap` returns a native closure with one mutable thread
   upvalue. A closure rebuilt from its C entry and that upvalue resumes
@@ -546,8 +549,11 @@ and control flow through callbacks.
   of allocator calls can differ.
   `string.format` reserves 120 bytes before checking each conversion
   and 418 before validating `%f` modifiers. Quoted strings grow the
-  buffer in stages as escapes accumulate. The worker roots the box across
-  callbacks. The client keeps the active handles in call order outside
+  buffer in stages as escapes accumulate. For nil and booleans, `%q`
+  uses `luaL_tolstring` semantics, including any `__tostring` method,
+  and appends the entire result verbatim. Numbers and strings bypass
+  that method for `%q`. The worker roots the box across callbacks.
+  The client keeps the active handles in call order outside
   the payload and verifies the innermost handle on growth and release.
   Conversion errors leave registered bytes for the closer. Publication
   resizes to the actual length plus a terminator, including a one-byte

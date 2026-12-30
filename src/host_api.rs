@@ -1969,7 +1969,56 @@ impl Lua {
         Ok(())
     }
 
+    // A direct C callback can recursively enter the worker many times.
+    // Keep unrelated API temporaries off that path, even without LTO.
     fn host_step(
+        &mut self,
+        s: &mut ApiStack,
+        op: &str,
+        a: i64,
+        b: i64,
+        data: Vec<u8>,
+        closing: &mut Vec<usize>,
+    ) -> Result<(i64, Vec<u8>)> {
+        if !matches!(op, "call" | "pcall") {
+            return self.host_noncall(s, op, a, b, data, closing);
+        }
+        let mut n = 0;
+        let handler = s.pop()?;
+        let index = s
+            .values
+            .len()
+            .checked_sub(count(a)? + 1)
+            .ok_or("missing function")?;
+        let mut args = s.values.split_off(index);
+        let f = if handler == Nil {
+            "pcall"
+        } else {
+            args.insert(1, handler);
+            "xpcall"
+        };
+        let outer = std::mem::take(&mut self.handler_exhausted);
+        let result = self.native(f, args);
+        let exhausted = std::mem::replace(&mut self.handler_exhausted, outer);
+        let mut r = result?.into_iter();
+        if r.next() == Some(Bool(true)) {
+            if b == -1 {
+                s.values.extend(r)
+            } else {
+                let len = count(b)?;
+                s.values.extend(r.take(len));
+                s.values.resize(index + len, Nil)
+            }
+        } else {
+            let error = r.next().unwrap_or(Nil);
+            n = self.host_error_status(&error, f == "xpcall" && exhausted);
+            s.values.push(error)
+        }
+        Ok((n, vec![]))
+    }
+
+    #[inline(never)]
+    fn host_noncall(
         &mut self,
         s: &mut ApiStack,
         op: &str,
@@ -2347,38 +2396,6 @@ impl Lua {
                             .identity(super::gc::Object::Function(id))?;
                     }
                     s.values.push(function)
-                }
-            }
-            "call" | "pcall" => {
-                let handler = s.pop()?;
-                let index = s
-                    .values
-                    .len()
-                    .checked_sub(count(a)? + 1)
-                    .ok_or("missing function")?;
-                let mut args = s.values.split_off(index);
-                let f = if handler == Nil {
-                    "pcall"
-                } else {
-                    args.insert(1, handler);
-                    "xpcall"
-                };
-                let outer = std::mem::take(&mut self.handler_exhausted);
-                let result = self.native(f, args);
-                let exhausted = std::mem::replace(&mut self.handler_exhausted, outer);
-                let mut r = result?.into_iter();
-                if r.next() == Some(Bool(true)) {
-                    if b == -1 {
-                        s.values.extend(r)
-                    } else {
-                        let len = count(b)?;
-                        s.values.extend(r.take(len));
-                        s.values.resize(index + len, Nil)
-                    }
-                } else {
-                    let error = r.next().unwrap_or(Nil);
-                    n = self.host_error_status(&error, f == "xpcall" && exhausted);
-                    s.values.push(error)
                 }
             }
             "get" | "rawget" | "set" | "rawset" | "setfield" | "geti" | "rawgeti" | "seti"

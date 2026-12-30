@@ -34,7 +34,7 @@ values, tables, metamethods and library functions. Test each path separately.
 | ID | Implementation and limitations | Checks for each candidate |
 | --- | --- | --- |
 | M1-01 | `tests/identity.rs` covers file userdata, closures, threads and byte strings, including weak roots across collection. Numeric IDs are local to one VM. | Identity, GC lifetime and cross-VM isolation tests for each value type. |
-| M1-02 | Array growth and hash iteration differ from Lua. `tests/lua/numeric-edges.lua` exercises mixed comparisons. The property runner also compares binary64 encodings for hexadecimal input. | Compare table borders, integer/float keys, conversions and boundary arithmetic. Do not require a specific `next` order. |
+| M1-02 | Array growth and hash iteration can differ from Lua. `tests/lua/table-border.lua` covers array hints and contiguous hash tails. `tests/lua/numeric-edges.lua` exercises mixed comparisons. The property runner also compares binary64 encodings for hexadecimal input. | Compare table borders, integer/float keys, conversions and boundary arithmetic. Do not require a specific `next` order. |
 | M2-01 | The official goto and locals tests cover labels, jumps and scope exits. `tests/lua/xpcall-close.lua` checks handler ordering. The parser limits nesting and expression chains. | Positive and negative grammar cases, scope-exit tests and upstream limit comparisons. |
 | M2-02 | Prototype tests exercise debug records and stripped chunks. Compiler register requirements and instruction counts can differ. | Run emitted chunks in Lua and Lunox, inspect debug lines and upvalues with upstream `luac`. |
 | M3-01 | Opcode probes and the differential corpus exercise dispatch, closing and tail calls. They cannot establish equivalence for all instruction sequences. | Per-opcode execution tests covering normal and error paths, plus deep tail recursion and close ordering. |
@@ -97,6 +97,23 @@ argument handling, interactive prompts, warnings, diagnostics, startup
 variables and exit codes. Run `python3 scripts/hooks.py` to compare hook
 traces on identical C-generated chunks. Different compilers can select
 different numbers of instructions from the same source.
+
+For a raw table length, an integer `n` is a border when
+`0 <= n <= math.maxinteger` and both conditions hold. Either `n == 0`
+or `rawget(t, n) ~= nil`. Either `n == math.maxinteger` or
+`rawget(t, n + 1) == nil`. A sequence has one border. With holes there
+can be several, including a border larger than the number of live fields.
+Tests for arbitrary holes should check both conditions.
+
+The array search starts at the previous hint and examines up to four
+nearby slots before a binary search. A resize resets the hint to half
+the array capacity. When the array ends at a populated slot followed by
+a populated hash key, the hash search uses the existing index's random
+state to choose its probes. A deferred index can use the fallback. It leaves `math.random` untouched. Array
+capacity, query history and random probes can change which border is
+returned. If the preferred candidate fails the membership checks, the
+fallback finds a hole at or below the live count plus one and bisects
+toward a border. See `verification/README.md` for proof assumptions.
 
 Calendar tables and timestamps preserve the mathematical year. On GNU
 Linux, `os.date` follows glibc's signed 32-bit year for full-year and

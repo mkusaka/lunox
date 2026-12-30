@@ -3204,16 +3204,30 @@ impl Lua {
         self.leave_block(env, base, closers, result)
     }
 
+    #[inline]
     fn leave_block(
+        &mut self,
+        env: &mut Env,
+        base: usize,
+        closers: Vec<Slot>,
+        result: Result<Flow>,
+    ) -> Result<Flow> {
+        if closers.is_empty() {
+            return result;
+        }
+        self.close_block(env, base, closers, result)
+    }
+
+    // The returning view can own a full lexical frame. Reserve it
+    // only when this block actually has a close operation.
+    #[inline(never)]
+    fn close_block(
         &mut self,
         env: &mut Env,
         base: usize,
         mut closers: Vec<Slot>,
         result: Result<Flow>,
     ) -> Result<Flow> {
-        if closers.is_empty() {
-            return result;
-        }
         if matches!(result, Ok(Flow::Continue | Flow::Break | Flow::Goto(_))) {
             locals::detach_scope(env, base, &mut closers);
         }
@@ -3336,7 +3350,13 @@ impl Lua {
             }
             env.statement = std::ptr::from_ref(stmt).addr();
             let flow = if closers.is_empty() {
-                self.statement(env, stmt, closers)?
+                // A standalone call needs none of the declaration,
+                // assignment or return temporaries of a full statement.
+                if let Stmt::Call(expr) = stmt {
+                    self.discard_call(env, expr)?
+                } else {
+                    self.statement(env, stmt, closers)?
+                }
             } else {
                 self.roots
                     .park(closers, self.threads.current, self.native_depth);
@@ -3388,6 +3408,13 @@ impl Lua {
         Ok(Flow::Continue)
     }
 
+    // Keep identical evaluation charges and hooks on both sides of
+    // the close-slot parking boundary, without rooting discarded results.
+    fn discard_call(&mut self, env: &Env, expr: &Expr) -> Result<Flow> {
+        self.eval_scoped(expr, |vm, caller| vm.eval_call(env, expr, caller))?;
+        Ok(Flow::Continue)
+    }
+
     fn statement(&mut self, env: &mut Env, stmt: &Stmt, closers: &mut Vec<Slot>) -> Result<Flow> {
         match stmt {
             Stmt::Label(_) => {}
@@ -3415,11 +3442,7 @@ impl Lua {
                 }
                 return Ok(Flow::Return(self.list(env, exprs)?));
             }
-            Stmt::Call(expr) => {
-                // The parser has already classified this as a call. Skip
-                // the general expression dispatch and temporary result roots.
-                self.eval_scoped(expr, |vm, caller| vm.eval_call(env, expr, caller))?;
-            }
+            Stmt::Call(expr) => return self.discard_call(env, expr),
             Stmt::Global(names, exprs) => {
                 // The declaration prepares all stores before the RHS,
                 // then checks each name against the current environment.
@@ -4150,7 +4173,8 @@ impl Lua {
                 }
                 self.native_library(name, args)
             }
-            _ => self.native_base(name, args, caller),
+            "pcall" | "xpcall" => self.native_protected(name, args, caller),
+            _ => self.native_base(name, args),
         }
     }
 
@@ -4557,13 +4581,86 @@ impl Lua {
         Ok(vec![value])
     }
 
+    // Protected calls can stay on the worker stack across a C callback.
+    // Do not reserve the other base functions' locals for every entry.
     #[inline(never)]
-    fn native_base(
+    fn native_protected(
         &mut self,
         name: &str,
-        mut args: Values,
+        args: Values,
         caller: Option<&gc::Mark>,
     ) -> Result<Values> {
+        let first = at(&args, 0);
+        if !Self::valid_protection(name, &args) {
+            return if name == "xpcall" {
+                self.base_argument(name, args, 2, Some("function"))
+            } else {
+                self.base_argument(name, args, 1, None)
+            };
+        }
+        if name == "xpcall" {
+            self.debug_state.retain_native(args.iter().take(2).cloned());
+        }
+        let mut arguments = args.into_iter().skip(1);
+        let handler = if name == "xpcall" {
+            arguments.next()
+        } else {
+            None
+        };
+        if self.native_depth + 1 >= NATIVE_LIMIT {
+            return Ok(vec![Value::Bool(false), bytes("C stack overflow")]);
+        }
+        let previous_trace = self.debug_state.failed.take();
+        self.debug_state.failed = handler.as_ref().map(|_| Vec::new());
+        self.native_depth += 1;
+        let active = handler.map(|function| self.active_handler(function, true));
+        // An inner pcall must mask an outer xpcall as well.
+        let previous = std::mem::replace(&mut self.close_handler, active);
+        // A protected Lua call consumes its arguments. xpcall's
+        // retained slots are traced independently by trace_protected.
+        // Direct host calls have no such native frame.
+        let arguments = arguments.collect();
+        let outcome = if let Some(caller) = caller {
+            self.roots.restore(*caller);
+            let result = self.invoke_transferred(first, arguments);
+            if let Ok(values) = &result {
+                self.roots.values(values);
+            }
+            result
+        } else {
+            self.call(first, arguments)
+        };
+        let handler = std::mem::replace(&mut self.close_handler, previous);
+        // The protected native frame is live until its message
+        // handler finishes, including any recursive attempts.
+        let result = match outcome {
+            Err(msg) if self.threads.closing_self() || self.exit_request.is_some() => Err(msg),
+            Err(msg) => {
+                let slot = handler.as_ref().and_then(|h| h.slot.clone());
+                let handled = if let Some(f) = finish_close_error(handler) {
+                    self.retry_handler(f, slot, &msg)
+                } else {
+                    self.take_protected_error(&msg)
+                };
+                Ok(vec![Value::Bool(false), handled])
+            }
+            Ok(mut values) => {
+                let success = if self.debug_state.hook_enabled {
+                    Value::Bool(true)
+                } else {
+                    self.debug_state.pop_success(name)
+                };
+                values.insert(0, success);
+                Ok(values)
+            }
+        };
+        self.native_depth -= 1;
+        self.debug_state.failed = previous_trace;
+        result
+    }
+
+    #[inline(never)]
+    fn native_base(&mut self, name: &str, mut args: Values) -> Result<Values> {
         let first = at(&args, 0);
         let v = match name {
             "command message handler" => self.command_message(first)?,
@@ -4651,76 +4748,6 @@ impl Lua {
                     .cloned()
                     .unwrap_or_else(|| bytes("assertion failed!"));
                 return self.raise_base_error(message, 1);
-            }
-            "pcall" | "xpcall" => {
-                if !Self::valid_protection(name, &args) {
-                    return if name == "xpcall" {
-                        self.base_argument(name, args, 2, Some("function"))
-                    } else {
-                        self.base_argument(name, args, 1, None)
-                    };
-                }
-                if name == "xpcall" {
-                    self.debug_state.retain_native(args.iter().take(2).cloned());
-                }
-                let mut arguments = args.into_iter().skip(1);
-                let handler = if name == "xpcall" {
-                    arguments.next()
-                } else {
-                    None
-                };
-                if self.native_depth + 1 >= NATIVE_LIMIT {
-                    return Ok(vec![Value::Bool(false), bytes("C stack overflow")]);
-                }
-                let previous_trace = self.debug_state.failed.take();
-                self.debug_state.failed = handler.as_ref().map(|_| Vec::new());
-                self.native_depth += 1;
-                let active = handler.map(|function| self.active_handler(function, true));
-                // An inner pcall must mask an outer xpcall as well.
-                let previous = std::mem::replace(&mut self.close_handler, active);
-                // A protected Lua call consumes its arguments. xpcall's
-                // retained slots are traced independently by trace_protected.
-                // Direct host calls have no such native frame.
-                let arguments = arguments.collect();
-                let outcome = if let Some(caller) = caller {
-                    self.roots.restore(*caller);
-                    let result = self.invoke_transferred(first, arguments);
-                    if let Ok(values) = &result {
-                        self.roots.values(values);
-                    }
-                    result
-                } else {
-                    self.call(first, arguments)
-                };
-                let handler = std::mem::replace(&mut self.close_handler, previous);
-                // The protected native frame is live until its message
-                // handler finishes, including any recursive attempts.
-                let result = match outcome {
-                    Err(msg) if self.threads.closing_self() || self.exit_request.is_some() => {
-                        Err(msg)
-                    }
-                    Err(msg) => {
-                        let slot = handler.as_ref().and_then(|h| h.slot.clone());
-                        let handled = if let Some(f) = finish_close_error(handler) {
-                            self.retry_handler(f, slot, &msg)
-                        } else {
-                            self.take_protected_error(&msg)
-                        };
-                        Ok(vec![Value::Bool(false), handled])
-                    }
-                    Ok(mut values) => {
-                        let success = if self.debug_state.hook_enabled {
-                            Value::Bool(true)
-                        } else {
-                            self.debug_state.pop_success(name)
-                        };
-                        values.insert(0, success);
-                        Ok(values)
-                    }
-                };
-                self.native_depth -= 1;
-                self.debug_state.failed = previous_trace;
-                return result;
             }
             "select" => {
                 let n = args.len() as i64;
@@ -6292,6 +6319,33 @@ print(temps())
         Lua::new().run(source)?;
         let proto = crate::codegen::compile_chunk(source, b"=nested")?;
         Lua::new().run_bytecode(&crate::chunk::dump(&proto, false)?)?;
+        Ok(())
+    }
+
+    #[test]
+    fn discarded_calls_with_and_without_pending_closers() -> Result<()> {
+        Lua::new().run(
+            br#"
+            local seen = {}
+            local function emit(value)
+                seen[#seen + 1] = value
+                return {}, value
+            end
+            local mt = {__close = function(_, why) emit(why or "done") end}
+            emit("plain")
+            do
+                local x <close> = setmetatable({}, mt)
+                emit("parked")
+            end
+            local ok, err = pcall(function()
+                local x <close> = setmetatable({}, mt)
+                emit("before")
+                error("failed", 0)
+            end)
+            assert(not ok and err == "failed")
+            assert(table.concat(seen, ",") == "plain,parked,done,before,failed")
+            "#,
+        )?;
         Ok(())
     }
 

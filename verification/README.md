@@ -1250,6 +1250,12 @@ value at any staged operand, original slot or protected binding in the
 visited rows survives completed marking. The active proof uses the
 snapshot root set. The parked proof needs a marked owning thread and
 its strong edge row, and applies to each thread state.
+`replaced_operand` proves that an edit retains the new object and
+allows the old one to become unmarked. It assumes a root partition
+into the staged operands and every other seed, no remaining alias in
+either part and no incoming edge enabled by other marked objects.
+Self-edges and ephemerons requiring the removed object do not force it
+to stay live. The result concerns marking, before finalization or reuse.
 
 `seed_stack` projects exported and explicit roots, flattened extras,
 live slots, pending errors and debug values. It adds globals, primitive

@@ -6761,7 +6761,8 @@ let method = method?;
         # The source expression boundary retains the original operands.
         # Host calls and protected handlers still need invoke_scoped.
         vm = (ROOT / "src/vm.rs").read_text(encoding="utf8")
-        if (vm.count("self.roots.restore(*caller);\n                    let result = self.invoke_transferred(first, arguments);") != 1
+        if (vm.count('"pcall" | "xpcall" => self.native_protected(name, args, caller),') != 1
+                or vm.count("self.roots.restore(*caller);\n            let result = self.invoke_transferred(first, arguments);") != 1
                 or vm.count("self.debug_state.retain_native(args.iter().take(2).cloned());") != 1
                 or vm.count("self.source_native_tail(") != 2
                 or vm.count("locals.root_for_hook(&mut self.roots);\n        }\n        let outcome = self.invoke_transferred(target, args);") != 1
