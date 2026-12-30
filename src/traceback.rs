@@ -132,9 +132,8 @@ impl Lua {
             frame.locals.root_for_hook(&mut self.roots);
             self.roots.value(&frame.function);
             state.stack.push(frame.function);
-            state.positions.push(frame.position);
+            state.sites.push(frame.site);
             state.locals.push(frame.locals);
-            state.names.push(frame.name);
         }
     }
 
@@ -157,12 +156,8 @@ impl Lua {
                 let activation = if !state.native_yield && capture {
                     Some(Box::new(FailedActivation {
                         function: state.stack[index].clone(),
-                        position: std::mem::replace(
-                            &mut state.positions[index],
-                            Position::Line(-1),
-                        ),
+                        site: std::mem::take(&mut state.sites[index]),
                         locals: std::mem::take(&mut state.locals[index]),
-                        name: state.names[index].take(),
                     }))
                 } else {
                     None
@@ -224,7 +219,7 @@ impl Lua {
 
     fn describe_frame(&self, debug: &DebugState, index: usize, out: &mut Vec<u8>) {
         let caller = &debug.stack[index];
-        let position = &debug.positions[index];
+        let position = &debug.sites[index].position;
         let location = match position {
             Position::Byte(f, _) => Some((f.proto.source.as_deref(), f.proto.line_defined)),
             _ => match caller {
@@ -277,9 +272,11 @@ impl DebugState {
             let activation = if inspectable && let Some(id) = frame.owner {
                 Some(Box::new(FailedActivation {
                     function: Value::Function(id),
-                    position: Position::Byte(f, pc),
+                    site: super::CallSite {
+                        position: Position::Byte(f, pc),
+                        name: name.map(|(key, kind)| (super::Cow::Owned(key.to_owned()), kind)),
+                    },
                     locals: frame.failed_locals(pc),
-                    name: name.map(|(key, kind)| (super::Cow::Owned(key.to_owned()), kind)),
                 }))
             } else {
                 None

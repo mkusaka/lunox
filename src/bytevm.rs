@@ -109,6 +109,8 @@ impl CloseStack {
 
 #[derive(Clone)]
 pub(super) struct ByteFn {
+    #[cfg(feature = "c-host")]
+    pub(super) origin: crate::codegen::Origin,
     pub(super) proto: Proto,
     pub(super) upvalues: Vec<Slot>,
 }
@@ -141,7 +143,12 @@ impl ByteFn {
         let upvalues = (0..proto.upvalues.len())
             .map(|i| slot(if i == 0 { env.clone() } else { Value::Nil }))
             .collect();
-        Self { proto, upvalues }
+        Self {
+            #[cfg(feature = "c-host")]
+            origin: crate::codegen::Origin::decoded(&proto),
+            proto,
+            upvalues,
+        }
     }
 }
 
@@ -1636,8 +1643,13 @@ impl Lua {
                     if self.peer.is_some() {
                         self.host_new_closure(id, upvalues.len())?;
                     }
-                    self.byte_functions
-                        .insert(id, Rc::new(ByteFn { proto, upvalues }));
+                    let child = ByteFn {
+                        #[cfg(feature = "c-host")]
+                        origin: f.origin.children[ins.bx()].clone(),
+                        proto,
+                        upvalues,
+                    };
+                    self.byte_functions.insert(id, Rc::new(child));
                     r.write(a, Value::Function(id))?;
                 }
                 Opcode::Tbc => {

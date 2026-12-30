@@ -309,7 +309,12 @@ two-byte spans that fit. The prefix and suffix exclude both marker
 bytes and leave room for the separators on either side of the inserted
 default. This assumes the caller found the first marker in a stable
 copy and does not prove memory allocation or environment lookup.
-The two buffer operations
+A begin-result request
+carries one 64-bit thread word. Its result must exceed the inline
+1024-byte block and leave room for a terminator under the payload
+ceiling. When the ceiling fits a signed 64-bit word, the initial
+auxiliary capacity is exactly the larger of 1536 and the result length
+plus one. The two buffer operations
 carry no payload and use exactly the append and finish selectors. The
 fixed-literal and file-operation requests have distinct tags and payload
 lengths. An accepted foreign write has a negatable handle and fits one
@@ -928,6 +933,14 @@ with the live/dead partition. Its chronological history covers any number
 of refusals, including empty batches. For every event reached, the offset
 of a batch equals the number of IDs in earlier batches. Reservation outcomes
 are inputs.
+
+`dispatch_suffix` checks the incremental host path. Only the suffix
+selected by the work quota is offered to `attempt`. On refusal the
+entire original queue is restored. Otherwise the prefix remains and
+the callback order is the reverse order of the selected IDs, including
+the report that causes any early exit. This assumes the callback does
+not enqueue additional work during the slice.
+
 The finalizer model suppresses hooks, visits the pending IDs in reverse
 order and restores the incoming busy state and pending error. Failures
 emit warning events without shortening the batch. An exit without
@@ -1344,20 +1357,36 @@ The proof allows positive, zero and negative signed requests. It excludes
 the generational and zero-quota full-collection branches.
 
 The `host_frontier` invariant partitions the visited IDs between
-an ordered stack and a history of paid tables. `host_seed` starts with
+an ordered stack and a history of processed objects. `host_seed` starts with
 only the registry ID pending. `host_discover`
 uses `BTreeSet::insert` to push only a new ID. `host_pop` transfers the
 last entry to the history without changing membership. Thus repeated
 edges and cycles cannot requeue a paid or pending ID. At exhaustion the
-set size is the history length, including both reserved IDs. These
+set size is the history length. These
 transitions assume representable pushes and ordered integer keys.
 
-After the registry graph drains, `host_stack_plan` records tables
-and queued userdata in API stack order using the existing visited set. Repeated
-stack references and tables already reached through the registry
-are skipped.
-For a stored entry, `host_pair` offers its table key before its table
-value. It skips weak keys and weak values and suppresses the value
+`seed_primitives` pushes primitive metatables after the registry, in
+slot order 0, 1, 6, 2, 3, 4, 5. Missing bindings and repeated IDs
+contribute no new pending item. The registry stays at the bottom of
+the stack and at most eight initial items can be pending. This is the
+initial state of both the executable replay and the history witness.
+
+`main_snapshot` interleaves each saved function with the corresponding
+readable locals, if present, before appending the current arguments.
+`read_frame_slots` uses the bounded register prefix when a lazy view
+exists, otherwise the binding sequence. A failed borrow contributes
+nothing and a readable nil still occupies a slot. The replay receives
+all these projected values and only the caller prefix exceeding the
+observed frame count in slots. Its thread cost is therefore two plus
+the argument count and the larger of the two prefix lengths. The
+checker pins `visit_host_slots`. The inputs describe borrow outcomes
+and projected targets at the initial snapshot.
+
+After the initial graph drains, `host_stack_plan` records projected
+objects in API stack order using the existing visited set. Repeated
+references and objects already reached from the initial roots are
+skipped. For a stored entry, `host_pair` offers the projected key
+before the projected value. It skips weak keys and weak values and suppresses the value
 behind a collectable weak key, including a function, userdata or thread.
 This is the work estimator. The collector's separate mark pass handles
 ephemeron liveness.
@@ -1391,7 +1420,8 @@ arena encoding. Table and userdata IDs remain below the table bound,
 while captured functions occupy the disjoint interval above it.
 Non-main thread tokens start above both intervals. The main thread
 already has its own charge. Callbacks with absent or empty capture
-rows are skipped.
+rows are skipped. Lua closures have a positive eligibility marker
+even with an empty capture list.
 `gray_key` preserves the original weak-key test even on a skipped
 function, and `gray_value` preserves byte occurrences. The bounds used
 for these projections must cover the entire replay.
@@ -1403,6 +1433,26 @@ and byte flag in cell order. The inputs use the current cell contents
 and assume the queued callback registration still exists at its pop.
 The replay accepts these projected rows and tokens as inputs.
 
+`lua_snapshot` puts the root prototype below all captured targets and
+charges one plus the number of upvalues. It uses the first edge slot
+of a strong row, so the prototype cannot enable weak filtering.
+`prototype_snapshot` charges one plus the lengths of the constant,
+upvalue, child and debug local lists, including a unit charge for
+an empty prototype. String slots precede child tokens in declaration
+order. The stack then visits the last child first. The source check
+covers `prototype_charge` and its use by `queue_prototype`.
+`offer_prototype` proves taking a saved row from an optional slot is
+equivalent to first discovery on the replay stack. Further offers from
+other closures or the parent leave the stack unchanged, whether the
+first charge is pending or already paid. Source clones share a lexical
+statement vector. Each decoded tree starts fresh and a child closure
+inherits its indexed origin. Weak owner handles reserve those addresses
+until the cycle ends. The source check covers these links, discovery
+and the snapshot walk. The proof assumes that shared prototype IDs
+supply the same row, all prototype tokens are disjoint from arena and
+thread tokens, lowering succeeds, and capture reads and name and
+constant byte counts are supplied accurately.
+
 `thread_snapshot` projects a child thread to an ordered strong row.
 A non-nil dormant body precedes the public API slots. After the body
 moves to the public stack, a nil placeholder contributes nothing.
@@ -1413,7 +1463,7 @@ projection takes the current row and representable token bounds as
 inputs and does not describe suspended Lua registers.
 
 `host_transcript` replays a sequence of table snapshots. The next ID
-must match the top of the pending stack. The registry graph must drain
+must match the top of the pending stack. The initial graph must drain
 at the stated thread boundary and the stack-rooted graph must drain
 at the end. On success the verified stream contains one capacity
 charge per distinct queued object and one thread charge at that boundary.
@@ -1423,8 +1473,8 @@ inputs. This does not establish that a real heap supplied a particular
 transcript.
 
 `planned_host_to_pause` starts with a unit restart cost. The next
-charges are registry propagation, one main thread charge and remaining
-stack-rooted tables. A positive refill credit can delay a slice, but
+charges are initial propagation, one main thread charge and remaining
+stack-rooted objects. A positive refill credit can delay a slice, but
 every such request strictly reduces it. A slice advances a cursor,
 charges entry to atomic, or completes the plan. `propagate_charges`
 proves the terminal unit is charged exactly once, including when that
@@ -1437,16 +1487,46 @@ their projected metatable edges. `count_immediate` inserts those IDs
 into the visited set after replay, proving its total size increases
 only by the number of previously unseen IDs. This yields the exact
 visited count for the supplied discoveries without charging aliases.
+Prototype tokens contribute through the visited count. Closed upvalue
+owners are separate sweep entries. `count_closed_cells` deduplicates
+their supplied address tokens independently of all other identities.
+Their count and dead parser tables are added with saturation and do
+not add any gray charge. `parser_functions` counts a root and the
+supplied number of lexical function entries on a successful text parse.
+`cache_sweep` also takes single scanner-anchor events and reset events.
+Its saturated result is the sum since the last reset. The source checks
+pin the parser updates, the unmaterialized anchor, collection reset and
+sweep consumption. The proof assumes that the supplied event sequence
+matches these paths and that nested function entries fit below the
+machine word limit.
 The main thread offsets the first live item already paid during atomic.
-The rounded-up count in groups of twenty plus six transition batches
-feeds `host_to_pause`. This assumes the supplied partition is the result
-of the atomic mark and no intervening allocation. The estimate is limited to the observed
-strings and tables, and does not establish an exact Lua heap count.
+`count_separate` counts visited IDs in the pre-atomic registration
+and deferred lists. `all_sweeps` deducts that count before adding
+ordinary mark candidates. It rounds each of the three post-atomic lists
+up to groups of twenty with at least one group apiece, then adds four
+transition batches. This sum fits even for three maximal lengths.
+
+`sweep_and_invoke` proves that only remaining budget can start callbacks.
+Each callback costs ten units and exact exhaustion requires another
+request before pause. `host_to_pause` now decreases the outstanding
+callback count as well as work, batches and credit. A refused suffix
+does not consume callback work. Its length is unchanged and the first
+positive balance after sweeping can signal pause when the arena work
+is also empty. The single-step proof covers either reservation outcome.
+The repeated-call proof uses fixed readiness, the supplied post-atomic
+partition and list lengths, with no intervening allocation or
+re-registration. The estimate covers
+observed objects and does not establish an exact Lua heap count.
 
 In `guest_layout.rs`, `sweep_identities` counts distinct string
 identities over all observed byte slots, separately from the guest
-storage census. Borrowed keys and shared strings of at most 40 bytes
-use content equality. Longer shared strings use the owner address.
+storage census. Each byte slot remains an occurrence in the transcript.
+At lengths up to 40, a content token present in the fixed catalog leaves
+both sweep sets unchanged. The input catalog represents the entries in
+`c-host/fixed.inc` plus the allocation failure message. The checker pins
+the runtime catalog lookup. Mapping actual bytes to exact content tokens
+is an input assumption. Other borrowed keys and shared strings of at
+most 40 bytes use content equality. Longer shared strings use the owner address.
 The two sets have disjoint tags, so equal numeric tokens cannot
 collide across them. `sweep_record` proves each insertion preserves
 membership and the combined cardinality. The checker pins the weak
@@ -1461,9 +1541,9 @@ yielding exact free-list membership and no pending work. A rejected
 transcript leaves the supplied candidate and free lists unchanged.
 The replay accepts every trace with a matching occurrence count and a
 `plan_history` witness. Each witness lists the visited set and pending
-stack before and after a step. Its conditions cover the initial registry,
-the two empty-stack boundaries, representable capacities and the exact
-ordered transitions for each row and the main thread. The proof checks
+stack before and after a step. Its conditions cover the initial registry
+and primitive bindings, both empty-stack boundaries, representable
+capacities and ordered transitions for each row and the main thread. The proof checks
 these conditions without assuming the replay succeeds. Neither the
 witness nor the rejection path is part of the runtime API.
 

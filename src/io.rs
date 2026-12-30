@@ -69,9 +69,7 @@ impl Lua {
         let stderr = Builtin::Stderr.id();
         self.stdout_id = stdout;
         self.readers.stderr_id = Some(stderr);
-        let mt = self.create_file_metatable();
-        self.install_metatable(stdout, mt);
-        self.install_metatable(stderr, mt);
+        self.create_file_metatable();
         self.tables[0].install_field(b"io", Value::Table(module));
         self.tables[module] = super::TableSlot::new(|| {
             let mut table = super::Table::new();

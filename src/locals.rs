@@ -242,6 +242,25 @@ impl Locals {
         }
     }
 
+    // Use the same register prefix as the debugger without replacing
+    // its lazy view. A host step must not change subsequent local reads.
+    #[cfg(feature = "c-host")]
+    pub(super) fn visit_host_slots(&self, mut visit: impl FnMut(&Value)) {
+        if let Some(view) = &self.view {
+            for slot in view.regs.iter().take(view.limit) {
+                if let Ok(value) = slot.try_borrow() {
+                    visit(&value);
+                }
+            }
+        } else {
+            for (_, slot) in self.bindings.iter() {
+                if let Ok(value) = slot.try_borrow() {
+                    visit(&value);
+                }
+            }
+        }
+    }
+
     pub(super) fn hook_registers(&self) -> Option<Rc<Vec<Slot>>> {
         self.view.as_ref().map(|view| view.regs.clone())
     }

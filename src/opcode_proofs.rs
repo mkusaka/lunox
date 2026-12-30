@@ -34,6 +34,14 @@ fn typed_dispatch_preserves_wire_discriminants() {
     assert_eq!(instruction.name().is_ok(), decoded.is_ok());
     if let Ok(opcode) = decoded {
         assert_eq!(opcode as usize, tag);
+        let rebuilt = Instruction::abc_op(
+            opcode,
+            instruction.a() as u8,
+            instruction.b() as u8,
+            instruction.c() as u8,
+            instruction.k(),
+        );
+        assert_eq!(rebuilt.0, word);
     }
 }
 

@@ -2845,13 +2845,46 @@ fn sweep_after_drain(
         (next,at_pause)
     }
 
+    // Only a positive balance after *all* sweep batches can start a
+    // callback. The last started callback is indivisible, even if its
+    // cost exceeds that balance. Exact exhaustion cannot signal pause.
+    fn sweep_and_invoke(quota:usize,remaining:usize,pending:usize,ready:bool)
+        -> (out:(usize,usize,bool))
+        requires quota>0,
+        ensures
+            out.0<=remaining,out.1<=pending,
+            remaining>0 ==> out.0<remaining,
+            ready && remaining==0 && pending>0 ==> out.1<pending,
+            ready ==> out.2==(quota>remaining*20+pending*10),
+            !ready ==> out.1==pending && out.2==(quota>remaining*20),
+            out.2 ==> out.0==0 && (!ready || out.1==0),
+            out.1<pending ==> out.0==0 && remaining*20+(pending-out.1-1)*10<quota,
+            ready && out.1>0 ==> quota<=remaining*20+(pending-out.1)*10,
+            !out.2 ==> out.0<remaining || out.1<pending,
+    {
+        let (next,swept)=sweep_batches(quota,remaining);
+        let available=quota.saturating_sub(remaining.saturating_mul(20));
+        assert(available==if swept {quota-remaining*20} else {0int});
+        if available==0 {return (next,pending,false);}
+        let starts=(available-1)/10+1;
+        assert((starts-1)*10<available<=starts*10);
+        let count=starts.min(pending);
+        // A refused suffix is put back unmodified. No callback ran,
+        // so the available balance can transition straight to pause.
+        let charged=if ready {count} else {0usize};
+        let pause=available>charged.saturating_mul(10);
+        assert(pause==(available>charged*10));
+        assert(ready ==> pause==(available>pending*10));
+        (next,pending-charged,pause)
+    }
+
     // Repeated explicit host calls after the atomic phase. Only the
     // initial call has outstanding debt. No new guest allocation or
     // parameter change occurs between these requests.
     fn host_to_pause(
         work:&mut Vec<Object>,tables:&mut Vec<usize>,functions:&mut Vec<usize>,
         sizes:&[usize],f:usize,stepsize:usize,stepmul:usize,request:i64,
-        initial_credit:u64,initial_debt:u64,initial_batches:usize,Ghost(live):Ghost<ISet<int>>,
+        initial_credit:u64,initial_debt:u64,initial_batches:usize,callbacks:usize,ready:bool,Ghost(live):Ghost<ISet<int>>,
     )
         requires
             (stepsize/8)*stepmul>=100,
@@ -2870,13 +2903,14 @@ fn sweep_after_drain(
         let mut credit=initial_credit;
         let mut debt=initial_debt;
         let mut remaining=initial_batches;
+        let mut pending=callbacks;
         loop
             invariant
                 quota>0,
                 work_partition(sizes.len(),f,live,work@,tables@,functions@),
                 free_ok(sizes.len(),false,live,tables@),
                 free_ok(f,true,live,functions@),
-            decreases work.len(),remaining,credit,
+            decreases work.len(),remaining,pending,credit,
         {
             let left=step_credit(credit,debt,request);
             debt=0;
@@ -2886,11 +2920,14 @@ fn sweep_after_drain(
             } else {
                 let ghost count=work@.len();
                 let ghost previous=remaining;
-                let (next,at_pause)=sweep_batches(quota,remaining);
+                let ghost prior_pending=pending;
+                let (next,later,at_pause)=sweep_and_invoke(quota,remaining,pending,ready);
                 remaining=next;
+                pending=later;
                 sweep_slice(work,tables,functions,sizes,f,quota,Ghost(live));
                 if at_pause && work.len()==0 { return; }
-                assert(work.len()<count || (work.len()==count && remaining<previous));
+                assert(work.len()<count || (work.len()==count &&
+                    (remaining<previous || (remaining==previous && pending<prior_pending))));
                 credit=stepsize as u64;
             }
         }
@@ -2907,8 +2944,7 @@ fn sweep_after_drain(
         &&& forall |id:usize| #[trigger] waiting.contains(id) ==> !paid.contains(id)
     }
 
-    // Begin with the registry alone. The main thread contributes
-    // its roots only after the complete registry traversal.
+    // The registry occupies the bottom of the initial gray stack.
     fn host_seed(registry:usize) -> (out:(BTreeSet<usize>,Vec<usize>))
         requires obeys_cmp::<usize>(), obeys_cmp_concrete_eq::<usize>(),
         ensures
@@ -3042,6 +3078,80 @@ fn sweep_after_drain(
         }
     }
 
+    // HostCycle keeps the charge and child list in an Option until
+    // first discovery. The waiting token denotes that complete payload.
+    fn offer_prototype(seen:&mut BTreeSet<usize>,waiting:&mut Vec<usize>,id:usize,
+                       gray:&mut Option<(usize,Vec<usize>)>,Ghost(paid):Ghost<Seq<usize>>)
+        -> (row:Option<(usize,Vec<usize>)>)
+        requires
+            obeys_cmp::<usize>(),obeys_cmp_concrete_eq::<usize>(),
+            btree_set_inv(old(seen)),old(waiting).len()<usize::MAX,
+            host_frontier(old(seen)@,old(waiting)@,paid),
+            old(gray).is_none()==old(seen)@.contains(id),
+        ensures
+            btree_set_inv(final(seen)),final(gray).is_none(),final(seen)@.contains(id),
+            row==*old(gray),row.is_some()==!old(seen)@.contains(id),
+            final(waiting)@==if row.is_some() {old(waiting)@.push(id)} else {old(waiting)@},
+            host_frontier(final(seen)@,final(waiting)@,paid),
+            (final(seen)@,final(waiting)@)==offer_step((old(seen)@,old(waiting)@),Some(id)),
+    {
+        let ghost prior=seen@;
+        let row=gray.take();
+        if row.is_some() {
+            host_discover(seen,waiting,id,Ghost(paid));
+        } else {
+            assert(prior.insert(id) =~= prior);
+        }
+        row
+    }
+
+    // The projected primitive array stores light userdata at index
+    // six. Visit it immediately after nil and Boolean metatables.
+    spec fn primitive_order() -> Seq<usize> {
+        seq![0usize,1usize,6usize,2usize,3usize,4usize,5usize]
+    }
+
+    spec fn seed_prefix(registry:usize,slots:Seq<Option<usize>>,n:int) -> PlanStack
+        decreases n
+    {
+        if n<=0 {
+            (Set::<usize>::empty().insert(registry),seq![registry])
+        } else {
+            let tag=primitive_order()[n-1];
+            offer_step(seed_prefix(registry,slots,n-1),slots[tag as int])
+        }
+    }
+
+    fn seed_primitives(registry:usize,slots:&[Option<usize>])
+        -> (out:(BTreeSet<usize>,Vec<usize>))
+        requires slots.len()==7,obeys_cmp::<usize>(),obeys_cmp_concrete_eq::<usize>(),
+        ensures
+            btree_set_inv(&out.0),host_frontier(out.0@,out.1@,Seq::empty()),
+            (out.0@,out.1@)==seed_prefix(registry,slots@,7),
+            1<=out.1.len()<=8,out.1@[0]==registry,
+    {
+        let (mut seen,mut waiting)=host_seed(registry);
+        let order=[0usize,1,6,2,3,4,5];
+        assert(order@ =~= primitive_order());
+        let mut i=0usize;
+        while i<order.len()
+            invariant
+                slots.len()==7,order@==primitive_order(),order.len()==7,
+                i<=7,1<=waiting.len()<=i+1,waiting@[0]==registry,
+                obeys_cmp::<usize>(),obeys_cmp_concrete_eq::<usize>(),
+                btree_set_inv(&seen),host_frontier(seen@,waiting@,Seq::empty()),
+                (seen@,waiting@)==seed_prefix(registry,slots@,i as int),
+            decreases order.len()-i
+        {
+            let tag=order[i];
+            assert(tag<7);
+            host_offer(&mut seen,&mut waiting,slots[tag],Ghost(Seq::empty()));
+            assert((seen@,waiting@)==seed_prefix(registry,slots@,i+1));
+            i+=1;
+        }
+        (seen,waiting)
+    }
+
     // A slotless userdata joins the paid history immediately. Its
     // metatable still follows ordinary discovery and can be pending.
     fn settle_userdata(seen:&mut BTreeSet<usize>,waiting:&mut Vec<usize>,
@@ -3132,6 +3242,88 @@ fn sweep_after_drain(
         } else {
             None
         }
+    }
+
+    // None represents a failed try_borrow, distinct from Some(Value::Nil).
+    // A lazy register prefix wins over materialized bindings.
+    struct HostLocals {
+        registers:Option<(Vec<Option<Value>>,usize)>,
+        bindings:Vec<Option<Value>>,
+    }
+
+    spec fn readable(base:Seq<Value>,slots:Seq<Option<Value>>,n:int) -> Seq<Value>
+        decreases n
+    {
+        if n<=0 {base} else {
+            let before=readable(base,slots,n-1);
+            match slots[n-1] {Some(v)=>before.push(v),None=>before}
+        }
+    }
+
+    spec fn host_local_values(base:Seq<Value>,frame:HostLocals) -> Seq<Value> {
+        match frame.registers {
+            Some((regs,limit))=>readable(base,regs@,if limit<regs.len() {limit as int} else {regs.len() as int}),
+            None=>readable(base,frame.bindings@,frame.bindings.len() as int),
+        }
+    }
+
+    fn read_frame_slots(out:&mut Vec<Value>,frame:&HostLocals)
+        ensures final(out)@==host_local_values(old(out)@,*frame),
+    {
+        let ghost base=out@;
+        let (slots,n)=match &frame.registers {
+            Some((regs,limit))=>(regs.as_slice(),(*limit).min(regs.len())),
+            None=>(frame.bindings.as_slice(),frame.bindings.len()),
+        };
+        assert(n<=slots.len());
+        assert(host_local_values(base,*frame)==readable(base,slots@,n as int));
+        let mut i=0usize;
+        while i<n
+            invariant i<=n<=slots.len(),out@==readable(base,slots@,i as int),
+            decreases n-i
+        {
+            if let Some(value)=slots[i] {out.push(value);}
+            assert(out@==readable(base,slots@,i+1));
+            i+=1;
+        }
+    }
+
+    spec fn active_stack(functions:Seq<Value>,frames:Seq<HostLocals>,n:int) -> Seq<Value>
+        decreases n
+    {
+        if n<=0 {Seq::empty()} else {
+            let base=active_stack(functions,frames,n-1).push(functions[n-1]);
+            if n<=frames.len() {host_local_values(base,frames[n-1])} else {base}
+        }
+    }
+
+    // The caller prefix can overlap saved debug slots. Feed only the
+    // uncovered prefix to host_transcript. Every observed root is present
+    // in the replay regardless of the amount of overlap.
+    fn main_snapshot(functions:&[Value],frames:&[HostLocals],stack:&[Value],prefix:usize)
+        -> (out:(Vec<Value>,usize))
+        ensures ({
+            let active=active_stack(functions@,frames@,functions.len() as int);
+            let width=if prefix>active.len() {prefix as int} else {active.len() as int};
+            &&& out.0@==active+stack@
+            &&& out.1+out.0.len()+2==width+stack.len()+2
+            &&& out.1==0 <==> prefix<=active.len()
+        }),
+    {
+        let mut roots=Vec::new();
+        let mut i=0usize;
+        while i<functions.len()
+            invariant i<=functions.len(),roots@==active_stack(functions@,frames@,i as int),
+            decreases functions.len()-i
+        {
+            roots.push(functions[i]);
+            if i<frames.len() {read_frame_slots(&mut roots,&frames[i]);}
+            assert(roots@==active_stack(functions@,frames@,i+1));
+            i+=1;
+        }
+        let missing=prefix.saturating_sub(roots.len());
+        append_frame_group(&mut roots,stack);
+        (roots,missing)
     }
 
     spec fn root_table(value:Value) -> Option<usize> {
@@ -3277,7 +3469,7 @@ fn sweep_after_drain(
             btree_set_inv(old(seen)),old(waiting).len()>0,left>0,
             old(waiting).len()+2*entries.len()<=usize::MAX,
             array<=usize::MAX/32,nodes<=usize::MAX/64,
-            units!=Some(0usize),units!=Some(usize::MAX),
+            units!=Some(usize::MAX),
             host_frontier(old(seen)@,old(waiting)@,paid),
         ensures
             btree_set_inv(final(seen)),
@@ -3506,6 +3698,73 @@ fn sweep_after_drain(
                 mt:None,mode:Vec::new(),range:false,entries}
     }
 
+    // Use the first edge slot for the prototype, below all subsequently
+    // offered captures. Unlike a light C callback, a Lua closure with no
+    // upvalues is itself collectable. Its gray eligibility marker is one.
+    fn lua_snapshot(t:usize,f:usize,id:usize,proto:usize,cells:&[(Value,usize)])
+        -> (row:HostRow)
+        requires
+            t+f<=proto,id<f,cells.len()<usize::MAX,
+            capture_ok(t,f,cells@),
+        ensures
+            row.id==t+id,gray_decode(t,f,row.id)==Object::Function(id),
+            row.id<proto,row.mt==Some(proto),!row.range,
+            row.array==0,row.nodes==0,row.units==Some(cells.len()),
+            row_cost(row)==1+cells.len(),row.entries.len()==cells.len(),
+            forall |i:int| 0<=i<cells.len() ==>
+                capture_entry(t,f,cells@[i],#[trigger] row.entries@[i]),
+    {
+        let token=gray_token(t,f,Some(Object::Function(id)),1).unwrap();
+        let entries=strong_entries(t,f,cells);
+        HostRow{id:token,array:0,nodes:0,units:Some(cells.len()),
+                mt:Some(proto),mode:Vec::new(),range:false,entries}
+    }
+
+    fn prototype_charge(constants: usize, upvalues: usize, children: usize, locals: usize) -> (out: usize)
+        requires 1+constants+upvalues+children+locals<=usize::MAX,
+        ensures out==1+constants+upvalues+children+locals, out>0,
+    {
+        // START RUST
+        1 + constants + upvalues + children + locals
+        // END RUST
+    }
+
+    // One token represents each shared lexical or decoded prototype.
+    // Name and constant bytes are sweep occurrences, never extra gray edges.
+    fn prototype_snapshot(id:usize,constants:usize,upvalues:usize,children:&[usize],
+                          locals:usize,strings:usize) -> (row:HostRow)
+        requires
+            1+constants+upvalues+children.len()+locals<=usize::MAX,
+            strings+children.len()<=usize::MAX,
+        ensures
+            row.id==id,row.mt.is_none(),row.units.is_some(),!row.range,
+            row.array==0,row.nodes==0,row.units!=Some(usize::MAX),
+            row_cost(row)==1+constants+upvalues+children.len()+locals,
+            row.entries.len()==strings+children.len(),
+            forall |j:int| 0<=j<row.entries.len() ==>
+                #[trigger] row.entries@[j]==(Key::Int,if j<strings {Value::Bytes}
+                    else {Value::Table(children@[j-strings])}),
+    {
+        let cost=prototype_charge(constants,upvalues,children.len(),locals);
+        let n=strings+children.len();
+        let mut entries=Vec::new();
+        let mut i=0usize;
+        while i<n
+            invariant
+                n==strings+children.len(),entries.len()==i<=n,
+                forall |j:int| 0<=j<i ==>
+                    #[trigger] entries@[j]==(Key::Int,if j<strings {Value::Bytes}
+                        else {Value::Table(children@[j-strings])}),
+            decreases n-i
+        {
+            let item=if i<strings {Value::Bytes} else {Value::Table(children[i-strings])};
+            entries.push((Key::Int,item));
+            i+=1;
+        }
+        HostRow{id,array:0,nodes:0,units:Some(cost-1),
+                mt:None,mode:Vec::new(),range:false,entries}
+    }
+
     spec fn thread_prefix(new:Option<(Value,usize)>) -> Seq<(Value,usize)> {
         match new {
             Some(cell) if !(cell.0 is Nil)=>seq![cell],
@@ -3554,17 +3813,17 @@ fn sweep_after_drain(
         let count=if row.range {0int} else {row.entries.len() as int};
         &&& prior.1.len()>0
         &&& prior.1.last()==row.id
-        &&& row.units!=Some(0usize) && row.units!=Some(usize::MAX)
+        &&& row.units!=Some(usize::MAX)
         &&& row.array<=usize::MAX/32 && row.nodes<=usize::MAX/64
         &&& prior.1.len()+2*row.entries.len()<=usize::MAX
         &&& next==host_row_plan(before,row.mt,wk,wv,row.entries@,count)
     }
 
-    spec fn plan_history(registry:usize,stack:Seq<Value>,rows:Seq<HostRow>,cut:usize,
-                         states:Seq<PlanStack>) -> bool {
+    spec fn plan_history(registry:usize,primitive:Seq<Option<usize>>,stack:Seq<Value>,
+                         rows:Seq<HostRow>,cut:usize,states:Seq<PlanStack>) -> bool {
         &&& 0<cut<=rows.len()
         &&& states.len()==rows.len()+2
-        &&& states[0]==(Set::<usize>::empty().insert(registry),seq![registry])
+        &&& states[0]==seed_prefix(registry,primitive,7)
         &&& states[cut as int].1.len()==0
         &&& states[cut+1]==stack_plan(states[cut as int].0,stack,stack.len() as int)
         &&& states[rows.len()+1].1.len()==0
@@ -3577,15 +3836,16 @@ fn sweep_after_drain(
     // Each row is a snapshot taken at the corresponding pop. Validate
     // the pop ID, both empty-stack boundaries and the thread location
     // before reporting the stream of indivisible charges.
-    fn host_transcript(registry:usize,stack:&[Value],prefix:usize,rows:&[HostRow],cut:usize,
+    fn host_transcript(registry:usize,primitive:&[Option<usize>],stack:&[Value],
+                       prefix:usize,rows:&[HostRow],cut:usize,
                        Ghost(states):Ghost<Seq<PlanStack>>)
         -> (out:Option<(Vec<usize>,usize,BTreeSet<usize>)>)
         requires
             obeys_cmp::<usize>(),obeys_cmp_concrete_eq::<usize>(),
-            prefix+stack.len()+2<=usize::MAX,rows.len()<usize::MAX,
+            primitive.len()==7,prefix+stack.len()+2<=usize::MAX,rows.len()<usize::MAX,
             0<cut<=rows.len(),
         ensures
-            plan_history(registry,stack@,rows@,cut,states) ==> out.is_some(),
+            plan_history(registry,primitive@,stack@,rows@,cut,states) ==> out.is_some(),
             out.is_some() ==> ({
             let (visits,slots,seen)=out.unwrap();
             let paid=paid_ids(rows@,rows.len() as int);
@@ -3599,8 +3859,8 @@ fn sweep_after_drain(
             &&& slots==trace_slots(rows@,rows.len() as int,stack_bytes(stack@,stack.len() as int) as usize)
         }),
     {
-        let ghost certified=plan_history(registry,stack@,rows@,cut,states);
-        let (mut seen,mut waiting)=host_seed(registry);
+        let ghost certified=plan_history(registry,primitive@,stack@,rows@,cut,states);
+        let (mut seen,mut waiting)=seed_primitives(registry,primitive);
         let initial=stack_strings(stack);
         let mut strings=initial;
         let thread=prefix+stack.len()+2;
@@ -3614,7 +3874,7 @@ fn sweep_after_drain(
                 drained ==> cut<=i,
                 !drained ==> i<=cut,
                 visits.len()==i+if drained {1int} else {0int},
-                certified==plan_history(registry,stack@,rows@,cut,states),
+                certified==plan_history(registry,primitive@,stack@,rows@,cut,states),
                 certified ==> states[visits.len() as int]==(seen@,waiting@),
                 visits@==trace_costs(rows@,i as int,cut,thread,drained),
                 strings==trace_slots(rows@,i as int,initial),
@@ -3642,7 +3902,7 @@ fn sweep_after_drain(
                 assert(certified ==> waiting.len()>0 && waiting@[waiting.len()-1]==row.id);
                 assert(certified ==> row.entries.len()<=(usize::MAX-waiting.len())/2);
                 if waiting.len()==0 || row.id!=waiting[waiting.len()-1]
-                    || row.units==Some(0usize) || row.units==Some(usize::MAX)
+                    || row.units==Some(usize::MAX)
                     || row.array>usize::MAX/32 || row.nodes>usize::MAX/64
                     || row.entries.len()>(usize::MAX-waiting.len())/2 {
                     return None;
@@ -3705,22 +3965,82 @@ fn sweep_after_drain(
 
     // The single restart charge precedes registry propagation. The
     // visit stream contains one thread charge among the table costs.
-    spec fn ordinary_items(tables:int,strings:int,candidates:int) -> int {
-        let count=tables+strings+candidates;
-        if count>usize::MAX { usize::MAX as int } else { count }
+    spec fn separate_count(visited:Set<usize>,ids:Seq<usize>,n:int) -> int
+        decreases n
+    {
+        if n<=0 {0} else {
+            separate_count(visited,ids,n-1)+if visited.contains(ids[n-1]) {1int} else {0int}
+        }
+    }
+
+    // ids is the concatenation of registered and deferred objects just
+    // before atomic. The two sweep-list sizes below are taken afterwards.
+    fn count_separate(visited:&BTreeSet<usize>,ids:&[usize]) -> (count:usize)
+        requires
+            obeys_cmp::<usize>(),obeys_cmp_concrete_eq::<usize>(),btree_set_inv(visited),
+            vstd::std_specs::btree::borrowed_key_ordering_matches::<usize,usize>(),
+        ensures count==separate_count(visited@,ids@,ids.len() as int),count<=ids.len(),
+    {
+        let mut count=0usize;
+        let mut i=0usize;
+        while i<ids.len()
+            invariant
+                obeys_cmp::<usize>(),obeys_cmp_concrete_eq::<usize>(),btree_set_inv(visited),
+                vstd::std_specs::btree::borrowed_key_ordering_matches::<usize,usize>(),
+                count<=i<=ids.len(),count==separate_count(visited@,ids@,i as int),
+            decreases ids.len()-i
+        {
+            if visited.contains(&ids[i]) {count+=1;}
+            assert(count==separate_count(visited@,ids@,i+1));
+            i+=1;
+        }
+        count
+    }
+
+    spec fn ordinary_items(objects:int,separate:usize,candidates:usize) -> int {
+        let count=if objects>usize::MAX {usize::MAX as int} else {objects};
+        let rest=if separate>=count {0int} else {count-separate};
+        if rest+candidates>usize::MAX {usize::MAX as int} else {rest+candidates}
+    }
+
+    spec fn list_batches(n:int) -> int {
+        if n<=0 {1} else {(n-1)/20+1}
+    }
+
+    fn list_sweeps(n:usize) -> (batches:usize)
+        ensures
+            batches==list_batches(n as int),1<=batches,
+            n>0 ==> (batches-1)*20<n<=batches*20,
+            (batches-1)*20<=usize::MAX,
+    {
+        if n==0 {1} else {(n-1)/20+1}
+    }
+
+    fn all_sweeps(objects:usize,separate:usize,candidates:usize,registered:usize,pending:usize)
+        -> (batches:usize)
+        ensures
+            batches==list_batches(ordinary_items(objects as int,separate,candidates))
+                +list_batches(registered as int)+list_batches(pending as int)+4,
+            batches>=7,
+    {
+        let ordinary=objects.saturating_sub(separate).saturating_add(candidates);
+        assert(ordinary==ordinary_items(objects as int,separate,candidates));
+        let a=list_sweeps(ordinary);
+        let b=list_sweeps(registered);
+        let c=list_sweeps(pending);
+        assert(a+b+c+4<=usize::MAX);
+        a+b+c+4
     }
 
     fn host_plan(costs:&[usize], visits:&[usize], quota:usize, refill:u64, request:i64,
-                 candidates:usize, strings:usize, immediate:usize) -> (out:(usize,usize))
+                 candidates:usize, strings:usize, immediate:usize,
+                 separate:usize,registered:usize,pending:usize) -> (out:(usize,usize))
         requires
             quota>0, costs@==seq![1usize], visits.len()>=2,
         ensures
-            out.0==visits.len(),
-            ({
-                let units=ordinary_items(visits.len()-1+immediate,strings as int,candidates as int);
-                &&& out.1>=7
-                &&& (out.1-7)*20<units<=(out.1-6)*20
-            }),
+            out.0==visits.len(),out.1>=7,
+            out.1==list_batches(ordinary_items(visits.len()-1+immediate+strings,separate,candidates))
+                +list_batches(registered as int)+list_batches(pending as int)+4,
     {
         let mut cursor=0usize;
         let mut index=0usize;
@@ -3752,12 +4072,12 @@ fn sweep_after_drain(
                     assert(visited==visits.len());
                     let tables=(visited-1).saturating_add(immediate);
                     let count=tables.saturating_add(strings);
-                    let units=count.saturating_add(candidates);
-                    assert(units==ordinary_items(visits.len()-1+immediate,strings as int,candidates as int));
-                    assert(units>0);
-                    let ordinary=(units-1)/20+1;
-                    assert((ordinary-1)*20<units<=ordinary*20);
-                    return (visited,ordinary+6);
+                    let ghost total=visits.len()-1+immediate+strings;
+                    assert(count==if total>usize::MAX {usize::MAX as int} else {total});
+                    assert(ordinary_items(count as int,separate,candidates)==
+                        ordinary_items(total,separate,candidates));
+                    let batches=all_sweeps(count,separate,candidates,registered,pending);
+                    return (visited,batches);
                 }
                 assert(next>cursor || visited>index || (!entered && charged));
                 cursor=next;
@@ -3771,7 +4091,8 @@ fn sweep_after_drain(
     // The vectors supplied here are the output of mark_live at the
     // atomic boundary, never a stale snapshot from plan construction.
     fn planned_host_to_pause(
-        visits:&[usize],strings:usize,immediate:usize,work:&mut Vec<Object>,
+        visits:&[usize],strings:usize,immediate:usize,separate:usize,registered:usize,
+        pending:usize,ready:bool,work:&mut Vec<Object>,
         tables:&mut Vec<usize>,functions:&mut Vec<usize>,
         sizes:&[usize],f:usize,stepsize:usize,stepmul:usize,request:i64,
         Ghost(live):Ghost<ISet<int>>,
@@ -3793,10 +4114,11 @@ fn sweep_after_drain(
         let quota=scaled/100;
         let refill=stepsize as u64;
         let costs=vec![1usize];
-        let (visited,batches)=host_plan(costs.as_slice(),visits,quota,refill,request,work.len(),strings,immediate);
+        let (visited,batches)=host_plan(costs.as_slice(),visits,quota,refill,request,work.len(),
+            strings,immediate,separate,registered,pending);
         assert(visited==visits.len());
         host_to_pause(work,tables,functions,sizes,f,stepsize,stepmul,request,
-                      refill,0,batches,Ghost(live));
+                      refill,0,batches,pending,ready,Ghost(live));
     }
 
     spec fn with_immediate(seen:Set<usize>,ids:Seq<usize>,n:int) -> Set<usize>
@@ -3842,26 +4164,103 @@ fn sweep_after_drain(
         total
     }
 
+    // Cell owner addresses occupy a separate domain from arena indices.
+    // Weak handles in HostCycle reserve each owner until the cycle ends.
+    fn count_closed_cells(ids:&[usize]) -> (n:usize)
+        requires obeys_cmp::<usize>(),obeys_cmp_concrete_eq::<usize>(),
+        ensures n==with_immediate(Set::<usize>::empty(),ids@,ids.len() as int).len(),
+                n<=ids.len(),
+    {
+        let mut seen=BTreeSet::new();
+        assert(seen@==Set::<usize>::empty());
+        proof { broadcast use vstd::set::group_set_lemmas; assert(seen@.len()==0); }
+        count_immediate(&mut seen,ids)
+    }
+
+    // Each successful text parse contributes a root plus all its
+    // lexical function entries. The count is bounded by source tokens.
+    fn parser_functions(nested:usize) -> (count:usize)
+        requires nested<usize::MAX,
+        ensures count==1+nested,
+    {
+        let mut count=1usize;
+        let mut i=0usize;
+        while i<nested
+            invariant i<=nested<usize::MAX,count==1+i,
+            decreases nested-i
+        {
+            count+=1;
+            i+=1;
+        }
+        count
+    }
+
+    // Some(1) also represents a contiguous guest scanner anchor.
+    // None discards all prior estimates after a complete sweep.
+    spec fn cache_total(events:Seq<Option<usize>>,n:int) -> int
+        decreases n
+    {
+        if n<=0 {0} else {
+            match events[n-1] {
+                None=>0,
+                Some(count)=>cache_total(events,n-1)+count,
+            }
+        }
+    }
+
+    fn cache_sweep(events:&[Option<usize>]) -> (total:usize)
+        ensures ({
+            let sum=cache_total(events@,events.len() as int);
+            &&& sum>=0
+            &&& total==if sum>usize::MAX {usize::MAX as int} else {sum}
+        }),
+    {
+        let mut total=0usize;
+        let mut i=0usize;
+        while i<events.len()
+            invariant
+                i<=events.len(),
+                cache_total(events@,i as int)>=0,
+                total==if cache_total(events@,i as int)>usize::MAX {usize::MAX as int}
+                    else {cache_total(events@,i as int)},
+            decreases events.len()-i
+        {
+            match events[i] {
+                None=>total=0,
+                Some(count)=>total=total.saturating_add(count),
+            }
+            let ghost sum=cache_total(events@,i+1);
+            assert(sum>=0);
+            assert(total==if sum>usize::MAX {usize::MAX as int} else {sum});
+            i+=1;
+        }
+        total
+    }
+
     // Certification rejects an inconsistent history before touching
     // the supplied mark partition. A successful replay provides all
     // charges and the distinct string count to the pause proof.
     fn checked_host_cycle(
-        registry:usize,stack:&[Value],prefix:usize,rows:&[HostRow],cut:usize,
-        occurrences:&[crate::guest_layout::SweepString],slotless:&[usize],
+        registry:usize,primitive:&[Option<usize>],stack:&[Value],prefix:usize,rows:&[HostRow],cut:usize,
+        occurrences:&[crate::guest_layout::SweepString],slotless:&[usize],cells:&[usize],
+        parser_events:&[Option<usize>],fixed:&BTreeSet<u64>,
+        before:&[usize],registered:usize,pending:usize,ready:bool,
         work:&mut Vec<Object>,tables:&mut Vec<usize>,functions:&mut Vec<usize>,
         sizes:&[usize],f:usize,stepsize:usize,stepmul:usize,request:i64,
         Ghost(live):Ghost<ISet<int>>,Ghost(states):Ghost<Seq<PlanStack>>,
     ) -> (accepted:bool)
         requires
             obeys_cmp::<usize>(),obeys_cmp_concrete_eq::<usize>(),
-            obeys_cmp::<u64>(),obeys_cmp_concrete_eq::<u64>(),
-            prefix+stack.len()+2<=usize::MAX,rows.len()<usize::MAX,
+            obeys_cmp::<u64>(),obeys_cmp_concrete_eq::<u64>(),btree_set_inv(fixed),
+            vstd::std_specs::btree::borrowed_key_ordering_matches::<u64,u64>(),
+            vstd::std_specs::btree::borrowed_key_ordering_matches::<usize,usize>(),
+            primitive.len()==7,prefix+stack.len()+2<=usize::MAX,rows.len()<usize::MAX,
             0<cut<=rows.len(),(stepsize/8)*stepmul>=100,
             work_partition(sizes.len(),f,live,old(work)@,old(tables)@,old(functions)@),
             free_ok(sizes.len(),false,live,old(tables)@),
             free_ok(f,true,live,old(functions)@),
         ensures
-            plan_history(registry,stack@,rows@,cut,states) &&
+            plan_history(registry,primitive@,stack@,rows@,cut,states) &&
                 occurrences.len()==trace_slots(rows@,rows.len() as int,
                     stack_bytes(stack@,stack.len() as int) as usize) ==> accepted,
             accepted ==> final(work).len()==0 &&
@@ -3871,16 +4270,22 @@ fn sweep_after_drain(
             free_ok(sizes.len(),false,live,final(tables)@),
             free_ok(f,true,live,final(functions)@),
     {
-        let Some((visits,slots,mut seen))=host_transcript(registry,stack,prefix,rows,cut,Ghost(states))
+        let Some((visits,slots,mut seen))=host_transcript(registry,primitive,stack,prefix,rows,cut,Ghost(states))
             else { return false; };
         if slots!=occurrences.len() { return false; }
-        let strings=crate::guest_layout::sweep_identities(occurrences);
+        let strings=crate::guest_layout::sweep_identities(occurrences,fixed);
         assert(strings<=slots);
         assert(visits.len()==seen@.len()+1);
         let immediate=count_immediate(&mut seen,slotless);
         assert(seen@.len()==visits.len()-1+immediate);
-        planned_host_to_pause(visits.as_slice(),strings,immediate,work,tables,functions,
-                              sizes,f,stepsize,stepmul,request,Ghost(live));
+        let closed=count_closed_cells(cells);
+        let parser_tables=cache_sweep(parser_events);
+        let extra=immediate.saturating_add(closed).saturating_add(parser_tables);
+        let ghost count=immediate+closed+parser_tables;
+        assert(extra==if count>usize::MAX {usize::MAX as int} else {count});
+        let separate=count_separate(&seen,before);
+        planned_host_to_pause(visits.as_slice(),strings,extra,separate,registered,pending,ready,
+                              work,tables,functions,sizes,f,stepsize,stepmul,request,Ghost(live));
         true
     }
 }

@@ -203,6 +203,57 @@ fn attempt(fresh:Vec<usize>,deferred:&mut Vec<usize>,ready:bool,reports:&Vec<Rep
     events
 }
 
+// The host scheduler reserves a suffix of its queue. A failed
+// reservation must restore the entire suffix in its original order.
+fn dispatch_suffix(deferred:&mut Vec<usize>,count:usize,ready:bool,reports:&Vec<Report>,
+                   active:&mut bool,hooks:&mut bool,error:&mut Option<usize>)
+    -> (events:Vec<Event>)
+    requires
+        count<=old(deferred).len(),
+        ready ==> !*old(active) && reports.len()==count,
+    ensures
+        *final(active)==*old(active),*final(hooks)==*old(hooks),*final(error)==*old(error),
+        !ready ==> events.len()==0 && final(deferred)@==old(deferred)@,
+        ready ==> ({
+            &&& final(deferred)@==old(deferred)@.take(old(deferred).len()-count)
+            &&& events.len()<=count
+            &&& ordered(old(deferred)@,reports@,events@)
+            &&& (events.len()<count ==> events.len()>0 && stop(reports@[events.len()-1]))
+        }),
+{
+    let ghost original=deferred@;
+    let pending=deferred.len();
+    let mut later=Vec::new();
+    std::mem::swap(&mut later,deferred);
+    let offset=pending-count;
+    let batch=later.split_off(offset);
+    let ghost chosen=batch@;
+    assert(later@ =~= original.take(offset as int));
+    assert(chosen =~= original.skip(offset as int));
+    assert(chosen.len()==count);
+    let events=attempt(batch,deferred,ready,reports,active,hooks,error);
+    if ready {
+        proof {
+            assert(chosen+Seq::<usize>::empty() =~= chosen);
+            assert(ordered(chosen,reports@,events@));
+            assert forall |i:int| 0<=i<events.len() implies (
+                (#[trigger] events@[i]).id==original[original.len()-1-i]
+                && events@[i].suppressed && events@[i].warning==(reports@[i]==Report::Failed)) by {
+                assert(events@[i].id==chosen[chosen.len()-1-i]);
+                assert(chosen[chosen.len()-1-i]==original[original.len()-1-i]);
+            }
+            assert(ordered(original,reports@,events@));
+        }
+    } else {
+        assert(deferred@ =~= chosen);
+        assert(later@+chosen =~= original);
+    }
+    later.append(deferred);
+    assert(ready ==> later@ =~= original.take(offset as int));
+    *deferred=later;
+    events
+}
+
 // Batches in the ghost history are in chronological order. Each retry
 // stores the newest batch at the front of the vector drained from the back.
 spec fn queued(batches:Seq<Seq<usize>>) -> Seq<usize>

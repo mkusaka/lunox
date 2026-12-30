@@ -399,6 +399,23 @@ pub(crate) fn string_buffer(
     Ok(out)
 }
 
+// str_rep bounds the full period product first, before removing the
+// trailing separator. A maximum-length payload then fails separately
+// when the auxiliary buffer reserves its terminator. Only that second
+// failure has a buffer placeholder on the Lua stack.
+pub(crate) fn repeat_overflow(len: usize, separator: usize, count: i64) -> Option<bool> {
+    if count <= 0 {
+        return None;
+    }
+    let limit = (usize::MAX as u64).min(i64::MAX as u64);
+    let period = (len as u64).saturating_add(separator as u64);
+    let full = period.saturating_mul(count as u64);
+    if full > limit {
+        return Some(false);
+    }
+    (full == limit && separator == 0).then_some(true)
+}
+
 pub(crate) fn repeat(
     args: &[Value],
     charge: impl FnOnce(usize) -> Result<(), String>,
@@ -437,16 +454,21 @@ pub(crate) fn repeat(
     Ok(Value::bytes(out))
 }
 
+pub(crate) fn append_char(utf8: bool, value: i64, out: &mut Vec<u8>) -> Result<(), String> {
+    if utf8 {
+        utf_char(value, out)
+    } else {
+        out.push(u8::try_from(value).map_err(|_| "value out of range")?);
+        Ok(())
+    }
+}
+
 pub(crate) fn string(name: &str, args: &[Value], work: usize) -> Result<Vec<Value>, String> {
     if name == "string.char" || name == "utf8.char" {
         let mut bytes = Vec::new();
         for v in args {
             let n = integer(v)?;
-            if name == "string.char" {
-                bytes.push(u8::try_from(n).map_err(|_| "value out of range")?);
-            } else {
-                utf_char(n, &mut bytes)?;
-            }
+            append_char(name == "utf8.char", n, &mut bytes)?;
         }
         return Ok(vec![Value::bytes(bytes)]);
     }

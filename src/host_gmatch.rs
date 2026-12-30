@@ -24,14 +24,28 @@ impl Lua {
         if op != "matchready" || raw < 0 || !payload.is_empty() {
             return Err("invalid pattern state reply".into());
         }
+        // gmatch truncates to the two converted strings before the
+        // userdata allocation. The userdata itself stays visible if
+        // allocating the three-upvalue closure later fails.
+        let inputs = || vec![Bytes(source.clone()), Bytes(pattern.clone())];
         let Some(handle) = Handle::new(raw) else {
+            self.host_error_frame(inputs)?;
             return self.host_quota_error().map(|_| None);
         };
         let peer = self.peer.as_mut().ok_or("no host")?;
         peer.objects.insert(state, (handle, SIZE, 0));
         let handle = self.native_id(NAME)?;
         let id = self.guest_function(None)?;
-        self.host_register_object(super::super::gc::Object::Function(id), [3, 1])?;
+        if let Err(message) =
+            self.host_register_object(super::super::gc::Object::Function(id), [3, 1])
+        {
+            self.host_error_frame(|| {
+                let mut slots = inputs();
+                slots.push(Userdata(state));
+                slots
+            })?;
+            return Err(message);
+        }
         let iterator =
             crate::pattern::gmatch(source.clone(), pattern.clone(), start, self.pattern_work);
         self.peer

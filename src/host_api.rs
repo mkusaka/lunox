@@ -964,19 +964,12 @@ impl Lua {
                     | "io.type"
                     | "coroutine.status"
                     | "os.setlocale"
-                    | "string.rep"
-                    | "string.char"
-                    | "string.sub"
-                    | "string.reverse"
-                    | "string.lower"
-                    | "string.upper"
                     | "string.format"
                     | "string.pack"
                     | "string.unpack"
                     | "string.find"
                     | "string.match"
                     | "string.dump"
-                    | "utf8.char"
                     | "table.concat"
                     | "debug.traceback"
                     | "os.date"
@@ -2159,13 +2152,14 @@ impl Lua {
             }
             "len" => s.values.push(self.unary_op("#", x)?),
             "next" => {
-                let key = s.get(-1);
-                // Raw C operations do not introduce call or return hooks.
-                let r = self.native("next", vec![x, key])?;
+                let Table(id) = x else {
+                    return Err("table expected".into());
+                };
+                let pair = self.raw_next(id, s.get(-1))?;
                 s.pop()?;
-                if at(&r, 0) != Nil {
+                if let Some((key, value)) = pair {
                     n = 1;
-                    s.values.extend(r)
+                    s.values.extend([key.value(), value]);
                 }
             }
             "ref" | "unref" => {

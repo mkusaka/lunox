@@ -2,7 +2,7 @@
 //! Each expression owns its destination register and all higher temporaries.
 use crate::chunk::{Constant, MAX_SHORT_STRING, Proto, Upvalue};
 use crate::compiler::{Block, Expr, FunctionLines, Stmt};
-use crate::opcode::Instruction;
+use crate::opcode::{Instruction, Opcode as Op};
 use std::collections::HashSet;
 
 #[path = "lowering.rs"]
@@ -373,7 +373,35 @@ fn same_literal(left: &Constant, right: &Constant) -> bool {
     }
 }
 
+// The public Proto is a serializable value. Keep the host collector's
+// per-load identities outside it, in exactly the same child index order.
+// Source clones retain the lexical statement vector, even for empty bodies.
+#[cfg(feature = "c-host")]
+#[derive(Clone)]
+pub(crate) struct Origin {
+    pub key: std::rc::Rc<Vec<u32>>,
+    pub children: std::rc::Rc<Vec<Origin>>,
+}
+
+#[cfg(feature = "c-host")]
+impl Origin {
+    pub(crate) fn decoded(proto: &Proto) -> Self {
+        Self {
+            key: Default::default(),
+            children: std::rc::Rc::new(proto.protos.iter().map(Self::decoded).collect()),
+        }
+    }
+}
+
+pub(crate) struct Lowered {
+    pub proto: Proto,
+    #[cfg(feature = "c-host")]
+    pub children: Vec<Origin>,
+}
+
 struct Generator<'a> {
+    #[cfg(feature = "c-host")]
+    children: Vec<Origin>,
     literals: std::collections::HashMap<Literal, usize>,
     debug_slots: Vec<usize>,
     indexed_vararg: Option<String>,
@@ -465,20 +493,20 @@ impl Generator<'_> {
             .collect();
     }
 
-    fn emit(&mut self, op: &str, a: usize, b: usize, c: usize) -> Result<()> {
+    fn emit(&mut self, op: Op, a: usize, b: usize, c: usize) -> Result<()> {
         self.emit_k(op, a, b, c, false)
     }
 
-    fn emit_k(&mut self, op: &str, a: usize, b: usize, c: usize, k: bool) -> Result<()> {
+    fn emit_k(&mut self, op: Op, a: usize, b: usize, c: usize, k: bool) -> Result<()> {
         self.proto
             .code
-            .push(Instruction::abc(op, byte(a)?, byte(b)?, byte(c)?, k)?.0);
+            .push(Instruction::abc_op(op, byte(a)?, byte(b)?, byte(c)?, k).0);
         Ok(())
     }
 
     fn reserve_jump(&mut self) -> Result<usize> {
         let pc = self.proto.code.len();
-        self.emit("JMP", 0, 0, 0)?;
+        self.emit(Op::Jmp, 0, 0, 0)?;
         Ok(pc)
     }
 
@@ -504,7 +532,7 @@ impl Generator<'_> {
     }
 
     fn return_values(&mut self, base: usize, count: usize) -> Result<()> {
-        self.emit_k("RETURN", base, count, self.return_adjustment(), true)
+        self.emit_k(Op::Return, base, count, self.return_adjustment(), true)
     }
 
     // Specialize after lowering the whole body. Even a later closure can
@@ -526,7 +554,7 @@ impl Generator<'_> {
         dest: usize,
     ) -> Result<()> {
         let outer = child_environment(&self.outer, &self.captured, &self.locals);
-        let proto = Self::child_proto(
+        let lowered = Self::child_proto(
             params,
             variadic,
             body,
@@ -539,7 +567,12 @@ impl Generator<'_> {
             },
         )?;
         let index = self.proto.protos.len();
-        self.proto.protos.push(proto);
+        #[cfg(feature = "c-host")]
+        self.children.push(Origin {
+            key: info.statements.clone(),
+            children: std::rc::Rc::new(lowered.children),
+        });
+        self.proto.protos.push(lowered.proto);
         self.proto
             .code
             .push(bx(crate::opcode::Opcode::Closure, dest, index)?);
@@ -554,9 +587,11 @@ impl Generator<'_> {
         source: Option<Vec<u8>>,
         outer: HashSet<String>,
         mut resolve: impl FnMut(&str) -> Result<(bool, usize)>,
-    ) -> Result<Proto> {
+    ) -> Result<Lowered> {
         let indexed = variadic.filter(|n| crate::vararg::indexed_only(n, body));
         let mut child = Generator {
+            #[cfg(feature = "c-host")]
+            children: Vec::new(),
             literals: Default::default(),
             debug_slots: Vec::new(),
             indexed_vararg: indexed.map(str::to_owned),
@@ -595,7 +630,7 @@ impl Generator<'_> {
         child.begin_locals();
         if let Some(name) = variadic {
             child.register(params.len())?;
-            child.emit("VARARGPREP", 0, 0, 0)?;
+            child.emit(Op::Varargprep, 0, 0, 0)?;
             let label = if name.is_empty() {
                 "(vararg table)"
             } else {
@@ -623,7 +658,11 @@ impl Generator<'_> {
                 .push(child_upvalue(in_stack, index).ok_or("bytecode operand overflow")?);
         }
         child.finish_debug();
-        Ok(child.proto)
+        Ok(Lowered {
+            proto: child.proto,
+            #[cfg(feature = "c-host")]
+            children: child.children,
+        })
     }
 
     fn comparison(
@@ -689,7 +728,7 @@ impl Generator<'_> {
         }
         let mut next = self.top;
         let reg = self.operand(expr, &mut next)?;
-        self.emit("TEST", reg, 0, 0)?;
+        self.emit(Op::Test, reg, 0, 0)?;
         self.reserve_jump()
     }
 
@@ -742,7 +781,7 @@ impl Generator<'_> {
         let first = prev.a().min(curr.a());
         let last = (prev.a() + prev.b()).max(curr.a() + curr.b());
         self.proto.code[pc - 1] =
-            Instruction::abc("LOADNIL", byte(first)?, byte(last - first)?, 0, false)?.0;
+            Instruction::abc_op(Op::Loadnil, byte(first)?, byte(last - first)?, 0, false).0;
         self.proto.code.pop();
         for local in self.proto.debug.locals.iter_mut().rev() {
             if local.start_pc as usize <= pc {
@@ -776,7 +815,7 @@ impl Generator<'_> {
             self.statement(stmt)?;
             let current_nil = matches!(stmt, Stmt::Assign(..) | Stmt::Local(..))
                 && self.proto.code.len() == pc + 1
-                && Instruction(self.proto.code[pc]).name()? == "LOADNIL";
+                && Instruction(self.proto.code[pc]).opcode()? == Op::Loadnil;
             if previous_nil && current_nil {
                 self.merge_nil(pc)?;
             }
@@ -820,7 +859,7 @@ impl Generator<'_> {
         let previous = self.inside_closing_scope;
         self.statements(body, false)?;
         if self.top > start.1 && (self.inside_closing_scope || self.captures_since(first_child)) {
-            self.emit("CLOSE", start.1, 0, 0)?;
+            self.emit(Op::Close, start.1, 0, 0)?;
         }
         self.inside_closing_scope = previous;
         self.end_locals(start.1);
@@ -889,7 +928,7 @@ impl Generator<'_> {
                     let key = self.operand(key, next)?;
                     let reg = *next;
                     self.register(reg)?;
-                    self.emit("GETUPVAL", reg, id, 0)?;
+                    self.emit(Op::Getupval, reg, id, 0)?;
                     *next += 1;
                     return Ok(Place::Index(reg, key));
                 }
@@ -904,8 +943,8 @@ impl Generator<'_> {
     // t[i], i = x, y must save i before evaluating the right-hand side.
     fn protect(&mut self, places: &mut [Place], target: Place, next: &mut usize) -> Result<()> {
         let (opcode, src) = match target {
-            Place::Local(reg) => ("MOVE", reg),
-            Place::Upvalue(id) => ("GETUPVAL", id),
+            Place::Local(reg) => (Op::Move, reg),
+            Place::Upvalue(id) => (Op::Getupval, id),
             _ => return Ok(()),
         };
         let mut save = false;
@@ -980,10 +1019,10 @@ impl Generator<'_> {
         }
         if let ([place], [expr]) = (places.as_slice(), values) {
             let table = match *place {
-                Place::Index(t, key) => Some(("SETTABLE", t, key)),
-                Place::Integer(t, key) => Some(("SETI", t, key)),
-                Place::Field(t, key) => Some(("SETFIELD", t, key)),
-                Place::Upfield(t, key) => Some(("SETTABUP", t, key)),
+                Place::Index(t, key) => Some((Op::Settable, t, key)),
+                Place::Integer(t, key) => Some((Op::Seti, t, key)),
+                Place::Field(t, key) => Some((Op::Setfield, t, key)),
+                Place::Upfield(t, key) => Some((Op::Settabup, t, key)),
                 _ => None,
             };
             if let Some((op, t, key)) = table {
@@ -1002,23 +1041,23 @@ impl Generator<'_> {
     fn store(&mut self, place: Place, value: usize) -> Result<()> {
         match place {
             Place::Local(reg) if reg == value => Ok(()),
-            Place::Local(reg) => self.emit("MOVE", reg, value, 0),
-            Place::Integer(t, k) => self.emit("SETI", t, k, value),
-            Place::Upvalue(id) => self.emit("SETUPVAL", value, id, 0),
-            Place::Index(t, k) => self.emit("SETTABLE", t, k, value),
-            Place::Field(t, k) => self.emit("SETFIELD", t, k, value),
-            Place::Upfield(t, k) => self.emit("SETTABUP", t, k, value),
+            Place::Local(reg) => self.emit(Op::Move, reg, value, 0),
+            Place::Integer(t, k) => self.emit(Op::Seti, t, k, value),
+            Place::Upvalue(id) => self.emit(Op::Setupval, value, id, 0),
+            Place::Index(t, k) => self.emit(Op::Settable, t, k, value),
+            Place::Field(t, k) => self.emit(Op::Setfield, t, k, value),
+            Place::Upfield(t, k) => self.emit(Op::Settabup, t, k, value),
         }
     }
 
     fn read(&mut self, dest: usize, place: Place) -> Result<()> {
         match place {
-            Place::Local(reg) => self.emit("MOVE", dest, reg, 0),
-            Place::Upvalue(id) => self.emit("GETUPVAL", dest, id, 0),
-            Place::Integer(t, k) => self.emit("GETI", dest, t, k),
-            Place::Index(t, k) => self.emit("GETTABLE", dest, t, k),
-            Place::Field(t, k) => self.emit("GETFIELD", dest, t, k),
-            Place::Upfield(t, k) => self.emit("GETTABUP", dest, t, k),
+            Place::Local(reg) => self.emit(Op::Move, dest, reg, 0),
+            Place::Upvalue(id) => self.emit(Op::Getupval, dest, id, 0),
+            Place::Integer(t, k) => self.emit(Op::Geti, dest, t, k),
+            Place::Index(t, k) => self.emit(Op::Gettable, dest, t, k),
+            Place::Field(t, k) => self.emit(Op::Getfield, dest, t, k),
+            Place::Upfield(t, k) => self.emit(Op::Gettabup, dest, t, k),
         }
     }
 
@@ -1053,7 +1092,7 @@ impl Generator<'_> {
             TableSource::Upvalue(id) => {
                 let reg = *next;
                 self.register(reg)?;
-                self.emit("GETUPVAL", reg, id, 0)?;
+                self.emit(Op::Getupval, reg, id, 0)?;
                 *next += 1;
                 reg
             }
@@ -1084,7 +1123,7 @@ impl Generator<'_> {
                 let pc = self.reserve_jump()?;
                 // lparser.c reserves an unreachable CLOSE after each jump.
                 // A forward edge can later require closing captured locals.
-                self.emit("CLOSE", 0, 1, 0)?;
+                self.emit(Op::Close, 0, 1, 0)?;
                 self.exits.push(pc);
                 Ok(())
             }
@@ -1137,7 +1176,7 @@ impl Generator<'_> {
                 return Err("invalid to-be-closed local index".into());
             }
             self.inside_closing_scope = true;
-            self.emit("TBC", base + index, 0, 0)?;
+            self.emit(Op::Tbc, base + index, 0, 0)?;
         }
         Ok(())
     }
@@ -1215,11 +1254,11 @@ impl Generator<'_> {
             return Err("goto enters a local scope".into());
         }
         if level < self.top {
-            self.emit("CLOSE", level, 0, 0)?;
+            self.emit(Op::Close, level, 0, 0)?;
         }
         let pc = self.reserve_jump()?;
         if level == self.top {
-            self.emit("CLOSE", 0, 1, 0)?;
+            self.emit(Op::Close, 0, 1, 0)?;
         }
         self.labels[scope]
             .get_mut(name)
@@ -1259,7 +1298,7 @@ impl Generator<'_> {
         if self.exits.len() > outer {
             self.finish_loop(outer)?;
             if self.captures_since(first_child) || has_closer(&self.proto.code[body_start..]) {
-                self.emit("CLOSE", base, 0, 0)?;
+                self.emit(Op::Close, base, 0, 0)?;
             }
         }
         Ok(())
@@ -1283,17 +1322,17 @@ impl Generator<'_> {
         if test {
             // Test while the locals are live. A close handler may call
             // back into Lua or mutate an upvalue used in the condition.
-            self.emit_k("TEST", self.top, 0, 0, true)?;
+            self.emit_k(Op::Test, self.top, 0, 0, true)?;
             let done = self.reserve_jump()?;
             if cleanup {
-                self.emit("CLOSE", base, 0, 0)?;
+                self.emit(Op::Close, base, 0, 0)?;
             }
             self.proto.code.push(jump(self.proto.code.len(), start)?);
             self.patch(done)?;
         }
         if cleanup || self.exits.len() > outer {
             self.finish_loop(outer)?;
-            self.emit("CLOSE", base, 0, 0)?;
+            self.emit(Op::Close, base, 0, 0)?;
         }
         self.end_locals(base);
         self.locals.truncate(locals);
@@ -1326,7 +1365,7 @@ impl Generator<'_> {
                 .iter()
                 .any(|u| u.in_stack && usize::from(u.index) == base + 2)
         }) {
-            self.emit("CLOSE", base + 2, 0, 0)?;
+            self.emit(Op::Close, base + 2, 0, 0)?;
         }
         let (header, back) = lowering::loop_words(byte(base)?, pc, self.proto.code.len(), false)
             .ok_or("bytecode index out of range")?;
@@ -1337,7 +1376,7 @@ impl Generator<'_> {
         self.locals.pop();
         if self.exits.len() > outer {
             self.finish_loop(outer)?;
-            self.emit("CLOSE", base, 0, 0)?;
+            self.emit(Op::Close, base, 0, 0)?;
         }
         Ok(())
     }
@@ -1359,15 +1398,15 @@ impl Generator<'_> {
         self.scope(body)?;
         self.inside_closing_scope = previous;
         if self.captures_since(first_child) {
-            self.emit("CLOSE", base + 3, 0, 0)?;
+            self.emit(Op::Close, base + 3, 0, 0)?;
         }
         let (header, back) = lowering::loop_words(byte(base)?, prep, self.proto.code.len(), true)
             .ok_or("bytecode index out of range")?;
         self.proto.code[prep] = header;
-        self.emit("TFORCALL", base, 0, names.len())?;
+        self.emit(Op::Tforcall, base, 0, names.len())?;
         self.proto.code.push(back);
         self.finish_loop(outer)?;
-        self.emit("CLOSE", base, 0, 0)?;
+        self.emit(Op::Close, base, 0, 0)?;
         self.end_locals(base);
         self.locals.truncate(nlocals);
         self.top = base;
@@ -1396,7 +1435,7 @@ impl Generator<'_> {
             self.expr(expr, base + i)?;
         }
         if exprs.len() < count {
-            self.emit("LOADNIL", base + exprs.len(), count - exprs.len() - 1, 0)?;
+            self.emit(Op::Loadnil, base + exprs.len(), count - exprs.len() - 1, 0)?;
         }
         Ok(())
     }
@@ -1404,7 +1443,7 @@ impl Generator<'_> {
     fn varargs(&mut self, dest: usize, count: usize) -> Result<()> {
         let table = self.proto.flags == PF_VATAB;
         let reg = usize::from(self.proto.num_params);
-        self.emit_k("VARARG", dest, reg, count, table)
+        self.emit_k(Op::Vararg, dest, reg, count, table)
     }
 
     fn multiple(&mut self, expr: &Expr, base: usize, count: usize) -> Result<bool> {
@@ -1440,7 +1479,7 @@ impl Generator<'_> {
         self.flush_lines();
         self.line = line;
         self.emit_k(
-            if tail { "TAILCALL" } else { "CALL" },
+            if tail { Op::Tailcall } else { Op::Call },
             base,
             argc,
             count,
@@ -1463,13 +1502,13 @@ impl Generator<'_> {
                 self.register(base + 1)?;
                 let k = self.name_constant(key);
                 if can_emit_self(k, key.len()) {
-                    self.emit("SELF", base, receiver, k)?;
+                    self.emit(Op::SelfOp, base, receiver, k)?;
                 } else {
                     // Keep the receiver intact if evaluating it used the call base.
                     self.register(base + 2)?;
                     self.load_index(base + 2, k)?;
-                    self.emit("MOVE", base + 1, receiver, 0)?;
-                    self.emit("GETTABLE", base, receiver, base + 2)?;
+                    self.emit(Op::Move, base + 1, receiver, 0)?;
+                    self.emit(Op::Gettable, base, receiver, base + 2)?;
                 }
                 (args, 2)
             }
@@ -1591,12 +1630,12 @@ impl Generator<'_> {
 
     // A literal key can travel in the opcode itself. All other keys must
     // still be evaluated once before the value expression.
-    fn key_operand(&mut self, key: &Expr) -> Option<(&'static str, &'static str, usize)> {
+    fn key_operand(&mut self, key: &Expr) -> Option<(Op, usize)> {
         match key {
-            Expr::Int(i) => Some(("GETI", "SETI", usize::from(u8::try_from(*i).ok()?))),
+            Expr::Int(i) => Some((Op::Seti, usize::from(u8::try_from(*i).ok()?))),
             Expr::Bytes(s) if s.len() <= crate::chunk::MAX_SHORT_STRING => {
                 let index = self.constant(Constant::Bytes(s.clone()));
-                (short_constant(index)).then_some(("GETFIELD", "SETFIELD", index))
+                (short_constant(index)).then_some((Op::Setfield, index))
             }
             _ => None,
         }
@@ -1614,7 +1653,7 @@ impl Generator<'_> {
     // evaluated, so no key temporary is overwritten when C needs a register.
     fn store_field(
         &mut self,
-        op: &str,
+        op: Op,
         table: usize,
         key: usize,
         value: &Expr,
@@ -1658,12 +1697,12 @@ impl Generator<'_> {
         for (i, (key, value)) in fields.iter().enumerate() {
             let next = dest + 1 + pending;
             if let Some(key) = key {
-                if let Some((_, store, index)) = self.key_operand(key) {
+                if let Some((store, index)) = self.key_operand(key) {
                     self.store_field(store, dest, index, value, next)?;
                 } else {
                     let mut next = next;
                     let index = self.operand(key, &mut next)?;
-                    self.store_field("SETTABLE", dest, index, value, next)?;
+                    self.store_field(Op::Settable, dest, index, value, next)?;
                 }
             } else if i + 1 == fields.len() && self.multiple(value, next, 0)? {
                 self.table_instruction(false, dest, 0, stored)?;
@@ -1688,7 +1727,7 @@ impl Generator<'_> {
         self.expr(first, dest)?;
         for (op, rhs) in steps {
             if matches!(*op, "and" | "or") {
-                self.emit_k("TEST", dest, 0, 0, *op == "or")?;
+                self.emit_k(Op::Test, dest, 0, 0, *op == "or")?;
                 let skip = self.reserve_jump()?;
                 self.expr(rhs, dest)?;
                 self.patch(skip)?;
@@ -1711,12 +1750,12 @@ impl Generator<'_> {
     // the selected value as well as short-circuiting and evaluation order.
     fn logical_not(&mut self, expr: &Expr, dest: usize) -> Result<()> {
         if let Some(b) = Self::literal_truth(expr) {
-            return self.emit(if b { "LOADFALSE" } else { "LOADTRUE" }, dest, 0, 0);
+            return self.emit(if b { Op::Loadfalse } else { Op::Loadtrue }, dest, 0, 0);
         }
         match Self::unparen(expr) {
             Expr::Binary(op @ ("and" | "or"), left, right, None) => {
                 self.logical_not(left, dest)?;
-                self.emit_k("TEST", dest, 0, 0, *op == "and")?;
+                self.emit_k(Op::Test, dest, 0, 0, *op == "and")?;
                 let skip = self.reserve_jump()?;
                 self.logical_not(right, dest)?;
                 self.patch(skip)
@@ -1732,7 +1771,7 @@ impl Generator<'_> {
             _ => {
                 let mut next = dest;
                 let source = self.operand(expr, &mut next)?;
-                self.emit("NOT", dest, source, 0)
+                self.emit(Op::Not, dest, source, 0)
             }
         }
     }
@@ -1745,8 +1784,8 @@ impl Generator<'_> {
             return self.load(dest, n);
         }
         match expr {
-            Expr::Nil => self.emit("LOADNIL", dest, 0, 0),
-            Expr::Bool(b) => self.emit(if *b { "LOADTRUE" } else { "LOADFALSE" }, dest, 0, 0),
+            Expr::Nil => self.emit(Op::Loadnil, dest, 0, 0),
+            Expr::Bool(b) => self.emit(if *b { Op::Loadtrue } else { Op::Loadfalse }, dest, 0, 0),
             Expr::Int(i) => self.load(dest, Constant::Int(*i)),
             Expr::Float(f) => self.load(dest, Constant::Float(*f)),
             Expr::Bytes(s) => self.load(dest, Constant::Bytes(s.clone())),
@@ -1761,7 +1800,7 @@ impl Generator<'_> {
             Expr::Index(table, key) if matches!(table.as_ref(), Expr::Var(v) if Some(v) == self.indexed_vararg.as_ref()) =>
             {
                 self.expr(key, dest)?;
-                self.emit("GETVARG", dest, usize::from(self.proto.num_params), dest)
+                self.emit(Op::Getvarg, dest, usize::from(self.proto.num_params), dest)
             }
             Expr::Index(..) => {
                 let mut next = dest;
@@ -1775,9 +1814,9 @@ impl Generator<'_> {
                 let mut next = dest;
                 let source = self.operand(value, &mut next)?;
                 let name = match *op {
-                    "-" => "UNM",
-                    "~" => "BNOT",
-                    "#" => "LEN",
+                    "-" => Op::Unm,
+                    "~" => Op::Bnot,
+                    "#" => Op::Len,
                     _ => return Err("unknown unary operator".into()),
                 };
                 self.emit(name, dest, source, 0)
@@ -1790,7 +1829,7 @@ impl Generator<'_> {
                 for (i, part) in parts.iter().enumerate() {
                     self.expr(part, dest + i)?;
                 }
-                self.emit("CONCAT", dest, parts.len(), 0)
+                self.emit(Op::Concat, dest, parts.len(), 0)
             }
             Expr::Binary(op, left, right, span) => {
                 if span.is_none() && self.comparison(op, left, right, true, dest)? {
@@ -1825,9 +1864,9 @@ impl Generator<'_> {
                 };
                 if matches!(*op, "and" | "or") {
                     if lhs == dest {
-                        self.emit_k("TEST", dest, 0, 0, *op == "or")?;
+                        self.emit_k(Op::Test, dest, 0, 0, *op == "or")?;
                     } else {
-                        self.emit_k("TESTSET", dest, lhs, 0, *op == "or")?;
+                        self.emit_k(Op::Testset, dest, lhs, 0, *op == "or")?;
                     }
                     let skip = self.reserve_jump()?;
                     self.expr(right, dest)?;
@@ -1960,7 +1999,7 @@ impl Generator<'_> {
 
     fn binary(&mut self, op: &str, reg: usize, lhs: usize, rhs: usize) -> Result<()> {
         if op == ".." {
-            return self.emit("CONCAT", reg, 2, 0);
+            return self.emit(Op::Concat, reg, 2, 0);
         }
         let Some(event) = Self::arithmetic(op) else {
             let word = lowering::relation(op, byte(lhs)?, byte(rhs)?, true)
@@ -1987,6 +2026,8 @@ pub fn compile_chunk(source: &[u8], name: &[u8]) -> Result<Proto> {
 
 fn main_generator(lines: Option<&[u32]>, source: Option<Vec<u8>>) -> Generator<'_> {
     Generator {
+        #[cfg(feature = "c-host")]
+        children: Vec::new(),
         literals: Default::default(),
         debug_slots: Vec::new(),
         indexed_vararg: None,
@@ -2037,7 +2078,7 @@ pub(crate) fn lower_closure(
     variadic: Option<&str>,
     body: &Block,
     info: &FunctionLines,
-) -> Result<Proto> {
+) -> Result<Lowered> {
     // Preserve the old synthetic CLOSURE destination check.
     frame_size(2, names.len()).ok_or("bytecode operand overflow")?;
     Generator::child_proto(
@@ -2056,8 +2097,16 @@ pub(crate) fn lower(
     lines: Option<&[u32]>,
     source: Option<Vec<u8>>,
 ) -> Result<Proto> {
+    Ok(lower_main(block, lines, source)?.proto)
+}
+
+pub(crate) fn lower_main(
+    block: &Block,
+    lines: Option<&[u32]>,
+    source: Option<Vec<u8>>,
+) -> Result<Lowered> {
     let mut generator = main_generator(lines, source);
-    generator.emit("VARARGPREP", 0, 0, 0)?;
+    generator.emit(Op::Varargprep, 0, 0, 0)?;
     // As for nested functions, the implicit return still sees locals.
     generator.statements(block, false)?;
     if !generator.exits.is_empty() {
@@ -2067,7 +2116,11 @@ pub(crate) fn lower(
     generator.return_values(generator.top, 1)?;
     generator.specialize_returns()?;
     generator.finish_debug();
-    Ok(generator.proto)
+    Ok(Lowered {
+        proto: generator.proto,
+        #[cfg(feature = "c-host")]
+        children: generator.children,
+    })
 }
 
 #[cfg(kani)]
@@ -2098,7 +2151,7 @@ mod tests {
                 return Err("expected closure".into());
             };
             for names in [vec![], vec!["base", "n"]] {
-                let actual = lower_closure(&names, params, variadic.as_deref(), body, info)?;
+                let actual = lower_closure(&names, params, variadic.as_deref(), body, info)?.proto;
                 let mut parent = Vec::new();
                 if !names.is_empty() {
                     parent.push(Stmt::Local(

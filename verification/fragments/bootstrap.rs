@@ -97,6 +97,21 @@ verus! {
         assert(m.insert(id,mt) =~= m);
     }
 
+    // Event keys are interned identities. The materialized table first
+    // installs __index, then the disjoint native arithmetic entries.
+    proof fn unopened_event(index:int, tostring:int, library:int, arithmetic:Map<int,int>, key:int)
+        requires index != tostring,
+                 !arithmetic.dom().contains(index), !arithmetic.dom().contains(tostring),
+        ensures ({
+            let fields = arithmetic.insert(index,library);
+            let direct = if key == index { Some(library) }
+                         else if key == tostring { None }
+                         else if arithmetic.dom().contains(key) { Some(arithmetic[key]) }
+                         else { None };
+            direct == if fields.dom().contains(key) { Some(fields[key]) } else { None }
+        }),
+    {}
+
     type Edge = (int,int);
     type Owner = spec_fn(Edge)->Builtin;
     type Target = spec_fn(Edge)->Endpoint;
@@ -198,3 +213,47 @@ verus! {
 // table.install_field(b"__tostring", Value::Native("reader.describe"));
 // table.install_field(b"__gc", Value::Native("reader.finish"));
 // END create_file_metatable
+
+// BEGIN set_raw_metatable
+// pub(super) fn set_raw_metatable(&mut self, v: &Value, mt: Option<usize>) {
+// match v {
+// Value::Table(id) | Value::Userdata(id) => match mt {
+// Some(mt) => self.install_metatable(*id, mt),
+// None => {
+// self.metatables.remove(id);
+// }
+// },
+// _ => {
+// // A collected bootstrap slot may have been reused for an
+// // unrelated lazy table. Make any explicit reattachment to
+// // this slot distinguishable from the initial binding.
+// if matches!(v, Value::Bytes(_)) && mt == Some(super::Builtin::StringMeta.id()) {
+// super::TableSlot::force(&self.tables[super::Builtin::StringMeta.id()]);
+// }
+// self.primitive_metatables[primitive(v)] = mt;
+// }
+// }
+// }
+// END set_raw_metatable
+
+// BEGIN metamethod
+// pub(super) fn metamethod(&self, v: &Value, field: &'static str) -> Option<Value> {
+// let mt = self.raw_metatable(v)?;
+// // Printing plain strings and looking up methods need not build
+// // the entire default metatable. Any field edit forces the slot.
+// if mt == super::Builtin::StringMeta.id()
+// && matches!(v, Value::Bytes(_))
+// && super::TableSlot::get(&self.tables[mt]).is_none()
+// {
+// return match field {
+// "__index" => Some(Value::Table(super::Builtin::StringLib.id())),
+// "__tostring" => None,
+// _ => STRING_ARITHMETIC
+// .iter()
+// .find(|(name, _)| *name == field)
+// .map(|&(name, _)| Value::Native(name)),
+// };
+// }
+// self.tables[mt].get_name(field.as_bytes())
+// }
+// END metamethod

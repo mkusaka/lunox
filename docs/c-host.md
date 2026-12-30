@@ -452,6 +452,9 @@ and control flow through callbacks.
   closeable userdata. The client resizes its bytes directly, releases them
   on unwind, or transfers them to an external string at publication. A
   failed transfer leaves no allocation owned by the buffer.
+  With a custom allocator, known-size results above 1024 bytes from
+  `string.rep`, `string.reverse`, `string.lower` and `string.upper` also
+  reserve a box and payload before publishing the external string.
   Finalizers may resurrect objects. Deleted table keys may keep bytes alive
   until compaction. Dump buffers are released after the writer returns
   or raises an error. Keep a Lua reference to every coroutine in use.
@@ -461,18 +464,31 @@ and control flow through callbacks.
 * A new C state starts in incremental mode. Explicit incremental steps
   account for byte requests between atomic marking and sweep. A zero or
   negative signed request forces work. The user stop flag survives a step.
-  Explicit C steps process the registry and reachable tables before
+  Explicit C steps seed primitive metatables in Lua tag order, then
+  process the gray list in reverse discovery order. This visits the
+  metatables, registry and their reachable objects before
   the main thread and its stack. The work queue charges table capacity
   once per identity, including cycles. The comparison client checks
   repeated cycles, array reservations, global and stack roots, and the
   20-object sweep boundary. Reachability still uses an atomic trace.
+  Ordinary objects, registered finalizers and pending finalizers each
+  occupy a separate sweep list. Each callback costs ten work units.
+  If a callback exhausts the budget, the transition to pause waits
+  for another step. A failed stack reservation leaves the callbacks
+  pending for another collection.
   Sweep estimates deduplicate short strings by content and long shared
   strings by allocation. Userdata with no user slots marks its metatable
   immediately. Other userdata costs one unit plus its declared slot count,
   including nil slots. A C closure charges for all upvalues and traces
   their contents in order. A light C function has no sweep entry.
   A new child thread charges its visible stack and private function
-  position. Suspended frames and external strings can still affect timing.
+  position. Loading a Lua closure adds its prototype tree and upvalue
+  cells. The first sweep after a successful text load also accounts for
+  the scanner anchor and one constant cache per parsed function.
+  Closures instantiated from the same nested function share a prototype
+  charge. Separate loads of identical code have distinct prototypes.
+  Strings fixed at state initialization do not consume ordinary sweep
+  slots. Suspended frames and external strings can still affect timing.
   Mutations between steps, weak keys, function captures, allocation
   charges and finalizers can also change cycle lengths.
 * Respect stack preconditions and the one-million-slot ceiling.

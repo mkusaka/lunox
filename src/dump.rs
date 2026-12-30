@@ -30,14 +30,14 @@ impl Lua {
             .and_then(Option::as_ref)
             .ok_or("unable to dump given function")?;
 
-        closure.lower_frame().map(|(proto, _)| proto)
+        closure.lower_frame().map(|(lowered, _)| lowered.proto)
     }
 }
 
 impl Closure {
-    fn lower_frame(&self) -> Result<(crate::chunk::Proto, Vec<&str>)> {
+    fn lower_frame(&self) -> Result<(crate::codegen::Lowered, Vec<&str>)> {
         if self.lines.first == 0 {
-            let proto = crate::codegen::lower(
+            let lowered = crate::codegen::lower_main(
                 &self.body,
                 Some(&self.lines.statements),
                 self.lines.source.as_deref().cloned(),
@@ -45,7 +45,7 @@ impl Closure {
             if !self.locals.contains_key("_ENV") {
                 return Err("missing environment".into());
             }
-            return Ok((proto, Vec::new()));
+            return Ok((lowered, Vec::new()));
         }
         let mut names: Vec<&str> = self
             .locals
@@ -54,19 +54,20 @@ impl Closure {
             .filter(|name| *name != "_ENV")
             .collect();
         names.sort_unstable();
-        let proto = crate::codegen::lower_closure(
+        let lowered = crate::codegen::lower_closure(
             &names,
             &self.params,
             self.variadic.as_deref(),
             &self.body,
             &self.lines,
         )?;
-        crate::validate::validate(&proto)?;
-        Ok((proto, names))
+        crate::validate::validate(&lowered.proto)?;
+        Ok((lowered, names))
     }
 
     pub(super) fn compile_frame(&self) -> Result<ByteFn> {
-        let (proto, names) = self.lower_frame()?;
+        let (lowered, names) = self.lower_frame()?;
+        let proto = lowered.proto;
         let mut upvalues = Vec::with_capacity(proto.upvalues.len());
         for capture in &proto.upvalues {
             let name = if self.lines.first != 0 && capture.in_stack {
@@ -83,7 +84,15 @@ impl Closure {
                     .clone(),
             );
         }
-        Ok(ByteFn { proto, upvalues })
+        Ok(ByteFn {
+            proto,
+            upvalues,
+            #[cfg(feature = "c-host")]
+            origin: crate::codegen::Origin {
+                key: self.lines.statements.clone(),
+                children: std::rc::Rc::new(lowered.children),
+            },
+        })
     }
 }
 

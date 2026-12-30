@@ -456,7 +456,24 @@ pub(crate) fn gsub_shared(
     limit: usize,
     work: usize,
 ) -> Result<Vec<Value>> {
+    gsub_template(s, p, replacement, limit, work, || Ok(()))
+}
+
+// A numeric template becomes a Lua string only at the first match.
+// Count its work exactly like a literal replacement on every match.
+pub(crate) fn gsub_template(
+    s: Rc<Vec<u8>>,
+    p: &[u8],
+    replacement: &[u8],
+    limit: usize,
+    work: usize,
+    on_first: impl FnOnce() -> Result<()>,
+) -> Result<Vec<Value>> {
+    let mut first = Some(on_first);
     substitute(&s, p, limit, replacement.len(), work, |hit, output| {
+        if let Some(publish) = first.take() {
+            publish()?;
+        }
         hit.replace(output, &s, replacement)?;
         Ok(true)
     })

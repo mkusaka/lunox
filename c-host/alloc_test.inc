@@ -2998,6 +2998,451 @@ static void file_argument_slots(void) {
     }
 }
 
+static void collector_argument_slots(void) {
+    static const struct {
+        const char *args, *reason;
+        int slots;
+    } cases[]={
+        {"'what'","1 to 'collectgarbage' (invalid option 'what')",4},
+        {"false","1 to 'collectgarbage' (string expected, got boolean)",4},
+        {"'step',false","2 to 'collectgarbage' (number expected, got boolean)",5},
+        {"'step',0.5","2 to 'collectgarbage' (number has no integer representation)",4},
+        {"'param'","2 to 'collectgarbage' (string expected, got no value)",4},
+        {"'param','bad'","2 to 'collectgarbage' (invalid option 'bad')",5},
+        {"'param','pause',false","3 to 'collectgarbage' (number expected, got boolean)",6},
+        {"71324","1 to 'collectgarbage' (invalid option '71324')",4},
+        {"'param',71235","2 to 'collectgarbage' (invalid option '71235')",5}
+    };
+    lua_State *L=luaL_newstate();
+    assert(L);
+    luaL_openselectedlibs(L,LUA_GLIBK,0);
+    for (size_t i=0;i<sizeof(cases)/sizeof(*cases);++i) {
+        lua_State *t=lua_newthread(L);
+        char call[96];
+        int size=snprintf(call,sizeof(call),"collectgarbage(%s)",cases[i].args);
+        assert(size>0 && (size_t)size<sizeof(call));
+        assert(!luaL_loadbuffer(t,call,(size_t)size,"=w"));
+        int n;
+        assert(lua_resume(t,L,0,&n)==LUA_ERRRUN && n==cases[i].slots);
+        assert(lua_gettop(t)==n && lua_rawequal(t,-1,-2));
+        const char *message=lua_tostring(t,-1);
+        static const char prefix[]="w:1: bad argument #";
+        assert(message && !strncmp(message,prefix,sizeof(prefix)-1));
+        assert(!strcmp(message+sizeof(prefix)-1,cases[i].reason));
+        if (i>=7) assert(lua_type(t,i==7 ? 1 : 2)==LUA_TSTRING);
+        lua_pop(L,1);
+    }
+    assert(!luaL_dostring(L,
+        "local result,wrong;local obj=setmetatable({}, {__gc=function() "
+        "result=collectgarbage('param','pause');wrong=pcall(collectgarbage,'bad') end});"
+        "obj=nil;collectgarbage();assert(result==-1 and wrong==false)"));
+    lua_close(L);
+    static const char *const calls[]={
+        "collectgarbage('generational')","collectgarbage('incremental')",
+        "collectgarbage('param',71235)","collectgarbage(71324)"
+    };
+    for (int mode=0;mode<4;++mode) {
+        Ledger state={0};
+        L=lua_newstate(diagnostic_alloc,&state,1);
+        assert(L);
+        luaL_openselectedlibs(L,LUA_GLIBK,0);
+        lua_State *t=lua_newthread(L);
+        assert(!luaL_loadstring(t,calls[mode]));
+        state.reject_tag=LUA_TSTRING;
+        int n;
+        int status=lua_resume(t,L,0,&n);
+        state.reject_tag=0;
+        assert(status==(mode==1 ? LUA_OK : LUA_ERRMEM));
+        assert(state.denied==(mode==1 ? 0u : 2u));
+        assert(n==lua_gettop(t) && n==(mode==1 ? 0 : mode==2 ? 3 : 2));
+        if (mode!=1) assert(!strcmp(lua_tostring(t,-1),"not enough memory"));
+        if (mode>=2) assert(lua_isinteger(t,-2));
+        if (!mode) assert(lua_gc(L,LUA_GCINC)==LUA_GCGEN);
+        lua_close(L);
+        assert(!state.live);
+    }
+}
+
+static void numeric_reader_slots(void) {
+    static const char *const parts[]={"93762","9312.25","false","'93762'","nil"};
+    for (int mode=0;mode<10;mode++) {
+        Ledger state={0};
+        lua_State *L=lua_newstate(diagnostic_alloc,&state,1);
+        assert(L);
+        luaL_openselectedlibs(L,LUA_GLIBK,0);
+        char script[256];
+        int part=mode%5;
+        int size=snprintf(script,sizeof(script),
+            "calls=0;return load(function() calls=calls+1;"
+            "if calls==1 then return 'return ' elseif calls==2 then return %s end end,'=reader')",
+            parts[part]);
+        assert(size>0 && (size_t)size<sizeof(script));
+        assert(!luaL_loadbuffer(L,script,(size_t)size,"=w"));
+        if (mode>=5) state.reject_tag=LUA_TSTRING;
+        assert(lua_pcall(L,0,LUA_MULTRET,0)==LUA_OK);
+        state.reject_tag=0;
+        int failed=mode>=5 && part<=2;
+        assert(state.denied==(failed?2:0));
+        if (failed || part==2) {
+            assert(lua_gettop(L)==2 && lua_isnil(L,1));
+            assert(!strcmp(lua_tostring(L,2),failed?"not enough memory":
+                           "w:1: reader function must return a string"));
+        } else {
+            assert(lua_gettop(L)==1 && lua_isfunction(L,1));
+            assert(lua_pcall(L,0,LUA_MULTRET,0)==LUA_OK);
+            if (part==4) assert(!lua_gettop(L));
+            else assert(lua_tonumber(L,1)==(part==1?9312.25:93762));
+        }
+        lua_getglobal(L,"calls");
+        assert(lua_tointeger(L,-1)==(failed || part==2 || part==4 ? 2 : 3));
+        lua_close(L);
+        assert(!state.live);
+    }
+}
+
+static void guest_load_diagnostics(void) {
+    static const struct { const char *arguments, *message; } cases[]={
+        {"'return 3','=a','b'","attempt to load a text chunk (mode is 'b')"},
+        {"'\\27A','=a','t'","attempt to load a binary chunk (mode is 't')"},
+        {"'@','=\\255'","\xff:1: unexpected symbol near '@'"},
+        {"'\\27A','=a'","a: bad binary format (truncated chunk)"},
+        {"'return 3','=a','\\255'","attempt to load a text chunk (mode is '\xff')"},
+        {"function() return 'aa' end,'=a','b'","attempt to load a text chunk (mode is 'b')"}
+    };
+    for (size_t i=0;i<sizeof(cases)/sizeof(*cases);i++) {
+        Ledger state={0};
+        lua_State *L=lua_newstate(diagnostic_alloc,&state,1);
+        assert(L);
+        luaL_openselectedlibs(L,LUA_GLIBK,0);
+        char script[128];
+        int size=snprintf(script,sizeof(script),"return load(%s)",cases[i].arguments);
+        assert(size>0 && (size_t)size<sizeof(script));
+        assert(!luaL_loadbuffer(L,script,(size_t)size,"=w"));
+        lua_pushvalue(L,1);
+        state.reject_tag=LUA_TSTRING;
+        assert(lua_pcall(L,0,LUA_MULTRET,0)==LUA_OK);
+        state.reject_tag=0;
+        assert(state.denied==2 && lua_gettop(L)==3 && lua_isnil(L,2));
+        assert(!strcmp(lua_tostring(L,3),"not enough memory"));
+        lua_pop(L,2);
+        assert(lua_pcall(L,0,LUA_MULTRET,0)==LUA_OK);
+        assert(lua_gettop(L)==2 && lua_isnil(L,1));
+        assert(!strcmp(lua_tostring(L,2),cases[i].message));
+        lua_close(L);
+        assert(!state.live);
+    }
+}
+
+static void primitive_error_slots(void) {
+    static const struct {
+        const char *source, *message;
+        int operands;
+    } cases[]={
+        {"next({},true,3)","invalid key to 'next'",2},
+        {"next({},0/0)","invalid key to 'next'",2},
+        {"rawset({},nil,4)","table index is nil",3},
+        {"rawset({},0/0,3,4)","table index is NaN",3},
+        {"local f=ipairs({});f(false,0)","attempt to index a boolean value",3},
+        {"rawset({},nil,nil,4)","table index is nil",3},
+        {"next({},99)","invalid key to 'next'",2},
+        {"next({},-1)","invalid key to 'next'",2}
+    };
+    for (int deny=0;deny<=1;deny++) {
+        for (size_t i=0;i<sizeof(cases)/sizeof(*cases);i++) {
+            Ledger state={0};
+            lua_State *L=lua_newstate(diagnostic_alloc,&state,1);
+            assert(L);
+            luaL_openselectedlibs(L,LUA_GLIBK,0);
+            lua_State *t=lua_newthread(L);
+            assert(!luaL_loadstring(t,cases[i].source));
+            if (deny) state.reject_tag=LUA_TSTRING;
+            int n;
+            int status=lua_resume(t,L,0,&n);
+            state.reject_tag=0;
+            assert(status==(deny?LUA_ERRMEM:LUA_ERRRUN));
+            assert(state.denied==2u*(unsigned)deny && n==cases[i].operands+2-deny);
+            assert(lua_gettop(t)==n);
+            assert(!strcmp(lua_tostring(t,n),deny?"not enough memory":cases[i].message));
+            if (!deny) assert(lua_rawequal(t,n,n-1));
+            if (i==4) {
+                assert(lua_isboolean(t,1) && !lua_toboolean(t,1));
+                assert(lua_tointeger(t,2)==0 && lua_tointeger(t,3)==1);
+            } else {
+                assert(lua_istable(t,1));
+                if (i==3) assert(lua_tointeger(t,3)==3);
+            }
+            lua_close(L);
+            assert(!state.live);
+        }
+    }
+    Ledger state={0};
+    lua_State *L=lua_newstate(tracked_alloc,&state,1);
+    assert(L);
+    luaL_openselectedlibs(L,LUA_GLIBK,0);
+    lua_State *t=lua_newthread(L);
+    /* Reuse an existing C frame so it is table growth that fails. */
+    lua_getglobal(t,"type");
+    lua_pushnil(t);
+    lua_call(t,1,0);
+    lua_getglobal(t,"rawset");
+    lua_newtable(t);
+    lua_pushinteger(t,1);
+    lua_pushinteger(t,42);
+    lua_pushinteger(t,3);
+    int n;
+    state.reject=1;
+    int status=lua_resume(t,L,4,&n);
+    state.reject=0;
+    assert(status==LUA_ERRMEM && n==4 && lua_istable(t,1));
+    assert(lua_tointeger(t,2)==1 && lua_tointeger(t,3)==42);
+    assert(!strcmp(lua_tostring(t,4),"not enough memory"));
+    assert(lua_rawgeti(t,1,1)==LUA_TNIL);
+    lua_close(L);
+    assert(!state.live);
+}
+
+static void numeric_string_arguments(void) {
+    static const struct { const char *call; int count; } inputs[]={
+        {"len(73124)",1},{"sub(73124,2)",2},{"byte(73124)",1},
+        {"lower(73124)",1},{"rep(73124,2,3)",3},{"rep(73124,0,31942)",3},
+        {"reverse(73124)",1},{"upper(73124)",1},{"len(3.5)",1},
+        {"rep('73124',0,31942)",3}
+    };
+    for (size_t i=0;i<sizeof(inputs)/sizeof(*inputs);++i) {
+        Ledger state={0};
+        lua_State *L=lua_newstate(diagnostic_alloc,&state,1);
+        assert(L);
+        luaL_openselectedlibs(L,LUA_GLIBK|LUA_STRLIBK,0);
+        lua_State *t=lua_newthread(L);
+        char source[128];
+        int size=snprintf(source,sizeof(source),"return string.%s",inputs[i].call);
+        assert(size>0 && (size_t)size<sizeof(source));
+        assert(!luaL_loadbuffer(t,source,(size_t)size,"=w"));
+        state.reject_tag=LUA_TSTRING;
+        int n;
+        int status=lua_resume(t,L,0,&n);
+        state.reject_tag=0;
+        assert(status==LUA_ERRMEM && state.denied==2 && n==inputs[i].count+1);
+        assert(!strcmp(lua_tostring(t,n),"not enough memory"));
+        if (lua_type(t,1)==LUA_TSTRING) {
+            assert(i==9 && lua_tointeger(t,3)==31942);
+        } else assert(i!=9 && lua_type(t,1)==LUA_TNUMBER);
+        lua_close(L);
+        assert(!state.live);
+    }
+    lua_State *L=luaL_newstate();
+    assert(L);
+    luaL_openselectedlibs(L,LUA_GLIBK|LUA_STRLIBK,0);
+    assert(!luaL_dostring(L,
+        "assert(string.len(73124)==5 and string.len(3.5)==3);"
+        "assert(string.sub(73124,2)=='3124' and string.byte(73124)==55);"
+        "assert(string.lower(73124)=='73124' and string.upper(73124)=='73124');"
+        "assert(string.rep(73124,2,3)=='73124373124' and string.rep(73124,0,31942)=='');"
+        "assert(string.reverse(73124)=='42137')"));
+    static const struct { const char *call,*reason; int slots; } errors[]={
+        {"byte()","1 to 'byte' (string expected, got no value)",3},
+        {"sub(73124)","2 to 'sub' (number expected, got no value)",4},
+        {"sub(73124,0.5)","2 to 'sub' (number has no integer representation)",4},
+        {"rep(73124,false,{})","2 to 'rep' (number expected, got boolean)",6},
+        {"rep(73124,0,{})","3 to 'rep' (string expected, got table)",6},
+        {"byte(73124,'1',false)","3 to 'byte' (number expected, got boolean)",6},
+        {"len(false)","1 to 'len' (string expected, got boolean)",4}
+    };
+    for (size_t i=0;i<sizeof(errors)/sizeof(*errors);++i) {
+        lua_State *t=lua_newthread(L);
+        char source[80],message[128];
+        int size=snprintf(source,sizeof(source),"string.%s",errors[i].call);
+        assert(size>0 && (size_t)size<sizeof(source));
+        assert(!luaL_loadbuffer(t,source,(size_t)size,"=w"));
+        int n;
+        assert(lua_resume(t,L,0,&n)==LUA_ERRRUN && n==errors[i].slots);
+        snprintf(message,sizeof(message),"w:1: bad argument #%s",errors[i].reason);
+        assert(lua_rawequal(t,n-1,n) && !strcmp(lua_tostring(t,n),message));
+        if (i>0 && i<6) assert(lua_type(t,1)==LUA_TSTRING);
+        if (i==5) assert(lua_type(t,2)==LUA_TSTRING);
+        lua_pop(L,1);
+    }
+    lua_close(L);
+}
+
+static void numeric_pattern_arguments(void) {
+    static const struct { const char *call; int slots; } inputs[]={
+        {"find(73124,31)",3},{"match(73124,31)",3},{"gmatch(73124,31)()",3},
+        {"gsub(73124,31,42)",4},{"find('73124',31)",3},{"gsub('73124',31,'x')",4}
+    };
+    for (size_t i=0;i<sizeof(inputs)/sizeof(*inputs);++i) {
+        Ledger state={0};
+        lua_State *L=lua_newstate(diagnostic_alloc,&state,1);
+        assert(L);
+        luaL_openselectedlibs(L,LUA_GLIBK|LUA_STRLIBK,0);
+        lua_State *t=lua_newthread(L);
+        char source[128];
+        int size=snprintf(source,sizeof(source),"return string.%s",inputs[i].call);
+        assert(size>0 && (size_t)size<sizeof(source));
+        assert(!luaL_loadbuffer(t,source,(size_t)size,"=w"));
+        state.reject_tag=LUA_TSTRING;
+        int n;
+        int status=lua_resume(t,L,0,&n);
+        state.reject_tag=0;
+        assert(status==LUA_ERRMEM && state.denied==2 && n==inputs[i].slots);
+        assert(!strcmp(lua_tostring(t,n),"not enough memory"));
+        assert(lua_type(t,1)==(i>=4?LUA_TSTRING:LUA_TNUMBER));
+        assert(lua_isinteger(t,2) && lua_tointeger(t,2)==31);
+        lua_close(L);
+        assert(!state.live);
+    }
+    lua_State *L=luaL_newstate();
+    assert(L);
+    luaL_openselectedlibs(L,LUA_GLIBK|LUA_STRLIBK,0);
+    assert(!luaL_dostring(L,
+        "local i,j=string.find(73124,31);assert(i==2 and j==3);"
+        "assert(string.match(73124,31)=='31' and string.gmatch(73124,31)()=='31');"
+        "local s,n=string.gsub(73124,31,42);assert(s=='74224' and n==1);"
+        "assert(string.gsub(73124,31,{['31']='x'})=='7x24')"));
+    static const struct { const char *call,*reason; int slots; } errors[]={
+        {"gmatch(73124,false)","2 to 'gmatch' (string expected, got boolean)",5},
+        {"find(73124,31,false)","3 to 'find' (number expected, got boolean)",6},
+        {"match(73124,31,0.125)","3 to 'match' (number has no integer representation)",5},
+        {"gsub(73124,31,false)","3 to 'gsub' (string/function/table expected, got boolean)",6},
+        {"gsub(73124,31,false,false)","4 to 'gsub' (number expected, got boolean)",7},
+        {"gsub(73124,31)","3 to 'gsub' (string/function/table expected, got no value)",5}
+    };
+    for (size_t i=0;i<sizeof(errors)/sizeof(*errors);++i) {
+        lua_State *t=lua_newthread(L);
+        char source[80],message[128];
+        int size=snprintf(source,sizeof(source),"string.%s",errors[i].call);
+        assert(size>0 && (size_t)size<sizeof(source));
+        assert(!luaL_loadbuffer(t,source,(size_t)size,"=w"));
+        int n;
+        assert(lua_resume(t,L,0,&n)==LUA_ERRRUN && n==errors[i].slots);
+        snprintf(message,sizeof(message),"w:1: bad argument #%s",errors[i].reason);
+        assert(lua_rawequal(t,n-1,n) && !strcmp(lua_tostring(t,n),message));
+        assert(lua_type(t,1)==LUA_TSTRING && !strcmp(lua_tostring(t,1),"73124"));
+        if (i) assert(lua_type(t,2)==LUA_TSTRING && !strcmp(lua_tostring(t,2),"31"));
+        lua_pop(L,1);
+    }
+    lua_close(L);
+}
+
+static void interrupted_pattern_iterator(void) {
+    for (int closure=0;closure<2;closure++) {
+        Ledger state={0};
+        lua_State *L=lua_newstate(tracked_alloc,&state,1);
+        assert(L);
+        luaL_openselectedlibs(L,LUA_GLIBK|LUA_STRLIBK,0);
+        lua_State *t=lua_newthread(L);
+        assert(!luaL_loadstring(t,"return string.gmatch(73124,31,1,4)"));
+        state.reject_tag=closure?LUA_TFUNCTION:LUA_TUSERDATA;
+        int n;
+        int status=lua_resume(t,L,0,&n);
+        state.reject_tag=0;
+        assert(status==LUA_ERRMEM && n==3+closure && lua_gettop(t)==n);
+        assert(lua_type(t,1)==LUA_TSTRING && !strcmp(lua_tostring(t,1),"73124"));
+        assert(lua_type(t,2)==LUA_TSTRING && !strcmp(lua_tostring(t,2),"31"));
+        assert(!strcmp(lua_tostring(t,n),"not enough memory"));
+        if (closure) {
+            assert(lua_type(t,3)==LUA_TUSERDATA && lua_rawlen(t,3)>0);
+            void *address=lua_touserdata(t,3);
+            assert(address);
+            lua_gc(L,LUA_GCCOLLECT);
+            assert(lua_touserdata(t,3)==address);
+        }
+        assert(lua_closethread(t,L)==LUA_ERRMEM);
+        lua_pop(L,1);
+        lua_gc(L,LUA_GCCOLLECT);
+        lua_close(L);
+        assert(!state.live);
+    }
+}
+
+static void numeric_replacement_quota(void) {
+    static const char *const replacements[]={"73124","{a=73124}","function() return 73124 end"};
+    for (int mode=0;mode<8;++mode) {
+        Ledger state={0};
+        lua_State *L=lua_newstate(diagnostic_alloc,&state,1);
+        assert(L);
+        luaL_openselectedlibs(L,LUA_GLIBK|LUA_STRLIBK,0);
+        lua_State *t=lua_newthread(L);
+        char script[192];
+        int size=snprintf(script,sizeof(script),
+            "local warm='%s';return string.gsub('aa','%s',%s%s)",
+            (mode<3 || mode>=6)?"7312473124":"73124",mode==6?"z":"a",
+            replacements[mode<6?mode%3:0],mode==7?",0":"");
+        assert(size>0 && (size_t)size<sizeof(script));
+        assert(!luaL_loadbuffer(t,script,(size_t)size,"=w"));
+        state.reject_tag=LUA_TSTRING;
+        int n;
+        int status=lua_resume(t,L,0,&n);
+        state.reject_tag=0;
+        if (mode>=6) {
+            assert(status==LUA_OK && !state.denied && n==2);
+            assert(!strcmp(lua_tostring(t,1),"aa") && lua_tointeger(t,2)==0);
+        } else {
+            assert(status==LUA_ERRMEM && state.denied==2);
+            assert(n==(mode==1 || mode==2 ? 6 : 5));
+            assert(!strcmp(lua_tostring(t,n),"not enough memory"));
+            assert(lua_type(t,4)==LUA_TLIGHTUSERDATA);
+            void *marker=lua_touserdata(t,4);
+            assert(marker);
+            lua_pushlightuserdata(t,marker);
+            assert(lua_rawequal(t,4,-1));
+            lua_pop(t,1);
+            if (mode==0) assert(lua_isinteger(t,3) && lua_tointeger(t,3)==73124);
+            if (mode==3) assert(lua_type(t,3)==LUA_TSTRING && !strcmp(lua_tostring(t,3),"73124"));
+            if (n==6) assert(lua_isinteger(t,5) && lua_tointeger(t,5)==73124);
+        }
+        lua_close(L);
+        assert(!state.live);
+    }
+}
+
+static void character_argument_slots(void) {
+    static const struct { const char *source,*reason; int args,buffer,slots; } cases[]={
+        {"string.char(-1)","1 to 'char' (value out of range)",1,1,4},
+        {"string.char(0,256)","2 to 'char' (value out of range)",2,1,5},
+        {"string.char(65,0.125)","2 to 'char' (number has no integer representation)",2,1,5},
+        {"string.char(false)","1 to 'char' (number expected, got boolean)",1,1,5},
+        {"utf8.char(false)","1 to 'char' (number expected, got boolean)",1,0,4},
+        {"utf8.char(-1)","1 to 'char' (value out of range)",1,0,3},
+        {"utf8.char(nil,1)","1 to 'char' (number expected, got nil)",2,1,6},
+        {"utf8.char(65,0x80000000)","2 to 'char' (value out of range)",2,1,5},
+        {"utf8.char(65,0.125)","2 to 'char' (number has no integer representation)",2,1,5},
+        {"return string.char(80,81)","PQ",2,1,1},
+        {"return utf8.char(128)","\xc2\x80",1,0,1},
+        {"local warm='AB';return utf8.char(65,66)","AB",2,1,1}
+    };
+    for (int deny=0;deny<=1;deny++) {
+        for (size_t i=0;i<sizeof(cases)/sizeof(*cases);i++) {
+            Ledger state={0};
+            lua_State *L=lua_newstate(diagnostic_alloc,&state,1);
+            assert(L);
+            luaL_openselectedlibs(L,LUA_GLIBK|LUA_STRLIBK|LUA_UTF8LIBK,0);
+            lua_State *t=lua_newthread(L);
+            assert(!luaL_loadbuffer(t,cases[i].source,strlen(cases[i].source),"=w"));
+            if (deny) state.reject_tag=LUA_TSTRING;
+            int n;
+            int status=lua_resume(t,L,0,&n);
+            state.reject_tag=0;
+            if (deny) {
+                assert(status==LUA_ERRMEM && state.denied==2);
+                assert(n==cases[i].args+cases[i].buffer+1);
+                assert(!strcmp(lua_tostring(t,n),"not enough memory"));
+            } else if (cases[i].slots>1) {
+                char message[128];
+                snprintf(message,sizeof(message),"w:1: bad argument #%s",cases[i].reason);
+                assert(status==LUA_ERRRUN && n==cases[i].slots);
+                assert(lua_rawequal(t,n,n-1) && !strcmp(lua_tostring(t,n),message));
+            } else {
+                assert(status==LUA_OK && n==1 && !strcmp(lua_tostring(t,1),cases[i].reason));
+            }
+            if (status!=LUA_OK && cases[i].buffer)
+                assert(lua_type(t,cases[i].args+1)==LUA_TLIGHTUSERDATA);
+            lua_close(L);
+            assert(!state.live);
+        }
+    }
+}
+
 static int main_resume_events;
 
 static void main_resume_hook(lua_State *L, lua_Debug *ar) {
@@ -4644,7 +5089,162 @@ static void guest_load_quotas(lua_State *L, Ledger *state) {
     }
 }
 
+typedef struct {
+    Ledger ledger;
+    int mode,active,denied,boxes,payloads,shrinks,headers,frees;
+} ResultLedger;
+
+static void *result_allocator(void *ud,void *p,size_t old,size_t size) {
+    ResultLedger *state=ud;
+    int reject=0;
+    if (state->active) {
+        if (!p && old==LUA_TUSERDATA && size==48) {
+            ++state->boxes;
+            reject=state->mode==1;
+        } else if (!p && !old && size==1536) {
+            ++state->payloads;
+            reject=state->mode==2;
+        } else if (p && old==1536 && size==1026) {
+            ++state->shrinks;
+            reject=state->mode==3;
+        } else if (!p && old==LUA_TSTRING && size==48) {
+            ++state->headers;
+            reject=state->mode==4;
+        } else if (p && old==1026 && !size) ++state->frees;
+    }
+    if (reject) {
+        ++state->denied;
+        return NULL;
+    }
+    return tracked_alloc(&state->ledger,p,old,size);
+}
+
+static void large_string_results(void) {
+    static const char *const calls[]={
+        "return string.rep('x',1025)","return string.lower(...)",
+        "return string.upper(...)","return string.reverse(...)"
+    };
+    for (int mode=0;mode<8;mode++) {
+        ResultLedger state={0};
+        lua_State *L=lua_newstate(result_allocator,&state,1);
+        assert(L);
+        luaL_openselectedlibs(L,LUA_GLIBK|LUA_STRLIBK,0);
+        luaL_Buffer warm;
+        luaL_buffinitsize(L,&warm,2048);
+        luaL_pushresult(&warm);
+        lua_pop(L,1);
+        lua_gc(L,LUA_GCCOLLECT);
+        int transform=mode>4;
+        assert(!luaL_loadstring(L,calls[transform?mode-4:0]));
+        if (transform) {
+            char text[1025];
+            memset(text,mode==5?'X':'x',sizeof(text));
+            lua_pushlstring(L,text,sizeof(text));
+        }
+        state.mode=mode;
+        state.active=1;
+        int status=lua_pcall(L,transform,1,0);
+        if (!mode || transform) {
+            assert(status==LUA_OK && !state.denied);
+            assert(state.boxes==1 && state.payloads==1 && state.shrinks==1 && state.headers==1);
+            size_t len;
+            const char *text=lua_tolstring(L,1,&len);
+            assert(text && len==1025 && text[1025]==0 && text[0]==(mode==6?'X':'x'));
+            lua_gc(L,LUA_GCCOLLECT);
+            assert(!state.frees && lua_tostring(L,1)==text);
+        } else {
+            assert(status==LUA_ERRMEM && !strcmp(lua_tostring(L,1),"not enough memory"));
+            assert(state.denied==(mode==1 || mode==4 ? 2 : 1));
+        }
+        lua_pop(L,1);
+        lua_gc(L,LUA_GCCOLLECT);
+        assert(state.frees==(!mode || mode>=4));
+        state.active=0;
+        lua_close(L);
+        assert(!state.ledger.live);
+    }
+}
+
+static void interrupted_large_results(void) {
+    static const int counts[]={1,3,5,5,4,1};
+    for (int mode=0;mode<6;mode++) {
+        ResultLedger state={0};
+        lua_State *L=lua_newstate(result_allocator,&state,1);
+        assert(L);
+        luaL_openselectedlibs(L,LUA_GLIBK|LUA_STRLIBK,0);
+        lua_State *t=lua_newthread(L);
+        assert(lua_getfield(L,LUA_REGISTRYINDEX,"_UBOX*")==LUA_TNIL);
+        lua_pop(L,1);
+        assert(!luaL_loadstring(t,mode==5?"return string.rep('x',1024)":
+                                        "return string.rep('x',1025)"));
+        int n;
+        state.mode=mode;
+        state.active=1;
+        int status=lua_resume(t,L,0,&n);
+        state.active=0;
+        int type=lua_getfield(L,LUA_REGISTRYINDEX,"_UBOX*");
+        assert(type==(mode==1 || mode==5 ? LUA_TNIL : LUA_TTABLE));
+        assert(n==counts[mode] && lua_gettop(t)==n);
+        if (n==1) {
+            assert(status==LUA_OK && lua_rawlen(t,1)==(mode==5?1024u:1025u));
+        } else {
+            assert(status==LUA_ERRMEM && !strcmp(lua_tostring(t,n),"not enough memory"));
+            assert(!strcmp(lua_tostring(t,1),"x") && lua_tointeger(t,2)==1025);
+            if (mode!=1) {
+                assert(lua_type(t,3)==LUA_TUSERDATA && lua_rawlen(t,3)==16);
+                assert(lua_getmetatable(t,3));
+                lua_xmove(t,L,1);
+                assert(lua_rawequal(L,-1,-2));
+                if (n==5) assert(lua_rawequal(t,4,5));
+            }
+        }
+        assert(lua_closethread(t,L)==status);
+        lua_close(L);
+        assert(!state.ledger.live);
+    }
+}
+
+static void oversized_repetition(void) {
+    static const struct { const char *source; int slots; } cases[]={
+        {"return string.rep('xx',0x7fffffffffffffff)",4},
+        {"return string.rep('x',0x7fffffffffffffff)",5},
+        {"return string.rep('',0x7fffffffffffffff,'xx')",5},
+        {"return string.rep('',0x7fffffffffffffff,'')",1},
+        {"return string.rep('ab',0x4000000000000000)",4},
+        {"string.rep('ab',0x7fffffffffffffff)",4}
+    };
+    for (int deny=0;deny<=1;++deny) {
+        for (size_t i=0;i<sizeof(cases)/sizeof(*cases);++i) {
+            Ledger state={0};
+            lua_State *L=lua_newstate(diagnostic_alloc,&state,1);
+            assert(L);
+            luaL_openselectedlibs(L,LUA_GLIBK|LUA_STRLIBK,0);
+            lua_State *t=lua_newthread(L);
+            assert(!luaL_loadbuffer(t,cases[i].source,strlen(cases[i].source),"=w"));
+            if (deny) state.reject_tag=LUA_TSTRING;
+            int n;
+            int status=lua_resume(t,L,0,&n);
+            state.reject_tag=0;
+            if (cases[i].slots==1) {
+                assert(status==LUA_OK && n==1 && !state.denied && !strcmp(lua_tostring(t,1),""));
+            } else {
+                assert(status==(deny?LUA_ERRMEM:LUA_ERRRUN) && n==cases[i].slots-deny);
+                assert(!strcmp(lua_tostring(t,n),deny?"not enough memory":"w:1: resulting string too large"));
+                if (deny) assert(state.denied==2);
+                else assert(lua_rawequal(t,n-1,n));
+                if (i==1) assert(lua_type(t,3)==LUA_TLIGHTUSERDATA);
+                if (i==2) assert(!strcmp(lua_tostring(t,3),"xx"));
+            }
+            lua_close(L);
+            assert(!state.live);
+        }
+    }
+}
+
 static void native_string_quota(void) {
+    oversized_repetition();
+    interrupted_large_results();
+    large_string_results();
     grouped_concat_quota();
     guest_concat_quota();
     Ledger state={0};
@@ -5259,6 +5859,15 @@ static void alloc_test(void) {
     edited_warning_slots();
     load_argument_slots();
     file_argument_slots();
+    collector_argument_slots();
+    numeric_reader_slots();
+    guest_load_diagnostics();
+    primitive_error_slots();
+    numeric_string_arguments();
+    numeric_pattern_arguments();
+    interrupted_pattern_iterator();
+    numeric_replacement_quota();
+    character_argument_slots();
     native_error_frames();
     preserved_operands(L);
     deferred_metamethods();

@@ -5,7 +5,8 @@
 use vstd::prelude::*;
 
 verus! {
-    type Frame=(u64,u64,u64,u64);
+    type CallSite=(u64,u64); // position and lexical name
+    type Frame=(u64,CallSite,u64);
 
     spec fn restorable(trace:Seq<Option<Frame>>, overflow:bool) -> bool {
         !overflow && forall |i:int| 0<=i<trace.len() ==> #[trigger] trace[i] != None
@@ -152,9 +153,8 @@ verus! {
 //         frame.locals.root_for_hook(&mut self.roots);
 //         self.roots.value(&frame.function);
 //         state.stack.push(frame.function);
-//         state.positions.push(frame.position);
+//         state.sites.push(frame.site);
 //         state.locals.push(frame.locals);
-//         state.names.push(frame.name);
 //     }
 // }
 // END restore_handler_frames

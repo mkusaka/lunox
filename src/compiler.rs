@@ -98,7 +98,7 @@ pub(crate) fn parse_named(
     name: Option<Rc<Vec<u8>>>,
     reserve_global: bool,
 ) -> Parsed<(Block, FunctionLines)> {
-    parse_bounded(source, name, false, reserve_global).map(|(body, lines, _)| (body, lines))
+    parse_bounded(source, name, false, reserve_global).map(|(body, lines, _, _)| (body, lines))
 }
 
 // A shallow load can use a larger parser budget. Report whether it was
@@ -108,7 +108,7 @@ pub(crate) fn parse_bounded(
     name: Option<Rc<Vec<u8>>>,
     allow_deep: bool,
     reserve_global: bool,
-) -> Parsed<(Block, FunctionLines, bool)> {
+) -> Parsed<(Block, FunctionLines, bool, usize)> {
     // A non-EOF token consumes at least one byte. A short source with
     // no Lua line endings can therefore share one immutable line map,
     // including the EOF entry. Bound the extra scan for larger inputs.
@@ -135,6 +135,8 @@ pub(crate) fn parse_bounded(
         }
     }
     let mut parser = Parser {
+        #[cfg(feature = "c-host")]
+        functions: 1,
         input: source,
         limit: if allow_deep { 104 } else { 48 },
         deep: false,
@@ -174,6 +176,10 @@ pub(crate) fn parse_bounded(
             captures: Rc::default(),
         },
         parser.deep,
+        #[cfg(feature = "c-host")]
+        parser.functions,
+        #[cfg(not(feature = "c-host"))]
+        0,
     ))
 }
 
@@ -265,6 +271,83 @@ pub(crate) fn call_fits(hidden: usize, slots: usize, locals: usize) -> bool {
         .is_some_and(|remaining| locals <= remaining)
 }
 
+// The implicit environment and low lexical slots need no allocation.
+// Large binding numbers can be sparse across multiple outer functions.
+// Collection order is immaterial: the names are sorted before publication.
+#[derive(Default)]
+struct Captures {
+    low: u64,
+    high: std::collections::BTreeSet<usize>,
+}
+
+fn low_capture(bits: u64, id: usize) -> Option<u64> {
+    if id < u64::BITS as usize {
+        Some(bits | (1u64 << id))
+    } else {
+        None
+    }
+}
+
+fn pop_capture(bits: &mut u64) -> Option<usize> {
+    if *bits == 0 {
+        return None;
+    }
+    let id = bits.trailing_zeros() as usize;
+    *bits &= *bits - 1;
+    Some(id)
+}
+
+impl Captures {
+    fn insert(&mut self, id: usize) -> bool {
+        if let Some(bits) = low_capture(self.low, id) {
+            let added = self.low != bits;
+            self.low = bits;
+            added
+        } else {
+            self.high.insert(id)
+        }
+    }
+
+    fn len(&self) -> usize {
+        self.low.count_ones() as usize + self.high.len()
+    }
+
+    fn indices(self) -> impl Iterator<Item = usize> {
+        let mut low = self.low;
+        std::iter::from_fn(move || pop_capture(&mut low)).chain(self.high)
+    }
+}
+
+#[cfg(kani)]
+#[kani::proof]
+fn inline_capture_changes_one_bit_and_pops_the_lowest() {
+    let bits = kani::any::<u64>();
+    let id = kani::any::<usize>();
+    let probe = kani::any::<usize>();
+    kani::assume(probe < 64);
+    if let Some(next) = low_capture(bits, id) {
+        assert!(id < 64);
+        assert_eq!(
+            next >> probe & 1 != 0,
+            id == probe || bits >> probe & 1 != 0
+        );
+        assert_eq!(next != bits, bits >> id & 1 == 0);
+    } else {
+        assert!(id >= 64);
+    }
+    let mut rest = bits;
+    if let Some(first) = pop_capture(&mut rest) {
+        assert!(first < 64);
+        assert_eq!(bits >> first & 1, 1);
+        assert_eq!(rest, bits ^ (1u64 << first));
+        if probe < first {
+            assert_eq!(bits >> probe & 1, 0);
+        }
+    } else {
+        assert_eq!(bits, 0);
+    }
+}
+
 #[derive(Default)]
 struct FunctionScope {
     base: usize,
@@ -272,7 +355,7 @@ struct FunctionScope {
     first: u32,
     // The main _ENV is implicit and has capture number zero. Explicit
     // bindings use one-based numbers so shadowing retains slot identity.
-    captured: HashSet<usize>,
+    captured: Captures,
 }
 
 fn capture_start(scopes: &[FunctionScope], index: usize) -> usize {
@@ -325,6 +408,8 @@ impl LiteralPool {
 }
 
 struct Parser<'a> {
+    #[cfg(feature = "c-host")]
+    functions: usize,
     limit: usize,
     deep: bool,
     main_scope: FunctionScope,
@@ -398,7 +483,7 @@ impl Parser<'_> {
         for scope in self.scopes[start..].iter_mut().rev() {
             if scope.captured.insert(capture) && scope.captured.len() > 255 {
                 let first = scope.first;
-                return Err(self.previous_error(&format!(
+                return Err(self.error(&format!(
                     "too many upvalues (limit is 255) in function at line {first}"
                 )));
             }
@@ -1046,6 +1131,10 @@ impl Parser<'_> {
     }
 
     fn function(&mut self, method: bool, first: u32) -> Parsed<Expr> {
+        #[cfg(feature = "c-host")]
+        {
+            self.functions += 1;
+        }
         self.expect("(")?;
         let mut params = Vec::new();
         let mut vararg = None;
@@ -1074,7 +1163,7 @@ impl Parser<'_> {
             base: saved,
             hidden_registers: usize::from(vararg.as_deref() == Some("")),
             first,
-            captured: HashSet::new(),
+            captured: Captures::default(),
         });
         self.check_locals(
             params.len() + usize::from(vararg.as_ref().is_some_and(|name| !name.is_empty())),
@@ -1102,7 +1191,7 @@ impl Parser<'_> {
         self.check_jumps()?;
         let scope = self.scopes.pop().expect("function scope");
         let mut captures = Vec::with_capacity(scope.captured.len());
-        for capture in scope.captured {
+        for capture in scope.captured.indices() {
             if capture == 0 {
                 captures.push("_ENV".into());
             } else if let Binding::Local(name, _) = &self.bindings[capture - 1] {
@@ -1495,6 +1584,63 @@ mod tests {
             t:test { 1, 2 }
         "#;
         assert!(compile(source).is_ok());
+    }
+
+    #[test]
+    fn captures_match_the_distinct_binding_set_at_both_boundaries() {
+        let mut captures = Captures::default();
+        let mut oracle = HashSet::new();
+        for id in (0..64).rev().chain([0, 63, 1]) {
+            assert_eq!(captures.insert(id), oracle.insert(id));
+            assert_eq!(captures.len(), oracle.len());
+        }
+        assert!(captures.high.is_empty());
+        for id in [64, 255, 256, usize::MAX, 64, 0, 127, 128] {
+            assert_eq!(captures.insert(id), oracle.insert(id));
+            assert_eq!(captures.len(), oracle.len());
+        }
+        assert_eq!(captures.indices().collect::<HashSet<_>>(), oracle);
+    }
+
+    #[test]
+    fn captured_binding_limit_counts_distinct_slots_across_scopes() -> Parsed<()> {
+        let names = |a, b| {
+            (a..b)
+                .map(|i| format!("v{i}"))
+                .collect::<Vec<_>>()
+                .join(",")
+        };
+        for count in [255, 256] {
+            let source = format!(
+                "local {} return function() local {} return function() return {{v0,v63,v64,{}}} end end",
+                names(0, 128),
+                names(128, count),
+                names(0, count),
+            );
+            let parsed = compile(source.as_bytes());
+            if count == 256 {
+                assert_eq!(
+                    parsed.unwrap_err(),
+                    "chunk:1: too many upvalues (limit is 255) in function at line 1 near '}'"
+                );
+            } else {
+                let block = parsed?;
+                let [_, Stmt::Return(values)] = block.as_slice() else {
+                    panic!("expected return")
+                };
+                let [Expr::Function(_, _, body, _)] = values.as_slice() else {
+                    panic!("expected outer")
+                };
+                let [_, Stmt::Return(values)] = body.as_slice() else {
+                    panic!("expected inner return")
+                };
+                let [Expr::Function(_, _, _, lines)] = values.as_slice() else {
+                    panic!("expected inner")
+                };
+                assert_eq!(lines.captures.len(), 255);
+            }
+        }
+        Ok(())
     }
 
     #[test]

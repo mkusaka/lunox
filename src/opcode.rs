@@ -10,8 +10,8 @@ macro_rules! opcodes {
         const OPCODES: &[Opcode] = &[$(Opcode::$op),+];
         pub const NAMES: &[&str] = &[$($name),+];
 
-        // Code generation calls this for each emitted instruction. Generate
-        // the inverse mapping from the same list as the wire decoder.
+        // Public assembly accepts text. The compiler uses the typed
+        // discriminant directly, with the same wire numbering.
         fn mnemonic(name: &str) -> Option<Opcode> {
             match name {
                 $($name => Some(Opcode::$op),)+
@@ -220,7 +220,12 @@ impl Instruction {
 
     pub fn abc(name: &str, a: u8, b: u8, c: u8, k: bool) -> Result<Self, String> {
         let op = mnemonic(name).ok_or("unknown opcode")?;
-        Ok(Self(abc_bits(op as u8, a, b, c, k)))
+        Ok(Self::abc_op(op, a, b, c, k))
+    }
+
+    #[inline]
+    pub(crate) fn abc_op(op: Opcode, a: u8, b: u8, c: u8, k: bool) -> Self {
+        Self(abc_bits(op as u8, a, b, c, k))
     }
 }
 
@@ -274,6 +279,22 @@ mod tests {
             assert_eq!(mnemonic(&format!("{name}\0")), None);
         }
         assert_eq!(mnemonic(""), None);
+    }
+
+    #[test]
+    fn typed_abc_matches_named_assembly_and_wire_bytes() {
+        for (tag, &op) in OPCODES.iter().enumerate() {
+            for (a, b, c) in [(0, 1, 2), (255, 254, 253), (0x81, 0x42, 0x24)] {
+                for k in [false, true] {
+                    let inst = Instruction::abc_op(op, a, b, c, k);
+                    let low = (tag as u16) + u16::from(a) * 128 + u16::from(k) * 32768;
+                    let [lo, hi] = low.to_le_bytes();
+                    assert_eq!(inst.0.to_le_bytes(), [lo, hi, b, c]);
+                    assert_eq!(Instruction::abc(NAMES[tag], a, b, c, k), Ok(inst));
+                    assert_eq!(inst.opcode(), Ok(op));
+                }
+            }
+        }
     }
 
     #[test]

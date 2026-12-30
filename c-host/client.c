@@ -719,6 +719,30 @@ static int expose_read(lua_State *L,ReadBox *box) {
     return 1;
 }
 
+/* A pre-sized result promotes its placeholder before requesting any
+ * mutable bytes. Keep the registered box on the nested API stack, even
+ * on a failed resize. The next publication transfers the bytes exactly
+ * as for a large fixed-count read. */
+static int64_t begin_result(lua_State *L,ReadBox **slot,int64_t count) {
+    if (*slot || count<=LUAL_BUFFERSIZE) abort();
+    size_t size=aux_capacity(0,(size_t)count,LUAL_BUFFERSIZE,INT64_MAX);
+    if (!size) return -2;
+    ReadBox *box=constructor_alloc(L,LUA_TUSERDATA,sizeof(*box));
+    if (!box) return 0;
+    *box=(ReadBox){0};
+    if (!expose_read(L,box)) {
+        drop_read(L,box);
+        return 0;
+    }
+    box->buffer=(Capacity){client_resize(L,NULL,0,size),size};
+    if (!box->buffer.data) {
+        drop_read(L,box);
+        return -1;
+    }
+    *slot=box;
+    return 1;
+}
+
 static void pointer_reply(lua_State *L,int64_t id,unsigned tag);
 
 typedef struct { char *bytes; size_t size; } TextTarget;
@@ -973,11 +997,18 @@ retry_request:
             if (!transfer(L->fd,reply,sizeof(reply),1)) abort();
             continue;
         }
-        if (status == LX_BEGIN_READ || status == LX_PUBLISH_READ || status == LX_GROW_READ) {
+        if (status == LX_BEGIN_READ || status == LX_PUBLISH_READ ||
+            status == LX_GROW_READ || status == LX_BEGIN_RESULT) {
             unsigned char reply[40]="readbox";
             /* reply_frame_fits bounds the optional first inline block. */
             int64_t result;
-            if (status==LX_BEGIN_READ) {
+            if (status==LX_BEGIN_RESULT) {
+                int64_t tid;
+                if (!transfer(L->fd,&tid,sizeof(tid),0) || tid<0) abort();
+                lua_State *active=try_thread_state(L,tid);
+                result=active ? begin_result(active,&read_box,value) : 0;
+                read_used=0;
+            } else if (status==LX_BEGIN_READ) {
                 result=begin_read(L,&read_box,value);
                 read_used=0;
             } else if (status==LX_GROW_READ) {
@@ -2009,7 +2040,7 @@ static int protected_load(lua_State *L,lua_Reader read_fn,void *ud,
         int fixed=0;
         /* Lua publishes a parser anchor before entering the first reader.
          * Its table allocation can fail even for a contiguous input. */
-        if (read_fn || shared(L)->alloc!=luaL_alloc) lua_newtable(L);
+        lua_newtable(L);
         const char *source=read_fn ? NULL : input;
         while (read_fn) {
             size_t len=0;

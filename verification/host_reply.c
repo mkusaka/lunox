@@ -1,9 +1,10 @@
 /* Independent numeric specification of the little-endian LP64 worker ABI.
  * The dispatch helper uses the enum generated from the Rust worker. */
 #include "../c-host/reply_frame.h"
+#include "../c-host/bounds.h"
 #include <assert.h>
 
-static int shape(int64_t tag, int64_t value, int64_t length) {
+static int shape(int64_t tag, int64_t value, int64_t length, uint64_t limit) {
     if (tag == -1) return value == 0 || value == 4;
     if (tag == 0 || tag == 101) return 1;
     if (tag == 207)
@@ -27,6 +28,7 @@ static int shape(int64_t tag, int64_t value, int64_t length) {
     if (tag == 202) return value >= 0 && value <= 8 && length == 8;
     if (tag == 205) return !length || (value == 1024 && length == 1024);
     if (tag == 204) return value == length;
+    if (tag == 219) return length==8 && value>=1025 && (__int128)value+1<=limit;
     if (tag == 217) return length==8 && value>=21 && value<=1000000;
     if (tag == 215 || tag == 218) return !length && value>=0;
     if (tag == 216) return !length && value>=0 && value<=1;
@@ -110,7 +112,7 @@ int main(void) {
         __int128 magnitude = signed_id < 0 ? -signed_id : signed_id;
         assert(accepted == (tag == 120 && !length && pending == magnitude));
     } else {
-        assert(accepted == (valid_size && shape(tag, value, length)));
+        assert(accepted == (valid_size && shape(tag, value, length, limit)));
     }
     if (accepted) {
         assert(valid_size);
@@ -138,6 +140,16 @@ int main(void) {
         }
         if (tag == LX_PRINT) assert(value ? length==sizeof(int64_t[2]) : !length);
         if (tag == LX_WRITE_STRING) assert(-value>0 && length==sizeof(int64_t[2]));
+        if (tag == LX_BEGIN_RESULT) {
+            assert(length==sizeof(int64_t) && value>LUNOX_FILE_BLOCK);
+            size_t count=(size_t)value;
+            assert(count+1<=limit);
+            if (limit<=INT64_MAX) {
+                size_t capacity=aux_capacity(0,count,LUNOX_FILE_BLOCK,INT64_MAX);
+                assert(capacity==(count<1536 ? 1536 : count+1));
+                assert(count<capacity && capacity<=INT64_MAX);
+            }
+        }
         if (tag == LX_LINE_STACK) {
             assert(length==sizeof(int64_t));
             assert((value+5)*16>=416 && (value+5)*16<=16000080);

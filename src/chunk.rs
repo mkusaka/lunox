@@ -262,10 +262,19 @@ fn extend_group(value: u64, byte: u8) -> Option<u64> {
     }
 }
 
-// Error flag distinguishes overflow from incomplete input.
+// Counts and string references commonly end at the first group. Read
+// it once before entering the checked accumulation loop: extending zero
+// cannot overflow. The error flag distinguishes overflow from truncation.
 fn read_groups(data: &[u8], start: usize) -> std::result::Result<(u64, usize), bool> {
-    let mut pos = start;
-    let mut value = 0u64;
+    if start >= data.len() {
+        return Err(false);
+    }
+    let first = data[start];
+    let mut pos = start + 1;
+    if first < 128 {
+        return Ok((first as u64, pos));
+    }
+    let mut value = (first % 128) as u64;
     while pos < data.len() {
         let byte = data[pos];
         pos += 1;
@@ -1014,6 +1023,25 @@ mod tests {
             assert_eq!(child.constants, p.constants);
         }
         Ok(())
+    }
+
+    #[test]
+    fn first_group_controls_consumption_at_nonzero_offsets() {
+        assert_eq!(read_groups(&[], usize::MAX), Err(false));
+        for first in 0..=u8::MAX {
+            let input = [0xff, first, 0, 0xff];
+            assert_eq!(read_groups(&input[..1], 1), Err(false));
+            if first < 128 {
+                assert_eq!(read_groups(&input, 1), Ok((u64::from(first), 2)));
+            } else {
+                assert_eq!(read_groups(&input[..2], 1), Err(false));
+                for last in 0..128u8 {
+                    let pair = [0xff, first, last, 0xff];
+                    let value = u64::from(first - 128) * 128 + u64::from(last);
+                    assert_eq!(read_groups(&pair, 1), Ok((value, 3)));
+                }
+            }
+        }
     }
 
     #[test]

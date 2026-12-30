@@ -1,26 +1,84 @@
 //! String iterators and replacements that need access to the Lua VM.
 use super::{Lua, Result, Value, Values};
 
-fn string_arg(arg: Option<Value>) -> Result<Vec<u8>> {
+fn shared_arg(arg: Option<Value>) -> Result<std::rc::Rc<Vec<u8>>> {
     match arg {
-        Some(Value::Bytes(s)) => Ok(std::rc::Rc::unwrap_or_clone(s)),
-        Some(n @ (Value::Int(_) | Value::Float(_))) => Ok(crate::ops::render(&n)),
+        Some(Value::Bytes(s)) => Ok(s),
         _ => Err("string expected".into()),
     }
 }
 
-fn shared_arg(arg: Option<Value>) -> Result<std::rc::Rc<Vec<u8>>> {
-    match arg {
-        Some(Value::Bytes(s)) => Ok(s),
-        other => string_arg(other).map(std::rc::Rc::new),
-    }
-}
-
 impl Lua {
-    pub(super) fn gsub(&mut self, args: Values) -> Result<Values> {
-        let mut args = args.into_iter();
+    pub(super) fn pattern_library(&mut self, name: &str, mut args: Values) -> Result<Values> {
+        // Both subject and pattern use luaL_checklstring before the
+        // optional start index or replacement limit is inspected.
+        for index in 0..2 {
+            if self.argument_string(&mut args, index)?.is_none() {
+                return self.base_argument(name, args, index + 1, Some("string"));
+            }
+        }
+        let index = if name == "string.gsub" { 3 } else { 2 };
+        if let Some(value) = args.get(index)
+            && !matches!(value, Value::Nil)
+            && let Err(reason) = crate::stdlib::integer(value)
+        {
+            return self.base_integer_error(name, args, index + 1, &reason);
+        }
+        if name == "string.gmatch" {
+            return self.gmatch(args);
+        }
+        if name != "string.gsub" {
+            return crate::stdlib::string(name, &args, self.pattern_work);
+        }
+        // Validate the replacement after the count. Keep a numeric
+        // replacement unchanged until a match actually uses it.
+        let results = match args.get(2) {
+            Some(
+                Value::Table(_)
+                | Value::Function(_)
+                | Value::Native(_)
+                | Value::Int(_)
+                | Value::Float(_),
+            ) => self.gsub(&mut args)?,
+            Some(Value::Bytes(_)) => crate::stdlib::string(name, &args, self.pattern_work)?,
+            _ => return self.base_argument(name, args, 3, Some("string/function/table")),
+        };
+        #[cfg(all(feature = "c-host", target_os = "linux"))]
+        if let Some(value @ Value::Bytes(text)) = results.first()
+            && !matches!(&args[0],Value::Bytes(original) if std::rc::Rc::ptr_eq(original,text))
+        {
+            self.host_buffer_string(value, &args, None)?;
+        }
+        Ok(results)
+    }
+
+    // luaL_buffinit leaves a light-userdata placeholder on the stack.
+    // Reuse the stable light identity catalog for a failed inline
+    // buffer. Neither the worker nor the client exposes a stack address.
+    #[cfg(all(feature = "c-host", target_os = "linux"))]
+    pub(super) fn host_buffer_marker(&mut self) -> Result<Value> {
+        self.upvalue_ids.get(&super::Slot::new(Value::Nil.into()))
+    }
+
+    #[cfg(all(feature = "c-host", target_os = "linux"))]
+    pub(super) fn host_buffer_string(
+        &mut self,
+        value: &Value,
+        slots: &[Value],
+        extra: Option<Value>,
+    ) -> Result<()> {
+        if let Err(message) = self.host_string_result(value) {
+            let marker = self.host_buffer_marker()?;
+            self.host_error_frame(|| slots.iter().cloned().chain([marker]).chain(extra).collect())?;
+            return Err(message);
+        }
+        Ok(())
+    }
+
+    fn gsub(&mut self, slots: &mut [Value]) -> Result<Values> {
+        let mut args = slots.iter().cloned();
         let source = shared_arg(args.next())?;
-        let pattern = string_arg(args.next())?;
+        let pattern = shared_arg(args.next())?;
         let replacement = args.next().ok_or("missing replacement value")?;
         let limit = match args.next() {
             None | Some(Value::Nil) => source.len() + 1,
@@ -28,25 +86,51 @@ impl Lua {
                 usize::try_from(crate::stdlib::integer(&value)?.max(0)).unwrap_or(usize::MAX)
             }
         };
+        if matches!(replacement, Value::Int(_) | Value::Float(_)) {
+            let template = std::rc::Rc::new(crate::ops::render(&replacement));
+            return crate::pattern::gsub_template(
+                source,
+                &pattern,
+                &template,
+                limit,
+                self.pattern_work,
+                || {
+                    let text = Value::Bytes(template.clone());
+                    #[cfg(all(feature = "c-host", target_os = "linux"))]
+                    self.host_buffer_string(&text, slots, None)?;
+                    slots[2] = text;
+                    Ok(())
+                },
+            );
+        }
         crate::pattern::gsub_shared_with(source, &pattern, limit, self.pattern_work, |captures| {
             self.tick()?;
-            if matches!(replacement, Value::Table(_)) {
+            let result = if matches!(replacement, Value::Table(_)) {
                 let key = captures.into_iter().next().ok_or("missing match")?;
                 #[cfg(all(feature = "c-host", target_os = "linux"))]
                 self.host_string_result(&key)?;
-                self.lookup(replacement.clone(), key)
+                self.lookup(replacement.clone(), key)?
             } else {
                 #[cfg(all(feature = "c-host", target_os = "linux"))]
                 for capture in &captures {
                     self.host_string_result(capture)?;
                 }
                 let values = self.call(replacement.clone(), captures)?;
-                Ok(values.into_iter().next().unwrap_or(Value::Nil))
+                values.into_iter().next().unwrap_or(Value::Nil)
+            };
+            #[cfg(all(feature = "c-host", target_os = "linux"))]
+            if matches!(result, Value::Int(_) | Value::Float(_))
+                && self.peer.as_ref().is_some_and(|p| p.custom_allocator)
+            {
+                let text = Value::bytes(crate::ops::render(&result));
+                self.host_buffer_string(&text, slots, Some(result))?;
+                return Ok(text);
             }
+            Ok(result)
         })
     }
 
-    pub(super) fn gmatch(&mut self, args: Values) -> Result<Values> {
+    fn gmatch(&mut self, args: Values) -> Result<Values> {
         let mut args = args.into_iter();
         let source = shared_arg(args.next())?;
         let pattern = shared_arg(args.next())?;

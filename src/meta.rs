@@ -167,12 +167,35 @@ impl Lua {
                     self.metatables.remove(id);
                 }
             },
-            _ => self.primitive_metatables[primitive(v)] = mt,
+            _ => {
+                // A collected bootstrap slot may have been reused for an
+                // unrelated lazy table. Make any explicit reattachment to
+                // this slot distinguishable from the initial binding.
+                if matches!(v, Value::Bytes(_)) && mt == Some(super::Builtin::StringMeta.id()) {
+                    super::TableSlot::force(&self.tables[super::Builtin::StringMeta.id()]);
+                }
+                self.primitive_metatables[primitive(v)] = mt;
+            }
         }
     }
 
     pub(super) fn metamethod(&self, v: &Value, field: &'static str) -> Option<Value> {
         let mt = self.raw_metatable(v)?;
+        // Printing plain strings and looking up methods need not build
+        // the entire default metatable. Any field edit forces the slot.
+        if mt == super::Builtin::StringMeta.id()
+            && matches!(v, Value::Bytes(_))
+            && super::TableSlot::get(&self.tables[mt]).is_none()
+        {
+            return match field {
+                "__index" => Some(Value::Table(super::Builtin::StringLib.id())),
+                "__tostring" => None,
+                _ => STRING_ARITHMETIC
+                    .iter()
+                    .find(|(name, _)| *name == field)
+                    .map(|&(name, _)| Value::Native(name)),
+            };
+        }
         self.tables[mt].get_name(field.as_bytes())
     }
 
@@ -287,7 +310,7 @@ impl Lua {
     pub(super) fn lookup_text(&self, base: Value, text: &super::Rc<Vec<u8>>) -> Result<Operation> {
         self.lookup_chain(
             base,
-            |id| self.tables[id].get_name(text),
+            |id| self.lookup_field(id, text),
             || Value::Bytes(text.clone()),
         )
     }
@@ -701,6 +724,44 @@ impl Lua {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn untouched_string_events_match_materialized_fields() -> Result<()> {
+        use super::super::{Builtin, Table, TableSlot};
+        let mt = Builtin::StringMeta.id();
+        let mut lua = Lua::new_command();
+        lua.mark_final_script();
+        lua.run(br#"print("hello", tostring("ok"), ("abc"):len(), "4"+2)"#)?;
+        assert_eq!(lua.take_output(), b"hello\tok\t3\t6\n");
+        let text = crate::vm::bytes("");
+        let fields = ["__index", "__name", "__tostring", "__len", "__unknown"];
+        let events: Vec<_> = fields
+            .into_iter()
+            .chain(STRING_ARITHMETIC.map(|(name, _)| name))
+            .map(|name| (name, lua.metamethod(&text, name)))
+            .collect();
+        assert!(TableSlot::get(&lua.tables[mt]).is_none());
+        for (name, value) in events {
+            assert_eq!(value, lua.tables[mt].get_name(name.as_bytes()));
+        }
+        lua.tables[mt].insert(Key::literal(b"__tostring"), Value::Bool(false));
+        assert_eq!(
+            lua.metamethod(&text, "__tostring"),
+            Some(Value::Bool(false))
+        );
+
+        // Simulate a collected slot reused for another lazy table.
+        lua.set_raw_metatable(&text, None);
+        lua.tables[mt] = TableSlot::new(|| {
+            let mut table = Table::new();
+            table.install_field(b"__index", Value::Int(27));
+            table
+        });
+        lua.set_raw_metatable(&text, Some(mt));
+        assert_eq!(lua.metamethod(&text, "__index"), Some(Value::Int(27)));
+        assert_eq!(lua.metamethod(&text, "__add"), None);
+        Ok(())
+    }
 
     #[test]
     fn raw_access_and_metamethods() -> Result<()> {

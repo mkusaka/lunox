@@ -488,6 +488,116 @@ static void child_collector_steps(void) {
     }
 }
 
+static void primitive_collector_steps(void) {
+    /* Install in tag order. Shared metatables enter the gray list once. */
+    static const int cases[][3]={{8,0,19},{16,0,18},{40,0,15},{96,0,8},
+                                  {8,1,13},{32,1,11},{96,1,5}};
+    for (size_t i=0;i<sizeof(cases)/sizeof(*cases);i++) {
+        lua_State *L=luaL_newstate();
+        assert(L);
+        lua_gc(L,LUA_GCINC);
+        lua_gc(L,LUA_GCSTOP);
+        lua_gc(L,LUA_GCPARAM,LUA_GCPSTEPSIZE,cases[i][0]);
+        if (cases[i][1]) lua_createtable(L,1,0);
+        for (int j=0;j<7;j++) {
+            switch (j) {
+                case 0: lua_pushnil(L); break;
+                case 1: lua_pushboolean(L,1); break;
+                case 2: lua_pushlightuserdata(L,L); break;
+                case 3: lua_pushinteger(L,1); break;
+                case 4: lua_pushliteral(L,"test"); break;
+                case 5: lua_pushcfunction(L,gc_capture_noop); break;
+                default: lua_pushthread(L); break;
+            }
+            if (cases[i][1]) lua_pushvalue(L,1);
+            else lua_createtable(L,1+j*2,0);
+            lua_setmetatable(L,-2);
+            lua_pop(L,1);
+        }
+        lua_settop(L,0);
+        lua_gc(L,LUA_GCCOLLECT);
+        assert(forced_cycle(L)==cases[i][2]);
+        lua_close(L);
+    }
+}
+
+static int step_callbacks;
+static int step_callback(lua_State *L) {
+    (void)L;
+    ++step_callbacks;
+    return 0;
+}
+
+static void finalizer_collector_steps(void) {
+    /* The live and pending finalizer lists each have their own sweep
+     * boundary. With one unit per request, run at most one callback. */
+    static const int sizes[]={1,18,20,21,41};
+    for (int dead=0;dead<=1;dead++) {
+        for (size_t i=0;i<sizeof sizes/sizeof *sizes;i++) {
+            int count=sizes[i];
+            lua_State *L=luaL_newstate();
+            assert(L && lua_checkstack(L,64));
+            lua_gc(L,LUA_GCINC);
+            lua_gc(L,LUA_GCSTOP);
+            lua_gc(L,LUA_GCPARAM,LUA_GCPSTEPSIZE,8);
+            lua_gc(L,LUA_GCPARAM,LUA_GCPSTEPMUL,100);
+            lua_newtable(L);
+            lua_pushcfunction(L,step_callback);
+            lua_setfield(L,1,"__gc");
+            for (int j=0;j<count;j++) {
+                lua_newtable(L);
+                lua_pushvalue(L,1);
+                lua_setmetatable(L,-2);
+            }
+            lua_gc(L,LUA_GCCOLLECT);
+            if (dead) lua_settop(L,1);
+            step_callbacks=0;
+            int steps=0;
+            for (;;) {
+                int previous=step_callbacks;
+                int done=lua_gc(L,LUA_GCSTEP,(size_t)0);
+                assert(step_callbacks-previous<=1 && ++steps<=64);
+                if (done) break;
+            }
+            assert(steps==15+count+(count-1)/20);
+            assert(step_callbacks==dead*count);
+            lua_close(L);
+        }
+    }
+}
+
+static void loaded_collector_steps(void) {
+    /* Constant caches and the scanner anchor are swept once per
+     * successful text load, but do not survive a full collection. */
+    static const char *const code[]={
+        "return 1",
+        "return function() return 1 end",
+        "local a={} return function() return function() return a end end"
+    };
+    /* Source, repetitions, requests before/after a full collection. */
+    static const int cases[][4]={
+        {0,1,16,16},{0,4,23,22},{1,3,24,23},{2,2,23,22}
+    };
+    for (size_t i=0;i<sizeof(cases)/sizeof(*cases);i++) {
+        for (int full=0;full<2;full++) {
+            lua_State *L=luaL_newstate();
+            assert(L);
+            lua_gc(L,LUA_GCINC);
+            lua_gc(L,LUA_GCSTOP);
+            lua_gc(L,LUA_GCPARAM,LUA_GCPSTEPSIZE,8);
+            lua_gc(L,LUA_GCPARAM,LUA_GCPSTEPMUL,100);
+            lua_gc(L,LUA_GCCOLLECT);
+            const char *chunk=code[cases[i][0]];
+            for (int j=0;j<cases[i][1];j++)
+                assert(!luaL_loadbuffer(L,chunk,strlen(chunk),"=input"));
+            if (full) lua_gc(L,LUA_GCCOLLECT);
+            assert(forced_cycle(L)==cases[i][2+full]);
+            assert(lua_gettop(L)==cases[i][1]);
+            lua_close(L);
+        }
+    }
+}
+
 static void small_collector_steps(void) {
     /* Lua 5.5.1 LP64. Each row covers the pause, re-entry from the
      * previous pause, and one additional gray array on the stack. */
@@ -540,6 +650,9 @@ static void collector_steps(void) {
     userdata_collector_steps();
     capture_collector_steps();
     child_collector_steps();
+    loaded_collector_steps();
+    finalizer_collector_steps();
+    primitive_collector_steps();
     lua_State *L=luaL_newstate();
     assert(L);
     assert(lua_gc(L,LUA_GCINC)==LUA_GCINC);

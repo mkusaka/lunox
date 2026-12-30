@@ -45,7 +45,7 @@ impl Lua {
         let Value::Table(id) = self.metamethod(receiver, "__index")? else {
             return None;
         };
-        self.tables[id].get_name(name)
+        self.lookup_field(id, name)
     }
 
     fn string_native(&self, env: &Env, target: &Expr) -> Option<&'static str> {
@@ -81,7 +81,7 @@ impl Lua {
                 let Value::Table(id) = raw(name)? else {
                     return None;
                 };
-                self.tables[id].get_name(field)?
+                self.lookup_field(id, field)?
             }
             _ => return None,
         };

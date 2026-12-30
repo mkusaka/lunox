@@ -188,11 +188,17 @@ spec fn sweep_key(s:SweepString) -> (bool,u64) {
     }
 }
 
-pub(crate) closed spec fn sweep_set(src:Seq<SweepString>,n:int) -> Set<(bool,u64)>
+// The fixed-list catalog uses the same content tokens as borrowed
+// table keys. A shared long string never consults this catalog.
+spec fn sweep_insert(ids:Set<(bool,u64)>,s:SweepString,fixed:Set<u64>) -> Set<(bool,u64)> {
+    if s.0<=40 && fixed.contains(s.1) {ids} else {ids.insert(sweep_key(s))}
+}
+
+pub(crate) closed spec fn sweep_set(src:Seq<SweepString>,n:int,fixed:Set<u64>) -> Set<(bool,u64)>
     decreases n
 {
     if n<=0 { Set::empty() }
-    else { sweep_set(src,n-1).insert(sweep_key(src[n-1])) }
+    else { sweep_insert(sweep_set(src,n-1,fixed),src[n-1],fixed) }
 }
 
 struct SweepKeys {
@@ -210,13 +216,16 @@ spec fn sweep_tracks(c:&SweepKeys,ids:Set<(bool,u64)>) -> bool {
 
 // The object map is projected to its keys. Its weak handle values
 // keep allocation addresses reserved and are not part of the count.
-fn sweep_record(c:&mut SweepKeys,s:SweepString,Ghost(ids):Ghost<Set<(bool,u64)>>)
+fn sweep_record(c:&mut SweepKeys,s:SweepString,fixed:&BTreeSet<u64>,Ghost(ids):Ghost<Set<(bool,u64)>>)
     requires
         obeys_cmp::<u64>(),obeys_cmp_concrete_eq::<u64>(),
-        sweep_tracks(old(c),ids),
-    ensures sweep_tracks(final(c),ids.insert(sweep_key(s))),
+        borrowed_key_ordering_matches::<u64,u64>(),
+        btree_set_inv(fixed),sweep_tracks(old(c),ids),
+    ensures sweep_tracks(final(c),sweep_insert(ids,s,fixed@)),
 {
     broadcast use vstd::set::group_set_lemmas;
+    if s.0<=40 && fixed.contains(&s.1) {return;}
+    assert(sweep_insert(ids,s,fixed@)==ids.insert(sweep_key(s)));
     let owner=if s.0>40 { s.2 } else { None };
     if let Some(id)=owner {
         assert(sweep_key(s)==(false,id));
@@ -241,9 +250,10 @@ fn sweep_record(c:&mut SweepKeys,s:SweepString,Ghost(ids):Ghost<Set<(bool,u64)>>
     assert(c.content@.len()+c.objects@.len()==next.len());
 }
 
-pub(crate) fn sweep_identities(src:&[SweepString]) -> (count:usize)
-    requires obeys_cmp::<u64>(),obeys_cmp_concrete_eq::<u64>(),
-    ensures count==sweep_set(src@,src.len() as int).len(),count<=src.len(),
+pub(crate) fn sweep_identities(src:&[SweepString],fixed:&BTreeSet<u64>) -> (count:usize)
+    requires obeys_cmp::<u64>(),obeys_cmp_concrete_eq::<u64>(),btree_set_inv(fixed),
+        borrowed_key_ordering_matches::<u64,u64>(),
+    ensures count==sweep_set(src@,src.len() as int,fixed@).len(),count<=src.len(),
 {
     let mut c=SweepKeys{content:BTreeSet::new(),objects:BTreeSet::new()};
     let mut i=0usize;
@@ -251,16 +261,17 @@ pub(crate) fn sweep_identities(src:&[SweepString]) -> (count:usize)
     while i<src.len()
         invariant
             obeys_cmp::<u64>(),obeys_cmp_concrete_eq::<u64>(),i<=src.len(),
-            sweep_tracks(&c,sweep_set(src@,i as int)),
-            sweep_set(src@,i as int).len()<=i,
+            borrowed_key_ordering_matches::<u64,u64>(),
+            btree_set_inv(fixed),sweep_tracks(&c,sweep_set(src@,i as int,fixed@)),
+            sweep_set(src@,i as int,fixed@).len()<=i,
         decreases src.len()-i
     {
-        let ghost ids=sweep_set(src@,i as int);
-        sweep_record(&mut c,src[i],Ghost(ids));
+        let ghost ids=sweep_set(src@,i as int,fixed@);
+        sweep_record(&mut c,src[i],fixed,Ghost(ids));
         proof {
             broadcast use vstd::set::group_set_lemmas;
             let key=sweep_key(src@[i as int]);
-            assert(sweep_set(src@,i+1)==ids.insert(key));
+            assert(sweep_set(src@,i+1,fixed@)==sweep_insert(ids,src@[i as int],fixed@));
             assert(ids.insert(key).len()<=ids.len()+1);
         }
         i+=1;

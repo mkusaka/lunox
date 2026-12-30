@@ -259,16 +259,20 @@ impl Lua {
         Ok(result)
     }
 
-    fn read_box_reply(&mut self) -> Result<i64> {
+    fn read_box_status() -> Result<i64> {
         let (op, raw, _, data) = receive().map_err(|e| e.to_string())?;
         if op != "readbox" || !data.is_empty() {
             return Err("invalid read buffer reply".into());
         }
-        match raw {
+        Ok(raw)
+    }
+
+    fn read_box_reply(&mut self) -> Result<i64> {
+        match Self::read_box_status()? {
             -2 => Err("resulting string too large".into()),
             // luaL_Buffer raises the interned memory-error message.
             -1 | 0 => self.host_quota_error().map(|_| 0),
-            _ => Ok(raw),
+            raw => Ok(raw),
         }
     }
 
@@ -310,13 +314,68 @@ impl Lua {
             _ => Rc::new(Vec::new()),
         };
         send(Reply::PublishRead, text.len() as i64, &text)?;
-        let handle = Handle::new(self.read_box_reply()?).ok_or("invalid read buffer owner")?;
+        let raw = self.read_box_reply()?;
+        self.own_buffer(&text, raw)
+    }
+
+    fn own_buffer(&mut self, text: &Rc<Vec<u8>>, raw: i64) -> Result<()> {
+        let handle = Handle::new(raw).ok_or("invalid read buffer owner")?;
         self.peer
             .as_mut()
             .ok_or("no host")?
             .external
-            .push((handle, Rc::downgrade(&text), true));
+            .push((handle, Rc::downgrade(text), true));
         Ok(())
+    }
+
+    // One reserve followed by one publication, with no guest call
+    // between them. The nested scope installs the same userdata and
+    // registry metatable used by C luaL_Buffer operations.
+    pub(in crate::vm) fn host_fixed_buffer(&mut self, value: &Value, args: &[Value]) -> Result<()> {
+        let Bytes(text) = value else {
+            return Err("invalid buffer result".into());
+        };
+        if text.len() <= FILE_BLOCK || !CHANNEL.with(|ch| ch.get().is_some()) {
+            return self.host_buffer_string(value, args, None);
+        }
+        let count = i64::try_from(text.len()).map_err(|_| "resulting string too large")?;
+        let tid = i64::try_from(self.threads.current).map_err(|_| "invalid result thread")?;
+        let mut stack = ApiStack::new(&[], args.to_vec())?;
+        stack.registry = Table(self.registry);
+        let mut reply = FileReply {
+            marker: false,
+            name: "readbox",
+            received: None,
+        };
+        send(Reply::BeginResult, count, &tid.to_le_bytes())?;
+        self.host_run(&mut stack, vec![], Some(&mut reply))?;
+        let status = match reply.received {
+            Some((code, 0, data)) if data.is_empty() => code,
+            _ => return Err("invalid result buffer reply".into()),
+        };
+        let status = if status == 1 {
+            send(Reply::PublishRead, count, text)?;
+            let owner = Self::read_box_status()?;
+            if owner > 0 {
+                return self.own_buffer(text, owner);
+            }
+            owner
+        } else {
+            status
+        };
+        if !matches!(status, -1 | 0) {
+            return Err("invalid result buffer status".into());
+        }
+        // resizebox raises the interned memory error explicitly. A
+        // failed object constructor leaves no such intermediate slot.
+        let outcome = self.host_quota_error();
+        if status == -1
+            && let Some(error) = self.pending_error.as_ref()
+        {
+            stack.values.push(error.clone());
+        }
+        self.host_error_frame(|| stack.values)?;
+        outcome
     }
 
     pub(in super::super) fn host_file_description(&mut self, id: usize) -> Result<Option<Value>> {

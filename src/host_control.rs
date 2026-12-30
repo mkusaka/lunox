@@ -59,15 +59,7 @@ impl Lua {
             return Ok(-1);
         }
         let value = if op == "gcparam" {
-            let params = [
-                "minormul",
-                "majorminor",
-                "minormajor",
-                "pause",
-                "stepmul",
-                "stepsize",
-            ];
-            let Some(name) = params.get(a as usize) else {
+            let Some(name) = crate::vm::GC_PARAMETERS.get(a as usize) else {
                 return Ok(-1);
             };
             self.control_gc(&[bytes("param"), bytes(name), Int(b)])?

@@ -201,6 +201,63 @@ impl super::Lua {
     }
 }
 
+// Speculative positions in the original global field list. Only the
+// 128-byte directory is needed at run time. Collisions, edits, other
+// table layouts and a different library order all fall back to the scan.
+const fn global_bucket(name: &[u8]) -> usize {
+    // Distinguish prefixes such as rawget and rawset at byte four.
+    let tail = if name.len() < 4 { name.len() - 1 } else { 3 };
+    (16 * name[0] as usize + 2 * name.len() + name[tail] as usize) % 128
+}
+
+static GLOBAL_HINTS: [u8; 128] = {
+    let names = [
+        "_G",
+        "_VERSION",
+        "math",
+        "debug",
+        "string",
+        "coroutine",
+        "warn",
+        "print",
+        "tostring",
+        "assert",
+        "error",
+        "pcall",
+        "xpcall",
+        "load",
+        "collectgarbage",
+        "select",
+        "next",
+        "pairs",
+        "ipairs",
+        "getmetatable",
+        "setmetatable",
+        "rawequal",
+        "rawlen",
+        "rawget",
+        "rawset",
+        "table",
+        "type",
+        "tonumber",
+        "utf8",
+        "io",
+        "package",
+        "require",
+        "os",
+        "arg",
+    ];
+    let mut hints = [u8::MAX; 128];
+    let mut i = 0;
+    while i < names.len() {
+        let bucket = global_bucket(names[i].as_bytes());
+        assert!(hints[bucket] == u8::MAX);
+        hints[bucket] = i as u8;
+        i += 1;
+    }
+    hints
+};
+
 #[inline]
 fn field_candidate(field: &[u8], target: &[u8]) -> bool {
     field.len() == target.len() && field.first() == target.first()
@@ -416,6 +473,14 @@ impl Table {
         // Compare the length and first byte before reading either name.
         let KeyRef::Bytes(n) = key else { return None };
         let target = n.as_slice();
+        if self.sparse.len() >= 32 && (2..=14).contains(&target.len()) {
+            let i = usize::from(GLOBAL_HINTS[global_bucket(target)]);
+            if let Some((Key::Bytes(field), _)) = self.sparse.get(i)
+                && field.as_slice() == target
+            {
+                return Some(i);
+            }
+        }
         self.sparse.iter().position(|(k, _)| {
             let Key::Bytes(field) = k else { return false };
             let field = field.as_slice();
@@ -1158,6 +1223,45 @@ mod tests {
         "#,
         )?;
         assert!(!vm.tables[vm.registry].unindexed());
+        Ok(())
+    }
+
+    #[test]
+    fn global_hints_require_an_exact_key_and_survive_deletion() -> Result<()> {
+        let mut vm = super::super::Lua::new_command();
+        vm.set_arg_bytes([b"lua".as_slice()].into_iter(), 0);
+        let globals: &mut Table = &mut vm.tables[0];
+        assert!(globals.unindexed());
+        assert_eq!(globals.sparse.len(), 34);
+        for (i, (key, value)) in globals.sparse.iter().enumerate() {
+            let Key::Bytes(name) = key else {
+                panic!("non-string global")
+            };
+            let name = name.as_slice();
+            assert_eq!(usize::from(GLOBAL_HINTS[global_bucket(name)]), i);
+            assert_eq!(globals.get_name(name).as_ref(), Some(value));
+        }
+        assert_eq!(global_bucket(b"print"), global_bucket(b"prinx"));
+        assert_eq!(globals.get_name(b"prinx"), None);
+        let print = Key::literal(b"print");
+        let cursor = globals.sparse_slot(&print);
+        globals.remove(&print);
+        assert_eq!(globals.sparse_slot(&print), cursor);
+        assert_eq!(globals.get_name(b"print"), None);
+        assert!(globals.next(Some(print.clone()))?.is_some());
+        globals.insert(print, Value::Int(7));
+        assert_eq!(globals.get_name(b"print"), Some(Value::Int(7)));
+
+        // Fresh non-global tables can have a different insertion order.
+        let mut reversed = Table::new();
+        reversed.reserve_fields(64);
+        for (key, value) in globals.sparse.iter().rev() {
+            reversed.sparse.push((key.clone(), value.clone()));
+            reversed.live += 1;
+        }
+        for (key, value) in globals.stored_entries() {
+            assert_eq!(reversed.get(&key).as_ref(), Some(value));
+        }
         Ok(())
     }
 

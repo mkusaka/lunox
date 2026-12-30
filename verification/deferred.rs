@@ -131,6 +131,30 @@ verus! {
         }
     }
 
+    // An arbitrary hint (even one for the wrong table) is authoritative
+    // only on exact key equality. Deleted entries retain the same slot.
+    proof fn hinted_probe(fields: Fields, name: Key, hint: int)
+        requires unique(fields),
+        ensures ({
+            let result = if 0 <= hint < fields.len() && fields[hint] == name {
+                Some(hint)
+            } else {
+                scan(fields, name)
+            };
+            result == scan(fields, name) && result == find(build(fields), name)
+        }),
+    {
+        index_refines_scan(fields, name);
+        if 0 <= hint < fields.len() && fields[hint] == name {
+            if let Some(i) = scan(fields, name) {
+                if i < hint { assert(fields[i] != fields[hint]); }
+                if hint < i { assert(fields[hint] != fields[i]); }
+            } else {
+                assert(fields[hint] != name);
+            }
+        }
+    }
+
     // One static installation step extends both views with exactly the
     // same slot. No duplicate field may be passed to a bulk installer.
     proof fn install(fields: Fields, key: Key, query: Key)
@@ -155,6 +179,18 @@ verus! {
         }
         index_refines_scan(fields, query);
         index_refines_scan(added, query);
+    }
+
+    // Each native spelling projects to a unique installed byte key.
+    // Materialization can append constants but cannot change that entry.
+    proof fn native_field(fields: Fields, name: Key, i: int, values: Seq<int>, native: int)
+        requires unique(fields), fields.len()==values.len(), 0<=i<fields.len(),
+                 fields[i]==name, values[i]==native,
+        ensures scan(fields,name)==Some(i), find(build(fields),name)==Some(i),
+                values[scan(fields,name).unwrap()]==native,
+    {
+        index_refines_scan(fields,name);
+        hinted_probe(fields,name,i);
     }
 
     // A tombstone is a valid cursor even though get returns no value.
@@ -1237,6 +1273,14 @@ verus! {
     //     // Compare the length and first byte before reading either name.
     //     let KeyRef::Bytes(n) = key else { return None };
     //     let target = n.as_slice();
+    //     if self.sparse.len() >= 32 && (2..=14).contains(&target.len()) {
+    //         let i = usize::from(GLOBAL_HINTS[global_bucket(target)]);
+    //         if let Some((Key::Bytes(field), _)) = self.sparse.get(i)
+    //             && field.as_slice() == target
+    //         {
+    //             return Some(i);
+    //         }
+    //     }
     //     self.sparse.iter().position(|(k, _)| {
     //         let Key::Bytes(field) = k else { return false };
     //         let field = field.as_slice();
@@ -1486,7 +1530,7 @@ verus! {
     // pub(super) fn lookup_text(&self, base: Value, text: &super::Rc<Vec<u8>>) -> Result<Operation> {
     //     self.lookup_chain(
     //         base,
-    //         |id| self.tables[id].get_name(text),
+    //         |id| self.lookup_field(id, text),
     //         || Value::Bytes(text.clone()),
     //     )
     // }
@@ -1661,13 +1705,47 @@ verus! {
     // }
     // END ASSIGN SLOT
 
+    // BEGIN NATIVE READ
+    // fn lookup_field(&self, id: usize, key: &[u8]) -> Option<Value> {
+    //     let slot = &self.tables[id];
+    //     if let Some(table) = TableSlot::get(slot) {
+    //         return table.get_name(key);
+    //     }
+    //     if self.original_libraries
+    //         && let Some(module) = library(id)
+    //     {
+    //         let prefix = module.name.len() + 1;
+    //         for &field in module.fields {
+    //             if field.as_bytes().get(prefix..) == Some(key) {
+    //                 return Some(Value::Native(field));
+    //             }
+    //         }
+    //     }
+    //     slot.get_name(key)
+    // }
+    // END NATIVE READ
+
+    // BEGIN RECYCLE
+    // fn alloc(&mut self) -> usize {
+    //     if let Some(id) = self.free_tables.pop() {
+    //         if id <= Builtin::Utf8.id() {
+    //             self.original_libraries = false;
+    //         }
+    //         return id;
+    //     }
+    //     let id = self.tables.len();
+    //     self.tables.push(TableSlot::default());
+    //     id
+    // }
+    // END RECYCLE
+
     // BEGIN IDENTIFIER
     // fn lookup_identifier(&self, base: Value, name: &str) -> Result<meta::Operation> {
     //     // Redirects can keep borrowing the name. Only a guest callback
     //     // can retain its key or suspend with it on the stack.
     //     self.lookup_chain(
     //         base,
-    //         |id| self.tables[id].get_name(name.as_bytes()),
+    //         |id| self.lookup_field(id, name.as_bytes()),
     //         || bytes(name),
     //     )
     // }
@@ -2360,18 +2438,27 @@ verus! {
     // }
     // END SUFFIX
 
+    // BEGIN RAW NEXT
+    // fn raw_next(&self, id: usize, key: Value) -> Result<Option<(Key, Value)>> {
+    //     let cursor = if key == Value::Nil {
+    //         None
+    //     } else {
+    //         Some(Key::cursor(key).ok_or("invalid key to 'next'")?)
+    //     };
+    //     self.tables[id].next(cursor)
+    // }
+    // END RAW NEXT
+
     // BEGIN LUA NEXT
     // "next" => {
     //     let Value::Table(id) = first else {
     //         return self.base_argument(name, args, 1, Some("table"));
     //     };
-    //     let tab = &self.tables[id];
-    //     let key = at(&args, 1);
-    //     let pair = tab.next(if key == Value::Nil {
-    //         None
-    //     } else {
-    //         Some(Key::cursor(key).ok_or("invalid key to 'next'")?)
-    //     })?;
+    //     args.truncate(2);
+    //     let pair = match self.raw_next(id, at(&args, 1)) {
+    //         Ok(pair) => pair,
+    //         Err(message) => return self.primitive_failure(args, message),
+    //     };
     //     if let Some((k, v)) = pair {
     //         return Ok(vec![k.value(), v]);
     //     }
@@ -2379,15 +2466,80 @@ verus! {
     // }
     // END LUA NEXT
 
+    // BEGIN LUA RAWSET
+    // "rawset" => {
+    //     let Value::Table(id) = first else {
+    //         return self.base_argument(name, args, 1, Some("table"));
+    //     };
+    //     // Validate both arguments before normalizing the key or
+    //     // mutating the table. An omitted value is not deletion.
+    //     if args.len() < 3 {
+    //         let index = args.len() + 1;
+    //         return self.base_argument(name, args, index, None);
+    //     }
+    //     args.truncate(3);
+    //     let key = match Key::writable(at(&args, 1)) {
+    //         Ok(key) => key,
+    //         Err(message) => return self.primitive_failure(args, message.into()),
+    //     };
+    //     if let Err(message) = self.raw_set(id, key, at(&args, 2), false) {
+    //         return self.primitive_failure(args, message);
+    //     }
+    //     Value::Table(id)
+    // }
+    // END LUA RAWSET
+
+    // BEGIN LUA IPAIRSAUX
+    // "ipairsaux" => {
+    //     let index = match crate::stdlib::integer(&at(&args, 1)) {
+    //         Ok(number) => Value::Int(number.wrapping_add(1)),
+    //         Err(reason) => return self.base_integer_error(name, args, 2, &reason),
+    //     };
+    //     let v = match self.lookup_op(first, index.clone()) {
+    //         Ok(operation) => operation.finish(self)?,
+    //         Err(message) => {
+    //             args.push(index);
+    //             return self.primitive_failure(args, message);
+    //         }
+    //     };
+    //     if v != Value::Nil {
+    //         return Ok(vec![index, v]);
+    //     }
+    //     Value::Nil
+    // }
+    // END LUA IPAIRSAUX
+
+    // BEGIN PRIMITIVE FAILURE
+    // fn primitive_failure(&mut self, _slots: Values, message: String) -> Result<Values> {
+    //     #[cfg(all(feature = "c-host", target_os = "linux"))]
+    //     if self.peer.is_some() {
+    //         if self.pending_error.is_some() {
+    //             self.host_error_frame(|| _slots)?;
+    //             return Err(message);
+    //         }
+    //         let error = bytes(&message);
+    //         self.host_error_part(&error, || _slots.clone())?;
+    //         self.host_error_frame(|| {
+    //             let mut slots = _slots;
+    //             slots.push(error.clone());
+    //             slots
+    //         })?;
+    //         return self.raise(error);
+    //     }
+    //     Err(message)
+    // }
+    // END PRIMITIVE FAILURE
+
     // BEGIN C NEXT
     // "next" => {
-    //     let key = s.get(-1);
-    //     // Raw C operations do not introduce call or return hooks.
-    //     let r = self.native("next", vec![x, key])?;
+    //     let Table(id) = x else {
+    //         return Err("table expected".into());
+    //     };
+    //     let pair = self.raw_next(id, s.get(-1))?;
     //     s.pop()?;
-    //     if at(&r, 0) != Nil {
+    //     if let Some((key, value)) = pair {
     //         n = 1;
-    //         s.values.extend(r)
+    //         s.values.extend([key.value(), value]);
     //     }
     // }
     // END C NEXT
@@ -2439,6 +2591,37 @@ verus! {
         index_refines_scan(t.sparse.keys,k);
     }
 
+    // A failed diagnostic allocation keeps only the operands. Otherwise
+    // the primitive leaves its error above the same operand prefix.
+    spec fn primitive_frame(args:Values,error:Option<int>) -> Values {
+        if error.is_some() {args.push(error)} else {args}
+    }
+
+    proof fn primitive_operands(args:Values,error:Option<int>)
+        ensures
+            primitive_frame(args,error).len()==args.len()+if error.is_some() {1int} else {0int},
+            primitive_frame(args,error).take(args.len() as int)==args,
+            error.is_some() ==> primitive_frame(args,error).last()==error,
+    {
+        assert(primitive_frame(args,error).take(args.len() as int) =~= args);
+    }
+
+    proof fn rejected_cursor(t:Mixed,cap:nat,k:Key,args:Values,error:Option<int>)
+        requires coherent(t),t.array.len()<=cap,resume(t,cap,Some(k)).is_none(),
+            args.len()>=2,
+        ensures
+            get(t,k).is_none(),offset(k)<0 || offset(k)>=cap,
+            ({
+                let frame=primitive_frame(args.take(2),error);
+                &&& frame.len()==if error.is_some() {3int} else {2int}
+                &&& frame[0]==args[0] && frame[1]==args[1]
+                &&& error.is_some() ==> frame[2]==error
+            }),
+    {
+        valid_resume(t,cap,k);
+        primitive_operands(args.take(2),error);
+    }
+
     // Seek over each suffix in iteration order, skipping nil values.
     spec fn seek(vs:Values,i:int) -> Option<int>
         decreases vs.len()-i,
@@ -2466,6 +2649,40 @@ verus! {
                 Some(i)=>Some((t.sparse.keys[i],t.sparse.values[i].unwrap())),
                 None=>None,
             },
+        }
+    }
+
+    // A raw C call returns an error before popping its cursor. An
+    // exhausted cursor still pops, with no replacement pair.
+    spec fn raw_next_stack(stack:Values,start:Option<Start>,pair:Option<(int,int)>) -> Values {
+        if start.is_none() {stack} else {
+            let prefix=stack.drop_last();
+            match pair {
+                None=>prefix,
+                Some((key,value))=>prefix.push(Some(key)).push(Some(value)),
+            }
+        }
+    }
+
+    proof fn c_next_effect(t:Mixed,cap:nat,k:Key,stack:Values,pair:Option<(int,int)>)
+        requires coherent(t),t.array.len()<=cap,stack.len()>0,
+        ensures ({
+            let start=resume(t,cap,Some(k));
+            let after=raw_next_stack(stack,start,pair);
+            &&& (start.is_none() ==> after==stack && get(t,k).is_none())
+            &&& (start.is_some() && pair.is_none() ==> after==stack.drop_last())
+            &&& (start.is_some() && pair.is_some() ==> after.len()==stack.len()+1
+                && after.drop_last().drop_last()==stack.drop_last()
+                && after.drop_last().last()==Some(pair.unwrap().0)
+                && after.last()==Some(pair.unwrap().1))
+        }),
+    {
+        valid_resume(t,cap,k);
+        if let Some((key,value))=pair {
+            let prefix=stack.drop_last();
+            let first=prefix.push(Some(key));
+            assert(first.drop_last() =~= prefix);
+            assert(first.push(Some(value)).drop_last() =~= first);
         }
     }
 

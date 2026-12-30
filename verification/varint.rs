@@ -65,9 +65,19 @@ verus! {
             out == parse(data@, start as int, 0),
             out.is_ok() ==> start < out.unwrap().1 <= data.len(),
     {
+        reveal_with_fuel(parse, 2);
+        assert(start < data.len() && data@[start as int] < 128
+            ==> data@[start as int] % 128 == data@[start as int]);
         // START RUST
-        let mut pos = start;
-        let mut value = 0u64;
+        if start >= data.len() {
+            return Err(false);
+        }
+        let first = data[start];
+        let mut pos = start + 1;
+        if first < 128 {
+            return Ok((first as u64, pos));
+        }
+        let mut value = (first % 128) as u64;
         while pos < data.len()
             invariant
                 start <= pos <= data.len(),

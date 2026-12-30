@@ -105,9 +105,8 @@ pub(super) struct DebugState {
     pub(super) hook_yield: bool,
     pub(super) native_yield: bool,
     pub(super) stack: Values,
-    positions: Vec<Position>,
+    sites: Vec<CallSite>,
     pub(super) locals: Vec<super::locals::Locals>,
-    pub(super) names: Vec<Option<CallName>>,
     empty_bindings: Option<super::locals::Bindings>,
     pub(super) failed: Option<Vec<FailedFrame>>,
     pub(super) failed_at: Option<usize>,
@@ -126,6 +125,28 @@ enum NativeKind {
     Upvalue,
     Field,
     Method,
+}
+
+// A call's position and lexical name always share a lifetime, including
+// across suspension, failed-call capture, and handler inspection.
+struct CallSite {
+    position: Position,
+    name: Option<CallName>,
+}
+
+impl Default for CallSite {
+    fn default() -> Self {
+        Self {
+            position: Position::Line(-1),
+            name: None,
+        }
+    }
+}
+
+impl CallSite {
+    fn line(&self) -> i64 {
+        self.position.line()
+    }
 }
 
 // Defer line-table decoding to inspection. Most calls never ask for it.
@@ -195,16 +216,14 @@ pub(super) struct FailedFrame {
 
 struct FailedActivation {
     function: Value,
-    position: Position,
+    site: CallSite,
     locals: super::locals::Locals,
-    name: Option<CallName>,
 }
 
 pub(super) struct SuspendedFrames {
     stack: Values,
-    positions: Vec<Position>,
+    sites: Vec<CallSite>,
     pub(super) locals: Vec<super::locals::Locals>,
-    names: Vec<Option<CallName>>,
 }
 
 impl DebugState {
@@ -243,24 +262,22 @@ impl DebugState {
             + 1;
         Some(SuspendedFrames {
             stack: self.stack.split_off(top),
-            positions: self.positions.split_off(top),
+            sites: self.sites.split_off(top),
             locals: self.locals.split_off(top),
-            names: self.names.split_off(top),
         })
     }
 
     pub(super) fn restore_failed(&mut self, frames: SuspendedFrames) {
         self.stack.extend(frames.stack);
-        self.positions.extend(frames.positions);
+        self.sites.extend(frames.sites);
         self.locals.extend(frames.locals);
-        self.names.extend(frames.names);
     }
 
     // A native tail call keeps the Lua caller alive. Keep its source
     // position without changing the transfer path or the Flow payload.
     // The usual module.field spelling needs no additional allocation.
     pub(super) fn native_tail_site(&mut self, target: &Value, label: &[u8], kind: &'static str) {
-        let Some(pos) = self.positions.last_mut() else {
+        let Some(CallSite { position: pos, .. }) = self.sites.last_mut() else {
             return;
         };
         let line = pos.line();
@@ -312,14 +329,21 @@ impl DebugState {
         self.argument_text(prefix)
     }
 
+    // A root chunk or parameterless closure can borrow the same empty
+    // binding list as its debugger frame. Env::bind splits it on a write.
+    pub(super) fn initial_bindings(&mut self, fixed: usize) -> super::locals::Bindings {
+        if fixed == 0 {
+            self.empty_bindings.get_or_insert_default().clone()
+        } else {
+            std::rc::Rc::new(Vec::with_capacity(fixed.max(4).next_power_of_two()))
+        }
+    }
+
     pub(super) fn push(&mut self, f: Value) {
         self.stack.push(f);
-        self.positions.push(Position::Line(-1));
-        // Most native and register frames never need any lexical slots.
-        // Keep one empty vector per active stack until inspection writes.
-        let bindings = self.empty_bindings.get_or_insert_default().clone();
+        self.sites.push(CallSite::default());
+        let bindings = self.initial_bindings(0);
         self.locals.push(super::locals::Locals::empty(bindings));
-        self.names.push(None);
     }
 
     pub(super) fn set_call_name(&mut self, name: Option<(&str, &'static str)>) {
@@ -327,27 +351,26 @@ impl DebugState {
     }
 
     fn set_lexical_name(&mut self, name: Option<(&[u8], &'static str)>) {
-        if let Some(slot) = self.names.last_mut() {
-            *slot = name.map(|(n, k)| (frame_name(self.stack.last(), n), k));
+        if let Some(site) = self.sites.last_mut() {
+            site.name = name.map(|(n, k)| (frame_name(self.stack.last(), n), k));
         }
     }
 
     pub(super) fn pop(&mut self) {
         self.stack.pop();
-        self.positions.pop();
+        self.sites.pop();
         self.locals.pop();
-        self.names.pop();
     }
 
     pub(super) fn source_line(&mut self, line: u32) {
-        if let Some(top) = self.positions.last_mut() {
-            *top = Position::Line(i64::from(line));
+        if let Some(top) = self.sites.last_mut() {
+            top.position = Position::Line(i64::from(line));
         }
     }
 
     pub(super) fn byte_line(&mut self, f: std::rc::Rc<super::bytevm::ByteFn>, pc: usize) {
-        if let Some(top) = self.positions.last_mut() {
-            *top = Position::Byte(f, pc);
+        if let Some(top) = self.sites.last_mut() {
+            top.position = Position::Byte(f, pc);
         }
     }
 }
@@ -503,9 +526,9 @@ impl Lua {
             self.debug_state.busy = true;
             let line = if event == "line" {
                 self.debug_state
-                    .positions
+                    .sites
                     .last()
-                    .map(Position::line)
+                    .map(CallSite::line)
                     .filter(|line| *line >= 0)
                     .map_or(Value::Nil, Value::Int)
             } else {
@@ -526,7 +549,10 @@ impl Lua {
                 _ => None,
             };
             let instruction = matches!(event, "line" | "count")
-                && matches!(self.debug_state.positions.last(), Some(Position::Byte(..)));
+                && matches!(
+                    self.debug_state.sites.last().map(|s| &s.position),
+                    Some(Position::Byte(..))
+                );
             let extra = if !external
                 && (instruction || source.is_some())
                 && let table @ Value::Table(_) = self.get_literal(self.registry, b"_HOOKKEY")
@@ -576,7 +602,7 @@ impl Lua {
         if self.debug_state.busy || !self.debug_state.mask.contains(&b'l') {
             return Ok(());
         }
-        let previous = self.debug_state.positions.last().map_or(-1, Position::line);
+        let previous = self.debug_state.sites.last().map_or(-1, CallSite::line);
         self.debug_state.source_line(line);
         if previous != i64::from(line) {
             self.hook("line")?;
@@ -593,7 +619,7 @@ impl Lua {
         if let Some(frame) = self.debug_state.locals.last_mut() {
             frame.source(env);
         }
-        let previous = self.debug_state.positions.last().map_or(-1, Position::line);
+        let previous = self.debug_state.sites.last().map_or(-1, CallSite::line);
         self.debug_state.source_line(line);
         // The block's statement roots have already been released. A
         // count or line hook can collect before the return transfer.
@@ -636,7 +662,7 @@ impl Lua {
             std::ptr::from_ref(stmt).addr(),
             &mut closure.lines.statements.iter(),
         ) {
-            let previous = self.debug_state.positions.last().map_or(-1, Position::line);
+            let previous = self.debug_state.sites.last().map_or(-1, CallSite::line);
             self.debug_state.source_line(line);
             // A count hook can replace the mask. A newly enabled line
             // hook starts on the next instruction, as for register code.
@@ -679,15 +705,15 @@ impl Lua {
             self.debug_state.byte_line(f.clone(), pc);
             return self.count_hook();
         }
-        let previous = self.debug_state.positions.last().map_or(-1, Position::line);
-        let back = matches!(self.debug_state.positions.last(), Some(Position::Byte(_, last)) if pc <= *last);
+        let previous = self.debug_state.sites.last().map_or(-1, CallSite::line);
+        let back = matches!(self.debug_state.sites.last().map(|s| &s.position), Some(Position::Byte(_, last)) if pc <= *last);
         self.debug_state.byte_line(f.clone(), pc);
         // Returning from the count hook restores Lua's saved PC to this
         // instruction. With both masks enabled, the line hook follows it
         // even if the previous instruction was on the same source line.
         let counted = self.debug_state.remaining == 1;
         self.count_hook()?;
-        let next = self.debug_state.positions.last().map_or(-1, Position::line);
+        let next = self.debug_state.sites.last().map_or(-1, CallSite::line);
         if counted || back || previous != next || pc == usize::from(f.proto.flags & 3 != 0) {
             self.hook("line")?;
         }
@@ -702,7 +728,7 @@ impl Lua {
             .stack
             .len()
             .checked_sub(level.checked_add(1)?)?;
-        let line = self.debug_state.positions.get(index)?.line();
+        let line = self.debug_state.sites.get(index)?.line();
         if line <= 0 {
             return None;
         }
@@ -846,13 +872,13 @@ impl Lua {
         // position so the subsequent first line event still fires.
         let previous = entry_line.and_then(|line| {
             self.debug_state
-                .positions
+                .sites
                 .last_mut()
-                .map(|p| std::mem::replace(p, Position::Line(line)))
+                .map(|p| std::mem::replace(&mut p.position, Position::Line(line)))
         });
         let result = self.hook(event);
-        if let (Some(old), Some(p)) = (previous, self.debug_state.positions.last_mut()) {
-            *p = old;
+        if let (Some(old), Some(p)) = (previous, self.debug_state.sites.last_mut()) {
+            p.position = old;
         }
         self.roots.restore(mark);
         if let Some(frame) = self.debug_state.locals.last_mut() {
@@ -1111,14 +1137,16 @@ impl Lua {
         };
         // Register calls resolve SELF vs GETTABLE from their instruction.
         // A forwarded tail can also occupy the current frame itself.
-        if matches!(state.positions.get(parent), Some(Position::Byte(..)))
-            || matches!(
-                state.positions.get(index),
-                Some(Position::Byte(..) | Position::AliasedTail(..))
-            ) && state
-                .locals
-                .get(index)
-                .is_some_and(|frame| frame.redirects != 0)
+        if matches!(
+            state.sites.get(parent).map(|s| &s.position),
+            Some(Position::Byte(..))
+        ) || matches!(
+            state.sites.get(index).map(|s| &s.position),
+            Some(Position::Byte(..) | Position::AliasedTail(..))
+        ) && state
+            .locals
+            .get(index)
+            .is_some_and(|frame| frame.redirects != 0)
         {
             return false;
         }
@@ -1136,14 +1164,16 @@ impl Lua {
         index: usize,
     ) -> Option<(&'a [u8], &'static str)> {
         let (name, kind) = state
-            .names
+            .sites
             .get(index)?
+            .name
             .as_ref()
             .map(|(s, k)| (s.as_ref(), *k))
             .or_else(|| {
                 state
-                    .positions
+                    .sites
                     .get(index.checked_sub(1)?)?
+                    .position
                     .called_name(state.stack.get(index)?)
             })?;
         let kind = if kind == "method" && self.wide_method(state, index, name) {
@@ -1217,11 +1247,11 @@ impl Lua {
                     transfer = locals.transfer;
                 }
                 currentline = state
-                    .positions
+                    .sites
                     .iter()
                     .rev()
                     .nth(level as usize)
-                    .map_or(-1, Position::line);
+                    .map_or(-1, CallSite::line);
                 f.clone()
             }
         };
@@ -1951,18 +1981,49 @@ fn register_hooks_count_paired_branches_as_one_instruction() -> Result<()> {
 }
 
 #[test]
+fn suspended_call_sites_keep_names_with_positions() {
+    let mut state = DebugState::default();
+    state.push(Value::Native("xpcall"));
+    state.source_line(12);
+    state.set_call_name(Some(("xpcall", "global")));
+    for i in 0..10 {
+        state.push(Value::Native("print"));
+        state.source_line(90 + i);
+        state.set_call_name(Some((&format!("alias{i}"), "local")));
+    }
+    let saved = state.suspend_failed().unwrap();
+    assert_eq!(state.sites.len(), 1);
+    assert_eq!(state.sites[0].line(), 12);
+    state.push(Value::Native("warn"));
+    state.source_line(42);
+    state.set_call_name(Some(("handler", "method")));
+    state.pop();
+    state.restore_failed(saved);
+    assert_eq!(state.sites.len(), state.stack.len());
+    for i in (0..10).rev() {
+        let site = state.sites.last().unwrap();
+        assert_eq!(site.line(), 90 + i);
+        let (label, kind) = site.name.as_ref().unwrap();
+        assert_eq!(label.as_ref(), format!("alias{i}").as_bytes());
+        assert_eq!(*kind, "local");
+        state.pop();
+    }
+    assert_eq!(state.sites[0].name.as_ref().unwrap().0.as_ref(), b"xpcall");
+}
+
+#[test]
 fn empty_frames_share_storage_without_aliasing_writes_or_call_names() {
     use std::rc::Rc;
     let mut state = DebugState::default();
     state.push(Value::Native("string.reverse"));
     state.set_call_name(Some(("reverse", "field")));
-    let (name, _) = state.names[0].as_ref().unwrap();
+    let (name, _) = state.sites[0].name.as_ref().unwrap();
     assert!(matches!(name, Cow::Borrowed(bytes) if *bytes == b"reverse"));
     state.push(Value::Native("print"));
     let alias = String::from("display");
     state.set_call_name(Some((&alias, "method")));
     drop(alias);
-    let (label, kind) = state.names[1].as_ref().unwrap();
+    let (label, kind) = state.sites[1].name.as_ref().unwrap();
     assert_eq!(label.as_ref(), b"display");
     assert_eq!(*kind, "method");
     let [first, second] = state.locals.as_mut_slice() else {
@@ -1974,7 +2035,7 @@ fn empty_frames_share_storage_without_aliasing_writes_or_call_names() {
     assert!(first.bindings.is_empty());
     state.pop();
     assert_eq!(
-        state.names[0],
+        state.sites[0].name,
         Some((Cow::Borrowed(b"reverse".as_slice()), "field"))
     );
 }

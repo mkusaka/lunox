@@ -220,7 +220,9 @@ pub(super) struct Readers {
     pub(super) host_streams: HashMap<usize, usize>,
     #[cfg(all(feature = "c-host", target_os = "linux"))]
     pub(super) c_files: HashMap<usize, i64>,
-    usage: Rc<Usage>,
+    // Plain scripts need neither the shared cursor counters nor the
+    // separately shared writer byte limit until quotas or files are used.
+    usage: std::cell::OnceCell<Rc<Usage>>,
     handles: HashMap<usize, Handle>,
     stdin: Option<Handle>,
     pub(super) stdin_id: Option<usize>,
@@ -279,6 +281,10 @@ fn plain_finalizer_receivers_match_the_native_stream_guard() {
 }
 
 impl Readers {
+    fn usage(&self) -> &Rc<Usage> {
+        self.usage.get_or_init(Rc::default)
+    }
+
     pub(super) fn is_userdata(&self, id: usize) -> bool {
         self.stdin_id == Some(id) || self.stderr_id == Some(id) || self.handles.contains_key(&id)
     }
@@ -896,19 +902,19 @@ impl Lua {
     /// and stored temporary workspace contents. Existing data is retained.
     /// Host callback allocations and Lua values are outside these counters.
     pub fn set_io_limits(&mut self, handles: Option<usize>, bytes: Option<usize>) {
-        self.readers.usage.handle_limit.set(handles);
-        self.readers.usage.byte_limit.set(bytes);
+        self.readers.usage().handle_limit.set(handles);
+        self.readers.usage().byte_limit.set(bytes);
     }
 
     pub(crate) fn io_byte_limit(&self) -> Rc<Cell<Option<usize>>> {
-        self.readers.usage.byte_limit.clone()
+        self.readers.usage().byte_limit.clone()
     }
 
     pub(super) fn input_fits(&self, bytes: usize) -> bool {
         self.readers
             .usage
-            .byte_limit
             .get()
+            .and_then(|usage| usage.byte_limit.get())
             .is_none_or(|limit| bytes <= limit)
     }
 
@@ -1006,7 +1012,7 @@ impl Lua {
                 Err(message) => return Ok(failure(&message, 13)),
             }
         } else if let Some(open) = &self.readers.open_pipe {
-            self.readers.usage.check_open(0)?;
+            self.readers.usage().check_open(0)?;
             match open(&command) {
                 Ok(pipe) => (Pipe::Live(pipe), Vec::new()),
                 Err(message) => return Ok(failure(&message, 13)),
@@ -1114,7 +1120,7 @@ impl Lua {
 
     // The registry keeps the canonical FILE* metatable alive even if
     // debug.setmetatable replaces it on every currently open stream.
-    pub(super) fn create_file_metatable(&mut self) -> usize {
+    pub(super) fn create_file_metatable(&mut self) {
         let mt = super::Builtin::FileMeta.id();
         let methods = super::Builtin::FileMethods.id();
         self.tables[methods] = super::TableSlot::new(|| {
@@ -1145,7 +1151,6 @@ impl Lua {
             table
         });
         self.readers.file_metatable = Some(mt);
-        mt
     }
 
     // An untouched stream metatable has the registration and no-op
@@ -1200,7 +1205,7 @@ impl Lua {
             return Ok(());
         }
         if !self.readers.c_files.contains_key(&id) {
-            let handle = Cursor::handle(Vec::new(), &self.readers.usage)?;
+            let handle = Cursor::handle(Vec::new(), self.readers.usage())?;
             {
                 let mut state = handle.borrow_mut();
                 let cursor = state.as_mut().ok_or("closed file")?;
@@ -1213,7 +1218,7 @@ impl Lua {
     }
 
     fn add_reader(&mut self, data: Vec<u8>) -> Result<(Value, Handle)> {
-        self.readers.usage.check_open(data.len())?;
+        self.readers.usage().check_open(data.len())?;
         let reserved = self.reserve_host_file()?;
         self.finish_reader(reserved, data)
     }
@@ -1238,7 +1243,7 @@ impl Lua {
             .file_metatable
             .ok_or("file library unavailable")?;
         self.install_metatable(id, mt);
-        let handle = Cursor::handle(data, &self.readers.usage)?;
+        let handle = Cursor::handle(data, self.readers.usage())?;
         self.readers.handles.insert(id, handle.clone());
         Ok((Value::Userdata(id), handle))
     }
@@ -1377,7 +1382,7 @@ impl Lua {
             }
         };
         // Refuse before invoking a writer that could truncate an existing file.
-        if let Err(message) = self.readers.usage.check_open(data.len()) {
+        if let Err(message) = self.readers.usage().check_open(data.len()) {
             return Ok(failure(&message, 24));
         }
         if writable {
@@ -1474,7 +1479,7 @@ impl Lua {
                 // writes retain their original error and visibility timing.
                 if output
                     && self.readers.virtual_sinks
-                    && self.readers.usage.byte_limit.get().is_none()
+                    && self.readers.usage().byte_limit.get().is_none()
                     && let Some(handle) = self.readers.handles.get(id)
                     && let Some(cursor) = handle.borrow_mut().as_mut()
                 {
@@ -1521,7 +1526,7 @@ impl Lua {
         if name == "reader.tmpfile" {
             #[cfg(all(feature = "c-host", target_os = "linux"))]
             if !self.readers.host_streams.is_empty() {
-                self.readers.usage.check_open(0)?;
+                self.readers.usage().check_open(0)?;
                 let id = self.guest_table()?;
                 if let Some(error) = self.prepare_host_stream(id, 4)? {
                     return Ok(temporary_error(error));
@@ -1645,7 +1650,7 @@ impl Lua {
                         }
                     };
                     let end = write_end(0, count as usize, data.len(), MAX_SIZE);
-                    if !standard && !end.is_some_and(|n| self.readers.usage.permits(0, n)) {
+                    if !standard && !end.is_some_and(|n| self.readers.usage().permits(0, n)) {
                         let mut values = failure("file data limit exceeded", 27);
                         values.push(Value::Int(count));
                         return Ok(values);
@@ -1847,7 +1852,7 @@ impl Lua {
                 };
                 let operation = match name {
                     "reader.read" if stdout => {
-                        let handle = Cursor::handle(Vec::new(), &self.readers.usage)?;
+                        let handle = Cursor::handle(Vec::new(), self.readers.usage())?;
                         let mut file = handle.borrow_mut();
                         let cursor = file.as_mut().ok_or("closed file")?;
                         cursor.host_input = Some(Input::Standard(role as u8));
@@ -1904,7 +1909,7 @@ impl Lua {
         let handle = if stdin {
             if self.readers.stdin.is_none() {
                 let reader = self.file_loader.as_ref().ok_or("file loading disabled")?;
-                let input = Cursor::handle(reader(None)?, &self.readers.usage)?;
+                let input = Cursor::handle(reader(None)?, self.readers.usage())?;
                 #[cfg(feature = "c-host")]
                 if !self.readers.host_streams.is_empty() {
                     input.borrow_mut().as_mut().unwrap().host_input = Some(Input::Standard(0));
@@ -2369,6 +2374,29 @@ mod tests {
             assert(io.type(closing)=="closed file")
         "#,
         )?;
+        Ok(())
+    }
+
+    #[test]
+    fn file_accounting_is_lazy_and_shared_across_limit_changes() -> Result<()> {
+        for mut vm in [Lua::new(), Lua::new_command()] {
+            vm.mark_final_script();
+            vm.run(b"print(42)")?;
+            assert!(vm.input_fits(usize::MAX));
+            assert!(vm.readers.usage.get().is_none());
+            let writer_limit = vm.io_byte_limit();
+            assert_eq!(writer_limit.get(), None);
+            vm.set_io_limits(Some(1), Some(2));
+            assert_eq!(writer_limit.get(), Some(2));
+            assert!(vm.input_fits(2) && !vm.input_fits(3));
+            let cursor = Cursor::handle(vec![1, 2], vm.readers.usage())?;
+            assert!(Cursor::handle(vec![], vm.readers.usage()).is_err());
+            vm.set_io_limits(None, Some(1));
+            assert_eq!(writer_limit.get(), Some(1));
+            assert!(Cursor::handle(vec![3], vm.readers.usage()).is_err());
+            drop(cursor);
+            assert!(Cursor::handle(vec![3], vm.readers.usage()).is_ok());
+        }
         Ok(())
     }
 
