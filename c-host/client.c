@@ -1156,6 +1156,13 @@ retry_request:
             if (!ok) abort();
             continue;
         }
+        if (status == LX_RESET_FRAMES) {
+            lua_State *t=try_thread_state(L,value);
+            if (!t) abort();
+            cancel_continuations(t,0);
+            reset_records(t->frames);
+            continue;
+        }
         if (status == LX_RESET_STACK) {
             /* Self-close unwinds past lua_closethread. The worker has
              * now finished the close methods and needs the actual size. */

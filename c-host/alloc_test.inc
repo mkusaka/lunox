@@ -5042,6 +5042,70 @@ static int return_immediate(lua_State *L) {
     return 1;
 }
 
+static int reset_kind, reset_visits;
+static size_t reset_before;
+
+static int reset_close_record(lua_State *L) {
+    ++reset_visits;
+    assert(lua_topointer(L,1)==returning_object);
+    if (reset_kind==0) {
+        assert(lua_gettop(L)==2 && lua_tointeger(L,2)==42);
+    } else {
+        assert(lua_gettop(L)==1);
+    }
+    /* The interrupted call's own record is already reusable. */
+    assert(reported_bytes(L)==reset_before+184);
+    return 0;
+}
+
+static int never_resume_reset(lua_State *L,int status,lua_KContext ctx) {
+    (void)L;
+    (void)status;
+    (void)ctx;
+    abort();
+}
+
+static int stop_for_reset(lua_State *L) {
+    lua_newtable(L);
+    returning_object=lua_topointer(L,-1);
+    lua_newtable(L);
+    lua_pushcfunction(L,reset_close_record);
+    lua_setfield(L,-2,"__close");
+    lua_setmetatable(L,-2);
+    lua_toclose(L,-1);
+    if (reset_kind==0) {
+        lua_pushinteger(L,42);
+        return lua_error(L);
+    }
+    if (reset_kind==1) return lua_yield(L,0);
+    return lua_yieldk(L,0,11,never_resume_reset);
+}
+
+static void reset_before_close_records(void) {
+    if (sizeof(void *)!=8 || LUA_EXTRASPACE!=8) return;
+    for (int child=0;child<2;++child)
+    for (reset_kind=0;reset_kind<3;++reset_kind) {
+        lua_State *L=luaL_newstate();
+        assert(L);
+        lua_gc(L,LUA_GCSTOP);
+        lua_State *t=child ? lua_newthread(L) : L;
+        lua_State *from=child ? L : NULL;
+        reset_before=reported_bytes(L);
+        reset_visits=0;
+        int n=-1;
+        lua_pushcfunction(t,stop_for_reset);
+        int status=lua_resume(t,from,0,&n);
+        assert(status==(reset_kind ? LUA_YIELD : LUA_ERRRUN));
+        assert(n==(reset_kind ? 0 : 3) && !reset_visits);
+        assert(reported_bytes(L)==reset_before+184);
+        assert(lua_closethread(t,from)==(reset_kind ? LUA_OK : LUA_ERRRUN));
+        assert(lua_status(t)==LUA_OK && reset_visits==1);
+        if (!reset_kind) assert(lua_tointeger(t,-1)==42);
+        assert(reported_bytes(L)==reset_before-120);
+        lua_close(L);
+    }
+}
+
 static void implicit_close_errors(void) {
     /* A protected caller receives only the error. The other entries
      * leave the closer's own object and both copies of the error. */
@@ -8264,6 +8328,7 @@ static void alloc_test(void) {
     bare_yield_records();
     implicit_return_records();
     implicit_close_errors();
+    reset_before_close_records();
     protected_record_counts();
     self_stack_counts();
     self_stack_errors();

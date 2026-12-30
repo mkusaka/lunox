@@ -291,10 +291,38 @@ enum Binding {
 // This is a necessary frame bound for a direct call. Nested expressions
 // may require more temporary registers during lowering.
 pub(crate) fn registers_fit(limit: usize, hidden: usize, slots: usize, locals: usize) -> bool {
-    limit
-        .checked_sub(hidden)
-        .and_then(|free| free.checked_sub(slots))
-        .is_some_and(|remaining| locals <= remaining)
+    let Some(free) = limit.checked_sub(hidden) else {
+        return false;
+    };
+    let Some(remaining) = free.checked_sub(slots) else {
+        return false;
+    };
+    locals <= remaining
+}
+
+fn live_registers(live: &[Binding]) -> usize {
+    let mut used = 0usize;
+    let mut i = 0usize;
+    while i < live.len() {
+        if matches!(
+            &live[i],
+            Binding::Local(
+                _,
+                LocalKind::Mutable | LocalKind::ReadOnly | LocalKind::Vararg
+            )
+        ) {
+            used += 1;
+        }
+        i += 1;
+    }
+    used
+}
+
+fn binding_space(limit: usize, hidden: usize, slots: usize, live: &[Binding]) -> bool {
+    if registers_fit(limit, hidden, slots, live.len()) {
+        return true;
+    }
+    registers_fit(limit, hidden, slots, live_registers(live))
 }
 
 // The implicit environment and low lexical slots need no allocation.
@@ -489,36 +517,26 @@ impl Parser<'_> {
     fn has_registers(&self, limit: usize, slots: usize) -> bool {
         let scope = self.scopes.last().unwrap_or(&self.main_scope);
         let live = &self.bindings[scope.base..];
-        if registers_fit(limit, scope.hidden_registers, slots, live.len()) {
-            return true;
-        }
-        let locals = live
-            .iter()
-            .filter(|binding| {
-                matches!(
-                    binding,
-                    Binding::Local(
-                        _,
-                        LocalKind::Mutable | LocalKind::ReadOnly | LocalKind::Vararg
-                    )
-                )
-            })
-            .count();
-        registers_fit(limit, scope.hidden_registers, slots, locals)
+        binding_space(limit, scope.hidden_registers, slots, live)
     }
 
     fn check_locals(&self, extra: usize, position: usize) -> Parsed<()> {
         if self.has_registers(200, extra) {
             return Ok(());
         }
+        Err(self.limit_error(position, "local variables", 200))
+    }
+
+    #[cold]
+    fn limit_error(&self, position: usize, kind: &str, limit: usize) -> String {
         let scope = match self.scopes.last() {
             Some(function) => format!("function at line {}", function.first),
             None => "main function".to_owned(),
         };
-        Err(self.error_at(
+        self.error_at(
             position,
-            &format!("too many local variables (limit is 200) in {scope}"),
-        ))
+            &format!("too many {kind} (limit is {limit}) in {scope}"),
+        )
     }
 
     // Every intervening function captures the same outer binding. No
@@ -716,20 +734,17 @@ impl Parser<'_> {
                     let values = if self.at_end() || self.peek() == &Token::Sym(";") {
                         Vec::new()
                     } else {
-                        self.exprs()?
+                        self.register_exprs(0, None)?
                     };
                     // A fixed RETURN encodes count+1 in an eight-bit operand.
                     // An open final call or vararg uses zero instead.
-                    if values.len() > 255 {
-                        return Err(self.error("too many registers"));
-                    }
                     if values.len() == 255
                         && !matches!(
                             values.last(),
                             Some(Expr::Call(..) | Expr::Method(..) | Expr::Vararg)
                         )
                     {
-                        return Err(self.error("too many returns"));
+                        return Err(self.limit_error(self.position, "returns", 255));
                     }
                     body.push(Stmt::Return(values));
                     self.eat(";");
@@ -1522,15 +1537,38 @@ impl Parser<'_> {
         }
     }
 
-    // Reserve a function slot and, for methods, a receiver above the
-    // frame's live locals. Only count bindings if their upper bound is
-    // large enough to risk overflow. Temporary expressions are checked
-    // separately during register lowering.
-    fn check_call_registers(&self, slots: usize) -> Parsed<()> {
-        if self.has_registers(255, slots) {
-            Ok(())
-        } else {
-            Err(self.error("too many registers"))
+    // The function and optional receiver precede call arguments.
+    // Returns have no prefix. Lua commits each preceding expression
+    // after consuming the comma, and the last scalar after matching ')'.
+    fn register_exprs(&mut self, prefix: usize, closing: Option<u32>) -> Parsed<Vec<Expr>> {
+        let mut start = self.position;
+        let mut values = vec![self.expr(0)?];
+        loop {
+            let end = self.position;
+            let more = self.eat(",");
+            if !more && let Some(line) = closing {
+                self.close(")", "(", line)?;
+            }
+            let slots = prefix + values.len();
+            // At most 200 locals (including hidden registers) are live.
+            if slots > 255 - 200 && !self.has_registers(255, slots) {
+                let position = match values.last() {
+                    // These operands need a temporary before the caller
+                    // commits the result to a register.
+                    Some(Expr::Call(f, ..)) if matches!(f.as_ref(), Expr::Var(_)) => start + 1,
+                    Some(Expr::Method(f, ..)) if matches!(f.as_ref(), Expr::Var(_)) => start + 3,
+                    Some(Expr::Table(_)) => start,
+                    Some(Expr::Function(..)) => end,
+                    Some(Expr::Vararg) if !more => end,
+                    _ => self.position,
+                };
+                return Err(self.limit_error(position, "registers", 255));
+            }
+            if !more {
+                return Ok(values);
+            }
+            start = self.position;
+            values.push(self.expr(0)?);
         }
     }
 
@@ -1541,10 +1579,7 @@ impl Parser<'_> {
                     return Ok(Vec::new());
                 }
                 let line = self.token_lines[self.position - 1];
-                let args = self.exprs()?;
-                self.check_call_registers(prefix + args.len())?;
-                self.close(")", "(", line)?;
-                Ok(args)
+                self.register_exprs(prefix, Some(line))
             }
             Token::Sym("{") => Ok(vec![self.table()?]),
             Token::Bytes(s) => Ok(vec![self.literal(s)]),

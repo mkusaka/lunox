@@ -1544,6 +1544,10 @@ impl Lua {
     fn finish_close(&mut self, mut stack: Stack, mut outcome: Result<()>) -> Result<()> {
         self.detach_failed_region(&mut stack, 0);
         self.threads.self_close = None;
+        // Release interrupted call records before any close method
+        // enters C. Stack capacity changes only after cleanup.
+        #[cfg(all(feature = "c-host", target_os = "linux"))]
+        self.host_reset_frames()?;
         #[cfg(feature = "c-host")]
         let base = self.take_base_closers();
         // Reset discards the suspended call chain before running any

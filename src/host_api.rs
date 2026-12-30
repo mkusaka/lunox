@@ -1271,6 +1271,18 @@ impl Lua {
     }
 
     #[cfg(target_os = "linux")]
+    pub(super) fn host_reset_frames(&self) -> Result<()> {
+        let id = self.threads.current;
+        if let Some(peer) = &self.peer
+            && peer.thread_handles.contains(&id)
+        {
+            let tid = i64::try_from(id).map_err(|_| "invalid reset thread")?;
+            send(Reply::ResetFrames, tid, &[])?;
+        }
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
     pub(super) fn host_reset_stack(&mut self, id: usize) -> Result<()> {
         let Some(peer) = self.peer.as_mut() else {
             return Ok(());

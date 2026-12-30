@@ -52,17 +52,17 @@ verus! {
     // Slot i is compared against a winner chosen from 0..i. The window
     // is sampled before calling __lt, while the returned index refers to
     // the slots after that call. Individual values need not be stable.
-    spec fn choose(a:Seq<i64>, maximum:bool, best:int, i:int) -> int {
+    spec fn selected_index(a:Seq<i64>, maximum:bool, best:int, i:int) -> int {
         let (left,right)=if maximum { (best,i) } else { (i,best) };
         if a[left]<a[right] { i } else { best }
     }
 
     proof fn compare_next(a:Seq<i64>, maximum:bool, best:int, i:int)
         requires earliest(a, maximum, best, i), i<a.len(),
-        ensures earliest(a, maximum, choose(a,maximum,best,i), i+1),
-                a[best]==a[i] ==> choose(a,maximum,best,i)==best,
+        ensures earliest(a, maximum, selected_index(a,maximum,best,i), i+1),
+                a[best]==a[i] ==> selected_index(a,maximum,best,i)==best,
     {
-        let w=choose(a,maximum,best,i);
+        let w=selected_index(a,maximum,best,i);
         assert forall |k:int| 0<=k<i+1 implies {
             let x=#[trigger] a[k];
             &&& (if maximum { x<=a[w] } else { x>=a[w] })
@@ -101,7 +101,7 @@ verus! {
     }
 
     spec fn recorded(windows:Seq<Seq<i64>>,choices:Seq<int>,maximum:bool,i:int) -> bool {
-        choices[i]==choose(windows[i],maximum,choices[i-1],i)
+        choices[i]==selected_index(windows[i],maximum,choices[i-1],i)
     }
 
     // windows[i] is the image after i arguments have been processed.
@@ -126,7 +126,7 @@ verus! {
             changing(windows,choices,maximum,i);
             compare_next(windows[i],maximum,choices[i-1],i);
             assert(recorded(windows,choices,maximum,i));
-            assert(choices[i]==choose(windows[i],maximum,choices[i-1],i));
+            assert(choices[i]==selected_index(windows[i],maximum,choices[i-1],i));
             assert(preserves(windows[i],windows[i+1],choices[i],i+1));
             migrate(windows[i],windows[i+1],maximum,choices[i],i+1);
         }
@@ -138,7 +138,7 @@ verus! {
         ensures ({
             let a=if maximum { seq![0i64,1i64] } else { seq![2i64,1i64] };
             let b=seq![1i64,1i64];
-            &&& choose(a,maximum,0,1)==1
+            &&& selected_index(a,maximum,0,1)==1
             &&& !preserves(a,b,1,2)
             &&& !earliest(b,maximum,1,2)
             &&& earliest(b,maximum,0,2)

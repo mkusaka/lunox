@@ -81,6 +81,14 @@ composes skip or paired jump with target admission. The loop proof
 derives both post-fetch destinations from `loop_matches` for a matched
 header and tail with an in-bounds exit, including an empty body.
 
+[prototype.rs](prototype.rs) also checks the parser's lexical register
+budget. The source-linked `live_registers` loop counts ordinary mutable,
+read-only and named vararg bindings, excluding globals and folded
+constants. `binding_space` proves the length-only shortcut and fallback
+equivalent to the exact count plus hidden slots and requested temporaries.
+The model preserves binding tags and abstracts name and string contents.
+It assumes the parser supplies the intended scope slice and counts.
+
 [prototype.rs](prototype.rs) checks the Rust descriptor and child
 capture predicates. Its projected tree walk accepts exactly when every
 node through depth 100 has a nonempty body, valid argument layout,
@@ -496,7 +504,11 @@ payload and selection of a separate reply buffer while suspended.
 The two-record check also models successive failures of a child and
 its caller. Neither failed record can be acquired as a continuation,
 even across cancellation at the initial checkpoint. Reset makes both
-records reusable. Plain yields and ordinary C returns awaiting implicit
+records reusable. Before the first close method, `ResetFrames` discards
+interrupted continuations and clears retained markers. It preserves the
+backing stack capacity until cleanup finishes. The C regression checks
+the record charge inside the closer on a failed call and on a yield with
+or without a continuation, on both the main thread and a child. Plain yields and ordinary C returns awaiting implicit
 close methods use the same marker. A suspended return transfers its
 marker to the next closer. Completion or protected unwinding releases
 the marker. The checker pins the transfer and the saved debug prefix

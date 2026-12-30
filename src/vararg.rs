@@ -121,3 +121,11 @@ fn indexed_reads_follow_the_declaring_binding() -> Result<(), String> {
     }
     Ok(())
 }
+
+#[test]
+fn limits_count_lexicals_and_argument_temporaries() -> Result<(), String> {
+    // The fixture checks each generated function as source and both
+    // with and without bytecode debug information.
+    crate::Lua::new().run(include_bytes!("../tests/lua/vararg-limit.lua"))?;
+    Ok(())
+}

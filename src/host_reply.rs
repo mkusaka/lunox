@@ -95,4 +95,6 @@ pub(crate) enum Reply {
     EndFormat = 226,
     #[cfg(target_os = "linux")]
     ScratchFormat = 227,
+    #[cfg(target_os = "linux")]
+    ResetFrames = 228,
 }

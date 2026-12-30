@@ -208,6 +208,9 @@ KERNELS = [
     ("bytevm", "open_results", "split_holes"),
     ("bytevm", "open_results", "truncate"),
     ("validate", "register", "branch_target"),
+    ("compiler", "prototype", "registers_fit"),
+    ("compiler", "prototype", "live_registers"),
+    ("compiler", "prototype", "binding_space"),
     ("validate", "prototype", "vararg_adjustment"),
     ("validate", "prototype", "vararg_register"),
     ("validate", "prototype", "valid_descriptor"),
@@ -640,6 +643,26 @@ def check(module, model, name):
             if (!ok) abort();
             continue;
         }"""
+        reset_frames = """    #[cfg(target_os = "linux")]
+    pub(super) fn host_reset_frames(&self) -> Result<()> {
+        let id = self.threads.current;
+        if let Some(peer) = &self.peer
+            && peer.thread_handles.contains(&id)
+        {
+            let tid = i64::try_from(id).map_err(|_| "invalid reset thread")?;
+            send(Reply::ResetFrames, tid, &[])?;
+        }
+        Ok(())
+    }"""
+        release_frames = """        if (status == LX_RESET_FRAMES) {
+            lua_State *t=try_thread_state(L,value);
+            if (!t) abort();
+            cancel_continuations(t,0);
+            reset_records(t->frames);
+            continue;
+        }"""
+        if host.count(reset_frames) != 1 or client.count(release_frames) != 1:
+            raise ValueError("review call record reset before implicit cleanup")
         if (client.count(owned) != 1 or client.count(confirm) != 1
                 or host.count("self.host_finish(s, a, closing, b == 1)") != 1
                 or host.count("self.host_finish(s, -1, closing, false)") != 1):
@@ -999,6 +1022,30 @@ impl FailedCallback {
         if verus.count(annotated) != 1:
             raise ValueError("number scanner loop annotations changed")
         verus = verus.replace(annotated, "        while end < data.len() {\n")
+    if name == "live_registers":
+        loop = """        while i < live.len()
+            invariant
+                i <= live.len(),
+                used <= i,
+                used == occupied(live@, i as nat),
+            decreases live.len()-i,
+        {"""
+        if verus.count(loop) != 1:
+            raise ValueError("review lexical register scan invariant")
+        verus = verus.replace(loop, "        while i < live.len() {")
+    if name == "binding_space":
+        compact = "".join(rust.split())
+        for site in (
+            "letlive=&self.bindings[scope.base..];binding_space(limit,scope.hidden_registers,slots,live)",
+            "hidden_registers:usize::from(vararg.as_deref()==Some(\"\")),",
+            ".push(Binding::Local(name.clone(),LocalKind::Vararg));",
+            "ifself.has_registers(200,extra){",
+            "ifslots>255-200&&!self.has_registers(255,slots){",
+            "self.register_exprs(prefix,Some(line))",
+            "self.register_exprs(0,None)?",
+        ):
+            if compact.count(site) != 1:
+                raise ValueError("review declaration slots, hidden arguments and binding-space limits")
     if name == "vararg_adjustment":
         emitter = "".join((ROOT / "src/codegen.rs").read_text().split())
         check = "ifmatches!(name,Return|Tailcall)&&c!=vararg_adjustment(p.flags,p.num_params){"
@@ -3620,6 +3667,10 @@ impl HostStrings {
         finish_close = """    fn finish_close(&mut self, mut stack: Stack, mut outcome: Result<()>) -> Result<()> {
         self.detach_failed_region(&mut stack, 0);
         self.threads.self_close = None;
+        // Release interrupted call records before any close method
+        // enters C. Stack capacity changes only after cleanup.
+        #[cfg(all(feature = "c-host", target_os = "linux"))]
+        self.host_reset_frames()?;
         #[cfg(feature = "c-host")]
         let base = self.take_base_closers();
         // Reset discards the suspended call chain before running any

@@ -202,3 +202,93 @@ pub(crate) fn check_tree(p:&Node,depth:usize) -> (ok:bool)
     true
 }
 }
+
+verus! {
+// Preserve every discriminant inspected by the compiler. Names and
+// interned text are opaque because the scan never reads their contents.
+enum Binding { Local(u64, LocalKind), Global(u64, bool), Wildcard(bool) }
+enum LocalKind { Mutable, ReadOnly, Vararg, Foldable, Int(i64), Float(u64),
+                 Bool(bool), Nil, Text(u64) }
+
+spec fn omitted(item:Binding) -> bool {
+    match item {
+        Binding::Global(_,_) | Binding::Wildcard(_) => true,
+        Binding::Local(_,kind) => match kind {
+            LocalKind::Foldable | LocalKind::Nil | LocalKind::Text(_) |
+            LocalKind::Int(_) | LocalKind::Float(_) | LocalKind::Bool(_) => true,
+            _ => false,
+        },
+    }
+}
+
+spec fn occupied(live:Seq<Binding>, n:nat) -> nat
+    decreases n,
+{
+    if n == 0 || n > live.len() {0}
+    else {occupied(live,(n-1) as nat) + (if omitted(live[n-1]) {0nat} else {1nat})}
+}
+
+proof fn occupied_bound(live:Seq<Binding>, n:nat)
+    requires n <= live.len(),
+    ensures occupied(live,n) <= n,
+    decreases n,
+{
+    if n > 0 {
+        occupied_bound(live,(n-1) as nat);
+    }
+}
+
+    pub(crate) fn registers_fit(limit: usize, hidden: usize, slots: usize, locals: usize) -> (ok: bool)
+        ensures ok == (hidden + slots + locals <= limit),
+    {
+        // START RUST
+        let Some(free) = limit.checked_sub(hidden) else {
+            return false;
+        };
+        let Some(remaining) = free.checked_sub(slots) else {
+            return false;
+        };
+        locals <= remaining
+        // END RUST
+    }
+
+    fn live_registers(live: &[Binding]) -> (out: usize)
+        ensures out == occupied(live@, live@.len()), out <= live.len(),
+    {
+        // START RUST
+        let mut used = 0usize;
+        let mut i = 0usize;
+        while i < live.len()
+            invariant
+                i <= live.len(),
+                used <= i,
+                used == occupied(live@, i as nat),
+            decreases live.len()-i,
+        {
+            if matches!(
+                &live[i],
+                Binding::Local(
+                    _,
+                    LocalKind::Mutable | LocalKind::ReadOnly | LocalKind::Vararg
+                )
+            ) {
+                used += 1;
+            }
+            i += 1;
+        }
+        used
+        // END RUST
+    }
+
+    fn binding_space(limit: usize, hidden: usize, slots: usize, live: &[Binding]) -> (ok: bool)
+        ensures ok == (hidden + slots + occupied(live@, live@.len()) <= limit),
+    {
+        proof { occupied_bound(live@, live@.len()); }
+        // START RUST
+        if registers_fit(limit, hidden, slots, live.len()) {
+            return true;
+        }
+        registers_fit(limit, hidden, slots, live_registers(live))
+        // END RUST
+    }
+}
