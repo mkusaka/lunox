@@ -19,17 +19,16 @@ struct CloseStack {
     values: Vec<Slot>,
 }
 
-type PendingClose = Option<(usize, Option<Values>)>;
+type PendingClose = Option<(usize, Option<usize>)>;
 
 enum CloseAction {
     Continue,
     Call(Slot),
-    Return(Values),
+    Return(usize),
 }
 
-// Materializing a scalar spill refreshes roots before invoking the closer.
-// Keep the independent return list visible during that refresh, even if
-// the method replaces the temporary registers through the debug API.
+// The live registers hold the results throughout closing. Store only
+// their count, so debugger writes can release overwritten objects.
 #[inline]
 fn advance_close(closers: &mut CloseStack, pending: &mut PendingClose) -> CloseAction {
     let Some((level, _)) = pending.as_ref() else {
@@ -44,11 +43,11 @@ fn advance_close(closers: &mut CloseStack, pending: &mut PendingClose) -> CloseA
     }
 }
 
-fn pending_results(pending: &PendingClose) -> &[Value] {
-    match pending {
-        Some((_, Some(values))) => values.as_slice(),
-        _ => &[],
+fn pending_count(begin: usize, end: usize, regs: usize, spill: usize) -> Option<usize> {
+    if begin > regs || end < begin || (end > regs && end - regs > spill) {
+        return None;
     }
+    Some(end - begin)
 }
 
 fn live_result(cell: &Slot) -> Value {
@@ -220,7 +219,7 @@ pub(super) struct Frame {
     concat: Option<(usize, usize)>,
     closers: CloseStack,
     // A yielding __close may suspend either CLOSE or RETURN. The latter
-    // keeps the original roots and count across all handler calls. The
+    // keeps the original result count across all handler calls. The
     // final values are read back from the detached live registers.
     closing: PendingClose,
     mark: Option<super::gc::Mark>,
@@ -645,7 +644,6 @@ impl Frame {
         for cell in &self.closers.values {
             vm.roots.slot(cell);
         }
-        vm.roots.values(pending_results(&self.closing));
     }
 
     pub(super) fn trace(&self, visit: &mut impl FnMut(&Value)) {
@@ -655,7 +653,6 @@ impl Frame {
         for cell in self.regs.iter().chain(self.direct_captures()) {
             visit(&cell.borrow());
         }
-        pending_results(&self.closing).iter().for_each(&mut *visit);
         if let Some(extra) = &self.varargs {
             extra.borrow().iter().for_each(&mut *visit);
         }
@@ -1166,7 +1163,8 @@ impl Lua {
                         Some(("close", "metamethod")),
                     ));
                 }
-                CloseAction::Return(mut values) => {
+                CloseAction::Return(count) => {
+                    let mut values = vec![Value::Nil; count];
                     // A closer can update both locals and temporary results
                     // through debug.setlocal, including across a suspension.
                     let start = Instruction(p.code[r.pc - 1]).a();
@@ -1463,7 +1461,8 @@ impl Lua {
                     if r.closers.values.is_empty() {
                         return Ok(Step::End(ByteExit::Return(r.transfer_range(a, end, true)?)));
                     }
-                    let values = r.range(a, end)?;
+                    let count = pending_count(a, end, r.regs.len(), r.spill.len())
+                        .ok_or("invalid return registers")?;
                     // luaF_close closes upvalues before running the first
                     // handler. Only registers captured by direct children
                     // need a new cell. Aliases in the closures keep the old one.
@@ -1478,7 +1477,7 @@ impl Lua {
                     }
                     rebind_closers(&r.closers.registers, &mut r.closers.values, &r.regs, 0)
                         .ok_or("invalid close register")?;
-                    r.closing = Some((0, Some(values)));
+                    r.closing = Some((0, Some(count)));
                     r.refresh(self);
                 }
                 Opcode::Return0 => return Ok(Step::End(ByteExit::Return(Vec::new()))),
@@ -2058,7 +2057,7 @@ print(coroutine.resume(co))
     }
 
     #[test]
-    fn pending_return_remains_rooted_when_a_closer_changes_temporaries() -> Result<()> {
+    fn pending_return_traces_only_live_temporaries_after_a_spill() -> Result<()> {
         let mut vm = Lua::new();
         let resource = vm
             .run(b"return setmetatable({},{__close=function() end})")?
@@ -2080,11 +2079,13 @@ print(coroutine.resume(co))
         assert!(frame.spill_extent > 0);
         assert!(matches!(vm.step_frame(&mut frame)?, Step::Call(..)));
         assert_eq!(frame.spill_extent, 0);
-        // A debug callback can replace a temporary while the method runs.
-        frame.write(1, Value::Nil)?;
-        assert_eq!(pending_results(&frame.closing), original);
         vm.emergency_collection();
         assert_eq!(vm.get(id, Value::Int(1)), Value::Int(42));
+        // A debug callback can replace a temporary while the method runs.
+        frame.write(1, Value::Nil)?;
+        assert_eq!(frame.closing, Some((0, Some(original.len()))));
+        vm.emergency_collection();
+        assert!(vm.free_tables.contains(&id));
         frame.accept(vec![Value::Bool(true)])?;
         let mut expected = original;
         expected[0] = Value::Nil;
@@ -2397,4 +2398,17 @@ fn close_handler_sees_repeat_locals() -> Result<()> {
     let proto = crate::codegen::compile_chunk(src, b"=repeat")?;
     Lua::new().run_bytecode(&crate::chunk::dump(&proto, false)?)?;
     Ok(())
+}
+
+#[test]
+fn pending_count_validates_partial_spills_and_empty_results() {
+    assert_eq!(pending_count(0, 0, 0, 0), Some(0));
+    assert_eq!(pending_count(2, 1, 3, 0), None);
+    assert_eq!(pending_count(3, 4, 2, 2), None);
+    assert_eq!(pending_count(1, 5, 2, 3), Some(4));
+    assert_eq!(pending_count(1, 6, 2, 3), None);
+    assert_eq!(
+        pending_count(1, usize::MAX, 2, usize::MAX),
+        Some(usize::MAX - 1)
+    );
 }

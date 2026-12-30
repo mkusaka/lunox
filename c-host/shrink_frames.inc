@@ -19,3 +19,26 @@ static void shrink_frames(lua_State *L) {
     size_t count=sweep_frames(L);
     if (count) request(L,"framebytes",count*sizeof(CallFrame),0,NULL,0);
 }
+
+/* luaD_checkminstack keeps a partially acquired pair after failure.
+ * The worker needs the committed size on either outcome. */
+static int reserve_frames(lua_State *L,size_t *total) {
+    CallFrame **slot=&L->frames;
+    size_t depth=0;
+    while (*slot && (*slot)->handler) { depth++; slot=&(*slot)->next; }
+    *total=depth;
+    while (*slot) {
+        (*total)++;
+        slot=&(*slot)->next;
+    }
+    if (depth>=198) return 0;
+    while (*total<depth+2) {
+        CallFrame *fresh=client_resize(L,NULL,0,sizeof(*fresh));
+        if (!fresh) return 0;
+        *fresh=(CallFrame){0};
+        *slot=fresh;
+        slot=&fresh->next;
+        (*total)++;
+    }
+    return 1;
+}

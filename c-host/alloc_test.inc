@@ -1713,6 +1713,108 @@ static void shutdown_main_stack(void) {
     lua_close(L);
 }
 
+static int check_caller_yield(lua_State *L) {
+    lua_State *caller=lua_tothread(L,1);
+    assert(caller && lua_isyieldable(L));
+    assert(lua_isyieldable(caller)==lua_toboolean(L,2));
+    if (lua_toboolean(L,3)) {
+        lua_pushliteral(L,"child failure");
+        return lua_error(L);
+    }
+    return 0;
+}
+
+static int nested_caller_yield(lua_State *L) {
+    int n=-1, expected=lua_toboolean(L,1);
+    assert(lua_isyieldable(L)==expected);
+    for (int fail=1;fail>=0;--fail) {
+        lua_State *t=lua_newthread(L);
+        lua_pushcfunction(t,check_caller_yield);
+        lua_pushthread(L);
+        lua_xmove(L,t,1);
+        lua_pushboolean(t,expected);
+        lua_pushboolean(t,fail);
+        int status=lua_resume(t,L,3,&n);
+        assert(status==(fail ? LUA_ERRRUN : LUA_OK));
+        assert(lua_isyieldable(L)==expected);
+        assert(lua_closethread(t,L)==status);
+        assert(lua_isyieldable(L)==expected);
+        lua_pop(L,1);
+    }
+    return 0;
+}
+
+static void parked_caller_yield(void) {
+    lua_State *L=luaL_newstate();
+    assert(L);
+    for (int step=0; step<4; ++step) {
+        if (step==1) assert(lua_closethread(L,NULL)==LUA_OK);
+        lua_pushcfunction(L,nested_caller_yield);
+        lua_pushboolean(L,step==2);
+        if (step==2) {
+            int n=-1;
+            assert(lua_resume(L,NULL,1,&n)==LUA_OK && n==0);
+        } else lua_call(L,1,0);
+        assert(lua_isyieldable(L)==(step!=0));
+    }
+    lua_State *t=lua_newthread(L);
+    lua_pushcfunction(t,nested_caller_yield);
+    lua_pushboolean(t,0);
+    lua_call(t,1,0);
+    assert(lua_isyieldable(t));
+    lua_close(L);
+}
+
+static int suspended_callee(lua_State *L) {
+    lua_pushinteger(L,10);
+    return lua_yield(L,0);
+}
+
+static int suspended_continue(lua_State *L,int status,lua_KContext ctx) {
+    assert(status==LUA_YIELD && ctx==17);
+    assert(lua_gettop(L)==1 && lua_tointeger(L,1)==55);
+    return 1;
+}
+
+static int suspended_caller(lua_State *L) {
+    int protected_call=lua_toboolean(L,1);
+    lua_settop(L,0);
+    lua_pushinteger(L,30);
+    lua_pushcfunction(L,suspended_callee);
+    lua_pushinteger(L,9);
+    if (protected_call) lua_pcallk(L,1,0,0,17,suspended_continue);
+    else lua_callk(L,1,0,17,suspended_continue);
+    abort();
+}
+
+static void suspended_caller_slots(void) {
+    lua_State *L=luaL_newstate();
+    assert(L);
+    luaL_openlibs(L);
+    for (int protected_call=0;protected_call<=1;++protected_call) {
+        lua_State *t=lua_newthread(L);
+        lua_setglobal(L,"thread");
+        lua_pushcfunction(t,suspended_caller);
+        lua_pushboolean(t,protected_call);
+        int n=-1;
+        assert(lua_resume(t,L,1,&n)==LUA_YIELD && n==0);
+        lua_Debug ar;
+        assert(lua_getstack(t,1,&ar));
+        const char *name=lua_getlocal(t,&ar,1);
+        assert(name && !strcmp(name,"(C temporary)") && lua_tointeger(t,-1)==30);
+        lua_pop(t,1);
+        assert(!lua_getlocal(t,&ar,2));
+        lua_pushinteger(t,44);
+        assert(lua_setlocal(t,&ar,1));
+        assert(luaL_dostring(L,
+            "local name,v=debug.getlocal(thread,1,1); assert(v==44); "
+            "assert(debug.setlocal(thread,1,1,55)==name)")==LUA_OK);
+        lua_gc(L,LUA_GCCOLLECT);
+        assert(lua_resume(t,L,0,&n)==LUA_OK && n==1 && lua_tointeger(t,1)==55);
+    }
+    lua_close(L);
+}
+
 static int main_resume_events;
 
 static void main_resume_hook(lua_State *L, lua_Debug *ar) {
@@ -3776,6 +3878,8 @@ static void alloc_test(void) {
     close_base_slots();
     shutdown_main_stack();
     main_resume_debug();
+    parked_caller_yield();
+    suspended_caller_slots();
     native_error_frames();
     preserved_operands(L);
     deferred_metamethods();

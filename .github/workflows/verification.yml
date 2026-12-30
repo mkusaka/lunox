@@ -68,6 +68,7 @@ jobs:
               done
             done
             "$cbmc" verification/host_copies.c "${flags[@]}" --unwind 6 --unwinding-assertions || status=1
+            "$cbmc" verification/host_callbacks.c "${flags[@]}" --unwind 6 --unwinding-assertions || status=1
             "$cbmc" verification/host_hooks.c "${flags[@]}" --unwind 5 --unwinding-assertions || status=1
             "$cbmc" verification/host_resize.c -DVERIFY_RESIZE "${flags[@]}" --unwind 6 --unwinding-assertions || status=1
             exit "$status"

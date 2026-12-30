@@ -1906,7 +1906,7 @@ impl Lua {
                     env.varargs = Varargs::Named(id);
                 }
             }
-            match self.block(&mut env, &closure.body)? {
+            match self.block_from(&mut env, &closure.body, 0)? {
                 Flow::Continue => {
                     self.implicit_return_hook(&env, closure.lines.return_line)?;
                     return Ok(Vec::new());
@@ -1931,7 +1931,7 @@ impl Lua {
     }
 
     fn execute(&mut self, env: &mut Env, block: &Block) -> Result<Values> {
-        match self.block(env, block)? {
+        match self.block_from(env, block, 0)? {
             Flow::Continue => {
                 if self.debug_state.hook_enabled
                     && let Some(chunk) = &env.captured
@@ -2168,11 +2168,34 @@ impl Lua {
     }
 
     fn block(&mut self, env: &mut Env, block: &Block) -> Result<Flow> {
+        let base = env.bindings.len();
+        self.block_from(env, block, base)
+    }
+
+    fn block_from(&mut self, env: &mut Env, block: &Block, base: usize) -> Result<Flow> {
         let mut closers = Vec::new();
         let result = self.statements(env, block, &mut closers);
+        self.leave_block(env, base, closers, result)
+    }
+
+    fn leave_block(
+        &mut self,
+        env: &mut Env,
+        base: usize,
+        mut closers: Vec<Slot>,
+        result: Result<Flow>,
+    ) -> Result<Flow> {
         if closers.is_empty() {
             return result;
         }
+        if matches!(result, Ok(Flow::Continue | Flow::Break | Flow::Goto(_))) {
+            locals::detach_scope(env, base, &mut closers);
+        }
+        let returning = match &result {
+            Ok(Flow::Returning(view)) => Some(view.frame(env)),
+            _ => None,
+        };
+        let env = returning.as_ref().unwrap_or(env);
         let owner = env.active_owner(self);
         self.roots.env(env, owner);
         if let Some(locals) = self.debug_state.locals.last_mut() {
@@ -2298,7 +2321,19 @@ impl Lua {
                     if target < pc {
                         let index = bindings.partition_point(|entry| entry.0 < target);
                         if let Some(&(_, depth, _, _)) = bindings.get(index) {
-                            self.unwind(closers.split_off(depth), Ok(()))?;
+                            if depth < closers.len() {
+                                let base = env
+                                    .bindings
+                                    .len()
+                                    .checked_sub(bindings.len() - index)
+                                    .ok_or("invalid goto binding depth")?;
+                                self.leave_block(
+                                    env,
+                                    base,
+                                    closers.split_off(depth),
+                                    Ok(Flow::Continue),
+                                )?;
+                            }
                             for (_, _, name, old) in bindings.drain(index..).rev() {
                                 Rc::make_mut(&mut env.bindings).pop();
                                 if let Some(slot) = old {
@@ -2447,14 +2482,7 @@ impl Lua {
                             Ok(flow)
                         }
                     });
-                // Both paths out of the test still expose the iteration's
-                // locals to debug.getlocal from a closing metamethod.
-                if !pending.is_empty()
-                    && let Some(locals) = self.debug_state.locals.last_mut()
-                {
-                    locals.source(&scope);
-                }
-                let flow = self.close_targets(pending, result)?;
+                let flow = self.leave_block(&mut scope, env.bindings.len(), pending, result)?;
                 self.roots.restore(mark);
                 match flow {
                     Flow::Continue => {}

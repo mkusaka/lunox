@@ -477,6 +477,8 @@ and control flow through callbacks.
   A main thread entered by `lua_resume` can yield, and its base remains
   yieldable after resume or reset. Its hooks stay installed, and failed
   frames remain available to `lua_getstack` until reset.
+  When a child queries its caller with `lua_isyieldable`, it sees the
+  enclosing `lua_call` boundary even after a previous resume or reset.
   `lua_close` unwinds pending main-thread
   close methods with an initially clean status, leaving child threads alone.
   Refused resume attempts leave the result count untouched.
@@ -484,7 +486,9 @@ and control flow through callbacks.
   through the thread and debug APIs. An edited to-be-closed slot uses
   its replacement value on resume or reset. On that exposed frame,
   `lua_settop`, `lua_toclose` and `lua_closeslot` update which slots
-  remain to be closed. The caller's prefix stays rooted
+  remain to be closed. While a callee is suspended, debug local reads
+  and writes to the saved `lua_callk` or `lua_pcallk` caller reach the
+  slots that its continuation will receive. The caller's prefix stays rooted
   until it reappears on return or the thread is closed.
   Transport failure and process-wide exhaustion can still
   abort the process. The adapter distinguishes the interned memory-error

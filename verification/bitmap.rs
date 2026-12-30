@@ -1309,10 +1309,10 @@ fn scan_function(id:usize,wrapper:Option<usize>,callbacks:&[Value],upvalues:&[Va
 #[derive(Clone,Copy)]
 enum ThreadState { Inactive, New(Value), Failed(Value), Suspended }
 
-// Slices are snapshots of the borrowed slots in runtime order. For Lua
-// frames the pending slice is pending_results, not a register window.
+// Slices are snapshots of the borrowed slots in runtime order. A Lua
+// RETURN keeps only an arity while closing, so the registers suffice.
 enum ActivationView<'a> {
-    Lua(Option<usize>, &'a [Value], &'a [Value], &'a [Value], &'a [Value], &'a [Value]),
+    Lua(Option<usize>, &'a [Value], &'a [Value], &'a [Value], &'a [Value]),
     Api(&'a [Value], &'a [Value], &'a [Value], &'a [Value]),
     Closing(Value),
     Protected(Option<Value>),
@@ -1326,9 +1326,9 @@ spec fn owner_slot(id:Option<usize>) -> Seq<Value> {
 
 spec fn activation_values(frame:&ActivationView) -> Seq<Value> {
     match frame {
-        ActivationView::Lua(owner,regs,up,pending,varargs,closers) =>
+        ActivationView::Lua(owner,regs,up,varargs,closers) =>
             owner_slot(*owner)+regs@+(if owner.is_some() { Seq::empty() } else { up@ })
-                +pending@+varargs@+closers@,
+                +varargs@+closers@,
         ActivationView::Api(values,up,returning,close) => values@+up@+returning@+close@,
         ActivationView::Closing(v) => seq![*v],
         ActivationView::Protected(Some(v)) => seq![*v],
@@ -1367,7 +1367,7 @@ fn trace_frame(out:&mut Vec<Value>,frame:&ActivationView)
 {
     let ghost before=out@;
     match frame {
-        ActivationView::Lua(owner,regs,up,pending,varargs,closers) => {
+        ActivationView::Lua(owner,regs,up,varargs,closers) => {
             if let Some(i)=owner { out.push(Value::Function(*i)); }
             let ghost head=owner_slot(*owner);
             assert(out@ =~= before+head);
@@ -1375,15 +1375,13 @@ fn trace_frame(out:&mut Vec<Value>,frame:&ActivationView)
             if owner.is_none() { append_frame_group(out,*up); }
             let ghost direct=if owner.is_some() { Seq::empty() } else { up@ };
             assert(out@ =~= before+head+regs@+direct);
-            append_frame_group(out,*pending);
             append_frame_group(out,*varargs);
             append_frame_group(out,*closers);
             proof {
                 vstd::seq_lib::lemma_concat_associative(before,head,regs@);
                 vstd::seq_lib::lemma_concat_associative(before,head+regs@,direct);
-                vstd::seq_lib::lemma_concat_associative(before,head+regs@+direct,pending@);
-                vstd::seq_lib::lemma_concat_associative(before,head+regs@+direct+pending@,varargs@);
-                vstd::seq_lib::lemma_concat_associative(before,head+regs@+direct+pending@+varargs@,closers@);
+                vstd::seq_lib::lemma_concat_associative(before,head+regs@+direct,varargs@);
+                vstd::seq_lib::lemma_concat_associative(before,head+regs@+direct+varargs@,closers@);
             }
         }
         ActivationView::Api(values,up,returning,close) => {

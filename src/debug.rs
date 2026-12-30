@@ -101,6 +101,7 @@ pub(super) struct DebugState {
     remaining: u32,
     pub(super) busy: bool,
     pub(super) yieldable_hook: bool,
+    pub(super) parked_nonyieldable: bool,
     pub(super) hook_yield: bool,
     pub(super) native_yield: bool,
     pub(super) stack: Values,

@@ -5,36 +5,31 @@ use vstd::prelude::*;
 
 verus! {
 type Values = Vec<Value>;
-type PendingClose = Option<(usize, Option<Values>)>;
+type PendingClose = Option<(usize, Option<usize>)>;
 
 enum CloseAction {
     Continue,
     Call(Slot),
-    Return(Values),
+    Return(usize),
 }
 
-spec fn roots(pending:PendingClose) -> Seq<Value> {
-    match pending {
-        Some((_,Some(values))) => values@,
-        _ => Seq::empty(),
-    }
-}
-
-spec fn done(values:Option<Values>) -> CloseAction {
+spec fn done(values:Option<usize>) -> CloseAction {
     match values {
         Some(list) => CloseAction::Return(list),
         None => CloseAction::Continue,
     }
 }
 
-    fn pending_results(pending: &PendingClose) -> (out: &[Value])
-        ensures out@==roots(*pending),
+    fn pending_count(begin: usize, end: usize, regs: usize, spill: usize) -> (out: Option<usize>)
+        ensures
+            out.is_some() == (begin<=regs && begin<=end && end<=regs+spill),
+            out.is_some() ==> begin+out.unwrap()==end,
     {
         // START RUST
-        match pending {
-            Some((_, Some(values))) => values.as_slice(),
-            _ => &[],
+        if begin > regs || end < begin || (end > regs && end - regs > spill) {
+            return None;
         }
+        Some(end - begin)
         // END RUST
     }
 
@@ -72,9 +67,9 @@ spec fn done(values:Option<Values>) -> CloseAction {
     }
 
 // A successful method returns control to this state unchanged, regardless
-// of its result list or any mutation of the source registers. At each
-// interval the frame presents the initial list to the root scanner.
-fn run(stack:&mut CloseStack,base:usize,results:Option<Values>) -> (out:(Vec<Value>,CloseAction))
+// of its result list or any mutation of the source registers. The frame
+// keeps a count and the live registers supply all outgoing roots.
+fn run(stack:&mut CloseStack,base:usize,results:Option<usize>) -> (out:(Vec<Value>,CloseAction))
     requires
         old(stack).registers.len()==old(stack).values.len(), sorted(old(stack).registers@),
         results.is_some() ==> base==0,
@@ -124,8 +119,7 @@ fn run(stack:&mut CloseStack,base:usize,results:Option<Values>) -> (out:(Vec<Val
             assert(results.is_some() ==> n==0);
             return (calls,action);
         };
-        let snapshot=pending_results(&pending);
-        assert(snapshot@==roots(initial));
+        assert(pending==initial);
         let ghost prefix=calls@;
         let args=crate::close_arguments(value,None);
         assert(args.len()==1);
@@ -144,9 +138,9 @@ verus! {
 // Successful ordinary callbacks are followed by one failing callback.
 // Its registration has already been consumed when unwinding switches
 // to the protected path. The latter must also close any outer entries
-// below the CLOSE level. A saved RETURN list can never be delivered.
+// below the CLOSE level. A pending RETURN can never be delivered.
 fn interrupted(prefix:&mut super::Stack,stack:&mut CloseStack,base:usize,
-               results:Option<Values>,handler:Option<Value>,depth:Option<usize>,
+               results:Option<usize>,handler:Option<Value>,depth:Option<usize>,
                failure:super::Failure,reports:&Vec<super::Report>)
     -> (out:Option<(Vec<Value>,Vec<super::Call>,Value)>)
     requires
@@ -190,8 +184,7 @@ fn interrupted(prefix:&mut super::Stack,stack:&mut CloseStack,base:usize,
         let ghost n=stack.values.len();
         assert(regs[n-1]>=base);
         let CloseAction::Call(value)=advance_close(stack,&mut pending) else {return None;};
-        let snapshot=pending_results(&pending);
-        assert(snapshot@==roots(Some((base,results))));
+        assert(pending==Some((base,results)));
         let ghost before=ordinary@;
         let args=crate::close_arguments(value,None);
         assert(args.len()==1);
@@ -249,7 +242,7 @@ fn live_result(cell:&Slot) -> (value:Value)
         // END RUST
     }
 
-// The original return values are roots across the full close sequence.
+// The output buffer is arbitrary scratch of the validated length.
 // The returned arity comes from that sequence, but each position is
 // sampled from the register bank after the last successful callback.
 fn complete_return(stack:&mut CloseStack,results:Values,start:usize,regs:&[Slot])
@@ -266,8 +259,10 @@ fn complete_return(stack:&mut CloseStack,results:Values,start:usize,regs:&[Slot]
         forall |j:int| 0<=j<results.len() ==>
             #[trigger] out.unwrap().1@[j]==regs@[start+j],
 {
-    let (calls,action)=run(stack,0,Some(results));
-    let CloseAction::Return(mut values)=action else {return None;};
+    let (calls,action)=run(stack,0,Some(results.len()));
+    let CloseAction::Return(count)=action else {return None;};
+    assert(count==results.len());
+    let mut values=results;
     commit_return(start,regs,&mut values)?;
     Some((calls,values))
 }

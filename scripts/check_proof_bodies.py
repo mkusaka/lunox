@@ -37,7 +37,7 @@ KERNELS = [
     ("vm", "fragments/ordinary", "record_close_success"),
     ("vm", "fragments/ordinary", "finish_close_error"),
     ("bytevm", "fragments/pending", "advance_close"),
-    ("bytevm", "fragments/pending", "pending_results"),
+    ("bytevm", "fragments/pending", "pending_count"),
     ("bytevm", "fragments/pending", "commit_return"),
     ("coroutine", "fragments/protected", "protected_boundary"),
     ("coroutine", "fragments/protected", "recovery_handler"),
@@ -83,7 +83,7 @@ KERNELS = [
     ("gc", "queue", "pop_mark"),
     ("host_api", "queue", "identity"),
     ("gc", "queue", "defer_value"),
-    ("gc", "captures", "cell_cost"),
+    ("gc", "guest_layout", "cell_cost"),
     ("lowering", "fragments/branch", "jump_word"),
     ("lowering", "fragments/branch", "relation"),
     ("lowering", "fragments/branch", "boolean_words"),
@@ -1120,7 +1120,6 @@ def check(module, model, name):
         for cell in self.regs.iter().chain(self.direct_captures()) {
             visit(&cell.borrow());
         }
-        pending_results(&self.closing).iter().for_each(&mut *visit);
         if let Some(extra) = &self.varargs {
             extra.borrow().iter().for_each(&mut *visit);
         }
@@ -1521,8 +1520,12 @@ def check(module, model, name):
         verus = verus.replace(clauses, "        while i < values.len() {")
     if name == "advance_close":
         for call in ("match advance_close(&mut r.closers, &mut r.closing)",
-                     "vm.roots.values(pending_results(&self.closing));",
-                     "pending_results(&self.closing).iter().for_each(&mut *visit);"):
+                     "type PendingClose = Option<(usize, Option<usize>)>;",
+                     "let count = pending_count(a, end, r.regs.len(), r.spill.len())",
+                     "r.closing = Some((0, Some(count)));",
+                     "let mut values = vec![Value::Nil; count];",
+                     ".frame(self.mark, &self.regs, self.direct_captures()),",
+                     "for cell in self.regs.iter().chain(self.direct_captures()) {"):
             if rust.count(call) != 1:
                 raise ValueError("pending return dispatch or roots changed")
         if "r.closing.take()" in rust:
@@ -1562,7 +1565,19 @@ def check(module, model, name):
         restore = """if target < pc {
                         let index = bindings.partition_point(|entry| entry.0 < target);
                         if let Some(&(_, depth, _, _)) = bindings.get(index) {
-                            self.unwind(closers.split_off(depth), Ok(()))?;
+                            if depth < closers.len() {
+                                let base = env
+                                    .bindings
+                                    .len()
+                                    .checked_sub(bindings.len() - index)
+                                    .ok_or("invalid goto binding depth")?;
+                                self.leave_block(
+                                    env,
+                                    base,
+                                    closers.split_off(depth),
+                                    Ok(Flow::Continue),
+                                )?;
+                            }
                             for (_, _, name, old) in bindings.drain(index..).rev() {
                                 Rc::make_mut(&mut env.bindings).pop();
                                 if let Some(slot) = old {
@@ -1580,7 +1595,21 @@ def check(module, model, name):
         }
         if level < self.top {
             self.emit("CLOSE", level, 0, 0)?;"""
-        if vm.count(logging) != 1 or vm.count(restore) != 1:
+        lexical_close = """        if matches!(result, Ok(Flow::Continue | Flow::Break | Flow::Goto(_))) {
+            locals::detach_scope(env, base, &mut closers);
+        }
+        let returning = match &result {
+            Ok(Flow::Returning(view)) => Some(view.frame(env)),
+            _ => None,
+        };
+        let env = returning.as_ref().unwrap_or(env);
+        let owner = env.active_owner(self);
+        self.roots.env(env, owner);
+        if let Some(locals) = self.debug_state.locals.last_mut() {
+            locals.source(env);
+        }
+        self.close_targets(closers, result)"""
+        if vm.count(logging) != 1 or vm.count(restore) != 1 or vm.count(lexical_close) != 1:
             raise ValueError("review backward goto binding log and close depth")
         if compiler.count(levels) != 1 or compiler.count(jump) != 1:
             raise ValueError("review nonterminal label level and CLOSE emission")
@@ -1875,7 +1904,9 @@ def check(module, model, name):
             raise ValueError("compiler inline literal capacity changed")
     if name == "external_bytes":
         gc = (ROOT / "src/gc.rs").read_text(encoding="utf8")
-        exports = """                    bytes += strings.charge(super::ByteKey::Borrowed(b"not enough memory"));
+        exports = """                    bytes += 1624 + 128 * 8 + peer.thread_cost(&self.threads);
+                    bytes += u128::from(peer.extra_string_kib) * 1024;
+                    bytes += strings.charge(super::ByteKey::Borrowed(b"not enough memory"));
                     for (length, key) in peer.string_exports() {
                         bytes += match key {
                             Some(key) => strings.charge(key),
@@ -1888,6 +1919,30 @@ def check(module, model, name):
                     }"""
         if gc.count(exports) != 1:
             raise ValueError("review export and external string census order")
+    if name == "cell_cost":
+        closures = """                let mut seen = BTreeSet::new();
+                let root = self
+                    .debug_state
+                    .root_chunk
+                    .as_ref()
+                    .and_then(|chunk| chunk.locals.get("_ENV"));
+                if let Some(slot) = root {
+                    seen.insert(super::Rc::as_ptr(slot));
+                }
+                let mut charge = |slot: &Slot| cell_cost(seen.insert(Rc::as_ptr(slot)));
+                for closure in self.functions.iter().flatten() {
+                    bytes += closure_bytes(false, closure.locals.len());
+                    bytes += closure.locals.values().map(&mut charge).sum::<u128>();
+                }
+                for function in self.byte_functions.values() {
+                    bytes += closure_bytes(false, function.upvalues.len());
+                    bytes += function.upvalues.iter().map(&mut charge).sum::<u128>();
+                }
+                for slots in self.callback_slots.values() {
+                    bytes += closure_bytes(true, slots.len());
+                }"""
+        if rust.count(closures) != 1:
+            raise ValueError("review shared upvalue identity and closure census order")
     if name == "string_bytes":
         charge = """impl StringCensus {
     fn charge(&mut self, key: super::ByteKey) -> u128 {

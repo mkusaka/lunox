@@ -350,6 +350,66 @@ fn install_owners(c:&mut StringCensus,src:&[(u64,bool)],Ghost(h):Ghost<Seq<Strin
     total
 }
 
+// Thread bytes are supplied by the stack census. The OOM token denotes
+// the contents of the borrowed 17-byte diagnostic on the host path.
+pub(crate) struct HostLayout {
+    threads:u128,
+    extra_kib:u32,
+    oom:u64,
+    copies:Vec<Export>,
+    external:Vec<(u64,bool)>,
+}
+
+pub(crate) closed spec fn host_projection(peer:Option<&HostLayout>) -> (Seq<StringRef>,Set<u64>,int) {
+    match peer {
+        None=>(Seq::empty(),Set::empty(),0),
+        Some(p)=>{
+            let memory=(17usize,p.oom,0u64);
+            let (history,orphan)=exports(p.copies@,seq![memory],p.copies@.len());
+            let (ids,headers)=owners(p.external@,p.external@.len());
+            (history,ids,1624+128*8+p.threads+p.extra_kib*1024+census(history)+orphan+headers)
+        },
+    }
+}
+
+pub(crate) closed spec fn host_ready(peer:Option<&HostLayout>) -> bool {
+    &&& host_projection(peer).2<=u128::MAX
+    &&& match peer { Some(p)=>p.copies.len()<=9223372036854775807int, None=>true }
+}
+
+pub(crate) fn seed_strings(peer:Option<&HostLayout>) -> (out:(StringCensus,u128))
+    requires
+        usize::MAX<=u64::MAX,host_ready(peer),
+        obeys_cmp::<u64>(),obeys_cmp_concrete_eq::<u64>(),
+        borrowed_key_ordering_matches::<u64,u64>(),
+    ensures ({
+        let (history,ids,cost)=host_projection(peer);
+        &&& tracks(&out.0,history)
+        &&& out.0.external@==ids
+        &&& out.1==cost
+    }),
+{
+    let mut strings=StringCensus{
+        short:BTreeSet::new(),long:BTreeSet::new(),external:BTreeSet::new(),
+    };
+    let ghost empty=Seq::<StringRef>::empty();
+    assert(seen(empty)==Set::<(bool,u64)>::empty());
+    assert(tracks(&strings,empty));
+    let Some(p)=peer else {return (strings,0);};
+    let memory=(17usize,p.oom,0u64);
+    let ghost initial=seq![memory];
+    assert(observed(empty,(memory,None),strings.external@) =~= initial);
+    let a=charge_string(&mut strings,(memory,None),Ghost(empty));
+    let b=charge_exports(&mut strings,p.copies.as_slice(),Ghost(initial));
+    let ghost after=exports(p.copies@,initial,p.copies@.len());
+    assert(a+b==census(after.0)+after.1);
+    let c=install_owners(&mut strings,p.external.as_slice(),Ghost(after.0));
+    assert(host_projection(peer).2==1624+128*8+p.threads+p.extra_kib*1024+a+b+c);
+    let bytes=1624+128*8+p.threads+(p.extra_kib as u128)*1024+a+b+c;
+    (strings,bytes)
+}
+
+
 // Projection of the upvalue census. Tokens represent stable allocation
 // identity, not the binding's current value. The history may contain
 // duplicates, and the active environment may already be in the history.
@@ -423,6 +483,164 @@ fn account(history:&mut Vec<u64>, slots:&[u64]) -> (size:u128)
     }
     assert(slots@.take(i as int) =~= slots@);
     bytes
+}
+
+    fn cell_cost(fresh: bool) -> (out: u128)
+        ensures out == if fresh { 40int } else { 0int },
+    {
+        // START RUST
+        if fresh { 40 } else { 0 }
+        // END RUST
+    }
+
+// The production census uses the boolean returned by ordered-set
+// insertion. Relate that result to the same history as the linear scan.
+fn account_ordered(seen:&mut BTreeSet<u64>,slots:&[u64],Ghost(h):Ghost<Seq<u64>>) -> (size:u128)
+    requires
+        slots.len()<=u64::MAX,obeys_cmp::<u64>(),obeys_cmp_concrete_eq::<u64>(),
+        btree_set_inv(old(seen)),old(seen)@==members(h),
+    ensures
+        btree_set_inv(final(seen)),final(seen)@==members(h+slots@),
+        size==closure_cost(false,slots.len())+extra(h,slots@),
+        size<=32+48*slots.len(),
+{
+    let mut bytes=closure_bytes(false,slots.len());
+    let mut i=0usize;
+    assert(h+slots@.take(0) =~= h);
+    while i<slots.len()
+        invariant
+            i<=slots.len()<=u64::MAX,
+            obeys_cmp::<u64>(),obeys_cmp_concrete_eq::<u64>(),
+            btree_set_inv(seen),seen@==members(h+slots@.take(i as int)),
+            bytes==closure_cost(false,slots.len())+extra(h,slots@.take(i as int)),
+            bytes<=closure_cost(false,slots.len())+40*i,
+        decreases slots.len()-i,
+    {
+        let ghost previous=h+slots@.take(i as int);
+        let ghost next=slots@.take(i+1);
+        assert(next.last()==slots@[i as int]);
+        assert(next.drop_last() =~= slots@.take(i as int));
+        assert((h+next).drop_last() =~= previous);
+        assert((h+next).last()==next.last());
+        let fresh=seen.insert(slots[i]);
+        assert(fresh==!members(previous).contains(next.last()));
+        assert(seen@==members(h+next));
+        bytes+=cell_cost(fresh);
+        i+=1;
+    }
+    assert(slots@.take(i as int) =~= slots@);
+    bytes
+}
+
+spec fn closures(src:Seq<Vec<u64>>,h:Seq<u64>,n:nat) -> (Seq<u64>,int)
+    decreases n,
+{
+    if n==0 { (h,0) } else {
+        let (prior,cost)=closures(src,h,(n-1) as nat);
+        let slots=src[n-1]@;
+        (prior+slots,cost+closure_cost(false,slots.len() as usize)+extra(prior,slots))
+    }
+}
+
+// Run first on resolved closure locals and again on bytecode captures.
+// A shared ordered set carries the charged environment and earlier rows.
+fn charge_closures(seen:&mut BTreeSet<u64>,rows:&[Vec<u64>],Ghost(h):Ghost<Seq<u64>>) -> (out:u128)
+    requires
+        usize::MAX<=u64::MAX,rows.len()<=288230376151711744int,
+        obeys_cmp::<u64>(),obeys_cmp_concrete_eq::<u64>(),
+        btree_set_inv(old(seen)),old(seen)@==members(h),
+    ensures
+        btree_set_inv(final(seen)),
+        final(seen)@==members(closures(rows@,h,rows@.len()).0),
+        out==closures(rows@,h,rows@.len()).1,
+{
+    let mut i=0usize;
+    let mut total=0u128;
+    while i<rows.len()
+        invariant
+            usize::MAX<=u64::MAX,i<=rows.len()<=288230376151711744int,
+            obeys_cmp::<u64>(),obeys_cmp_concrete_eq::<u64>(),
+            btree_set_inv(seen),seen@==members(closures(rows@,h,i as nat).0),
+            total==closures(rows@,h,i as nat).1,
+            total<=i*(32+48*(u64::MAX as int)),
+        decreases rows.len()-i,
+    {
+        let ghost history=closures(rows@,h,i as nat).0;
+        let slots=&rows[i];
+        let bytes=account_ordered(seen,slots.as_slice(),Ghost(history));
+        total+=bytes;
+        assert(seen@==members(closures(rows@,h,(i+1) as nat).0));
+        assert(total==closures(rows@,h,(i+1) as nat).1);
+        i+=1;
+    }
+    total
+}
+
+spec fn callback_cost(slots:Seq<usize>,n:nat) -> int
+    decreases n,
+{
+    if n==0 { 0int }
+    else { callback_cost(slots,(n-1) as nat)+closure_cost(true,slots[n-1]) }
+}
+
+fn callbacks(slots:&[usize]) -> (out:u128)
+    requires usize::MAX<=u64::MAX,slots.len()<=288230376151711744int,
+    ensures out==callback_cost(slots@,slots@.len()),
+{
+    let mut i=0usize;
+    let mut total=0u128;
+    while i<slots.len()
+        invariant
+            usize::MAX<=u64::MAX,i<=slots.len()<=288230376151711744int,
+            total==callback_cost(slots@,i as nat),total<=i*(32+16*(u64::MAX as int)),
+        decreases slots.len()-i,
+    {
+        let bytes=closure_bytes(true,slots[i]);
+        assert(bytes<=32+16*(u64::MAX as int));
+        total+=bytes;
+        assert(total==callback_cost(slots@,(i+1) as nat));
+        i+=1;
+    }
+    total
+}
+
+spec fn environment(root:Option<u64>) -> Seq<u64> {
+    match root { None=>Seq::empty(),Some(id)=>seq![id] }
+}
+
+pub(crate) closed spec fn function_cost(root:Option<u64>,locals:Seq<Vec<u64>>,
+                                       upvalues:Seq<Vec<u64>>,slots:Seq<usize>) -> int {
+    let (history,first)=closures(locals,environment(root),locals.len());
+    first+closures(upvalues,history,upvalues.len()).1+callback_cost(slots,slots.len())
+}
+
+// Seed the shared set exactly once, even if the same environment is
+// later observed in a resolved closure and in several bytecode frames.
+pub(crate) fn function_census(root:Option<u64>,locals:&[Vec<u64>],upvalues:&[Vec<u64>],slots:&[usize])
+    -> (out:u128)
+    requires
+        usize::MAX<=u64::MAX,obeys_cmp::<u64>(),obeys_cmp_concrete_eq::<u64>(),
+        locals.len()<=288230376151711744int,upvalues.len()<=288230376151711744int,
+        slots.len()<=288230376151711744int,
+        function_cost(root,locals@,upvalues@,slots@)<=u128::MAX,
+    ensures out==function_cost(root,locals@,upvalues@,slots@),
+{
+    let mut seen=BTreeSet::<u64>::new();
+    assert(btree_set_inv(&seen));
+    if let Some(id)=root {
+        seen.insert(id);
+        assert(seq![id].last()==id);
+        assert(seq![id].drop_last() =~= Seq::<u64>::empty());
+        assert(seen@==members(seq![id]));
+    }
+    let ghost initial=environment(root);
+    assert(seen@==members(initial));
+    let a=charge_closures(&mut seen,locals,Ghost(initial));
+    let ghost prior=closures(locals@,initial,locals@.len()).0;
+    let b=charge_closures(&mut seen,upvalues,Ghost(prior));
+    let c=callbacks(slots);
+    assert(a+b+c==function_cost(root,locals@,upvalues@,slots@));
+    a+b+c
 }
 
 proof fn second_reference(history:Seq<u64>, id:u64)

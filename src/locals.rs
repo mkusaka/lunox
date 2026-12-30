@@ -28,6 +28,20 @@ pub(super) fn extra_field(extra: Option<&Extra>, key: Option<Key>) -> Value {
     })
 }
 
+// A lexical CLOSE separates only the leaving stack suffix from captured
+// cells. Older bindings must still share edits with surrounding closures.
+// Close markers are registered in declaration order.
+pub(super) fn detach_scope(env: &mut Env, base: usize, closers: &mut [Slot]) {
+    let mut pending = closers.iter_mut().peekable();
+    for (_, cell) in Rc::make_mut(&mut env.bindings).iter_mut().skip(base) {
+        let copy = Rc::new(RefCell::new(cell.borrow().clone()));
+        if let Some(marker) = pending.next_if(|slot| Rc::ptr_eq(slot, cell)) {
+            *marker = copy.clone();
+        }
+        *cell = copy;
+    }
+}
+
 // A RETURN with active close handlers first separates the stack from
 // captured upvalues. Keep the mapping across nested block unwinds so
 // later closers and the debugger share the same editable stack slots.
@@ -79,6 +93,18 @@ impl Returning {
             live: Rc::new(live),
             results,
         }
+    }
+
+    // At RETURN the lexical stack has become a detached debug view.
+    // Keep its live cells and the closure captures, dropping any stale
+    // lexical references to objects overwritten by a close callback.
+    pub(super) fn frame(&self, env: &Env) -> Env {
+        let mut frame = env.clone();
+        frame.bindings = self.live.clone();
+        if let Some(closure) = &env.captured {
+            frame.locals = closure.locals.clone();
+        }
+        frame
     }
 
     pub(super) fn publish(&self, vm: &mut Lua, closers: &mut [Slot]) {
@@ -299,7 +325,8 @@ impl Lua {
             let slots = if level == 0 && (self.threads.visible_callback(id) || failed.is_some()) {
                 Some(self.host_slots(id))
             } else {
-                self.threads.failed_parent(id, level)
+                self.threads
+                    .host_parent_slots(id, level, self.debug_state.stack.len())
             };
             if let Some(slots) = slots {
                 let Some(slot) = slots.get_mut(index) else {
@@ -791,5 +818,89 @@ fn debug_replaced_varargs_survive_nested_collection() -> Result<()> {
     Lua::new().run(source)?;
     let proto = crate::codegen::compile_chunk(source, b"@gc.lua")?;
     Lua::new().run_bytecode(&crate::chunk::dump(&proto, false)?)?;
+    Ok(())
+}
+
+#[test]
+fn normal_closes_detach_lexical_cells_but_keep_outer_bindings_live() -> Result<()> {
+    let source = br#"
+        local function implicit(x)
+            local guard <close> = setmetatable({},{__close=function()
+                x=11
+                local name,v=debug.getlocal(2,1)
+                assert(name=="x" and v==1)
+                assert(debug.setlocal(2,1,42)=="x" and x==11)
+            end})
+        end
+        implicit(1)
+        local function scopes()
+            local y=2
+            do
+                local x=1
+                local guard <close> = setmetatable({},{__close=function()
+                    x=11
+                    y=22
+                    assert(select(2,debug.getlocal(2,1))==22)
+                    assert(select(2,debug.getlocal(2,2))==1)
+                    debug.setlocal(2,1,42)
+                    debug.setlocal(2,2,43)
+                    assert(x==11 and y==42)
+                end})
+            end
+            assert(y==42)
+            ::retry::
+            local x=1
+            local guard <close> = setmetatable({},{__close=function()
+                x=11
+                assert(select(2,debug.getlocal(2,2))==1)
+                debug.setlocal(2,2,43)
+                assert(x==11)
+            end})
+            y=y+1
+            if y==43 then goto retry end
+        end
+        scopes()
+        local function rep()
+            repeat
+                local x=1
+                local guard <close> = setmetatable({},{__close=function()
+                    x=11
+                    assert(select(2,debug.getlocal(2,1))==1)
+                    debug.setlocal(2,1,43)
+                    assert(x==11)
+                end})
+            until true
+        end
+        rep()
+    "#;
+    Lua::new().run(source)?;
+    let p = crate::codegen::compile_chunk(source, b"=scope-close")?;
+    Lua::new().run_bytecode(&crate::chunk::dump(&p, false)?)?;
+    Ok(())
+}
+
+#[test]
+fn returning_debug_edits_release_replaced_weak_values() -> Result<()> {
+    let source = br#"
+        local weak=setmetatable({}, {__mode='v'})
+        local function f()
+            local x={}
+            weak[1]=x
+            local guard <close> = setmetatable({},{__close=function()
+                collectgarbage()
+                assert(weak[1]~=nil)
+                assert(debug.setlocal(2,1,42)=='x')
+                collectgarbage()
+                collectgarbage()
+                assert(weak[1]==nil)
+            end})
+            return x
+        end
+        assert(f()==42)
+        assert(coroutine.wrap(f)()==42)
+    "#;
+    Lua::new().run(source)?;
+    let p = crate::codegen::compile_chunk(source, b"=weak-return")?;
+    Lua::new().run_bytecode(&crate::chunk::dump(&p, false)?)?;
     Ok(())
 }

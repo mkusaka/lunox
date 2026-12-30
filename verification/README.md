@@ -322,7 +322,11 @@ record charges fit a nonnegative signed wire value. The projection
 keeps the stack and record charges separate across stack replacement.
 [host_frames.c](host_frames.c) checks the actual shrink routine with
 up to six records, including every possible active prefix. It checks
-which records survive, the reported size and single releases, assuming
+which records survive, the reported size and single releases. The same
+harness passes each surviving list to the production reservation routine
+with success or refusal of either allocation. It checks list order, the
+exact charge including any partial pair, and reuse of existing spares,
+assuming
 a valid acyclic list and an allocator that returns normally. Suspended
 continuations and hidden Rust frames are outside these bounds. The [C host checks](../docs/c-host.md)
 also cover the shared C growth and index arithmetic with CBMC in
@@ -2090,6 +2094,11 @@ owner's length independently. `install_owners` populates the exclusion
 set without changing either history of charged strings. Each registration
 adds the 32- or 48-byte header from `external_bytes`, even when two owner
 tokens coincide. The checker guards export processing before this step.
+`seed_strings` starts with three empty sets and no charges. With a host,
+it includes the state block, the initial string table, the supplied thread
+charge, extra string storage and the out-of-memory diagnostic. It then
+processes exports and external owners in order. The diagnostic's content
+token and the host inventories are supplied by the caller.
 The model assumes accurate identity tokens and separate domains for short
 and long strings. It does not verify pointer provenance, set internals,
 source closure slot enumeration or the total returned to Lua by GC.
@@ -2098,9 +2107,16 @@ For resolved Lua closures, `account` models the collector's additional
 40 bytes per newly encountered upvalue. Every pointer slot contributes
 to the closure cost, including repeated references. The history may
 already include the current chunk's environment and previous closures.
-A linear scan of identity tokens implements set membership in this
-model. The set implementation, lexical capture resolution and accuracy
-of the guest-size constants are assumptions.
+The linear scan and `account_ordered` both compute the same charge.
+The latter calls the checked `cell_cost` with the return value of ordered
+set insertion. `charge_closures` preserves membership across rows of
+locals or bytecode captures. It bounds each call at 2⁵⁸ rows so the sum
+fits for all 64-bit slot counts. `function_census` seeds the shared set
+from the active environment, visits both groups in order and adds the
+costs of C closures. This assumes their combined cost fits in 128 bits.
+The checker guards the three loops and the
+initial environment. Set internals, lexical capture resolution and the
+guest-size constants remain assumptions.
 
 For a fixed lexical nesting chain, `exactly_required` proves that
 propagation over a finite sequence of resolved references marks a
@@ -2373,3 +2389,14 @@ The source checker anchors the load and commit loops, comparator and
 request boundaries. The C fixture `captured_error_slots` checks writes
 through the exposed stack, a closure on a second thread, a protected
 call on the failed thread itself, and direct `lua_setupvalue` before GC.
+
+### Native callback handles
+
+[host_callbacks.c](host_callbacks.c) uses the same catalog lookup,
+publication and address resolution as the client. Its two-entry inline
+array exercises a stack relocation, parent and child views, and two
+growths. Each growth can fail once before retry. The allocator model
+preserves old entries on successful moves and the original allocation
+on refusal. This harness checks handle stability and publication
+under those assumptions. The separate allocator tests use the full
+40-entry inline array and the actual Lua allocator interface.

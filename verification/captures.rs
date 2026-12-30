@@ -48,15 +48,6 @@ spec fn ordered(s: Seq<FunctionScope>) -> bool {
         // END RUST
     }
 
-    fn cell_cost(fresh: bool) -> (out: u128)
-        ensures out == if fresh { 40int } else { 0int },
-    {
-        // START RUST
-        if fresh { 40 } else { 0 }
-        // END RUST
-    }
-
-
 // Identity denotes a live Rc allocation, not the value stored in it.
 // The initial set can include the already charged environment slot.
 spec fn charge(slots:Seq<int>, initial:Set<int>) -> nat

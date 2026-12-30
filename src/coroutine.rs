@@ -130,7 +130,7 @@ pub(super) const STACK_OVERFLOW: &str = "coroutine stack overflow";
 
 enum State {
     New(Value),
-    Active { yieldable: bool },
+    Active,
     Suspended(Stack),
     Failed(Stack, Value, bool),
     Dead,
@@ -206,20 +206,45 @@ impl Threads {
     }
 
     #[cfg(feature = "c-host")]
-    pub(super) fn failed_parent(&mut self, id: usize, level: usize) -> Option<&mut Values> {
+    pub(super) fn host_parent_slots(
+        &mut self,
+        id: usize,
+        level: usize,
+        current_depth: usize,
+    ) -> Option<&mut Values> {
         if level == 0 {
             return None;
         }
-        let State::Failed(stack, ..) = self.states.get_mut(&id)? else {
-            return None;
-        };
-        let Activation::Api(frame) = stack.iter_mut().rev().nth(level)? else {
-            return None;
-        };
-        if !frame.direct {
-            return None;
+        match self.states.get_mut(&id)? {
+            State::Failed(stack, ..) => {
+                let Activation::Api(frame) = stack.iter_mut().rev().nth(level)? else {
+                    return None;
+                };
+                if !frame.direct {
+                    return None;
+                }
+                Some(frame.peer_values())
+            }
+            State::Suspended(stack) => {
+                // host_nested_call records the caller's debug depth on a
+                // synthetic protection boundary. That boundary has no Lua
+                // frame of its own, so activation offsets need not match.
+                let depth = if self.current == id {
+                    current_depth
+                } else {
+                    self.debug.get(&id)?.stack.len()
+                };
+                let target = depth.checked_sub(level)?;
+                let position = stack.windows(2).position(|pair| {
+                    matches!(pair[1], Activation::Protected(_, Some(base)) if base == target)
+                })?;
+                let Activation::Api(frame) = &mut stack[position] else {
+                    return None;
+                };
+                Some(frame.peer_values())
+            }
+            _ => None,
         }
-        Some(frame.peer_values())
     }
 
     #[cfg(feature = "c-host")]
@@ -292,12 +317,22 @@ impl Threads {
         }
     }
 
-    fn enter(&mut self, id: usize, depth: usize, state: &mut super::debug::DebugState) -> usize {
-        // A child can query its caller while the caller is inside a native callback.
-        if let Some(State::Active { yieldable }) = self.states.get_mut(&self.current) {
-            *yieldable = self.yield_depth == Some(depth);
-        }
-        self.switch(id, state)
+    fn enter(
+        &mut self,
+        id: usize,
+        depth: usize,
+        state: &mut super::debug::DebugState,
+    ) -> (usize, bool) {
+        // A plain lua_call can have a nonyieldable caller without an
+        // active lua_resume. Record the boundary with the parked frames.
+        let blocked = depth != 0 && self.yield_depth != Some(depth);
+        let previous = std::mem::replace(&mut state.parked_nonyieldable, blocked);
+        (self.switch(id, state), previous)
+    }
+
+    fn leave(&mut self, (id, previous): (usize, bool), state: &mut super::debug::DebugState) {
+        self.switch(id, state);
+        state.parked_nonyieldable = previous;
     }
 
     fn switch(&mut self, id: usize, state: &mut super::debug::DebugState) -> usize {
@@ -387,7 +422,7 @@ impl Threads {
         }
         match self.states.get(&id) {
             Some(State::New(_) | State::Suspended(_)) => "suspended",
-            Some(State::Active { .. }) => "normal",
+            Some(State::Active) => "normal",
             _ => "dead",
         }
     }
@@ -964,19 +999,14 @@ impl Lua {
         args: Values,
         remote_main: bool,
     ) -> std::result::Result<Values, Value> {
-        if (id == 0 && !remote_main)
-            || matches!(self.threads.states.get(&id), Some(State::Active { .. }))
+        if (id == 0 && !remote_main) || matches!(self.threads.states.get(&id), Some(State::Active))
         {
             return Err(bytes("cannot resume non-suspended coroutine"));
         }
         if !remote_main && self.threads.status(id) != "suspended" {
             return Err(bytes("cannot resume dead coroutine"));
         }
-        let (mut stack, mut action) = match self
-            .threads
-            .states
-            .insert(id, State::Active { yieldable: false })
-        {
+        let (mut stack, mut action) = match self.threads.states.insert(id, State::Active) {
             Some(State::New(target)) => (Vec::new(), ByteExit::TailCall(target, args)),
             Some(State::Suspended(stack)) => (stack, ByteExit::Return(args)),
             _ => return Err(bytes("invalid coroutine state")),
@@ -1060,7 +1090,7 @@ impl Lua {
         }
         self.threads.yield_depth = depth;
         self.roots.restore(mark);
-        self.threads.switch(caller, &mut self.debug_state);
+        self.threads.leave(caller, &mut self.debug_state);
         let (state, result) = match outcome {
             Ok(Stop::Yield(values)) => {
                 // Ordinary coroutine yields need no continuation scan.
@@ -1149,17 +1179,13 @@ impl Lua {
         if !remote_main && id == 0 {
             return Err("cannot close a normal coroutine".into());
         }
-        if matches!(self.threads.states.get(&id), Some(State::Active { .. })) {
+        if matches!(self.threads.states.get(&id), Some(State::Active)) {
             return Err(format!(
                 "cannot close a {} coroutine",
                 self.threads.status(id)
             ));
         }
-        let (mut stack, outcome) = match self
-            .threads
-            .states
-            .insert(id, State::Active { yieldable: false })
-        {
+        let (mut stack, outcome) = match self.threads.states.insert(id, State::Active) {
             Some(State::Suspended(stack)) => (stack, Ok(())),
             // lua_close starts with LUA_OK even for an errored main thread.
             Some(State::Failed(stack, _, _)) if shutdown => (stack, Ok(())),
@@ -1177,7 +1203,7 @@ impl Lua {
         let outcome = self.finish_close(stack, outcome);
         self.threads.yield_depth = depth;
         self.roots.restore(mark);
-        self.threads.switch(caller, &mut self.debug_state);
+        self.threads.leave(caller, &mut self.debug_state);
         self.threads.states.insert(id, State::Dead);
         #[cfg(feature = "c-host")]
         if self.threads.peer_prefix.remove(&id).is_some() {
@@ -1400,11 +1426,13 @@ impl Lua {
                     false
                 } else if id == current {
                     self.threads.yield_depth == Some(self.depth)
-                        || (id == 0
-                            && self.depth == 0
-                            && !matches!(state, Some(State::Active { .. })))
+                        || (id == 0 && self.depth == 0 && !matches!(state, Some(State::Active)))
                 } else {
-                    !matches!(state, Some(State::Active { yieldable: false }))
+                    !self
+                        .threads
+                        .debug
+                        .get(&id)
+                        .is_some_and(|frame| frame.parked_nonyieldable)
                 };
                 Ok(vec![Value::Bool(yieldable)])
             }
@@ -2052,7 +2080,7 @@ impl Lua {
         let saved = self.threads.yield_depth.take();
         let result = run(self);
         self.threads.yield_depth = saved;
-        self.threads.switch(caller, &mut self.debug_state);
+        self.threads.leave(caller, &mut self.debug_state);
         result
     }
 
@@ -2125,15 +2153,14 @@ impl Lua {
         let main = id == 0 && self.depth == 0;
         let state = self.threads.states.get(&id);
         let needs_body = matches!(state, None | Some(State::New(Value::Nil) | State::Dead));
-        let refusal = if (!main && id == self.threads.current)
-            || matches!(state, Some(State::Active { .. }))
-        {
-            Some("cannot resume non-suspended coroutine")
-        } else if matches!(state, Some(State::Failed(..))) || (needs_body && slots.is_empty()) {
-            Some("cannot resume dead coroutine")
-        } else {
-            None
-        };
+        let refusal =
+            if (!main && id == self.threads.current) || matches!(state, Some(State::Active)) {
+                Some("cannot resume non-suspended coroutine")
+            } else if matches!(state, Some(State::Failed(..))) || (needs_body && slots.is_empty()) {
+                Some("cannot resume dead coroutine")
+            } else {
+                None
+            };
         if let Some(message) = refusal {
             slots.push(bytes(message));
             let count = resume_count(false, false, slots.len(), 0).unwrap();
@@ -2242,7 +2269,7 @@ impl Lua {
         let main = id == 0 && self.depth == 0;
         if !closing.is_empty()
             && (id != self.threads.current || main)
-            && !matches!(self.threads.states.get(&id), Some(State::Active { .. }))
+            && !matches!(self.threads.states.get(&id), Some(State::Active))
         {
             self.threads
                 .peer_prefix

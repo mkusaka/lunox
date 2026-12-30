@@ -45,34 +45,33 @@ counts and the final replacement. The same script passes Lua 5.5.1.
 ## Ordinary CLOSE and RETURN
 
 [The pending return proof](fragments/pending.rs) checks
-`advance_close` and `pending_results` against the bytecode VM. Every
+`advance_close` and `pending_count` against the bytecode VM. Every
 successful close consumes one eligible resource in reverse order,
-retaining the original result list across each callback. The next
+retaining the result count across each callback. The next
 advance after completion cannot replay the return. CLOSE retains the
 outer registrations below its level. RETURN drains the entire list.
 
-While a method runs, the projected root slice equals the original
-result list. The concrete frame passes this slice to both active root
-refresh and suspended tracing. This matters when the VM materializes a
-scalar spill. Removing the list from the frame before refresh can leave
-the original objects rooted only by mutable registers.
+The checked interval starts in the fixed registers or at their end and
+may extend into a scalar spill. Before the first close callback, the
+frame materializes that spill. Active and suspended frames both trace
+the live register cells. A replaced temporary can therefore become
+unreachable during a callback, including through a weak table.
 
 The regression
-`pending_return_remains_rooted_when_a_closer_changes_temporaries`
-replaces a temporary after the spill is materialized, forces collection
-and checks both the original table contents and the edited return.
+`pending_return_traces_only_live_temporaries_after_a_spill`
+forces collection before and after overwriting a spilled frame's live
+temporary. The Lua fixture `returning_debug_edits_release_replaced_weak_values`
+checks reachability across both ordinary and coroutine invocations.
 After the final transition the runtime reads the same number of values
 from the live return registers. Captured locals have separate cells by
 then, so a closure write and an edit through `debug.setlocal` reach
 different slots. The regression `return_closes_upvalues_before_live_slot_edits`
-covers these edits across a yielding callback. The proof covers the root
-inputs and successful close transitions. The source-checked `commit_return` loop rejects a truncated or overflowing
+covers these edits across a yielding callback. The proof covers interval bounds and successful close transitions. The source-checked `commit_return` loop rejects a truncated or overflowing
 interval before any write. The `complete_return` theorem connects the
 successful drain to a final snapshot of the live slots and establishes
 the output arity and every returned value. A slot represents its final
 contents in this step. Cell detachment and the identity of the concrete
-snapshot remain outside the proof. It
-assumes callback completion preserves the frame's private pending list.
+snapshot remain outside the proof. It assumes callback completion preserves the frame's private pending count.
 It excludes the collector's subsequent graph traversal.
 
 ## Failure while closing a normal scope

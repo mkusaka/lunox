@@ -153,23 +153,6 @@ static GlobalState *shared(lua_State *L) {
     return &box->global;
 }
 
-/* Lua values live in the worker. The unused prefix of the main stack
- * reservation survives every stack resize, including lua_closethread.
- * Recompute the address after any movement. No child or call frame keeps
- * a pointer into this storage. Only indices cross the channel. */
-static unsigned char *callback_storage(lua_State *L) {
-    if (shared(L)->callbacks) return (unsigned char *)shared(L)->callbacks;
-    lua_State *main=owner(L);
-    if (!main->stack.data || main->stack.bytes<INITIAL_HANDLES*sizeof(lua_CFunction)) abort();
-    return main->stack.data;
-}
-
-static lua_CFunction callback_at(lua_State *L,size_t index) {
-    lua_CFunction fn;
-    memcpy(&fn,callback_storage(L)+index*sizeof(fn),sizeof(fn));
-    return fn;
-}
-
 static void init_hook_updates(lua_State *L) {
     atomic_init(&L->latest,0);
     atomic_init(&L->pending_hooks,0);
@@ -183,6 +166,7 @@ static void release_identity(lua_State *L,Identity **slot);
 #define LUNOX_PAYLOAD_LIMIT ((size_t)PTRDIFF_MAX - sizeof(Buffer) - 1)
 static void detach_file(lua_State *,int64_t);
 #include "alloc.inc"
+#include "callback_catalog.inc"
 
 /* Pending VM acknowledgements cannot re-enter the request loop. */
 static lua_State *try_thread_state(lua_State *L, int64_t tid) {
@@ -457,20 +441,8 @@ static size_t shrink_callback_stack(lua_State *L,size_t top) {
 static void reserve_finalizers(lua_State *L,size_t top) {
     sweep_frames(L);
     (void)shrink_callback_stack(L,top);
-    CallFrame **slot=&L->frames;
-    size_t depth=0;
-    while (*slot && (*slot)->handler) { depth++; slot=&(*slot)->next; }
-    size_t count=depth;
-    for (CallFrame *p=*slot;p;p=p->next) count++;
-    int ok=depth<198;
-    while (ok && count<depth+2) {
-        while (*slot) slot=&(*slot)->next;
-        CallFrame *fresh=client_resize(L,NULL,0,sizeof(*fresh));
-        if (!fresh) { ok=0; break; }
-        *fresh=(CallFrame){0};
-        *slot=fresh;
-        count++;
-    }
+    size_t count;
+    int ok=reserve_frames(L,&count);
     size_t capacity=stack_slots(L->stack.bytes);
     size_t target=finalizer_slots(top,capacity);
     if (!target) ok=0;
@@ -1342,20 +1314,6 @@ static const lua_CFunction natives[]={ NATIVE_ROWS(NATIVE_ADDR) };
 #undef NATIVE_FUNC
 #undef NATIVE_ROWS
 #undef NATIVE_ROW
-
-static int64_t try_callback_handle(lua_State *L,lua_CFunction fn) {
-    GlobalState *g=shared(L);
-    for (size_t i=0; i<g->count; ++i)
-        if (callback_at(L,i)==fn) return (int64_t)i+1;
-    if (g->count==g->callback_capacity) {
-        lua_CFunction *p=grow_catalog(L,callback_storage(L),g->count,INITIAL_HANDLES,sizeof(fn));
-        if (!p) return 0;
-        g->callbacks=p;
-        g->callback_capacity=2*g->count;
-    }
-    memcpy(callback_storage(L)+g->count*sizeof(fn),&fn,sizeof(fn));
-    return (int64_t)++g->count;
-}
 
 void lua_pushcclosure(lua_State *L,lua_CFunction fn,int n) {
     if (!n) {
