@@ -200,6 +200,7 @@ KERNELS = [
     ("vm", "selection", "vararg_count"),
     ("vm", "selection", "selector_prefix"),
     ("vm", "assignment", "assignment_conflict"),
+    ("compiler", "assignment", "key_falls_through"),
     ("vm", "assignment", "save_environment"),
     ("codegen", "assignment", "short_constant"),
     ("vm", "assignment", "vararg_width"),
@@ -3867,8 +3868,12 @@ impl HostStrings {
                 or emitter.count("iflen<=crate::chunk::MAX_SHORT_STRING&&short_constant(k){") != 1
                 or compact.count("save_environment(captured,key.len(),wide)") != 1
                 or compact.count("env.save_field(captured,name.as_bytes())") != 3
-                or compact.count("!matches!(key.unparen(),Expr::Bytes(s)if!env.save_field(true,s))") != 1
-                or emitter.count("ifletExpr::Bytes(bytes)=key.unparen(){") != 1
+                or compact.count("letExpr::Var(name)=inner.fallthrough_operand()") != 1
+                or compact.count("!matches!(key.fallthrough_operand(),Expr::Bytes(s)if!env.save_field(true,s))") != 1
+                or compact.count("letresult=self.one(env,expr);self.roots.restore(mark);result?;returnOk(Operand::Live(slot.clone()));") != 1
+                or emitter.count("ifletExpr::Var(name)=expr.fallthrough_operand()") != 1
+                or emitter.count("letkey=key.fallthrough_operand();ifletExpr::Bytes(bytes)=key{") != 1
+                or parser.count('key_falls_through(*op=="and",lhs.key_truth())') != 2
                 or parser.count("whileletSelf::Paren(inner)=expr{expr=inner;}") != 1
                 or compact.count(".lookup_op(env.globals(self),key.clone())") != 1
                 or compact.count("self.assign_op(receiver,key,at(&values,i))?.finish(self)?;") != 1
@@ -6992,6 +6997,75 @@ def check_calendar():
     print("Gregorian and ISO week arithmetic excerpts match")
 
 
+def check_mixed_order(sources, model):
+    """Bind the integer model to reviewed comparison paths and Kani partitions."""
+    for module, name in (
+        ("meta", "numeric_primitive"),
+        ("ops", "equal"),
+        ("stdlib", "less"),
+        ("stdlib", "exact_int"),
+        ("stdlib", "integer_float_order"),
+        ("stdlib", "binary64_rank"),
+    ):
+        key = f"{module}::{name}"
+        code = re.findall(
+            rf"^(?:pub\(\w+\) )?fn {name}\(.*?^\}}$", sources[module], re.M | re.S
+        )
+        block = re.findall(rf"^; BEGIN {key}\n(.*?)^; END {key}$", model, re.M | re.S)
+        if len(code) != 1 or block != [indent(code[0], "; ") + "\n"]:
+            raise ValueError(f"review mixed ordering correspondence for {key}")
+
+    for module, route in (
+        ("vm", '"math.min" | "math.max" => return self.math_extreme(name, args),'),
+        ("meta", """        if numeric_primitive(op, &a, &b)
+            || (matches!(op, "<" | "<=" | ">" | ">=")
+                && matches!((&a, &b), (Value::Bytes(_), Value::Bytes(_))))
+            || (!matches!((&a, &b), (Value::Bytes(_), _) | (_, Value::Bytes(_)))
+                && self.raw_metatable(&a).is_none()
+                && self.raw_metatable(&b).is_none())
+        {
+            return binary(op, a, b).map(Operation::Ready);
+        }"""),
+        ("ops", '"<" | "<=" => return Ok(Bool(less(&a, &b)? || (op == "<=" && equal(&a, &b)))),'),
+        ("ops", '">" | ">=" => return Ok(Bool(less(&b, &a)? || (op == ">=" && equal(&a, &b)))),'),
+    ):
+        if sources[module].count(route) != 1:
+            raise ValueError(f"review comparison dispatch in {module}")
+
+    fraction_bits = 52
+    cutoff = 1023 + fraction_bits
+    for name, op in (("small", "<"), ("large", ">=")):
+        expected = f"""#[cfg(kani)]
+#[kani::proof]
+fn mixed_{name}_binary64() {{
+    let raw = kani::any::<u64>();
+    let i = kani::any::<i64>();
+    kani::assume(((raw >> {fraction_bits}) & 0x7ff) {op} {cutoff});
+    assert!(integer_float_order(i, f64::from_bits(raw)) == binary64_rank(i, raw));
+}}"""
+        if sources["stdlib"].count(expected) != 1:
+            raise ValueError(f"review {name} binary64 exponent partition")
+
+    smt = re.sub(r";[^\n]*", "", model)
+    units = [str(1 << power) for power in range(63 - fraction_bits)]
+    if (re.findall(r"\(= u (\d+)\)", smt) != units
+            or re.findall(r"\(valid a (\d+)\)", smt) != units):
+        raise ValueError("review signed integer rounding interval coverage")
+    for term in (
+        f"(define-fun m () Int {1 << fraction_bits})",
+        "(define-fun h () Int (* 2 m))",
+        f"(define-fun limit () Int (* {units[-1]} h))",
+        f"(< exponent {cutoff})",
+        f"(ite (= exponent 0) {cutoff - 1} (- {cutoff} exponent))",
+        "(ite (= exponent 0) 0 m)",
+        "(= (mod q 2) 1)",
+    ):
+        if smt.count(term) != 1:
+            raise ValueError(f"review binary64 arithmetic model for {term}")
+    if smt.count("(check-sat)") != 11:
+        raise ValueError("review mixed ordering proof obligations")
+
+
 def check_math_order():
     rust = (ROOT / "src/vm.rs").read_text(encoding="utf8")
     model = (ROOT / "verification/math_order.rs").read_text(encoding="utf8")
@@ -7002,6 +7076,12 @@ def check_math_order():
     excerpt = "\n".join(line.removeprefix("// ") for line in block[0].splitlines())
     if dedent(code[0]) != excerpt:
         raise ValueError("review operand order, slot lifetime and winner selection")
+    sources = {
+        module: (ROOT / f"src/{module}.rs").read_text(encoding="utf8")
+        for module in ("ops", "meta", "stdlib")
+    }
+    sources["vm"] = rust
+    check_mixed_order(sources, (ROOT / "verification/mixed_order.smt2").read_text(encoding="utf8"))
     print("ordering primitive matches")
 
 

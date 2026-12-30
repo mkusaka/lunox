@@ -1583,18 +1583,21 @@ static void package_nested_closers(void) {
     assert(L);
     luaL_openlibs(L);
     assert(luaL_dostring(L,
-        "local function test(mode, caught, replace)\n"
+        "local function test(mode, caught, replace, implicit)\n"
         "    local seen, marker, newer = {}, {}, {}\n"
         "    local function record(name)\n"
         "        return setmetatable({name=name}, {__close=function(self,e)\n"
-        "            seen[#seen+1]=self.name..(e==marker and 'x' or e==newer and 'y' or e==nil and '-' or '?')\n"
+        "            seen[#seen+1]=self.name..((e==marker or (implicit and type(e)=='string')) and 'x' or e==newer and 'y' or e==nil and '-' or '?')\n"
         "            if replace and self.name=='inner' then error(newer,0) end\n"
         "        end})\n"
         "    end\n"
-        "    local function factory(record,marker,caught)\n"
+        "    local function factory(record,marker,caught,implicit)\n"
         "        return function(name, data)\n"
         "            local guard <close> = record(name)\n"
-        "            if name=='inner' then error(marker,0) end\n"
+        "            if name=='inner' then\n"
+        "                if implicit then return 42//0 end\n"
+        "                error(marker,0)\n"
+        "            end\n"
         "            if caught then\n"
         "                local ok,e=pcall(require,'inner')\n"
         "                assert(not ok)\n"
@@ -1605,7 +1608,7 @@ static void package_nested_closers(void) {
         "        end\n"
         "    end\n"
         "    if mode~='source' then factory=assert(load(string.dump(factory,mode=='stripped'))) end\n"
-        "    local loader=factory(record,marker,caught)\n"
+        "    local loader=factory(record,marker,caught,implicit)\n"
         "    local save=package.searchers\n"
         "    package.searchers={function(name) return loader, name..'!' end}\n"
         "    local co=coroutine.create(require)\n"
@@ -1613,6 +1616,10 @@ static void package_nested_closers(void) {
         "    local snapshot=table.concat(seen,',')\n"
         "    collectgarbage('collect')\n"
         "    local closed,why=coroutine.close(co)\n"
+        "    if implicit and not (caught and replace) then\n"
+        "        assert(type(result)=='string' and result:find('divide by zero',1,true))\n"
+        "        marker=result\n"
+        "    end\n"
         "    local final = replace and newer or marker\n"
         "    assert(ok==caught and closed==caught)\n"
         "    if caught then\n"
@@ -1630,10 +1637,12 @@ static void package_nested_closers(void) {
         "end\n"
         "for _,mode in ipairs({'source','debug','stripped'}) do\n"
         "    for _,caught in ipairs({false,true}) do\n"
-        "        for _,replace in ipairs({false,true}) do test(mode,caught,replace) end\n"
+        "        for _,replace in ipairs({false,true}) do\n"
+        "            test(mode,caught,replace,false)\n"
+        "            test(mode,caught,replace,true)\n"
+        "        end\n"
         "    end\n"
-        "end\n"
-    )==LUA_OK);
+        "end\n")==LUA_OK);
     lua_close(L);
 }
 

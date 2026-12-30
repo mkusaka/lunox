@@ -418,6 +418,46 @@ mod chunk {
         // END RUST
     }
 
+    fn key_falls_through(conjunction: bool, truth: Option<bool>) -> (direct: bool)
+        ensures
+            direct == (match truth {
+                Some(left) => if conjunction { left } else { !left },
+                None => false,
+            }),
+    {
+        // START RUST
+        match truth {
+            Some(value) => value == conjunction,
+            None => false,
+        }
+        // END RUST
+    }
+
+// A dynamic predicate might select the left operand. Every known
+// predicate in the prefix must fall through to reuse the final register.
+fn direct_suffix(steps:&[(bool,Option<bool>)]) -> (direct:bool)
+    ensures direct == (forall |j:int| 0 <= j < steps.len() ==>
+        (#[trigger] steps@[j]).1 == Some(steps@[j].0)),
+{
+    let mut i=0usize;
+    while i < steps.len()
+        invariant
+            i <= steps.len(),
+            forall |j:int| 0 <= j < i ==>
+                (#[trigger] steps@[j]).1 == Some(steps@[j].0),
+        decreases steps.len() - i,
+    {
+        let (and_op, left) = steps[i];
+        if !key_falls_through(and_op, left) {
+            assert(steps@[i as int].1 != Some(steps@[i as int].0));
+            return false;
+        }
+        assert(steps@[i as int].1 == Some(steps@[i as int].0));
+        i += 1;
+    }
+    true
+}
+
     fn save_environment(captured: bool, length: usize, wide: bool) -> (save: bool)
         ensures save == (captured && (length > 40 || wide)),
     {

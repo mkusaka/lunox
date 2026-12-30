@@ -281,6 +281,13 @@ enum LocalKind {
     Text(Rc<Vec<u8>>),
 }
 
+fn key_falls_through(conjunction: bool, truth: Option<bool>) -> bool {
+    match truth {
+        Some(value) => value == conjunction,
+        None => false,
+    }
+}
+
 impl Expr {
     // Parentheses preserve a literal's constant identity. Callers that
     // require a bare upvalue or a multiple-result expression must still
@@ -291,6 +298,45 @@ impl Expr {
             expr = inner;
         }
         expr
+    }
+
+    // A literal left operand can let the parser reach the right one
+    // without any jump. Only then is the latter still a literal key or
+    // a reusable local. A short circuit to the left needs a register.
+    pub(crate) fn fallthrough_operand(&self) -> &Self {
+        let mut key = self.unparen();
+        loop {
+            match key {
+                Self::Binary(op @ ("and" | "or"), lhs, rhs, _)
+                    if key_falls_through(*op == "and", lhs.key_truth()) =>
+                {
+                    key = rhs.unparen();
+                }
+                Self::Chain(first, steps) if !steps.is_empty() => {
+                    let mut lhs = first.as_ref();
+                    for (op, rhs) in steps {
+                        if !matches!(*op, "and" | "or")
+                            || !key_falls_through(*op == "and", lhs.key_truth())
+                        {
+                            return key;
+                        }
+                        lhs = rhs;
+                    }
+                    key = lhs.unparen();
+                }
+                _ => return key,
+            }
+        }
+    }
+
+    fn key_truth(&self) -> Option<bool> {
+        match self.fallthrough_operand() {
+            Self::Nil => Some(false),
+            Self::Bool(value) => Some(*value),
+            Self::Bytes(_) => Some(true),
+            Self::Unary("not", inner) => Some(!inner.key_truth()?),
+            expr => expr.numeric_constant().map(|_| true),
+        }
     }
 
     // lcode.c constfolding: use the VM's integer wrapping and float rules,

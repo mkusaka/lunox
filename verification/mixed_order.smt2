@@ -148,3 +148,112 @@
 (check-sat)
 (pop)
 (pop)
+
+; Reviewed source correspondence, checked by check_proof_bodies.py.
+; The primitive dispatch and strict comparison branches preserve operand
+; order. The equality branches use the same exact conversion for <=, >=.
+; BEGIN meta::numeric_primitive
+; pub(super) fn numeric_primitive(op: &str, a: &Value, b: &Value) -> bool {
+;     if matches!(op, "&" | "|" | "~" | "<<" | ">>") {
+;         integer_operand(a) && integer_operand(b)
+;     } else {
+;         matches!(a, Value::Int(_) | Value::Float(_)) && matches!(b, Value::Int(_) | Value::Float(_))
+;     }
+; }
+; END meta::numeric_primitive
+; BEGIN ops::equal
+; fn equal(a: &Value, b: &Value) -> bool {
+;     match (a, b) {
+;         (Int(n), Float(x)) | (Float(x), Int(n)) => exact_int(*x) == Some(*n),
+;         _ => a == b,
+;     }
+; }
+; END ops::equal
+; BEGIN stdlib::less
+; pub(crate) fn less(a: &Value, b: &Value) -> Result<bool, String> {
+;     Ok(match (a, b) {
+;         (Bytes(a), Bytes(b)) => a < b,
+;         (Int(a), Int(b)) => a < b,
+;         (Float(a), Float(b)) => a < b,
+;         (Int(a), Float(b)) => integer_float_order(*a, *b) == Some(Ordering::Less),
+;         (Float(a), Int(b)) => integer_float_order(*b, *a) == Some(Ordering::Greater),
+;         _ => {
+;             let (left, right) = (type_name(a), type_name(b));
+;             return Err(if left == right {
+;                 format!("attempt to compare two {left} values")
+;             } else {
+;                 format!("attempt to compare {left} with {right}")
+;             });
+;         }
+;     })
+; }
+; END stdlib::less
+
+; The in-range integral branch compares signed integers exactly.
+; For the fallback cast, checks 1-6 cover rounding and the upper endpoint,
+; 7-10 cover both orientations for fractions, and 11 covers range guards.
+; BEGIN stdlib::exact_int
+; pub(crate) fn exact_int(n: f64) -> Option<i64> {
+;     ((i64::MIN as f64..-(i64::MIN as f64)).contains(&n) && n.fract() == 0.0).then_some(n as i64)
+; }
+; END stdlib::exact_int
+; BEGIN stdlib::integer_float_order
+; fn integer_float_order(i: i64, f: f64) -> Option<Ordering> {
+;     // i64::MAX rounds up to 2^63 as a float, so casting i first would
+;     // incorrectly compare these unequal values as equal.
+;     if f >= -(i64::MIN as f64) {
+;         Some(Ordering::Less)
+;     } else if let Some(n) = exact_int(f) {
+;         Some(i.cmp(&n))
+;     } else {
+;         (i as f64).partial_cmp(&f)
+;     }
+; }
+; END stdlib::integer_float_order
+
+; The separate Kani oracle splits on the encoded exponent. Its integer
+; shifts implement the whole part and its remainder flag identifies
+; the strict fractional case. Non-finite encodings are handled by Kani.
+; BEGIN stdlib::binary64_rank
+; fn binary64_rank(i: i64, raw: u64) -> Option<Ordering> {
+;     let exp = (raw >> 52) & 0x7ff;
+;     let fraction = raw & ((1u64 << 52) - 1);
+;     if exp == 0x7ff && fraction != 0 {
+;         return None;
+;     }
+;     let negative = raw >> 63 != 0 && raw << 1 != 0;
+;     if (i < 0) != negative {
+;         return Some(if negative {
+;             Ordering::Greater
+;         } else {
+;             Ordering::Less
+;         });
+;     }
+;     // The remaining exponents >= 1087 represent at least 2^64 or infinity.
+;     let magnitude = if exp >= 1087 {
+;         Ordering::Less
+;     } else {
+;         let significand = fraction | (1u64 << 52);
+;         let (whole, remainder) = if exp < 1023 {
+;             (0, raw << 1 != 0)
+;         } else if exp < 1075 {
+;             let shift = 1075 - exp;
+;             (
+;                 significand >> shift,
+;                 significand & ((1u64 << shift) - 1) != 0,
+;             )
+;         } else {
+;             (significand << (exp - 1075), false)
+;         };
+;         match i.unsigned_abs().cmp(&whole) {
+;             Ordering::Equal if remainder => Ordering::Less,
+;             order => order,
+;         }
+;     };
+;     Some(if negative {
+;         magnitude.reverse()
+;     } else {
+;         magnitude
+;     })
+; }
+; END stdlib::binary64_rank

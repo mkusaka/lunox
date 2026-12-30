@@ -3292,6 +3292,12 @@ This includes all subnormals. It proves the two neighboring integers
 lie in the exact range and reduces both strict comparisons to those
 endpoints. This is an arithmetic model of the binary64 encoding and
 rounding rule. The Kani harnesses exercise the Rust conversions.
+The source guard checks the primitive dispatch, operand directions,
+exact integer conversion, comparator and bit-level oracle against the
+reviewed excerpts. It also checks that the Kani exponent predicates
+partition all encodings at 1075 and that the model enumerates every
+integer spacing from 1 to 1024. These checks detect source drift.
+The arithmetic model assumes IEEE round-to-nearest, ties-to-even.
 
 For binary64 and signed 64-bit integers, the production comparison is
 exact by cases. NaNs remain unordered. Every float at least 2^63 exceeds
@@ -3628,6 +3634,14 @@ successfully lowered body, a token count bounding its distinct constants,
 and correct equality for byte keys. The model treats each callback result
 as an input. Same-line siblings and repeated closure creation exercise the
 statement-vector identity used by the source cache.
+
+`direct_suffix` checks that a chain of logical key operands can reuse
+its final register exactly when every preceding known predicate selects
+its right operand. Unknown predicates conservatively stop the optimization.
+The proof assumes the truth classification of each pure prefix. Guards
+link the key classifier to both interpreters. Regression cases inspect
+the emitted stores and check that changing a live key can release its
+old value before a collection.
 
 [The assignment model](assignment.rs) verifies the production
 `assignment_conflict` decision. It projects local cell identity to

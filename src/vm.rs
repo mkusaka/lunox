@@ -1325,6 +1325,19 @@ impl Lua {
                 });
             }
         }
+        if matches!(inner, Expr::Binary("and" | "or", ..) | Expr::Chain(..))
+            && let Expr::Var(name) = inner.fallthrough_operand()
+            && let Some(slot) = env.locals.get(name)
+            && !env.captured_slot(name, slot)
+        {
+            // Evaluate the original syntax for fuel, hooks and stack checks.
+            // Only the register is live, not a copy of its previous value.
+            let mark = self.roots.mark();
+            let result = self.one(env, expr);
+            self.roots.restore(mark);
+            result?;
+            return Ok(Operand::Live(slot.clone()));
+        }
         Ok(Operand::Saved(self.one(env, expr)?))
     }
 
@@ -1361,7 +1374,7 @@ impl Lua {
                 // and before the RHS. A local table remains live for the store.
                 if matches!(base.as_ref(), Expr::Var(_))
                     && matches!(table, Operand::Captured(..))
-                    && !matches!(key.unparen(), Expr::Bytes(s) if !env.save_field(true, s))
+                    && !matches!(key.fallthrough_operand(), Expr::Bytes(s) if !env.save_field(true, s))
                 {
                     let value = table.read(self, env);
                     self.roots.value(&value);
@@ -2728,10 +2741,12 @@ impl Lua {
     #[cfg(all(feature = "c-host", target_os = "linux"))]
     fn retain_loader_closers(&mut self, slots: &mut Vec<Slot>) {
         if !slots.is_empty()
-            && self.pending_error.is_some()
             && self.debug_state.require_base.is_some()
             && self.debug_state.retry_depth == Some(self.native_depth)
-            && (self.debug_state.sole_base_throw() || self.debug_state.nested_base_throw())
+            && self.debug_state.failed.is_some()
+            && (self.pending_error.is_none()
+                || self.debug_state.sole_base_throw()
+                || self.debug_state.nested_base_throw())
             && !self.threads.closing_self()
             && self.threads.peer_failure.as_ref().is_some_and(|failure| {
                 failure.id == self.threads.current && failure.deferred.is_empty()

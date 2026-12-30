@@ -2753,6 +2753,17 @@ impl Lua {
                 .failed
                 .as_ref()
                 .is_some_and(|trace| trace.len() == 2);
+        // Instruction failures (such as IDIV by zero) have no explicit
+        // error object. Keep the nested Lua owners of deferred slots.
+        #[cfg(target_os = "linux")]
+        let direct = direct
+            || (self.pending_error.is_none()
+                && !self.debug_state.require_closers.is_empty()
+                && self
+                    .debug_state
+                    .failed
+                    .as_ref()
+                    .is_some_and(|trace| trace.len() > 1));
         let thrown = self.pending_error.is_some() && self.debug_state.nested_base_throw();
         let peer = self
             .threads

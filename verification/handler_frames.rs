@@ -127,13 +127,14 @@ verus! {
     // represent the real callback, error and reset states at return.
     fn publish_loader(live:&mut Vec<Frame>,trace:&mut Vec<Option<Frame>>,overflow:bool,
                       failed:bool,pending:bool,resetting:bool,owner:bool,deferred:bool,
-                      base_throw:bool,registers:bool,peer:bool) -> (ok:bool)
+                      base_throw:bool,registers:bool,peer:bool,slots:bool) -> (ok:bool)
         requires old(live).len()+old(trace).len()<=usize::MAX,
         ensures
             ok == (failed && !resetting && owner &&
                    ((peer && old(trace).len()==1)
                     || (!deferred && ((pending && base_throw && old(trace).len()>1)
-                        || (!pending && registers && old(trace).len()==2)))) &&
+                        || (!pending && ((registers && old(trace).len()==2)
+                            || (slots && old(trace).len()>1)))))) &&
                    restorable(old(trace)@,overflow)),
             ok ==> extension(old(live)@,old(trace)@,final(live)@),
             ok ==> final(live).len()>old(live).len(),
@@ -143,7 +144,8 @@ verus! {
             final(trace).len()==0,
     {
         let base=live.len();
-        let direct=registers && !pending && trace.len()==2;
+        let direct=(registers && !pending && trace.len()==2)
+            || (!pending && slots && trace.len()>1);
         let thrown=pending && base_throw && trace.len()>1;
         let callback=peer && trace.len()==1;
         if failed && !resetting && owner && (callback || ((direct || thrown) && !deferred)) {
@@ -320,6 +322,17 @@ verus! {
 //             .failed
 //             .as_ref()
 //             .is_some_and(|trace| trace.len() == 2);
+//     // Instruction failures (such as IDIV by zero) have no explicit
+//     // error object. Keep the nested Lua owners of deferred slots.
+//     #[cfg(target_os = "linux")]
+//     let direct = direct
+//         || (self.pending_error.is_none()
+//             && !self.debug_state.require_closers.is_empty()
+//             && self
+//                 .debug_state
+//                 .failed
+//                 .as_ref()
+//                 .is_some_and(|trace| trace.len() > 1));
 //     let thrown = self.pending_error.is_some() && self.debug_state.nested_base_throw();
 //     let peer = self
 //         .threads
@@ -434,10 +447,12 @@ verus! {
 // BEGIN retain_loader_closers
 // fn retain_loader_closers(&mut self, slots: &mut Vec<Slot>) {
 //     if !slots.is_empty()
-//         && self.pending_error.is_some()
 //         && self.debug_state.require_base.is_some()
 //         && self.debug_state.retry_depth == Some(self.native_depth)
-//         && (self.debug_state.sole_base_throw() || self.debug_state.nested_base_throw())
+//         && self.debug_state.failed.is_some()
+//         && (self.pending_error.is_none()
+//             || self.debug_state.sole_base_throw()
+//             || self.debug_state.nested_base_throw())
 //         && !self.threads.closing_self()
 //         && self.threads.peer_failure.as_ref().is_some_and(|failure| {
 //             failure.id == self.threads.current && failure.deferred.is_empty()

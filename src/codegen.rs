@@ -1002,7 +1002,7 @@ impl Generator<'_> {
     // A bare local stays in its own register until a later assignment
     // conflicts with it. Other operands are evaluated once, left to right.
     fn operand(&mut self, expr: &Expr, next: &mut usize) -> Result<usize> {
-        if let Expr::Var(name) = expr.unparen()
+        if let Expr::Var(name) = expr.fallthrough_operand()
             && let Some(reg) = self.local(name)
         {
             return Ok(reg);
@@ -1025,7 +1025,8 @@ impl Generator<'_> {
                 }
             }
             Expr::Index(table, key) => {
-                if let Expr::Bytes(bytes) = key.unparen() {
+                let key = key.fallthrough_operand();
+                if let Expr::Bytes(bytes) = key {
                     // Lower the receiver before interning the key. At the
                     // 255/256 boundary this determines which access fits.
                     let source = if let Expr::Var(name) = table.as_ref()
@@ -1039,7 +1040,7 @@ impl Generator<'_> {
                     let k = self.constant(Constant::Bytes(bytes.clone()));
                     return self.string_field(source, k, bytes.len(), next);
                 }
-                if let Expr::Int(i) = key.unparen()
+                if let Expr::Int(i) = key
                     && let Ok(index) = u8::try_from(*i)
                 {
                     return Ok(Place::Integer(self.operand(table, next)?, index.into()));

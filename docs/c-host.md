@@ -186,8 +186,8 @@ and control flow through callbacks.
   slots for `debug.getlocal` and `debug.setlocal`. A promoted buffer stays
   open until reset, which closes the current value in the marked slot.
   The fixtures check these cases separately from caught failures.
-  When a Lua loader requires another Lua module, a propagated explicit
-  error leaves the closeable locals of both loaders live until reset.
+  When a Lua loader requires another Lua module, an explicit error or
+  integer division by zero leaves the closeable locals of both loaders live until reset.
   The inner scope closes first and may replace the error seen by the
   outer one. An intervening pcall closes the inner scope immediately.
   The regression exercises both routes as source and with debug and
