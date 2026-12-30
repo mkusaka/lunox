@@ -975,7 +975,7 @@ impl Lua {
                     let f = self.functions[dest].as_mut().ok_or("Lua function expected")?;
                     let Value::Bytes(key) = name else { return Err("missing upvalue name".into()); };
                     let key = std::str::from_utf8(&key).map_err(|_| "invalid upvalue name")?;
-                    std::rc::Rc::make_mut(f).locals.insert(key.to_owned(), slot);
+                    std::rc::Rc::make_mut(f).locals.insert(key.into(), slot);
                 }
                 return Ok(vec![]);
             }

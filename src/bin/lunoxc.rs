@@ -5,6 +5,26 @@ use std::io::{self, Read, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
 
+fn listing(code: &[u32], sink: impl Write) -> Result<(), String> {
+    // A complete instruction spans several formatting writes. Buffer the
+    // listing and report a failed flush before creating any output chunk.
+    let mut out = io::BufWriter::new(sink);
+    for (pc, &word) in code.iter().enumerate() {
+        let op = Instruction(word);
+        writeln!(
+            out,
+            "{}\t{}\t{} {} {}\t{word:08x}",
+            pc + 1,
+            op.name()?,
+            op.a(),
+            op.b(),
+            op.c()
+        )
+        .map_err(|e| e.to_string())?;
+    }
+    out.flush().map_err(|e| e.to_string())
+}
+
 fn run() -> Result<(), String> {
     let mut args = std::env::args_os().skip(1).peekable();
     let mut output = PathBuf::from("luac.out");
@@ -42,6 +62,7 @@ fn run() -> Result<(), String> {
     let mut data = Vec::new();
     if input == std::path::Path::new("-") {
         io::stdin()
+            .lock()
             .read_to_end(&mut data)
             .map_err(|e| e.to_string())?;
     } else {
@@ -58,28 +79,23 @@ fn run() -> Result<(), String> {
         if strip {
             codegen::generate(&compiler::compile(data)?)?
         } else {
-            let mut name = b"=stdin".to_vec();
-            if input != std::path::Path::new("-") {
+            let mut name;
+            let label = if input == std::path::Path::new("-") {
+                b"=stdin".as_slice()
+            } else {
                 // Never embed the build machine's directory hierarchy.
-                name = vec![b'@'];
-                name.extend_from_slice(input.file_name().unwrap_or_default().as_encoded_bytes());
-            }
-            codegen::compile_chunk(data, &name)?
+                let basename = input.file_name().unwrap_or_default().as_encoded_bytes();
+                name = Vec::with_capacity(basename.len() + 1);
+                name.push(b'@');
+                name.extend_from_slice(basename);
+                name.as_slice()
+            };
+            codegen::compile_chunk(data, label)?
         }
     };
     lunox::validate::validate(&proto)?;
     if list {
-        for (pc, &word) in proto.code.iter().enumerate() {
-            let op = Instruction(word);
-            eprintln!(
-                "{}\t{}\t{} {} {}\t{word:08x}",
-                pc + 1,
-                op.name()?,
-                op.a(),
-                op.b(),
-                op.c()
-            );
-        }
+        listing(&proto.code, io::stderr().lock())?;
     }
     if !parse_only {
         let data = chunk::dump(&proto, strip)?;
@@ -100,4 +116,15 @@ fn main() -> ExitCode {
             ExitCode::FAILURE
         }
     }
+}
+
+#[test]
+fn listing_preserves_columns_and_checks_the_final_write() {
+    let mut output = Vec::new();
+    let code = [0, 0x0302_0081];
+    listing(&code, &mut output).unwrap();
+    let expected = b"1\tMOVE\t0 0 0\t00000000\n2\tLOADI\t1 2 3\t03020081\n";
+    assert_eq!(output, expected);
+    let mut short = [0u8; 8];
+    assert!(listing(&code, short.as_mut_slice()).is_err());
 }

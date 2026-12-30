@@ -195,7 +195,7 @@ impl Lua {
             let library = self.get_literal(0, name.as_bytes());
             self.tables[loaded].install_field(name.as_bytes(), library);
         }
-        let config = format!("{}\n;\n?\n!\n-\n", std::path::MAIN_SEPARATOR);
+        let config = [std::path::MAIN_SEPARATOR_STR, "\n;\n?\n!\n-\n"].concat();
         self.tables[package].install_field(b"loadlib", Value::Native("package.loadlib"));
         self.tables[package].install_field(b"config", Value::bytes(config.into_bytes()));
         self.tables[package].install_field(b"cpath", bytes(""));
@@ -283,6 +283,14 @@ impl Lua {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn initial_config_and_string_library_match_the_host() -> Result<()> {
+        let expected = format!("{}\n;\n?\n!\n-\n", std::path::MAIN_SEPARATOR);
+        let values = Lua::new().run(b"return package.config, ('abc'):upper()")?;
+        assert_eq!(values, [bytes(&expected), bytes("ABC")]);
+        Ok(())
+    }
 
     #[test]
     fn only_first_require_returns_loader_data() -> Result<()> {

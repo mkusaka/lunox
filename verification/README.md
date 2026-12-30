@@ -760,7 +760,7 @@ strong and ephemeron edges on unvisited rows, the initial stack
 encodes the roots and each first visit enumerates the graph's outgoing
 and deferred edges. It does not establish those hypotheses for the full
 VM or cover iterator internals,
-arena bounds, bitmap allocation or the sweep into free sets.
+arena bounds, bitmap allocation or the removal of side metadata.
 
 `sweep_work` checks both ways of constructing the sweep candidates from
 valid arena snapshots. The dense path clears a bitmap at each excluded
@@ -775,7 +775,20 @@ selects the dense path for more than 512 free slots. Given the
 are precisely the non-free table and function IDs outside the live set.
 The checker pins both production branches. This assumes in-range
 snapshots and accurate membership of the marked iterator. It does not
-establish free-list integrity or cleanup on reuse.
+establish the initial free-list invariants.
+
+`sweep_slice` carries that worklist partition through any nonnegative
+budget using the guest table lengths for the additional saturating charge.
+Each pop transfers one unmarked identity to the correct free list. Given
+valid, duplicate-free lists disjoint from the live set, both lists retain
+those properties and their total size plus the remaining work length is
+constant. `sweep_cut` describes the exact prefix left on the stack and
+the residual credit after subtracting one plus each popped table's length
+or one per function, clamped at zero. The last pop starts with positive
+credit, even when its own cost exceeds the original budget. A positive
+budget makes progress whenever work exists. The checker pins the
+production sweep dispatch. The model excludes table and
+closure metadata cleanup, peer disposal and concurrent changes to marks.
 
 `finite_atomic` combines scheduling and both traversals on a finite,
 closed arena. It derives both stabilization indices and the

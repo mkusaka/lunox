@@ -31,15 +31,24 @@ impl Lua {
         }
     }
 
+    fn command_global(&mut self, name: &str) -> Result<Value> {
+        self.lookup_identifier(Value::Table(0), name)?.finish(self)
+    }
+
     fn command_args(&mut self) -> Result<Values> {
         // Lua resolves the global and its length through metamethods,
         // then reads each argument with raw integer indexing.
-        let Value::Table(id) = self.lookup(Value::Table(0), bytes("arg"))? else {
+        let Value::Table(id) = self.command_global("arg")? else {
             return Err("'arg' is not a table".into());
         };
-        self.roots.value(&Value::Table(id));
-        let length = self.unary_op("#", Value::Table(id))?;
-        let n = crate::stdlib::integer(&length).map_err(|_| "object length is not an integer")?;
+        let n = if self.metatables.contains_key(&id) {
+            // A length handler can clear the global and run a collection.
+            self.roots.value(&Value::Table(id));
+            let length = self.unary_op("#", Value::Table(id))?;
+            crate::stdlib::integer(&length).map_err(|_| "object length is not an integer")?
+        } else {
+            self.len(id)
+        };
         // The script and call bookkeeping also need space on Lua's stack.
         const MAX_STACK: i64 = 1_000_000;
         if !(0..=MAX_STACK - 3).contains(&n) {
@@ -52,7 +61,7 @@ impl Lua {
     pub fn repl_prompt(&mut self, continuation: bool) -> Result<Vec<u8>> {
         let mark = self.roots.mark();
         let name = if continuation { "_PROMPT2" } else { "_PROMPT" };
-        let result = self.lookup(Value::Table(0), bytes(name)).and_then(|value| {
+        let result = self.command_global(name).and_then(|value| {
             if value == Value::Nil {
                 Ok(if continuation {
                     b">> ".to_vec()
@@ -75,7 +84,7 @@ impl Lua {
         }
         let mark = self.roots.mark();
         let result = self
-            .lookup(Value::Table(0), bytes("print"))
+            .command_global("print")
             .and_then(|print| self.call(print, values))
             .map_err(|err| format!("error calling 'print' ({err})"));
         self.roots.restore(mark);
@@ -105,7 +114,8 @@ impl Lua {
                 if pos > 0 {
                     value.extend_from_slice(&path[..=pos]);
                 }
-                if let Value::Bytes(default) = self.get(self.modules[0], bytes(field)) {
+                let current = self.get_literal(self.modules[0], field.as_bytes());
+                if let Value::Bytes(default) = current {
                     value.extend_from_slice(&default);
                 }
                 if pos + 2 < path.len() {
@@ -116,7 +126,7 @@ impl Lua {
             }
             self.set(
                 self.modules[0],
-                super::Key::bytes(field.as_bytes().to_vec()),
+                super::Key::literal(field.as_bytes()),
                 Value::bytes(value),
             );
         }
@@ -209,6 +219,25 @@ mod tests {
             assert(not ok and msg == "<no error object>")
         "#,
         )?;
+        Ok(())
+    }
+
+    #[test]
+    fn command_lookup_preserves_false_values_and_missing_global_hooks() -> Result<()> {
+        let mut lua = Lua::new();
+        lua.run(
+            br#"
+            arg = {false, 0, "last"}
+            setmetatable(_G, {__index = function(_, key)
+                collectgarbage()
+                return key
+            end})
+            "#,
+        )?;
+        let expected = [Value::Bool(false), Value::Int(0), bytes("last")];
+        assert_eq!(lua.run_command_script(b"return ...", b"=args")?, expected);
+        assert_eq!(lua.repl_prompt(false)?, b"_PROMPT");
+        assert_eq!(lua.repl_prompt(true)?, b"_PROMPT2");
         Ok(())
     }
 

@@ -123,7 +123,6 @@ typedef struct {
     uintptr_t initial_pointers[INITIAL_HANDLES];
     DebugPool debug_pool;
     Buffer *strings[256];
-    Buffer *copies[256];
     Identity *identities[256];
     Identity initial_upvalues[INITIAL_HANDLES];
     struct External *external[256];
@@ -255,7 +254,7 @@ static void release_thread(lua_State *L, int64_t id) {
  * on cache hits. Drop the copy after every corresponding owner is gone. */
 static Buffer **copy_slot(lua_State *L, int64_t id) {
     if (id <= 1) abort();
-    Buffer **slot = &owner(L)->copies[id % 256];
+    Buffer **slot = &owner(L)->copies[id % COPY_BUCKETS];
     while (*slot && (*slot)->id != id) slot = &(*slot)->next;
     return slot;
 }
@@ -362,7 +361,6 @@ static void release(lua_State *L) {
     release_external(L);
     for (size_t i=0;i<256;i++) {
         while (L->objects[i]) dispose_object(L,&L->objects[i]);
-        while (L->copies[i]) release_copy(L,&L->copies[i]);
         while (L->identities[i]) release_identity(L,&L->identities[i]);
         while (L->strings[i]) {
             Buffer *next = L->strings[i]->next;
@@ -388,7 +386,7 @@ static void release(lua_State *L) {
         release_stack(t);
         client_resize(L,lua_getextraspace(t),sizeof(ThreadBox),0);
     }
-    release_copy(L,&L->memory_error);
+    release_strings(L);
     release_stack(L);
     client_resize(L,lua_getextraspace(L),sizeof(StateBox),0);
 }
@@ -758,7 +756,7 @@ retry_request:
                 size_t prefix=copy_prefix((size_t)n);
                 if (!transfer(L->fd,buf->bytes+prefix,n,0)) abort();
                 buf->bytes[prefix+n]=0;
-                Buffer **head=&owner(L)->copies[value%256];
+                Buffer **head=&owner(L)->copies[value%COPY_BUCKETS];
                 buf->id=value;
                 buf->len=n;
                 buf->next=*head;
@@ -813,7 +811,7 @@ retry_request:
             warning_reply(L,"",(int)value);
             continue;
         }
-        int ordinary = status == 0 && value > 1 && !strcmp(op,"tostring");
+        int ordinary = status == 0 && string_id(value).kind==STRING_COPY && !strcmp(op,"tostring");
         if (ordinary && !n) {
             Buffer *buf = *copy_slot(L,value);
             if (!buf) abort();
@@ -856,7 +854,7 @@ retry_request:
                 return value;
             }
             if (ordinary) {
-                Buffer **head = &owner(L)->copies[value % 256];
+                Buffer **head = &owner(L)->copies[value % COPY_BUCKETS];
                 buf->id = value;
                 buf->len = n;
                 buf->next = *head;
@@ -971,15 +969,15 @@ lua_Number lua_tonumberx(lua_State *L,int i,int *ok) {
     double n; memcpy(&n,&bits,8); return n;
 }
 const char *lua_tolstring(lua_State *L,int i,size_t *len) {
-    int64_t result=R("tostring",i,0);
-    if (result<0) {
-        if (result==INT64_MIN) return memory_error_text(L,len);
-        External *e=*external_slot(L,-result);
+    StringId result=string_id(R("tostring",i,0));
+    if (result.kind==STRING_OOM) return memory_error_text(L,len);
+    if (result.kind==STRING_EXTERNAL) {
+        External *e=*external_slot(L,result.handle);
         if (len) *len=e->len;
         return e->data;
     }
     if (len) *len=L->length;
-    return result ? L->data : NULL;
+    return result.kind==STRING_MISSING ? NULL : L->data;
 }
 lua_Unsigned lua_rawlen(lua_State *L,int i) { return R("rawlen",i,0); }
 void lua_pushnil(lua_State *L) { R("push",0,0); }
@@ -1308,11 +1306,16 @@ static void *upvalue_address(lua_State *L,int64_t id) {
 
 /* An external string identifies its wrapper, even if a different
  * wrapper borrows the exact same bytes. */
-static void *string_identity(lua_State *L,int64_t id) {
-    if (id==INT64_MIN) return owner(L)->memory_error;
-    if (id<0) return *external_slot(L,-id);
-    if (id==1) return owner(L)->copies;
-    return *copy_slot(L,id);
+static void *string_identity(lua_State *L,int64_t wire) {
+    StringId id=string_id(wire);
+    switch (id.kind) {
+    case STRING_MISSING: return NULL;
+    case STRING_EMPTY: return owner(L)->copies;
+    case STRING_OOM: return owner(L)->memory_error;
+    case STRING_EXTERNAL: return *external_slot(L,id.handle);
+    case STRING_COPY: return *copy_slot(L,id.handle);
+    }
+    abort();
 }
 
 /* The guest is still formatting text. Resolve handles locally without

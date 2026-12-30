@@ -88,7 +88,8 @@ cbmc verification/host_hooks.c --unsigned-overflow-check --conversion-check --un
 The checks cover positive reader chunks with a valid current buffer,
 formatted and auxiliary buffer capacities, offsets of source bytes that
 alias a growing buffer, catalog growth for four- and eight-byte pointer entries, handle encoding
-and decoding, explicit stack allocation sizes up to the default limit,
+and decoding, separation of external and copied string handles from the
+empty, absent and memory-error sentinels, explicit stack allocation sizes up to the default limit,
 load frame lengths, and userdata alignment and payload overflow for up to
 65,535 user values. [host_hooks.c](../verification/host_hooks.c) checks
 one publication and consumption with arbitrary initial slot occupancy
@@ -148,7 +149,13 @@ and control flow through callbacks.
 * The custom Lua allocator covers C storage. Rust uses its own allocator
   and hash seed. The client owns userdata payloads and external strings.
   State creation reserves the registry and global table addresses, the
-  registry array for a custom allocator, and the fixed memory-error string.
+  registry array for a custom allocator, a 128-bucket string table, the memory-error string and the 49
+  fixed metamethod names, environment name and reserved words. The last
+  49 share an ordered manifest with the Rust worker. Their addresses
+  survive a collection without requiring another allocation. On the
+  default Linux LP64 build a fresh guest reports 5,001 bytes including
+  the main state, stack and registry. Private library templates are
+  excluded. This is a guest layout count, not the worker's resident size.
   A refusal releases already acquired blocks before returning a null state.
   On 64-bit Linux userdata uses one client allocation for the handle,
   aligned user-value reservation and payload, including zero-byte payloads.

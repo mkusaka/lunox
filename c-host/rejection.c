@@ -168,7 +168,7 @@ static void rehash(lua_State *L) {
 int main(void) {
     /* Fail each successive startup reservation once. Retrying before
      * initialization finished would incorrectly publish a new state. */
-    for (fail_step=1; fail_step<=6; ++fail_step) {
+    for (fail_step=1; fail_step<=56; ++fail_step) {
         attempts=0;
         assert(!lua_newstate(tracked,NULL,1) && !live && attempts==fail_step);
     }
@@ -199,7 +199,7 @@ int main(void) {
     dispose_handle(L,cursor);
     assert(live==before);
     deny=string_allocation(8193);
-    assert(!request(L,"produce",2,0,NULL,0) && live==before && !*copy_slot(L,2));
+    assert(!request(L,"produce",130,0,NULL,0) && live==before && !*copy_slot(L,130));
     deny=0;
     assert(request(L,"produce",258,0,NULL,0)==258 && live==before+1);
     Buffer *copy=*copy_slot(L,258);
@@ -207,7 +207,7 @@ int main(void) {
     const char *bytes=copy->bytes+copy_prefix(copy->len);
     assert(bytes[0]=='!' && bytes[8192]=='!' && !bytes[8193]);
     release_copy(L,copy_slot(L,258));
-    assert(live==before);
+    assert(live==before && (*copy_slot(L,2))->id==2);
     /* Force bucket reuse even for monotonically increasing handles. */
     for (size_t i=1; i<=300; ++i) {
         rejected(L,LUA_TSTRING);

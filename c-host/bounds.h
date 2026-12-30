@@ -54,6 +54,25 @@ static inline uint64_t pointer_index(int64_t handle) {
     return (uint64_t)(-(handle + 1));
 }
 
+/* Both string bytes and object identity use this wire encoding.
+ * Never negate INT64_MIN or use a sentinel as a bucket index. */
+typedef enum {
+    STRING_MISSING, STRING_EMPTY, STRING_OOM, STRING_EXTERNAL, STRING_COPY
+} StringKind;
+
+typedef struct {
+    StringKind kind;
+    int64_t handle;
+} StringId;
+
+static inline StringId string_id(int64_t wire) {
+    if (wire==INT64_MIN) return (StringId){STRING_OOM,0};
+    if (wire<0) return (StringId){STRING_EXTERNAL,-wire};
+    if (!wire) return (StringId){STRING_MISSING,0};
+    if (wire==1) return (StringId){STRING_EMPTY,0};
+    return (StringId){STRING_COPY,wire};
+}
+
 /* Default Lua 5.5 stack layout with five additional emergency slots. */
 static inline size_t stack_bytes(size_t slots) {
     return (slots + 5) * 16;

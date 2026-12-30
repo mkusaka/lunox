@@ -26,6 +26,7 @@ type CacheRow = [Option<Rc<Vec<u8>>>; 2];
 
 #[derive(Default)]
 pub(super) struct Copies {
+    fixed: Vec<Rc<Vec<u8>>>,
     cache: HashMap<u8, CacheRow>,
     last: i64,
     entries: HashMap<Identity, Export>,
@@ -53,6 +54,35 @@ fn retain_copy(released: &mut Vec<i64>, id: i64, live: usize, alias: bool) -> bo
 }
 
 impl Copies {
+    // IDs 0, 1 and MIN are missing, empty and memory-error sentinels.
+    // C has reserved the next 49 copies before starting this worker.
+    pub(super) fn initial() -> super::Result<Self> {
+        // The standalone protocol example has no C bootstrap allocations.
+        #[cfg(target_os = "linux")]
+        if super::CHANNEL.with(|ch| ch.get().is_some()) {
+            return Self::with_fixed();
+        }
+        Ok(Self::default())
+    }
+
+    #[cfg(any(target_os = "linux", test))]
+    fn with_fixed() -> super::Result<Self> {
+        let mut copies = Self::default();
+        for line in include_str!("../c-host/fixed.inc").lines() {
+            let name = line
+                .strip_prefix('"')
+                .and_then(|s| s.strip_suffix("\","))
+                .ok_or("invalid fixed string")?;
+            let text = Rc::new(name.as_bytes().to_vec());
+            let (id, payload) = copies.expose(&text)?;
+            if id != copies.fixed.len() as i64 + 2 || payload.is_empty() {
+                return Err("duplicate fixed string".into());
+            }
+            copies.fixed.push(text);
+        }
+        Ok(copies)
+    }
+
     pub(super) fn c_string(&mut self, bucket: i64, data: Vec<u8>) -> super::Result<Rc<Vec<u8>>> {
         if !(0..53).contains(&bucket) {
             return Err("invalid C string bucket".into());
@@ -265,5 +295,19 @@ fn a_hidden_short_alias_survives_until_only_external_storage_remains() -> super:
     let opaque = std::iter::once(Rc::as_ptr(&other));
     copies.sweep(&mut released, None, &stack, opaque);
     assert_eq!(released, [id]);
+    Ok(())
+}
+
+#[test]
+fn fixed_names_keep_reserved_copy_ids() -> super::Result<()> {
+    let mut copies = Copies::with_fixed()?;
+    let mut released = vec![];
+    copies.sweep(&mut released, None, &[], std::iter::empty());
+    assert!(released.is_empty());
+    assert_eq!(copies.fixed.len(), 49);
+    for (i, text) in copies.fixed.clone().into_iter().enumerate() {
+        let fresh = Rc::new(text.as_ref().clone());
+        assert_eq!(copies.expose(&fresh)?, (i as i64 + 2, vec![]));
+    }
     Ok(())
 }

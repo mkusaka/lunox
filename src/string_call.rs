@@ -1,6 +1,6 @@
 //! Resolve side-effect-free calls without a temporary debug frame. Resolve
 //! bindings anew on every call, including after a collector callback.
-use super::{Env, Expr, Key, Lua, Stmt, Value, Values, bytes};
+use super::{Env, Expr, Lua, Stmt, Value, Values};
 use crate::numeric_loop::Control;
 use std::rc::Rc;
 
@@ -26,7 +26,7 @@ impl Lua {
         args: &[Expr],
     ) -> Option<Values> {
         let [Expr::Var(arg)] = args else { return None };
-        let input = env.locals.get(arg)?.borrow();
+        let input = env.locals.get(arg.as_str())?.borrow();
         if !matches!(*input, Value::Bytes(_)) {
             return None;
         }
@@ -50,7 +50,7 @@ impl Lua {
             let Value::Table(id) = *env.locals.get("_ENV")?.borrow() else {
                 return None;
             };
-            Some(self.get(id, bytes(name)))
+            Some(self.get_literal(id, name.as_bytes()))
         };
         // Never execute an __index here. If the field isn't present the
         // ordinary path must invoke any metamethod exactly once.
@@ -63,7 +63,7 @@ impl Lua {
                 let Value::Table(id) = raw(name)? else {
                     return None;
                 };
-                self.tables[id].get(&Key::shared(field.clone()))?
+                self.tables[id].get_name(field)?
             }
             _ => return None,
         };

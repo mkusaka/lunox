@@ -1742,12 +1742,36 @@ static void startup_quota(void) {
     lua_State *L=lua_newstate(tracked_alloc,&state,1);
     assert(L);
     state.reject=1;
+    if (sizeof(void *)==8 && LUA_EXTRASPACE==8) {
+        assert(state.strings==50);
+        assert(reported_bytes(L)==5001);
+    }
     const void *registry=lua_topointer(L,LUA_REGISTRYINDEX);
     lua_pushglobaltable(L);
     const void *globals=lua_topointer(L,1);
     const char *msg=lua_pushliteral(L,"not enough memory");
     assert(registry && globals && registry!=globals && msg);
     assert(lua_topointer(L,2)!=msg);
+    static const char *const names[]={
+#include "fixed.inc"
+    };
+    const char *held[49];
+    size_t calls=state.string_calls;
+    for (int pass=0;pass<2;++pass) {
+        for (size_t i=0;i<49;++i) {
+            const char *data=lua_pushlstring(L,names[i],strlen(names[i]));
+            assert(data && !strcmp(data,names[i]));
+            if (pass) assert(held[i]==data);
+            else held[i]=data;
+            lua_pop(L,1);
+        }
+        assert(state.string_calls==calls);
+        if (sizeof(void *)==8 && LUA_EXTRASPACE==8)
+            assert(reported_bytes(L)==5001);
+        state.reject=0;
+        lua_gc(L,LUA_GCCOLLECT);
+        state.reject=1;
+    }
     state.reject=0;
     lua_settop(L,0);
     for (int retry=0; retry<=1; ++retry) {

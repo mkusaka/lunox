@@ -5,13 +5,13 @@ use crate::stdlib::type_name;
 pub(super) fn symbol<'a>(env: &Env, expr: &'a Expr) -> Option<(&'a str, &'static str)> {
     match expr {
         Expr::Var(name) => {
-            let kind = if !env.locals.contains_key(name) {
+            let kind = if !env.locals.contains_key(name.as_str()) {
                 "global"
             } else if env
                 .captured
                 .as_ref()
-                .and_then(|f| f.locals.get(name))
-                .is_some_and(|slot| Rc::ptr_eq(slot, &env.locals[name]))
+                .and_then(|f| f.locals.get(name.as_str()))
+                .is_some_and(|slot| Rc::ptr_eq(slot, &env.locals[name.as_str()]))
             {
                 "upvalue"
             } else {

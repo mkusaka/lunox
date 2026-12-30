@@ -270,6 +270,21 @@ static int init_stack(lua_State *L) {
  * and global table. Incomplete states cannot run an emergency cycle. */
 enum { REGISTRY_ID=3, GLOBALS_ID=4 };
 
+enum { COPY_BUCKETS=128 };
+static const char *const fixed_names[]={
+#include "fixed.inc"
+};
+_Static_assert(sizeof(fixed_names)/sizeof(*fixed_names)==49,"Lua 5.5 fixed strings");
+
+static void release_strings(lua_State *L) {
+    if (L->memory_error) release_copy(L,&L->memory_error);
+    if (L->copies) {
+        for (size_t i=0;i<COPY_BUCKETS;++i)
+            while (L->copies[i]) release_copy(L,&L->copies[i]);
+        client_resize(L,L->copies,COPY_BUCKETS*sizeof(Buffer *),0);
+    }
+}
+
 static int init_roots(lua_State *L) {
     for (int id=REGISTRY_ID; id<=GLOBALS_ID; ++id) {
         ObjectAddress *root=client_resize(L,NULL,LUA_TTABLE,sizeof(*root));
@@ -283,6 +298,10 @@ static int init_roots(lua_State *L) {
             root->capacity[1]=(Capacity){array,bytes};
         }
     }
+    size_t table=COPY_BUCKETS*sizeof(Buffer *);
+    L->copies=client_resize(L,NULL,0,table);
+    if (!L->copies) return 0;
+    memset(L->copies,0,table);
     static const char text[]="not enough memory";
     size_t bytes=string_allocation(sizeof(text)-1);
     Buffer *message=client_resize(L,NULL,LUA_TSTRING,bytes);
@@ -290,6 +309,16 @@ static int init_roots(lua_State *L) {
     *message=(Buffer){NULL,sizeof(text)-1,INT64_MIN};
     memcpy(message->bytes,text,sizeof(text));
     L->memory_error=message;
+    /* The worker seeds ordinary IDs from this same ordered list. */
+    for (size_t i=0;i<sizeof(fixed_names)/sizeof(*fixed_names);++i) {
+        size_t len=strlen(fixed_names[i]);
+        Buffer *item=client_resize(L,NULL,LUA_TSTRING,string_allocation(len));
+        if (!item) return 0;
+        int64_t id=(int64_t)i+2;
+        *item=(Buffer){NULL,len,id};
+        memcpy(item->bytes,fixed_names[i],len+1);
+        L->copies[id]=item;
+    }
     return 1;
 }
 
@@ -308,7 +337,6 @@ lua_State *lua_newstate(lua_Alloc f, void *ud, unsigned seed) {
     L->main = L;
     L->debug_pool = &box->debug_pool;
     L->strings = box->strings;
-    L->copies = box->copies;
     L->identities = box->identities;
     L->spare_upvalues = box->initial_upvalues;
     L->remaining_upvalues = INITIAL_HANDLES;
@@ -317,7 +345,7 @@ lua_State *lua_newstate(lua_Alloc f, void *ud, unsigned seed) {
     lua_setallocf(L,f,ud);
     L->seed = seed;
     if (init_stack(L) && init_roots(L) && start_vm(L)) return L;
-    if (L->memory_error) release_copy(L,&L->memory_error);
+    release_strings(L);
     release_identity(L,&L->identities[GLOBALS_ID]);
     release_identity(L,&L->identities[REGISTRY_ID]);
     if (L->stack.data) client_resize(L,L->stack.data,L->stack.bytes,0);

@@ -693,7 +693,10 @@ impl Lua {
                 if let Some(peer) = &self.peer {
                     // LP64 Lua 5.5.1 LX = 208-byte state + 8 bytes of
                     // extraspace. The main state shares the global block.
-                    bytes += peer.thread_cost(&self.threads);
+                    // LP64 LG includes the main thread and global state.
+                    // The initial string table has 128 pointer buckets.
+                    bytes += 1624 + 128 * 8 + peer.thread_cost(&self.threads);
+                    bytes += strings.charge(super::ByteKey::Borrowed(b"not enough memory"));
                     for (length, key) in peer.string_exports() {
                         bytes += match key {
                             Some(key) => strings.charge(key),
@@ -706,6 +709,15 @@ impl Lua {
                     }
                 }
                 for (id, table) in self.tables.iter().enumerate() {
+                    // Private library templates belong to the adapter.
+                    // Sweeping a slot clears its flag before arena reuse.
+                    #[cfg(feature = "c-host")]
+                    if let Some(peer) = &self.peer
+                        && peer.templates.get(id) == Some(&true)
+                    {
+                        bytes -= 48;
+                        continue;
+                    }
                     if let Some(payload) = self.test_userdata_len(id) {
                         let slots = self.test_user_slots(id).unwrap_or(0);
                         // Replace the placeholder table header and exclude
@@ -1272,6 +1284,71 @@ mod tests {
         );
         assert_eq!(marked, BTreeSet::from([2, 3, 4]));
         assert_eq!(pending, BTreeMap::from([(7, vec![9])]));
+    }
+
+    #[test]
+    fn sweep_budgets_match_on_both_sides_of_the_bitmap_threshold() {
+        for prior in [512, 513] {
+            for budget in [0, 1, 2, 4, 5, 6, 7, usize::MAX] {
+                let mut vm = Lua::new();
+                vm.collect_live();
+                let live = vm.alloc();
+                let kept = vm.alloc_function(None);
+                vm.set(live, Key::Int(1), Value::Function(kept));
+                vm.roots.objects.push(Object::Table(live));
+                let base = vm.roots.mark();
+
+                let mut pair = [vm.alloc(), vm.alloc()];
+                pair.sort_unstable();
+                let [a, b] = pair;
+                let f = vm.alloc_function(None);
+                vm.set(a, Key::Int(1), Value::Int(1));
+                for i in 1..=3 {
+                    vm.set(b, Key::Int(i), Value::Int(i));
+                }
+                vm.install_metatable(b, live);
+                let dead = [Object::Table(a), Object::Table(b), Object::Function(f)];
+                vm.roots.objects.extend(dead);
+
+                // Build both free lists through an ordinary full collection.
+                for _ in 0..256 {
+                    vm.alloc_function(None);
+                }
+                for _ in 256..prior {
+                    vm.alloc();
+                }
+                vm.collect_live();
+                assert_eq!(vm.free_tables.len() + vm.free_functions.len(), prior);
+                vm.roots.restore(base);
+                vm.mark_live(true);
+                assert!(vm.collector.work == dead);
+
+                // LIFO charges are 1 for f, 4 for b and 2 for a. The
+                // last item is removed even if it exhausts the budget.
+                vm.sweep(budget);
+                let left = match budget {
+                    0 => 3,
+                    1 => 2,
+                    2..=5 => 1,
+                    _ => 0,
+                };
+                assert!(vm.collector.work == dead[..left]);
+                let reusable = vm.free_tables.len() + vm.free_functions.len();
+                assert_eq!(reusable, prior + 3 - left);
+                assert_eq!(vm.metatables.contains_key(&b), left > 1);
+                assert_eq!(vm.tables[b].len(), if left > 1 { 3 } else { 0 });
+                assert!(!vm.free_tables.contains(&live));
+                assert!(!vm.free_functions.contains(&kept));
+
+                vm.sweep(usize::MAX);
+                assert!(vm.collector.work.is_empty());
+                assert_eq!(vm.alloc(), a);
+                assert_eq!(vm.alloc(), b);
+                assert_eq!(vm.alloc_function(None), f);
+                assert_eq!(vm.tables[a].len(), 0);
+                assert_eq!(vm.tables[b].len(), 0);
+            }
+        }
     }
 
     #[test]

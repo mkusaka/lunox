@@ -1,5 +1,5 @@
 //! Table metatables. Metamethod lookup itself must always use raw access.
-use super::{Key, Lua, Result, Value, at, binary, bytes, render, truth, unary};
+use super::{Key, Lua, Result, Value, at, binary, render, truth, unary};
 
 /// The register VM can suspend at a metamethod and continue the original
 /// instruction with its results. Tree evaluation resolves it immediately.
@@ -51,6 +51,8 @@ fn index_error(v: &Value) -> String {
     format!("attempt to index a {kind} value")
 }
 
+const STRING_PRIMITIVE: usize = 3;
+
 // A Lua state has one metatable per primitive type. Numbers and
 // functions each share one slot across both internal representations.
 fn primitive(v: &Value) -> usize {
@@ -58,7 +60,7 @@ fn primitive(v: &Value) -> usize {
         Value::Nil => 0,
         Value::Bool(_) => 1,
         Value::Int(_) | Value::Float(_) => 2,
-        Value::Bytes(_) => 3,
+        Value::Bytes(_) => STRING_PRIMITIVE,
         Value::Native(_) | Value::Function(_) => 4,
         Value::Thread(_) => 5,
         Value::UpvalueId(_) => 6,
@@ -86,7 +88,7 @@ impl Lua {
         for (event, _) in STRING_ARITHMETIC {
             self.tables[mt].install_field(event.as_bytes(), Value::Native(event));
         }
-        self.set_raw_metatable(&bytes(""), Some(mt));
+        self.primitive_metatables[STRING_PRIMITIVE] = Some(mt);
     }
 
     // Numeric coercion belongs to the string library. Replacing the

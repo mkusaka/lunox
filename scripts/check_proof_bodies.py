@@ -304,6 +304,53 @@ def check(module, model, name):
         }"""
         if code.count(complement) != 1:
             raise ValueError("sweep bitmap or sparse exclusions changed")
+        sweep = """    fn sweep(&mut self, mut remaining: usize) {
+        while remaining != 0 {
+            let Some(obj) = self.collector.work.pop() else {
+                break;
+            };
+            remaining -= 1;
+            #[cfg(feature = "c-host")]
+            if let Some(peer) = &mut self.peer {
+                peer.forget_identity(obj);
+            }
+            match obj {
+                Object::Table(id) => {
+                    remaining = remaining.saturating_sub(self.tables[id].len());
+                    self.tables[id].clear();
+                    self.metatables.remove(&id);
+                    if let Some(test) = &mut self.test_heap {
+                        test.forget(id);
+                    }
+                    #[cfg(feature = "c-host")]
+                    if let Some(peer) = &mut self.peer
+                        && let Some((handle, _, _)) = peer.objects.remove(&id)
+                    {
+                        peer.disposed
+                            .push(handle.wire(super::host_lifetime::Kind::Userdata));
+                    }
+                    self.readers.remove(id);
+                    self.free_tables.push(id);
+                }
+                Object::Function(id) => {
+                    self.functions[id] = None;
+                    self.callbacks.remove(&id);
+                    self.callback_slots.remove(&id);
+                    self.api_closures.remove(&id);
+                    self.threads.forget_wrapper(id);
+                    self.byte_functions.remove(&id);
+                    self.free_functions.push(id);
+                }
+                Object::Thread(_) => {} // detached atomically during marking
+            }
+        }
+        #[cfg(feature = "c-host")]
+        if let Some(peer) = &mut self.peer {
+            peer.swept = true;
+        }
+    }"""
+        if code.count(sweep) != 1:
+            raise ValueError("sweep budget, cleanup or free-list transfer changed")
         coroutine = (ROOT / "src/coroutine.rs").read_text(encoding="utf8")
         trace = """    pub(super) fn trace(&self, id: usize, mut visit: impl FnMut(&Value)) {
         #[cfg(feature = "c-host")]

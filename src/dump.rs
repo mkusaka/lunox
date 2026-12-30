@@ -33,10 +33,10 @@ impl Closure {
             }
             return Ok((proto, Vec::new()));
         }
-        let mut names: Vec<_> = self
+        let mut names: Vec<&str> = self
             .locals
             .keys()
-            .map(String::as_str)
+            .map(AsRef::as_ref)
             .filter(|name| *name != "_ENV")
             .collect();
         names.sort_unstable();

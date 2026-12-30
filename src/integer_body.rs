@@ -85,7 +85,7 @@ impl Update {
         let Expr::Int(delta) = &**rhs else {
             return None;
         };
-        let slot = f.locals.get(name)?;
+        let slot = f.locals.get(name.as_str())?;
         if !matches!(*slot.borrow(), Value::Int(_)) {
             return None;
         }
@@ -144,7 +144,7 @@ impl<'a> Source<'a> {
                 if name == index {
                     return None;
                 }
-                let Value::Function(id) = *env.locals.get(name)?.borrow() else {
+                let Value::Function(id) = *env.locals.get(name.as_str())?.borrow() else {
                     return None;
                 };
                 let f = vm.functions.get(id)?.as_ref()?;
@@ -233,7 +233,7 @@ impl<'a> Store<'a> {
                 if var == index {
                     return None;
                 }
-                let Value::Table(id) = *env.locals.get(var)?.borrow() else {
+                let Value::Table(id) = *env.locals.get(var.as_str())?.borrow() else {
                     return None;
                 };
                 // A metatable can intercept the first missing key, or

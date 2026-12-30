@@ -97,6 +97,25 @@ static void check_decode(void) {
     if (handle == INT64_MIN) assert(index == INT64_MAX);
 }
 
+static void check_string_handles(void) {
+    int64_t wire=arbitrary_handle();
+    StringId id=string_id(wire);
+    assert((id.kind==STRING_OOM)==(wire==INT64_MIN));
+    assert((id.kind==STRING_EXTERNAL)==(INT64_MIN<wire && wire<0));
+    assert((id.kind==STRING_MISSING)==(wire==0));
+    assert((id.kind==STRING_EMPTY)==(wire==1));
+    assert((id.kind==STRING_COPY)==(wire>1));
+    if (id.kind==STRING_EXTERNAL) {
+        assert(id.handle>0 && id.handle+wire==0);
+    } else if (id.kind==STRING_COPY) {
+        assert(id.handle==wire && id.handle>1);
+    } else {
+        assert(id.handle==0);
+    }
+    assert(id.handle%256>=0 && id.handle%256<256);
+    assert(id.handle%128>=0 && id.handle%128<128);
+}
+
 static void check_stack(void) {
     size_t slots = arbitrary_size();
     __CPROVER_assume(slots <= 1000000);
@@ -173,6 +192,7 @@ static void check_file_write(void) {
 }
 
 int main(void) {
+    check_string_handles();
     check_file_reply();
     check_file_write();
     check_strings();

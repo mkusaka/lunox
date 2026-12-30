@@ -1470,6 +1470,7 @@ fn sweep_work(t:usize,f:usize,excluded:&[Object],dense:bool) -> (out:Vec<Object>
     requires t+f<=usize::MAX, in_range(t,f,excluded@),
     ensures
         out@==victims(t,excluded@,(t+f) as nat),
+        in_range(t,f,out@),
         out@.no_duplicates(),
         forall |o:Object| valid(t,f,o) ==> #[trigger] out@.contains(o)
             == (!(o is Thread) && !excluded@.contains(o)),
@@ -1480,6 +1481,7 @@ fn sweep_work(t:usize,f:usize,excluded:&[Object],dense:bool) -> (out:Vec<Object>
     while i<t+f
         invariant
             t+f<=usize::MAX, i<=t+f, out@==victims(t,excluded@,i as nat),
+            in_range(t,f,out@),
             dense ==> bits.len()==t+f,
             dense ==> (forall |j:int| 0<=j<t+f ==> #[trigger] bits@[j]
                 == !excluded@.contains(decode(t,j as usize))),
@@ -1489,7 +1491,13 @@ fn sweep_work(t:usize,f:usize,excluded:&[Object],dense:bool) -> (out:Vec<Object>
         let dead=if dense { bits[i] } else { !marked_before(excluded,obj) };
         proof { decode_identity(obj); }
         assert(dead==!excluded@.contains(obj));
-        if dead { out.push(obj); }
+        if dead {
+            let ghost previous=out@;
+            out.push(obj);
+            assert forall |j:int| 0<=j<out.len() implies valid(t,f,#[trigger] out@[j]) by {
+                if j<previous.len() { assert(valid(t,f,previous[j])); }
+            }
+        }
         assert(out@==victims(t,excluded@,(i+1) as nat));
         i+=1;
     }
@@ -1601,6 +1609,7 @@ fn sweep_from_mark(t:usize,f:usize,tables:&[usize],functions:&[usize],marks:&[Ob
         forall |o:Object| #[trigger] marks@.contains(o)==seen.contains(o),
         gc_graph::marked_exact(object_code(),seen,live),
     ensures
+        work_partition(t,f,live,out@,tables@,functions@),
         out@.no_duplicates(),
         forall |o:Object| valid(t,f,o) ==> #[trigger] out@.contains(o)==(
             !(o is Thread) && !listed(tables@,false,o) && !listed(functions@,true,o)
@@ -1641,6 +1650,204 @@ fn finalizer_stack(ids:&[usize]) -> (out:Vec<Object>)
     assert(Seq::<Object>::empty()+table_objects(ids@) =~= table_objects(ids@));
     assert(table_objects(ids@) =~= gc_graph::tables(table_constructor(),ids@));
     out
+}
+
+// The worklist partitions the unmarked arena identities not already
+// on the free lists. Metadata cleanup is separate from this transfer.
+spec fn work_partition(t:usize,f:usize,live:ISet<int>,work:Seq<Object>,
+                       tables:Seq<usize>,functions:Seq<usize>) -> bool {
+    &&& in_range(t,f,work)
+    &&& work.no_duplicates()
+    &&& forall |o:Object| valid(t,f,o) ==> #[trigger] work.contains(o)==(
+        !(o is Thread) && !listed(tables,false,o) && !listed(functions,true,o)
+        && !live.contains(label(o)))
+}
+
+spec fn free_ok(limit:usize,functions:bool,live:ISet<int>,xs:Seq<usize>) -> bool {
+    &&& xs.no_duplicates()
+    &&& forall |i:int| 0<=i<xs.len() ==> ({
+        let id=#[trigger] xs[i];
+        let obj=if functions { Object::Function(id) } else { Object::Table(id) };
+        id<limit && !live.contains(label(obj))
+    })
+}
+
+proof fn free_push(limit:usize,functions:bool,live:ISet<int>,xs:Seq<usize>,id:usize)
+    requires
+        free_ok(limit,functions,live,xs), id<limit, !xs.contains(id),
+        !live.contains(label(if functions { Object::Function(id) } else { Object::Table(id) })),
+    ensures free_ok(limit,functions,live,xs.push(id)),
+{
+    fresh_push(xs,id);
+    let next=xs.push(id);
+    assert forall |i:int| 0<=i<next.len() implies ({
+        let k=#[trigger] next[i];
+        let obj=if functions { Object::Function(k) } else { Object::Table(k) };
+        k<limit && !live.contains(label(obj))
+    }) by {
+        if i<xs.len() { assert(next[i]==xs[i]); }
+        else { assert(next[i]==id); }
+    }
+}
+
+spec fn release(xs:Seq<usize>,functions:bool,obj:Object) -> Seq<usize> {
+    match obj {
+        Object::Table(id) => if functions { xs } else { xs.push(id) },
+        Object::Function(id) => if functions { xs.push(id) } else { xs },
+        Object::Thread(_) => xs,
+    }
+}
+
+proof fn release_step(t:usize,f:usize,live:ISet<int>,work:Seq<Object>,
+                      a:Seq<usize>,b:Seq<usize>)
+    requires
+        work.len()>0, work_partition(t,f,live,work,a,b),
+        free_ok(t,false,live,a),free_ok(f,true,live,b),
+    ensures ({
+        let obj=work.last();
+        let next_a=release(a,false,obj);
+        let next_b=release(b,true,obj);
+        &&& valid(t,f,obj) && !(obj is Thread) && !live.contains(label(obj))
+        &&& !listed(a,false,obj) && !listed(b,true,obj)
+        &&& free_ok(t,false,live,next_a) && free_ok(f,true,live,next_b)
+        &&& work_partition(t,f,live,work.drop_last(),next_a,next_b)
+    }),
+{
+    let obj=work.last();
+    let rest=work.drop_last();
+    let next_a=release(a,false,obj);
+    let next_b=release(b,true,obj);
+    assert(valid(t,f,work[work.len()-1]));
+    assert(work.contains(obj)) by { assert(work[work.len()-1]==obj); }
+    assert(rest.push(obj) =~= work);
+    assert(!rest.contains(obj)) by {
+        if rest.contains(obj) {
+            let i=choose |i:int| 0<=i<rest.len() && rest[i]==obj;
+            assert(work[i]==work[work.len()-1]);
+            assert(i!=work.len()-1);
+        }
+    }
+    assert(in_range(t,f,rest)) by {
+        assert forall |i:int| 0<=i<rest.len() implies valid(t,f,#[trigger] rest[i]) by {
+            assert(valid(t,f,work[i]));
+        }
+    }
+    assert(rest.no_duplicates()) by {
+        assert forall |i:int,j:int| 0<=i<rest.len() && 0<=j<rest.len() && i!=j
+            implies rest[i]!=rest[j] by { assert(work[i]!=work[j]); }
+    }
+    match obj {
+        Object::Table(id) => { free_push(t,false,live,a,id); }
+        Object::Function(id) => { free_push(f,true,live,b,id); }
+        Object::Thread(_) => { assert(false); }
+    }
+    assert forall |o:Object| valid(t,f,o) implies #[trigger] rest.contains(o)==(
+        !(o is Thread) && !listed(next_a,false,o) && !listed(next_b,true,o)
+        && !live.contains(label(o))) by {
+        pushed(rest,obj,o);
+        assert(work.contains(o)==(!(o is Thread) && !listed(a,false,o)
+            && !listed(b,true,o) && !live.contains(label(o))));
+        match (obj,o) {
+            (Object::Table(i),Object::Table(j)) => pushed(a,i,j),
+            (Object::Function(i),Object::Function(j)) => pushed(b,i,j),
+            _ => {}
+        }
+    }
+}
+
+// Mathematical costs avoid overflow even when the table surcharge
+// alone is usize::MAX. The runtime debits one unit before that charge.
+spec fn sweep_cost(work:Seq<Object>,sizes:Seq<usize>) -> int
+    decreases work.len(),
+{
+    if work.len()==0 { 0 }
+    else {
+        let surcharge=match work.last() {
+            Object::Table(id) => if id<sizes.len() { sizes[id as int] as int } else { 0int },
+            _ => 0int,
+        };
+        sweep_cost(work.drop_last(),sizes)+1+surcharge
+    }
+}
+
+spec fn sweep_cut(start:Seq<Object>,rest:Seq<Object>,sizes:Seq<usize>,
+                  budget:usize,left:usize) -> bool {
+    let spent=sweep_cost(start,sizes)-sweep_cost(rest,sizes);
+    &&& rest.len()<=start.len()
+    &&& rest==start.take(rest.len() as int)
+    &&& 0<=spent
+    &&& left==(if spent<budget { budget-spent } else { 0int })
+    // The prefix just before the final pop still had positive credit.
+    &&& rest.len()<start.len() ==> sweep_cost(start,sizes)
+        -sweep_cost(start.take(rest.len()+1),sizes)<budget
+}
+
+proof fn sweep_debit(start:Seq<Object>,before:Seq<Object>,sizes:Seq<usize>,
+                     budget:usize,credit:usize,left:usize)
+    requires
+        sweep_cut(start,before,sizes,budget,credit), credit>0, before.len()>0,
+        match before.last() {
+            Object::Table(id) => id<sizes.len() && left==(
+                if credit-1<sizes[id as int] { 0int } else { credit-1-sizes[id as int] }),
+            _ => left==credit-1,
+        },
+    ensures sweep_cut(start,before.drop_last(),sizes,budget,left),
+{
+    let after=before.drop_last();
+    assert(after =~= start.take(after.len() as int));
+    assert(start.take(after.len()+1)==before);
+    assert(sweep_cost(start,sizes)-sweep_cost(before,sizes)==budget-credit);
+    match before.last() {
+        Object::Table(_) => {}
+        Object::Function(_) => {}
+        Object::Thread(_) => {}
+    }
+}
+
+fn sweep_slice(work:&mut Vec<Object>,tables:&mut Vec<usize>,functions:&mut Vec<usize>,
+               sizes:&[usize],f:usize,budget:usize,Ghost(live):Ghost<ISet<int>>) -> (left:usize)
+    requires
+        work_partition(sizes.len(),f,live,old(work)@,old(tables)@,old(functions)@),
+        free_ok(sizes.len(),false,live,old(tables)@),free_ok(f,true,live,old(functions)@),
+    ensures
+        work_partition(sizes.len(),f,live,final(work)@,final(tables)@,final(functions)@),
+        free_ok(sizes.len(),false,live,final(tables)@),free_ok(f,true,live,final(functions)@),
+        final(work).len()+final(tables).len()+final(functions).len()
+            ==old(work).len()+old(tables).len()+old(functions).len(),
+        sweep_cut(old(work)@,final(work)@,sizes@,budget,left),
+        left==0 || final(work).len()==0,
+        budget>0 && old(work).len()>0 ==> final(work).len()<old(work).len(),
+{
+    let mut remaining=budget;
+    let ghost total=work@.len()+tables@.len()+functions@.len();
+    let ghost start=work@;
+    let ghost initial=start.len();
+    assert(start.take(initial as int) =~= start);
+    while remaining!=0 && work.len()>0
+        invariant
+            work_partition(sizes.len(),f,live,work@,tables@,functions@),
+            free_ok(sizes.len(),false,live,tables@),free_ok(f,true,live,functions@),
+            work@.len()+tables@.len()+functions@.len()==total,
+            work@.len()<=initial, work@.len()==initial ==> remaining==budget,
+            sweep_cut(start,work@,sizes@,budget,remaining),
+        decreases work.len(),
+    {
+        let ghost before=work@;
+        let ghost credit=remaining;
+        proof { release_step(sizes.len(),f,live,work@,tables@,functions@); }
+        let obj=work.pop().unwrap();
+        remaining-=1;
+        match obj {
+            Object::Table(id) => {
+                remaining=remaining.saturating_sub(sizes[id]);
+                tables.push(id);
+            }
+            Object::Function(id) => { functions.push(id); }
+            Object::Thread(_) => {}
+        }
+        proof { sweep_debit(start,before,sizes@,budget,credit,remaining); }
+    }
+    remaining
 }
 }
 }

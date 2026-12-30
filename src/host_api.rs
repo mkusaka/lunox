@@ -22,6 +22,7 @@ pub(super) struct Peer {
     #[cfg(target_os = "linux")]
     files: std::collections::HashMap<i64, usize>,
     catalog: usize,
+    pub(super) templates: Vec<bool>,
     string_mt: usize,
     #[cfg(target_os = "linux")]
     file_methods: usize,
@@ -98,6 +99,11 @@ impl Peer {
     }
 
     pub(super) fn forget_identity(&mut self, object: super::gc::Object) {
+        if let super::gc::Object::Table(id) = object
+            && let Some(hidden) = self.templates.get_mut(id)
+        {
+            *hidden = false;
+        }
         if let Some(id) = self.identities.remove(&object) {
             self.released_identities.push(id);
         }
@@ -358,6 +364,9 @@ impl Lua {
         let saved = vm.alloc();
         vm.peer = Some(Box::new(Peer {
             catalog: saved,
+            templates: (0..vm.tables.len())
+                .map(|id| id != 0 && id != vm.registry)
+                .collect(),
             string_mt,
             #[cfg(target_os = "linux")]
             file_methods,
@@ -365,7 +374,7 @@ impl Lua {
             transfer: vec![],
             allocation_error: std::rc::Weak::new(),
             external: vec![],
-            copies: Default::default(),
+            copies: host_copies::Copies::initial()?,
             custom_allocator: false,
             #[cfg(target_os = "linux")]
             files: Default::default(),

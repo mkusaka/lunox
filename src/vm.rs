@@ -170,15 +170,18 @@ struct Env {
     // Compare slot identity with the declaring closure to distinguish
     // captures from same-named locals introduced in the current frame.
     captured: Option<Rc<Closure>>,
-    locals: HashMap<String, Slot>,
+    locals: HashMap<Rc<str>, Slot>,
     varargs: Varargs,
 }
 
 impl Env {
     fn bind(&mut self, name: &str, value: Value) {
         let slot = Rc::new(RefCell::new(value));
-        Rc::make_mut(&mut self.bindings).push((Rc::from(name), slot.clone()));
-        self.locals.insert(name.to_owned(), slot);
+        // Share the spelling across debug bindings, lexical scopes and
+        // captured maps. Shadowing still creates an independent cell.
+        let name: Rc<str> = Rc::from(name);
+        Rc::make_mut(&mut self.bindings).push((name.clone(), slot.clone()));
+        self.locals.insert(name, slot);
     }
 }
 
@@ -189,7 +192,7 @@ struct Closure {
     params: Vec<String>,
     variadic: Option<String>,
     body: Block,
-    locals: HashMap<String, Slot>,
+    locals: HashMap<Rc<str>, Slot>,
 }
 
 enum Operand {
@@ -878,12 +881,12 @@ impl Lua {
             parens += 1;
         }
         if let Expr::Var(name) = inner
-            && let Some(slot) = env.locals.get(name)
+            && let Some(slot) = env.locals.get(name.as_str())
         {
             let captured = env
                 .captured
                 .as_ref()
-                .and_then(|closure| closure.locals.get(name))
+                .and_then(|closure| closure.locals.get(name.as_str()))
                 .is_some_and(|outer| Rc::ptr_eq(outer, slot));
             if (upfield && parens == 0) || !captured {
                 for _ in 0..=parens {
@@ -901,7 +904,7 @@ impl Lua {
     fn target(&mut self, env: &Env, expr: &Expr) -> Result<Target> {
         match expr {
             Expr::Var(name) => {
-                if let Some(slot) = env.locals.get(name) {
+                if let Some(slot) = env.locals.get(name.as_str()) {
                     return Ok(Target::Local(slot.clone()));
                 }
                 Ok(Target::Field(
@@ -921,7 +924,7 @@ impl Lua {
                     && env
                         .captured
                         .as_ref()
-                        .and_then(|f| f.locals.get(name))
+                        .and_then(|f| f.locals.get(name.as_str()))
                         .is_some_and(|outer| Rc::ptr_eq(outer, slot))
                 {
                     let value = slot.borrow().clone();
@@ -1049,7 +1052,7 @@ impl Lua {
             Expr::Int(v) => Some(Value::Int(*v)),
             Expr::Float(v) => Some(Value::Float(*v)),
             Expr::Bytes(v) => Some(Value::Bytes(v.clone())),
-            Expr::Var(name) => env.locals.get(name).map(|slot| slot.borrow().clone()),
+            Expr::Var(name) => env.locals.get(name.as_str()).map(|slot| slot.borrow().clone()),
             _ => None,
         };
         if let Some(value) = simple {
@@ -1116,7 +1119,7 @@ impl Lua {
             Expr::Int(x) => Value::Int(*x),
             Expr::Float(x) => Value::Float(*x),
             Expr::Bytes(s) => Value::Bytes(s.clone()),
-            Expr::Var(name) => match env.locals.get(name) {
+            Expr::Var(name) => match env.locals.get(name.as_str()) {
                 Some(cell) => cell.borrow().clone(),
                 None => {
                     let globals = env.locals["_ENV"].borrow().clone();
@@ -1335,7 +1338,10 @@ impl Lua {
                         .captures
                         .iter()
                         .map(|name| {
-                            let slot = env.locals.get(name).ok_or("missing captured binding")?;
+                            let (name, slot) = env
+                                .locals
+                                .get_key_value(name.as_str())
+                                .ok_or("missing captured binding")?;
                             Ok((name.clone(), slot.clone()))
                         })
                         .collect::<Result<_>>()?,
@@ -1891,7 +1897,8 @@ impl Lua {
                         _ => &[],
                     };
                     for name in names {
-                        bindings.push((pc, closers.len(), name, env.locals.get(name).cloned()));
+                        let old = env.locals.get(name.as_str()).cloned();
+                        bindings.push((pc, closers.len(), name, old));
                     }
                 }
                 _ => {}
@@ -1922,9 +1929,9 @@ impl Lua {
                             for (_, _, name, old) in bindings.drain(index..).rev() {
                                 Rc::make_mut(&mut env.bindings).pop();
                                 if let Some(slot) = old {
-                                    env.locals.insert(name.clone(), slot);
+                                    env.locals.insert(Rc::from(name.as_str()), slot);
                                 } else {
-                                    env.locals.remove(name);
+                                    env.locals.remove(name.as_str());
                                 }
                             }
                         }
@@ -1986,7 +1993,7 @@ impl Lua {
             Stmt::LocalFunction(name, expr) => {
                 env.bind(name, Value::Nil);
                 let value = self.one(env, expr)?;
-                env.locals[name].replace(value);
+                env.locals[name.as_str()].replace(value);
             }
             Stmt::Assign(targets, exprs) => self.assignment(env, targets, exprs)?,
             Stmt::Do(body) => {
@@ -2735,6 +2742,42 @@ mod tests {
             CloseDecision::Bypass
         ));
         assert_eq!(finish_close_error(none), None);
+    }
+
+    #[test]
+    fn scopes_share_identifier_text_but_shadow_independent_slots() {
+        let mut env = Env::default();
+        env.bind("captured", Value::Int(7));
+        let mut child = env.clone();
+        let (name, slot) = &env.bindings[0];
+        let (copied, cell) = child.locals.get_key_value("captured").unwrap();
+        assert!(Rc::ptr_eq(name, copied));
+        assert!(Rc::ptr_eq(slot, cell));
+        child.bind("captured", Value::Int(8));
+        assert!(!Rc::ptr_eq(slot, &child.locals["captured"]));
+        assert_eq!(*slot.borrow(), Value::Int(7));
+    }
+
+    #[test]
+    fn backward_jumps_restore_names_and_keep_captured_cells_separate() -> Result<()> {
+        let code = br#"
+            local count, value, read = 0, 7, {}
+            ::again::
+            count = count + 1
+            local value = value + count
+            read[count] = function() return value end
+            if count < 2 then goto again end
+            collectgarbage()
+            assert(read[1]() == 8 and read[2]() == 9)
+            assert(debug.upvalueid(read[1], 1) ~= debug.upvalueid(read[2], 1))
+            debug.upvaluejoin(read[1], 1, read[2], 1)
+            assert(debug.setupvalue(read[1], 1, 42) == "value")
+            assert(read[2]() == 42 and value == 42)
+        "#;
+        Lua::new().run(code)?;
+        let proto = crate::codegen::compile_chunk(code, b"=scopes")?;
+        Lua::new().run_bytecode(&crate::chunk::dump(&proto, false)?)?;
+        Ok(())
     }
 
     #[test]
