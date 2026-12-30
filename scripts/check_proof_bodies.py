@@ -9307,6 +9307,17 @@ def check_handler_frames():
         ("bytevm", "require_bridge_park"),
         ("coroutine", "require_bridge_heap_guard"),
         ("coroutine", "require_bridge_heap_save"),
+        ("coroutine", "heap_boundary_fresh_stack"),
+        ("coroutine", "heap_boundary_push_lua"),
+        ("coroutine", "heap_boundary_step_lua"),
+        ("bytevm", "heap_boundary_fresh_mark"),
+        ("bytevm", "heap_boundary_step_refresh"),
+        ("bytevm", "heap_boundary_refresh_trace"),
+        ("bytevm", "heap_boundary_close_restore"),
+        ("coroutine", "heap_boundary_thread_seed"),
+        ("gc", "heap_boundary_active_queue"),
+        ("gc", "heap_boundary_parked_queue"),
+        ("coroutine", "heap_boundary_failed_thread"),
         ("coroutine", "require_bridge_explicit_heap"),
         ("bytevm", "require_bridge_explicit_helper"),
         ("vm", "require_bridge_retain_closers"),
@@ -9418,10 +9429,17 @@ def check_register_fragment():
                     if matches!(exit, ByteExit::Return(_))
                         && self.bridge_entry()
                         && let Some(owner) = frame.owner
-                        && let Some(Activation::Lua(parent)) = stack.last()
-                        && let Some((_, pc)) = parent.last_instruction()
                     {
-                        frame.restore_caller(owner, &parent.failed_locals(pc));
+                        if let Some(Activation::Lua(parent)) = stack.last()
+                            && let Some((_, pc)) = parent.last_instruction()
+                        {
+                            frame.restore_caller(owner, &parent.failed_locals(pc));
+                        } else if stack.is_empty()
+                            && self.threads.yield_depth != Some(self.depth + 1)
+                            && let [.., caller, _] = self.debug_state.locals.as_slice()
+                        {
+                            frame.restore_caller(owner, caller);
+                        }
                     }"""
     hook_window = """    pub(super) fn restore_hook_window(&self, owner: usize, frame: &Self, limit: usize) {
         let fixed = usize::from(frame.hidden_fixed.unwrap_or(0));

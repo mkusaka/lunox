@@ -915,6 +915,49 @@ impl Lua {
         })
     }
 
+    // Synchronous heap dispatch reuses its first debug slot. During a
+    // return hook publish the intervening Lua callers and put the live
+    // return view (including the transfer base) on the returning function.
+    fn heap_return_hook(
+        &mut self,
+        stack: &[Activation],
+        frame: &Frame,
+        values: &mut Values,
+    ) -> Result<()> {
+        let Some((owner, (func, pc))) = frame.owner.zip(frame.last_instruction()) else {
+            return Ok(());
+        };
+        if stack.is_empty() || !stack.iter().all(|a| {
+            matches!(a, Activation::Lua(f) if f.owner.is_some() && f.last_instruction().is_some())
+        }) {
+            return Ok(());
+        }
+        let Some(current) = self.debug_state.locals.last_mut() else {
+            return Ok(());
+        };
+        let returning = std::mem::take(current);
+        for (i, activation) in stack.iter().enumerate() {
+            let Activation::Lua(parent) = activation else {
+                unreachable!()
+            };
+            if i != 0 {
+                self.debug_state
+                    .push(Value::Function(parent.owner.unwrap()));
+            }
+            let (f, pos) = parent.last_instruction().unwrap();
+            self.debug_state.byte_line(f, pos);
+            *self.debug_state.locals.last_mut().unwrap() = parent.failed_locals(pos);
+        }
+        self.debug_state.push(Value::Function(owner));
+        self.debug_state.byte_line(func, pc);
+        *self.debug_state.locals.last_mut().unwrap() = returning;
+        let result = self.transfer_hook("return", values);
+        for _ in stack {
+            self.debug_state.pop();
+        }
+        result
+    }
+
     fn run_stack(
         &mut self,
         stack: &mut Stack,
@@ -1468,10 +1511,23 @@ impl Lua {
                     if matches!(exit, ByteExit::Return(_))
                         && self.bridge_entry()
                         && let Some(owner) = frame.owner
-                        && let Some(Activation::Lua(parent)) = stack.last()
-                        && let Some((_, pc)) = parent.last_instruction()
                     {
-                        frame.restore_caller(owner, &parent.failed_locals(pc));
+                        if let Some(Activation::Lua(parent)) = stack.last()
+                            && let Some((_, pc)) = parent.last_instruction()
+                        {
+                            frame.restore_caller(owner, &parent.failed_locals(pc));
+                        } else if stack.is_empty()
+                            && self.threads.yield_depth != Some(self.depth + 1)
+                            && let [.., caller, _] = self.debug_state.locals.as_slice()
+                        {
+                            frame.restore_caller(owner, caller);
+                        }
+                    }
+                    if self.debug_state.return_slots()
+                        && self.threads.yield_depth != Some(self.depth + 1)
+                        && let ByteExit::Return(values) = &mut exit
+                    {
+                        self.heap_return_hook(stack, &frame, values)?;
                     }
                     frame.close(self, Ok(exit))?
                 }

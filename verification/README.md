@@ -4976,3 +4976,17 @@ walk consumes that captured prefix in the same order before ordinary
 close processing. The source checks cover the eligibility branches,
 root restoration, transfer, and existing reset path. The model takes
 frame eligibility and the root boundary as inputs.
+
+The heap-frame root model in `frame.rs` derives a fresh mark from the
+current lengths of the slot, vararg, object and host-stack root lanes.
+Refreshing an existing frame takes the minimum of each current length
+and its previous mark. Every install, refresh and restore preserves
+the surrounding caller prefix. A freshly installed frame can release
+its entire root suffix while the parked frame exposes the same live
+values through a thread trace. The model reads register and closer
+cells and the shared vararg list from the same current store, including
+aliases. Source checks follow frame creation, activation, refresh,
+parking and the collector's active and failed-thread traversal. The
+composition assumes the caller prefix survives intervening VM actions
+and the parked thread is reachable. It does not prove the collector's
+full transitive reachability or model allocation failure.

@@ -279,6 +279,261 @@ fn parked_caller(roots:&mut Roots,markers:&[Slot],a:&[Slot],b:&[Slot],c:&[Slot],
     assert(roots.slots@.subrange(caller.len() as int,roots.slots.len() as int) =~= markers@);
 }
 
+
+// Each fresh heap frame starts with None. Refresh takes the current
+// length of each root lane, or the minimum with that lane's previous
+// mark. All four lanes therefore keep the caller prefix, even if a
+// nested action retained different amounts above that prefix.
+spec fn extends_caller(current: &Roots, caller: &Roots) -> bool {
+    &&& caller.slots@.len() <= current.slots@.len()
+    &&& caller.extras@.len() <= current.extras@.len()
+    &&& caller.objects@.len() <= current.objects@.len()
+    &&& caller.host_stacks@.len() <= current.host_stacks@.len()
+    &&& current.slots@.take(caller.slots@.len() as int) == caller.slots@
+    &&& current.extras@.take(caller.extras@.len() as int) == caller.extras@
+    &&& current.objects@.take(caller.objects@.len() as int) == caller.objects@
+    &&& current.host_stacks@.take(caller.host_stacks@.len() as int) == caller.host_stacks@
+}
+
+spec fn above_caller(mark: Mark, caller: &Roots) -> bool {
+    &&& mark.slots >= caller.slots@.len()
+    &&& mark.extras >= caller.extras@.len()
+    &&& mark.objects >= caller.objects@.len()
+    &&& mark.host_stacks >= caller.host_stacks@.len()
+}
+
+proof fn retained_prefix<T>(current: Seq<T>, caller: Seq<T>, len: int)
+    requires 0 <= caller.len() <= len <= current.len(),
+        current.take(caller.len() as int) == caller,
+    ensures current.take(len).take(caller.len() as int) == caller,
+{
+    assert(current.take(len).take(caller.len() as int) =~= caller);
+}
+
+// The row records the live cell IDs, the closure object if it owns
+// the captures, and the optional nonempty shared vararg list ID. The
+// collector reads those cells and the shared list at traversal time.
+struct HeapRow {
+    regs: Vec<Slot>,
+    captures: Vec<Slot>,
+    closers: Vec<Slot>,
+    owner: Option<u64>,
+    extra: Option<u64>,
+}
+
+spec fn capture_cells(row: &HeapRow) -> Seq<Slot> {
+    if row.owner.is_some() { Seq::empty() } else { row.captures@ }
+}
+
+spec fn row_cells(row: &HeapRow) -> Seq<Slot> {
+    row.regs@ + capture_cells(row) + row.closers@
+}
+
+spec fn extra_roots(row: &HeapRow) -> Seq<u64> {
+    if row.extra.is_some() { seq![row.extra.unwrap()] } else { Seq::empty() }
+}
+
+spec fn owner_roots(row: &HeapRow) -> Seq<u64> {
+    if row.owner.is_some() { seq![row.owner.unwrap()] } else { Seq::empty() }
+}
+
+fn heap_root_refresh(
+    roots: &mut Roots, previous: Option<Mark>, row: &HeapRow, Ghost(caller): Ghost<Roots>,
+) -> (mark: Mark)
+    requires
+        extends_caller(old(roots), &caller),
+        previous.is_some() ==> above_caller(previous.unwrap(), &caller),
+        limit(old(roots).slots@.len(), previous) + row_cells(row).len() <= usize::MAX,
+        old(roots).extras@.len() < usize::MAX, old(roots).objects@.len() < usize::MAX,
+    ensures
+        extends_caller(final(roots), &caller), above_caller(mark, &caller),
+        previous.is_none() ==> ({
+            &&& mark.slots == old(roots).slots@.len()
+            &&& mark.extras == old(roots).extras@.len()
+            &&& mark.objects == old(roots).objects@.len()
+            &&& mark.host_stacks == old(roots).host_stacks@.len()
+        }),
+        final(roots).slots@ == old(roots).slots@.take(mark.slots as int) + row_cells(row),
+        final(roots).extras@ == old(roots).extras@.take(mark.extras as int) + extra_roots(row),
+        final(roots).objects@ == old(roots).objects@.take(mark.objects as int) + owner_roots(row),
+        final(roots).host_stacks@ == old(roots).host_stacks@.take(mark.host_stacks as int),
+{
+    let ghost before_slots = roots.slots@;
+    let ghost before_extras = roots.extras@;
+    let ghost before_objects = roots.objects@;
+    let ghost before_host = roots.host_stacks@;
+    let captures: &[Slot] = if row.owner.is_some() { &[] } else { row.captures.as_slice() };
+    let mark = roots.frame(previous, row.regs.as_slice(), captures);
+    if let Some(owner) = row.owner {
+        roots.objects.push(owner);
+    }
+    if let Some(extra) = row.extra {
+        roots.extras.push(extra);
+    }
+    roots.slots.extend_from_slice(row.closers.as_slice());
+    proof {
+        retained_prefix(before_slots, caller.slots@, mark.slots as int);
+        retained_prefix(before_extras, caller.extras@, mark.extras as int);
+        retained_prefix(before_objects, caller.objects@, mark.objects as int);
+        retained_prefix(before_host, caller.host_stacks@, mark.host_stacks as int);
+        assert(roots.slots@.take(caller.slots@.len() as int) =~= caller.slots@);
+        assert(roots.extras@.take(caller.extras@.len() as int) =~= caller.extras@);
+        assert(roots.objects@.take(caller.objects@.len() as int) =~= caller.objects@);
+    }
+    mark
+}
+
+// A park consumes the frame's active mark. Its register/closer cells,
+// closure and extras still belong to the frame. They can be attributed
+// to the same parked row independently of every surviving active root.
+fn heap_root_park(
+    roots: &mut Roots, active_mark: &mut Option<Mark>, Ghost(caller): Ghost<Roots>,
+)
+    requires
+        extends_caller(old(roots), &caller),
+        old(active_mark).is_some() ==> above_caller(old(active_mark).unwrap(), &caller),
+    ensures
+        extends_caller(final(roots), &caller), final(active_mark).is_none(),
+        old(active_mark).is_some() ==> ({
+            let mark = old(active_mark).unwrap();
+            &&& final(roots).slots@ == old(roots).slots@.take(clip(old(roots).slots@.len(), mark.slots))
+            &&& final(roots).extras@ == old(roots).extras@.take(clip(old(roots).extras@.len(), mark.extras))
+            &&& final(roots).objects@ == old(roots).objects@.take(clip(old(roots).objects@.len(), mark.objects))
+            &&& final(roots).host_stacks@ == old(roots).host_stacks@.take(clip(old(roots).host_stacks@.len(), mark.host_stacks))
+        }),
+{
+    if let Some(mark) = active_mark.take() {
+        let ghost before_slots = roots.slots@;
+        let ghost before_extras = roots.extras@;
+        let ghost before_objects = roots.objects@;
+        let ghost before_host = roots.host_stacks@;
+        roots.restore(mark);
+        proof {
+            retained_prefix(before_slots, caller.slots@, roots.slots@.len() as int);
+            retained_prefix(before_extras, caller.extras@, roots.extras@.len() as int);
+            retained_prefix(before_objects, caller.objects@, roots.objects@.len() as int);
+            retained_prefix(before_host, caller.host_stacks@, roots.host_stacks@.len() as int);
+        }
+    }
+}
+
+// Compare the active lane projection (after subtracting its prefix)
+// with the trace methods' parked projection for any current cell and
+// vararg store. Aliased cells may appear more than once.
+spec fn active_row_values(
+    slots: Seq<Slot>, extras: Seq<u64>, objects: Seq<u64>,
+    cells: spec_fn(Slot) -> u64, args: spec_fn(u64) -> Set<u64>, v: u64,
+) -> bool {
+    objects.contains(v)
+        || (exists |i:int| 0 <= i < slots.len() && #[trigger] cells(slots[i]) == v)
+        || (exists |i:int| 0 <= i < extras.len() && #[trigger] args(extras[i]).contains(v))
+}
+
+spec fn parked_row_values(
+    row: &HeapRow, cells: spec_fn(Slot) -> u64, args: spec_fn(u64) -> Set<u64>, v: u64,
+) -> bool {
+    row.owner == Some(v)
+        || (exists |i:int| 0 <= i < row.regs@.len() && #[trigger] cells(row.regs@[i]) == v)
+        || (exists |i:int| 0 <= i < capture_cells(row).len()
+            && #[trigger] cells(capture_cells(row)[i]) == v)
+        || (exists |i:int| 0 <= i < row.closers@.len() && #[trigger] cells(row.closers@[i]) == v)
+        || (row.extra.is_some() && args(row.extra.unwrap()).contains(v))
+}
+
+proof fn parked_row_keeps_live_values(
+    row: &HeapRow, cells: spec_fn(Slot) -> u64, args: spec_fn(u64) -> Set<u64>, v: u64,
+)
+    ensures active_row_values(row_cells(row), extra_roots(row), owner_roots(row), cells, args, v)
+        == parked_row_values(row, cells, args, v),
+{
+    let slots = row_cells(row);
+    let captures = capture_cells(row);
+    if active_row_values(slots, extra_roots(row), owner_roots(row), cells, args, v) {
+        if owner_roots(row).contains(v) {
+            assert(row.owner == Some(v));
+        } else if exists |i:int| 0 <= i < slots.len() && #[trigger] cells(slots[i]) == v {
+            let i = choose |i:int| 0 <= i < slots.len() && #[trigger] cells(slots[i]) == v;
+            if i < row.regs@.len() {
+                assert(cells(row.regs@[i]) == v);
+                assert(exists |j:int| 0 <= j < row.regs@.len() && #[trigger] cells(row.regs@[j]) == v);
+            } else if i < row.regs@.len() + captures.len() {
+                assert(cells(captures[i - row.regs@.len()]) == v);
+                assert(exists |j:int| 0 <= j < captures.len() && #[trigger] cells(captures[j]) == v);
+            } else {
+                assert(cells(row.closers@[i - row.regs@.len() - captures.len()]) == v);
+                assert(exists |j:int| 0 <= j < row.closers@.len() && #[trigger] cells(row.closers@[j]) == v);
+            }
+        } else {
+            let extra = extra_roots(row);
+            let i = choose |i:int| 0 <= i < extra.len() && #[trigger] args(extra[i]).contains(v);
+            assert(i == 0 && row.extra.is_some());
+            assert(args(row.extra.unwrap()).contains(v));
+        }
+        assert(parked_row_values(row, cells, args, v));
+    }
+    if parked_row_values(row, cells, args, v) {
+        if row.owner == Some(v) {
+            assert(owner_roots(row).len() == 1);
+            assert(owner_roots(row)[0] == v);
+            assert(owner_roots(row).contains(v));
+        } else if exists |i:int| 0 <= i < row.regs@.len() && #[trigger] cells(row.regs@[i]) == v {
+            let i = choose |i:int| 0 <= i < row.regs@.len() && #[trigger] cells(row.regs@[i]) == v;
+            assert(cells(slots[i]) == v);
+            assert(exists |j:int| 0 <= j < slots.len() && #[trigger] cells(slots[j]) == v);
+        } else if exists |i:int| 0 <= i < captures.len() && #[trigger] cells(captures[i]) == v {
+            let i = choose |i:int| 0 <= i < captures.len() && #[trigger] cells(captures[i]) == v;
+            assert(cells(slots[i + row.regs@.len()]) == v);
+            assert(exists |j:int| 0 <= j < slots.len() && #[trigger] cells(slots[j]) == v);
+        } else if exists |i:int| 0 <= i < row.closers@.len() && #[trigger] cells(row.closers@[i]) == v {
+            let i = choose |i:int| 0 <= i < row.closers@.len() && #[trigger] cells(row.closers@[i]) == v;
+            assert(cells(slots[i + row.regs@.len() + captures.len()]) == v);
+            assert(exists |j:int| 0 <= j < slots.len() && #[trigger] cells(slots[j]) == v);
+        } else {
+            let extra = extra_roots(row);
+            assert(extra.len() == 1 && args(extra[0]).contains(v));
+            assert(exists |i:int| 0 <= i < extra.len() && #[trigger] args(extra[i]).contains(v));
+        }
+        assert(active_row_values(slots, extra_roots(row), owner_roots(row), cells, args, v));
+    }
+}
+
+
+// A successful trace handoff can use the current cell store even
+// after one root lane's suffix has been removed. This is a local
+// theorem about the frame selected by the thread's trace walk.
+fn heap_frame_handoff(
+    roots: &mut Roots, row: &HeapRow, Ghost(caller): Ghost<Roots>,
+    Ghost(cells): Ghost<spec_fn(Slot) -> u64>, Ghost(args): Ghost<spec_fn(u64) -> Set<u64>>,
+    Ghost(value): Ghost<u64>,
+)
+    requires
+        extends_caller(old(roots), &caller),
+        old(roots).slots@.len() + row_cells(row).len() <= usize::MAX,
+        old(roots).extras@.len() < usize::MAX, old(roots).objects@.len() < usize::MAX,
+    ensures
+        final(roots).slots@ == old(roots).slots@,
+        final(roots).extras@ == old(roots).extras@,
+        final(roots).objects@ == old(roots).objects@,
+        final(roots).host_stacks@ == old(roots).host_stacks@,
+        active_row_values(row_cells(row), extra_roots(row), owner_roots(row), cells, args, value)
+            == parked_row_values(row, cells, args, value),
+{
+    let ghost before_slots = roots.slots@;
+    let ghost before_extras = roots.extras@;
+    let ghost before_objects = roots.objects@;
+    let ghost before_host = roots.host_stacks@;
+    let mark = heap_root_refresh(roots, None, row, Ghost(caller));
+    let mut guard = Some(mark);
+    heap_root_park(roots, &mut guard, Ghost(caller));
+    proof {
+        assert(roots.slots@ =~= before_slots);
+        assert(roots.extras@ =~= before_extras);
+        assert(roots.objects@ =~= before_objects);
+        assert(roots.host_stacks@ =~= before_host);
+        parked_row_keeps_live_values(row, cells, args, value);
+    }
+}
+
 }
 }
 

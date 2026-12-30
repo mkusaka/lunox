@@ -1967,10 +1967,9 @@ static void package_nested_reentry(void) {
         "end\n")==LUA_OK);
     assert(luaL_dostring(L,
         "for _,mode in ipairs{'source','debug','strip'} do\n"
-        "    for _,depth in ipairs{1,2,5,16} do\n"
+        "    for _,depth in ipairs{1,2,5,8,16} do\n"
         "        for _,caught in ipairs{false,true} do\n"
-        "            local cases={'division','explicit','index','arith','length','compare','assign','extra','hidden'}\n"
-        "            if depth<=5 then cases[#cases+1]='hook' end\n"
+        "            local cases={'division','explicit','index','arith','length','compare','assign','extra','hidden','hook'}\n"
         "            for _,kind in ipairs(cases) do\n"
         "                local seen={}\n"
         "                local function guard(n)\n"
@@ -2027,6 +2026,7 @@ static void package_nested_reentry(void) {
         "                local text=({explicit='boom',index='index a nil value',division='divide by zero',\n"
         "                    arith='arithmetic',length='length',compare='compare',assign='index a nil value',extra='length',hidden='length',hook='length'})[kind]\n"
         "                assert(ok==caught and e:find(text,1,true))\n"
+        "                if kind=='hook' then assert(before and after and before~=after) end\n"
         "                local expected={}\n"
         "                if caught then\n"
         "                    for i=0,depth do expected[#expected+1]=i end\n"
@@ -2049,7 +2049,6 @@ static void package_nested_reentry(void) {
         "                        assert(name=='(temporary)' and callee==guard)\n"
         "                    end\n"
         "                    if kind=='hook' then\n"
-        "                        assert(before and after and before~=after)\n"
         "                        assert(select(2,debug.getlocal(co,0,2))==after)\n"
         "                        assert(select(2,debug.getlocal(co,0,4))==after)\n"
         "                        assert(select(2,debug.getlocal(co,0,5))==before)\n"

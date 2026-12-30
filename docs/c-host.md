@@ -213,7 +213,7 @@ and control flow through callbacks.
   collects between edits, and checks error replacement during cleanup.
   A hook-free two-argument `setmetatable` on a plain table preserves
   the temporary closure above its arguments for post-error inspection.
-  The recursive fixture checks one, two, five and sixteen recursive calls,
+  The recursive fixture checks one, two, five, eight and sixteen recursive calls,
   including protected failures and editing every pending guard before
   resetting the coroutine. Deep unprotected loader errors retain the
   heap frames above their native callers. Explicit errors retain the
@@ -222,12 +222,14 @@ and control flow through callbacks.
   follows the actual arguments, including an open result list.
   On Linux the loader bridge restores the overlap between
   a returning Lua frame and the direct caller before
-  transferring results, including calls between heap frames. The fixture checks the identity of two temporary
+  transferring results, including calls between heap frames. The fixture
+  checks the identity of two temporary
   references to a guard on arithmetic, length, comparison and assignment
   errors, including stripped code.
   Hidden varargs leave the cleared fixed slots, the extra arguments
   and the function copy below the relocated register window.
-  A successful return hook can replace a result before transfer. The
+  A successful return hook can replace a result before transfer,
+  including deep protected and unprotected calls. The
   caller sees that edit in the overlapping slot while a distinct copy
   of the old value in the next register remains unchanged.
   Exact register contents and close timing across arbitrary nested

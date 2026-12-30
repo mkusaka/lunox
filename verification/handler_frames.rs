@@ -2083,3 +2083,156 @@ verus! {
 //     self.host_stacks.truncate(mark.host_stacks);
 // }
 // END require_bridge_root_restore
+
+// BEGIN heap_boundary_fresh_stack
+// let mut stack = self
+//     .test_heap
+//     .as_mut()
+//     .map(|m| std::mem::take(&mut m.frames.spare))
+//     .unwrap_or_default();
+// let result = match self.run_protected_stack(&mut stack, ByteExit::TailCall(target, args)) {
+// END heap_boundary_fresh_stack
+
+// BEGIN heap_boundary_push_lua
+// let mut frame = Frame::new(f, args)?;
+// if let Value::Function(id) = target {
+//     frame.owner = Some(id);
+// }
+// stack.push(Activation::Lua(Box::new(frame)));
+// END heap_boundary_push_lua
+
+// BEGIN heap_boundary_step_lua
+// let Some(Activation::Lua(frame)) = stack.last_mut() else {
+//     return Err("missing coroutine frame".into());
+// };
+// action = match self.step_frame(frame)? {
+// END heap_boundary_step_lua
+
+// BEGIN heap_boundary_fresh_mark
+// native_dispatch: false,
+// concat: None,
+// closers: CloseStack::default(),
+// closing: None,
+// mark: None,
+// regs: Rc::new(regs),
+// END heap_boundary_fresh_mark
+
+// BEGIN heap_boundary_step_refresh
+// fn step_frame_inner(&mut self, r: &mut Frame) -> Result<Step> {
+//     r.refresh(self);
+// END heap_boundary_step_refresh
+
+// BEGIN heap_boundary_refresh_trace
+// pub(super) fn activate(&mut self, vm: &mut Lua) {
+//     self.mark = None;
+//     self.refresh(vm);
+// }
+//
+// // An owner traces the live closure and its current upvalues.
+// // Tracing its original snapshot too would retain detached values
+// // after upvaluejoin, including while the frame is suspended.
+// fn direct_captures(&self) -> &[Slot] {
+//     if self.owner.is_some() {
+//         &[]
+//     } else {
+//         &self.function.upvalues
+//     }
+// }
+//
+// fn refresh(&mut self, vm: &mut Lua) {
+//     self.mark = Some(
+//         vm.roots
+//             .frame(self.mark, &self.regs, self.direct_captures()),
+//     );
+//     if let Some(id) = self.owner {
+//         vm.roots.value(&Value::Function(id));
+//     }
+//     if let Some(extra) = &self.varargs {
+//         vm.roots.extra(extra);
+//     }
+//     for cell in &self.closers.values {
+//         vm.roots.slot(cell);
+//     }
+// }
+//
+// pub(super) fn trace(&self, visit: &mut impl FnMut(&Value)) {
+//     if let Some(id) = self.owner {
+//         visit(&Value::Function(id));
+//     }
+//     for cell in self.regs.iter().chain(self.direct_captures()) {
+//         visit(&cell.borrow());
+//     }
+//     if let Some(extra) = &self.varargs {
+//         extra.borrow().iter().for_each(&mut *visit);
+//     }
+//     for cell in &self.closers.values {
+//         visit(&cell.borrow());
+//     }
+// }
+// END heap_boundary_refresh_trace
+
+// BEGIN heap_boundary_close_restore
+// pub(super) fn close<T>(self, vm: &mut Lua, outcome: Result<T>) -> Result<T> {
+//     let result = vm.unwind(self.closers.values, outcome);
+//     if let Some(mark) = self.mark {
+//         vm.roots.restore(mark);
+//     }
+//     result
+// }
+// END heap_boundary_close_restore
+
+// BEGIN heap_boundary_thread_seed
+// let caller = self.threads.enter(id, self.depth, &mut self.debug_state);
+// let mark = self.roots.mark();
+// self.roots.value(&Value::Thread(id));
+// self.activate_stack(&mut stack);
+// let depth = self.threads.yield_depth.replace(self.depth + 1);
+// END heap_boundary_thread_seed
+
+// BEGIN heap_boundary_active_queue
+// queue.extend(self.roots.objects.iter().copied());
+// #[cfg(feature = "c-host")]
+// for stack in &self.roots.host_stacks {
+//     queue.extend(stack.objects.iter().copied());
+// }
+// for extra in &self.roots.extras {
+//     queue.extend(extra.borrow().iter().filter_map(Object::from_value));
+// }
+// for slot in &self.roots.slots {
+//     queue.extend(Object::from_value(&slot.borrow()));
+// }
+// END heap_boundary_active_queue
+
+// BEGIN heap_boundary_parked_queue
+// Object::Thread(id) => {
+//     #[cfg(feature = "c-host")]
+//     if !stop_before_atomic && let Some(frame) = self.threads.failed_lua(id) {
+//         frame.clear_error_tail();
+//     }
+//     self.threads
+//         .trace(id, |v| queue.extend(Object::from_value(v)));
+// }
+// END heap_boundary_parked_queue
+
+// BEGIN heap_boundary_failed_thread
+// let stack = match self.states.get(&id) {
+//     Some(State::New(f)) => return visit(f),
+//     Some(State::Failed(stack, e, _)) => {
+//         visit(e);
+//         stack
+//     }
+//     Some(State::Suspended(stack)) => stack,
+//     _ => return,
+// };
+// for activation in stack {
+//     match activation {
+//         Activation::Lua(f) => f.trace(&mut visit),
+//         Activation::Api(f) => f.trace(&mut visit),
+//         Activation::Closing(handler, _) => visit(handler),
+//         Activation::Protected(Some(handler), _) => handler.trace(&mut visit),
+//         Activation::Pairs | Activation::Forward | Activation::Protected(None, _) => {}
+//         #[cfg(feature = "c-host")]
+//         Activation::Call(_) => {}
+//     }
+// }
+// END heap_boundary_failed_thread
