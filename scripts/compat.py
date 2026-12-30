@@ -232,9 +232,9 @@ for probe in ("gc-closure-delta", "gc-shared-captures", "gc-string-delta", "gc-t
 
 
 def lunox_args(name):
-    # These diagnostics call io.open with invalid arguments. Expose the
+    # File diagnostics and dofile hooks need the
     # file API in memory, without access to the host filesystem.
-    return ("--temp-files",) if name in {"script-debug-options", "script-table-sites"} else ()
+    return ("--temp-files",) if name in {"script-debug-options", "script-table-sites", "script-deep-dofile-hook"} else ()
 
 
 def run(binary, source, *args):

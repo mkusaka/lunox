@@ -4516,6 +4516,7 @@ impl Lua {
             "load" => self.native_load(args),
             "loadfile" | "dofile" => self.load_file(name, args),
             "string.dump" => self.string_dump(args),
+            "string.gsub" => self.pattern_library(name, args, caller.copied()),
             "require" => self.require_module(&args),
             "collectgarbage" => self.native_gc(args),
             "assert" if args.first().is_some_and(truth) => Ok(args),
@@ -5378,8 +5379,8 @@ impl Lua {
             "string.pack" | "string.packsize" | "string.unpack" => {
                 return self.native_pack(name, args);
             }
-            "string.gsub" | "string.gmatch" | "string.find" | "string.match" => {
-                return self.pattern_library(name, args);
+            "string.gmatch" | "string.find" | "string.match" => {
+                return self.pattern_library(name, args, None);
             }
             name if name.starts_with("coroutine.") => return self.coroutine(name, args),
             name if name.starts_with("__") => self.string_arithmetic(name, &args)?,

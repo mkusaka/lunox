@@ -629,3 +629,214 @@ fn restore_parked(frames:&[Parked],thread:usize,depth:usize,failed:bool,
     first
 }
 }
+
+verus! {
+    // One finite store entry represents one shared Rc<RefCell<Value>>.
+    // None is nil for this object-edge projection. Every register and
+    // upvalue alias reads the same entry even when it lies in another row.
+    spec fn tail_cell(regs: Seq<usize>, top: usize, cell: int) -> bool {
+        exists |i:int| top <= i < regs.len() && #[trigger] regs[i] == cell
+    }
+
+    spec fn trimmed_cell(
+        regs: Seq<usize>, top: Option<usize>, before: Seq<Option<usize>>, cell: int,
+    ) -> Option<usize> {
+        if top.is_some() && tail_cell(regs, top.unwrap(), cell) { None }
+        else { before[cell as int] }
+    }
+
+    // Some(Some(top)) denotes an exposed Lua activation. Some(None)
+    // denotes a Lua activation without an exposed error register row.
+    // None denotes a non-Lua activation.
+    fn exposed_failed_lua(failed: bool, stack: &[Option<Option<usize>>]) -> (top: Option<usize>)
+        ensures
+            top == if failed && stack@.len() > 0 && stack@.last().is_some() {
+                stack@.last().unwrap()
+            } else { None },
+    {
+        if !failed {
+            return None;
+        }
+        match stack.last() {
+            Some(Some(top)) => *top,
+            _ => None,
+        }
+    }
+
+    // The production loop uses iter().skip(top). A top above the
+    // register width does nothing, even if the API pushed more values.
+    fn clear_shared_error_tail(
+        regs: &[usize], store: &mut Vec<Option<usize>>, top: usize,
+    )
+        requires forall |i:int| 0 <= i < regs@.len() ==> #[trigger] regs@[i] < old(store)@.len(),
+        ensures
+            final(store)@.len() == old(store)@.len(),
+            forall |c:int| 0 <= c < final(store)@.len() ==>
+                #[trigger] final(store)@[c] == trimmed_cell(regs@, Some(top), old(store)@, c),
+    {
+        let start = top.min(regs.len());
+        let mut i = start;
+        while i < regs.len()
+            invariant
+                start == if top <= regs.len() { top } else { regs.len() },
+                start <= i <= regs.len(),
+                store@.len() == old(store)@.len(),
+                forall |j:int| 0 <= j < regs@.len() ==> #[trigger] regs@[j] < store@.len(),
+                forall |c:int| 0 <= c < store@.len() ==>
+                    #[trigger] store@[c] == if exists |j:int| top <= j < i && #[trigger] regs@[j] == c {
+                        None
+                    } else { old(store)@[c] },
+            decreases regs.len() - i,
+        {
+            let cell = regs[i];
+            store.set(cell, None);
+            proof {
+                assert forall |c:int| 0 <= c < store@.len() implies
+                    #[trigger] store@[c] == if exists |j:int| top <= j < i + 1 && #[trigger] regs@[j] == c {
+                        None
+                    } else { old(store)@[c] } by {
+                    if c == cell {
+                        assert(top <= i);
+                        assert(exists |j:int| top <= j < i + 1 && #[trigger] regs@[j] == c);
+                    } else if exists |j:int| top <= j < i + 1 && #[trigger] regs@[j] == c {
+                        let j = choose |j:int| top <= j < i + 1 && #[trigger] regs@[j] == c;
+                        assert(j < i);
+                    }
+                }
+            }
+            i += 1;
+        }
+    }
+
+    // This is the first-visit thread arm of marking. Stop-before-atomic
+    // still traces the row but leaves the shared register tail intact.
+    // A closure scanned after this point reads the updated cell store.
+    fn mark_error_registers(
+        fresh: bool, stop_before_atomic: bool, failed: bool,
+        stack: &[Option<Option<usize>>], regs: &[usize], store: &mut Vec<Option<usize>>,
+        Ghost(alias): Ghost<usize>,
+    ) -> (top: Option<usize>)
+        requires
+            alias < old(store)@.len(),
+            forall |i:int| 0 <= i < regs@.len() ==> #[trigger] regs@[i] < old(store)@.len(),
+        ensures
+            top == if fresh && !stop_before_atomic && failed && stack@.len() > 0 && stack@.last().is_some() {
+                stack@.last().unwrap()
+            } else { None },
+            final(store)@.len() == old(store)@.len(),
+            forall |c:int| 0 <= c < final(store)@.len() ==>
+                #[trigger] final(store)@[c] == trimmed_cell(regs@, top, old(store)@, c),
+            final(store)@[alias as int] == if top.is_some() && tail_cell(regs@, top.unwrap(), alias as int) {
+                None
+            } else { old(store)@[alias as int] },
+    {
+        let top = if fresh && !stop_before_atomic { exposed_failed_lua(failed, stack) } else { None };
+        if let Some(top) = top {
+            clear_shared_error_tail(regs, store, top);
+        }
+        top
+    }
+
+    spec fn register_edge(regs: Seq<usize>, store: Seq<Option<usize>>, object: usize) -> bool {
+        exists |i:int| 0 <= i < regs.len() && #[trigger] store[regs[i] as int] == Some(object)
+    }
+
+    // Every register edge emitted after trimming reads its actual
+    // cell. An object found only in cleared cells adds no new edge.
+    // An earlier queued object remains queued regardless of trimming.
+    fn enqueue_register_edges(
+        queue: &mut Vec<usize>, regs: &[usize], store: &[Option<usize>],
+    )
+        requires
+            old(queue)@.len() + regs@.len() <= usize::MAX,
+            forall |i:int| 0 <= i < regs@.len() ==> #[trigger] regs@[i] < store@.len(),
+        ensures
+            final(queue)@.take(old(queue)@.len() as int) == old(queue)@,
+            forall |object:usize| #[trigger] final(queue)@.contains(object) ==
+                (old(queue)@.contains(object) || register_edge(regs@, store@, object)),
+    {
+        let ghost before = queue@;
+        let mut i = 0;
+        while i < regs.len()
+            invariant
+                i <= regs.len(), before.len() <= queue@.len() <= before.len() + i,
+                before.len() + regs@.len() <= usize::MAX,
+                queue@.take(before.len() as int) == before,
+                forall |j:int| 0 <= j < regs@.len() ==> #[trigger] regs@[j] < store@.len(),
+                forall |object:usize| #[trigger] queue@.contains(object) ==
+                    (before.contains(object)
+                     || exists |j:int| 0 <= j < i && #[trigger] store@[regs@[j] as int] == Some(object)),
+            decreases regs.len() - i,
+        {
+            let ghost old_queue = queue@;
+            let object = store[regs[i]];
+            if let Some(object) = object {
+                queue.push(object);
+                assert(queue@.take(before.len() as int) =~= before);
+            }
+            proof {
+                assert forall |v:usize| #[trigger] queue@.contains(v) ==
+                    (old_queue.contains(v) || object == Some(v)) by {
+                    if let Some(object) = object {
+                        vstd::seq_lib::lemma_seq_contains_after_push(old_queue, object, v);
+                    }
+                }
+                assert forall |v:usize| #[trigger] queue@.contains(v) ==
+                    (before.contains(v) || exists |j:int| 0 <= j < i + 1
+                        && #[trigger] store@[regs@[j] as int] == Some(v)) by {
+                    if object == Some(v) {
+                        assert(store@[regs@[i as int] as int] == Some(v));
+                    } else if exists |j:int| 0 <= j < i + 1 && #[trigger] store@[regs@[j] as int] == Some(v) {
+                        let j = choose |j:int| 0 <= j < i + 1 && #[trigger] store@[regs@[j] as int] == Some(v);
+                        assert(j < i);
+                    }
+                }
+            }
+            i += 1;
+        }
+    }
+
+    // Compose the atomic mutation with the read of that same register
+    // row, while keeping objects discovered by earlier visits queued.
+    fn trace_trimmed_error_registers(
+        queue: &mut Vec<usize>, store: &mut Vec<Option<usize>>, regs: &[usize],
+        fresh: bool, stop_before_atomic: bool, failed: bool, stack: &[Option<Option<usize>>],
+        Ghost(object): Ghost<usize>, Ghost(alias): Ghost<usize>,
+    ) -> (top: Option<usize>)
+        requires
+            alias < old(store)@.len(),
+            old(queue)@.len() + regs@.len() <= usize::MAX,
+            forall |i:int| 0 <= i < regs@.len() ==> #[trigger] regs@[i] < old(store)@.len(),
+        ensures
+            final(queue)@.take(old(queue)@.len() as int) == old(queue)@,
+            final(store)@[alias as int] == trimmed_cell(regs@, top, old(store)@, alias as int),
+            final(queue)@.contains(object) == (
+                old(queue)@.contains(object)
+                || (fresh && exists |i:int| 0 <= i < regs@.len()
+                    && #[trigger] old(store)@[regs@[i] as int] == Some(object)
+                    && !(top.is_some() && tail_cell(regs@, top.unwrap(), regs@[i] as int)))
+            ),
+    {
+        let ghost before = store@;
+        let top = mark_error_registers(fresh, stop_before_atomic, failed, stack, regs, store, Ghost(alias));
+        if fresh {
+            enqueue_register_edges(queue, regs, store.as_slice());
+            proof {
+                if register_edge(regs@, store@, object) {
+                    let i = choose |i:int| 0 <= i < regs@.len() && #[trigger] store@[regs@[i] as int] == Some(object);
+                    assert(trimmed_cell(regs@, top, before, regs@[i] as int) == Some(object));
+                    assert(before[regs@[i] as int] == Some(object));
+                } else if exists |i:int| 0 <= i < regs@.len()
+                    && #[trigger] before[regs@[i] as int] == Some(object)
+                    && !(top.is_some() && tail_cell(regs@, top.unwrap(), regs@[i] as int)) {
+                    let i = choose |i:int| 0 <= i < regs@.len()
+                        && #[trigger] before[regs@[i] as int] == Some(object)
+                        && !(top.is_some() && tail_cell(regs@, top.unwrap(), regs@[i] as int));
+                    assert(store@[regs@[i] as int] == Some(object));
+                }
+            }
+        }
+        top
+    }
+
+}

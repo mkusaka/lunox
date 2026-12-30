@@ -1,5 +1,5 @@
 //! String iterators and replacements that need access to the Lua VM.
-use super::{Lua, Result, Value, Values};
+use super::{Lua, Result, Value, Values, gc, meta::Operation};
 
 fn shared_arg(arg: Option<Value>) -> Result<std::rc::Rc<Vec<u8>>> {
     match arg {
@@ -13,7 +13,12 @@ fn unchanged_subject_slot(discarded: Option<usize>) -> Option<usize> {
 }
 
 impl Lua {
-    pub(super) fn pattern_library(&mut self, name: &str, mut args: Values) -> Result<Values> {
+    pub(super) fn pattern_library(
+        &mut self,
+        name: &str,
+        mut args: Values,
+        caller: Option<gc::Mark>,
+    ) -> Result<Values> {
         // Both subject and pattern use luaL_checklstring before the
         // optional start index or replacement limit is inspected.
         for index in 0..2 {
@@ -47,9 +52,11 @@ impl Lua {
                 | Value::Native(_)
                 | Value::Int(_)
                 | Value::Float(_),
-            ) => self.gsub(&mut args, &mut promoting)?,
+            ) => self.gsub(&mut args, &mut promoting, caller)?,
             #[cfg(all(feature = "c-host", target_os = "linux"))]
-            Some(Value::Bytes(_)) if self.peer.is_some() => self.gsub(&mut args, &mut promoting)?,
+            Some(Value::Bytes(_)) if self.peer.is_some() => {
+                self.gsub(&mut args, &mut promoting, caller)?
+            }
             Some(Value::Bytes(_)) => match crate::stdlib::string(name, &args, self.pattern_work) {
                 Ok(values) => values,
                 Err(message) => return self.pattern_error(&args, true, None, message),
@@ -226,6 +233,7 @@ impl Lua {
         args: &mut [Value],
         boxed: &mut Value,
         live: &mut Option<(usize, super::locals::Bindings)>,
+        caller: Option<gc::Mark>,
         call: impl FnOnce(&mut Self) -> Result<Value>,
     ) -> Result<Value> {
         // Reuse the cells and their GC roots across every match.
@@ -234,6 +242,11 @@ impl Lua {
                 return call(self);
             };
             let base = frame.bindings.len();
+            if let Some(caller) = caller {
+                // The editable row now owns the replacement slot. The
+                // matcher still holds the original subject and pattern.
+                self.roots.restore(caller);
+            }
             self.debug_state
                 .retain_native(args.iter().cloned().chain([boxed.clone()]));
             let frame = self.debug_state.locals.last().unwrap();
@@ -250,7 +263,12 @@ impl Lua {
         outcome
     }
 
-    fn gsub(&mut self, slots: &mut [Value], _promoting: &mut Option<Value>) -> Result<Values> {
+    fn gsub(
+        &mut self,
+        slots: &mut [Value],
+        _promoting: &mut Option<Value>,
+        caller: Option<gc::Mark>,
+    ) -> Result<Values> {
         let mut args = slots.iter().cloned();
         let source = shared_arg(args.next())?;
         let pattern = shared_arg(args.next())?;
@@ -364,9 +382,20 @@ impl Lua {
                 let call = |vm: &mut Self| -> Result<Value> {
                     if table {
                         let key = captures.into_iter().next().ok_or("missing match")?;
-                        vm.lookup(target, key)
+                        match vm.lookup_op(target, key)? {
+                            Operation::Ready(value) => Ok(value),
+                            Operation::Call(function, args, event) => {
+                                let values = vm.invoke_named_with_transfer(
+                                    function,
+                                    args,
+                                    Some((event, "metamethod")),
+                                    true,
+                                )?;
+                                Ok(values.into_iter().next().unwrap_or(Value::Nil))
+                            }
+                        }
                     } else {
-                        let values = vm.call(target, captures)?;
+                        let values = vm.invoke_named_with_transfer(target, captures, None, true)?;
                         Ok(values.into_iter().next().unwrap_or(Value::Nil))
                     }
                 };
@@ -382,7 +411,7 @@ impl Lua {
                     }
                     inline.as_mut().unwrap()
                 };
-                let result = self.substitution_callback(slots, boxed, &mut live, call)?;
+                let result = self.substitution_callback(slots, boxed, &mut live, caller, call)?;
                 #[cfg(all(feature = "c-host", target_os = "linux"))]
                 let result =
                     if matches!(result, Value::Int(_) | Value::Float(_)) && self.peer.is_some() {
@@ -473,8 +502,8 @@ impl Lua {
                     && !table
                 {
                     #[cfg(all(feature = "c-host", target_os = "linux"))]
-                    self.host_capture_args(slots, inline.as_ref(), &replacement, &captures)?;
-                    rejected.push(replacement);
+                    self.host_capture_args(slots, inline.as_ref(), &slots[2], &captures)?;
+                    rejected.push(slots[2].clone());
                     rejected.extend(captures);
                 }
                 self.substitution_error(slots, &buffer.prefix, rejected, message)

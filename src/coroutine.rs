@@ -958,6 +958,31 @@ impl Lua {
         result
     }
 
+    // The initial synchronous function already owns a debug slot.
+    // Remember later slots through return or recovery even if the hook
+    // uninstalls itself, without charging debug slots to suspended calls.
+    fn trace_heap_entry(&self, stack: &[Activation], traced: &mut Vec<usize>) -> bool {
+        if self.threads.yield_depth == Some(self.depth + 1) {
+            return true;
+        }
+        if !self.debug_state.hook_enabled
+            || self.debug_state.busy
+            || !matches!(
+                stack.last(),
+                Some(
+                    Activation::Lua(_)
+                        | Activation::Protected(_, None)
+                        | Activation::Pairs
+                        | Activation::Forward
+                )
+            )
+        {
+            return false;
+        }
+        traced.push(stack.len());
+        true
+    }
+
     fn run_stack(
         &mut self,
         stack: &mut Stack,
@@ -998,7 +1023,7 @@ impl Lua {
             }
             match action {
                 ByteExit::TailCall(Value::Native("dofile"), mut args) => {
-                    if self.threads.yield_depth == Some(self.depth + 1) {
+                    if self.trace_heap_entry(stack, traced) {
                         self.debug_state.push(Value::Native("dofile"));
                         self.transfer_hook("call", &mut args)?;
                     }
@@ -1024,7 +1049,7 @@ impl Lua {
                     continue;
                 }
                 ByteExit::TailCall(Value::Native("pairs"), mut args) if !args.is_empty() => {
-                    if self.threads.yield_depth == Some(self.depth + 1) {
+                    if self.trace_heap_entry(stack, traced) {
                         self.debug_state.push(Value::Native("pairs"));
                         self.transfer_hook("call", &mut args)?;
                         if self.debug_state.return_slots() {
@@ -1056,15 +1081,7 @@ impl Lua {
                 ByteExit::TailCall(Value::Native(name @ ("pcall" | "xpcall")), mut args)
                     if Self::valid_protection(name, &args) =>
                 {
-                    let resumable = self.threads.yield_depth == Some(self.depth + 1);
-                    let trace_call = !resumable
-                        && self.debug_state.hook_enabled
-                        && !self.debug_state.busy
-                        && !stack.is_empty();
-                    if trace_call {
-                        traced.push(stack.len());
-                    }
-                    if resumable || trace_call {
+                    if self.trace_heap_entry(stack, traced) {
                         self.debug_state.push(Value::Native(name));
                         self.transfer_hook("call", &mut args)?;
                         if name == "xpcall" {
@@ -1187,18 +1204,7 @@ impl Lua {
                         None
                     };
                     if let Some(f) = f {
-                        let resumable = self.threads.yield_depth == Some(self.depth + 1);
-                        let trace_call = !resumable
-                            && self.debug_state.hook_enabled
-                            && !self.debug_state.busy
-                            && matches!(
-                                stack.last(),
-                                Some(Activation::Lua(_) | Activation::Protected(_, None))
-                            );
-                        if trace_call {
-                            traced.push(stack.len());
-                        }
-                        if resumable || trace_call {
+                        if self.trace_heap_entry(stack, traced) {
                             self.debug_state.push(target.clone());
                             self.debug_state.set_call_name(name.take());
                             if let Some(locals) = self.debug_state.locals.last_mut() {
@@ -1312,7 +1318,8 @@ impl Lua {
                             && name.is_none()
                             && matches!(
                                 target,
-                                Value::Native("coroutine.resume") | Value::Function(_)
+                                Value::Native("coroutine.resume" | "string.gsub")
+                                    | Value::Function(_)
                             )
                             && let Some(Activation::Lua(caller)) = stack.last()
                             && caller.release_arguments(self, &target, &args)

@@ -5015,3 +5015,15 @@ root, the parked row is retained through a remaining strong path.
 The theorem uses the live trace row after any atomic trimming of the
 exposed error stack. It does not retain a parked thread whose last
 strong reference has been removed.
+
+With C-host enabled, atomic marking clears shared register cells above the API top only
+when first visiting a failed thread whose last activation is an exposed
+Lua frame. A stop-before-atomic traversal still traces the untrimmed
+row. The model in `frame.rs` follows slot IDs through the clear and the
+subsequent trace. Any upvalue alias of a cleared cell reads nil, while
+every other cell keeps its value. An object found only in cleared cells
+adds no new register edge, and an object already on the mark queue
+remains queued. An earlier scan or another strong reference can
+therefore retain the object in that cycle. Source checks cover
+selection of the exposed activation, API top updates, the shared-cell
+write and the transition from pre-atomic traversal to atomic marking.

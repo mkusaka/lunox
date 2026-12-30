@@ -2328,3 +2328,68 @@ verus! {
 //     self.wrappers.get(&id).copied()
 // }
 // END thread_wrapper_lookup
+
+// BEGIN gc_exposed_failed_lua
+// pub(super) fn failed_lua(&self, id: usize) -> Option<&Frame> {
+//     let State::Failed(stack, ..) = self.states.get(&id)? else {
+//         return None;
+//     };
+//     let Activation::Lua(frame) = stack.last()? else {
+//         return None;
+//     };
+//     frame.exposed_error.is_some().then_some(frame.as_ref())
+// }
+// END gc_exposed_failed_lua
+
+// BEGIN gc_exposed_slot_sync
+// pub(super) fn sync_error_slots(&self, slots: &mut [Value], loaded: &[Value]) {
+//     if let Some(top) = &self.exposed_error {
+//         top.set(slots.len());
+//     }
+//     // A call or setupvalue on the failed thread itself can update
+//     // an open cell while the API prefix still holds its old image.
+//     // Import new or edited slots and leave untouched aliases live.
+//     for (i, (cell, value)) in self.regs.iter().zip(slots).enumerate() {
+//         let next = std::mem::replace(value, Value::Nil);
+//         if loaded
+//             .get(i)
+//             .is_none_or(|old| !super::host_api::unchanged(old, &next))
+//         {
+//             cell.replace(next);
+//         }
+//     }
+// }
+// END gc_exposed_slot_sync
+
+// BEGIN gc_exposed_tail_clear
+// pub(super) fn clear_error_tail(&self) {
+//     // lua_settop can leave open upvalues above top until the next
+//     // atomic traversal. Clear the actual cells shared by closures.
+//     if let Some(top) = &self.exposed_error {
+//         for cell in self.regs.iter().skip(top.get()) {
+//             cell.replace(Value::Nil);
+//         }
+//     }
+// }
+// END gc_exposed_tail_clear
+
+// BEGIN gc_exposed_atomic_entry
+// fn mark_live(&mut self, full: bool) {
+//     self.trace_live(full, false)
+// }
+// END gc_exposed_atomic_entry
+
+// BEGIN gc_exposed_atomic_probe
+// "T.gcstate" if arg == super::bytes("enteratomic") => {
+//     self.sweep(usize::MAX);
+//     self.trace_live(true, true);
+// }
+// "T.gcstate" if arg == super::bytes("sweepallgc") => {
+//     self.sweep(usize::MAX);
+//     self.collector
+//         .observations
+//         .get_or_insert_with(Default::default)
+//         .before_sweep();
+//     self.mark_live(true);
+// }
+// END gc_exposed_atomic_probe

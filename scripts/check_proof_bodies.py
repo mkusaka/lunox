@@ -949,7 +949,8 @@ impl FailedCallback {
                             && name.is_none()
                             && matches!(
                                 target,
-                                Value::Native("coroutine.resume") | Value::Function(_)
+                                Value::Native("coroutine.resume" | "string.gsub")
+                                    | Value::Function(_)
                             )
                             && let Some(Activation::Lua(caller)) = stack.last()
                             && caller.release_arguments(self, &target, &args)
@@ -9346,6 +9347,11 @@ def check_handler_frames():
         ("coroutine", "thread_wrapper_lookup"),
         ("gc", "heap_boundary_active_queue"),
         ("gc", "heap_boundary_parked_queue"),
+        ("coroutine", "gc_exposed_failed_lua"),
+        ("bytevm", "gc_exposed_slot_sync"),
+        ("bytevm", "gc_exposed_tail_clear"),
+        ("gc", "gc_exposed_atomic_entry"),
+        ("gc", "gc_exposed_atomic_probe"),
         ("coroutine", "heap_boundary_failed_thread"),
         ("coroutine", "require_bridge_explicit_heap"),
         ("bytevm", "require_bridge_explicit_helper"),
