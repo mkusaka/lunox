@@ -318,3 +318,12 @@ case allocates 32 distinct capture-free functions in a preallocated table.
 Source closures still charge only the header because the interpreter
 stores the surrounding environment. Shared upvalue cells and prototype
 storage remain unaccounted for. These figures do not set host limits.
+
+### Strings held by tables
+
+Count short strings once by content across table keys and values. Count
+ordinary long strings once per backing allocation. The reference probe
+checks a repeated 40-byte value and two distinct 41-byte strings, one
+of which has a second reference. The increase is 213 bytes. This census
+does not include string-table resizing, strings reachable only from
+frames or prototypes, or external ownership adjustments.

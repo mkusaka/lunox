@@ -1283,14 +1283,31 @@ impl Generator<'_> {
     }
 
     fn constant(&mut self, value: Constant) -> usize {
-        *self
-            .literals
-            .entry(Literal::from(&value))
-            .or_insert_with(|| {
-                let index = self.proto.constants.len();
-                self.proto.constants.push(value);
-                index
-            })
+        // Avoid allocating a hash table for short functions. Keep the
+        // same bitwise keys in both modes and seed the index only when
+        // inserting the first distinct constant beyond the small pool.
+        const SMALL: usize = 8;
+        let key = Literal::from(&value);
+        if self.literals.is_empty() {
+            let pool = &mut self.proto.constants;
+            if let Some(index) = pool.iter().position(|v| Literal::from(v) == key) {
+                return index;
+            }
+            let index = pool.len();
+            if index < SMALL {
+                pool.push(value);
+                return index;
+            }
+            self.literals.reserve(index + 1);
+            for (i, v) in pool.iter().enumerate() {
+                self.literals.insert(Literal::from(v), i);
+            }
+        }
+        *self.literals.entry(key).or_insert_with(|| {
+            let index = self.proto.constants.len();
+            self.proto.constants.push(value);
+            index
+        })
     }
 
     fn load(&mut self, dest: usize, value: Constant) -> Result<()> {
@@ -2183,6 +2200,31 @@ a=1
         assert!(matches!(out[2], crate::Value::Float(1.0)));
         assert!(matches!(out[3], crate::Value::Float(n) if n == 0.0 && n.is_sign_negative()));
         Ok(())
+    }
+
+    #[test]
+    fn literal_pool_preserves_exact_keys_across_promotion() {
+        let mut g = main_generator(None, None);
+        let items = [
+            Constant::Nil,
+            Constant::Bool(false),
+            Constant::Int(0),
+            Constant::Float(0.0),
+            Constant::Float(-0.0),
+            Constant::Float(f64::from_bits(0x7ff8_0000_0000_0001)),
+            Constant::Float(f64::from_bits(0x7ff8_0000_0000_0002)),
+            Constant::Bytes(vec![0, 255].into()),
+            Constant::Bool(true),
+            Constant::Bytes(vec![255, 0].into()),
+        ];
+        for (i, value) in items.iter().enumerate() {
+            assert_eq!(g.constant(value.clone()), i);
+            for (j, prior) in items[..=i].iter().enumerate() {
+                assert_eq!(g.constant(prior.clone()), j);
+            }
+        }
+        assert_eq!(g.constant(Constant::Bytes(vec![0, 255].into())), 7);
+        assert_eq!(g.proto.constants.len(), items.len());
     }
 
     #[test]

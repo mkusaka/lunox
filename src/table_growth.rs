@@ -47,6 +47,27 @@ pub(super) fn sparse_remainder(
     total.checked_sub(filled)
 }
 
+/// Pick the largest eligible power-of-two prefix. Each key contributes to
+/// at most one bucket. The caller includes the pending insertion in total.
+pub(super) fn select_prefix(counts: &[usize], total: usize) -> (usize, usize) {
+    let mut capacity = 0;
+    let mut sparse = total;
+    let mut filled = 0;
+    let mut slots = 1usize;
+    let mut i = 0;
+    while i < counts.len() && slots <= total.saturating_mul(3) {
+        let added = counts[i];
+        filled += added;
+        if let Some(rest) = sparse_remainder(slots, added, filled, total) {
+            capacity = slots;
+            sparse = rest;
+        }
+        slots = slots.saturating_mul(2);
+        i += 1;
+    }
+    (capacity, sparse)
+}
+
 #[cfg(kani)]
 mod proofs {
     use super::*;
@@ -161,6 +182,18 @@ mod tests {
         assert_eq!(round_slots(top, true), None);
         assert_eq!(round_slots(top + 1, false), None);
         assert_eq!(round_slots(usize::MAX, true), None);
+    }
+
+    #[test]
+    fn largest_eligible_prefix_survives_empty_and_sparse_buckets() {
+        assert_eq!(select_prefix(&[], 5), (0, 5));
+        assert_eq!(select_prefix(&[0, 0, 0], 3), (0, 3));
+        assert_eq!(select_prefix(&[1, 0, 1, 0, 1], 4), (4, 2));
+        assert_eq!(select_prefix(&[1, 0, 1, 1, 0], 4), (8, 1));
+        let mut high = [0; usize::BITS as usize];
+        let top = 1usize << (usize::BITS - 1);
+        high[usize::BITS as usize - 1] = top;
+        assert_eq!(select_prefix(&high, top), (top, 0));
     }
 
     #[test]

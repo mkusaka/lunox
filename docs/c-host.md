@@ -96,6 +96,10 @@ of child processes. UBSan instruments the C facade and consumers.
   This cannot interrupt a blocking native operation.
 * The custom Lua allocator covers C storage. Rust uses its own allocator
   and hash seed. The client owns userdata payloads and external strings.
+  On 64-bit Linux userdata uses one client allocation for the handle,
+  aligned user-value reservation and payload, including zero-byte payloads.
+  A failed userdata allocation is retried once. The VM keeps user-value
+  references separately and does not run Lua's emergency GC on this retry.
   C-created tables and C closures with upvalues obtain stable addresses
   from the custom allocator at creation. Lua-created tables and closures
   acquire them on the first pointer query. For explicit `lua_createtable`

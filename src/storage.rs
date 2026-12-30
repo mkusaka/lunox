@@ -264,20 +264,7 @@ impl Table {
                     counts[growth::bucket(i)] += 1;
                 }
             }
-            capacity = 0;
-            sparse = total;
-            let mut filled = 0usize;
-            for (i, count) in counts.into_iter().enumerate() {
-                filled += count;
-                let n = 1usize << i;
-                if n > total.saturating_mul(3) {
-                    break;
-                }
-                if let Some(rest) = growth::sparse_remainder(n, count, filled, total) {
-                    capacity = n;
-                    sparse = rest;
-                }
-            }
+            (capacity, sparse) = growth::select_prefix(&counts, total);
         }
         sparse = growth::round_slots(sparse, self.holes != 0).ok_or("table overflow")?;
         if capacity == self.array.capacity() && self.holes == 0 && sparse >= self.sparse.len() {

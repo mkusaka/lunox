@@ -405,7 +405,7 @@ impl Lua {
         macro_rules! library {
             ($module:literal, $hint:literal, $($field:literal),+ $(,)?) => {{
                 let id = self.alloc();
-                self.tables[id].reserve(0, $hint).expect("small library table");
+                self.tables[id].reserve_fields($hint);
                 self.tables[0].insert(Key::literal($module.as_bytes()), Value::Table(id));
                 self.tables[id].install_natives($module.len() + 1, &[$(concat!($module, ".", $field)),+]);
             }};
@@ -460,7 +460,7 @@ impl Lua {
             "upvaluejoin"
         );
         library!(
-            "string", 16, "gmatch", "dump", "byte", "char", "pack", "unpack", "packsize", "format",
+            "string", 17, "gmatch", "dump", "byte", "char", "pack", "unpack", "packsize", "format",
             "find", "match", "gsub", "len", "lower", "rep", "reverse", "sub", "upper"
         );
         library!(

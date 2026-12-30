@@ -98,20 +98,27 @@ static void release_external(lua_State *L) {
     }
 }
 
-/* Positive handles refer to userdata. A free slot has no pointer and
- * its size field becomes the one-based index of the next free slot. */
+/* Positive handles identify C userdata. Preserve the original base and
+ * exact size for deallocation, including zero-length payloads. */
+static HostObject **object_slot(lua_State *L, int64_t handle) {
+    if (handle<=0) abort();
+    HostObject **slot=&owner(L)->objects[handle%256];
+    while (*slot && (*slot)->id!=handle) slot=&(*slot)->next;
+    if (!*slot) abort();
+    return slot;
+}
+
+static void dispose_object(lua_State *L, HostObject **slot) {
+    HostObject *obj=*slot;
+    *slot=obj->next;
+    client_resize(L,obj,obj->bytes,0);
+}
+
 static void dispose_handle(lua_State *L, int64_t handle) {
-    L = owner(L);
-    if (handle < 0 && handle != INT64_MIN) {
+    if (handle < 0 && handle != INT64_MIN)
         dispose_external(L, external_slot(L, -handle));
-    } else {
-        if (!handle || (uint64_t)handle > L->nobjects) abort();
-        HostObject *obj = &L->objects[handle-1];
-        if (!obj->data) abort();
-        client_resize(L, obj->data, obj->size, 0);
-        *obj = (HostObject){NULL, L->free_object};
-        L->free_object = (size_t)handle;
-    }
+    else
+        dispose_object(L,object_slot(L,handle));
 }
 
 static unsigned string_bucket(lua_State *L, const char *s, size_t len) {
@@ -222,6 +229,7 @@ lua_State *lua_newstate(lua_Alloc f, void *ud, unsigned seed) {
     L->spare_upvalues = box->initial_upvalues;
     L->remaining_upvalues = INITIAL_HANDLES;
     L->external = box->external;
+    L->objects = box->objects;
     lua_setallocf(L,f,ud);
     L->seed = seed;
     if (start_vm(L)) return L;

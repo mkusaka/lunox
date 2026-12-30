@@ -34,6 +34,19 @@ end
       local after=collectgarbage("count")
       print(#t,after-before,t[1]~=t[32])
     """,
+    "gc-string-delta": """
+      local t=table.create(8,0)
+      collectgarbage("collect")
+      collectgarbage("stop")
+      local before=collectgarbage("count")
+      t[1]=string.rep("z",40)
+      t[2]=string.rep("z",40)
+      t[3]=string.rep("z",41)
+      t[4]=t[3]
+      t[5]=string.rep("z",41)
+      local after=collectgarbage("count")
+      print(#t,(after-before)*1024)
+    """,
     "gc-table-delta": """
       collectgarbage("collect")
       collectgarbage("stop")

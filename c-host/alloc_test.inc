@@ -16,6 +16,8 @@ typedef struct {
     size_t userdata, limit, strings, threads;
     size_t arrays, hashes, denied;
     int reject_threads;
+    size_t userdata_calls, userdata_bytes;
+    int fail_userdata_once;
 } Ledger;
 
 static void *tracked_alloc(void *ud, void *ptr, size_t old, size_t size) {
@@ -38,6 +40,14 @@ static void *tracked_alloc(void *ud, void *ptr, size_t old, size_t size) {
     if (ledger->limit && size > ledger->limit) {
         ledger->denied = size;
         return NULL;
+    }
+    if (!ptr && old == LUA_TUSERDATA) {
+        ++ledger->userdata_calls;
+        ledger->userdata_bytes = size;
+        if (ledger->fail_userdata_once) {
+            ledger->fail_userdata_once = 0;
+            return NULL;
+        }
     }
     if (!ptr && old == LUA_TTHREAD && ledger->reject_threads) return NULL;
     if (ledger->reject || size > SIZE_MAX-sizeof(Allocation)) return NULL;
@@ -425,6 +435,47 @@ static void allocation_lifetimes(lua_State *L, Ledger *state) {
     }
 }
 
+static int oversized_userdata(lua_State *L) {
+    lua_newuserdatauv(L, (size_t)LUA_MAXINTEGER, 1);
+    return 1;
+}
+
+static int many_user_values(lua_State *L) {
+    lua_newuserdatauv(L, 1, 512);
+    return 1;
+}
+
+static void userdata_quota(lua_State *L, Ledger *state) {
+    assert(!lua_gettop(L));
+    typedef union { LUAI_MAXALIGN; } Alignment;
+    for (int slots=0; slots<=2; ++slots) {
+        size_t calls=state->userdata_calls;
+        size_t len=slots ? 17 : 0;
+        state->fail_userdata_once=1;
+        void *data=lua_newuserdatauv(L, len, slots);
+        assert(data && data==lua_touserdata(L,-1));
+        assert(state->userdata_calls==calls+2);
+        assert((uintptr_t)data % _Alignof(Alignment)==0);
+        if (sizeof(void *)==8 && _Alignof(Alignment)==16) {
+            size_t prefix=slots ? 48+16*(size_t)slots : 32;
+            assert(state->userdata_bytes==prefix+len);
+        }
+        assert(lua_rawlen(L,-1)==len);
+        lua_pop(L,1);
+        lua_gc(L,LUA_GCCOLLECT);
+    }
+    lua_pushcfunction(L,many_user_values);
+    state->limit=4096;
+    int status=lua_pcall(L,0,1,0);
+    state->limit=0;
+    assert(status==LUA_ERRMEM);
+    lua_pop(L,1);
+    lua_pushcfunction(L,oversized_userdata);
+    assert(lua_pcall(L,0,1,0)==LUA_ERRRUN);
+    assert(!strcmp(lua_tostring(L,-1),"memory allocation error: block too big"));
+    lua_pop(L,1);
+}
+
 static int resume_slots(lua_State *L, int status, lua_KContext ctx) {
     (void)ctx;
     assert(status == LUA_YIELD && lua_gettop(L) == 2);
@@ -618,6 +669,7 @@ static void alloc_test(void) {
     lua_gc(L, LUA_GCCOLLECT);
 
     allocation_lifetimes(L, &state);
+    userdata_quota(L, &state);
     thread_lifetimes(L, &state);
     unreachable_threads(L, &state);
     lua_thread_handles(L, &state);

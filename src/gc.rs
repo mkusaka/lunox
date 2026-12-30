@@ -23,6 +23,48 @@ fn guest_closure_layout() {
     }
 }
 
+// Short strings are interned by content. Equal long strings can be
+// distinct objects, but multiple references to one object share storage.
+// During this read-only census every byte slice stays rooted in a table.
+#[derive(Default)]
+struct StringCensus {
+    short: BTreeSet<super::ByteKey>,
+    long: BTreeSet<*const u8>,
+}
+
+fn string_bytes(len: usize, fresh: bool) -> u128 {
+    if !fresh {
+        return 0;
+    }
+    let offset = if len <= 40 { 24 } else { 32 };
+    offset + len as u128 + 1
+}
+
+#[cfg(kani)]
+#[kani::proof]
+fn guest_string_layout() {
+    let n = kani::any::<usize>();
+    let width = string_bytes(n, true);
+    assert_eq!(string_bytes(n, false), 0);
+    assert_eq!(width - n as u128, if n < 41 { 25 } else { 33 });
+    if n > 0 {
+        let growth = width - string_bytes(n - 1, true);
+        assert_eq!(growth, if n == 41 { 9 } else { 1 });
+    }
+}
+
+impl StringCensus {
+    fn charge(&mut self, key: super::ByteKey) -> u128 {
+        let len = key.as_slice().len();
+        let fresh = if len <= 40 {
+            self.short.insert(key)
+        } else {
+            self.long.insert(key.as_slice().as_ptr())
+        };
+        string_bytes(len, fresh)
+    }
+}
+
 #[derive(Clone, Copy, Eq, PartialEq, Ord, PartialOrd)]
 pub(super) enum Object {
     Table(usize),
@@ -418,14 +460,15 @@ impl Lua {
                         .filter_map(|id| self.test_userdata_len(id))
                         .sum::<usize>() as u128;
                 }
+                let mut strings = StringCensus::default();
                 for table in &self.tables {
                     bytes += table.guest_storage_bytes();
                     for (key, value) in table.stored_entries() {
-                        if let Key::Bytes(super::ByteKey::Shared(s)) = key {
-                            bytes += s.capacity() as u128;
+                        if let Key::Bytes(s) = key {
+                            bytes += strings.charge(s);
                         }
                         if let Value::Bytes(s) = value {
-                            bytes += s.capacity() as u128;
+                            bytes += strings.charge(super::ByteKey::Shared(s.clone()));
                         }
                     }
                 }

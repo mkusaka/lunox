@@ -28,7 +28,15 @@ typedef struct Buffer {
     char bytes[];
 } Buffer;
 
-typedef struct { void *data; size_t size; } HostObject;
+/* Co-locate the handle record and payload in one client allocation.
+ * An object with user values reserves the Lua 5.5 aligned slot area.
+ * The VM owns the referenced values and traces them during collection. */
+typedef union { LUAI_MAXALIGN; } HostAlign;
+typedef struct HostObject {
+    struct HostObject *next;
+    int64_t id;
+    size_t bytes, offset;
+} HostObject;
 
 typedef struct {
     void *data;
@@ -108,8 +116,8 @@ struct lua_State {
     size_t remaining_upvalues;
     Buffer *scratch;
     Buffer *dump;
-    HostObject *objects;
-    size_t nobjects, free_object;
+    HostObject **objects;
+    int64_t next_object;
     size_t length;
     char numeral[LUA_N2SBUFFSZ];
     char memory_error[sizeof("not enough memory")];
@@ -135,6 +143,7 @@ typedef struct {
     Identity *identities[256];
     Identity initial_upvalues[INITIAL_HANDLES];
     struct External *external[256];
+    HostObject *objects[256];
 } StateBox;
 
 static lua_State *owner(lua_State *L) { return L->main; }
@@ -303,6 +312,7 @@ static void release(lua_State *L) {
     if (pthread_join(L->vm_thread,NULL)) abort();
     release_external(L);
     for (size_t i=0;i<256;i++) {
+        while (L->objects[i]) dispose_object(L,&L->objects[i]);
         while (L->copies[i]) release_copy(L,&L->copies[i]);
         while (L->identities[i]) release_identity(L,&L->identities[i]);
         while (L->strings[i]) {
@@ -327,9 +337,6 @@ static void release(lua_State *L) {
         client_resize(L,L->callbacks,L->callback_capacity*sizeof(*L->callbacks),0);
     if (L->pointer_capacity > INITIAL_HANDLES)
         client_resize(L,L->pointers,L->pointer_capacity*sizeof(*L->pointers),0);
-    for(size_t i=0;i<L->nobjects;i++)
-        client_resize(L,L->objects[i].data,L->objects[i].size,0);
-    client_resize(L,L->objects,L->nobjects*sizeof(*L->objects),0);
     while(L->pending) take_k(L,L->pending->handle);
     while (L->next_thread) {
         lua_State *t = L->next_thread;
@@ -992,8 +999,10 @@ void lua_pushlightuserdata(lua_State *L,void *p) {
 }
 void *lua_touserdata(lua_State *L,int i) {
     if(lua_type(L,i)==LUA_TUSERDATA) {
-        size_t id=R("udid",i,0);
-        return id && id<=owner(L)->nobjects ? owner(L)->objects[id-1].data : NULL;
+        int64_t id=R("udid",i,0);
+        if (!id) return NULL;
+        HostObject *obj=*object_slot(L,id);
+        return (unsigned char *)obj+obj->offset;
     }
     int64_t h=R("ptr",i,0);
     if (h>=0) return upvalue_address(L,h);
@@ -1114,25 +1123,27 @@ int lua_load(lua_State *L,lua_Reader read_fn,void *ud,const char *name,const cha
 /* A userdata block stays in the host. The worker owns its metatable,
  * user values, reachability and finalizer scheduling. */
 void *lua_newuserdatauv(lua_State *L,size_t size,int slots) {
-    if(slots<0 || slots>65535 || size>INT64_MAX || owner(L)->nobjects>=SIZE_MAX/sizeof(HostObject)) {
+    lua_State *main=owner(L);
+    if (slots<0 || slots>65535 || main->next_object==INT64_MAX) {
         lua_pushliteral(L,"invalid userdata size");lua_error(L);
     }
-    size_t bytes=size?size:1;
-    void *p=client_resize(L,NULL,LUA_TUSERDATA,bytes);
-    if(!p) client_oom(L);
-    memset(p,0,bytes);
-    lua_State *main=owner(L);
-    size_t id=main->free_object;
-    if (id) {
-        main->free_object=main->objects[id-1].size;
-    } else {
-        size_t old=main->nobjects*sizeof(HostObject);
-        HostObject *objects=client_resize(L,main->objects,old,old+sizeof(HostObject));
-        if(!objects) { client_resize(L,p,bytes,0);client_oom(L); }
-        main->objects=objects;
-        id=++main->nobjects;
+    const size_t align=_Alignof(HostAlign);
+    size_t offset=sizeof(HostObject)+(slots ? sizeof(void *) : 0);
+    offset=(offset+align-1)/align*align;
+    offset+=(size_t)slots*2*sizeof(lua_Integer);
+    if (size>(size_t)LUA_MAXINTEGER-offset) {
+        lua_pushliteral(L,"memory allocation error: block too big");lua_error(L);
     }
-    main->objects[id-1]=(HostObject){p,bytes};
+    size_t bytes=offset+size;
+    HostObject *obj=client_resize(L,NULL,LUA_TUSERDATA,bytes);
+    if (!obj) obj=client_resize(L,NULL,LUA_TUSERDATA,bytes);
+    if (!obj) client_oom(L);
+    int64_t id=++main->next_object;
+    HostObject **head=&main->objects[id%256];
+    *obj=(HostObject){*head,id,bytes,offset};
+    *head=obj;
+    void *p=(unsigned char *)obj+offset;
+    if (size) memset(p,0,size);
     lua_pushinteger(L,(lua_Integer)id);
     R("ud",size,slots);
     return p;

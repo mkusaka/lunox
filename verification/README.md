@@ -744,10 +744,14 @@ arithmetic over all input words for the selected target width.
   three slots or better. Accepted partitions preserve the total number
   of entries, including the key being inserted.
 
-The last check assumes the caller supplies histogram counts. It tests one
-candidate at a time. Selecting the largest eligible prefix, constructing
-the histogram, moving entries, allocation success and peak resident memory
-remain outside these obligations. A randomized Rust test compares updates
+The last Kani check tests one candidate at a time. The separate
+[migration unit](migration.rs) compares the complete `select_prefix`
+loop and `sparse_remainder` with the runtime. It scans from narrow to
+wide and compares with a descending mathematical search. Once the
+width exceeds three times the total, all remaining candidates are
+ineligible. Each prefix sum must be at most the total and each bucket
+width must fit in a machine word. Histogram construction, allocation
+success and peak resident memory remain outside this argument. A randomized Rust test compares updates
 and iteration with a `BTreeMap` model. See the
 [allocation pressure tests](../docs/embedding.md#test-allocation-pressure)
 for checks that exercise actual reservations.
@@ -1017,7 +1021,8 @@ read theorem follows the runtime's array-first lookup. Kani connects
 `reservation_covers_drain` includes the pending key and bounds every
 prefix of the migration by the selected capacities when the histogram
 counts the input live slots correctly. Debug assertions check the final
-bounds and cardinalities. This assumes successful reservation and
+bounds and cardinalities. The checker also compares the migration loop
+with the commented excerpt in the model for review. This assumes successful reservation and
 abstract map and vector operations. The Rust iterator, histogram
 accumulation and standard-library allocation internals remain outside
 the proof.

@@ -122,6 +122,25 @@ spec fn write_slot(a: Seq<Option<int>>, k: int, v: Option<int>) -> Seq<Option<in
     else { a + Seq::new((k - a.len()) as nat, |_:int| None) + seq![v] }
 }
 
+// Runtime operations mirrored below. The checker pins this block to
+// Table::migrate so changes to index insertion or padding need review.
+// BEGIN MIGRATION
+// if v == Value::Nil {
+//     continue;
+// }
+// if let Some(i) = migration_slot(Self::offset(&k), capacity) {
+//     // All earlier entries routed to the hash are outside
+//     // this window, so padding cannot shadow a live hash key.
+//     if i >= fresh.array.len() {
+//         fresh.array.resize(i + 1, Value::Nil);
+//     }
+//     fresh.array[i] = v;
+// } else {
+//     fresh.index.insert(k.clone(), fresh.sparse.len());
+//     fresh.sparse.push((k, v));
+// }
+// fresh.live += 1;
+// END MIGRATION
 spec fn drain(src: Items, cap: nat) -> Layout
     decreases src.len(),
 {
@@ -263,5 +282,106 @@ proof fn reservation_covers_drain(src: Items, pending: int, cap: nat, hint: nat,
     assert(all.last() == (pending,Some(0)));
     partition(src,cap);
     room(src,cap,hint,prefix);
+}
+spec fn width(i:nat) -> nat
+    decreases i,
+{
+    if i == 0 { 1 } else { 2 * width((i-1) as nat) }
+}
+
+spec fn prefix(h:Seq<usize>, n:nat) -> nat
+    decreases n,
+{
+    if n == 0 { 0 } else { prefix(h,(n-1) as nat) + h[n-1] }
+}
+
+spec fn histogram(h:Seq<usize>, total:usize) -> bool {
+    &&& forall |i:nat| i < h.len() ==> #[trigger] width(i) <= usize::MAX
+    &&& forall |n:nat| n <= h.len() ==> #[trigger] prefix(h,n) <= total
+}
+
+spec fn candidate(h:Seq<usize>, i:nat) -> bool {
+    h[i as int] != 0 && width(i) <= 3 * prefix(h,i+1)
+}
+
+// Search from the widest candidate down. This specification does not
+// short-circuit based on total and uses unbounded integer products.
+spec fn largest(h:Seq<usize>, n:nat, total:usize) -> (usize,usize)
+    decreases n,
+{
+    if n == 0 { (0usize,total) }
+    else if candidate(h,(n-1) as nat) {
+        (width((n-1) as nat) as usize,(total-prefix(h,n)) as usize)
+    } else { largest(h,(n-1) as nat,total) }
+}
+
+proof fn cutoff(h:Seq<usize>, i:nat, n:nat, total:usize)
+    requires histogram(h,total), i <= n <= h.len(),
+        i < n ==> width(i) > 3 * total,
+    ensures largest(h,n,total) == largest(h,i,total),
+        i < n ==> width((n-1) as nat) > 3 * total,
+    decreases n,
+{
+    if i < n {
+        cutoff(h,i,(n-1) as nat,total);
+        assert(width((n-1) as nat) > 3 * total);
+        assert(prefix(h,n) <= total);
+        assert(!candidate(h,(n-1) as nat));
+    }
+}
+
+mod growth {
+    use super::*;
+    pub(super) fn sparse_remainder(
+        slots: usize,
+        added: usize,
+        filled: usize,
+        total: usize,
+    ) -> (out: Option<usize>)
+        ensures out == if added != 0 && slots <= 3 * filled && filled <= total {
+            Some((total-filled) as usize)
+        } else { None },
+    {
+        // START RUST
+        if added == 0 || slots > filled.saturating_mul(3) {
+            return None;
+        }
+        total.checked_sub(filled)
+        // END RUST
+    }
+
+    pub(super) fn select_prefix(counts: &[usize], total: usize) -> (out: (usize, usize))
+        requires histogram(counts@,total),
+        ensures out == largest(counts@,counts.len() as nat,total),
+    {
+        // START RUST
+        let mut capacity = 0;
+        let mut sparse = total;
+        let mut filled = 0;
+        let mut slots = 1usize;
+        let mut i = 0;
+        while i < counts.len() && slots <= total.saturating_mul(3)
+            invariant
+                histogram(counts@,total),
+                i <= counts.len(),
+                i < counts.len() ==> slots == width(i as nat),
+                filled == prefix(counts@,i as nat),
+                (capacity,sparse) == largest(counts@,i as nat,total),
+            decreases counts.len()-i,
+        {
+            proof { assert(prefix(counts@,i as nat+1) <= total); }
+            let added = counts[i];
+            filled += added;
+            if let Some(rest) = sparse_remainder(slots, added, filled, total) {
+                capacity = slots;
+                sparse = rest;
+            }
+            slots = slots.saturating_mul(2);
+            i += 1;
+        }
+        proof { cutoff(counts@,i as nat,counts.len() as nat,total); }
+        (capacity, sparse)
+        // END RUST
+    }
 }
 }

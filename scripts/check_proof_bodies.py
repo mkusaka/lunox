@@ -28,6 +28,8 @@ KERNELS = [
     ("codegen", "fragments/lowering", "capture_position"),
     ("lowering", "fragments/lowering", "emit_register"),
     ("storage", "migration", "migration_slot"),
+    ("table_growth", "migration", "sparse_remainder"),
+    ("table_growth", "migration", "select_prefix"),
     ("storage", "migration", "guest_storage"),
     ("host_copies", "copies", "shared_identity"),
     ("host_copies", "copies", "next_copy"),
@@ -132,6 +134,33 @@ def check(module, model, name):
     if name == "string_field":
         if rust.count("small: [&'a [u8]; 12],") != 1:
             raise ValueError("chunk inline string capacity changed")
+    if name == "select_prefix":
+        clauses = """        while i < counts.len() && slots <= total.saturating_mul(3)
+            invariant
+                histogram(counts@,total),
+                i <= counts.len(),
+                i < counts.len() ==> slots == width(i as nat),
+                filled == prefix(counts@,i as nat),
+                (capacity,sparse) == largest(counts@,i as nat,total),
+            decreases counts.len()-i,
+        {"""
+        if verus.count(clauses) != 1:
+            raise ValueError("select_prefix loop annotations changed")
+        verus = verus.replace(clauses, "        while i < counts.len() && slots <= total.saturating_mul(3) {")
+        for stmt in ("            proof { assert(prefix(counts@,i as nat+1) <= total); }",
+                     "        proof { cutoff(counts@,i as nat,counts.len() as nat,total); }"):
+            if verus.count(stmt) != 1:
+                raise ValueError("select_prefix proof statement changed")
+            verus = verus.replace(stmt + "\n", "")
+    if name == "migration_slot":
+        marker = r"^// BEGIN MIGRATION\n(.*?)^// END MIGRATION$"
+        blocks = re.findall(marker, verus, re.M | re.S)
+        methods = re.findall(r"^    fn migrate\(.*?^    \}", rust, re.M | re.S)
+        if len(blocks) != 1 or len(methods) != 1:
+            raise ValueError("expected one migration loop and one model excerpt")
+        excerpt = "".join(line.removeprefix("// ") for line in blocks[0].splitlines(True))
+        if methods[0].count(indent(excerpt, " " * 12)) != 1:
+            raise ValueError("review table layout model against migration loop")
     if model == "bitmap":
         objects = (ROOT / "src/gc.rs").read_text(encoding="utf8")
         enum = r"^pub\(super\) enum Object \{\n.*?^\}$"
