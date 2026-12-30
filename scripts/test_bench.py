@@ -9,6 +9,21 @@ from unittest.mock import patch
 import bench
 import launch
 import matched
+import profile_cli
+
+
+class LaunchTests(unittest.TestCase):
+    @patch.object(profile_cli, "launch_sample")
+    def test_unfiltered_launch_order(self, sample):
+        sample.side_effect = range(64)
+        rows = profile_cli.launch_rows("ref", "candidate")
+        self.assertEqual(rows["order"], [0, 1, 1, 0] * 4)
+        for i, label in enumerate(["version", "stdin", "source", "registers"]):
+            self.assertEqual(rows[label], list(range(16 * i, 16 * i + 16)))
+            calls = sample.call_args_list[16 * i:16 * i + 16]
+            self.assertEqual([call.args[0] for call in calls],
+                             ["ref", "candidate", "candidate", "ref"] * 4)
+            self.assertEqual({call.args[1] for call in calls}, {"-v" if not i else "-"})
 
 
 class FootprintTests(unittest.TestCase):

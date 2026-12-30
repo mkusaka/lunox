@@ -734,6 +734,39 @@ static int ordinary_strings(lua_State *L) {
     return 0;
 }
 
+static int format_quota(lua_State *L) {
+    void *ud;
+    lua_getallocf(L,&ud);
+    Ledger *ledger=ud;
+    const char *existing=lua_pushliteral(L,"score 314159 / -271828 / 2.75");
+    ledger->reject=1;
+    const char *again=aux_format(L,"score %d / %I / %f",314159,(lua_Integer)-271828,2.75);
+    ledger->reject=0;
+    assert(again==existing && lua_gettop(L)==2);
+    lua_pop(L,2);
+
+    enum { INLINE=LUA_IDSIZE+LUA_N2SBUFFSZ+95 };
+    char text[INLINE+2];
+    memset(text,'x',sizeof(text)-1);
+    text[sizeof(text)-1]=0;
+    ledger->denied=0;
+    ledger->deny_part=2*INLINE+1;
+    assert(!aux_format(L,"%s",text));
+    ledger->deny_part=0;
+    assert(!lua_gettop(L) && ledger->denied==2*INLINE+1);
+    /* Refuse the final string after two successful buffer allocations.
+     * The protected formatter must release its resized workspace. */
+    lua_gc(L,LUA_GCCOLLECT);
+    size_t before=ledger->live;
+    ledger->reject_tag=LUA_TSTRING;
+    assert(!aux_format(L,"%s%s",text,text));
+    ledger->reject_tag=0;
+    assert(!lua_gettop(L) && ledger->live<=before);
+    assert(aux_format(L,"%s%s",text,text));
+    assert(lua_rawlen(L,-1)==2*(INLINE+1));
+    return 0;
+}
+
 static int conversion_without_allocator(lua_State *L) {
     void *ud = NULL;
     lua_getallocf(L, &ud);
@@ -1617,6 +1650,8 @@ static void alloc_test(void) {
     int ordinary = lua_pcall(L, 0, 0, 0);
     state.reject = 0;
     assert(ordinary == LUA_OK);
+    lua_pushcfunction(L, format_quota);
+    assert(!lua_pcall(L, 0, 0, 0));
     lua_pushcfunction(L, conversion_without_allocator);
     int converted = lua_pcall(L, 0, 0, 0);
     state.reject = 0;

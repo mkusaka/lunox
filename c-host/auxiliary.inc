@@ -1,10 +1,54 @@
 /* The Lua format language is not a printf format. Keep unsupported
  * conversions literal, and convert numbers with the VM's own rules. */
-static void aux_utf8(luaL_Buffer *buffer, unsigned long code) {
+typedef struct {
+    lua_State *L;
+    size_t used, capacity;
+    char *data;
+    char local[LUA_IDSIZE+LUA_N2SBUFFSZ+95];
+} FormatBuffer;
+
+static void format_release(FormatBuffer *buffer) {
+    if (buffer->data!=buffer->local)
+        client_resize(buffer->L,buffer->data,buffer->capacity,0);
+}
+
+/* Formatting has its own inline limit and grows by the size of the
+ * incoming piece. Keep the previous allocation on a refused resize. */
+static void format_add(FormatBuffer *buffer,const char *text,size_t len) {
+    if (len>buffer->capacity-buffer->used) {
+        if (len>LUNOX_PAYLOAD_LIMIT-buffer->capacity) client_oom(buffer->L);
+        size_t size=buffer->capacity+len;
+        int local=buffer->data==buffer->local;
+        char *next=retry_resize(buffer->L,local ? NULL : buffer->data,
+                                local ? 0 : buffer->capacity,size);
+        if (!next) client_oom(buffer->L);
+        if (local) memcpy(next,buffer->local,buffer->used);
+        buffer->data=next;
+        buffer->capacity=size;
+    }
+    memcpy(buffer->data+buffer->used,text,len);
+    buffer->used+=len;
+}
+
+static void format_byte(FormatBuffer *buffer,char ch) {
+    format_add(buffer,&ch,1);
+}
+
+/* Convert a numeral on the stack without interning a temporary string.
+ * A short final result may already exist even when the numeral does not. */
+static void format_number(FormatBuffer *buffer) {
+    char text[LUA_N2SBUFFSZ];
+    unsigned size=lua_numbertocstring(buffer->L,-1,text);
+    lua_pop(buffer->L,1);
+    if (!size) client_oom(buffer->L);
+    format_add(buffer,text,size-1);
+}
+
+static void aux_utf8(FormatBuffer *buffer, unsigned long code) {
     char encoded[6];
     size_t pos = sizeof(encoded);
     if (code <= 0x7f) {
-        luaL_addchar(buffer, (char)code);
+        format_byte(buffer, (char)code);
         return;
     }
     if (code > 0x7fffffffUL) {
@@ -18,38 +62,38 @@ static void aux_utf8(luaL_Buffer *buffer, unsigned long code) {
         mask >>= 1;
     } while (code > mask);
     encoded[--pos] = (char)((0xffu ^ (2 * mask + 1)) | code);
-    luaL_addlstring(buffer, encoded + pos, sizeof(encoded) - pos);
+    format_add(buffer, encoded + pos, sizeof(encoded) - pos);
 }
 
-static const char *aux_format_into(lua_State *L, luaL_Buffer *buffer,
+static const char *aux_format_into(lua_State *L, FormatBuffer *buffer,
                                    const char *fmt, va_list args) {
-    luaL_buffinit(L, buffer);
     const char *p;
     while ((p = strchr(fmt, '%')) && p[1]) {
-        luaL_addlstring(buffer, fmt, (size_t)(p - fmt));
+        format_add(buffer, fmt, (size_t)(p - fmt));
         switch (p[1]) {
-        case '%': luaL_addchar(buffer, '%'); break;
+        case '%': format_byte(buffer, '%'); break;
         case 'c': {
             int ch = va_arg(args, int);
-            luaL_addchar(buffer, (char)ch);
+            format_byte(buffer, (char)ch);
             break;
         }
         case 's': {
             const char *s = va_arg(args, const char *);
-            luaL_addstring(buffer, s ? s : "(null)");
+            if (!s) s="(null)";
+            format_add(buffer,s,strlen(s));
             break;
         }
         case 'd':
             lua_pushinteger(L, va_arg(args, int));
-            luaL_addvalue(buffer);
+            format_number(buffer);
             break;
         case 'I':
             lua_pushinteger(L, va_arg(args, lua_Integer));
-            luaL_addvalue(buffer);
+            format_number(buffer);
             break;
         case 'f':
             lua_pushnumber(L, va_arg(args, lua_Number));
-            luaL_addvalue(buffer);
+            format_number(buffer);
             break;
         case 'U':
             aux_utf8(buffer, va_arg(args, unsigned long));
@@ -61,19 +105,18 @@ static const char *aux_format_into(lua_State *L, luaL_Buffer *buffer,
                 luaL_error(L, "cannot format pointer");
                 return NULL;
             }
-            luaL_addlstring(buffer, addr, (size_t)n);
+            format_add(buffer, addr, (size_t)n);
             break;
         }
-        default: luaL_addlstring(buffer, p, 2); break;
+        default: format_add(buffer, p, 2); break;
         }
         fmt = p + 2;
     }
-    luaL_addstring(buffer, fmt);
-    luaL_pushresult(buffer);
-    return lua_tostring(L, -1);
+    format_add(buffer,fmt,strlen(fmt));
+    return lua_pushlstring(L,buffer->data,buffer->used);
 }
 
-static const char *aux_protected_format(lua_State *L, luaL_Buffer *buffer,
+static const char *aux_protected_format(lua_State *L, FormatBuffer *buffer,
                                         const char *fmt, va_list args) {
     int top = lua_gettop(L);
     jmp_buf scope;
@@ -81,19 +124,22 @@ static const char *aux_protected_format(lua_State *L, luaL_Buffer *buffer,
     L->handler = &scope;
     if (setjmp(scope)) {
         L->handler = previous;
-        buffer_release(buffer);
+        format_release(buffer);
         /* Lua 5.5.1 leaves the previous top intact on allocation failure. */
         lua_settop(L, top);
         return NULL;
     }
     const char *result = aux_format_into(L, buffer, fmt, args);
     L->handler = previous;
+    format_release(buffer);
     return result;
 }
 
 const char *lua_pushvfstring(lua_State *L, const char *fmt, va_list args) {
     /* Keep the modified buffer outside the function that calls setjmp. */
-    luaL_Buffer buffer;
+    FormatBuffer buffer={.L=L};
+    buffer.data=buffer.local;
+    buffer.capacity=sizeof(buffer.local);
     return aux_protected_format(L, &buffer, fmt, args);
 }
 

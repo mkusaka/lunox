@@ -7,6 +7,7 @@ import re
 import subprocess
 import sys
 import tempfile
+import time
 
 import bench
 import launch
@@ -57,6 +58,41 @@ def train(tool, env, candidate, directory):
     subprocess.run([tool, "linux-dynamic"], env=use, check=True)
 
 
+def launch_sample(path, option, source):
+    import resource
+    before = resource.getrusage(resource.RUSAGE_CHILDREN)
+    start = time.perf_counter_ns()
+    result = subprocess.run([path, option], input=source, capture_output=True,
+                            timeout=30, check=True)
+    elapsed = time.perf_counter_ns() - start
+    after = resource.getrusage(resource.RUSAGE_CHILDREN)
+    if option == "-" and result.stdout != (b"1\n" if source else b""):
+        raise SystemExit("unexpected output from launch probe")
+    # The user/system split is noisy for sub-millisecond processes.
+    cpu = (after.ru_utime - before.ru_utime) + (after.ru_stime - before.ru_stime)
+    return [round(elapsed / 1000), round(cpu * 1e6), after.ru_minflt - before.ru_minflt,
+            after.ru_majflt - before.ru_majflt, after.ru_nvcsw - before.ru_nvcsw,
+            after.ru_nivcsw - before.ru_nivcsw]
+
+
+def launch_rows(reference, candidate):
+    """Raw, unfiltered observations outside the scored run, including first launches."""
+    paths = (reference, candidate)
+    order = [0, 1, 1, 0] * 4
+    columns = ["wall_us", "cpu_us", "minor", "major", "voluntary", "involuntary"]
+    rows = {"programs": ["lua", "lunox"], "columns": columns, "order": order}
+    # Version banners differ. Use -v only to isolate initialization from
+    # reading and executing a script, never for a speedup comparison.
+    for label, option, source in [
+        ("version", "-v", b""),
+        ("stdin", "-", b""),
+        ("source", "-", b"print(1)"),
+        ("registers", "-", b"assert(load(string.dump(function() print(1) end)))()"),
+    ]:
+        rows[label] = [launch_sample(paths[i], option, source) for i in order]
+    return rows
+
+
 def profile(tool, name, settings, extra=(), *, pgo=False):
     root = Path("target") / ("diagnostic-" + name)
     candidate = root / "release/lunox"
@@ -81,6 +117,7 @@ def profile(tool, name, settings, extra=(), *, pgo=False):
     # Never probe /proc during a timed sample or in the qualification path.
     memory = {"lua": launch.footprint(reference), "lunox": launch.footprint(candidate)}
     print("Diagnostic footprint KiB " + name + " " + json.dumps(memory, sort_keys=True))
+    print("Diagnostic launches " + name + " " + json.dumps(launch_rows(reference, candidate)))
 
 
 if __name__ == "__main__":
@@ -90,7 +127,7 @@ if __name__ == "__main__":
     options = parser.parse_args()
     tool = options.tool
     if options.pgo:
-        profile(tool, "pgo", {"PANIC": "abort", "LTO": "fat"}, pgo=True)
+        profile(tool, "pgo-unwind", {"PANIC": "unwind", "LTO": "fat"}, pgo=True)
         sys.exit(0)
     profile(tool, "control", {})
     profile(tool, "full-lto", {"LTO": "fat"})

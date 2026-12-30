@@ -238,6 +238,13 @@ library returns `NULL` with the stack still containing only 77. Lunox
 follows this observed behavior. The same callback then restores allocation
 and checks that formatting succeeds again.
 
+The formatter uses an inline buffer of `LUA_IDSIZE + LUA_N2SBUFFSZ + 95`
+bytes. A larger fragment adds its full length to the buffer capacity.
+Numeric conversions use a fixed array, so an interned short result can
+be reused without allocating temporary numeral strings. The client frees
+dynamic workspace on both success and failure, including when the final
+string allocation is refused.
+
 ### Rust test library
 
 Only trusted test hosts should call `Lua::enable_test_api()`. The default
