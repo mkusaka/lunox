@@ -1267,7 +1267,6 @@ impl Lua {
         #[cfg(all(feature = "c-host", target_os = "linux"))]
         if matches!(result, Ok(ByteExit::Return(_)))
             && self.bridge_entry()
-            && !self.debug_state.hook_enabled
             && let Some(owner) = owner
             && let [.., caller, _] = self.debug_state.locals.as_slice()
         {

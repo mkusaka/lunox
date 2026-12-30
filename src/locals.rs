@@ -455,6 +455,28 @@ impl Locals {
         }
     }
 
+    // A return hook may edit the original register or a transfer cell.
+    // Exclude the hook dispatcher's private slots above the Lua window.
+    #[cfg(all(feature = "c-host", target_os = "linux"))]
+    pub(super) fn restore_hook_window(&self, owner: usize, frame: &Self, limit: usize) {
+        let fixed = usize::from(frame.hidden_fixed.unwrap_or(0));
+        with_extra(frame.extra.as_ref(), |extra| {
+            let hidden = frame.hidden_fixed.is_some();
+            let extra = if hidden { extra } else { &[] };
+            let window = std::iter::repeat_n(Value::Nil, fixed)
+                .chain(extra.iter().cloned())
+                .chain(hidden.then_some(Value::Function(owner)))
+                .chain(
+                    frame
+                        .bindings
+                        .iter()
+                        .take(limit)
+                        .map(|(_, cell)| cell.borrow().clone()),
+                );
+            self.restore_call_window(owner, window);
+        });
+    }
+
     // Lua reuses the slots above CALL's function for the callee.
     // Result transfer then overwrites its requested destination range.
     #[cfg(all(feature = "c-host", target_os = "linux"))]

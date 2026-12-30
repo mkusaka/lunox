@@ -842,9 +842,6 @@ impl Generator<'_> {
             }
             _ => None,
         };
-        if local.is_none() && matches!(&constant, Constant::Float(_)) {
-            return Ok(false);
-        }
         let captured = if local.is_none() {
             let Some(index) = self.upvalue(name) else {
                 return Ok(false);
@@ -2582,6 +2579,71 @@ mod tests {
     }
 
     #[test]
+    fn captured_float_comparisons_match_reference_forms() -> Result<()> {
+        for (condition, expected, operand, float_bit, values) in [
+            ("x == 1.0", Op::Eqi, 1, 1, [1, 0, 0, 0]),
+            ("-127.0 < x", Op::Gti, -127, 1, [1, 1, 1, 0]),
+            ("x <= 128.0", Op::Lei, 128, 1, [1, 1, 1, 0]),
+            ("x == 0.0", Op::Eqi, 0, 1, [0, 1, 0, 0]),
+            ("x == 0.5", Op::Eqk, 0, 0, [0, 0, 1, 0]),
+            ("x == 129.0", Op::Eqk, 0, 0, [0, 0, 0, 0]),
+            ("x == -128.0", Op::Eqk, 0, 0, [0, 0, 0, 0]),
+            ("0.5 >= x", Op::Le, 0, 0, [0, 1, 1, 0]),
+            ("x ~= -0.0", Op::Eq, 0, 0, [1, 0, 1, 1]),
+            ("x == 0.0/0.0", Op::Eq, 0, 0, [0, 0, 0, 0]),
+        ] {
+            let source = format!(
+                "local function make(x)
+                    return function()
+                        if {condition} then return 1 end
+                        return 0
+                    end
+                end
+                return make(1)(), make(0)(), make(0.5)(), make(0.0/0.0)()"
+            );
+            let p = compile_chunk(source.as_bytes(), b"=captured-float-comparisons")?;
+            let nested = &p.protos[0].protos[0];
+            let compare_at = nested
+                .code
+                .iter()
+                .position(|&word| {
+                    matches!(
+                        Instruction(word).opcode(),
+                        Ok(Op::Eq
+                            | Op::Lt
+                            | Op::Le
+                            | Op::Eqk
+                            | Op::Eqi
+                            | Op::Lti
+                            | Op::Lei
+                            | Op::Gti
+                            | Op::Gei)
+                    )
+                })
+                .expect("expected a float comparison");
+            let compare = Instruction(nested.code[compare_at]);
+            assert_eq!(compare.opcode()?, expected, "{condition}");
+            assert_eq!(compare.c(), float_bit, "{condition}");
+            if matches!(expected, Op::Eqi | Op::Gti | Op::Lei | Op::Eqk) {
+                let capture = Instruction(nested.code[compare_at - 1]);
+                assert_eq!(compare_at, 1, "{condition}");
+                assert_eq!(capture.opcode()?, Op::Getupval, "{condition}");
+                assert_eq!(capture.a(), compare.a(), "{condition}");
+                if expected == Op::Eqk {
+                    assert!(matches!(nested.constants[compare.b()], Constant::Float(_)));
+                } else {
+                    assert_eq!(compare.sb(), operand, "{condition}");
+                }
+                assert_eq!(Instruction(nested.code[compare_at + 1]).opcode()?, Op::Jmp);
+            }
+            crate::validate::validate(&p)?;
+            let out = crate::Lua::new().run_bytecode(&crate::chunk::dump(&p, true)?)?;
+            assert_eq!(out, values.map(crate::Value::Int), "{condition}");
+        }
+        Ok(())
+    }
+
+    #[test]
     fn captured_comparison_uses_registers_after_the_short_pool() -> Result<()> {
         let literals = (0..256)
             .map(|i| format!("'pool-{i}'"))
@@ -2592,6 +2654,7 @@ mod tests {
             ("false", Op::Loadfalse),
             ("-128", Op::Loadi),
             ("1234567", Op::Loadk),
+            ("0.25", Op::Loadk),
             ("'overflow'", Op::Loadk),
         ] {
             let source = format!(
@@ -2624,6 +2687,10 @@ mod tests {
                 "1234567" => {
                     assert!(literal.bx() >= 256);
                     assert_eq!(nested.constants[literal.bx()], Constant::Int(1234567));
+                }
+                "0.25" => {
+                    assert!(literal.bx() >= 256);
+                    assert_eq!(nested.constants[literal.bx()], Constant::Float(0.25));
                 }
                 "'overflow'" => {
                     assert!(literal.bx() >= 256);

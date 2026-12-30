@@ -583,7 +583,7 @@ spec fn valid(w:u32, regs:Seq<Value>, constants:Seq<Value>, pc:int, code:Seq<u32
                 && match tag(w) {
                     57 | 58 | 59 => b_of(w)<len && regs[b_of(w)] is Int,
                     60 => b_of(w)<k && constants[b_of(w)] is Int,
-                    _ => c_of(w)==0,
+                    _ => 0 <= c_of(w) <= 1,
                 },
             66 | 67 => (tag(w) == 66 || b_of(w) < len)
                 && 0 <= pc+1 < code.len() && tag(code[pc+1]) == 56
@@ -1192,6 +1192,22 @@ spec fn bridge_slot(hidden: bool, fixed: nat, extra: Seq<Value>,
         None
     }
 }
+
+// Reproject the exposed part of a successful return hook. Slots after
+// the exposed register limit belong to the hook dispatcher.
+proof fn bridge_hook_edit(hidden: bool, fixed: nat, extra: Seq<Value>,
+    owner: Value, cells: Seq<Value>, limit: int, edit: int, value: Value)
+    requires 0 <= edit < limit <= cells.len(),
+    ensures ({
+        let offset = if hidden { fixed + extra.len() + 1 } else { 0 };
+        let visible = cells.update(edit, value).take(limit);
+        &&& bridge_slot(hidden, fixed, extra, owner, visible, offset + edit) == Some(value)
+        &&& bridge_slot(hidden, fixed, extra, owner, visible, offset + limit) == None
+        &&& forall |j:int| 0 <= j < limit && j != edit ==>
+            #[trigger] bridge_slot(hidden, fixed, extra, owner, visible, offset + j)
+                == Some(cells[j])
+    }),
+{}
 
 // Consume the modeled iterator only while a caller cell is available.
 // The owner represents the function value found in the guarded CALL slot.

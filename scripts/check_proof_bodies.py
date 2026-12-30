@@ -9383,7 +9383,6 @@ def check_register_fragment():
         #[cfg(all(feature = "c-host", target_os = "linux"))]
         if matches!(result, Ok(ByteExit::Return(_)))
             && self.bridge_entry()
-            && !self.debug_state.hook_enabled
             && let Some(owner) = owner
             && let [.., caller, _] = self.debug_state.locals.as_slice()
         {
@@ -9403,6 +9402,43 @@ def check_register_fragment():
                 caller.restore_call_window(owner, window);
             });
         }"""
+    hook_window = """    pub(super) fn restore_hook_window(&self, owner: usize, frame: &Self, limit: usize) {
+        let fixed = usize::from(frame.hidden_fixed.unwrap_or(0));
+        with_extra(frame.extra.as_ref(), |extra| {
+            let hidden = frame.hidden_fixed.is_some();
+            let extra = if hidden { extra } else { &[] };
+            let window = std::iter::repeat_n(Value::Nil, fixed)
+                .chain(extra.iter().cloned())
+                .chain(hidden.then_some(Value::Function(owner)))
+                .chain(
+                    frame
+                        .bindings
+                        .iter()
+                        .take(limit)
+                        .map(|(_, cell)| cell.borrow().clone()),
+                );
+            self.restore_call_window(owner, window);
+        });
+    }"""
+    hook_transfer = """        let result = self.hook(event);
+        if let (Some(old), Some(p)) = (previous, self.debug_state.sites.last_mut()) {
+            p.position = old;
+        }
+        #[cfg(all(feature = "c-host", target_os = "linux"))]
+        if returning
+            && lua
+            && result.is_ok()
+            && self.bridge_entry()
+            && let Some(regs) = registers
+            && let Some(Value::Function(owner)) = self.debug_state.stack.last()
+            && let [.., caller, frame] = self.debug_state.locals.as_slice()
+        {
+            let limit = register_top.unwrap_or(base + count).min(regs.len());
+            caller.restore_hook_window(*owner, frame, limit);
+        }"""
+    if ((ROOT / "src/locals.rs").read_text(encoding="utf8").count(hook_window) != 1
+            or (ROOT / "src/debug.rs").read_text(encoding="utf8").count(hook_transfer) != 1):
+        raise ValueError("review loader return hook projection")
     bridge_window = """    pub(super) fn restore_call_window(&self, owner: usize, child: impl Iterator<Item = Value>) {
         use crate::opcode::{Instruction, Opcode};
         let Some(view) = &self.view else { return };
@@ -10282,6 +10318,18 @@ fn primitive_math_with_mul(
         };
         Self::fold_result(result)
     }"""
+    float_fold_boundary = """    fn fold_result(result: crate::Value) -> Option<crate::Value> {
+        use crate::Value::{Float, Int};
+        match result {
+            Int(_) => Some(result),
+            Float(n) if n != 0.0 && !n.is_nan() => Some(result),
+            _ => None,
+        }
+    }"""
+    if (compiler.count(float_fold_boundary) != 1
+            or compiler.count('if matches!(op, "/" | "//" | "%") && matches!(rhs, Int(0) | Float(0.0)) {\n'
+                              '            return None;\n        }') != 1):
+        raise ValueError("review floating zero and NaN folding before comparison lowering")
     if (compiler.count(numeric_fold_gate) != 1 or codegen.count(scalar_emit) != 1
             or codegen.count(scalar_operand) != 1
             or codegen.count(scalar_truth) != 1
@@ -10457,9 +10505,6 @@ fn primitive_math_with_mul(
             }
             _ => None,
         };
-        if local.is_none() && matches!(&constant, Constant::Float(_)) {
-            return Ok(false);
-        }
         let captured = if local.is_none() {
             let Some(index) = self.upvalue(name) else {
                 return Ok(false);

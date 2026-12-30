@@ -217,13 +217,16 @@ and control flow through callbacks.
   including protected failures and editing every pending guard before
   resetting the coroutine. For a non-callable local, the diagnostic
   follows the actual arguments, including an open result list.
-  On Linux the hook-free loader bridge restores the overlap between
+  On Linux the loader bridge restores the overlap between
   a returning Lua frame and the direct caller before
   transferring results. The fixture checks the identity of two temporary
   references to a guard on arithmetic, length, comparison and assignment
   errors, including stripped code.
   Hidden varargs leave the cleared fixed slots, the extra arguments
   and the function copy below the relocated register window.
+  A successful return hook can replace a result before transfer. The
+  caller sees that edit in the overlapping slot while a distinct copy
+  of the old value in the next register remains unchanged.
   Exact register contents and close timing across arbitrary nested
   Lua and C loader failures remain open.
   C package openers take default paths from the client's Lua headers.

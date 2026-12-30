@@ -1145,6 +1145,18 @@ impl Lua {
         if let (Some(old), Some(p)) = (previous, self.debug_state.sites.last_mut()) {
             p.position = old;
         }
+        #[cfg(all(feature = "c-host", target_os = "linux"))]
+        if returning
+            && lua
+            && result.is_ok()
+            && self.bridge_entry()
+            && let Some(regs) = registers
+            && let Some(Value::Function(owner)) = self.debug_state.stack.last()
+            && let [.., caller, frame] = self.debug_state.locals.as_slice()
+        {
+            let limit = register_top.unwrap_or(base + count).min(regs.len());
+            caller.restore_hook_window(*owner, frame, limit);
+        }
         self.roots.restore(mark);
         if let Some(frame) = self.debug_state.locals.last_mut() {
             if values.len() < count {

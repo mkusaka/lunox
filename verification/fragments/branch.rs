@@ -337,7 +337,7 @@ proof fn decoded(t:u32,a:u8,b:u32,k:bool,f:bool)
 
 // Execute either an immediate test or a constant equality against a
 // patched forward or backward target. Fallthrough remains in bounds.
-fn compare_branch(r:&mut Frame,op:&str,swap:bool,reg:u8,n:i64,index:Option<u8>,jump:bool,target:usize)
+fn compare_branch(r:&mut Frame,op:&str,swap:bool,reg:u8,n:i64,index:Option<u8>,float:bool,jump:bool,target:usize)
     -> (out:Result<()>)
     requires
         known(op@), old(r).pc+2 < old(r).code.len(), target < old(r).code.len(),
@@ -345,7 +345,7 @@ fn compare_branch(r:&mut Frame,op:&str,swap:bool,reg:u8,n:i64,index:Option<u8>,j
         reg < old(r).regs.len(), old(r).regs@[reg as int] is Int,
         match index {
             None => -127 <= n <= 128,
-            Some(i) => (op@=="=="@ || op@=="~="@) && i < old(r).constants.len()
+            Some(i) => !float && (op@=="=="@ || op@=="~="@) && i < old(r).constants.len()
                 && old(r).constants@[i as int] == Value::Int(n),
         },
     ensures
@@ -357,7 +357,7 @@ fn compare_branch(r:&mut Frame,op:&str,swap:bool,reg:u8,n:i64,index:Option<u8>,j
             let branch = final(r).code@[pc + 1];
             &&& final(r).code@ == old(r).code@.update(pc, w).update(pc + 1, branch)
             &&& tag(branch) == 56 && pc + 2 + delta(branch) == target
-            &&& a_of(w) == reg && c_of(w) == 0
+            &&& a_of(w) == reg && c_of(w) == float as int
             &&& (w & (1u32 << 15) != 0) == ((op@ == "~="@) != jump)
             &&& match index {
                 None => tag(w) == small_tag(ordered_op(op@, swap)) && b_of(w) - 127 == n,
@@ -372,7 +372,7 @@ fn compare_branch(r:&mut Frame,op:&str,swap:bool,reg:u8,n:i64,index:Option<u8>,j
 {
     let ordered = comparison_order(op,swap);
     let word = match index {
-        None => compare_small(ordered,reg,n,false,jump).unwrap(),
+        None => compare_small(ordered,reg,n,float,jump).unwrap(),
         Some(i) => compare_pool(ordered,reg,i,jump).unwrap(),
     };
     let pc = r.pc;
@@ -423,7 +423,7 @@ fn lower_local_integer_condition(
         }),
 {
     let index = if -127 <= n && n <= 128 { None } else { Some(pool_index) };
-    compare_branch(r, op, swap, reg, n, index, false, skip)
+    compare_branch(r, op, swap, reg, n, index, false, false, skip)
 }
 
 // GETUPVAL loads the current captured value into scratch. EQK reads
@@ -473,11 +473,55 @@ fn upvalue_scalar_pool_branch(
     }
 }
 
-// A signed integer immediate needs only the capture scratch slot.
-// The ready comparison limb reuses the existing patched-jump proof.
-fn upvalue_integer_immediate_branch(
+// The EQK decoder passes the pool operand directly to prepare_binary.
+// Abstract its ready numeric equality as an input so the same branch
+// and scratch guarantees apply to fractional and out-of-range floats.
+fn upvalue_numeric_pool_branch(
+    r: &mut Frame, upvalues: &[Value], id: u8, scratch: u8, key: u8,
+    op: &str, equal: bool, target: usize,
+) -> (out: Result<()>)
+    requires
+        op@ == "=="@ || op@ == "~="@,
+        id < upvalues@.len(), scratch < old(r).regs@.len(), key < old(r).constants@.len(),
+        old(r).pc + 3 < old(r).code.len(), target < old(r).code.len(),
+        -16777215 <= target - old(r).pc - 3 <= 16777216,
+    ensures
+        out.is_ok(),
+        final(r).regs@ == old(r).regs@.update(scratch as int, upvalues@[id as int]),
+        final(r).constants@ == old(r).constants@,
+        ({
+            let pc = old(r).pc as int;
+            let load = final(r).code@[pc];
+            let test = final(r).code@[pc + 1];
+            let jump = final(r).code@[pc + 2];
+            let value = if op@ == "~="@ { !equal } else { equal };
+            &&& tag(load) == 9 && a_of(load) == scratch && b_of(load) == id
+            &&& tag(test) == 60 && a_of(test) == scratch && b_of(test) == key && c_of(test) == 0
+            &&& (test & (1u32 << 15) != 0) == (op@ == "~="@)
+            &&& tag(jump) == 56 && pc + 3 + delta(jump) == target
+            &&& final(r).pc == if value { pc + 3 } else { target as int }
+        }),
+{
+    let pc = r.pc;
+    r.code[pc] = abc::encode(9, scratch, id, 0, false);
+    r.code[pc + 1] = compare_pool(op, scratch, key, false).unwrap();
+    r.code[pc + 2] = jump_word(pc + 2, target).unwrap();
+    let load = r.fetch()?;
+    r.write(load.a(), upvalues[load.b()])?;
+    let compare = r.fetch()?;
+    if equal == compare.k() {
+        r.next_jump()
+    } else {
+        r.jump(1)
+    }
+}
+
+// Both numeric immediate types use one capture scratch slot.
+// Within the signed-byte range, an integral float has the same exact
+// mathematical value as the encoded signed integer.
+fn upvalue_numeric_immediate_branch(
     r: &mut Frame, upvalues: &[Value], id: u8, scratch: u8, literal: i64,
-    op: &str, swap: bool, target: usize,
+    op: &str, swap: bool, float: bool, target: usize,
 ) -> (out: Result<()>)
     requires
         known(op@), id < upvalues@.len(), scratch < old(r).regs@.len(),
@@ -496,7 +540,7 @@ fn upvalue_integer_immediate_branch(
             let predicate = if swap { holds(op@, literal, x) } else { holds(op@, x, literal) };
             &&& tag(load) == 9 && a_of(load) == scratch && b_of(load) == id
             &&& tag(cmp) == small_tag(ordered_op(op@, swap))
-            &&& a_of(cmp) == scratch && b_of(cmp) - 127 == literal && c_of(cmp) == 0
+            &&& a_of(cmp) == scratch && b_of(cmp) - 127 == literal && c_of(cmp) == float as int
             &&& tag(branch) == 56 && pc + 3 + delta(branch) == target
             &&& final(r).pc == if predicate { pc + 3 } else { target as int }
         }),
@@ -505,7 +549,7 @@ fn upvalue_integer_immediate_branch(
     r.code.set(pc, abc::encode(9, scratch, id, 0, false));
     let load = r.fetch()?;
     r.write(load.a(), upvalues[load.b()])?;
-    compare_branch(r, op, swap, scratch, literal, None, false, target)
+    compare_branch(r, op, swap, scratch, literal, None, float, false, target)
 }
 
 // Pool ordinal 255 remains eligible; 256 and above must use the

@@ -1111,13 +1111,18 @@ this optimized slice.
 
 Captured scalar equality can use GETUPVAL followed by EQK for a
 short pool index. The model covers nil, boolean, integer and string
-pool operands. Signed-byte integer comparisons instead use the
-immediate family, with swapped operand order when needed. Both
-optimized paths write only the capture scratch slot. A pool index
-above 255 selects register lowering when no immediate applies.
-The checker follows compiler selection and patched jumps. Pool
-interning, equality of text content tokens and resolved upvalues
-are inputs to the refinement.
+pool operands, and proves the same layout and branch rule for float
+pool operands given the ready numeric equality result. Signed-byte
+integers and integral floats use the immediate family, including the
+float type bit and swapped operand order. The immediate execution
+model uses an integer capture and the exact value of the encoded
+operand. Both optimized paths write only the capture scratch slot.
+A pool index above 255 selects register lowering when no immediate
+applies. The checker follows compiler selection and patched jumps.
+Pool interning, equality of text content tokens and resolved upvalues
+are inputs to the refinement. Signed zero produced by unary minus
+and NaN-producing division keep ordinary expression evaluation.
+Compiler tests cover their comparison results through bytecode execution.
 
 ## Arithmetic and runtime models
 
@@ -4929,4 +4934,7 @@ the original function slot and all cells outside the overlap. The
 checker pins the runtime eligibility checks, extra lookup, iterator
 order and copy loop. The model assumes distinct register cells and takes
 the owner and current register values from the matching CALL and the
-returned frame. Hook-enabled and tail-call paths are outside its scope.
+returned frame. For a successful return hook, `bridge_hook_edit` checks
+that a replacement is visible at the relocated offset, leaves distinct
+cells intact and excludes the dispatcher suffix. It assumes the exposed
+cell limit. Hook dispatch, failure and tail-call reuse remain open.
