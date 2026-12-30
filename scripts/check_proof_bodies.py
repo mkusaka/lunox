@@ -853,6 +853,40 @@ def check(module, model, name):
         {
             next.resume_with = Self::return_held;
             next.held = true;
+            // A C return parks the whole frame until the last closer.
+            // Keep only the result count outside the shared cells.
+            if let Some(index) = lua.debug_state.locals.len().checked_sub(1)
+                && lua
+                    .debug_state
+                    .stack
+                    .get(index)
+                    .is_some_and(|f| matches!(f, Function(id) if lua.callbacks.contains_key(id)))
+            {
+                let name: Rc<str> = Rc::from("(C temporary)");
+                let cells: super::locals::Bindings = Rc::new(
+                    next.slots
+                        .values
+                        .iter_mut()
+                        .map(|value| {
+                            let value = std::mem::replace(value, Nil);
+                            (name.clone(), Rc::new(RefCell::new(value)))
+                        })
+                        .collect(),
+                );
+                let frame = &mut lua.debug_state.locals[index];
+                let previous = std::mem::replace(&mut frame.bindings, cells.clone());
+                next.prefix = Some(ParkedPeerPrefix {
+                    index,
+                    cells,
+                    previous,
+                });
+                if let Some(results) = &mut next.returning {
+                    results.fill(Nil);
+                }
+                for (_, value) in &mut next.close {
+                    *value = Nil;
+                }
+            }
         } else {
             lua.host_release_frame()?;
         }"""
@@ -2763,6 +2797,10 @@ void lua_rawseti(lua_State *L,int i,lua_Integer k) {
                 for (value, (_, cell)) in frame.slots.values.iter_mut().zip(prefix.cells.iter()) {
                     *value = cell.borrow().clone();
                 }
+                if let Some(results) = &mut frame.returning {
+                    let start = frame.slots.values.len() - results.len();
+                    results.clone_from_slice(&frame.slots.values[start..]);
+                }
                 if let Some(debug) = _lua.debug_state.locals.get_mut(prefix.index)
                     && Rc::ptr_eq(&debug.bindings, &prefix.cells)
                 {
@@ -2789,8 +2827,39 @@ void lua_rawseti(lua_State *L,int i,lua_Integer k) {
                 } else {
                     Some(frame.peer_values())
                 }"""
+        held_return = """        if let Some(returning) = self.returning.take() {
+            // A closer's own return list is discarded, even after a yield.
+            return lua.finish_api(&mut self.slots, self.close, Ok(returning));
+        }"""
+        bare_resume_return = """        if target == ResumeTarget::Return {
+            // A bare lua_yield returns the next resume arguments. They
+            // follow the saved prefix while implicit closers inspect it.
+            #[cfg(feature = "c-host")]
+            if self.held && !self.close.is_empty() {
+                self.slots.values.extend_from_slice(&values);
+            }
+            return lua.finish_api(&mut self.slots, self.close, Ok(values));
+        }"""
+        pending_return = """                let next = ApiContinuation {
+                    resume_with: ApiContinuation::resume_inner,
+                    #[cfg(feature = "c-host")]
+                    peer: None,
+                    #[cfg(feature = "c-host")]
+                    held: false,
+                    #[cfg(feature = "c-host")]
+                    prefix: None,
+                    slots,
+                    close,
+                    returning: Some(result?),
+                    context: None,
+                    protected: false,
+                    count: 0,
+                    suspended: false,
+                    direct: false,
+                };"""
         if (any(api.count(piece) != 1 for piece in (saved_values, park_prefix, activate_prefix, restore_prefix))
-                or coroutine.count(shared_debug_row) != 1):
+                or coroutine.count(shared_debug_row) != 1 or api.count(held_return) != 1
+                or api.count(bare_resume_return) != 1 or api.count(pending_return) != 1):
             raise ValueError("review suspended C caller stack projection")
         parent_depth = """        let original = self.debug_state.stack.len();
         let mut frames = vec![Activation::Protected(handler, Some(original))];
@@ -6333,6 +6402,11 @@ fn charged_boundary(index: usize, base: Option<usize>) -> bool {
             self.var(id);
         } else {
             self.var(string_field(s.len()));
+            if s.len() > self.data.capacity() {
+                // A large literal dominates this growth. Reserve its
+                // terminator and some trailing metadata in the same step.
+                self.data.reserve(s.len().saturating_add(64));
+            }
             self.data.extend_from_slice(s);
             self.data.push(0);
             self.end(true);
@@ -6369,6 +6443,9 @@ fn charged_boundary(index: usize, base: Option<usize>) -> bool {
     Ok(writer.data)
 }""",
         )
+        constants = (ROOT / "verification/fragments/constants.rs").read_text(encoding="utf8")
+        if constants.count("fn reserved_literal_write(") != 1 or constants.count("proof fn literal_end_payload(") != 1:
+            raise ValueError("review literal reservation byte and end projection")
         call = """        let encoded = crate::chunk::dump_indexed(proto, strip, |literal, index| {
             self.checked_set(
                 table,

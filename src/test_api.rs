@@ -281,6 +281,40 @@ impl ApiContinuation {
         {
             next.resume_with = Self::return_held;
             next.held = true;
+            // A C return parks the whole frame until the last closer.
+            // Keep only the result count outside the shared cells.
+            if let Some(index) = lua.debug_state.locals.len().checked_sub(1)
+                && lua
+                    .debug_state
+                    .stack
+                    .get(index)
+                    .is_some_and(|f| matches!(f, Function(id) if lua.callbacks.contains_key(id)))
+            {
+                let name: Rc<str> = Rc::from("(C temporary)");
+                let cells: super::locals::Bindings = Rc::new(
+                    next.slots
+                        .values
+                        .iter_mut()
+                        .map(|value| {
+                            let value = std::mem::replace(value, Nil);
+                            (name.clone(), Rc::new(RefCell::new(value)))
+                        })
+                        .collect(),
+                );
+                let frame = &mut lua.debug_state.locals[index];
+                let previous = std::mem::replace(&mut frame.bindings, cells.clone());
+                next.prefix = Some(ParkedPeerPrefix {
+                    index,
+                    cells,
+                    previous,
+                });
+                if let Some(results) = &mut next.returning {
+                    results.fill(Nil);
+                }
+                for (_, value) in &mut next.close {
+                    *value = Nil;
+                }
+            }
         } else {
             lua.host_release_frame()?;
         }
@@ -366,6 +400,10 @@ impl ApiContinuation {
                 for (value, (_, cell)) in frame.slots.values.iter_mut().zip(prefix.cells.iter()) {
                     *value = cell.borrow().clone();
                 }
+                if let Some(results) = &mut frame.returning {
+                    let start = frame.slots.values.len() - results.len();
+                    results.clone_from_slice(&frame.slots.values[start..]);
+                }
                 if let Some(debug) = _lua.debug_state.locals.get_mut(prefix.index)
                     && Rc::ptr_eq(&debug.bindings, &prefix.cells)
                 {
@@ -439,6 +477,12 @@ impl ApiContinuation {
         let failed = self.protected && !values.is_empty() && values.remove(0) != Bool(true);
         let target = resume_target(self.context, self.suspended, failed);
         if target == ResumeTarget::Return {
+            // A bare lua_yield returns the next resume arguments. They
+            // follow the saved prefix while implicit closers inspect it.
+            #[cfg(feature = "c-host")]
+            if self.held && !self.close.is_empty() {
+                self.slots.values.extend_from_slice(&values);
+            }
             return lua.finish_api(&mut self.slots, self.close, Ok(values));
         }
         let Some(count) = result_count(self.slots.values.len(), values.len(), self.count, failed)

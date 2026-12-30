@@ -3296,11 +3296,38 @@ backing array contained only nil. The checker follows the conditional
 fill, live-cell visits, and writeback. Other roots, including close
 records, can independently retain a value.
 
+A yielding implicit C closer keeps its caller held while another
+closer is pending. When the debug frame belongs to a registered C
+callback, the parked cells own the stack payload and the copies of
+return and close values are replaced with nil. The return width and
+close ordinals are preserved. Reactivation first writes back the
+current cells, then refreshes the saved result suffix and pending
+close values. The closer's own reply does not replace that suffix.
+The model assumes the saved return width fits the reconstructed
+stack and the close ordinals still identify their original positions.
+
+A bare native yield with a pending held closer appends its resume
+arguments after the saved prefix before the return is parked again.
+This stages the entire result width in the stack and makes its suffix
+precisely the incoming arguments. Later writes to shared cells are
+read at the same width by the existing suffix refresh. The checker
+follows the direct return branch and preservation of that return list
+by the next close continuation.
+
 This slice assumes ordinary byte-string operands, disjoint register cells,
 a representable total length and no intervening hook or collection effect.
 The proof uses vectors for strings and assumes successful reads and
 allocation. Register lifetimes remain outside the model. The actual reference-counted representation, conversion of
 numbers, hooks, collection, yielding and `__concat` are outside this model.
+
+The chunk literal writer can reserve capacity before appending a
+large string. `reserved_literal_write` checks the same byte suffix and
+terminator with or without that reservation and records the same
+framed end. `literal_end_payload` checks that the marker's high bit
+identifies a literal while its lower bits retain the byte offset under
+the chunk size bound. The projection assumes successful reservation
+changes only capacity and starts after the length field. It does not
+model allocator growth or allocation failure.
 
 ## Chunk integer encoding
 

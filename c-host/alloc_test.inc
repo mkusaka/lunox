@@ -9500,6 +9500,41 @@ static int close_in_order(lua_State *L) {
     return 0;
 }
 
+static void update_parked_result(lua_State *L,int slot,int from,int to) {
+    lua_Debug parent;
+    assert(lua_getstack(L,1,&parent));
+    const char *name=lua_getlocal(L,&parent,slot);
+    assert(name && !strcmp(name,"(C temporary)") && lua_tointeger(L,-1)==from);
+    lua_pop(L,1);
+    lua_pushinteger(L,to);
+    assert(lua_setlocal(L,&parent,slot));
+}
+
+static int finish_yielding_close(lua_State *L,int status,lua_KContext context) {
+    assert(status==LUA_YIELD && (context==1 || context==3));
+    update_parked_result(L,(int)context,18,9);
+    return 0;
+}
+
+static int yield_during_close(lua_State *L) {
+    int slot=(int)lua_tointeger(L,lua_upvalueindex(1));
+    update_parked_result(L,slot,slot==1 ? 7 : 19,8);
+    return lua_yieldk(L,0,slot,finish_yielding_close);
+}
+
+static int return_across_close(lua_State *L) {
+    lua_pushinteger(L,7);
+    lua_newtable(L);
+    lua_newtable(L);
+    lua_pushvalue(L,lua_upvalueindex(1));
+    lua_pushcclosure(L,yield_during_close,1);
+    lua_setfield(L,-2,"__close");
+    lua_setmetatable(L,-2);
+    lua_toclose(L,2);
+    if (lua_tointeger(L,lua_upvalueindex(1))==3) return lua_yield(L,0);
+    return 2;
+}
+
 static void check_close_slots(void) {
     lua_State *L=luaL_newstate();
     assert(L);
@@ -9514,6 +9549,23 @@ static void check_close_slots(void) {
     close_order=0;
     lua_pushcfunction(L,close_in_order);
     assert(lua_pcall(L,0,0,0)==LUA_OK && close_order==23);
+    for (int slot=1;slot<=3;slot+=2) {
+        lua_State *T=lua_newthread(L);
+        lua_pushinteger(T,slot);
+        lua_pushcclosure(T,return_across_close,1);
+        int results=-1;
+        assert(lua_resume(T,L,0,&results)==LUA_YIELD && results==0);
+        if (slot==3) {
+            lua_pushinteger(T,19);
+            assert(lua_resume(T,L,1,&results)==LUA_YIELD && results==0);
+        }
+        update_parked_result(T,slot,8,18);
+        lua_gc(L,LUA_GCCOLLECT);
+        assert(lua_resume(T,L,0,&results)==LUA_OK);
+        assert(results==(slot==1 ? 2 : 1) && lua_tointeger(T,1)==9);
+        if (slot==1) assert(lua_istable(T,2));
+        lua_pop(L,1);
+    }
     lua_close(L);
 }
 

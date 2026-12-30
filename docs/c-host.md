@@ -658,6 +658,9 @@ and control flow through callbacks.
   the original stack to each close method. A later closing slot can
   replace an earlier one through the debug API before it closes. The
   return transfer reads the edited suffix after the last close.
+  When an implicit close yields, its caller slots stay editable across
+  suspension. After a plain yield, the resume arguments occupy the
+  return slots following the saved prefix.
   A failed callback reports whether it owned a call record. When the
   worker defers that frame for an unprotected failure, the client keeps
   its record until reset. A protected caller can reuse the record once

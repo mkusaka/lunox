@@ -801,6 +801,11 @@ impl<'a, const FRAMED: bool> Writer<'a, FRAMED> {
             self.var(id);
         } else {
             self.var(string_field(s.len()));
+            if s.len() > self.data.capacity() {
+                // A large literal dominates this growth. Reserve its
+                // terminator and some trailing metadata in the same step.
+                self.data.reserve(s.len().saturating_add(64));
+            }
             self.data.extend_from_slice(s);
             self.data.push(0);
             self.end(true);
@@ -1001,6 +1006,27 @@ mod tests {
             bytes.extend_from_slice(value);
         }
         assert_eq!(bytes.as_slice(), HEADER);
+    }
+
+    #[test]
+    fn large_literal_does_not_double_writer_capacity() -> Result<()> {
+        let proto = Proto {
+            max_stack: 2,
+            code: vec![71],
+            constants: vec![Constant::Bytes(vec![0x61; 256 * 1024].into())],
+            ..Proto::default()
+        };
+        for strip in [false, true] {
+            let plain = encode_writer::<false>(&proto, strip, !PF_FIXED)?;
+            let framed = encode_writer::<true>(&proto, strip, !PF_FIXED)?;
+            assert_eq!(plain.data, framed.data);
+            assert_eq!(framed.ends.iter().filter(|&&end| end >> 31 != 0).count(), 1);
+            assert_eq!(load(&plain.data)?, proto);
+            for data in [&plain.data, &framed.data] {
+                assert!(data.capacity() - data.len() <= 64);
+            }
+        }
+        Ok(())
     }
 
     fn fixture() -> Proto {

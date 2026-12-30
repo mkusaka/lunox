@@ -567,4 +567,51 @@ fn charged_token(remaining:usize,len:usize,slot:Option<usize>,Ghost(p):Ghost<Poo
         Some((left,string_field(len),0))
     }
 }
+// Start after the literal's length field. A successful reservation
+// changes capacity only. The wire projection observes the bytes and
+// the literal end marker, never the capacity.
+fn reserved_literal_write(
+    data: &mut Vec<u8>, literal: &[u8], capacity: usize, framed: bool,
+) -> (out: (Option<usize>, Option<u32>))
+    requires
+        old(data)@.len() <= capacity,
+        old(data)@.len() + literal@.len() + 1 <= 64 * 1024 * 1024,
+        usize::MAX >= 64 * 1024 * 1024 + 64,
+    ensures
+        final(data)@ =~= old(data)@ + literal@ + seq![0u8],
+        out.0 == if literal@.len() > capacity { Some((literal@.len() + 64) as usize) } else { None },
+        out.1 == if framed {
+            Some((final(data)@.len() as u32) | 0x8000_0000u32)
+        } else { None },
+{
+    let request = if literal.len() > capacity { Some(literal.len() + 64) } else { None };
+    let mut i = 0;
+    while i < literal.len()
+        invariant
+            i <= literal@.len(),
+            data@ =~= old(data)@ + literal@.take(i as int),
+            old(data)@.len() + literal@.len() + 1 <= 64 * 1024 * 1024,
+            usize::MAX >= 64 * 1024 * 1024 + 64,
+        decreases literal@.len() - i,
+    {
+        data.push(literal[i]);
+        i += 1;
+    }
+    data.push(0);
+    let end = if framed { Some((data.len() as u32) | 0x8000_0000) } else { None };
+    (request, end)
+}
+
+proof fn literal_end_payload(end: u32)
+    requires end <= 64 * 1024 * 1024,
+    ensures
+        ((end | 0x8000_0000u32) >> 31) == 1,
+        ((end | 0x8000_0000u32) & 0x7fff_ffffu32) == end,
+{
+    assert(end <= 0x7fff_ffffu32);
+    assert(((end | 0x8000_0000u32) >> 31) == 1
+        && ((end | 0x8000_0000u32) & 0x7fff_ffffu32) == end) by(bit_vector)
+        requires end <= 0x7fff_ffffu32;
+}
+
 }

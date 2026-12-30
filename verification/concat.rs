@@ -1329,6 +1329,102 @@ proof fn shared_trace_observes_replacement(
         == replacement,
 {}
 
+// The held continuation keeps the return width. Its return values
+// come from the newly activated slots, never the closer's own reply.
+fn refresh_held_results(slots: &[usize], returning: &mut Vec<usize>)
+    requires old(returning)@.len() <= slots@.len(),
+    ensures
+        final(returning)@.len() == old(returning)@.len(),
+        final(returning)@ =~= slots@.skip((slots@.len() - old(returning)@.len()) as int),
+{
+    let start = slots.len() - returning.len();
+    let mut i = 0;
+    while i < returning.len()
+        invariant
+            i <= returning@.len(),
+            returning@.len() == old(returning)@.len(),
+            start + returning@.len() == slots@.len(),
+            forall|j: int| 0 <= j < i ==> (#[trigger] returning@[j]) == slots@[start + j],
+        decreases returning@.len() - i,
+    {
+        assert(start + i < slots.len());
+        returning.set(i, slots[start + i]);
+        i += 1;
+    }
+}
+
+fn activate_held_shared_close(
+    slots: &mut Vec<usize>, cells: &[usize], returning: &mut Vec<usize>,
+    binding: &mut Option<usize>, parked: &mut bool, identity: usize, previous: usize,
+)
+    requires
+        old(slots)@.len() == cells@.len(), old(returning)@.len() <= cells@.len(),
+    ensures
+        !*final(parked),
+        *final(binding) == if *old(parked) && *old(binding) == Some(identity) {
+            Some(previous)
+        } else { *old(binding) },
+        final(returning)@.len() == old(returning)@.len(),
+        *old(parked) ==> final(slots)@ =~= cells@,
+        *old(parked) ==> final(returning)@ =~=
+            cells@.skip((cells@.len() - old(returning)@.len()) as int),
+        !*old(parked) ==> final(returning)@ =~= old(returning)@,
+        !*old(parked) ==> final(slots)@ =~= old(slots)@,
+{
+    if *parked {
+        *parked = false;
+        operator_writeback(slots, cells);
+        refresh_held_results(slots, returning);
+        if *binding == Some(identity) {
+            *binding = Some(previous);
+        }
+    }
+}
+
+// Reparking transfers the stack payload to shared cells and keeps
+// only the widths and close ordinals in the other stored arrays.
+fn held_park_shape(
+    target: bool, returning: bool, registered_caller: bool,
+) -> (out: (bool, bool, bool))
+    ensures
+        out.0 == (target && returning),
+        out.1 == (target && returning && registered_caller),
+        out.2 == !(target && returning),
+{
+    let held = target && returning;
+    (held, held && registered_caller, !held)
+}
+
+// Bare native yield has no continuation function. When its return
+// remains held across a closer, append the incoming resume arguments
+// to the stack before the result count is saved by finish_api.
+fn stage_held_resume_results(
+    slots: &mut Vec<usize>, values: &[usize], held: bool, pending_close: bool,
+)
+    requires old(slots)@.len() + values@.len() <= usize::MAX,
+    ensures
+        held && pending_close ==> {
+            &&& final(slots)@ =~= old(slots)@ + values@
+            &&& values@.len() <= final(slots)@.len()
+            &&& final(slots)@.skip((final(slots)@.len() - values@.len()) as int) =~= values@
+        },
+        !(held && pending_close) ==> final(slots)@ =~= old(slots)@,
+{
+    if held && pending_close {
+        let mut i = 0;
+        while i < values.len()
+            invariant
+                i <= values@.len(),
+                slots@ =~= old(slots)@ + values@.take(i as int),
+                old(slots)@.len() + values@.len() <= usize::MAX,
+            decreases values@.len() - i,
+        {
+            slots.push(values[i]);
+            i += 1;
+        }
+    }
+}
+
 // Unary arithmetic publishes both the original operand and its duplicate
 // before dispatch. Failure keeps both slots, including callback edits.
 fn duplicate_operator_operand(slots: &mut Vec<usize>)
