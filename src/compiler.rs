@@ -816,6 +816,9 @@ impl Parser<'_> {
                     {
                         return Err(self.limit_error(self.position, "returns", 255));
                     }
+                    // A return always ends this block. Avoid reserving a
+                    // second half of unused statement slots on growth.
+                    body.reserve_exact(1);
                     body.push(Stmt::Return(values));
                     self.eat(";");
                     break;
@@ -847,6 +850,12 @@ impl Parser<'_> {
                     self.lines[line_index] = self.token_lines[first_token + 1];
                 }
                 _ => {}
+            }
+            // Stmt includes the full operands of a numeric loop.
+            // At a block boundary we know exactly how many slots we
+            // need, even for a single statement in a nested function.
+            if body.len() == body.capacity() && self.at_end() {
+                body.reserve_exact(1);
             }
             body.push(stmt);
         }
@@ -1875,6 +1884,26 @@ mod tests {
                 format!("chunk:{message}")
             );
         }
+    }
+
+    #[test]
+    fn terminal_statements_allocate_exact_block_storage() -> Parsed<()> {
+        let bytes = b"if flag then f() else return 1 end";
+        let block = compile(bytes)?;
+        let [Stmt::If(branches, fallback)] = block.as_slice() else {
+            panic!("expected conditional");
+        };
+        for body in [&block, &branches[0].1, fallback] {
+            assert_eq!(body.len(), 1);
+            assert_eq!(body.capacity(), Block::with_capacity(body.len()).capacity());
+        }
+        for last in ["g()", "return 1;"] {
+            let source = format!("f(); f(); f(); f(); {last}");
+            let body = compile(source.as_bytes())?;
+            assert_eq!(body.len(), 5);
+            assert_eq!(body.capacity(), Block::with_capacity(body.len()).capacity());
+        }
+        Ok(())
     }
 
     #[test]

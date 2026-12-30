@@ -115,6 +115,46 @@ proof fn bound_parameters(caller:Seq<u64>, operands:Seq<u64>, current:Seq<u64>, 
     }
 }
 
+// A nested argument first drops the old evaluation roots. The debug
+// stack owns the editable cells during the nested call. On success,
+// evaluation roots the results before draining the edited prefix,
+// although dispatch presents that prefix before the open results.
+proof fn nested_call_roots(
+    caller:Seq<u64>, old_operands:Seq<u64>, edited:Seq<u64>,
+    results:Seq<u64>, temporary:Seq<u64>, id:u64,
+)
+    ensures ({
+        let base=(caller+old_operands).take(caller.len() as int);
+        let staged=base+edited;
+        let returned=base+results+edited;
+        let actual=edited+results;
+        &&& staged.contains(id)==(caller.contains(id) || edited.contains(id))
+        &&& returned.contains(id)==(staged.contains(id) || results.contains(id))
+        &&& (returned+actual).contains(id)==returned.contains(id)
+        &&& (returned+temporary).take(caller.len() as int)==caller
+        &&& (returned+actual+temporary).take(caller.len() as int)==caller
+    }),
+{
+    bound_parameters(caller,old_operands,edited,id);
+    let base=(caller+old_operands).take(caller.len() as int);
+    assert(base =~= caller);
+    let rooted=results+edited;
+    let actual=edited+results;
+    bound_parameters(results,Seq::empty(),edited,id);
+    assert((results+Seq::empty()).take(results.len() as int) =~= results);
+    bound_parameters(caller,old_operands,rooted,id);
+    assert(caller+rooted =~= base+results+edited);
+    assert forall |i:int| 0<=i<actual.len() implies
+        rooted.contains(#[trigger] actual[i]) by {
+        if i<edited.len() {
+            assert(rooted[results.len()+i]==actual[i]);
+        } else {
+            assert(rooted[i-edited.len()]==actual[i]);
+        }
+    }
+    evaluated_call(caller,rooted,actual,temporary,id);
+}
+
 // The active frame owns one reference to each cell. A pointer-equal
 // root contributes another. Aliases count all other strong owners,
 // including open upvalues and to-be-closed markers.

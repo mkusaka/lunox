@@ -6100,7 +6100,28 @@ let method = method?;
                 or vm.count("self.transfer_resume(") != 2
                 or vm.count("self.native_at(name, args, Some(&caller))") != 1):
             raise ValueError("review protected argument handoff and xpcall slots")
-        staged = """    fn nested_argument(
+        staged = """    fn fixed_list(&mut self, env: &Env, exprs: &[Expr], count: usize) -> Result<Values> {
+        let Some((last @ Expr::Vararg, prefix)) = exprs.split_last() else {
+            return self.list(env, exprs);
+        };
+        let wanted = Some(vararg_width(count, prefix.len()));
+        if prefix.is_empty() {
+            return self.eval_width(env, last, wanted);
+        }
+        let mut out = Vec::with_capacity(count.max(prefix.len()));
+        let base = self.roots.mark();
+        for expr in prefix {
+            let value = self.scalar_argument(env, expr, None, &mut out, base)?;
+            out.push(value);
+        }
+        out.extend(self.eval_width(env, last, wanted)?);
+        Ok(out)
+    }
+
+    // A nested call can inspect or replace the target, receiver and any
+    // earlier arguments. Store them once, in register order, in the
+    // thread's reusable operand stack. Only the editable copies stay live.
+    fn nested_argument(
         &mut self,
         env: &Env,
         expr: &Expr,
@@ -6122,6 +6143,29 @@ let method = method?;
             *slot = value;
         }
         result
+    }
+
+    fn argument_call(mut expr: &Expr) -> bool {
+        while let Expr::Paren(inner) | Expr::Unary(_, inner) = expr {
+            expr = inner;
+        }
+        matches!(expr, Expr::Call(..) | Expr::Method(..))
+    }
+
+    fn scalar_argument(
+        &mut self,
+        env: &Env,
+        expr: &Expr,
+        target: Option<&mut Value>,
+        earlier: &mut [Value],
+        base: gc::Mark,
+    ) -> Result<Value> {
+        if (target.is_some() || !earlier.is_empty()) && Self::argument_call(expr) {
+            let values = self.nested_argument(env, expr, target, earlier, base)?;
+            Ok(values.into_iter().next().unwrap_or(Value::Nil))
+        } else {
+            self.one(env, expr)
+        }
     }
 
     fn argument_list(
@@ -6150,15 +6194,8 @@ let method = method?;
         }
         if let Some((last, rest)) = exprs.split_last() {
             for expr in rest {
-                let value = if (target.is_some() || !out.is_empty())
-                    && matches!(expr, Expr::Call(..) | Expr::Method(..))
-                {
-                    let values =
-                        self.nested_argument(env, expr, target.as_deref_mut(), &mut out, base)?;
-                    values.into_iter().next().unwrap_or(Value::Nil)
-                } else {
-                    self.one(env, expr)?
-                };
+                let value =
+                    self.scalar_argument(env, expr, target.as_deref_mut(), &mut out, base)?;
                 out.push(value);
             }
             if open && !matches!(last, Expr::Vararg) {
@@ -6167,7 +6204,8 @@ let method = method?;
             } else if open {
                 out.extend(self.eval(env, last)?);
             } else {
-                out.push(self.one(env, last)?);
+                let value = self.scalar_argument(env, last, target, &mut out, base)?;
+                out.push(value);
             }
         }
         Ok(out)
@@ -6175,7 +6213,7 @@ let method = method?;
         debug = (ROOT / "src/debug.rs").read_text(encoding="utf8")
         if (vm.count(staged) != 1
                 or vm.count("self.argument_list(env, exprs, None, None, self.roots.mark())") != 1
-                or vm.count("&& !matches!(index, Expr::Call(..) | Expr::Method(..))") != 1
+                or vm.count("&& !Self::argument_call(index)") != 1
                 or debug.count("for (_, value) in &self.operands {\n            visit(value);\n        }") != 1):
             raise ValueError("review nested call prefix visibility and root replacement")
         entry = vm[vm.index("    fn eval_call("):vm.index("    fn call(")]

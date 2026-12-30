@@ -178,6 +178,9 @@ enum Pipe {
 
 type Handle = Rc<RefCell<Option<Cursor>>>;
 
+#[cfg(feature = "c-host")]
+type WorkspaceLookup = Box<dyn Fn(&[u8]) -> Option<Rc<crate::writer::WorkspaceFile>>>;
+
 // The reservation follows a cursor, including iterators that outlive its
 // userdata. Releasing the last handle automatically returns the quota.
 #[derive(Default)]
@@ -230,6 +233,8 @@ pub(super) struct Readers {
     input: Option<usize>,
     pub(super) output: Option<usize>,
     writer: Option<Writer>,
+    #[cfg(feature = "c-host")]
+    workspace_lookup: Option<WorkspaceLookup>,
     commands: Option<Commands>,
     open_pipe: Option<OpenPipe>,
     virtual_sinks: bool,
@@ -390,6 +395,10 @@ enum Input {
 
 struct Cursor {
     #[cfg(feature = "c-host")]
+    workspace: Option<Rc<crate::writer::WorkspaceFile>>,
+    #[cfg(feature = "c-host")]
+    observed: Cell<u64>,
+    #[cfg(feature = "c-host")]
     host_input: Option<Input>,
     usage: Rc<Usage>,
     pipe: Option<Pipe>,
@@ -422,6 +431,10 @@ impl Cursor {
         Ok(Rc::new(RefCell::new(Some(Self {
             #[cfg(feature = "c-host")]
             host_input: None,
+            #[cfg(feature = "c-host")]
+            workspace: None,
+            #[cfg(feature = "c-host")]
+            observed: Cell::new(0),
             usage: usage.clone(),
             data,
             position: 0,
@@ -445,10 +458,57 @@ impl Cursor {
     }
 
     fn commit(&self, writer: Option<&Writer>, data: &[u8]) -> Result<()> {
+        #[cfg(feature = "c-host")]
+        if let Some(entry) = &self.workspace {
+            entry.replace(data, self.usage.byte_limit.get().unwrap_or(MAX_SIZE))?;
+            self.observed.set(entry.version());
+            return Ok(());
+        }
         if let Some(name) = &self.path {
             let save = writer.ok_or("file writing disabled")?;
             save(FileChange::Write { name, data })?;
         }
+        Ok(())
+    }
+
+    // Refresh only an entry changed by another handle. The counter
+    // saturates, so wraparound cannot make a stale snapshot look current.
+    #[cfg(feature = "c-host")]
+    fn refresh_workspace(&mut self) -> Result<()> {
+        let Some(entry) = &self.workspace else {
+            return Ok(());
+        };
+        let version = entry.version();
+        if self.observed.get() == version && version != u64::MAX {
+            return Ok(());
+        }
+        let mut latest = entry.snapshot();
+        let end = if self.pending == 0 {
+            self.position
+        } else {
+            // Unflushed bytes are contiguous at the end of the last
+            // write. An append must follow a sibling's published bytes.
+            let start = self
+                .position
+                .checked_sub(self.pending)
+                .ok_or("invalid pending write")?;
+            let bytes = self
+                .data
+                .get(start..self.position)
+                .ok_or("invalid pending write")?;
+            let target = if self.append { latest.len() } else { start };
+            let end =
+                write_end(target, 0, bytes.len(), MAX_SIZE).ok_or("file data limit exceeded")?;
+            latest.resize(latest.len().max(end), 0);
+            latest[target..end].copy_from_slice(bytes);
+            end
+        };
+        if !self.usage.permits(self.data.len(), latest.len()) {
+            return Err("file data limit exceeded".into());
+        }
+        self.replace_data(latest);
+        self.position = end;
+        self.observed.set(version);
         Ok(())
     }
 
@@ -458,6 +518,8 @@ impl Cursor {
             return Err("no space left on device".into());
         }
         if self.pending > 0 {
+            #[cfg(feature = "c-host")]
+            self.refresh_workspace()?;
             self.commit(writer, &self.data)?;
             self.pending = 0;
         }
@@ -1067,6 +1129,10 @@ impl Lua {
                 }
             }
         }
+        #[cfg(feature = "c-host")]
+        {
+            self.readers.workspace_lookup = None;
+        }
         self.readers.virtual_sinks = false;
         self.readers.writer = Some(Box::new(writer));
         for (key, native) in [
@@ -1085,11 +1151,20 @@ impl Lua {
         }
     }
 
+    #[cfg(feature = "c-host")]
+    pub(crate) fn set_workspace_lookup(&mut self, lookup: WorkspaceLookup) {
+        self.readers.workspace_lookup = Some(lookup);
+    }
+
     pub(crate) fn enable_virtual_sinks(&mut self) {
         self.readers.virtual_sinks = true;
     }
 
     pub(super) fn install_readers(&mut self) {
+        #[cfg(feature = "c-host")]
+        {
+            self.readers.workspace_lookup = None;
+        }
         self.readers.virtual_sinks = false;
         self.readers.stdin = None;
         self.readers.writer = None;
@@ -1408,6 +1483,16 @@ impl Lua {
         cursor.append = mode[0] == b'a';
         if mode == b"a" {
             cursor.position = cursor.data.len();
+        }
+        // Bind an open workspace handle to the file, not its name.
+        // Custom loaders and writers retain their path-based callbacks.
+        #[cfg(feature = "c-host")]
+        if self.peer.is_some()
+            && let Some(lookup) = &self.readers.workspace_lookup
+            && let Some(entry) = lookup(&path)
+        {
+            cursor.observed.set(entry.version());
+            cursor.workspace = Some(entry);
         }
         cursor.path = Some(path);
         Ok(vec![file])
@@ -2079,15 +2164,21 @@ impl Lua {
             }
             return Ok(failure(&err, 13));
         }
-        // Another handle may have flushed bytes since our last read.
-        // Before seeking, the flush above published this cursor's pending data.
-        // Refresh writable workspace files too, including a+ and w+.
-        // Never issue an extra read against a custom Rust FileLoader.
+        // A custom reader may have changed its contents after EOF.
         let refresh = !cursor.writable
             && (name == "reader.seek"
                 || (name == "reader.read" && cursor.position >= cursor.data.len()));
         #[cfg(feature = "c-host")]
-        let refresh = refresh || (self.peer.is_some() && name == "reader.seek");
+        let refresh = if cursor.workspace.is_some() {
+            if matches!(name, "reader.seek" | "reader.read" | "reader.write")
+                && let Err(err) = cursor.refresh_workspace()
+            {
+                return Ok(failure(&err, 27));
+            }
+            false
+        } else {
+            refresh
+        };
         if refresh
             && self.readers.writer.is_some()
             && let Some(path) = &cursor.path

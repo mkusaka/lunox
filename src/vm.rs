@@ -1459,8 +1459,10 @@ impl Lua {
             return self.eval_width(env, last, wanted);
         }
         let mut out = Vec::with_capacity(count.max(prefix.len()));
+        let base = self.roots.mark();
         for expr in prefix {
-            out.push(self.one(env, expr)?);
+            let value = self.scalar_argument(env, expr, None, &mut out, base)?;
+            out.push(value);
         }
         out.extend(self.eval_width(env, last, wanted)?);
         Ok(out)
@@ -1493,6 +1495,29 @@ impl Lua {
         result
     }
 
+    fn argument_call(mut expr: &Expr) -> bool {
+        while let Expr::Paren(inner) | Expr::Unary(_, inner) = expr {
+            expr = inner;
+        }
+        matches!(expr, Expr::Call(..) | Expr::Method(..))
+    }
+
+    fn scalar_argument(
+        &mut self,
+        env: &Env,
+        expr: &Expr,
+        target: Option<&mut Value>,
+        earlier: &mut [Value],
+        base: gc::Mark,
+    ) -> Result<Value> {
+        if (target.is_some() || !earlier.is_empty()) && Self::argument_call(expr) {
+            let values = self.nested_argument(env, expr, target, earlier, base)?;
+            Ok(values.into_iter().next().unwrap_or(Value::Nil))
+        } else {
+            self.one(env, expr)
+        }
+    }
+
     fn argument_list(
         &mut self,
         env: &Env,
@@ -1519,15 +1544,8 @@ impl Lua {
         }
         if let Some((last, rest)) = exprs.split_last() {
             for expr in rest {
-                let value = if (target.is_some() || !out.is_empty())
-                    && matches!(expr, Expr::Call(..) | Expr::Method(..))
-                {
-                    let values =
-                        self.nested_argument(env, expr, target.as_deref_mut(), &mut out, base)?;
-                    values.into_iter().next().unwrap_or(Value::Nil)
-                } else {
-                    self.one(env, expr)?
-                };
+                let value =
+                    self.scalar_argument(env, expr, target.as_deref_mut(), &mut out, base)?;
                 out.push(value);
             }
             if open && !matches!(last, Expr::Vararg) {
@@ -1536,7 +1554,8 @@ impl Lua {
             } else if open {
                 out.extend(self.eval(env, last)?);
             } else {
-                out.push(self.one(env, last)?);
+                let value = self.scalar_argument(env, last, target, &mut out, base)?;
+                out.push(value);
             }
         }
         Ok(out)
@@ -1985,7 +2004,7 @@ impl Lua {
         }
         if let Expr::Call(target, args, line) = expr
             && let [index, Expr::Vararg] = args.as_slice()
-            && !matches!(index, Expr::Call(..) | Expr::Method(..))
+            && !Self::argument_call(index)
             && let Varargs::Hidden(extra) = &env.varargs
         {
             // Evaluate both expressions once, before borrowing the
@@ -3361,19 +3380,140 @@ impl Lua {
         self.parse_input(args, mode, allow_fixed)
     }
 
+    // C lua_load reserves the diagnostic in its own protected
+    // frame. Guest load must do so here, without treating a user
+    // reader's existing thrown value as a new allocation.
+    #[cold]
+    fn load_diagnostic(&mut self, _allow_fixed: bool, message: Vec<u8>) -> Result<Values> {
+        let value = Value::bytes(message);
+        #[cfg(all(feature = "c-host", target_os = "linux"))]
+        if !_allow_fixed && let Err(error) = self.host_string_result(&value) {
+            return Ok(vec![Value::Nil, self.take_protected_error(&error)]);
+        }
+        Ok(vec![Value::Nil, value])
+    }
+
+    // Reader callbacks can fail or supply a complete
+    // binary chunk before EOF. Contiguous input needs no reader loop.
+    #[inline(never)]
+    fn read_load_input(
+        &mut self,
+        reader: &Value,
+        permitted: impl Fn(bool) -> bool,
+    ) -> Result<std::ops::ControlFlow<Values, Vec<u8>>> {
+        use std::ops::ControlFlow;
+        let mut buffer = Vec::new();
+        let trace_len = self.debug_state.failed.as_ref().map_or(0, Vec::len);
+        let mut threshold = 1;
+        loop {
+            self.tick()?;
+            let values = match self.call(reader.clone(), Vec::new()) {
+                Ok(values) => values,
+                Err(message) => {
+                    return self
+                        .reader_error(message, trace_len)
+                        .map(ControlFlow::Break);
+                }
+            };
+            let number;
+            let next = match values.first() {
+                None | Some(Value::Nil) => break,
+                Some(Value::Bytes(chunk)) if chunk.is_empty() => break,
+                Some(Value::Bytes(chunk)) => chunk.as_slice(),
+                Some(n @ (Value::Int(_) | Value::Float(_))) => {
+                    // generic_reader converts its first return value
+                    // inside the parser's protected call. A failed
+                    // conversion is load's second result, and the
+                    // reader must not be invoked again.
+                    number = Rc::new(render(n));
+                    #[cfg(all(feature = "c-host", target_os = "linux"))]
+                    if let Err(error) = self.host_string_result(&Value::Bytes(number.clone())) {
+                        return self.reader_error(error, trace_len).map(ControlFlow::Break);
+                    }
+                    number.as_slice()
+                }
+                _ => {
+                    let mut message = "reader function must return a string".into();
+                    // Command diagnostics add the location while
+                    // constructing their traceback.
+                    if !self.command_reader() {
+                        message = self.caller_location(message);
+                    }
+                    return self
+                        .reader_error(message, trace_len)
+                        .map(ControlFlow::Break);
+                }
+            };
+            if buffer.is_empty() && !permitted(next[0] == 0x1b) {
+                buffer.push(next[0]);
+                break;
+            }
+            if !self.input_fits(buffer.len().saturating_add(next.len())) {
+                return Ok(ControlFlow::Break(vec![
+                    Value::Nil,
+                    bytes("reader data limit exceeded"),
+                ]));
+            }
+            buffer
+                .try_reserve(next.len())
+                .map_err(|_| "reader allocation failed")?;
+            buffer.extend_from_slice(next);
+            if buffer[0] == 0x1b && buffer.len() >= threshold {
+                threshold = crate::chunk::binary_threshold(&buffer);
+                if threshold == 0 {
+                    break;
+                }
+            }
+        }
+        Ok(ControlFlow::Continue(buffer))
+    }
+
+    #[inline(never)]
+    fn load_binary_input(
+        &mut self,
+        args: &[Value],
+        data: &[u8],
+        env: Value,
+        fixed: bool,
+        allow_fixed: bool,
+    ) -> Result<Values> {
+        let mut literals = Vec::new();
+        let decoded = crate::chunk::executable(data, fixed.then_some(&mut literals));
+        let (proto, names) = match decoded.and_then(|(mut p, names)| {
+            crate::validate::validate(&p)?;
+            if fixed {
+                crate::chunk::mark_fixed(&mut p);
+            }
+            Ok((p, names))
+        }) {
+            Ok(p) => p,
+            Err(msg) => {
+                let number;
+                let label: &[u8] = match args.get(1) {
+                    Some(Value::Bytes(s)) => crate::stdlib::option_name(s),
+                    Some(n @ (Value::Int(_) | Value::Float(_))) => {
+                        number = render(n);
+                        &number
+                    }
+                    _ if matches!(args.first(), Some(Value::Bytes(_))) => data,
+                    _ => b"=(load)",
+                };
+                let message = crate::chunk::load_error(label, &msg);
+                return self.load_diagnostic(allow_fixed, message);
+            }
+        };
+        #[cfg(all(feature = "c-host", target_os = "linux"))]
+        if fixed {
+            self.host_fixed_literals(literals)?;
+        }
+        let id = self.guest_function(None)?;
+        self.byte_functions
+            .insert(id, Rc::new(bytevm::ByteFn::with_names(proto, env, &names)));
+        Ok(vec![Value::Function(id)])
+    }
+
     fn parse_input(&mut self, args: &[Value], mode: &[u8], allow_fixed: bool) -> Result<Values> {
         let fixed = allow_fixed && mode.contains(&b'B');
-        // C lua_load reserves the diagnostic in its own protected
-        // frame. Guest load must do so here, without treating a user
-        // reader's existing thrown value as a new allocation.
-        let diagnostic = |_vm: &mut Self, message: Vec<u8>| -> Result<Values> {
-            let value = Value::bytes(message);
-            #[cfg(all(feature = "c-host", target_os = "linux"))]
-            if !allow_fixed && let Err(error) = _vm.host_string_result(&value) {
-                return Ok(vec![Value::Nil, _vm.take_protected_error(&error)]);
-            }
-            Ok(vec![Value::Nil, value])
-        };
         let permitted = |binary| {
             if binary {
                 fixed || mode.contains(&b'b')
@@ -3381,7 +3521,7 @@ impl Lua {
                 mode.contains(&b't')
             }
         };
-        let mut buffer = Vec::new();
+        let buffer;
         let data = match args.first() {
             Some(Value::Bytes(data)) => data.as_slice(),
             Some(n @ (Value::Int(_) | Value::Float(_))) => {
@@ -3389,61 +3529,10 @@ impl Lua {
                 &buffer
             }
             Some(reader @ (Value::Function(_) | Value::Native(_))) => {
-                let trace_len = self.debug_state.failed.as_ref().map_or(0, Vec::len);
-                let mut threshold = 1;
-                loop {
-                    self.tick()?;
-                    let values = match self.call(reader.clone(), Vec::new()) {
-                        Ok(values) => values,
-                        Err(message) => return self.reader_error(message, trace_len),
-                    };
-                    let number;
-                    let next = match values.first() {
-                        None | Some(Value::Nil) => break,
-                        Some(Value::Bytes(chunk)) if chunk.is_empty() => break,
-                        Some(Value::Bytes(chunk)) => chunk.as_slice(),
-                        Some(n @ (Value::Int(_) | Value::Float(_))) => {
-                            // generic_reader converts its first return value
-                            // inside the parser's protected call. A failed
-                            // conversion is load's second result, and the
-                            // reader must not be invoked again.
-                            number = Rc::new(render(n));
-                            #[cfg(all(feature = "c-host", target_os = "linux"))]
-                            if let Err(error) =
-                                self.host_string_result(&Value::Bytes(number.clone()))
-                            {
-                                return self.reader_error(error, trace_len);
-                            }
-                            number.as_slice()
-                        }
-                        _ => {
-                            let mut message = "reader function must return a string".into();
-                            // Command diagnostics add the location while
-                            // constructing their traceback.
-                            if !self.command_reader() {
-                                message = self.caller_location(message);
-                            }
-                            return self.reader_error(message, trace_len);
-                        }
-                    };
-                    if buffer.is_empty() && !permitted(next[0] == 0x1b) {
-                        buffer.push(next[0]);
-                        break;
-                    }
-                    if !self.input_fits(buffer.len().saturating_add(next.len())) {
-                        return Ok(vec![Value::Nil, bytes("reader data limit exceeded")]);
-                    }
-                    buffer
-                        .try_reserve(next.len())
-                        .map_err(|_| "reader allocation failed")?;
-                    buffer.extend_from_slice(next);
-                    if buffer[0] == 0x1b && buffer.len() >= threshold {
-                        threshold = crate::chunk::binary_threshold(&buffer);
-                        if threshold == 0 {
-                            break;
-                        }
-                    }
-                }
+                buffer = match self.read_load_input(reader, permitted)? {
+                    std::ops::ControlFlow::Break(values) => return Ok(values),
+                    std::ops::ControlFlow::Continue(input) => input,
+                };
                 &buffer
             }
             _ => return Err("load expects a string or reader function".into()),
@@ -3455,43 +3544,11 @@ impl Lua {
             let mut message = format!("attempt to load a {kind} chunk (mode is '").into_bytes();
             message.extend_from_slice(mode);
             message.extend_from_slice(b"')");
-            return diagnostic(self, message);
+            return self.load_diagnostic(allow_fixed, message);
         }
         self.test_alloc(data.len())?;
-        let id = if binary_chunk {
-            let mut literals = Vec::new();
-            let decoded = crate::chunk::executable(data, fixed.then_some(&mut literals));
-            let (proto, names) = match decoded.and_then(|(mut p, names)| {
-                crate::validate::validate(&p)?;
-                if fixed {
-                    crate::chunk::mark_fixed(&mut p);
-                }
-                Ok((p, names))
-            }) {
-                Ok(p) => p,
-                Err(msg) => {
-                    let number;
-                    let label: &[u8] = match args.get(1) {
-                        Some(Value::Bytes(s)) => crate::stdlib::option_name(s),
-                        Some(n @ (Value::Int(_) | Value::Float(_))) => {
-                            number = render(n);
-                            &number
-                        }
-                        _ if matches!(args.first(), Some(Value::Bytes(_))) => data,
-                        _ => b"=(load)",
-                    };
-                    let message = crate::chunk::load_error(label, &msg);
-                    return diagnostic(self, message);
-                }
-            };
-            #[cfg(all(feature = "c-host", target_os = "linux"))]
-            if fixed {
-                self.host_fixed_literals(literals)?;
-            }
-            let id = self.guest_function(None)?;
-            self.byte_functions
-                .insert(id, Rc::new(bytevm::ByteFn::with_names(proto, env, &names)));
-            id
+        if binary_chunk {
+            self.load_binary_input(args, data, env, fixed, allow_fixed)
         } else {
             let label = match args.get(1) {
                 Some(Value::Bytes(s)) => self.source_labels.intern(s),
@@ -3527,7 +3584,9 @@ impl Lua {
                     });
                     let lowered = match lowered {
                         Ok(lowered) => lowered,
-                        Err(message) => return diagnostic(self, message.into_bytes()),
+                        Err(message) => {
+                            return self.load_diagnostic(allow_fixed, message.into_bytes());
+                        }
                     };
                     let id = self.guest_function(None)?;
                     let (proto, origin) = lowered.into_source(&lines, &identifiers);
@@ -3546,11 +3605,13 @@ impl Lua {
                     return self.reader_error(msg, trace_len);
                 }
                 Err(msg) if msg == "error in error handling" => {
-                    return diagnostic(self, msg.into_bytes());
+                    return self.load_diagnostic(allow_fixed, msg.into_bytes());
                 }
-                Err(msg) => return diagnostic(self, Self::parse_diagnostic(&label, &msg)),
+                Err(msg) => {
+                    return self.load_diagnostic(allow_fixed, Self::parse_diagnostic(&label, &msg));
+                }
             };
-            self.guest_function(Some(Rc::new(Closure {
+            let id = self.guest_function(Some(Rc::new(Closure {
                 identifiers,
                 lines,
                 indexed_only: false,
@@ -3558,9 +3619,9 @@ impl Lua {
                 variadic: Some(String::new()),
                 body,
                 locals: scope::Scope::environment(env),
-            })))?
-        };
-        Ok(vec![Value::Function(id)])
+            })))?;
+            Ok(vec![Value::Function(id)])
+        }
     }
 
     // Direct entries, redirected calls and C builtins share one result
@@ -5705,6 +5766,41 @@ print(temps())
         );
         Ok(())
     }
+}
+
+#[test]
+fn contiguous_and_callback_loads_share_decoding_and_mode_checks() -> Result<()> {
+    let source = br#"local f = function() return 73 end
+for _,strip in ipairs{false,true} do
+  local data = string.dump(f,strip)
+  assert(assert(load(data, "x", "b"))() == 73)
+  local n = 0
+  local function nextbyte()
+    n = n + 1
+    assert(n <= #data)
+    return data:sub(n,n)
+  end
+  assert(assert(load(nextbyte, "x", "b"))() == 73)
+  assert(n == #data)
+  n = 0
+  local g, why = load(nextbyte, "x", "t")
+  assert(not g and why:find("binary chunk") and n == 1)
+end
+local k = 0
+local function read()
+  k = k + 1
+  if k == 1 then return "return " end
+  if k == 2 then return 43 end
+  return ""
+end
+assert(assert(load(read))() == 43 and k == 3)
+local tag = {}
+local ok,g,why = pcall(load, function() error(tag,0) end)
+assert(ok and g == nil and why == tag)"#;
+    Lua::new().run(source)?;
+    let proto = crate::codegen::compile_chunk(source, b"=load-reader")?;
+    Lua::new().run_bytecode(&crate::chunk::dump(&proto, false)?)?;
+    Ok(())
 }
 
 #[test]

@@ -2032,13 +2032,89 @@ static void file_workspace_seeks(void) {
         "    assert(a:seek(\"end\")==1 and a:seek(\"set\")==0 and a:read(\"a\")==\"A\")\n"
         "    assert(a:close())\n"
         "end\n"
+        "local a=assert(io.open(name,\"a+\"))\n"
+        "local b=assert(io.open(name,\"a\"))\n"
+        "for _=1,2 do\n"
+        "    assert(b:write(\"B\") and b:flush())\n"
+        "    assert(a:write(\"A\") and a:flush())\n"
+        "end\n"
+        "assert(b:close() and a:close())\n"
+        "local reader=assert(io.open(name,\"r+\"))\n"
+        "local writer=assert(io.open(name,\"a\"))\n"
+        "assert(writer:write(\"!\") and writer:close())\n"
+        "assert(reader:read(\"a\")==\"ABABA!\" and reader:close())\n"
         "assert(os.remove(name))\n"
+    )==LUA_OK);
+    lua_close(L);
+}
+
+static void file_workspace_aliases(void) {
+    lua_State *L=luaL_newstate();
+    assert(L);
+    luaL_openlibs(L);
+    assert(luaL_dostring(L,
+        "local from,to=os.tmpname(),os.tmpname()\n"
+        "local function read(f)\n"
+        "    assert(f:seek(\"set\")==0)\n"
+        "    return f:read(\"a\")\n"
+        "end\n"
+        "local function put(name,text)\n"
+        "    local f=assert(io.open(name,\"w\"))\n"
+        "    assert(f:write(text) and f:close())\n"
+        "end\n"
+        "put(from,\"left\")\n"
+        "put(to,\"right\")\n"
+        "local src=assert(io.open(from,\"a+\"))\n"
+        "local displaced=assert(io.open(to,\"a+\"))\n"
+        "local alias=assert(io.open(to,\"a+\"))\n"
+        "assert(os.rename(from,from))\n"
+        "assert(os.rename(from,to))\n"
+        "put(from,\"new\")\n"
+        "assert(src:write(\"!\") and src:flush())\n"
+        "assert(displaced:write(\"?\") and displaced:flush())\n"
+        "assert(read(alias)==\"right?\")\n"
+        "assert(alias:write(\".\") and alias:flush())\n"
+        "assert(read(displaced)==\"right?.\")\n"
+        "assert(read(src)==\"left!\")\n"
+        "local r=assert(io.open(from,\"r\"))\n"
+        "assert(read(r)==\"new\" and r:close())\n"
+        "local target=assert(io.open(to,\"r\"))\n"
+        "assert(read(target)==\"left!\" and target:close())\n"
+        "assert(os.remove(to))\n"
+        "assert(src:write(\"#\") and src:flush())\n"
+        "assert(not io.open(to,\"r\"))\n"
+        "put(to,\"fresh\")\n"
+        "assert(read(src)==\"left!#\")\n"
+        "assert(src:close() and displaced:close() and alias:close())\n"
+        "r=assert(io.open(to,\"r\"))\n"
+        "assert(read(r)==\"fresh\" and r:close())\n"
+        "assert(os.remove(from) and os.remove(to))\n"
+        "local p=os.tmpname()\n"
+        "local w=assert(io.open(p,\"w\"))\n"
+        "assert(w:write(\"abc\") and w:close())\n"
+        "local old=assert(io.open(p,\"r\"))\n"
+        "do\n"
+        " local a=assert(io.open(p,\"a\"))\n"
+        " assert(a:setvbuf(\"full\",4096))\n"
+        " assert(a:write(\"!\"))\n"
+        " assert(os.remove(p))\n"
+        "end\n"
+        "local fresh=assert(io.open(p,\"w\"))\n"
+        "assert(fresh:write(\"new\") and fresh:close())\n"
+        "collectgarbage(\"collect\")\n"
+        "collectgarbage(\"collect\")\n"
+        "assert(old:seek(\"set\")==0)\n"
+        "assert(old:read(\"a\")==\"abc!\")\n"
+        "local f=assert(io.open(p,\"r\"))\n"
+        "assert(f:read(\"a\")==\"new\")\n"
+        "assert(f:close() and old:close() and os.remove(p))\n"
     )==LUA_OK);
     lua_close(L);
 }
 
 static void fresh_library_quotas(void) {
     file_workspace_seeks();
+    file_workspace_aliases();
     file_option_bytes();
     closure_quotas();
     package_reentry();

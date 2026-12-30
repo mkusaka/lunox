@@ -710,3 +710,61 @@ fn source_temporary(rows:&[(usize,Slot)],depth:usize,live:usize,index:usize,
     else {relocated_slot(index,end,fixed,prefix,extra)}
 }
 }
+
+verus! {
+// Appending an outer expression's target, optional receiver and
+// preceding arguments preserves their order even when a deeper
+// expression already owns cells at this or another depth.
+spec fn publish_operands(rows:Seq<(usize,Slot)>,owner:usize,cells:Seq<Slot>,n:int)
+    -> Seq<(usize,Slot)>
+    decreases n
+{
+    if n<=0 {rows} else {
+        publish_operands(rows,owner,cells,n-1).push((owner,cells[n-1]))
+    }
+}
+
+proof fn operand_order(rows:Seq<(usize,Slot)>,owner:usize,cells:Seq<Slot>,n:int,depth:usize)
+    requires 0<=n<=cells.len(),
+    ensures ({
+        let after=publish_operands(rows,owner,cells,n);
+        let before=staged(rows,depth,rows.len() as int);
+        &&& after.len()==rows.len()+n
+        &&& after.take(rows.len() as int)==rows
+        &&& staged(after,depth,after.len() as int)==
+            if owner==depth {before+cells.take(n)} else {before}
+    }),
+    decreases n
+{
+    let after=publish_operands(rows,owner,cells,n);
+    let before=staged(rows,depth,rows.len() as int);
+    if n==0 {
+        assert(after.take(rows.len() as int) =~= rows);
+        assert(before+cells.take(0) =~= before);
+    } else {
+        operand_order(rows,owner,cells,n-1,depth);
+        let prior=publish_operands(rows,owner,cells,n-1);
+        assert(after==prior.push((owner,cells[n-1])));
+        assert(after.take(rows.len() as int) =~= prior.take(rows.len() as int));
+        let view=staged(prior,depth,prior.len() as int);
+        assert(staged(after,depth,after.len()-1)==view) by {
+            staged_prefix(prior,depth,(owner,cells[n-1]),prior.len() as int);
+        }
+        if owner==depth {
+            assert(staged(after,depth,after.len() as int)==view.push(cells[n-1]));
+            assert(view.push(cells[n-1]) =~= before+cells.take(n));
+        }
+    }
+}
+
+proof fn staged_prefix(rows:Seq<(usize,Slot)>,depth:usize,last:(usize,Slot),n:int)
+    requires 0<=n<=rows.len(),
+    ensures staged(rows.push(last),depth,n)==staged(rows,depth,n),
+    decreases n
+{
+    if n>0 {
+        staged_prefix(rows,depth,last,n-1);
+        assert(rows.push(last)[n-1]==rows[n-1]);
+    }
+}
+}

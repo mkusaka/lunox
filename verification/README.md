@@ -2726,10 +2726,19 @@ evaluation. Hook substitutions and retries still use the dispatch scan.
 `tests/lua/evaluated-call.lua` exercises a fresh receiver, a method
 returned by a metamethod, and a sparse open list under collection.
 It also checks replacing an outer target, receiver or return prefix
-from a nested call. During direct nested calls in argument lists, the
-source path moves these operands to a reusable thread stack. The
+from a nested call. This includes calls beneath parentheses or unary
+operators and calls before a fixed-width vararg expansion. During these
+calls the source path moves earlier operands to a reusable thread stack. The
 collector visits those slots instead of retaining stale copies. After
 the call the source path restores the edited operands and roots them.
+`nested_call_roots` proves membership while these cells are staged
+and after the successful call. Results are rooted before draining the
+edited prefix, while dispatch receives the prefix first. The proof
+derives the coverage condition of `evaluated_call` for this permutation
+and shows that restoring the expression mark recovers the caller roots.
+It models projected object identities, allowing aliases and duplicates.
+`operand_order` proves that pushing a prefix appends its cells in order
+only at the owning depth. Other depths retain their prior projections.
 `argument_position` filters these slots by frame depth in order.
 `source_temporary` composes their visibility with the adjacent hidden
 vararg suffix. The source guards pin movement and tracing. This does
@@ -3834,3 +3843,16 @@ retry outcome and memory-message flag. Nested invocations and repeated
 allocation failures during table stores are executable tests. The mapping
 alone does not establish which handler ran or whether the guest string
 has the same identity as the reference allocator's message.
+
+
+### Virtual file storage
+
+The Kani harness `workspace_replacement_preserves_other_charges`
+checks the runtime charge calculation for arbitrary machine-word sizes
+and limits. Growth must fit both limits. A smaller replacement may
+reduce usage even after the host lowers a limit below the existing
+total. Releasing the new contents leaves exactly the other files'
+charge. This assumes the old length is charged once. Handle identity,
+the timing of the last drop after unlink or rename, and allocation
+failures are outside this arithmetic check. Rust tests exercise the
+shared counters and C-host tests compare what open handles read.

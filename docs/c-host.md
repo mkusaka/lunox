@@ -229,7 +229,12 @@ and control flow through callbacks.
   fail until the file is shortened. Direct descriptor calls from native
   code are outside the guest quota. Named workspace files remain virtual
   and expose an unbuffered `luaL_Stream` via `fopencookie` without a
-  descriptor. No host path is resolved. A missing workspace input
+  descriptor. Named handles retain their workspace file across rename
+  and removal. A flush publishes bytes to other handles for that file,
+  including handles to a displaced file after a rename. Its workspace
+  slot and stored bytes remain charged until the final handle closes
+  or is collected. A new file with the same name has separate contents.
+  No host path is resolved. A missing workspace input
   reports the caller-supplied name and ENOENT. Like `io.open`, guest
   `loadfile`, `dofile`, `os.remove` and `os.rename` use the bytes up to the
   first NUL for workspace lookups and diagnostics. For a missing file,

@@ -69,3 +69,49 @@ do
     local a,b = pair()
     assert(a==40 and b==2)
 end
+
+-- Parenthesized calls produce one value. The prefix is still live
+-- when a later vararg expression has a fixed result count.
+do
+    local function change()
+        assert(select(2, debug.getlocal(2, 2)) == 40)
+        assert(debug.setlocal(2, 2, 41))
+        return 2, 99
+    end
+    local function fixed(...)
+        local x,y,z = 40, -change(), ...
+        return x,y,z
+    end
+    local function closed(...)
+        return 40, (change())
+    end
+    local x,y,z = fixed(3,4)
+    assert(x==41 and y==-2 and z==3)
+    x,y,z = closed()
+    assert(x==41 and y==2 and z==nil)
+end
+
+-- Replacing a staged argument must also release its old GC root.
+do
+    local weak = setmetatable({}, {__mode = "v"})
+    local function remember()
+        local t = {}
+        weak[1] = t
+        return t
+    end
+    local function inspect()
+        assert(debug.setlocal(2, 2, {tag=40}))
+        collectgarbage()
+        collectgarbage()
+        assert(weak[1] == nil)
+        return 2
+    end
+    local function add(t, n)
+        collectgarbage()
+        return t.tag+n
+    end
+    local function run()
+        return add(remember(), inspect())
+    end
+    assert(run() == 42)
+end
