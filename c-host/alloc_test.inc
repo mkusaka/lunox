@@ -1971,12 +1971,67 @@ static void borrowed_text(lua_State *L,Ledger *state) {
     lua_pop(L,1);
 }
 
+static int collect_line_table(lua_State *L) {
+    lua_Debug ar;
+    assert(lua_getinfo(L,">L",&ar));
+    return 1;
+}
+
+static void native_table_quotas(lua_State *L, Ledger *state) {
+    const char *scripts[]={
+        "return os.date('!*t',0)",
+        "return debug.getinfo(print,'u\\0?')",
+        "return 42"
+    };
+    for (int i=0;i<3;i++) {
+        assert(!luaL_loadstring(L,scripts[i]));
+        for (int trial=0;trial<2;trial++) {
+            if (i==2) lua_pushcfunction(L,collect_line_table);
+            lua_pushvalue(L,1);
+            state->reject_tag=trial?0:LUA_TTABLE;
+            int status=lua_pcall(L,i==2,1,0);
+            state->reject_tag=0;
+            if (!trial) assert(status==LUA_ERRMEM);
+            else {
+                assert(status==LUA_OK && lua_istable(L,-1));
+                state->reject=1;
+                const void *p=lua_topointer(L,-1);
+                assert(p && p==lua_topointer(L,-1));
+                state->reject=0;
+                if (i==0) {
+                    lua_getfield(L,-1,"year");
+                    assert(lua_tointeger(L,-1)==1970);
+                } else if (i==1) {
+                    lua_getfield(L,-1,"isvararg");
+                    assert(lua_toboolean(L,-1));
+                } else {
+                    lua_rawgeti(L,-1,1);
+                    assert(lua_toboolean(L,-1));
+                }
+                lua_pop(L,1);
+            }
+            lua_pop(L,1);
+        }
+        lua_pop(L,1);
+    }
+    /* A C function has no active lines. The metadata query itself
+     * must not allocate a Lua table. */
+    lua_pushcfunction(L,collect_line_table);
+    lua_pushcfunction(L,alloc_callback);
+    state->reject_tag=LUA_TTABLE;
+    assert(lua_pcall(L,1,1,0)==LUA_OK && lua_isnil(L,-1));
+    state->reject_tag=0;
+    lua_pop(L,1);
+}
+
 static void native_string_quota(void) {
     guest_concat_quota();
     Ledger state={0};
     lua_State *L=lua_newstate(tracked_alloc,&state,1);
     assert(L);
-    luaL_openselectedlibs(L,LUA_GLIBK|LUA_STRLIBK|LUA_TABLIBK,0);
+    luaL_openselectedlibs(L,LUA_GLIBK|LUA_STRLIBK|LUA_TABLIBK|LUA_DBLIBK|
+                              LUA_OSLIBK|LUA_LOADLIBK,0);
+    native_table_quotas(L,&state);
     display_identity(L);
     pattern_quota(L,&state);
     borrowed_text(L,&state);
@@ -1995,7 +2050,10 @@ static void native_string_quota(void) {
         {1,42,"return string.gsub('abcdefghijklmnopqrstuvwxyz0123456789ABCDEF','A','A')"},
         {1,42,"return string.gsub('abcdefghijklmnopqrstuvwxyz0123456789ABCDEF','.+',"
               "function(w) return w end)"},
-        {1,15,"return tostring(761249371503287)"}
+        {1,15,"return tostring(761249371503287)"},
+        {1,59,"return debug.traceback('abcdefghijklmnopqrstuvwxyz0123456789ABCDEF\\0hidden',-1)"},
+        {1,46,"return os.date('!abcdefghijklmnopqrstuvwxyz0123456789ABCDEF%Y',0)"},
+        {2,56,"return package.searchpath('abcdefghijklmnopqrstuvwxyz0123456789ABCDEF','?.lua')"}
     };
     for (size_t i=0;i<sizeof(scripts)/sizeof(*scripts);++i) {
         assert(!luaL_loadstring(L,scripts[i].source));

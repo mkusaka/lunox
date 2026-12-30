@@ -1127,6 +1127,25 @@ spec fn stack_values(frames:Seq<ActivationView>) -> Seq<Value>
     else { stack_values(frames.drop_last())+activation_values(&frames.last()) }
 }
 
+// Append a single group of copied slots. Expose one exact sequence
+// equality per group so later groups need no reasoning about Clone.
+fn append_frame_group(out:&mut Vec<Value>,group:&[Value])
+    ensures final(out)@==old(out)@+group@,
+{
+    let ghost before=out@;
+    let mut i=0usize;
+    assert(before+group@.take(0) =~= before);
+    while i<group.len()
+        invariant i<=group.len(),out@==before+group@.take(i as int),
+        decreases group.len()-i,
+    {
+        assert(out@.push(group@[i as int]) =~= before+group@.take(i+1));
+        out.push(group[i]);
+        i+=1;
+    }
+    assert(group@.take(i as int) =~= group@);
+}
+
 fn trace_frame(out:&mut Vec<Value>,frame:&ActivationView)
     ensures final(out)@==old(out)@+activation_values(frame),
 {
@@ -1134,18 +1153,31 @@ fn trace_frame(out:&mut Vec<Value>,frame:&ActivationView)
     match frame {
         ActivationView::Lua(owner,regs,up,pending,varargs,closers) => {
             if let Some(i)=owner { out.push(Value::Function(*i)); }
-            assert(out@ =~= before+owner_slot(*owner));
-            out.extend_from_slice(regs);
-            out.extend_from_slice(up);
-            out.extend_from_slice(pending);
-            out.extend_from_slice(varargs);
-            out.extend_from_slice(closers);
+            let ghost head=owner_slot(*owner);
+            assert(out@ =~= before+head);
+            append_frame_group(out,*regs);
+            append_frame_group(out,*up);
+            append_frame_group(out,*pending);
+            append_frame_group(out,*varargs);
+            append_frame_group(out,*closers);
+            proof {
+                vstd::seq_lib::lemma_concat_associative(before,head,regs@);
+                vstd::seq_lib::lemma_concat_associative(before,head+regs@,up@);
+                vstd::seq_lib::lemma_concat_associative(before,head+regs@+up@,pending@);
+                vstd::seq_lib::lemma_concat_associative(before,head+regs@+up@+pending@,varargs@);
+                vstd::seq_lib::lemma_concat_associative(before,head+regs@+up@+pending@+varargs@,closers@);
+            }
         }
         ActivationView::Api(values,up,returning,close) => {
-            out.extend_from_slice(values);
-            out.extend_from_slice(up);
-            out.extend_from_slice(returning);
-            out.extend_from_slice(close);
+            append_frame_group(out,*values);
+            append_frame_group(out,*up);
+            append_frame_group(out,*returning);
+            append_frame_group(out,*close);
+            proof {
+                vstd::seq_lib::lemma_concat_associative(before,values@,up@);
+                vstd::seq_lib::lemma_concat_associative(before,values@+up@,returning@);
+                vstd::seq_lib::lemma_concat_associative(before,values@+up@+returning@,close@);
+            }
         }
         ActivationView::Closing(v) => out.push(*v),
         ActivationView::Protected(Some(v)) => out.push(*v),

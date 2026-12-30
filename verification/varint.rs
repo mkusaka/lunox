@@ -2,6 +2,34 @@
 use vstd::prelude::*;
 
 verus! {
+    // Integer output is independent of the MSB-first bytecode format.
+    // Check the executable digit step and the bound on the number of
+    // divisions. The sign, buffer writes and sink are tested separately.
+    fn decimal_step(magnitude: u64) -> (out: (u64, u8))
+        ensures
+            48 <= out.1 <= 57,
+            magnitude == 10 * out.0 + (out.1 - 48),
+            magnitude > 0 ==> out.0 < magnitude,
+    {
+        assert(magnitude == 10 * (magnitude / 10) + magnitude % 10);
+        // START RUST
+        (magnitude / 10, b'0' + (magnitude % 10) as u8)
+        // END RUST
+    }
+
+    spec fn after_digits(x: int, n: nat) -> int
+        decreases n,
+    {
+        if n == 0 { x } else { after_digits(x, (n - 1) as nat) / 10 }
+    }
+
+    proof fn decimal_magnitude_fits(x: int)
+        requires 0 <= x <= 9223372036854775808,
+        ensures after_digits(x, 19) == 0,
+    {
+        reveal_with_fuel(after_digits, 20);
+    }
+
     fn extend_group(value: u64, byte: u8) -> (out: Option<u64>)
         ensures
             out.is_none() <==> value * 128 + byte % 128 > u64::MAX,

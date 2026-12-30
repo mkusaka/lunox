@@ -19,24 +19,39 @@ fn direct_print_checks_the_same_budget_as_two_buffered_appends() {
     assert_eq!(direct, limit.is_none_or(|max| text < max));
 }
 
-fn primitive_line<'a>(value: &Value, buffer: &'a mut [u8; 64]) -> Option<&'a [u8]> {
-    use std::io::Write;
-    let mut out = &mut buffer[..];
-    let bytes: &[u8] = match value {
-        Value::Nil => b"nil",
-        Value::Bool(true) => b"true",
-        Value::Bool(false) => b"false",
-        Value::Int(n) => {
-            write!(out, "{n}").ok()?;
-            b""
+// One base-ten quotient and the corresponding ASCII digit.
+fn decimal_step(magnitude: u64) -> (u64, u8) {
+    (magnitude / 10, b'0' + (magnitude % 10) as u8)
+}
+
+// A signed 64-bit number needs at most 19 digits and one sign. Work
+// with the unsigned magnitude so the most negative value is representable.
+fn integer_text(n: i64, buffer: &mut [u8; 20]) -> &[u8] {
+    let mut magnitude = n.unsigned_abs();
+    let mut i = buffer.len();
+    loop {
+        i -= 1;
+        (magnitude, buffer[i]) = decimal_step(magnitude);
+        if magnitude == 0 {
+            break;
         }
-        Value::Bytes(s) if s.len() < 64 => s,
-        _ => return None,
-    };
-    out.write_all(bytes).ok()?;
-    out.write_all(b"\n").ok()?;
-    let remaining = out.len();
-    Some(&buffer[..buffer.len() - remaining])
+    }
+    if n < 0 {
+        i -= 1;
+        buffer[i] = b'-';
+    }
+    &buffer[i..]
+}
+
+fn primitive_text<'a>(value: &'a Value, digits: &'a mut [u8; 20]) -> Option<&'a [u8]> {
+    match value {
+        Value::Nil => Some(b"nil"),
+        Value::Bool(true) => Some(b"true"),
+        Value::Bool(false) => Some(b"false"),
+        Value::Int(n) => Some(integer_text(*n, digits)),
+        Value::Bytes(s) => Some(s.as_slice()),
+        _ => None,
+    }
 }
 
 impl Lua {
@@ -66,6 +81,16 @@ impl Lua {
         );
     }
 
+    fn plain_text<'a>(&self, value: &'a Value, digits: &'a mut [u8; 20]) -> Option<&'a [u8]> {
+        // A host can supply display text and observe string allocations.
+        #[cfg(feature = "c-host")]
+        if self.peer.is_some() {
+            return None;
+        }
+        let text = primitive_text(value, digits)?;
+        self.metamethod(value, "__tostring").is_none().then_some(text)
+    }
+
     pub(super) fn print_values(&mut self, args: &[Value]) -> Result<Values> {
         if let [value] = args
             && self.print_direct(value)?
@@ -77,8 +102,13 @@ impl Lua {
             if i > 0 {
                 self.append_marked(mark, b"\t")?;
             }
-            let text = self.stringify(a)?;
-            self.append_marked(mark, &text)?;
+            let mut digits = [0; 20];
+            if let Some(text) = self.plain_text(a, &mut digits) {
+                self.append_marked(mark, text)?;
+            } else {
+                let text = self.stringify(a)?;
+                self.append_marked(mark, &text)?;
+            }
         }
         self.append_marked(mark, b"\n")?;
         if let Some(sink) = &mut self.print_sink {
@@ -96,13 +126,17 @@ impl Lua {
         if self.print_sink.is_none() || !self.output.is_empty() {
             return Ok(false);
         }
-        let mut buffer = [0; 64];
-        let Some(line) = primitive_line(value, &mut buffer) else {
+        let mut digits = [0; 20];
+        let Some(text) = self.plain_text(value, &mut digits) else {
             return Ok(false);
         };
-        if self.metamethod(value, "__tostring").is_some() {
+        let mut buffer = [0; 64];
+        if text.len() >= buffer.len() {
             return Ok(false);
         }
+        buffer[..text.len()].copy_from_slice(text);
+        buffer[text.len()] = b'\n';
+        let line = &buffer[..=text.len()];
         if !output_fits(self.output_limit, 0, line.len()) {
             return Err("output limit exceeded".into());
         }
@@ -194,10 +228,12 @@ impl Lua {
             "io.write" | "io.file.write" => {
                 let mark = self.output.len();
                 for (index, arg) in args.iter().enumerate() {
+                    let mut digits = [0; 20];
                     let number;
                     let data = match arg {
                         Value::Bytes(s) => s.as_slice(),
-                        Value::Int(_) | Value::Float(_) => {
+                        Value::Int(n) => integer_text(*n, &mut digits),
+                        Value::Float(_) => {
                             number = render(arg);
                             number.as_slice()
                         }
@@ -274,6 +310,55 @@ mod tests {
         "#,
         )?;
         assert_eq!(&*sink.0.borrow(), b"before:nine\n|42\n|before:nine\n|42\n|");
+        Ok(())
+    }
+
+    #[test]
+    fn integer_output_matches_decimal_across_width_changes() {
+        let mut digits = [0; 20];
+        let mut check = |n: i64| {
+            assert_eq!(integer_text(n, &mut digits), n.to_string().as_bytes());
+        };
+        check(i64::MIN);
+        check(i64::MAX);
+        for power in 0..=18 {
+            let x = 10_i64.pow(power);
+            for n in [x - 1, x, x + 1] {
+                check(n);
+                check(-n);
+            }
+        }
+        for n in i16::MIN..=i16::MAX {
+            check(i64::from(n));
+        }
+    }
+
+    #[test]
+    fn output_rechecks_metatables_before_each_argument() -> Result<()> {
+        let code = br#"
+            local one = setmetatable({}, {__tostring=function()
+                debug.setmetatable(0, {__tostring=function() return "changed" end})
+                return "first"
+            end})
+            print(one, 77)
+            debug.setmetatable(0,nil)
+            print(math.mininteger, 0, math.maxinteger)
+            io.write(math.mininteger, "/", 0, "/", math.maxinteger, "\n")
+        "#;
+        for compiled in [false, true] {
+            let mut vm = Lua::new();
+            if compiled {
+                let proto = crate::codegen::compile_chunk(code, b"=numbers")?;
+                vm.run_bytecode(&crate::chunk::dump(&proto, false)?)?;
+            } else {
+                vm.run(code)?;
+            }
+            assert_eq!(
+                vm.take_output(),
+                b"first\tchanged\n-9223372036854775808\t0\t9223372036854775807\n\
+                  -9223372036854775808/0/9223372036854775807\n"
+            );
+        }
         Ok(())
     }
 

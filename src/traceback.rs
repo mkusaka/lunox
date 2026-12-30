@@ -14,7 +14,11 @@ impl Lua {
         let mut text = match message {
             Value::Nil => Vec::new(),
             Value::Bytes(_) | Value::Int(_) | Value::Float(_) => {
+                // luaL_traceback receives the message as a C string.
                 let mut s = render(&message);
+                if let Some(end) = s.iter().position(|&byte| byte == 0) {
+                    s.truncate(end);
+                }
                 s.push(b'\n');
                 s
             }
@@ -22,7 +26,8 @@ impl Lua {
         };
         let level = match args.get(1) {
             None | Some(Value::Nil) => default,
-            Some(v) => integer(v)?.max(0) as usize,
+            // lua_getstack refuses a negative C int level.
+            Some(v) => usize::try_from(integer(v)? as i32).unwrap_or(usize::MAX),
         };
         text.extend_from_slice(b"stack traceback:");
         let Some(debug) = debug else {
@@ -202,6 +207,8 @@ fn describe_lua(
 fn inspect_suspended_and_failed_coroutines() -> Result<()> {
     Lua::new().run(
         br#"
+        assert(debug.traceback('left\0right',-1)=='left\nstack traceback:')
+        assert(debug.traceback(nil,4294967295)=='stack traceback:')
         local function worker(x)
             local a=1
             coroutine.yield(debug.getinfo(1,'l').currentline)

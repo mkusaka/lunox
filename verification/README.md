@@ -1351,6 +1351,24 @@ fixed and open last expressions, and every destination. SETLIST checks
 six-bit batch limits, all 32-bit list offsets and EXTRAARG placement.
 These properties assume the compiler has correctly counted the fields.
 
+## Decimal integer input to FORPREP
+
+The lexical integer path and default-base decimal conversion share
+`decimal_integer`. Source tokens have no leading sign. Runtime strings
+have already been trimmed and split at one optional sign. Consequently
+the negative endpoint is available to string conversion while a source
+minus operates on the separately parsed positive literal.
+
+`loops.rs` models every prefix as an optional mathematical integer.
+A non-digit or overflow makes the rest invalid. The signed recurrence
+keeps the value nonpositive for a negative input, including the final
+digit of the minimum signed integer. `decimal_limit` feeds a successful
+bound to the integer loop counter, assuming an integer initial value
+and nonzero integer step. Kani compares a single transition against a
+wider signed sum. The source checker covers the two production bodies
+and routing sites. Lexical token boundaries, trimming, floating-point
+fallback and the dispatch of FORPREP are separate obligations.
+
 ## Binary64 loop limits
 
 Kani checks every binary64 bit pattern and both directions of integer

@@ -708,6 +708,15 @@ impl Lua {
     // returned by functions such as assert or select.
     #[cfg(target_os = "linux")]
     pub(super) fn host_native_result(&mut self, name: &str, values: &[Value]) -> Result<()> {
+        // Only the Lua library publishes this table. The C lua_getinfo
+        // descriptor is internal and must not allocate a guest object.
+        if name == "debug.getinfo"
+            && self.peer.is_some()
+            && let [Table(id)] = values
+        {
+            let fields = self.tables[*id].stored_entries().count();
+            return self.host_new_table(*id, 0, fields);
+        }
         if self.peer.is_none()
             || !matches!(
                 name,
@@ -725,6 +734,14 @@ impl Lua {
                     | "string.dump"
                     | "utf8.char"
                     | "table.concat"
+                    | "debug.traceback"
+                    | "os.date"
+                    | "reader.getenv"
+                    | "reader.tmpname"
+                    | "package.searchpath"
+                    | "package.lua_searcher"
+                    | "package.native_searcher"
+                    | "package.root_searcher"
             )
         {
             return Ok(());

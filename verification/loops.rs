@@ -193,3 +193,118 @@ verus! {
         }
     }
 }
+
+// Decimal integer path only. Decimal floats, radix conversion and
+// lexical trimming are separate from this signed recurrence.
+verus! {
+    pub(crate) open spec fn signed_prefix(s: Seq<u8>, n: nat, neg: bool) -> Option<int>
+        recommends n <= s.len(),
+        decreases n,
+    {
+        if n == 0 { Some(0int) }
+        else {
+            let d = s[n-1] as int - 48;
+            match signed_prefix(s,(n-1) as nat,neg) {
+                None => None,
+                Some(p) => {
+                    let x = 10*p + if neg { -d } else { d };
+                    if 0 <= d <= 9 && i64::MIN <= x <= i64::MAX {
+                        Some(x)
+                    } else { None }
+                }
+            }
+        }
+    }
+
+    proof fn invalid_stays_invalid(s: Seq<u8>, n: nat, end: nat, neg: bool)
+        requires n <= end <= s.len(), signed_prefix(s,n,neg).is_none(),
+        ensures signed_prefix(s,end,neg).is_none(),
+        decreases end-n,
+    {
+        if n < end {
+            invalid_stays_invalid(s,n,(end-1) as nat,neg);
+        }
+    }
+
+    fn signed_digit(value: i64, byte: u8, negative: bool) -> (out: Option<i64>)
+        requires if negative { value <= 0 } else { value >= 0 },
+        ensures ({
+            let d = byte as int - 48;
+            let x = value * 10 + if negative { -d } else { d };
+            &&& out.is_some() <==> (0 <= d <= 9 && i64::MIN <= x <= i64::MAX)
+            &&& out.is_some() ==> out.unwrap() == x
+            &&& out.is_some() ==> (if negative { out.unwrap() <= 0 } else { out.unwrap() >= 0 })
+        }),
+    {
+        // START RUST
+        if byte < b'0' {
+            return None;
+        }
+        let digit = (byte - b'0') as i64;
+        if digit > 9 {
+            return None;
+        }
+        if negative {
+            if value < -922337203685477580 || (value == -922337203685477580 && digit > 8) {
+                return None;
+            }
+            Some(value * 10 - digit)
+        } else {
+            if value > 922337203685477580 || (value == 922337203685477580 && digit > 7) {
+                return None;
+            }
+            Some(value * 10 + digit)
+        }
+        // END RUST
+    }
+
+    pub(crate) fn decimal_integer(digits: &[u8], negative: bool) -> (out: Option<i64>)
+        ensures
+            out.is_some() == (digits.len() > 0 && signed_prefix(digits@,digits@.len(),negative).is_some()),
+            out.is_some() ==> out.unwrap() == signed_prefix(digits@,digits@.len(),negative).unwrap(),
+    {
+        // START RUST
+        if digits.is_empty() {
+            return None;
+        }
+        let mut value = 0;
+        let mut i = 0;
+        while i < digits.len()
+            invariant
+                digits.len()>0, i<=digits.len(),
+                signed_prefix(digits@,i as nat,negative)==Some(value as int),
+                if negative { value<=0 } else { value>=0 },
+            decreases digits.len()-i,
+        {
+            let parsed = signed_digit(value, digits[i], negative);
+            proof {
+                let n=(i+1) as nat;
+                assert((n-1) as nat==i);
+                assert(digits@[n-1]==digits@[i as int]);
+                if parsed.is_none() {
+                    assert(signed_prefix(digits@,n,negative).is_none());
+                    invalid_stays_invalid(digits@,n,digits@.len(),negative);
+                } else {
+                    assert(signed_prefix(digits@,n,negative)==Some(parsed.unwrap() as int));
+                }
+            }
+            let next = parsed?;
+            value = next;
+            i += 1;
+        }
+        Some(value)
+        // END RUST
+    }
+
+    fn decimal_limit(start:i64, digits:&[u8], neg:bool, step:i64) -> (count:Option<u64>)
+        requires step != 0, digits.len()>0, signed_prefix(digits@,digits@.len(),neg).is_some(),
+        ensures ({
+            let bound=signed_prefix(digits@,digits@.len(),neg).unwrap();
+            &&& count.is_none() <==> (step>0 && start>bound || step<0 && start<bound)
+            &&& count.is_some() ==> live(start as int,bound,step as int,count.unwrap() as int)
+        }),
+    {
+        let bound = decimal_integer(digits,neg).unwrap();
+        integer_remaining(start,bound,step)
+    }
+}

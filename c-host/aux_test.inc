@@ -208,7 +208,13 @@ static void aux_check_errors(lua_State *L) {
     assert(!luaL_dostring(L,
         "local ok,msg=pcall(package.loaded.auxmod.check, 5); "
         "assert(not ok and msg==[[bad argument #2 to 'auxmod.check' (value expected)]]) "
-        "package.loaded.auxmod=nil"));
+        "local fn=package.loaded.auxmod.check; package.loaded.auxmod=nil; "
+        "package.loaded['_G.direct']=fn; ok,msg=pcall(fn, 5); "
+        "assert(not ok and msg==[[bad argument #2 to 'direct' (value expected)]]) "
+        "package.loaded['_G.direct']=nil; package.loaded['prefix\\0tail']={check=fn}; "
+        "ok,msg=pcall(fn, 5); "
+        "assert(not ok and msg==[[bad argument #2 to 'prefix' (value expected)]]) "
+        "package.loaded['prefix\\0tail']=nil"));
 }
 
 static void aux_test(lua_State *L) {
@@ -317,6 +323,10 @@ static void aux_test(lua_State *L) {
     assert(!remove(name));
     assert(status == LUA_OK && lua_pcall(L, 0, 1, 0) == LUA_OK);
     assert(lua_tointeger(L, -1) == 42);
+    lua_pop(L, 1);
+    errno = EACCES;
+    assert(luaL_loadfile(L, ".") == LUA_ERRFILE);
+    assert(!strcmp(lua_tostring(L, -1), "cannot read ."));
     lua_pop(L, 1);
     assert(luaL_loadfile(L, name) == LUA_ERRFILE);
     assert(strstr(lua_tostring(L, -1), name));

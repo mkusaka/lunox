@@ -367,6 +367,11 @@ impl Lua {
                 // format text retains every byte, including embedded NULs.
                 if format == b"*t" || format.starts_with(b"*t\0") {
                     let id = self.guest_table()?;
+                    #[cfg(all(feature = "c-host", target_os = "linux"))]
+                    if self.peer.is_some() {
+                        self.host_new_table(id, 0, 9)?;
+                        self.tables[id].reserve(0, 9)?;
+                    }
                     date.write_table(self, id)?;
                     Value::Table(id)
                 } else {

@@ -718,6 +718,10 @@ impl Lua {
             return Ok(Value::Nil);
         };
         let table = self.guest_table()?;
+        #[cfg(all(feature = "c-host", target_os = "linux"))]
+        if self.peer.is_some() {
+            self.host_new_table(table, 0, 0)?;
+        }
         let mut line = i64::from(func.proto.line_defined);
         let mut anchors = func.proto.debug.absolute_lines.iter();
         for (pc, &d) in func.proto.debug.line_deltas.iter().enumerate() {
@@ -731,7 +735,7 @@ impl Lua {
                 line += i64::from(d);
             }
             if pc != 0 || func.proto.flags & 3 == 0 {
-                self.set(table, Key::Int(line), Value::Bool(true));
+                self.checked_set(table, Key::Int(line), Value::Bool(true))?;
             }
         }
         Ok(Value::Table(table))
@@ -788,13 +792,14 @@ impl Lua {
                 f.clone()
             }
         };
-        let opts = match options {
-            Value::Nil => b"flnSrtu".to_vec(),
-            Value::Bytes(v) if v.iter().all(|b| b"flnSLrtu".contains(b)) => {
-                std::rc::Rc::unwrap_or_clone(v)
-            }
+        let opts: &[u8] = match &options {
+            Value::Nil => b"flnSrtu",
+            Value::Bytes(v) => crate::stdlib::option_name(v),
             _ => return Err("invalid debug options".into()),
         };
+        if !opts.iter().all(|b| b"flnSLrtu".contains(b)) {
+            return Err("invalid debug options".into());
+        }
         // Create a guest handle only when inspection requests the main
         // function. Subsequent inspections reuse the rooted stack entry.
         let f = if f == Value::Nil && (opts.contains(&b'f') || opts.contains(&b'L')) {
@@ -876,8 +881,13 @@ impl Lua {
         if opts.contains(&b'L')
             && let Value::Function(index) = f
         {
-            let lines = self.active_lines(index)?;
-            self.set(id, Key::literal(b"activelines"), lines);
+            // Constructing or growing the line table can collect.
+            let mark = self.roots.mark();
+            self.roots.value(&Value::Table(id));
+            self.roots.value(&f);
+            let lines = self.active_lines(index);
+            self.roots.restore(mark);
+            self.set(id, Key::literal(b"activelines"), lines?);
         }
         if opts.contains(&b'S')
             && let Value::Bytes(label) = &source
@@ -1223,6 +1233,7 @@ fn source_labels_and_active_code_lines() -> Result<()> {
         local info = debug.getinfo
         assert(info(print).short_src == '[C]')
         assert(info(print,'L').activelines==nil)
+        assert(info(print,'u\0?').isvararg and not pcall(info,print,'u?\0'))
         local f = load('return function()\n return 42\nend','@fixture.lua')()
         local d = info(f,'SL')
         assert(d.short_src=='fixture.lua' and d.activelines[2])

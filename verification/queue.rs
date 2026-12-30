@@ -50,7 +50,7 @@ verus! {
             final(pending)@[key]@ ==
                 (if old(pending)@.contains_key(key) {old(pending)@[key]@}
                  else {Seq::<K>::empty()}).push(value),
-            final(pending)@.remove(key)==old(pending)@.remove(key),
+            final(pending)@==old(pending)@.insert(key,final(pending)@[key]),
     {
         // START RUST
         if let Some(values) = pending.get_mut(&key) {
@@ -69,8 +69,9 @@ verus! {
             after.contains_key(key),
             after[key]@ == (if before.contains_key(key) {before[key]@}
                             else {Seq::<K>::empty()}).push(value),
-            after.remove(key)==before.remove(key),
+            after==before.insert(key,after[key]),
         ensures queue_step::deferred(before,key,value,after),
     {
+        assert(after.remove(key) =~= before.remove(key));
     }
 }

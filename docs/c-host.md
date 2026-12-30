@@ -181,8 +181,10 @@ and control flow through callbacks.
   With a custom allocator, the same local retry and acknowledgement
   apply to fresh results of `string.rep`, `char`, `sub`, `reverse`, `lower`,
   `upper`, `format`, `pack`, `unpack`, `find`, `match` and `dump` in the string
-  library, plus `utf8.char` and `table.concat`. This includes string captures
-  after numeric results. A custom allocator also disables in-place loop
+  library, plus `utf8.char`, `table.concat`, `debug.traceback`, `os.date`,
+  `os.getenv`, `os.tmpname`, `package.searchpath` and file searchers.
+  This includes string captures after numeric results and search diagnostics
+  after a nil result. A custom allocator also disables in-place loop
   transforms and direct string calls that could skip a refusal. The client
   stores completed bytes before the call succeeds. Intermediate Rust
   buffers remain independent. The same checks apply to strings returned
@@ -203,6 +205,10 @@ and control flow through callbacks.
   function and those upvalues shares the cursor. Captures are charged
   after the cursor advances. The userdata is opaque. Rust retains the
   cursor and does not interpret writes to its C storage.
+  Tables returned by `os.date("*t")` and `debug.getinfo` also reserve
+  client storage. C `lua_getinfo` can inspect a descriptor without a
+  guest allocation. Its `L` option reserves the active line table for a
+  Lua function and returns nil for a C function.
   For table constructors, `table.create`, `table.pack` and explicit
   `lua_createtable` capacity hints,
   a custom allocator reserves Lua-sized hash and array

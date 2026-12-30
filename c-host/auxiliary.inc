@@ -189,36 +189,44 @@ int luaL_error(lua_State *L, const char *fmt, ...) {
  * modules and their fields, including globals exposed through _G. */
 static const char *aux_global_name(lua_State *L, lua_Debug *frame) {
     int top = lua_gettop(L);
-    const char *name = NULL;
     if (lua_getinfo(L, "f", frame) && lua_isfunction(L, -1) &&
         lua_getfield(L, LUA_REGISTRYINDEX, LUA_LOADED_TABLE) == LUA_TTABLE) {
+        luaL_checkstack(L, 6, "not enough stack");
         lua_pushnil(L);
         while (lua_next(L, -2)) {
             if (lua_type(L, -2) == LUA_TSTRING) {
                 if (lua_rawequal(L, top + 1, -1)) {
-                    name = lua_tostring(L, -2);
-                    break;
+                    lua_copy(L, -2, top + 1);
+                    goto found;
                 }
                 if (lua_istable(L, -1)) {
                     lua_pushnil(L);
                     while (lua_next(L, -2)) {
                         if (lua_type(L, -2) == LUA_TSTRING && lua_rawequal(L, top + 1, -1)) {
-                            const char *module = lua_tostring(L, -4);
-                            const char *field = lua_tostring(L, -2);
-                            name = !strcmp(module, LUA_GNAME) ? field
-                                 : lua_pushfstring(L, "%s.%s", module, field);
-                            break;
+                            /* Join the byte strings before treating the name
+                             * as a C string, including embedded NULs. */
+                            lua_pop(L, 1);
+                            lua_pushliteral(L, ".");
+                            lua_replace(L, -3);
+                            lua_concat(L, 3);
+                            lua_copy(L, -1, top + 1);
+                            goto found;
                         }
                         lua_pop(L, 1);
                     }
-                    if (name) break;
                 }
             }
             lua_pop(L, 1);
         }
     }
     lua_settop(L, top);
-    return name ? name : "?";
+    return "?";
+found:
+    /* luaL_where and message formatting can allocate. Keep the name
+     * rooted until luaL_error unwinds the callback. */
+    lua_settop(L, top + 1);
+    const char *name = lua_tostring(L, -1);
+    return !strncmp(name, LUA_GNAME ".", sizeof(LUA_GNAME)) ? name + sizeof(LUA_GNAME) : name;
 }
 
 int luaL_argerror(lua_State *L, int arg, const char *reason) {
@@ -270,7 +278,6 @@ int luaL_execresult(lua_State *L, int status) {
 typedef struct {
     FILE *file;
     size_t prefix;
-    int error;
     char bytes[BUFSIZ];
 } AuxFile;
 
@@ -283,7 +290,6 @@ static const char *aux_read(lua_State *L, void *ud, size_t *size) {
     } else {
         if (feof(input->file) || ferror(input->file)) return NULL;
         *size = fread(input->bytes, 1, sizeof(input->bytes), input->file);
-        if (ferror(input->file)) input->error = errno;
     }
     return input->bytes;
 }
@@ -298,6 +304,7 @@ static int aux_file_error(lua_State *L, const char *action, const char *name, in
 int luaL_loadfilex(lua_State *L, const char *filename, const char *mode) {
     const char *chunk = filename ? lua_pushfstring(L, "@%s", filename)
                                  : lua_pushliteral(L, "=stdin");
+    errno = 0;
     AuxFile input = {.file = filename ? fopen(filename, "rb") : stdin};
     if (!input.file) return aux_file_error(L, "open", filename, errno);
     int first = getc(input.file);
@@ -309,13 +316,15 @@ int luaL_loadfilex(lua_State *L, const char *filename, const char *mode) {
         if (first != LUA_SIGNATURE[0]) input.bytes[input.prefix++] = '\n';
     }
     if (first != EOF) input.bytes[input.prefix++] = (char)first;
-    if (ferror(input.file)) input.error = errno;
     int status = lua_load(L, aux_read, &input, chunk, mode);
     int failed = ferror(input.file);
+    /* Lua discards errno from the reader and keeps only a close error. */
+    errno = 0;
     if (filename) fclose(input.file);
     if (failed) {
+        int error = errno;
         lua_pop(L, 1);
-        return aux_file_error(L, "read", chunk + 1, input.error);
+        return aux_file_error(L, "read", chunk + 1, error);
     }
     lua_remove(L, -2);
     return status;

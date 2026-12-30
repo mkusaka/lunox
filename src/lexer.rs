@@ -490,7 +490,7 @@ impl Scanner<'_> {
             .map_err(|_| "malformed number")?;
         if hex {
             hex_number(&raw[2..]).ok_or("malformed number")
-        } else if let Ok(n) = raw.parse::<i64>() {
+        } else if let Some(n) = decimal_integer(raw.as_bytes(), false) {
             Ok(Token::Int(n))
         } else {
             raw.parse()
@@ -498,6 +498,61 @@ impl Scanner<'_> {
                 .map_err(|_| "malformed number")
         }
     }
+}
+
+// Accumulate toward the signed endpoint. The magnitude of i64::MIN
+// cannot pass through a positive i64, even temporarily.
+#[inline]
+fn signed_digit(value: i64, byte: u8, negative: bool) -> Option<i64> {
+    if byte < b'0' {
+        return None;
+    }
+    let digit = (byte - b'0') as i64;
+    if digit > 9 {
+        return None;
+    }
+    if negative {
+        if value < -922337203685477580 || (value == -922337203685477580 && digit > 8) {
+            return None;
+        }
+        Some(value * 10 - digit)
+    } else {
+        if value > 922337203685477580 || (value == 922337203685477580 && digit > 7) {
+            return None;
+        }
+        Some(value * 10 + digit)
+    }
+}
+
+pub(crate) fn decimal_integer(digits: &[u8], negative: bool) -> Option<i64> {
+    if digits.is_empty() {
+        return None;
+    }
+    let mut value = 0;
+    let mut i = 0;
+    while i < digits.len() {
+        let next = signed_digit(value, digits[i], negative)?;
+        value = next;
+        i += 1;
+    }
+    Some(value)
+}
+
+#[cfg(kani)]
+#[kani::proof]
+fn decimal_digit_matches_wider_sum() {
+    let value = kani::any::<i64>();
+    let byte = kani::any::<u8>();
+    let negative = kani::any::<bool>();
+    kani::assume(if negative { value <= 0 } else { value >= 0 });
+    let digit = i128::from(byte) - 48;
+    let wide = i128::from(value) * 10 + if negative { -digit } else { digit };
+    let expected = if byte.is_ascii_digit() {
+        i64::try_from(wide).ok()
+    } else {
+        None
+    };
+    assert_eq!(signed_digit(value, byte, negative), expected);
 }
 
 fn binary_exponent(text: &str) -> Option<i64> {
@@ -517,7 +572,9 @@ fn binary_exponent(text: &str) -> Option<i64> {
     Some(if text.starts_with('-') { -n } else { n })
 }
 
-fn hex_number(raw: &str) -> Option<Token> {
+// The caller consumes the 0x prefix. Require the entire remainder,
+// including any binary exponent, to be a single valid numeral.
+pub(crate) fn hex_number(raw: &str) -> Option<Token> {
     if raw.is_empty() {
         return None;
     }

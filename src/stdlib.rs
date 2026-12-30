@@ -4,7 +4,7 @@ pub(crate) mod format;
 #[path = "pack.rs"]
 mod pack;
 
-use crate::lexer::{Token, lex};
+use crate::lexer::{Token, hex_number};
 use crate::vm::Value::{self, *};
 use std::cmp::Ordering;
 
@@ -40,15 +40,21 @@ fn numeric_string(bytes: &[u8], base: Option<u32>) -> Option<Value> {
             result
         }));
     }
-    if let Ok(n) = s.parse::<i64>() {
+    if let Some(n) = crate::lexer::decimal_integer(unsigned.as_bytes(), negative) {
         return Some(Int(n));
     }
-    if unsigned.contains("--") || unsigned.bytes().any(|b| b.is_ascii_whitespace() || b == 11) {
-        return None;
-    }
-    match lex(unsigned.as_bytes()).ok()?.as_slice() {
-        [Token::Int(n), Token::Eof] => Some(Int(if negative { n.wrapping_neg() } else { *n })),
-        [Token::Float(n), Token::Eof] => Some(Float(if negative { -*n } else { *n })),
+    // Both parsers require the entire string. Enforce Lua's initial
+    // byte rule first, since Rust accepts signs and names such as inf.
+    let token = match unsigned.as_bytes() {
+        [b'0', b'x' | b'X', ..] => hex_number(&unsigned[2..])?,
+        [first, ..] if first.is_ascii_digit() || *first == b'.' => {
+            Token::Float(unsigned.parse().ok()?)
+        }
+        _ => return None,
+    };
+    match token {
+        Token::Int(n) => Some(Int(if negative { n.wrapping_neg() } else { n })),
+        Token::Float(n) => Some(Float(if negative { -n } else { n })),
         _ => None,
     }
 }
@@ -574,6 +580,26 @@ mod tests {
         assert!(!less(&largest, &Float(f64::NAN))?);
         assert!(!less(&Float(f64::NAN), &largest)?);
         Ok(())
+    }
+
+    #[test]
+    fn direct_number_fallback_matches_full_lexing() {
+        for prefix in ["", ".", "1", "1e", "0x", "0Xf", "0x.1p", "0xfp+"] {
+            for suffix in 0..=u8::MAX {
+                let mut raw = prefix.as_bytes().to_vec();
+                raw.push(suffix);
+                // This checks unsigned strings without outer whitespace.
+                if matches!(suffix, b' ' | b'\t'..=b'\r') {
+                    continue;
+                }
+                let expected = match crate::lexer::lex(&raw).as_deref() {
+                    Ok([Token::Int(i), Token::Eof]) => Some(Int(*i)),
+                    Ok([Token::Float(n), Token::Eof]) => Some(Float(*n)),
+                    _ => None,
+                };
+                assert_eq!(numeric_string(&raw, None), expected, "{raw:?}");
+            }
+        }
     }
 
     #[test]

@@ -84,6 +84,7 @@ KERNELS = [
     ("lowering", "fragments/lowering", "emit_immediate"),
     ("chunk", "varint", "extend_group"),
     ("chunk", "varint", "read_groups"),
+    ("io", "varint", "decimal_step"),
     ("integer_body", "host_resume", "resume_index"),
     ("lowering", "fragments/lowering", "local_slot"),
     ("codegen", "fragments/lowering", "capture_position"),
@@ -154,6 +155,8 @@ KERNELS = [
     ("gc_edges", "bitmap", "slot"),
     ("gc_edges", "bitmap", "object"),
     ("register_loop", "batch", "batch"),
+    ("lexer", "loops", "signed_digit"),
+    ("lexer", "loops", "decimal_integer"),
     ("numeric_loop", "loops", "integer_remaining"),
     ("numeric_loop", "loops", "integer_next"),
 ]
@@ -897,6 +900,35 @@ def check(module, model, name):
         excerpt = "".join(line.removeprefix("    // ") for line in blocks[0].splitlines(True))
         if not methods[0].endswith(indent(excerpt, " " * 8) + "    }"):
             raise ValueError("review sparse compaction, insertion and revival against the model")
+    if name == "decimal_integer":
+        step = """        while i < digits.len()
+            invariant
+                digits.len()>0, i<=digits.len(),
+                signed_prefix(digits@,i as nat,negative)==Some(value as int),
+                if negative { value<=0 } else { value>=0 },
+            decreases digits.len()-i,
+        {
+            let parsed = signed_digit(value, digits[i], negative);
+            proof {
+                let n=(i+1) as nat;
+                assert((n-1) as nat==i);
+                assert(digits@[n-1]==digits@[i as int]);
+                if parsed.is_none() {
+                    assert(signed_prefix(digits@,n,negative).is_none());
+                    invalid_stays_invalid(digits@,n,digits@.len(),negative);
+                } else {
+                    assert(signed_prefix(digits@,n,negative)==Some(parsed.unwrap() as int));
+                }
+            }
+            let next = parsed?;"""
+        if verus.count(step) != 1:
+            raise ValueError("decimal loop proof annotations or data flow changed")
+        verus = verus.replace(step, """        while i < digits.len() {
+            let next = signed_digit(value, digits[i], negative)?;""")
+        numeric = (ROOT / "src/stdlib.rs").read_text(encoding="utf8")
+        if (rust.count("decimal_integer(raw.as_bytes(), false)") != 1
+                or numeric.count("decimal_integer(unsigned.as_bytes(), negative)") != 1):
+            raise ValueError("decimal integer conversion routing changed")
     if name == "migration_slot":
         histogram = """        let mut counts = [0usize; usize::BITS as usize];
         let mut record = |k: &Key| {
