@@ -610,7 +610,7 @@ def check(module, model, name):
         }
         Ok(values)
     }"""
-        branch = """            if let Value::Table(id) = source
+        branch = """            if let Value::Table(id) = row.get(self, 0)
                 && self.budget.is_none()
                 && let Some(tables) = self.sparse_unpack_chain(id, count, &mut chain)
             {
@@ -9394,22 +9394,35 @@ def check_register_fragment():
             && let Some(owner) = owner
             && let [.., caller, _] = self.debug_state.locals.as_slice()
         {
-            let proto = &frame.function.proto;
-            let hidden = proto.flags & 1 != 0;
-            let fixed = if hidden {
-                usize::from(proto.num_params)
-            } else {
-                0
-            };
-            with_extra(frame.varargs.as_ref(), |extra| {
-                let extra = if hidden { extra } else { &[] };
-                let window = std::iter::repeat_n(Value::Nil, fixed)
-                    .chain(extra.iter().cloned())
-                    .chain(hidden.then_some(Value::Function(owner)))
-                    .chain(frame.regs.iter().map(|cell| cell.borrow().clone()));
-                caller.restore_call_window(owner, window);
-            });
+            frame.restore_caller(owner, caller);
         }"""
+    restore_caller = """    #[cfg(all(feature = "c-host", target_os = "linux"))]
+    pub(super) fn restore_caller(&self, owner: usize, caller: &super::locals::Locals) {
+        let proto = &self.function.proto;
+        let hidden = proto.flags & 1 != 0;
+        let fixed = if hidden {
+            usize::from(proto.num_params)
+        } else {
+            0
+        };
+        with_extra(self.varargs.as_ref(), |extra| {
+            let extra = if hidden { extra } else { &[] };
+            let window = std::iter::repeat_n(Value::Nil, fixed)
+                .chain(extra.iter().cloned())
+                .chain(hidden.then_some(Value::Function(owner)))
+                .chain(self.regs.iter().map(|cell| cell.borrow().clone()));
+            caller.restore_call_window(owner, window);
+        });
+    }"""
+    heap_return = """                    #[cfg(all(feature = "c-host", target_os = "linux"))]
+                    if matches!(exit, ByteExit::Return(_))
+                        && self.bridge_entry()
+                        && let Some(owner) = frame.owner
+                        && let Some(Activation::Lua(parent)) = stack.last()
+                        && let Some((_, pc)) = parent.last_instruction()
+                    {
+                        frame.restore_caller(owner, &parent.failed_locals(pc));
+                    }"""
     hook_window = """    pub(super) fn restore_hook_window(&self, owner: usize, frame: &Self, limit: usize) {
         let fixed = usize::from(frame.hidden_fixed.unwrap_or(0));
         with_extra(frame.extra.as_ref(), |extra| {
@@ -9475,7 +9488,9 @@ def check_register_fragment():
     }
 }"""
     locals_source = (ROOT / "src/locals.rs").read_text(encoding="utf8")
-    if (source.count(bridge_return) != 1 or locals_source.count(bridge_window) != 1
+    if (source.count(bridge_return) != 1 or source.count(restore_caller) != 1
+            or (ROOT / "src/coroutine.rs").read_text().count(heap_return) != 1
+            or locals_source.count(bridge_window) != 1
             or locals_source.count(bridge_extra) != 1):
         raise ValueError("review loader call register window restoration")
     # Both interpreters must fetch the current slots, including hook edits.

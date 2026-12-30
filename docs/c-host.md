@@ -222,7 +222,7 @@ and control flow through callbacks.
   follows the actual arguments, including an open result list.
   On Linux the loader bridge restores the overlap between
   a returning Lua frame and the direct caller before
-  transferring results. The fixture checks the identity of two temporary
+  transferring results, including calls between heap frames. The fixture checks the identity of two temporary
   references to a guard on arithmetic, length, comparison and assignment
   errors, including stripped code.
   Hidden varargs leave the cleared fixed slots, the extra arguments

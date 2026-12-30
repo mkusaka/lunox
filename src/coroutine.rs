@@ -1464,6 +1464,15 @@ impl Lua {
                         }
                         self.debug_state.pop();
                     }
+                    #[cfg(all(feature = "c-host", target_os = "linux"))]
+                    if matches!(exit, ByteExit::Return(_))
+                        && self.bridge_entry()
+                        && let Some(owner) = frame.owner
+                        && let Some(Activation::Lua(parent)) = stack.last()
+                        && let Some((_, pc)) = parent.last_instruction()
+                    {
+                        frame.restore_caller(owner, &parent.failed_locals(pc));
+                    }
                     frame.close(self, Ok(exit))?
                 }
             };

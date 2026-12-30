@@ -68,10 +68,9 @@ fn execute(
         lua.run_script_named(text, &[], name).map(|_| ())
     };
     let mut out = io::stdout().lock();
-    out.write_all(&lua.take_output())
-        .map_err(|e| e.to_string())?;
+    out.write_all(&lua.take_output()).map_err(io_error)?;
     result?;
-    out.flush().map_err(|e| e.to_string())
+    out.flush().map_err(io_error)
 }
 
 #[cold]
@@ -455,7 +454,7 @@ fn run_commands(
                 let result = lua.require_as(module, global);
                 io::stdout()
                     .write_all(&lua.take_output())
-                    .map_err(|e| e.to_string())?;
+                    .map_err(io_error)?;
                 result?;
             }
         }
@@ -522,7 +521,7 @@ fn run() -> Result<ExitCode, String> {
         && !temp_files
         && commands.iter().all(|cmd| matches!(cmd, Command::Warnings))
     {
-        io::stdout().flush().map_err(|e| e.to_string())?;
+        io::stdout().flush().map_err(io_error)?;
         return Ok(ExitCode::SUCCESS);
     }
     let mut lua = Lua::new_command();
@@ -591,8 +590,7 @@ fn run() -> Result<ExitCode, String> {
                 })?;
                 (std::borrow::Cow::Owned(bytes), filename.as_ref())
             } else {
-                let bytes =
-                    stdin_script(io::stdin().lock(), &mut prefix).map_err(|e| e.to_string())?;
+                let bytes = stdin_script(io::stdin().lock(), &mut prefix).map_err(io_error)?;
                 (bytes, b"=stdin".as_slice())
             };
             if !interactive {
@@ -611,7 +609,7 @@ fn run() -> Result<ExitCode, String> {
                 let name = std::path::Path::new(&lib).file_name().unwrap_or_default();
                 lua.warn_readline_unavailable(name.as_encoded_bytes())?;
             }
-            repl(&mut lua).map_err(|e| e.to_string())?;
+            repl(&mut lua).map_err(io_error)?;
         }
         Ok(())
     })();
@@ -628,8 +626,14 @@ fn run() -> Result<ExitCode, String> {
     if let Some(request) = final_exit.or(exit) {
         return Ok(ExitCode::from(request.status as u8));
     }
-    status.and(flush.map_err(|e| e.to_string()))?;
+    status.and(flush.map_err(io_error))?;
     Ok(ExitCode::SUCCESS)
+}
+
+#[cold]
+#[inline(never)]
+fn io_error(error: io::Error) -> String {
+    error.to_string()
 }
 
 #[cold]

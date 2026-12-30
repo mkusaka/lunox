@@ -511,6 +511,25 @@ mod verification;
 
 impl Frame {
     #[cfg(all(feature = "c-host", target_os = "linux"))]
+    pub(super) fn restore_caller(&self, owner: usize, caller: &super::locals::Locals) {
+        let proto = &self.function.proto;
+        let hidden = proto.flags & 1 != 0;
+        let fixed = if hidden {
+            usize::from(proto.num_params)
+        } else {
+            0
+        };
+        with_extra(self.varargs.as_ref(), |extra| {
+            let extra = if hidden { extra } else { &[] };
+            let window = std::iter::repeat_n(Value::Nil, fixed)
+                .chain(extra.iter().cloned())
+                .chain(hidden.then_some(Value::Function(owner)))
+                .chain(self.regs.iter().map(|cell| cell.borrow().clone()));
+            caller.restore_call_window(owner, window);
+        });
+    }
+
+    #[cfg(all(feature = "c-host", target_os = "linux"))]
     pub(super) fn bridge_error_slots(&self, error: Option<&Value>) -> Values {
         let mut slots: Values = self.regs.iter().map(|slot| slot.borrow().clone()).collect();
         if let Some(Value::Bytes(message)) = error
@@ -1285,21 +1304,7 @@ impl Lua {
             && let Some(owner) = owner
             && let [.., caller, _] = self.debug_state.locals.as_slice()
         {
-            let proto = &frame.function.proto;
-            let hidden = proto.flags & 1 != 0;
-            let fixed = if hidden {
-                usize::from(proto.num_params)
-            } else {
-                0
-            };
-            with_extra(frame.varargs.as_ref(), |extra| {
-                let extra = if hidden { extra } else { &[] };
-                let window = std::iter::repeat_n(Value::Nil, fixed)
-                    .chain(extra.iter().cloned())
-                    .chain(hidden.then_some(Value::Function(owner)))
-                    .chain(frame.regs.iter().map(|cell| cell.borrow().clone()));
-                caller.restore_call_window(owner, window);
-            });
+            frame.restore_caller(owner, caller);
         }
         #[cfg(all(feature = "c-host", target_os = "linux"))]
         if result.is_err()

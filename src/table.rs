@@ -98,6 +98,89 @@ struct ConcatSlots {
     buffer: bool,
 }
 
+// The vector is the unobserved fast path. Once a callback can inspect
+// the C frame, its cells own the arguments and any pushed results.
+struct SequenceRow {
+    values: Values,
+    frame: Option<usize>,
+    roots: super::gc::Mark,
+}
+
+impl SequenceRow {
+    fn new(vm: &Lua, values: Values) -> Self {
+        Self {
+            values,
+            frame: None,
+            roots: vm.roots.mark(),
+        }
+    }
+
+    fn expose(&mut self, vm: &mut Lua) {
+        if self.frame.is_some() {
+            return;
+        }
+        if let Some(index) = vm.debug_state.locals.len().checked_sub(1) {
+            // The vector's result roots are superseded by editable cells.
+            vm.roots.restore(self.roots);
+            vm.debug_state.locals[index].bindings = std::rc::Rc::default();
+            vm.debug_state.retain_native(self.values.drain(..));
+            vm.debug_state.locals[index].root_for_hook(&mut vm.roots);
+            self.frame = Some(index);
+        }
+    }
+
+    fn get(&self, vm: &Lua, index: usize) -> Value {
+        match self.frame {
+            Some(frame) => vm.debug_state.locals[frame]
+                .bindings
+                .get(index)
+                .map_or(Value::Nil, |(_, slot)| slot.borrow().clone()),
+            None => at(&self.values, index),
+        }
+    }
+
+    fn snapshot(&self, vm: &Lua) -> Values {
+        match self.frame {
+            Some(frame) => vm.debug_state.locals[frame]
+                .bindings
+                .iter()
+                .map(|(_, slot)| slot.borrow().clone())
+                .collect(),
+            None => self.values.clone(),
+        }
+    }
+
+    fn push(&mut self, vm: &mut Lua, value: Value) {
+        if let Some(index) = self.frame {
+            let slot = super::Slot::new(value.into());
+            vm.roots.slot(&slot);
+            std::rc::Rc::make_mut(&mut vm.debug_state.locals[index].bindings)
+                .push((std::rc::Rc::from("(C temporary)"), slot));
+        } else {
+            vm.roots.value(&value);
+            self.values.push(value);
+        }
+    }
+
+    fn pop(&mut self, vm: &mut Lua) -> Value {
+        match self.frame {
+            Some(frame) => std::rc::Rc::make_mut(&mut vm.debug_state.locals[frame].bindings)
+                .pop()
+                .map_or(Value::Nil, |(_, slot)| slot.replace(Value::Nil)),
+            None => self.values.pop().unwrap_or(Value::Nil),
+        }
+    }
+
+    fn results(mut self, vm: &mut Lua, count: usize) -> Values {
+        if self.frame.is_none() {
+            return self.values.split_off(self.values.len() - count);
+        }
+        let mut results: Values = (0..count).map(|_| self.pop(vm)).collect();
+        results.reverse();
+        results
+    }
+}
+
 impl Lua {
     // Resolve only after __len has run. A callable or non-table fallback
     // needs per-key lookup, as does a cycle (raw hits can still succeed).
@@ -348,6 +431,90 @@ impl Lua {
         self.assign_value(dst.clone(), Key::Int(to), value)
     }
 
+    fn sequence_callback(
+        &mut self,
+        row: &mut SequenceRow,
+        operation: super::meta::Operation,
+    ) -> Result<Value> {
+        if let super::meta::Operation::Ready(value) = operation {
+            return Ok(value);
+        }
+        row.expose(self);
+        let mark = self.roots.mark();
+        let result = operation.finish(self);
+        self.roots.restore(mark);
+        result
+    }
+
+    fn sequence_row_length(&mut self, row: &mut SequenceRow) -> Result<i64> {
+        let operation = self.prepare_unary("#", row.get(self, 0))?;
+        let value = self.sequence_callback(row, operation)?;
+        if let Ok(length) = crate::stdlib::integer(&value) {
+            return Ok(length);
+        }
+        self.sequence_length_result(value, &row.snapshot(self))
+    }
+
+    fn sequence_row_read(&mut self, row: &mut SequenceRow, index: i64) -> Result<Value> {
+        let operation = self.lookup_op(row.get(self, 0), Value::Int(index))?;
+        self.sequence_callback(row, operation)
+    }
+
+    fn sequence_row_write(
+        &mut self,
+        row: &mut SequenceRow,
+        dest: usize,
+        index: i64,
+        value: Value,
+        copied: bool,
+    ) -> Result<()> {
+        let target = row.get(self, dest);
+        let mark = self.roots.mark();
+        self.roots.value(&value);
+        let operation = self.assign_op(target.clone(), Value::Int(index), value.clone());
+        #[cfg(all(feature = "c-host", target_os = "linux"))]
+        if self.peer.is_some()
+            && operation.is_err()
+            && let Some(anchor) = self.slow_set_anchor(&target)
+        {
+            let mut args = row.snapshot(self);
+            if copied {
+                args.push(value);
+            }
+            args.push(anchor);
+            self.host_error_frame(|| args)?;
+            return operation.map(drop);
+        }
+        self.roots.restore(mark);
+        let operation = operation?;
+        if matches!(operation, super::meta::Operation::Ready(_)) {
+            return Ok(());
+        }
+        row.expose(self);
+        let mark = self.roots.mark();
+        if copied {
+            row.push(self, value);
+        }
+        operation.finish(self)?;
+        if copied {
+            row.pop(self);
+        }
+        self.roots.restore(mark);
+        Ok(())
+    }
+
+    fn copy_sequence_row(
+        &mut self,
+        row: &mut SequenceRow,
+        from: i64,
+        dest: usize,
+        to: i64,
+    ) -> Result<()> {
+        self.tick()?;
+        let value = self.sequence_row_read(row, from)?;
+        self.sequence_row_write(row, dest, to, value, true)
+    }
+
     // Lua consumes the read result and discards any __newindex
     // results before the next iteration. In particular, a proxy can
     // collect the previous object during the next __index callback.
@@ -413,26 +580,43 @@ impl Lua {
                 return self.base_failure(name, args, usize::from(arg), None, reason);
             }
         };
+        let mut row = SequenceRow::new(self, args);
         if count != 0 {
             let span = count - 1;
             let end = target + span;
-            // Even two plain tables may have an equality handler. It
-            // runs before the copy and can install indexing handlers.
-            let mark = self.roots.mark();
-            let reverse = target > first
-                && target <= last
-                && (dest_arg == 1 || truth(&self.binary_op("==", source.clone(), dest.clone())?));
-            self.roots.restore(mark);
-            let ordered = self.metamethod(&source, "__index").is_some()
-                || self.metamethod(&dest, "__newindex").is_some()
-                || self.test_limits_active();
+            // Freeze the copy direction after the equality callback,
+            // then fetch each source and destination from its live slot.
+            let reverse = if target > first && target <= last {
+                if dest_arg == 1 {
+                    true
+                } else {
+                    let operation = self.prepare_binary("==", source, dest)?;
+                    truth(&self.sequence_callback(&mut row, operation)?)
+                }
+            } else {
+                false
+            };
+            let source = row.get(self, 0);
+            let dest = row.get(self, dest_arg - 1);
+            let callbacks = row.frame.is_some()
+                || self.metamethod(&source, "__index").is_some()
+                || self.metamethod(&dest, "__newindex").is_some();
+            if callbacks {
+                drop((source, dest));
+                for n in 0..count {
+                    let i = if reverse { span - n } else { n };
+                    self.copy_sequence_row(&mut row, first + i, dest_arg - 1, target + i)?;
+                }
+                return Ok(vec![row.get(self, dest_arg - 1)]);
+            }
+            let ordered = self.test_limits_active();
             // A host allocator may refuse growth partway through the
             // move. Keep the same writes visible as the scalar loop.
             #[cfg(feature = "c-host")]
             let ordered = ordered || self.peer.is_some();
             let copy = |vm: &mut Self, n: i64| -> Result<()> {
                 let i = if reverse { span - n } else { n };
-                vm.copy_index(&source, first + i, &dest, target + i, &args)
+                vm.copy_index(&source, first + i, &dest, target + i, &row.values)
             };
             let sparse = match (&source, &dest) {
                 (Value::Table(a), Value::Table(b)) if !ordered && self.budget.is_none() => {
@@ -475,7 +659,7 @@ impl Lua {
                 }
             }
         }
-        Ok(vec![dest])
+        Ok(vec![row.get(self, dest_arg - 1)])
     }
 
     fn concat_callback(
@@ -686,10 +870,20 @@ impl Lua {
             {
                 return self.base_argument(name, args, 1, Some("table"));
             }
-            let len = self.sequence_length(&source, &args)?;
-            let [start, end] = match Self::sequence_indices(&args, 1, [Some(1), Some(len)]) {
+            #[cfg(all(feature = "c-host", target_os = "linux"))]
+            let argc = args.len();
+            let mut row = SequenceRow::new(self, args);
+            let len = self.sequence_row_length(&mut row)?;
+            let indices = if row.frame.is_some() {
+                Self::sequence_indices(&row.snapshot(self), 1, [Some(1), Some(len)])
+            } else {
+                Self::sequence_indices(&row.values, 1, [Some(1), Some(len)])
+            };
+            let [start, end] = match indices {
                 Ok(indices) => indices,
-                Err((index, reason)) => return self.base_integer_error(name, args, index, &reason),
+                Err((index, reason)) => {
+                    return self.base_integer_error(name, row.snapshot(self), index, &reason);
+                }
             };
             // Both endpoints are included. A result list cannot occupy the
             // entire Lua stack, even if the caller discards every result.
@@ -697,7 +891,8 @@ impl Lua {
                 let message = "too many results to unpack";
                 #[cfg(all(feature = "c-host", target_os = "linux"))]
                 if self.peer.is_some() {
-                    return self.host_located_error(args, message.as_bytes().to_vec());
+                    return self
+                        .host_located_error(row.snapshot(self), message.as_bytes().to_vec());
                 }
                 return Err(self.caller_location(message.into()));
             }
@@ -706,11 +901,14 @@ impl Lua {
             }
             let count = start.abs_diff(end) as usize + 1;
             #[cfg(all(feature = "c-host", target_os = "linux"))]
-            if self.peer.is_some() && !self.host_result_space(args.len(), count)? {
-                return self.host_located_error(args, b"too many results to unpack".to_vec());
+            if self.peer.is_some() && !self.host_result_space(argc, count)? {
+                return self.host_located_error(
+                    row.snapshot(self),
+                    b"too many results to unpack".to_vec(),
+                );
             }
             let mut chain = [0; 8];
-            if let Value::Table(id) = source
+            if let Value::Table(id) = row.get(self, 0)
                 && self.budget.is_none()
                 && let Some(tables) = self.sparse_unpack_chain(id, count, &mut chain)
             {
@@ -730,12 +928,22 @@ impl Lua {
                 }
                 return Ok(values);
             }
-            return (start..=end)
-                .map(|i| {
-                    self.tick()?;
-                    self.sequence_read(&source, i)
-                })
-                .collect();
+            let source = row.get(self, 0);
+            if self.metamethod(&source, "__index").is_none() {
+                return (start..=end)
+                    .map(|index| {
+                        self.tick()?;
+                        self.sequence_read(&source, index)
+                    })
+                    .collect();
+            }
+            drop(source);
+            for index in start..=end {
+                self.tick()?;
+                let value = self.sequence_row_read(&mut row, index)?;
+                row.push(self, value);
+            }
+            return Ok(row.results(self, count));
         }
         let target = at(&args, 0);
         if name == "table.move" {
@@ -754,9 +962,9 @@ impl Lua {
         if name == "table.concat" {
             return self.concat_sequence(target, args);
         }
-        let len = self.sequence_length(&target, &args)?;
         match name {
             "table.sort" => {
+                let len = self.sequence_length(&target, &args)?;
                 if self.debug_state.hook_enabled {
                     self.debug_state.sort_prefix(&args, len);
                 }
@@ -774,61 +982,78 @@ impl Lua {
                 Ok(Vec::new())
             }
             "table.insert" => {
-                let end = len.wrapping_add(1);
-                let (pos, value) = match args.as_slice() {
-                    [_, value] => {
-                        self.sequence_write(&target, end, value.clone(), &args, false)?;
-                        return Ok(Vec::new());
-                    }
-                    [_, index, value] => match crate::stdlib::integer(index) {
-                        Ok(pos) => (pos, value),
-                        Err(reason) => return self.base_integer_error(name, args, 2, &reason),
+                let mut row = SequenceRow::new(self, args);
+                let argc = row.values.len();
+                let end = self.sequence_row_length(&mut row)?.wrapping_add(1);
+                let pos = match argc {
+                    2 => end,
+                    3 => match crate::stdlib::integer(&row.get(self, 1)) {
+                        Ok(pos) => pos,
+                        Err(reason) => {
+                            return self.base_integer_error(name, row.snapshot(self), 2, &reason);
+                        }
                     },
                     _ => {
                         let message = "wrong number of arguments to 'insert'";
                         #[cfg(all(feature = "c-host", target_os = "linux"))]
                         if self.peer.is_some() {
-                            return self.host_located_error(args, message.as_bytes().to_vec());
+                            return self.host_located_error(
+                                row.snapshot(self),
+                                message.as_bytes().to_vec(),
+                            );
                         }
                         return Err(self.caller_location(message.into()));
                     }
                 };
-                if !sequence_position(pos, end, true) {
-                    return self.base_failure(name, args, 2, None, "position out of bounds");
+                if argc == 3 && !sequence_position(pos, end, true) {
+                    return self.base_failure(
+                        name,
+                        row.snapshot(self),
+                        2,
+                        None,
+                        "position out of bounds",
+                    );
                 }
                 let mut i = end;
                 while i > pos {
-                    self.copy_index(&target, i - 1, &target, i, &args)?;
+                    self.copy_sequence_row(&mut row, i - 1, 0, i)?;
                     i -= 1;
                 }
-                self.sequence_write(&target, pos, value.clone(), &args, false)?;
+                let value = row.get(self, argc - 1);
+                self.sequence_row_write(&mut row, 0, pos, value, false)?;
+                if row.frame.is_some() {
+                    row.pop(self);
+                }
                 Ok(Vec::new())
             }
             "table.remove" => {
-                let pos = match args.get(1) {
-                    None | Some(Value::Nil) => len,
-                    Some(index) => match crate::stdlib::integer(index) {
+                let mut row = SequenceRow::new(self, args);
+                let len = self.sequence_row_length(&mut row)?;
+                let pos = match row.get(self, 1) {
+                    Value::Nil => len,
+                    index => match crate::stdlib::integer(&index) {
                         Ok(pos) => pos,
-                        Err(reason) => return self.base_integer_error(name, args, 2, &reason),
+                        Err(reason) => {
+                            return self.base_integer_error(name, row.snapshot(self), 2, &reason);
+                        }
                     },
                 };
                 if !sequence_position(pos, len, false) {
-                    return self.base_failure(name, args, 2, None, "position out of bounds");
+                    return self.base_failure(
+                        name,
+                        row.snapshot(self),
+                        2,
+                        None,
+                        "position out of bounds",
+                    );
                 }
-                let value = self.sequence_read(&target, pos)?;
-                #[cfg(all(feature = "c-host", target_os = "linux"))]
-                let args = if self.peer.is_some() && pos < len {
-                    let mut slots = args;
-                    slots.push(value.clone());
-                    slots
-                } else {
-                    args
-                };
+                let value = self.sequence_row_read(&mut row, pos)?;
+                row.push(self, value);
                 for i in pos..len {
-                    self.copy_index(&target, i + 1, &target, i, &args)?;
+                    self.copy_sequence_row(&mut row, i + 1, 0, i)?;
                 }
-                self.assign_value(target.clone(), Key::Int(len.max(pos)), Value::Nil)?;
-                Ok(vec![value])
+                self.sequence_row_write(&mut row, 0, len.max(pos), Value::Nil, true)?;
+                Ok(vec![row.pop(self)])
             }
             _ => Err(format!("unknown table function {name}")),
         }

@@ -3148,6 +3148,15 @@ only for a sequence copy, then appends the anchor. The raw lookup
 transcript and dispatch failure are inputs. Error installation and
 effects inside callbacks remain outside this projection.
 
+The mutable sequence tests in
+[`mutable-sequence-arguments.lua`](../tests/lua/mutable-sequence-arguments.lua)
+compare edits during length, equality, read, and write callbacks against
+Lua 5.5.1. They cover selection of live targets and edits to previously
+pushed results, including collection after those edits. The sparse
+unpack source guard checks selection from the live first slot after
+length returns. The scalar root and sparse models cover their
+source-checked paths, and Lua tests exercise the editable frame.
+
 ## In-place sorting
 
 The [sort proof](table_sort.rs) checks the runtime pivot and partition
