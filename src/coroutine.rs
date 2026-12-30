@@ -301,6 +301,11 @@ impl Threads {
     }
 
     fn switch(&mut self, id: usize, state: &mut super::debug::DebugState) -> usize {
+        // A host may resume the main thread directly. It already owns
+        // the current hooks and any suspended or failed debug frames.
+        if self.current == id {
+            return id;
+        }
         let previous = std::mem::replace(&mut self.current, id);
         let next = self.debug.remove(&id).unwrap_or_default();
         self.debug.insert(previous, std::mem::replace(state, next));
@@ -1044,14 +1049,14 @@ impl Lua {
         }
         let closing_self = self.threads.closing_self();
         if closing_self {
-            // Reset discards the caller's stack prefix even on success.
-            #[cfg(feature = "c-host")]
-            self.threads.peer_prefix.remove(&id);
             self.pending_error = None;
             self.threads.yield_depth = None;
             outcome = self
                 .finish_close(std::mem::take(&mut stack), Ok(()))
                 .map(|()| Stop::Return(Vec::new()));
+            // Reset discards the caller prefix after its close methods run.
+            #[cfg(feature = "c-host")]
+            self.threads.peer_prefix.remove(&id);
         }
         self.threads.yield_depth = depth;
         self.roots.restore(mark);
@@ -1092,6 +1097,8 @@ impl Lua {
 
     fn finish_close(&mut self, stack: Stack, mut outcome: Result<()>) -> Result<()> {
         self.threads.self_close = None;
+        #[cfg(feature = "c-host")]
+        let base = self.take_base_closers();
         for activation in stack.into_iter().rev() {
             if let Activation::Api(frame) = activation {
                 outcome = frame.close(self, outcome);
@@ -1107,6 +1114,10 @@ impl Lua {
         while !self.debug_state.stack.is_empty() {
             self.debug_state.pop();
         }
+        #[cfg(feature = "c-host")]
+        if !base.is_empty() {
+            outcome = self.unwind(base, outcome);
+        }
         outcome
     }
 
@@ -1119,10 +1130,15 @@ impl Lua {
         {
             self.threads.swap_peer_slots(id, &mut slots);
         }
-        self.close_target(id, false)
+        self.close_target(id, false, false)
     }
 
-    fn close_target(&mut self, id: usize, remote_main: bool) -> Result<Option<Value>> {
+    fn close_target(
+        &mut self,
+        id: usize,
+        remote_main: bool,
+        shutdown: bool,
+    ) -> Result<Option<Value>> {
         if !remote_main && id == self.threads.current {
             if id == 0 {
                 return Err("cannot close main thread".into());
@@ -1145,6 +1161,8 @@ impl Lua {
             .insert(id, State::Active { yieldable: false })
         {
             Some(State::Suspended(stack)) => (stack, Ok(())),
+            // lua_close starts with LUA_OK even for an errored main thread.
+            Some(State::Failed(stack, _, _)) if shutdown => (stack, Ok(())),
             Some(State::Failed(stack, error, _)) => {
                 self.pending_error = Some(error);
                 (stack, Err("coroutine failed".to_owned()))
@@ -1374,17 +1392,22 @@ impl Lua {
         };
         match name {
             "coroutine.status" => Ok(vec![bytes(self.threads.status(id))]),
-            "coroutine.isyieldable" => Ok(vec![Value::Bool(
-                id != 0
-                    && if id == current {
-                        self.threads.yield_depth == Some(self.depth)
-                    } else {
-                        !matches!(
-                            self.threads.states.get(&id),
-                            Some(State::Active { yieldable: false })
-                        )
-                    },
-            )]),
+            "coroutine.isyieldable" => {
+                let state = self.threads.states.get(&id);
+                // Only a host resume or reset installs a main-thread state.
+                // Both clear the original non-yieldable base in Lua 5.5.
+                let yieldable = if id == 0 && state.is_none() {
+                    false
+                } else if id == current {
+                    self.threads.yield_depth == Some(self.depth)
+                        || (id == 0
+                            && self.depth == 0
+                            && !matches!(state, Some(State::Active { .. })))
+                } else {
+                    !matches!(state, Some(State::Active { yieldable: false }))
+                };
+                Ok(vec![Value::Bool(yieldable)])
+            }
             "coroutine.resume" => {
                 args.remove(0);
                 match self.resume_thread(id, args) {
@@ -2033,6 +2056,29 @@ impl Lua {
         result
     }
 
+    // These markers predate lua_resume. The callback stack exposed by
+    // a yield or failure is distinct from the caller's base slots.
+    fn take_base_closers(&mut self) -> Values {
+        let id = self.threads.current;
+        let Some(markers) = self.peer.as_mut().and_then(|peer| peer.closing.remove(&id)) else {
+            return vec![];
+        };
+        if markers.is_empty() {
+            return vec![];
+        }
+        let prefix = self.threads.peer_prefix.get(&id);
+        let slots = prefix.or_else(|| self.threads.test_slots.get(&id));
+        let base: Values = markers
+            .into_iter()
+            .filter_map(|index| slots?.get(index.checked_sub(1)?).cloned())
+            .collect();
+        self.roots.values(&base);
+        if prefix.is_none() {
+            self.threads.test_slots.remove(&id);
+        }
+        base
+    }
+
     pub(super) fn host_slots(&mut self, id: usize) -> &mut Values {
         self.threads.test_slots.entry(id).or_default()
     }
@@ -2049,7 +2095,8 @@ impl Lua {
             self.threads.peer_prefix.entry(id).or_default();
             self.threads.expose_peer_slots(id, &mut slots);
             self.threads.test_slots.insert(id, slots);
-        } else if let Some(mut prefix) = self.threads.peer_prefix.remove(&id)
+        } else if outcome.is_ok()
+            && let Some(mut prefix) = self.threads.peer_prefix.remove(&id)
             && !prefix.is_empty()
         {
             prefix.extend(outcome?);
@@ -2071,6 +2118,7 @@ impl Lua {
         id: usize,
         slots: &mut Values,
         nargs: usize,
+        closing: &mut Vec<usize>,
     ) -> Result<(i64, Vec<u8>)> {
         let i = slots.len().checked_sub(nargs).ok_or("stack underflow")?;
         let args = slots.split_off(i);
@@ -2107,7 +2155,25 @@ impl Lua {
                 }
             }
         }
+        // A self-close can consume the base markers before resume returns.
+        let parked = !closing.is_empty();
+        if parked {
+            self.peer
+                .as_mut()
+                .unwrap()
+                .closing
+                .insert(id, std::mem::take(closing));
+        }
         let outcome = self.resume_target(id, args, main);
+        if parked {
+            *closing = self
+                .peer
+                .as_mut()
+                .unwrap()
+                .closing
+                .remove(&id)
+                .unwrap_or_default();
+        }
         let (status, values) = match outcome {
             Ok(out) => (self.host_status(id), out),
             Err(err) => {
@@ -2122,8 +2188,8 @@ impl Lua {
         if status == 1 {
             self.threads.peer_prefix.entry(id).or_default();
             self.threads.expose_peer_slots(id, slots);
-        } else if let Some(prefix) = self.threads.peer_prefix.remove(&id)
-            && status == 0
+        } else if status == 0
+            && let Some(prefix) = self.threads.peer_prefix.remove(&id)
         {
             *slots = prefix;
         }
@@ -2131,7 +2197,13 @@ impl Lua {
         let n = resume_count(true, status == 1, slots.len(), yielded).ok_or("stack overflow")?;
         Ok((status, n.to_le_bytes().to_vec()))
     }
-    pub(super) fn host_reset(&mut self, id: usize, slots: &mut Values) -> Result<i64> {
+    pub(super) fn host_reset(
+        &mut self,
+        id: usize,
+        slots: &mut Values,
+        closing: &mut Vec<usize>,
+        shutdown: bool,
+    ) -> Result<i64> {
         // A main state driven by lua_resume has a base recovery point
         // too. Limit this exception to the active C host entry.
         if id == 0
@@ -2151,10 +2223,14 @@ impl Lua {
                 // luaD_seterrorobj reads top - 1 for LUA_ERRRUN. If the
                 // caller popped every slot, that is the failed function.
                 let top = slots.last().or_else(|| {
-                    self.threads
-                        .debug
-                        .get(&id)
-                        .and_then(|state| state.stack.last())
+                    if id == self.threads.current {
+                        self.debug_state.stack.last()
+                    } else {
+                        self.threads
+                            .debug
+                            .get(&id)
+                            .and_then(|state| state.stack.last())
+                    }
                 });
                 if let Some(value) = top {
                     *error = value.clone();
@@ -2163,10 +2239,25 @@ impl Lua {
             }
             _ => None,
         };
+        let main = id == 0 && self.depth == 0;
+        if !closing.is_empty()
+            && (id != self.threads.current || main)
+            && !matches!(self.threads.states.get(&id), Some(State::Active { .. }))
+        {
+            self.threads
+                .peer_prefix
+                .entry(id)
+                .or_insert_with(|| slots.clone());
+            self.peer
+                .as_mut()
+                .unwrap()
+                .closing
+                .insert(id, std::mem::take(closing));
+        }
         if self.threads.visible_callback(id) {
             self.threads.swap_peer_slots(id, slots);
         }
-        let err = self.close_target(id, id == 0 && self.depth == 0)?;
+        let err = self.close_target(id, main, shutdown)?;
         *slots = Vec::new();
         if let Some(e) = err {
             // A closer can replace the original error. Preserve the

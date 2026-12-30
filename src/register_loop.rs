@@ -324,7 +324,11 @@ pub(super) fn accelerate(vm: &mut Lua, r: &Frame, a: usize, len: usize) -> Resul
         || vm.collector.due()
         || vm.depth >= 16
         || vm.test_heap.is_some()
-        || r.owner.is_some()
+        // Both ordinary and suspendable frames now have closure owners.
+        // A host can also resume thread zero. Its yield depth stays set.
+        || vm.threads.current != 0
+        || vm.threads.yield_depth.is_some()
+        || !vm.upvalue_ids.joined.is_empty()
         || r.top.is_some()
     {
         return Ok(());
@@ -484,4 +488,51 @@ fn complete_batch_matches_widened_sum() {
     );
     let last = i128::from(x) + 1023 * i128::from(delta);
     assert_eq!(Update::Index(0).batch(value, x, delta, 1024), last as i64);
+}
+
+#[test]
+fn owned_main_frame_batches_only_after_resuming_ordinary_dispatch() -> Result<()> {
+    let source = b"local n=0; for i=1,17 do n=n+1 end; return n";
+    let p = crate::codegen::compile_chunk(source, b"=owned")?;
+    let pc = p
+        .code
+        .iter()
+        .position(|word| I(*word).opcode() == Ok(Forprep))
+        .unwrap();
+    let prep = I(p.code[pc]);
+    let a = prep.a();
+    let mut vm = Lua::new();
+    let function = Rc::new(ByteFn::loaded(p, Value::Table(0)));
+    let mut r = Frame::new(function.clone(), vec![])?;
+    let id = vm.alloc_function(None);
+    vm.byte_functions.insert(id, function);
+    r.owner = Some(id);
+    r.pc = pc + 1;
+    r.write(0, Int(0))?;
+    r.write(a, Int(16))?;
+    r.write(a + 1, Int(1))?;
+    r.write(a + 2, Int(1))?;
+    vm.threads.current = 1;
+    accelerate(&mut vm, &r, a, prep.bx())?;
+    vm.threads.current = 0;
+    vm.threads.yield_depth = Some(1);
+    accelerate(&mut vm, &r, a, prep.bx())?;
+    vm.threads.yield_depth = None;
+    vm.debug_state.hook_enabled = true;
+    accelerate(&mut vm, &r, a, prep.bx())?;
+    vm.debug_state.hook_enabled = false;
+    vm.set_budget(Some(100));
+    accelerate(&mut vm, &r, a, prep.bx())?;
+    vm.set_budget(None);
+    vm.upvalue_ids
+        .joined
+        .insert(id, r.function.upvalues.clone());
+    accelerate(&mut vm, &r, a, prep.bx())?;
+    vm.upvalue_ids.joined.remove(&id);
+    assert_eq!(r.read(0)?, Int(0));
+    accelerate(&mut vm, &r, a, prep.bx())?;
+    assert_eq!(r.read(0)?, Int(16));
+    assert_eq!(r.read(a)?, Int(0));
+    assert_eq!(r.read(a + 2)?, Int(17));
+    Ok(())
 }

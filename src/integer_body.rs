@@ -38,6 +38,10 @@ enum Op {
 }
 
 impl Op {
+    fn commutative(self) -> bool {
+        matches!(self, Op::Add | Op::Mul | Op::And | Op::Or | Op::Xor)
+    }
+
     #[inline]
     fn eval(&self, a: i64, b: i64) -> i64 {
         match self {
@@ -116,6 +120,20 @@ impl<'a> Source<'a> {
         match self {
             Self::Read(input) => Some(input),
             Self::Binary(..) => None,
+        }
+    }
+
+    // Return the invariant or induction operand and whether the
+    // accumulator was on the right. A doubled accumulator is neither.
+    fn accumulator(&self, dest: &Slot) -> Option<(Op, Input<'a>, bool)> {
+        let Self::Binary(left, op, right) = *self else {
+            return None;
+        };
+        let same = |input| matches!(input, Input::Local(slot) if Rc::ptr_eq(slot, dest));
+        match (same(left), same(right)) {
+            (true, false) => Some((op, right, false)),
+            (false, true) if op.commutative() => Some((op, left, true)),
+            _ => None,
         }
     }
 
@@ -415,11 +433,10 @@ pub(super) fn execute(
         Store {
             dest: Dest::Local(dest),
             update: None,
-            source: Source::Binary(Input::Local(lhs), op, rhs),
+            source,
         },
     ] = stores.as_slice()
-        && Rc::ptr_eq(dest, lhs)
-        && !matches!(rhs, Input::Local(slot) if Rc::ptr_eq(dest, slot))
+        && let Some((op, rhs, swapped)) = source.accumulator(dest)
     {
         let Value::Int(mut acc) = *dest.borrow() else {
             return Ok(false);
@@ -431,9 +448,17 @@ pub(super) fn execute(
         loop {
             // Publish completed iterations before polling so a protected
             // interrupt observes the same writes as the ordinary evaluator.
-            let (value, next_operand, tail) = run_batch(op, acc, operand, delta, remaining);
+            // Commuted expressions used the generic residual-count
+            // polling schedule. Preserve its initial partial batch.
+            let boundary = if swapped {
+                identity_batch(0, remaining)
+            } else {
+                None
+            };
+            let count = boundary.map_or(remaining, |(n, _, _)| n as u64 - 1);
+            let (value, next_operand, tail) = run_batch(&op, acc, operand, delta, count);
             dest.replace(Value::Int(value));
-            let Some(next) = tail else {
+            let Some(next) = boundary.map(|(_, _, left)| left).or(tail) else {
                 return Ok(true);
             };
             (acc, operand, remaining) = (value, next_operand, next);
@@ -603,6 +628,9 @@ fn batch_single_step_matches_store() {
     let (value, next, tail) = run_batch(&op, acc, operand, delta, 0);
     let source = Source::Binary(Input::Constant(acc), op, Input::Index);
     assert_eq!(value, source.eval(operand));
+    if op.commutative() {
+        assert_eq!(value, op.eval(operand, acc));
+    }
     assert_eq!(next, (i128::from(operand) + i128::from(delta)) as i64);
     assert!(tail.is_none());
 }
@@ -688,6 +716,32 @@ print(n)
     assert_eq!(
         vm.take_output(),
         b"3\t14352\n16401\t16402\n17431\t16402\n824\n"
+    );
+    Ok(())
+}
+
+#[test]
+fn commuted_accumulators_preserve_wrapping_and_decline_reversed_subtraction() -> super::Result<()> {
+    let source = br#"local n=math.maxinteger
+for i=8193,1,-2 do n=i+n end
+print(n)
+for i=1,1030 do n=i-n end
+print(n)
+local a=1
+for i=1,9 do a=a+a end
+print(a)
+local b=13
+for i=1,2049 do b=i~b end
+print(b)
+local c=7
+for i=1,1025 do c=3*c end
+print(c)
+"#;
+    let mut vm = Lua::new();
+    vm.run(source)?;
+    assert_eq!(
+        vm.take_output(),
+        b"-9223372036837990400\n-9223372036837989885\n512\n12\n-1260677205412802539\n"
     );
     Ok(())
 }

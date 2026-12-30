@@ -252,29 +252,50 @@ impl Lua {
     }
 }
 
+const OS_NAMES: &[&str] = &[
+    "os.clock",
+    "os.exit",
+    "os.date",
+    "os.time",
+    "os.difftime",
+    "os.setlocale",
+];
+
+fn os_table() -> super::Table {
+    let mut table = super::Table::new();
+    table.reserve_fields(OS_NAMES.len());
+    table.install_natives("os.".len(), OS_NAMES);
+    table
+}
+
+impl Lua {
+    /// Standalone defaults, including the UTC calendar and command errors.
+    /// Environment access and filesystem access still require separate opt-in.
+    pub fn new_command() -> Self {
+        let mut lua = Self::new();
+        // Both bootstrap tables have reserved capacity and no guest edits.
+        // Keep the same table ID and insertion order as a later enable_os.
+        let id = lua.tables.len();
+        lua.tables.push(super::TableSlot::new(os_table));
+        lua.clock_origin = Some(Instant::now());
+        for table in [0, lua.modules[2]] {
+            lua.tables[table].install_field(b"os", Value::Table(id));
+        }
+        lua.enable_command_diagnostics();
+        lua
+    }
+}
+
 impl Lua {
     /// Install UTC calendar functions and a host-managed os.exit request.
     /// os.clock measures monotonic elapsed seconds since installation.
     /// No shell, environment, locale mutation, or filesystem access is granted.
     pub fn enable_os(&mut self) {
-        const NAMES: &[&str] = &[
-            "os.clock",
-            "os.exit",
-            "os.date",
-            "os.time",
-            "os.difftime",
-            "os.setlocale",
-        ];
         let (id, refresh) = match self.get_literal(0, b"os") {
             Value::Table(id) => (id, true),
             _ => {
                 let id = self.alloc();
-                self.tables[id] = super::TableSlot::new(|| {
-                    let mut table = super::Table::new();
-                    table.reserve_fields(NAMES.len());
-                    table.install_natives("os.".len(), NAMES);
-                    table
-                });
+                self.tables[id] = super::TableSlot::new(os_table);
                 (id, false)
             }
         };
@@ -284,7 +305,7 @@ impl Lua {
         }
         // Existing tables can contain guest changes and extra host entries.
         if refresh {
-            for &name in NAMES {
+            for &name in OS_NAMES {
                 self.set(id, Key::literal(&name.as_bytes()[3..]), Value::Native(name));
             }
         }

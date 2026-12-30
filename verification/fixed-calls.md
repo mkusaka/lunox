@@ -86,12 +86,14 @@ The source checker links five production kernels to the sequence proof.
 in the emitted words. The proof establishes the absence of both in these
 arithmetic bodies, scans the complete emitted code, and runs the
 production `specialize_return` on both the explicit and implicit returns.
-The rewrite rejects invalid opcodes, leaves unrelated instructions and
-other result counts unchanged and preserves A and B for short returns.
-The proof compares every returned value before and after rewriting,
-including nil padding. The proof includes the full specialization loop and both
-eligibility tests preceding the scan. Nonzero flags or a direct child
-with any in-stack upvalue prevent every rewrite. The model projects
+The rewrite rejects invalid opcodes and leaves unrelated instructions
+unchanged. For RETURN and TAILCALL it clears K and preserves A, B and C.
+Only a RETURN with no hidden-argument adjustment and B equal to one or
+two changes its opcode to RETURN0 or RETURN1. The proof compares every
+fixed result before and after rewriting, including nil padding. It covers
+the full specialization loop and the eligibility checks. Unsupported
+flag values, TBC, TFORPREP, or a direct child with any in-stack upvalue
+prevent every rewrite. The model projects
 child prototypes onto their upvalue lists and upvalues onto their
 in-stack bit. It assumes that lexical analysis populated these fields
 correctly. The encoder regression checks

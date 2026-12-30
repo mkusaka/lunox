@@ -38,6 +38,7 @@ KERNELS = [
     ("vm", "fragments/ordinary", "finish_close_error"),
     ("bytevm", "fragments/pending", "advance_close"),
     ("bytevm", "fragments/pending", "pending_results"),
+    ("bytevm", "fragments/pending", "commit_return"),
     ("coroutine", "fragments/protected", "protected_boundary"),
     ("coroutine", "fragments/protected", "recovery_handler"),
     ("coroutine", "fragments/protected", "suspend_closer"),
@@ -55,7 +56,7 @@ KERNELS = [
     ("storage", "deferred", "compact_sparse"),
     ("storage", "deferred", "field_candidate"),
     ("codegen", "fragments/sequence", "specialize_code"),
-    ("codegen", "fragments/sequence", "short_returns_allowed"),
+    ("codegen", "fragments/sequence", "return_rewrite_allowed"),
     ("codegen", "fragments/sequence", "captures_stack"),
     ("codegen", "fragments/sequence", "has_closer"),
     ("codegen", "fragments/sequence", "specialize_return"),
@@ -135,7 +136,7 @@ KERNELS = [
     ("storage", "migration", "migration_slot"),
     ("table_growth", "migration", "sparse_remainder"),
     ("table_growth", "migration", "select_prefix"),
-    ("storage", "migration", "guest_storage"),
+    ("storage", "bitmap", "guest_storage"),
     ("host_copies", "copies", "shared_identity"),
     ("host_copies", "copies", "next_copy"),
     ("host_copies", "copies", "owner_alive"),
@@ -216,8 +217,10 @@ KERNELS = [
     ("ops", "floor", "floor_pair"),
     ("gc", "guest_layout", "closure_bytes"),
     ("gc", "guest_layout", "string_bytes"),
-    ("gc", "guest_layout", "userdata_bytes"),
+    ("host_lifetime", "guest_layout", "external_bytes"),
+    ("gc", "bitmap", "userdata_bytes"),
     ("gc", "finalization", "pend_finalizer"),
+    ("gc", "finalization", "combine_finalizers"),
     ("reader", "finalization", "standard_stream"),
     ("reader", "finalization", "plain_stream"),
     ("gc", "finalization", "begin_finalization"),
@@ -723,6 +726,29 @@ def check(module, model, name):
     }"""
         if rust.count(host) != 1:
             raise ValueError("review host credit and sweep quota against host_to_pause")
+    if name == "combine_finalizers":
+        dispatch = """    fn finalize(&mut self, pending: Vec<usize>) {
+        let pending = combine_finalizers(pending, &mut self.finalizers.deferred);
+        if pending.is_empty() {
+            return;
+        }
+        if self.finalizers.busy || (self.test_heap.is_some() && self.reserve_finalizer().is_err()) {
+            self.finalizers.deferred = pending;
+            return;
+        }
+        #[cfg(feature = "c-host")]
+        if !self.reserve_host_finalizers().unwrap_or(false) {
+            self.finalizers.deferred = pending;
+            return;
+        }
+        let original = self.pending_error.take();
+        let busy = begin_finalization(&mut self.finalizers.busy, &mut self.debug_state.busy);
+        let mut exit = None;
+        let mark = self.roots.mark();
+        for id in pending.into_iter().rev() {
+            self.finalizers.set_registered(id, false);"""
+        if rust.count(dispatch) != 1:
+            raise ValueError("review deferred finalizer retry and reverse dispatch order")
     if name == "pop_mark":
         readers = (ROOT / "src/reader.rs").read_text(encoding="utf8")
         reader_roots = """    pub(super) fn roots(&self) -> impl Iterator<Item = usize> {
@@ -782,6 +808,7 @@ def check(module, model, name):
         queue.extend(self.readers.roots().map(Object::Table));
         queue.push(Object::Table(self.registry));
         queue.extend(self.modules.map(Object::Table));
+        queue.extend(self.finalizers.deferred.iter().copied().map(Object::Table));
         let minor = !full && self.collector.mode == Mode::Generational && !self.collector.major;
         if minor {
             queue.extend(self.collector.old.iter().copied());
@@ -1256,7 +1283,13 @@ def check(module, model, name):
         if (source.count(resolve) != 1 or collector.count(roots) != 1
                 or rust.count(refresh) != 1 or rust.count("self.live_upvalue(r, ") != 4
                 or source.count("env.resolve(self, name, slot)") < 3
-                or source.count("env.rebound(self).is_none()") != 1):
+                or source.count("env.rebound(self).is_none()") != 3
+                or source.count("env.rebound(self).is_none()\n"
+                                "                    && integer_body::execute(self, env,") != 1
+                or source.count("env.rebound(self).is_none()\n"
+                                "            && let Some(values) = self.simple_string_call(env,") != 1
+                or source.count("env.rebound(self).is_none()\n"
+                                "                        && transform.run(self, env,") != 1):
             raise ValueError("review capture binding identity or owner roots")
         methods = re.findall(r"^    fn direct_captures\(.*?^    \}$", rust, re.M | re.S)
         if len(methods) != 1:
@@ -1469,6 +1502,23 @@ def check(module, model, name):
                      "for cell in &self.closers.values {\n            vm.roots.slot(cell);"):
             if rust.count(call) != 1:
                 raise ValueError("close cell selection or roots changed")
+    if name == "commit_return":
+        clauses = """        while i < values.len()
+            invariant
+                i<=values.len()==old(values).len(),
+                start+values.len()==end<=regs.len(),
+                forall |j:int| 0<=j<i ==> #[trigger] values@[j]==regs@[start+j],
+            decreases values.len()-i,
+        {"""
+        read = """fn live_result(cell: &Slot) -> Value {
+    cell.borrow().clone()
+}"""
+        if verus.count(clauses) != 1 or rust.count(read) != 1:
+            raise ValueError("review live return loop annotations and slot read")
+        if (rust.count("let start = Instruction(p.code[r.pc - 1]).a();") != 1 or
+                rust.count("commit_return(start, &r.regs, &mut values)") != 1):
+            raise ValueError("review final return start or live register bank")
+        verus = verus.replace(clauses, "        while i < values.len() {")
     if name == "advance_close":
         for call in ("match advance_close(&mut r.closers, &mut r.closing)",
                      "vm.roots.values(pending_results(&self.closing));",
@@ -1665,7 +1715,7 @@ def check(module, model, name):
         if verus.count(clauses) != 1:
             raise ValueError("captures_stack annotations changed")
         verus = verus.replace(clauses, "        while i < slots.len() {")
-    if name == "short_returns_allowed":
+    if name == "return_rewrite_allowed":
         clauses = """        while i < children.len()
             invariant
                 i <= children.len(),
@@ -1673,7 +1723,7 @@ def check(module, model, name):
             decreases children.len()-i,
         {"""
         if verus.count(clauses) != 1:
-            raise ValueError("short_returns_allowed annotations changed")
+            raise ValueError("return_rewrite_allowed annotations changed")
         verus = verus.replace(clauses, "        while i < children.len() {")
     if name == "specialize_code":
         clauses = """        while i < code.len()
@@ -1823,6 +1873,41 @@ def check(module, model, name):
     if name == "constant_words":
         if rust.count("const SMALL: usize = 8;") != 1:
             raise ValueError("compiler inline literal capacity changed")
+    if name == "external_bytes":
+        gc = (ROOT / "src/gc.rs").read_text(encoding="utf8")
+        exports = """                    bytes += strings.charge(super::ByteKey::Borrowed(b"not enough memory"));
+                    for (length, key) in peer.string_exports() {
+                        bytes += match key {
+                            Some(key) => strings.charge(key),
+                            None => string_bytes(length, true),
+                        };
+                    }
+                    for (ptr, owned) in peer.external_layout() {
+                        strings.external.insert(ptr);
+                        bytes += super::host_lifetime::external_bytes(owned);
+                    }"""
+        if gc.count(exports) != 1:
+            raise ValueError("review export and external string census order")
+    if name == "string_bytes":
+        charge = """impl StringCensus {
+    fn charge(&mut self, key: super::ByteKey) -> u128 {
+        #[cfg(feature = "c-host")]
+        if let super::ByteKey::Shared(bytes) = &key
+            && self.external.contains(&Rc::as_ptr(bytes))
+        {
+            return 0;
+        }
+        let len = key.as_slice().len();
+        let fresh = if len <= 40 {
+            self.short.insert(key)
+        } else {
+            self.long.insert(key.as_slice().as_ptr())
+        };
+        string_bytes(len, fresh)
+    }
+}"""
+        if rust.count(charge) != 1:
+            raise ValueError("review external owner exclusion and string identity projection")
     if name == "string_field":
         if rust.count("small: [&'a [u8]; 12],") != 1:
             raise ValueError("chunk inline string capacity changed")
@@ -2213,6 +2298,7 @@ def check(module, model, name):
                     id != self.stdout_id && !self.readers.roots().any(|root| root == id)
                 });
             if self.finalizers.busy
+                || !self.finalizers.deferred.is_empty()
                 || may_finalize
                 || c.observations.is_some()
                 || !c.work.is_empty()
@@ -2328,6 +2414,29 @@ def check(module, model, name):
                 or any(vm.count(field) != 1 for field in fields)):
             raise ValueError("review sweep metadata projection")
         gc = (ROOT / "src/gc.rs").read_text(encoding="utf8")
+        header = "let mut bytes = (self.tables.len() - self.free_tables.len()) as u128 * 48;"
+        replace_header = """                for (id, table) in self.tables.iter().enumerate() {
+                    // Private library templates belong to the adapter.
+                    // Sweeping a slot clears its flag before arena reuse.
+                    #[cfg(feature = "c-host")]
+                    if let Some(peer) = &self.peer
+                        && peer.templates.get(id) == Some(&true)
+                    {
+                        bytes -= 48;
+                        continue;
+                    }
+                    if let Some(payload) = self.test_userdata_len(id) {
+                        let slots = self.test_user_slots(id).unwrap_or(0);
+                        // Replace the placeholder table header and exclude
+                        // its storage, but still visit strings in user values.
+                        bytes = bytes - 48 + userdata_bytes(payload, slots);
+                    } else {
+                        bytes += table.guest_storage_bytes();
+                    }"""
+        storage = (ROOT / "src/storage.rs").read_text(encoding="utf8")
+        capacity = "guest_storage(self.array.capacity(), self.sparse.capacity())"
+        if gc.count(header) != 1 or gc.count(replace_header) != 1 or storage.count(capacity) != 1:
+            raise ValueError("review template and userdata table header deductions")
         sweep = gc.split("    fn sweep(&mut self,", 1)[1].split("\n    }", 1)[0]
         detach = verus.split("    fn detach(&mut self,obj:Object)", 1)[1].split("\n    }", 1)[0]
         pattern = (r"(?m)^ *(Object::(?:Table|Function)\(id\) => \{|"
@@ -2335,11 +2444,33 @@ def check(module, model, name):
                    r"\.(?:remove|forget_wrapper)\(&?id\);)$")
         clear = """                forget_template(&mut self.templates,id);
                 self.metatables.remove(&id);
+                self.users.forget(id);
                 self.readers.remove(id);"""
         peer = (ROOT / "src/host_api.rs").read_text(encoding="utf8")
         initial = """            templates: (0..vm.tables.len())
                 .map(|id| id != 0 && id != vm.registry)
                 .collect(),"""
+        memory = (ROOT / "src/test_memory.rs").read_text(encoding="utf8")
+        lifetime = (ROOT / "src/host_lifetime.rs").read_text(encoding="utf8")
+        layout = """    pub(super) fn test_userdata_len(&self, id: usize) -> Option<usize> {
+        #[cfg(feature = "c-host")]
+        if let Some(obj) = self.peer.as_ref().and_then(|p| p.objects.get(&id)) {
+            return Some(obj.1);
+        }
+        Some(self.test_heap.as_ref()?.userdata.get(&id)?.0.len())
+    }
+
+    pub(super) fn test_user_slots(&self, id: usize) -> Option<usize> {
+        #[cfg(feature = "c-host")]
+        if let Some(obj) = self.peer.as_ref().and_then(|p| p.objects.get(&id)) {
+            return Some(obj.2);
+        }
+        Some(self.test_heap.as_ref()?.userdata.get(&id)?.1)
+    }"""
+        if (memory.count(layout) != 1 or memory.count("self.userdata.remove(&id);") != 1
+                or lifetime.count("Kind::Userdata => self.0,") != 1
+                or peer.count("objects: std::collections::HashMap<usize, (Handle, usize, usize)>,") != 1):
+            raise ValueError("review userdata priority, removal or wire projection")
         if (detach.count(clear) != 1 or peer.count(initial) != 1
                 or peer.count("templates: Vec<bool>,") != 1):
             raise ValueError("review initial template visibility or clearing order")
@@ -2430,7 +2561,7 @@ def check_register_fragment():
         raise ValueError("opcode list changed")
     constants = (ROOT / "verification/fragments/constants.rs").read_text(encoding="utf8")
     wire = re.findall(r"(\w+) = (\d+)", constants.split("enum Wire {", 1)[-1].split("}", 1)[0])
-    if wire != [(names[tag], str(tag)) for tag in (3, 4, 55, 70, 71, 72, 75, 84)]:
+    if wire != [(names[tag], str(tag)) for tag in (3, 4, 55, 69, 70, 71, 72, 75, 84)]:
         raise ValueError("constant and return proof wire projection changed")
     # Each variant must occur exactly once in the decoder contract and
     # once in its executable body, at the same wire discriminant.

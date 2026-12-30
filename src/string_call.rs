@@ -251,3 +251,25 @@ print(n)
     assert_eq!(registers.take_output(), b"19\n");
     Ok(())
 }
+
+#[test]
+fn joined_string_operands_follow_the_new_cell_on_direct_calls_and_loops() -> super::Result<()> {
+    let source = br#"
+        local x,y='old','abc'
+        local function donor() return y end
+        local function f()
+            local before=x
+            debug.upvaluejoin(f,1,donor,1)
+            local direct=string.upper(x)
+            for i=1,1025 do x=string.reverse(x) end
+            return before,direct,x
+        end
+        local a,b,c=f()
+        assert(a=='old' and b=='ABC' and c=='cba')
+        assert(x=='old' and y=='cba')
+    "#;
+    Lua::new().run(source)?;
+    let p = crate::codegen::compile_chunk(source, b"=joined-string")?;
+    Lua::new().run_bytecode(&crate::chunk::dump(&p, false)?)?;
+    Ok(())
+}

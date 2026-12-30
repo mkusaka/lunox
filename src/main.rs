@@ -343,12 +343,10 @@ fn run() -> Result<ExitCode, String> {
         io::stdout().flush().map_err(|e| e.to_string())?;
         return Ok(ExitCode::SUCCESS);
     }
-    let mut lua = Lua::new();
+    let mut lua = Lua::new_command();
     if let Some(work) = pattern_work {
         lua.set_pattern_work(work);
     }
-    lua.enable_os();
-    lua.enable_command_diagnostics();
     if files {
         lua.set_debug_console(io::BufReader::with_capacity(1, io::stdin()), io::stderr());
     }

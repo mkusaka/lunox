@@ -179,6 +179,7 @@ enum Varargs {
 struct Env {
     // Only compare statement identities. Resolve line numbers lazily on errors.
     statement: usize,
+    closing: bool,
     bindings: locals::Bindings,
     // Compare slot identity with the declaring closure to distinguish
     // captures from same-named locals introduced in the current frame.
@@ -327,6 +328,7 @@ enum Flow {
     Continue,
     Break,
     Return(Values),
+    Returning(Box<locals::Returning>),
     TailCall(Value, Values),
 }
 
@@ -1605,6 +1607,7 @@ impl Lua {
             && !self.debug_state.hook_enabled
             && self.budget.is_none()
             && self.depth < 16
+            && env.rebound(self).is_none()
             && let Some(values) = self.simple_string_call(env, target, args)
         {
             self.debug_state.source_line(*line);
@@ -1871,6 +1874,7 @@ impl Lua {
             }
             let mut env = Env {
                 statement: 0,
+                closing: false,
                 bindings: Default::default(),
                 captured: Some(closure.clone()),
                 owner: Some(id),
@@ -1910,6 +1914,7 @@ impl Lua {
                 Flow::Break => return Err("break outside loop".into()),
                 Flow::Goto(label) => return Err(format!("no visible label '{label}'")),
                 Flow::Return(values) => return Ok(values),
+                Flow::Returning(view) => return Ok(view.values()),
                 Flow::TailCall(target, values) if self.tail_keeps_caller(&target) => {
                     return self.call(target, values);
                 }
@@ -1936,6 +1941,7 @@ impl Lua {
                 Ok(vec![])
             }
             Flow::Return(values) => Ok(values),
+            Flow::Returning(view) => Ok(view.values()),
             Flow::TailCall(target, args) => self.call(target, args),
             Flow::Break => Err("break outside loop".into()),
             Flow::Goto(label) => Err(format!("no visible label '{label}'")),
@@ -1970,10 +1976,19 @@ impl Lua {
     }
 
     fn close_scope(&mut self, closers: Values, outcome: Result<Flow>) -> Result<Flow> {
-        self.close_targets(closers, outcome)
+        self.finish_targets(closers, outcome)
     }
 
-    fn close_targets<C: CloseTarget>(
+    fn close_targets(&mut self, mut closers: Vec<Slot>, outcome: Result<Flow>) -> Result<Flow> {
+        if !closers.is_empty()
+            && let Ok(Flow::Returning(view)) = &outcome
+        {
+            view.publish(self, &mut closers);
+        }
+        self.finish_targets(closers, outcome)
+    }
+
+    fn finish_targets<C: CloseTarget>(
         &mut self,
         closers: Vec<C>,
         mut outcome: Result<Flow>,
@@ -2190,6 +2205,7 @@ impl Lua {
                 return Ok(Flow::Continue);
             }
             let mut scope = env.clone();
+            scope.closing |= close_slot.is_some();
             for i in [0, 1, 3] {
                 let cell = match (i, close_slot) {
                     (3, Some(slot)) => slot.clone(),
@@ -2230,6 +2246,7 @@ impl Lua {
         // forgets locals declared after the label but retains earlier writes.
         let mut bindings = Vec::new();
         let mut seen_label = false;
+        let inherited_close = env.closing;
         let mut pc = 0;
         let mark = self.roots.mark();
         while let Some(stmt) = block.get(pc) {
@@ -2290,6 +2307,7 @@ impl Lua {
                                     env.locals.remove(name.as_str());
                                 }
                             }
+                            env.closing = inherited_close || !closers.is_empty();
                         }
                     }
                     pc = target;
@@ -2306,6 +2324,15 @@ impl Lua {
             Stmt::Goto(label) => return Ok(Flow::Goto(label.clone())),
             Stmt::Break => return Ok(Flow::Break),
             Stmt::Return(exprs) => {
+                if env.closing {
+                    let values = self.list(env, exprs)?;
+                    if let Some(locals) = self.debug_state.locals.last_mut() {
+                        locals.source(env);
+                    }
+                    return Ok(Flow::Returning(Box::new(locals::Returning::new(
+                        env, exprs, values,
+                    ))));
+                }
                 if let [call @ (Expr::Call(..) | Expr::Method(..))] = exprs.as_slice() {
                     self.tick()?;
                     let (target, args) = self.prepare_call(env, call)?;
@@ -2359,6 +2386,7 @@ impl Lua {
                 for (i, name) in names.iter().enumerate() {
                     env.bind(name, at(&values, i));
                     if closing == Some(i) {
+                        env.closing = true;
                         closers.push(env.locals[name.as_str()].clone());
                     }
                 }
@@ -2468,6 +2496,7 @@ impl Lua {
                 loop {
                     self.roots.restore(mark);
                     if let Some(transform) = &transform
+                        && env.rebound(self).is_none()
                         && transform.run(self, env, &mut control)?
                     {
                         break;
@@ -3231,6 +3260,38 @@ mod tests {
     use super::*;
 
     #[test]
+    fn source_closers_edit_detached_local_and_temporary_returns() -> Result<()> {
+        let source = br#"local function direct()
+ local x=1
+ local guard <close> = setmetatable({},{__close=function()
+    x=11
+    print(debug.getlocal(2,1))
+    print(debug.setlocal(2,1,42))
+    print('cap',x)
+ end})
+ return x
+end
+print(direct())
+local function temps()
+ local x=1
+ local guard <close> = setmetatable({},{__close=function()
+    print(debug.getlocal(2,3))
+    print(debug.setlocal(2,3,42))
+ end})
+ return x,2
+end
+print(temps())
+"#;
+        let mut vm = Lua::new();
+        vm.run(source)?;
+        assert_eq!(
+            vm.take_output(),
+            b"x\t1\nx\ncap\t11\n42\n(temporary)\t1\n(temporary)\n42\t2\n"
+        );
+        Ok(())
+    }
+
+    #[test]
     fn close_methods_read_the_live_local_after_debug_writes() -> Result<()> {
         let source = br#"
             local mt={__close=function(self,...)
@@ -3471,6 +3532,34 @@ mod tests {
         Lua::new().run(code)?;
         let proto = crate::codegen::compile_chunk(code, b"=identifiers")?;
         Lua::new().run_bytecode(&crate::chunk::dump(&proto, false)?)?;
+        Ok(())
+    }
+
+    #[test]
+    fn command_bootstrap_matches_public_installers() -> Result<()> {
+        let mut embedded = Lua::new();
+        embedded.enable_os();
+        embedded.enable_command_diagnostics();
+        let mut command = Lua::new_command();
+        let module = command.get_literal(0, b"os");
+        let Value::Table(id) = module else {
+            panic!("missing os")
+        };
+        assert_eq!(embedded.get_literal(0, b"os"), module);
+        assert_eq!(command.get_literal(command.modules[2], b"os"), module);
+        assert!(TableSlot::get(&command.tables[id]).is_none());
+        let code = br#"
+            local names = ""
+            for k in pairs(_G) do names = names .. "/" .. k end
+            for k in pairs(package.loaded) do names = names .. "/" .. k end
+            os.date = false
+            os.extra = 42
+            collectgarbage()
+            return names, os == require("os"), package.loaded.os.date, os.extra
+        "#;
+        assert_eq!(command.run(code)?, embedded.run(code)?);
+        command.enable_os();
+        command.run(br#"assert(type(os.date) == "function" and os.extra == 42)"#)?;
         Ok(())
     }
 

@@ -51,6 +51,24 @@ fn pending_results(pending: &PendingClose) -> &[Value] {
     }
 }
 
+fn live_result(cell: &Slot) -> Value {
+    cell.borrow().clone()
+}
+
+// Validate the entire saved interval before replacing any pending value.
+fn commit_return(start: usize, regs: &[Slot], values: &mut [Value]) -> Option<()> {
+    let end = start.checked_add(values.len())?;
+    if end > regs.len() {
+        return None;
+    }
+    let mut i = 0;
+    while i < values.len() {
+        values[i] = live_result(&regs[start + i]);
+        i += 1;
+    }
+    Some(())
+}
+
 fn rebind_closers(
     registers: &[usize],
     cells: &mut [Slot],
@@ -202,7 +220,8 @@ pub(super) struct Frame {
     concat: Option<(usize, usize)>,
     closers: CloseStack,
     // A yielding __close may suspend either CLOSE or RETURN. The latter
-    // must retain the original result list across all handler calls.
+    // keeps the original roots and count across all handler calls. The
+    // final values are read back from the detached live registers.
     closing: PendingClose,
     mark: Option<super::gc::Mark>,
     regs: Rc<Vec<Slot>>,
@@ -982,8 +1001,9 @@ impl Lua {
     pub(super) fn run_bytecode_values(&mut self, data: &[u8], args: Values) -> Result<Values> {
         let proto = load_lua(data)?;
         crate::validate::validate(&proto)?;
-        let label = proto.source.clone().map(Rc::new);
-        let previous = std::mem::replace(&mut self.debug_state.root_source, label);
+        // Bytecode frames have a function handle from entry. Debug
+        // lookups read its prototype directly. Keep root_source for a
+        // surrounding source frame whose handle is still lazy.
         let function = Rc::new(ByteFn::loaded(proto, Value::Table(0)));
         let main = self.alloc_function(None);
         self.byte_functions.insert(main, function.clone());
@@ -996,7 +1016,6 @@ impl Lua {
             });
         let result = result.map_err(|err| self.command_error(err));
         self.debug_state.pop();
-        self.debug_state.root_source = previous;
         self.collect_after_chunk(result.as_deref().unwrap_or_default());
         self.check_exit()?;
         result
@@ -1147,7 +1166,13 @@ impl Lua {
                         Some(("close", "metamethod")),
                     ));
                 }
-                CloseAction::Return(values) => return Ok(Step::End(ByteExit::Return(values))),
+                CloseAction::Return(mut values) => {
+                    // A closer can update both locals and temporary results
+                    // through debug.setlocal, including across a suspension.
+                    let start = Instruction(p.code[r.pc - 1]).a();
+                    commit_return(start, &r.regs, &mut values).ok_or("invalid return registers")?;
+                    return Ok(Step::End(ByteExit::Return(values)));
+                }
                 CloseAction::Continue => {}
             }
             if let Some((start, end)) = r.concat.take() {
@@ -1439,8 +1464,22 @@ impl Lua {
                         return Ok(Step::End(ByteExit::Return(r.transfer_range(a, end, true)?)));
                     }
                     let values = r.range(a, end)?;
-                    self.roots.values(&values);
+                    // luaF_close closes upvalues before running the first
+                    // handler. Only registers captured by direct children
+                    // need a new cell. Aliases in the closures keep the old one.
+                    for child in &p.protos {
+                        for upvalue in child.upvalues.iter().filter(|u| u.in_stack) {
+                            let cell = Rc::make_mut(&mut r.regs)
+                                .get_mut(usize::from(upvalue.index))
+                                .ok_or("invalid captured register")?;
+                            let value = cell.borrow().clone();
+                            *cell = slot(value);
+                        }
+                    }
+                    rebind_closers(&r.closers.registers, &mut r.closers.values, &r.regs, 0)
+                        .ok_or("invalid close register")?;
                     r.closing = Some((0, Some(values)));
+                    r.refresh(self);
                 }
                 Opcode::Return0 => return Ok(Step::End(ByteExit::Return(Vec::new()))),
                 Opcode::Return1 => return Ok(Step::End(ByteExit::Return(vec![r.read(a)?]))),
@@ -1640,6 +1679,21 @@ impl Lua {
 mod tests {
     use super::*;
     use crate::chunk::dump;
+
+    #[test]
+    fn bytecode_entry_preserves_a_surrounding_source_label() -> Result<()> {
+        let mut vm = Lua::new();
+        vm.debug_state.root_source = Some(Rc::new(b"=outer".to_vec()));
+        vm.debug_state.push(Value::Nil);
+        let p = crate::codegen::compile_chunk(
+            b"print(debug.getinfo(1,'S').source,debug.getinfo(2,'S').source)",
+            b"=inner",
+        )?;
+        vm.run_bytecode(&dump(&p, false)?)?;
+        vm.debug_state.pop();
+        assert_eq!(vm.take_output(), b"=inner\t=outer\n");
+        Ok(())
+    }
 
     #[test]
     fn fixed_frames_discard_surplus_roots_but_both_vararg_forms_keep_them() -> Result<()> {
@@ -1943,6 +1997,67 @@ mod tests {
     }
 
     #[test]
+    fn final_results_require_the_complete_live_range() {
+        let regs = [slot(Value::Nil), slot(Value::Int(7)), slot(Value::Int(9))];
+        let mut values = [Value::Bool(false), Value::Nil];
+        for start in [2, 3, usize::MAX] {
+            assert_eq!(commit_return(start, &regs, &mut values), None);
+            assert_eq!(values, [Value::Bool(false), Value::Nil]);
+        }
+        assert_eq!(commit_return(3, &regs, &mut []), Some(()));
+        assert_eq!(commit_return(1, &regs, &mut values), Some(()));
+        assert_eq!(values, [Value::Int(7), Value::Int(9)]);
+    }
+
+    #[test]
+    fn return_closes_upvalues_before_live_slot_edits() -> Result<()> {
+        let source = br#"local function direct()
+ local x=1
+ local guard <close> = setmetatable({},{__close=function()
+    x=11
+    print(debug.getlocal(2,1))
+    print(debug.setlocal(2,1,42))
+    print('cap',x)
+ end})
+ return x
+end
+print(direct())
+local function temps()
+ local x=1
+ local guard <close> = setmetatable({},{__close=function()
+    print(debug.getlocal(2,3))
+    print(debug.setlocal(2,3,42))
+ end})
+ return x,2
+end
+print(temps())
+local function f()
+ local x=5
+ local save=function() return x end
+ local guard <close> = setmetatable({},{__close=function()
+   coroutine.yield('paused')
+   print(debug.setlocal(2,1,51))
+   collectgarbage()
+   print(save())
+ end})
+ return (x)
+end
+local co=coroutine.create(f)
+print(coroutine.resume(co))
+print(coroutine.resume(co))
+"#;
+        let p = crate::codegen::compile_chunk(source, b"=pending-return")?;
+        crate::validate::validate(&p)?;
+        let mut vm = Lua::new();
+        vm.run_bytecode(&dump(&p, false)?)?;
+        assert_eq!(
+            vm.take_output(),
+            b"x\t1\nx\ncap\t11\n42\n(temporary)\t1\n(temporary)\n42\t2\ntrue\tpaused\nx\n5\ntrue\t51\n"
+        );
+        Ok(())
+    }
+
+    #[test]
     fn pending_return_remains_rooted_when_a_closer_changes_temporaries() -> Result<()> {
         let mut vm = Lua::new();
         let resource = vm
@@ -1967,10 +2082,13 @@ mod tests {
         assert_eq!(frame.spill_extent, 0);
         // A debug callback can replace a temporary while the method runs.
         frame.write(1, Value::Nil)?;
+        assert_eq!(pending_results(&frame.closing), original);
         vm.emergency_collection();
         assert_eq!(vm.get(id, Value::Int(1)), Value::Int(42));
         frame.accept(vec![Value::Bool(true)])?;
-        assert!(matches!(vm.step_frame(&mut frame)?,Step::End(ByteExit::Return(v)) if v==original));
+        let mut expected = original;
+        expected[0] = Value::Nil;
+        assert!(matches!(vm.step_frame(&mut frame)?,Step::End(ByteExit::Return(v)) if v==expected));
         Ok(())
     }
 

@@ -350,9 +350,12 @@ and control flow through callbacks.
   grow using only the Rust allocator.
   Objects without a constructor reservation can allocate on first pointer
   lookup.
-  The state has inline space for `LUA_MINSTACK` distinct C functions
-  and as many light userdata pointers. Further distinct addresses may
-  require catalog growth. Pushing a known address reuses its handle.
+  Each independent state holds `2 * LUA_MINSTACK` distinct C functions
+  and as many light userdata pointers before catalog growth. Its threads
+  share the same indices. The client stores initial callback addresses in
+  the first 320 bytes of the main stack reservation. Even a reset retains
+  416 bytes. Lookups use the current stack address after a resize.
+  Pushing a known address reuses its handle.
   Handles and copied bytes cross the channel. Returned strings retain
   stable storage while live. Converting a numeric C upvalue through
   `lua_tolstring` replaces its slot only after the string allocation
@@ -420,10 +423,16 @@ and control flow through callbacks.
   An explicit full collection visits each surviving thread, keeps
   its first unused record and frees every second unused record.
   When an explicit C collection reaches pending finalizers, the client
+  first shrinks unused main-stack space from earlier callbacks, then
   reserves two spare call records and at least 40 free stack slots.
+  A finalizer therefore observes the reduced size even in the first cycle.
   Failure defers the batch and preserves successful allocations. The
   allocator test refuses each of the three allocations in turn and
-  checks the next two collections. This covers the explicit collector
+  checks the next two collections. Pending objects are marked before
+  the next separation. Both collection and shutdown process older
+  batches first, newest registration first within a batch. The order
+  test defers three pairs and then adds a seventh object.
+  This covers the explicit collector
   path. Automatic collections and shutdown have separate entry points.
   A direct call on a child selects its callback pointer, running thread
   and debug state, and restores the caller on success or error.
@@ -451,7 +460,12 @@ and control flow through callbacks.
   register frame and an operand description below the error.
   C arithmetic, concatenation and table operations retain the failing
   operands until the operation succeeds. Integer-key access passes the
-  key separately, without adding it to the visible stack.
+  key separately, without adding it to the visible stack. An unprotected
+  C metamethod exposes its own failed frame and keeps its pending close
+  methods until reset.
+  Reset also honors slots marked with `lua_toclose` on the base stack
+  before a thread starts. They close after pending callback slots,
+  including on a self-close, and can replace the error.
   A failed `error` or `assert` retains the thrown value, plus the
   original text when Lua adds a source location.
   Pending closers in those frames run on reset and
@@ -460,6 +474,11 @@ and control flow through callbacks.
   unwind without returning. The first close method receives one argument.
   A close error reaches the remaining methods and is visible both at the
   reset base and as the error result of `lua_resume`.
+  A main thread entered by `lua_resume` can yield, and its base remains
+  yieldable after resume or reset. Its hooks stay installed, and failed
+  frames remain available to `lua_getstack` until reset.
+  `lua_close` unwinds pending main-thread
+  close methods with an initially clean status, leaving child threads alone.
   Refused resume attempts leave the result count untouched.
   When a direct C callback yields or fails, its stack slots are visible
   through the thread and debug APIs. An edited to-be-closed slot uses

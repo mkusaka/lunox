@@ -105,8 +105,8 @@ fn captures_stack(slots: &[Upvalue]) -> bool {
     false
 }
 
-fn short_returns_allowed(flags: u8, children: &[Proto], code: &[u32]) -> bool {
-    if flags != 0 {
+fn return_rewrite_allowed(flags: u8, children: &[Proto], code: &[u32]) -> bool {
+    if flags > 2 {
         return false;
     }
     let mut i = 0;
@@ -120,7 +120,7 @@ fn short_returns_allowed(flags: u8, children: &[Proto], code: &[u32]) -> bool {
 }
 
 fn specialize_code(flags: u8, children: &[Proto], code: &mut [u32]) -> bool {
-    if !short_returns_allowed(flags, children, code) {
+    if !return_rewrite_allowed(flags, children, code) {
         return true;
     }
     let mut i = 0;
@@ -147,20 +147,26 @@ fn has_closer(code: &[u32]) -> bool {
     false
 }
 
-// On closed fixed frames, keep A and B and clear both K and C.
+// An uncaptured frame with no pending close needs no K bit. A nonzero
+// C still adjusts hidden varargs and prevents a short return. Tail calls
+// retain their argument count and adjustment regardless of arity.
 fn specialize_return(word: u32) -> Option<u32> {
     use crate::opcode::Opcode;
     let op = word & 127;
     if op > Opcode::Extraarg as u32 {
         return None;
     }
-    if op != Opcode::Return as u32 {
+    if op != Opcode::Return as u32 && op != Opcode::Tailcall as u32 {
         return Some(word);
+    }
+    let long = word & 0xffff_7fff;
+    if op == Opcode::Tailcall as u32 || word >> 24 != 0 {
+        return Some(long);
     }
     let short = match (word >> 16) & 255 {
         1 => Opcode::Return0,
         2 => Opcode::Return1,
-        _ => return Some(word),
+        _ => return Some(long),
     };
     Some((word & 0x00ff_7f80) | short as u32)
 }
@@ -1132,9 +1138,9 @@ impl Generator<'_> {
     }
 
     fn return_statement(&mut self, exprs: &[Expr]) -> Result<()> {
-        if let [Expr::Var(name)] = exprs
+        if let [expr] = exprs
+            && let Expr::Var(name) = Self::unparen(expr)
             && let Some(reg) = self.local(name)
-            && !self.inside_closing_scope
         {
             return self.return_values(reg, 2);
         }
@@ -2043,6 +2049,7 @@ pub(crate) fn lower(
     }
     generator.line = generator.previous_line;
     generator.return_values(generator.top, 1)?;
+    generator.specialize_returns()?;
     generator.finish_debug();
     Ok(generator.proto)
 }
@@ -2415,16 +2422,25 @@ print(t)
                 has_closer(&[0, w, 0]),
                 matches!(Instruction(w).name(), Ok("TBC" | "TFORPREP"))
             );
-            assert_eq!(specialize_return(w), Instruction(w).name().ok().map(|_| w));
+            let expected = Instruction(w).name().ok().map(|name| match name {
+                "RETURN" | "TAILCALL" => w & !(1 << 15),
+                _ => w,
+            });
+            assert_eq!(specialize_return(w), expected);
         }
         assert!(!has_closer(&[]));
         for a in 0..=u8::MAX {
             for b in 0..=u8::MAX {
-                let w = Instruction::abc("RETURN", a, b, 255, true)?.0;
+                let adjusted = Instruction::abc("RETURN", a, b, 255, true)?.0;
+                assert_eq!(
+                    specialize_return(adjusted),
+                    Some(Instruction::abc("RETURN", a, b, 255, false)?.0)
+                );
+                let w = Instruction::abc("RETURN", a, b, 0, true)?.0;
                 let expected = match b {
                     1 => Instruction::abc("RETURN0", a, b, 0, false)?.0,
                     2 => Instruction::abc("RETURN1", a, b, 0, false)?.0,
-                    _ => w,
+                    _ => Instruction::abc("RETURN", a, b, 0, false)?.0,
                 };
                 assert_eq!(specialize_return(w), Some(expected));
             }
@@ -2433,11 +2449,12 @@ print(t)
     }
 
     #[test]
-    fn only_closed_fixed_frames_use_short_returns() -> Result<()> {
+    fn only_uncaptured_frames_without_adjustment_or_closers_use_short_returns() -> Result<()> {
         let source = b"local function f(a) return a end
              local function g(a) return function() return a end end
              local function h() local x <close> = nil; return 1 end
-             local function v(...) return 1 end";
+             local function v(...) return 1 end
+             local function t(...v) return v end";
         let p = compile_chunk(source, b"=short-returns")?;
         crate::validate::validate(&p)?;
         for child in &p.protos {
@@ -2448,11 +2465,20 @@ print(t)
                 .map(Instruction)
                 .map(Instruction::name)
                 .collect::<Result<Vec<_>>>()?;
-            if child.line_defined == 1 {
+            if matches!(child.line_defined, 1 | 5) {
                 assert!(ops.contains(&"RETURN1") && ops.contains(&"RETURN0"));
             } else {
                 assert!(ops.contains(&"RETURN"));
                 assert!(!ops.contains(&"RETURN1") && !ops.contains(&"RETURN0"));
+                for ret in child
+                    .code
+                    .iter()
+                    .copied()
+                    .map(Instruction)
+                    .filter(|op| op.name() == Ok("RETURN"))
+                {
+                    assert_eq!(ret.k(), matches!(child.line_defined, 2 | 3));
+                }
             }
         }
         Ok(())
@@ -2945,8 +2971,8 @@ print(obj:sum(1),get():sum(2),obj:abcdefghijklmnopqrstuvwxyz0123456789abcdef(3),
             [
                 Instruction::abc("VARARGPREP", 0, 0, 0, false)?.0,
                 Instruction::abc("VARARG", 2, 1, 0, false)?.0,
-                Instruction::abc("RETURN", 2, 0, 2, true)?.0,
-                Instruction::abc("RETURN", 2, 1, 2, true)?.0,
+                Instruction::abc("RETURN", 2, 0, 2, false)?.0,
+                Instruction::abc("RETURN", 2, 1, 2, false)?.0,
             ]
         );
         for (case, op, prefix, open) in [
@@ -2965,13 +2991,10 @@ print(obj:sum(1),get():sum(2),obj:abcdefghijklmnopqrstuvwxyz0123456789abcdef(3),
             let start = 2;
             let base = start + prefix;
             let argc = if open { 0 } else { 3 };
-            assert_eq!(
-                words[i],
-                Instruction::abc(op, base, argc, 0, op == "TAILCALL")?.0
-            );
+            assert_eq!(words[i], Instruction::abc(op, base, argc, 0, false)?.0);
             assert_eq!(
                 words[i + 1],
-                Instruction::abc("RETURN", start, 0, 0, true)?.0
+                Instruction::abc("RETURN", start, 0, 0, false)?.0
             );
         }
         Ok(())
@@ -3041,7 +3064,7 @@ print(obj:sum(1),get():sum(2),obj:abcdefghijklmnopqrstuvwxyz0123456789abcdef(3),
                     [
                         Instruction::abc("MOVE", 2, l, 0, false)?.0,
                         Instruction::abc("MOVE", 3, r, 0, false)?.0,
-                        Instruction::abc("RETURN", 2, 3, 0, true)?.0,
+                        Instruction::abc("RETURN", 2, 3, 0, false)?.0,
                         Instruction::abc("RETURN0", 2, 1, 0, false)?.0,
                     ],
                     "{source}"
@@ -3062,7 +3085,7 @@ print(obj:sum(1),get():sum(2),obj:abcdefghijklmnopqrstuvwxyz0123456789abcdef(3),
                     Instruction::abc("MOVE", l, 3, 0, false)?.0,
                     Instruction::abc("MOVE", 3, 1, 0, false)?.0,
                     Instruction::abc("MOVE", 4, 2, 0, false)?.0,
-                    Instruction::abc("RETURN", 3, 3, 0, true)?.0,
+                    Instruction::abc("RETURN", 3, 3, 0, false)?.0,
                     Instruction::abc("RETURN0", 3, 1, 0, false)?.0,
                 ],
                 "{source}"
@@ -3120,7 +3143,7 @@ print(obj:sum(1),get():sum(2),obj:abcdefghijklmnopqrstuvwxyz0123456789abcdef(3),
             assert_eq!(tail.is_some(), expected, "{source}");
             if let Some(op) = tail {
                 assert_eq!(op.c(), 1);
-                assert!(op.k());
+                assert!(!op.k());
             }
         }
         Ok(())

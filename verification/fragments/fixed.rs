@@ -192,7 +192,7 @@ fn pair_call(caller:&mut Frame,l:u8,r:u8) -> (out:Result<()>)
     let mut code = Vec::new();
     code.push(encode(0,2,l,0,false));
     code.push(encode(0,3,r,0,false));
-    let ret = encode(70,2,3,0,true);
+    let ret = encode(70,2,3,0,false);
     code.push(ret);
     code.push(encode(71,2,1,0,false));
     let mut regs = Vec::new();
@@ -239,7 +239,7 @@ fn pair(token:u64,x:Value,y:Value,first:u8,second:u8,l:u8,r:u8) -> (out:Result<(
     code.push(encode(0,l,3,0,false));
     code.push(encode(0,3,1,0,false));
     code.push(encode(0,4,2,0,false));
-    code.push(encode(70,3,3,0,true));
+    code.push(encode(70,3,3,0,false));
     code.push(encode(71,3,1,0,false));
     let mut caller = Frame{regs,code,constants:Vec::new(),pc:0};
     step(&mut caller)?;

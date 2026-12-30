@@ -57,7 +57,14 @@ typedef struct Continuation {
 
 #include "hook_updates.h"
 _Static_assert(ATOMIC_INT_LOCK_FREE == 2, "signal-safe hook publication");
-enum { INITIAL_HOOKS = 8, INITIAL_HANDLES = LUA_MINSTACK };
+enum {
+    INITIAL_HOOKS = 8,
+    INITIAL_UPVALUES = LUA_MINSTACK,
+    INITIAL_HANDLES = 2*LUA_MINSTACK
+};
+_Static_assert(INITIAL_HANDLES*sizeof(lua_CFunction)<=(1+LUA_MINSTACK+5)*16,
+               "inline callbacks must fit the reset stack");
+_Static_assert(_Alignof(lua_CFunction)<=_Alignof(HostAlign),"callback alignment");
 
 typedef struct {
     size_t used;
@@ -134,9 +141,8 @@ _Static_assert(offsetof(ThreadBox,state)==LUA_EXTRASPACE,"Lua extraspace alignme
 typedef struct {
     ThreadBox thread;
     lua_Hook initial_hooks[INITIAL_HOOKS];
-    lua_CFunction initial_callbacks[INITIAL_HANDLES];
     uintptr_t initial_pointers[INITIAL_HANDLES];
-    Identity initial_upvalues[INITIAL_HANDLES];
+    Identity initial_upvalues[INITIAL_UPVALUES];
     GlobalState global;
 } StateBox;
 _Static_assert(sizeof(ThreadBox)==216 && sizeof(StateBox)==1624,"LP64 Lua state allocations");
@@ -145,6 +151,23 @@ static lua_State *owner(lua_State *L) { return L->main; }
 static GlobalState *shared(lua_State *L) {
     StateBox *box=lua_getextraspace(owner(L));
     return &box->global;
+}
+
+/* Lua values live in the worker. The unused prefix of the main stack
+ * reservation survives every stack resize, including lua_closethread.
+ * Recompute the address after any movement. No child or call frame keeps
+ * a pointer into this storage. Only indices cross the channel. */
+static unsigned char *callback_storage(lua_State *L) {
+    if (shared(L)->callbacks) return (unsigned char *)shared(L)->callbacks;
+    lua_State *main=owner(L);
+    if (!main->stack.data || main->stack.bytes<INITIAL_HANDLES*sizeof(lua_CFunction)) abort();
+    return main->stack.data;
+}
+
+static lua_CFunction callback_at(lua_State *L,size_t index) {
+    lua_CFunction fn;
+    memcpy(&fn,callback_storage(L)+index*sizeof(fn),sizeof(fn));
+    return fn;
 }
 
 static void init_hook_updates(lua_State *L) {
@@ -415,10 +438,25 @@ static int foreign_close(lua_State *,int64_t);
 
 #include "shrink_frames.inc"
 
+/* Once the main thread is back at its base frame, no callback needs
+ * its former reservation. Keep every successful base-frame request. */
+static size_t shrink_callback_stack(lua_State *L,size_t top) {
+    if (L!=owner(L) || L->handler || !L->callback_growth) return 0;
+    size_t target=shrink_slots(stack_slots(L->stack.bytes),top,L->stack.base_limit);
+    if (!target) return 0;
+    size_t bytes=stack_bytes(target);
+    void *data=client_resize(L,L->stack.data,L->stack.bytes,bytes);
+    if (!data) return 0;
+    L->stack.data=data; L->stack.bytes=(uint32_t)bytes;
+    L->callback_growth=0;
+    return bytes;
+}
+
 /* Sweep unused records before reserving the two spare CallInfos.
  * Bit 1 keeps the outer lua_gc from immediately sweeping them again. */
 static void reserve_finalizers(lua_State *L,size_t top) {
     sweep_frames(L);
+    (void)shrink_callback_stack(L,top);
     CallFrame **slot=&L->frames;
     size_t depth=0;
     while (*slot && (*slot)->handler) { depth++; slot=&(*slot)->next; }
@@ -494,7 +532,7 @@ static void invoke(lua_State *L, int64_t handle, int resuming) {
             else if (resuming) {
                 Continuation k=take_k(L,handle);
                 result=k.resume(L,resuming,k.ctx);
-            } else result=shared(L)->callbacks[frame->callback-1](L);
+            } else result=callback_at(L,frame->callback-1)(L);
             break;
         case 1: cancel_continuations(L,checkpoint); break;
         case 4: cancel_continuations(L,checkpoint); result=-5; break;
@@ -1305,25 +1343,29 @@ static const lua_CFunction natives[]={ NATIVE_ROWS(NATIVE_ADDR) };
 #undef NATIVE_ROWS
 #undef NATIVE_ROW
 
+static int64_t try_callback_handle(lua_State *L,lua_CFunction fn) {
+    GlobalState *g=shared(L);
+    for (size_t i=0; i<g->count; ++i)
+        if (callback_at(L,i)==fn) return (int64_t)i+1;
+    if (g->count==g->callback_capacity) {
+        lua_CFunction *p=grow_catalog(L,callback_storage(L),g->count,INITIAL_HANDLES,sizeof(fn));
+        if (!p) return 0;
+        g->callbacks=p;
+        g->callback_capacity=2*g->count;
+    }
+    memcpy(callback_storage(L)+g->count*sizeof(fn),&fn,sizeof(fn));
+    return (int64_t)++g->count;
+}
+
 void lua_pushcclosure(lua_State *L,lua_CFunction fn,int n) {
     if (!n) {
         for (size_t j=0;j<sizeof(natives)/sizeof(*natives);++j) {
             if (fn==natives[j]) { R("native",j,0); return; }
         }
     }
-    lua_State *main=owner(L);
-    size_t i=0;
-    while (i<shared(main)->count && shared(main)->callbacks[i]!=fn) ++i;
-    if (i==shared(main)->count) {
-        if (i==shared(main)->callback_capacity) {
-            lua_CFunction *p=grow_catalog(L,shared(main)->callbacks,i,INITIAL_HANDLES,sizeof(fn));
-            if (!p) client_oom(L);
-            shared(main)->callbacks=p;
-            shared(main)->callback_capacity=2*i;
-        }
-        shared(main)->callbacks[shared(main)->count++]=fn;
-    }
-    int64_t id=R("closure",i+1,n);
+    int64_t handle=try_callback_handle(L,fn);
+    if (!handle) client_oom(L);
+    int64_t id=R("closure",handle,n);
     if (n) {
         if (n<0 || n>255) client_oom(L);
         size_t bytes=sizeof(FunctionAddress)+(size_t)n*16;
@@ -1337,7 +1379,7 @@ static lua_CFunction callback_address(lua_State *L,int64_t h) {
         uint64_t index=pointer_index(h);
         return index<sizeof(natives)/sizeof(*natives) ? natives[index] : NULL;
     }
-    return h && (uint64_t)h<=shared(L)->count ? shared(L)->callbacks[h-1] : NULL;
+    return h && (uint64_t)h<=shared(L)->count ? callback_at(L,h-1) : NULL;
 }
 lua_CFunction lua_tocfunction(lua_State *L,int i) {
     return callback_address(L,R("cfunc",i,0));
@@ -1401,21 +1443,6 @@ void lua_concat(lua_State *L,int n) { R("concat",n,0); }
 void lua_len(lua_State *L,int i) { R("len",i,0); }
 int luaL_ref(lua_State *L,int i) { return R("ref",i,0); }
 void luaL_unref(lua_State *L,int i,int n) { if(n>=0) R("unref",i,n); }
-/* Once the main thread is back at its base frame, no callback needs
- * its former reservation. Keep every successful base-frame request. */
-static void shrink_callback_stack(lua_State *L) {
-    if (L!=owner(L) || L->handler || !L->callback_growth) return;
-    size_t top=1+(size_t)lua_gettop(L);
-    size_t target=shrink_slots(stack_slots(L->stack.bytes),top,L->stack.base_limit);
-    if (!target) return;
-    size_t bytes=stack_bytes(target);
-    void *data=client_resize(L,L->stack.data,L->stack.bytes,bytes);
-    if (!data) return;
-    L->stack.data=data; L->stack.bytes=(uint32_t)bytes;
-    L->callback_growth=0;
-    R("stackbytes",bytes,0);
-}
-
 int lua_gc(lua_State *L,int op,...) {
     if (op < 0 || op > LUA_GCPARAM) return -1;
     va_list ap;
@@ -1432,7 +1459,10 @@ int lua_gc(lua_State *L,int op,...) {
     int result=R("gc",op,amount);
     if ((op==LUA_GCCOLLECT && result>=0) || (op==LUA_GCSTEP && result>0)) {
         shrink_copies(owner(L));
-        if (!(L->callback_growth&2)) shrink_callback_stack(L);
+        if (L==owner(L) && !L->handler && L->callback_growth==1) {
+            size_t bytes=shrink_callback_stack(L,1+(size_t)lua_gettop(L));
+            if (bytes) R("stackbytes",bytes,0);
+        }
         for (lua_State *t=owner(L); t; t=t->next_thread)
             if (t!=L || !(t->callback_growth&2)) shrink_frames(t);
     }

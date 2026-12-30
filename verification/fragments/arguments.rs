@@ -242,16 +242,16 @@ fn emit_forward(regs:Values,a:u8,fixed:u8,size:u8,open:bool,start:u8,tail:bool) 
     let count = if open { 0u8 } else { (regs.len() - a as usize) as u8 };
     let top = if open { Some(regs.len()) } else { None };
     let mut code = Vec::new();
-    code.push(abc_bits(if tail {69} else {68},a,count,0,tail));
-    code.push(abc_bits(70,start,0,0,true));
+    code.push(abc_bits(if tail {69} else {68},a,count,0,false));
+    code.push(abc_bits(70,start,0,0,false));
     let caller = Frame {regs,top,code,pc:0,
         suspension:Suspension {waiting:None,paused_hook:None}};
     let mut body = Vec::new();
     body.push(abc_bits(83,0,0,0,false));
     // The compiler reserves one private vararg position after the formals.
     body.push(abc_bits(80,fixed+1,fixed,0,false));
-    body.push(abc_bits(70,fixed+1,0,fixed+1,true));
-    body.push(abc_bits(70,0,1,fixed+1,true));
+    body.push(abc_bits(70,fixed+1,0,fixed+1,false));
+    body.push(abc_bits(70,fixed+1,1,fixed+1,false));
     proof {
         assert(call_site(caller));
         assert(arguments(caller,caller.code@[0]) =~= caller.regs@.skip(a+1));

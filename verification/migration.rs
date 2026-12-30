@@ -16,18 +16,6 @@ verus! {
         // END RUST
     }
 
-    fn guest_storage(array: usize, nodes: usize) -> (out: u128)
-        requires array <= u64::MAX, nodes <= u64::MAX,
-        ensures out == (if array == 0 { 0int } else { 8 * array + 4 + array })
-            + 24 * nodes + (if nodes < 8 { 0int } else { 8int }),
-    {
-        // START RUST
-        let values = array as u128 * 9 + if array > 0 { 4 } else { 0 };
-        let hash = nodes as u128 * 24 + if nodes >= 8 { 8 } else { 0 };
-        values + hash
-        // END RUST
-    }
-
 type Key = int; // nonnegative offsets, negative opaque keys
 type Entry = (Key, Option<int>);
 type Items = Seq<Entry>;

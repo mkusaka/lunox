@@ -4,6 +4,7 @@ use vstd::prelude::*;
 
 #[path = "fragments/gc_graph.rs"]
 mod gc_graph;
+mod guest_layout;
 use gc_graph::{Heap,enqueues,outgoing};
 
 mod bitmap {
@@ -1326,7 +1327,8 @@ spec fn owner_slot(id:Option<usize>) -> Seq<Value> {
 spec fn activation_values(frame:&ActivationView) -> Seq<Value> {
     match frame {
         ActivationView::Lua(owner,regs,up,pending,varargs,closers) =>
-            owner_slot(*owner)+regs@+up@+pending@+varargs@+closers@,
+            owner_slot(*owner)+regs@+(if owner.is_some() { Seq::empty() } else { up@ })
+                +pending@+varargs@+closers@,
         ActivationView::Api(values,up,returning,close) => values@+up@+returning@+close@,
         ActivationView::Closing(v) => seq![*v],
         ActivationView::Protected(Some(v)) => seq![*v],
@@ -1370,16 +1372,18 @@ fn trace_frame(out:&mut Vec<Value>,frame:&ActivationView)
             let ghost head=owner_slot(*owner);
             assert(out@ =~= before+head);
             append_frame_group(out,*regs);
-            append_frame_group(out,*up);
+            if owner.is_none() { append_frame_group(out,*up); }
+            let ghost direct=if owner.is_some() { Seq::empty() } else { up@ };
+            assert(out@ =~= before+head+regs@+direct);
             append_frame_group(out,*pending);
             append_frame_group(out,*varargs);
             append_frame_group(out,*closers);
             proof {
                 vstd::seq_lib::lemma_concat_associative(before,head,regs@);
-                vstd::seq_lib::lemma_concat_associative(before,head+regs@,up@);
-                vstd::seq_lib::lemma_concat_associative(before,head+regs@+up@,pending@);
-                vstd::seq_lib::lemma_concat_associative(before,head+regs@+up@+pending@,varargs@);
-                vstd::seq_lib::lemma_concat_associative(before,head+regs@+up@+pending@+varargs@,closers@);
+                vstd::seq_lib::lemma_concat_associative(before,head+regs@,direct);
+                vstd::seq_lib::lemma_concat_associative(before,head+regs@+direct,pending@);
+                vstd::seq_lib::lemma_concat_associative(before,head+regs@+direct+pending@,varargs@);
+                vstd::seq_lib::lemma_concat_associative(before,head+regs@+direct+pending@+varargs@,closers@);
             }
         }
         ActivationView::Api(values,up,returning,close) => {
@@ -1552,6 +1556,7 @@ struct RootSnapshot<'a> {
     readers:ReaderRoots,
     registry:usize,
     modules:&'a [usize],
+    deferred:&'a [usize],
     old:&'a [Object],
     full:bool,
     generational:bool,
@@ -1577,7 +1582,8 @@ spec fn before_readers(r:&RootSnapshot) -> Seq<Object> {
 
 spec fn root_objects(r:&RootSnapshot) -> Seq<Object> {
     let fixed=reader_prefix(before_readers(r),r.readers);
-    let all=fixed.push(Object::Table(r.registry))+table_objects(r.modules@);
+    let all=fixed.push(Object::Table(r.registry))+table_objects(r.modules@)
+        +table_objects(r.deferred@);
     if !r.full && r.generational && !r.major { all+r.old@ } else { all }
 }
 
@@ -1648,9 +1654,26 @@ proof fn reader_root(r:&RootSnapshot,i:usize)
     assert(fixed.contains(table));
     let j=choose |j:int| 0<=j<fixed.len() && fixed[j]==table;
     assert(fixed.push(Object::Table(r.registry))[j]==table);
-    let all=fixed.push(Object::Table(r.registry))+table_objects(r.modules@);
+    let all=fixed.push(Object::Table(r.registry))+table_objects(r.modules@)
+        +table_objects(r.deferred@);
     assert(all[j]==table);
     assert(root_objects(r)[j]==table);
+    assert(root_objects(r).contains(table));
+    decode_identity(table);
+}
+
+proof fn deferred_root(r:&RootSnapshot,i:usize)
+    requires r.deferred@.contains(i),
+    ensures mark_ids(root_objects(r)).contains(label(Object::Table(i))),
+{
+    let table=Object::Table(i);
+    let fixed=reader_prefix(before_readers(r),r.readers);
+    let base=fixed.push(Object::Table(r.registry))+table_objects(r.modules@);
+    let all=base+table_objects(r.deferred@);
+    let j=choose |j:int| 0<=j<r.deferred.len() && r.deferred@[j]==i;
+    assert(table_objects(r.deferred@)[j]==table);
+    assert(all[base.len()+j]==table);
+    assert(root_objects(r)[base.len()+j]==table);
     assert(root_objects(r).contains(table));
     decode_identity(table);
 }
@@ -1659,6 +1682,8 @@ fn seed_stack(r:&RootSnapshot,Ghost(h):Ghost<Heap>) -> (out:Vec<Object>)
     requires h.roots==mark_ids(root_objects(r)),
     ensures out@==root_objects(r),gc_graph::seeded(h,object_code(),out@),
         forall |i:usize| #[trigger] reader_contains(r.readers,i)
+            ==> h.roots.contains(label(Object::Table(i))),
+        forall |i:usize| #[trigger] r.deferred@.contains(i)
             ==> h.roots.contains(label(Object::Table(i))),
 {
     let mut out=Vec::new();
@@ -1676,6 +1701,7 @@ fn seed_stack(r:&RootSnapshot,Ghost(h):Ghost<Heap>) -> (out:Vec<Object>)
     put_readers(&mut out,r.readers);
     out.push(Object::Table(r.registry));
     put_tables(&mut out,r.modules);
+    put_tables(&mut out,r.deferred);
     if !r.full && r.generational && !r.major {
         put_objects(&mut out,r.old);
     }
@@ -1683,6 +1709,8 @@ fn seed_stack(r:&RootSnapshot,Ghost(h):Ghost<Heap>) -> (out:Vec<Object>)
     proof {
         assert forall |i:usize| #[trigger] reader_contains(r.readers,i)
             implies h.roots.contains(label(Object::Table(i))) by { reader_root(r,i); }
+        assert forall |i:usize| #[trigger] r.deferred@.contains(i)
+            implies h.roots.contains(label(Object::Table(i))) by { deferred_root(r,i); }
         ready_ids(None,out@);
         assert forall |x:int| #[trigger] gc_graph::ids(object_code(),out@).contains(x)
             == h.roots.contains(x) by {
@@ -2719,6 +2747,9 @@ fn sweep_after_drain(
 // The two identity spaces share numeric indices. A release removes
 // membership only from maps keyed by that kind of object.
 mod cleanup {
+use crate::guest_layout::{StringCensus,StringRef,Occurrence,charge_strings,tracks,census,visited};
+use vstd::laws_cmp::{obeys_cmp,obeys_cmp_concrete_eq};
+use vstd::std_specs::btree::borrowed_key_ordering_matches;
 use super::{Object,work_partition,free_ok,release,label,sweep_cut,sweep_cost,pick,
             mark_ids,object_code,in_range,arena_cost,bounded_marks,narrow_free,sweep_from_mark,
             cost_lower_bound,empty_work,reclaimed,gc_graph,arena_id,
@@ -2829,8 +2860,80 @@ impl ReaderBindings {
         assert(a =~= b);
     }
 
+    // Peer Handle tokens are represented by their userdata wire IDs.
+    // Disabled host/test configurations contribute empty maps.
+    struct UserBindings {
+        objects:HashMap<usize,(i64,usize,usize)>,
+        userdata:HashMap<usize,(Vec<u8>,usize)>,
+        disposed:Vec<i64>,
+    }
+
+    spec fn valid_users(u:&UserBindings) -> bool {
+        hash_map_inv(&u.objects) && hash_map_inv(&u.userdata)
+    }
+
+    spec fn user_ids(u:&UserBindings) -> ISet<usize> {
+        ISet::new(|i:usize| u.objects@.contains_key(i) || u.userdata@.contains_key(i))
+    }
+
+    spec fn user_change(before:&UserBindings,after:&UserBindings,obj:Object) -> bool {
+        match obj {
+            Object::Table(id) => {
+                &&& after.objects@==before.objects@.remove(id)
+                &&& after.userdata@==before.userdata@.remove(id)
+                &&& after.disposed@==(if before.objects@.contains_key(id) {
+                    before.disposed@.push(before.objects@[id].0)
+                } else { before.disposed@ })
+            }
+            _ => {
+                &&& after.objects@==before.objects@
+                &&& after.userdata@==before.userdata@
+                &&& after.disposed@==before.disposed@
+            }
+        }
+    }
+
+    spec fn user_info(u:&UserBindings,id:usize) -> Option<(usize,usize)> {
+        if u.objects@.contains_key(id) {
+            Some((u.objects@[id].1,u.objects@[id].2))
+        } else if u.userdata@.contains_key(id) {
+            Some((u.userdata@[id].0.len(),u.userdata@[id].1))
+        } else { None }
+    }
+
+impl UserBindings {
+    fn forget(&mut self,id:usize)
+        requires valid_users(old(self)),
+        ensures valid_users(final(self)),user_change(old(self),final(self),Object::Table(id)),
+    {
+        broadcast use {group_hash_axioms,vstd::laws_eq::group_laws_eq};
+        self.userdata.remove(&id);
+        if let Some((handle,_,_))=self.objects.remove(&id) {
+            self.disposed.push(handle);
+        }
+    }
+
+    // test_userdata_len and test_user_slots have the same priority.
+    fn layout(&self,id:usize) -> (result:Option<(usize,usize)>)
+        requires valid_users(self),
+        ensures
+            result.is_some()==user_ids(self).contains(id),
+            result==user_info(self,id),
+    {
+        broadcast use {group_hash_axioms,vstd::laws_eq::group_laws_eq};
+        if let Some(obj)=self.objects.get(&id) {
+            return Some((obj.1,obj.2));
+        }
+        match self.userdata.get(&id) {
+            Some(test) => Some((test.0.len(),test.1)),
+            None => None,
+        }
+    }
+}
+
     struct Metadata<C,S,F> {
         templates:Vec<bool>,
+        users:UserBindings,
         readers:ReaderBindings,
         metatables:HashMap<usize,usize>,
         callbacks:HashMap<usize,C>,
@@ -2838,9 +2941,11 @@ impl ReaderBindings {
         api_closures:HashMap<usize,bool>,
         threads:Threads,
         byte_functions:HashMap<usize,F>,
+        joined:HashMap<usize,Vec<S>>,
     }
 
     spec fn valid_maps<C,S,F>(m:&Metadata<C,S,F>) -> bool {
+        &&& valid_users(&m.users)
         &&& valid_readers(&m.readers)
         &&& hash_map_inv(&m.metatables)
         &&& hash_map_inv(&m.callbacks)
@@ -2848,6 +2953,7 @@ impl ReaderBindings {
         &&& hash_map_inv(&m.api_closures)
         &&& hash_map_inv(&m.threads.wrappers)
         &&& hash_map_inv(&m.byte_functions)
+        &&& hash_map_inv(&m.joined)
     }
 
     spec fn without<V>(m:Map<usize,V>,obj:Object) -> Map<usize,V> {
@@ -2859,6 +2965,7 @@ impl ReaderBindings {
 
     spec fn detached<C,S,F>(before:&Metadata<C,S,F>,after:&Metadata<C,S,F>,obj:Object) -> bool {
         &&& cleared(before.templates@,after.templates@,obj)
+        &&& user_change(&before.users,&after.users,obj)
         &&& reader_change(&before.readers,&after.readers,obj)
         &&& after.metatables@==(match obj {
             Object::Table(id) => before.metatables@.remove(id),
@@ -2869,6 +2976,7 @@ impl ReaderBindings {
         &&& after.api_closures@==without(before.api_closures@,obj)
         &&& after.threads.wrappers@==without(before.threads.wrappers@,obj)
         &&& after.byte_functions@==without(before.byte_functions@,obj)
+        &&& after.joined@==without(before.joined@,obj)
     }
 
     // The complete binding, including its value, must survive if its
@@ -2894,16 +3002,19 @@ impl ReaderBindings {
 
     spec fn records<C,S,F>(m:&Metadata<C,S,F>,live:ISet<int>) ->
         (ISet<(usize,usize)>,ISet<(usize,C)>,ISet<(usize,Vec<S>)>,
-         ISet<(usize,bool)>,ISet<(usize,usize)>,ISet<(usize,F)>,
-         (ISet<(usize,usize)>,ISet<(usize,i64)>,ISet<(usize,usize)>,Option<usize>),ISet<usize>)
+         ISet<(usize,bool)>,ISet<(usize,usize)>,ISet<(usize,F)>,ISet<(usize,Vec<S>)>,
+         (ISet<(usize,usize)>,ISet<(usize,i64)>,ISet<(usize,usize)>,Option<usize>),ISet<usize>,
+         ISet<(usize,(i64,usize,usize))>,ISet<(usize,(Vec<u8>,usize))>)
     {
         (retained(m.metatables@,live,false),
          retained(m.callbacks@,live,true),
          retained(m.callback_slots@,live,true),
          retained(m.api_closures@,live,true),
          retained(m.threads.wrappers@,live,true),
-         retained(m.byte_functions@,live,true),reader_records(&m.readers,live),
-         kept_templates(m.templates@,live))
+         retained(m.byte_functions@,live,true),retained(m.joined@,live,true),
+         reader_records(&m.readers,live),
+         kept_templates(m.templates@,live),
+         retained(m.users.objects@,live,false),retained(m.users.userdata@,live,false))
     }
 
     proof fn erase_dead<V>(m:Map<usize,V>,live:ISet<int>,functions:bool,id:usize)
@@ -2932,6 +3043,8 @@ impl ReaderBindings {
         match obj {
             Object::Table(id) => {
                 erase_dead(before.metatables@,live,false,id);
+                erase_dead(before.users.objects@,live,false,id);
+                erase_dead(before.users.userdata@,live,false,id);
                 erase_dead(before.readers.host_streams@,live,false,id);
                 erase_dead(before.readers.c_files@,live,false,id);
                 erase_dead(before.readers.handles@,live,false,id);
@@ -2945,6 +3058,7 @@ impl ReaderBindings {
                 erase_dead(before.api_closures@,live,true,id);
                 erase_dead(before.threads.wrappers@,live,true,id);
                 erase_dead(before.byte_functions@,live,true,id);
+                erase_dead(before.joined@,live,true,id);
             }
             Object::Thread(_) => {}
         }
@@ -2957,8 +3071,10 @@ impl ReaderBindings {
             &&& !m.api_closures@.contains_key(id)
             &&& !m.threads.wrappers@.contains_key(id)
             &&& !m.byte_functions@.contains_key(id)
+            &&& !m.joined@.contains_key(id)
         } else {
             &&& !hidden(m.templates@,id)
+            &&& !user_ids(&m.users).contains(id)
             &&& !m.metatables@.contains_key(id)
             &&& !m.readers.host_streams@.contains_key(id)
             &&& !m.readers.c_files@.contains_key(id)
@@ -2970,6 +3086,277 @@ impl ReaderBindings {
     spec fn clean<C,S,F>(m:&Metadata<C,S,F>,functions:bool,xs:Seq<usize>) -> bool {
         forall |id:usize| #[trigger] xs.contains(id) ==> vacant(m,functions,id)
     }
+
+// Only the guest table-header component of collectgarbage("count").
+// A userdata placeholder and a private template are both excluded, but
+// the template branch wins when both classifications apply.
+spec fn replaced(flags:Seq<bool>,userdata:ISet<usize>,id:usize) -> bool {
+    hidden(flags,id) || userdata.contains(id)
+}
+
+spec fn replacements(flags:Seq<bool>,userdata:ISet<usize>,n:nat) -> int
+    decreases n,
+{
+    if n==0 { 0 } else {
+        replacements(flags,userdata,(n-1) as nat)
+            + if replaced(flags,userdata,(n-1) as usize) { 1int } else { 0int }
+    }
+}
+
+proof fn header_capacity(flags:Seq<bool>,userdata:ISet<usize>,n:nat,free:Set<usize>)
+    requires
+        n<=usize::MAX,
+        forall |id:usize| #[trigger] free.contains(id) ==> id<n && !replaced(flags,userdata,id),
+    ensures 0<=replacements(flags,userdata,n)<=n-free.len(),
+    decreases n,
+{
+    if n==0 {
+        assert(free =~= Set::<usize>::empty());
+    } else {
+        let end=(n-1) as usize;
+        let rest=free.remove(end);
+        assert forall |id:usize| #[trigger] rest.contains(id) implies
+            id<n-1 && !replaced(flags,userdata,id) by { assert(free.contains(id)); }
+        header_capacity(flags,userdata,(n-1) as nat,rest);
+        vstd::set::lemma_set_remove_len(free,end);
+        if free.contains(end) { assert(!replaced(flags,userdata,end)); }
+    }
+}
+
+proof fn header_prefix(flags:Seq<bool>,userdata:ISet<usize>,k:nat,n:nat)
+    requires k<=n<=usize::MAX,
+    ensures 0<=replacements(flags,userdata,k)<=replacements(flags,userdata,n),
+    decreases n,
+{
+    if n>0 {
+        if k==n {
+            header_prefix(flags,userdata,(k-1) as nat,(n-1) as nat);
+        } else {
+            header_prefix(flags,userdata,k,(n-1) as nat);
+        }
+    }
+}
+
+    fn guest_storage(array: usize, nodes: usize) -> (out: u128)
+        requires array <= u64::MAX, nodes <= u64::MAX,
+        ensures out == (if array == 0 { 0int } else { 8 * array + 4 + array })
+            + 24 * nodes + (if nodes < 8 { 0int } else { 8int }),
+    {
+        // START RUST
+        let values = array as u128 * 9 + if array > 0 { 4 } else { 0 };
+        let hash = nodes as u128 * 24 + if nodes >= 8 { 8 } else { 0 };
+        values + hash
+        // END RUST
+    }
+
+    fn userdata_bytes(payload: usize, slots: usize) -> (out: u128)
+        requires payload <= u64::MAX, slots <= u64::MAX,
+        ensures out == payload + 16 * (if slots == 0 { 2int } else { slots + 3 }),
+    {
+        // START RUST
+        let prefix = if slots == 0 {
+            32
+        } else {
+            48 + 16 * slots as u128
+        };
+        prefix + payload as u128
+        // END RUST
+    }
+
+// Each row supplies its observed dense/hash capacities and the
+// nonnegative additional string charge from its stored entries.
+type Usage = (usize,usize,u128);
+
+spec fn row_charge(flags:Seq<bool>,users:&UserBindings,id:usize,row:Usage) -> int {
+    if hidden(flags,id) { 0 } else {
+        let (array,nodes,strings)=row;
+        let payload=match user_info(users,id) {
+            Some((bytes,slots)) => bytes+16*(if slots==0 {2int} else {slots+3}),
+            None => 9*array+(if array>0 {4int} else {0int})
+                +24*nodes+(if nodes>=8 {8int} else {0int}),
+        };
+        payload+strings
+    }
+}
+
+spec fn charges(flags:Seq<bool>,users:&UserBindings,rows:Seq<Usage>,n:nat) -> int
+    decreases n,
+{
+    if n==0 { 0 } else {
+        charges(flags,users,rows,(n-1) as nat)
+            +row_charge(flags,users,(n-1) as usize,rows[n-1])
+    }
+}
+
+proof fn charge_prefix(flags:Seq<bool>,users:&UserBindings,rows:Seq<Usage>,k:nat,n:nat)
+    requires k<=n<=rows.len(),n<=usize::MAX,
+    ensures 0<=charges(flags,users,rows,k)<=charges(flags,users,rows,n),
+    decreases n,
+{
+    if n>0 {
+        let id=(n-1) as usize;
+        assert(row_charge(flags,users,id,rows[n-1])>=0) by {
+            match user_info(users,id) { Some(_) => {}, None => {} }
+        }
+        if k==n {
+            charge_prefix(flags,users,rows,(k-1) as nat,(n-1) as nat);
+        } else {
+            charge_prefix(flags,users,rows,k,(n-1) as nat);
+        }
+    }
+}
+
+// The initial non-table charges and the per-row string deltas are
+// supplied by the surrounding census. A conservative bound allows
+// every positive charge before taking any header deduction.
+fn table_bytes<C,S,F>(m:&Metadata<C,S,F>,free:&[usize],rows:&[Usage],prior:u128,
+                      Ghost(live):Ghost<ISet<int>>) -> (out:u128)
+    requires
+        usize::MAX<=u64::MAX,valid_maps(m),
+        free_ok(rows.len(),false,live,free@),clean(m,false,free@),
+        prior+48*(rows.len()-free.len())+charges(m.templates@,&m.users,rows@,rows@.len())<=u128::MAX,
+    ensures
+        out==prior+48*(rows.len()-free.len()
+            -replacements(m.templates@,user_ids(&m.users),rows@.len()))
+            +charges(m.templates@,&m.users,rows@,rows@.len()),
+{
+    let n=rows.len();
+    let ghost userdata=user_ids(&m.users);
+    let ghost flags=m.templates@;
+    proof {
+        free@.unique_seq_to_set();
+        let ids=free@.to_set();
+        assert forall |id:usize| #[trigger] ids.contains(id) implies
+            id<n && !replaced(flags,userdata,id) by {
+            assert(free@.contains(id));
+            let j=choose |j:int| 0<=j<free.len() && free@[j]==id;
+            assert(free@[j]<n);
+            assert(vacant(m,false,id));
+        }
+        header_capacity(flags,userdata,n as nat,ids);
+        charge_prefix(flags,&m.users,rows@,0,n as nat);
+    }
+    let mut bytes=(n-free.len()) as u128*48;
+    bytes+=prior;
+    let mut i=0usize;
+    while i<n
+        invariant
+            valid_maps(m),n==rows.len(),i<=n,flags==m.templates@,userdata==user_ids(&m.users),
+            usize::MAX<=u64::MAX,
+            replacements(flags,userdata,n as nat)<=n-free.len(),
+            prior+48*(n-free.len())+charges(flags,&m.users,rows@,n as nat)<=u128::MAX,
+            bytes==prior+48*(n-free.len()-replacements(flags,userdata,i as nat))
+                +charges(flags,&m.users,rows@,i as nat),
+        decreases n-i,
+    {
+        let (array,nodes,strings)=rows[i];
+        proof {
+            header_prefix(flags,userdata,i as nat,n as nat);
+            header_prefix(flags,userdata,(i+1) as nat,n as nat);
+            charge_prefix(flags,&m.users,rows@,i as nat,n as nat);
+            charge_prefix(flags,&m.users,rows@,(i+1) as nat,n as nat);
+            assert(charges(flags,&m.users,rows@,(i+1) as nat)==charges(flags,&m.users,rows@,i as nat)
+                +row_charge(flags,&m.users,i,rows@[i as int]));
+            assert(replacements(flags,userdata,(i+1) as nat)==replacements(flags,userdata,i as nat)
+                +if replaced(flags,userdata,i) {1int} else {0int});
+        }
+        if i<m.templates.len() && m.templates[i] {
+            assert(hidden(flags,i));
+            bytes-=48;
+        } else {
+            assert(!hidden(flags,i));
+            if let Some((payload,slots))=m.users.layout(i) {
+                assert(replaced(flags,userdata,i));
+                bytes=bytes-48+userdata_bytes(payload,slots);
+            } else {
+                assert(!replaced(flags,userdata,i));
+                bytes+=guest_storage(array,nodes);
+            }
+            bytes+=strings;
+        }
+        i+=1;
+    }
+    bytes
+}
+
+// A table contributes all string keys and values in storage order,
+// unless it is a private template. Userdata still contributes its strings.
+type RawUsage = (usize,usize,Vec<Occurrence>);
+
+spec fn measured(flags:Seq<bool>,rows:Seq<RawUsage>,h:Seq<StringRef>,ext:Set<u64>,n:nat)
+    -> (Seq<Usage>,Seq<StringRef>)
+    decreases n,
+{
+    if n==0 { (Seq::empty(),h) } else {
+        let (prior,history)=measured(flags,rows,h,ext,(n-1) as nat);
+        let row=rows[n-1];
+        let next=if hidden(flags,(n-1) as usize) {history}
+            else {visited(history,row.2@,ext)};
+        (prior.push((row.0,row.1,(census(next)-census(history)) as u128)),next)
+    }
+}
+
+fn measured_tables<C,S,F>(m:&Metadata<C,S,F>,free:&[usize],rows:&[RawUsage],prior:u128,
+                          c:&mut StringCensus,Ghost(h):Ghost<Seq<StringRef>>,
+                          Ghost(live):Ghost<ISet<int>>) -> (out:u128)
+    requires
+        usize::MAX<=u64::MAX,valid_maps(m),
+        free_ok(rows.len(),false,live,free@),clean(m,false,free@),
+        obeys_cmp::<u64>(),obeys_cmp_concrete_eq::<u64>(),
+        borrowed_key_ordering_matches::<u64,u64>(),tracks(old(c),h),
+        forall |i:int| 0<=i<rows.len() ==> (#[trigger] rows@[i]).2.len()<=9223372036854775807int,
+        ({
+            let usage=measured(m.templates@,rows@,h,old(c).external@,rows@.len()).0;
+            prior+48*(rows.len()-free.len())+charges(m.templates@,&m.users,usage,rows@.len())<=u128::MAX
+        }),
+    ensures ({
+        let (usage,history)=measured(m.templates@,rows@,h,old(c).external@,rows@.len());
+        &&& tracks(final(c),history)
+        &&& final(c).external@==old(c).external@
+        &&& usage.len()==rows.len()
+        &&& out==prior+48*(rows.len()-free.len()
+            -replacements(m.templates@,user_ids(&m.users),rows@.len()))
+            +charges(m.templates@,&m.users,usage,rows@.len())
+    }),
+{
+    let ghost flags=m.templates@;
+    let ghost ext=c.external@;
+    let mut usage=Vec::new();
+    let mut i=0usize;
+    while i<rows.len()
+        invariant
+            i<=rows.len(),flags==m.templates@,usize::MAX<=u64::MAX,
+            obeys_cmp::<u64>(),obeys_cmp_concrete_eq::<u64>(),
+            borrowed_key_ordering_matches::<u64,u64>(),
+            forall |k:int| 0<=k<rows.len() ==> (#[trigger] rows@[k]).2.len()<=9223372036854775807int,
+            c.external@==ext,ext==old(c).external@,
+            usage.len()==i,usage@==measured(flags,rows@,h,ext,i as nat).0,
+            tracks(c,measured(flags,rows@,h,ext,i as nat).1),
+        decreases rows.len()-i,
+    {
+        let row=&rows[i];
+        let ghost history=measured(flags,rows@,h,ext,i as nat).1;
+        let delta=if i<m.templates.len() && m.templates[i] {
+            assert(hidden(flags,i));
+            0u128
+        } else {
+            assert(!hidden(flags,i));
+            assert(row.2.len()<=9223372036854775807int);
+            assert forall |j:int| 0<=j<row.2.len() implies
+                (#[trigger] row.2@[j]).0.0<=u64::MAX by {}
+            charge_strings(c,&row.2,Ghost(history))
+        };
+        usage.push((row.0,row.1,delta));
+        proof {
+            let next=measured(flags,rows@,h,ext,(i+1) as nat);
+            assert(tracks(c,next.1));
+            assert(delta==census(next.1)-census(history));
+            assert(usage@==next.0);
+        }
+        i+=1;
+    }
+    table_bytes(m,free,&usage,prior,Ghost(live))
+}
 
     spec fn confined<C,S,F>(m:&Metadata<C,S,F>,functions:bool,limit:usize) -> bool {
         forall |id:usize| id>=limit ==> #[trigger] vacant(m,functions,id)
@@ -3121,6 +3508,7 @@ impl<C,S,F> Metadata<C,S,F> {
             Object::Table(id) => {
                 forget_template(&mut self.templates,id);
                 self.metatables.remove(&id);
+                self.users.forget(id);
                 self.readers.remove(id);
             }
             Object::Function(id) => {
@@ -3129,6 +3517,7 @@ impl<C,S,F> Metadata<C,S,F> {
                 self.api_closures.remove(&id);
                 self.threads.forget_wrapper(id);
                 self.byte_functions.remove(&id);
+                self.joined.remove(&id);
             }
             Object::Thread(_) => {}
         }

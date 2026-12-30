@@ -211,3 +211,64 @@ fn interrupted(prefix:&mut super::Stack,stack:&mut CloseStack,base:usize,
     Some((ordinary,calls,error))
 }
 }
+
+verus! {
+// Here the Slot projection denotes the current contents of a register
+// after all callbacks, independently of the original snapshot.
+fn live_result(cell:&Slot) -> (value:Value)
+    ensures value==*cell,
+{
+    *cell
+}
+
+    fn commit_return(start: usize, regs: &[Slot], values: &mut [Value]) -> (out: Option<()>)
+        ensures
+            out.is_some() == (start+old(values).len()<=regs.len()),
+            final(values).len()==old(values).len(),
+            out.is_none() ==> final(values)@==old(values)@,
+            out.is_some() ==> forall |j:int| 0<=j<old(values).len() ==>
+                #[trigger] final(values)@[j]==regs@[start+j],
+    {
+        // START RUST
+        let end = start.checked_add(values.len())?;
+        if end > regs.len() {
+            return None;
+        }
+        let mut i = 0;
+        while i < values.len()
+            invariant
+                i<=values.len()==old(values).len(),
+                start+values.len()==end<=regs.len(),
+                forall |j:int| 0<=j<i ==> #[trigger] values@[j]==regs@[start+j],
+            decreases values.len()-i,
+        {
+            values[i] = live_result(&regs[start + i]);
+            i += 1;
+        }
+        Some(())
+        // END RUST
+    }
+
+// The original return values are roots across the full close sequence.
+// The returned arity comes from that sequence, but each position is
+// sampled from the register bank after the last successful callback.
+fn complete_return(stack:&mut CloseStack,results:Values,start:usize,regs:&[Slot])
+    -> (out:Option<(Vec<Value>,Values)>)
+    requires
+        old(stack).registers.len()==old(stack).values.len(),
+        sorted(old(stack).registers@),
+        start+results.len()<=regs.len(),
+    ensures
+        out.is_some(),
+        final(stack).registers.len()==0 && final(stack).values.len()==0,
+        drained(old(stack).registers@,old(stack).values@,0,out.unwrap().0@),
+        out.unwrap().1.len()==results.len(),
+        forall |j:int| 0<=j<results.len() ==>
+            #[trigger] out.unwrap().1@[j]==regs@[start+j],
+{
+    let (calls,action)=run(stack,0,Some(results));
+    let CloseAction::Return(mut values)=action else {return None;};
+    commit_return(start,regs,&mut values)?;
+    Some((calls,values))
+}
+}

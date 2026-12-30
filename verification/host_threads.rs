@@ -149,3 +149,84 @@ verus! {
         assert(done.dom() =~= saved.dom());
     }
 }
+
+
+// A parked frame stores cell identities, not a snapshot of their values.
+// Close markers share the same thread key but have an independent backing
+// row. The initially running caller has no entry in the parked map.
+verus! {
+    type Frame = (int, Seq<usize>);
+    type Parked = Map<usize, Frame>;
+
+    spec fn park(p: Parked, caller: usize, target: usize, frame: Frame) -> Parked {
+        p.insert(caller, frame).remove(target)
+    }
+
+    spec fn unpark(p: Parked, caller: usize, target: usize,
+                   borrowed: bool, returned: Frame) -> Parked {
+        if borrowed { p.remove(caller).insert(target, returned) }
+        else { p.remove(caller) }
+    }
+
+    proof fn nested_frame_edit(p: Parked, a: usize, b: usize, parent: Frame,
+                               child: Frame, edited: Frame, returned: Frame)
+        requires a != b, !p.dom().contains(a),
+        ensures ({
+            let outer = park(p, a, b, parent);
+            let inner = park(outer, b, a, child);
+            let back = unpark(inner, b, a, outer.dom().contains(a), edited);
+            let done = unpark(back, a, b, p.dom().contains(b), returned);
+            outer.dom().contains(a) && outer[a] == parent &&
+            inner.dom().contains(b) && inner[b] == child &&
+            back.dom().contains(a) && back[a] == edited &&
+            (done.dom() =~= p.dom()) &&
+            (p.dom().contains(b) ==> done[b] == returned) &&
+            (forall |t: usize| t != b && p.dom().contains(t) ==> #[trigger] done[t] == p[t])
+        }),
+    {
+        let outer = park(p, a, b, parent);
+        let inner = park(outer, b, a, child);
+        let back = unpark(inner, b, a, outer.dom().contains(a), edited);
+        let done = unpark(back, a, b, p.dom().contains(b), returned);
+        assert(done.dom() =~= p.dom());
+    }
+
+    // Each cell addresses shared storage. Even a second upvalue position
+    // that aliases the edited one must observe the latest write.
+    proof fn edit_parked_cell(cells: Map<usize, int>, frame: Frame,
+                              written: int, read: int, value: int)
+        requires
+            0 <= written < frame.1.len(), 0 <= read < frame.1.len(),
+            cells.dom().contains(frame.1[written]),
+            cells.dom().contains(frame.1[read]),
+        ensures ({
+            let after = cells.insert(frame.1[written], value);
+            after[frame.1[read]] == if frame.1[read] == frame.1[written] {
+                value
+            } else { cells[frame.1[read]] }
+        }),
+    {}
+
+    spec fn restore_markers(m: Slots, caller: usize, target: usize,
+                            saved: Option<Seq<int>>, markers: Seq<int>) -> Slots {
+        let rows = m.insert(target, markers).remove(caller);
+        match saved {
+            Some(original) => rows.insert(caller, original),
+            None => rows,
+        }
+    }
+
+    proof fn marker_exchange(m: Slots, caller: usize, target: usize,
+                             saved: Option<Seq<int>>, markers: Seq<int>)
+        requires caller != target, m.dom().contains(caller),
+        ensures ({
+            let done = restore_markers(m, caller, target, saved, markers);
+            m.insert(target, markers)[caller] == m[caller] &&
+            done[target] == markers && done.dom().contains(target) &&
+            done.dom().contains(caller) == saved.is_some() &&
+            (saved.is_some() ==> done[caller] == saved.unwrap()) &&
+            (forall |t: usize| t != caller && t != target && m.dom().contains(t)
+                ==> #[trigger] done[t] == m[t])
+        }),
+    {}
+}

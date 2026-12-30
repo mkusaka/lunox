@@ -315,11 +315,11 @@ lua_State *lua_newstate(lua_Alloc f, void *ud, unsigned seed) {
     init_hook_updates(L);
     shared(L)->hooks = box->initial_hooks;
     shared(L)->hook_capacity = INITIAL_HOOKS;
-    shared(L)->callbacks = box->initial_callbacks;
+    shared(L)->callbacks = NULL;  /* use the main stack after init_stack */
     shared(L)->pointers = box->initial_pointers;
     shared(L)->callback_capacity = shared(L)->pointer_capacity = INITIAL_HANDLES;
     shared(L)->spare_upvalues = box->initial_upvalues;
-    shared(L)->remaining_upvalues = INITIAL_HANDLES;
+    shared(L)->remaining_upvalues = INITIAL_UPVALUES;
     lua_setallocf(L,f,ud);
     shared(L)->seed = seed;
     if (init_stack(L,NULL) && init_roots(L) && start_vm(L)) return L;

@@ -28,6 +28,86 @@ pub(super) fn extra_field(extra: Option<&Extra>, key: Option<Key>) -> Value {
     })
 }
 
+// A RETURN with active close handlers first separates the stack from
+// captured upvalues. Keep the mapping across nested block unwinds so
+// later closers and the debugger share the same editable stack slots.
+pub(super) struct Returning {
+    original: Bindings,
+    live: Bindings,
+    results: std::ops::Range<usize>,
+}
+
+impl Returning {
+    pub(super) fn new(env: &Env, exprs: &[super::Expr], values: Values) -> Self {
+        let mut live: Vec<_> = env
+            .bindings
+            .iter()
+            .map(|(name, cell)| (name.clone(), Rc::new(RefCell::new(cell.borrow().clone()))))
+            .collect();
+        // Lua can return a single local from its own slot. All other
+        // result lists occupy consecutive temporaries above the locals.
+        let local = if let [expr] = exprs {
+            let mut value = expr;
+            while let super::Expr::Paren(inner) = value {
+                value = inner;
+            }
+            if let super::Expr::Var(name) = value {
+                live.iter()
+                    .rposition(|(key, _)| key.as_ref() == name.as_str())
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let results = if let Some(index) = local {
+            index..index + 1
+        } else {
+            let start = live.len();
+            if !values.is_empty() {
+                let label: Rc<str> = Rc::from("(temporary)");
+                live.extend(
+                    values
+                        .into_iter()
+                        .map(|value| (label.clone(), Rc::new(RefCell::new(value)))),
+                );
+            }
+            start..live.len()
+        };
+        Self {
+            original: env.bindings.clone(),
+            live: Rc::new(live),
+            results,
+        }
+    }
+
+    pub(super) fn publish(&self, vm: &mut Lua, closers: &mut [Slot]) {
+        for cell in closers {
+            if let Some(index) = self
+                .original
+                .iter()
+                .position(|(_, slot)| Rc::ptr_eq(slot, cell))
+            {
+                *cell = self.live[index].1.clone();
+            }
+        }
+        for (_, cell) in self.live.iter() {
+            vm.roots.slot(cell);
+        }
+        if let Some(locals) = vm.debug_state.locals.last_mut() {
+            locals.view = None;
+            locals.bindings = self.live.clone();
+        }
+    }
+
+    pub(super) fn values(&self) -> Values {
+        self.live[self.results.clone()]
+            .iter()
+            .map(|(_, cell)| cell.borrow().clone())
+            .collect()
+    }
+}
+
 struct RegisterView {
     function: Rc<super::bytevm::ByteFn>,
     pc: usize,

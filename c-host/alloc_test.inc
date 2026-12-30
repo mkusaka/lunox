@@ -17,7 +17,8 @@ typedef struct {
     size_t arrays, hashes, denied;
     int reject_threads, child_pressure, block_buckets, growth, shrink;
     size_t watch_stack, resized;
-    int refuse_shrink;
+    int refuse_shrink, force_move;
+    size_t moves;
     size_t userdata_calls, userdata_bytes;
     int fail_userdata_once;
     size_t userdata_limit;
@@ -99,7 +100,14 @@ static void *tracked_alloc(void *ud, void *ptr, size_t old, size_t size) {
     if (!ptr && old == LUA_TTHREAD && ledger->reject_threads) return NULL;
     if (ledger->reject || size > SIZE_MAX-sizeof(Allocation)) return NULL;
     int fresh = !ptr;
-    Allocation *p = realloc(block, sizeof(Allocation)+size);
+    Allocation *p;
+    if (block && ledger->force_move) {
+        p=malloc(sizeof(Allocation)+size);
+        if (!p) return NULL;
+        memcpy(p,block,sizeof(Allocation)+(size<old ? size : old));
+        free(block);
+        ++ledger->moves;
+    } else p = realloc(block, sizeof(Allocation)+size);
     if (!p) return NULL;
     if (fresh) {
         ++ledger->live;
@@ -1517,6 +1525,237 @@ static void preserved_operands(lua_State *L) {
     lua_rawseti(L,-2,LUA_MAXINTEGER);
     assert(lua_rawgeti(L,-1,LUA_MAXINTEGER)==LUA_TNUMBER && lua_tointeger(L,-1)==77);
     lua_pop(L,2);
+}
+
+static int failed_meta, meta_closed;
+static const char *const failing_metamethods[]={
+    "__index","__newindex","__add","__len","__lt","__concat","__unm","__eq","__call"
+};
+
+static int close_meta_slot(lua_State *L) {
+    assert(!strcmp(lua_tostring(L,2),"meta-failed"));
+    ++meta_closed;
+    return 0;
+}
+
+static int fail_metamethod(lua_State *L) {
+    lua_newtable(L);
+    lua_newtable(L);
+    lua_pushcfunction(L,close_meta_slot);
+    lua_setfield(L,-2,"__close");
+    lua_setmetatable(L,-2);
+    lua_toclose(L,-1);
+    lua_pushliteral(L,"meta-failed");
+    return lua_error(L);
+}
+
+static int invoke_failing_meta(lua_State *L) {
+    lua_newtable(L);
+    lua_newtable(L);
+    lua_pushcfunction(L,fail_metamethod);
+    lua_setfield(L,-2,failing_metamethods[failed_meta]);
+    lua_setmetatable(L,-2);
+    switch (failed_meta) {
+    case 0: lua_getfield(L,1,"key"); break;
+    case 1: lua_pushinteger(L,4); lua_setfield(L,1,"key"); break;
+    case 2: lua_pushinteger(L,2); lua_arith(L,LUA_OPADD); break;
+    case 3: lua_len(L,1); break;
+    case 4: lua_pushinteger(L,2); lua_compare(L,1,2,LUA_OPLT); break;
+    case 5: lua_pushinteger(L,2); lua_concat(L,2); break;
+    case 6: lua_arith(L,LUA_OPUNM); break;
+    case 7: lua_newtable(L); lua_compare(L,1,2,LUA_OPEQ); break;
+    case 8: lua_call(L,0,0); break;
+    }
+    abort();
+}
+
+static void deferred_metamethods(void) {
+    lua_State *L=luaL_newstate();
+    assert(L);
+    for (size_t i=0; i<sizeof failing_metamethods/sizeof failing_metamethods[0]; ++i) {
+        lua_State *t=lua_newthread(L);
+        failed_meta=(int)i;
+        meta_closed=0;
+        lua_pushcfunction(t,invoke_failing_meta);
+        int n;
+        assert(lua_resume(t,L,0,&n)==LUA_ERRRUN);
+        assert(n==(i==1 ? 6 : i==8 ? 4 : 5) && lua_gettop(t)==n);
+        assert(lua_istable(t,1) && lua_istable(t,-3) && lua_rawequal(t,-1,-2));
+        lua_gc(L,LUA_GCCOLLECT);
+        assert(!meta_closed);
+        lua_Debug frame;
+        assert(lua_getstack(t,0,&frame) && lua_getinfo(t,"f",&frame));
+        assert(lua_tocfunction(t,-1)==fail_metamethod);
+        lua_pop(t,1);
+        assert(lua_closethread(t,L)==LUA_ERRRUN && meta_closed==1);
+        lua_pop(L,1);
+    }
+    lua_close(L);
+}
+
+static int base_close_order, base_close_fail, base_close_mode;
+
+static int base_close_method(lua_State *L) {
+    int marker=(int)lua_tointeger(L,lua_upvalueindex(1));
+    base_close_order=base_close_order*10+marker;
+    if (base_close_fail && marker==1)
+        assert(lua_gettop(L)==2 && !strcmp(lua_tostring(L,2),"base-failed"));
+    else if (base_close_mode==3)
+        assert(lua_gettop(L)==2 && !strcmp(lua_tostring(L,2),"body-failed"));
+    else
+        assert(lua_gettop(L)==1);
+    lua_gc(L,LUA_GCCOLLECT);
+    if (base_close_fail && marker==2) {
+        lua_pushliteral(L,"base-failed");
+        return lua_error(L);
+    }
+    return 0;
+}
+
+static int base_close_entry(lua_State *L) {
+    if (base_close_mode==2) return lua_yield(L,0);
+    if (base_close_mode==3) {
+        lua_pushliteral(L,"body-failed");
+        return lua_error(L);
+    }
+    lua_closethread(L,L);
+    abort();
+}
+
+static void close_base_slots(void) {
+    for (base_close_mode=0; base_close_mode<5; ++base_close_mode) {
+        for (base_close_fail=0; base_close_fail<2; ++base_close_fail) {
+            lua_State *L=luaL_newstate();
+            assert(L);
+            lua_State *t=base_close_mode==0 ? L : lua_newthread(L);
+            for (int marker=1; marker<=2; ++marker) {
+                lua_newtable(t);
+                lua_newtable(t);
+                lua_pushinteger(t,marker);
+                lua_pushcclosure(t,base_close_method,1);
+                lua_setfield(t,-2,"__close");
+                lua_setmetatable(t,-2);
+                lua_toclose(t,-1);
+            }
+            int status=LUA_OK, n=-1;
+            base_close_order=0;
+            if (base_close_mode>=2) {
+                lua_pushcfunction(t,base_close_entry);
+                status=lua_resume(t,L,0,&n);
+                if (base_close_mode==2) assert(status==LUA_YIELD);
+                if (base_close_mode==3) assert(status==LUA_ERRRUN);
+            }
+            if (base_close_mode!=4) {
+                assert(!base_close_order);
+                lua_gc(L,LUA_GCCOLLECT);
+                status=lua_closethread(t,t==L ? NULL : L);
+                assert(lua_status(t)==LUA_OK);
+            }
+            assert(base_close_order==21);
+            assert(status==(base_close_fail || base_close_mode==3 ? LUA_ERRRUN : LUA_OK));
+            if (status!=LUA_OK) {
+                assert(!strcmp(lua_tostring(t,-1),base_close_fail ? "base-failed" : "body-failed"));
+            }
+            lua_close(L);
+            assert(base_close_order==21);
+        }
+    }
+}
+
+static int shutdown_closed, shutdown_mode;
+
+static int shutdown_method(lua_State *L) {
+    assert(lua_gettop(L)==1 && lua_istable(L,1));
+    ++shutdown_closed;
+    return 0;
+}
+
+static int shutdown_nested(lua_State *L) {
+    assert(!lua_isyieldable(L));
+    return 0;
+}
+
+static int shutdown_entry(lua_State *L) {
+    assert(lua_isyieldable(L));
+    lua_pushcfunction(L,shutdown_nested);
+    lua_call(L,0,0);
+    assert(lua_isyieldable(L));
+    lua_newtable(L);
+    lua_newtable(L);
+    lua_pushcfunction(L,shutdown_method);
+    lua_setfield(L,-2,"__close");
+    lua_setmetatable(L,-2);
+    lua_toclose(L,-1);
+    if (shutdown_mode&1) return lua_yield(L,0);
+    lua_pushliteral(L,"failed");
+    return lua_error(L);
+}
+
+static void shutdown_main_stack(void) {
+    for (shutdown_mode=0; shutdown_mode<4; ++shutdown_mode) {
+        lua_State *L=luaL_newstate();
+        assert(L && !lua_isyieldable(L));
+        lua_State *t=shutdown_mode<2 ? L : lua_newthread(L);
+        lua_pushcfunction(t,shutdown_entry);
+        shutdown_closed=0;
+        int n=-1, status=lua_resume(t,t==L ? NULL : L,0,&n);
+        assert(status==((shutdown_mode&1) ? LUA_YIELD : LUA_ERRRUN));
+        assert(n==((shutdown_mode&1) ? 0 : 3) && !shutdown_closed);
+        assert(lua_isyieldable(t));
+        lua_close(L);
+        assert(shutdown_closed==(shutdown_mode<2));
+    }
+    lua_State *L=luaL_newstate();
+    assert(L && !lua_isyieldable(L));
+    assert(lua_closethread(L,NULL)==LUA_OK && lua_isyieldable(L));
+    lua_pushcfunction(L,shutdown_nested);
+    lua_call(L,0,0);
+    lua_close(L);
+}
+
+static int main_resume_events;
+
+static void main_resume_hook(lua_State *L, lua_Debug *ar) {
+    (void)L;
+    assert(ar->event==LUA_HOOKCALL || ar->event==LUA_HOOKRET);
+    ++main_resume_events;
+}
+
+static int main_resume_callback(lua_State *L) {
+    assert(lua_gethook(L)==main_resume_hook);
+    if (lua_gettop(L)) return lua_error(L);
+    return 0;
+}
+
+static void main_resume_debug(void) {
+    for (int mode=0; mode<3; ++mode) {
+        lua_State *L=luaL_newstate();
+        assert(L);
+        main_resume_events=0;
+        lua_sethook(L,main_resume_hook,LUA_MASKCALL|LUA_MASKRET,0);
+        if (mode==2) {
+            assert(luaL_loadstring(L,"local x=23; return x+{}")==LUA_OK);
+        } else {
+            lua_pushcfunction(L,main_resume_callback);
+            if (mode==1) lua_pushinteger(L,4);
+        }
+        int n=-1;
+        int status=lua_resume(L,NULL,mode==1,&n);
+        assert(status==(mode==0 ? LUA_OK : LUA_ERRRUN));
+        assert(main_resume_events==(mode==0 ? 2 : 1));
+        assert(lua_gethook(L)==main_resume_hook);
+        lua_Debug frame;
+        assert(lua_getstack(L,0,&frame)==(mode!=0));
+        if (mode!=0) {
+            assert(lua_getinfo(L,"Sf",&frame));
+            assert(!strcmp(frame.what,mode==1 ? "C" : "main"));
+            if (mode==1) assert(lua_tocfunction(L,-1)==main_resume_callback);
+            lua_pop(L,1);
+        }
+        assert(lua_closethread(L,NULL)==status);
+        assert(!lua_getstack(L,0,&frame) && lua_gethook(L)==main_resume_hook);
+        lua_close(L);
+    }
 }
 
 static void native_error_frames(void) {
@@ -3025,6 +3264,100 @@ static int large_callback(lua_State *L) {
     return 0;
 }
 
+#define CATALOG_ROW(F,N) F(N,0) F(N,1) F(N,2) F(N,3) F(N,4) F(N,5) F(N,6) F(N,7)
+#define CATALOG_ALL(F) CATALOG_ROW(F,0) CATALOG_ROW(F,1) CATALOG_ROW(F,2) CATALOG_ROW(F,3) CATALOG_ROW(F,4)
+static int catalog_value(lua_State *L,int index) {
+    if (lua_gettop(L)) assert(lua_checkstack(L,4096));
+    lua_pushinteger(L,index);
+    return 1;
+}
+#define CATALOG_FN(N,I) static int catalog_##N##I(lua_State *L) { return catalog_value(L,N*8+I); }
+CATALOG_ALL(CATALOG_FN)
+#define CATALOG_ENTRY(N,I) catalog_##N##I,
+static const lua_CFunction catalog_entries[]={CATALOG_ALL(CATALOG_ENTRY)};
+#undef CATALOG_ENTRY
+#undef CATALOG_FN
+#undef CATALOG_ALL
+#undef CATALOG_ROW
+
+static void catalog_hook(lua_State *L,lua_Debug *ar) {
+    (void)L;
+    assert(ar->event==LUA_HOOKCALL);
+}
+
+static void moving_catalog(void) {
+    Ledger state={.force_move=1};
+    lua_State *L=lua_newstate(tracked_alloc,&state,1);
+    lua_State *other=luaL_newstate();
+    assert(L && other);
+    lua_State *t=lua_newthread(L);
+    lua_setglobal(L,"child");
+    static char keys[2*LUA_MINSTACK];
+    _Static_assert(sizeof(keys)==sizeof(catalog_entries)/sizeof(*catalog_entries),"catalog size");
+    /* Register the same addresses in reverse order in an independent state. */
+    for (size_t i=sizeof(keys); i>0; --i) {
+        lua_pushcfunction(other,catalog_entries[i-1]);
+        lua_pop(other,1);
+    }
+    state.reject=1;
+    for (size_t i=0;i<sizeof(keys);++i) {
+        lua_State *s=i%2 ? L : t;
+        lua_pushcfunction(s,catalog_entries[i]);
+        assert(lua_tocfunction(s,-1)==catalog_entries[i]);
+        lua_pushlightuserdata(s,&keys[i]);
+        assert(lua_touserdata(s,-1)==&keys[i]);
+        lua_pop(s,2);
+    }
+    state.reject=0;
+    lua_pushinteger(t,7);
+    lua_pushcclosure(t,catalog_entries[39],1);
+    void *up=lua_upvalueid(t,-1,1);
+    assert(up);
+    lua_sethook(L,catalog_hook,LUA_MASKCALL,0);
+    size_t moves=state.moves;
+    assert(lua_checkstack(L,4096) && state.moves>moves);
+    moves=state.moves;
+    assert(lua_closethread(L,NULL)==LUA_OK && state.moves>moves);
+    assert(lua_gethook(L)==catalog_hook);
+    assert(lua_tocfunction(t,-1)==catalog_entries[39] && lua_upvalueid(t,-1,1)==up);
+    lua_call(t,0,1);
+    assert(lua_tointeger(t,-1)==39);
+    lua_pop(t,1);
+    for (size_t i=0;i<sizeof(keys);++i) {
+        lua_pushcfunction(other,catalog_entries[i]);
+        lua_pushcfunction(L,lua_tocfunction(other,-1));
+        lua_pop(other,1);
+        lua_call(L,0,1);
+        assert(lua_tointeger(L,-1)==(lua_Integer)i);
+        lua_pop(L,1);
+    }
+    lua_close(other);
+    lua_pushcfunction(L,catalog_entries[0]);
+    lua_pushboolean(L,1);
+    lua_call(L,1,0);
+    moves=state.moves;
+    lua_gc(L,LUA_GCCOLLECT);
+    assert(state.moves>moves);
+    lua_pushcfunction(L,catalog_entries[39]);
+    lua_call(L,0,1);
+    assert(lua_tointeger(L,-1)==39);
+    lua_pop(L,1);
+    lua_pushcfunction(L,large_callback);
+    lua_call(L,0,0);
+    lua_gc(L,LUA_GCCOLLECT);
+    state.reject=1;
+    for (size_t i=0;i<sizeof(keys);++i) {
+        lua_pushcfunction(t,catalog_entries[i]);
+        assert(lua_tocfunction(t,-1)==catalog_entries[i]);
+        lua_pushlightuserdata(t,&keys[i]);
+        assert(lua_touserdata(t,-1)==&keys[i]);
+        lua_pop(t,2);
+    }
+    state.reject=0;
+    lua_close(L);
+    assert(!state.live);
+}
+
 static int reserve_parent(lua_State *T) {
     lua_State *L=lua_touserdata(T,1);
     assert(lua_gettop(L)==2 && lua_checkstack(L,4000));
@@ -3252,7 +3585,7 @@ static void direct_child_call(void) {
     assert(lua_pushthread(main) && lua_tothread(main,-1)==main);
     lua_close(main);
 }
-typedef struct { StartupLedger ledger; int fail, step, calls; } FinalLedger;
+typedef struct { StartupLedger ledger; int fail, step, calls, grown; } FinalLedger;
 static void *final_alloc(void *ud,void *p,size_t old,size_t size) {
     FinalLedger *log=ud;
     if (log->fail && (size==64 || size==1040) && ++log->step==log->fail)
@@ -3263,11 +3596,15 @@ static int final_check(lua_State *L) {
     void *ud;
     lua_getallocf(L,&ud);
     FinalLedger *log=ud;
-    assert(log->ledger.bytes==5569);
+    assert(log->ledger.bytes==(log->grown ? 5313 : 5569));
     log->calls++;
     return 0;
 }
-static void final_layout(int fail) {
+static int reserve_then_return(lua_State *L) {
+    assert(lua_checkstack(L,4096));
+    return 0;
+}
+static void final_layout(int fail,int grown) {
     FinalLedger log={0};
     lua_State *L=lua_newstate(final_alloc,&log,1);
     assert(L);
@@ -3279,6 +3616,12 @@ static void final_layout(int fail) {
     lua_setmetatable(L,-2);
     lua_pop(L,1);
     assert(log.ledger.bytes==5121);
+    if (grown) {
+        log.grown=1;
+        lua_pushcfunction(L,reserve_then_return);
+        lua_call(L,0,0);
+        assert(log.ledger.bytes>65536);
+    }
     if (fail) {
         log.fail=fail;
         lua_gc(L,LUA_GCCOLLECT);
@@ -3288,11 +3631,64 @@ static void final_layout(int fail) {
         log.fail=0;
     }
     lua_gc(L,LUA_GCCOLLECT);
-    assert(log.calls==1 && reported_bytes(L)==5569 && log.ledger.bytes==5569);
+    size_t expected=grown ? 5313 : 5569;
+    assert(log.calls==1 && reported_bytes(L)==expected && log.ledger.bytes==expected);
     lua_gc(L,LUA_GCCOLLECT);
-    assert(log.calls==1 && reported_bytes(L)==5385 && log.ledger.bytes==5385);
+    expected=grown ? 5129 : 5385;
+    assert(log.calls==1 && reported_bytes(L)==expected && log.ledger.bytes==expected);
     lua_close(L);
     assert(!log.ledger.bytes);
+}
+typedef struct {
+    StartupLedger ledger;
+    int hold, count, ids[7];
+} BatchLedger;
+static void *batch_alloc(void *ud,void *p,size_t old,size_t size) {
+    BatchLedger *log=ud;
+    if (log->hold && size==64 && !p) return NULL;
+    return startup_alloc(&log->ledger,p,old,size);
+}
+static int batch_record(lua_State *L) {
+    void *ud;
+    lua_getallocf(L,&ud);
+    BatchLedger *log=ud;
+    assert(log->count<7);
+    assert(lua_rawgeti(L,1,1)==LUA_TNUMBER);
+    log->ids[log->count++]=(int)lua_tointeger(L,-1);
+    return 0;
+}
+static void batch_add(lua_State *L,int id) {
+    lua_createtable(L,1,0);
+    lua_pushinteger(L,id);
+    lua_rawseti(L,-2,1);
+    lua_newtable(L);
+    lua_pushcfunction(L,batch_record);
+    lua_setfield(L,-2,"__gc");
+    lua_setmetatable(L,-2);
+    lua_pop(L,1);
+}
+static void finalizer_order(int closing) {
+    BatchLedger log={0};
+    lua_State *L=lua_newstate(batch_alloc,&log,42);
+    assert(L);
+    lua_gc(L,LUA_GCSTOP);
+    for (int i=0;i<3;i++) {
+        batch_add(L,2*i);
+        batch_add(L,2*i+1);
+        log.hold=1;
+        lua_gc(L,LUA_GCCOLLECT);
+        log.hold=0;
+        assert(!log.count);
+    }
+    batch_add(L,6);
+    if (!closing) {
+        lua_gc(L,LUA_GCCOLLECT);
+        assert(log.count==7);
+    }
+    lua_close(L);
+    const int expected[]={1,0,3,2,5,4,6};
+    assert(log.count==7 && !log.ledger.bytes);
+    for (int i=0;i<7;i++) assert(log.ids[i]==expected[i]);
 }
 static void frame_layout(int child) {
     StartupLedger log={0};
@@ -3330,12 +3726,16 @@ static void state_layout(void) {
 }
 static void alloc_test(void) {
     state_layout();
-    for (int fail=0;fail<=3;fail++) final_layout(fail);
+    finalizer_order(0);
+    finalizer_order(1);
+    for (int fail=0;fail<=3;fail++) final_layout(fail,0);
+    final_layout(0,1);
     frame_layout(0);
     frame_layout(1);
     direct_child_call();
     reenter_parent();
     callback_capacity();
+    moving_catalog();
     empty_identity();
     short_bucket_pressure();
     native_string_quota();
@@ -3373,8 +3773,12 @@ static void alloc_test(void) {
     exposed_close_markers(L);
     cleared_error_stack(L);
     captured_error_slots();
+    close_base_slots();
+    shutdown_main_stack();
+    main_resume_debug();
     native_error_frames();
     preserved_operands(L);
+    deferred_metamethods();
     failed_register_frames(L);
     deferred_closing(L);
     deferred_nested_closing(L,0);

@@ -1047,6 +1047,7 @@ impl Lua {
         let mut transfer = (0, 0);
         let mut name = Value::Nil;
         let mut namewhat = "";
+        let mut root_source = None;
         let f = match target {
             Value::Native(_) | Value::Function(_) => target,
             v => {
@@ -1062,6 +1063,11 @@ impl Lua {
                 let Some(f) = state.stack.iter().rev().nth(level as usize) else {
                     return Ok(Value::Nil);
                 };
+                // The nil placeholder belongs to the selected thread.
+                // It may not have materialized a guest function yet.
+                if *f == Value::Nil {
+                    root_source = state.root_source.clone();
+                }
                 if matches!(&options, Value::Nil)
                     || matches!(&options, Value::Bytes(opts) if crate::stdlib::option_name(opts).contains(&b'n'))
                 {
@@ -1125,12 +1131,7 @@ impl Lua {
         if f == Value::Nil {
             // Top-level executions have no guest function handle.
             what = "main";
-            source = self
-                .debug_state
-                .root_source
-                .clone()
-                .map(Value::Bytes)
-                .unwrap_or_else(|| bytes("=?"));
+            source = root_source.map(Value::Bytes).unwrap_or_else(|| bytes("=?"));
             first = 0;
             last = 0;
             nups = 1;
@@ -1612,6 +1613,29 @@ fn multiline_operators_use_their_source_positions_in_both_engines() -> Result<()
         inspect(f)
         inspect(assert(load(string.dump(f))))
     "#)?;
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn suspended_main_source_is_stable_before_and_after_materialization() -> Result<()> {
+    let source = br#"local main=coroutine.running()
+local child=assert(load([[
+    local main = ...
+    local before = debug.getinfo(main, 1, 'S')
+    collectgarbage()
+    local handle = debug.getinfo(main, 1, 'f').func
+    local after = debug.getinfo(handle, 'S')
+    print(before.what, before.source, after.source)
+]], '=child'))
+assert(coroutine.resume(coroutine.create(child), main))
+"#;
+    let mut vm = Lua::new();
+    vm.run_script_named(source, &[], b"=outer")?;
+    assert_eq!(vm.take_output(), b"main\t=outer\t=outer\n");
+    let p = crate::codegen::compile_chunk(source, b"=outer")?;
+    vm.run_bytecode(&crate::chunk::dump(&p, false)?)?;
+    assert_eq!(vm.take_output(), b"main\t=outer\t=outer\n");
     Ok(())
 }
 

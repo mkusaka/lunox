@@ -552,6 +552,8 @@ impl Collector {
 
 #[derive(Default)]
 pub(super) struct Finalizers {
+    // Pending batches are popped before newly separated objects.
+    deferred: Vec<usize>,
     order: Vec<usize>,
     // Streams and small guest heaps fit in one word. Higher IDs stay
     // sparse, even when the arena has millions of ordinary tables.
@@ -601,6 +603,16 @@ fn finalizer_membership_changes_only_the_requested_id() {
     assert_eq!((next >> i) & 1 != 0, expected);
 }
 
+// Pop earlier batches first, in reverse registration order within each batch.
+fn combine_finalizers(mut fresh: Vec<usize>, deferred: &mut Vec<usize>) -> Vec<usize> {
+    if fresh.is_empty() {
+        std::mem::swap(&mut fresh, deferred);
+    } else {
+        fresh.append(deferred);
+    }
+    fresh
+}
+
 // Partition against the first mark, before any temporary roots are added.
 fn pend_finalizer(id: usize, live: bool, pending: &mut Vec<usize>) -> bool {
     if !live {
@@ -637,16 +649,17 @@ impl Lua {
     }
 
     fn finalize(&mut self, pending: Vec<usize>) {
+        let pending = combine_finalizers(pending, &mut self.finalizers.deferred);
         if pending.is_empty() {
             return;
         }
         if self.finalizers.busy || (self.test_heap.is_some() && self.reserve_finalizer().is_err()) {
-            self.finalizers.order.extend(pending);
+            self.finalizers.deferred = pending;
             return;
         }
         #[cfg(feature = "c-host")]
         if !self.reserve_host_finalizers().unwrap_or(false) {
-            self.finalizers.order.extend(pending);
+            self.finalizers.deferred = pending;
             return;
         }
         let original = self.pending_error.take();
@@ -703,6 +716,7 @@ impl Lua {
             && self.budget.is_none()
             && self.test_heap.is_none()
             && !self.finalizers.busy
+            && self.finalizers.deferred.is_empty()
             && !self.debug_state.hook_enabled
             && !self.debug_state.busy
             && !self.debug_state.native_yield
@@ -888,7 +902,10 @@ impl Lua {
         // code can replace __gc even on a standard stream via debug.
         let closing = std::mem::take(&mut self.final_script);
         if !self.gc_paused && self.exit_request.is_none() {
-            if closing && self.plain_stream_finalizers(&self.finalizers.order, false) {
+            if closing
+                && self.finalizers.deferred.is_empty()
+                && self.plain_stream_finalizers(&self.finalizers.order, false)
+            {
                 return;
             }
             self.collect_live();
@@ -915,6 +932,7 @@ impl Lua {
                     id != self.stdout_id && !self.readers.roots().any(|root| root == id)
                 });
             if self.finalizers.busy
+                || !self.finalizers.deferred.is_empty()
                 || may_finalize
                 || c.observations.is_some()
                 || !c.work.is_empty()
@@ -1047,6 +1065,7 @@ impl Lua {
         queue.extend(self.readers.roots().map(Object::Table));
         queue.push(Object::Table(self.registry));
         queue.extend(self.modules.map(Object::Table));
+        queue.extend(self.finalizers.deferred.iter().copied().map(Object::Table));
         let minor = !full && self.collector.mode == Mode::Generational && !self.collector.major;
         if minor {
             queue.extend(self.collector.old.iter().copied());

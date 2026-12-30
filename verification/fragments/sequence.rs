@@ -29,9 +29,12 @@ spec fn closer(w:u32) -> bool {
     }
 
 spec fn rewritten(w:u32,v:u32) -> bool {
-    if tag(w)==70 && 1<=b_of(w)<=2 {
+    if tag(w)==70 && c_of(w)==0 && 1<=b_of(w)<=2 {
         tag(v)==70+b_of(w) && a_of(v)==a_of(w) && b_of(v)==b_of(w)
             && c_of(v)==0 && (v&32768u32)==0
+    } else if tag(w)==69 || tag(w)==70 {
+        tag(v)==tag(w) && a_of(v)==a_of(w) && b_of(v)==b_of(w)
+            && c_of(v)==c_of(w) && (v&32768u32)==0
     } else { v==w }
 }
 
@@ -57,6 +60,14 @@ proof fn short_fields(word:u32,t:u32)
         proof {
             short_fields(word,71);
             short_fields(word,72);
+            let v = word & 0xffff_7fffu32;
+            assert((word>>24)==((word>>24)&255u32)
+                && (v & 127u32)==(word & 127u32)
+                && ((v>>7)&255u32)==((word>>7)&255u32)
+                && ((v>>16)&255u32)==((word>>16)&255u32)
+                && ((v>>24)&255u32)==((word>>24)&255u32)
+                && (v&32768u32)==0u32)
+                by(bit_vector) requires v==(word & 0xffff_7fffu32);
         }
         // START RUST
         use crate::opcode::Opcode;
@@ -64,13 +75,17 @@ proof fn short_fields(word:u32,t:u32)
         if op > Opcode::Extraarg as u32 {
             return None;
         }
-        if op != Opcode::Return as u32 {
+        if op != Opcode::Return as u32 && op != Opcode::Tailcall as u32 {
             return Some(word);
+        }
+        let long = word & 0xffff_7fff;
+        if op == Opcode::Tailcall as u32 || word >> 24 != 0 {
+            return Some(long);
         }
         let short = match (word >> 16) & 255 {
             1 => Opcode::Return0,
             2 => Opcode::Return1,
-            _ => return Some(word),
+            _ => return Some(long),
         };
         Some((word & 0x00ff_7f80) | short as u32)
         // END RUST
@@ -111,16 +126,16 @@ spec fn uncaptured(slots:Seq<Upvalue>) -> bool {
     }
 
 spec fn eligible(flags:u8,children:Seq<Proto>,code:Seq<u32>) -> bool {
-    flags == 0
+    flags <= 2
         && (forall |j:int| 0<=j<children.len() ==> uncaptured(children[j].upvalues@))
         && (forall |j:int| 0<=j<code.len() ==> !closer(#[trigger] code[j]))
 }
 
-    fn short_returns_allowed(flags: u8, children: &[Proto], code: &[u32]) -> (allowed: bool)
+    fn return_rewrite_allowed(flags: u8, children: &[Proto], code: &[u32]) -> (allowed: bool)
         ensures allowed == eligible(flags,children@,code@),
     {
         // START RUST
-        if flags != 0 {
+        if flags > 2 {
             return false;
         }
         let mut i = 0;
@@ -150,7 +165,7 @@ spec fn eligible(flags:u8,children:Seq<Proto>,code:Seq<u32>) -> bool {
             ),
     {
         // START RUST
-        if !short_returns_allowed(flags, children, code) {
+        if !return_rewrite_allowed(flags, children, code) {
             return true;
         }
         let mut i = 0;
@@ -235,7 +250,7 @@ fn call(regs:Vec<Value>,a:u8,b:u8,c:u8,slots:Vec<Value>,
     code.push(end);
     assert forall |j:int| 0<=j<code.len() implies
         tag(#[trigger] code@[j])<=84 && !closer(code@[j])
-            && (j<head.len() ==> tag(code@[j])!=70) by {
+            && (j<head.len() ==> tag(code@[j])!=70 && tag(code@[j])!=69) by {
         if j<head.len() {
             let k = j/2;
             let s = program@[k];

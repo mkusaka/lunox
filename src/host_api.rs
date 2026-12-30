@@ -60,7 +60,7 @@ pub(super) struct Peer {
     released_identities: Vec<i64>,
     pub(super) swept: bool,
     pub(super) disposed: Vec<i64>,
-    closing: std::collections::HashMap<usize, Vec<usize>>,
+    pub(super) closing: std::collections::HashMap<usize, Vec<usize>>,
     // Values use the GC-visible thread slot map. The remaining metadata
     // shares the lifetime of the enclosing, suspended C request.
     parked: std::collections::HashMap<usize, (String, Vec<super::Slot>)>,
@@ -517,6 +517,7 @@ impl Lua {
         vm.set(vm.registry, Key::Int(1), Bool(false));
         vm.set(vm.registry, Key::Int(2), Table(0));
         vm.set(vm.registry, Key::Int(3), Thread(0));
+        s.status = "ROOT".into();
         vm.host_session(&mut s)?;
         let exit = vm.take_exit_request();
         if let Some(request) = exit
@@ -662,6 +663,7 @@ impl Lua {
         };
         let resetting = self.threads.closing_self();
         if results < 0
+            && (resetting || !self.finalizing())
             && let Some(failure) = &mut self.threads.peer_failure
             && failure.id == self.threads.current
             && (resetting || self.debug_state.stack.len() == failure.unprotected + 1)
@@ -1137,6 +1139,12 @@ impl Lua {
                     }
                     return Ok(values);
                 }
+                if s.status == "ROOT" && self.host_status(0) != 0 {
+                    // lua_close unwinds only the main stack. Errors raised
+                    // during this protected shutdown do not escape to C.
+                    self.host_reset(0, &mut s.values, &mut closing, true)?;
+                    return Ok(vec![]);
+                }
                 return self.host_finish(s, a, closing);
             }
             let mark = self.roots.mark();
@@ -1205,13 +1213,28 @@ impl Lua {
                 let base = call_prefix(prefix, stack.values.len(), count(a)?);
                 self.peer.as_mut().unwrap().call_bases.push((id, base));
             }
-            // Only direct, unprotected C calls extend the failed frame
-            // chain. lua_pcall must still unwind its own callee immediately.
+            // Operators and indexing can enter C metamethods directly.
+            // As with lua_call, there is no protection boundary between
+            // these callbacks and the caller. lua_pcall still unwinds.
             let unprotected = if current
-                && matches!(op.as_str(), "call" | "callk")
-                && let Some(index) = stack.values.len().checked_sub(count(a)?.saturating_add(2))
-                && let Function(target) = &stack.values[index]
-                && matches!(self.callbacks.get(target), Some(Callback::Peer(h)) if *h > 0)
+                && matches!(
+                    op.as_str(),
+                    "call"
+                        | "callk"
+                        | "arith"
+                        | "concat"
+                        | "len"
+                        | "eq"
+                        | "lt"
+                        | "le"
+                        | "get"
+                        | "set"
+                        | "geti"
+                        | "seti"
+                        | "setfield"
+                        | "closeslot"
+                        | "resize"
+                )
                 && let Some(failure) = &mut self.threads.peer_failure
                 && failure.id == id
                 && self.debug_state.stack.len() == failure.unprotected + 1
@@ -1292,8 +1315,10 @@ impl Lua {
                 "pcallk" | "callk" => {
                     self.on_host_thread(id, |vm| vm.host_step(stack, "pcall", a, b, data, close))
                 }
-                "resume" => self.host_resume(id, &mut stack.values, count(a)?),
-                "reset" => self.host_reset(id, &mut stack.values).map(|v| (v, vec![])),
+                "resume" => self.host_resume(id, &mut stack.values, count(a)?, close),
+                "reset" => self
+                    .host_reset(id, &mut stack.values, close, false)
+                    .map(|v| (v, vec![])),
                 "status" => Ok((self.host_status(id), vec![])),
                 "pushthread" => {
                     stack.values.push(Thread(id));

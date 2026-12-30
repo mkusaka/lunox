@@ -60,8 +60,18 @@ the original objects rooted only by mutable registers.
 The regression
 `pending_return_remains_rooted_when_a_closer_changes_temporaries`
 replaces a temporary after the spill is materialized, forces collection
-and checks both the table contents and the resumed result list. The
-proof covers the root inputs and successful close transitions. It
+and checks both the original table contents and the edited return.
+After the final transition the runtime reads the same number of values
+from the live return registers. Captured locals have separate cells by
+then, so a closure write and an edit through `debug.setlocal` reach
+different slots. The regression `return_closes_upvalues_before_live_slot_edits`
+covers these edits across a yielding callback. The proof covers the root
+inputs and successful close transitions. The source-checked `commit_return` loop rejects a truncated or overflowing
+interval before any write. The `complete_return` theorem connects the
+successful drain to a final snapshot of the live slots and establishes
+the output arity and every returned value. A slot represents its final
+contents in this step. Cell detachment and the identity of the concrete
+snapshot remain outside the proof. It
 assumes callback completion preserves the frame's private pending list.
 It excludes the collector's subsequent graph traversal.
 

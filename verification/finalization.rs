@@ -8,6 +8,22 @@ mod finalizer_batch;
 use finalizer_batch::partition;
 
 verus! {
+    fn combine_finalizers(mut fresh: Vec<usize>, deferred: &mut Vec<usize>) -> (out: Vec<usize>)
+        requires fresh.len()+old(deferred).len()<=usize::MAX,
+        ensures
+            final(deferred).len()==0,
+            out@==if fresh.len()==0 { old(deferred)@ } else { fresh@+old(deferred)@ },
+    {
+        // START RUST
+        if fresh.is_empty() {
+            std::mem::swap(&mut fresh, deferred);
+        } else {
+            fresh.append(deferred);
+        }
+        fresh
+        // END RUST
+    }
+
     fn pend_finalizer(id: usize, live: bool, pending: &mut Vec<usize>) -> (keep: bool)
         requires old(pending).len()<usize::MAX,
         ensures
@@ -123,6 +139,152 @@ fn dispatch(ids:&Vec<usize>,reports:&Vec<Report>,active:&mut bool,
     *error=original;
     trace
 }
+
+
+// The pending vectors are stored in registration order. Reverse the
+// older batch first, with the fresh batch following in its own reverse
+// order. The recorded events may be a prefix after an immediate exit.
+spec fn batch_order(fresh:Seq<usize>,older:Seq<usize>,events:Seq<Event>) -> bool {
+    &&& events.len()<=fresh.len()+older.len()
+    &&& forall |i:int| 0<=i<events.len() ==> (#[trigger] events[i]).id==(
+        if i<older.len() { older[older.len()-1-i] }
+        else { fresh[fresh.len()-1-(i-older.len())] })
+}
+
+proof fn split_batches(fresh:Seq<usize>,older:Seq<usize>,reports:Seq<Report>,events:Seq<Event>)
+    requires ordered(fresh+older,reports,events),
+    ensures batch_order(fresh,older,events),
+{
+    let pending=fresh+older;
+    assert forall |i:int| 0<=i<events.len() implies (#[trigger] events[i]).id==(
+        if i<older.len() { older[older.len()-1-i] }
+        else { fresh[fresh.len()-1-(i-older.len())] }) by {
+        let j=pending.len()-1-i;
+        assert(events[i].id==pending[j]);
+        if i<older.len() {
+            assert(pending[j]==older[j-fresh.len()]);
+        } else {
+            assert(pending[j]==fresh[j]);
+        }
+    }
+}
+
+// ready combines the busy check and both reservation results. On
+// refusal no registration is dispatched, even when older work exists.
+fn attempt(fresh:Vec<usize>,deferred:&mut Vec<usize>,ready:bool,reports:&Vec<Report>,
+           active:&mut bool,hooks:&mut bool,error:&mut Option<usize>) -> (events:Vec<Event>)
+    requires
+        fresh.len()+old(deferred).len()<=usize::MAX,
+        ready ==> !*old(active) && reports.len()==fresh.len()+old(deferred).len(),
+    ensures
+        *final(active)==*old(active),*final(hooks)==*old(hooks),*final(error)==*old(error),
+        !ready ==> events.len()==0 && final(deferred)@==fresh@+old(deferred)@,
+        ready ==> ({
+            let combined=fresh@+old(deferred)@;
+            &&& final(deferred).len()==0
+            &&& ordered(combined,reports@,events@)
+            &&& batch_order(fresh@,old(deferred)@,events@)
+            &&& (events.len()<combined.len() ==> events.len()>0 && stop(reports@[events.len()-1]))
+        }),
+{
+    let ghost incoming=fresh@;
+    let pending=combine_finalizers(fresh,deferred);
+    assert(pending@ =~= incoming+old(deferred)@);
+    if pending.is_empty() {
+        assert(deferred@ =~= pending@);
+        return Vec::new();
+    }
+    if !ready {
+        *deferred=pending;
+        return Vec::new();
+    }
+    let events=dispatch(&pending,reports,active,hooks,error);
+    proof { split_batches(incoming,old(deferred)@,reports@,events@); }
+    events
+}
+
+// Batches in the ghost history are in chronological order. Each retry
+// stores the newest batch at the front of the vector drained from the back.
+spec fn queued(batches:Seq<Seq<usize>>) -> Seq<usize>
+    decreases batches.len(),
+{
+    if batches.len()==0 { Seq::empty() }
+    else { batches.last()+queued(batches.drop_last()) }
+}
+
+proof fn queued_position(b:Seq<Seq<usize>>,k:int,j:int)
+    requires 0<=k<b.len(), 0<=j<b[k].len(),
+    ensures ({
+        let index=queued(b.take(k)).len()+j;
+        &&& index<queued(b).len()
+        &&& queued(b)[queued(b).len()-1-index]==b[k][b[k].len()-1-j]
+    }),
+    decreases b.len(),
+{
+    let prior=b.drop_last();
+    let index=queued(b.take(k)).len()+j;
+    let slot=queued(b).len()-1-index;
+    assert(queued(b)==b.last()+queued(prior));
+    if k==b.len()-1 {
+        assert(b.take(k) =~= prior);
+        assert(b.last()==b[k]);
+        assert(queued(b)[slot]==b.last()[slot]);
+    } else {
+        assert(prior[k]==b[k]);
+        assert(prior.take(k) =~= b.take(k));
+        queued_position(prior,k,j);
+        assert(queued(b)[slot]==queued(prior)[slot-b.last().len()]);
+    }
+}
+
+spec fn reported_id(events:Seq<Event>,b:Seq<Seq<usize>>,k:int,j:int) -> usize {
+    events[queued(b.take(k)).len()+j].id
+}
+
+// Composition of the stable partition and one retry. Each failed
+// reservation extends the inductive queue invariant for the next pass.
+fn collect_batch(ids:&Vec<usize>,live:&Vec<bool>,deferred:&mut Vec<usize>,
+                 ready:bool,reports:&Vec<Report>,active:&mut bool,hooks:&mut bool,
+                 error:&mut Option<usize>,Ghost(previous):Ghost<Seq<Seq<usize>>>)
+    -> (out:(Vec<usize>,Vec<Event>))
+    requires
+        ids.len()==live.len(),
+        old(deferred)@==queued(previous),
+        ids.len()+old(deferred).len()<=usize::MAX,
+        ready ==> !*old(active) && reports.len()==old(deferred).len()
+            +partition(ids@,live@,ids@.len(),false).len(),
+    ensures ({
+        let b=previous.push(partition(ids@,live@,ids@.len(),false));
+        let events=out.1@;
+        &&& out.0@==partition(ids@,live@,ids@.len(),true)
+        &&& *final(active)==*old(active)
+        &&& *final(hooks)==*old(hooks)
+        &&& *final(error)==*old(error)
+        &&& (!ready ==> events.len()==0 && final(deferred)@==queued(b))
+        &&& (ready ==> final(deferred).len()==0 && ordered(queued(b),reports@,events)
+            && (events.len()<queued(b).len() ==> events.len()>0 && stop(reports@[events.len()-1])))
+        &&& forall |k:int,j:int| 0<=k<b.len() && 0<=j<b[k].len()
+            && queued(b.take(k)).len()+j<events.len() ==>
+            #[trigger] reported_id(events,b,k,j)==b[k][b[k].len()-1-j]
+    }),
+{
+    let (retained,fresh)=schedule(ids,live);
+    let ghost b=previous.push(fresh@);
+    assert(b.drop_last() =~= previous);
+    assert(b.last()==fresh@);
+    assert(queued(b)==fresh@+old(deferred)@);
+    let events=attempt(fresh,deferred,ready,reports,active,hooks,error);
+    assert forall |k:int,j:int| 0<=k<b.len() && 0<=j<b[k].len()
+        && queued(b.take(k)).len()+j<events.len() implies
+        #[trigger] reported_id(events@,b,k,j)==b[k][b[k].len()-1-j] by {
+        queued_position(b,k,j);
+        let index=queued(b.take(k)).len()+j;
+        assert(ready);
+        assert(events@[index].id==queued(b)[queued(b).len()-1-index]);
+    }
+    (retained,events)
+}
+
 }
 
 verus! {

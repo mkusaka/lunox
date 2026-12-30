@@ -240,6 +240,30 @@ static void reject_marker(lua_State *L) {
     shared(L)->npointers=n;
 }
 
+static void reject_callbacks(lua_State *L) {
+    lua_State view={.main=L};
+    /* Use the local stubs only as distinct function addresses. */
+    assert(2*INITIAL_HANDLES<sizeof(natives)/sizeof(*natives));
+    assert(!shared(L)->count && callback_storage(&view)==L->stack.data);
+    assert(!((uintptr_t)callback_storage(L)%_Alignof(lua_CFunction)));
+    for (size_t n=INITIAL_HANDLES; n<=2*INITIAL_HANDLES; n*=2) {
+        for (size_t i=0;i<n;++i)
+            assert(try_callback_handle(&view,natives[i])==(int64_t)i+1);
+        size_t before=live;
+        unsigned char *storage=callback_storage(L);
+        deny=2*n*sizeof(lua_CFunction);
+        assert(!try_callback_handle(L,natives[n]));
+        assert(live==before && callback_storage(&view)==storage);
+        assert(shared(L)->count==n && shared(L)->callback_capacity==n);
+        for (size_t i=0;i<n;++i)
+            assert(callback_address(&view,(int64_t)i+1)==natives[i]);
+        deny=0;
+        assert(try_callback_handle(&view,natives[n])==(int64_t)n+1);
+        assert(shared(L)->callback_capacity==2*n);
+        assert(callback_storage(L)!=L->stack.data);
+    }
+}
+
 static void reject_read_box(lua_State *L) {
     size_t before=live;
     ReadBox *box=NULL;
@@ -291,6 +315,7 @@ int main(void) {
     lua_State *L=lua_newstate(tracked,NULL,1);
     assert(L);
     reject_marker(L);
+    reject_callbacks(L);
     reject_read_box(L);
     for (int i=1; i<=2; ++i) {
         size_t initial=live;

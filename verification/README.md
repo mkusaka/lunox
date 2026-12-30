@@ -818,8 +818,17 @@ These results assume accurate edge enumeration for each expansion and
 a fixed graph of strong and ephemeron edges during the atomic pass.
 The model does not prove the BTreeMap implementation or enumerate roots.
 
-[finalization.rs](finalization.rs) checks five runtime bodies. The
+[finalization.rs](finalization.rs) checks six runtime bodies. The
 snapshot partition preserves registration order in each subsequence.
+`combine_finalizers` prepends a fresh batch to deferred IDs and empties
+the queue, including the swap when there is no new work. `attempt`
+puts that exact sequence back on a busy or refused dispatch without
+emitting an event. Once ready, it visits older work in reverse before
+visiting the fresh batch in reverse. `collect_batch` composes this transition
+with the live/dead partition. Its chronological history covers any number
+of refusals, including empty batches. For every event reached, the offset
+of a batch equals the number of IDs in earlier batches. Reservation outcomes
+are inputs.
 The finalizer model suppresses hooks, visits the pending IDs in reverse
 order and restores the incoming busy state and pending error. Failures
 emit warning events without shortening the batch. An exit without
@@ -926,17 +935,21 @@ thread or the error and activation values for a failed one. Suspended
 threads visit activation values without an error prefix. The source
 checker pins these dispatch sites and both frame visitors. `trace_stack`
 constructs the activation sequence in order, including owner, registers,
-upvalues, pending results, varargs, closers, API slots and protected
-handlers. This assumes the supplied slices represent each borrowed
+direct captures, pending results, varargs, closers, API slots and protected
+handlers. An owned Lua frame traces its owner and skips the frame's saved
+capture slice. An unowned frame visits the entire slice. The owner supplies
+the current captures through its function row. This assumes the supplied slices represent each borrowed
 slot at traversal time and the graph rows describe those slots.
 
 `seed_stack` projects exported and explicit roots, flattened extras,
 live slots, pending errors and debug values. It adds globals, primitive
-metatables, the main thread, stdout, reader roots, registry and modules,
+metatables, the main thread, stdout, reader roots, registry, modules and
+deferred finalizer IDs,
 then the previous generation for a minor pass only. `put_readers`
 flattens the optional file metatable, stdin, stderr, input and output
 fields in order, including duplicate IDs. Every present reader ID is
-in the graph's root set. The checker pins `Readers::roots`.
+in the graph's root set. Every deferred ID is likewise an ordinary root
+on both full and minor passes. The checker pins `Readers::roots`.
 The exact output
 sequence satisfies `gc_graph::seeded`, the initial premise in
 `drained_pass`, for a heap whose roots are the identities of these
@@ -1035,14 +1048,34 @@ closure, preserves the other slots and transfers the same identity to a
 free list. `clear_off_stack` shows that resetting the length leaves the
 remaining sweep cost unchanged because no duplicate identity remains.
 The source checker pins the length and reset projection in storage.
-The `cleanup` module projects nine arena maps onto standard-library
+The `cleanup` module projects twelve arena maps onto standard-library
 `HashMap` values. Given well-formed maps, detaching a table removes its
 metatable, host stream, C file and reader handle entries and resets
 stdin only on an ID match. Handle values are stable identity tokens.
+The live-record projection includes the joined upvalue overrides. Detaching
+a function removes its override before publishing its ID for reuse.
 Before removing the table bindings, `forget_template` resets its C peer
 visibility flag when the ID lies inside the original bitmap. Later slots
 are always guest-visible. Live flags survive the sweep. A recycled table
 cannot retain the exemption from the guest memory count.
+`table_bytes` starts with 48 guest bytes per occupied table slot.
+The projection removes test userdata and host userdata before publishing
+a free slot. It appends the old host wire ID to the disposal queue exactly
+when that binding was present. `UserBindings::layout` checks that the
+host record takes priority over test memory for length and slot count.
+The free-list and metadata invariants now rule out userdata in free slots
+and bound every prefix of the deductions for private templates
+and userdata placeholders. The result deducts each such slot once even
+if both classifications hold. The loop calls the source-matched
+`guest_storage` and `userdata_bytes` helpers and includes the supplied
+per-row string charges. It assumes valid maps and a total of all positive
+charges that fits in u128 before deductions. The `measured_tables` composition
+obtains those deltas by calling the executable string census for each
+guest-visible row in order, then passes them to `table_bytes`. Private
+templates leave the census unchanged. Userdata still contributes strings
+from its user values. Stored string occurrences, prior non-table costs
+and the external owner set are inputs. The model excludes the final
+conversion to a Lua number.
 Detaching a function removes its callback, slots, API flag, coroutine
 wrapper and bytecode, leaving the table maps unchanged even when the
 same integer names a table. The mutable release
@@ -1058,7 +1091,7 @@ combines these results with `allocate_between_slices`. The selected slot
 is absent from pending work and all relevant maps, and the updated
 partition and domain support another sweep step. The checker
 matches the dispatch, removal order and `forget_wrapper` implementation. The
-proof excludes cursor contents, flush effects, test-heap bookkeeping and peer disposal.
+proof excludes cursor contents, flush effects, test-state closure and delivery of peer disposal notifications.
 
 The mutable `payload_slice` loop also accepts a pending worklist from
 an earlier pass, as at entry to `collect_live`. For any budget it
@@ -1076,7 +1109,7 @@ remaining mathematical cost stays within the residual credit. At exit
 the worklist is empty, the free lists represent exactly the dead slots,
 surviving table lengths and closure payloads are unchanged, and the
 map invariants required by `allocate_clean` still hold. For every live
-owner, `records` also preserves the complete key and value in all nine
+owner, `records` also preserves the complete key and value in all eleven
 metadata maps and the live stdin ID, including when a dead object in the other arena shares
 the same numeric index. If all initial free rows are reset, every free
 table has length zero and every free closure slot contains `None` after
@@ -2046,6 +2079,17 @@ limit. A light C function costs nothing. Its first captured slot adds a
 header and a value. Lua captures add one pointer each. Fresh strings cross
 a header boundary at length 41. A separate census model checks repeated
 short strings by byte identity and long strings by allocation identity.
+`charge_strings` carries two mutable ordered sets through a slice of
+occurrences and returns the exact change in that census, even with
+prior exports. Shared strings whose owner belongs to the external set
+add no bytes and leave both sets unchanged. The checker pins the runtime
+selector. The walk assumes at most 2⁶³−1 occurrences and a fixed external
+set for the duration of the slice. Before that walk, `charge_exports`
+inserts each available key into the census, charging an unavailable
+owner's length independently. `install_owners` populates the exclusion
+set without changing either history of charged strings. Each registration
+adds the 32- or 48-byte header from `external_bytes`, even when two owner
+tokens coincide. The checker guards export processing before this step.
 The model assumes accurate identity tokens and separate domains for short
 and long strings. It does not verify pointer provenance, set internals,
 source closure slot enumeration or the total returned to Lua by GC.
@@ -2082,7 +2126,7 @@ behavior. It makes no claim about undefined C behavior.
 
 ## Full userdata accounting
 
-The source-matched `userdata_bytes` function and Kani's
+The source-matched `userdata_bytes` in `bitmap.rs` and Kani's
 `guest_userdata_layout` use a 16-byte aligned LP64 guest. The zero-slot
 case omits the GC list link and user values. The C differential checks
 the reported change against the block actually requested from the client
@@ -2256,8 +2300,13 @@ The model follows both transfers, including the saved backing row, and
 allows arbitrary result and error contents. It uses distinct thread IDs
 and projects missing rows to empty vectors. The checker pins both
 exchange sites. The model assumes normal transport and completed swaps.
-It does not prove hook delivery, rooting, close marker validity, or
-upvalue mutation. C differential tests exercise these stack edits,
+The parked-frame projection follows the status and upvalue identities
+through a nested return with either a borrowed or a fresh target. It
+assumes the active caller has no parked row. Shared cells are modeled
+by address, including aliased positions. A separate marker projection
+checks restoration of both absent and present saved rows. These models
+do not establish validity of the markers, Rust borrow lifetimes, hook
+delivery or rooting. C differential tests exercise these stack edits,
 collection, the error return, and updates to a parent's captured cell.
 
 ## Indexed assignment conflicts
