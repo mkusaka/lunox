@@ -585,6 +585,46 @@ static int convert_upvalue(lua_State *L) {
     return 1;
 }
 
+static int change_converted_upvalue(lua_State *L) {
+    lua_pushvalue(L,lua_upvalueindex(1));
+    assert(lua_getupvalue(L,-1,1));
+    assert(lua_type(L,-1)==LUA_TSTRING && !strcmp(lua_tostring(L,-1),"52743"));
+    lua_pop(L,1);
+    lua_pushliteral(L,"replacement");
+    assert(lua_setupvalue(L,-2,1));
+    return 0;
+}
+
+static int read_converted_upvalue(lua_State *L) {
+    lua_gc(L,LUA_GCRESTART);
+    size_t n;
+    const char *text=lua_tolstring(L,lua_upvalueindex(1),&n);
+    assert(text && n==11 && !strcmp(text,"replacement"));
+    assert(!lua_gettop(L) && lua_tostring(L,lua_upvalueindex(1))==text);
+    return 0;
+}
+
+static void upvalue_conversion_gc(void) {
+    for (int cached=0;cached<2;cached++) {
+        lua_State *L=luaL_newstate();
+        assert(L);
+        lua_gc(L,LUA_GCSTOP);
+        lua_gc(L,LUA_GCPARAM,LUA_GCPSTEPSIZE,0);
+        if (cached) lua_pushliteral(L,"52743");
+        lua_pushinteger(L,52743);
+        lua_pushcclosure(L,read_converted_upvalue,1);
+        lua_newtable(L);
+        lua_newtable(L);
+        lua_pushvalue(L,-3);
+        lua_pushcclosure(L,change_converted_upvalue,1);
+        lua_setfield(L,-2,"__gc");
+        lua_setmetatable(L,-2);
+        lua_pop(L,1);
+        lua_call(L,0,0);
+        lua_close(L);
+    }
+}
+
 static void upvalue_conversion_quota(void) {
     Ledger state={0};
     lua_State *L=lua_newstate(tracked_alloc,&state,1);
@@ -8558,6 +8598,107 @@ static void automatic_allocation_finalizer(AutoAllocation allocation,int custom)
     assert(probe.finalized==1 && !ledger.live);
 }
 
+typedef enum { CHECK_INTEGER, CHECK_FLOAT, CHECK_EXTERNAL, CHECK_BORROWED } StringAllocation;
+typedef struct {
+    Ledger ledger;
+    StringAllocation allocation;
+    int phase, finalized, disposed, fail;
+} StringFinalizer;
+
+static void *finalizer_string_alloc(void *ud,void *p,size_t old,size_t bytes) {
+    StringFinalizer *probe=ud;
+    if (!p && old==LUA_TSTRING && bytes && probe->fail) {
+        ++probe->ledger.denied;
+        if (probe->fail==1) probe->fail=0;
+        return NULL;
+    }
+    return tracked_alloc(&probe->ledger,p,old,bytes);
+}
+
+static void *dispose_finalizer_string(void *ud,void *text,size_t old,size_t bytes) {
+    StringFinalizer *probe=ud;
+    assert(text && old==6 && !bytes);
+    free(text);
+    ++probe->disposed;
+    return NULL;
+}
+
+static int collected_string_finalizer(lua_State *L) {
+    void *ud;
+    lua_getallocf(L,&ud);
+    StringFinalizer *probe=ud;
+    assert(probe->phase && !probe->finalized);
+    ++probe->finalized;
+    return 0;
+}
+
+static int allocate_checked_string(lua_State *L) {
+    void *ud;
+    lua_getallocf(L,&ud);
+    StringFinalizer *probe=ud;
+    if (probe->allocation==CHECK_FLOAT) lua_pushnumber(L,52743.25);
+    else lua_pushinteger(L,52743);
+    probe->phase=1;
+    lua_gc(L,LUA_GCRESTART);
+    if (probe->allocation==CHECK_EXTERNAL) {
+        char *storage=malloc(6);
+        assert(storage);
+        memcpy(storage,"owned",6);
+        assert(lua_pushexternalstring(L,storage,5,dispose_finalizer_string,probe)==storage);
+    } else if (probe->allocation==CHECK_BORROWED) {
+        static const char storage[]="fixed";
+        assert(lua_pushexternalstring(L,storage,sizeof(storage)-1,NULL,NULL)==storage);
+    } else {
+        const char *text=lua_tostring(L,-1);
+        assert(text && !strcmp(text,probe->allocation==CHECK_FLOAT ? "52743.25" : "52743"));
+    }
+    assert(probe->finalized==1);
+    probe->phase=2;
+    return 1;
+}
+
+static void checked_string_allocation(StringAllocation allocation,int fail) {
+    StringFinalizer probe={.allocation=allocation};
+    lua_State *L=lua_newstate(finalizer_string_alloc,&probe,1);
+    assert(L);
+    lua_gc(L,LUA_GCSTOP);
+    lua_gc(L,LUA_GCPARAM,LUA_GCPSTEPSIZE,0);
+    lua_State *T=lua_newthread(L);
+    lua_newtable(L);
+    lua_newtable(L);
+    lua_pushcfunction(L,collected_string_finalizer);
+    lua_setfield(L,-2,"__gc");
+    lua_setmetatable(L,-2);
+    lua_pop(L,1);
+    lua_pushcfunction(T,allocate_checked_string);
+
+    size_t string_calls=probe.ledger.string_calls;
+    probe.fail=fail;
+    int count=-1;
+    int status=lua_resume(T,L,0,&count);
+    probe.fail=0;
+    assert(probe.ledger.denied==(size_t)fail);
+    if (fail==2) {
+        assert(status==LUA_ERRMEM && count==2 && !probe.finalized);
+        assert(lua_type(T,1)==LUA_TNUMBER);
+        assert(lua_isinteger(T,1)==(allocation!=CHECK_FLOAT));
+        assert(lua_tonumber(T,1)==(allocation==CHECK_FLOAT ? 52743.25 : 52743.0));
+        assert(!strcmp(lua_tostring(T,-1),"not enough memory"));
+        assert(probe.disposed==(allocation==CHECK_EXTERNAL));
+        assert(probe.ledger.string_calls==string_calls);
+    } else {
+        assert(status==LUA_OK && count==1 && probe.finalized==1 && !probe.disposed);
+        assert(lua_type(T,-1)==LUA_TSTRING);
+        static const size_t bytes[]={30,33,48,32};
+        assert(probe.ledger.string_calls==string_calls+1);
+        assert(probe.ledger.string_bytes==bytes[allocation]);
+    }
+    lua_settop(T,0);
+    lua_close(L);
+    assert(probe.finalized==1 && probe.disposed==(allocation==CHECK_EXTERNAL));
+    assert(!probe.ledger.live);
+}
+
 static void guest_finalizer_reservation(void) {
     FinalLedger log={0};
     lua_State *L=lua_newstate(guest_final_alloc,&log,1);
@@ -8681,6 +8822,12 @@ static void alloc_test(void) {
     automatic_allocation_finalizer(AUTO_BINARY_STRING,1);
     automatic_allocation_finalizer(AUTO_C_STRING,0);
     automatic_allocation_finalizer(AUTO_C_STRING,1);
+    for (int failure=0;failure<=2;++failure) {
+        checked_string_allocation(CHECK_INTEGER,failure);
+        checked_string_allocation(CHECK_FLOAT,failure);
+        checked_string_allocation(CHECK_EXTERNAL,failure);
+        checked_string_allocation(CHECK_BORROWED,failure);
+    }
     frame_layout(0);
     frame_layout(1);
     direct_child_call();
@@ -8695,6 +8842,7 @@ static void alloc_test(void) {
     child_pressure();
     callback_text_quota();
     upvalue_conversion_quota();
+    upvalue_conversion_gc();
     source_quota();
     fresh_library_quotas();
     alternate_callers();

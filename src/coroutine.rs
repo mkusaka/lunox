@@ -179,7 +179,7 @@ pub(super) struct FailedCallback {
     base_error_depth: Option<usize>,
     pub(super) failed_calls: Values,
     pub(super) require_frame: Option<Box<Frame>>,
-    pub(super) bridge_frame: Option<Box<Frame>>,
+    pub(super) bridge_frames: Vec<Frame>,
     pub(super) require_peer: bool,
     pub(super) deferred: Vec<super::test_api::ApiContinuation>,
 }
@@ -304,7 +304,11 @@ impl Threads {
                     let level = if let Some((inner, _)) =
                         self.debug.get(&id).and_then(|debug| debug.require_bridge)
                     {
-                        level.checked_sub(inner)?.checked_add(1)?
+                        if matches!(stack.last(), Some(Activation::Lua(_))) {
+                            level
+                        } else {
+                            level.checked_sub(inner)?.checked_add(1)?
+                        }
                     } else {
                         level
                     };
@@ -526,7 +530,7 @@ impl Threads {
                 frame.trace(&mut visit);
             }
             #[cfg(target_os = "linux")]
-            if let Some(frame) = &failure.bridge_frame {
+            for frame in &failure.bridge_frames {
                 frame.trace(&mut visit);
             }
             for frame in &failure.deferred {
@@ -1510,7 +1514,7 @@ impl Lua {
                     Vec::new()
                 };
                 #[cfg(target_os = "linux")]
-                if let Some(leaf) = &frame.bridge_frame
+                if let Some(leaf) = frame.bridge_frames.first()
                     && let Some(caller) = frame.deferred.first_mut()
                 {
                     // The C caller forwarded the leaf's diagnostic. Expose
@@ -1520,7 +1524,7 @@ impl Lua {
                     slots.extend(error);
                 }
                 if !self.threads.closing_self()
-                    && frame.bridge_frame.is_none()
+                    && frame.bridge_frames.is_empty()
                     && let Some(inner) = frame.deferred.first_mut()
                 {
                     inner.swap_peer_slots(&mut slots);
@@ -1543,7 +1547,7 @@ impl Lua {
                         self.debug_state.push(function);
                     }
                 } else if !self.threads.closing_self()
-                    && frame.bridge_frame.is_none()
+                    && frame.bridge_frames.is_empty()
                     && self.pending_error.is_none()
                     && let Some(Activation::Lua(inner)) = stack.last_mut()
                     && let Some(registers) = inner.host_error_slots(&mut self.debug_state, message)
@@ -1562,8 +1566,8 @@ impl Lua {
                     stack.push(Activation::Api(Box::new(pending)));
                 }
                 #[cfg(target_os = "linux")]
-                if let Some(leaf) = frame.bridge_frame {
-                    stack.push(Activation::Lua(leaf));
+                for leaf in frame.bridge_frames.into_iter().rev() {
+                    stack.push(Activation::Lua(Box::new(leaf)));
                 }
                 self.threads.test_slots.insert(id, slots);
             }
@@ -2768,9 +2772,14 @@ impl Lua {
     pub(super) fn bridge_entry(&self) -> bool {
         #[cfg(target_os = "linux")]
         if let Some(base) = self.debug_state.bridge_entry {
-            return self.debug_state.stack.len() == base + 1
+            return self.debug_state.stack.len() > base
                 && self.debug_state.retry_depth == Some(self.native_depth)
-                && self.debug_state.failed.as_ref().is_some_and(Vec::is_empty);
+                && self.debug_state.failed.as_ref().is_some_and(|trace| {
+                    self.threads
+                        .peer_failure
+                        .as_ref()
+                        .is_some_and(|failure| failure.bridge_frames.len() == trace.len())
+                });
         }
         false
     }

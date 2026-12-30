@@ -283,20 +283,40 @@ verus! {
     }
 
     fn capture_implicit_leaf(
-        entry: Option<usize>, stack_len: usize, retry: bool, empty_trace: bool,
+        entry: Option<usize>, stack_len: usize, retry: bool,
+        trace_len: Option<usize>, saved_len: Option<usize>,
         failed: bool, pending_error: bool, owned_frame: bool, normal_close: bool,
         resetting: bool, owner: bool, deferred: bool,
     ) -> (capture: bool)
-        requires entry.is_some() ==> entry.unwrap() < usize::MAX,
-        ensures capture == (entry.is_some() && stack_len == entry.unwrap() + 1
-            && retry && empty_trace && failed && !pending_error && owned_frame
-            && !normal_close && !resetting && owner && !deferred),
+        ensures capture == (entry.is_some() && stack_len > entry.unwrap()
+            && retry && trace_len.is_some() && saved_len == trace_len
+            && failed && !pending_error && owned_frame && !normal_close
+            && !resetting && owner && !deferred),
     {
         if let Some(base) = entry {
-            stack_len == base + 1 && retry && empty_trace && failed && !pending_error
-                && owned_frame && !normal_close && !resetting && owner && !deferred
+            stack_len > base && retry && trace_len.is_some() && saved_len == trace_len
+                && failed && !pending_error && owned_frame && !normal_close
+                && !resetting && owner && !deferred
         } else {
             false
+        }
+    }
+
+    // run_proto saves the owned frame before debug_call appends its trace
+    // row. Equal prefixes therefore remain aligned at the next unwind.
+    proof fn aligned_bridge_capture(
+        saved: Seq<u64>, trace: Seq<Option<Frame>>, frame: u64, row: Option<Frame>,
+    )
+        requires saved.len() == trace.len(),
+        ensures
+            saved.push(frame).len() == trace.push(row).len(),
+            saved.push(frame).last() == frame, trace.push(row).last() == row,
+            saved.push(frame).first() == if saved.len() == 0 { frame } else { saved.first() },
+    {
+        if saved.len() == 0 {
+            assert(saved.push(frame)[0] == frame);
+        } else {
+            assert(saved.push(frame)[0] == saved[0]);
         }
     }
 
@@ -305,21 +325,21 @@ verus! {
     // continuation only after the implicit branch has returned.
     fn capture_require_bridge(
         trace: &mut Option<Vec<Option<Frame>>>, previous: Option<Vec<Option<Frame>>>,
-        bridge_call: bool, implicit_leaf: bool, failed_pair: bool, nested_throw: bool,
+        bridge_call: bool, implicit_count: usize, failed_pair: bool, nested_throw: bool,
         peer: bool, deferred: bool, close_count: usize,
     ) -> (bridge: (Option<(usize, usize)>, bool))
         ensures
-            bridge.0.is_some() == (bridge_call && (implicit_leaf
+            bridge.0.is_some() == (bridge_call && (implicit_count > 0
                 || (failed_pair && nested_throw && peer && !deferred && old(trace).is_some()))),
-            bridge.1 == (bridge_call && !implicit_leaf && failed_pair && nested_throw
+            bridge.1 == (bridge_call && implicit_count == 0 && failed_pair && nested_throw
                 && peer && !deferred && old(trace).is_some()),
-            bridge_call && implicit_leaf ==> bridge.0 == Some((1, 0)) && !bridge.1,
+            bridge_call && implicit_count > 0 ==> bridge.0 == Some((implicit_count, 0)) && !bridge.1,
             bridge.1 ==> bridge.0 == Some(((*old(trace)).unwrap().len(), close_count)),
             bridge.0.is_some() ==> *final(trace) == *old(trace),
             bridge.0.is_none() ==> *final(trace) == previous,
     {
-        if bridge_call && implicit_leaf {
-            return (Some((1, 0)), false);
+        if bridge_call && implicit_count > 0 {
+            return (Some((implicit_count, 0)), false);
         }
         if bridge_call && failed_pair && nested_throw && peer && !deferred {
             if let Some(rows) = &*trace {
@@ -456,16 +476,18 @@ verus! {
         }
     }
 
-    fn bridge_parent_level(level: usize, inner: Option<usize>) -> (parent: Option<usize>)
+    fn bridge_parent_level(
+        level: usize, inner: Option<usize>, top_is_lua: bool,
+    ) -> (parent: Option<usize>)
         ensures
-            inner.is_none() ==> parent == Some(level),
-            inner.is_some() ==> (
+            inner.is_none() || top_is_lua ==> parent == Some(level),
+            inner.is_some() && !top_is_lua ==> (
                 parent.is_some() == (inner.unwrap() <= level && level - inner.unwrap() + 1 <= usize::MAX)
                 && (parent.is_some() ==> parent.unwrap() == level - inner.unwrap() + 1)
             ),
     {
         if let Some(inner) = inner {
-            level.checked_sub(inner)?.checked_add(1)
+            if top_is_lua { Some(level) } else { level.checked_sub(inner)?.checked_add(1) }
         } else {
             Some(level)
         }
@@ -500,27 +522,39 @@ verus! {
 
     struct BridgeOwner {
         synthetic: Option<u64>,
-        leaf: Option<u64>,
+        leaves: Vec<u64>,
     }
 
     spec fn exclusive_bridge(owner: &BridgeOwner) -> bool {
-        owner.synthetic.is_none() || owner.leaf.is_none()
+        owner.synthetic.is_none() || owner.leaves@.len() == 0
     }
 
-    // The branch kind is determined by error capture. An implicit leaf
-    // keeps its Lua frame, while an explicit error takes the synthetic API
-    // continuation. A previously occupied bridge is never overwritten.
+    // Implicit captures append to the saved Lua frames. Only the first
+    // frame carries the exposed-error slot. The explicit branch can only
+    // create its synthetic continuation while the Lua collection is empty.
     fn capture_bridge_owner(owner: &mut BridgeOwner, implicit: bool, token: u64)
-        requires old(owner).synthetic.is_none(), old(owner).leaf.is_none(),
+        -> (expose_error: bool)
+        requires
+            old(owner).synthetic.is_none(),
+            implicit ==> old(owner).leaves@.len() < usize::MAX,
+            !implicit ==> old(owner).leaves@.len() == 0,
         ensures
             exclusive_bridge(final(owner)),
-            final(owner).leaf == if implicit { Some(token) } else { None },
+            expose_error == (implicit && old(owner).leaves@.len() == 0),
+            final(owner).leaves@ == if implicit {
+                old(owner).leaves@.push(token)
+            } else {
+                old(owner).leaves@
+            },
             final(owner).synthetic == if implicit { None } else { Some(token) },
     {
         if implicit {
-            owner.leaf = Some(token);
+            let expose_error = owner.leaves.is_empty();
+            owner.leaves.push(token);
+            expose_error
         } else {
             owner.synthetic = Some(token);
+            false
         }
     }
 
@@ -528,19 +562,21 @@ verus! {
         Seq::new(calls.len(), |i:int| BridgeActivation::Api(calls[calls.len() - 1 - i]))
     }
 
+    spec fn reversed_lua_frames(leaves: Seq<u64>) -> Seq<BridgeActivation> {
+        Seq::new(leaves.len(), |i:int| BridgeActivation::Lua(leaves[leaves.len() - 1 - i]))
+    }
+
     spec fn bridge_top(owner: &BridgeOwner) -> Seq<BridgeActivation> {
-        if owner.leaf.is_some() {
-            seq![BridgeActivation::Lua(owner.leaf.unwrap())]
-        } else if owner.synthetic.is_some() {
+        if owner.synthetic.is_some() {
             seq![BridgeActivation::Api(owner.synthetic.unwrap())]
         } else {
-            Seq::empty()
+            reversed_lua_frames(owner.leaves@)
         }
     }
 
-    // Move ownership of the leaf or synthetic API frame onto the stack.
-    // The C continuations were saved innermost first. The physical push
-    // order is reversed so the close walk pops the innermost one first.
+    // The two captured groups are innermost first. Reverse each when
+    // pushing so popping sees the Lua group first, followed by C and
+    // surrounding frames. Taking the Vec removes its old owner.
     fn attach_bridge(
         stack: &mut Vec<BridgeActivation>, calls: &[u64], owner: &mut BridgeOwner,
     )
@@ -549,7 +585,7 @@ verus! {
             old(stack)@.len() + calls@.len() + bridge_top(old(owner)).len() <= usize::MAX,
         ensures
             final(stack)@ == old(stack)@ + reversed_peer_frames(calls@) + bridge_top(old(owner)),
-            final(owner).synthetic.is_none(), final(owner).leaf.is_none(),
+            final(owner).synthetic.is_none(), final(owner).leaves@.len() == 0,
     {
         let ghost outer = stack@;
         let mut i = calls.len();
@@ -578,28 +614,44 @@ verus! {
                 }
             }
         }
-        let synthetic = owner.synthetic.take();
-        if let Some(leaf) = owner.leaf.take() {
-            assert(synthetic.is_none());
-            stack.push(BridgeActivation::Lua(leaf));
-        } else if let Some(api) = synthetic {
+        if let Some(api) = owner.synthetic.take() {
+            assert(owner.leaves@.len() == 0);
             stack.push(BridgeActivation::Api(api));
+            assert(stack@ =~= outer + reversed_peer_frames(calls@) + bridge_top(old(owner)));
+        } else {
+            let mut leaves = Vec::new();
+            std::mem::swap(&mut leaves, &mut owner.leaves);
+            let ghost saved = leaves@;
+            let ghost base = stack@;
+            let count = leaves.len();
+            while leaves.len() > 0
+                invariant
+                    count == saved.len(), leaves@ == saved.take(leaves@.len() as int),
+                    leaves@.len() <= count, stack@.len() + leaves@.len() == base.len() + count,
+                    base.len() + count <= usize::MAX,
+                    forall |j:int| 0 <= j < stack@.len() ==> {
+                        let row = #[trigger] stack@[j];
+                        if j < base.len() { row == base[j] }
+                        else { row == BridgeActivation::Lua(saved[base.len() + count - 1 - j]) }
+                    },
+                decreases leaves.len(),
+            {
+                let ghost last = leaves@.len() - 1;
+                let leaf = leaves.pop().unwrap();
+                assert(leaf == saved[last]);
+                assert(leaves@ =~= saved.take(last));
+                stack.push(BridgeActivation::Lua(leaf));
+            }
+            assert(stack@ =~= base + reversed_lua_frames(saved)) by {
+                assert forall |j:int| 0 <= j < stack@.len() implies
+                    #[trigger] stack@[j] == (base + reversed_lua_frames(saved))[j] by {
+                    if j >= base.len() {
+                        assert((base + reversed_lua_frames(saved))[j] ==
+                            reversed_lua_frames(saved)[j - base.len()]);
+                    }
+                }
+            }
         }
-        assert(stack@ =~= outer + reversed_peer_frames(calls@) + bridge_top(old(owner)));
-    }
-
-    fn transfer_failed_bridge(
-        stack: &mut Vec<BridgeActivation>, calls: &[u64], implicit: bool, token: u64,
-    )
-        requires old(stack)@.len() + calls@.len() + 1 <= usize::MAX,
-        ensures ({
-            let added = if implicit { BridgeActivation::Lua(token) } else { BridgeActivation::Api(token) };
-            final(stack)@ == old(stack)@ + reversed_peer_frames(calls@) + seq![added]
-        }),
-    {
-        let mut owner = BridgeOwner { synthetic: None, leaf: None };
-        capture_bridge_owner(&mut owner, implicit, token);
-        attach_bridge(stack, calls, &mut owner);
     }
 
     // An exposed leaf register row cannot be replaced by the ordinary
@@ -659,32 +711,233 @@ verus! {
         row
     }
 
-    // The reset walk pops the implicit Lua leaf before any C peer
-    // continuation and before the surrounding loader activations.
-    proof fn implicit_bridge_close_order(
-        outer: Seq<BridgeActivation>, calls: Seq<u64>, leaf: u64, step: int,
-    )
-        requires 0 <= step < 1 + calls.len() + outer.len(),
+    // An existing register carries its cell identity. Materialized
+    // spill entries carry only their value, in newly created cells.
+    type CallSlot = (Option<u64>, u64);
+
+    spec fn expanded_call_slots(
+        registers: Seq<CallSlot>, buffer: Seq<u64>, prefix: usize,
+        holes: usize, extent: usize, nil: u64,
+    ) -> Seq<CallSlot> {
+        registers + Seq::new(extent as nat, |i:int| {
+            let index = prefix + i - holes;
+            (None, if i < holes || index >= buffer.len() { nil } else { buffer[index] })
+        })
+    }
+
+    // The CALL operand includes the function, and fixed arity encodes
+    // one extra value. Open CALL uses and clears the saved top instead.
+    fn failed_call_end(top: &mut Option<usize>, callee: usize, arity: usize) -> (end: Option<usize>)
+        requires callee < usize::MAX,
+        ensures
+            arity == 0 ==> end == *old(top) && final(top).is_none(),
+            arity != 0 ==> *final(top) == *old(top)
+                && end.is_some() == (callee + arity <= usize::MAX)
+                && (end.is_some() ==> end.unwrap() == callee + arity),
+    {
+        let start = callee + 1;
+        if arity == 0 {
+            top.take()
+        } else {
+            start.checked_add(arity - 1)
+        }
+    }
+
+    // Apply the failure branch's materialize_spill and truncate. The
+    // prefix consists of the same fixed cells, not cloned values.
+    fn capture_failed_arguments(
+        registers: &mut Vec<CallSlot>, buffer: &[u64], prefix: usize,
+        holes: usize, extent: usize, nil: u64,
+        top: &mut Option<usize>, callee: usize, arity: usize,
+    ) -> (end: Option<usize>)
+        requires
+            callee < old(registers)@.len(), prefix <= buffer@.len(),
+            extent == 0 || holes + buffer@.len() - prefix <= extent,
+            old(registers)@.len() + extent <= usize::MAX,
+        ensures
+            arity == 0 ==> end == *old(top) && final(top).is_none(),
+            arity != 0 ==> *final(top) == *old(top)
+                && end.is_some() == (callee + arity <= usize::MAX)
+                && (end.is_some() ==> end.unwrap() == callee + arity),
+            end.is_none() ==> final(registers)@ == old(registers)@,
+            end.is_some() ==> ({
+                let full = expanded_call_slots(old(registers)@, buffer@, prefix, holes, extent, nil);
+                let bound = if end.unwrap() <= full.len() { end.unwrap() as int } else { full.len() as int };
+                &&& final(registers)@ == full.take(bound)
+                &&& end.unwrap() <= full.len() ==> final(registers)@.len() == end.unwrap()
+                &&& forall |i:int| 0 <= i < final(registers)@.len() && i < old(registers)@.len()
+                    ==> #[trigger] final(registers)@[i] == old(registers)@[i]
+            }),
+    {
+        let Some(end) = failed_call_end(top, callee, arity) else {
+            return None;
+        };
+        let ghost full = expanded_call_slots(registers@, buffer@, prefix, holes, extent, nil);
+        let base = registers.len();
+        let mut i = 0;
+        while i < extent
+            invariant
+                i <= extent, base == old(registers)@.len(), base + extent <= usize::MAX,
+                prefix <= buffer@.len(),
+                full == expanded_call_slots(old(registers)@, buffer@, prefix, holes, extent, nil),
+                registers@ == full.take(base + i),
+            decreases extent - i,
+        {
+            let value = if i < holes {
+                nil
+            } else {
+                let offset = i - holes;
+                if offset < buffer.len() - prefix { buffer[prefix + offset] } else { nil }
+            };
+            let ghost prior = registers@;
+            registers.push((None, value));
+            assert(full[base + i] == (None, value));
+            assert(registers@ == prior.push(full[base + i]));
+            assert(registers@ =~= full.take(base + i + 1));
+            i += 1;
+        }
+        assert(registers@ =~= full);
+        registers.truncate(end);
+        assert forall |i:int| 0 <= i < registers@.len() && i < old(registers)@.len()
+            implies #[trigger] registers@[i] == old(registers)@[i] by {
+            assert(registers@[i] == full[i]);
+        }
+        Some(end)
+    }
+
+    spec fn failure_values(slots: Seq<CallSlot>) -> Seq<u64> {
+        Seq::new(slots.len(), |i:int| slots[i].1)
+    }
+
+    // operand_label uses the callee register for CALL and TAILCALL.
+    // Its formatted token is eligible only for a byte diagnostic whose
+    // message ends in that exact rendered label.
+    fn callable_failure_row(
+        slots: &[CallSlot], forwarded: &mut Vec<u64>, label: Option<u64>, matching_suffix: bool,
+    ) -> (row: Vec<u64>)
+        requires slots@.len() + 2 <= usize::MAX,
         ensures ({
-            let stack = outer + reversed_peer_frames(calls) + seq![BridgeActivation::Lua(leaf)];
+            let values = failure_values(slots@);
+            let show = matching_suffix && label.is_some() && old(forwarded)@.len() > 0;
+            &&& old(forwarded)@.len() == 0 ==> row@ == values && final(forwarded)@ == old(forwarded)@
+            &&& old(forwarded)@.len() > 0 ==> final(forwarded)@ == old(forwarded)@.drop_last()
+                && row@ == (if show { values.push(label.unwrap()) } else { values })
+                    .push(old(forwarded)@.last())
+        }),
+    {
+        let mut values = Vec::new();
+        let mut i = 0;
+        while i < slots.len()
+            invariant i <= slots@.len(), values@ == failure_values(slots@).take(i as int),
+            decreases slots.len() - i,
+        {
+            values.push(slots[i].1);
+            assert(values@ =~= failure_values(slots@).take(i as int + 1));
+            i += 1;
+        }
+        assert(values@ =~= failure_values(slots@));
+        expose_implicit_row(values.as_slice(), forwarded, if matching_suffix { label } else { None })
+    }
+
+    // Compose the argument-top failure branch with the visible row.
+    // Valid frames guarantee an end inside the materialized extent.
+    fn exposed_failed_call(
+        registers: &mut Vec<CallSlot>, buffer: &[u64], prefix: usize, holes: usize,
+        extent: usize, nil: u64, top: &mut Option<usize>, callee: usize, arity: usize,
+        forwarded: &mut Vec<u64>, label: Option<u64>, matching_suffix: bool,
+    ) -> (row: Vec<u64>)
+        requires
+            callee < old(registers)@.len(), prefix <= buffer@.len(),
+            extent == 0 || holes + buffer@.len() - prefix <= extent,
+            old(registers)@.len() + extent + 2 <= usize::MAX,
+            arity == 0 ==> old(top).is_some() && callee < (*old(top)).unwrap()
+                <= old(registers)@.len() + extent,
+            arity != 0 ==> callee + arity <= old(registers)@.len() + extent,
+        ensures ({
+            let end = if arity == 0 { (*old(top)).unwrap() as int } else { callee + arity };
+            let slots = expanded_call_slots(old(registers)@, buffer@, prefix, holes, extent, nil).take(end);
+            let values = failure_values(slots);
+            let show = matching_suffix && label.is_some() && old(forwarded)@.len() > 0;
+            &&& final(registers)@ == slots
+            &&& final(registers)@.len() == end
+            &&& final(registers)@[callee as int] == old(registers)@[callee as int]
+            &&& old(forwarded)@.len() == 0 ==> row@ == values
+            &&& old(forwarded)@.len() > 0 ==> ({
+                &&& row@ == (if show { values.push(label.unwrap()) } else { values })
+                    .push(old(forwarded)@.last())
+                &&& show ==> row@[end] == label.unwrap() && row@[end + 1] == old(forwarded)@.last()
+                &&& !show ==> row@[end] == old(forwarded)@.last()
+            })
+        }),
+    {
+        capture_failed_arguments(registers, buffer, prefix, holes, extent, nil, top, callee, arity);
+        callable_failure_row(registers.as_slice(), forwarded, label, matching_suffix)
+    }
+
+    // The reset walk and reverse debugger lookup share this ordering.
+    // For an implicit bridge the debugger's C lookup uses the same
+    // level unchanged: Lua indices cannot select a C continuation.
+    proof fn implicit_bridge_close_order(
+        outer: Seq<BridgeActivation>, calls: Seq<u64>, leaves: Seq<u64>, step: int,
+    )
+        requires leaves.len() > 0, 0 <= step < leaves.len() + calls.len() + outer.len(),
+        ensures ({
+            let stack = outer + reversed_peer_frames(calls) + reversed_lua_frames(leaves);
             let position = stack.len() - 1 - step;
             &&& 0 <= position < stack.len()
-            &&& step == 0 ==> stack[position] == BridgeActivation::Lua(leaf)
-            &&& 0 < step <= calls.len() ==> stack[position] == BridgeActivation::Api(calls[step - 1])
-            &&& calls.len() < step ==> stack[position] == outer[position]
+            &&& step < leaves.len() ==> stack[position] == BridgeActivation::Lua(leaves[step])
+            &&& leaves.len() <= step < leaves.len() + calls.len() ==>
+                stack[position] == BridgeActivation::Api(calls[step - leaves.len()])
+            &&& leaves.len() + calls.len() <= step ==> stack[position] == outer[position]
         }),
     {
         let peers = reversed_peer_frames(calls);
+        let lua = reversed_lua_frames(leaves);
         let below = outer + peers;
-        let stack = below + seq![BridgeActivation::Lua(leaf)];
+        let stack = below + lua;
         let position = stack.len() - 1 - step;
-        if 0 < step <= calls.len() {
+        if step < leaves.len() {
+            assert(stack[position] == lua[position - below.len()]);
+        } else {
             assert(stack[position] == below[position]);
-            assert(below[position] == peers[position - outer.len()]);
-            assert(peers[position - outer.len()] == BridgeActivation::Api(calls[step - 1]));
-        } else if calls.len() < step {
-            assert(stack[position] == below[position]);
-            assert(below[position] == outer[position]);
+            if step < leaves.len() + calls.len() {
+                assert(below[position] == peers[position - outer.len()]);
+            }
+        }
+    }
+
+    // Model the fallback reverse lookup after the parked-boundary
+    // search finds no frame. A Lua activation cannot be mistaken for
+    // an API row, and levels beyond it keep their original index.
+    fn implicit_parent_lookup(
+        stack: &[BridgeActivation], level: usize, leaf_count: usize,
+        failed: bool, direct: bool,
+        Ghost(outer): Ghost<Seq<BridgeActivation>>,
+        Ghost(calls): Ghost<Seq<u64>>,
+        Ghost(leaves): Ghost<Seq<u64>>,
+    ) -> (parent: Option<u64>)
+        requires
+            leaves.len() > 0, leaf_count == leaves.len(),
+            stack@ == outer + reversed_peer_frames(calls) + reversed_lua_frames(leaves),
+        ensures
+            level < leaf_count ==> parent.is_none(),
+            leaf_count <= level < leaf_count + calls.len() ==>
+                parent == if failed && direct { Some(calls[level - leaf_count]) } else { None },
+    {
+        if level == 0 || !failed || !direct {
+            return None;
+        }
+        let translated = bridge_parent_level(level, Some(leaf_count), true).unwrap();
+        if translated >= stack.len() {
+            return None;
+        }
+        let position = stack.len() - 1 - translated;
+        proof {
+            implicit_bridge_close_order(outer, calls, leaves, level as int);
+        }
+        match stack[position] {
+            BridgeActivation::Api(id) => Some(id),
+            BridgeActivation::Lua(_) => None,
         }
     }
 
@@ -1231,14 +1484,11 @@ verus! {
 // if name == "call" {
 //     self.debug_state.retry_depth = Some(self.native_depth);
 //     self.debug_state.bridge_entry = None;
-//     if self
-//         .threads
-//         .peer_failure
-//         .as_ref()
-//         .is_some_and(|f| f.bridge_frame.is_some())
+//     if let Some(failure) = &self.threads.peer_failure
+//         && !failure.bridge_frames.is_empty()
 //     {
-//         // The register frame owns the leaf's guards and locals.
-//         self.debug_state.require_bridge = Some((1, 0));
+//         // The saved register frames own their guards and locals.
+//         self.debug_state.require_bridge = Some((failure.bridge_frames.len(), 0));
 //         return result;
 //     }
 //     if let Ok(values) = &result
@@ -1275,7 +1525,11 @@ verus! {
 // let level = if let Some((inner, _)) =
 //     self.debug.get(&id).and_then(|debug| debug.require_bridge)
 // {
-//     level.checked_sub(inner)?.checked_add(1)?
+//     if matches!(stack.last(), Some(Activation::Lua(_))) {
+//         level
+//     } else {
+//         level.checked_sub(inner)?.checked_add(1)?
+//     }
 // } else {
 //     level
 // };
@@ -1285,9 +1539,14 @@ verus! {
 // pub(super) fn bridge_entry(&self) -> bool {
 //     #[cfg(target_os = "linux")]
 //     if let Some(base) = self.debug_state.bridge_entry {
-//         return self.debug_state.stack.len() == base + 1
+//         return self.debug_state.stack.len() > base
 //             && self.debug_state.retry_depth == Some(self.native_depth)
-//             && self.debug_state.failed.as_ref().is_some_and(Vec::is_empty);
+//             && self.debug_state.failed.as_ref().is_some_and(|trace| {
+//                 self.threads
+//                     .peer_failure
+//                     .as_ref()
+//                     .is_some_and(|failure| failure.bridge_frames.len() == trace.len())
+//             });
 //     }
 //     false
 // }
@@ -1376,15 +1635,17 @@ verus! {
 //     if let Some(mark) = frame.mark.take() {
 //         self.roots.restore(mark);
 //     }
-//     frame.exposed_error = Some(std::cell::Cell::new(frame.regs.len()));
-//     failure.bridge_frame = Some(Box::new(frame));
+//     if failure.bridge_frames.is_empty() {
+//         frame.exposed_error = Some(std::cell::Cell::new(frame.regs.len()));
+//     }
+//     failure.bridge_frames.push(frame);
 //     return result;
 // }
 // END require_bridge_leaf
 
 // BEGIN require_bridge_resume_slots
 // #[cfg(target_os = "linux")]
-// if let Some(leaf) = &frame.bridge_frame
+// if let Some(leaf) = frame.bridge_frames.first()
 //     && let Some(caller) = frame.deferred.first_mut()
 // {
 //     // The C caller forwarded the leaf's diagnostic. Expose
@@ -1394,7 +1655,7 @@ verus! {
 //     slots.extend(error);
 // }
 // if !self.threads.closing_self()
-//     && frame.bridge_frame.is_none()
+//     && frame.bridge_frames.is_empty()
 //     && let Some(inner) = frame.deferred.first_mut()
 // {
 //     inner.swap_peer_slots(&mut slots);
@@ -1417,7 +1678,7 @@ verus! {
 //         self.debug_state.push(function);
 //     }
 // } else if !self.threads.closing_self()
-//     && frame.bridge_frame.is_none()
+//     && frame.bridge_frames.is_empty()
 //     && self.pending_error.is_none()
 //     && let Some(Activation::Lua(inner)) = stack.last_mut()
 //     && let Some(registers) = inner.host_error_slots(&mut self.debug_state, message)
@@ -1439,14 +1700,80 @@ verus! {
 //     stack.push(Activation::Api(Box::new(pending)));
 // }
 // #[cfg(target_os = "linux")]
-// if let Some(leaf) = frame.bridge_frame {
-//     stack.push(Activation::Lua(leaf));
+// for leaf in frame.bridge_frames.into_iter().rev() {
+//     stack.push(Activation::Lua(Box::new(leaf)));
 // }
 // END require_bridge_resume_stack
 
 // BEGIN require_bridge_roots
-// #[cfg(target_os = "linux")]
-// if let Some(frame) = &failure.bridge_frame {
+// for frame in &failure.bridge_frames {
 //     frame.trace(&mut visit);
 // }
 // END require_bridge_roots
+
+// BEGIN failed_callable_arguments
+// let end = r.end(a + 1, b)?;
+// let callee = r.read(a)?;
+// if !matches!(callee, Value::Native(_) | Value::Function(_)) {
+//     self.check_callable(&callee).map_err(|err| {
+//         // Lua sets top to the end of the arguments before
+//         // resolving __call. An error appends the operand
+//         // description and diagnostic at that exact top.
+//         #[cfg(feature = "c-host")]
+//         if self.bridge_entry() || self.direct_loader_frame() {
+//             r.materialize_spill();
+//             Rc::make_mut(&mut r.regs).truncate(end);
+//         }
+//         self.register_error(r, a, err)
+//     })?;
+// }
+// END failed_callable_arguments
+
+// BEGIN failed_call_end
+// fn end(&mut self, start: usize, count: usize) -> Result<usize> {
+//     result_end(&mut self.top, start, count).ok_or_else(|| "missing open result list".into())
+// }
+// END failed_call_end
+
+// BEGIN failed_call_register_label
+// fn register_error(&mut self, r: &Frame, reg: usize, err: String) -> String {
+//     let prefix = self.instruction_prefix(r);
+//     let label = super::symbols::register(&r.function.proto, r.pc - 1, reg);
+//     self.operand_error(prefix, err, label)
+// }
+// END failed_call_register_label
+
+// BEGIN failed_call_operand_error
+// pub(super) fn operand_error(
+//     &mut self,
+//     prefix: Option<Vec<u8>>,
+//     message: String,
+//     label: Option<(&[u8], &'static str)>,
+// ) -> String {
+//     let mut raw = prefix.unwrap_or_default();
+//     let original = self.debug_state.operand_bytes(&message);
+//     let body = original.as_deref().unwrap_or(message.as_bytes());
+//     let conversion = message == "number has no integer representation";
+//     if let Some((name, kind)) = label
+//         && (conversion || message.ends_with(" value"))
+//     {
+//         let (start, end) = if conversion {
+//             body.split_at("number".len())
+//         } else {
+//             (body, &b""[..])
+//         };
+//         raw.extend_from_slice(start);
+//         raw.extend_from_slice(b" (");
+//         raw.extend_from_slice(kind.as_bytes());
+//         raw.extend_from_slice(b" '");
+//         raw.extend_from_slice(crate::stdlib::option_name(name));
+//         raw.extend_from_slice(b"')");
+//         raw.extend_from_slice(end);
+//     } else if raw.is_empty() && original.is_none() {
+//         return message;
+//     } else {
+//         raw.extend_from_slice(body);
+//     }
+//     self.diagnostic_bytes(raw)
+// }
+// END failed_call_operand_error

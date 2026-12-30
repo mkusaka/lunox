@@ -4871,14 +4871,11 @@ impl Lua {
         if name == "call" {
             self.debug_state.retry_depth = Some(self.native_depth);
             self.debug_state.bridge_entry = None;
-            if self
-                .threads
-                .peer_failure
-                .as_ref()
-                .is_some_and(|f| f.bridge_frame.is_some())
+            if let Some(failure) = &self.threads.peer_failure
+                && !failure.bridge_frames.is_empty()
             {
-                // The register frame owns the leaf's guards and locals.
-                self.debug_state.require_bridge = Some((1, 0));
+                // The saved register frames own their guards and locals.
+                self.debug_state.require_bridge = Some((failure.bridge_frames.len(), 0));
                 return result;
             }
             if let Ok(values) = &result

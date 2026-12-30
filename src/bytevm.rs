@@ -1276,8 +1276,10 @@ impl Lua {
             if let Some(mark) = frame.mark.take() {
                 self.roots.restore(mark);
             }
-            frame.exposed_error = Some(std::cell::Cell::new(frame.regs.len()));
-            failure.bridge_frame = Some(Box::new(frame));
+            if failure.bridge_frames.is_empty() {
+                frame.exposed_error = Some(std::cell::Cell::new(frame.regs.len()));
+            }
+            failure.bridge_frames.push(frame);
             return result;
         }
         #[cfg(feature = "c-host")]
@@ -1823,8 +1825,17 @@ impl Lua {
                     let end = r.end(a + 1, b)?;
                     let callee = r.read(a)?;
                     if !matches!(callee, Value::Native(_) | Value::Function(_)) {
-                        self.check_callable(&callee)
-                            .map_err(|err| self.register_error(r, a, err))?;
+                        self.check_callable(&callee).map_err(|err| {
+                            // Lua sets top to the end of the arguments before
+                            // resolving __call. An error appends the operand
+                            // description and diagnostic at that exact top.
+                            #[cfg(feature = "c-host")]
+                            if self.bridge_entry() || self.direct_loader_frame() {
+                                r.materialize_spill();
+                                Rc::make_mut(&mut r.regs).truncate(end);
+                            }
+                            self.register_error(r, a, err)
+                        })?;
                     }
                     // An open scalar spill lies above every fixed register.
                     // A pure select needs only its count or a borrowed suffix;

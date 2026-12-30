@@ -1005,7 +1005,7 @@ impl FailedCallback {
             return outcome;
         }"""
         expose = """                if !self.threads.closing_self()
-                    && frame.bridge_frame.is_none()
+                    && frame.bridge_frames.is_empty()
                     && let Some(inner) = frame.deferred.first_mut()
                 {
                     inner.swap_peer_slots(&mut slots);"""
@@ -3231,7 +3231,7 @@ impl HostStrings {
                 frame.trace(&mut visit);
             }
             #[cfg(target_os = "linux")]
-            if let Some(frame) = &failure.bridge_frame {
+            for frame in &failure.bridge_frames {
                 frame.trace(&mut visit);
             }
             for frame in &failure.deferred {
@@ -8012,6 +8012,10 @@ def check_handler_frames():
         ("coroutine", "require_bridge_roots"),
         ("coroutine", "require_bridge_close"),
         ("coroutine", "require_bridge_level"),
+        ("bytevm", "failed_callable_arguments"),
+        ("bytevm", "failed_call_end"),
+        ("bytevm", "failed_call_register_label"),
+        ("diagnostics", "failed_call_operand_error"),
     ):
         rust = (ROOT / f"src/{module}.rs").read_text(encoding="utf8")
         marker = rf"^// BEGIN {name}\n(.*?)^// END {name}$"
@@ -8021,7 +8025,7 @@ def check_handler_frames():
         excerpt = "\n".join(line.removeprefix("// ") if line != "//" else ""
                             for line in blocks[0].splitlines())
         if dedent(rust).count(excerpt) != 1 and not any(
-            rust.count(indent(excerpt, " " * width)) == 1 for width in (8, 12, 16, 20, 24)
+            rust.count(indent(excerpt, " " * width)) == 1 for width in (4, 8, 12, 16, 20, 24)
         ):
             raise ValueError(f"review protected peer boundary in {name}")
     for module, branch in (
@@ -8224,6 +8228,21 @@ def check_userdata_gc():
         ("client_string_push", "c-host/client.c"),
         ("client_string_export", "c-host/client.c"),
         ("worker_string_push", "src/host_api.rs"),
+        ("restore_number", "src/host_api.rs"),
+        ("emergency_checkpoint", "src/gc.rs"),
+        ("external_worker_checkpoint", "src/host_api.rs"),
+        ("external_client_publish", "c-host/alloc.inc"),
+        ("external_client_dispose", "c-host/alloc.inc"),
+        ("numeric_conversion_state", "c-host/client.c"),
+        ("numeric_conversion_reply", "c-host/client.c"),
+        ("numeric_conversion_result", "c-host/client.c"),
+        ("numeric_conversion_client", "c-host/client.c"),
+        ("numeric_stack_address", "src/test_stack.rs"),
+        ("numeric_stack_resolve", "src/test_stack.rs"),
+        ("numeric_stack_put", "src/test_stack.rs"),
+        ("numeric_conversion_frame", "c-host/reply_frame.h"),
+        ("numeric_conversion_tag", "src/host_reply.rs"),
+        ("collector_restart", "src/gc.rs"),
         ("string_layout", "src/gc.rs"),
         ("published_string_identity", "src/host_copies.rs"),
         ("finalizer_reply", "c-host/client.c"),

@@ -3629,17 +3629,17 @@ boundary walk. The source checker pins bridge dispatch, capture,
 publication, parent-slot translation and close order. The projection
 takes the captured frames, their ownership, the duplicate C caller
 position and successful continuation reservation as inputs.
-The implicit bridge ownership model checks the leaf capture gate for a
-failing, owned bytecode frame at the recorded bridge depth. A detached
-Lua leaf takes precedence over creation of an explicit throw's synthetic
-API continuation. Publication transfers ownership to the reconstructed
-stack. The visible failure row contains the leaf registers followed by
-the diagnostic removed from the C caller. The reset walk visits the Lua
-leaf before the C peer continuations and surrounding loader activations.
-The source checker pins capture, tracing of the owned frame, the
-register projection and the push order. The proof takes valid register
-contents and continuation snapshots as inputs and does not execute
-the close callbacks themselves.
+The implicit failure model pairs each retained Lua frame with its
+debug trace entry at the same native depth. The frames transfer in
+reverse capture order to the reconstructed stack above the C caller.
+A failed call to a non-callable value materializes any extra arguments
+and truncates the register row to the actual argument end. The
+diagnostic removed from the C caller follows this row and an optional
+operand label. The reset walk visits Lua frames from innermost to
+outermost before it reaches the C peer and the surrounding loaders.
+The proof assumes valid argument bounds, register contents and
+continuation snapshots. It does not execute the close callbacks.
+
 `protected_peer_failure` composes the protected opcode boundary with
 the nested-loader gate and callback return. Under its depth and
 frame-classification premises, a protected failure leaves the outer
@@ -4303,6 +4303,29 @@ bytes twice. The checker pins short-vs-long publication lookup, the
 layout calculation, worker hint and client export ordering. It assumes
 the published copy remains rooted through the followup and abstracts
 pointer validity and allocator outcomes.
+
+External-string publication charges the 32-byte borrowed or 48-byte
+owned wrapper after the value is on the worker stack. The byte span
+remains owned by the caller or its disposer. The rejection model calls
+an owned disposer once with the original length plus the terminator,
+and skips both disposal of borrowed input and the automatic checkpoint.
+A host GC restart clears the pause and primes the next allocation
+checkpoint, without replacing standalone restart accounting.
+
+For `lua_tolstring` on a number, the worker sends the original
+eight-byte representation with the number kind and GC hint. The client
+checks the reply tag, saves the original across a copy retry, and
+restores the original kind and bits if both C allocation attempts
+fail. A successful copy can use the hint only after publication and
+requests the same zero-charge followup. A failed upvalue conversion
+restores the shared cell. A successful conversion with a collection
+reads the current slot again, so a finalizer can replace the string
+before the call returns. The checker pins the reply
+framing, restoration request and worker slot write, the external
+wrapper lifecycle, and restart. The proof assumes valid conversion
+targets and completed transport. It does not establish numeric
+formatting, pointer lifetime under an arbitrary callback or allocator
+progress.
 
 ### Pattern capture selection
 

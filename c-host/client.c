@@ -880,6 +880,22 @@ static void search_step(lua_State *L,luaL_Buffer *msg,int finish) {
     if (!transfer(L->fd,reply,sizeof(reply),1)) abort();
 }
 
+static int64_t copy_result(lua_State *L,Buffer *buf,int collect,int64_t index,int64_t id) {
+    if (collect) {
+        /* A finalizer can replace the converted slot, including a
+         * C closure upvalue. Reacquire its current string after GC. */
+        request(L,"allocationgc",0,0,NULL,0);
+        if (request(L,"type",index,0,NULL,0)==LUA_TSTRING)
+            return request(L,"tostring",index,0,NULL,0);
+        L->length=0;
+        L->data=NULL;
+        return 0;
+    }
+    L->length=buf->len;
+    L->data=buf->bytes+copy_prefix(buf->len);
+    return id;
+}
+
 static int64_t exchange_scope(lua_State *L, const char *op, int64_t a, int64_t b,
                              const char *data, size_t len, const char *name, const char *mode,
                              const FixedInput *fixed_input, const TextTarget *target,
@@ -890,7 +906,8 @@ static int64_t exchange_scope(lua_State *L, const char *op, int64_t a, int64_t b
     ReadBox *read_box=NULL;
     int result_box=0;
     size_t read_used=0;
-    int retried=0;
+    int retried=0, conversion=-1, collect_conversion=0;
+    int64_t prior_number=0;
     unsigned char header[40] = {0};
     size_t namesize=name ? (size_t)a : 0, modesize=mode ? (size_t)b : 0;
     if (!load_fits(len,namesize,modesize,LUNOX_PAYLOAD_LIMIT)) client_oom(L);
@@ -1397,14 +1414,18 @@ retry_request:
             }
             continue;
         }
+        if (status == LX_NUMBER_STRING) {
+            if (conversion>=0 || strcmp(op,"tostring") ||
+                    !transfer(L->fd,&prior_number,sizeof(prior_number),0)) abort();
+            conversion=(int)(value&1);
+            collect_conversion=(value&2)!=0;
+            continue;
+        }
         int ordinary = status == LX_DONE && string_id(value).kind==STRING_COPY && !strcmp(op,"tostring");
         /* An empty payload either reuses the published ID or installs
          * the first ordinary empty string, which has a real header. */
         if (ordinary && !n && *copy_slot(L,value)) {
-            Buffer *buf = *copy_slot(L,value);
-            L->length = buf->len;
-            L->data = buf->bytes+copy_prefix(buf->len);
-            return value;
+            return copy_result(L,*copy_slot(L,value),collect_conversion,a,value);
         }
         if (n || ordinary) {
             size_t prefix = ordinary ? copy_prefix((size_t)n) : 0;
@@ -1424,6 +1445,9 @@ retry_request:
                         request(L,"emergency",0,0,NULL,0);
                         goto retry_request;
                     }
+                    if (conversion>=0)
+                        request(L,"restorenumber",a,conversion,
+                                (const char *)&prior_number,sizeof(prior_number));
                 }
                 client_oom(L);
             }
@@ -1441,8 +1465,7 @@ retry_request:
             }
             if (ordinary) {
                 publish_copy(owner(L),buf,value,(size_t)n);
-                L->data = buf->bytes+prefix;
-                return value;
+                return copy_result(L,buf,collect_conversion,a,value);
             }
             /* Debug metadata may remain visible after the next API call. */
             unsigned bucket=string_bucket(L,buf->bytes,(size_t)n);
@@ -1591,15 +1614,6 @@ lua_Number lua_tonumberx(lua_State *L,int i,int *ok) {
     double n; restore_number(&n,bits); return n;
 }
 const char *lua_tolstring(lua_State *L,int i,size_t *len) {
-    /* A C upvalue outlives a failed protected call. Convert a stack
-     * copy first so an allocation failure leaves the original number
-     * in its slot. Only a successful export can replace the upvalue. */
-    if (i<LUA_REGISTRYINDEX && lua_type(L,i)==LUA_TNUMBER) {
-        lua_pushvalue(L,i);
-        const char *text=lua_tolstring(L,-1,len);
-        lua_replace(L,i);
-        return text;
-    }
     StringId result=string_id(R("tostring",i,0));
     if (result.kind==STRING_OOM) return memory_error_text(L,len);
     if (result.kind==STRING_EXTERNAL) {

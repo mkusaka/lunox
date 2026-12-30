@@ -1389,8 +1389,11 @@ impl Lua {
             b"restart" => {
                 self.gc_paused = false;
                 #[cfg(feature = "c-host")]
-                if let Some(credit) = &mut self.collector.after_atomic {
-                    *credit = 0;
+                if self.peer.is_some() {
+                    self.collector.debt = self.collector.threshold();
+                    if let Some(credit) = &mut self.collector.after_atomic {
+                        *credit = 0;
+                    }
                 }
             }
             b"collect" => self.collect_live(),
@@ -1525,9 +1528,17 @@ impl Lua {
 
     // Emergency allocation retries must not run arbitrary guest code.
     pub(super) fn emergency_collection(&mut self) {
+        #[cfg(feature = "c-host")]
+        let checkpoint_due = self.peer.is_some() && !self.gc_paused && self.collector.due();
         self.finalizers.busy = true;
         self.collect_live();
         self.finalizers.busy = false;
+        // An emergency retry cannot run callbacks. Keep an already due
+        // checkpoint due when the retry left finalizers to dispatch.
+        #[cfg(feature = "c-host")]
+        if checkpoint_due && !self.finalizers.deferred.is_empty() {
+            self.collector.debt = self.collector.threshold();
+        }
     }
 
     fn collect_live(&mut self) {

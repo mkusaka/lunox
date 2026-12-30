@@ -1691,6 +1691,18 @@ impl Lua {
                     self.peer.as_mut().ok_or("no host")?.copies.forget(a);
                     Ok((0, vec![]))
                 }
+                // Restore the argument before any hook or diagnostic
+                // can inspect the failed numeric conversion.
+                "restorenumber" => {
+                    let bits =
+                        i64::from_le_bytes(data.try_into().map_err(|_| "invalid number payload")?);
+                    let number = match b {
+                        0 => Int(bits),
+                        1 => Float(super::host_number::decode(bits)),
+                        _ => return Err("invalid number kind".into()),
+                    };
+                    stack.put(a, number).map(|()| (0, vec![]))
+                }
                 // The client has already committed a successful resize.
                 // Record it before any hook update can raise an error.
                 "stackbytes" | "framebytes" => {
@@ -2327,6 +2339,10 @@ impl Lua {
                     b != 0,
                 ));
                 s.values.push(Bytes(value));
+                #[cfg(target_os = "linux")]
+                if self.host_allocation_due(if b == 0 { 32 } else { 48 }) {
+                    self.host_allocation_step(&s.values);
+                }
             }
             "cstring" => {
                 let peer = self.peer.as_mut().ok_or("no host")?;
@@ -2339,6 +2355,12 @@ impl Lua {
                 s.values.push(Bytes(text));
             }
             "tostring" => {
+                #[cfg(target_os = "linux")]
+                let conversion = match x {
+                    Int(bits) => Some((0, bits)),
+                    Float(value) => Some((1, super::host_number::encode(value))),
+                    _ => None,
+                };
                 let value = match x {
                     Bytes(value) => value,
                     Int(_) | Float(_) => {
@@ -2349,6 +2371,13 @@ impl Lua {
                     }
                     _ => return Ok((0, vec![])),
                 };
+                #[cfg(target_os = "linux")]
+                if let Some((kind, bits)) = conversion
+                    && CHANNEL.with(|channel| channel.get().is_some())
+                {
+                    let step = i64::from(self.host_string_allocation_due(&value));
+                    send(Reply::NumberString, kind | (step << 1), &bits.to_le_bytes())?;
+                }
                 let peer = self.peer.as_mut().ok_or("no host")?;
                 // Equal byte strings can have distinct external owners.
                 if let Some((handle, _, _)) = peer

@@ -495,6 +495,382 @@ verus! {
         (exported, step)
     }
 
+
+    fn restart_host_gc(
+        host: bool, paused: &mut bool, debt: &mut usize,
+        credit: &mut Option<u64>, threshold: usize,
+    )
+        ensures
+            !*final(paused),
+            *final(debt) == if host { threshold } else { *old(debt) },
+            *final(credit) == if host && old(credit).is_some() { Some(0) } else { *old(credit) },
+    {
+        *paused = false;
+        if host {
+            *debt = threshold;
+            if credit.is_some() {
+                *credit = Some(0);
+            }
+        }
+    }
+
+    // Wrapper allocation is independent of the external payload. A
+    // rejected request frees an owned payload once and leaves a
+    // borrowed payload untouched, without a publication checkpoint.
+    fn publish_external(
+        owned: bool, header_ok: bool, worker_accepted: bool, len: usize,
+    ) -> (out: (Option<usize>, Option<usize>))
+        requires len < usize::MAX,
+        ensures
+            out.0.is_some() == (header_ok && worker_accepted),
+            out.0.is_some() ==> out.0.unwrap() == if owned { 48int } else { 32int },
+            out.1.is_some() == (owned && !(header_ok && worker_accepted)),
+            out.1.is_some() ==> out.1.unwrap() == len + 1,
+            out.0.is_some() ==> out.1.is_none(),
+    {
+        if header_ok && worker_accepted {
+            (Some(if owned { 48 } else { 32 }), None)
+        } else if owned {
+            (None, Some(len + 1))
+        } else {
+            (None, None)
+        }
+    }
+
+    fn external_allocation_due(
+        owned: bool, header_ok: bool, worker_accepted: bool, len: usize,
+        paused: bool, finalizing: bool, channel: bool, debt: &mut usize, threshold: usize,
+    ) -> (due: bool)
+        requires len < usize::MAX,
+        ensures
+            due == (header_ok && worker_accepted && !paused && !finalizing && channel
+                && charged_debt(*old(debt), if owned { 48usize } else { 32usize }) >= threshold),
+            !header_ok || !worker_accepted ==> *final(debt) == *old(debt),
+    {
+        let (charge, _) = publish_external(owned, header_ok, worker_accepted, len);
+        if let Some(bytes) = charge {
+            host_allocation_due(paused, finalizing, channel, debt, bytes, threshold)
+        } else {
+            false
+        }
+    }
+
+    enum ConvertibleSlot {
+        Int(u64),
+        Float(u64),
+        Export(u64),
+    }
+
+    fn number_reply_flags(kind: u64, step: u64) -> (flags: u64)
+        requires kind <= 1, step <= 1,
+        ensures flags == kind + 2 * step,
+    {
+        let flags = kind | (step << 1);
+        assert(kind <= 1 && step <= 1 ==> flags == kind + 2 * step) by (bit_vector)
+            requires flags == (kind | (step << 1));
+        flags
+    }
+
+    fn decode_number_reply(flags: u64, payload_len: usize) -> (out: Option<(bool, bool)>)
+        ensures
+            out.is_some() == (flags <= 3 && payload_len == 8),
+            out.is_some() ==> out.unwrap().0 == (flags == 1 || flags == 3)
+                && out.unwrap().1 == (flags >= 2),
+    {
+        if flags > 3 || payload_len != 8 {
+            return None;
+        }
+        let float = flags & 1 != 0;
+        let due = flags & 2 != 0;
+        assert(flags <= 3 ==> ((flags & 1 != 0) == (flags == 1 || flags == 3))
+            && ((flags & 2 != 0) == (flags >= 2))) by (bit_vector);
+        Some((float, due))
+    }
+
+    // The eight-byte reply carries the original number unchanged. Only
+    // a confirmed export commits its temporary string to the target.
+    fn settle_numeric_string(
+        bits: u64, float: bool, due: bool, text: u64,
+        existing: bool, first_ok: bool, retry_ok: bool,
+    ) -> (out: (ConvertibleSlot, bool))
+        ensures
+            existing || first_ok || retry_ok ==> out == (ConvertibleSlot::Export(text), due),
+            !existing && !first_ok && !retry_ok ==> out == (
+                if float { ConvertibleSlot::Float(bits) } else { ConvertibleSlot::Int(bits) },
+                false
+            ),
+    {
+        let flags = number_reply_flags(if float { 1 } else { 0 }, if due { 1 } else { 0 });
+        let (original_float, checkpoint) = decode_number_reply(flags, 8).unwrap();
+        let accepted = accept_string_export(existing, first_ok, retry_ok).0;
+        if accepted {
+            (ConvertibleSlot::Export(text), checkpoint)
+        } else if original_float {
+            (ConvertibleSlot::Float(bits), false)
+        } else {
+            (ConvertibleSlot::Int(bits), false)
+        }
+    }
+
+
+    fn complete_numeric_checkpoint(
+        bits: u64, float: bool, due: bool, text: u64,
+        existing: bool, first_ok: bool, retry_ok: bool,
+        paused: bool, finalizing: bool, channel: bool, debt: &mut usize, threshold: usize,
+    ) -> (out: (ConvertibleSlot, bool))
+        ensures
+            *final(debt) == *old(debt),
+            out.1 == ((existing || first_ok || retry_ok) && due && !paused
+                && !finalizing && channel && *old(debt) >= threshold),
+            !existing && !first_ok && !retry_ok ==> out.0 ==
+                if float { ConvertibleSlot::Float(bits) } else { ConvertibleSlot::Int(bits) },
+    {
+        let (slot, checkpoint) =
+            settle_numeric_string(bits, float, due, text, existing, first_ok, retry_ok);
+        let step = checkpoint && host_allocation_due(paused, finalizing, channel, debt, 0, threshold);
+        (slot, step)
+    }
+
+
+    const REGISTRY_INDEX: i64 = -(i32::MAX as i64 / 2 + 1000);
+
+    spec fn absolute_stack_index(index: i64, top: nat) -> int {
+        if index < 0 {
+            if top + index + 1 > 0 { top + index + 1 } else { 0 }
+        } else {
+            index as int
+        }
+    }
+
+    // Ordinary API indices use the current top for negative entries.
+    // Upvalue pseudo-indices resolve separately through shared cells.
+    fn numeric_restore_index(index: i64, top: usize) -> (slot: Option<usize>)
+        requires index > REGISTRY_INDEX, top <= i64::MAX,
+        ensures ({
+            let absolute = absolute_stack_index(index, top as nat);
+            &&& slot.is_some() == (1 <= absolute <= top)
+            &&& slot.is_some() ==> slot.unwrap() == absolute - 1
+        }),
+    {
+        let absolute = if index < 0 { (top as i64 + index + 1).max(0) } else { index };
+        if absolute < 1 || absolute > top as i64 {
+            None
+        } else {
+            Some((absolute - 1) as usize)
+        }
+    }
+
+    // Wire bytes have already been read. The length and kind checks
+    // precede ApiStack::put; resolution failure is also non-mutating.
+    fn restore_number_slot(
+        stack: &mut Vec<ConvertibleSlot>, index: i64, kind: i64, payload_len: usize, bits: u64,
+    ) -> (restored: bool)
+        requires index > REGISTRY_INDEX, old(stack)@.len() <= i64::MAX,
+        ensures ({
+            let absolute = absolute_stack_index(index, old(stack)@.len());
+            &&& restored == ((kind == 0 || kind == 1) && payload_len == 8
+                && 1 <= absolute <= old(stack)@.len())
+            &&& final(stack)@.len() == old(stack)@.len()
+            &&& !restored ==> final(stack)@ == old(stack)@
+            &&& restored ==> final(stack)@ == old(stack)@.update(absolute - 1,
+                if kind == 0 { ConvertibleSlot::Int(bits) } else { ConvertibleSlot::Float(bits) })
+        }),
+    {
+        if payload_len != 8 {
+            return false;
+        }
+        let number = match kind {
+            0 => ConvertibleSlot::Int(bits),
+            1 => ConvertibleSlot::Float(bits),
+            _ => return false,
+        };
+        let Some(slot) = numeric_restore_index(index, stack.len()) else {
+            return false;
+        };
+        stack.set(slot, number);
+        true
+    }
+
+    // Emergency collection runs with finalizers busy. Its heap changes
+    // and post-collection threshold are inputs to the debt transition.
+    // A due checkpoint with deferred work is primed at the new threshold.
+    fn emergency_preserve_checkpoint(
+        peer: bool, paused: bool, debt: &mut usize, before_threshold: usize,
+        after_debt: usize, after_threshold: usize, deferred: bool,
+    ) -> (preserved: bool)
+        ensures
+            preserved == (peer && !paused && *old(debt) >= before_threshold && deferred),
+            *final(debt) == if preserved { after_threshold } else { after_debt },
+    {
+        let checkpoint_due = peer && !paused && *debt >= before_threshold;
+        *debt = after_debt;
+        if checkpoint_due && deferred {
+            *debt = after_threshold;
+            true
+        } else {
+            false
+        }
+    }
+
+    // An ordinary numeric conversion produces an admission hint before
+    // the first export. A refused copy can consume that debt while
+    // collecting. Retaining the checkpoint allows a successful retry
+    // to take the zero-charge checkpoint; a terminal failure cannot.
+    fn retry_numeric_checkpoint(
+        hint: bool, peer: bool, paused: bool, debt: &mut usize, before_threshold: usize,
+        after_debt: usize, after_threshold: usize, deferred: bool,
+        retry_accepted: bool, channel: bool,
+    ) -> (step: bool)
+        ensures ({
+            let kept = peer && !paused && *old(debt) >= before_threshold && deferred;
+            let expected_debt = if kept { after_threshold } else { after_debt };
+            &&& *final(debt) == expected_debt
+            &&& step == (hint && retry_accepted && channel && !paused && expected_debt >= after_threshold)
+            &&& kept && hint && retry_accepted && channel ==> step
+            &&& !retry_accepted ==> !step
+        }),
+    {
+        emergency_preserve_checkpoint(peer, paused, debt, before_threshold, after_debt,
+            after_threshold, deferred);
+        hint && retry_accepted && host_allocation_due(paused, false, channel, debt, 0, after_threshold)
+    }
+
+    fn restore_failed_numeric_retry(
+        stack: &mut Vec<ConvertibleSlot>, index: i64, bits: u64, float: bool, text: u64,
+        due: bool, retry_accepted: bool,
+    ) -> (step_hint: bool)
+        requires
+            index > REGISTRY_INDEX, old(stack)@.len() <= i64::MAX,
+            1 <= absolute_stack_index(index, old(stack)@.len()) <= old(stack)@.len(),
+            old(stack)@[absolute_stack_index(index, old(stack)@.len()) - 1] == ConvertibleSlot::Export(text),
+        ensures ({
+            let slot = absolute_stack_index(index, old(stack)@.len()) - 1;
+            &&& step_hint == (due && retry_accepted)
+            &&& retry_accepted ==> final(stack)@ == old(stack)@
+            &&& !retry_accepted ==> final(stack)@ == old(stack)@.update(slot,
+                if float { ConvertibleSlot::Float(bits) } else { ConvertibleSlot::Int(bits) })
+        }),
+    {
+        if retry_accepted {
+            due
+        } else {
+            let kind = if float { 1 } else { 0 };
+            let restored = restore_number_slot(stack, index, kind, 8, bits);
+            assert(restored);
+            false
+        }
+    }
+
+
+    // Pseudo-indices name closure slots, which can alias a shared cell.
+    // A failed numeric upvalue export restores that cell directly.
+    fn restore_number_upvalue(
+        upvalues: &[usize], cells: &mut Vec<ConvertibleSlot>, index: i64,
+        kind: i64, payload_len: usize, bits: u64,
+    ) -> (restored: bool)
+        requires
+            index < REGISTRY_INDEX,
+            forall |i:int| 0 <= i < upvalues@.len() ==> #[trigger] upvalues@[i] < old(cells)@.len(),
+        ensures ({
+            let pos = REGISTRY_INDEX - 1 - index;
+            let number = if kind == 0 { ConvertibleSlot::Int(bits) } else { ConvertibleSlot::Float(bits) };
+            &&& restored == ((kind == 0 || kind == 1) && payload_len == 8 && pos < upvalues@.len())
+            &&& !restored ==> final(cells)@ == old(cells)@
+            &&& restored ==> final(cells)@ == old(cells)@.update(upvalues@[pos] as int, number)
+            &&& restored ==> forall |i:int| 0 <= i < upvalues@.len() ==>
+                #[trigger] final(cells)@[upvalues@[i] as int] ==
+                    if upvalues@[i] == upvalues@[pos] { number } else { old(cells)@[upvalues@[i] as int] }
+        }),
+    {
+        if payload_len != 8 {
+            return false;
+        }
+        let number = match kind {
+            0 => ConvertibleSlot::Int(bits),
+            1 => ConvertibleSlot::Float(bits),
+            _ => return false,
+        };
+        let offset = REGISTRY_INDEX - 1 - index;
+        let count = upvalues.len();
+        assert(offset >= 0);
+        assert(count == upvalues@.len());
+        let Ok(pos) = usize::try_from(offset) else {
+            assert(offset >= upvalues@.len());
+            return false;
+        };
+        if pos >= count {
+            return false;
+        }
+        let cell = upvalues[pos];
+        cells.set(cell, number);
+        assert forall |i:int| 0 <= i < upvalues@.len() implies
+            #[trigger] cells@[upvalues@[i] as int] ==
+                if upvalues@[i] == cell { number } else { old(cells)@[upvalues@[i] as int] } by {
+            assert(upvalues@[i] < old(cells)@.len());
+        }
+        true
+    }
+
+    fn settle_upvalue_number_retry(
+        upvalues: &[usize], cells: &mut Vec<ConvertibleSlot>, index: i64,
+        original_bits: u64, float: bool, due: bool, text: u64, retry_ok: bool,
+    ) -> (followup: bool)
+        requires
+            index < REGISTRY_INDEX, REGISTRY_INDEX - 1 - index < upvalues@.len(),
+            forall |i:int| 0 <= i < upvalues@.len() ==> #[trigger] upvalues@[i] < old(cells)@.len(),
+            old(cells)@[upvalues@[REGISTRY_INDEX - 1 - index] as int] == ConvertibleSlot::Export(text),
+        ensures ({
+            let pos = REGISTRY_INDEX - 1 - index;
+            let original = if float { ConvertibleSlot::Float(original_bits) }
+                else { ConvertibleSlot::Int(original_bits) };
+            &&& followup == (due && retry_ok)
+            &&& retry_ok ==> final(cells)@ == old(cells)@
+            &&& !retry_ok ==> final(cells)@ == old(cells)@.update(upvalues@[pos] as int, original)
+        }),
+    {
+        if retry_ok {
+            due
+        } else {
+            let kind = if float { 1 } else { 0 };
+            let restored = restore_number_upvalue(upvalues, cells, index, kind, 8, original_bits);
+            assert(restored);
+            false
+        }
+    }
+
+    struct ExportedBytes {
+        identity: i64,
+        address: usize,
+        length: usize,
+    }
+
+    enum ReacquiredSlot {
+        Bytes(ExportedBytes),
+        Other,
+    }
+
+    // Once a callback can replace the value, the old buffer is no longer
+    // used for the result. The post-GC type check avoids coercing a number
+    // written by a finalizer a second time.
+    fn copy_result_after_gc(
+        previous: ExportedBytes, collect: bool, current: ReacquiredSlot, export_ok: bool,
+    ) -> (returned: Result<Option<ExportedBytes>, ()>)
+        ensures
+            !collect ==> returned == Ok(Some(previous)),
+            collect ==> returned == match current {
+                ReacquiredSlot::Bytes(text) => if export_ok { Ok(Some(text)) } else { Err(()) },
+                ReacquiredSlot::Other => Ok(None),
+            },
+    {
+        if !collect {
+            return Ok(Some(previous));
+        }
+        match current {
+            ReacquiredSlot::Bytes(text) => if export_ok { Ok(Some(text)) } else { Err(()) },
+            ReacquiredSlot::Other => Ok(None),
+        }
+    }
+
 }
 
 // BEGIN userdata_create
@@ -894,10 +1270,7 @@ verus! {
 // /* An empty payload either reuses the published ID or installs
 //  * the first ordinary empty string, which has a real header. */
 // if (ordinary && !n && *copy_slot(L,value)) {
-//     Buffer *buf = *copy_slot(L,value);
-//     L->length = buf->len;
-//     L->data = buf->bytes+copy_prefix(buf->len);
-//     return value;
+//     return copy_result(L,*copy_slot(L,value),collect_conversion,a,value);
 // }
 // if (n || ordinary) {
 //     size_t prefix = ordinary ? copy_prefix((size_t)n) : 0;
@@ -917,6 +1290,9 @@ verus! {
 //                 request(L,"emergency",0,0,NULL,0);
 //                 goto retry_request;
 //             }
+//             if (conversion>=0)
+//                 request(L,"restorenumber",a,conversion,
+//                         (const char *)&prior_number,sizeof(prior_number));
 //         }
 //         client_oom(L);
 //     }
@@ -934,8 +1310,7 @@ verus! {
 //     }
 //     if (ordinary) {
 //         publish_copy(owner(L),buf,value,(size_t)n);
-//         L->data = buf->bytes+prefix;
-//         return value;
+//         return copy_result(L,buf,collect_conversion,a,value);
 //     }
 // END client_string_export
 
@@ -951,6 +1326,12 @@ verus! {
 //     s.values.push(Bytes(text));
 // }
 // "tostring" => {
+//     #[cfg(target_os = "linux")]
+//     let conversion = match x {
+//         Int(bits) => Some((0, bits)),
+//         Float(value) => Some((1, super::host_number::encode(value))),
+//         _ => None,
+//     };
 //     let value = match x {
 //         Bytes(value) => value,
 //         Int(_) | Float(_) => {
@@ -961,6 +1342,13 @@ verus! {
 //         }
 //         _ => return Ok((0, vec![])),
 //     };
+//     #[cfg(target_os = "linux")]
+//     if let Some((kind, bits)) = conversion
+//         && CHANNEL.with(|channel| channel.get().is_some())
+//     {
+//         let step = i64::from(self.host_string_allocation_due(&value));
+//         send(Reply::NumberString, kind | (step << 1), &bits.to_le_bytes())?;
+//     }
 //     let peer = self.peer.as_mut().ok_or("no host")?;
 //     // Equal byte strings can have distinct external owners.
 //     if let Some((handle, _, _)) = peer
@@ -1019,3 +1407,210 @@ verus! {
 //     self.entries.get(&key).map(|copy| copy.id)
 // }
 // END published_string_identity
+
+// BEGIN external_worker_checkpoint
+// "external" => {
+//     let handle = Handle::new(a).ok_or("invalid external handle")?;
+//     self.collector.recent_slots.clear();
+//     let value = Rc::new(data);
+//     self.peer.as_mut().ok_or("no host")?.external.push((
+//         handle,
+//         Rc::downgrade(&value),
+//         b != 0,
+//     ));
+//     s.values.push(Bytes(value));
+//     #[cfg(target_os = "linux")]
+//     if self.host_allocation_due(if b == 0 { 32 } else { 48 }) {
+//         self.host_allocation_step(&s.values);
+//     }
+// }
+// END external_worker_checkpoint
+
+// BEGIN external_client_publish
+// const char *lua_pushexternalstring(lua_State *L, const char *s, size_t len,
+//                                    lua_Alloc dispose, void *ud) {
+//     if (!s || len == SIZE_MAX) abort();
+//     size_t size = dispose ? sizeof(OwnedExternal) : sizeof(External);
+//     External *e = len <= LUNOX_PAYLOAD_LIMIT && shared(L)->next_external < INT64_MAX
+//         ? retry_resize(L, NULL, LUA_TSTRING, size) : NULL;
+//     if (!e) {
+//         if (dispose) dispose(ud, (void *)s, len+1, 0);
+//         client_oom(L);
+//     }
+//     int64_t handle = ++shared(L)->next_external;
+//     External **head = &shared(L)->external[handle % HOST_BUCKETS];
+//     if (dispose) {
+//         OwnedExternal *owned = (OwnedExternal *)e;
+//         *owned = (OwnedExternal){{*head, -handle, s, len}, dispose, ud};
+//     } else {
+//         *e = (External){*head, handle, s, len};
+//     }
+//     *head = e;
+//     request(L, "external", handle, dispose != NULL, s, len);
+//     return s;
+// }
+// END external_client_publish
+
+// BEGIN external_client_dispose
+// static void dispose_external(lua_State *L, External **slot) {
+//     External *e = *slot;
+//     *slot = e->next;
+//     if (e->handle < 0) {
+//         OwnedExternal *owned = (OwnedExternal *)e;
+//         owned->dispose(owned->ud, (void *)e->data, e->len+1, 0);
+//         client_resize(L, owned, sizeof(*owned), 0);
+//     } else {
+//         client_resize(L, e, sizeof(*e), 0);
+//     }
+// }
+// END external_client_dispose
+
+// BEGIN numeric_conversion_state
+// int retried=0, conversion=-1, collect_conversion=0;
+// int64_t prior_number=0;
+// END numeric_conversion_state
+
+// BEGIN numeric_conversion_reply
+// if (status == LX_NUMBER_STRING) {
+//     if (conversion>=0 || strcmp(op,"tostring") ||
+//             !transfer(L->fd,&prior_number,sizeof(prior_number),0)) abort();
+//     conversion=(int)(value&1);
+//     collect_conversion=(value&2)!=0;
+//     continue;
+// }
+// END numeric_conversion_reply
+
+// BEGIN numeric_conversion_result
+// static int64_t copy_result(lua_State *L,Buffer *buf,int collect,int64_t index,int64_t id) {
+//     if (collect) {
+//         /* A finalizer can replace the converted slot, including a
+//          * C closure upvalue. Reacquire its current string after GC. */
+//         request(L,"allocationgc",0,0,NULL,0);
+//         if (request(L,"type",index,0,NULL,0)==LUA_TSTRING)
+//             return request(L,"tostring",index,0,NULL,0);
+//         L->length=0;
+//         L->data=NULL;
+//         return 0;
+//     }
+//     L->length=buf->len;
+//     L->data=buf->bytes+copy_prefix(buf->len);
+//     return id;
+// }
+// END numeric_conversion_result
+
+// BEGIN numeric_conversion_frame
+// case LX_NUMBER_STRING: return value>=0 && value<=3 && n==8;
+// END numeric_conversion_frame
+
+// BEGIN collector_restart
+// b"restart" => {
+//     self.gc_paused = false;
+//     #[cfg(feature = "c-host")]
+//     if self.peer.is_some() {
+//         self.collector.debt = self.collector.threshold();
+//         if let Some(credit) = &mut self.collector.after_atomic {
+//             *credit = 0;
+//         }
+//     }
+// }
+// END collector_restart
+
+// BEGIN numeric_conversion_tag
+// #[cfg(target_os = "linux")]
+// NumberString = 231,
+// END numeric_conversion_tag
+
+// BEGIN restore_number
+// "restorenumber" => {
+//     let bits =
+//         i64::from_le_bytes(data.try_into().map_err(|_| "invalid number payload")?);
+//     let number = match b {
+//         0 => Int(bits),
+//         1 => Float(super::host_number::decode(bits)),
+//         _ => return Err("invalid number kind".into()),
+//     };
+//     stack.put(a, number).map(|()| (0, vec![]))
+// }
+// END restore_number
+
+// BEGIN emergency_checkpoint
+// pub(super) fn emergency_collection(&mut self) {
+//     #[cfg(feature = "c-host")]
+//     let checkpoint_due = self.peer.is_some() && !self.gc_paused && self.collector.due();
+//     self.finalizers.busy = true;
+//     self.collect_live();
+//     self.finalizers.busy = false;
+//     // An emergency retry cannot run callbacks. Keep an already due
+//     // checkpoint due when the retry left finalizers to dispatch.
+//     #[cfg(feature = "c-host")]
+//     if checkpoint_due && !self.finalizers.deferred.is_empty() {
+//         self.collector.debt = self.collector.threshold();
+//     }
+// }
+// END emergency_checkpoint
+
+// BEGIN numeric_conversion_client
+// const char *lua_tolstring(lua_State *L,int i,size_t *len) {
+//     StringId result=string_id(R("tostring",i,0));
+//     if (result.kind==STRING_OOM) return memory_error_text(L,len);
+//     if (result.kind==STRING_EXTERNAL) {
+//         External *e=*external_slot(L,result.handle);
+//         if (len) *len=e->len;
+//         return e->data;
+//     }
+//     if (len) *len=L->length;
+//     return result.kind==STRING_MISSING ? NULL : L->data;
+// }
+// END numeric_conversion_client
+
+// BEGIN numeric_stack_address
+// fn absolute(index: i64, top: i64) -> i64 {
+//     if index < 0 && index > REGISTRY {
+//         // Index zero denotes a missing slot. Avoid reinterpreting an invalid
+//         // relative index as another relative slot during subsequent lookup.
+//         (top + index + 1).max(0)
+//     } else {
+//         index
+//     }
+// }
+//
+// #[derive(Debug, PartialEq, Eq)]
+// enum Address {
+//     Registry,
+//     Upvalue(usize),
+//     Stack(usize),
+// }
+//
+// fn address(index: i64, top: usize, upvalues: usize) -> Option<Address> {
+//     if index == REGISTRY {
+//         return Some(Address::Registry);
+//     }
+//     if index < REGISTRY {
+//         let pos = usize::try_from(REGISTRY - 1 - index).ok()?;
+//         return (pos < upvalues).then_some(Address::Upvalue(pos));
+//     }
+//     let pos = usize::try_from(index - 1).ok()?;
+//     (pos < top).then_some(Address::Stack(pos))
+// }
+// END numeric_stack_address
+
+// BEGIN numeric_stack_resolve
+// fn resolve(&self, n: i64) -> Option<Address> {
+//     address(
+//         absolute(n, self.top()),
+//         self.values.len(),
+//         self.upvalues.len(),
+//     )
+// }
+// END numeric_stack_resolve
+
+// BEGIN numeric_stack_put
+// pub(super) fn put(&mut self, n: i64, value: Value) -> Result<()> {
+//     match self.resolve(n).ok_or("invalid stack index")? {
+//         Address::Registry => self.registry = value,
+//         Address::Upvalue(i) => *self.upvalues[i].borrow_mut() = value,
+//         Address::Stack(i) => self.values[i] = value,
+//     }
+//     Ok(())
+// }
+// END numeric_stack_put

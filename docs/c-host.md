@@ -211,6 +211,10 @@ and control flow through callbacks.
   collects between edits, and checks error replacement during cleanup.
   A hook-free two-argument `setmetatable` on a plain table preserves
   the temporary closure above its arguments for post-error inspection.
+  The recursive fixture checks one, two and five recursive calls,
+  including protected failures and editing every pending guard before
+  resetting the coroutine. For a non-callable local, the diagnostic
+  follows the actual arguments, including an open result list.
   Exact register contents and close timing across arbitrary nested
   Lua and C loader failures remain open.
   C package openers take default paths from the client's Lua headers.
@@ -477,8 +481,10 @@ and control flow through callbacks.
   Pushing a known address reuses its handle.
   Handles and copied bytes cross the channel. Returned strings retain
   stable storage while live. Converting a numeric C upvalue through
-  `lua_tolstring` replaces its slot only after the string allocation
-  succeeds. After sweep the next response frees discarded
+  `lua_tolstring` restores the number on allocation failure. On success
+  a finalizer can inspect and replace the converted string. The API
+  reads the slot again after collection to return its current pointer
+  and length. After sweep the next response frees discarded
   userdata, external strings and exported ordinary strings without remaining
   VM references. Repeated reads of an exported string reuse its pointer
   without asking the client allocator for memory. Equal ordinary strings
@@ -669,14 +675,17 @@ and control flow through callbacks.
   call also reserves the finalizer records and stack before dispatch.
   The allocator test refuses this stack growth and checks that the next
   collection runs the deferred finalizer exactly once. A C
-  `lua_newuserdatauv`, `lua_createtable`, `lua_pushlstring` or
-  `lua_pushstring` allocation also checks whether an automatic step is due
-  after rooting the new object. Tables wait until their C identity and
-  initial capacity have been reserved. String pushes wait until the
-  client allocator has published the returned bytes. A finalizer can
-  reenter C on these paths and allocate userdata without recursively
-  collecting. Other allocation paths and shutdown have separate entry
-  points.
+  `lua_newuserdatauv`, `lua_createtable`, string pushes and numeric
+  `lua_tolstring` conversions also check whether an automatic step is due
+  after rooting the result. Tables wait for the C identity and initial
+  capacity. Copied strings wait until the client allocator has published
+  the returned bytes. An external string charges only its header.
+  When numeric conversion fails after the allocation retry, the
+  original numeric slot is restored before raising the memory error.
+  The comparison covers successful allocation, a transient refusal and
+  permanent refusal for both number kinds and owned and borrowed strings.
+  A finalizer can reenter C on these paths without recursively collecting.
+  Other allocation paths and shutdown have separate entry points.
   A direct call on a child selects its callback pointer, running thread
   and debug state, and restores the caller on success or error.
   During the call, the child can read and write the parent's C stack
