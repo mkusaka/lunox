@@ -959,7 +959,10 @@ impl FailedCallback {
                         } else {
                             None
                         };
-                        let out = self.guarded(|vm| continuation.resume(vm, values));
+                        let out = self.guarded(|vm| {
+                            continuation.prepare_resume(&mut vm.roots, &values);
+                            continuation.resume(vm, values)
+                        });
                         #[cfg(feature = "c-host")]
                         if let Some(saved) = saved_prefix
                             && let Some(failure) = &mut self.threads.peer_failure
@@ -2916,12 +2919,25 @@ void lua_rawseti(lua_State *L,int i,lua_Integer k) {
             for (_, cell) in prefix.cells.iter() {
                 roots.slot(cell);
             }
+        } else if self.peer.is_some() {
+            roots.host_stack(&self.slots);
         } else {
             roots.values(&self.slots.values);
         }
         #[cfg(not(feature = "c-host"))]
         roots.values(&self.slots.values);
         self.trace_contents(|value| roots.value(value));
+    }
+
+    // A resumed C continuation now owns both rows on its editable API
+    // stack. The suspended row must stop rooting the old values.
+    pub(super) fn prepare_resume(&self, roots: &mut super::gc::Roots, values: &[Value]) {
+        #[cfg(feature = "c-host")]
+        if self.peer.is_some() {
+            roots.clear_host_stack(&self.slots);
+            return;
+        }
+        roots.values(values);
     }"""
         restore_prefix = """    fn into_active(self, _lua: &mut Lua) -> Self {
         #[cfg(feature = "c-host")]
@@ -2929,7 +2945,7 @@ void lua_rawseti(lua_State *L,int i,lua_Integer k) {
             let mut frame = self;
             if let Some(prefix) = frame.prefix.take() {
                 for (value, (_, cell)) in frame.slots.values.iter_mut().zip(prefix.cells.iter()) {
-                    *value = cell.borrow().clone();
+                    *value = std::mem::replace(&mut *cell.borrow_mut(), Nil);
                 }
                 if let Some(results) = &mut frame.returning {
                     let start = frame.slots.values.len() - results.len();
@@ -2991,8 +3007,57 @@ void lua_rawseti(lua_State *L,int i,lua_Integer k) {
                     suspended: false,
                     direct: false,
                 };"""
+        resume_transfer = """        // Keep the prefix with the thread across yields and collections.
+        // A self-close can discard it before returning to this request.
+        match self.threads.peer_prefix.entry(id) {
+            std::collections::hash_map::Entry::Occupied(_) => {
+                self.threads.swap_peer_slots(id, slots);
+                slots.clear();
+            }
+            std::collections::hash_map::Entry::Vacant(entry) => {
+                if !slots.is_empty() {
+                    entry.insert(std::mem::take(slots));
+                }
+            }
+        }
+        // A self-close can consume the base markers before resume returns.
+        let parked = !closing.is_empty();
+        if parked {
+            self.peer
+                .as_mut()
+                .unwrap()
+                .closing
+                .insert(id, std::mem::take(closing));
+        }
+        // The thread now owns the prefix and the continuing frame.
+        // Keeping the exposed row would pin replaced continuation slots.
+        self.roots.clear_host_stack(stack);
+        let outcome = self.resume_target(id, args, main);
+        let slots = &mut stack.values;"""
+        resumed_host_row = """        s.values.extend(args);
+        send(
+            dispatch,
+            handle,
+            &(self.threads.current as i64).to_le_bytes(),
+        )?;
+        self.host_callback_session(s, closing)
+    }"""
+        guard_vm = (ROOT / "src/vm.rs").read_text(encoding="utf8")
+        resume_guard = """    fn guarded_to<T>(&mut self, limit: usize, f: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
+        if self.depth >= limit {
+            return Err("C stack overflow".into());
+        }
+        self.depth += 1;
+        let result = f(self);
+        self.depth -= 1;
+        result
+    }"""
         if (any(api.count(piece) != 1 for piece in (saved_values, park_prefix, activate_prefix, restore_prefix))
                 or coroutine.count(shared_debug_row) != 1 or api.count(held_return) != 1
+                or coroutine.count("Api(Box<super::test_api::ApiContinuation>),") != 1
+                or coroutine.count(resume_transfer) != 1
+                or guard_vm.count(resume_guard) != 1
+                or (ROOT / "src/host_api.rs").read_text(encoding="utf8").count(resumed_host_row) != 1
                 or api.count(bare_resume_return) != 1 or api.count(pending_return) != 1):
             raise ValueError("review suspended C caller stack projection")
         parent_depth = """        let original = self.debug_state.stack.len();
@@ -4095,12 +4160,25 @@ impl HostStrings {
             for (_, cell) in prefix.cells.iter() {
                 roots.slot(cell);
             }
+        } else if self.peer.is_some() {
+            roots.host_stack(&self.slots);
         } else {
             roots.values(&self.slots.values);
         }
         #[cfg(not(feature = "c-host"))]
         roots.values(&self.slots.values);
         self.trace_contents(|value| roots.value(value));
+    }
+
+    // A resumed C continuation now owns both rows on its editable API
+    // stack. The suspended row must stop rooting the old values.
+    pub(super) fn prepare_resume(&self, roots: &mut super::gc::Roots, values: &[Value]) {
+        #[cfg(feature = "c-host")]
+        if self.peer.is_some() {
+            roots.clear_host_stack(&self.slots);
+            return;
+        }
+        roots.values(values);
     }
 
     fn trace_contents(&self, mut visit: impl FnMut(&Value)) {

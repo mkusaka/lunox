@@ -3372,6 +3372,17 @@ the common cleanup, including a guest error returned through the
 request result. Fatal protocol or transport exits are outside that
 scope.
 
+A resumed C continuation clears its saved API snapshot before
+moving the frame, while the stack identity used to register it is
+still stable. The shared path moves the current cell payloads to the
+editable stack and replaces the old cell values with nil. The
+continuation appends the incoming row before sending the resume
+message, and side requests then root that current row. Runtime-only
+continuations still root the incoming values directly. This projection
+covers the resume entry, with ordinary transport and guarded dispatch.
+The alternate close or unwind entry does not perform this resume
+snapshot handoff.
+
 This slice assumes ordinary byte-string operands, disjoint register cells,
 a representable total length and no intervening hook or collection effect.
 The proof uses vectors for strings and assumes successful reads and

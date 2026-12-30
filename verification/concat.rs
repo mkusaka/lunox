@@ -1577,6 +1577,58 @@ fn restore_cross_thread_rows(
     (parked_caller, caller_stash, other)
 }
 
+
+// A shared cell contributes a value root until the continuation takes
+// its payload. After the move it contributes only nil; the resumed
+// stack carries the current values, in the original order.
+fn move_continuation_cells(
+    slots: &mut Vec<usize>, cells: &mut Vec<usize>, nil: usize,
+)
+    requires old(slots)@.len() == old(cells)@.len(),
+    ensures
+        final(slots)@ =~= old(cells)@,
+        final(cells)@.len() == old(cells)@.len(),
+        forall|i: int| 0 <= i < final(cells)@.len() ==> (#[trigger] final(cells)@[i]) == nil,
+{
+    let mut i = 0;
+    while i < slots.len()
+        invariant
+            i <= slots@.len() == cells@.len() == old(cells)@.len() == old(slots)@.len(),
+            forall|j: int| 0 <= j < i ==> (#[trigger] slots@[j]) == old(cells)@[j],
+            forall|j: int| 0 <= j < i ==> (#[trigger] cells@[j]) == nil,
+            forall|j: int| i <= j < cells@.len() ==> (#[trigger] cells@[j]) == old(cells)@[j],
+        decreases slots@.len() - i,
+    {
+        let value = cells[i];
+        cells.set(i, nil);
+        slots.set(i, value);
+        i += 1;
+    }
+}
+
+proof fn continuation_root_sources(
+    snapshots: Seq<(usize, Seq<usize>)>, stack: usize, slots: Seq<usize>, values: Seq<usize>,
+    is_peer: bool,
+)
+    ensures ({
+        let after = if is_peer {
+            replace_host_stack_roots(snapshots, stack, Seq::empty())
+        } else { snapshots };
+        let added_value_roots = if is_peer { Seq::<usize>::empty() } else { values };
+        let session_row = slots + values;
+        &&& after.len() == snapshots.len()
+        &&& forall|i: int| 0 <= i < snapshots.len() ==> {
+            let row = #[trigger] after[i];
+            if is_peer && snapshots[i].0 == stack { row == (stack, Seq::<usize>::empty()) }
+            else { row == snapshots[i] }
+        }
+        &&& is_peer ==> added_value_roots.len() == 0
+        &&& !is_peer ==> added_value_roots == values
+        &&& session_row.take(slots.len() as int) =~= slots
+        &&& session_row.skip(slots.len() as int) =~= values
+    }),
+{}
+
 // Unary arithmetic publishes both the original operand and its duplicate
 // before dispatch. Failure keeps both slots, including callback edits.
 fn duplicate_operator_operand(slots: &mut Vec<usize>)

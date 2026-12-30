@@ -1807,7 +1807,7 @@ impl Lua {
                 "xmove" => self
                     .host_move(id, &mut stack.values, count(b)?, count(a)?)
                     .map(|()| (0, vec![])),
-                "resume" => self.host_resume(id, &mut stack.values, count(a)?, close),
+                "resume" => self.host_resume(id, stack, count(a)?, close),
                 "reset" => self
                     .host_reset(id, &mut stack.values, close, false)
                     .map(|v| (v, vec![])),

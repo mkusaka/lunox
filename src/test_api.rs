@@ -366,12 +366,25 @@ impl ApiContinuation {
             for (_, cell) in prefix.cells.iter() {
                 roots.slot(cell);
             }
+        } else if self.peer.is_some() {
+            roots.host_stack(&self.slots);
         } else {
             roots.values(&self.slots.values);
         }
         #[cfg(not(feature = "c-host"))]
         roots.values(&self.slots.values);
         self.trace_contents(|value| roots.value(value));
+    }
+
+    // A resumed C continuation now owns both rows on its editable API
+    // stack. The suspended row must stop rooting the old values.
+    pub(super) fn prepare_resume(&self, roots: &mut super::gc::Roots, values: &[Value]) {
+        #[cfg(feature = "c-host")]
+        if self.peer.is_some() {
+            roots.clear_host_stack(&self.slots);
+            return;
+        }
+        roots.values(values);
     }
 
     fn trace_contents(&self, mut visit: impl FnMut(&Value)) {
@@ -398,7 +411,7 @@ impl ApiContinuation {
             let mut frame = self;
             if let Some(prefix) = frame.prefix.take() {
                 for (value, (_, cell)) in frame.slots.values.iter_mut().zip(prefix.cells.iter()) {
-                    *value = cell.borrow().clone();
+                    *value = std::mem::replace(&mut *cell.borrow_mut(), Nil);
                 }
                 if let Some(results) = &mut frame.returning {
                     let start = frame.slots.values.len() - results.len();

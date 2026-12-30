@@ -10202,6 +10202,94 @@ static void check_cross_thread_prefix(void) {
     }
 }
 
+enum ContinuationReleaseKind { RELEASE_ARGUMENT, RELEASE_PREFIX, RELEASE_RESULT };
+typedef struct {
+    LivePrefixRelease release;
+    enum ContinuationReleaseKind kind;
+    int protected;
+} ContinuationRelease;
+
+static void push_continuation_value(lua_State *L, ContinuationRelease *probe) {
+    if (probe->release.external) {
+        char *buffer=malloc(5);
+        assert(buffer);
+        memcpy(buffer,"held",5);
+        assert(lua_pushexternalstring(L,buffer,4,dispose_live_external,&probe->release)==buffer);
+    } else {
+        lua_newtable(L);
+        lua_newtable(L);
+        lua_pushlightuserdata(L,&probe->release);
+        lua_pushcclosure(L,dispose_live_table,1);
+        lua_setfield(L,-2,"__gc");
+        lua_setmetatable(L,-2);
+    }
+}
+
+static void drop_continuation_value(lua_State *L, ContinuationRelease *probe) {
+    assert(lua_gettop(L)==1);
+    assert(lua_type(L,1)==(probe->release.external ? LUA_TSTRING : LUA_TTABLE));
+    assert(lua_gc(L,LUA_GCCOLLECT)==0 && !probe->release.disposed);
+    lua_pop(L,1);
+    assert(lua_gc(L,LUA_GCCOLLECT)==0 && probe->release.disposed==1);
+}
+
+static int release_inner_continue(lua_State *L, int status, lua_KContext context) {
+    ContinuationRelease *probe=lua_touserdata(L,lua_upvalueindex(1));
+    assert(probe && status==LUA_YIELD && context==0);
+    if (probe->kind==RELEASE_ARGUMENT) drop_continuation_value(L,probe);
+    if (probe->kind!=RELEASE_RESULT) return 0;
+    push_continuation_value(L,probe);
+    return 1;
+}
+
+static int release_inner_yield(lua_State *L) {
+    return lua_yieldk(L,0,0,release_inner_continue);
+}
+
+static int release_outer_continue(lua_State *L, int status, lua_KContext context) {
+    ContinuationRelease *probe=lua_touserdata(L,lua_upvalueindex(1));
+    assert(probe && status==LUA_YIELD && context==0);
+    if (probe->kind!=RELEASE_ARGUMENT) drop_continuation_value(L,probe);
+    assert(lua_gettop(L)==0 && probe->release.disposed==1);
+    return 0;
+}
+
+static int release_outer_yield(lua_State *L) {
+    ContinuationRelease *probe=lua_touserdata(L,lua_upvalueindex(1));
+    assert(probe && lua_isyieldable(L));
+    if (probe->kind==RELEASE_PREFIX) push_continuation_value(L,probe);
+    lua_pushlightuserdata(L,probe);
+    lua_pushcclosure(L,release_inner_yield,1);
+    if (probe->kind==RELEASE_ARGUMENT) push_continuation_value(L,probe);
+    int nargs=probe->kind==RELEASE_ARGUMENT;
+    int results=probe->kind==RELEASE_RESULT;
+    if (probe->protected) lua_pcallk(L,nargs,results,0,0,release_outer_continue);
+    else lua_callk(L,nargs,results,0,release_outer_continue);
+    assert(0);
+    return 0;
+}
+
+static void check_continuation_releases(void) {
+    for (int protected=0;protected<=1;++protected) {
+        for (int external=0;external<=1;++external) {
+            for (int kind=RELEASE_ARGUMENT;kind<=RELEASE_RESULT;++kind) {
+                ContinuationRelease probe={{LIVE_LEN,external,0},kind,protected};
+                lua_State *L=luaL_newstate();
+                assert(L);
+                lua_State *T=lua_newthread(L);
+                lua_pushlightuserdata(T,&probe);
+                lua_pushcclosure(T,release_outer_yield,1);
+                int n=-1;
+                assert(lua_resume(T,L,0,&n)==LUA_YIELD && n==0);
+                assert(lua_gc(L,LUA_GCCOLLECT)==0 && !probe.release.disposed);
+                assert(lua_resume(T,L,0,&n)==LUA_OK && n==0);
+                lua_close(L);
+                assert(probe.release.disposed==1);
+            }
+        }
+    }
+}
+
 static void guest_finalizer_reservation(void) {
     FinalLedger log={0};
     lua_State *L=lua_newstate(guest_final_alloc,&log,1);
@@ -10351,6 +10439,7 @@ static void alloc_test(void) {
     check_live_prefix_release();
     check_call_operand_release();
     check_yield_live_handler();
+    check_continuation_releases();
     check_cross_thread_prefix();
     check_sync_live_handler();
     for (int count=2;count<=3;++count)

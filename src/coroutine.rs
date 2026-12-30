@@ -1306,7 +1306,6 @@ impl Lua {
                         let Some(Activation::Api(continuation)) = stack.pop() else {
                             return Err("missing API frame".into());
                         };
-                        self.roots.values(&values);
                         #[cfg(feature = "c-host")]
                         let saved_prefix = if let Some(failure) = &mut self.threads.peer_failure
                             && protected_boundary(stack).is_none()
@@ -1316,7 +1315,10 @@ impl Lua {
                         } else {
                             None
                         };
-                        let out = self.guarded(|vm| continuation.resume(vm, values));
+                        let out = self.guarded(|vm| {
+                            continuation.prepare_resume(&mut vm.roots, &values);
+                            continuation.resume(vm, values)
+                        });
                         #[cfg(feature = "c-host")]
                         if let Some(saved) = saved_prefix
                             && let Some(failure) = &mut self.threads.peer_failure
@@ -3414,10 +3416,11 @@ impl Lua {
     pub(super) fn host_resume(
         &mut self,
         id: usize,
-        slots: &mut Values,
+        stack: &mut super::test_stack::ApiStack,
         nargs: usize,
         closing: &mut Vec<usize>,
     ) -> Result<(i64, Vec<u8>)> {
+        let slots = &mut stack.values;
         let i = slots.len().checked_sub(nargs).ok_or("stack underflow")?;
         let args = slots.split_off(i);
         let main = id == 0 && self.depth == 0;
@@ -3492,7 +3495,11 @@ impl Lua {
                 .closing
                 .insert(id, std::mem::take(closing));
         }
+        // The thread now owns the prefix and the continuing frame.
+        // Keeping the exposed row would pin replaced continuation slots.
+        self.roots.clear_host_stack(stack);
         let outcome = self.resume_target(id, args, main);
+        let slots = &mut stack.values;
         if parked {
             *closing = self
                 .peer

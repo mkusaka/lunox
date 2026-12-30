@@ -841,6 +841,9 @@ and control flow through callbacks.
   the same cells. The parked stack retains slot positions without a
   second copy of the old external string. Replacing its last reference
   allows the next collection to release it before resumption.
+  On resume the continuation takes ownership of its arguments, saved
+  prefix and results. Popping one of these values can release its last
+  reference before the continuation returns.
   Transport failure and process-wide exhaustion can still
   abort the process. The adapter distinguishes the interned memory-error
   message passed to `lua_error` from an external string with the same bytes.
