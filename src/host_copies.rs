@@ -112,22 +112,22 @@ impl Copies {
 
     pub(super) fn expose(&mut self, bytes: &Rc<Vec<u8>>) -> super::Result<(i64, Vec<u8>)> {
         self.expose_bytes(bytes, Some(bytes))
-            .map(|(wire, payload, _)| (wire, payload))
+            .map(|(wire, payload, _)| (wire, payload.to_vec()))
     }
 
     // Parsed identifiers and debug names can lack Rc storage. Their
     // interned copies are kept alive by the short-name scan at sweep.
-    pub(super) fn expose_bytes(
+    pub(super) fn expose_bytes<'a>(
         &mut self,
-        bytes: &[u8],
+        bytes: &'a [u8],
         owner: Option<&Rc<Vec<u8>>>,
-    ) -> super::Result<(i64, Vec<u8>, bool)> {
+    ) -> super::Result<(i64, &'a [u8], bool)> {
         use std::collections::hash_map::Entry;
         // The C state reserves this string before any protected call.
         // No external handle can encode MIN, and external ownership is
         // resolved before this method. Never enqueue a release for it.
         if bytes == b"not enough memory" {
-            return Ok((i64::MIN, vec![], false));
+            return Ok((i64::MIN, &[], false));
         }
         let key = if shared_identity(bytes.len()) {
             Identity::Short(bytes.to_vec())
@@ -135,7 +135,7 @@ impl Copies {
             Identity::Long(Rc::as_ptr(owner.ok_or("missing long string owner")?))
         };
         let (copy, payload, fresh) = match self.entries.entry(key) {
-            Entry::Occupied(entry) => (entry.into_mut(), vec![], false),
+            Entry::Occupied(entry) => (entry.into_mut(), &[][..], false),
             Entry::Vacant(entry) => {
                 let next = next_copy(self.last);
                 self.last = next.ok_or("string id overflow")?;
@@ -144,7 +144,7 @@ impl Copies {
                     length: bytes.len(),
                     owners: HashMap::new(),
                 });
-                (copy, bytes.to_vec(), true)
+                (copy, bytes, true)
             }
         };
         if let Some(owner) = owner {

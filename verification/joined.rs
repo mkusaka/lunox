@@ -1,0 +1,175 @@
+//! Closure identity and the sparse redirection of suspended bytecode frames.
+//! Each entry lists cell identities, not their values. IDs may be reused
+//! only after all frames of the previous owner are gone.
+use vstd::prelude::*;
+
+verus! {
+type Cells=Seq<nat>;
+type Catalog=Map<nat,Cells>;
+struct Frame {
+    owner:nat,
+    captured:Cells,
+}
+
+spec fn resolve(f:Frame,overrides:Catalog) -> Cells {
+    if overrides.dom().contains(f.owner) {overrides[f.owner]} else {f.captured}
+}
+
+spec fn agrees(heap:Catalog,overrides:Catalog,frames:Seq<Frame>) -> bool {
+    &&& forall |id:nat| #[trigger] overrides.dom().contains(id) ==>
+        heap.dom().contains(id) && heap[id]==overrides[id]
+    &&& forall |i:int| 0<=i<frames.len() ==> {
+        let f=#[trigger] frames[i];
+        heap.dom().contains(f.owner) && resolve(f,overrides)==heap[f.owner]
+    }
+}
+
+// Both indices are checked before taking the source cell. This includes
+// self-joins and joining two positions that already alias one another.
+proof fn join(heap:Catalog,overrides:Catalog,frames:Seq<Frame>,dst:nat,src:nat,a:int,b:int)
+    requires
+        agrees(heap,overrides,frames),
+        heap.dom().contains(dst), heap.dom().contains(src),
+        0<=a<heap[dst].len(), 0<=b<heap[src].len(),
+    ensures ({
+        let row=heap[dst].update(a,heap[src][b]);
+        let next=overrides.insert(dst,row);
+        &&& agrees(heap.insert(dst,row),next,frames)
+        &&& forall |i:int| 0<=i<frames.len() ==> {
+            let f=#[trigger] frames[i];
+            let old=resolve(f,overrides);
+            let new=resolve(f,next);
+            &&& new.len()==old.len()
+            &&& forall |j:int| 0<=j<old.len() ==> #[trigger] new[j]==
+                if f.owner==dst && j==a {heap[src][b]} else {old[j]}
+        }
+    }),
+{
+    let row=heap[dst].update(a,heap[src][b]);
+    let next=overrides.insert(dst,row);
+    assert forall |i:int| 0<=i<frames.len() implies ({
+        let f=#[trigger] frames[i];
+        resolve(f,next)==heap.insert(dst,row)[f.owner]
+    }) by {
+        let f=frames[i];
+        if f.owner!=dst {assert(resolve(f,next)==resolve(f,overrides));}
+    }
+}
+
+// Remove the override before returning an ID to the free list. The
+// recycled closure may have a different arity and unrelated cells.
+proof fn recycle(heap:Catalog,overrides:Catalog,frames:Seq<Frame>,id:nat,fresh:Cells)
+    requires
+        agrees(heap,overrides,frames),heap.dom().contains(id),
+        forall |i:int| 0<=i<frames.len() ==> (#[trigger] frames[i]).owner!=id,
+    ensures ({
+        let next=overrides.remove(id);
+        let f=Frame{owner:id,captured:fresh};
+        &&& agrees(heap.remove(id),next,frames)
+        &&& agrees(heap.remove(id).insert(id,fresh),next,frames.push(f))
+        &&& resolve(f,next)==fresh
+        &&& forall |i:int| 0<=i<frames.len() ==>
+            resolve(#[trigger] frames[i],next)==resolve(frames[i],overrides)
+    }),
+{
+    let next=overrides.remove(id);
+    let f=Frame{owner:id,captured:fresh};
+    let all=frames.push(f);
+    let after=heap.remove(id).insert(id,fresh);
+    assert forall |i:int| 0<=i<all.len() implies ({
+        let x=#[trigger] all[i];
+        after.dom().contains(x.owner) && resolve(x,next)==after[x.owner]
+    }) by {
+        if i==frames.len() {assert(all[i]==f);}
+        else {assert(all[i]==frames[i]);}
+    }
+}
+}
+
+verus! {
+enum Event {
+    Redirect(nat,nat,int,int),
+    Replace(nat,Cells),
+    Enter(nat),
+    Leave(int),
+}
+struct State {
+    heap:Catalog,
+    overrides:Catalog,
+    frames:Seq<Frame>,
+}
+
+spec fn valid(s:State) -> bool {
+    agrees(s.heap,s.overrides,s.frames)
+}
+
+spec fn enabled(s:State,e:Event) -> bool {
+    match e {
+        Event::Redirect(d,c,a,b) =>
+            s.heap.dom().contains(d) && s.heap.dom().contains(c)
+            && 0<=a<s.heap[d].len() && 0<=b<s.heap[c].len(),
+        Event::Replace(id,_) => s.heap.dom().contains(id) &&
+            forall |i:int| 0<=i<s.frames.len() ==> (#[trigger] s.frames[i]).owner!=id,
+        Event::Enter(id) => s.heap.dom().contains(id),
+        Event::Leave(i) => 0<=i<s.frames.len(),
+    }
+}
+
+spec fn step(s:State,e:Event) -> State {
+    match e {
+        Event::Redirect(d,c,a,b) => {
+            let row=s.heap[d].update(a,s.heap[c][b]);
+            State{heap:s.heap.insert(d,row),overrides:s.overrides.insert(d,row),frames:s.frames}
+        },
+        Event::Replace(id,cells) => State{
+            heap:s.heap.remove(id).insert(id,cells),overrides:s.overrides.remove(id),
+            frames:s.frames.push(Frame{owner:id,captured:cells})},
+        Event::Enter(id) => State{frames:s.frames.push(Frame{owner:id,captured:s.heap[id]}),..s},
+        Event::Leave(i) => State{frames:s.frames.remove(i),..s},
+    }
+}
+
+proof fn preserve(s:State,e:Event)
+    requires valid(s),enabled(s,e),
+    ensures valid(step(s,e)),
+{
+    match e {
+        Event::Redirect(d,c,a,b) => join(s.heap,s.overrides,s.frames,d,c,a,b),
+        Event::Replace(id,cells) => recycle(s.heap,s.overrides,s.frames,id,cells),
+        Event::Enter(id) => {
+            let all=step(s,e).frames;
+            assert forall |i:int| 0<=i<all.len() implies ({
+                let f=#[trigger] all[i];
+                s.heap.dom().contains(f.owner) && resolve(f,s.overrides)==s.heap[f.owner]
+            }) by {
+                if i<s.frames.len() {assert(all[i]==s.frames[i]);}
+                else {assert(all[i].owner==id);}
+            }
+        },
+        Event::Leave(k) => {
+            let all=step(s,e).frames;
+            assert forall |i:int| 0<=i<all.len() implies ({
+                let f=#[trigger] all[i];
+                s.heap.dom().contains(f.owner) && resolve(f,s.overrides)==s.heap[f.owner]
+            }) by {
+                if i<k {assert(all[i]==s.frames[i]);}
+                else {assert(all[i]==s.frames[i+1]);}
+            }
+        },
+    }
+}
+
+proof fn trace(states:Seq<State>,events:Seq<Event>,end:nat)
+    requires
+        states.len()==events.len()+1, valid(states[0]), end<=events.len(),
+        forall |i:int| 0<=i<events.len() ==> enabled(states[i],#[trigger] events[i])
+            && states[i+1]==step(states[i],events[i]),
+    ensures valid(states[end as int]),
+    decreases end,
+{
+    if end>0 {
+        trace(states,events,(end-1) as nat);
+        preserve(states[end-1],events[end-1]);
+    }
+}
+}

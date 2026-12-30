@@ -16,7 +16,7 @@ pub(super) fn call_site(p: &Proto, pc: usize) -> Option<(&[u8], &'static str)> {
     let call = Instruction(*p.code.get(pc)?);
     match call.name().ok()? {
         "TFORCALL" => return Some((b"for iterator", "for iterator")),
-        "CALL" => {}
+        "CALL" | "TAILCALL" => {}
         _ => return None,
     }
     register(p, pc, call.a())

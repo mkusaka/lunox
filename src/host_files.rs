@@ -6,6 +6,49 @@ use super::*;
 
 const FILE_BLOCK: usize = 1024;
 
+// Only the first growth relocates inline bytes. A virtual reader can
+// keep its prefix on the VM side and send a zero-length reservation.
+fn promotion_request(used: usize, prior: usize, capacity: usize) -> Option<(i64, usize)> {
+    if used < FILE_BLOCK
+        || used > capacity
+        || used as u64 > i64::MAX as u64
+        || (prior != 0 && prior != used)
+    {
+        None
+    } else {
+        let inline = if used == FILE_BLOCK { prior } else { 0 };
+        Some((used as i64, inline))
+    }
+}
+
+// Negative file handles distinguish caller-owned streams. Thread zero
+// is the main stack. A thread must fit the signed LP64 wire word.
+fn read_binding(raw: i64, thread: usize) -> Option<(i64, i64)> {
+    if raw <= 0 || thread as u64 > i64::MAX as u64 {
+        None
+    } else {
+        Some((-raw, thread as i64))
+    }
+}
+
+// Exclude missing, empty and preallocated memory-error sentinels.
+// A negative handle refers to an external string.
+fn write_binding(wire: i64, len: usize) -> Option<(i64, i64)> {
+    if wire == i64::MIN
+        || matches!(wire, 0 | 1)
+        || len <= FILE_BLOCK
+        || len as u64 > i64::MAX as u64
+    {
+        None
+    } else {
+        Some((wire, len as i64))
+    }
+}
+
+fn block_fits(used: usize, capacity: usize) -> bool {
+    used <= capacity && FILE_BLOCK <= capacity - used
+}
+
 impl Lua {
     pub(in crate::vm) fn external_file_open(raw: i64) -> Result<bool> {
         send(Reply::FileState, raw, &[])?;
@@ -43,6 +86,9 @@ impl Lua {
         header: i64,
         payload: &[u8],
     ) -> Result<(i64, i64, Vec<u8>)> {
+        if matches!(request, Reply::BufferedInput | Reply::WriteString) && payload.len() != 16 {
+            return Err("invalid file binding".into());
+        }
         if matches!(request, Reply::WriteFile) && payload.len() > FILE_BLOCK {
             return Err("oversized file block".into());
         }
@@ -69,16 +115,24 @@ impl Lua {
         request: i64,
         buffered: bool,
     ) -> std::io::Result<Vec<u8>> {
+        let (file, thread) = read_binding(raw, self.threads.current)
+            .ok_or_else(|| std::io::Error::other("invalid file and thread binding"))?;
         let top = stack.values.len();
-        let kind = if buffered {
-            Reply::BufferedInput
+        let response = if buffered {
+            // The C caller can be resuming a different coroutine in Lua.
+            // The buffer and its API stack belong to the running thread.
+            let mut payload = [0; 16];
+            payload[..8].copy_from_slice(&file.to_le_bytes());
+            payload[8..].copy_from_slice(&thread.to_le_bytes());
+            self.file_exchange(stack, Reply::BufferedInput, request, &payload)
         } else {
-            Reply::Input
+            self.file_exchange(stack, Reply::Input, request, &file.to_le_bytes())
         };
-        let response = self.file_exchange(stack, kind, request, &(-raw).to_le_bytes());
         // A callback may have observed the C buffer's light-userdata
         // placeholder. Drop its slot before adding the result or unwinding.
-        stack.values.truncate(top);
+        if matches!(stack.values.get(top), Some(UpvalueId(_))) {
+            stack.values.truncate(top);
+        }
         let (error, _, data) = response.map_err(std::io::Error::other)?;
         input_result(request, error, data)
     }
@@ -94,7 +148,7 @@ impl Lua {
         payload[..8].copy_from_slice(&op.to_le_bytes());
         payload[8..].copy_from_slice(&value.to_le_bytes());
         let (result, _, data) = self.file_exchange(stack, Reply::FileOperation, -raw, &payload)?;
-        if result < -4095 || !data.is_empty() {
+        if result < -4096 || !data.is_empty() {
             return Err("invalid file operation reply".into());
         }
         Ok(result)
@@ -104,23 +158,32 @@ impl Lua {
         &mut self,
         raw: i64,
         stack: &mut ApiStack,
+        value: &Value,
         bytes: &[u8],
         count: &mut i64,
     ) -> Result<i64> {
-        for block in bytes.chunks(FILE_BLOCK) {
-            let (result, written, data) =
-                self.file_exchange(stack, Reply::WriteFile, -raw, block)?;
-            if !(-4095..=0).contains(&result) || !data.is_empty() {
-                return Err("invalid file write reply".into());
-            }
-            *count =
-                super::super::reader::write_progress(*count, block.len(), written, result == 0)
-                    .ok_or("invalid file count")?;
-            if result < 0 {
-                return Ok(result);
-            }
+        // A single Lua argument must issue one fwrite. For large values
+        // borrow the published C string. The argument keeps its owner
+        // alive across reentrant calls, including a nested collection.
+        let (result, written, data) = if bytes.len() > FILE_BLOCK {
+            let Bytes(text) = value else {
+                return Err("oversized numeric write".into());
+            };
+            let wire = self.host_string_handle(text)?;
+            let (id, len) = write_binding(wire, bytes.len()).ok_or("invalid write binding")?;
+            let mut payload = [0; 16];
+            payload[..8].copy_from_slice(&id.to_le_bytes());
+            payload[8..].copy_from_slice(&len.to_le_bytes());
+            self.file_exchange(stack, Reply::WriteString, -raw, &payload)?
+        } else {
+            self.file_exchange(stack, Reply::WriteFile, -raw, bytes)?
+        };
+        if !(-4096..=0).contains(&result) || !data.is_empty() {
+            return Err("invalid file write reply".into());
         }
-        Ok(0)
+        *count = super::super::reader::write_progress(*count, bytes.len(), written, result == 0)
+            .ok_or("invalid file count")?;
+        Ok(result)
     }
 
     pub(in crate::vm) fn temporary_operation(id: i64, op: i64, value: i64) -> Result<i64> {
@@ -138,7 +201,7 @@ impl Lua {
 
     fn temporary_result(requested: usize, count: &mut i64) -> Result<i64> {
         let (op, result, written, data) = receive().map_err(|e| e.to_string())?;
-        if op != "temporary" || result < -4095 || !data.is_empty() {
+        if op != "temporary" || result < -4096 || !data.is_empty() {
             return Err("invalid temporary file reply".into());
         }
         *count = super::super::reader::write_progress(*count, requested, written, result >= 0)
@@ -176,14 +239,16 @@ impl Lua {
         &mut self,
         used: usize,
         capacity: &mut usize,
+        prefix: &[u8],
     ) -> Result<()> {
-        if capacity.saturating_sub(used) >= 1024 {
+        if block_fits(used, *capacity) {
             return Ok(());
         }
-        let count = i64::try_from(used).map_err(|_| "resulting string too large")?;
-        send(Reply::GrowRead, count, &[])?;
+        let (count, inline) =
+            promotion_request(used, prefix.len(), *capacity).ok_or("invalid read prefix")?;
+        send(Reply::GrowRead, count, &prefix[..inline])?;
         *capacity = usize::try_from(self.read_box_reply()?).map_err(|_| "invalid read capacity")?;
-        if capacity.saturating_sub(used) < 1024 {
+        if !block_fits(used, *capacity) {
             return Err("short read capacity".into());
         }
         Ok(())

@@ -56,6 +56,9 @@ pub trait WritePipe: std::io::Write {
 type OpenPipe = Box<dyn Fn(&[u8]) -> Result<Box<dyn WritePipe>>>;
 
 pub(super) fn io_failure(error: std::io::Error) -> Values {
+    if error.raw_os_error() == Some(0) {
+        return failure("(no extra info)", 0);
+    }
     let text = error.to_string();
     let Some(code) = error.raw_os_error() else {
         return failure(&text, 5);
@@ -469,7 +472,7 @@ impl Cursor {
             self.read_one(format, |_used| {
                 #[cfg(all(feature = "c-host", target_os = "linux"))]
                 if let Some(vm) = vm.as_deref_mut() {
-                    vm.host_read_chunk(_used, _capacity)?;
+                    vm.host_read_chunk(_used, _capacity, &[])?;
                 }
                 Ok(())
             })
@@ -599,77 +602,120 @@ impl Cursor {
     }
 
     fn number(&mut self) -> Value {
-        let mut cursor = NumberCursor {
-            data: &self.data,
-            position: self.position,
-        };
-        let value = cursor.number();
-        self.position = cursor.position;
-        value
-    }
-}
-
-struct NumberCursor<'a> {
-    data: &'a [u8],
-    position: usize,
-}
-
-impl NumberCursor<'_> {
-    fn consume(&mut self, test: impl Fn(u8) -> bool) -> bool {
-        if self.data.get(self.position).is_some_and(|&b| test(b)) {
-            self.position += 1;
-            true
-        } else {
-            false
-        }
-    }
-
-    fn number(&mut self) -> Value {
-        while self.consume(|b| b.is_ascii_whitespace() || b == 11) {}
-        let start = self.position;
-        let sign = |b| matches!(b, b'+' | b'-');
-        self.consume(sign);
-        let zero = self.consume(|b| b == b'0');
-        let hex = zero && self.consume(|b| matches!(b, b'x' | b'X'));
-        let mut digits = zero && !hex;
-        let digit = |b: u8| {
-            if hex {
-                b.is_ascii_hexdigit()
-            } else {
-                b.is_ascii_digit()
-            }
-        };
-        while self.consume(digit) {
-            digits = true;
-            if self.position - start > 200 {
-                self.position = start + 200;
-                return Value::Nil;
-            }
-        }
-        if self.consume(|b| b == b'.') {
-            while self.consume(digit) {
-                digits = true;
-                if self.position - start > 200 {
-                    self.position = start + 200;
-                    return Value::Nil;
-                }
-            }
-        }
-        if digits && self.consume(|b| b.to_ascii_lowercase() == if hex { b'p' } else { b'e' }) {
-            self.consume(sign);
-            while self.consume(|b| b.is_ascii_digit()) {
-                if self.position - start > 200 {
-                    self.position = start + 200;
-                    return Value::Nil;
-                }
-            }
-        }
-        if self.position - start > 200 {
-            self.position = start + 200;
+        let Some(rest) = self.data.get(self.position..) else {
             return Value::Nil;
+        };
+        let (start, end, fits) = number_span(rest);
+        self.position += end;
+        if fits {
+            numeric(&Value::bytes(rest[start..end].to_vec())).unwrap_or(Value::Nil)
+        } else {
+            Value::Nil
         }
-        numeric(&Value::bytes(self.data[start..self.position].to_vec())).unwrap_or(Value::Nil)
     }
+}
+
+// Lua 5.5 reads the longest candidate numeral, even if conversion will
+// fail (for example an unfinished exponent). Only the lookahead stays
+// in the stream. The 200-byte limit excludes initial whitespace.
+#[derive(Clone, Copy)]
+enum Numeral {
+    Start,
+    Signed,
+    Zero,
+    HexPrefix,
+    Integer,
+    HexInteger,
+    Point,
+    HexPoint,
+    Fraction,
+    HexFraction,
+    Exponent,
+    Scale,
+}
+
+enum NumberStep {
+    Space,
+    Take(Numeral),
+    End,
+    TooLong,
+}
+
+#[allow(clippy::manual_is_ascii_check)] // Explicit C-locale ranges shared with Verus.
+fn number_step(state: Numeral, used: usize, byte: u8) -> NumberStep {
+    if matches!(state, Numeral::Start) && matches!(byte, 9..=13 | 32) {
+        return NumberStep::Space;
+    }
+    let sign = matches!(byte, b'+' | b'-');
+    let decimal = matches!(byte, b'0'..=b'9');
+    let next = match state {
+        Numeral::Start if sign => Numeral::Signed,
+        s if matches!(s, Numeral::Start | Numeral::Signed) && byte == b'0' => Numeral::Zero,
+        Numeral::Zero if matches!(byte, b'x' | b'X') => Numeral::HexPrefix,
+        Numeral::Exponent if sign => Numeral::Scale,
+        s if matches!(s, Numeral::Exponent | Numeral::Scale) && decimal => Numeral::Scale,
+        Numeral::Exponent | Numeral::Scale => return NumberStep::End,
+        _ => {
+            let hex = matches!(
+                state,
+                Numeral::HexPrefix | Numeral::HexInteger | Numeral::HexPoint | Numeral::HexFraction
+            );
+            let point = matches!(
+                state,
+                Numeral::Point | Numeral::HexPoint | Numeral::Fraction | Numeral::HexFraction
+            );
+            let digits = matches!(
+                state,
+                Numeral::Zero
+                    | Numeral::Integer
+                    | Numeral::HexInteger
+                    | Numeral::Fraction
+                    | Numeral::HexFraction
+            );
+            if decimal || (hex && matches!(byte, b'a'..=b'f' | b'A'..=b'F')) {
+                match (hex, point) {
+                    (false, false) => Numeral::Integer,
+                    (true, false) => Numeral::HexInteger,
+                    (false, true) => Numeral::Fraction,
+                    (true, true) => Numeral::HexFraction,
+                }
+            } else if !point && byte == b'.' {
+                match (hex, digits) {
+                    (false, false) => Numeral::Point,
+                    (true, false) => Numeral::HexPoint,
+                    (false, true) => Numeral::Fraction,
+                    (true, true) => Numeral::HexFraction,
+                }
+            } else if digits
+                && ((!hex && matches!(byte, b'e' | b'E')) || (hex && matches!(byte, b'p' | b'P')))
+            {
+                Numeral::Exponent
+            } else {
+                return NumberStep::End;
+            }
+        }
+    };
+    if used < 200 {
+        NumberStep::Take(next)
+    } else {
+        NumberStep::TooLong
+    }
+}
+
+fn number_span(data: &[u8]) -> (usize, usize, bool) {
+    let mut state = Numeral::Start;
+    let mut start = 0;
+    let mut end = 0;
+    while end < data.len() {
+        match number_step(state, end - start, data[end]) {
+            NumberStep::Space => start += 1,
+            NumberStep::Take(next) => state = next,
+            NumberStep::End => return (start, end, true),
+            NumberStep::TooLong => return (start, end, false),
+        }
+        end += 1;
+    }
+    (start, end, true)
 }
 
 impl Cursor {
@@ -776,7 +822,7 @@ fn standard_operation(role: i64, action: i64) -> Option<i64> {
 
 #[cfg(all(feature = "c-host", target_os = "linux"))]
 fn temporary_error(code: i64) -> Values {
-    let error = std::io::Error::from_raw_os_error((-code) as i32);
+    let error = std::io::Error::from_raw_os_error(super::host_api::stream_errno(-code));
     io_failure(error)
 }
 
@@ -1496,12 +1542,17 @@ impl Lua {
                         }
                         let vm = vm.ok_or("no host")?;
                         let buffered = !matches!(format, Format::Number | Format::Count(0));
+                        let top = stack.values.len();
                         let result = host_input::read_field(
                             vm,
                             &format,
-                            |vm, used| vm.host_read_chunk(used, capacity),
+                            |vm, prior| vm.host_read_chunk(prior.len(), capacity, prior),
                             |vm, request| vm.caller_input(raw, &mut stack, request, buffered),
-                        )?;
+                        );
+                        // Keep a promoted box rooted over every block of
+                        // this field. The next field sees only the result.
+                        stack.values.truncate(top);
+                        let result = result?;
                         // Negative one is reserved for catalog rejection.
                         // Real device errors have positive errno values.
                         if matches!(&result,Err(err) if err.raw_os_error()==Some(-1)) {
@@ -1536,7 +1587,7 @@ impl Lua {
                         values.push(Value::Int(count));
                         return Ok(values);
                     }
-                    let result = self.caller_write(raw, &mut stack, data, &mut count)?;
+                    let result = self.caller_write(raw, &mut stack, arg, data, &mut count)?;
                     if result < 0 {
                         let mut values = temporary_error(result);
                         values.push(Value::Int(count));

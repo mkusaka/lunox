@@ -34,6 +34,50 @@ verus! {
         // END RUST
     }
 
+    fn transfer_prefix(top: usize, count: usize) -> (start: Option<usize>)
+        ensures
+            start.is_some() == (count<=top),
+            start.is_some() ==> start.unwrap()+count==top,
+            start.is_some() && top<=MAX ==> 1<=start.unwrap()+1<=i32::MAX,
+    {
+        // START RUST
+        top.checked_sub(count)
+        // END RUST
+    }
+
+    // Slot numbers exposed to lua_getlocal and ftransfer are one-based.
+    // Suspend with a suffix, append resumed arguments to the saved prefix,
+    // and expose the final result suffix without disturbing earlier slots.
+    proof fn transfer_resume(stack:Seq<int>, yielded:nat, args:Seq<int>, results:nat)
+        requires
+            yielded<=stack.len(),
+            results<=stack.len()-yielded+args.len(),
+        ensures ({
+            let saved=stack.take(stack.len()-yielded);
+            let resumed=saved+args;
+            let base=resumed.len()-results;
+            &&& saved+stack.skip(stack.len()-yielded)==stack
+            &&& resumed.skip(base).len()==results
+            &&& resumed.take(base)+resumed.skip(base)==resumed
+            &&& forall |slot:int| 1<=slot<=saved.len() ==>
+                #[trigger] resumed[slot-1]==stack[slot-1]
+            &&& forall |slot:int| saved.len()<slot<=resumed.len() ==>
+                #[trigger] resumed[slot-1]==args[slot-saved.len()-1]
+            &&& forall |i:int| 0<=i<results ==>
+                #[trigger] resumed.skip(base)[i]==resumed[(base+1+i)-1]
+        }),
+    {
+        let saved=stack.take(stack.len()-yielded);
+        let resumed=saved+args;
+        let base=resumed.len()-results;
+        assert(saved+stack.skip(stack.len()-yielded) =~= stack);
+        assert(resumed.take(base)+resumed.skip(base) =~= resumed);
+        assert forall |slot:int| 1<=slot<=saved.len() implies
+            #[trigger] resumed[slot-1]==stack[slot-1] by {
+            assert(resumed[slot-1]==saved[slot-1]);
+        }
+    }
+
     fn thread_prefix(bases: &[(usize, usize)], id: usize) -> (out: usize)
         ensures
             (forall |j:int| 0<=j<bases.len() ==> (#[trigger] bases@[j]).0 != id) ==> out==0,

@@ -54,6 +54,73 @@ local function check()
     local resumed, a, b = coroutine.resume(co,17,19)
     assert(resumed and a==17 and b==19 and coroutine.status(co)=='dead')
 
+    local function traceback_site(f, expected)
+        local ok, message = xpcall(f, debug.traceback)
+        assert(not ok and message:match('\n\t([^\n]+)') == "[C]: in "..expected, message)
+    end
+    local alias_move = table.move
+    local method = {copy=alias_move}
+    traceback_site(function() return table.move({},false) end, "field 'move'")
+    traceback_site(function() return alias_move({},false) end, "upvalue 'alias_move'")
+    traceback_site(function() return method:copy(false) end, "method 'copy'")
+    traceback_site(function() return type() end, "global 'type'")
+    method.abcdefghijklmnopqrstuvwxyz0123456789abcdef = alias_move
+    traceback_site(function() return method:abcdefghijklmnopqrstuvwxyz0123456789abcdef(false) end,
+                   "field 'abcdefghijklmnopqrstuvwxyz0123456789abcdef'")
+
+    method["co\0py"] = alias_move
+    traceback_site(function() return method["co\0py"]({},false) end, "field 'co'")
+    method["ab\0cd"] = function()
+        local info=debug.getinfo(1,"n")
+        assert(info.name=="ab" and info.namewhat=="field")
+    end
+    method["ab\0cd"]()
+    method["\255xx"] = function()
+        local info=debug.getinfo(1,"n")
+        assert(info.name=="\255xx" and info.namewhat=="field")
+        assert(debug.traceback():find("in field '\255xx'",1,true))
+    end
+    method["\255xx"]()
+
+    traceback_site(table.move, "function 'table.move'")
+    local function guest() error("failure",0) end
+    local function unnamed(label)
+        local ok,msg=xpcall(guest,debug.traceback)
+        assert(not ok and msg:find(": in function '"..label.."'",1,true),msg)
+    end
+    _G.test_frame=guest
+    unnamed("test_frame")
+    _G.test_frame=nil
+    package.loaded.test_module={run=guest}
+    unnamed("test_module.run")
+    package.loaded.test_module=guest
+    unnamed("test_module")
+    package.loaded.test_module=nil
+    local registry=debug.getregistry()
+    local saved=registry._LOADED
+    registry._LOADED={test_override={renamed=guest}}
+    unnamed("test_override.renamed")
+    registry._LOADED=saved
+
+    -- getinfo exposes lexical names only. A traceback may subsequently
+    -- find an unlabelled callback through the loaded module registry.
+    local events={}
+    debug.sethook(function(event)
+        local info=debug.getinfo(2,"nf")
+        if info.func==table.move then
+            events[#events+1]=event..":"..tostring(info.name)..":"..info.namewhat
+        end
+    end,"cr")
+    assert(pcall(table.move,{},1,0,1))
+    local m=table.move
+    m({},1,0,1)
+    local function body() return m({},1,0,1) end
+    body()
+    debug.sethook()
+    local seen=table.concat(events,",")
+    assert(seen=="call:nil:,return:nil:,call:m:local,return:m:local,"..
+        "call:m:upvalue,return:m:upvalue",seen)
+
     local function split(n)
         if n==0 then return table.move({},false,1,2) end
         return split(n-1)
@@ -68,4 +135,23 @@ local function check()
 end
 check()
 assert(load(string.dump(check)))()
+-- The first occurrence of a short key in this specific function's
+-- pool selects SELF at index 255, GETTABLE at 256. An earlier occurrence
+-- in the same pool stays usable even after the pool grows.
+local function wide(n, seed, index, kind)
+    local parts = {}
+    for i=1,n do parts[i]=string.format("'s%d'",i) end
+    if seed then parts[1]="'copy'" end
+    local source="local outer='copy'; return function(t) local pad={"..
+        table.concat(parts,",").."}; return t:copy(false) end"
+    local f=assert(load(source,"=wide"))()
+    for _,g in ipairs({f,assert(load(string.dump(f))),assert(load(string.dump(f,true)))}) do
+        local ok,msg=xpcall(g,debug.traceback,{copy=table.move})
+        assert(not ok and msg:find("bad argument #"..index.." to 'copy'",1,true),msg)
+        assert(msg:match("\n\t([^\n]+)")=="[C]: in "..kind.." 'copy'",msg)
+    end
+end
+wide(255,false,1,"method")
+wide(256,false,2,"field")
+wide(300,true,1,"method")
 print('table sites ok')

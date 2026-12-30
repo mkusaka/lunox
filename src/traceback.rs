@@ -97,58 +97,69 @@ impl Lua {
         }
     }
 
+    // luaL_traceback searches only _LOADED and one table level below
+    // it, by raw identity. Reading the registry again observes replacements
+    // made after bootstrap and avoids invoking guest code while unwinding.
+    fn loaded_name(&self, target: &Value) -> Option<Vec<u8>> {
+        let Value::Table(loaded) = self.tables.get(self.registry)?.get_name(b"_LOADED")? else {
+            return None;
+        };
+        for (module, value) in self.tables.get(loaded)?.named_entries() {
+            if value == target {
+                return Some(module.to_vec());
+            }
+            if let Value::Table(id) = value
+                && let Some((key, _)) = self
+                    .tables
+                    .get(*id)?
+                    .named_entries()
+                    .find(|(_, v)| *v == target)
+            {
+                return Some([module, b".", key].concat());
+            }
+        }
+        None
+    }
+
     fn describe_frame(&self, debug: &DebugState, index: usize, out: &mut Vec<u8>) {
         let caller = &debug.stack[index];
         let position = &debug.positions[index];
-        let name = debug.names[index]
-            .as_ref()
-            .map(|(s, k)| (s.as_bytes(), *k))
-            .or_else(|| {
-                let Position::Byte(parent, pc) = debug.positions.get(index.checked_sub(1)?)? else {
-                    return None;
-                };
-                super::super::symbols::call_site(&parent.proto, *pc)
-            });
-        let (source, first) = match position {
-            Position::Byte(f, _) => (f.proto.source.as_deref(), f.proto.line_defined),
+        let location = match position {
+            Position::Byte(f, _) => Some((f.proto.source.as_deref(), f.proto.line_defined)),
             _ => match caller {
-                Value::Function(id) => {
-                    let Some(Some(f)) = self.functions.get(*id) else {
-                        #[cfg(feature = "c-host")]
-                        if matches!(
-                            self.callbacks.get(id),
-                            Some(super::super::Callback::Peer(_))
-                        ) && let Some((label, kind)) = name
-                        {
-                            out.extend_from_slice(format!("[C]: in {kind} '").as_bytes());
-                            out.extend_from_slice(label);
-                            out.push(39);
-                            return;
-                        }
-                        out.extend_from_slice(b"[C]: in ?");
-                        return;
-                    };
-                    (f.lines.source.as_deref().map(Vec::as_slice), f.lines.first)
-                }
-                Value::Nil => (debug.root_source.as_deref().map(Vec::as_slice), 0),
-                Value::Native(native) => {
-                    if let Some((label, kind)) = name {
-                        out.extend_from_slice(format!("[C]: in {kind} '").as_bytes());
-                        out.extend_from_slice(label);
-                        out.push(b'\'');
-                    } else {
-                        let label = native.rsplit('.').next().unwrap_or(native);
-                        out.extend_from_slice(format!("[C]: in function '{label}'").as_bytes());
-                    }
-                    return;
-                }
-                _ => {
-                    out.extend_from_slice(b"[C]: in ?");
-                    return;
-                }
+                Value::Function(id) => self
+                    .functions
+                    .get(*id)
+                    .and_then(Option::as_ref)
+                    .map(|f| (f.lines.source.as_deref().map(Vec::as_slice), f.lines.first)),
+                Value::Nil => Some((debug.root_source.as_deref().map(Vec::as_slice), 0)),
+                _ => None,
             },
         };
-        describe_lua(source, first, position, name, out);
+        let lexical = self.inspected_name(debug, index);
+        let loaded = if lexical.is_none()
+            && !matches!(location, Some((_, 0)))
+            && matches!(caller, Value::Native(_) | Value::Function(_))
+        {
+            self.loaded_name(caller)
+        } else {
+            None
+        };
+        let name = lexical.or_else(|| {
+            loaded.as_deref().map(|label| {
+                let field = label.strip_prefix(b"_G.").unwrap_or(label);
+                (crate::stdlib::option_name(field), "function")
+            })
+        });
+        if let Some((source, first)) = location {
+            describe_lua(source, first, position, name, out);
+        } else if let Some((label, kind)) = name {
+            out.extend_from_slice(format!("[C]: in {kind} '").as_bytes());
+            out.extend_from_slice(label);
+            out.push(39);
+        } else {
+            out.extend_from_slice(b"[C]: in ?");
+        }
     }
 }
 
@@ -192,7 +203,7 @@ fn describe_lua(
     }
     if let Some((name, kind)) = name {
         out.extend_from_slice(format!(": in {kind} '").as_bytes());
-        out.extend_from_slice(name);
+        out.extend_from_slice(crate::stdlib::option_name(name));
         out.push(b'\'');
     } else if first == 0 {
         out.extend_from_slice(b": in main chunk");

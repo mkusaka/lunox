@@ -58,6 +58,62 @@ verus! {
         }
     }
 
+    // BEGIN PREFLIGHT
+    // pub(super) fn check_call_chain(&self, value: &Value) -> Result<Value, String> {
+    //     let mut redirects = 0;
+    //     let mut receiver = self.call_redirect(value, &mut redirects)?;
+    //     while !matches!(receiver, Value::Function(_) | Value::Native(_)) {
+    //         receiver = self.call_redirect(&receiver, &mut redirects)?;
+    //     }
+    //     Ok(receiver)
+    // }
+    // END PREFLIGHT
+
+    // A preflight walks the same raw handlers as dispatch without
+    // inserting receivers. Only a successful walk can select a C peer.
+    spec fn preflight(h:Heap,callee:int,count:nat) -> Option<int>
+        decreases 15-count,
+    {
+        match h(callee) {
+            Target::Callable => Some(callee),
+            Target::Missing => None,
+            Target::Forward(next) => if count>=15 { None }
+                else { preflight(h,next,count+1) },
+        }
+    }
+
+    proof fn preflight_dispatch(h:Heap,callee:int,args:Seq<int>,count:nat)
+        requires count<=15,
+        ensures preflight(h,callee,count)==match resolve(h,callee,args,count) {
+            Result::Invoke(id,_,_) => Some(id),
+            Result::TypeError(_) | Result::TooLong => None,
+        },
+        decreases 15-count,
+    {
+        if let Target::Forward(next)=h(callee) {
+            if count<15 {
+                preflight_dispatch(h,next,args.insert(0,callee),count+1);
+            }
+        }
+    }
+
+    proof fn preflight_peer(h:Heap,callee:int,args:Seq<int>,peers:Set<int>)
+        ensures
+            match preflight(h,callee,0) {
+                Some(id)=>peers.contains(id),
+                None=>false,
+            } == match resolve(h,callee,args,0) {
+                Result::Invoke(id,_,_)=>peers.contains(id),
+                _=>false,
+            },
+    {
+        preflight_dispatch(h,callee,args,0);
+        match resolve(h,callee,args,0) {
+            Result::Invoke(_,_,_)=>{},
+            _=>{},
+        }
+    }
+
     // A path lists forwarded receivers in traversal order, excluding
     // the terminal target. Duplicates are allowed, including cycles.
     spec fn follows(h:Heap,route:Seq<int>,last:int) -> bool {
@@ -112,6 +168,45 @@ verus! {
                 route_result(h,rest,last,args.insert(0,route[0]),count+1);
             }
         }
+    }
+
+    // BEGIN PEER
+    // fn peer_entry(&mut self, mut target: Value, args: &mut Values) -> Result<(Value, u8)> {
+    //     let mut redirects = 0;
+    //     while !matches!(target, Value::Function(_) | Value::Native(_)) {
+    //         let method = self.call_redirect(&target, &mut redirects)?;
+    //         args.insert(0, target);
+    //         target = method;
+    //         self.roots.value(&target);
+    //     }
+    //     if let Some(frame) = self.debug_state.stack.last_mut() {
+    //         *frame = target.clone();
+    //     }
+    //     if let Some(locals) = self.debug_state.locals.last_mut() {
+    //         locals.redirects = redirects;
+    //     }
+    //     Ok((target, redirects))
+    // }
+    // END PEER
+
+    // Raw lookup finishes before the entry hook. The hook may change
+    // every handler and replace all arguments. A retained C function
+    // stays callable and cannot be redirected by the changed heap.
+    proof fn peer_hook(before:Heap,after:Heap,route:Seq<int>,peer:int,args:Seq<int>,
+                       hook:spec_fn(Seq<int>)->Seq<int>)
+        requires follows(before,route,peer),route.len()<=15,
+            before(peer)==Target::Callable,after(peer)==Target::Callable,
+        ensures
+            preflight(before,head(route,peer),0)==Some(peer),
+            match resolve(before,head(route,peer),args,0) {
+                Result::Invoke(id,actual,extra)=>
+                    resolve(after,id,hook(actual),extra)
+                    ==Result::Invoke(peer,hook(arguments(route,args)),route.len()),
+                _=>false,
+            },
+    {
+        route_result(before,route,peer,args,0);
+        preflight_dispatch(before,head(route,peer),args,0);
     }
 
     proof fn last_receiver(h:Heap,route:Seq<int>,last:int,args:Seq<int>)

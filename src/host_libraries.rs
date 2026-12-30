@@ -133,9 +133,7 @@ impl Lua {
         *count = super::super::reader::write_progress(*count, requested, written, error == 0)
             .ok_or_else(|| std::io::Error::other("invalid stream count"))?;
         if error != 0 {
-            return Err(std::io::Error::from_raw_os_error(
-                i32::try_from(error).unwrap_or(5),
-            ));
+            return Err(std::io::Error::from_raw_os_error(stream_errno(error)));
         }
         Ok(())
     }

@@ -1446,6 +1446,19 @@ static void captured_error_slots(void) {
     lua_Debug ar;
     assert(lua_getstack(t,0,&ar));
     assert(lua_getlocal(t,&ar,1) && lua_tointeger(t,-1)==55);
+    lua_pop(t,1);
+    /* A write through a captured cell on t must survive the same request. */
+    lua_getglobal(t,"writex");
+    lua_pushinteger(t,66);
+    assert(lua_pcall(t,1,0,0)==LUA_OK && lua_tointeger(t,1)==66);
+    lua_getglobal(t,"readx");
+    lua_pushinteger(t,77);
+    assert(lua_setupvalue(t,-2,1) && lua_tointeger(t,1)==77);
+    lua_pop(t,1);
+    lua_gc(L,LUA_GCCOLLECT);
+    lua_getglobal(L,"readx");
+    lua_call(L,0,1);
+    assert(lua_tointeger(L,-1)==77);
     lua_close(L);
 }
 

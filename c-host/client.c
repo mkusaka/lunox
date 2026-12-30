@@ -590,7 +590,7 @@ static int drain_counted(lua_State *L,size_t remaining,FILE *output,int64_t *wri
             size_t count=fwrite(discard,1,part,output);
             *written=advance_write(*written,part,count);
             if (*written<0) abort();
-            if (count<part) error=errno ? errno : EIO;
+            if (count<part) error=stream_error(errno);
         }
         remaining-=part;
     }
@@ -607,7 +607,8 @@ static int64_t try_pointer_handle(lua_State *L,void *p);
 /* Read at most the requested bytes. Negative commands encode a line
  * chunk (-1) or a single ungetc for number lookahead (-2 through -257).
  * A zero command peeks without consuming the next byte. */
-static void input_reply(lua_State *L,int64_t command,FILE *input,int buffered) {
+static void input_reply(lua_State *L,int64_t command,FILE *input,int buffered,
+                        Capacity *box,size_t *used) {
     luaL_Buffer buffer;
     unsigned char *data=(unsigned char *)buffer.init.b,reply[40]="stdin";
     int64_t count=0,error=0;
@@ -615,7 +616,11 @@ static void input_reply(lua_State *L,int64_t command,FILE *input,int buffered) {
     /* A descriptorless caller stream can run C code inside libc. Publish
      * the actual inline buffer only until its read returns. No Lua API
      * error can escape into fread if the pointer catalog is full. */
-    if (buffered && fileno(input)<0) {
+    if (buffered && box) {
+        size_t goal=command==-1 ? LUAL_BUFFERSIZE : (size_t)command;
+        if (!read_room(*used,goal,box->bytes)) abort();
+        data=(unsigned char *)box->data+*used;
+    } else if (buffered && fileno(input)<0) {
         buffer.L=L;
         buffer.b=buffer.init.b;
         buffer.size=sizeof(buffer.init.b);
@@ -647,7 +652,8 @@ static void input_reply(lua_State *L,int64_t command,FILE *input,int buffered) {
             data[count++]=(unsigned char)byte;
         }
     } else count=(int64_t)fread(data,1,(size_t)command,input);
-    if (ferror(input)) error=errno ? errno : EIO;
+    if (ferror(input)) error=stream_error(errno);
+    if (buffered && box) *used+=(size_t)count;
 done:
     memcpy(reply+16,&error,8);
     memcpy(reply+32,&count,8);
@@ -676,6 +682,33 @@ static int64_t publish_userdata(lua_State *L,HostObject *obj,size_t bytes,size_t
 #include "read_box.inc"
 #include "fixed_input.inc"
 
+static void buffer_metatable(lua_State *L);
+
+/* Do not call into libc until the backing slot is visible and rooted.
+ * Keep its normal payload offset during the read. A nested call to the
+ * auxiliary closer must not free bytes still in use by fread. */
+static int expose_read(lua_State *L,ReadBox *box) {
+    if (box->header.id) return 1;
+    if (shared(L)->next_object==INT64_MAX) return 0;
+    int64_t id=publish_userdata(L,&box->header,sizeof(*box),sizeof(HostObject));
+    jmp_buf scope,*previous=L->handler;
+    volatile int registered=0;
+    L->handler=&scope;
+    if (setjmp(scope)) {
+        L->handler=previous;
+        if (!registered) {
+            *object_slot(L,id)=box->header.next;
+            box->header.id=0;
+        }
+        return 0;
+    }
+    request(L,"readud",sizeof(Capacity),0,(const char *)&id,sizeof(id));
+    registered=1;
+    buffer_metatable(L);
+    L->handler=previous;
+    return 1;
+}
+
 static void pointer_reply(lua_State *L,int64_t id,unsigned tag);
 
 typedef struct { char *bytes; size_t size; } TextTarget;
@@ -685,6 +718,7 @@ static int64_t exchange_into(lua_State *L, const char *op, int64_t a, int64_t b,
                              const FixedInput *fixed_input, const TextTarget *target) {
     PendingResize pending={0};
     ReadBox *read_box=NULL;
+    size_t read_used=0;
     int retried=0;
     unsigned char header[40] = {0};
     size_t namesize=name ? (size_t)a : 0, modesize=mode ? (size_t)b : 0;
@@ -780,17 +814,34 @@ retry_request:
         }
         if (status == LX_INPUT || status == LX_BUFFERED_INPUT) {
             FILE *stream=stdin;
-            if (n==1) {
+            lua_State *active=L;
+            int buffered=status==LX_BUFFERED_INPUT;
+            if (buffered) {
+                int64_t binding[2];
+                if (!transfer(L->fd,binding,sizeof(binding),0) ||
+                    !read_binding_valid(binding[0],binding[1])) abort();
+                stream=temporary_stream(L,binding[0]);
+                active=try_thread_state(L,binding[1]);
+            } else if (n==1) {
                 unsigned char role;
                 if (!transfer(L->fd,&role,1,0) || role<1 || role>2) abort();
                 stream=role==1 ? stdout : stderr;
             } else if (n) {
                 int64_t id;
                 if (n!=8 || !transfer(L->fd,&id,8,0) || !id) abort();
-                if (status==LX_BUFFERED_INPUT && id>=0) abort();
                 stream=temporary_stream(L,id);
             }
-            input_reply(L,value,stream,status==LX_BUFFERED_INPUT && !read_box);
+            if (!active || (buffered && read_box && fileno(stream)<0 &&
+                            !expose_read(active,read_box))) {
+                if (read_box) drop_read(L,read_box);
+                read_box=NULL;
+                unsigned char error[40]="stdin";
+                int64_t rejected=-1;
+                memcpy(error+16,&rejected,8);
+                if (!transfer(L->fd,error,sizeof(error),1)) abort();
+                continue;
+            }
+            input_reply(active,value,stream,buffered,read_box ? &read_box->buffer : NULL,&read_used);
             continue;
         }
         if (status == LX_FIXED_LITERAL) {
@@ -804,17 +855,25 @@ retry_request:
         }
         if (status == LX_BEGIN_READ || status == LX_PUBLISH_READ || status == LX_GROW_READ) {
             unsigned char reply[40]="readbox";
-            if (status==LX_PUBLISH_READ ? value!=n : n!=0) abort();
+            /* reply_frame_fits bounds the optional first inline block. */
             int64_t result;
-            if (status==LX_BEGIN_READ) result=begin_read(L,&read_box,value);
-            else if (status==LX_GROW_READ) result=grow_read(L,&read_box,value);
-            else result=finish_read(L,&read_box,(size_t)n);
+            if (status==LX_BEGIN_READ) {
+                result=begin_read(L,&read_box,value);
+                read_used=0;
+            } else if (status==LX_GROW_READ) {
+                if (n && read_box) abort();
+                result=grow_read(L,&read_box,value);
+                if (result>0) {
+                    read_used=(size_t)value;
+                    if (n && !transfer(L->fd,read_box->buffer.data,(size_t)n,0)) abort();
+                } else drain_payload(L,(size_t)n,NULL);
+            } else result=finish_read(L,&read_box,(size_t)n);
             memcpy(reply+16,&result,8);
             if (!transfer(L->fd,reply,sizeof(reply),1)) abort();
             continue;
         }
-        if (status == LX_FILE_OPERATION || status == LX_WRITE_FILE) {
-            temporary_reply(L,value,status==LX_WRITE_FILE,(size_t)n);
+        if (status == LX_FILE_OPERATION || status == LX_WRITE_FILE || status == LX_WRITE_STRING) {
+            temporary_reply(L,value,status,(size_t)n);
             continue;
         }
         if (status == LX_WRITE_STREAM || status == LX_BUFFER_STREAM) {
@@ -828,11 +887,12 @@ retry_request:
                 if (!transfer(L->fd,&size,8,0)) abort();
                 errno=0;
                 if (setvbuf(stream,NULL,modes[action],(size_t)size))
-                    error=errno ? errno : EIO;
+                    error=stream_error(errno);
             } else {
+                errno=0;
                 error=drain_counted(L,(size_t)n,stream,&written);
                 if (!error && action && fflush(stream))
-                    error=errno ? errno : EIO;
+                    error=stream_error(errno);
             }
             unsigned char reply[40]="streamdone";
             memcpy(reply+16,&error,8);

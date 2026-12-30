@@ -294,6 +294,227 @@ impl Lua {
 }
 
 #[test]
+fn joined_frames_release_detached_values_without_other_captures() -> Result<()> {
+    let src = br#"
+        local function run()
+            local weak=setmetatable({}, {__mode="v"})
+            local function make()
+                local x={value=1}
+                weak[1]=x
+                return function(self,src,pause)
+                    if false then return x end
+                    if pause then coroutine.yield() end
+                    debug.upvaluejoin(self,1,src,1)
+                    collectgarbage();collectgarbage()
+                    assert(weak[1]==nil)
+                    return x.value
+                end
+            end
+            local y={value=2}
+            local function g() return y end
+            local f=make()
+            assert(debug.getupvalue(f,1)=="x")
+            assert(f(f,g,false)==2)
+            local suspended=make()
+            local co=coroutine.create(suspended)
+            assert(coroutine.resume(co,suspended,g,true))
+            debug.upvaluejoin(suspended,1,g,1)
+            collectgarbage();collectgarbage()
+            assert(weak[1]==nil)
+            local ok,v=coroutine.resume(co)
+            assert(ok and v==2)
+        end
+        run()
+        coroutine.wrap(run)()
+
+        local function run()
+            local weak=setmetatable({}, {__mode="v"})
+            local y=10
+            local function donor() return y end
+            local function join(self)
+                debug.upvaluejoin(self,1,donor,1)
+                collectgarbage();collectgarbage()
+                assert(weak[1]==nil)
+                return 22
+            end
+            local function make()
+                local x={}
+                weak[1]=x
+                return function(self)
+                    if false then return x end
+                    x=join(self)
+                end
+            end
+            local f=make()
+            f(f)
+            assert(y==22)
+            local function shadow()
+                local x={}
+                weak[1]=x
+                return function(self)
+                    if false then return x end
+                    local n=0
+                    ::again::
+                    if n==1 then return x end
+                    local x=33
+                    join(self)
+                    assert(x==33)
+                    n=n+1
+                    goto again
+                end
+            end
+            f=shadow()
+            assert(f(f)==22)
+        end
+        run()
+        coroutine.wrap(run)()
+    "#;
+    Lua::new().run(src)?;
+    let proto = crate::codegen::compile_chunk(src, b"=joined-gc")?;
+    Lua::new().run_bytecode(&crate::chunk::dump(&proto, false)?)?;
+    Ok(())
+}
+
+#[test]
+fn upvalue_join_retargets_the_main_environment_after_collection() -> Result<()> {
+    let src = br#"
+        local d,check,collect = debug,assert,collectgarbage
+        local current=d.getinfo(1,"f").func
+        local original=_ENV
+        local function initial() return _ENV end
+        local function environment(t)
+            local _ENV=t
+            return function() return marker end
+        end
+        local replacement={marker=42}
+        local donor=environment(replacement)
+        d.upvaluejoin(current,1,donor,1)
+        collect()
+        check(d.getinfo(1,"f").func==current)
+        check(_ENV==replacement and marker==42)
+        local function later() return marker end
+        marker=99
+        check(donor()==99 and later()==99 and initial()==original)
+        d.upvaluejoin(current,1,initial,1)
+        check(_ENV==original and later()==99)
+    "#;
+    Lua::new().run(src)?;
+    let proto = crate::codegen::compile_chunk(src, b"=main-join")?;
+    Lua::new().run_bytecode(&crate::chunk::dump(&proto, false)?)?;
+    Ok(())
+}
+
+#[test]
+fn joined_upvalues_keep_distinct_assignment_locations() -> Result<()> {
+    let src = br#"
+        local function run()
+            local x,y={},{}
+            local old=x
+            local function pair(t) x.hit,y=11,t end
+            assert(debug.getupvalue(pair,1)=="x")
+            assert(debug.getupvalue(pair,2)=="y")
+            debug.upvaluejoin(pair,2,pair,1)
+            local new={}
+            pair(new)
+            assert(old.hit==nil and new.hit==11)
+            local function same(t) x.seen,x=22,t end
+            local prior=x
+            local newer={}
+            same(newer)
+            assert(prior.seen==22 and newer.seen==nil)
+            local function mixed(self,tab)
+                if false then return y end
+                local function donor() return tab end
+                debug.upvaluejoin(self,1,donor,1)
+                tab.hit,y=33,{}
+                assert(tab.hit==33)
+            end
+            mixed(mixed,{})
+        end
+        run()
+        coroutine.wrap(run)()
+
+        local function group()
+            local t={}
+            local prior=t
+            t[t],t.name,t[1],t=11,22,33,{}
+            assert(prior[prior]==11 and prior.name==22 and prior[1]==33)
+            assert(next(t)==nil)
+            local k=3
+            prior[k],k=44,8
+            assert(prior[3]==44 and k==8)
+            local check=assert
+            local _ENV={}
+            local env=_ENV
+            marker,_ENV=55,{}
+            check(env.marker==55 and marker==nil)
+        end
+        group()
+        coroutine.wrap(group)()
+    "#;
+    Lua::new().run(src)?;
+    let proto = crate::codegen::compile_chunk(src, b"=joined-assignment")?;
+    Lua::new().run_bytecode(&crate::chunk::dump(&proto, false)?)?;
+    Ok(())
+}
+
+#[test]
+fn upvalue_join_retargets_active_and_suspended_frames() -> Result<()> {
+    let src = br#"
+        local function run()
+            local x,y=10,20
+            local function g() return y end
+            local function f()
+                local old=x
+                local function prior() return x end
+                debug.upvaluejoin(f,1,g,1)
+                local now=x
+                local function after() return x end
+                do local x=33; assert(x==33) end
+                x=41
+                return old,now,prior,after
+            end
+            local old,now,prior,after=f()
+            assert(old==10 and now==20)
+            assert(x==10 and y==41)
+            assert(prior()==10 and after()==41)
+            assert(debug.upvalueid(after,1)==debug.upvalueid(g,1))
+            assert(debug.upvalueid(prior,1)~=debug.upvalueid(after,1))
+            local h
+            local function rhs()
+                debug.upvaluejoin(h,1,g,1)
+                return 77
+            end
+            h=function()
+                local before=x
+                x=rhs()
+                return before,x
+            end
+            local a,b=h()
+            assert(a==10 and b==77 and y==77 and x==10)
+            local function suspended()
+                local old=x
+                coroutine.yield(old)
+                return x
+            end
+            local co=coroutine.create(suspended)
+            local success,v=coroutine.resume(co)
+            assert(success and v==10)
+            debug.upvaluejoin(suspended,1,g,1)
+            collectgarbage()
+            success,v=coroutine.resume(co)
+            assert(success and v==77)
+        end
+        run()
+        coroutine.wrap(run)()
+    "#;
+    Lua::new().run(src)?;
+    let proto = crate::codegen::compile_chunk(src, b"=live-join")?;
+    Lua::new().run_bytecode(&crate::chunk::dump(&proto, false)?)?;
+    Ok(())
+}
+
+#[test]
 fn upvalue_arguments_select_the_stack_top_and_validate_pairs_in_order() -> Result<()> {
     let src = br#"
         local x = 1
@@ -314,6 +535,23 @@ fn upvalue_arguments_select_the_stack_top_and_validate_pairs_in_order() -> Resul
         check("upvaluejoin","bad argument #4 to 'debug.upvaluejoin' (number expected, got no value)",f,1)
         check("upvaluejoin","bad argument #3 to 'debug.upvaluejoin' (function expected, got boolean)",f,1,false,1)
         check("upvaluejoin","bad argument #4 to 'debug.upvaluejoin' (invalid upvalue index)",f,1,print,1)
+
+        local function run()
+            local x,y=11,22
+            local function pair() return x,y end
+            local function old() return x end
+            local function alias() return y end
+            debug.upvaluejoin(pair,1,pair,2)
+            assert(debug.upvalueid(pair,1)==debug.upvalueid(pair,2))
+            assert(debug.setupvalue(pair,0x100000001,33,44)=="x")
+            local a,b=pair()
+            assert(a==44 and b==44 and old()==11 and alias()==44)
+            debug.upvaluejoin(pair,2,pair,2)
+            collectgarbage()
+            assert(debug.upvalueid(pair,2)==debug.upvalueid(alias,1))
+        end
+        run()
+        coroutine.wrap(run)()
     "#;
     Lua::new().run(src)?;
     let proto = crate::codegen::compile_chunk(src, b"=debug-upvalues")?;

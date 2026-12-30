@@ -183,11 +183,56 @@ struct Env {
     // Compare slot identity with the declaring closure to distinguish
     // captures from same-named locals introduced in the current frame.
     captured: Option<Rc<Closure>>,
+    owner: Option<usize>,
     locals: scope::Scope,
     varargs: Varargs,
 }
 
 impl Env {
+    fn active_owner(&self, vm: &Lua) -> Option<usize> {
+        if let Some(id) = self.owner {
+            return Some(id);
+        }
+        // debug.getinfo materializes the main chunk handle lazily.
+        let Value::Function(id) = vm.debug_state.stack.first()? else {
+            return None;
+        };
+        Rc::ptr_eq(self.captured.as_ref()?, vm.debug_state.root_chunk.as_ref()?).then_some(*id)
+    }
+
+    fn rebound<'a>(&self, vm: &'a Lua) -> Option<&'a Closure> {
+        if vm.upvalue_ids.joined.is_empty() {
+            return None;
+        }
+        let current = vm.functions.get(self.active_owner(vm)?)?.as_ref()?;
+        (!Rc::ptr_eq(current, self.captured.as_ref()?)).then_some(current)
+    }
+
+    fn captured_slot(&self, name: &str, slot: &Slot) -> bool {
+        self.captured
+            .as_ref()
+            .and_then(|closure| closure.locals.get(name))
+            .is_some_and(|outer| Rc::ptr_eq(outer, slot))
+    }
+
+    fn resolve<'a>(&self, vm: &'a Lua, name: &str, slot: &'a Slot) -> &'a Slot {
+        // Local shadows and closures created before the join retain their
+        // original cell. Only the joining closure follows its new binding.
+        if let Some(current) = self.rebound(vm)
+            && self.captured_slot(name, slot)
+            && let Some(replacement) = current.locals.get(name)
+        {
+            return replacement;
+        }
+        slot
+    }
+
+    fn globals(&self, vm: &Lua) -> Value {
+        self.resolve(vm, "_ENV", &self.locals["_ENV"])
+            .borrow()
+            .clone()
+    }
+
     fn bind(&mut self, name: &str, value: Value) {
         let slot = Rc::new(RefCell::new(value));
         // Share the spelling across debug bindings, lexical scopes and
@@ -239,20 +284,33 @@ impl CloseTarget for Slot {
 
 enum Operand {
     Live(Slot),
+    Captured(Rc<str>, Slot),
     Saved(Value),
 }
 
+// Lua protects an earlier indexed operand only for the same lexical
+// location. Joined captures can share a cell without sharing an index.
+fn assignment_conflict(operand: &Operand, written: &Slot, upvalue: Option<&str>) -> bool {
+    match (operand, upvalue) {
+        (Operand::Live(slot), None) => Rc::ptr_eq(slot, written),
+        (Operand::Captured(label, _), Some(name)) => label.as_ref() == name,
+        _ => false,
+    }
+}
+
 impl Operand {
-    fn protect(&mut self, written: &Slot) {
-        if let Self::Live(slot) = self
-            && Rc::ptr_eq(slot, written)
-        {
+    fn protect(&mut self, written: &Slot, upvalue: Option<&str>) -> bool {
+        if assignment_conflict(self, written, upvalue) {
             *self = Self::Saved(written.borrow().clone());
+            true
+        } else {
+            false
         }
     }
 
-    fn read(self) -> Value {
+    fn read(self, vm: &Lua, env: &Env) -> Value {
         match self {
+            Self::Captured(name, slot) => env.resolve(vm, &name, &slot).borrow().clone(),
             Self::Live(slot) => slot.borrow().clone(),
             Self::Saved(value) => value,
         }
@@ -975,13 +1033,9 @@ impl Lua {
             parens += 1;
         }
         if let Expr::Var(name) = inner
-            && let Some(slot) = env.locals.get(name.as_str())
+            && let Some((label, slot)) = env.locals.get_key_value(name.as_str())
         {
-            let captured = env
-                .captured
-                .as_ref()
-                .and_then(|closure| closure.locals.get(name.as_str()))
-                .is_some_and(|outer| Rc::ptr_eq(outer, slot));
+            let captured = env.captured_slot(name, slot);
             if (upfield && parens == 0) || !captured {
                 for _ in 0..=parens {
                     self.tick()?;
@@ -989,7 +1043,11 @@ impl Lua {
                 if self.depth + parens >= 64 {
                     return Err("C stack overflow".into());
                 }
-                return Ok(Operand::Live(slot.clone()));
+                return Ok(if captured {
+                    Operand::Captured(label.clone(), slot.clone())
+                } else {
+                    Operand::Live(slot.clone())
+                });
             }
         }
         Ok(Operand::Saved(self.one(env, expr)?))
@@ -1002,7 +1060,17 @@ impl Lua {
                     return Ok(Target::Local(slot.clone()));
                 }
                 Ok(Target::Field(
-                    Operand::Live(env.locals["_ENV"].clone()),
+                    {
+                        let (label, slot) = env
+                            .locals
+                            .get_key_value("_ENV")
+                            .ok_or("missing environment")?;
+                        if env.captured_slot("_ENV", slot) {
+                            Operand::Captured(label.clone(), slot.clone())
+                        } else {
+                            Operand::Live(slot.clone())
+                        }
+                    },
                     Operand::Saved(bytes(name)),
                 ))
             }
@@ -1013,15 +1081,10 @@ impl Lua {
                 // Without SETTABUP, a captured table is loaded after the key
                 // and before the RHS. A local table remains live for the store.
                 if !short
-                    && let Expr::Var(name) = base.as_ref()
-                    && let Operand::Live(slot) = &table
-                    && env
-                        .captured
-                        .as_ref()
-                        .and_then(|f| f.locals.get(name.as_str()))
-                        .is_some_and(|outer| Rc::ptr_eq(outer, slot))
+                    && matches!(base.as_ref(), Expr::Var(_))
+                    && matches!(table, Operand::Captured(..))
                 {
-                    let value = slot.borrow().clone();
+                    let value = table.read(self, env);
                     self.roots.value(&value);
                     table = Operand::Saved(value);
                 }
@@ -1031,19 +1094,28 @@ impl Lua {
         }
     }
 
+    fn destination<'a>(&'a self, env: &Env, expr: &Expr, slot: &'a Slot) -> &'a Slot {
+        if let Expr::Var(name) = expr {
+            env.resolve(self, name, slot)
+        } else {
+            slot
+        }
+    }
+
     fn assignment(&mut self, env: &Env, targets: &[Expr], exprs: &[Expr]) -> Result<()> {
         // One store has no later assignment that could invalidate its
         // target. Evaluate the target first and adjust the RHS to one value.
         if let ([target], [rhs]) = (targets, exprs) {
             match self.target(env, target)? {
                 Target::Local(slot) => {
-                    self.roots.value(&slot.borrow());
+                    // The live binding is rooted by this frame or its
+                    // owner. A join in the RHS can release the old cell.
                     let value = self.one(env, rhs)?;
-                    slot.replace(value);
+                    self.destination(env, target, &slot).replace(value);
                 }
                 Target::Field(base, key) => {
                     let value = self.one(env, rhs)?;
-                    self.assign_op(base.read(), key.read(), value)
+                    self.assign_op(base.read(self, env), key.read(self, env), value)
                         .map_err(|err| match target {
                             Expr::Index(base, _) => self.context(err, env, base),
                             _ => err,
@@ -1058,13 +1130,20 @@ impl Lua {
             let place = self.target(env, expr)?;
             // Stores run right to left. For t[i], i = f(), g(), capture
             // the original i before evaluating either right-hand expression.
-            if let Target::Local(written) = &place {
-                self.roots.value(&written.borrow());
+            if let (Target::Local(written), Expr::Var(name)) = (&place, expr)
+                && !places.is_empty()
+            {
+                let upvalue = env.captured_slot(name, written).then_some(name.as_str());
+                let written = env.resolve(self, name, written).clone();
+                let mut saved = false;
                 for earlier in &mut places {
                     if let Target::Field(base, key) = earlier {
-                        base.protect(written);
-                        key.protect(written);
+                        saved |= base.protect(&written, upvalue);
+                        saved |= key.protect(&written, upvalue);
                     }
+                }
+                if saved {
+                    self.roots.value(&written.borrow());
                 }
             }
             places.push(place);
@@ -1074,10 +1153,10 @@ impl Lua {
             let value = at(&values, i);
             match place {
                 Target::Local(slot) => {
-                    slot.replace(value);
+                    self.destination(env, &targets[i], &slot).replace(value);
                 }
                 Target::Field(base, key) => {
-                    self.assign_op(base.read(), key.read(), value)
+                    self.assign_op(base.read(self, env), key.read(self, env), value)
                         .map_err(|err| match &targets[i] {
                             Expr::Index(base, _) => self.context(err, env, base),
                             _ => err,
@@ -1181,7 +1260,7 @@ impl Lua {
                     if self.depth >= 64 {
                         return Err("C stack overflow".into());
                     }
-                    let value = slot.borrow().clone();
+                    let value = env.resolve(self, name, slot).borrow().clone();
                     self.roots.value(&value);
                     return Ok(value);
                 }
@@ -1189,7 +1268,7 @@ impl Lua {
                 // Keep eval's depth and root boundaries around that call.
                 let mark = self.roots.mark();
                 let result = self.guarded(|vm| {
-                    let globals = env.locals["_ENV"].borrow().clone();
+                    let globals = env.globals(vm);
                     vm.lookup_identifier(globals, name)?.finish(vm)
                 });
                 self.roots.restore(mark);
@@ -1275,9 +1354,9 @@ impl Lua {
             Expr::Float(x) => Value::Float(*x),
             Expr::Bytes(s) => Value::Bytes(s.clone()),
             Expr::Var(name) => match env.locals.get(name.as_str()) {
-                Some(cell) => cell.borrow().clone(),
+                Some(cell) => env.resolve(self, name, cell).borrow().clone(),
                 None => {
-                    let globals = env.locals["_ENV"].borrow().clone();
+                    let globals = env.globals(self);
                     self.lookup_identifier(globals, name)?.finish(self)?
                 }
             },
@@ -1379,7 +1458,7 @@ impl Lua {
                                     | Expr::Paren(..)
                             ) {
                             let mut scope = env.clone();
-                            let temp = Rc::new(RefCell::new(left.read()));
+                            let temp = Rc::new(RefCell::new(left.read(self, env)));
                             self.roots.slot(&temp);
                             Rc::make_mut(&mut scope.bindings)
                                 .push((Rc::from("(temporary)"), temp.clone()));
@@ -1391,7 +1470,7 @@ impl Lua {
                         if let Some((op, _)) = lines {
                             self.expression_hook(*op)?;
                         }
-                        let left = left.read();
+                        let left = left.read(self, env);
                         let operand = match &left {
                             Value::Int(_) => b,
                             Value::Float(x)
@@ -1444,7 +1523,7 @@ impl Lua {
                     if let Some(k) = key {
                         let key = self.operand(env, k, false)?;
                         let v = self.one(env, e)?;
-                        let k = Key::writable(key.read())
+                        let k = Key::writable(key.read(self, env))
                             .map_err(|err| self.context(err.into(), env, k))?;
                         self.checked_set(id, k, v)?;
                     } else {
@@ -1477,7 +1556,7 @@ impl Lua {
             Expr::Index(base, key) => {
                 let table = self.operand(env, base, true)?;
                 let k = self.one(env, key)?;
-                self.lookup_op(table.read(), k)
+                self.lookup_op(table.read(self, env), k)
                     .map_err(|err| self.context(err, env, base))?
                     .finish(self)?
             }
@@ -1498,7 +1577,7 @@ impl Lua {
                                 .locals
                                 .get_key_value(name.as_str())
                                 .ok_or("missing captured binding")?;
-                            Ok((name.clone(), slot.clone()))
+                            Ok((name.clone(), env.resolve(self, name, slot).clone()))
                         })
                         .collect::<Result<_>>()?,
                 }));
@@ -1558,14 +1637,14 @@ impl Lua {
             self.debug_state.source_line(*line);
             self.check_callable(&f)
                 .map_err(|err| self.context_at(err, env, target, Some(*line)))?;
-            return self.invoke_named(f, argv, symbol(env, target));
+            return self.invoke_scoped(f, argv, symbol(env, target), false);
         }
         let (f, args) = self.prepare_call(env, expr)?;
         let name = match expr {
             Expr::Call(target, _, _) => symbol(env, target),
             _ => symbol(env, expr),
         };
-        self.invoke_named(f, args, name)
+        self.invoke_scoped(f, args, name, false)
     }
 
     // Evaluate the receiver and arguments in the caller's lexical scope
@@ -1625,14 +1704,14 @@ impl Lua {
         args: Values,
         name: Option<(&str, &'static str)>,
     ) -> Result<Values> {
-        self.invoke_scoped(f, args, name, false)
+        self.invoke_scoped(f, args, name.map(|(n, k)| (n.as_bytes(), k)), false)
     }
 
     fn invoke_scoped(
         &mut self,
         f: Value,
         args: Values,
-        name: Option<(&str, &'static str)>,
+        name: Option<(&[u8], &'static str)>,
         retain_failure: bool,
     ) -> Result<Values> {
         self.check_exit()?;
@@ -1645,13 +1724,33 @@ impl Lua {
         result
     }
 
+    // C calls keep the Lua caller on the stack even at TAILCALL.
+    // Resolve redirected peers by raw lookup only. Normal dispatch
+    // supplies the receivers, roots and hook events for the actual call.
+    #[inline]
+    fn tail_keeps_caller(&self, target: &Value) -> bool {
+        #[cfg(feature = "c-host")]
+        if !self.callbacks.is_empty() {
+            let id = match target {
+                Value::Native(_) => return true,
+                Value::Function(id) => *id,
+                _ => match self.check_call_chain(target) {
+                    Ok(Value::Function(id)) => id,
+                    _ => return false,
+                },
+            };
+            return matches!(self.callbacks.get(&id), Some(Callback::Peer(_)));
+        }
+        matches!(target, Value::Native(_))
+    }
+
     fn dispatch(
         &mut self,
         mut f: Value,
         mut args: Values,
         mut already_rooted: bool,
+        mut redirects: u8,
     ) -> Result<Values> {
-        let mut redirects = 0;
         let mut tail = false;
         let mark = self.roots.mark();
         loop {
@@ -1714,7 +1813,7 @@ impl Lua {
             if let Some(proto) = executable {
                 let stripped =
                     proto.proto.source.is_none() && proto.proto.debug.line_deltas.is_empty();
-                match self.run_proto(proto, args).map_err(|err| {
+                match self.run_proto(proto, args, Some(id)).map_err(|err| {
                     if stripped && err.starts_with("attempt to ") && self.pending_error.is_none() {
                         format!("?:?: {err}")
                     } else {
@@ -1722,7 +1821,9 @@ impl Lua {
                     }
                 })? {
                     bytevm::ByteExit::Return(values) => return Ok(values),
-                    bytevm::ByteExit::TailCall(target @ Value::Native(_), values) => {
+                    bytevm::ByteExit::TailCall(target, values)
+                        if self.tail_keeps_caller(&target) =>
+                    {
                         return self.call(target, values);
                     }
                     bytevm::ByteExit::TailCall(target, values) => {
@@ -1772,6 +1873,7 @@ impl Lua {
                 statement: 0,
                 bindings: Default::default(),
                 captured: Some(closure.clone()),
+                owner: Some(id),
                 locals: closure.locals.clone(),
                 varargs: Varargs::None,
             };
@@ -1808,7 +1910,7 @@ impl Lua {
                 Flow::Break => return Err("break outside loop".into()),
                 Flow::Goto(label) => return Err(format!("no visible label '{label}'")),
                 Flow::Return(values) => return Ok(values),
-                Flow::TailCall(target @ Value::Native(_), values) => {
+                Flow::TailCall(target, values) if self.tail_keeps_caller(&target) => {
                     return self.call(target, values);
                 }
                 Flow::TailCall(target, values) => {
@@ -2056,7 +2158,8 @@ impl Lua {
         if closers.is_empty() {
             return result;
         }
-        self.roots.env(env);
+        let owner = env.active_owner(self);
+        self.roots.env(env, owner);
         if let Some(locals) = self.debug_state.locals.last_mut() {
             locals.source(env);
         }
@@ -2131,7 +2234,8 @@ impl Lua {
         let mark = self.roots.mark();
         while let Some(stmt) = block.get(pc) {
             self.roots.restore(mark);
-            self.roots.env(env);
+            let owner = env.active_owner(self);
+            self.roots.env(env, owner);
             Slot::root_all(&mut self.roots, closers);
             self.tick()?;
             match stmt {
@@ -2149,9 +2253,13 @@ impl Lua {
                 }
                 _ => {}
             }
-            for (_, _, _, previous) in &bindings {
-                if let Some(slot) = previous {
-                    self.roots.slot(slot);
+            // The owner's current captures and all lexical bindings are
+            // already traced. A saved capture may point at a detached cell.
+            if owner.is_none() {
+                for (_, _, _, previous) in &bindings {
+                    if let Some(slot) = previous {
+                        self.roots.slot(slot);
+                    }
                 }
             }
             self.gc_checkpoint();
@@ -2201,7 +2309,7 @@ impl Lua {
                 if let [call @ (Expr::Call(..) | Expr::Method(..))] = exprs.as_slice() {
                     self.tick()?;
                     let (target, args) = self.prepare_call(env, call)?;
-                    if !matches!(target, Value::Function(_)) {
+                    if !matches!(target, Value::Function(_)) || self.tail_keeps_caller(&target) {
                         let callee = match call {
                             Expr::Call(expr, _, _) => expr.as_ref(),
                             _ => call,
@@ -2222,7 +2330,7 @@ impl Lua {
             Stmt::Global(names, exprs) => {
                 let values = self.list(env, exprs)?;
                 for (i, name) in names.iter().enumerate().rev() {
-                    let globals = env.locals["_ENV"].borrow().clone();
+                    let globals = env.globals(self);
                     let key = bytes(name);
                     if self
                         .lookup_op(globals.clone(), key)
@@ -2299,7 +2407,8 @@ impl Lua {
                 let result = self
                     .statements(&mut scope, body, &mut pending)
                     .and_then(|flow| {
-                        self.roots.env(&scope);
+                        let owner = scope.active_owner(self);
+                        self.roots.env(&scope, owner);
                         Slot::root_all(&mut self.roots, &pending);
                         if matches!(flow, Flow::Continue) {
                             self.statement_hook(env, stmt, false)?;
@@ -2342,6 +2451,7 @@ impl Lua {
                     && !self.collector.due()
                     && self.depth < 16
                     && !self.test_limits_active()
+                    && env.rebound(self).is_none()
                     && integer_body::execute(self, env, name, body, &mut control)?
                 {
                     return Ok(Flow::Continue);

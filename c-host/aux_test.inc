@@ -24,6 +24,131 @@ static int aux_badself(lua_State *L) {
     return luaL_argerror(L, 1, "expected widget");
 }
 
+/* A Lua tail return to a C callback still has a Lua caller, including
+   when the receiver redirects through __call. Check both debug levels
+   before luaL_argerror unwinds the callback. */
+static int aux_tail_probe(lua_State *L) {
+    lua_Debug ar;
+    assert(lua_getstack(L, 0, &ar) && lua_getinfo(L, "nSt", &ar));
+    assert(!strcmp(ar.what, "C") && !ar.istailcall && ar.name);
+    assert(!strcmp(ar.namewhat, lua_tostring(L, -1)));
+    assert(ar.extraargs == !strcmp(ar.name, "forwarded"));
+    char prefix[128];
+    int n = snprintf(prefix, sizeof prefix, "trace\nstack traceback:\n\t[C]: in %s '%s'\n",
+                     ar.namewhat, ar.name);
+    assert(n > 0 && (size_t)n < sizeof prefix);
+    luaL_traceback(L, L, "trace", 0);
+    assert(!strncmp(lua_tostring(L, -1), prefix, (size_t)n));
+    lua_pop(L, 1);
+    assert(lua_getstack(L, 1, &ar) && lua_getinfo(L, "St", &ar));
+    assert(!strcmp(ar.what, "Lua") && !ar.istailcall);
+    return aux_badself(L);
+}
+
+static void aux_tail_calls(lua_State *L) {
+    const char src[] =
+        "local function check() local m={copy=aux_probe}; local alias=aux_probe; "
+        "local forwarded=setmetatable({},{__call=aux_probe}); "
+        "local function attempt(f,msg) local ok,why=pcall(f); "
+        "local expected='aux:1: '..msg..' (expected widget)'; assert(not ok and why==expected,why); "
+        "ok,why=coroutine.resume(coroutine.create(f)); assert(not ok and why==expected,why) end; "
+        "m['\\255xx']=aux_probe; "
+        "attempt(function() m['\\255xx']('field') end, \"bad argument #1 to '\\255xx'\"); "
+        "attempt(function() return m['\\255xx']('field') end, \"bad argument #1 to '\\255xx'\"); "
+        "attempt(function() return aux_probe('global') end, \"bad argument #1 to 'aux_probe'\"); "
+        "attempt(function() return alias('upvalue') end, \"bad argument #1 to 'alias'\"); "
+        "attempt(function() return m.copy('field') end, \"bad argument #1 to 'copy'\"); "
+        "attempt(function() return m:copy('method') end, \"calling 'copy' on bad self\"); "
+        "attempt(function() return forwarded('upvalue') end, \"bad extra argument #1 to 'forwarded'\") "
+        "end; check(); assert(load(string.dump(check)))()";
+    lua_register(L, "aux_probe", aux_tail_probe);
+    assert(luaL_loadbuffer(L, src, sizeof(src)-1, "=aux") == LUA_OK);
+    assert(lua_pcall(L, 0, 0, 0) == LUA_OK);
+    lua_pushnil(L); lua_setglobal(L, "aux_probe");
+}
+
+/* Replacing __call in the entry hook cannot redirect the in-flight call.
+   The same callback and its caller stay visible through a yield. */
+static int aux_tail_phase;
+
+static void aux_tail_frame(lua_State *L, int first, int count) {
+    lua_Debug ar;
+    assert(lua_getstack(L, 0, &ar) && lua_getinfo(L, "nStr", &ar));
+    assert(!strcmp(ar.what, "C") && ar.extraargs == 1 && !ar.istailcall);
+    assert(ar.name && !strcmp(ar.name, "via") && !strcmp(ar.namewhat, "global"));
+    assert(ar.ftransfer == first && ar.ntransfer == count);
+    assert(lua_getstack(L, 1, &ar) && lua_getinfo(L, "St", &ar));
+    assert(!strcmp(ar.what, "main") && !ar.istailcall);
+}
+
+static void aux_tail_hook(lua_State *L, lua_Debug *ar) {
+    assert(lua_getinfo(L, "S", ar));
+    if (!strcmp(ar->what, "main")) {
+        assert(ar->event == (aux_tail_phase ? LUA_HOOKRET : LUA_HOOKCALL));
+        assert(aux_tail_phase == 0 || aux_tail_phase == 5);
+    } else if (ar->event == LUA_HOOKCALL) {
+        assert(aux_tail_phase == 1);
+        aux_tail_frame(L, 1, 2);
+        lua_getglobal(L, "via");
+        lua_pushnil(L);
+        lua_setmetatable(L, -2);
+        lua_pop(L, 1);
+        lua_gc(L, LUA_GCCOLLECT);
+    } else {
+        assert(ar->event == LUA_HOOKRET && aux_tail_phase == 4);
+        aux_tail_frame(L, 4, 1);
+        lua_Debug frame;
+        assert(lua_getstack(L, 0, &frame));
+        assert(lua_getlocal(L, &frame, 2) && lua_tointeger(L, -1) == 9);
+        lua_pop(L, 1);
+        assert(lua_getlocal(L, &frame, 4) && lua_tointeger(L, -1) == 17);
+        lua_pop(L, 1);
+    }
+    aux_tail_phase++;
+}
+
+static int aux_tail_resume(lua_State *L, int status, lua_KContext context) {
+    assert(status == LUA_YIELD && context == 31 && aux_tail_phase == 3);
+    assert(lua_gettop(L) == 3 && lua_tointeger(L, 3) == 41);
+    aux_tail_frame(L, 0, 0);
+    aux_tail_phase++;
+    lua_pushinteger(L, 17);
+    return 1;
+}
+
+static int aux_tail_yield(lua_State *L) {
+    assert(lua_gettop(L) == 2 && lua_istable(L, 1) && lua_tointeger(L, 2) == 9);
+    assert(aux_tail_phase == 2 && !lua_getmetatable(L, 1));
+    aux_tail_frame(L, 0, 0);
+    aux_tail_phase++;
+    lua_pushinteger(L, 13);
+    return lua_yieldk(L, 1, 31, aux_tail_resume);
+}
+
+static void aux_tail_hooks(lua_State *L) {
+    lua_newtable(L);
+    lua_newtable(L);
+    lua_pushcfunction(L, aux_tail_yield);
+    lua_setfield(L, -2, "__call");
+    lua_setmetatable(L, -2);
+    lua_setglobal(L, "via");
+    lua_State *thread = lua_newthread(L);
+    const char src[] = "return via(9)";
+    assert(luaL_loadbuffer(thread, src, sizeof(src)-1, "=aux") == LUA_OK);
+    aux_tail_phase = 0;
+    lua_sethook(thread, aux_tail_hook, LUA_MASKCALL | LUA_MASKRET, 0);
+    int count = 0;
+    assert(lua_resume(thread, L, 0, &count) == LUA_YIELD);
+    assert(count == 1 && lua_tointeger(thread, -1) == 13 && aux_tail_phase == 3);
+    aux_tail_frame(thread, 0, 0);
+    lua_pop(thread, 1);
+    lua_pushinteger(thread, 41);
+    assert(lua_resume(thread, L, 1, &count) == LUA_OK);
+    assert(count == 1 && lua_tointeger(thread, -1) == 17 && aux_tail_phase == 6);
+    lua_pop(L, 1);
+    lua_pushnil(L); lua_setglobal(L, "via");
+}
+
 static int aux_failure(lua_State *L) {
     return luaL_error(L, "error %d (%s)", 42, lua_tostring(L, 1));
 }
@@ -387,6 +512,8 @@ static void aux_test(lua_State *L) {
     assert(lua_closethread(co, L) == LUA_OK);
     lua_pop(L, 2);
 
+    aux_tail_calls(L);
+    aux_tail_hooks(L);
     lua_register(L, "aux_badtype", aux_badtype);
     lua_register(L, "aux_failure", aux_failure);
     const char type_src[] = "local t = setmetatable({}, {__name='widget'})\naux_badtype(t)";

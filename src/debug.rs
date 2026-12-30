@@ -27,6 +27,9 @@ struct DebugUpvalue {
 
 #[derive(Default)]
 pub(super) struct UpvalueIds {
+    // Frames already executing or suspended may still hold the previous
+    // closure snapshot. Only joined functions need a live override.
+    pub(super) joined: super::HashMap<usize, Vec<Slot>>,
     entries: Vec<(std::rc::Weak<std::cell::RefCell<Value>>, u64)>,
     next: u64,
 }
@@ -56,7 +59,7 @@ impl UpvalueIds {
     }
 }
 
-type CallName = (Cow<'static, str>, &'static str);
+type CallName = (Cow<'static, [u8]>, &'static str);
 
 fn overflow_site(previous: Option<Vec<u8>>, success: bool, location: Vec<u8>) -> Option<Vec<u8>> {
     if success {
@@ -68,15 +71,15 @@ fn overflow_site(previous: Option<Vec<u8>>, success: bool, location: Vec<u8>) ->
     }
 }
 
-fn frame_name(function: Option<&Value>, name: &str) -> Cow<'static, str> {
+fn frame_name(function: Option<&Value>, name: &[u8]) -> Cow<'static, [u8]> {
     if let Some(&Value::Native(full)) = function {
-        if name == full {
-            return Cow::Borrowed(full);
+        if name == full.as_bytes() {
+            return Cow::Borrowed(full.as_bytes());
         }
         if let Some((_, field)) = full.rsplit_once('.')
-            && name == field
+            && name == field.as_bytes()
         {
-            return Cow::Borrowed(field);
+            return Cow::Borrowed(field.as_bytes());
         }
     }
     Cow::Owned(name.to_owned())
@@ -111,15 +114,46 @@ pub(super) struct DebugState {
     pub(super) overflow_site: Option<Vec<u8>>,
 }
 
+// Keep the common native spelling in the same space as the byte
+// position. Only an alias needs storage for its distinct label.
+enum NativeKind {
+    Global,
+    Local,
+    Upvalue,
+    Field,
+    Method,
+}
+
 // Defer line-table decoding to inspection. Most calls never ask for it.
 enum Position {
     Line(i64),
-    NativeTail(i64, bool),
+    NativeTail(i64, NativeKind),
     AliasedTail(i64, Box<CallName>),
     Byte(std::rc::Rc<super::bytevm::ByteFn>, usize),
 }
 
 impl Position {
+    fn called_name(&self, target: &Value) -> Option<(&[u8], &'static str)> {
+        match self {
+            Self::Line(_) => None,
+            Self::Byte(f, pc) => super::symbols::call_site(&f.proto, *pc),
+            Self::AliasedTail(_, site) => Some((site.0.as_ref(), site.1)),
+            Self::NativeTail(_, kind) => {
+                let Value::Native(native) = *target else {
+                    return None;
+                };
+                let class = match kind {
+                    NativeKind::Global => "global",
+                    NativeKind::Local => "local",
+                    NativeKind::Upvalue => "upvalue",
+                    NativeKind::Field => "field",
+                    NativeKind::Method => "method",
+                };
+                Some((native.rsplit('.').next()?.as_bytes(), class))
+            }
+        }
+    }
+
     fn line(&self) -> i64 {
         match self {
             Self::Line(n) | Self::NativeTail(n, _) | Self::AliasedTail(n, _) => *n,
@@ -207,15 +241,24 @@ impl DebugState {
     // A native tail call keeps the Lua caller alive. Keep its source
     // position without changing the transfer path or the Flow payload.
     // The usual module.field spelling needs no additional allocation.
-    pub(super) fn native_tail_site(&mut self, target: &Value, label: &str, kind: &'static str) {
+    pub(super) fn native_tail_site(&mut self, target: &Value, label: &[u8], kind: &'static str) {
         let Some(pos) = self.positions.last_mut() else {
             return;
         };
         let line = pos.line();
         *pos = if let Value::Native(native) = target
-            && native.rsplit('.').next() == Some(label)
+            && native.rsplit('.').next().map(str::as_bytes) == Some(label)
         {
-            Position::NativeTail(line, kind == "method")
+            Position::NativeTail(
+                line,
+                match kind {
+                    "global" => NativeKind::Global,
+                    "local" => NativeKind::Local,
+                    "upvalue" => NativeKind::Upvalue,
+                    "method" => NativeKind::Method,
+                    _ => NativeKind::Field,
+                },
+            )
         } else {
             let site = (frame_name(Some(target), label), kind);
             Position::AliasedTail(line, Box::new(site))
@@ -243,7 +286,9 @@ impl DebugState {
             }
             if let Some(Some((name, kind))) = self.names.last() {
                 return match *kind {
-                    "global" | "field" | "upvalue" | "local" => (name.as_ref(), false),
+                    "global" | "field" | "upvalue" | "local" => {
+                        (str::from_utf8(name).unwrap_or(fallback), false)
+                    }
                     _ => (fallback, false),
                 };
             }
@@ -251,12 +296,13 @@ impl DebugState {
         };
         match position {
             Some(Position::AliasedTail(_, alias)) => (
-                alias.0.as_ref(),
+                str::from_utf8(&alias.0).unwrap_or(fallback),
                 alias.1 == "method" && alias.0.len() <= crate::chunk::MAX_SHORT_STRING,
             ),
-            Some(Position::NativeTail(_, method)) => {
-                (fallback.rsplit('.').next().unwrap_or(fallback), *method)
-            }
+            Some(Position::NativeTail(_, kind)) => (
+                fallback.rsplit('.').next().unwrap_or(fallback),
+                matches!(kind, NativeKind::Method),
+            ),
             Some(Position::Byte(f, pc)) => super::symbols::argument_site(&f.proto, *pc)
                 .and_then(|(key, kind)| {
                     std::str::from_utf8(key)
@@ -270,7 +316,7 @@ impl DebugState {
 
     pub(super) fn method_name(&self) -> Option<&str> {
         match self.names.last()? {
-            Some((name, "method")) => Some(name),
+            Some((name, "method")) => str::from_utf8(name).ok(),
             _ => None,
         }
     }
@@ -286,6 +332,10 @@ impl DebugState {
     }
 
     pub(super) fn set_call_name(&mut self, name: Option<(&str, &'static str)>) {
+        self.set_lexical_name(name.map(|(n, k)| (n.as_bytes(), k)));
+    }
+
+    fn set_lexical_name(&mut self, name: Option<(&[u8], &'static str)>) {
         if let Some(slot) = self.names.last_mut() {
             *slot = name.map(|(n, k)| (frame_name(self.stack.last(), n), k));
         }
@@ -487,7 +537,8 @@ impl Lua {
         // The block's statement roots have already been released. A
         // count or line hook can collect before the return transfer.
         let mark = self.roots.mark();
-        self.roots.env(env);
+        let owner = env.active_owner(self);
+        self.roots.env(env, owner);
         let result = self.count_hook().and_then(|()| {
             if previous != i64::from(line) {
                 self.hook("line")?;
@@ -728,6 +779,28 @@ impl Lua {
         result.map(|_| true)
     }
 
+    // A C call hook can inspect the resolved callback and replace any
+    // receiver before invocation. Resolve raw __call links once before
+    // exposing the transfer. A hook can also change the metatable or
+    // collect garbage, so retain the selected callback independently.
+    #[cfg(feature = "c-host")]
+    fn peer_entry(&mut self, mut target: Value, args: &mut Values) -> Result<(Value, u8)> {
+        let mut redirects = 0;
+        while !matches!(target, Value::Function(_) | Value::Native(_)) {
+            let method = self.call_redirect(&target, &mut redirects)?;
+            args.insert(0, target);
+            target = method;
+            self.roots.value(&target);
+        }
+        if let Some(frame) = self.debug_state.stack.last_mut() {
+            *frame = target.clone();
+        }
+        if let Some(locals) = self.debug_state.locals.last_mut() {
+            locals.redirects = redirects;
+        }
+        Ok((target, redirects))
+    }
+
     fn dispatch_entry(&mut self, f: Value, mut args: Values) -> Result<Values> {
         // invoke_named already rooted this native and its arguments. With
         // no entry hook they cannot change before the first dispatch, and
@@ -735,9 +808,18 @@ impl Lua {
         if !self.debug_state.hook_enabled {
             return match f {
                 Value::Native(name) => self.native(name, args),
-                _ => self.dispatch(f, args, true),
+                _ => self.dispatch(f, args, true, 0),
             };
         }
+        #[cfg(feature = "c-host")]
+        let (f, redirects) =
+            if !matches!(f, Value::Function(_) | Value::Native(_)) && self.tail_keeps_caller(&f) {
+                self.peer_entry(f, &mut args)?
+            } else {
+                (f, 0)
+            };
+        #[cfg(not(feature = "c-host"))]
+        let redirects = 0;
         let exposed = self.transfer_values("call", &mut args)?;
         // The string arithmetic library leaves the original arguments
         // below its result. UNM consumes only the second conversion.
@@ -757,14 +839,14 @@ impl Lua {
                 slots.push((Rc::from("(C temporary)"), Rc::new(RefCell::new(v))));
             }
         }
-        self.dispatch(f, args, !exposed)
+        self.dispatch(f, args, !exposed, redirects)
     }
 
     pub(super) fn debug_call(
         &mut self,
         f: Value,
         args: Values,
-        name: Option<(&str, &'static str)>,
+        name: Option<(&[u8], &'static str)>,
         retain_failure: bool,
     ) -> Result<Values> {
         if self.test_heap.is_some()
@@ -774,7 +856,7 @@ impl Lua {
             self.test_alloc(self.debug_state.stack.capacity().max(4) * size_of::<Value>())?;
         }
         self.debug_state.push(f.clone());
-        self.debug_state.set_call_name(name);
+        self.debug_state.set_lexical_name(name);
         // A native can enable return hooks during the call.
         let result = self.dispatch_entry(f, args).and_then(|mut v| {
             if !self.debug_state.native_yield && self.debug_state.hook_enabled {
@@ -908,6 +990,56 @@ impl Lua {
         Ok(Value::Table(table))
     }
 
+    pub(super) fn wide_method(&self, state: &DebugState, index: usize, key: &[u8]) -> bool {
+        let Some(parent) = index.checked_sub(1) else {
+            return false;
+        };
+        // Register calls resolve SELF vs GETTABLE from their instruction.
+        // A forwarded tail can also occupy the current frame itself.
+        if matches!(state.positions.get(parent), Some(Position::Byte(..)))
+            || matches!(
+                state.positions.get(index),
+                Some(Position::Byte(..) | Position::AliasedTail(..))
+            ) && state
+                .locals
+                .get(index)
+                .is_some_and(|frame| frame.redirects != 0)
+        {
+            return false;
+        }
+        let caller = match state.stack.get(parent) {
+            Some(Value::Function(id)) => self.functions.get(*id).and_then(Option::as_deref),
+            Some(Value::Nil) => state.root_chunk.as_deref(),
+            _ => None,
+        };
+        super::diagnostics::uses_field(caller, key)
+    }
+
+    fn inspected_name<'a>(
+        &self,
+        state: &'a DebugState,
+        index: usize,
+    ) -> Option<(&'a [u8], &'static str)> {
+        let (name, kind) = state
+            .names
+            .get(index)?
+            .as_ref()
+            .map(|(s, k)| (s.as_ref(), *k))
+            .or_else(|| {
+                state
+                    .positions
+                    .get(index.checked_sub(1)?)?
+                    .called_name(state.stack.get(index)?)
+            })?;
+        let kind = if kind == "method" && self.wide_method(state, index, name) {
+            "field"
+        } else {
+            kind
+        };
+        // lua_Debug.name is a C string even for binary table keys.
+        Some((crate::stdlib::option_name(name), kind))
+    }
+
     fn info(&mut self, thread: Option<usize>, target: Value, options: Value) -> Result<Value> {
         let mut currentline = -1;
         let mut extraargs = 0;
@@ -930,20 +1062,14 @@ impl Lua {
                 let Some(f) = state.stack.iter().rev().nth(level as usize) else {
                     return Ok(Value::Nil);
                 };
-                if let Some(Some((caller, kind))) = state.names.iter().rev().nth(level as usize) {
-                    name = bytes(caller);
-                    namewhat = kind;
-                } else if let Some(Position::Byte(parent, pc)) = state
-                    .positions
-                    .iter()
-                    .rev()
-                    .nth((level as usize).saturating_add(1))
-                    && let Some((label, kind)) = super::symbols::call_site(&parent.proto, *pc)
+                if matches!(&options, Value::Nil)
+                    || matches!(&options, Value::Bytes(opts) if crate::stdlib::option_name(opts).contains(&b'n'))
                 {
-                    name = Value::bytes(label.to_vec());
-                    namewhat = kind;
-                } else if let Value::Native(native) = f {
-                    name = bytes(native.rsplit('.').next().unwrap_or(native));
+                    let index = state.stack.len() - 1 - level as usize;
+                    if let Some((label, kind)) = self.inspected_name(state, index) {
+                        name = Value::bytes(label.to_vec());
+                        namewhat = kind;
+                    }
                 }
                 if let Some(locals) = state.locals.iter().rev().nth(level as usize) {
                     extraargs = i64::from(locals.redirects);
@@ -1141,14 +1267,22 @@ impl Lua {
                         return Err(self.argument_error(name, position, "Lua function expected"));
                     }
                 }
-                if let Some(f) = self.byte_functions.get_mut(&dest.function) {
+                let slots = if let Some(f) = self.byte_functions.get_mut(&dest.function) {
                     std::rc::Rc::make_mut(f).upvalues[dest.index] = src.slot;
+                    f.upvalues.clone()
                 } else {
                     let f = self.functions[dest.function].as_mut().ok_or("Lua function expected")?;
                     let Value::Bytes(key) = dest.label else { return Err("missing upvalue name".into()); };
                     let key = std::str::from_utf8(&key).map_err(|_| "invalid upvalue name")?;
+                    let mut slots = f.compile_frame()?.upvalues;
+                    let Some(cell) = slots.get_mut(dest.index) else {
+                        return Err("invalid upvalue index".into());
+                    };
+                    *cell = src.slot.clone();
                     std::rc::Rc::make_mut(f).locals.insert(key.into(), src.slot);
-                }
+                    slots
+                };
+                self.upvalue_ids.joined.insert(dest.function, slots);
                 return Ok(vec![]);
             }
             "debug.getupvalue" | "debug.setupvalue" => {
@@ -1608,7 +1742,7 @@ fn empty_frames_share_storage_without_aliasing_writes_or_call_names() {
     state.push(Value::Native("string.reverse"));
     state.set_call_name(Some(("reverse", "field")));
     let (name, _) = state.names[0].as_ref().unwrap();
-    assert!(matches!(name, Cow::Borrowed("reverse")));
+    assert!(matches!(name, Cow::Borrowed(bytes) if *bytes == b"reverse"));
     state.push(Value::Native("print"));
     let alias = String::from("display");
     state.set_call_name(Some((&alias, "method")));
@@ -1622,7 +1756,10 @@ fn empty_frames_share_storage_without_aliasing_writes_or_call_names() {
     Rc::make_mut(&mut second.bindings).push((Rc::from("x"), slot));
     assert!(first.bindings.is_empty());
     state.pop();
-    assert_eq!(state.names[0], Some((Cow::Borrowed("reverse"), "field")));
+    assert_eq!(
+        state.names[0],
+        Some((Cow::Borrowed(b"reverse".as_slice()), "field"))
+    );
 }
 
 #[test]

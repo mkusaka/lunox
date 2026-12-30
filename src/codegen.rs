@@ -1,6 +1,6 @@
 //! Lower supported syntax to stripped, register-based Lua 5.5 instructions.
 //! Each expression owns its destination register and all higher temporaries.
-use crate::chunk::{Constant, Proto, Upvalue};
+use crate::chunk::{Constant, MAX_SHORT_STRING, Proto, Upvalue};
 use crate::compiler::{Block, Expr, FunctionLines, Stmt};
 use crate::opcode::Instruction;
 use std::collections::HashSet;
@@ -244,6 +244,10 @@ fn short_constant(index: usize) -> bool {
     u8::try_from(index).is_ok()
 }
 
+pub(crate) fn can_emit_self(index: usize, len: usize) -> bool {
+    len <= MAX_SHORT_STRING && short_constant(index)
+}
+
 // Check both operands before emitting either word. LOADK has a 17-bit Bx.
 // In the extended form only the following EXTRAARG carries the index.
 fn constant_words(dest: usize, index: usize) -> Option<(Instruction, Option<Instruction>)> {
@@ -294,6 +298,30 @@ enum Place {
     Integer(usize, usize),
     Field(usize, usize),
     Upfield(usize, usize),
+}
+
+// Rewrite both sides of an indexed target before the right-hand side
+// runs. All conflicts with one later assignment share its temporary.
+fn rewrite_conflict(earlier: &mut Place, target: Place, next: usize) -> bool {
+    match (target, *earlier) {
+        (Place::Local(r), Place::Index(table, key)) if r == table || r == key => {
+            *earlier = Place::Index(
+                if r == table { next } else { table },
+                if r == key { next } else { key },
+            );
+        }
+        (Place::Local(r), Place::Integer(table, key)) if r == table => {
+            *earlier = Place::Integer(next, key);
+        }
+        (Place::Local(r), Place::Field(table, key)) if r == table => {
+            *earlier = Place::Field(next, key);
+        }
+        (Place::Upvalue(i), Place::Upfield(table, key)) if i == table => {
+            *earlier = Place::Field(next, key);
+        }
+        _ => return false,
+    }
+    true
 }
 
 enum TableSource {
@@ -862,25 +890,7 @@ impl Generator<'_> {
         };
         let mut save = false;
         for earlier in places {
-            match (target, *earlier) {
-                (Place::Local(r), Place::Index(table, key)) if r == table || r == key => {
-                    *earlier = Place::Index(
-                        if r == table { *next } else { table },
-                        if r == key { *next } else { key },
-                    );
-                }
-                (Place::Local(r), Place::Integer(table, key)) if r == table => {
-                    *earlier = Place::Integer(*next, key);
-                }
-                (Place::Local(r), Place::Field(table, key)) if r == table => {
-                    *earlier = Place::Field(*next, key);
-                }
-                (Place::Upvalue(i), Place::Upfield(table, key)) if i == table => {
-                    *earlier = Place::Field(*next, key);
-                }
-                _ => continue,
-            }
-            save = true;
+            save |= rewrite_conflict(earlier, target, *next);
         }
         if save {
             self.register(*next)?;
@@ -1430,7 +1440,7 @@ impl Generator<'_> {
                 let receiver = self.operand(obj, &mut next)?;
                 self.register(base + 1)?;
                 let k = self.name_constant(key);
-                if key.len() <= crate::chunk::MAX_SHORT_STRING && short_constant(k) {
+                if can_emit_self(k, key.len()) {
                     self.emit("SELF", base, receiver, k)?;
                 } else {
                     // Keep the receiver intact if evaluating it used the call base.

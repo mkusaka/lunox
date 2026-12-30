@@ -82,6 +82,8 @@ Run from the repository root with CBMC 6.11.0, also bundled with Kani
 
 ```sh
 cbmc verification/host_bounds.c --unsigned-overflow-check --conversion-check --verbosity 5
+cbmc verification/host_reply.c --unsigned-overflow-check --conversion-check --verbosity 5
+cbmc verification/host_readbox.c --unsigned-overflow-check --conversion-check --verbosity 5
 cbmc verification/host_hooks.c --unsigned-overflow-check --conversion-check --unwind 5 --unwinding-assertions --verbosity 5
 ```
 
@@ -168,6 +170,8 @@ and control flow through callbacks.
   and flushes share the host cursor. A read can block waiting for input.
   It requests at most 1024 bytes per transfer and preserves
   the next byte after numeric conversion.
+  The C-locale scanner consumes up to 200 candidate bytes after leading
+  whitespace. An unfinished exponent remains consumed on conversion failure.
   On Linux `io.tmpfile` uses an anonymous `memfd_create` descriptor
   with close-on-exec. Lua and C read, write, seek and flush the same
   `FILE*`. Observe the usual stdio synchronization rules when mixing
@@ -190,9 +194,10 @@ and control flow through callbacks.
   Native read, write and seek callbacks on registered caller streams
   can use balanced API calls and protected Lua calls on the active state.
   Return normally to libc. Do not yield, raise across a stdio frame or
-  modify the active file while it is in use. Foreign writes use at most
-  1024 bytes per request so the client has consumed the entire payload
-  before invoking the writer. A non-owning wrapper can borrow a named
+  modify the active file while it is in use. Each argument reaches the host in one
+  `fwrite`. The adapter sends up to 1024 bytes inline. For longer strings
+  it checks a handle and length against the live C copy or external
+  storage before invoking the writer. A non-owning wrapper can borrow a named
   workspace stream. Root the original userdata, for example in a user
   value of the wrapper, and detach the wrapper before closing the owner.
   Explicit methods on captured standard files use the same nested
@@ -202,8 +207,14 @@ and control flow through callbacks.
   Earlier read results remain visible during later conversions. Inside
   a descriptorless native read callback the inline `luaL_Buffer` is a
   light-userdata stack slot. Its address is valid only during the read.
+  The buffer identifies the running coroutine even when Lua resumes
+  that coroutine from another thread's C API call.
   A rejected pointer-catalog extension raises before consuming input.
-  The userdata box for larger reads remains private to the adapter.
+  When the buffer grows, callbacks see the same full userdata box
+  across blocks. It carries the auxiliary buffer metatable. Lua takes
+  ownership of the bytes at publication and clears the box. A retained
+  reference keeps the empty box alive, including after a growth failure.
+  Do not resize, replace or close an active read buffer from a callback.
   The process stream used by `print` must remain
   non-reentrant.
   The [CBMC harness](../verification/host_bounds.c) checks reply sizes
@@ -211,6 +222,8 @@ and control flow through callbacks.
   An invalid write argument leaves the valid prefix written on native
   and named workspace files. A short native write returns the byte count across earlier arguments and
   the completed prefix of the failing argument as the fourth result.
+  When a native callback signals failure with errno unset, Lua receives
+  `"(no extra info)"` and integer zero.
   Line iterators expose their file, format count, auto-close flag and
   formats as C closure upvalues. Invalid formats are checked when reached,
   so a previous EOF suppresses them. Reconstructing an iterator with
@@ -290,7 +303,10 @@ and control flow through callbacks.
   any allocation step. It assumes a reliable transport. Line and
   read-all modes reserve each additional 1024-byte block before consuming
   it. The same harness checks their first three preparations through
-  a 4095-byte result, including a refusal after a partial read.
+  a 4095-byte result, including a refusal after a partial read. For a box
+  registered before the native read, it checks that the header survives
+  publication or rollback with an empty payload until a later sweep.
+  Registration and nested callbacks are exercised by the C tests.
   Substitutions charge for captures passed to a function or used as a
   table key and for a new result. An unchanged `string.gsub` result keeps
   its original string. `tostring` also preserves a string supplied by its

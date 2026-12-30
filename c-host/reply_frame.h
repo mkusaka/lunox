@@ -2,9 +2,30 @@
 #ifndef LUNOX_REPLY_FRAME_H
 #define LUNOX_REPLY_FRAME_H
 #include <stdint.h>
+#include <stddef.h>
 #include "replies.inc"
 
 #define LUNOX_FILE_BLOCK 1024
+
+/* Zero in the reply means success. Reserve the first code outside
+ * Linux's errno range for a callback failure that left errno unset. */
+static inline int stream_error(int code) {
+    if (!code) return 4096;
+    return code>0 && code<4096 ? code : 5;
+}
+
+static inline int read_binding_valid(int64_t file,int64_t thread) {
+    return file<0 && file!=INT64_MIN && thread>=0;
+}
+
+static inline int write_binding_valid(int64_t wire,int64_t len,size_t stored) {
+    return wire!=INT64_MIN && (wire<0 || wire>1) &&
+           len>LUNOX_FILE_BLOCK && (uint64_t)len==stored;
+}
+
+static inline int read_room(size_t used,size_t goal,size_t bytes) {
+    return goal && goal<=LUNOX_FILE_BLOCK && used<=bytes && goal<=bytes-used;
+}
 
 static inline int reply_frame_fits(int64_t status, int64_t value, int64_t n,
                                    int64_t pending, uint64_t limit) {
@@ -15,6 +36,7 @@ static inline int reply_frame_fits(int64_t status, int64_t value, int64_t n,
     switch (status) {
     case LX_DONE: case LX_ERROR: case LX_OUTPUT:
         return 1;
+    case LX_WRITE_STRING: return value<0 && value!=INT64_MIN && n==16;
     case LX_WRITE_FILE:
         /* A foreign callback must never observe unread worker payload. */
         return value > 0 || (value < 0 && value != INT64_MIN && n <= LUNOX_FILE_BLOCK);
@@ -30,14 +52,15 @@ static inline int reply_frame_fits(int64_t status, int64_t value, int64_t n,
     case LX_DISPOSE: case LX_EXIT: case LX_EXIT_CLOSE:
     case LX_RELEASE_COPY: case LX_RELEASE_THREAD: case LX_RELEASE_IDENTITY:
     case LX_POLL_HOOKS: case LX_READ_RANDOM: case LX_DETACH_STREAM:
-    case LX_BEGIN_READ: case LX_GROW_READ: case LX_FILE_STATE:
+    case LX_BEGIN_READ: case LX_FILE_STATE:
         return n == 0;
+    case LX_GROW_READ: return !n || (n==LUNOX_FILE_BLOCK && value==n);
     case LX_RESERVE_FINALIZERS: return !n && value > 0 && value <= 1000000;
     case LX_WARNING: return value == 0 || value == 1;
     case LX_NEW_THREAD: return n == 0 && value > 0;
     case LX_STRING_COPY: return 1;  /* includes the first empty string */
     case LX_NEW_PATTERN: return n == 0 && value == 576;
-    case LX_BUFFERED_INPUT: return n == 8 && (value == -1 || (value > 0 && value <= 1024));
+    case LX_BUFFERED_INPUT: return n == 16 && (value == -1 || (value > 0 && value <= 1024));
     case LX_INPUT: return value >= -257 && value <= 1024 && (n == 0 || n == 1 || n == 8);
     case LX_NEW_STREAM: return n == 0 && value >= 0 && value < 5;
     case LX_DISPLAY: return n == 1;

@@ -16,7 +16,7 @@ fn named(values: Values, s: &mut ApiStack, push: bool) -> Result<(i64, Vec<u8>)>
 // A hook can write a register either through a stack index or through
 // lua_setlocal, including from a nested callback. Compare representation
 // rather than Lua equality so signed zero and external owners survive.
-fn unchanged(left: &Value, right: &Value) -> bool {
+pub(in super::super) fn unchanged(left: &Value, right: &Value) -> bool {
     match (left, right) {
         (Float(a), Float(b)) => a.to_bits() == b.to_bits(),
         (Bytes(a), Bytes(b)) => Rc::ptr_eq(a, b),

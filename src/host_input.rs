@@ -1,7 +1,7 @@
 //! Read the embedding process's input stream via bounded C requests.
 //! One byte of lookahead suffices for read(0) and the number scanner.
 use super::super::host_api::read_stream;
-use super::{Format, NumberCursor, Result, Value};
+use super::{Format, NumberStep, Numeral, Result, Value, number_step};
 use std::io;
 
 fn input_count(goal: usize, done: usize) -> Option<i64> {
@@ -18,23 +18,25 @@ fn pushback(byte: u8) -> i64 {
 
 fn number(mut read: impl FnMut(i64) -> io::Result<Vec<u8>>) -> io::Result<Value> {
     let mut token = Vec::new();
-    let mut result = Value::Nil;
+    let mut state = Numeral::Start;
     while let Some(&byte) = read(1)?.first() {
-        if token.is_empty() && (byte.is_ascii_whitespace() || byte == 11) {
-            continue;
-        }
-        token.push(byte);
-        let mut cursor = NumberCursor {
-            data: &token,
-            position: 0,
-        };
-        result = cursor.number();
-        if cursor.position < token.len() {
-            read(pushback(byte))?;
-            break;
+        match number_step(state, token.len(), byte) {
+            NumberStep::Space => {}
+            NumberStep::Take(next) => {
+                state = next;
+                token.push(byte);
+            }
+            NumberStep::End => {
+                read(pushback(byte))?;
+                break;
+            }
+            NumberStep::TooLong => {
+                read(pushback(byte))?;
+                return Ok(Value::Nil);
+            }
         }
     }
-    Ok(result)
+    Ok(super::numeric(&Value::bytes(token)).unwrap_or(Value::Nil))
 }
 
 pub(super) fn one(
@@ -45,7 +47,7 @@ pub(super) fn one(
     read_field(
         &mut reserve,
         format,
-        |f, n| f(n),
+        |f, bytes| f(bytes.len()),
         |_, request| read_stream(stream, request),
     )
 }
@@ -53,7 +55,7 @@ pub(super) fn one(
 pub(super) fn read_field<C>(
     context: &mut C,
     format: &Format,
-    mut reserve: impl FnMut(&mut C, usize) -> Result<()>,
+    mut reserve: impl FnMut(&mut C, &[u8]) -> Result<()>,
     mut read: impl FnMut(&mut C, i64) -> io::Result<Vec<u8>>,
 ) -> Result<io::Result<Value>> {
     if matches!(format, Format::Number) {
@@ -62,7 +64,7 @@ pub(super) fn read_field<C>(
     let mut bytes = Vec::new();
     loop {
         if !bytes.is_empty() && matches!(format, Format::All | Format::Line(_)) {
-            reserve(context, bytes.len())?;
+            reserve(context, &bytes)?;
         }
         let request = match format {
             Format::Line(_) => -1,

@@ -1,0 +1,406 @@
+//! lparser checks lexical locations before the RHS. At runtime two
+//! different upvalue indices may share a cell after upvaluejoin.
+use vstd::prelude::*;
+
+verus! {
+type Slot=usize;
+
+struct Label {
+    text:String,
+}
+
+impl Label {
+    fn as_ref(&self) -> (out:&str)
+        ensures out@==self.text@,
+    {self.text.as_str()}
+}
+
+struct Rc {}
+
+impl Rc {
+    fn ptr_eq(slot:&Slot,written:&Slot) -> (out:bool)
+        ensures out==(*slot==*written),
+    {*slot==*written}
+}
+
+enum Operand {
+    Live(Slot),
+    Captured(Label,Slot),
+    Saved(u64),
+}
+
+spec fn conflict(op:Operand,written:Slot,upvalue:Option<&str>) -> bool {
+    match (op,upvalue) {
+        (Operand::Live(slot),None)=>slot==written,
+        (Operand::Captured(label,_),Some(name))=>label.text@==name@,
+        _=>false,
+    }
+}
+
+    fn assignment_conflict(operand: &Operand, written: &Slot, upvalue: Option<&str>) -> (out: bool)
+        ensures out==conflict(*operand,*written,upvalue),
+    {
+        // START RUST
+        match (operand, upvalue) {
+            (Operand::Live(slot), None) => Rc::ptr_eq(slot, written),
+            (Operand::Captured(label, _), Some(name)) => label.as_ref() == name,
+            _ => false,
+        }
+        // END RUST
+    }
+
+// Registers are distinct local cells. Upvalue *names* are unique in
+// the capture table. No injectivity is required of upvalue cells.
+spec fn layout(names:Seq<String>,locals:Seq<Slot>) -> bool {
+    &&& forall |i:int,j:int| 0<=i<names.len() && 0<=j<names.len() && i!=j
+        ==> (#[trigger] names[i])@!=(#[trigger] names[j])@
+    &&& forall |i:int,j:int| 0<=i<locals.len() && 0<=j<locals.len() && i!=j
+        ==> #[trigger] locals[i]!=#[trigger] locals[j]
+}
+
+spec fn location(op:Operand,names:Seq<String>,locals:Seq<Slot>,i:int) -> bool {
+    match op {
+        Operand::Live(cell)=>0<=i<locals.len() && locals[i]==cell,
+        Operand::Captured(label,_)=>0<=i<names.len() && names[i]@==label.text@,
+        Operand::Saved(_)=>true,
+    }
+}
+
+spec fn destination(written:Slot,upvalue:Option<&str>,names:Seq<String>,locals:Seq<Slot>,j:int) -> bool {
+    match upvalue {
+        Some(label)=>0<=j<names.len() && names[j]@==label@,
+        None=>0<=j<locals.len() && locals[j]==written,
+    }
+}
+
+spec fn copy(op:Operand,captured:bool,i:int,j:int) -> bool {
+    match op {
+        Operand::Live(_)=>!captured && i==j,
+        Operand::Captured(_,_)=>captured && i==j,
+        Operand::Saved(_)=>false,
+    }
+}
+
+fn compare(op:&Operand,written:&Slot,upvalue:Option<&str>,
+           Ghost(names):Ghost<Seq<String>>,Ghost(locals):Ghost<Seq<Slot>>,
+           Ghost(i):Ghost<int>,Ghost(j):Ghost<int>) -> (out:bool)
+    requires
+        layout(names,locals),
+        location(*op,names,locals,i),
+        destination(*written,upvalue,names,locals,j),
+    ensures out==copy(*op,upvalue.is_some(),i,j),
+{
+    assignment_conflict(op,written,upvalue)
+}
+
+// The field write runs after the later upvalue assignment. If x and y
+// are distinct captures joined to the same cell, x.key,y=v,t therefore
+// addresses t. With x.key,x=v,t the compiler protects the original x.
+fn joined(label:&str,name:&str,cell:Slot,previous:u64,replacement:u64)
+    -> (out:u64)
+    ensures out==if label@==name@ {previous} else {replacement},
+{
+    let base=Operand::Captured(Label{text:label.to_owned()},cell);
+    let save=assignment_conflict(&base,&cell,Some(name));
+    if save {previous} else {replacement}
+}
+}
+
+verus! {
+#[derive(Clone,Copy,PartialEq,Eq,Structural)]
+enum Place {
+    Local(usize),
+    Upvalue(usize),
+    Index(usize, usize),
+    Integer(usize, usize),
+    Field(usize, usize),
+    Upfield(usize, usize),
+}
+
+#[derive(Clone,Copy,PartialEq,Eq,Structural)]
+enum Source { Reg(usize), Up(usize), Literal(usize), Text(usize), Absent }
+
+spec fn table(place:Place) -> Source {
+    match place {
+        Place::Index(t,_)|Place::Integer(t,_)|Place::Field(t,_)=>Source::Reg(t),
+        Place::Upfield(t,_)=>Source::Up(t),
+        _=>Source::Absent,
+    }
+}
+
+spec fn key(place:Place) -> Source {
+    match place {
+        Place::Index(_,k)=>Source::Reg(k),
+        Place::Integer(_,k)=>Source::Literal(k),
+        Place::Field(_,k)|Place::Upfield(_,k)=>Source::Text(k),
+        _=>Source::Absent,
+    }
+}
+
+spec fn overwritten(src:Source,target:Place) -> bool {
+    match (src,target) {
+        (Source::Reg(i),Place::Local(j))=>i==j,
+        (Source::Up(i),Place::Upvalue(j))=>i==j,
+        _=>false,
+    }
+}
+
+spec fn redirect(src:Source,target:Place,next:usize) -> Source {
+    if overwritten(src,target) {Source::Reg(next)} else {src}
+}
+
+spec fn rewritten(before:Place,after:Place,target:Place,next:usize) -> bool {
+    &&& table(after)==redirect(table(before),target,next)
+    &&& key(after)==redirect(key(before),target,next)
+    &&& !overwritten(table(before),target) && !overwritten(key(before),target) ==> before==after
+}
+
+    fn rewrite_conflict(earlier: &mut Place, target: Place, next: usize) -> (out: bool)
+        ensures
+            out==(overwritten(table(*old(earlier)),target)||overwritten(key(*old(earlier)),target)),
+            rewritten(*old(earlier),*final(earlier),target,next),
+    {
+        // START RUST
+        match (target, *earlier) {
+            (Place::Local(r), Place::Index(table, key)) if r == table || r == key => {
+                *earlier = Place::Index(
+                    if r == table { next } else { table },
+                    if r == key { next } else { key },
+                );
+            }
+            (Place::Local(r), Place::Integer(table, key)) if r == table => {
+                *earlier = Place::Integer(next, key);
+            }
+            (Place::Local(r), Place::Field(table, key)) if r == table => {
+                *earlier = Place::Field(next, key);
+            }
+            (Place::Upvalue(i), Place::Upfield(table, key)) if i == table => {
+                *earlier = Place::Field(next, key);
+            }
+            _ => return false,
+        }
+        true
+        // END RUST
+    }
+
+// A frozen operand has been evaluated to a temporary or is a constant.
+// No later lexical local can name the temporary.
+spec fn denotes(op:Operand,src:Source,names:Seq<String>,locals:Seq<Slot>) -> bool {
+    match (op,src) {
+        (Operand::Live(slot),Source::Reg(i))=>i<locals.len() && locals[i as int]==slot,
+        (Operand::Captured(label,_),Source::Up(i))=>i<names.len() && names[i as int]@==label.text@,
+        (Operand::Saved(_),Source::Reg(i))=>i>=locals.len(),
+        (Operand::Saved(_),Source::Literal(_))=>true,
+        (Operand::Saved(_),Source::Text(_))=>true,
+        _=>false,
+    }
+}
+
+spec fn target_location(written:Slot,upvalue:Option<&str>,target:Place,
+                        names:Seq<String>,locals:Seq<Slot>) -> bool {
+    match (upvalue,target) {
+        (None,Place::Local(j))=>j<locals.len() && locals[j as int]==written,
+        (Some(label),Place::Upvalue(j))=>j<names.len() && names[j as int]@==label@,
+        _=>false,
+    }
+}
+
+proof fn same_decision(op:Operand,written:Slot,upvalue:Option<&str>,src:Source,target:Place,
+                       names:Seq<String>,locals:Seq<Slot>)
+    requires
+        layout(names,locals), denotes(op,src,names,locals),
+        target_location(written,upvalue,target,names,locals),
+    ensures conflict(op,written,upvalue)==overwritten(src,target),
+{
+    match (src,target) {
+        (Source::Reg(i),Place::Local(j))=> {
+            if i!=j && i<locals.len() {assert(locals[i as int]!=locals[j as int]);}
+        }
+        (Source::Up(i),Place::Upvalue(j))=> {
+            if i!=j {assert(names[i as int]@!=names[j as int]@);}
+        }
+        _=>{}
+    }
+}
+
+// Compare both source-side decisions against the actual compiler
+// rewrite, including a simultaneous conflict at table and key.
+fn indexed(base:&Operand,index:&Operand,written:&Slot,upvalue:Option<&str>,
+           earlier:&mut Place,target:Place,next:usize,
+           Ghost(names):Ghost<Seq<String>>,Ghost(locals):Ghost<Seq<Slot>>)
+    -> (out:(bool,bool,bool))
+    requires
+        layout(names,locals),
+        denotes(*base,table(*old(earlier)),names,locals),
+        denotes(*index,key(*old(earlier)),names,locals),
+        target_location(*written,upvalue,target,names,locals),
+    ensures
+        out.0==overwritten(table(*old(earlier)),target),
+        out.1==overwritten(key(*old(earlier)),target),
+        out.2==(out.0||out.1),
+        rewritten(*old(earlier),*final(earlier),target,next),
+{
+    proof {
+        same_decision(*base,*written,upvalue,table(*earlier),target,names,locals);
+        same_decision(*index,*written,upvalue,key(*earlier),target,names,locals);
+    }
+    let x=assignment_conflict(base,written,upvalue);
+    let y=assignment_conflict(index,written,upvalue);
+    let emitted=rewrite_conflict(earlier,target,next);
+    (x,y,emitted)
+}
+}
+
+verus! {
+spec fn needed(earlier:Place,target:Place) -> bool {
+    overwritten(table(earlier),target) || overwritten(key(earlier),target)
+}
+
+// Linear projection of the compiler's mutable iterator. A single copy
+// serves all conflicts, without skipping any operand after the first.
+fn group(places:&mut [Place],target:Place,next:usize) -> (out:bool)
+    ensures
+        final(places).len()==old(places).len(),
+        out==(exists |j:int| 0<=j<old(places).len() && needed(#[trigger] old(places)@[j],target)),
+        forall |j:int| 0<=j<old(places).len() ==>
+            rewritten(old(places)@[j],#[trigger] final(places)@[j],target,next),
+{
+    let mut save=false;
+    let mut i=0;
+    while i<places.len()
+        invariant
+            i<=places.len()==old(places).len(),
+            save==(exists |j:int| 0<=j<i && needed(#[trigger] old(places)@[j],target)),
+            forall |j:int| 0<=j<i ==>
+                rewritten(old(places)@[j],#[trigger] places@[j],target,next),
+            forall |j:int| i<=j<places.len() ==> #[trigger] places@[j]==old(places)@[j],
+        decreases places.len()-i,
+    {
+        let mut current=places[i];
+        let changed=rewrite_conflict(&mut current,target,next);
+        places[i]=current;
+        assert(changed==needed(old(places)@[i as int],target));
+        save=save||changed;
+        i+=1;
+    }
+    save
+}
+}
+
+#[path = "fragments/abc.rs"]
+mod abc;
+
+verus! {
+    fn frame_size(current: u8, dest: usize) -> (out: Option<u8>)
+        ensures
+            out.is_some() == (dest < 255),
+            out.is_some() ==> out.unwrap() >= current && out.unwrap() > dest,
+            out.is_some() ==> out.unwrap() == current || out.unwrap() == dest+1,
+    {
+        // START RUST
+        let end = u8::try_from(dest).ok()?.checked_add(1)?;
+        Some(current.max(end))
+        // END RUST
+    }
+
+spec fn source_index(target:Place) -> usize {
+    match target {
+        Place::Local(reg)=>reg,Place::Upvalue(id)=>id,_=>0usize,
+    }
+}
+
+spec fn tag(target:Place) -> u8 {
+    if target is Local {0u8} else {9u8}
+}
+
+spec fn any(earlier:Seq<Place>,target:Place) -> bool {
+    exists |j:int| 0<=j<earlier.len() && needed(#[trigger] earlier[j],target)
+}
+
+spec fn packed(word:u32,target:Place,next:usize) -> bool {
+    &&& word&127u32==tag(target)
+    &&& (word>>7)&255u32==next
+    &&& (word>>16)&255u32==source_index(target)
+    &&& (word>>24)&255u32==0
+    &&& word&32768u32==0
+}
+
+// Projection of protect's reservation and one-word emission. An absent
+// outer result is an operand overflow. An absent word is a successful
+// decision to emit no copy.
+fn issue(places:&mut [Place],target:Place,next:usize,current:u8)
+    -> (out:Option<(Option<u32>,u8,usize)>)
+    ensures
+        out.is_some()==(!any(old(places)@,target) || (next<255 && source_index(target)<=255)),
+        !any(old(places)@,target) ==> out==Some((None,current,next)),
+        out.is_some() && any(old(places)@,target) ==> ({
+            let (word,size,after)=out.unwrap();
+            &&& word.is_some() && packed(word.unwrap(),target,next)
+            &&& size>=current && next<size
+            &&& size==current || size==next+1
+            &&& after==next+1
+        }),
+        final(places).len()==old(places).len(),
+        forall |j:int| 0<=j<old(places).len() ==>
+            rewritten(old(places)@[j],#[trigger] final(places)@[j],target,next),
+{
+    if !group(places,target,next) {return Some((None,current,next));}
+    let (opcode,src)=match target {
+        Place::Local(reg)=>(0u8,reg),
+        Place::Upvalue(id)=>(9u8,id),
+        _=>{
+            proof {
+                let j=choose |j:int| 0<=j<old(places).len() && needed(old(places)@[j],target);
+                assert(!needed(old(places)@[j],target));
+            }
+            return None;
+        }
+    };
+    let size=frame_size(current,next)?;
+    let b=u8::try_from(src).ok()?;
+    let word=abc::encode(opcode,next as u8,b,0,false);
+    Some((Some(word),size,next+1))
+}
+
+spec fn valid(target:Place,registers:Seq<u64>,captures:Seq<u64>) -> bool {
+    match target {
+        Place::Local(r)=>r<registers.len(),
+        Place::Upvalue(i)=>i<captures.len(),
+        _=>false,
+    }
+}
+
+spec fn read(target:Place,registers:Seq<u64>,captures:Seq<u64>) -> u64 {
+    match target {
+        Place::Local(r)=>registers[r as int],
+        Place::Upvalue(i)=>captures[i as int],
+        _=>0u64,
+    }
+}
+
+// Execute the decoded MOVE or GETUPVAL in a frame with the reserved
+// slot already present. Capture contents are sampled at instruction time.
+fn save(places:&mut [Place],target:Place,next:usize,current:u8,
+        regs:&mut [u64],captures:&[u64]) -> (out:bool)
+    requires
+        valid(target,old(regs)@,captures@),source_index(target)<=255,
+        next<255,next<old(regs).len(),
+        target is Local ==> source_index(target)<next,
+    ensures
+        out==any(old(places)@,target),
+        final(regs)@==if out {
+            old(regs)@.update(next as int,read(target,old(regs)@,captures@))
+        } else {old(regs)@},
+        forall |j:int| 0<=j<old(places).len() ==>
+            rewritten(old(places)@[j],#[trigger] final(places)@[j],target,next),
+{
+    let result=issue(places,target,next,current);
+    let (word,_,_)=result.unwrap();
+    let Some(word)=word else {return false;};
+    let a=((word>>7)&255u32) as usize;
+    let b=((word>>16)&255u32) as usize;
+    let value=if word&127u32==0 {regs[b]} else {captures[b]};
+    regs[a]=value;
+    true
+}
+}

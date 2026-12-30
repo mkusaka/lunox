@@ -13,6 +13,7 @@ ROOT = Path(__file__).resolve().parents[1]
 KERNELS = [
     ("debug", "debug_indices", "debug_integer"),
     ("debug", "debug_indices", "upvalue_replacement"),
+    ("bytevm", "fragments/debug_join", "direct_captures"),
     ("locals", "debug_indices", "temporary"),
     ("ops", "fragments/registration", "truth"),
     ("vm", "fragments/registration", "needs_close"),
@@ -92,9 +93,16 @@ KERNELS = [
     ("host_api", "host_stack", "replace_thread"),
     ("host_api", "host_stack", "stack_target"),
     ("host_api", "host_stack", "call_prefix"),
+    ("host_api", "host_stack", "transfer_prefix"),
     ("host_api", "host_stack", "thread_prefix"),
     ("host_api", "host_stack", "frame_target"),
     ("host_api", "host_stack", "reserve_stack"),
+    ("host_files", "host_input", "read_binding"),
+    ("host_files", "host_input", "write_binding"),
+    ("host_files", "host_input", "block_fits"),
+    ("host_files", "host_input", "promotion_request"),
+    ("reader", "host_input", "number_step"),
+    ("reader", "host_input", "number_span"),
     ("reader", "host_input", "callback_values"),
     ("reader", "host_input", "write_end"),
     ("reader", "host_input", "line_tail"),
@@ -105,12 +113,14 @@ KERNELS = [
     ("host_input", "host_input", "input_count"),
     ("host_input", "host_input", "pushback"),
     ("host_api", "host_input", "stdin_reply_fits"),
+    ("host_api", "host_input", "stream_errno"),
     ("coroutine", "host_threads", "resume_count"),
     ("chunk", "fragments/constants", "string_budget"),
     ("chunk", "fragments/constants", "string_field"),
     ("debug", "host_upvalues", "next_upvalue"),
     ("codegen", "fragments/constants", "constant_words"),
     ("codegen", "fragments/constants", "short_constant"),
+    ("codegen", "fragments/constants", "can_emit_self"),
     ("codegen", "fragments/constants", "frame_size"),
     ("codegen", "fragments/lowering", "immediate_pair"),
     ("lowering", "fragments/lowering", "immediate"),
@@ -136,6 +146,9 @@ KERNELS = [
     ("gc", "concat", "charge"),
     ("validate", "concat", "register_span"),
     ("vm", "selection", "select_offset"),
+    ("vm", "assignment", "assignment_conflict"),
+    ("codegen", "assignment", "rewrite_conflict"),
+    ("codegen", "assignment", "frame_size"),
     ("table_growth", "identity", "slot_key"),
     ("table_growth", "identity", "array_offset"),
     ("storage", "identity", "dense_run"),
@@ -225,6 +238,10 @@ KERNELS = [
 def check(module, model, name):
     rust = (ROOT / "src" / f"{module}.rs").read_text(encoding="utf8")
     verus = (ROOT / "verification" / f"{model}.rs").read_text(encoding="utf8")
+    if name == "block_fits":
+        constant = "const FILE_BLOCK: usize = 1024;"
+        if rust.count(constant) != 1 or verus.count(constant) != 1:
+            raise ValueError("file block size diverged from the proof")
     if name == "resume_count":
         host = (ROOT / "src/host_api.rs").read_text(encoding="utf8")
         publish = """            let caller = self.threads.current;
@@ -289,6 +306,28 @@ def check(module, model, name):
 """
         if host.count(publish) != 1 or host.count(restore) != 1 or host.index(publish) >= host.index(restore):
             raise ValueError("direct thread handoff changed")
+    if name == "number_step":
+        for variant in ("Numeral", "NumberStep"):
+            declaration, = re.findall(rf"^enum {variant} \{{.*?^\}}$", rust, re.S | re.M)
+            if verus.count(indent(declaration, "    ")) != 1:
+                raise ValueError(f"{variant} declaration differs from the scanner proof")
+    if name == "number_span":
+        annotated = """        while end < data.len()
+            invariant
+                start<=end<=data.len(),
+                end-start<=200,
+                prefix(data@,end as int)==Some((state,start as int)),
+            decreases data.len()-end,
+        {
+            assert(prefix(data@,end+1)==match step(state,end-start,data@[end as int]) {
+                NumberStep::Space => Some((state,start+1)),
+                NumberStep::Take(next) => Some((next,start as int)),
+                _ => None,
+            });
+"""
+        if verus.count(annotated) != 1:
+            raise ValueError("number scanner loop annotations changed")
+        verus = verus.replace(annotated, "        while end < data.len() {\n")
     if name == "valid_captures":
         annotated = """        while i < items.len()
             invariant
@@ -927,6 +966,7 @@ def check(module, model, name):
                     self.api_closures.remove(&id);
                     self.threads.forget_wrapper(id);
                     self.byte_functions.remove(&id);
+                    self.upvalue_ids.joined.remove(&id);
                     self.free_functions.push(id);
                 }
                 Object::Thread(_) => {} // detached atomically during marking
@@ -1050,7 +1090,7 @@ def check(module, model, name):
         if let Some(id) = self.owner {
             visit(&Value::Function(id));
         }
-        for cell in self.regs.iter().chain(&self.function.upvalues) {
+        for cell in self.regs.iter().chain(self.direct_captures()) {
             visit(&cell.borrow());
         }
         pending_results(&self.closing).iter().for_each(&mut *visit);
@@ -1085,7 +1125,7 @@ def check(module, model, name):
         if verus.count(clauses) != 1:
             raise ValueError("bind_slots annotations changed")
         verus = verus.replace(clauses, "        while slots.len() < items.len() {")
-        call = "let upvalues = bind_slots(&proto.upvalues, &r.regs, &f.upvalues)?;"
+        call = "let upvalues = bind_slots(&proto.upvalues, &r.regs, self.live_upvalues(r))?;"
         if rust.count(call) != 1:
             raise ValueError("closure binding inputs changed")
     if name == "add_name":
@@ -1151,6 +1191,121 @@ def check(module, model, name):
         Ok(Value::UpvalueId(self.next))"""
         if rust.count(catalog) != 1:
             raise ValueError("review upvalue ID liveness filter and token reuse")
+    if name == "direct_captures":
+        # failed_slots.rs models the zips and the representation comparison.
+        host = (ROOT / "src/host_api.rs").read_text(encoding="utf8")
+        debug = (ROOT / "src/host_debug.rs").read_text(encoding="utf8")
+        load = """        let count = self.regs.len().min(slots.len());
+        for (cell, value) in self.regs.iter().zip(&mut slots[..count]) {
+            *value = cell.borrow().clone();
+        }
+        slots[..count].to_vec()"""
+        sync = """        for (i, (cell, value)) in self.regs.iter().zip(slots).enumerate() {
+            let next = std::mem::replace(value, Value::Nil);
+            if loaded
+                .get(i)
+                .is_none_or(|old| !super::host_api::unchanged(old, &next))
+            {
+                cell.replace(next);
+            }
+        }"""
+        same = """    match (left, right) {
+        (Float(a), Float(b)) => a.to_bits() == b.to_bits(),
+        (Bytes(a), Bytes(b)) => Rc::ptr_eq(a, b),
+        _ => left == right,
+    }"""
+        expose = """            let loaded = if (!current || self.depth == 0)
+                && let Some(frame) = self.threads.failed_lua(id)
+            {
+                frame.load_error_slots(&mut stack.values)
+            } else {
+                vec![]
+            };"""
+        restore = """            if (!current || self.depth == 0)
+                && let Some(frame) = self.threads.failed_lua(id)
+            {
+                frame.sync_error_slots(&mut stack.values, &loaded);
+            }"""
+        if (rust.count(load) != 1 or rust.count(sync) != 1 or debug.count(same) != 1
+                or host.count(expose) != 1 or host.count(restore) != 1
+                or host.index(expose) > host.index(restore)):
+            raise ValueError("review failed register stack and open cell reconciliation")
+        source = (ROOT / "src/vm.rs").read_text(encoding="utf8")
+        collector = (ROOT / "src/gc.rs").read_text(encoding="utf8")
+        resolve = """        if let Some(current) = self.rebound(vm)
+            && self.captured_slot(name, slot)
+            && let Some(replacement) = current.locals.get(name)
+        {
+            return replacement;
+        }
+        slot"""
+        refresh = """        self.mark = Some(
+            vm.roots
+                .frame(self.mark, &self.regs, self.direct_captures()),
+        );
+        if let Some(id) = self.owner {
+            vm.roots.value(&Value::Function(id));
+        }"""
+        roots = """        if let Some(owner) = owner {
+            self.objects.push(Object::Function(owner));
+        } else {
+            self.slots.extend(env.locals.values().cloned());
+        }
+        self.slots
+            .extend(env.bindings.iter().map(|(_, s)| s.clone()));"""
+        if (source.count(resolve) != 1 or collector.count(roots) != 1
+                or rust.count(refresh) != 1 or rust.count("self.live_upvalue(r, ") != 4
+                or source.count("env.resolve(self, name, slot)") < 3
+                or source.count("env.rebound(self).is_none()") != 1):
+            raise ValueError("review capture binding identity or owner roots")
+        methods = re.findall(r"^    fn direct_captures\(.*?^    \}$", rust, re.M | re.S)
+        if len(methods) != 1:
+            raise ValueError("expected a single direct captures method")
+        rust = dedent(methods[0])
+    if name == "rewrite_conflict":
+        dispatch = """        let (opcode, src) = match target {
+            Place::Local(reg) => ("MOVE", reg),
+            Place::Upvalue(id) => ("GETUPVAL", id),
+            _ => return Ok(()),
+        };
+        let mut save = false;
+        for earlier in places {
+            save |= rewrite_conflict(earlier, target, *next);
+        }
+        if save {
+            self.register(*next)?;
+            self.emit(opcode, *next, src, 0)?;
+            *next += 1;
+        }"""
+        bytevm = (ROOT / "src/bytevm.rs").read_text(encoding="utf8")
+        capture = """                Opcode::Getupval => {
+                    let value = self.live_upvalue(r, b)?.borrow().clone();
+                    r.write(a, value)?;
+                }"""
+        if (rust.count(dispatch) != 1
+                or rust.count("self.emit_k(op, a, b, c, false)") != 1
+                or rust.count("frame_size(self.proto.max_stack, dest)") != 1
+                or bytevm.count(capture) != 1
+                or bytevm.count("Opcode::Move => r.write(a, r.read(b)?)?,") != 1):
+            raise ValueError("review shared assignment temporary emission and dispatch")
+    if name == "assignment_conflict":
+        compiler = (ROOT / "src/codegen.rs").read_text(encoding="utf8")
+        protect = """                let upvalue = env.captured_slot(name, written).then_some(name.as_str());
+                let written = env.resolve(self, name, written).clone();
+                let mut saved = false;
+                for earlier in &mut places {
+                    if let Target::Field(base, key) = earlier {
+                        saved |= base.protect(&written, upvalue);
+                        saved |= key.protect(&written, upvalue);
+                    }
+                }"""
+        if (rust.count(protect) != 1
+                or rust.count("if assignment_conflict(self, written, upvalue) {") != 1
+                or compiler.count("(Place::Local(r), Place::Index(table, key)) if r == table || r == key") != 1
+                or compiler.count("(Place::Local(r), Place::Integer(table, key)) if r == table") != 1
+                or compiler.count("(Place::Local(r), Place::Field(table, key)) if r == table") != 1
+                or compiler.count("(Place::Upvalue(i), Place::Upfield(table, key)) if i == table") != 1):
+            raise ValueError("review indexed assignment conflict handling")
     if name == "upvalue_replacement":
         access = """            "debug.getupvalue" | "debug.setupvalue" => {
                 let replacement = if name == "debug.setupvalue" {
@@ -1785,14 +1940,58 @@ def check(module, model, name):
         if len(methods) != 1:
             raise ValueError("expected one GC root slot method")
         rust = dedent(methods[0])
+    if name == "can_emit_self":
+        constant = "const MAX_SHORT_STRING: usize = 40;"
+        if constant not in (ROOT / "src/chunk.rs").read_text() or constant not in verus:
+            raise ValueError("review SELF key length limit")
+        choice = 'if can_emit_self(k, key.len()) {\n                    self.emit("SELF", base, receiver, k)?;'
+        diagnosis = "!crate::codegen::can_emit_self(index, name.len())"
+        if choice not in rust or diagnosis not in (ROOT / "src/diagnostics.rs").read_text():
+            raise ValueError("review SELF lowering and method classification")
+    if name == "transfer_prefix":
+        for count in ("results", "b"):
+            if rust.count(f"transfer_prefix(s.values.len(), count({count})?)") != 1:
+                raise ValueError("review host result and yield transfer boundaries")
+        prefix = (
+            'slots.extend( s.values[..start] .iter() .map(|value| '
+            '(temporary.clone(), Rc::new(RefCell::new(value.clone())))), );'
+        )
+        if prefix not in " ".join(rust.split()) or rust.count('s.values.split_off(start)') < 2:
+            raise ValueError("review hook stack prefix")
+        debug = (ROOT / "src/debug.rs").read_text()
+        if debug.count("frame.transfer = (base + 1, count);") != 1:
+            raise ValueError("review one-based transfer indexes")
     if name == "next_redirect":
-        blocks = re.findall(r"^    // BEGIN REDIRECT\n(.*?)^    // END REDIRECT$", verus, re.M | re.S)
-        methods = re.findall(r"^    pub\(super\) fn call_redirect\(.*?^    \}", rust, re.M | re.S)
-        if len(blocks) != 1 or len(methods) != 1:
-            raise ValueError("expected one call redirect and one model excerpt")
-        excerpt = "\n".join(line.removeprefix("    // ") for line in blocks[0].splitlines())
-        if dedent(methods[0]) != excerpt:
-            raise ValueError("review handler lookup and redirect error precedence")
+        debug = (ROOT / "src/debug.rs").read_text()
+        for label, source, signature in (
+            ("REDIRECT", rust, "pub(super) fn call_redirect"),
+            ("PREFLIGHT", rust, "pub(super) fn check_call_chain"),
+            ("PEER", debug, "fn peer_entry"),
+        ):
+            block = rf"^    // BEGIN {label}\n(.*?)^    // END {label}$"
+            method = rf"^    {re.escape(signature)}\(.*?^    \}}"
+            blocks = re.findall(block, verus, re.M | re.S)
+            methods = re.findall(method, source, re.M | re.S)
+            if len(blocks) != 1 or len(methods) != 1:
+                raise ValueError(f"expected one {signature} and one model excerpt")
+            excerpt = "\n".join(line.removeprefix("    // ") for line in blocks[0].splitlines())
+            if dedent(methods[0]) != excerpt:
+                raise ValueError(f"review {signature} lookup, ordering and error precedence")
+        order = (
+            "self.peer_entry(f, &mut args)?",
+            'let exposed = self.transfer_values("call", &mut args)?;',
+            "self.dispatch(f, args, !exposed, redirects)",
+        )
+        if any(debug.count(step) != 1 for step in order) or sorted(order, key=debug.index) != list(order):
+            raise ValueError("review callback resolution before transfer hooks")
+        vm = (ROOT / "src/vm.rs").read_text()
+        for dispatch in ("Flow", "bytevm::ByteExit"):
+            if not re.search(
+                rf"{dispatch}::TailCall\(target, values\)\s+if self\.tail_keeps_caller\(&target\) =>\s*"
+                r"\{\s*return self\.call\(target, values\);\s*\}",
+                vm,
+            ):
+                raise ValueError(f"review {dispatch} native caller retention")
         for file, receiver, target, dispatch in (
             ("vm", "f", "target", "f = target;"),
             ("coroutine", "target", "method", "action = ByteExit::TailCall(method, args);"),

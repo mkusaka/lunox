@@ -534,19 +534,28 @@ impl Frame {
     }
 
     #[cfg(feature = "c-host")]
-    pub(super) fn load_error_slots(&self, slots: &mut [Value]) {
+    pub(super) fn load_error_slots(&self, slots: &mut [Value]) -> Values {
         // A closure on another thread may have changed an open upvalue.
-        for (cell, value) in self.regs.iter().zip(slots) {
+        let count = self.regs.len().min(slots.len());
+        for (cell, value) in self.regs.iter().zip(&mut slots[..count]) {
             *value = cell.borrow().clone();
         }
+        slots[..count].to_vec()
     }
 
     #[cfg(feature = "c-host")]
-    pub(super) fn sync_error_slots(&self, slots: &mut [Value]) {
-        // Between requests, the register is the single owner of its
-        // value. Keep only the slot position and the extra error values.
-        for (cell, value) in self.regs.iter().zip(slots) {
-            cell.replace(std::mem::replace(value, Value::Nil));
+    pub(super) fn sync_error_slots(&self, slots: &mut [Value], loaded: &[Value]) {
+        // A call or setupvalue on the failed thread itself can update
+        // an open cell while the API prefix still holds its old image.
+        // Import new or edited slots and leave untouched aliases live.
+        for (i, (cell, value)) in self.regs.iter().zip(slots).enumerate() {
+            let next = std::mem::replace(value, Value::Nil);
+            if loaded
+                .get(i)
+                .is_none_or(|old| !super::host_api::unchanged(old, &next))
+            {
+                cell.replace(next);
+            }
         }
     }
 
@@ -592,10 +601,21 @@ impl Frame {
         self.refresh(vm);
     }
 
+    // An owner traces the live closure and its current upvalues.
+    // Tracing its original snapshot too would retain detached values
+    // after upvaluejoin, including while the frame is suspended.
+    fn direct_captures(&self) -> &[Slot] {
+        if self.owner.is_some() {
+            &[]
+        } else {
+            &self.function.upvalues
+        }
+    }
+
     fn refresh(&mut self, vm: &mut Lua) {
         self.mark = Some(
             vm.roots
-                .frame(self.mark, &self.regs, &self.function.upvalues),
+                .frame(self.mark, &self.regs, self.direct_captures()),
         );
         if let Some(id) = self.owner {
             vm.roots.value(&Value::Function(id));
@@ -613,7 +633,7 @@ impl Frame {
         if let Some(id) = self.owner {
             visit(&Value::Function(id));
         }
-        for cell in self.regs.iter().chain(&self.function.upvalues) {
+        for cell in self.regs.iter().chain(self.direct_captures()) {
             visit(&cell.borrow());
         }
         pending_results(&self.closing).iter().for_each(&mut *visit);
@@ -968,10 +988,12 @@ impl Lua {
         let main = self.alloc_function(None);
         self.byte_functions.insert(main, function.clone());
         self.debug_state.push(Value::Function(main));
-        let result = self.run_proto(function, args).and_then(|exit| match exit {
-            ByteExit::Return(values) => Ok(values),
-            ByteExit::TailCall(target, args) => self.call(target, args),
-        });
+        let result = self
+            .run_proto(function, args, Some(main))
+            .and_then(|exit| match exit {
+                ByteExit::Return(values) => Ok(values),
+                ByteExit::TailCall(target, args) => self.call(target, args),
+            });
         let result = result.map_err(|err| self.command_error(err));
         self.debug_state.pop();
         self.debug_state.root_source = previous;
@@ -980,8 +1002,14 @@ impl Lua {
         result
     }
 
-    pub(super) fn run_proto(&mut self, f: Rc<ByteFn>, args: Values) -> Result<ByteExit> {
+    pub(super) fn run_proto(
+        &mut self,
+        f: Rc<ByteFn>,
+        args: Values,
+        owner: Option<usize>,
+    ) -> Result<ByteExit> {
         let mut frame = Frame::new(f, args)?;
+        frame.owner = owner;
         let result = self.run_frame(&mut frame);
         if let Err(message) = &result
             && frame.normal_close()
@@ -1054,6 +1082,22 @@ impl Lua {
         self.prepare_binary_fallback(event, left, right)
     }
 
+    fn live_upvalues<'a>(&'a self, frame: &'a Frame) -> &'a [Slot] {
+        if !self.upvalue_ids.joined.is_empty()
+            && let Some(id) = frame.owner
+            && let Some(cells) = self.upvalue_ids.joined.get(&id)
+        {
+            return cells;
+        }
+        &frame.function.upvalues
+    }
+
+    fn live_upvalue<'a>(&'a self, frame: &'a Frame, index: usize) -> Result<&'a Slot> {
+        self.live_upvalues(frame)
+            .get(index)
+            .ok_or_else(|| "invalid upvalue".into())
+    }
+
     fn step_frame_inner(&mut self, r: &mut Frame) -> Result<Step> {
         r.refresh(self);
         let f = r.function.clone();
@@ -1061,7 +1105,6 @@ impl Lua {
         let fixed = usize::from(p.num_params);
         let varargs = r.varargs.clone();
         let extra = varargs.as_ref();
-        let up = |i: usize| f.upvalues.get(i).ok_or("invalid upvalue");
         let mut skip_hook = match r.suspension.paused_hook.take() {
             Some(Pause::Arithmetic(helper, target)) => {
                 let op = self.arithmetic_helper(r, helper)?;
@@ -1183,11 +1226,11 @@ impl Lua {
                     }
                 }
                 Opcode::Getupval => {
-                    let value = up(b)?.borrow().clone();
+                    let value = self.live_upvalue(r, b)?.borrow().clone();
                     r.write(a, value)?;
                 }
                 Opcode::Setupval => {
-                    up(b)?.replace(r.read(a)?);
+                    self.live_upvalue(r, b)?.replace(r.read(a)?);
                 }
                 Opcode::Gettabup
                 | Opcode::Gettable
@@ -1195,7 +1238,7 @@ impl Lua {
                 | Opcode::Getfield
                 | Opcode::SelfOp => {
                     let base = if name == Opcode::Gettabup {
-                        up(b)?.borrow().clone()
+                        self.live_upvalue(r, b)?.borrow().clone()
                     } else {
                         r.read(b)?
                     };
@@ -1220,7 +1263,7 @@ impl Lua {
                 }
                 Opcode::Settabup | Opcode::Settable | Opcode::Seti | Opcode::Setfield => {
                     let base = if name == Opcode::Settabup {
-                        up(a)?.borrow().clone()
+                        self.live_upvalue(r, a)?.borrow().clone()
                     } else {
                         r.read(a)?
                     };
@@ -1378,8 +1421,7 @@ impl Lua {
                         // A native tail callee returns through the trailing
                         // open RETURN. Its caller stays inspectable across
                         // a yield and receives a normal return hook.
-                        if matches!(callee, Value::Native(_))
-                            && native_tail_return(&p.code, r.pc, a)?
+                        if self.tail_keeps_caller(&callee) && native_tail_return(&p.code, r.pc, a)?
                         {
                             r.suspension.waiting = Some(Destination::Results(a, 0));
                             return Ok(Step::Call(callee, argv, None));
@@ -1436,7 +1478,7 @@ impl Lua {
                 }
                 Opcode::Closure => {
                     let proto = p.protos.get(ins.bx()).ok_or("invalid prototype")?.clone();
-                    let upvalues = bind_slots(&proto.upvalues, &r.regs, &f.upvalues)?;
+                    let upvalues = bind_slots(&proto.upvalues, &r.regs, self.live_upvalues(r))?;
                     let id = self.guest_function(None)?;
                     #[cfg(all(feature = "c-host", target_os = "linux"))]
                     if self.peer.is_some() {

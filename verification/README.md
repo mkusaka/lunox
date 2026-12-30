@@ -239,12 +239,35 @@ proof checks the ordered argument frame for explicit methods, default
 streams and iterator control arguments. Each Lua value has an opaque
 token preserved by cloning. The proof assumes space for two additional
 slots and a valid caller kind. Closure sharing, libc behavior and nested
-stack operations are exercised by the C fixture. The count-read proof
+stack operations are exercised by the C fixture. The promotion proof
+bounds the copied prefix by the source slice. Only the first complete
+1024-byte block can carry bytes when moving into a userdata box. Each
+accepted growth reply leaves room for the next block. The CBMC reply
+harness checks the corresponding C frame lengths and the non-wrapping
+addition of each received block under the stdio count contract. A
+buffered input request carries exactly two 64-bit words identifying
+the file and active coroutine. The reply harness checks that width
+and rejects a peek or pushback in this request class. The worker and
+the C guard independently check the file's negative encoding and
+nonnegative thread ID. Verus proves the encoder's inverse for all
+representable IDs. CBMC checks decoding and signed negation on LP64.
+The transport must preserve the two little-endian words in order.
+The count-read proof
 shows that a nonempty accepted chunk advances without exceeding the
 requested length. For each write reply the checked worker accepts only
 nonnegative progress within the requested size and a representable
 cumulative count. Success requires a complete write. CBMC checks the
 corresponding 1024-byte C block accumulator, including short writes.
+For a longer argument Verus checks the encoder and its inverse over
+representable string handles and LP64 lengths. CBMC checks the two-word
+request, sentinel rejection, equality with the live string's length
+and conversion of a bounded `fwrite` count. The C fixture checks single
+dispatch, external storage identity and reentrant collection.
+The C and Rust models check that Linux errno values 1 through 4095
+survive a failure reply. A zero errno maps to wire code 4096 and
+back to zero, distinct from successful transport and from the input
+allocation-failure marker. The C fixture checks silent read, seek and
+partial write failures, including a write through a published string.
 The same Verus file checks encoding and recovery of standard
 stream and operation pairs for writes, buffer modes and seeks, reserving
 seek command 9 for stdin flush. The [reply harness](host_reply.c) checks
@@ -255,6 +278,11 @@ preserves the original bit pattern, including for negative arguments. The [CBMC 
 rejection of every other signed command outside 0–9. These checks
 assume correctly framed messages. Actual C I/O, redirected descriptors
 and the number parser are covered by the shared cursor test.
+The scanner proof checks every phase and input byte against an independent
+C-locale transition table. For arbitrary finite slices it establishes the
+consumed prefix, the first unconsumed byte and the 200-byte limit excluding
+leading spaces. Buffered and host readers use the same transition.
+The proof excludes the library's numeric conversion and the host transport.
 
 [host_stack.rs](host_stack.rs) checks explicit C API stack requests
 against the one-million-slot limit, including the private function
@@ -277,6 +305,12 @@ the wire frame and the function slot stays below the visible arguments.
 The check assumes a well-formed caller prefix and a direct call without
 a suspended intermediate frame. The C shrink harness separately checks
 that a proposed shrink preserves the current top and reserved positions.
+The same file checks the executable prefix calculation shared by C return
+and yield. The sequence proof relates a saved prefix to the resumed
+arguments and one-based result slots. The C hook test removes the
+receiver's metatable and runs collection during callback entry, then
+checks frame identities across suspension, continuation and return.
+It also inspects argument and result slots through `lua_getlocal`.
 The production census starts with one default stack per live thread and
 one LP64 state block per child. Replacing a default cost with an approved
 capacity preserves the sum and its bound, including on shrink. `census`
@@ -1675,6 +1709,11 @@ retain their own argument numbers, that a method reports the next slot
 as self and that ordinary arguments are numbered without underflow.
 `tests/lua/table-sites.lua` compares lexical names in aliases, method
 calls and native tail returns with the C runtime.
+The [SELF decision](fragments/constants.rs) uses the same checked key
+length and constant index in lowering and source diagnostics. Tests
+compare nested source, dumped and stripped callers at indices 255 and
+256, including a name reused in a larger pool. Equality of the entire
+constant pool with the C compiler is outside this decision proof.
 
 The [call redirect proof](redirect.rs) checks the four-bit redirect
 counter and the ordering of all receivers before the original arguments.
@@ -1683,6 +1722,15 @@ a non-function without a handler raises a type error, and a sixteenth
 redirect exceeds the limit. The checker compares the counter body
 verbatim and pins handler lookup and receiver insertion in both dispatch
 paths. The path proof assumes stable raw handlers before invocation.
+For the same heap, the preflight proof shows that omitting receiver
+insertion still selects exactly the C callback reached by dispatch,
+including failed lookups and overlong chains. The checker pins the
+preflight loop, hook setup and both native tail exits. Once a callback
+is resolved, `peer_hook` permits arbitrary handler changes and argument
+replacement during entry, assuming the selected C function remains
+callable. Its identity and receiver count survive. The C fixture checks actual
+stack levels, names, extra receivers and errors for five kinds of tail
+call from source and dumped code.
 
 The same model resolves `__index` and `__newindex` against a fixed
 heap of raw handlers. It checks the first non-forwarding receiver,
@@ -2167,6 +2215,37 @@ argument and every other address stays unchanged. Absent upvalues
 and argument errors preserve the heap. Upvalue name lookup and
 closure resolution remain outside this projection.
 
+[Active upvalue joins](fragments/debug_join.rs) resolve the source
+address before changing the destination, including a join within one
+closure. Other owner rows stay intact. An existing frame observes the
+joined cell, while a distinct lexical shadow retains its own address.
+This assumes valid owner and cell indices and a consistent initial
+override table. The checked `direct_captures` selector keeps direct
+captures for unowned frames. Owned frames trace the canonical closure
+instead. Given its current capture list, a detached address absent
+from that list contributes a root only through an independent binding.
+Source checks guard the lexical override and owner-root paths. The
+model does not establish owner assignment or heap graph traversal.
+Integration cases cover assignments whose right side joins the target,
+nested captures, suspended calls, main environments and collection
+of former values kept only in a weak table. The `join_then_setup`
+composition checks that a subsequent write via the joined destination
+updates exactly the source address, even when both indices are in one
+closure. A distinct original destination cell remains unchanged.
+
+### Repeated upvalue joins and owner reuse
+
+[joined.rs](joined.rs) compares frame snapshots with a canonical map
+from function identity to cell identities. A sparse override must
+match its owner's current row. Each active or suspended frame must
+resolve that same row. A join reads the original source cell before
+replacing the destination, including for two indices of one closure.
+The proof preserves this relation over arbitrary finite traces of
+joins, frame entry and removal, and recycling after the last frame
+has gone. Reuse clears the previous override even if the new function
+has different arity. This assumes a complete live-frame inventory and
+correct root discovery. It models identity, not the payload of a cell
+or the concrete collector.
 
 ### Reentrant API calls between threads
 
@@ -2180,3 +2259,68 @@ exchange sites. The model assumes normal transport and completed swaps.
 It does not prove hook delivery, rooting, close marker validity, or
 upvalue mutation. C differential tests exercise these stack edits,
 collection, the error return, and updates to a parent's captured cell.
+
+## Indexed assignment conflicts
+
+[The assignment model](assignment.rs) verifies the production
+`assignment_conflict` decision. It projects local cell identity to
+address equality and captured names to their text. For distinct local
+registers and a capture table with unique names, the source decision
+agrees with the compiler's same-register or same-upvalue test. This
+still holds when different upvalues alias one cell. In
+`x.field, y = value, table`, if x and y are different joined captures,
+the field store reaches the newly assigned table. For the same capture
+the compiler saves the original table. The checker guards both operand
+positions and the four compiler cases. This result assumes lexical
+resolution and excludes metamethod effects.
+
+The verified compiler helper `rewrite_conflict` separately redirects
+the table register, key register or both and leaves constant operands
+untouched. An upvalue conflict redirects the table to a saved register
+while preserving its string key. The `indexed` proof compares both
+executable decisions given the resolved locations, including frozen
+temporaries beyond the local register range. A loop model derives that
+all affected earlier targets share one temporary and request a copy
+exactly when some operand conflicts. The checker guards the compiler
+iteration and emission sites.
+
+The `issue` model uses the checked `frame_size` helper and ABC encoder.
+It handles no-copy, register or operand overflow, and a single emitted
+MOVE or GETUPVAL. It derives operand positions, frame growth and the
+next temporary index. Given valid source indices and storage for the
+reserved temporary, `save` decodes that word and proves the temporary
+contains the pre-assignment value and other registers are unchanged.
+This models successful frame allocation and the capture view available
+at instruction time. Later guest code and hooks remain separate.
+
+The metadata handoff in `host_threads.rs` distinguishes absent records
+from empty ones. It models the close list and the parked pair of status
+and upvalue identities independently. On entry the active caller has
+no parked record. The child borrows its own record exactly when present.
+Assuming nested requests preserve the set of parked keys, the caller's
+record exists at return and the original key set is restored, including
+the case where a previously active ancestor is borrowed. Frame contents
+may change. Close lists follow a different rule. The child's list is
+published unconditionally and the saved caller entry is restored with
+its original presence. These are map transition properties. They do
+not establish the validity of individual markers or the effects of
+closing a resource.
+
+### Failed Lua register frames on the C API stack
+
+`failed_slots.rs` proves by induction over the exposed prefix that loading
+and committing an unedited row preserves every register and the next API
+view. For an arbitrary subsequent stack length, changed or newly exposed
+slots are imported, unchanged positions observe writes through open
+upvalues, and the overlapping API storage is cleared to nil. Registers
+and error values outside the overlap are preserved. The model uses
+distinct register cells and opaque representation identities, including
+float bits and byte owners. It assumes the same failed frame when a
+previous image is available. It models the two snapshots at the API
+boundary and does not establish an ordering of intermediate writes that
+leave identical snapshots or prove allocator liveness.
+
+The source checker anchors the load and commit loops, comparator and
+request boundaries. The C fixture `captured_error_slots` checks writes
+through the exposed stack, a closure on a second thread, a protected
+call on the failed thread itself, and direct `lua_setupvalue` before GC.

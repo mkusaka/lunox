@@ -154,6 +154,7 @@ mod host_control;
 mod host_copies;
 #[path = "host_debug.rs"]
 mod host_debug;
+pub(super) use host_debug::unchanged;
 #[path = "host_display.rs"]
 mod host_display;
 #[path = "host_gmatch.rs"]
@@ -279,14 +280,23 @@ pub(super) fn read_stream(stream: &[u8], request: i64) -> std::io::Result<Vec<u8
     input_result(request, error, chunk)
 }
 
+// The transport uses zero for success. A callback can fail without
+// setting errno. Negative one is the input marker reservation failure.
+pub(crate) fn stream_errno(raw: i64) -> i32 {
+    match raw {
+        -1 => -1,
+        1..=4095 => raw as i32,
+        4096 => 0,
+        _ => 5,
+    }
+}
+
 fn input_result(request: i64, error: i64, chunk: Vec<u8>) -> std::io::Result<Vec<u8>> {
     if !stdin_reply_fits(request, chunk.len()) {
         return Err(std::io::Error::other("invalid input reply"));
     }
     if error != 0 {
-        return Err(std::io::Error::from_raw_os_error(
-            i32::try_from(error).unwrap_or(5),
-        ));
+        return Err(std::io::Error::from_raw_os_error(stream_errno(error)));
     }
     Ok(chunk)
 }
@@ -336,6 +346,10 @@ fn stack_target(top: usize, n: usize, capacity: usize) -> Option<usize> {
     } else {
         Some((capacity + capacity / 2).min(MAX).max(needed))
     }
+}
+
+fn transfer_prefix(top: usize, count: usize) -> Option<usize> {
+    top.checked_sub(count)
 }
 
 fn call_prefix(prefix: usize, slots: usize, nargs: usize) -> usize {
@@ -620,11 +634,27 @@ impl Lua {
             self.host_thrown_value(&error);
             self.raise(error)
         } else {
-            let start = s
-                .values
-                .len()
-                .checked_sub(count(results)?)
-                .ok_or("invalid result count")?;
+            let start =
+                transfer_prefix(s.values.len(), count(results)?).ok_or("invalid result count")?;
+            // Lua's return transfer starts at the first result, above
+            // all surviving C stack slots. Preserve their actual values
+            // for lua_getlocal, including arguments to a continuation.
+            if start != 0
+                && self.debug_state.hook_mask & 2 != 0
+                && !self.debug_state.busy
+                && let Some(Function(id)) = self.debug_state.stack.last()
+                && matches!(self.callbacks.get(id), Some(Callback::Peer(h)) if *h > 0)
+                && let Some(frame) = self.debug_state.locals.last_mut()
+            {
+                let temporary: Rc<str> = Rc::from("(C temporary)");
+                let slots = Rc::make_mut(&mut frame.bindings);
+                slots.clear();
+                slots.extend(
+                    s.values[..start]
+                        .iter()
+                        .map(|value| (temporary.clone(), Rc::new(RefCell::new(value.clone())))),
+                );
+            }
             if closing.is_empty() {
                 return Ok(s.values.split_off(start));
             }
@@ -924,7 +954,7 @@ impl Lua {
     fn host_copy_string(&mut self, bytes: &[u8], owner: Option<&Rc<Vec<u8>>>) -> Result<i64> {
         let peer = self.peer.as_mut().ok_or("no host")?;
         let (wire, payload, fresh) = peer.copies.expose_bytes(bytes, owner)?;
-        if fresh && !Self::host_reserve(Reply::StringCopy, wire, &payload)? {
+        if fresh && !Self::host_reserve(Reply::StringCopy, wire, payload)? {
             peer.copies.forget(wire);
             self.host_quota_error()?;
         }
@@ -1085,11 +1115,8 @@ impl Lua {
                     } else {
                         None
                     };
-                    let start = s
-                        .values
-                        .len()
-                        .checked_sub(count(b)?)
-                        .ok_or("invalid yield count")?;
+                    let start =
+                        transfer_prefix(s.values.len(), count(b)?).ok_or("invalid yield count")?;
                     if closing.last().is_some_and(|&slot| slot > start) {
                         return Err("yield across a closing slot".into());
                     }
@@ -1158,11 +1185,13 @@ impl Lua {
                 }
                 (&mut other, &mut markers)
             };
-            if (!current || self.depth == 0)
+            let loaded = if (!current || self.depth == 0)
                 && let Some(frame) = self.threads.failed_lua(id)
             {
-                frame.load_error_slots(&mut stack.values);
-            }
+                frame.load_error_slots(&mut stack.values)
+            } else {
+                vec![]
+            };
             let mut paused = None;
             let direct = matches!(op.as_str(), "call" | "pcall" | "pcallk" | "callk");
             let prefix = if direct || op == "checkstack" {
@@ -1312,7 +1341,7 @@ impl Lua {
             if (!current || self.depth == 0)
                 && let Some(frame) = self.threads.failed_lua(id)
             {
-                frame.sync_error_slots(&mut stack.values);
+                frame.sync_error_slots(&mut stack.values, &loaded);
             }
             if !current {
                 *self.host_slots(id) = std::mem::take(&mut other.values);
@@ -1475,7 +1504,7 @@ impl Lua {
                 let peer = self.peer.as_mut().ok_or("no host")?;
                 n = peer.identity(super::gc::Object::Table(id))?;
             }
-            "ud" => {
+            "ud" | "readud" => {
                 let slots = count(b)?;
                 if slots > 65535 {
                     return Err("invalid userdata slot count".into());
@@ -1492,7 +1521,7 @@ impl Lua {
                 let handle = Handle::new(raw).ok_or("invalid userdata handle")?;
                 let id = self.guest_table()?;
                 #[cfg(target_os = "linux")]
-                if size >= std::mem::size_of::<[usize; 2]>() {
+                if op == "ud" && size >= std::mem::size_of::<[usize; 2]>() {
                     self.peer
                         .as_mut()
                         .ok_or("no host")?

@@ -653,7 +653,10 @@ impl Lua {
                     continue;
                 }
                 ByteExit::TailCall(target, mut args)
-                    if !matches!(target, Value::Native(_) | Value::Function(_)) =>
+                    if !matches!(target, Value::Native(_) | Value::Function(_))
+                        // Let ordinary dispatch count every implicit receiver
+                        // in the callback's own frame for lua_getinfo.
+                        && !self.tail_keeps_caller(&target) =>
                 {
                     let method = self.call_redirect(&target, &mut redirects)?;
                     args.insert(0, target);

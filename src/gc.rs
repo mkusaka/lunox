@@ -232,8 +232,15 @@ impl Roots {
             .extend(values.iter().filter_map(Object::from_value));
     }
 
-    pub(super) fn env(&mut self, env: &Env) {
-        self.slots.extend(env.locals.values().cloned());
+    pub(super) fn env(&mut self, env: &Env, owner: Option<usize>) {
+        // An owned activation can outlive a join of its captured cells.
+        // The canonical closure traces the current captures. Lexical
+        // bindings remain independent roots, including shadowed locals.
+        if let Some(owner) = owner {
+            self.objects.push(Object::Function(owner));
+        } else {
+            self.slots.extend(env.locals.values().cloned());
+        }
         self.slots
             .extend(env.bindings.iter().map(|(_, s)| s.clone()));
         match &env.varargs {
@@ -1245,6 +1252,7 @@ impl Lua {
                     self.api_closures.remove(&id);
                     self.threads.forget_wrapper(id);
                     self.byte_functions.remove(&id);
+                    self.upvalue_ids.joined.remove(&id);
                     self.free_functions.push(id);
                 }
                 Object::Thread(_) => {} // detached atomically during marking

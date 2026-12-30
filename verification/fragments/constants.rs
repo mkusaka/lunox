@@ -25,6 +25,18 @@ pub(crate) enum Wire { Loadk = 3, Loadkx = 4, Tbc = 55, Return = 70, Return0 = 7
         // END RUST
     }
 
+    const MAX_SHORT_STRING: usize = 40;
+
+    pub(crate) fn can_emit_self(index: usize, len: usize) -> (out: bool)
+        ensures
+            out == (len <= 40 && index <= 255),
+            !out == (len > 40 || index > 255),
+    {
+        // START RUST
+        len <= MAX_SHORT_STRING && short_constant(index)
+        // END RUST
+    }
+
 proof fn decode(dest:u32,index:u32)
     requires dest < 255, index < 33554432,
     ensures ({

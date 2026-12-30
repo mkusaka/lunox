@@ -368,3 +368,6 @@ fn setup(args:&[u64],raw:Option<i64>,slots:Option<&[Slot]>,heap:&mut [u64]) -> (
     Set::Written
 }
 }
+
+#[path = "fragments/debug_join.rs"]
+mod debug_join;

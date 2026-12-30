@@ -138,7 +138,7 @@ void run_vm(void (*ready)(uintptr_t,int), uintptr_t token,
         assert(words[2]>0 && words[2]<=8 && transfer(fd,&id,(size_t)words[2],0));
         if (!strcmp(op,"tablecommit")) assert(id==next++);
         else if (!strcmp(op,"external")) assert(words[2]==5);
-        else assert(!strcmp(op,"ud") && words[2]==8 && id>0);
+        else assert((!strcmp(op,"ud") || !strcmp(op,"readud")) && words[2]==8 && id>0);
         int64_t response[]={-1,0,sizeof(error)};
         assert(transfer(fd,response,sizeof(response),1));
         assert(transfer(fd,error,sizeof(error),1));
@@ -227,7 +227,7 @@ static void reject_marker(lua_State *L) {
     FILE *f=fmemopen(text,3,"r");
     assert(f);
     deny=2*INITIAL_HANDLES*sizeof(uintptr_t);
-    input_reply(&view,1,f,1);
+    input_reply(&view,1,f,1,NULL,NULL);
     deny=0;
     char name[16];
     int64_t result[3];
@@ -240,14 +240,41 @@ static void reject_marker(lua_State *L) {
     shared(L)->npointers=n;
 }
 
+static void reject_read_box(lua_State *L) {
+    size_t before=live;
+    ReadBox *box=NULL;
+    assert(begin_read(L,&box,2048)==1 && live==before+2);
+    assert(!expose_read(L,box) && !box->header.id && !L->handler);
+    drop_read(L,box);
+    assert(live==before);
+    box=NULL;
+    assert(begin_read(L,&box,2048)==1);
+    int64_t id=publish_userdata(L,&box->header,sizeof(*box),sizeof(HostObject));
+    size_t old=box->buffer.bytes;
+    deny=aux_capacity(2048,LUAL_BUFFERSIZE,old,INT64_MAX);
+    assert(deny>old && grow_read(L,&box,2048)==-1);
+    deny=0;
+    assert(!box && live==before+1);
+    HostObject *saved=*object_slot(L,id);
+    Capacity *payload=(Capacity *)(saved+1);
+    assert(!saved->offset && !payload->data && !payload->bytes);
+    dispose_handle(L,id);
+    assert(live==before);
+}
+
 int main(void) {
     assert(reply_frame_fits(LX_STRING_COPY,1,0,0,LUNOX_PAYLOAD_LIMIT));
     assert(reply_frame_fits(LX_FIXED_LITERAL,0,8,0,LUNOX_PAYLOAD_LIMIT));
     assert(!reply_frame_fits(LX_FIXED_LITERAL,0,16,0,LUNOX_PAYLOAD_LIMIT));
-    assert(reply_frame_fits(LX_BUFFERED_INPUT,-1,8,0,LUNOX_PAYLOAD_LIMIT));
-    assert(reply_frame_fits(LX_BUFFERED_INPUT,1024,8,0,LUNOX_PAYLOAD_LIMIT));
-    assert(!reply_frame_fits(LX_BUFFERED_INPUT,0,8,0,LUNOX_PAYLOAD_LIMIT));
-    assert(!reply_frame_fits(LX_BUFFERED_INPUT,1,0,0,LUNOX_PAYLOAD_LIMIT));
+    assert(reply_frame_fits(LX_BUFFERED_INPUT,-1,16,0,LUNOX_PAYLOAD_LIMIT));
+    assert(reply_frame_fits(LX_BUFFERED_INPUT,1024,16,0,LUNOX_PAYLOAD_LIMIT));
+    assert(!reply_frame_fits(LX_BUFFERED_INPUT,0,16,0,LUNOX_PAYLOAD_LIMIT));
+    assert(!reply_frame_fits(LX_BUFFERED_INPUT,1,8,0,LUNOX_PAYLOAD_LIMIT));
+    assert(reply_frame_fits(LX_WRITE_STRING,-1,16,0,LUNOX_PAYLOAD_LIMIT));
+    assert(!reply_frame_fits(LX_WRITE_STRING,-1,8,0,LUNOX_PAYLOAD_LIMIT));
+    assert(!reply_frame_fits(LX_WRITE_STRING,1,16,0,LUNOX_PAYLOAD_LIMIT));
+    assert(write_binding_valid(-1,2051,2051) && write_binding_valid(2,2051,2051));
+    assert(!write_binding_valid(1,2051,2051) && !write_binding_valid(-1,2051,2050));
     assert(reply_frame_fits(LX_FILE_OPERATION,0,16,0,LUNOX_PAYLOAD_LIMIT));
     assert(!reply_frame_fits(LX_FILE_OPERATION,0,8,0,LUNOX_PAYLOAD_LIMIT));
     assert(!reply_frame_fits(LX_DONE,0,0,1,LUNOX_PAYLOAD_LIMIT));
@@ -264,6 +291,7 @@ int main(void) {
     lua_State *L=lua_newstate(tracked,NULL,1);
     assert(L);
     reject_marker(L);
+    reject_read_box(L);
     for (int i=1; i<=2; ++i) {
         size_t initial=live;
         fail_step=attempts+i;

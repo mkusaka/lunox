@@ -73,14 +73,22 @@ static int transfer(int fd,void *p,size_t len,int writing) {
     return 1;
 }
 
+/* Model a successful registration before entering a caller read.
+ * This changes ownership of the header only, never of the byte block. */
+static void capture_box(ReadBox *pending) {
+    assert(pending==&box && !pending->header.id);
+    pending->header=(HostObject){NULL,1,sizeof(*pending),sizeof(HostObject)};
+}
+
 int main(void) {
     size_t count,len;
-    _Bool full,chunks;
+    _Bool full,chunks,capture;
     __CPROVER_havoc_object(&count);
     __CPROVER_havoc_object(&len);
     __CPROVER_havoc_object(&full);
     __CPROVER_havoc_object(&chunks);
     __CPROVER_havoc_object(&reject);
+    __CPROVER_havoc_object(&capture);
     __CPROVER_assume(count>1024 && count<=3072);
     __CPROVER_assume(chunks ? len>=1024 && len<4096 : len<=count);
     lua_State state={.alloc=7,.next_external=full ? INT64_MAX : 0};
@@ -90,6 +98,7 @@ int main(void) {
     if (chunks) {
         status=grow_read(&state,&pending,1024);
         assert((status>0)==(reject!=1 && reject!=2));
+        if (status>0 && capture) capture_box(pending);
         if (status>0 && len>=2048) {
             assert(status==2049);
             status=grow_read(&state,&pending,2048);
@@ -107,6 +116,7 @@ int main(void) {
         status=begin_read(&state,&pending,(int64_t)count);
         assert((status==1)==(reject!=1 && reject!=2));
         if (status==1) assert(live>count);
+        if (status>0 && capture) capture_box(pending);
     }
     if (status>0) {
         assert(pending==&box && boxed && live>len);
@@ -114,7 +124,14 @@ int main(void) {
         assert(transferred==len);
         assert((status==1)==(!full && (!reject || reject>attempts)));
     }
-    assert(!pending && !boxed);
+    assert(!pending && boxed==(capture && reject!=1 && reject!=2));
+    if (boxed) {
+        assert(box.header.id==1 && !box.header.offset && box.header.bytes==sizeof(box));
+        assert(!box.buffer.data && !box.buffer.bytes);
+        /* A later sweep reclaims only the registered header. */
+        client_resize(&state,&box,box.header.bytes,0);
+        assert(!boxed);
+    }
     if (status==1) {
         assert(published && state.external[1]==&out.base);
         assert(out.base.handle==-1 && out.base.data==data);

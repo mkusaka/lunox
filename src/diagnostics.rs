@@ -2,7 +2,7 @@
 use super::{Env, Expr, Lua, NATIVE_LIMIT, Rc, Value};
 use crate::stdlib::type_name;
 
-pub(super) fn symbol<'a>(env: &Env, expr: &'a Expr) -> Option<(&'a str, &'static str)> {
+pub(super) fn symbol<'a>(env: &Env, expr: &'a Expr) -> Option<(&'a [u8], &'static str)> {
     match expr {
         Expr::Var(name) => {
             let kind = if !env.locals.contains_key(name.as_str()) {
@@ -17,14 +17,23 @@ pub(super) fn symbol<'a>(env: &Env, expr: &'a Expr) -> Option<(&'a str, &'static
             } else {
                 "local"
             };
-            Some((name.as_str(), kind))
+            Some((name.as_bytes(), kind))
         }
         Expr::Index(_, key) => match key.as_ref() {
-            Expr::Bytes(key) => str::from_utf8(key).ok().map(|s| (s, "field")),
-            Expr::Int(i) if u8::try_from(*i).is_ok() => Some(("integer index", "field")),
-            _ => Some(("?", "field")),
+            Expr::Bytes(key) => Some((key.as_slice(), "field")),
+            Expr::Int(i) if u8::try_from(*i).is_ok() => Some((b"integer index", "field")),
+            _ => Some((b"?", "field")),
         },
-        Expr::Method(_, name, _, _) => Some((name.as_str(), "method")),
+        Expr::Method(_, name, _, _) => {
+            // Lua lowers long keys through GETTABLE. Only SELF identifies
+            // a method for argument numbers and debug tracebacks.
+            let kind = if name.len() <= crate::chunk::MAX_SHORT_STRING {
+                "method"
+            } else {
+                "field"
+            };
+            Some((name.as_bytes(), kind))
+        }
         Expr::Paren(inner) => symbol(env, inner),
         _ => None,
     }
@@ -32,29 +41,31 @@ pub(super) fn symbol<'a>(env: &Env, expr: &'a Expr) -> Option<(&'a str, &'static
 
 // SELF encodes the method name in one byte. If it cannot fit, Lua
 // loads the key separately and reports the resulting call as a field.
-// Resolve the constant slot only when a method call actually fails.
-fn uses_field(env: &Env, name: &str) -> bool {
-    if name.len() > 40 {
+// Resolve the slot only during inspection or failure. Preserve this
+// function's own parameter and upvalue scopes when lowering its body.
+pub(super) fn uses_field(caller: Option<&super::Closure>, name: &[u8]) -> bool {
+    if name.len() > crate::chunk::MAX_SHORT_STRING {
         return true;
     }
-    let Some(closure) = &env.captured else {
+    let Some(frame) = caller.and_then(|closure| closure.compile_frame().ok()) else {
         return false;
     };
-    let Ok(proto) = crate::codegen::generate(&closure.body) else {
-        return false;
-    };
-    proto
+    frame
+        .proto
         .constants
         .iter()
-        .skip(256)
-        .any(|c| matches!(c,crate::chunk::Constant::Bytes(key) if key.as_slice()==name.as_bytes()))
+        .position(|c| matches!(c,crate::chunk::Constant::Bytes(key) if key.as_slice()==name))
+        .is_some_and(|index| !crate::codegen::can_emit_self(index, name.len()))
 }
 
 fn describe(message: String, env: &Env, expr: &Expr) -> String {
     let Some((name, kind)) = symbol(env, expr) else {
         return message;
     };
-    let kind = if kind == "method" && uses_field(env, name) {
+    let Ok(name) = str::from_utf8(crate::stdlib::option_name(name)) else {
+        return message;
+    };
+    let kind = if kind == "method" && uses_field(env.captured.as_deref(), name.as_bytes()) {
         "field"
     } else {
         kind
@@ -246,6 +257,12 @@ impl Lua {
             .last()
             .map_or(0, |frame| usize::from(frame.redirects));
         let (name, method) = self.debug_state.argument_site(name, extra != 0);
+        let method = method
+            && !self.wide_method(
+                &self.debug_state,
+                self.debug_state.stack.len().saturating_sub(1),
+                name.as_bytes(),
+            );
         let name = name.split('\0').next().unwrap_or(name);
         let Some(arg) = argument_position(index, extra, method) else {
             return format!("bad extra argument #{index} to '{name}' ({detail})");
@@ -291,18 +308,18 @@ impl Lua {
     pub(super) fn check_callable(&self, value: &Value) -> Result<(), String> {
         match value {
             Value::Function(_) | Value::Native(_) => Ok(()),
-            _ => self.check_call_chain(value),
+            _ => self.check_call_chain(value).map(drop),
         }
     }
 
     #[inline(never)]
-    fn check_call_chain(&self, value: &Value) -> Result<(), String> {
+    pub(super) fn check_call_chain(&self, value: &Value) -> Result<Value, String> {
         let mut redirects = 0;
         let mut receiver = self.call_redirect(value, &mut redirects)?;
         while !matches!(receiver, Value::Function(_) | Value::Native(_)) {
             receiver = self.call_redirect(&receiver, &mut redirects)?;
         }
-        Ok(())
+        Ok(receiver)
     }
 }
 

@@ -19,6 +19,20 @@ static int close_buffer(lua_State *L) {
     return 0;
 }
 
+static void buffer_metatable(lua_State *L) {
+    if (luaL_getmetatable(L,"_UBOX*")!=LUA_TTABLE) {
+        lua_pop(L,1);
+        lua_createtable(L,0,2);
+        lua_pushcfunction(L,close_buffer);
+        lua_setfield(L,-2,"__close");
+        lua_pushcfunction(L,close_buffer);
+        lua_setfield(L,-2,"__gc");
+        lua_pushvalue(L,-1);
+        lua_setfield(L,LUA_REGISTRYINDEX,"_UBOX*");
+    }
+    lua_setmetatable(L,-2);
+}
+
 static Capacity *buffer_box(luaL_Buffer *b,int slot) {
     lua_State *L=b->L;
     if (b->b==b->init.b) {
@@ -28,17 +42,7 @@ static Capacity *buffer_box(luaL_Buffer *b,int slot) {
         HostObject *obj=*object_slot(L,R("udid",-1,0));
         if (obj->offset!=sizeof(*obj)) abort();
         obj->offset=0;
-        if (luaL_getmetatable(L,"_UBOX*")!=LUA_TTABLE) {
-            lua_pop(L,1);
-            lua_createtable(L,0,2);
-            lua_pushcfunction(L,close_buffer);
-            lua_setfield(L,-2,"__close");
-            lua_pushcfunction(L,close_buffer);
-            lua_setfield(L,-2,"__gc");
-            lua_pushvalue(L,-1);
-            lua_setfield(L,LUA_REGISTRYINDEX,"_UBOX*");
-        }
-        lua_setmetatable(L,-2);
+        buffer_metatable(L);
         lua_replace(L,slot);
         lua_toclose(L,slot);
         return box;

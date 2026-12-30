@@ -2,6 +2,205 @@
 use vstd::prelude::*;
 
 verus! {
+    #[derive(Clone, Copy)]
+    enum Numeral {
+        Start,
+        Signed,
+        Zero,
+        HexPrefix,
+        Integer,
+        HexInteger,
+        Point,
+        HexPoint,
+        Fraction,
+        HexFraction,
+        Exponent,
+        Scale,
+    }
+
+    enum NumberStep {
+        Space,
+        Take(Numeral),
+        End,
+        TooLong,
+    }
+
+    // Independent transition table in terms of C locale byte codes.
+    spec fn token(state: Numeral, c: u8) -> Option<Numeral> {
+        let d = 48 <= c <= 57;
+        let h = d || 65 <= c <= 70 || 97 <= c <= 102;
+        let e = c == 69 || c == 101;
+        let p = c == 80 || c == 112;
+        match state {
+            Numeral::Start | Numeral::Signed =>
+                if state==Numeral::Start && (c==43 || c==45) { Some(Numeral::Signed) }
+                else if c==48 { Some(Numeral::Zero) }
+                else if d { Some(Numeral::Integer) }
+                else if c==46 { Some(Numeral::Point) }
+                else { None },
+            Numeral::Zero | Numeral::Integer =>
+                if state==Numeral::Zero && (c==88 || c==120) { Some(Numeral::HexPrefix) }
+                else if d { Some(Numeral::Integer) }
+                else if c==46 { Some(Numeral::Fraction) }
+                else if e { Some(Numeral::Exponent) }
+                else { None },
+            Numeral::HexPrefix =>
+                if h { Some(Numeral::HexInteger) }
+                else if c==46 { Some(Numeral::HexPoint) }
+                else { None },
+            Numeral::HexInteger =>
+                if h { Some(Numeral::HexInteger) }
+                else if c==46 { Some(Numeral::HexFraction) }
+                else if p { Some(Numeral::Exponent) }
+                else { None },
+            Numeral::Point => if d { Some(Numeral::Fraction) } else { None },
+            Numeral::HexPoint => if h { Some(Numeral::HexFraction) } else { None },
+            Numeral::Fraction =>
+                if d { Some(Numeral::Fraction) }
+                else if e { Some(Numeral::Exponent) }
+                else { None },
+            Numeral::HexFraction =>
+                if h { Some(Numeral::HexFraction) }
+                else if p { Some(Numeral::Exponent) }
+                else { None },
+            Numeral::Exponent => if d || c==43 || c==45 { Some(Numeral::Scale) } else { None },
+            Numeral::Scale => if d { Some(Numeral::Scale) } else { None },
+        }
+    }
+
+    spec fn step(state: Numeral, used: int, c: u8) -> NumberStep {
+        if state==Numeral::Start && (9<=c<=13 || c==32) { NumberStep::Space }
+        else {
+            match token(state,c) {
+                None => NumberStep::End,
+                Some(next) => if used>=200 { NumberStep::TooLong } else { NumberStep::Take(next) },
+            }
+        }
+    }
+
+    spec fn prefix(data: Seq<u8>, n: int) -> Option<(Numeral,int)>
+        recommends 0<=n<=data.len()
+        decreases n
+    {
+        if n<=0 { Some((Numeral::Start,0)) }
+        else {
+            match prefix(data,n-1) {
+                None => None,
+                Some((phase,first)) => match step(phase,n-1-first,data[n-1]) {
+                    NumberStep::Space => Some((phase,first+1)),
+                    NumberStep::Take(next) => Some((next,first)),
+                    _ => None,
+                }
+            }
+        }
+    }
+
+    fn number_step(state: Numeral, used: usize, byte: u8) -> (result: NumberStep)
+        ensures
+            result == step(state,used as int,byte),
+            result matches NumberStep::Take(_) ==> used<200,
+            result == NumberStep::TooLong ==> used>=200,
+    {
+        // START RUST
+        if matches!(state, Numeral::Start) && matches!(byte, 9..=13 | 32) {
+            return NumberStep::Space;
+        }
+        let sign = matches!(byte, b'+' | b'-');
+        let decimal = matches!(byte, b'0'..=b'9');
+        let next = match state {
+            Numeral::Start if sign => Numeral::Signed,
+            s if matches!(s, Numeral::Start | Numeral::Signed) && byte == b'0' => Numeral::Zero,
+            Numeral::Zero if matches!(byte, b'x' | b'X') => Numeral::HexPrefix,
+            Numeral::Exponent if sign => Numeral::Scale,
+            s if matches!(s, Numeral::Exponent | Numeral::Scale) && decimal => Numeral::Scale,
+            Numeral::Exponent | Numeral::Scale => return NumberStep::End,
+            _ => {
+                let hex = matches!(
+                    state,
+                    Numeral::HexPrefix | Numeral::HexInteger | Numeral::HexPoint | Numeral::HexFraction
+                );
+                let point = matches!(
+                    state,
+                    Numeral::Point | Numeral::HexPoint | Numeral::Fraction | Numeral::HexFraction
+                );
+                let digits = matches!(
+                    state,
+                    Numeral::Zero
+                        | Numeral::Integer
+                        | Numeral::HexInteger
+                        | Numeral::Fraction
+                        | Numeral::HexFraction
+                );
+                if decimal || (hex && matches!(byte, b'a'..=b'f' | b'A'..=b'F')) {
+                    match (hex, point) {
+                        (false, false) => Numeral::Integer,
+                        (true, false) => Numeral::HexInteger,
+                        (false, true) => Numeral::Fraction,
+                        (true, true) => Numeral::HexFraction,
+                    }
+                } else if !point && byte == b'.' {
+                    match (hex, digits) {
+                        (false, false) => Numeral::Point,
+                        (true, false) => Numeral::HexPoint,
+                        (false, true) => Numeral::Fraction,
+                        (true, true) => Numeral::HexFraction,
+                    }
+                } else if digits
+                    && ((!hex && matches!(byte, b'e' | b'E')) || (hex && matches!(byte, b'p' | b'P')))
+                {
+                    Numeral::Exponent
+                } else {
+                    return NumberStep::End;
+                }
+            }
+        };
+        if used < 200 {
+            NumberStep::Take(next)
+        } else {
+            NumberStep::TooLong
+        }
+        // END RUST
+    }
+
+    fn number_span(data: &[u8]) -> (span: (usize, usize, bool))
+        ensures
+            span.0<=span.1<=data.len(),
+            span.1-span.0<=200,
+            prefix(data@,span.1 as int).is_some(),
+            prefix(data@,span.1 as int).unwrap().1==span.0,
+            span.1<data.len() ==> step(prefix(data@,span.1 as int).unwrap().0,
+                span.1-span.0,data@[span.1 as int])==
+                    (if span.2 {NumberStep::End} else {NumberStep::TooLong}),
+            !span.2 ==> span.1<data.len() && span.1-span.0==200,
+    {
+        // START RUST
+        let mut state = Numeral::Start;
+        let mut start = 0;
+        let mut end = 0;
+        while end < data.len()
+            invariant
+                start<=end<=data.len(),
+                end-start<=200,
+                prefix(data@,end as int)==Some((state,start as int)),
+            decreases data.len()-end,
+        {
+            assert(prefix(data@,end+1)==match step(state,end-start,data@[end as int]) {
+                NumberStep::Space => Some((state,start+1)),
+                NumberStep::Take(next) => Some((next,start as int)),
+                _ => None,
+            });
+            match number_step(state, end - start, data[end]) {
+                NumberStep::Space => start += 1,
+                NumberStep::Take(next) => state = next,
+                NumberStep::End => return (start, end, true),
+                NumberStep::TooLong => return (start, end, false),
+            }
+            end += 1;
+        }
+        (start, end, true)
+        // END RUST
+    }
+
     // Abstract values as tokens. A clone preserves its token.
     type Value = u64;
     type Values = Vec<Value>;
@@ -34,6 +233,116 @@ verus! {
         }
         frame
         // END RUST
+    }
+
+    const FILE_BLOCK: usize = 1024;
+
+    fn promotion_request(used: usize, prior: usize, capacity: usize) -> (wire: Option<(i64, usize)>)
+        ensures
+            wire.is_some() == (1024<=used<=capacity && used<=i64::MAX && (prior==0 || prior==used)),
+            wire.is_some() ==> wire.unwrap().0 == used,
+            wire.is_some() && capacity==1024 ==> wire.unwrap().0==1024,
+            wire.is_some() ==> wire.unwrap().1 <= prior,
+            wire.is_some() ==> (wire.unwrap().1 == 0 ||
+                (wire.unwrap().0 == 1024 && wire.unwrap().1 == 1024)),
+            wire.is_some() && used==1024 ==> wire.unwrap().1 == prior,
+            wire.is_some() && used>1024 ==> wire.unwrap().1 == 0,
+    {
+        // START RUST
+        if used < FILE_BLOCK
+            || used > capacity
+            || used as u64 > i64::MAX as u64
+            || (prior != 0 && prior != used)
+        {
+            None
+        } else {
+            let inline = if used == FILE_BLOCK { prior } else { 0 };
+            Some((used as i64, inline))
+        }
+        // END RUST
+    }
+
+    fn read_binding(raw: i64, thread: usize) -> (binding: Option<(i64, i64)>)
+        ensures
+            binding.is_some() == (0<raw && thread<=i64::MAX),
+            binding.is_some() ==> i64::MIN<binding.unwrap().0<0,
+            binding.is_some() ==> -binding.unwrap().0==raw,
+            binding.is_some() ==> 0<=binding.unwrap().1==thread,
+    {
+        // START RUST
+        if raw <= 0 || thread as u64 > i64::MAX as u64 {
+            None
+        } else {
+            Some((-raw, thread as i64))
+        }
+        // END RUST
+    }
+
+    fn recover_binding(file: i64, thread: i64) -> (words: (i64, i64))
+        requires i64::MIN<file<0, 0<=thread<=usize::MAX,
+        ensures words==(file,thread),
+    {
+        read_binding(-file,thread as usize).unwrap()
+    }
+
+    pub(crate) fn stream_errno(raw: i64) -> (code: i32)
+        ensures
+            raw == -1 ==> code == -1,
+            1<=raw<=4095 ==> code == raw,
+            (raw==4096) == (code==0),
+            !(raw == -1 || 1<=raw<=4096) ==> code == 5,
+    {
+        // START RUST
+        match raw {
+            -1 => -1,
+            1..=4095 => raw as i32,
+            4096 => 0,
+            _ => 5,
+        }
+        // END RUST
+    }
+
+    fn write_binding(wire: i64, len: usize) -> (binding: Option<(i64, i64)>)
+        ensures
+            binding.is_some() == ((i64::MIN<wire<0 || wire>1) && 1024<len<=i64::MAX),
+            binding.is_some() ==> binding.unwrap()==(wire,len as i64),
+            binding.is_some() ==> binding.unwrap().1 as usize==len,
+    {
+        // START RUST
+        if wire == i64::MIN
+            || matches!(wire, 0 | 1)
+            || len <= FILE_BLOCK
+            || len as u64 > i64::MAX as u64
+        {
+            None
+        } else {
+            Some((wire, len as i64))
+        }
+        // END RUST
+    }
+
+    fn recover_write(wire: i64, len: i64) -> (words: (i64, i64))
+        requires i64::MIN<wire<0 || wire>1, 1024<len<=usize::MAX,
+        ensures words==(wire,len),
+    {
+        write_binding(wire,len as usize).unwrap()
+    }
+
+    fn block_fits(used: usize, capacity: usize) -> (fits: bool)
+        ensures fits == (used + 1024 <= capacity),
+    {
+        // START RUST
+        used <= capacity && FILE_BLOCK <= capacity - used
+        // END RUST
+    }
+
+    fn advance_block(used: usize, capacity: usize, received: usize) -> (end: usize)
+        requires received<=1024,
+        ensures
+            used+1024<=capacity ==> used<=end<=capacity && end==used+received,
+            used+1024>capacity ==> end==used,
+    {
+        if block_fits(used,capacity) { used+received } else { used }
     }
 
     fn input_count(goal: usize, done: usize) -> (result: Option<i64>)

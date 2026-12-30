@@ -951,6 +951,15 @@ impl Table {
             )
     }
 
+    // Tracebacks search string fields in next order. Integer prefixes
+    // (including implicit ranges) never participate in this search.
+    pub(super) fn named_entries(&self) -> impl Iterator<Item = (&[u8], &Value)> {
+        self.sparse.iter().filter_map(|(key, value)| match key {
+            Key::Bytes(name) if *value != Value::Nil => Some((name.as_slice(), value)),
+            _ => None,
+        })
+    }
+
     // Implicit integers cannot contain collectible references or strings.
     pub(super) fn stored_entries(&self) -> impl Iterator<Item = (Key, &Value)> {
         self.entries_from(0, 0)

@@ -82,3 +82,70 @@ verus! {
         }),
     {}
 }
+
+// Represent a close list or a parked (status, upvalue identities) pair
+// by an opaque sequence. Track absence separately from an empty record.
+verus! {
+    spec fn enter(rows:Slots, caller:usize, child:usize, live:Seq<int>) -> Slots {
+        rows.insert(caller,live).remove(child)
+    }
+
+    spec fn restore_key(rows:Slots, saved:Slots, id:usize) -> Slots {
+        if saved.dom().contains(id) { rows.insert(id,saved[id]) }
+        else { rows.remove(id) }
+    }
+
+    proof fn suspend_metadata(rows:Slots, a:usize, b:usize, live:Seq<int>)
+        requires a!=b,
+        ensures ({
+            let pushed=rows.insert(a,live);
+            let paused=enter(rows,a,b,live);
+            &&& pushed.dom().contains(b)==rows.dom().contains(b)
+            &&& rows.dom().contains(b) ==> pushed[b]==rows[b]
+            &&& paused.dom().contains(a) && paused[a]==live
+            &&& !paused.dom().contains(b)
+            &&& forall |k:usize| k!=a && k!=b ==>
+                #[trigger] paused.dom().contains(k)==rows.dom().contains(k) &&
+                (rows.dom().contains(k) ==> paused[k]==rows[k])
+        }),
+    {}
+
+    // The child publishes its final close list even if it began empty.
+    // Loading the edited parent list must not consume the saved backing row.
+    proof fn close_return(saved:Slots, edits:Slots, a:usize, b:usize, child:Seq<int>)
+        requires a!=b,
+        ensures ({
+            let published=edits.insert(b,child);
+            let done=restore_key(published.remove(a),saved,a);
+            &&& published.dom().contains(a)==edits.dom().contains(a)
+            &&& edits.dom().contains(a) ==> published[a]==edits[a]
+            &&& done.dom().contains(a)==saved.dom().contains(a)
+            &&& saved.dom().contains(a) ==> done[a]==saved[a]
+            &&& done.dom().contains(b) && done[b]==child
+            &&& forall |k:usize| k!=a && k!=b ==>
+                #[trigger] done.dom().contains(k)==edits.dom().contains(k) &&
+                (edits.dom().contains(k) ==> done[k]==edits[k])
+        }),
+    {}
+
+    // A nested request may rewrite any suspended frame but preserves
+    // the parked key set. Prove the induction step for arbitrary depth.
+    proof fn parked_return(saved:Slots, edits:Slots, a:usize, b:usize,
+                           live:Seq<int>, child:Seq<int>)
+        requires a!=b, !saved.dom().contains(a),
+            edits.dom()==enter(saved,a,b,live).dom(),
+        ensures ({
+            let rest=edits.remove(a);
+            let done=if saved.dom().contains(b) { rest.insert(b,child) } else { rest };
+            &&& edits.dom().contains(a)
+            &&& done.dom()==saved.dom()
+            &&& saved.dom().contains(b) ==> done[b]==child
+            &&& forall |k:usize| saved.dom().contains(k) && k!=b ==>
+                #[trigger] done[k]==edits[k]
+        }),
+    {
+        let rest=edits.remove(a);
+        let done=if saved.dom().contains(b) { rest.insert(b,child) } else { rest };
+        assert(done.dom() =~= saved.dom());
+    }
+}

@@ -6,12 +6,23 @@ typedef struct ReadBox {
     Capacity buffer;
 } ReadBox;
 
+/* After exposure the userdata header belongs to Lua. Its payload is
+ * emptied at publication or on failure and survives while referenced. */
+static void drop_read(lua_State *L,ReadBox *box) {
+    if (box->buffer.data) client_resize(L,box->buffer.data,box->buffer.bytes,0);
+    if (box->header.id) {
+        box->buffer=(Capacity){0};
+        box->header.offset=0;
+    } else client_resize(L,box,sizeof(*box),0);
+}
+
 static int64_t begin_read(lua_State *L,ReadBox **slot,int64_t count) {
     if (*slot || count<=LUAL_BUFFERSIZE) abort();
     size_t size=aux_capacity(0,(size_t)count,LUAL_BUFFERSIZE,INT64_MAX);
     if (!size) return -2;
     ReadBox *box=constructor_alloc(L,LUA_TUSERDATA,sizeof(*box));
     if (!box) return 0;
+    box->header=(HostObject){0};
     box->buffer=(Capacity){client_resize(L,NULL,0,size),size};
     if (!box->buffer.data) {
         client_resize(L,box,sizeof(*box),0);
@@ -37,8 +48,7 @@ static int64_t grow_read(lua_State *L,ReadBox **slot,int64_t used) {
     void *data=bytes ? client_resize(L,old.data,old.bytes,bytes) : NULL;
     if (!data) {
         *slot=NULL;
-        client_resize(L,old.data,old.bytes,0);
-        client_resize(L,box,sizeof(*box),0);
+        drop_read(L,box);
         return bytes ? -1 : -2;
     }
     box->buffer=(Capacity){data,bytes};
@@ -70,7 +80,6 @@ static int64_t finish_read(lua_State *L,ReadBox **slot,size_t len) {
             buffer->data=NULL;
         }
     }
-    if (buffer->data) client_resize(L,buffer->data,buffer->bytes,0);
-    client_resize(L,box,sizeof(*box),0);
+    drop_read(L,box);
     return result;
 }

@@ -165,11 +165,39 @@ static FILE *temporary_stream(lua_State *L,int64_t id) {
     abort();
 }
 
-static void temporary_reply(lua_State *L,int64_t id,int write,size_t len) {
+/* The binding is fully drained before libc can enter a nested callback.
+ * Verify the live string's length even though no text travels here. */
+static int write_string(lua_State *L,FILE *file,size_t len,int64_t *written) {
+    int64_t binding[2];
+    if (len!=sizeof(binding) || !transfer(L->fd,binding,len,0)) abort();
+    StringId id=string_id(binding[0]);
+    const char *data;
+    if (id.kind==STRING_COPY) {
+        Buffer *copy=*copy_slot(L,id.handle);
+        if (!copy) abort();
+        len=copy->len;
+        data=copy->bytes;
+    } else if (id.kind==STRING_EXTERNAL) {
+        External *ext=*external_slot(L,id.handle);
+        len=ext->len;
+        data=ext->data;
+    } else abort();
+    if (!write_binding_valid(binding[0],binding[1],len)) abort();
+    errno=0;
+    size_t count=fwrite(data,1,len,file);
+    if (count>len) abort();
+    *written=(int64_t)count;
+    return count<len ? stream_error(errno) : 0;
+}
+
+static void temporary_reply(lua_State *L,int64_t id,int64_t status,size_t len) {
     FILE *file=id ? temporary_stream(L,id) : NULL;
     int64_t result=0,written=0;
     errno=0;
-    if (write) {
+    if (status==LX_WRITE_STRING) {
+        if (!file) abort();
+        result=-write_string(L,file,len,&written);
+    } else if (status==LX_WRITE_FILE) {
         if (!file) abort();
         result=-drain_counted(L,len,file,&written);
     } else {
@@ -181,6 +209,7 @@ static void temporary_reply(lua_State *L,int64_t id,int write,size_t len) {
             if (role<0) abort();
             file=streams[role];
         }
+        errno=0;
         if (op[0]>=0 && op[0]<=2) {
             int modes[]={SEEK_SET,SEEK_CUR,SEEK_END};
             if (fseeko(file,(off_t)op[1],modes[op[0]])) result=-1;
@@ -195,7 +224,7 @@ static void temporary_reply(lua_State *L,int64_t id,int write,size_t len) {
             int modes[]={_IONBF,_IOFBF,_IOLBF};
             result=setvbuf(file,NULL,modes[op[0]-6],(size_t)op[1]) ? -1 : 0;
         } else abort();
-        if (result<0) result=-(errno ? errno : EIO);
+        if (result<0) result=-stream_error(errno);
     }
     unsigned char reply[40]="temporary";
     memcpy(reply+16,&result,8);

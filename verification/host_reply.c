@@ -10,7 +10,7 @@ static int shape(int64_t tag, int64_t value, int64_t length) {
     if (tag == 100 || (tag >= 104 && tag <= 107) || tag == 111 || tag == 209)
         return length == 8;
     if ((tag >= 108 && tag <= 110) || (tag >= 112 && tag <= 115) ||
-        tag == 122 || tag == 128 || tag == 203 || tag == 205 || tag == 208)
+        tag == 122 || tag == 128 || tag == 203 || tag == 208)
         return length == 0;
     if ((tag >= 117 && tag <= 119) || tag == 210) return length == 16;
     if (tag == 121 || tag == 123) return length == 32;
@@ -24,14 +24,23 @@ static int shape(int64_t tag, int64_t value, int64_t length) {
     if (tag == 129) return length == 1;
     if (tag == 201) return value >= 0 && value <= (length ? 2 : 5);
     if (tag == 202) return value >= 0 && value <= 8 && length == 8;
+    if (tag == 205) return !length || (value == 1024 && length == 1024);
     if (tag == 204) return value == length;
+    if (tag == 213) return value > INT64_MIN && value <= -1 && length == 16;
     if (tag == 212) return !length && value > 0 && value <= 1000000;
-    if (tag == 211) return length == 8 && value >= -1 && value <= 1024 && value != 0;
+    if (tag == 211) return length == 16 && value >= -1 && value <= 1024 && value != 0;
     if (tag == 206) return value >= 0 && length == 8;
     return 0;
 }
 
 int main(void) {
+    int code;
+    __CPROVER_havoc_object(&code);
+    int error=stream_error(code);
+    assert(error>=1 && error<=4096 && -error<0);
+    assert((error==4096)==(code==0));
+    if (code>=1 && code<=4095) assert(error==code);
+    else if (code) assert(error==5);
     int64_t tag, value, length, pending;
     uint64_t limit;
     __CPROVER_havoc_object(&tag);
@@ -39,6 +48,32 @@ int main(void) {
     __CPROVER_havoc_object(&length);
     __CPROVER_havoc_object(&pending);
     __CPROVER_havoc_object(&limit);
+    size_t used,goal,received;
+    __CPROVER_havoc_object(&used);
+    __CPROVER_havoc_object(&goal);
+    __CPROVER_havoc_object(&received);
+    int64_t file,thread;
+    __CPROVER_havoc_object(&file);
+    __CPROVER_havoc_object(&thread);
+    __int128 raw=-(__int128)file;
+    assert(read_binding_valid(file,thread)==(raw>0 && raw<=INT64_MAX && thread>=0));
+    if (read_binding_valid(file,thread)) {
+        int64_t handle=-file;
+        assert(handle>0 && -handle==file);
+        assert((int64_t)(size_t)thread==thread);
+    }
+    int binding=write_binding_valid(value,length,received);
+    __int128 magnitude=value<0 ? -(__int128)value : value;
+    assert(binding == (magnitude<=INT64_MAX && (value<0 || value>=2) &&
+                       received>1024 && (__int128)received==length));
+    if (binding) {
+        assert(value!=INT64_MIN && (value<0 ? -value : value)>0);
+        assert((size_t)length==received);
+        if (goal<=received) assert((int64_t)goal>=0 && (int64_t)goal<=length);
+    }
+    int room=read_room(used,goal,limit);
+    assert(room == (goal>=1 && goal<=1024 && (__uint128_t)used+goal<=limit));
+    if (room && received<=goal) assert(used+received<=limit);
     int accepted = reply_frame_fits(tag, value, length, pending, limit);
     int valid_size = length >= 0 && (uint64_t)length <= limit;
     if (pending) {
@@ -69,9 +104,10 @@ int main(void) {
             assert(length <= 1024);
         }
         if (tag == LX_BUFFERED_INPUT) {
-            assert(length == 8 && value != 0);
+            assert(length == sizeof(int64_t[2]) && value != 0);
             assert(value == -1 || (value >= 1 && value <= LUNOX_FILE_BLOCK));
         }
+        if (tag == LX_WRITE_STRING) assert(-value>0 && length==sizeof(int64_t[2]));
         if (tag == 210) assert(length == 16);
     }
 }

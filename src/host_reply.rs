@@ -67,4 +67,6 @@ pub(crate) enum Reply {
     #[cfg(target_os = "linux")]
     BufferedInput = 211,
     ReserveFinalizers = 212,
+    #[cfg(target_os = "linux")]
+    WriteString = 213,
 }
