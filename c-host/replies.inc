@@ -44,4 +44,5 @@ enum LunoxReply {
     LX_BUFFERED_INPUT = 211,
     LX_RESERVE_FINALIZERS = 212,
     LX_WRITE_STRING = 213,
+    LX_PRINT = 214,
 };

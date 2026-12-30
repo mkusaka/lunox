@@ -485,3 +485,77 @@ mod live_close;
 
 #[path = "fragments/shutdown.rs"]
 mod shutdown;
+
+// After resolving live slots and applying any error handler, observe
+// each closer's outcome as None on success or Some(object) on failure.
+// A nil error is still a second argument. Reports are in dispatch order.
+verus! {
+spec fn carried(initial:Option<Value>, reports:Seq<Option<Value>>, n:int) -> Option<Value>
+    decreases n
+{
+    if n<=0 { initial }
+    else if reports[n-1].is_some() { reports[n-1] }
+    else { carried(initial,reports,n-1) }
+}
+
+proof fn last_failure(initial:Option<Value>, reports:Seq<Option<Value>>, n:int)
+    requires 0<=n<=reports.len(),
+    ensures
+        (forall |j:int| 0<=j<n ==> #[trigger] reports[j]==None)
+            ==> carried(initial,reports,n)==initial,
+        forall |i:int| 0<=i<n && (#[trigger] reports[i]).is_some()
+            && (forall |j:int| i<j<n ==> #[trigger] reports[j]==None)
+            ==> carried(initial,reports,n)==reports[i],
+    decreases n
+{
+    if n>0 {
+        last_failure(initial,reports,n-1);
+        assert forall |i:int| 0<=i<n && (#[trigger] reports[i]).is_some()
+            && (forall |j:int| i<j<n ==> #[trigger] reports[j]==None)
+            implies carried(initial,reports,n)==reports[i] by {
+            if i<n-1 {
+                assert(reports[n-1]==None);
+                assert(carried(initial,reports,n-1)==reports[i]);
+            }
+        }
+    }
+}
+
+// Compose the checked argument constructor with reverse scope order.
+// This models completed unwinds without an exit request or frame deferral.
+fn unwind_trace(values:&[Value], reports:&[Option<Value>], initial:Option<Value>)
+    -> (out:(Vec<Values>,Option<Value>))
+    requires values.len()==reports.len(),
+    ensures
+        out.0.len()==values.len(),
+        out.1==carried(initial,reports@,reports.len() as int),
+        forall |i:int| 0<=i<values.len() ==> (#[trigger] out.0@[i])@ ==
+            match carried(initial,reports@,i) {
+                Some(e)=>seq![values@[values.len()-1-i],e],
+                None=>seq![values@[values.len()-1-i]],
+            },
+{
+    let mut trace:Vec<Values>=Vec::new();
+    let mut pending=initial;
+    let mut i=0usize;
+    while i<values.len()
+        invariant
+            i<=values.len(), values.len()==reports.len(), trace.len()==i,
+            pending==carried(initial,reports@,i as int),
+            forall |j:int| 0<=j<i ==> (#[trigger] trace@[j])@ ==
+                match carried(initial,reports@,j) {
+                    Some(e)=>seq![values@[values.len()-1-j],e],
+                    None=>seq![values@[values.len()-1-j]],
+                },
+        decreases values.len()-i
+    {
+        let args=close_arguments(values[values.len()-1-i],pending);
+        trace.push(args);
+        if let Some(error)=reports[i] { pending=Some(error); }
+        assert(pending==carried(initial,reports@,i+1));
+        i+=1;
+    }
+    (trace,pending)
+}
+}
+

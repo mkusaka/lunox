@@ -100,6 +100,7 @@ KERNELS = [
     ("host_api", "host_stack", "reserve_stack"),
     ("host_files", "host_input", "read_binding"),
     ("host_files", "host_input", "write_binding"),
+    ("host_files", "host_input", "print_binding"),
     ("host_files", "host_input", "block_fits"),
     ("host_files", "host_input", "promotion_request"),
     ("reader", "host_input", "number_step"),
@@ -856,6 +857,10 @@ def check(module, model, name):
                         }
                     }
                     Object::Thread(id) => {
+                        #[cfg(feature = "c-host")]
+                        if !stop_before_atomic && let Some(frame) = self.threads.failed_lua(id) {
+                            frame.clear_error_tail();
+                        }
                         self.threads
                             .trace(id, |v| queue.extend(Object::from_value(v)));
                     }
@@ -1252,6 +1257,48 @@ def check(module, model, name):
             {
                 frame.sync_error_slots(&mut stack.values, &loaded);
             }"""
+        trim = """        if let Some(top) = &self.exposed_error {
+            for cell in self.regs.iter().skip(top.get()) {
+                cell.replace(Value::Nil);
+            }
+        }"""
+        if (rust.count(trim) != 1 or rust.count("top.set(slots.len());") != 1
+                or rust.count("self.exposed_error = Some(std::cell::Cell::new(self.regs.len()));") != 1):
+            raise ValueError("review dead API register suffix during atomic marking")
+        threads = (ROOT / "src/coroutine.rs").read_text(encoding="utf8")
+        handoff = """                frame.push(err);
+                if let Some(State::Failed(_, saved, kind @ Failure::Runtime)) =
+                    self.threads.states.get_mut(&id)
+                {
+                    *saved = Value::Nil;
+                    *kind = Failure::Exposed;
+                }"""
+        select = """            Some(State::Failed(_, Value::Bytes(s), Failure::Memory)) => Some(s.clone()),
+            Some(State::Failed(_, error, Failure::Runtime | Failure::Exposed)) => {
+                // luaD_seterrorobj reads top - 1 for LUA_ERRRUN. If the
+                // caller popped every slot, that is the failed function.
+                let top = slots.last().or_else(|| {
+                    if id == self.threads.current {
+                        self.debug_state.stack.last()
+                    } else {
+                        self.threads
+                            .debug
+                            .get(&id)
+                            .and_then(|state| state.stack.last())
+                    }
+                });
+                if let Some(value) = top {
+                    *error = value.clone();
+                }"""
+        replay = """            if exposed {
+                if let Some(frame) = self.threads.failed_lua(id) {
+                    let _ = frame.load_error_slots(&mut slots);
+                }
+                let _ = self.close_error(id, &slots);
+            }"""
+        if (threads.count(handoff) != 1 or threads.count(select) != 1
+                or threads.count(replay) != 1 or threads.count("self.close_error(id, slots)") != 1):
+            raise ValueError("review C resume error transfer and close-time top selection")
         if (rust.count(load) != 1 or rust.count(sync) != 1 or debug.count(same) != 1
                 or host.count(expose) != 1 or host.count(restore) != 1
                 or host.index(expose) > host.index(restore)):
@@ -1656,7 +1703,13 @@ def check(module, model, name):
                     }
                     clean_exit = false;
                     outcome = Err(msg);"""
-        if (rust.count(ordinary) != 1 or rust.count(transfer) != 1
+        reverse = "for target in closers.into_iter().rev() {"
+        carry = """                Ok(_) => {
+                    self.pending_error = pending;
+                    record_close_success(&mut self.close_handler, transformed);
+                }"""
+        if (rust.count(reverse) != 1 or rust.count(carry) != 1
+                or rust.count(ordinary) != 1 or rust.count(transfer) != 1
                 or rust.count(shutdown) != 1 or rust.count(fallback) != 1
                 or bytevm.count("super::close_arguments(value, None)") != 1):
             raise ValueError("review normal and protected close argument arity")

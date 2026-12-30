@@ -302,6 +302,21 @@ verus! {
         // END RUST
     }
 
+    fn print_binding(wire: i64, len: usize, tab: bool) -> (binding: Option<(i64, i64)>)
+        ensures
+            binding.is_some() == (wire!=0 && len<=i64::MAX),
+            binding.is_some() ==> binding.unwrap().0 as usize==len,
+            binding.is_some() ==> binding.unwrap().1==(if tab { 1i64 } else { 0i64 }),
+    {
+        // START RUST
+        if wire == 0 || len as u64 > i64::MAX as u64 {
+            None
+        } else {
+            Some((len as i64, if tab { 1 } else { 0 }))
+        }
+        // END RUST
+    }
+
     fn write_binding(wire: i64, len: usize) -> (binding: Option<(i64, i64)>)
         ensures
             binding.is_some() == ((i64::MIN<wire<0 || wire>1) && 1024<len<=i64::MAX),

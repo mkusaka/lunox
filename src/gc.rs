@@ -1119,6 +1119,10 @@ impl Lua {
                         }
                     }
                     Object::Thread(id) => {
+                        #[cfg(feature = "c-host")]
+                        if !stop_before_atomic && let Some(frame) = self.threads.failed_lua(id) {
+                            frame.clear_error_tail();
+                        }
                         self.threads
                             .trace(id, |v| queue.extend(Object::from_value(v)));
                     }

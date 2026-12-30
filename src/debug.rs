@@ -113,6 +113,7 @@ pub(super) struct DebugState {
     pub(super) failed_at: Option<usize>,
     // A present empty prefix denotes a native throw.
     pub(super) overflow_site: Option<Vec<u8>>,
+    argument_bytes: std::cell::Cell<Option<Box<[u8]>>>,
 }
 
 // Keep the common native spelling in the same space as the byte
@@ -266,59 +267,18 @@ impl DebugState {
         };
     }
 
-    // luaL_argerror uses the lexical call site when available. Resolve
-    // register names only on failure, including native tail returns.
-    pub(super) fn argument_site<'a>(
-        &'a self,
-        fallback: &'a str,
-        redirected: bool,
-    ) -> (&'a str, bool) {
-        // Tail dispatch through __call reuses the caller's frame. Its
-        // position, not its own caller's name, identifies this call.
-        let position = if redirected
-            && matches!(
-                self.positions.last(),
-                Some(Position::Byte(_, _) | Position::AliasedTail(_, _))
-            ) {
-            self.positions.last()
-        } else {
-            if let Some(method) = self.method_name() {
-                return (method, method.len() <= crate::chunk::MAX_SHORT_STRING);
+    // Rust error propagation carries a String. Preserve the original Lua
+    // bytes only for a non-UTF-8 diagnostic and restore them before unwind.
+    #[cold]
+    pub(super) fn argument_text(&self, bytes: Vec<u8>) -> String {
+        match String::from_utf8(bytes) {
+            Ok(text) => text,
+            Err(error) => {
+                let raw = error.into_bytes();
+                let text = String::from_utf8_lossy(&raw).into_owned();
+                self.argument_bytes.set(Some(raw.into_boxed_slice()));
+                text
             }
-            if let Some(Some((name, kind))) = self.names.last() {
-                return match *kind {
-                    "global" | "field" | "upvalue" | "local" => {
-                        (str::from_utf8(name).unwrap_or(fallback), false)
-                    }
-                    _ => (fallback, false),
-                };
-            }
-            self.positions.iter().rev().nth(1)
-        };
-        match position {
-            Some(Position::AliasedTail(_, alias)) => (
-                str::from_utf8(&alias.0).unwrap_or(fallback),
-                alias.1 == "method" && alias.0.len() <= crate::chunk::MAX_SHORT_STRING,
-            ),
-            Some(Position::NativeTail(_, kind)) => (
-                fallback.rsplit('.').next().unwrap_or(fallback),
-                matches!(kind, NativeKind::Method),
-            ),
-            Some(Position::Byte(f, pc)) => super::symbols::argument_site(&f.proto, *pc)
-                .and_then(|(key, kind)| {
-                    std::str::from_utf8(key)
-                        .ok()
-                        .map(|name| (name, kind == "method"))
-                })
-                .unwrap_or((fallback, false)),
-            _ => (fallback, false),
-        }
-    }
-
-    pub(super) fn method_name(&self) -> Option<&str> {
-        match self.names.last()? {
-            Some((name, "method")) => str::from_utf8(name).ok(),
-            _ => None,
         }
     }
 
@@ -780,11 +740,10 @@ impl Lua {
         result.map(|_| true)
     }
 
-    // A C call hook can inspect the resolved callback and replace any
+    // A call hook can inspect the resolved callback and replace any
     // receiver before invocation. Resolve raw __call links once before
     // exposing the transfer. A hook can also change the metatable or
     // collect garbage, so retain the selected callback independently.
-    #[cfg(feature = "c-host")]
     fn peer_entry(&mut self, mut target: Value, args: &mut Values) -> Result<(Value, u8)> {
         let mut redirects = 0;
         while !matches!(target, Value::Function(_) | Value::Native(_)) {
@@ -812,15 +771,12 @@ impl Lua {
                 _ => self.dispatch(f, args, true, 0),
             };
         }
-        #[cfg(feature = "c-host")]
         let (f, redirects) =
             if !matches!(f, Value::Function(_) | Value::Native(_)) && self.tail_keeps_caller(&f) {
                 self.peer_entry(f, &mut args)?
             } else {
                 (f, 0)
             };
-        #[cfg(not(feature = "c-host"))]
-        let redirects = 0;
         let exposed = self.transfer_values("call", &mut args)?;
         // The string arithmetic library leaves the original arguments
         // below its result. UNM consumes only the second conversion.
@@ -866,6 +822,14 @@ impl Lua {
             }
             Ok(v)
         });
+        if let Some(raw) = self.debug_state.argument_bytes.take()
+            && let Err(message) = &result
+            && self.pending_error.is_none()
+            && let Some(prefix) = message.strip_suffix(String::from_utf8_lossy(&raw).as_ref())
+        {
+            // A file operation may have prepended its source location.
+            self.pending_error = Some(Value::bytes([prefix.as_bytes(), raw.as_ref()].concat()));
+        }
         // The next recursive error at this depth originates at the
         // innermost throwing frame. Preserve its line before popping it.
         if self.native_depth == super::NATIVE_LIMIT - 1 {
@@ -991,7 +955,7 @@ impl Lua {
         Ok(Value::Table(table))
     }
 
-    pub(super) fn wide_method(&self, state: &DebugState, index: usize, key: &[u8]) -> bool {
+    fn wide_method(&self, state: &DebugState, index: usize, key: &[u8]) -> bool {
         let Some(parent) = index.checked_sub(1) else {
             return false;
         };
@@ -1772,7 +1736,9 @@ fn empty_frames_share_storage_without_aliasing_writes_or_call_names() {
     let alias = String::from("display");
     state.set_call_name(Some((&alias, "method")));
     drop(alias);
-    assert_eq!(state.method_name(), Some("display"));
+    let (label, kind) = state.names[1].as_ref().unwrap();
+    assert_eq!(label.as_ref(), b"display");
+    assert_eq!(*kind, "method");
     let [first, second] = state.locals.as_mut_slice() else {
         panic!("missing frame")
     };

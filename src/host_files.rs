@@ -45,6 +45,16 @@ fn write_binding(wire: i64, len: usize) -> Option<(i64, i64)> {
     }
 }
 
+// Zero identifies the end of the line. Each argument carries a length
+// and a flag indicating whether a tab should precede it.
+fn print_binding(wire: i64, len: usize, tab: bool) -> Option<(i64, i64)> {
+    if wire == 0 || len as u64 > i64::MAX as u64 {
+        None
+    } else {
+        Some((len as i64, if tab { 1 } else { 0 }))
+    }
+}
+
 fn block_fits(used: usize, capacity: usize) -> bool {
     used <= capacity && FILE_BLOCK <= capacity - used
 }
@@ -106,6 +116,45 @@ impl Lua {
         response
             .received
             .ok_or_else(|| "missing file response".into())
+    }
+
+    // luaB_print writes to the current process stdout, independently of
+    // io.output. Leave the converted value on the active callback stack
+    // until both fwrite calls have completed.
+    pub(in crate::vm) fn host_print(&mut self, args: &[Value]) -> Result<bool> {
+        if !CHANNEL.with(|ch| ch.get().is_some()) {
+            return Ok(false);
+        }
+        self.flush_print_output()?;
+        let mut stack = ApiStack::new(&[], args.to_vec())?;
+        stack.registry = Table(self.registry);
+        for i in 0..args.len() {
+            let Bytes(text) = self.tostring_result(stack.values[i].clone())? else {
+                return Err("invalid print value".into());
+            };
+            let wire = self.host_string_handle(&text)?;
+            let (len, tab) =
+                print_binding(wire, text.len(), i != 0).ok_or("invalid print binding")?;
+            stack.values.push(Bytes(text));
+            let mut payload = [0; 16];
+            payload[..8].copy_from_slice(&len.to_le_bytes());
+            payload[8..].copy_from_slice(&tab.to_le_bytes());
+            self.print_exchange(&mut stack, wire, &payload)?;
+            if stack.values.len() != args.len() + 1 {
+                return Err("unbalanced print callback".into());
+            }
+            stack.values.pop();
+        }
+        self.print_exchange(&mut stack, 0, &[])?;
+        Ok(true)
+    }
+
+    fn print_exchange(&mut self, stack: &mut ApiStack, wire: i64, payload: &[u8]) -> Result<()> {
+        let (result, written, data) = self.file_exchange(stack, Reply::Print, wire, payload)?;
+        if result != 0 || written != 0 || !data.is_empty() {
+            return Err("invalid print reply".into());
+        }
+        Ok(())
     }
 
     pub(in crate::vm) fn caller_input(

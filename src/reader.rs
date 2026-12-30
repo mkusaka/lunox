@@ -1219,10 +1219,14 @@ impl Lua {
         auto: bool,
     ) -> Result<Values> {
         if handle.as_ref().is_some_and(|h| h.borrow().is_none()) {
-            return Err("file is already closed".into());
+            return Err(self.file_location("attempt to use a closed file".into()));
         }
         if args.len() > 250 {
-            return Err("too many arguments".into());
+            return Err(self.file_location(self.argument_error(
+                "lines",
+                252,
+                "too many arguments",
+            )));
         }
         let id = self.guest_function(None)?;
         // FILE* must remain reachable through the iterator even if the
@@ -1271,13 +1275,25 @@ impl Lua {
         Ok(results)
     }
 
-    fn open_file(&mut self, path: Vec<u8>, mode: &[u8]) -> Result<Values> {
+    fn open_file(&mut self, path: Vec<u8>, mode: &[u8], _raise: bool) -> Result<Values> {
+        #[cfg(feature = "c-host")]
+        let path = if self.peer.is_some() {
+            let mut path = path;
+            path.truncate(crate::stdlib::option_name(&path).len());
+            path
+        } else {
+            path
+        };
         // io.open reserves its userdata before checking the mode or path.
         // In particular, denial must never truncate an existing file.
         let reserved = self.reserve_host_file()?;
-        let mode = mode.strip_suffix(b"b").unwrap_or(mode);
+        // l_checkmode accepts any number of trailing binary extensions.
+        let mut mode = crate::stdlib::option_name(mode);
+        while let Some(shorter) = mode.strip_suffix(b"b") {
+            mode = shorter;
+        }
         if !matches!(mode, b"r" | b"w" | b"a" | b"r+" | b"w+" | b"a+") {
-            return Err("invalid mode".into());
+            return Err(self.file_location(self.argument_error("open", 2, "invalid mode")));
         }
         if self.readers.virtual_sinks
             && matches!(mode, b"w" | b"a")
@@ -1307,6 +1323,27 @@ impl Lua {
                 Err(_) if mode[0] == b'a' => {
                     create = true;
                     Vec::new()
+                }
+                #[cfg(feature = "c-host")]
+                Err(message) if self.peer.is_some() && message == "no such file" => {
+                    // The workspace never opens a host path. Keep the caller's
+                    // filename as raw bytes when reporting a lookup failure.
+                    let mut values = io_failure(std::io::Error::from_raw_os_error(2));
+                    let reason = render(&values[1]);
+                    if _raise {
+                        let mut error = self.error_location(1).unwrap_or_default();
+                        error.extend_from_slice(b"cannot open file '");
+                        error.extend_from_slice(&path);
+                        error.extend_from_slice(b"' (");
+                        error.extend_from_slice(&reason);
+                        error.push(b')');
+                        return self.raise(Value::bytes(error));
+                    }
+                    let mut error = path;
+                    error.extend_from_slice(b": ");
+                    error.extend_from_slice(&reason);
+                    values[1] = Value::bytes(error);
+                    return Ok(values);
                 }
                 Err(message) => return Ok(failure(&message, 2)),
             }
@@ -1382,15 +1419,21 @@ impl Lua {
             }
             _ => {
                 let path = filename(arg).map_err(|msg| match arg {
-                    Some(value) => self.bad_argument(
-                        if output { "io.output" } else { "io.input" },
+                    Some(value)
+                        if self.has_file_metatable(value)
+                            && self.readers.file_type(value) == Some("closed file") =>
+                    {
+                        self.file_location("attempt to use a closed file".into())
+                    }
+                    Some(value) => self.file_location(self.bad_argument(
+                        if output { "output" } else { "input" },
                         1,
                         "FILE*",
                         value,
-                    ),
+                    )),
                     None => msg,
                 })?;
-                let opened = self.open_file(path, if output { b"w" } else { b"r" })?;
+                let opened = self.open_file(path, if output { b"w" } else { b"r" }, true)?;
                 let Some(Value::Userdata(id)) = opened.first() else {
                     return Err(opened
                         .get(1)
@@ -1485,7 +1528,7 @@ impl Lua {
     }
 
     #[cold]
-    fn file_location(&self, message: String) -> String {
+    pub(super) fn file_location(&self, message: String) -> String {
         match self.error_location(1) {
             Some(prefix) => format!("{}{message}", String::from_utf8_lossy(&prefix)),
             None => message,
@@ -1614,6 +1657,11 @@ impl Lua {
         })
     }
 
+    fn io_string(&self, name: &str, index: usize, arg: Option<&Value>) -> Result<Vec<u8>> {
+        filename(arg)
+            .map_err(|_| self.file_location(self.base_type_error(name, index, "string", arg)))
+    }
+
     pub(super) fn read_io(&mut self, name: &str, args: &[Value]) -> Result<Values> {
         let result = self.read_io_inner(name, args, FileCall::Method);
         #[cfg(all(feature = "c-host", target_os = "linux"))]
@@ -1650,11 +1698,12 @@ impl Lua {
                 return self.mutate_file(name, args);
             }
             "reader.open" => {
+                let path = self.io_string("open", 1, args.first())?;
                 let mode = match args.get(1) {
                     None | Some(Value::Nil) => b"r".to_vec(),
-                    m => filename(m)?,
+                    m => self.io_string("open", 2, m)?,
                 };
-                return self.open_file(filename(args.first())?, &mode);
+                return self.open_file(path, &mode, false);
             }
             "reader.input" => return Ok(vec![self.default_stream(false, args.first())?]),
             "reader.io_close" => {
@@ -1667,7 +1716,8 @@ impl Lua {
             "reader.stdin" | "reader.io_lines" => {
                 let is_lines = name == "reader.io_lines";
                 let (file, auto) = if is_lines && !matches!(args.first(), None | Some(Value::Nil)) {
-                    let opened = self.open_file(filename(args.first())?, b"r")?;
+                    let path = self.io_string("lines", 1, args.first())?;
+                    let opened = self.open_file(path, b"r", true)?;
                     let Some(Value::Userdata(id)) = opened.first() else {
                         return Err(opened
                             .get(1)
@@ -1679,7 +1729,12 @@ impl Lua {
                     (self.default_stream(false, None)?, false)
                 };
                 if self.readers.file_type(&file) == Some("closed file") {
-                    return Err("default input file is closed".into());
+                    let message = if is_lines {
+                        "attempt to use a closed file"
+                    } else {
+                        "default input file is closed"
+                    };
+                    return Err(self.file_location(message.into()));
                 }
                 let mut call = vec![file];
                 call.extend_from_slice(if is_lines {
@@ -1701,17 +1756,12 @@ impl Lua {
             }
             _ => {}
         }
-        let Some(value @ Value::Userdata(id)) = args.first() else {
-            return Err(if args.is_empty() {
-                "file expected, got no value"
-            } else {
-                "file expected"
-            }
-            .into());
+        let Some(value @ Value::Userdata(id)) =
+            args.first().filter(|value| self.has_file_metatable(value))
+        else {
+            let method = name.strip_prefix("reader.").unwrap_or(name);
+            return Err(self.file_location(self.base_type_error(method, 1, "FILE*", args.first())));
         };
-        if !self.has_file_metatable(value) {
-            return Err("file expected".into());
-        }
         #[cfg(all(feature = "c-host", target_os = "linux"))]
         if name == "reader.describe"
             && let Some(text) = self.host_file_description(*id)?
@@ -1724,7 +1774,7 @@ impl Lua {
                 return if name == "reader.finish" {
                     Ok(Vec::new())
                 } else {
-                    Err("attempt to use a closed file".into())
+                    Err(self.file_location("attempt to use a closed file".into()))
                 };
             }
             if matches!(name, "reader.close" | "reader.finish") {
@@ -1931,7 +1981,9 @@ impl Lua {
                 bytes("file (closed)")
             }]);
         }
-        let cursor = file.as_mut().ok_or("attempt to use a closed file")?;
+        let cursor = file
+            .as_mut()
+            .ok_or_else(|| self.file_location("attempt to use a closed file".into()))?;
         #[cfg(all(feature = "c-host", target_os = "linux"))]
         if let Some(Input::File(stream)) = cursor.host_input {
             let command = match name {
@@ -1993,11 +2045,52 @@ impl Lua {
                 *file = None;
                 Ok(vec![Value::Bool(true)])
             }
+            #[cfg(feature = "c-host")]
+            "reader.read" if !cursor.readable && self.peer.is_some() => {
+                // g_read checks ferror after processing formats. Only 'a'
+                // succeeds on an empty failing read and permits the next
+                // format to raise an argument error first.
+                let vm = (!origin.is_cookie()).then_some(self);
+                let values = Cursor::read_fields(args, vm, &origin, |format, _, _, _| {
+                    Ok(if matches!(format, Format::All) {
+                        Ok(Value::bytes(Vec::new()))
+                    } else {
+                        Err(std::io::Error::from_raw_os_error(9))
+                    })
+                })?;
+                if values.first() == Some(&Value::Nil) {
+                    Ok(values)
+                } else {
+                    Ok(io_failure(std::io::Error::from_raw_os_error(9)))
+                }
+            }
             "reader.read" if !cursor.readable => Ok(failure("file not open for reading", 9)),
             "reader.read" => {
                 cursor.read_checked(args, (!origin.is_cookie()).then_some(self), &origin)
             }
             "reader.seek" => cursor.seek(args),
+            #[cfg(feature = "c-host")]
+            "reader.write" if !cursor.writable && self.peer.is_some() => {
+                for (index, arg) in args.iter().enumerate() {
+                    match arg {
+                        Value::Bytes(text) if text.is_empty() => continue,
+                        Value::Bytes(_) | Value::Int(_) | Value::Float(_) => {
+                            let mut result = io_failure(std::io::Error::from_raw_os_error(9));
+                            result.push(Value::Int(0));
+                            return Ok(result);
+                        }
+                        _ => {
+                            return Err(self.file_location(self.base_type_error(
+                                "write",
+                                index + origin.first_field(),
+                                "string",
+                                Some(arg),
+                            )));
+                        }
+                    }
+                }
+                Ok(vec![Value::Userdata(*id)])
+            }
             "reader.write" if !cursor.writable => Ok(failure("file not open for writing", 9)),
             "reader.write" if cursor.sink.is_some() => {
                 for arg in args {

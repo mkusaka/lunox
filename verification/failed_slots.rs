@@ -115,4 +115,141 @@ verus! {
             }
         }
     }
+
+    // During atomic marking, only a reachable failed frame clears
+    // registers at or above the last committed API top.
+    spec fn clear(s: State, n: int) -> State
+        decreases n
+    {
+        if n <= s.stack.len() {
+            s
+        } else {
+            let prev = clear(s, n - 1);
+            State { regs: prev.regs.update(n - 1, 0), stack: prev.stack }
+        }
+    }
+
+    proof fn clearing(s: State, n: int, i: int)
+        requires 0 <= n <= s.regs.len(), 0 <= i,
+        ensures
+            clear(s, n).stack == s.stack,
+            clear(s, n).regs.len() == s.regs.len(),
+            i < s.regs.len() ==> clear(s, n).regs[i] ==
+                if s.stack.len() <= i < n { 0 } else { s.regs[i] },
+        decreases n
+    {
+        if n > s.stack.len() {
+            clearing(s, n - 1, i);
+        }
+    }
+
+    proof fn atomic_preserves_view(s: State)
+        ensures ({
+            let out = clear(s, s.regs.len() as int);
+            &&& load(out) == load(s)
+            &&& forall|i: int| s.stack.len() <= i < s.regs.len() ==> out.regs[i] == 0
+            &&& clear(out, out.regs.len() as int) == out
+        }),
+    {
+        let n = s.regs.len() as int;
+        let out = clear(s, n);
+        clearing(s, n, 0);
+        assert(load(out) =~= load(s)) by {
+            assert forall|i: int| 0 <= i < s.stack.len() implies load(out)[i] == load(s)[i] by {
+                clearing(s, n, i);
+                lend(s, i);
+                lend(out, i);
+            }
+        }
+        assert forall|i: int| s.stack.len() <= i < s.regs.len() implies out.regs[i] == 0 by {
+            clearing(s, n, i);
+        }
+        clearing(out, n, 0);
+        assert(clear(out, n).regs =~= out.regs) by {
+            assert forall|i: int| 0 <= i < s.regs.len() implies
+                clear(out, n).regs[i] == out.regs[i] by {
+                clearing(out, n, i);
+                clearing(s, n, i);
+            }
+        }
+    }
+
+    // Non-memory errors are moved out of State::Failed when lua_resume
+    // returns them to the host. A nil placeholder contributes no object
+    // edge. Memory errors retain the original allocation identity.
+    spec fn retained(err: int, memory: bool) -> int {
+        if memory { err } else { 0 }
+    }
+
+    spec fn closing(s: State, body: int, err: int, memory: bool) -> int {
+        if memory { retained(err, memory) }
+        else if s.stack.len() == 0 { body }
+        else { load(s)[s.stack.len() - 1] }
+    }
+
+    proof fn first_exposure(s: State, body: int, err: int, memory: bool)
+        ensures ({
+            let reply = State { regs: s.regs, stack: s.stack.push(err) };
+            let out = sync(reply, Seq::empty(), overlap(reply));
+            &&& closing(out, body, err, memory) == err
+            &&& load(out)[s.stack.len() as int] == err
+        }),
+    {
+        let empty = State { regs: Seq::empty(), stack: Seq::empty() };
+        let reply = State { regs: s.regs, stack: s.stack.push(err) };
+        assert(snapshot(empty) =~= Seq::<int>::empty());
+        next_request(empty, reply, s.stack.len() as int);
+        prefix(reply, Seq::empty(), overlap(reply), s.stack.len() as int);
+    }
+
+    proof fn closing_after_edit(before: State, after: State, body: int, err: int)
+        ensures ({
+            let out = sync(after, snapshot(before), overlap(after));
+            let i = after.stack.len() - 1;
+            &&& closing(out, body, err, true) == err
+            &&& closing(out, body, err, false) == if i < 0 { body }
+                else if i < after.regs.len() && i < overlap(before)
+                     && before.regs[i] == after.stack[i] { after.regs[i] }
+                else { after.stack[i] }
+        }),
+    {
+        prefix(after, snapshot(before), overlap(after), 0);
+        if after.stack.len() > 0 {
+            next_request(before, after, after.stack.len() - 1);
+        }
+    }
+
+    // The C-facing register row, API stack and failed error slot do not
+    // retain a popped object through either stale image. Other roots,
+    // including closure owners and handlers, are separate obligations.
+    proof fn no_stale_error(before: State, after: State, err: int)
+        requires
+            err != 0,
+            forall|i: int| 0 <= i < after.stack.len() ==> after.stack[i] != err,
+            forall|i: int| 0 <= i < after.regs.len() && i < after.stack.len()
+                && i < overlap(before) && before.regs[i] == after.stack[i] ==> after.regs[i] != err,
+        ensures ({
+            let committed = sync(after, snapshot(before), overlap(after));
+            let out = clear(committed, committed.regs.len() as int);
+            &&& retained(err, false) != err
+            &&& forall|i: int| 0 <= i < out.stack.len() ==> out.stack[i] != err
+            &&& forall|i: int| 0 <= i < out.regs.len() ==> out.regs[i] != err
+        }),
+    {
+        let committed = sync(after, snapshot(before), overlap(after));
+        let n = committed.regs.len() as int;
+        let out = clear(committed, n);
+        prefix(after, snapshot(before), overlap(after), 0);
+        clearing(committed, n, 0);
+        assert forall|i: int| 0 <= i < out.stack.len() implies out.stack[i] != err by {
+            next_request(before, after, i);
+        }
+        assert forall|i: int| 0 <= i < out.regs.len() implies out.regs[i] != err by {
+            clearing(committed, n, i);
+            if i < after.stack.len() {
+                next_request(before, after, i);
+                lend(committed, i);
+            }
+        }
+    }
 }

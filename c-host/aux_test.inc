@@ -65,6 +65,21 @@ static void aux_tail_calls(lua_State *L) {
     assert(luaL_loadbuffer(L, src, sizeof(src)-1, "=aux") == LUA_OK);
     assert(lua_pcall(L, 0, 0, 0) == LUA_OK);
     lua_pushnil(L); lua_setglobal(L, "aux_probe");
+
+    /* An anonymous protected call has no lexical name. Match the current
+       loaded table, even when an alias contains non-UTF-8 bytes. */
+    const char aliases[] =
+        "local registry=debug.getregistry(); local saved=registry._LOADED; registry._LOADED={}; "
+        "local callback=...; local function attempt(name) "
+        "local ok,why=pcall(callback); "
+        "assert(not ok and why==\"bad argument #1 to '\"..name..\"' (expected widget)\",why) end; "
+        "attempt('?'); registry._LOADED.test_callback={renamed=callback}; "
+        "attempt('test_callback.renamed'); "
+        "registry._LOADED.test_callback={['\\255alias']=callback}; "
+        "attempt('test_callback.\\255alias'); registry._LOADED.test_callback=nil; attempt('?'); registry._LOADED=saved";
+    assert(luaL_loadbuffer(L, aliases, sizeof(aliases)-1, "=aux") == LUA_OK);
+    lua_pushcfunction(L, aux_badself);
+    assert(lua_pcall(L, 1, 0, 0) == LUA_OK);
 }
 
 /* Replacing __call in the entry hook cannot redirect the in-flight call.

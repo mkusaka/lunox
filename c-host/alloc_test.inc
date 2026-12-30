@@ -1527,6 +1527,81 @@ static void preserved_operands(lua_State *L) {
     lua_pop(L,2);
 }
 
+static int fail_collectible(lua_State *L) {
+    lua_getglobal(L,"weak");
+    lua_newtable(L);
+    lua_pushvalue(L,-1);
+    lua_rawseti(L,-3,1);
+    return lua_error(L);
+}
+
+static void close_exposed_register(void) {
+    lua_State *L=luaL_newstate();
+    assert(L);
+    luaL_openselectedlibs(L,LUA_GLIBK|LUA_COLIBK,0);
+    lua_State *t=lua_newthread(L);
+    lua_setglobal(L,"t");
+    assert(luaL_loadstring(t,"local x=1; function writex(v) x=v end; "
+        "local y=nil; return y.bad")==LUA_OK);
+    int n;
+    assert(lua_resume(t,L,0,&n)==LUA_ERRRUN && n>1);
+    lua_settop(t,1);
+    assert(!luaL_dostring(L,"writex(89); local ok,e=coroutine.close(t); "
+        "assert(not ok and e==89)"));
+    assert(lua_status(t)==LUA_OK && lua_gettop(t)==0);
+    lua_close(L);
+}
+
+static void replaced_failure(void) {
+    lua_State *L=luaL_newstate();
+    assert(L);
+    luaL_openselectedlibs(L,LUA_GLIBK|LUA_COLIBK,0);
+    assert(!luaL_dostring(L,"weak=setmetatable({},{__mode='v'})"));
+    lua_State *t=lua_newthread(L);
+    lua_setglobal(L,"t");
+    lua_pushcfunction(t,fail_collectible);
+    int n;
+    assert(lua_resume(t,L,0,&n)==LUA_ERRRUN);
+    lua_gc(L,LUA_GCCOLLECT);
+    assert(!luaL_dostring(L,"assert(type(weak[1])=='table')"));
+    lua_settop(t,0);
+    lua_pushinteger(t,42);
+    lua_gc(L,LUA_GCCOLLECT);
+    assert(!luaL_dostring(L,"assert(weak[1]==nil); local ok,e=coroutine.close(t); assert(not ok and e==42)"));
+    lua_close(L);
+}
+
+static void truncated_error_slots(void) {
+    lua_State *L=luaL_newstate();
+    assert(L);
+    luaL_requiref(L,LUA_GNAME,luaopen_base,1);
+    lua_pop(L,1);
+    lua_State *t=lua_newthread(L);
+    assert(luaL_loadstring(t,"local x,y={},{}; weak=setmetatable({x,y},{__mode='v'}); "
+        "function readx() return x end; local t; return t.bad")==LUA_OK);
+    int n;
+    assert(lua_resume(t,L,0,&n)==LUA_ERRRUN && n>2);
+    lua_settop(t,1);
+    lua_gc(L,LUA_GCCOLLECT);
+    lua_getglobal(L,"weak");
+    assert(lua_rawgeti(L,-1,2)==LUA_TNIL);
+    lua_pop(L,2);
+    assert(lua_istable(t,1));
+    /* lua_settop alone does not close the captured cell. Atomic
+       traversal clears the dead slice, including the open cell. */
+    lua_gc(L,LUA_GCSTOP);
+    lua_settop(t,0);
+    lua_getglobal(L,"readx");
+    lua_call(L,0,1);
+    assert(lua_istable(L,-1));
+    lua_pop(L,1);
+    lua_gc(L,LUA_GCCOLLECT);
+    lua_getglobal(L,"readx");
+    lua_call(L,0,1);
+    assert(lua_isnil(L,-1));
+    lua_close(L);
+}
+
 static int failed_meta, meta_closed;
 static const char *const failing_metamethods[]={
     "__index","__newindex","__add","__len","__lt","__concat","__unm","__eq","__call"
@@ -3875,6 +3950,9 @@ static void alloc_test(void) {
     exposed_close_markers(L);
     cleared_error_stack(L);
     captured_error_slots();
+    truncated_error_slots();
+    replaced_failure();
+    close_exposed_register();
     close_base_slots();
     shutdown_main_stack();
     main_resume_debug();

@@ -373,6 +373,9 @@ int main(void) {
     assert(copy && copy->len==8193);
     const char *bytes=copy->bytes+copy_prefix(copy->len);
     assert(bytes[0]=='!' && bytes[8192]=='!' && !bytes[8193]);
+    size_t stored=0;
+    assert(published_bytes(L,258,&stored)==bytes && stored==8193);
+    assert(copy->len>40 && bytes==copy->bytes+8);
     release_copy(L,copy_slot(L,258));
     assert(live==before && (*copy_slot(L,2))->id==2);
     /* Force bucket reuse even for monotonically increasing handles. */

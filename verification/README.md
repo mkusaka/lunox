@@ -268,6 +268,10 @@ survive a failure reply. A zero errno maps to wire code 4096 and
 back to zero, distinct from successful transport and from the input
 allocation-failure marker. The C fixture checks silent read, seek and
 partial write failures, including a write through a published string.
+Verus checks the signed length and tab flag for converted print arguments.
+CBMC checks the matching binding and the distinct empty newline frame.
+The C fixture covers callback stack visibility, external string lifetime,
+nested collection, conversion failure and output redirection.
 The same Verus file checks encoding and recovery of standard
 stream and operation pairs for writes, buffer modes and seeks, reserving
 seek command 9 for stdin flush. The [reply harness](host_reply.c) checks
@@ -2389,6 +2393,39 @@ The source checker anchors the load and commit loops, comparator and
 request boundaries. The C fixture `captured_error_slots` checks writes
 through the exposed stack, a closure on a second thread, a protected
 call on the failed thread itself, and direct `lua_setupvalue` before GC.
+
+When GC visits a failed Lua thread at the atomic phase, it clears the
+register suffix beyond the last committed API top. This preserves the
+visible row and is idempotent. `bitmap.rs` reasons about the resulting
+thread snapshot. A closure already scanned separately may keep a
+previous value marked for the current collection.
+
+The error ownership proofs cover successful exposure by `lua_resume`
+and ordinary stack edits before close. The first exposed top returns
+the raised object. Memory failures retain their original object.
+Ordinary failures use the current visible top, falling back to the
+failed function when available on an empty stack. Clearing the dead
+suffix after commit leaves no copy of a popped non-nil error in these
+three locations when the edited row and surviving aliases no longer
+contain it. This excludes independent references from other roots.
+`truncated_error_slots`, `replaced_failure` and `close_exposed_register`
+check weak references, GC timing and the Lua-facing close result.
+
+### Errors during ordinary scope unwinding
+
+The `unwind_trace` model in [finalization.rs](finalization.rs) calls
+the checked argument constructor at each step. It takes live values
+in registration order and a sequence of callback reports in dispatch
+order. A successful callback preserves the pending object. A failure
+replaces it, including when the new error is nil. The `last_failure`
+lemma characterizes the carried error for every prefix and the initial
+error when every callback succeeded. The source checker tracks the
+reverse traversal and restoration of the pending value.
+
+This is a projection of completed unwinds. It takes any handler effects
+as part of the supplied error reports and assumes stable error identity
+between calls. It excludes process exit, deferred frames and suspension.
+It does not establish the behavior of the handler or the GC roots.
 
 ### Native callback handles
 

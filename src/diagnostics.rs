@@ -2,7 +2,23 @@
 use super::{Env, Expr, Lua, NATIVE_LIMIT, Rc, Value};
 use crate::stdlib::type_name;
 
-pub(super) fn symbol<'a>(env: &Env, expr: &'a Expr) -> Option<(&'a [u8], &'static str)> {
+// A method expression names the method being invoked, but the value
+// it returns has no lexical name in an immediately chained call.
+pub(super) fn call_symbol<'a>(env: &Env, call: &'a Expr) -> Option<(&'a [u8], &'static str)> {
+    let Expr::Call(target, _, _) = call else {
+        return symbol(env, call);
+    };
+    let mut target = target.as_ref();
+    while let Expr::Paren(inner) = target {
+        target = inner.as_ref();
+    }
+    if matches!(target, Expr::Method(..)) {
+        return None;
+    }
+    symbol(env, target)
+}
+
+fn symbol<'a>(env: &Env, expr: &'a Expr) -> Option<(&'a [u8], &'static str)> {
     match expr {
         Expr::Var(name) => {
             let kind = if !env.locals.contains_key(name.as_str()) {
@@ -256,21 +272,29 @@ impl Lua {
             .locals
             .last()
             .map_or(0, |frame| usize::from(frame.redirects));
-        let (name, method) = self.debug_state.argument_site(name, extra != 0);
-        let method = method
-            && !self.wide_method(
-                &self.debug_state,
-                self.debug_state.stack.len().saturating_sub(1),
-                name.as_bytes(),
-            );
-        let name = name.split('\0').next().unwrap_or(name);
-        let Some(arg) = argument_position(index, extra, method) else {
-            return format!("bad extra argument #{index} to '{name}' ({detail})");
+        let position = self.debug_state.stack.len().checked_sub(1);
+        let site = position.and_then(|i| self.display_name(&self.debug_state, i, false));
+        let (label, method) = match &site {
+            Some((label, kind)) => (label.as_ref(), *kind == "method"),
+            None if position.is_some() => (b"?".as_slice(), false),
+            None => (name.as_bytes(), false),
         };
-        if arg == 0 {
-            return format!("calling '{name}' on bad self ({detail})");
+        let arg = argument_position(index, extra, method);
+        let mut message = match arg {
+            None => format!("bad extra argument #{index} to '"),
+            Some(0) => String::from("calling '"),
+            Some(n) => format!("bad argument #{n} to '"),
         }
-        format!("bad argument #{arg} to '{name}' ({detail})")
+        .into_bytes();
+        message.extend_from_slice(label);
+        if arg == Some(0) {
+            message.extend_from_slice(b"' on bad self (");
+        } else {
+            message.extend_from_slice(b"' (");
+        }
+        message.extend_from_slice(detail.as_bytes());
+        message.push(b')');
+        self.debug_state.argument_text(message)
     }
 
     #[cold]

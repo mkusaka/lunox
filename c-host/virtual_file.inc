@@ -165,23 +165,50 @@ static FILE *temporary_stream(lua_State *L,int64_t id) {
     abort();
 }
 
-/* The binding is fully drained before libc can enter a nested callback.
- * Verify the live string's length even though no text travels here. */
+static const char *published_bytes(lua_State *L,int64_t wire,size_t *size) {
+    StringId id=string_id(wire);
+    switch (id.kind) {
+    case STRING_COPY: {
+        Buffer *copy=*copy_slot(L,id.handle);
+        if (!copy) abort();
+        *size=copy->len;
+        return copy->bytes+copy_prefix(copy->len);
+    }
+    case STRING_EXTERNAL: {
+        External *ext=*external_slot(L,id.handle);
+        *size=ext->len;
+        return ext->data;
+    }
+    case STRING_EMPTY: *size=0; return "";
+    case STRING_OOM: return memory_error_text(L,size);
+    case STRING_MISSING: abort();
+    }
+    abort();
+}
+
+/* A stdio callback may issue balanced API requests. Consume the whole
+ * binding first. The VM roots the converted value through both writes. */
+static void print_reply(lua_State *L,int64_t wire,size_t len) {
+    if (wire) {
+        int64_t binding[2];
+        if (len!=sizeof(binding) || !transfer(L->fd,binding,len,0)) abort();
+        const char *text=published_bytes(L,wire,&len);
+        if (!print_binding_valid(wire,binding[0],binding[1],len)) abort();
+        if (binding[1]) fwrite("\t",1,1,stdout);
+        fwrite(text,1,len,stdout);
+    } else {
+        if (len) abort();
+        fwrite("\n",1,1,stdout);
+        fflush(stdout);
+    }
+    unsigned char reply[40]="temporary";
+    if (!transfer(L->fd,reply,sizeof(reply),1)) abort();
+}
+
 static int write_string(lua_State *L,FILE *file,size_t len,int64_t *written) {
     int64_t binding[2];
     if (len!=sizeof(binding) || !transfer(L->fd,binding,len,0)) abort();
-    StringId id=string_id(binding[0]);
-    const char *data;
-    if (id.kind==STRING_COPY) {
-        Buffer *copy=*copy_slot(L,id.handle);
-        if (!copy) abort();
-        len=copy->len;
-        data=copy->bytes+copy_prefix(copy->len);
-    } else if (id.kind==STRING_EXTERNAL) {
-        External *ext=*external_slot(L,id.handle);
-        len=ext->len;
-        data=ext->data;
-    } else abort();
+    const char *data=published_bytes(L,binding[0],&len);
     if (!write_binding_valid(binding[0],binding[1],len)) abort();
     errno=0;
     size_t count=fwrite(data,1,len,file);

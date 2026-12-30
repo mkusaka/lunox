@@ -26,6 +26,7 @@ static int shape(int64_t tag, int64_t value, int64_t length) {
     if (tag == 202) return value >= 0 && value <= 8 && length == 8;
     if (tag == 205) return !length || (value == 1024 && length == 1024);
     if (tag == 204) return value == length;
+    if (tag == 214) return (!value && !length) || (value && length==16);
     if (tag == 213) return value > INT64_MIN && value <= -1 && length == 16;
     if (tag == 212) return !length && value > 0 && value <= 1000000;
     if (tag == 211) return length == 16 && value >= -1 && value <= 1024 && value != 0;
@@ -62,6 +63,9 @@ int main(void) {
         assert(handle>0 && -handle==file);
         assert((int64_t)(size_t)thread==thread);
     }
+    int print=print_binding_valid(value,length,thread,received);
+    assert(print==(value!=0 && (__int128)received==length && thread>=0 && thread<=1));
+    if (print) assert((size_t)length==received);
     int binding=write_binding_valid(value,length,received);
     __int128 magnitude=value<0 ? -(__int128)value : value;
     assert(binding == (magnitude<=INT64_MAX && (value<0 || value>=2) &&
@@ -107,6 +111,7 @@ int main(void) {
             assert(length == sizeof(int64_t[2]) && value != 0);
             assert(value == -1 || (value >= 1 && value <= LUNOX_FILE_BLOCK));
         }
+        if (tag == LX_PRINT) assert(value ? length==sizeof(int64_t[2]) : !length);
         if (tag == LX_WRITE_STRING) assert(-value>0 && length==sizeof(int64_t[2]));
         if (tag == 210) assert(length == 16);
     }

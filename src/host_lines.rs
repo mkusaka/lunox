@@ -31,7 +31,7 @@ impl Lua {
         };
         let file = file.borrow().clone();
         if self.readers.file_type(&file) != Some("file") {
-            return Err("file is already closed".into());
+            return Err(self.file_location("file is already closed".into()));
         }
         let count = count(integer(&n.borrow())?)?;
         let formats = formats.get(..count).ok_or("missing line iterator format")?;
@@ -49,7 +49,7 @@ impl Lua {
             return Ok(result);
         }
         if let Some(message) = result.get(1) {
-            return Err(String::from_utf8_lossy(&render(message)).into_owned());
+            return Err(self.file_location(String::from_utf8_lossy(&render(message)).into_owned()));
         }
         if truth(&auto.borrow()) {
             self.read_io("reader.close", &args[..1])?;

@@ -128,11 +128,20 @@ const ERROR_RESERVE: usize = 200;
 
 pub(super) const STACK_OVERFLOW: &str = "coroutine stack overflow";
 
+enum Failure {
+    Runtime,
+    Memory,
+    // After lua_resume the API stack owns the ordinary error object.
+    // The host can pop it or supply a replacement before either close.
+    #[cfg(feature = "c-host")]
+    Exposed,
+}
+
 enum State {
     New(Value),
     Active,
     Suspended(Stack),
-    Failed(Stack, Value, bool),
+    Failed(Stack, Value, Failure),
     Dead,
 }
 
@@ -192,7 +201,7 @@ impl Threads {
         let Activation::Lua(frame) = stack.last()? else {
             return None;
         };
-        frame.exposed_error.then_some(frame.as_ref())
+        frame.exposed_error.is_some().then_some(frame.as_ref())
     }
 
     #[cfg(feature = "c-host")]
@@ -696,7 +705,7 @@ impl Lua {
                     if !matches!(target, Value::Native(_) | Value::Function(_))
                         // Let ordinary dispatch count every implicit receiver
                         // in the callback's own frame for lua_getinfo.
-                        && !self.tail_keeps_caller(&target) =>
+                        && !self.forwarded_native(&target, true) =>
                 {
                     let method = self.call_redirect(&target, &mut redirects)?;
                     args.insert(0, target);
@@ -1115,10 +1124,12 @@ impl Lua {
                 }
                 #[cfg(feature = "c-host")]
                 let memory_error = memory_error || self.host_allocation_error(&error);
-                (
-                    State::Failed(stack, error.clone(), memory_error),
-                    Err(error),
-                )
+                let kind = if memory_error {
+                    Failure::Memory
+                } else {
+                    Failure::Runtime
+                };
+                (State::Failed(stack, error.clone(), kind), Err(error))
             }
         };
         self.threads.states.insert(id, state);
@@ -1153,11 +1164,22 @@ impl Lua {
 
     fn close_thread(&mut self, id: usize) -> Result<Option<Value>> {
         #[cfg(feature = "c-host")]
+        let exposed = matches!(
+            self.threads.states.get(&id),
+            Some(State::Failed(_, _, Failure::Exposed))
+        );
+        #[cfg(feature = "c-host")]
         if id != 0
             && self.peer.is_some()
-            && self.threads.visible_callback(id)
+            && (exposed || self.threads.visible_callback(id))
             && let Some(mut slots) = self.threads.test_slots.remove(&id)
         {
+            if exposed {
+                if let Some(frame) = self.threads.failed_lua(id) {
+                    let _ = frame.load_error_slots(&mut slots);
+                }
+                let _ = self.close_error(id, &slots);
+            }
             self.threads.swap_peer_slots(id, &mut slots);
         }
         self.close_target(id, false, false)
@@ -1346,7 +1368,9 @@ impl Lua {
                 // Lua never prefixes an allocator failure with a location.
                 // Keep the identity so a closer can still replace the error.
                 let memory_error = match self.threads.states.get(&id) {
-                    Some(State::Failed(_, Value::Bytes(bytes), true)) => Some(bytes.clone()),
+                    Some(State::Failed(_, Value::Bytes(bytes), Failure::Memory)) => {
+                        Some(bytes.clone())
+                    }
                     _ => None,
                 };
                 let error = if matches!(self.threads.states.get(&id), Some(State::Failed(..))) {
@@ -2136,7 +2160,7 @@ impl Lua {
     pub(super) fn host_status(&self, id: usize) -> i64 {
         match self.threads.states.get(&id) {
             Some(State::Suspended(_)) => 1,
-            Some(State::Failed(_, _, true)) => 4,
+            Some(State::Failed(_, _, Failure::Memory)) => 4,
             Some(State::Failed(..)) => 2,
             _ => 0,
         }
@@ -2208,6 +2232,12 @@ impl Lua {
                 slots.clear();
                 let mut frame = self.threads.test_slots.remove(&id).unwrap_or_default();
                 frame.push(err);
+                if let Some(State::Failed(_, saved, kind @ Failure::Runtime)) =
+                    self.threads.states.get_mut(&id)
+                {
+                    *saved = Value::Nil;
+                    *kind = Failure::Exposed;
+                }
                 (status, frame)
             }
         };
@@ -2224,6 +2254,31 @@ impl Lua {
         let n = resume_count(true, status == 1, slots.len(), yielded).ok_or("stack overflow")?;
         Ok((status, n.to_le_bytes().to_vec()))
     }
+    fn close_error(&mut self, id: usize, slots: &[Value]) -> Option<Rc<Vec<u8>>> {
+        match self.threads.states.get_mut(&id) {
+            Some(State::Failed(_, Value::Bytes(s), Failure::Memory)) => Some(s.clone()),
+            Some(State::Failed(_, error, Failure::Runtime | Failure::Exposed)) => {
+                // luaD_seterrorobj reads top - 1 for LUA_ERRRUN. If the
+                // caller popped every slot, that is the failed function.
+                let top = slots.last().or_else(|| {
+                    if id == self.threads.current {
+                        self.debug_state.stack.last()
+                    } else {
+                        self.threads
+                            .debug
+                            .get(&id)
+                            .and_then(|state| state.stack.last())
+                    }
+                });
+                if let Some(value) = top {
+                    *error = value.clone();
+                }
+                None
+            }
+            _ => None,
+        }
+    }
+
     pub(super) fn host_reset(
         &mut self,
         id: usize,
@@ -2244,28 +2299,7 @@ impl Lua {
             self.threads.self_close = Some(id);
             return Err("coroutine closed itself".into());
         }
-        let failed = match self.threads.states.get_mut(&id) {
-            Some(State::Failed(_, Value::Bytes(s), true)) => Some(s.clone()),
-            Some(State::Failed(_, error, false)) => {
-                // luaD_seterrorobj reads top - 1 for LUA_ERRRUN. If the
-                // caller popped every slot, that is the failed function.
-                let top = slots.last().or_else(|| {
-                    if id == self.threads.current {
-                        self.debug_state.stack.last()
-                    } else {
-                        self.threads
-                            .debug
-                            .get(&id)
-                            .and_then(|state| state.stack.last())
-                    }
-                });
-                if let Some(value) = top {
-                    *error = value.clone();
-                }
-                None
-            }
-            _ => None,
-        };
+        let failed = self.close_error(id, slots);
         let main = id == 0 && self.depth == 0;
         if !closing.is_empty()
             && (id != self.threads.current || main)

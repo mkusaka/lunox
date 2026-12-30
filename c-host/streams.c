@@ -46,6 +46,39 @@ static void numeric_lookahead(lua_State *L) {
 
 static void invalid_arguments(lua_State *L) {
     static const struct { const char *call,*error; } cases[]={
+        {"f:lines('?')()","bad argument #2 to '?' (invalid format)"},
+        {"local it=f:lines('?'); it()","bad argument #2 to 'it' (invalid format)"},
+        {"local it=f:lines(false); it()","bad argument #2 to 'it' (string expected, got boolean)"},
+        {"local it=f:lines(1.25); it()","bad argument #2 to 'it' (number has no integer representation)"},
+        {"for x in f:lines('?') do end","bad argument #2 to 'for iterator' (invalid format)"},
+        {"local t={};for i=1,251 do t[i]='l' end; f:lines(table.unpack(t))","bad argument #251 to 'lines' (too many arguments)"},
+        {"local t={};for i=1,251 do t[i]='l' end; io.lines(nil,table.unpack(t))","bad argument #252 to 'lines' (too many arguments)"},
+        {"local it=closed_iter; it()","file is already closed"},
+        {"closed:lines()","attempt to use a closed file"},
+        {"closed:read(1)","attempt to use a closed file"},
+        {"closed:write('x')","attempt to use a closed file"},
+        {"closed:seek('set')","attempt to use a closed file"},
+        {"closed:flush()","attempt to use a closed file"},
+        {"closed:setvbuf('line')","attempt to use a closed file"},
+        {"closed:close()","attempt to use a closed file"},
+        {"io.close(closed)","attempt to use a closed file"},
+        {"io.input(closed)","attempt to use a closed file"},
+        {"io.output(closed)","attempt to use a closed file"},
+        {"io.lines(false)","bad argument #1 to 'lines' (string expected, got boolean)"},
+        {"io.lines({})","bad argument #1 to 'lines' (string expected, got table)"},
+        {"io.open({})","bad argument #1 to 'open' (string expected, got table)"},
+        {"io.open('abc',{})","bad argument #2 to 'open' (string expected, got table)"},
+        {"io.open('abc','rwb')","bad argument #2 to 'open' (invalid mode)"},
+        {"io.type()","bad argument #1 to 'type' (value expected)"},
+        {"io.close(false)","bad argument #1 to 'close' (FILE* expected, got boolean)"},
+        {"io.input(false)","bad argument #1 to 'input' (FILE* expected, got boolean)"},
+        {"io.output(false)","bad argument #1 to 'output' (FILE* expected, got boolean)"},
+        {"io.open()","bad argument #1 to 'open' (string expected, got no value)"},
+        {"io.open(false,{})","bad argument #1 to 'open' (string expected, got boolean)"},
+        {"io.close(nil)","bad argument #1 to 'close' (FILE* expected, got nil)"},
+        {"io.stdout.read(false)","bad argument #1 to 'read' (FILE* expected, got boolean)"},
+        {"io.stdout.write()","bad argument #1 to 'write' (FILE* expected, got no value)"},
+        {"io.stdout.setvbuf('x')","bad argument #1 to 'setvbuf' (FILE* expected, got string)"},
         {"io.stdout:read('?')","bad argument #1 to 'read' (invalid format)"},
         {"io.stdout:read(false)","bad argument #1 to 'read' (string expected, got boolean)"},
         {"f:read(1.5)","bad argument #1 to 'read' (number has no integer representation)"},
@@ -63,7 +96,8 @@ static void invalid_arguments(lua_State *L) {
         {"f:write({})","bad argument #1 to 'write' (string expected, got table)"},
         {"io.stdin:seek(nil,'a')","bad argument #2 to 'seek' (number expected, got string)"}
     };
-    run(L,"f=assert(io.tmpfile())");
+    run(L,"f=assert(io.tmpfile()); closed=assert(io.tmpfile()); "
+          "closed_iter=closed:lines(); assert(closed:close())");
     for (size_t i=0;i<sizeof(cases)/sizeof(*cases);++i) {
         char expected[180];
         snprintf(expected,sizeof(expected),"stream:1: %s",cases[i].error);
@@ -77,11 +111,33 @@ static void invalid_arguments(lua_State *L) {
         }
         lua_pop(L,1);
     }
-    run(L,"assert(f:close()); f=nil; "
+    run(L,"assert(f:close()); f=nil; closed=nil; closed_iter=nil; "
+          "local modes=os.tmpname(); local g=assert(io.open(modes,'w+bbb')); "
+          "assert(g:write('k') and g:seek('set')==0 and g:read('a')=='k'); "
+          "assert(g:close() and os.remove(modes)); "
           "local path=os.tmpname(); local f=assert(io.open(path,'w+b')); "
           "assert(not pcall(f.write,f,'a',23,{},'later')); "
           "assert(f:seek()==3 and f:seek('set')==0 and f:read('a')=='a23'); "
           "assert(f:close()); assert(os.remove(path))");
+}
+
+static void direction_errors(lua_State *L) {
+    run(L,"local path=os.tmpname(); local f=assert(io.open(path,'w')); "
+          "assert(f:write('abc')); "
+          "for _,format in ipairs{0,1,'a','n','l'} do "
+          "local ok,msg,n=f:read(format); assert(not ok and n==9 and msg=='Bad file descriptor') end; "
+          "assert(not pcall(f.read,f,'?')); assert(not pcall(f.read,f,'a','?')); "
+          "assert(f:read(1,'?')==nil); assert(not pcall(f:lines())); assert(f:close()); "
+          "f=assert(io.open(path..'\\0ignored','r')); assert(f:read('a')=='abc'); "
+          "assert(f:write()==f and f:write('')==f); "
+          "local ok,msg,n,count=f:write('','x',{}); "
+          "assert(not ok and n==9 and count==0 and msg=='Bad file descriptor'); "
+          "assert(not pcall(f.write,f,'',{})); assert(f:close()); assert(os.remove(path)); "
+          "local ok,msg,n=io.open(path); "
+          "assert(not ok and n==2 and msg==path..': No such file or directory'); "
+          "for _,open in ipairs{io.input,io.lines} do "
+          "local ok,msg=pcall(open,path); "
+          "assert(not ok and msg:find(path,1,true) and msg:find('No such file or directory',1,true)) end");
 }
 
 static void line_boundaries(lua_State *L) {
@@ -232,6 +288,8 @@ static ssize_t nested_write(void *cookie,const char *data,size_t length) {
     NestedIO *state=cookie;
     nested_api(state);
     assert(length==2051 && data[0]=='q' && data[2050]=='q');
+    size_t stored=0;
+    assert(lua_tolstring(state->L,2,&stored)==data && stored==length);
     if (state->external) assert(data==state->external && data[1024]==0);
     state->written+=length;
     return (ssize_t)length;
@@ -312,6 +370,62 @@ static void silent_errors(lua_State *L) {
         run(L,"assert(silent:close()); silent=nil");
     }
 }
+
+typedef struct {
+    lua_State *L;
+    int step;
+    const char *payload;
+} PrintIO;
+
+static ssize_t print_write(void *cookie,const char *data,size_t length) {
+    PrintIO *p=cookie;
+    lua_State *L=p->L;
+    int step=p->step++;
+    assert(step<6);
+    int top=step==5 ? 0 : step==3 ? 2 : 3;
+    assert(lua_gettop(L)==top);
+    if (step==2) {
+        assert(length==2051 && data==p->payload && data[1024]==0);
+    } else {
+        assert(length==1 && *data=="A\t?\nD\n"[step]);
+    }
+    if (top==3) {
+        size_t n;
+        const char *s=lua_tolstring(L,-1,&n);
+        if (step==1 || step==2) assert(n==2051 && s==p->payload);
+        else assert(n==1 && *s==*data);
+    }
+    assert(lua_getglobal(L,"print_tick")==LUA_TFUNCTION);
+    assert(lua_pcall(L,0,0,0)==LUA_ERRRUN);
+    lua_pop(L,1);
+    assert(lua_gettop(L)==top);
+    return (ssize_t)length;
+}
+
+static void nested_print(lua_State *L) {
+    static char payload[2052];
+    memset(payload,'B',2051);
+    payload[1024]=0;
+    lua_pushexternalstring(L,payload,2051,NULL,NULL);
+    lua_setglobal(L,"print_payload");
+    PrintIO state={.L=L,.payload=payload};
+    FILE *saved=stdout;
+    FILE *cookie=fopencookie(&state,"w",(cookie_io_functions_t){.write=print_write});
+    assert(cookie && !setvbuf(cookie,NULL,_IONBF,0));
+    stdout=cookie;
+    run(L,"local out=io.output(); local f=assert(io.tmpfile()); io.output(f); "
+          "local ticks=0; function print_tick() ticks=ticks+1; collectgarbage(); error('tick') end; "
+          "local good=setmetatable({},{__tostring=function() assert(ticks==1); "
+          "local s=print_payload; print_payload=nil; return s end}); "
+          "print('A',good); assert(ticks==4); "
+          "local bad=setmetatable({},{__tostring=function() error('bad') end}); "
+          "assert(not pcall(print,'D',bad)); assert(ticks==5); print(); assert(ticks==6); "
+          "assert(io.write('z')); io.output(out); "
+          "assert(f:seek('set')==0 and f:read('a')=='z' and f:close()); print_tick=nil");
+    stdout=saved;
+    assert(state.step==6 && !fclose(cookie));
+}
+
 
 static void nested_file(lua_State *L) {
     luaL_Stream *view=lua_newuserdatauv(L,sizeof(*view),0);
@@ -762,6 +876,7 @@ int main(int argc,char **argv) {
     clearerr(stdout);
     numeric_lookahead(L);
     invalid_arguments(L);
+    direction_errors(L);
     line_boundaries(L);
     run(L,"return io.stderr");
     check_description(L);
@@ -815,6 +930,7 @@ int main(int argc,char **argv) {
     assert(lua_tointeger(L,-1)==ESPIPE && !strcmp(lua_tostring(L,-2),strerror(ESPIPE)));
     lua_pop(L,2);
     silent_errors(L);
+    nested_print(L);
     nested_file(L);
     nested_standard(L);
     inspect_io(L);

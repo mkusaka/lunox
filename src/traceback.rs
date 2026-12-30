@@ -121,6 +121,29 @@ impl Lua {
         None
     }
 
+    // luaL_argerror and luaL_traceback share the loaded-name fallback.
+    // lua_getinfo itself exposes only the original lexical name.
+    pub(in crate::vm) fn display_name<'a>(
+        &self,
+        debug: &'a DebugState,
+        index: usize,
+        main: bool,
+    ) -> Option<(super::Cow<'a, [u8]>, &'static str)> {
+        if let Some((label, kind)) = self.inspected_name(debug, index) {
+            return Some((super::Cow::Borrowed(label), kind));
+        }
+        let caller = debug.stack.get(index)?;
+        if main || !matches!(caller, Value::Native(_) | Value::Function(_)) {
+            return None;
+        }
+        let mut label = self.loaded_name(caller)?;
+        if label.starts_with(b"_G.") {
+            label.drain(..3);
+        }
+        label.truncate(crate::stdlib::option_name(&label).len());
+        Some((super::Cow::Owned(label), "function"))
+    }
+
     fn describe_frame(&self, debug: &DebugState, index: usize, out: &mut Vec<u8>) {
         let caller = &debug.stack[index];
         let position = &debug.positions[index];
@@ -136,21 +159,10 @@ impl Lua {
                 _ => None,
             },
         };
-        let lexical = self.inspected_name(debug, index);
-        let loaded = if lexical.is_none()
-            && !matches!(location, Some((_, 0)))
-            && matches!(caller, Value::Native(_) | Value::Function(_))
-        {
-            self.loaded_name(caller)
-        } else {
-            None
-        };
-        let name = lexical.or_else(|| {
-            loaded.as_deref().map(|label| {
-                let field = label.strip_prefix(b"_G.").unwrap_or(label);
-                (crate::stdlib::option_name(field), "function")
-            })
-        });
+        let resolved = self.display_name(debug, index, matches!(location, Some((_, 0))));
+        let name = resolved
+            .as_ref()
+            .map(|(label, kind)| (label.as_ref(), *kind));
         if let Some((source, first)) = location {
             describe_lua(source, first, position, name, out);
         } else if let Some((label, kind)) = name {

@@ -69,4 +69,6 @@ pub(crate) enum Reply {
     ReserveFinalizers = 212,
     #[cfg(target_os = "linux")]
     WriteString = 213,
+    #[cfg(target_os = "linux")]
+    Print = 214,
 }

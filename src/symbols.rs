@@ -22,14 +22,6 @@ pub(super) fn call_site(p: &Proto, pc: usize) -> Option<(&[u8], &'static str)> {
     register(p, pc, call.a())
 }
 
-pub(super) fn argument_site(p: &Proto, pc: usize) -> Option<(&[u8], &'static str)> {
-    let call = Instruction(*p.code.get(pc)?);
-    match call.name().ok()? {
-        "CALL" | "TAILCALL" => register(p, pc, call.a()),
-        _ => None,
-    }
-}
-
 pub(super) fn index_error(p: &Proto, pc: usize, reg: usize, message: String) -> String {
     if message.ends_with(" value")
         && let Some((key, kind)) = register(p, pc, reg)

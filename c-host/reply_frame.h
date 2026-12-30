@@ -18,6 +18,10 @@ static inline int read_binding_valid(int64_t file,int64_t thread) {
     return file<0 && file!=INT64_MIN && thread>=0;
 }
 
+static inline int print_binding_valid(int64_t wire,int64_t len,int64_t tab,size_t stored) {
+    return wire!=0 && len>=0 && (uint64_t)len==stored && (tab==0 || tab==1);
+}
+
 static inline int write_binding_valid(int64_t wire,int64_t len,size_t stored) {
     return wire!=INT64_MIN && (wire<0 || wire>1) &&
            len>LUNOX_FILE_BLOCK && (uint64_t)len==stored;
@@ -36,6 +40,7 @@ static inline int reply_frame_fits(int64_t status, int64_t value, int64_t n,
     switch (status) {
     case LX_DONE: case LX_ERROR: case LX_OUTPUT:
         return 1;
+    case LX_PRINT: return value ? n==16 : n==0;
     case LX_WRITE_STRING: return value<0 && value!=INT64_MIN && n==16;
     case LX_WRITE_FILE:
         /* A foreign callback must never observe unread worker payload. */

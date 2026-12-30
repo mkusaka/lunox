@@ -213,7 +213,8 @@ pub(super) struct Frame {
     function: Rc<ByteFn>,
     pub(super) owner: Option<usize>,
     #[cfg(feature = "c-host")]
-    pub(super) exposed_error: bool,
+    // Last committed API top, even while the peer borrows its stack.
+    pub(super) exposed_error: Option<std::cell::Cell<usize>>,
     varargs: Option<super::locals::Extra>,
     suspension: Suspension,
     concat: Option<(usize, usize)>,
@@ -531,7 +532,7 @@ impl Frame {
                 self.regs.len(),
             );
         }
-        self.exposed_error = true;
+        self.exposed_error = Some(std::cell::Cell::new(self.regs.len()));
         Some(slots)
     }
 
@@ -563,6 +564,9 @@ impl Frame {
 
     #[cfg(feature = "c-host")]
     pub(super) fn sync_error_slots(&self, slots: &mut [Value], loaded: &[Value]) {
+        if let Some(top) = &self.exposed_error {
+            top.set(slots.len());
+        }
         // A call or setupvalue on the failed thread itself can update
         // an open cell while the API prefix still holds its old image.
         // Import new or edited slots and leave untouched aliases live.
@@ -573,6 +577,17 @@ impl Frame {
                 .is_none_or(|old| !super::host_api::unchanged(old, &next))
             {
                 cell.replace(next);
+            }
+        }
+    }
+
+    #[cfg(feature = "c-host")]
+    pub(super) fn clear_error_tail(&self) {
+        // lua_settop can leave open upvalues above top until the next
+        // atomic traversal. Clear the actual cells shared by closures.
+        if let Some(top) = &self.exposed_error {
+            for cell in self.regs.iter().skip(top.get()) {
+                cell.replace(Value::Nil);
             }
         }
     }
@@ -595,7 +610,7 @@ impl Frame {
             function,
             owner: None,
             #[cfg(feature = "c-host")]
-            exposed_error: false,
+            exposed_error: None,
             // The prototype flags distinguish an empty list from a fixed
             // frame, even when no mutable vararg cells need to be shared.
             varargs: shared_extra(extra),

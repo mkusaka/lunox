@@ -882,6 +882,10 @@ retry_request:
             if (!transfer(L->fd,reply,sizeof(reply),1)) abort();
             continue;
         }
+        if (status == LX_PRINT) {
+            print_reply(L,value,(size_t)n);
+            continue;
+        }
         if (status == LX_FILE_OPERATION || status == LX_WRITE_FILE || status == LX_WRITE_STRING) {
             temporary_reply(L,value,status,(size_t)n);
             continue;

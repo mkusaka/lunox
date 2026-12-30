@@ -1640,14 +1640,10 @@ impl Lua {
             self.debug_state.source_line(*line);
             self.check_callable(&f)
                 .map_err(|err| self.context_at(err, env, target, Some(*line)))?;
-            return self.invoke_scoped(f, argv, symbol(env, target), false);
+            return self.invoke_scoped(f, argv, call_symbol(env, expr), false);
         }
         let (f, args) = self.prepare_call(env, expr)?;
-        let name = match expr {
-            Expr::Call(target, _, _) => symbol(env, target),
-            _ => symbol(env, expr),
-        };
-        self.invoke_scoped(f, args, name, false)
+        self.invoke_scoped(f, args, call_symbol(env, expr), false)
     }
 
     // Evaluate the receiver and arguments in the caller's lexical scope
@@ -1727,24 +1723,40 @@ impl Lua {
         result
     }
 
-    // C calls keep the Lua caller on the stack even at TAILCALL.
-    // Resolve redirected peers by raw lookup only. Normal dispatch
-    // supplies the receivers, roots and hook events for the actual call.
+    // A native function retains its Lua caller even at TAILCALL.
     #[inline]
-    fn tail_keeps_caller(&self, target: &Value) -> bool {
+    fn native_target(&self, target: &Value) -> bool {
         #[cfg(feature = "c-host")]
-        if !self.callbacks.is_empty() {
-            let id = match target {
-                Value::Native(_) => return true,
-                Value::Function(id) => *id,
-                _ => match self.check_call_chain(target) {
-                    Ok(Value::Function(id)) => id,
-                    _ => return false,
-                },
-            };
-            return matches!(self.callbacks.get(&id), Some(Callback::Peer(_)));
+        if let Value::Function(id) = target {
+            return !self.callbacks.is_empty()
+                && matches!(self.callbacks.get(id), Some(Callback::Peer(_)));
         }
         matches!(target, Value::Native(_))
+    }
+
+    #[inline]
+    fn tail_keeps_caller(&self, target: &Value) -> bool {
+        match target {
+            Value::Native(_) | Value::Function(_) => self.native_target(target),
+            _ => self.forwarded_native(target, false),
+        }
+    }
+
+    fn forwarded_native(&self, target: &Value, resumable: bool) -> bool {
+        let Ok(resolved) = self.check_call_chain(target) else {
+            return false;
+        };
+        // The coroutine loop must retain ownership of protected calls,
+        // yields, file execution and iterator continuations.
+        if resumable
+            && matches!(
+                resolved,
+                Value::Native("coroutine.yield" | "pcall" | "xpcall" | "pairs" | "dofile" | "load")
+            )
+        {
+            return false;
+        }
+        self.native_target(&resolved)
     }
 
     fn dispatch(
@@ -2371,14 +2383,10 @@ impl Lua {
                 if let [call @ (Expr::Call(..) | Expr::Method(..))] = exprs.as_slice() {
                     self.tick()?;
                     let (target, args) = self.prepare_call(env, call)?;
-                    if !matches!(target, Value::Function(_)) || self.tail_keeps_caller(&target) {
-                        let callee = match call {
-                            Expr::Call(expr, _, _) => expr.as_ref(),
-                            _ => call,
-                        };
-                        if let Some((label, kind)) = symbol(env, callee) {
-                            self.debug_state.native_tail_site(&target, label, kind);
-                        }
+                    if (!matches!(target, Value::Function(_)) || self.tail_keeps_caller(&target))
+                        && let Some((label, kind)) = call_symbol(env, call)
+                    {
+                        self.debug_state.native_tail_site(&target, label, kind);
                     }
                     return Ok(Flow::TailCall(target, args));
                 }
@@ -3270,7 +3278,7 @@ mod meta;
 mod package;
 #[path = "symbols.rs"]
 mod symbols;
-use diagnostics::symbol;
+use diagnostics::call_symbol;
 
 #[path = "gc.rs"]
 mod gc;

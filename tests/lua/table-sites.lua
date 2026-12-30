@@ -121,6 +121,67 @@ local function check()
     assert(seen=="call:nil:,return:nil:,call:m:local,return:m:local,"..
         "call:m:upvalue,return:m:upvalue",seen)
 
+    local redirected=setmetatable({},{__call=table.move})
+    traceback_site(function() return redirected(false) end, "upvalue 'redirected'")
+    local calls={}
+    debug.sethook(function(event)
+        local info=debug.getinfo(2,"nftr")
+        if info.func==table.move then
+            calls[#calls+1]=event..":"..info.name..":"..info.extraargs..":"..info.ntransfer
+        end
+    end,"cr")
+    redirected(1,0,1)
+    local function forward() return redirected(1,0,1) end
+    forward()
+    debug.sethook()
+    local trace=table.concat(calls,",")
+    assert(trace=="call:redirected:1:4,return:redirected:1:1,"..
+        "call:redirected:1:4,return:redirected:1:1",trace)
+
+    local pause=setmetatable({},{__call=coroutine.yield})
+    local task=coroutine.create(function() return pause(11) end)
+    local ok,receiver,n=coroutine.resume(task)
+    assert(ok and receiver==pause and n==11)
+    local done,left,right=coroutine.resume(task,31,41)
+    assert(done and left==31 and right==41 and coroutine.status(task)=="dead")
+
+    local cursor=setmetatable({},{__call=pairs,__pairs=function(self)
+        assert(coroutine.yield(self)==55)
+        return next,self,nil
+    end})
+    task=coroutine.create(function() return cursor() end)
+    ok,receiver=coroutine.resume(task)
+    assert(ok and receiver==cursor)
+    local finished,iterator,owner=coroutine.resume(task,55)
+    assert(finished and iterator==next and owner==cursor and coroutine.status(task)=="dead")
+
+    local factory={make=function() return table.move end}
+    fails(function() factory:make()({},false,1,2) end, 'table.move', 2)
+    fails(function() return factory:make()({},false,1,2) end, 'table.move', 2)
+    fails(function() return (factory:make())({},false,1,2) end, 'table.move', 2)
+    fails(function() for _ in table.move,{},false do end end, 'for iterator', 2)
+
+    local odd={["\255xx"]=table.move}
+    fails(function() odd["\255xx"]({},false,1,2) end, "\255xx", 2)
+    fails(function() return odd["\255xx"]({},false,1,2) end, "\255xx", 2)
+    local redirected_read=setmetatable({},{__index=table.move})
+    fails(function() return redirected_read[false] end, "index", 2)
+
+    local function anonymous_error(name)
+        local ok,msg=pcall(table.move,{},false,1,2)
+        assert(not ok and msg:find("bad argument #2 to '"..name.."'",1,true),msg)
+    end
+    local previous_table=package.loaded.table
+    package.loaded.table=nil
+    anonymous_error("?")
+    package.loaded.moved_module={alias=table.move}
+    anonymous_error("moved_module.alias")
+    package.loaded.moved_module={["\255alias"]=table.move}
+    anonymous_error("moved_module.\255alias")
+    package.loaded.moved_module=nil
+    package.loaded.table=previous_table
+    anonymous_error("table.move")
+
     local function split(n)
         if n==0 then return table.move({},false,1,2) end
         return split(n-1)

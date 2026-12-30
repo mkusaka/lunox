@@ -182,7 +182,10 @@ and control flow through callbacks.
   fail until the file is shortened. Direct descriptor calls from native
   code are outside the guest quota. Named workspace files remain virtual
   and expose an unbuffered `luaL_Stream` via `fopencookie` without a
-  descriptor. No host path is resolved. Keep the userdata rooted while
+  descriptor. No host path is resolved. A missing workspace input
+  reports the caller-supplied name and ENOENT. A write to a read-only
+  handle reports EBADF and a zero byte count on its first nonempty
+  argument. Empty writes still return the file. Keep the userdata rooted while
   using the stream on the state owner thread. Close it through Lua or
   its `closef`.
   A C client can store a `luaL_Stream` at the start of its own userdata
@@ -215,8 +218,11 @@ and control flow through callbacks.
   ownership of the bytes at publication and clears the box. A retained
   reference keeps the empty box alive, including after a growth failure.
   Do not resize, replace or close an active read buffer from a callback.
-  The process stream used by `print` must remain
-  non-reentrant.
+  `print` uses the current process stdout independently of `io.output`.
+  A balanced native callback can inspect the original arguments and the
+  current converted string through the tab and value writes. A conversion
+  failure preserves earlier output without emitting a trailing separator.
+  The newline and flush run with the original arguments on the stack.
   The [CBMC harness](../verification/host_bounds.c) checks reply sizes
   against C read buffers and progress of successful writes.
   An invalid write argument leaves the valid prefix written on native
