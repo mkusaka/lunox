@@ -699,27 +699,15 @@ impl Lua {
             ("setvbuf", "reader.setvbuf"),
             ("close", "reader.close"),
         ] {
-            self.set(
-                methods,
-                Key::literal(key.as_bytes()),
-                Value::Native(name),
-            );
+            self.set(methods, Key::literal(key.as_bytes()), Value::Native(name));
         }
-        self.set(
-            mt,
-            Key::literal(b"__close"),
-            Value::Native("reader.finish"),
-        );
+        self.set(mt, Key::literal(b"__close"), Value::Native("reader.finish"));
         self.set(
             mt,
             Key::literal(b"__tostring"),
             Value::Native("reader.describe"),
         );
-        self.set(
-            mt,
-            Key::literal(b"__gc"),
-            Value::Native("reader.finish"),
-        );
+        self.set(mt, Key::literal(b"__gc"), Value::Native("reader.finish"));
         self.readers.file_metatable = Some(mt);
         mt
     }

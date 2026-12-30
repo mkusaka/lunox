@@ -13,6 +13,8 @@ struct Address { table:usize, key:Value }
 struct Entry { at:Address, value:Value }
 
 struct Layout {
+    strings:Vec<Vec<u8>>,
+    descriptors:Vec<Vec<capture::Descriptor>>,
     bodies:Vec<crate::Frame>,
     arity:Vec<usize>,
     budget:Vec<usize>,
@@ -321,3 +323,9 @@ mod constructor;
 
 #[path = "calls.rs"]
 mod calls;
+
+#[path = "numeric.rs"]
+mod numeric;
+
+#[path = "strings.rs"]
+mod strings;

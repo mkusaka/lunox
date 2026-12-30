@@ -186,12 +186,20 @@ or verify interning.
 ## Closure captures and hidden arguments
 
 [capture.rs](fragments/capture.rs) checks the cell selection loop of
-CLOSURE separately. Each valid descriptor selects the parent's register
+CLOSURE. Each valid descriptor selects the parent's register
 or inherited upvalue address, in descriptor order. A subsequent write
 to any cell changes the observed value at a captured position exactly
 as a read through that address would. This covers duplicate captures.
-It excludes creating function identities, allocation, registration,
-reference counting, garbage collection and closure invocation.
+In mixed traces, CLOSURE checks a prototype index, builds the address
+vector and allocates a fresh identity from a monotonic counter shared
+with table allocation. Existing identities in cells, arguments, constants
+and the table log precede this counter. A self-capture observes the
+new closure after the destination write. With immutable descriptors
+and address maps the model can recompute the vector from the prototype.
+CLOSE excludes suffixes aliased by any descriptor. Invocation uses the
+prototype index only for scalar bodies that never read captured slots.
+Physical registration, reference counting, GC and arbitrary callback
+lifetimes remain open.
 
 [variadic.rs](fragments/variadic.rs) handles hidden arguments only.
 VARARGPREP runs at entry without packing a table. VARARG with K clear
@@ -233,10 +241,11 @@ and open SETLIST inputs.
 
 ## Mixed register and binding traces
 
-[interleave.rs](fragments/interleave.rs) composes five executable
+[interleave.rs](fragments/interleave.rs) composes eight executable
 step functions in the same Verus unit. Any finite trace can interleave
 53 register tags, 11 binding tags, three hidden argument tags, two
-constructor tags and two continuing call tags, provided each executed step meets its fragment's
+constructor tags, CLOSURE, CONCAT, four exact arithmetic tags and two continuing
+call tags, provided each executed step meets its fragment's
 preconditions. A single program counter follows
 the actual branch and skip decisions of the model. The register window
 must occupy distinct consecutive cells starting at zero. Upvalues can
@@ -262,7 +271,7 @@ proof leaves the representation of shared runtime cells open.
 
 ### Mixed calls and exits
 
-[calls.rs](fragments/calls.rs) interprets an opaque token as an index
+[calls.rs](fragments/calls.rs) uses a closure prototype or opaque token as an index
 into a fixed set of resolved, nonvariadic function templates. Each
 template has a register count, arity, constants, code and a fuel witness.
 The call proof builds a fresh register window, executes the existing
@@ -285,20 +294,43 @@ observable retired slots, native targets or suspended continuations.
 The callee cannot invoke another function or observe mutable caller
 state. Actual closure lookup and physical stack reuse remain open.
 
-## Tags outside the mixed trace
+### Exact arithmetic
 
-Of the 85 [wire tags](../src/opcode.rs), 71 can start a continuing
+[numeric.rs](fragments/numeric.rs) covers POW, POWK, DIV and DIVK
+for integer and integral float operands in the interval [−2⁵³, 2⁵³].
+It checks register and constant routing, arithmetic suffix consumption
+and the float tag of the result. Division requires an exact integral
+quotient and excludes division by zero and negative zero results. The
+verified floor kernel supplies the zero remainder and quotient identity.
+For nonnegative exponents the model proves repeated multiplication
+equals the mathematical power with every intermediate value in range.
+The correspondence to machine conversion and libm rounding on that
+domain remains an assumption. The proof does not handle inexact or
+non-finite results.
+
+### Mixed concatenation
+
+[strings.rs](fragments/strings.rs) reduces two or more strings right
+to left. It joins actual bytes, locates the result by a verified linear
+search through an immutable byte pool and checks the bytes and length
+of every suffix in the window. All external cells and the rightmost
+operand stay untouched. Input tokens index their contents, including
+embedded zeros. The pool must contain each suffix. To model Lua string
+identity, use unique tokens for equal contents throughout the trace.
+This does not model interning by the runtime, allocation failures,
+numeric conversions, yielding or user-defined concatenation.
+
+## Dispatch coverage and limits
+
+Of the 85 [wire tags](../src/opcode.rs), 77 can start a continuing
 mixed-model step and four can end it under the restrictions above.
-The remaining ten include six primary operations and four suffix words. The count describes the model. Only
+Four suffix words can only occur as part of another operation. The count describes the model. Only
 the selected runtime bodies and dispatch arms listed above are compared
 directly with [bytevm.rs](../src/bytevm.rs).
 
 | Wire numbers | Tags | Boundary |
 | --- | --- | --- |
-| 26, 27, 38, 39 | POWK, DIVK, POW, DIV | Floating-point conversion, exponentiation and division |
 | 46–48 | MMBIN, MMBINI, MMBINK | Arithmetic suffixes consumed on success. Operand reconstruction is checked separately, dynamic dispatch remains open |
-| 53 | CONCAT | Byte-string reduction is checked separately. String allocation and resumable metamethod calls remain open |
-| 79 | CLOSURE | Capture addresses are checked separately. Function creation and registration remain open |
 | 84 | EXTRAARG | Suffix consumed by LOADKX, NEWTABLE and extended SETLIST |
 
 ## Arithmetic and runtime models
@@ -579,13 +611,17 @@ for the final iterations.
 
 ## Register helper checks
 
-Eight Kani harnesses in [bytevm_proofs.rs](../src/bytevm_proofs.rs) call
+The Kani harnesses in [bytevm_proofs.rs](../src/bytevm_proofs.rs) call
 the production scalar helpers.
 
 - `result_end` consumes an open top exactly once. A fixed count preserves
   the saved top and detects end-position overflow.
 - `split_range` partitions a valid range into fixed registers and spill
   positions without changing the length or the position of any argument.
+- `adopt_prefix` checks coverage of every live spill slot by the owned
+  buffer. `return_len` checks register and spill positions after reusing
+  an aligned return buffer. Both assume representable lengths. Allocation
+  and actual value moves remain outside these checks.
 - `select_offset` computes a suffix for a signed integer selector when
   the borrowed tail contains the entire suffix. The tail length is
   assumed to be at most the full argument count.

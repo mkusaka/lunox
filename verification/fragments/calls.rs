@@ -110,7 +110,11 @@ fn copy<T:Copy>(input:&Vec<T>) -> (out:Vec<T>)
 }
 
 spec fn token(cells:Seq<Value>, w:u32) -> int {
-    cells[a_of(w)]->Opaque_0 as int
+    match cells[a_of(w)] {
+        Value::Closure(_,p) => p as int,
+        Value::Opaque(t) => t as int,
+        _ => -1,
+    }
 }
 
 spec fn run(l:&Layout, cells:Seq<Value>, w:u32) -> Option<(Seq<Value>,int)> {
@@ -124,7 +128,7 @@ spec fn resolved(l:&Layout, cells:Seq<Value>, w:u32) -> bool {
     let id=token(cells,w);
     let path=run(l,cells,w);
     &&& valid_args(cells,w,l.regs.len() as int)
-    &&& cells[a_of(w)] is Opaque
+    &&& (cells[a_of(w)] is Opaque || cells[a_of(w)] is Closure)
     &&& 0<=id<l.bodies.len() && id<l.arity.len() && id<l.budget.len()
     &&& l.arity@[id]<=l.bodies@[id].regs.len()
     &&& path.is_some()
@@ -142,8 +146,12 @@ fn invoke(l:&Layout, cells:&Vec<Value>, w:u32) -> (out:crate::Result<Vec<Value>>
     ensures out.is_ok(), out.unwrap()@ == result(l,cells@,w),
 {
     let a=Instruction(w).a();
-    let Value::Opaque(index)=cells[a] else { return Err(()); };
-    let id=index as usize;
+    let id=match cells[a] {
+        Value::Closure(_,p) => p,
+        Value::Opaque(t) => t as usize,
+        _ => return Err(()),
+    };
+    assert(id==token(cells@,w));
     let template=&l.bodies[id];
     assert(valid_args(cells@,w,cells.len() as int));
     let regs=prepare(cells,w,l.arity[id],template.regs.len());

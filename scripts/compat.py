@@ -13,6 +13,14 @@ import sys
 
 ROOT = Path(__file__).resolve().parent.parent
 CASES = {
+    "gc-table-delta": """
+      collectgarbage("collect")
+      collectgarbage("stop")
+      local before = collectgarbage("count")
+      local t = {}
+      for i=1,1000 do t[i]=i end
+      print(#t, collectgarbage("count")-before)
+    """,
     "named-read": "local function f(x,...v) return v[1.0],v.n,v[x],v[0],v[false],... end print(f(2,6,7))",
     "named-write": "local function f(...v) v.n=4; v[4]=7; return ... end print(f(1,2))",
     "generic-close": "local mt={__close=function() print('done') end} for k in function() return nil end,nil,nil,setmetatable({},mt) do end",

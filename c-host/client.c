@@ -65,6 +65,7 @@ struct lua_State {
     Buffer **strings;
     Buffer **copies;
     Buffer *scratch;
+    Buffer *dump;
     HostObject *objects;
     size_t nobjects, free_object;
     size_t length;
@@ -93,7 +94,7 @@ static void init_default_warning(lua_State *L);
 #define LUNOX_PAYLOAD_LIMIT ((size_t)PTRDIFF_MAX - sizeof(Buffer) - 1)
 #include "alloc.inc"
 
-/* Worker handles are stable until the state is closed. Child handles
+/* Handles are stable while the Lua thread is reachable. Child handles
  * borrow the socket, allocator and all cross-thread object identities. */
 static lua_State *thread_state(lua_State *L, int64_t tid) {
     lua_State *main = owner(L);
@@ -164,6 +165,18 @@ static void cancel_continuations(lua_State *L, int64_t after) {
         L->continuation=0;
         L->yield_count=0;
     }
+}
+
+static void release_thread(lua_State *L, int64_t id) {
+    if (id <= 0 || id == L->tid) abort();
+    lua_State **link = &owner(L)->next_thread;
+    while (*link && (*link)->tid != id) link = &(*link)->next_thread;
+    /* Allocation of the C wrapper may have failed after lua_newthread. */
+    if (!*link) return;
+    lua_State *thread = *link;
+    *link = thread->next_thread;
+    cancel_continuations(thread,0);
+    client_resize(L,lua_getextraspace(thread),sizeof(ThreadBox),0);
 }
 
 /* The VM sends one copy for a new ordinary string ID, then only its ID
@@ -292,6 +305,10 @@ static int64_t request(lua_State *L, const char *op, int64_t a, int64_t b,
             if (n!=8 || !transfer(L->fd,&L->resume_count,8,0)) abort();
             return value;
         }
+        if (status == 113 && !n) {
+            release_thread(L,value);
+            continue;
+        }
         if (status == 112 && !n) {
             release_copy(L,copy_slot(L,value));
             continue;
@@ -334,6 +351,11 @@ static int64_t request(lua_State *L, const char *op, int64_t a, int64_t b,
                 else fwrite(buf->bytes,1,n,stdout);
                 client_resize(L,buf,size,0);
                 continue;
+            }
+            if (status == 0 && !strcmp(op,"dump")) {
+                buf->len = n;
+                L->dump = buf;
+                return value;
             }
             if (ordinary) {
                 Buffer **head = &owner(L)->copies[value % 256];
@@ -596,11 +618,38 @@ int luaL_loadbufferx(lua_State *L,const char *s,size_t n,const char *name,const 
     lua_pushstring(L,name);lua_pushstring(L,mode);return request(L,"load",0,0,s,n);
 }
 int luaL_loadstring(lua_State *L,const char *s) { return luaL_loadbuffer(L,s,strlen(s),s); }
+/* A writer can call the API, dump a second function or raise to the
+ * enclosing handler. Keep the current dump private to this invocation. */
+static int write_dump(lua_State *L, lua_Writer write, void *ud, Buffer *block) {
+    jmp_buf scope;
+    jmp_buf *previous = L->handler;
+    volatile int rc = 0;
+    volatile int raised = 0;
+    if (previous) L->handler = &scope;
+    switch (setjmp(scope)) {
+    case 0:
+        rc = write(L,block->bytes,block->len,ud);
+        if (!rc) rc = write(L,NULL,0,ud);
+        break;
+    case 1: raised = 1; break;
+    case 2: raised = 2; break;
+    case 3: raised = 3; break;
+    case 4: raised = 4; break;
+    default: abort();
+    }
+    L->handler = previous;
+    client_resize(L,block,sizeof(*block)+block->len+1,0);
+    if (raised) longjmp(*previous,raised);
+    return rc;
+}
+
 int lua_dump(lua_State *L,lua_Writer write,void *ud,int strip) {
     int top=lua_gettop(L);
     if (R("dump",strip,0)) return 1;
-    int rc=write(L,L->data,L->length,ud);
-    if (!rc) rc=write(L,NULL,0,ud);
+    Buffer *block=L->dump;
+    if (!block) abort();
+    L->dump=NULL;
+    int rc=write_dump(L,write,ud,block);
     lua_settop(L,top);
     return rc;
 }

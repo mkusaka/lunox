@@ -1,5 +1,5 @@
 //! Lua's string.dump serializes executable prototypes, never live upvalues.
-use super::{Closure, Expr, Lua, Result, Stmt, Value, bytevm::ByteFn};
+use super::{Closure, Lua, Result, Value, bytevm::ByteFn};
 
 impl Lua {
     pub(super) fn dump_function(&self, function: Value, strip: bool) -> Result<Value> {
@@ -47,20 +47,13 @@ impl Closure {
             .cloned()
             .collect();
         names.sort_unstable();
-        let mut parent = Vec::with_capacity(2);
-        if !names.is_empty() {
-            parent.push(Stmt::Local(names.clone(), vec![]));
-        }
-        parent.push(Stmt::Return(vec![Expr::Function(
-            self.params.clone(),
-            self.variadic.clone(),
-            self.body.clone(),
-            self.lines.clone(),
-        )]));
-        let proto = crate::codegen::generate(&parent)?
-            .protos
-            .pop()
-            .ok_or("missing function prototype")?;
+        let proto = crate::codegen::lower_closure(
+            &names,
+            &self.params,
+            self.variadic.as_deref(),
+            &self.body,
+            &self.lines,
+        )?;
         crate::validate::validate(&proto)?;
         let mut upvalues = Vec::with_capacity(proto.upvalues.len());
         for capture in &proto.upvalues {
@@ -86,6 +79,7 @@ impl Closure {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::compiler::{Expr, Stmt};
 
     #[test]
     fn dump_and_reload_source_and_bytecode_functions() -> Result<()> {

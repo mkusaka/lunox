@@ -189,16 +189,19 @@ pub(super) fn step(
         }
         "dbptr" => {
             let value = s.get(a);
+            if let Function(id) = &value
+                && matches!(vm.callbacks.get(id), Some(Callback::Peer(_)))
+                && vm.callback_slots.get(id).is_some_and(Vec::is_empty)
+            {
+                return Ok((2, vec![]));
+            }
             out.push(kind(&value) as u8);
             match value {
                 Table(id) | Function(id) | Thread(id) => {
                     out.push(0);
                     out.extend_from_slice(&(id as u64).to_le_bytes())
                 }
-                Native(name) => {
-                    out.push(1);
-                    out.extend_from_slice(name.as_bytes())
-                }
+                Native(_) => return Ok((2, vec![])),
                 _ => return Ok((0, vec![])),
             }
             1

@@ -364,26 +364,25 @@ impl Lua {
             _ => return Err("collectgarbage expects a string".into()),
         };
         match action {
-            // Approximate VM storage, including shared strings per reference, excluding
-            // callbacks and shared code.
+            // Use the guest ABI layout for tables. Other objects remain
+            // estimates, excluding callbacks and shared code.
             b"count" => {
-                let mut bytes = (self.tables.len() - self.free_tables.len())
-                    * std::mem::size_of::<super::Table>()
-                    + (self.functions.len() - self.free_functions.len())
-                        * std::mem::size_of::<Option<super::Rc<super::Closure>>>();
+                let mut bytes = (self.tables.len() - self.free_tables.len()) as u128 * 48;
+                bytes += (self.functions.len() - self.free_functions.len()) as u128
+                    * size_of::<Option<super::Rc<super::Closure>>>() as u128;
                 if self.test_heap.is_some() {
                     bytes += (0..self.tables.len())
                         .filter_map(|id| self.test_userdata_len(id))
-                        .sum::<usize>();
+                        .sum::<usize>() as u128;
                 }
                 for table in &self.tables {
-                    bytes += table.storage_bytes();
+                    bytes += table.guest_storage_bytes();
                     for (key, value) in table.stored_entries() {
                         if let Key::Bytes(super::ByteKey::Shared(s)) = key {
-                            bytes += s.capacity();
+                            bytes += s.capacity() as u128;
                         }
                         if let Value::Bytes(s) = value {
-                            bytes += s.capacity();
+                            bytes += s.capacity() as u128;
                         }
                     }
                 }

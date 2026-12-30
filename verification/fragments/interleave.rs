@@ -2,7 +2,7 @@
 //! cell vector is the register window. Upvalues may name any cell.
 use crate::{Frame, Value};
 use crate::bindings as bind;
-use super::{calls,constructor,variadic};
+use super::{strings,numeric,capture,calls,constructor,variadic};
 use super::{Action, Entry, Layout, State};
 use vstd::prelude::*;
 
@@ -50,8 +50,15 @@ spec fn valid(l:&Layout, cells:Seq<Value>, log:Seq<Entry>, id:usize, pc:int, cod
     let w = code[pc];
     &&& 0 <= pc < code.len()
     &&& l.regs.len() <= cells.len()
-    &&& (crate::tag(w) == 54 ==> detached(l,crate::a_of(w)))
-    &&& if calls::continuing(w) {
+    &&& (crate::tag(w) == 54 ==> (detached(l,crate::a_of(w)) && capture::detached(l,crate::a_of(w))))
+    &&& if crate::tag(w)==53 {
+        strings::admitted(l,cells,w)
+    } else if numeric::supported(w) {
+        &&& pc+1<code.len() && 46<=crate::tag(code[pc+1])<=48
+        &&& numeric::admitted(l,cells,w)
+    } else if crate::tag(w)==79 {
+        capture::admitted(l,cells,log,id,w)
+    } else if calls::continuing(w) {
         calls::valid(l,cells,w)
     } else if constructor::supported(w) {
         &&& (constructor::extended(w) ==> pc+1 < code.len() && crate::tag(code[pc+1]) == 84)
@@ -69,7 +76,13 @@ type Snapshot = (Seq<Value>,Seq<Entry>,usize,int);
 
 spec fn transition(l:&Layout, cells:Seq<Value>, log:Seq<Entry>, id:usize, pc:int, code:Seq<u32>) -> Snapshot {
     let w = code[pc];
-    if calls::continuing(w) {
+    if crate::tag(w)==53 {
+        (strings::writes(l,cells,w),log,id,pc+1)
+    } else if numeric::supported(w) {
+        (numeric::writes(l,cells,w),log,id,pc+2)
+    } else if crate::tag(w)==79 {
+        (capture::writes(cells,id,w),log,(id+1) as usize,pc+1)
+    } else if calls::continuing(w) {
         (calls::writes(l,cells,w),log,id,pc+1)
     } else if constructor::supported(w) {
         let (result,entries,next) = constructor::effect(cells,log,id,w,constructor::high(w,code,pc));
@@ -141,7 +154,21 @@ fn step(l:&Layout, r:&mut Frame, s:&mut State) -> (out:crate::Result<()>)
     let word = r.code[r.pc];
     let tag = word & 127;
     let n = l.regs.len();
-    if tag == 68 || tag == 76 {
+    if tag==53 {
+        r.fetch()?;
+        strings::apply(l,&mut s.cells,word);
+        mirror(&mut r.regs,&s.cells,n);
+    } else if tag==26 || tag==27 || tag==38 || tag==39 {
+        r.fetch()?;
+        let helper=r.fetch()?;
+        if (helper.0 & 127)<46 || (helper.0 & 127)>48 { return Err(()); }
+        numeric::apply(l,&mut s.cells,word);
+        mirror(&mut r.regs,&s.cells,n);
+    } else if tag == 79 {
+        r.fetch()?;
+        capture::create(l,s,word);
+        mirror(&mut r.regs,&s.cells,n);
+    } else if tag == 68 || tag == 76 {
         r.fetch()?;
         calls::apply(l,&mut s.cells,word)?;
         mirror(&mut r.regs,&s.cells,n);

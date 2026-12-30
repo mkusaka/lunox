@@ -4,9 +4,9 @@
 
 typedef union {
     max_align_t align;
-    struct { size_t size; int userdata, string; };
+    struct { size_t size; int userdata, string, thread; };
 } Allocation;
-typedef struct { size_t live; int reject; size_t userdata; size_t limit; size_t strings; } Ledger;
+typedef struct { size_t live; int reject; size_t userdata; size_t limit; size_t strings, threads; } Ledger;
 
 static void *tracked_alloc(void *ud, void *ptr, size_t old, size_t size) {
     Ledger *ledger = ud;
@@ -18,6 +18,7 @@ static void *tracked_alloc(void *ud, void *ptr, size_t old, size_t size) {
             --ledger->live;
             if (block->userdata) --ledger->userdata;
             if (block->string) --ledger->strings;
+            if (block->thread) --ledger->threads;
             free(block);
         }
         return NULL;
@@ -33,6 +34,8 @@ static void *tracked_alloc(void *ud, void *ptr, size_t old, size_t size) {
         if (p->userdata) ++ledger->userdata;
         p->string = (old & 15) == LUA_TSTRING;
         if (p->string) ++ledger->strings;
+        p->thread = old == LUA_TTHREAD;
+        if (p->thread) ++ledger->threads;
     }
     p->size = size;
     return p+1;
@@ -48,6 +51,62 @@ static int alloc_callback(lua_State *L) {
 }
 
 static const char *aux_format(lua_State *L, const char *fmt, ...);
+
+static int tracked_writer(lua_State *L, const void *ptr, size_t len, void *ud) {
+    int *mode = ud;
+    if (!ptr) {
+        assert(!len && *mode == 0);
+        *mode = -1;
+        return 0;
+    }
+    if (*mode == 1) return 17;
+    if (*mode == 2) {
+        lua_pushinteger(L, 83);
+        return lua_error(L);
+    }
+    if (*mode == 3) {
+        assert(len);
+        unsigned char first = *(const unsigned char *)ptr;
+        int inner = 0;
+        lua_pushvalue(L, 1);
+        assert(!lua_dump(L, tracked_writer, &inner, 1) && inner == -1);
+        lua_pop(L, 1);
+        assert(*(const unsigned char *)ptr == first);
+        *mode = 0;
+    }
+    return 0;
+}
+
+static int exercise_dump(lua_State *L) {
+    int mode = (int)lua_tointeger(L, 2);
+    lua_pop(L, 1);
+    int result = lua_dump(L, tracked_writer, &mode, 0);
+    assert(result == (mode == 1 ? 17 : 0));
+    assert(mode == 1 || mode == -1);
+    assert(lua_gettop(L) == 1);
+    return 0;
+}
+
+static void dump_lifetimes(lua_State *L, Ledger *state) {
+    assert(lua_gettop(L) == 0);
+    lua_pushcfunction(L, exercise_dump);
+    assert(luaL_loadstring(L, "return 41") == LUA_OK);
+    lua_gc(L, LUA_GCCOLLECT);
+    size_t before = state->live;
+    for (int mode=0; mode<4; ++mode) {
+        lua_pushvalue(L, 1);
+        lua_pushvalue(L, 2);
+        lua_pushinteger(L, mode);
+        int status = lua_pcall(L, 2, 0, 0);
+        if (mode == 2) {
+            assert(status == LUA_ERRRUN && lua_tointeger(L, -1) == 83);
+            lua_pop(L, 1);
+        } else assert(status == LUA_OK);
+        lua_gc(L, LUA_GCCOLLECT);
+        assert(state->live <= before);
+    }
+    lua_settop(L, 0);
+}
 
 static int ordinary_strings(lua_State *L) {
     void *ud = NULL;
@@ -249,6 +308,32 @@ static int yield_slots(lua_State *L) {
     return lua_yieldk(L, 0, 0, resume_slots);
 }
 
+static void unreachable_threads(lua_State *L, Ledger *state) {
+    assert(!lua_gettop(L));
+    lua_gc(L, LUA_GCCOLLECT);
+    size_t threads = state->threads, objects = state->userdata;
+    for (int suspended=0; suspended<2; ++suspended) {
+        lua_State *t = lua_newthread(L);
+        if (suspended) lua_pushcfunction(t, yield_slots);
+        assert(lua_newuserdatauv(t, 13, 0));
+        if (suspended) {
+            int n = -1;
+            assert(lua_resume(t, L, 1, &n) == LUA_YIELD && n == 0);
+        }
+        lua_rawsetp(L, LUA_REGISTRYINDEX, state);
+        lua_gc(L, LUA_GCCOLLECT);
+        assert(state->threads == threads + 1 && state->userdata == objects + 1);
+        lua_rawgetp(L, LUA_REGISTRYINDEX, state);
+        assert(lua_tothread(L, -1) == t);
+        lua_pop(L, 1);
+        lua_pushnil(L);
+        lua_rawsetp(L, LUA_REGISTRYINDEX, state);
+        lua_gc(L, LUA_GCCOLLECT);
+        lua_gc(L, LUA_GCCOLLECT);
+        assert(state->threads == threads && state->userdata == objects);
+    }
+}
+
 static void thread_lifetimes(lua_State *L, Ledger *state) {
     Ledger strings = {0};
     size_t baseline = state->userdata;
@@ -315,6 +400,8 @@ static void alloc_test(void) {
 
     allocation_lifetimes(L, &state);
     thread_lifetimes(L, &state);
+    unreachable_threads(L, &state);
+    dump_lifetimes(L, &state);
     lua_pushcfunction(L, ordinary_strings);
     int ordinary = lua_pcall(L, 0, 0, 0);
     state.reject = 0;

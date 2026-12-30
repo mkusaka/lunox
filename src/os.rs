@@ -273,11 +273,7 @@ impl Lua {
             "os.difftime",
             "os.setlocale",
         ] {
-            self.set(
-                id,
-                Key::literal(&name.as_bytes()[3..]),
-                Value::Native(name),
-            );
+            self.set(id, Key::literal(&name.as_bytes()[3..]), Value::Native(name));
         }
     }
 

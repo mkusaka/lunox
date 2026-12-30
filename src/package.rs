@@ -177,11 +177,7 @@ impl Lua {
             ("loaded", loaded),
             ("searchers", searchers),
         ] {
-            self.set(
-                package,
-                Key::literal(name.as_bytes()),
-                Value::Table(id),
-            );
+            self.set(package, Key::literal(name.as_bytes()), Value::Table(id));
         }
         for name in [
             "_G",

@@ -86,8 +86,20 @@ void lua_upvaluejoin(lua_State *L, int i, int n, int j, int m) {
 const void *lua_topointer(lua_State *L, int i) {
     switch (lua_type(L,i)) {
         case LUA_TLIGHTUSERDATA: case LUA_TUSERDATA: return lua_touserdata(L,i);
-        case LUA_TSTRING: return lua_tostring(L,i);
-        default: return R("dbptr",i,0) ? L->data+1 : NULL;
+        case LUA_TTHREAD: return lua_tothread(L,i);
+        case LUA_TSTRING: {
+            /* lua_topointer identifies the object, not its byte storage.
+             * Distinct external strings can borrow the same byte array. */
+            int64_t id=R("tostring",i,0);
+            if (id<0 && id!=INT64_MIN) return *external_slot(L,-id);
+            if (id==1) return owner(L)->copies;
+            return *copy_slot(L,id);
+        }
+        default: {
+            int64_t kind=R("dbptr",i,0);
+            if (kind==2) return (const void *)(uintptr_t)lua_tocfunction(L,i);
+            return kind ? L->data+1 : NULL;
+        }
     }
 }
 /* The client currently owns a single synchronous running state. Errors

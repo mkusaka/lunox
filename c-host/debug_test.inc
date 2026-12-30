@@ -1,3 +1,5 @@
+#include <stdint.h>
+
 static int inspect_frame(lua_State *L) {
     lua_Debug ar;
     assert(lua_getstack(L,0,&ar));
@@ -161,8 +163,27 @@ static void debug_test(lua_State *L) {
     lua_newtable(L);
     assert(id!=lua_topointer(L,-1));
     lua_settop(L,top);
+    lua_pushthread(L);
+    assert(lua_topointer(L,-1)==L);
+    lua_State *child=lua_newthread(L);
+    assert(lua_topointer(L,-1)==child);
+    static const char same[]="identical buffer";
+    lua_pushexternalstring(L,same,sizeof(same)-1,NULL,NULL);
+    lua_pushexternalstring(L,same,sizeof(same)-1,NULL,NULL);
+    assert(lua_rawequal(L,-1,-2));
+    assert(lua_tostring(L,-1)==lua_tostring(L,-2));
+    assert(lua_topointer(L,-1)!=lua_topointer(L,-2));
+    const char *normal=lua_pushstring(L,same);
+    assert(lua_topointer(L,-1)!=normal);
+    assert(lua_topointer(L,-1)!=lua_topointer(L,-2));
+    lua_settop(L,top);
+    lua_pushcfunction(L,captured);
+    const void *light=lua_topointer(L,-1);
+    assert(light==(const void *)(uintptr_t)captured);
+    lua_pop(L,1);
     lua_pushinteger(L,7);
     lua_pushcclosure(L,captured,1);
+    assert(lua_topointer(L,-1)!=light);
     assert(!strcmp(lua_getupvalue(L,-1,1),""));
     assert(lua_tointeger(L,-1)==7);
     lua_pop(L,1);

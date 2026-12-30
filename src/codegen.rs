@@ -1678,12 +1678,8 @@ pub fn compile_chunk(source: &[u8], name: &[u8]) -> Result<Proto> {
     lower(&block, Some(&lines.statements), Some(name.to_vec()))
 }
 
-pub(crate) fn lower(
-    block: &Block,
-    lines: Option<&[u32]>,
-    source: Option<Vec<u8>>,
-) -> Result<Proto> {
-    let mut generator = Generator {
+fn main_generator(lines: Option<&[u32]>, source: Option<Vec<u8>>) -> Generator<'_> {
+    Generator {
         literals: Default::default(),
         debug_slots: Vec::new(),
         indexed_vararg: None,
@@ -1708,7 +1704,36 @@ pub(crate) fn lower(
         inside_closing_scope: false,
         captured: vec!["_ENV".to_owned()],
         outer: Default::default(),
-    };
+    }
+}
+
+// The synthetic parent of a dumped closure contributes only the ordered
+// local bindings and _ENV. Borrow the original function body and debug
+// records instead of cloning the entire syntax tree into a return statement.
+pub(crate) fn lower_closure(
+    names: &[String],
+    params: &[String],
+    variadic: Option<&str>,
+    body: &Block,
+    info: &FunctionLines,
+) -> Result<Proto> {
+    let mut parent = main_generator(None, None);
+    parent.local_declaration(names, &[], None)?;
+    parent.register(parent.top)?;
+    parent.closure(params, variadic, body, info, parent.top)?;
+    parent
+        .proto
+        .protos
+        .pop()
+        .ok_or("missing function prototype".into())
+}
+
+pub(crate) fn lower(
+    block: &Block,
+    lines: Option<&[u32]>,
+    source: Option<Vec<u8>>,
+) -> Result<Proto> {
+    let mut generator = main_generator(lines, source);
     generator.emit("VARARGPREP", 0, 0, 0)?;
     generator.scope(block)?;
     if !generator.exits.is_empty() {
@@ -1728,6 +1753,39 @@ mod verification;
 mod tests {
     use super::*;
     use crate::compiler::compile;
+
+    #[test]
+    fn borrowed_closure_matches_synthetic_parent() -> Result<()> {
+        let sources = [
+            "return function() return 42 end",
+            "return function(x, ...) return n+x, base, ... end",
+            "return function(y) return function(x) return n+x+y, other end end",
+        ];
+        for source in sources {
+            let (block, _) = crate::compiler::parse(source.as_bytes())?;
+            let [Stmt::Return(exprs)] = block.as_slice() else {
+                return Err("expected return".into());
+            };
+            let [Expr::Function(params, variadic, body, info)] = exprs.as_slice() else {
+                return Err("expected closure".into());
+            };
+            for names in [vec![], vec!["base".to_owned(), "n".to_owned()]] {
+                let actual = lower_closure(&names, params, variadic.as_deref(), body, info)?;
+                let mut parent = Vec::new();
+                if !names.is_empty() {
+                    parent.push(Stmt::Local(names, vec![]));
+                }
+                parent.extend_from_slice(&block);
+                let expected = generate(&parent)?.protos.remove(0);
+                assert_eq!(actual, expected);
+                for strip in [true, false] {
+                    let encoded = crate::chunk::dump(&actual, strip)?;
+                    assert_eq!(encoded, crate::chunk::dump(&expected, strip)?);
+                }
+            }
+        }
+        Ok(())
+    }
 
     #[test]
     fn constant_and_register_boundaries_differ() -> Result<()> {

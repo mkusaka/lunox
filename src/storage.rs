@@ -57,7 +57,39 @@ fn dense_run_stops_at_capacity_or_count() {
     }
 }
 
+// Lua 5.5.1 LP64 luaH_size, concretesize and sizehash. The array
+// contains separate values and tags with one unsigned length hint.
+// A hash with eight or more nodes has a leading lastfree pointer.
+fn guest_storage(array: usize, nodes: usize) -> u128 {
+    let values = array as u128 * 9 + if array > 0 { 4 } else { 0 };
+    let hash = nodes as u128 * 24 + if nodes >= 8 { 8 } else { 0 };
+    values + hash
+}
+
+#[cfg(kani)]
+#[kani::proof]
+fn guest_storage_matches_split_array_and_hash_layout() {
+    let n = kani::any::<usize>();
+    let h = kani::any::<usize>();
+    let bytes = guest_storage(n, h);
+    let array = if n == 0 {
+        0
+    } else {
+        4 + 8 * n as u128 + n as u128
+    };
+    let nodes = 24 * h as u128;
+    assert_eq!(bytes, array + nodes + 8 * u128::from(h > 7));
+    if n > 0 {
+        assert_eq!(bytes - guest_storage(n - 1, h), if n == 1 { 13 } else { 9 });
+    }
+}
+
 impl Table {
+    // Keep allocation limits and the host memory API in real Rust bytes.
+    pub(super) fn guest_storage_bytes(&self) -> u128 {
+        guest_storage(self.array.capacity(), self.sparse.capacity())
+    }
+
     // An otherwise empty table with live entries represents the range
     // 1..=live mapped to itself. Reserve exactly the ordinary Vec capacity
     // at each growth boundary so expanding it never needs an allocation.

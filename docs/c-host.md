@@ -92,8 +92,11 @@ of child processes. UBSan instruments the C facade and consumers.
   without asking the client allocator for memory. Equal ordinary strings
   of up to 40 bytes share an export. Longer strings use allocation identity.
   Finalizers may resurrect objects. Deleted table keys may keep bytes alive
-  until compaction. Debug metadata, dumps and thread handles can remain
-  until close. The C allocator does not bound total process memory.
+  until compaction. Dump buffers are released after the writer returns
+  or raises an error. Keep a Lua reference to every coroutine in use.
+  A raw C pointer is not a GC root. Unreachable coroutines release their
+  C handles and suspended continuations on sweep. Debug metadata may
+  remain until close. The C allocator does not bound total process memory.
 * Respect stack preconditions and the one-million-slot ceiling. Unprotected
   errors invoke the panic function and abort if it returns. A protected
   callback can return `LUA_ERRMEM` after the client allocator refuses

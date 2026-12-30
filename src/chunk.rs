@@ -58,19 +58,12 @@ pub struct Local {
     pub end_pc: u32,
 }
 
-fn header() -> Vec<u8> {
-    let mut bytes = b"\x1bLua\x55\0\x19\x93\r\n\x1a\n".to_vec();
-    for value in [
-        &(-0x5678_i32).to_le_bytes()[..],
-        &0x12345678_u32.to_le_bytes(),
-        &(-0x5678_i64).to_le_bytes(),
-        &(-370.5_f64).to_le_bytes(),
-    ] {
-        bytes.push(value.len() as u8);
-        bytes.extend_from_slice(value);
-    }
-    bytes
-}
+// Standard little-endian Lua 5.5.1 header. The four width-prefixed
+// reference values below are checked against Rust encodings in the tests.
+const HEADER: &[u8; 40] = b"\x1bLua\x55\0\x19\x93\r\n\x1a\n\
+    \x04\x88\xa9\xff\xff\x04\x78\x56\x34\x12\
+    \x08\x88\xa9\xff\xff\xff\xff\xff\xff\
+    \x08\x00\x00\x00\x00\x00\x28\x77\xc0";
 
 fn validate(p: &Proto) -> Result<()> {
     if p.max_stack < p.num_params || p.upvalues.len() > 255 {
@@ -221,9 +214,10 @@ impl<'a> Reader<'a> {
         };
         let n = self.count()?;
         self.align()?;
-        for _ in 0..n {
-            p.code.push(u32::from_le_bytes(self.fixed()?));
-        }
+        // Read the entire instruction section before allocating. The
+        // entry budget bounds n by MAX_ENTRIES even for truncated input.
+        let (words, _) = self.take(n * 4)?.as_chunks::<4>();
+        p.code = words.iter().copied().map(u32::from_le_bytes).collect();
         for _ in 0..self.count()? {
             p.constants.push(self.constant()?);
         }
@@ -277,16 +271,15 @@ pub fn load(data: &[u8]) -> Result<Proto> {
     if data.len() > MAX_BYTES {
         return Err("chunk too large".into());
     }
-    let expected = header();
-    if data.len() < expected.len() && expected.starts_with(data) {
+    if data.len() < HEADER.len() && HEADER.starts_with(data) {
         return Err("truncated Lua chunk header".into());
     }
-    if !data.starts_with(&expected) {
+    if !data.starts_with(HEADER) {
         return Err("unsupported Lua chunk header".into());
     }
     let mut reader = Reader {
         data,
-        pos: expected.len(),
+        pos: HEADER.len(),
         strings: Vec::new(),
         remaining_bytes: MAX_BYTES,
         remaining_entries: MAX_ENTRIES,
@@ -390,6 +383,7 @@ impl<'a> Writer<'a> {
             .extend_from_slice(&[p.num_params, p.flags & !4, p.max_stack]);
         self.count(p.code.len())?;
         self.align();
+        self.data.reserve(p.code.len() * 4);
         for word in &p.code {
             self.data.extend_from_slice(&word.to_le_bytes());
         }
@@ -438,8 +432,10 @@ impl<'a> Writer<'a> {
 
 /// Encode a prototype, optionally omitting source names and all debug records.
 pub fn dump(proto: &Proto, strip: bool) -> Result<Vec<u8>> {
+    let mut data = Vec::with_capacity(128);
+    data.extend_from_slice(HEADER);
     let mut writer = Writer {
-        data: header(),
+        data,
         strings: HashMap::new(),
         strip,
         remaining_entries: MAX_ENTRIES,
@@ -458,6 +454,21 @@ pub fn dump(proto: &Proto, strip: bool) -> Result<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn header_matches_the_reference_width_and_endian_probes() {
+        let mut bytes = b"\x1bLua\x55\0\x19\x93\r\n\x1a\n".to_vec();
+        for value in [
+            &(-0x5678_i32).to_le_bytes()[..],
+            &0x12345678_u32.to_le_bytes(),
+            &(-0x5678_i64).to_le_bytes(),
+            &(-370.5_f64).to_le_bytes(),
+        ] {
+            bytes.push(value.len() as u8);
+            bytes.extend_from_slice(value);
+        }
+        assert_eq!(bytes.as_slice(), HEADER);
+    }
 
     fn fixture() -> Proto {
         Proto {

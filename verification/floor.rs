@@ -95,7 +95,9 @@ verus! {
 
     pub(crate) fn nonzero_pair(a:i64,b:i64) -> (pair:(i64,i64))
         requires b != 0,
-        ensures pair == result(a,b),
+        ensures
+            pair == result(a,b),
+            (a!=i64::MIN || b!= -1) ==> a==pair.0*b+pair.1,
     {
         floor_pair(a,b).unwrap()
     }

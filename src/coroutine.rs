@@ -65,6 +65,11 @@ pub(super) struct Threads {
 }
 
 impl Threads {
+    #[cfg(feature = "c-host")]
+    pub(super) fn has_thread(&self, id: usize) -> bool {
+        id == 0 || self.states.contains_key(&id)
+    }
+
     pub(super) fn test_count(&self) -> usize {
         self.states.len() + 1
     }

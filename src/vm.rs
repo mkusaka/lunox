@@ -47,7 +47,7 @@ enum Key {
 impl Value {
     /// Construct an immutable Lua byte string. Clones share its storage.
     pub fn bytes(data: Vec<u8>) -> Self {
-        Self::Bytes(ByteKey::Shared(Rc::new(data)))
+        Self::Bytes(Rc::new(data))
     }
 }
 

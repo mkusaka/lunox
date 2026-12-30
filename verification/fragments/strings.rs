@@ -1,0 +1,151 @@
+//! CONCAT over an immutable pool of arbitrary byte strings. Resolve the
+//! actual joined bytes by search, with no lookup table of precomputed
+//! pairs. A trace needs a canonical pool entry for each new suffix.
+use super::Layout;
+use crate::{Value,Instruction,a_of,b_of,tag};
+use vstd::prelude::*;
+
+verus! {
+spec fn present(l:&Layout,v:Value) -> bool {
+    &&& v is Text
+    &&& v->Text_0<l.strings.len()
+    &&& v->Text_1==l.strings@[v->Text_0 as int].len()
+}
+
+pub(super) closed spec fn data(l:&Layout,v:Value) -> Seq<u8> {
+    l.strings@[v->Text_0 as int]@
+}
+
+fn equal(a:&Vec<u8>, b:&Vec<u8>) -> (ok:bool)
+    ensures ok==(a@==b@),
+{
+    if a.len()!=b.len() { return false; }
+    let mut i=0usize;
+    while i<a.len()
+        invariant
+            i<=a.len(), a.len()==b.len(),
+            forall |j:int| 0<=j<i ==> #[trigger] a@[j]==b@[j],
+        decreases a.len()-i,
+    {
+        if a[i]!=b[i] { return false; }
+        i+=1;
+    }
+    assert(a@ =~= b@);
+    true
+}
+
+spec fn locate(l:&Layout,bytes:Seq<u8>,n:nat) -> Option<usize>
+    decreases n,
+{
+    if n==0 { None }
+    else if l.strings@[n-1]@==bytes { Some((n-1) as usize) }
+    else { locate(l,bytes,(n-1) as nat) }
+}
+
+spec fn name(l:&Layout,bytes:Seq<u8>) -> Option<usize> {
+    locate(l,bytes,l.strings@.len())
+}
+
+fn intern(l:&Layout,bytes:&Vec<u8>) -> (id:usize)
+    requires name(l,bytes@).is_some(),
+    ensures name(l,bytes@)==Some(id), id<l.strings.len(), l.strings@[id as int]@==bytes@,
+{
+    let mut n=l.strings.len();
+    while n>0
+        invariant
+            n<=l.strings.len(), name(l,bytes@).is_some(),
+            locate(l,bytes@,n as nat)==name(l,bytes@),
+        decreases n,
+    {
+        if equal(&l.strings[n-1],bytes) { return n-1; }
+        n-=1;
+    }
+    assert(false);
+    0
+}
+
+pub(super) closed spec fn suffix(l:&Layout,cells:Seq<Value>,i:int,end:int) -> Seq<u8>
+    decreases end-i,
+{
+    if i>=end { Seq::empty() }
+    else if i+1==end { data(l,cells[i]) }
+    else { data(l,cells[i])+suffix(l,cells,i+1,end) }
+}
+
+spec fn ready(l:&Layout,cells:Seq<Value>,a:int,end:int) -> bool {
+    &&& 0<=a && a+2<=end<=cells.len()
+    &&& forall |i:int| a<=i<end ==> present(l,#[trigger] cells[i])
+    &&& forall |i:int| a<=i<end-1 ==> (#[trigger] name(l,suffix(l,cells,i,end))).is_some()
+}
+
+pub(super) closed spec fn admitted(l:&Layout,cells:Seq<Value>,w:u32) -> bool {
+    &&& tag(w)==53 && a_of(w)+b_of(w)<=l.regs.len()<=cells.len()
+    &&& ready(l,cells,a_of(w),a_of(w)+b_of(w))
+}
+
+spec fn item(l:&Layout,cells:Seq<Value>,i:int,end:int) -> Value {
+    let bytes=suffix(l,cells,i,end);
+    Value::Text(name(l,bytes).unwrap() as u64,bytes.len() as usize)
+}
+
+pub(super) closed spec fn writes(l:&Layout,cells:Seq<Value>,w:u32) -> Seq<Value> {
+    let a=a_of(w);
+    let end=a+b_of(w);
+    Seq::new(cells.len(),|i:int| if a<=i<end-1 { item(l,cells,i,end) } else { cells[i] })
+}
+
+fn join(l:&Layout,left:Value,right:Value) -> (v:Value)
+    requires
+        present(l,left), present(l,right),
+        name(l,data(l,left)+data(l,right)).is_some(),
+    ensures ({
+        let bytes=data(l,left)+data(l,right);
+        &&& present(l,v)
+        &&& data(l,v)==bytes
+        &&& v==Value::Text(name(l,bytes).unwrap() as u64,bytes.len() as usize)
+    }),
+{
+    let Value::Text(a,_)=left else { return Value::Nil; };
+    let Value::Text(b,_)=right else { return Value::Nil; };
+    let mut bytes=l.strings[a as usize].clone();
+    bytes.extend_from_slice(&l.strings[b as usize]);
+    let id=intern(l,&bytes);
+    Value::Text(id as u64,bytes.len())
+}
+
+pub(super) fn apply(l:&Layout,cells:&mut Vec<Value>,w:u32)
+    requires admitted(l,old(cells)@,w),
+    ensures
+        final(cells).len()==old(cells).len(),
+        final(cells)@==writes(l,old(cells)@,w),
+        forall |j:int| a_of(w)<=j<a_of(w)+b_of(w) ==>
+            data(l,#[trigger] final(cells)@[j])==suffix(l,old(cells)@,j,a_of(w)+b_of(w)),
+{
+    let a=Instruction(w).a();
+    let end=a+Instruction(w).b();
+    let ghost init=cells@;
+    let mut i=end-1;
+    while a<i
+        invariant
+            a<=i<end, ready(l,init,a as int,end as int),
+            cells.len()==init.len(), init==old(cells)@,
+            forall |j:int| 0<=j<init.len() ==> #[trigger] cells@[j] ==
+                if i<=j<end-1 { item(l,init,j,end as int) } else { init[j] },
+            forall |j:int| i<=j<end ==> present(l,#[trigger] cells@[j])
+                && data(l,cells@[j])==suffix(l,init,j,end as int),
+        decreases i-a,
+    {
+        let left=i-1;
+        assert(cells@[left as int]==init[left as int]);
+        assert(present(l,init[left as int]));
+        assert(name(l,suffix(l,init,left as int,end as int)).is_some());
+        assert(suffix(l,init,left as int,end as int)
+            ==data(l,init[left as int])+data(l,cells@[i as int]));
+        let v=join(l,cells[left],cells[i]);
+        assert(v==item(l,init,left as int,end as int));
+        cells.set(left,v);
+        i=left;
+    }
+    assert(cells@ =~= writes(l,init,w));
+}
+}

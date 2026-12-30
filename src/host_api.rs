@@ -22,6 +22,7 @@ pub(super) struct Peer {
     allocation_error: std::rc::Weak<Vec<u8>>,
     external: Vec<(Handle, std::rc::Weak<Vec<u8>>)>,
     copies: host_copies::Copies,
+    thread_handles: std::collections::HashSet<usize>,
     pub(super) swept: bool,
     pub(super) disposed: Vec<i64>,
     closing: std::collections::HashMap<usize, Vec<usize>>,
@@ -176,6 +177,7 @@ impl Lua {
             allocation_error: std::rc::Weak::new(),
             external: vec![],
             copies: Default::default(),
+            thread_handles: Default::default(),
             swept: false,
             disposed: vec![],
             closing: Default::default(),
@@ -370,6 +372,10 @@ impl Lua {
     }
     // A marker belongs to the slot, even when lua_copy replaces its value.
     fn host_run(&mut self, s: &mut ApiStack, mut closing: Vec<usize>) -> Result<Values> {
+        // A Lua-created coroutine can enter a C callback without any
+        // preceding lua_newthread or lua_tothread call from the host.
+        let peer = self.peer.as_mut().ok_or("no host")?;
+        peer.thread_handles.insert(self.threads.current);
         let mut other = ApiStack::new(&[], vec![])?;
         loop {
             let (mut op, mut a, mut b, mut data) = receive().map_err(|e| e.to_string())?;
@@ -412,6 +418,9 @@ impl Lua {
                 return self.host_finish(s, a, closing);
             }
             let mark = self.roots.mark();
+            // Hold the request target across reentrant calls and GC.
+            // Between calls the client must root the thread in Lua.
+            self.roots.value(&Thread(id));
             self.roots.values(&s.values);
             for cell in &s.upvalues {
                 self.roots.slot(cell)
@@ -500,6 +509,12 @@ impl Lua {
                 peer.copies.sweep(&mut released);
                 for id in released {
                     send(112, id, &[])?;
+                }
+                let handles = &mut peer.thread_handles;
+                let dead = handles.extract_if(|id| !self.threads.has_thread(*id));
+                for id in dead {
+                    peer.closing.remove(&id);
+                    send(113, id as i64, &[])?;
                 }
                 for handle in peer.disposed.drain(..) {
                     send(108, handle, &[])?;
@@ -641,7 +656,8 @@ impl Lua {
                     x
                 };
                 n = if let Thread(id) = value {
-                    self.exported.insert(super::gc::Object::Thread(id));
+                    let peer = self.peer.as_mut().ok_or("no host")?;
+                    peer.thread_handles.insert(id);
                     id as i64
                 } else {
                     -1
