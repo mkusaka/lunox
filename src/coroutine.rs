@@ -86,7 +86,7 @@ fn normal_close_depth(stack: &[Activation]) -> usize {
         i -= 1;
         match &stack[i] {
             Activation::Closing(..) | Activation::Protected(..) => return count,
-            Activation::Lua(frame) if frame.normal_close() => count += 1,
+            Activation::Lua(frame) if frame.normal_close() && !frame.native_dispatch => count += 1,
             _ => {}
         }
     }
@@ -739,6 +739,14 @@ impl Lua {
                 self.debug_state.byte_line(f, pc);
             }
         }
+        // run_protected_stack has restored its caller's native depth.
+        // Reconstruct only the still active named calls for the handler,
+        // after recording the failing frames and before running closers.
+        let dispatches = self.sync_dispatches;
+        self.sync_dispatches += stack
+            .iter()
+            .filter(|entry| matches!(entry, Activation::Lua(frame) if frame.native_dispatch))
+            .count();
         if let Err(message) = &result
             && message == STACK_OVERFLOW
             && self.pending_error.is_none()
@@ -753,7 +761,13 @@ impl Lua {
             if handled && let Some(handler) = &mut self.close_handler {
                 handler.transformed = true;
             }
+        } else if self.sync_dispatches != dispatches
+            && let Err(message) = &result
+        {
+            let transformed = self.prepare_close_error(message);
+            super::record_close_success(&mut self.close_handler, transformed);
         }
+        self.sync_dispatches = dispatches;
         stack
             .into_iter()
             .rev()
@@ -828,7 +842,6 @@ impl Lua {
         mut action: ByteExit,
         resumed_error: &mut bool,
         native_floor: usize,
-        coroutine_resume: bool,
     ) -> Result<Stop> {
         let mut redirects = 0;
         let mut tail = false;
@@ -944,7 +957,7 @@ impl Lua {
                     let mut args = args.into_iter();
                     let target = args.next().ok_or("function expected")?;
                     let handler = if name == "xpcall" { args.next() } else { None };
-                    if self.native_depth + 1 >= super::NATIVE_LIMIT {
+                    if self.native_depth + self.sync_dispatches + 1 >= super::NATIVE_LIMIT {
                         stack.push(Activation::Forward);
                         action =
                             ByteExit::Return(vec![Value::Bool(false), bytes("C stack overflow")]);
@@ -1154,7 +1167,14 @@ impl Lua {
                             }
                             outcome
                         } else {
-                            self.call_named(target.clone(), args, name.take())
+                            let label = name
+                                .take()
+                                .map(|(n, k): (&str, &'static str)| (n.as_bytes(), k));
+                            let outcome = self.invoke_scoped(target.clone(), args, label, false);
+                            if let Ok(values) = &outcome {
+                                self.roots.values(values);
+                            }
+                            outcome
                         };
                         #[cfg(feature = "c-host")]
                         if let Some(saved) = saved_prefix
@@ -1321,8 +1341,11 @@ impl Lua {
                     // Lua enters metamethods and generic iterators through
                     // luaD_call. Ordinary CALL (including __call redirects)
                     // continues in the interpreter without that native level.
-                    if coroutine_resume && call_name.is_some() {
-                        if self.native_depth + 1 >= super::NATIVE_LIMIT {
+                    if call_name.is_some() {
+                        if self.native_depth + self.sync_dispatches + 1 >= super::NATIVE_LIMIT {
+                            if let Some((f, pc)) = frame.last_instruction() {
+                                self.debug_state.byte_line(f, pc);
+                            }
                             let mut site = self.error_location(0);
                             if site.is_none()
                                 && frame
@@ -1375,13 +1398,8 @@ impl Lua {
     ) -> Result<Stop> {
         'resume: loop {
             let mut resumed_error = false;
-            let mut message = match self.run_stack(
-                stack,
-                action,
-                &mut resumed_error,
-                native_floor,
-                coroutine_resume,
-            ) {
+            let mut message = match self.run_stack(stack, action, &mut resumed_error, native_floor)
+            {
                 Ok(stop) => return Ok(stop),
                 Err(msg) => msg,
             };
@@ -1419,6 +1437,15 @@ impl Lua {
             // from the resumer's saved level, even without an earlier yield.
             if coroutine_resume {
                 self.native_depth = native_floor;
+            } else {
+                for entry in &mut stack[index + 1..] {
+                    if let Activation::Lua(frame) = entry
+                        && std::mem::take(&mut frame.native_dispatch)
+                        && self.native_depth > native_floor
+                    {
+                        self.native_depth -= 1;
+                    }
+                }
             }
             // Keep the register frames for pending closers, but remove
             // failed activations from the debugger before entering __close.
@@ -1498,6 +1525,15 @@ impl Lua {
     }
 
     fn resume_target(
+        &mut self,
+        id: usize,
+        args: Values,
+        remote_main: bool,
+    ) -> std::result::Result<Values, Value> {
+        self.with_dispatch_depth(|vm| vm.resume_with_depth(id, args, remote_main))
+    }
+
+    fn resume_with_depth(
         &mut self,
         id: usize,
         args: Values,

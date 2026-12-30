@@ -898,7 +898,14 @@ impl FailedCallback {
                             }
                             outcome
                         } else {
-                            self.call_named(target.clone(), args, name.take())
+                            let label = name
+                                .take()
+                                .map(|(n, k): (&str, &'static str)| (n.as_bytes(), k));
+                            let outcome = self.invoke_scoped(target.clone(), args, label, false);
+                            if let Ok(values) = &outcome {
+                                self.roots.values(values);
+                            }
+                            outcome
                         };
                         #[cfg(feature = "c-host")]
                         if let Some(saved) = saved_prefix
@@ -1756,6 +1763,57 @@ impl FailedCallback {
         }
         Ok(())
     }"""
+        host_callback = """    #[inline(never)]
+    fn host_finish_operator(
+        &mut self,
+        s: &mut ApiStack,
+        operation: super::meta::Operation,
+    ) -> Result<Value> {
+        if let super::meta::Operation::Ready(value) = operation {
+            return Ok(value);
+        }
+        let Some(index) = self
+            .debug_state
+            .locals
+            .len()
+            .checked_sub(1)
+            .filter(|&index| {
+                s.status != "HOOK"
+                    && self
+                        .debug_state
+                        .stack
+                        .get(index)
+                        .is_some_and(|f| self.native_target(f))
+            })
+        else {
+            // The C main frame has no visible caller. A hook may run on
+            // a Lua frame whose registers already have their own view.
+            return operation.finish(self);
+        };
+        let mark = self.roots.mark();
+        let name = Rc::<str>::from("(C temporary)");
+        let slots: super::locals::Bindings = Rc::new(
+            s.values
+                .iter()
+                .map(|value| {
+                    let slot = Rc::new(RefCell::new(value.clone()));
+                    self.roots.slot(&slot);
+                    (name.clone(), slot)
+                })
+                .collect(),
+        );
+        let previous =
+            std::mem::replace(&mut self.debug_state.locals[index].bindings, slots.clone());
+        let result = operation.finish(self);
+        for (value, (_, slot)) in s.values.iter_mut().zip(slots.iter()) {
+            *value = slot.borrow().clone();
+        }
+        if let Some(frame) = self.debug_state.locals.get_mut(index) {
+            frame.bindings = previous;
+        }
+        self.roots.restore(mark);
+        result
+    }"""
         host_stack = """    fn host_concat(&mut self, s: &mut ApiStack, count: usize) -> Result<()> {
         let base = s.values.len().checked_sub(count).ok_or("missing values")?;
         if count == 0 {
@@ -1773,15 +1831,67 @@ impl FailedCallback {
                 s.values.truncate(start);
                 s.values.push(value);
             } else {
-                let value = self.binary_op("..", s.get(-2), s.get(-1))?;
+                let operation = self.prepare_binary("..", s.get(-2), s.get(-1))?;
+                let value = match operation {
+                    super::meta::Operation::Ready(value) => value,
+                    operation => self.host_finish_operator(s, operation)?,
+                };
                 s.values.truncate(s.values.len() - 2);
                 s.values.push(value);
             }
         }
         Ok(())
     }"""
+        host_length = """            "len" => {
+                let operation = self.prepare_unary("#", x)?;
+                let value = self.host_finish_operator(s, operation)?;
+                s.values.push(value);
+            }"""
+        host_arithmetic = """            "arith" => {
+                let op = *[
+                    "+", "-", "*", "%", "^", "/", "//", "&", "|", "~", "<<", ">>", "-", "~",
+                ]
+                .get(a as usize)
+                .ok_or("invalid operator")?;
+                if a >= 12 {
+                    // lua_arith duplicates the unary operand before dispatch.
+                    s.values.push(s.get(-1));
+                }
+                let base = s.values.len().checked_sub(2).ok_or("stack underflow")?;
+                let operation = if a >= 12 {
+                    self.prepare_unary(op, s.get(-1))?
+                } else {
+                    self.prepare_binary(op, s.get(-2), s.get(-1))?
+                };
+                let v = self.host_finish_operator(s, operation)?;
+                s.values.truncate(base);
+                s.values.push(v);
+            }"""
         if host.count(host_stack) != 1 or host.count(host_prepare) != 1:
             raise ValueError("review C stack concatenation and empty result")
+        gc = (ROOT / "src/gc.rs").read_text(encoding="utf8")
+        locals_rs = (ROOT / "src/locals.rs").read_text(encoding="utf8")
+        finish = """    pub(super) fn finish(self, vm: &mut Lua) -> Result<Value> {
+        match self {
+            Self::Ready(v) => Ok(v),
+            Self::Call(f, args, event) => {
+                Ok(at(&vm.call_named(f, args, Some((event, "metamethod")))?, 0))
+            }
+        }
+    }"""
+        if (any(host.count(block) != 1 for block in (host_callback, host_length, host_arithmetic))
+                or meta.count(finish) != 1
+                or gc.count("self.slots.push(slot.clone());") != 1
+                or gc.count("for slot in &self.slots {\n            visit(&slot.borrow());") != 1
+                or gc.count("self.slots.truncate(mark.slots);") != 1
+                or locals_rs.count("let Some((name, slot)) = frame.bindings.get(index) else {") != 1
+                or locals_rs.count("""        let value = if let Some(v) = replacement {
+            slot.replace(v);
+            None
+        } else {
+            Some(slot.borrow().clone())
+        };""") != 1):
+            raise ValueError("review C operator shared bindings, GC roots and writeback")
         tree = """            Expr::Concat(parts) => {
                 // Evaluate left to right before invoking any __concat
                 // handlers, then combine the values right to left.
@@ -4894,7 +5004,10 @@ impl HostStrings {
             (bytevm, "self.failed_normal_close(message);"),
             (vm, "if outcome.is_ok() && shutdown.is_none() {\n                        self.failed_normal_close(&msg);"),
             (vm, "let transformed = self.transform_close_error(message, true);\n        record_close_success(&mut self.close_handler, transformed);"),
-            (vm, "self.native_depth += usize::from(normal);\n                self.pending_error = Some(self.retry_handler(function, slot, message));\n                self.native_depth = outer;"),
+            (vm, """self.with_dispatch_depth(|vm| {
+                    vm.native_depth += usize::from(normal);
+                    vm.pending_error = Some(vm.retry_handler(function, slot, message));
+                });"""),
         ):
             if source.count(text) != 1:
                 raise ValueError("review native close depth or transformation timing")
@@ -4947,6 +5060,78 @@ impl HostStrings {
                 or rust.index(resume_frame) >= rust.index(replay)
                 or rust.index(replay) >= rust.index("self.native_depth = outer_depth;")):
             raise ValueError("review native protection accounting and depth restoration")
+        host = (ROOT / "src/host_api.rs").read_text(encoding="utf8")
+        client = (ROOT / "c-host/client.c").read_text(encoding="utf8")
+        test_api = (ROOT / "src/test_api.rs").read_text(encoding="utf8")
+        park = """        let (callee, continuation) = self
+            .threads
+            .api_request
+            .take()
+            .ok_or("missing API continuation")?;
+        continuation.trace(|v| self.roots.value(v));
+        stack.push(Activation::Api(continuation));
+        #[cfg(feature = "c-host")]
+        if !self.threads.peer_callee.is_empty() {
+            let mut callee = std::mem::take(&mut self.threads.peer_callee);
+            self.activate_stack(&mut callee);
+            stack.append(&mut callee);
+        }
+        Ok(match callee {
+            Some(f) => Ok(ByteExit::TailCall(f, args)),
+            None => Err(Stop::Yield(args)),
+        })"""
+        nested_yield = """        let result = self.run_protected_stack(&mut frames, ByteExit::TailCall(target, args));
+        self.threads.yield_depth = depth;
+        match result {
+            Ok(Stop::Yield(values)) => {
+                // The temporary boundary only services the original
+                // synchronous request. After a yield, only pcallk catches.
+                if !protected {
+                    frames[0] = Activation::Call(original);
+                }
+                self.threads.peer_callee = frames;
+                Ok((true, values))
+            }"""
+        peer_request = """        let (paused, mut values) = result?;
+        if paused {
+            let slots = std::mem::replace(s, ApiStack::new(&[], vec![])?);
+            let frame = super::test_api::ApiContinuation::peer_call(
+                slots,
+                std::mem::take(closing),
+                handle,
+                results,
+                protected,
+            );
+            self.threads.api_request = Some((None, Box::new(frame)));
+            self.debug_state.native_yield = true;
+            return Ok((1, values));
+        }"""
+        peer_recovery = """                self.threads.peer_recovered = true;
+                self.native_depth = self.threads.peer_resume_depth;"""
+        close_return = """                    Some(Activation::Closing(..)) => {
+                        let message = resume_closer(stack, &mut self.pending_error, resumed_error)
+                            .ok_or("missing close continuation")?;
+                        return Err(message);
+                    }"""
+        protect = """                    stack.push(Activation::Protected(handler, None));
+                    action = ByteExit::TailCall(target, args.collect());"""
+        charge_protect = """                    self.native_depth += 1;
+                    if let Some(f) = &handler {
+                        self.roots.value(f);
+                    }"""
+        if (rust.count(charge_protect) != 1 or rust.count(protect) != 1
+                or not rust.index(charge_protect) < rust.index(protect) < rust.index(recover)):
+            raise ValueError("review Lua protection as a native depth owner")
+        if (any(rust.count(piece) != 1 for piece in (park, nested_yield, close_return))
+                or rust.count("self.threads.peer_callee = ") != 1
+                or rust.count("Err(stop) => return Ok(stop),") != 2
+                or rust.count("if std::mem::take(&mut self.debug_state.native_yield) {") != 2
+                or host.count(peer_request) != 1 or host.count(peer_recovery) != 1
+                or host.count("self.host_nested_call(target, args, handler, protected)") != 1
+                or client.count("if(status==LUA_YIELD) longjmp(*L->handler,3);") != 1
+                or test_api.count("self.threads.api_request = Some((Some(method), Box::new(next)));") != 1
+                or test_api.count("self.threads.api_request = Some((\n                        target,") != 1):
+            raise ValueError("review dispatch charge parking and continuation ownership")
         verus = verus.replace(clauses, "        while i != 0 {")
     if name == "protected_boundary":
         charged = """// A fresh host request starts at index zero. Once parked behind an
@@ -4954,15 +5139,13 @@ impl HostStrings {
 fn charged_boundary(index: usize, base: Option<usize>) -> bool {
     index == 0 || base.is_none()
 }"""
-        run_stack = """            let mut message = match self.run_stack(
-                stack,
-                action,
-                &mut resumed_error,
-                native_floor,
-                coroutine_resume,
-            ) {"""
-        enter_dispatch = """                    if coroutine_resume && call_name.is_some() {
-                        if self.native_depth + 1 >= super::NATIVE_LIMIT {
+        run_stack = """            let mut message = match self.run_stack(stack, action, &mut resumed_error, native_floor)
+            {"""
+        enter_dispatch = """                    if call_name.is_some() {
+                        if self.native_depth + self.sync_dispatches + 1 >= super::NATIVE_LIMIT {
+                            if let Some((f, pc)) = frame.last_instruction() {
+                                self.debug_state.byte_line(f, pc);
+                            }
                             let mut site = self.error_location(0);
                             if site.is_none()
                                 && frame
@@ -4985,6 +5168,95 @@ fn charged_boundary(index: usize, base: Option<usize>) -> bool {
                         frame.accept(values)?;"""
         bytevm = (ROOT / "src/bytevm.rs").read_text(encoding="utf8")
         vm = (ROOT / "src/vm.rs").read_text(encoding="utf8")
+        sync_unwind = """                for entry in &mut stack[index + 1..] {
+                    if let Activation::Lua(frame) = entry
+                        && std::mem::take(&mut frame.native_dispatch)
+                        && self.native_depth > native_floor
+                    {
+                        self.native_depth -= 1;
+                    }
+                }
+            }"""
+        error_close = """        let dispatches = error.map(|_| std::mem::take(&mut self.sync_dispatches));
+        let result = self.call_named(method, args, name);
+        if let Some(saved) = dispatches {
+            self.sync_dispatches = saved;
+        }"""
+        folded_dispatch = """    fn with_dispatch_depth<T>(&mut self, run: impl FnOnce(&mut Self) -> T) -> T {
+        let dispatches = std::mem::take(&mut self.sync_dispatches);
+        let outer = self.native_depth;
+        self.native_depth += dispatches;
+        let result = run(self);
+        self.native_depth = outer;
+        self.sync_dispatches = dispatches;
+        result
+    }
+
+    fn native_protected(
+        &mut self,
+        name: &str,
+        args: Values,
+        caller: Option<&gc::Mark>,
+    ) -> Result<Values> {
+        self.with_dispatch_depth(|vm| vm.protected_entry(name, args, caller))
+    }"""
+        direct_dispatch = """        let Some((event, kind @ ("metamethod" | "for iterator"))) = name else {
+            return self.invoke_scoped(f, args, name.map(|(n, k)| (n.as_bytes(), k)), false);
+        };
+        if self.native_depth + self.sync_dispatches + 1 >= NATIVE_LIMIT {
+            let site = self.error_location(0);
+            return Err(self.operand_error(site, "C stack overflow".into(), None));
+        }
+        self.sync_dispatches += 1;
+        let result = self.invoke_scoped(f, args, Some((event.as_bytes(), kind)), false);
+        self.sync_dispatches -= 1;
+        if event != "close"
+            && event != "__gc"
+            && let Err(message) = &result
+        {
+            self.failed_normal_close(message);
+        }
+        result
+    }"""
+        deep_dispatch = """        // run_protected_stack has restored its caller's native depth.
+        // Reconstruct only the still active named calls for the handler,
+        // after recording the failing frames and before running closers.
+        let dispatches = self.sync_dispatches;
+        self.sync_dispatches += stack
+            .iter()
+            .filter(|entry| matches!(entry, Activation::Lua(frame) if frame.native_dispatch))
+            .count();
+        if let Err(message) = &result
+            && message == STACK_OVERFLOW
+            && self.pending_error.is_none()
+            && self.close_handler.is_some()
+        {
+            // The handler runs before unwinding the live source callers.
+            // Insert the captured heap segment above their debug slots.
+            let top = self.debug_state.stack.len();
+            let previous = self.debug_state.failed_at.replace(top);
+            let handled = self.with_overflow_stack(&stack, |vm| vm.prepare_close_error(message));
+            self.debug_state.failed_at = previous;
+            if handled && let Some(handler) = &mut self.close_handler {
+                handler.transformed = true;
+            }
+        } else if self.sync_dispatches != dispatches
+            && let Err(message) = &result
+        {
+            let transformed = self.prepare_close_error(message);
+            super::record_close_success(&mut self.close_handler, transformed);
+        }
+        self.sync_dispatches = dispatches;
+        stack
+            .into_iter()
+            .rev()
+            .fold(result, |outcome, activation| match activation {
+                Activation::Lua(frame) => frame.close(self, outcome),"""
+        if (any(vm.count(piece) != 1 for piece in (direct_dispatch, folded_dispatch, error_close))
+                or rust.count(sync_unwind) != 1 or rust.count(deep_dispatch) != 1
+                or rust.count("self.with_dispatch_depth(|vm| vm.resume_with_depth(id, args, remote_main))") != 1
+                or rust.count("if self.native_depth + self.sync_dispatches + 1 >= super::NATIVE_LIMIT {") != 2):
+            raise ValueError("review synchronous dispatch admission, transfer and failure cleanup")
         if (any(rust.count(piece) != 1 for piece in (enter_dispatch, leave_dispatch))
                 or vm.count("const NATIVE_LIMIT: usize = 200;") != 1
                 or bytevm.count("native_dispatch: false,") != 1
@@ -6794,6 +7066,52 @@ let method = method?;
         definitions = re.findall(enum, rust, re.M | re.S)
         if len(definitions) != 1 or definitions != re.findall(enum, verus, re.M | re.S):
             raise ValueError("Update variants mismatch")
+        update_slot = """fn update_integer(slot: &Slot, update: impl FnOnce(i64) -> i64) -> Option<()> {
+    let mut slot = slot.borrow_mut();
+    let Int(value) = &mut *slot else {
+        return None;
+    };
+    *value = update(*value);
+    Some(())
+}
+
+fn publish_integer(cell: &Slot, value: i64) {
+    let mut slot = cell.borrow_mut();
+    if let Int(current) = &mut *slot {
+        *current = value;
+    } else {
+        drop(slot);
+        cell.replace(Int(value));
+    }
+}"""
+        read_controls = """    let counter = r.reg(a)?;
+    let index = r.reg(a + 2)?;
+    let (Some(rem), Some(step), Some(mut x)) =
+        (integer(counter), integer(r.reg(a + 1)?), integer(index))
+    else {
+        return Ok(());
+    };"""
+        updates = """            Plan::Write(dst, op, effect) => {
+                let slot = r.reg(*dst)?;
+                update_integer(slot, |value| op.batch(value, x, step, n))
+                    .ok_or("invalid loop accumulator")?;
+                if let Some((slot, delta)) = effect {
+                    update_integer(slot, |value| value.wrapping_add(n.wrapping_mul(*delta)))
+                        .ok_or("invalid loop upvalue")?;
+                }
+            }"""
+        publish_controls = """        x = x.wrapping_add(step.wrapping_mul(n));
+        count -= n as u64;
+        publish_integer(counter, count as i64);
+        publish_integer(index, x);
+    }"""
+        bytevm = (ROOT / "src/bytevm.rs").read_text(encoding="utf8")
+        if (any(rust.count(block) != 1 for block in
+                (update_slot, read_controls, updates, publish_controls))
+                or bytevm.count('self.regs.get(n).ok_or_else(|| "invalid register".into())') != 1
+                or bytevm.count("self.reg(n)?.replace(v);") != 1
+                or not rust.index(read_controls) < rust.index(updates) < rust.index(publish_controls)):
+            raise ValueError("review in-place register updates and failure ordering")
     if name == "pause_hook":
         meta = (ROOT / "src/meta.rs").read_text(encoding="utf8")
         for record in ("enum Destination", "enum Pause", "struct Suspension", "enum Step",

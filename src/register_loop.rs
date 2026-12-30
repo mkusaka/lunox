@@ -63,6 +63,25 @@ fn integer(slot: &Slot) -> Option<i64> {
     }
 }
 
+fn update_integer(slot: &Slot, update: impl FnOnce(i64) -> i64) -> Option<()> {
+    let mut slot = slot.borrow_mut();
+    let Int(value) = &mut *slot else {
+        return None;
+    };
+    *value = update(*value);
+    Some(())
+}
+
+fn publish_integer(cell: &Slot, value: i64) {
+    let mut slot = cell.borrow_mut();
+    if let Int(current) = &mut *slot {
+        *current = value;
+    } else {
+        drop(slot);
+        cell.replace(Int(value));
+    }
+}
+
 fn leaf<'a>(vm: &'a Lua, r: &Frame, base: usize, load: I) -> Option<&'a ByteFn> {
     if load.opcode().ok()? != Move || load.b() >= base {
         return None;
@@ -333,11 +352,11 @@ pub(super) fn accelerate(vm: &mut Lua, r: &Frame, a: usize, len: usize) -> Resul
     {
         return Ok(());
     }
-    let (Some(rem), Some(step), Some(mut x)) = (
-        integer(r.reg(a)?),
-        integer(r.reg(a + 1)?),
-        integer(r.reg(a + 2)?),
-    ) else {
+    let counter = r.reg(a)?;
+    let index = r.reg(a + 2)?;
+    let (Some(rem), Some(step), Some(mut x)) =
+        (integer(counter), integer(r.reg(a + 1)?), integer(index))
+    else {
         return Ok(());
     };
     let mut count = rem as u64;
@@ -357,11 +376,11 @@ pub(super) fn accelerate(vm: &mut Lua, r: &Frame, a: usize, len: usize) -> Resul
         match &plan {
             Plan::Write(dst, op, effect) => {
                 let slot = r.reg(*dst)?;
-                let value = integer(slot).ok_or("invalid loop accumulator")?;
-                slot.replace(Int(op.batch(value, x, step, n)));
+                update_integer(slot, |value| op.batch(value, x, step, n))
+                    .ok_or("invalid loop accumulator")?;
                 if let Some((slot, delta)) = effect {
-                    let value = integer(slot).ok_or("invalid loop upvalue")?;
-                    slot.replace(Int(value.wrapping_add(n.wrapping_mul(*delta))));
+                    update_integer(slot, |value| value.wrapping_add(n.wrapping_mul(*delta)))
+                        .ok_or("invalid loop upvalue")?;
                 }
             }
             Plan::Store(id, Update::Index(0)) if step == 1 => {
@@ -390,8 +409,8 @@ pub(super) fn accelerate(vm: &mut Lua, r: &Frame, a: usize, len: usize) -> Resul
         }
         x = x.wrapping_add(step.wrapping_mul(n));
         count -= n as u64;
-        r.write(a, Int(count as i64))?;
-        r.write(a + 2, Int(x))?;
+        publish_integer(counter, count as i64);
+        publish_integer(index, x);
     }
     Ok(())
 }

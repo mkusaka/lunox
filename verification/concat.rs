@@ -813,6 +813,75 @@ fn host_concat_prepare_model(
     (i, true)
 }
 
+spec fn temporary_operator_cells(base: nat, len: nat) -> Seq<nat> {
+    Seq::new(len, |i: int| base + i as nat)
+}
+
+proof fn operator_cell_root_alias(
+    cells: Seq<nat>, old_roots: Seq<nat>, base: nat, index: int, replacement: nat,
+)
+    requires 0 <= index < cells.len(),
+    ensures ({
+        let bindings = temporary_operator_cells(base, cells.len());
+        let roots = old_roots + bindings;
+        let root = roots[old_roots.len() + index];
+        &&& root == bindings[index]
+        &&& root == base + index as nat
+        &&& cells.update(index, replacement)[(root - base) as int] == replacement
+        &&& roots.take(old_roots.len() as int) =~= old_roots
+    }),
+{
+    let bindings = temporary_operator_cells(base, cells.len());
+    let roots = old_roots + bindings;
+    assert(bindings[index] == base + index as nat);
+    assert(roots[old_roots.len() + index] == bindings[index]);
+}
+
+// The callback's final cell contents are read through the same cells,
+// even if the callback returned an error.
+fn operator_writeback(slots: &mut Vec<usize>, cells: &[usize])
+    requires old(slots)@.len() == cells@.len(),
+    ensures final(slots)@ =~= cells@,
+{
+    let mut i = 0;
+    while i < cells.len()
+        invariant
+            i <= cells@.len(),
+            slots@.len() == cells@.len(),
+            forall|j: int| 0 <= j < i ==> (#[trigger] slots@[j]) == cells@[j],
+            forall|j: int| i <= j < slots@.len()
+                ==> (#[trigger] slots@[j]) == old(slots)@[j],
+        decreases cells@.len() - i,
+    {
+        slots.set(i, cells[i]);
+        i += 1;
+    }
+}
+
+fn shared_operator_exit(slots: &mut Vec<usize>, cells: &[usize], removed: usize, result: Option<usize>)
+    requires old(slots)@.len() == cells@.len(), removed <= cells@.len(),
+    ensures
+        result.is_none() ==> final(slots)@ =~= cells@,
+        result.is_some() ==> final(slots)@ =~=
+            cells@.take(cells@.len() as int - removed).push(result.unwrap()),
+{
+    operator_writeback(slots, cells);
+    if let Some(value) = result {
+        slots.truncate(slots.len() - removed);
+        slots.push(value);
+    }
+}
+
+// Unary arithmetic publishes both the original operand and its duplicate
+// before dispatch. Failure keeps both slots, including callback edits.
+fn duplicate_operator_operand(slots: &mut Vec<usize>)
+    requires old(slots)@.len() > 0, old(slots)@.len() < usize::MAX,
+    ensures final(slots)@ =~= old(slots)@.push(old(slots)@.last()),
+{
+    let operand = slots[slots.len() - 1];
+    slots.push(operand);
+}
+
 // The caller reads both operands without popping them. Only a
 // successful binary operation permits removal of the operand suffix.
 fn stage_pair(values:&mut Vec<Vec<u8>>,result:Result<Vec<u8>,()>)

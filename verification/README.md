@@ -2243,6 +2243,16 @@ fallback to ordinary storage, mutations after expansion or GC.
 
 ## Register loops
 
+The integer-cell projection checks that in-place mutation has the
+same cell effect as a read followed by replacement. The second update
+reads the new accumulator when both slots refer to the same cell.
+A noninteger accumulator prevents both updates. A noninteger upvalue
+leaves the accumulator update in place and skips publication of the
+loop controls. Successful publication writes the count before the index,
+including if those positions alias. The checker pins the borrow scope,
+the two error edges and control publication order. The projection
+assumes ordinary nonoverlapping borrows and stable register identities.
+
 Run `verus --crate-type lib verification/batch.rs` to check the
 `Update::batch` kernel against a sequence of ordinary integer updates.
 The contract covers every length from 1 through 1,024, all signed 64-bit
@@ -3131,6 +3141,20 @@ limit conversion to the trailing pair. The model takes rendered-value
 classification and per-operand publication outcomes as inputs. It
 abstracts payload bytes, external ownership and callback effects.
 
+C concat, length and arithmetic metamethods temporarily publish the same cells as debug
+bindings and GC roots. `operator_cell_root_alias` checks index identity
+and observes a write through the root at that index. The model takes
+arbitrary final callback cell contents. `operator_writeback` copies all
+cells before propagating failure or, on success, removing the operand
+pair for concat and arithmetic. Length appends its result without
+removing slots. Unary arithmetic duplicates its operand before sharing
+the slots, leaving that duplicate visible if the operation fails.
+The checker follows binding replacement and restoration, root
+registration and truncation, and live local access. The projection
+assumes the original C frame still owns its index if present, that
+the API stack's slot ordering remains stable during the callback,
+and that the runtime collector honors the registered slot roots.
+
 This slice assumes ordinary byte-string operands, disjoint register cells,
 a representable total length and no intervening hook or collection effect.
 The proof uses vectors for strings and assumes successful reads and
@@ -3680,10 +3704,47 @@ fresh synchronous requests from parked handlers on a resumed thread.
 A resume adds one level to the caller's current native depth. Returning
 through old handlers cannot reduce that floor. On failure, a message
 handler sees the failing depth before recovery returns to the floor.
-A pending close then enters one native level. A VM-dispatched
-metamethod or iterator consumes a level until return or suspension.
-The model checks individual transitions and depth restoration.
-It assumes that the interpreter classifies the dispatch correctly.
+A pending close then enters one native level. A named heap dispatch
+consumes a level in both synchronous and resumed execution.
+`native_trace_owners` composes these transitions over any admitted
+trace. Charge-eligible records are ordered by the activation stack.
+Parked records form a prefix and each remaining record owns one native
+level. Returning through the top paid record repays that record alone.
+Coroutine recovery parks all existing records before starting a recovery
+close or discarding a failed suffix. Synchronous recovery clears each
+charged Lua dispatch above the catching protection and preserves the
+earlier owners. The handler's normal-close supplement counts only closes
+whose frames lack a dispatch charge. Yield and unhandled failure restore
+the outer native depth before publishing stored frames.
+
+Direct interpreter dispatches use a separate counter. The admission
+guard for both direct and named heap dispatches uses the sum of that
+counter and the base depth. A protected call or coroutine materializes
+the direct counter into its base depth and restores both caller fields
+after completion. An error closer temporarily hides direct dispatches
+that have already unwound. The checker pins the counter wrappers, the
+heap call path that bypasses the direct charge, and the synchronous
+recovery scan. The projection assumes nested calls balance their own
+accounting.
+
+When a deep synchronous call fails after returning from the protected
+heap runner, the handler sees the caller's direct counter plus the
+remaining named Lua dispatches. The overflow reserve still handles its
+original eligible case. Other failures enter the projected handler path
+only when a heap marker contributed a level. The caller's original
+direct counter is restored before the close fold starts. Marker validity
+comes from the native-owner trace and nested handler execution is
+abstracted by the model.
+
+A C continuation can append frames from a synchronous call that has
+already discharged its native levels. Its yield carries no callback
+target, so the resume exits before any of those frames can return.
+The next resume starts with the caller's new floor and all saved
+records parked. The checker follows the worker request, C yield
+handoff, stack append and resume restoration. The trace assumes
+valid activation order and that nested invocations restore their
+projected native accounting, or take the separately checked host
+recovery path. This is a logical native-depth invariant.
 `resumed-protection.lua` compares depth limits before and after yields,
 handler and close calls, and resumers with different active depths.
 

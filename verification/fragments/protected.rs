@@ -23,6 +23,7 @@ fn bytes(text:&str) -> (out:Value)
 
 struct Frame {
     closing:Option<usize>,
+    native_dispatch:bool,
 }
 impl Frame {
     fn normal_close(&self) -> (out:bool)
@@ -260,20 +261,20 @@ fn protected_recovery_depth(
 // A named call contributes one logical native level only during coroutine
 // execution. A caller supplies the frame's single outstanding marker.
 fn begin_native_dispatch(
-    native_depth: &mut usize, marker: &mut bool, resumed: bool, named: bool,
+    native_depth: &mut usize, marker: &mut bool, direct: usize, named: bool,
 ) -> (admitted: bool)
-    requires !*old(marker), *old(native_depth) < usize::MAX,
+    requires !*old(marker), *old(native_depth) + direct < usize::MAX,
     ensures
-        admitted == (!resumed || !named || *old(native_depth) + 1 < 200),
-        *final(marker) == (resumed && named && admitted),
+        admitted == (!named || *old(native_depth) + direct + 1 < 200),
+        *final(marker) == (named && admitted),
         *final(native_depth) == if *final(marker) {
             *old(native_depth) + 1
         } else {
             *old(native_depth) as int
         },
 {
-    if resumed && named {
-        if *native_depth + 1 >= 200 {
+    if named {
+        if *native_depth + direct + 1 >= 200 {
             return false;
         }
         *native_depth += 1;
@@ -303,15 +304,15 @@ fn end_native_dispatch(native_depth: &mut usize, marker: &mut bool, floor: usize
 // A normal return to this same frame balances the dispatch charge
 // when the intervening callee has balanced its own native operations.
 fn balanced_native_dispatch(
-    native_depth: &mut usize, floor: usize, resumed: bool, named: bool,
+    native_depth: &mut usize, floor: usize, direct: usize, named: bool,
 ) -> (admitted: bool)
-    requires floor <= *old(native_depth) < usize::MAX,
+    requires floor <= *old(native_depth), *old(native_depth) + direct < usize::MAX,
     ensures
-        admitted == (!resumed || !named || *old(native_depth) + 1 < 200),
+        admitted == (!named || *old(native_depth) + direct + 1 < 200),
         *final(native_depth) == *old(native_depth),
 {
     let mut pending = false;
-    let admitted = begin_native_dispatch(native_depth, &mut pending, resumed, named);
+    let admitted = begin_native_dispatch(native_depth, &mut pending, direct, named);
     if admitted {
         end_native_dispatch(native_depth, &mut pending, floor);
     }
@@ -375,6 +376,420 @@ fn leave_dispatch_resume(
     }
 }
 
+// A direct interpreter call charges the separate scoped counter. The
+// observed depth is the one passed to invoke_scoped. It returns with the
+// exact caller counter after that nested invocation balances its own work.
+fn direct_dispatch_bracket(native: usize, direct: &mut usize) -> (effective: Option<usize>)
+    requires native + *old(direct) < usize::MAX,
+    ensures
+        *final(direct) == *old(direct),
+        effective.is_some() == (native + *old(direct) + 1 < 200),
+        effective.is_some() ==> effective.unwrap() == native + *old(direct) + 1,
+{
+    if native + *direct + 1 >= 200 {
+        None
+    } else {
+        *direct += 1;
+        let effective = native + *direct;
+        *direct -= 1;
+        Some(effective)
+    }
+}
+
+// Materialize the direct counter at a protection boundary or resume
+// entry. The callback state is arbitrary here. The wrapper restores both
+// inputs before returning from normal or exceptional results.
+fn scoped_dispatch_bracket(
+    native: &mut usize, direct: &mut usize, callback_native: usize, callback_direct: usize,
+) -> (entered: (usize, usize))
+    requires *old(native) + *old(direct) <= usize::MAX,
+    ensures
+        entered == ((*old(native) + *old(direct)) as usize, 0),
+        *final(native) == *old(native),
+        *final(direct) == *old(direct),
+{
+    let saved = *direct;
+    *direct = 0;
+    let outer = *native;
+    *native += saved;
+    let entered = (*native, *direct);
+    *native = callback_native;
+    *direct = callback_direct;
+    *native = outer;
+    *direct = saved;
+    entered
+}
+
+fn error_close_dispatch_counter(direct: &mut usize, error: bool) -> (entered: usize)
+    ensures *final(direct) == *old(direct),
+        entered == if error { 0int } else { *old(direct) as int },
+{
+    let saved = if error {
+        let old = *direct;
+        *direct = 0;
+        Some(old)
+    } else {
+        None
+    };
+    let entered = *direct;
+    if let Some(saved) = saved {
+        *direct = saved;
+    }
+    entered
+}
+
+spec fn failed_dispatch_count(markers: Seq<bool>, from: int, to: int) -> nat
+    decreases to - from,
+{
+    if from >= to {
+        0
+    } else {
+        failed_dispatch_count(markers, from, to - 1)
+            + if markers[to - 1] { 1nat } else { 0nat }
+    }
+}
+
+enum DeepDispatchHandler {
+    None,
+    OverflowReserve(usize),
+    Projected(usize),
+}
+
+// Named calls still marked in the failed heap stack were removed from
+// the live base depth by run_protected_stack. Reintroduce them just for
+// the handler, then give the unwinding closers the original counter.
+fn deep_dispatch_handler(
+    direct: &mut usize, markers: &[bool], frame_overflow: bool,
+    pending_error: bool, close_handler: bool,
+) -> (handler: DeepDispatchHandler)
+    requires *old(direct) + markers@.len() <= usize::MAX,
+    ensures
+        *final(direct) == *old(direct),
+        ({
+            let count = failed_dispatch_count(markers@, 0, markers@.len() as int);
+            let overflow_path = frame_overflow && !pending_error && close_handler;
+            let seen = (*old(direct) + count) as usize;
+            handler == if overflow_path {
+                DeepDispatchHandler::OverflowReserve(seen)
+            } else if count != 0 {
+                DeepDispatchHandler::Projected(seen)
+            } else {
+                DeepDispatchHandler::None
+            }
+        }),
+{
+    let mut count = 0;
+    let mut i = 0;
+    while i < markers.len()
+        invariant
+            i <= markers@.len(),
+            count <= i,
+            count == failed_dispatch_count(markers@, 0, i as int),
+            *direct == *old(direct),
+        decreases markers@.len() - i,
+    {
+        if markers[i] {
+            count += 1;
+        }
+        i += 1;
+    }
+    let saved = *direct;
+    *direct += count;
+    let handler = if frame_overflow && !pending_error && close_handler {
+        DeepDispatchHandler::OverflowReserve(*direct)
+    } else if *direct != saved {
+        DeepDispatchHandler::Projected(*direct)
+    } else {
+        DeepDispatchHandler::None
+    };
+    *direct = saved;
+    handler
+}
+
+// On synchronous recovery, the innermost protection owns its charge
+// until it catches. Only dispatched Lua calls above it are repaid here.
+fn repay_failed_dispatches(
+    native: &mut usize, floor: usize, markers: &mut Vec<bool>, start: usize,
+)
+    requires
+        start <= old(markers)@.len(),
+        floor + failed_dispatch_count(old(markers)@, start as int, old(markers)@.len() as int)
+            <= *old(native),
+    ensures
+        final(markers)@.len() == old(markers)@.len(),
+        forall|i: int| 0 <= i < start ==> (#[trigger] final(markers)@[i]) == old(markers)@[i],
+        forall|i: int| start <= i < final(markers)@.len() ==> !(#[trigger] final(markers)@[i]),
+        *final(native) + failed_dispatch_count(old(markers)@, start as int, old(markers)@.len() as int)
+            == *old(native),
+{
+    let mut i = start;
+    while i < markers.len()
+        invariant
+            start <= i <= markers@.len(),
+            markers@.len() == old(markers)@.len(),
+            *native + failed_dispatch_count(old(markers)@, start as int, i as int) == *old(native),
+            floor + failed_dispatch_count(old(markers)@, start as int, old(markers)@.len() as int)
+                <= *old(native),
+            forall|j: int| 0 <= j < start || i <= j < markers@.len()
+                ==> (#[trigger] markers@[j]) == old(markers)@[j],
+            forall|j: int| start <= j < i ==> !(#[trigger] markers@[j]),
+        decreases markers.len() - i,
+    {
+        let mut pending = markers[i];
+        assert(pending == old(markers)@[i as int]);
+        proof {
+            extend_failed_dispatch_count(old(markers)@, start as int, i as int + 1,
+                markers@.len() as int);
+        }
+        assert(pending ==> *native > floor);
+        end_native_dispatch(native, &mut pending, floor);
+        markers.set(i, pending);
+        i += 1;
+    }
+}
+
+proof fn extend_failed_dispatch_count(markers: Seq<bool>, start: int, mid: int, end: int)
+    requires start <= mid <= end,
+    ensures failed_dispatch_count(markers, start, mid) <= failed_dispatch_count(markers, start, end),
+    decreases end - mid,
+{
+    if mid < end {
+        extend_failed_dispatch_count(markers, start, mid, end - 1);
+    }
+}
+
+// Charge-eligible records in activation order. Uncharged Lua, API, pair,
+// and forwarding records are omitted. Older unpaid records form a prefix.
+enum NativeOwner {
+    Dispatch(nat),
+    Protected(nat),
+    RecoveryClose,
+}
+
+struct NativeTrace {
+    owners: Seq<NativeOwner>,
+    parked: nat,
+    floor: nat,
+    depth: nat,
+    running: bool,
+}
+
+enum NativeEvent {
+    Resume(nat),
+    Enter(NativeOwner, nat), // active direct dispatches affect admission only
+    SyncUnwind(nat),
+    PlainReturn(NativeOwner),
+    Recover,
+    CloseReturn,
+    DiscardParked(nat),
+    Yield(Seq<NativeOwner>),
+    Fail,
+    Complete,
+}
+
+spec fn native_trace_valid(s: NativeTrace) -> bool {
+    &&& s.floor > 0
+    &&& s.parked <= s.owners.len()
+    &&& if s.running {
+        s.depth == s.floor + s.owners.len() - s.parked
+    } else {
+        s.parked == s.owners.len() && s.depth + 1 == s.floor
+    }
+}
+
+spec fn is_heap_dispatch(owner: NativeOwner) -> bool {
+    matches!(owner, NativeOwner::Dispatch(_))
+}
+
+spec fn native_event_allowed(s: NativeTrace, event: NativeEvent) -> bool {
+    match event {
+        NativeEvent::Resume(_) => !s.running,
+        NativeEvent::Enter(owner, direct) => s.running
+            && (matches!(owner, NativeOwner::RecoveryClose) || s.depth + direct + 1 < 200)
+            && (matches!(owner, NativeOwner::RecoveryClose) ==> s.depth == s.floor),
+        NativeEvent::PlainReturn(owner) => s.running && s.owners.len() > 0
+            && s.owners.last() == owner && !matches!(owner, NativeOwner::RecoveryClose),
+        NativeEvent::Recover => s.running,
+        NativeEvent::SyncUnwind(count) => s.running
+            && count <= s.owners.len() - s.parked
+            && (forall|i: int| s.owners.len() - count <= i < s.owners.len()
+                ==> #[trigger] is_heap_dispatch(s.owners[i])),
+        NativeEvent::CloseReturn => s.running && s.owners.len() > 0
+            && matches!(s.owners.last(), NativeOwner::RecoveryClose),
+        NativeEvent::DiscardParked(count) => s.running && s.depth == s.floor
+            && count <= s.owners.len(),
+        NativeEvent::Yield(_) | NativeEvent::Fail => s.running,
+        NativeEvent::Complete => s.running && s.owners.len() == 0,
+    }
+}
+
+spec fn next_native_trace(s: NativeTrace, event: NativeEvent) -> NativeTrace {
+    match event {
+        NativeEvent::Resume(outer) => NativeTrace {
+            floor: outer + 1, depth: outer + 1, running: true, ..s
+        },
+        NativeEvent::Enter(owner, _) => NativeTrace {
+            owners: s.owners.push(owner), depth: s.depth + 1, ..s
+        },
+        NativeEvent::PlainReturn(_) => NativeTrace {
+            owners: s.owners.drop_last(),
+            parked: if s.depth > s.floor { s.parked } else { (s.parked - 1) as nat },
+            depth: if s.depth > s.floor { (s.depth - 1) as nat } else { s.depth },
+            ..s
+        },
+        NativeEvent::SyncUnwind(count) => NativeTrace {
+            owners: s.owners.take(s.owners.len() - count),
+            depth: (s.depth - count) as nat, ..s
+        },
+        NativeEvent::Recover => NativeTrace {
+            parked: s.owners.len(), depth: s.floor, ..s
+        },
+        NativeEvent::CloseReturn => NativeTrace {
+            owners: s.owners.drop_last(), parked: (s.owners.len() - 1) as nat,
+            depth: s.floor, ..s
+        },
+        NativeEvent::DiscardParked(count) => NativeTrace {
+            owners: s.owners.take(s.owners.len() - count),
+            parked: (s.owners.len() - count) as nat, ..s
+        },
+        NativeEvent::Yield(child) => NativeTrace {
+            owners: s.owners + child, parked: s.owners.len() + child.len(),
+            depth: (s.floor - 1) as nat, running: false, ..s
+        },
+        NativeEvent::Fail | NativeEvent::Complete => NativeTrace {
+            parked: s.owners.len(), depth: (s.floor - 1) as nat, running: false, ..s
+        },
+    }
+}
+
+spec fn paid_native_owners(s: NativeTrace) -> Seq<NativeOwner> {
+    s.owners.subrange(s.parked as int, s.owners.len() as int)
+}
+
+proof fn native_trace_transition(s: NativeTrace, event: NativeEvent)
+    requires native_trace_valid(s), native_event_allowed(s, event),
+    ensures
+        native_trace_valid(next_native_trace(s, event)),
+        match event {
+            NativeEvent::PlainReturn(owner) => {
+                let next = next_native_trace(s, event);
+                &&& s.owners.last() == owner
+                &&& next.owners == s.owners.drop_last()
+                &&& (s.parked < s.owners.len()) <==> (next.depth + 1 == s.depth)
+                &&& s.parked < s.owners.len() ==> {
+                    &&& paid_native_owners(s).last() == owner
+                    &&& paid_native_owners(next) =~= paid_native_owners(s).drop_last()
+                }
+                &&& s.parked == s.owners.len() ==> {
+                    &&& next.depth == s.depth
+                    &&& paid_native_owners(next).len() == 0
+                }
+            }
+            NativeEvent::Enter(owner, _) =>
+                paid_native_owners(next_native_trace(s, event)) =~= paid_native_owners(s).push(owner),
+            NativeEvent::SyncUnwind(count) => {
+                let next = next_native_trace(s, event);
+                &&& next.depth + count == s.depth
+                &&& paid_native_owners(next) =~=
+                    paid_native_owners(s).take(paid_native_owners(s).len() - count)
+            },
+            NativeEvent::Yield(child) => {
+                let next = next_native_trace(s, event);
+                &&& next.owners == s.owners + child
+                &&& next.parked == next.owners.len()
+                &&& next.depth + 1 == s.floor
+            }
+            NativeEvent::CloseReturn | NativeEvent::Recover => {
+                &&& next_native_trace(s, event).depth == s.floor
+                &&& paid_native_owners(next_native_trace(s, event)).len() == 0
+            }
+            NativeEvent::Fail | NativeEvent::Complete
+                => next_native_trace(s, event).depth + 1 == s.floor,
+            _ => true,
+        },
+{
+}
+
+// The floor suffices to identify the top record's payment only while
+// every parked record is below every paid record. Appending a parked
+// child without first exiting would let a parked return steal a charge.
+proof fn splice_must_park(s: NativeTrace, child: Seq<NativeOwner>)
+    requires
+        native_trace_valid(s), s.running, s.parked < s.owners.len(), child.len() > 0,
+    ensures
+        s.depth > s.floor,
+        (s.owners + child).last() == child.last(),
+        next_native_trace(s, NativeEvent::Yield(child)).owners.last() == child.last(),
+        next_native_trace(s, NativeEvent::Yield(child)).depth + 1 == s.floor,
+{
+    assert((s.owners + child)[s.owners.len() + child.len() - 1] == child.last());
+}
+
+enum ApiPark {
+    DirectYield,
+    PeerCallee(Seq<NativeOwner>),
+    EnterTarget,
+}
+
+// A peer's synchronous callee supplies frames but no action target to
+// park_api. A Rust API request can supply a new target without frames.
+spec fn api_park_event(request: ApiPark) -> Option<NativeEvent> {
+    match request {
+        ApiPark::DirectYield => Some(NativeEvent::Yield(Seq::empty())),
+        ApiPark::PeerCallee(child) => Some(NativeEvent::Yield(child)),
+        ApiPark::EnterTarget => None,
+    }
+}
+
+proof fn peer_api_park(s: NativeTrace, child: Seq<NativeOwner>, next_outer: nat)
+    requires native_trace_valid(s), s.running,
+    ensures ({
+        let event = api_park_event(ApiPark::PeerCallee(child)).unwrap();
+        let suspended = next_native_trace(s, event);
+        let resumed = next_native_trace(suspended, NativeEvent::Resume(next_outer));
+        &&& native_event_allowed(s, event)
+        &&& native_event_allowed(suspended, NativeEvent::Resume(next_outer))
+        &&& native_trace_valid(resumed)
+        &&& resumed.owners == s.owners + child
+        &&& resumed.parked == resumed.owners.len()
+        &&& resumed.depth == resumed.floor
+    }),
+{
+    let event = api_park_event(ApiPark::PeerCallee(child)).unwrap();
+    native_trace_transition(s, event);
+    native_trace_transition(next_native_trace(s, event), NativeEvent::Resume(next_outer));
+}
+
+spec fn admissible_native_events(s: NativeTrace, events: Seq<NativeEvent>) -> bool
+    decreases events.len(),
+{
+    events.len() == 0 || (native_event_allowed(s, events.first())
+        && admissible_native_events(next_native_trace(s, events.first()), events.drop_first()))
+}
+
+spec fn replay_native_events(s: NativeTrace, events: Seq<NativeEvent>) -> NativeTrace
+    decreases events.len(),
+{
+    if events.len() == 0 {
+        s
+    } else {
+        replay_native_events(next_native_trace(s, events.first()), events.drop_first())
+    }
+}
+
+// Induction over any admitted sequence yields exact debt for the live
+// suffix. Older yielded or recovered records may still produce results.
+proof fn native_trace_owners(s: NativeTrace, events: Seq<NativeEvent>)
+    requires native_trace_valid(s), admissible_native_events(s, events),
+    ensures native_trace_valid(replay_native_events(s, events)),
+    decreases events.len(),
+{
+    if events.len() != 0 {
+        native_trace_transition(s, events.first());
+        native_trace_owners(next_native_trace(s, events.first()), events.drop_first());
+    }
+}
+
 // The budget after resume depends on the floor, not on how many
 // suspended pcall/xpcall records are still available to catch errors.
 proof fn resumed_native_budget(outer: nat, parked: Seq<Activation>, extra: nat)
@@ -394,7 +809,7 @@ spec fn depth(stack:Seq<Activation>,n:nat) -> nat
         let prev=depth(stack,(n-1) as nat);
         match stack[n-1] {
             Activation::Closing(..) | Activation::Protected(..) => 0,
-            Activation::Lua(frame) => if frame.closing.is_some() {prev+1} else {prev},
+            Activation::Lua(frame) => if frame.closing.is_some() && !frame.native_dispatch {prev+1} else {prev},
             _ => prev,
         }
     }
@@ -415,7 +830,7 @@ spec fn depth(stack:Seq<Activation>,n:nat) -> nat
             i -= 1;
             match &stack[i] {
                 Activation::Closing(..) | Activation::Protected(..) => return count,
-                Activation::Lua(frame) if frame.normal_close() => count += 1,
+                Activation::Lua(frame) if frame.normal_close() && !frame.native_dispatch => count += 1,
                 _ => {}
             }
         }

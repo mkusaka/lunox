@@ -167,4 +167,81 @@ impl Update {
         // END RUST
     }
 }
+
+// A successful in-place update mutates one payload, just as replacing
+// that cell with the updated integer did. Apply this equality at each
+// sequential read, including when both reads are of the same cell.
+proof fn integer_update_representation(
+    cells: Seq<Option<i64>>, dst: int, second: int,
+    first_update: spec_fn(i64) -> i64, second_update: spec_fn(i64) -> i64,
+)
+    requires 0 <= dst < cells.len(), 0 <= second < cells.len(), cells[dst].is_some(),
+    ensures ({
+        let before = cells[dst].unwrap();
+        let changed = cells.update(dst, Some(first_update(before)));
+        let after = if second == dst { changed[dst] } else { cells[second] };
+        &&& changed[second] == after
+        &&& (if changed[second].is_some() {
+            changed.update(second, Some(second_update(changed[second].unwrap())))
+        } else { changed }) =~= (if after.is_some() {
+            changed.update(second, Some(second_update(after.unwrap())))
+        } else { changed })
+    }),
+{}
+
+// None represents a noninteger cell whose payload is left opaque.
+// Execute the in-place projection and compare it to the previous
+// read-then-replace model. The second read must observe the first write.
+fn inplace_batch_cells(
+    cells: &mut Vec<Option<i64>>, dst: usize, effect: Option<usize>, op: &Update,
+    x: i64, step: i64, n: i64, delta: i64,
+) -> (status: u8)
+    requires
+        dst < old(cells)@.len(), 1 <= n <= 1024,
+        effect.is_some() ==> effect.unwrap() < old(cells)@.len(),
+    ensures ({
+        let old_dst = old(cells)@[dst as int];
+        let end = final(cells)@;
+        &&& end.len() == old(cells)@.len()
+        &&& (status == 1) == old_dst.is_none()
+        &&& status == 1 ==> end =~= old(cells)@
+        &&& status == 2 ==> effect.is_some() && effect.unwrap() != dst
+            && old(cells)@[effect.unwrap() as int].is_none()
+        &&& old_dst.is_some() ==> (status == 2
+            <==> effect.is_some() && effect.unwrap() != dst
+                && old(cells)@[effect.unwrap() as int].is_none())
+        &&& status == 2 ==> end[dst as int].unwrap() as int % modulus()
+            == visit(op, old_dst.unwrap() as int, x as int, step as int, n as int)
+        &&& effect == Some(dst) && old_dst.is_some() ==> status == 0
+        &&& status == 0 || status == 1 || status == 2
+        &&& forall|i:int| 0 <= i < end.len() && i != dst
+            && (status != 0 || effect != Some(i as usize))
+            ==> (#[trigger] end[i]) == old(cells)@[i]
+    }),
+{
+    let Some(old) = cells[dst] else {
+        return 1;
+    };
+    let updated = op.batch(old, x, step, n);
+    cells.set(dst, Some(updated));
+    if let Some(i) = effect {
+        let Some(old_effect) = cells[i] else {
+            return 2;
+        };
+        cells.set(i, Some(old_effect.wrapping_add(n.wrapping_mul(delta))));
+    }
+    0
+}
+
+// Publication is unconditional even if an earlier plan replaced a
+// control cell. When both control positions alias, the index wins.
+proof fn publish_control_cells(cells: Seq<Option<i64>>, counter: int, index: int, count: i64, x: i64)
+    requires 0 <= counter < cells.len(), 0 <= index < cells.len(),
+    ensures ({
+        let end = cells.update(counter, Some(count)).update(index, Some(x));
+        &&& end[index] == Some(x)
+        &&& end[counter] == if counter == index { Some(x) } else { Some(count) }
+    }),
+{}
+
 }

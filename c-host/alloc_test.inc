@@ -8995,6 +8995,235 @@ static void concat_failure_slots(int count,int converted) {
     assert(!probe.ledger.live);
 }
 
+typedef struct { Ledger ledger; int mode, finalized, disposed; char *owned; } ConcatReentry;
+static const char CONCAT_EMPTY[]="";
+
+static int concat_reentry_finalizer(lua_State *L) {
+    void *ud;
+    lua_getallocf(L,&ud);
+    ConcatReentry *probe=ud;
+    lua_Debug frame;
+    assert(lua_getstack(L,2,&frame));
+    assert(lua_getlocal(L,&frame,2));
+    if (probe->mode==4) {
+        assert(lua_istable(L,-1) && lua_getfield(L,-1,"live")==LUA_TBOOLEAN);
+        assert(lua_toboolean(L,-1));
+    } else if (probe->mode<2) {
+        assert(lua_isinteger(L,-1) && lua_tointeger(L,-1)==8);
+    } else {
+        assert(lua_tostring(L,-1)==probe->owned && !probe->disposed);
+    }
+    ++probe->finalized;
+    return 0;
+}
+
+static void *concat_reentry_dispose(void *ud,void *p,size_t old,size_t bytes) {
+    ConcatReentry *probe=ud;
+    assert(p==probe->owned && old==1 && !bytes && !probe->disposed);
+    ++probe->disposed;
+    free(p);
+    return NULL;
+}
+
+static int concat_reentry_replacement(lua_State *L) {
+    assert(lua_istable(L,1) && lua_getfield(L,1,"live")==LUA_TBOOLEAN);
+    assert(lua_toboolean(L,-1));
+    assert(lua_type(L,2)==LUA_TSTRING && !strcmp(lua_tostring(L,2),"m"));
+    lua_pushliteral(L,"rooted");
+    return 1;
+}
+
+static int concat_reentry_method(lua_State *L) {
+    void *ud;
+    lua_getallocf(L,&ud);
+    ConcatReentry *probe=ud;
+    assert(lua_gettop(L)==2 && lua_istable(L,1) && lua_type(L,2)==LUA_TSTRING);
+    assert(!strcmp(lua_tostring(L,2),"23"));
+    lua_Debug frame;
+    assert(lua_getstack(L,1,&frame));
+    const char *name=lua_getlocal(L,&frame,1);
+    assert(name && !strcmp(name,"(C temporary)"));
+    assert(lua_tointeger(L,-1)==777);
+    lua_pop(L,1);
+    assert(lua_getlocal(L,&frame,2));
+    if (probe->mode<2 || probe->mode==4) {
+        assert(lua_tointeger(L,-1)==7);
+        lua_pop(L,1);
+        if (probe->mode==4) {
+            lua_newtable(L);
+            lua_pushboolean(L,1);
+            lua_setfield(L,-2,"live");
+            lua_newtable(L);
+            lua_pushcfunction(L,concat_reentry_replacement);
+            lua_setfield(L,-2,"__concat");
+            lua_setmetatable(L,-2);
+        } else lua_pushinteger(L,8);
+        assert(lua_setlocal(L,&frame,2));
+    } else {
+        assert(lua_tostring(L,-1)==probe->owned);
+        lua_pop(L,1);
+    }
+    assert(lua_getlocal(L,&frame,3) && lua_rawequal(L,1,-1));
+    lua_pop(L,1);
+    assert(lua_getlocal(L,&frame,4) && lua_rawequal(L,2,-1));
+    lua_pop(L,1);
+    assert(!lua_getlocal(L,&frame,5));
+    assert(lua_gc(L,LUA_GCCOLLECT)==0 && probe->finalized==1 && !probe->disposed);
+    if (probe->mode==1) {
+        lua_pushliteral(L,"meta-error");
+        return lua_error(L);
+    }
+    if (probe->mode==3) lua_pushexternalstring(L,CONCAT_EMPTY,0,NULL,NULL);
+    else lua_pushstring(L,probe->mode==2 ? "" : "m");
+    return 1;
+}
+
+static int concat_reentry_outer(lua_State *L) {
+    void *ud;
+    lua_getallocf(L,&ud);
+    ConcatReentry *probe=ud;
+    lua_pushinteger(L,777);
+    if (probe->mode<2 || probe->mode==4) lua_pushinteger(L,7);
+    else lua_pushexternalstring(L,probe->owned,0,concat_reentry_dispose,probe);
+    lua_newtable(L);
+    lua_newtable(L);
+    lua_pushcfunction(L,concat_reentry_method);
+    lua_setfield(L,-2,"__concat");
+    lua_setmetatable(L,-2);
+    lua_pushinteger(L,2);
+    lua_pushinteger(L,3);
+    lua_concat(L,4);
+    return 1;
+}
+
+static void concat_reentry(void) {
+    for (int mode=0;mode<5;++mode) {
+        ConcatReentry probe={.mode=mode};
+        lua_State *L=lua_newstate(tracked_alloc,&probe.ledger,1);
+        assert(L);
+        if (mode==2 || mode==3) {
+            probe.owned=malloc(1);
+            assert(probe.owned);
+            probe.owned[0]=0;
+        }
+        lua_gc(L,LUA_GCSTOP);
+        lua_State *T=lua_newthread(L);
+        lua_newtable(L);
+        lua_newtable(L);
+        lua_pushcfunction(L,concat_reentry_finalizer);
+        lua_setfield(L,-2,"__gc");
+        lua_setmetatable(L,-2);
+        lua_pop(L,1);
+        lua_pushcfunction(T,concat_reentry_outer);
+        int count=-1;
+        assert(lua_resume(T,L,0,&count)==(mode==1 ? LUA_ERRRUN : LUA_OK));
+        assert(count==(mode==1 ? 4 : 1) && probe.finalized==1);
+        const char *text=lua_tostring(T,-1);
+        static const char *const expected[]={"8m","meta-error","","","rooted"};
+        assert(text && !strcmp(text,expected[mode]));
+        if (probe.owned) {
+            assert((text==probe.owned)==(mode==2));
+            assert(text!=CONCAT_EMPTY);
+        }
+        lua_settop(T,0);
+        assert(lua_gc(L,LUA_GCCOLLECT)==0);
+        assert(probe.disposed==(mode==2 || mode==3));
+        lua_close(L);
+        assert(!probe.ledger.live);
+    }
+}
+
+static struct { lua_State *thread; int op, throwing, finalized; } operator_slots;
+
+static int operator_finalizer(lua_State *L) {
+    lua_Debug parent;
+    assert(L==operator_slots.thread);
+    assert(lua_getstack(L,2,&parent) && lua_getlocal(L,&parent,2));
+    assert(lua_isinteger(L,-1) && lua_tointeger(L,-1)==8);
+    ++operator_slots.finalized;
+    return 0;
+}
+
+static int operator_method(lua_State *L) {
+    lua_Debug parent;
+    int op=operator_slots.op;
+    assert(L==operator_slots.thread && lua_gettop(L)==2 && lua_istable(L,1));
+    assert(op==LUA_OPADD ? lua_tointeger(L,2)==9 : lua_rawequal(L,1,2));
+    assert(lua_getstack(L,1,&parent));
+    assert(lua_getlocal(L,&parent,1) && lua_tointeger(L,-1)==777);
+    lua_pop(L,1);
+    assert(lua_getlocal(L,&parent,2) && lua_tointeger(L,-1)==7);
+    lua_pop(L,1);
+    assert(lua_getlocal(L,&parent,3) && lua_rawequal(L,1,-1));
+    lua_pop(L,1);
+    if (op>=0) {
+        assert(lua_getlocal(L,&parent,4) && lua_rawequal(L,2,-1));
+        lua_pop(L,1);
+    }
+    assert(!lua_getlocal(L,&parent,op<0 ? 4 : 5));
+    lua_pushinteger(L,8);
+    assert(lua_setlocal(L,&parent,2));
+    assert(lua_gc(L,LUA_GCCOLLECT)==0 && operator_slots.finalized==1);
+    if (operator_slots.throwing) {
+        lua_pushliteral(L,"operator error");
+        return lua_error(L);
+    }
+    lua_pushinteger(L,42);
+    return 1;
+}
+
+static int operator_outer(lua_State *L) {
+    int op=operator_slots.op;
+    lua_pushinteger(L,777);
+    lua_pushinteger(L,7);
+    lua_newtable(L);
+    lua_newtable(L);
+    lua_pushcfunction(L,operator_method);
+    lua_setfield(L,-2,op<0 ? "__len" : op==LUA_OPUNM ? "__unm" : "__add");
+    lua_setmetatable(L,-2);
+    if (op<0) lua_len(L,3);
+    else {
+        if (op==LUA_OPADD) lua_pushinteger(L,9);
+        lua_arith(L,op);
+    }
+    assert(lua_gettop(L)==(op<0 ? 4 : 3));
+    assert(lua_tointeger(L,1)==777 && lua_tointeger(L,2)==8 && lua_tointeger(L,-1)==42);
+    if (op<0) assert(lua_istable(L,3));
+    return 0;
+}
+
+static void check_operator_slots(void) {
+    static const int ops[]={-1,LUA_OPUNM,LUA_OPADD};
+    for (size_t i=0;i<sizeof(ops)/sizeof(*ops);++i) {
+        for (int throwing=0;throwing<=1;++throwing) {
+            operator_slots.op=ops[i];
+            operator_slots.throwing=throwing;
+            operator_slots.finalized=0;
+            lua_State *L=luaL_newstate();
+            assert(L);
+            lua_gc(L,LUA_GCSTOP);
+            lua_State *T=lua_newthread(L);
+            assert(T);
+            operator_slots.thread=T;
+            lua_newtable(L);
+            lua_newtable(L);
+            lua_pushcfunction(L,operator_finalizer);
+            lua_setfield(L,-2,"__gc");
+            lua_setmetatable(L,-2);
+            lua_pop(L,1);
+            lua_pushcfunction(T,operator_outer);
+            int n=-1;
+            assert(lua_resume(T,L,0,&n)==(throwing ? LUA_ERRRUN : LUA_OK));
+            if (throwing) {
+                assert(lua_type(T,-1)==LUA_TSTRING);
+                assert(!strcmp(lua_tostring(T,-1),"operator error"));
+            } else assert(n==0);
+            assert(operator_slots.finalized==1);
+            lua_close(L);
+        }
+    }
+}
+
 static void guest_finalizer_reservation(void) {
     FinalLedger log={0};
     lua_State *L=lua_newstate(guest_final_alloc,&log,1);
@@ -9133,6 +9362,8 @@ static void alloc_test(void) {
     closure_allocation_failure(1);
     closure_allocation_failure(2);
     run_postallocation_checkpoint(POST_CONCAT,0);
+    concat_reentry();
+    check_operator_slots();
     for (int count=2;count<=3;++count)
         for (int converted=0;converted<=count;++converted)
             concat_failure_slots(count,converted);

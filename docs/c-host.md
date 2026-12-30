@@ -695,6 +695,12 @@ and control flow through callbacks.
   C concatenation updates numeric operands from right to left as their
   conversions succeed. If a later allocation fails, the failed frame
   retains those converted slots, the untouched operands and its prefix.
+  A concatenation metamethod can inspect and edit the caller's live
+  temporaries across a nested GC or finalizer. The comparison checks
+  those edits on return and error, and distinguishes ordinary empty
+  strings from borrowed and owned external empties.
+  Length and arithmetic callbacks share this view. Unary arithmetic
+  also exposes the duplicate operand that Lua pushes before dispatch.
   The format APIs run the checkpoint after releasing
   their temporary buffer. In the allocation-refusal comparison,
   `lua_pushvfstring` returns NULL and `lua_pushfstring` raises a memory

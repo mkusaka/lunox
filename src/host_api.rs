@@ -2031,6 +2031,58 @@ impl Lua {
         Ok(())
     }
 
+    #[inline(never)]
+    fn host_finish_operator(
+        &mut self,
+        s: &mut ApiStack,
+        operation: super::meta::Operation,
+    ) -> Result<Value> {
+        if let super::meta::Operation::Ready(value) = operation {
+            return Ok(value);
+        }
+        let Some(index) = self
+            .debug_state
+            .locals
+            .len()
+            .checked_sub(1)
+            .filter(|&index| {
+                s.status != "HOOK"
+                    && self
+                        .debug_state
+                        .stack
+                        .get(index)
+                        .is_some_and(|f| self.native_target(f))
+            })
+        else {
+            // The C main frame has no visible caller. A hook may run on
+            // a Lua frame whose registers already have their own view.
+            return operation.finish(self);
+        };
+        let mark = self.roots.mark();
+        let name = Rc::<str>::from("(C temporary)");
+        let slots: super::locals::Bindings = Rc::new(
+            s.values
+                .iter()
+                .map(|value| {
+                    let slot = Rc::new(RefCell::new(value.clone()));
+                    self.roots.slot(&slot);
+                    (name.clone(), slot)
+                })
+                .collect(),
+        );
+        let previous =
+            std::mem::replace(&mut self.debug_state.locals[index].bindings, slots.clone());
+        let result = operation.finish(self);
+        for (value, (_, slot)) in s.values.iter_mut().zip(slots.iter()) {
+            *value = slot.borrow().clone();
+        }
+        if let Some(frame) = self.debug_state.locals.get_mut(index) {
+            frame.bindings = previous;
+        }
+        self.roots.restore(mark);
+        result
+    }
+
     // Keep the C stack prefix intact. Use the same run selection,
     // number interning and empty-string shortcuts as the interpreters.
     fn host_concat(&mut self, s: &mut ApiStack, count: usize) -> Result<()> {
@@ -2050,7 +2102,11 @@ impl Lua {
                 s.values.truncate(start);
                 s.values.push(value);
             } else {
-                let value = self.binary_op("..", s.get(-2), s.get(-1))?;
+                let operation = self.prepare_binary("..", s.get(-2), s.get(-1))?;
+                let value = match operation {
+                    super::meta::Operation::Ready(value) => value,
+                    operation => self.host_finish_operator(s, operation)?,
+                };
                 s.values.truncate(s.values.len() - 2);
                 s.values.push(value);
             }
@@ -2707,7 +2763,11 @@ impl Lua {
                     _ => 0,
                 }
             }
-            "len" => s.values.push(self.unary_op("#", x)?),
+            "len" => {
+                let operation = self.prepare_unary("#", x)?;
+                let value = self.host_finish_operator(s, operation)?;
+                s.values.push(value);
+            }
             "next" => {
                 let Table(id) = x else {
                     return Err("table expected".into());
@@ -2755,11 +2815,12 @@ impl Lua {
                     s.values.push(s.get(-1));
                 }
                 let base = s.values.len().checked_sub(2).ok_or("stack underflow")?;
-                let v = if a >= 12 {
-                    self.unary_op(op, s.get(-1))?
+                let operation = if a >= 12 {
+                    self.prepare_unary(op, s.get(-1))?
                 } else {
-                    self.binary_op(op, s.get(-2), s.get(-1))?
+                    self.prepare_binary(op, s.get(-2), s.get(-1))?
                 };
+                let v = self.host_finish_operator(s, operation)?;
                 s.values.truncate(base);
                 s.values.push(v);
             }

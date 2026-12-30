@@ -827,6 +827,10 @@ pub struct Lua {
     console: Option<console::Console>,
     depth: usize,
     native_depth: usize,
+    // Native levels added by direct interpreter dispatch since the
+    // current protection boundary. An unwind leaves these calls before
+    // entering the error closers, while the handler sees them all.
+    sync_dispatches: usize,
     budget: Option<u64>,
     clock_origin: Option<std::time::Instant>,
     stdout_id: usize,
@@ -902,6 +906,7 @@ impl Lua {
             depth: 0,
             // Account for the interpreter entry and the initial chunk.
             native_depth: BASE_NATIVE_DEPTH,
+            sync_dispatches: 0,
             budget: None,
             clock_origin: None,
             stdout_id: 0,
@@ -2782,7 +2787,23 @@ impl Lua {
         args: Values,
         name: Option<(&str, &'static str)>,
     ) -> Result<Values> {
-        self.invoke_scoped(f, args, name.map(|(n, k)| (n.as_bytes(), k)), false)
+        let Some((event, kind @ ("metamethod" | "for iterator"))) = name else {
+            return self.invoke_scoped(f, args, name.map(|(n, k)| (n.as_bytes(), k)), false);
+        };
+        if self.native_depth + self.sync_dispatches + 1 >= NATIVE_LIMIT {
+            let site = self.error_location(0);
+            return Err(self.operand_error(site, "C stack overflow".into(), None));
+        }
+        self.sync_dispatches += 1;
+        let result = self.invoke_scoped(f, args, Some((event.as_bytes(), kind)), false);
+        self.sync_dispatches -= 1;
+        if event != "close"
+            && event != "__gc"
+            && let Err(message) = &result
+        {
+            self.failed_normal_close(message);
+        }
+        result
     }
 
     fn invoke_scoped(
@@ -3266,10 +3287,10 @@ impl Lua {
             CloseDecision::Reuse => true,
             CloseDecision::Transform(function) => {
                 let slot = self.close_handler.as_ref().and_then(|h| h.slot.clone());
-                let outer = self.native_depth;
-                self.native_depth += usize::from(normal);
-                self.pending_error = Some(self.retry_handler(function, slot, message));
-                self.native_depth = outer;
+                self.with_dispatch_depth(|vm| {
+                    vm.native_depth += usize::from(normal);
+                    vm.pending_error = Some(vm.retry_handler(function, slot, message));
+                });
                 true
             }
         }
@@ -3312,7 +3333,11 @@ impl Lua {
             None
         };
         let suspended = error.and_then(|_| self.debug_state.suspend_failed());
+        let dispatches = error.map(|_| std::mem::take(&mut self.sync_dispatches));
         let result = self.call_named(method, args, name);
+        if let Some(saved) = dispatches {
+            self.sync_dispatches = saved;
+        }
         if let Some(frames) = suspended {
             self.debug_state.restore_failed(frames);
         }
@@ -4787,10 +4812,32 @@ impl Lua {
         Ok(vec![value])
     }
 
+    // A new protected call or coroutine inherits every currently live
+    // dispatch. Restore the caller even when a handler returns an error.
+    #[inline]
+    fn with_dispatch_depth<T>(&mut self, run: impl FnOnce(&mut Self) -> T) -> T {
+        let dispatches = std::mem::take(&mut self.sync_dispatches);
+        let outer = self.native_depth;
+        self.native_depth += dispatches;
+        let result = run(self);
+        self.native_depth = outer;
+        self.sync_dispatches = dispatches;
+        result
+    }
+
+    fn native_protected(
+        &mut self,
+        name: &str,
+        args: Values,
+        caller: Option<&gc::Mark>,
+    ) -> Result<Values> {
+        self.with_dispatch_depth(|vm| vm.protected_entry(name, args, caller))
+    }
+
     // Protected calls can stay on the worker stack across a C callback.
     // Do not reserve the other base functions' locals for every entry.
     #[inline(never)]
-    fn native_protected(
+    fn protected_entry(
         &mut self,
         name: &str,
         args: Values,
