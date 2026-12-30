@@ -1576,7 +1576,7 @@ lua_Integer lua_tointegerx(lua_State *L,int i,int *ok) {
 lua_Number lua_tonumberx(lua_State *L,int i,int *ok) {
     int64_t bits=R("tonum",i,0);
     if(ok) *ok=L->length!=0;
-    double n; memcpy(&n,&bits,8); return n;
+    double n; restore_number(&n,bits); return n;
 }
 const char *lua_tolstring(lua_State *L,int i,size_t *len) {
     /* A C upvalue outlives a failed protected call. Convert a stack
@@ -1603,7 +1603,7 @@ void lua_pushnil(lua_State *L) { R("push",0,0); }
 void lua_pushboolean(lua_State *L,int n) { R("push",1,!!n); }
 void lua_pushinteger(lua_State *L,lua_Integer n) { R("push",3,n); }
 void lua_pushnumber(lua_State *L,lua_Number n) {
-    int64_t bits; memcpy(&bits,&n,8); R("push",5,bits);
+    R("push",5,number_bits(&n));
 }
 const char *lua_pushlstring(lua_State *L,const char *s,size_t n) {
     if (!string_allocation(n)) {

@@ -4,6 +4,20 @@
 enum { HOST_BUCKETS=8 };
 #include <stddef.h>
 #include <stdint.h>
+#include <string.h>
+
+/* The wire carries signed words. Preserve all binary64 object bits
+ * without evaluating the number, including signaling NaN payloads. */
+_Static_assert(sizeof(double)==sizeof(int64_t),"binary64 host numbers");
+static inline int64_t number_bits(const double *value) {
+    int64_t bits;
+    memcpy(&bits,value,sizeof bits);
+    return bits;
+}
+
+static inline void restore_number(double *value,int64_t bits) {
+    memcpy(value,&bits,sizeof bits);
+}
 
 /* Admission also requires a fresh Rust headroom check on each deep call. */
 static inline int worker_interval(uintptr_t low, size_t size, uintptr_t here) {

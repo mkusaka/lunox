@@ -1277,6 +1277,17 @@ impl Lua {
         }
         #[cfg(all(feature = "c-host", target_os = "linux"))]
         if result.is_err() && !frame.normal_close() {
+            // A previous CALL may have published just the argument prefix.
+            // Capture the failing instruction's live cells before unwinding.
+            if self.debug_state.require_base.is_some()
+                && self.debug_state.retry_depth == Some(self.native_depth)
+                && self.debug_state.failed.is_some()
+                && let Some((function, pc)) = frame.last_instruction()
+                && let Some(locals) = self.debug_state.locals.last_mut()
+            {
+                *locals = frame.failed_locals(pc);
+                self.debug_state.byte_line(function, pc);
+            }
             self.retain_loader_closers(&mut frame.closers.values);
         }
         frame.close(self, result)

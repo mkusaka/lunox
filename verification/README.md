@@ -2719,13 +2719,27 @@ the first fourteen queries. The canonical form uses exactly thirteen
 fraction digits, with no discarded nonzero tail. A six-step bit search
 computes the leading-zero count and verifies that it locates the highest
 bit. The parser returns the predicted bits without a second rounding.
-This composition assumes the text has been reduced to its canonical
-numerical value. It does not model digit padding or trimming in the
-actual formatter and scanner.
+
+The last query supplies two induction steps for spelling the result.
+The first establishes the prefix obtained by appending each of the
+thirteen fractional nibbles after the leading digit. The second shows
+that adding a fractional zero preserves zero or the normalized bit
+pattern and exponent. When the head is full, the scale adjustments
+cancel and the sticky bit stays clear. With `i` fraction digits consumed,
+the scale stays between `-1022 - 4*i` and `1023`, so the lowest scale
+through the 99-digit precision limit is -1418. No saturation occurs.
+
+Thus the shorter spelling, padded back to thirteen nibbles, and every
+longer zero-padded spelling have the same parser result. For each finite
+input magnitude and precision 0 through 99 or default, that result is
+the nearest-even target of the first queries. This argument composes
+the queries by induction on the number of digits. The SMT solver checks
+the individual steps. It does not execute the Rust formatting library.
 
 The checker compares formatter and lexer functions with the reviewed source
 in the model. Numeric reconstruction assumes hexadecimal digits have
-their ordinary positional values. Text conversion, sign, case, padding
+their ordinary positional values, the signed exponent is preserved, and
+the scanner recognizes the emitted syntax. Text, sign, case, padding
 and parsing are exercised together by `hex_float_round_trip` in
 [format.rs](../src/format.rs).
 
@@ -3475,6 +3489,15 @@ quotient up above the midpoint or on an odd midpoint, propagates
 carry into the exponent and restores the sign. The binade index
 ranges over every shift from 1 through 10.
 
+The public C adapter copies the binary64 representation to and from a
+signed 64-bit word. [CBMC](host_bounds.c) checks both operations on an
+arbitrary word in the same header used by the client. A [Kani
+harness](../src/host_number.rs) checks the Rust representation in both
+directions. The source guard checks their use by the C client and Rust
+dispatcher. These checks assume unchanged delivery of the signed word.
+The public C test also checks signed zeros and quiet and signaling NaN
+payloads across an actual push and read without arithmetic.
+
 For binary64 and signed 64-bit integers, the production comparison is
 exact by cases. NaNs remain unordered. Every float at least 2^63 exceeds
 every integer, including the largest integer, which rounds to 2^63 on
@@ -3822,6 +3845,14 @@ successfully lowered body, a token count bounding its distinct constants,
 and correct equality for byte keys. The model treats each callback result
 as an input. Same-line siblings and repeated closure creation exercise the
 statement-vector identity used by the source cache.
+
+`global_start` checks reverse selection of a declaration destination
+from its saved prefix. `declaration_slots` proves the fresh lookup uses
+scratch space above all still-pending values, including a captured wide
+key with two scratch slots. It assumes the computed widths and sufficient
+room for the register list, and does not model spare stack contents.
+Regression cases edit a saved receiver and key in the initializer and
+a pending value from both lookup and setter callbacks.
 
 `integer_key` checks the exact signed range and index used by SETI and
 GETI. Guards check the source register projection and constructor lowering.

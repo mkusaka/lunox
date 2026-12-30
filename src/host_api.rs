@@ -2218,7 +2218,7 @@ impl Lua {
                 if let Ok(v) = if op == "toint" {
                     integer(&x)
                 } else {
-                    as_float(&x).map(|f| f.to_bits() as i64)
+                    as_float(&x).map(super::host_number::encode)
                 } {
                     n = v;
                     payload.push(1)
@@ -2274,7 +2274,7 @@ impl Lua {
                     self.observe_string_allocation(&text);
                     Bytes(text)
                 }
-                5 => Float(f64::from_bits(b as u64)),
+                5 => Float(super::host_number::decode(b)),
                 6 => Table(self.guest_table()?),
                 _ => return Err("bad tag".into()),
             }),

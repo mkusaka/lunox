@@ -78,6 +78,28 @@
 ; }
 ; END lexer::hex_float
 
+; BEGIN lexer::hex_mantissa_step
+; fn hex_mantissa_step(
+;     value: u64,
+;     scale: i64,
+;     sticky: bool,
+;     point: bool,
+;     byte: u8,
+; ) -> Option<(u64, i64, bool)> {
+;     let n = u64::from(digit(byte)?);
+;     let scale = if point {
+;         scale.saturating_sub(4)
+;     } else {
+;         scale
+;     };
+;     if value >> 60 == 0 {
+;         Some(((value << 4) | n, scale, sticky))
+;     } else {
+;         Some((value, scale.saturating_add(4), sticky || n != 0))
+;     }
+; }
+; END lexer::hex_mantissa_step
+
 (set-logic QF_BV)
 (define-sort U () (_ BitVec 64))
 (define-fun zero () U (_ bv0 64))
@@ -135,6 +157,9 @@
        (bvuge (adjusted p) mantissa)
        (bvule (high p) (_ bv2 64))
        (=> (= (high p) (_ bv2 64)) (= (fraction p) zero))
+       (= (bvshl (bvlshr (rendered p) (places p)) (places p)) (rendered p))
+       (= (bvlshr (rendered p) (_ bv52 64)) (high p))
+       (= (bvand (rendered p) mask) (fraction p))
        (canonical (rendered p) power)
        (bvule (encode (rendered p) power) #x7ff0000000000000)
        (= (encode (rendered p) power) (target p))))
@@ -199,5 +224,70 @@
                 (bvule discard (_ bv63 64))
                 (not up)))
        (= parsed (encode sig e)))))
+(check-sat)
+(pop)
+
+; Canonical digits consist of the high digit followed by 13 nibbles.
+; Prefix after i fractional digits, before any padding. For a canonical
+; value whose low places are zero, deleting them gives the shorter
+; spelling and reappending them exactly restores the value.
+(declare-const v U)
+(declare-const i U)
+(define-fun prefix ((n U)) U (bvlshr v (places n)))
+(define-fun next-i () U (bvadd i one))
+(define-fun nibble () U (bvand (prefix next-i) (_ bv15 64)))
+(define-fun full ((h U)) Bool (distinct (bvlshr h (_ bv60 64)) zero))
+(define-fun append-digit ((h U) (d U)) U
+  (ite (full h) h (bvor (bvshl h (_ bv4 64)) d)))
+(define-fun next-scale ((h U) (s U)) U
+  (let ((dec (bvsub s (_ bv4 64)))) (ite (full h) (bvadd dec (_ bv4 64)) dec)))
+(define-fun sticky ((h U) (d U)) Bool
+  (and (full h) (distinct d zero)))
+(define-fun initial ((n U)) U (bvsub e (bvmul (_ bv4 64) n)))
+(define-fun valid-scale ((n U) (s U)) Bool
+  (and (bvsge s (bvsub emin (bvmul (_ bv4 64) n))) (bvsle s emax)))
+(define-fun scan-prefix () Bool
+  (=> (and (canonical v e) (bvult i (_ bv13 64)))
+      (and (= (append-digit zero (bvlshr v (_ bv52 64))) (prefix zero))
+           (= (initial zero) e)
+           (not (full (prefix i)))
+           (= (append-digit (prefix i) nibble) (prefix next-i))
+           (not (sticky (prefix i) nibble))
+           (valid-scale i (initial i))
+           (valid-scale next-i (initial next-i))
+           (= (next-scale (prefix i) (initial i)) (initial next-i))
+           (= (prefix (_ bv13 64)) v)
+           (= (initial (_ bv13 64)) scale))))
+; One extra fractional zero leaves the inputs of the parser's rounding
+; logic unchanged. Once the head is full, its scale decrement and
+; increment cancel without saturation. The precision limit is 99.
+(declare-const h U)
+(declare-const s U)
+(define-fun h1 () U (append-digit h zero))
+(define-fun s1 () U (next-scale h s))
+; Use the leading-bit characterization h >> t = 1. The correspondence
+; between the old and new leading positions is checked in both directions,
+; so trimming zeros can also start from the known canonical position.
+(declare-const t U)
+(define-fun delta () U (ite (full h) zero (_ bv4 64)))
+(define-fun t1 () U (bvadd t delta))
+(define-fun normalized-bits ((x U) (k U)) U (bvshl x (bvsub (_ bv63 64) k)))
+(define-fun zero-step () Bool
+  (=> (and (bvult i (_ bv99 64)) (valid-scale i s))
+      (and (bvsge (bvsub s (_ bv4 64)) (bvneg (_ bv1418 64)))
+           (valid-scale next-i s1)
+           (not (sticky h zero))
+           (= (= h zero) (= h1 zero))
+           (=> (= (bvlshr h1 t) one) (bvuge t delta))
+           (=> (bvult t (_ bv64 64))
+               (= (= (bvlshr h t) one) (= (bvlshr h1 t1) one)))
+           (=> (= (bvlshr h t) one)
+               (and (bvult t1 (_ bv64 64))
+                    (= (normalized-bits h t) (normalized-bits h1 t1))
+                    (= (bvadd s t) (bvadd s1 t1))
+                    (bvsge (bvadd s1 t1) (bvneg (_ bv1418 64)))
+                    (bvsle (bvadd s1 t1) (_ bv1086 64)))))))
+(push)
+(assert (not (and scan-prefix zero-step)))
 (check-sat)
 (pop)

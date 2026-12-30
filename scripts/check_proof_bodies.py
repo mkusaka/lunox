@@ -205,6 +205,7 @@ KERNELS = [
     ("compiler", "assignment", "integer_key"),
     ("compiler", "assignment", "key_falls_through"),
     ("vm", "assignment", "save_environment"),
+    ("vm", "assignment", "global_start"),
     ("codegen", "assignment", "short_constant"),
     ("vm", "assignment", "vararg_width"),
     ("codegen", "assignment", "adjusted_arity"),
@@ -3954,7 +3955,7 @@ impl HostStrings {
                 or emitter.count("*literals.entry(key).or_insert_with(||") != 1
                 or emitter.count("iflen<=crate::chunk::MAX_SHORT_STRING&&short_constant(k){") != 1
                 or compact.count("save_environment(captured,key.len(),wide)") != 1
-                or compact.count("env.save_field(captured,name.as_bytes())") != 3
+                or compact.count("env.save_field(captured,name.as_bytes())") != 1
                 or compact.count("letExpr::Var(name)=inner.fallthrough_operand()") != 1
                 or compact.count("!matches!(key.fallthrough_operand(),Expr::Bytes(s)if!env.save_field(true,s))") != 1
                 or compact.count("(stored,captured&&!index.deferred_key())") != 1
@@ -3966,12 +3967,25 @@ impl HostStrings {
                 or emitter.count("letkey=key.fallthrough_operand();ifletExpr::Bytes(bytes)=key{") != 1
                 or parser.count('key_falls_through(*op=="and",lhs.key_truth())') != 2
                 or parser.count("whileletSelf::Paren(inner)=expr{expr=inner;}") != 1
-                or compact.count(".lookup_op(env.globals(self),key.clone())") != 1
-                or compact.count("self.assign_op(receiver,key,at(&values,i))?.finish(self)?;") != 1
+                or compact.count(".lookup_op(check,key.clone())") != 1
+                or compact.count("self.assign_op(receiver,key,value)?.finish(self)?;") != 1
                 or emitter.count("letcheck=ifmatches!(place,Place::Index(..)){") != 1
                 or emitter.count("self.global(&names[i],&mutscratch)?.0") != 1
                 or emitter.count("self.read(temp,check)?;") != 1):
             raise ValueError("review global declaration receiver selection and key width")
+    if name == "global_start":
+        compact = "".join(rust.split())
+        if (compact.count("wide=env.save_field(true,name.as_bytes());") != 2
+                or compact.count("push_pending(&mutself.debug_state.operands,depth,receiver);") != 1
+                or compact.count("push_pending(&mutself.debug_state.operands,depth,bytes(name));") != 1
+                or compact.count("letfirst=self.stage_operands(None,&mutvalues,mark);") != 1
+                or compact.count("letlimit=first+names.len()+1+usize::from(captured&&wide);") != 1
+                or compact.count("end=global_start(end,captured,wide).ok_or(") != 1
+                or compact.count("lettemp=first+i+1;letcheck=env.globals(self);") != 1
+                or compact.count("self.debug_state.operands[temp].1=found;") != 1
+                or compact.count("letvalue=slots[first+i].1.clone();") != 1
+                or compact.count("self.debug_state.operands.truncate(start);result?;") != 1):
+            raise ValueError("review global destination slots and check temporaries")
     if name == "push_pending":
         compact = "".join(rust.split())
         if (compact.replace(",);", ");").count("push_pending(slots,depth,std::mem::replace(value,Value::Nil));") != 1
@@ -3979,7 +3993,7 @@ impl HostStrings {
                 or compact.count("debug_assert_eq!(position,index);") != 1
                 or compact.count("*self=Self::Staged(index);") != 1
                 or compact.count("*operand=Operand::Staged(index);") != 1
-                or compact.count("self.debug_state.operands.truncate(start);result") != 1):
+                or compact.count("self.debug_state.operands.truncate(start);result}") != 1):
             raise ValueError("review pending assignments and nested operand cleanup")
     if name == "assignment_conflict":
         compiler = (ROOT / "src/codegen.rs").read_text(encoding="utf8")
@@ -7498,17 +7512,20 @@ def check_hex_format():
     if source.count(quoted) != 1:
         raise ValueError("review quoted numeric literals and hexadecimal formatting")
     lexer = (ROOT / "src/lexer.rs").read_text(encoding="utf8")
-    code = re.findall(r"^fn hex_float\(.*?^\}$", lexer, re.M | re.S)
-    block = re.findall(r"^; BEGIN lexer::hex_float\n(.*?)^; END lexer::hex_float$", model, re.M | re.S)
-    if len(code) != 1 or block != [indent(code[0], "; ") + "\n"]:
-        raise ValueError("review canonical hexadecimal parser correspondence")
-    if model.count("(check-sat)") != 15 or model.count("(assert (canonical sig e))") != 1:
+    for name in ("hex_float", "hex_mantissa_step"):
+        code = re.findall(rf"^fn {name}\(.*?^\}}$", lexer, re.M | re.S)
+        block = re.findall(rf"^; BEGIN lexer::{name}\n(.*?)^; END lexer::{name}$", model, re.M | re.S)
+        if len(code) != 1 or block != [indent(code[0], "; ") + "\n"]:
+            raise ValueError(f"review canonical hexadecimal parser correspondence for {name}")
+    if (model.count("(check-sat)") != 16
+            or model.count("(assert (canonical sig e))") != 1
+            or model.count("(assert (not (and scan-prefix zero-step)))") != 1):
         raise ValueError("review canonical hexadecimal parser coverage")
     queries = re.findall(r"^\(push\).*", model, re.M)
     if queries != [
         f"(push) (assert (not (agrees (_ bv{p} 64)))) (check-sat) (pop)"
         for p in range(14)
-    ] + ["(push)"]:
+    ] + ["(push)", "(push)"]:
         raise ValueError("review precision coverage for hexadecimal formatting")
 
 
@@ -7652,6 +7669,21 @@ fn mixed_{name}_binary64() {{
     if cast.count("(check-sat-using ") != 3:
         raise ValueError("review mixed cast obligations")
 
+    for path, expressions in (
+        ("src/host_api.rs", (
+            "as_float(&x).map(super::host_number::encode)",
+            "5 => Float(super::host_number::decode(b)),",
+        )),
+        ("c-host/client.c", (
+            'int64_t bits=R("tonum",i,0);',
+            "double n; restore_number(&n,bits); return n;",
+            'R("push",5,number_bits(&n));',
+        )),
+    ):
+        code = (ROOT / path).read_text(encoding="utf8")
+        if any(code.count(expr) != 1 for expr in expressions):
+            raise ValueError(f"review C number representation route in {path}")
+
 
 def check_math_order():
     rust = (ROOT / "src/vm.rs").read_text(encoding="utf8")
@@ -7702,6 +7734,17 @@ def check_handler_frames():
         }
         self.finish_targets(closers, outcome)"""),
         ("bytevm", """        if result.is_err() && !frame.normal_close() {
+            // A previous CALL may have published just the argument prefix.
+            // Capture the failing instruction's live cells before unwinding.
+            if self.debug_state.require_base.is_some()
+                && self.debug_state.retry_depth == Some(self.native_depth)
+                && self.debug_state.failed.is_some()
+                && let Some((function, pc)) = frame.last_instruction()
+                && let Some(locals) = self.debug_state.locals.last_mut()
+            {
+                *locals = frame.failed_locals(pc);
+                self.debug_state.byte_line(function, pc);
+            }
             self.retain_loader_closers(&mut frame.closers.values);
         }
         frame.close(self, result)"""),

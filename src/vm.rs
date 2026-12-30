@@ -397,6 +397,9 @@ mod host_api;
 #[cfg(any(feature = "c-host", kani, test))]
 #[path = "host_lifetime.rs"]
 mod host_lifetime;
+#[cfg(any(feature = "c-host", kani, test))]
+#[path = "host_number.rs"]
+mod host_number;
 #[derive(Clone, Default)]
 enum Varargs {
     #[default]
@@ -597,6 +600,16 @@ impl Operand {
 // RHS. A local receiver already occupies a register and stays live.
 fn save_environment(captured: bool, length: usize, wide: bool) -> bool {
     captured && (length > crate::chunk::MAX_SHORT_STRING || wide)
+}
+
+// The key can be implicit or occupy one register. A captured receiver
+// needs its own preceding register only for the latter case.
+fn global_start(end: usize, captured: bool, wide: bool) -> Option<usize> {
+    if wide {
+        end.checked_sub(if captured { 2 } else { 1 })
+    } else {
+        Some(end)
+    }
 }
 
 enum Target {
@@ -1681,6 +1694,68 @@ impl Lua {
                     }
                 }
             }
+        }
+        Ok(())
+    }
+
+    fn declare_globals(&mut self, env: &Env, names: &[String], exprs: &[Expr]) -> Result<()> {
+        let captured = env.captured_slot("_ENV", &env.locals["_ENV"]);
+        let depth = self.debug_state.stack.len();
+        let mut wide = false;
+        // Prepare independent destinations before evaluating the RHS.
+        // Callbacks can edit each saved receiver and key separately.
+        for name in names {
+            wide = env.save_field(true, name.as_bytes());
+            if wide {
+                if captured {
+                    let receiver = env.globals(self);
+                    push_pending(&mut self.debug_state.operands, depth, receiver);
+                }
+                push_pending(&mut self.debug_state.operands, depth, bytes(name));
+            }
+        }
+        let mark = self.roots.mark();
+        let mut values = self.fixed_list(env, exprs, names.len())?;
+        values.truncate(names.len());
+        let first = self.stage_operands(None, &mut values, mark);
+        // Each lookup starts immediately after its pending value. Only
+        // the rightmost wide check can need an extra slot above the list.
+        let limit = first + names.len() + 1 + usize::from(captured && wide);
+        self.debug_state.operands.resize(limit, (depth, Value::Nil));
+        let mut end = first;
+        for (i, name) in names.iter().enumerate().rev() {
+            let wide = env.save_field(true, name.as_bytes());
+            end = global_start(end, captured, wide).ok_or("invalid global destination")?;
+            let temp = first + i + 1;
+            let check = env.globals(self);
+            let key = bytes(name);
+            if wide {
+                if captured {
+                    self.debug_state.operands[temp].1 = check.clone();
+                }
+                self.debug_state.operands[temp + usize::from(captured)].1 = key.clone();
+            }
+            let found = self
+                .lookup_op(check, key.clone())
+                .map_err(|err| self.context(err, env, &Expr::Nil))?
+                .finish(self)?;
+            self.debug_state.operands[temp].1 = found;
+            if self.debug_state.operands[temp].1 != Value::Nil {
+                return Err(format!("global '{name}' already defined"));
+            }
+            let slots = &self.debug_state.operands;
+            let receiver = if captured && wide {
+                slots[end].1.clone()
+            } else {
+                env.globals(self)
+            };
+            let key = if wide {
+                slots[end + usize::from(captured)].1.clone()
+            } else {
+                key
+            };
+            let value = slots[first + i].1.clone();
+            self.assign_op(receiver, key, value)?.finish(self)?;
         }
         Ok(())
     }
@@ -3544,36 +3619,13 @@ impl Lua {
             }
             Stmt::Call(expr) => return self.discard_call(env, expr),
             Stmt::Global(names, exprs) => {
-                // The declaration prepares all stores before the RHS,
-                // then checks each name against the current environment.
-                let captured = env.captured_slot("_ENV", &env.locals["_ENV"]);
-                let saved = names
-                    .iter()
-                    .any(|name| env.save_field(captured, name.as_bytes()))
-                    .then(|| {
-                        let receiver = env.globals(self);
-                        self.roots.value(&receiver);
-                        receiver
-                    });
-                let values = self.fixed_list(env, exprs, names.len())?;
-                for (i, name) in names.iter().enumerate().rev() {
-                    let key = bytes(name);
-                    if self
-                        .lookup_op(env.globals(self), key.clone())
-                        .map_err(|err| self.context(err, env, &Expr::Nil))?
-                        .finish(self)?
-                        != Value::Nil
-                    {
-                        return Err(format!("global '{name}' already defined"));
-                    }
-                    // __index can redirect _ENV before the store.
-                    let receiver = match &saved {
-                        Some(value) if env.save_field(captured, name.as_bytes()) => value.clone(),
-                        _ => env.globals(self),
-                    };
-                    self.assign_op(receiver, key, at(&values, i))?
-                        .finish(self)?;
+                let start = self.debug_state.operands.len();
+                let result = self.declare_globals(env, names, exprs);
+                if result.is_err() {
+                    self.capture_operands();
                 }
+                self.debug_state.operands.truncate(start);
+                result?;
             }
             Stmt::Local(names, exprs) | Stmt::CloseLocal(names, exprs, _) => {
                 let values = self.fixed_list(env, exprs, names.len())?;

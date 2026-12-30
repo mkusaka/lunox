@@ -1417,6 +1417,30 @@ static void substitution_box_close(void) {
     lua_close(L);
 }
 
+/* No floating-point operations here. Signaling NaNs, quiet NaN
+ * payloads and both signed zeros must survive a stack round trip. */
+static void number_payloads(void) {
+    static const uint64_t words[]={
+        0, UINT64_C(0x8000000000000000),
+        UINT64_C(0x7ff0000000000001), UINT64_C(0xfff0000000000001),
+        UINT64_C(0x7ff8000000001234), UINT64_C(0xfff8000000001234)
+    };
+    lua_State *L=luaL_newstate();
+    assert(L);
+    for (size_t k=0;k<sizeof words/sizeof words[0];++k) {
+        lua_Number value;
+        uint64_t result;
+        int ok;
+        memcpy(&value,&words[k],sizeof value);
+        lua_pushnumber(L,value);
+        value=lua_tonumberx(L,-1,&ok);
+        memcpy(&result,&value,sizeof result);
+        assert(ok && result==words[k]);
+        lua_pop(L,1);
+    }
+    lua_close(L);
+}
+
 /* Keep the exact order independent of a potentially lossy cast. */
 static void comparison_boundaries(void) {
     enum { LESS=-1, EQUAL=0, GREATER=1, UNORDERED=2 };
@@ -1638,8 +1662,10 @@ static void package_nested_closers(void) {
     assert(luaL_dostring(L,
         "local function test(mode, caught, replace, implicit)\n"
         "    local seen, marker, newer = {}, {}, {}\n"
+        "    local edits=0\n"
         "    local function record(name)\n"
         "        return setmetatable({name=name}, {__close=function(self,e)\n"
+        "            if self.edited then edits=edits+1 end\n"
         "            seen[#seen+1]=self.name..((e==marker or (implicit and type(e)=='string')) and 'x' or e==newer and 'y' or e==nil and '-' or '?')\n"
         "            if replace and self.name=='inner' then error(newer,0) end\n"
         "        end})\n"
@@ -1667,6 +1693,19 @@ static void package_nested_closers(void) {
         "    local co=coroutine.create(require)\n"
         "    local ok, result=coroutine.resume(co,'outer')\n"
         "    local snapshot=table.concat(seen,',')\n"
+        "    if not caught then\n"
+        "        local level=implicit and 0 or 1\n"
+        "        for _,name in ipairs({'inner','outer'}) do\n"
+        "            local key,value=debug.getlocal(co,level,3)\n"
+        "            assert(key and value.name==name)\n"
+        "            local replacement=record(name)\n"
+        "            replacement.edited=true\n"
+        "            assert(debug.setlocal(co,level,3,replacement)==key)\n"
+        "            collectgarbage('collect')\n"
+        "            assert(select(2,debug.getlocal(co,level,3))==replacement)\n"
+        "            level=level+2\n"
+        "        end\n"
+        "    end\n"
         "    collectgarbage('collect')\n"
         "    local closed,why=coroutine.close(co)\n"
         "    if implicit and not (caught and replace) then\n"
@@ -1674,6 +1713,7 @@ static void package_nested_closers(void) {
         "        marker=result\n"
         "    end\n"
         "    local final = replace and newer or marker\n"
+        "    assert(edits==(caught and 0 or 2))\n"
         "    assert(ok==caught and closed==caught)\n"
         "    if caught then\n"
         "        assert(result==final and why==nil)\n"
@@ -2349,6 +2389,7 @@ static void fresh_library_quotas(void) {
     partial_pack_close();
     substitution_box_slots();
     substitution_box_close();
+    number_payloads();
     comparison_boundaries();
     comparison_status();
     math_comparison_slots();

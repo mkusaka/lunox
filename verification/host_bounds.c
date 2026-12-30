@@ -16,6 +16,15 @@ static int64_t arbitrary_handle(void) {
     return value;
 }
 
+static void check_number_bits(void) {
+    int64_t word=arbitrary_handle(), observed;
+    double number;
+    restore_number(&number,word);
+    memcpy(&observed,&number,sizeof observed);
+    assert(observed==word);
+    assert(number_bits(&number)==word);
+}
+
 static void check_worker_interval(void) {
     uintptr_t low = arbitrary_size(), here = arbitrary_size();
     size_t size = arbitrary_size();
@@ -296,6 +305,7 @@ static void check_file_write(void) {
 }
 
 int main(void) {
+    check_number_bits();
     check_string_handles();
     check_file_reply();
     check_file_write();

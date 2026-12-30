@@ -784,3 +784,46 @@ proof fn assignment_suffix(outer:Seq<u64>,places:Seq<u64>,nested:Seq<u64>,
     assert(restored.take(outer.len() as int) =~= outer);
 }
 }
+
+verus! {
+spec fn global_width(captured:bool,wide:bool) -> int {
+    if !wide {0} else if captured {2} else {1}
+}
+
+    fn global_start(end: usize, captured: bool, wide: bool) -> (start: Option<usize>)
+        ensures match start {
+            Some(i) => i + global_width(captured,wide) == end,
+            None => end < global_width(captured,wide),
+        },
+    {
+        // START RUST
+        if wide {
+            end.checked_sub(if captured { 2 } else { 1 })
+        } else {
+            Some(end)
+        }
+        // END RUST
+    }
+
+// A fresh lookup overwrites only consumed results or scratch registers.
+// All saved target cells end before the pending value list.
+fn declaration_slots(first:usize, total:usize, i:usize, end:usize, captured:bool,
+                     wide:bool, last_wide:bool) -> (out:(usize,usize))
+    requires
+        i < total, total <= 254, first <= usize::MAX - 256,
+        global_width(captured,wide) <= end <= first,
+        i + 1 == total ==> wide == last_wide,
+    ensures
+        out.0 + global_width(captured,wide) == end,
+        out.0 <= first,
+        out.1 == first + i + 1,
+        out.1 + (if captured && wide {1int} else {0int})
+            < first + total + 1 + (if captured && last_wide {1int} else {0int}),
+        wide ==> out.0 + (if captured {1int} else {0int}) < first,
+        first + i < out.1,
+{
+    let start = global_start(end, captured, wide).unwrap();
+    let temp = first + i + 1;
+    (start,temp)
+}
+}
