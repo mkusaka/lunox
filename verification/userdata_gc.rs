@@ -1,0 +1,1021 @@
+//! A single published C userdata block, automatic GC admission, and
+//! reclamation at the client boundary. The allocator and collector
+//! supply outcomes; these projections track the surrounding protocol.
+use vstd::prelude::*;
+
+verus! {
+    // retry_resize retries once after an emergency request. The C
+    // handle counter advances only after a backing allocation succeeds.
+    fn allocate_userdata(
+        counter: &mut i64, valid_size: bool, first_ok: bool, retry_ok: bool,
+    ) -> (out: (Option<i64>, bool))
+        requires 0 <= *old(counter),
+        ensures
+            out.1 == (valid_size && *old(counter) < i64::MAX && !first_ok),
+            out.0.is_some() == (
+                valid_size && *old(counter) < i64::MAX && (first_ok || retry_ok)
+            ),
+            out.0.is_some() ==> out.0.unwrap() == *final(counter)
+                && *final(counter) == *old(counter) + 1,
+            out.0.is_none() ==> *final(counter) == *old(counter),
+    {
+        if !valid_size || *counter == i64::MAX {
+            return (None, false);
+        }
+        if !first_ok && !retry_ok {
+            return (None, true);
+        }
+        *counter += 1;
+        (Some(*counter), !first_ok)
+    }
+
+    fn userdata_charge(payload: usize, slots: usize) -> (bytes: usize)
+        requires slots <= 65_535,
+        ensures bytes == if payload + slots * 16 <= usize::MAX {
+            payload + slots * 16
+        } else {
+            usize::MAX as int
+        },
+    {
+        payload.saturating_add(slots * 16)
+    }
+
+    spec fn charged_debt(debt: usize, bytes: usize) -> int {
+        if debt + bytes <= usize::MAX { debt + bytes } else { usize::MAX as int }
+    }
+
+    fn host_allocation_due(
+        paused: bool, finalizing: bool, channel: bool, debt: &mut usize,
+        bytes: usize, threshold: usize,
+    ) -> (due: bool)
+        ensures
+            due == (!paused && !finalizing && channel
+                && charged_debt(*old(debt), bytes) >= threshold),
+            !paused && !finalizing && channel ==> *final(debt) == charged_debt(*old(debt), bytes),
+            paused || finalizing || !channel ==> *final(debt) == *old(debt),
+    {
+        if paused || finalizing || !channel {
+            return false;
+        }
+        *debt = debt.saturating_add(bytes);
+        *debt >= threshold
+    }
+
+    // Tables return a negative, still-valid identity when an automatic
+    // step is due. The client first publishes the positive identity,
+    // and requests tablegc only if that registration succeeds.
+    fn table_wire_identity(identity: i64, due: bool) -> (wire: i64)
+        requires identity >= 3,
+        ensures wire != i64::MIN, wire == if due { -identity } else { identity as int },
+    {
+        if due { -identity } else { identity }
+    }
+
+    fn table_identity(wire: i64) -> (key: i64)
+        ensures key == if wire == i64::MIN {
+            0int
+        } else if wire < 0 {
+            -(wire as int)
+        } else {
+            wire as int
+        },
+    {
+        if wire == i64::MIN { 0 } else if wire < 0 { -wire } else { wire }
+    }
+
+    fn table_gc_followup(wire: i64, registration_accepted: bool) -> (out: (i64, bool))
+        requires wire != i64::MIN, wire <= -3 || wire >= 3,
+        ensures
+            out.0 >= 3,
+            out.0 == if wire < 0 { -wire } else { wire as int },
+            out.1 == (registration_accepted && wire < 0),
+    {
+        let id = table_identity(wire);
+        (id, registration_accepted && wire < 0)
+    }
+
+    // Expose the compact stack prefix and the already-published
+    // userdata to the collector. A collection may change the debt;
+    // it does not own the caller's root prefix or previous GC top.
+    fn automatic_checkpoint(
+        ordinary: bool, paused: bool, finalizing: bool, channel: bool,
+        prefix: usize, stack: &[u64], published: u64,
+        roots: &mut Vec<u64>, top: &mut Option<(usize, bool)>,
+        debt: &mut usize, bytes: usize, threshold: usize, post_step_debt: usize,
+    ) -> (planned_top: Option<usize>)
+        requires
+            stack@.len() > 0, stack@.last() == published,
+            prefix + 1 + stack@.len() <= usize::MAX,
+            old(roots)@.len() + stack@.len() <= usize::MAX,
+        ensures ({
+            let enabled = ordinary && !paused && !finalizing && channel;
+            let charged = charged_debt(*old(debt), bytes);
+            &&& final(roots)@ == old(roots)@
+            &&& *final(top) == *old(top)
+            &&& planned_top.is_some() == (enabled && charged >= threshold)
+            &&& planned_top.is_some() ==> planned_top.unwrap() == prefix + 1 + stack@.len()
+                && *final(debt) == post_step_debt
+            &&& enabled && planned_top.is_none() ==> *final(debt) == charged
+            &&& !enabled ==> *final(debt) == *old(debt)
+        }),
+    {
+        if !ordinary || !host_allocation_due(paused, finalizing, channel, debt, bytes, threshold) {
+            return None;
+        }
+        let top_for_step = prefix + 1 + stack.len();
+        let previous = *top;
+        *top = Some((top_for_step, false));
+        let mark = roots.len();
+        let mut i = 0;
+        while i < stack.len()
+            invariant
+                i <= stack@.len(), mark == old(roots)@.len(),
+                mark + stack@.len() <= usize::MAX,
+                roots@ == old(roots)@ + stack@.take(i as int),
+            decreases stack.len() - i,
+        {
+            roots.push(stack[i]);
+            assert(stack@.take(i as int).push(stack@[i as int]) =~= stack@.take(i as int + 1));
+            i += 1;
+        }
+        assert(stack@.take(i as int) =~= stack@);
+        assert(roots@.last() == published);
+        // Model host_gc_step(0) as an arbitrary resulting debt.
+        *debt = post_step_debt;
+        roots.truncate(mark);
+        assert(roots@ =~= old(roots)@);
+        *top = previous;
+        Some(top_for_step)
+    }
+
+    // The zero-byte followup recomputes due; it cannot charge the
+    // table twice. It also cannot step after a rejected identity.
+    fn confirm_table_checkpoint(
+        id: i64, initial_due: bool, registration_accepted: bool, paused: bool,
+        finalizing: bool, channel: bool, debt: &mut usize, threshold: usize,
+    ) -> (step: bool)
+        requires id >= 3,
+        ensures
+            *final(debt) == *old(debt),
+            step == (initial_due && registration_accepted && !paused && !finalizing
+                && channel && *old(debt) >= threshold),
+    {
+        let wire = table_wire_identity(id, initial_due);
+        let (_, request) = table_gc_followup(wire, registration_accepted);
+        request && host_allocation_due(paused, finalizing, channel, debt, 0, threshold)
+    }
+
+    // For custom allocators, zero-length reservations are skipped.
+    // A refused part or worker commit prevents the automatic step.
+    fn custom_table_checkpoint(
+        identity_accepted: bool, array_bytes: usize, hash_bytes: usize,
+        array_accepted: bool, hash_accepted: bool, committed: bool,
+        paused: bool, finalizing: bool, channel: bool, debt: &mut usize, threshold: usize,
+    ) -> (out: (bool, bool))
+        ensures ({
+            let ready = identity_accepted && (array_bytes == 0 || array_accepted)
+                && (hash_bytes == 0 || hash_accepted);
+            let bytes = if array_bytes + hash_bytes <= usize::MAX {
+                array_bytes + hash_bytes
+            } else {
+                usize::MAX as int
+            };
+            let charged = if *old(debt) + bytes <= usize::MAX {
+                *old(debt) + bytes
+            } else {
+                usize::MAX as int
+            };
+            &&& out.0 == ready
+            &&& out.1 == (ready && committed && !paused && !finalizing && channel
+                && charged >= threshold)
+            &&& !(ready && committed) ==> *final(debt) == *old(debt)
+        }),
+    {
+        let ready = identity_accepted && (array_bytes == 0 || array_accepted)
+            && (hash_bytes == 0 || hash_accepted);
+        let due = ready && committed && host_allocation_due(paused, finalizing, channel,
+            debt, array_bytes.saturating_add(hash_bytes), threshold);
+        (ready, due)
+    }
+
+    enum ReservationReply {
+        Reserved,
+        Deferred,
+        Invalid,
+    }
+
+    spec fn valid_reservation(reply: ReservationReply, stack: i64, frames: i64, empty: bool)
+        -> bool
+    {
+        !matches!(reply, ReservationReply::Invalid) && empty && 720 <= stack <= 16_000_080
+            && stack % 16 == 0 && frames >= 0 && frames % 64 == 0
+    }
+
+    // Automatic collection uses a negative wire top; the client does
+    // not run the enclosing lua_gc stack shrink in that case.
+    fn accept_finalizer_reply(
+        top: usize, reply: ReservationReply, stack: i64, frames: i64, empty: bool,
+        ledger: &mut (i64, i64),
+    ) -> (accepted: (Option<i64>, Result<bool, ()>))
+        requires 0 < top,
+        ensures
+            accepted.0.is_some() == (top <= 1_000_000),
+            accepted.0.is_some() ==> accepted.0.unwrap() == -(top as int),
+            top > 1_000_000 ==> accepted.1 == Ok(false) && *final(ledger) == *old(ledger),
+            top <= 1_000_000 && !valid_reservation(reply, stack, frames, empty) ==>
+                accepted.1 == Err(()) && *final(ledger) == *old(ledger),
+            top <= 1_000_000 && valid_reservation(reply, stack, frames, empty) ==>
+                accepted.1 == Ok(matches!(reply, ReservationReply::Reserved))
+                    && *final(ledger) == (stack, frames),
+    {
+        if top > 1_000_000 {
+            return (None, Ok(false));
+        }
+        let wire = Some(-(top as i64));
+        if matches!(reply, ReservationReply::Invalid) || !empty || stack < 720
+            || stack > 16_000_080 || stack % 16 != 0 || frames < 0 || frames % 64 != 0
+        {
+            return (wire, Err(()));
+        }
+        *ledger = (stack, frames);
+        (wire, Ok(matches!(reply, ReservationReply::Reserved)))
+    }
+
+    fn finalize_reservation(
+        mut fresh: Vec<usize>, deferred: &mut Vec<usize>, accepted: Result<bool, ()>,
+    ) -> (ready: Vec<usize>)
+        requires fresh@.len() + old(deferred)@.len() <= usize::MAX,
+        ensures
+            accepted == Ok(true) ==> ready@ == fresh@ + old(deferred)@ && final(deferred)@.len() == 0,
+            accepted != Ok(true) ==> ready@.len() == 0 && final(deferred)@ == fresh@ + old(deferred)@,
+    {
+        if fresh.is_empty() {
+            std::mem::swap(&mut fresh, deferred);
+        } else {
+            fresh.append(deferred);
+        }
+        if accepted != Ok(true) {
+            *deferred = fresh;
+            Vec::new()
+        } else {
+            fresh
+        }
+    }
+
+    fn retain_refused_finalizer(
+        fresh: Vec<usize>, deferred: &mut Vec<usize>, object: usize, top: usize,
+        reply: ReservationReply, stack: i64, frames: i64, empty: bool,
+        ledger: &mut (i64, i64),
+    )
+        requires
+            0 < top,
+            fresh@.len() + old(deferred)@.len() <= usize::MAX,
+            fresh@.contains(object) || old(deferred)@.contains(object),
+            top > 1_000_000 || !valid_reservation(reply, stack, frames, empty)
+                || matches!(reply, ReservationReply::Deferred),
+        ensures final(deferred)@ == fresh@ + old(deferred)@
+            && final(deferred)@.contains(object),
+    {
+        let (_, accepted) = accept_finalizer_reply(top, reply, stack, frames, empty, ledger);
+        let ghost incoming = fresh@;
+        let ghost saved = deferred@;
+        let pending = finalize_reservation(fresh, deferred, accepted);
+        assert(pending@.len() == 0);
+        proof {
+            if incoming.contains(object) {
+                let ghost i = choose |i:int| 0 <= i < incoming.len() && #[trigger] incoming[i] == object;
+                assert(deferred@[i] == object);
+            } else {
+                let ghost i = choose |i:int| 0 <= i < saved.len() && #[trigger] saved[i] == object;
+                assert(deferred@[incoming.len() + i] == object);
+            }
+            assert(deferred@.contains(object));
+        }
+    }
+
+    // A sweep removes one worker mapping before enqueueing the wire
+    // handle. Eligibility comes from marking and pending finalizers.
+    fn retire_userdata(
+        worker: &mut Option<i64>, queue: &mut Vec<i64>,
+        eligible: bool,
+    )
+        requires old(queue)@.len() < usize::MAX,
+        ensures
+            eligible ==> final(worker).is_none(),
+            !eligible ==> *final(worker) == *old(worker),
+            eligible && old(worker).is_some() ==>
+                final(queue)@ == old(queue)@.push((*old(worker)).unwrap()),
+            !(eligible && old(worker).is_some()) ==> final(queue)@ == old(queue)@,
+    {
+        if eligible {
+            if let Some(handle) = worker.take() {
+                queue.push(handle);
+            }
+        }
+    }
+
+    // The pointer token and original size are client-side. Both normal
+    // disposal and rollback of a rejected publication unlink first.
+    struct Block {
+        handle: i64,
+        address: usize,
+        bytes: usize,
+    }
+
+    fn unlink_userdata(client: &mut Option<Block>, handle: i64) -> (release: (usize, usize))
+        requires old(client).is_some(), (*old(client)).unwrap().handle == handle, handle > 0,
+        ensures
+            final(client).is_none(),
+            release == ((*old(client)).unwrap().address, (*old(client)).unwrap().bytes),
+    {
+        let obj = client.take().unwrap();
+        (obj.address, obj.bytes)
+    }
+
+    // Rejecting the unpublished worker request and collecting an already
+    // published object are distinct routes. After an admitted sweep,
+    // draining a completed request releases exactly this backing block.
+    fn settle_userdata(
+        client: &mut Option<Block>, worker: &mut Option<i64>,
+        published: bool, eligible: bool, request_completed: bool, swept: bool,
+    ) -> (release: Option<(usize, usize)>)
+        requires
+            old(client).is_some(), (*old(client)).unwrap().handle > 0,
+            published ==> *old(worker) == Some((*old(client)).unwrap().handle),
+            !published ==> old(worker).is_none(),
+            published && eligible ==> request_completed && swept,
+        ensures
+            release.is_some() == (!published || eligible),
+            release.is_some() ==> final(client).is_none() && final(worker).is_none()
+                && release.unwrap() == ((*old(client)).unwrap().address, (*old(client)).unwrap().bytes),
+            release.is_none() ==> *final(client) == *old(client) && *final(worker) == *old(worker),
+    {
+        if !published {
+            let handle = client.as_ref().unwrap().handle;
+            return Some(unlink_userdata(client, handle));
+        }
+        let mut released = Vec::new();
+        retire_userdata(worker, &mut released, eligible);
+        if request_completed && swept {
+            if let Some(handle) = released.pop() {
+                return Some(unlink_userdata(client, handle));
+            }
+        }
+        None
+    }
+
+    const SHORT_STRING: usize = 40;
+
+    spec fn abi_string_charge(len: usize, fresh: bool) -> int {
+        if !fresh {
+            0
+        } else {
+            let bytes = len as int + if len <= SHORT_STRING { 25int } else { 33int };
+            if bytes <= usize::MAX { bytes } else { usize::MAX as int }
+        }
+    }
+
+    fn string_charge(len: usize, published: bool, memory_error: bool) -> (bytes: usize)
+        requires usize::BITS <= 64,
+        ensures bytes == abi_string_charge(len, !published && !memory_error),
+    {
+        let fresh = !published && !memory_error;
+        let bytes = if !fresh {
+            0u128
+        } else {
+            let offset = if len <= 40 { 24 } else { 32 };
+            offset + len as u128 + 1
+        };
+        match usize::try_from(bytes) {
+            Ok(size) => size,
+            Err(_) => usize::MAX,
+        }
+    }
+
+    enum StringPush {
+        Binary,
+        CString,
+        NullCString,
+        FieldKey,
+    }
+
+    spec fn push_bytes(mode: StringPush, len: usize, published: bool, memory_error: bool) -> int {
+        match mode {
+            StringPush::Binary | StringPush::CString => abi_string_charge(len, !published && !memory_error),
+            StringPush::NullCString | StringPush::FieldKey => 0,
+        }
+    }
+
+    // Public pushes ask for an admission hint; a private field key
+    // disables the charge and the hint. A null C string pushes nil
+    // and checks existing debt without creating a string.
+    fn plan_string_push(
+        mode: StringPush, len: usize, published: bool, memory_error: bool,
+        paused: bool, finalizing: bool, channel: bool, debt: &mut usize, threshold: usize,
+    ) -> (hint: bool)
+        requires usize::BITS <= 64,
+        ensures ({
+            let enabled = !matches!(mode, StringPush::FieldKey) && !paused && !finalizing && channel;
+            let bytes = push_bytes(mode, len, published, memory_error);
+            let sum = *old(debt) + bytes;
+            let charged = if sum <= usize::MAX { sum } else { usize::MAX as int };
+            &&& hint == (enabled && charged >= threshold)
+            &&& *final(debt) == if enabled { charged } else { *old(debt) as int }
+        }),
+    {
+        let bytes = match mode {
+            StringPush::FieldKey => return false,
+            StringPush::NullCString => 0,
+            StringPush::Binary | StringPush::CString => string_charge(len, published, memory_error),
+        };
+        host_allocation_due(paused, finalizing, channel, debt, bytes, threshold)
+    }
+
+    // An ordinary new export can fail in the C allocator. The client
+    // drains the payload and forgets the failing copy ID before a
+    // single emergency retry. A cached or permanent copy needs neither.
+    fn accept_string_export(
+        existing: bool, first_ok: bool, retry_ok: bool,
+    ) -> (out: (bool, bool, usize))
+        ensures
+            out.0 == (existing || first_ok || retry_ok),
+            out.1 == (!existing && !first_ok),
+            out.2 == if existing || first_ok { 0int } else if retry_ok { 1int } else { 2int },
+    {
+        if existing || first_ok {
+            (true, false, 0)
+        } else if retry_ok {
+            (true, true, 1)
+        } else {
+            (false, true, 2)
+        }
+    }
+
+    // lua_tostring must finish publishing the pointer before the
+    // allocationgc request. That request charges zero and checks
+    // whether the collector is still due after intervening work.
+    fn confirm_string_checkpoint(
+        mode: StringPush, hint: bool, export_ok: bool, paused: bool, finalizing: bool,
+        channel: bool, debt: &mut usize, threshold: usize,
+    ) -> (step: bool)
+        ensures
+            *final(debt) == *old(debt),
+            step == (hint && !matches!(mode, StringPush::FieldKey)
+                && (matches!(mode, StringPush::NullCString) || export_ok)
+                && !paused && !finalizing && channel && *old(debt) >= threshold),
+    {
+        let request = match mode {
+            StringPush::FieldKey => false,
+            StringPush::NullCString => hint,
+            StringPush::Binary | StringPush::CString => hint && export_ok,
+        };
+        request && host_allocation_due(paused, finalizing, channel, debt, 0, threshold)
+    }
+
+    fn finish_string_push(
+        mode: StringPush, hint: bool, existing: bool, first_ok: bool, retry_ok: bool,
+        paused: bool, finalizing: bool, channel: bool, debt: &mut usize, threshold: usize,
+    ) -> (out: (bool, bool))
+        requires !matches!(mode, StringPush::FieldKey),
+        ensures
+            *final(debt) == *old(debt),
+            out.0 == (matches!(mode, StringPush::NullCString)
+                || existing || first_ok || retry_ok),
+            out.1 == (out.0 && hint && !matches!(mode, StringPush::FieldKey)
+                && !paused && !finalizing && channel && *old(debt) >= threshold),
+    {
+        let exported = match mode {
+            StringPush::NullCString => true,
+            StringPush::FieldKey => false,
+            StringPush::Binary | StringPush::CString =>
+                accept_string_export(existing, first_ok, retry_ok).0,
+        };
+        let step = confirm_string_checkpoint(mode, hint, exported, paused, finalizing, channel,
+            debt, threshold);
+        (exported, step)
+    }
+
+}
+
+// BEGIN userdata_create
+// void *lua_newuserdatauv(lua_State *L,size_t size,int slots) {
+//     lua_State *main=owner(L);
+//     if (slots<0 || slots>65535 || shared(main)->next_object==INT64_MAX) {
+//         lua_pushliteral(L,"invalid userdata size");lua_error(L);
+//     }
+//     size_t offset=userdata_offset((uint16_t)slots,_Alignof(HostAlign));
+//     size_t bytes=userdata_bytes((uint16_t)slots,_Alignof(HostAlign),size);
+//     if (!bytes) {
+//         lua_pushliteral(L,"memory allocation error: block too big");lua_error(L);
+//     }
+//     HostObject *obj=retry_resize(L,NULL,LUA_TUSERDATA,bytes);
+//     if (!obj) client_oom(L);
+//     int64_t id=publish_userdata(L,obj,bytes,offset);
+//     void *p=(unsigned char *)obj+offset;
+//     if (size) memset(p,0,size);
+//     request(L,"ud",size,slots,(const char *)&id,sizeof(id));
+//     return p;
+// }
+// END userdata_create
+
+// BEGIN userdata_publish
+// static int64_t publish_userdata(lua_State *L,HostObject *obj,size_t bytes,size_t offset) {
+//     lua_State *main=owner(L);
+//     int64_t id=++shared(main)->next_object;
+//     HostObject **head=&shared(main)->objects[id%HOST_BUCKETS];
+//     *obj=(HostObject){*head,id,bytes,offset};
+//     *head=obj;
+//     return id;
+// }
+// END userdata_publish
+
+// BEGIN allocation_retry
+// static void *retry_resize(lua_State *L,void *ptr,size_t old,size_t bytes) {
+//     void *result=client_resize(L,ptr,old,bytes);
+//     if (!result && bytes) {
+//         request(L,"emergency",0,0,NULL,0);
+//         result=client_resize(L,ptr,old,bytes);
+//     }
+//     return result;
+// }
+// END allocation_retry
+
+// BEGIN worker_userdata
+// "ud" | "readud" => {
+//     let slots = count(b)?;
+//     if slots > 65535 {
+//         return Err("invalid userdata slot count".into());
+//     }
+//     let size = usize::try_from(a).map_err(|_| "invalid userdata size")?;
+//     // A single frame keeps an unpublished handle off the Lua
+//     // stack. The standalone driver also accepts the old form.
+//     let raw = if data.is_empty() {
+//         integer(&s.pop()?)?
+//     } else {
+//         let bytes = data.try_into().map_err(|_| "invalid userdata handle")?;
+//         i64::from_le_bytes(bytes)
+//     };
+//     let handle = Handle::new(raw).ok_or("invalid userdata handle")?;
+//     let id = self.guest_table()?;
+//     #[cfg(target_os = "linux")]
+//     if op == "ud" && size >= std::mem::size_of::<[usize; 2]>() {
+//         self.peer
+//             .as_mut()
+//             .ok_or("no host")?
+//             .caller_userdata
+//             .insert(raw);
+//     }
+//     self.peer
+//         .as_mut()
+//         .ok_or("no host")?
+//         .objects
+//         .insert(id, (handle, size, slots));
+//     s.values.push(Userdata(id));
+//     #[cfg(target_os = "linux")]
+//     if op == "ud" {
+//         // The arena already accounts for the backing slot.
+//         // Check GC only after the C block is visible and rooted.
+//         let payload = size.saturating_add(slots * 16);
+//         if self.host_allocation_due(payload) {
+//             self.host_allocation_step(&s.values);
+//         }
+//     }
+// }
+// END worker_userdata
+
+// BEGIN allocation_checkpoint
+// #[cfg(target_os = "linux")]
+// pub(super) fn host_allocation_due(&mut self, bytes: usize) -> bool {
+//     if self.gc_paused
+//         || self.finalizing()
+//         || !super::CHANNEL.with(|channel| channel.get().is_some())
+//     {
+//         return false;
+//     }
+//     self.collector.charge(bytes);
+//     self.collector.due()
+// }
+//
+// #[cfg(target_os = "linux")]
+// pub(super) fn host_string_allocation_due(&mut self, text: &std::rc::Rc<Vec<u8>>) -> bool {
+//     let fresh = text.as_slice() != b"not enough memory"
+//         && self.peer.as_ref().unwrap().copies.published(text).is_none();
+//     let bytes =
+//         usize::try_from(crate::vm::gc::string_bytes(text.len(), fresh)).unwrap_or(usize::MAX);
+//     self.host_allocation_due(bytes)
+// }
+//
+// #[cfg(target_os = "linux")]
+// pub(super) fn host_allocation_step(&mut self, stack: &[Value]) {
+//     let thread = self.threads.current;
+//     let peer = self.peer.as_mut().unwrap();
+//     let prefix = super::thread_prefix(&peer.call_bases, thread);
+//     let previous = peer.gc_top.replace((prefix + 1 + stack.len(), false));
+//     let mark = self.roots.mark();
+//     self.roots.values(stack);
+//     self.plan_host_step(stack);
+//     self.host_gc_step(0);
+//     self.roots.restore(mark);
+//     self.peer.as_mut().unwrap().gc_top = previous;
+// }
+// END allocation_checkpoint
+
+// BEGIN reservation_protocol
+// pub(in crate::vm) fn reserve_host_finalizers(&mut self) -> Result<bool> {
+//     let Some(peer) = &mut self.peer else {
+//         return Ok(true);
+//     };
+//     let Some((top, c_collection)) = peer.gc_top else {
+//         return Ok(true);
+//     };
+//     if top > 1_000_000 {
+//         return Ok(false);
+//     }
+//     let top = top as i64;
+//     send(
+//         Reply::ReserveFinalizers,
+//         if c_collection { top } else { -top },
+//         &[],
+//     )?;
+//     let (op, stack, frames, data) = super::receive().map_err(|e| e.to_string())?;
+//     if !matches!(op.as_str(), "reserved" | "deferred")
+//         || !data.is_empty()
+//         || !(720..=16_000_080).contains(&stack)
+//         || stack % 16 != 0
+//         || frames < 0
+//         || frames % 64 != 0
+//     {
+//         return Err("invalid finalizer reservation".into());
+//     }
+//     peer.stack_bytes
+//         .insert(self.threads.current, (stack as usize, frames as usize));
+//     Ok(op == "reserved")
+// }
+// END reservation_protocol
+
+// BEGIN finalize_refusal
+// let pending = combine_finalizers(pending, &mut self.finalizers.deferred);
+// if pending.is_empty() {
+//     return;
+// }
+// if self.finalizers.busy || (self.test_heap.is_some() && self.reserve_finalizer().is_err()) {
+//     self.finalizers.deferred = pending;
+//     return;
+// }
+// #[cfg(feature = "c-host")]
+// if !self.reserve_host_finalizers().unwrap_or(false) {
+//     self.finalizers.deferred = pending;
+//     return;
+// }
+// END finalize_refusal
+
+// BEGIN deferred_root
+// queue.extend(self.finalizers.deferred.iter().copied().map(Object::Table));
+// END deferred_root
+
+// BEGIN userdata_retire
+// #[cfg(feature = "c-host")]
+// if let Some(peer) = &mut self.peer
+//     && let Some((handle, _, _)) = peer.objects.remove(&id)
+// {
+//     peer.disposed
+//         .push(handle.wire(super::host_lifetime::Kind::Userdata));
+// }
+// END userdata_retire
+
+// BEGIN userdata_delivery
+//     for handle in peer.disposed.drain(..) {
+//         #[cfg(target_os = "linux")]
+//         peer.files.remove(&handle);
+//         #[cfg(target_os = "linux")]
+//         peer.caller_userdata.remove(&handle);
+//         peer.streams.remove(&handle);
+//         send(Reply::Dispose, handle, &[])?;
+//     }
+// }
+// END userdata_delivery
+
+// BEGIN userdata_unlink
+// static void dispose_object(lua_State *L, HostObject **slot) {
+//     HostObject *obj=*slot;
+//     detach_file(L,obj->id);
+//     *slot=obj->next;
+//     release_box(L,obj);
+//     client_resize(L,obj,obj->bytes,0);
+// }
+//
+// static void dispose_handle(lua_State *L, int64_t handle) {
+//     if (handle < 0 && handle != INT64_MIN)
+//         dispose_external(L, external_slot(L, -handle));
+//     else
+//         dispose_object(L,object_slot(L,handle));
+// }
+// END userdata_unlink
+
+// BEGIN userdata_rejection
+// if (!strcmp(op,"ud") || !strcmp(op,"tablecommit")) {
+//     int64_t id;
+//     if (len!=sizeof(id)) abort();
+//     memcpy(&id,data,sizeof(id));
+//     if (op[0]=='u') dispose_handle(L,id);
+//     else release_identity(L,identity_slot(L,id));
+// }
+// END userdata_rejection
+
+// BEGIN userdata_dispose_reply
+// if (status == LX_DISPOSE && !n) {
+//     dispose_handle(L,value);
+//     continue;
+// }
+// END userdata_dispose_reply
+
+// BEGIN worker_table
+// "createtable" | "tablelayout" | "tablecommit" => {
+//     let array = usize::try_from(a).map_err(|_| "negative array size")?;
+//     let hash = usize::try_from(b).map_err(|_| "negative hash size")?;
+//     let layout = super::storage::host_capacity(array, hash)?;
+//     #[cfg(target_os = "linux")]
+//     let bytes = usize::try_from(layout[0] + layout[1]).unwrap_or(usize::MAX);
+//     if op == "tablecommit" {
+//         let id = table_id(s.get(-1))?;
+//         self.tables[id].reserve(array, hash)?;
+//         #[cfg(target_os = "linux")]
+//         if self.host_allocation_due(bytes) {
+//             self.host_allocation_step(&s.values);
+//         }
+//         return Ok((0, payload));
+//     }
+//     let id = self.guest_table()?;
+//     if op == "tablelayout" {
+//         for size in layout {
+//             payload.extend_from_slice(&size.to_le_bytes());
+//         }
+//     } else {
+//         self.tables[id].reserve(array, hash)?;
+//     }
+//     s.values.push(Table(id));
+//     let peer = self.peer.as_mut().ok_or("no host")?;
+//     n = peer.identity(super::gc::Object::Table(id))?;
+//     #[cfg(target_os = "linux")]
+//     if op == "createtable" && self.host_allocation_due(bytes) {
+//         // The client still needs to allocate the C identity.
+//         // Only then can an automatic step invoke finalizers.
+//         n = -n;
+//     }
+// }
+// #[cfg(target_os = "linux")]
+// "allocationgc" => {
+//     if self.host_allocation_due(0) {
+//         self.host_allocation_step(&s.values);
+//     }
+// }
+// END worker_table
+
+// BEGIN client_table
+// void lua_createtable(lua_State *L,int narr,int nrec) {
+//     if (narr<0) narr=0;
+//     if (nrec<0) nrec=0;
+//     if ((!narr && !nrec) || shared(L)->alloc==luaL_alloc) {
+//         int64_t id=R("createtable",narr,nrec);
+//         int64_t key=table_identity(id);
+//         if (!key) abort();
+//         identity(L,key,LUA_TTABLE);
+//         if (id<0) R("allocationgc",0,0);
+//         return;
+//     }
+//     /* Custom allocators may impose both per-request and live-byte
+//      * quotas. Hold the two reservations until the table is swept. They
+//      * are separate from Rust storage and never accessed by the worker. */
+//     int64_t id=R("tablelayout",narr,nrec);
+//     ObjectAddress *address=(ObjectAddress *)identity(L,id,LUA_TTABLE);
+//     for (int i=0; i<2; ++i) {
+//         uint64_t bytes=shared(L)->table_layout[i];
+//         if (!bytes) continue;
+//         void *part=bytes<=SIZE_MAX ? retry_resize(L,NULL,0,(size_t)bytes) : NULL;
+//         if (!part) {
+//             release_identity(L,identity_slot(L,id));
+//             client_oom(L);
+//         }
+//         address->capacity[i]=(Capacity){part,(size_t)bytes};
+//     }
+//     request(L,"tablecommit",narr,nrec,(const char *)&id,sizeof(id));
+// }
+// END client_table
+
+// BEGIN finalizer_reply
+// static void reserve_finalizers(lua_State *L,size_t top,int c_collection) {
+//     sweep_frames(L);
+//     if (c_collection) (void)shrink_callback_stack(L,top);
+//     size_t count;
+//     int ok=reserve_frames(L,&count);
+//     size_t capacity=stack_slots(L->stack.bytes);
+//     size_t target=finalizer_slots(top,capacity);
+//     if (!target) ok=0;
+//     if (ok && target>capacity) {
+//         size_t bytes=stack_bytes(target);
+//         void *data=client_resize(L,L->stack.data,L->stack.bytes,bytes);
+//         if (!data) ok=0;
+//         else {
+//             L->stack.data=data;
+//             L->stack.bytes=(uint32_t)bytes;
+//             L->callback_growth|=1;
+//         }
+//     }
+//     if (c_collection) L->callback_growth|=2;
+//     unsigned char reply[40]={0};
+//     memcpy(reply,ok ? "reserved" : "deferred",8);
+//     int64_t stack=L->stack.bytes, frames=count*sizeof(CallFrame);
+//     memcpy(reply+16,&stack,8);
+//     memcpy(reply+24,&frames,8);
+//     if (!transfer(L->fd,reply,sizeof(reply),1)) abort();
+// }
+// END finalizer_reply
+
+// BEGIN allocation_reservation_reply
+// if (status == LX_RESERVE_FINALIZERS) {
+//     /* A negative request comes from Lua collectgarbage, with
+//      * no enclosing lua_gc to consume the sweep flag. */
+//     reserve_finalizers(L,(size_t)(value<0 ? -value : value),value>0);
+//     continue;
+// }
+// END allocation_reservation_reply
+
+// BEGIN allocation_release_boundary
+// if let Some(peer) = &mut self.peer
+//     && std::mem::take(&mut peer.swept)
+// {
+// END allocation_release_boundary
+
+// BEGIN table_identity_decode
+// static inline int64_t table_identity(int64_t wire) {
+//     if (wire==INT64_MIN) return 0;
+//     return wire<0 ? -wire : wire;
+// }
+// END table_identity_decode
+
+// BEGIN client_string_push
+// const char *lua_pushlstring(lua_State *L,const char *s,size_t n) {
+//     if (!string_allocation(n)) {
+//         lua_pushliteral(L,"memory allocation error: block too big");lua_error(L);
+//     }
+//     int64_t step=request(L,"push",4,1,s,n);
+//     const char *text=lua_tostring(L,-1);
+//     if (step) R("allocationgc",0,0);
+//     return text;
+// }
+// static int64_t push_cstring(lua_State *L,const char *s,int check_gc) {
+//     /* Lua uses the low unsigned-int bits modulo 53. Only the row
+//      * number, never the address, goes to the VM. */
+//     unsigned bucket=(unsigned)(uintptr_t)s % 53;
+//     return request(L,"cstring",bucket,check_gc,s,strlen(s));
+// }
+//
+// const char *lua_pushstring(lua_State *L,const char *s) {
+//     if (!s) {
+//         if (R("push",0,1)) R("allocationgc",0,0);
+//         return NULL;
+//     }
+//     int64_t step=push_cstring(L,s,1);
+//     const char *text=lua_tostring(L,-1);
+//     if (step) R("allocationgc",0,0);
+//     return text;
+// }
+//
+// static void push_field_key(lua_State *L,const char *key) {
+//     (void)push_cstring(L,key,0);
+//     /* Enforce a custom allocator's quota for the lookup key. The
+//      * default allocator needs no C-visible copy of temporary keys. */
+//     if (shared(L)->alloc!=luaL_alloc) (void)lua_tostring(L,-1);
+// }
+// END client_string_push
+
+// BEGIN client_string_export
+// int ordinary = status == LX_DONE && string_id(value).kind==STRING_COPY && !strcmp(op,"tostring");
+// /* An empty payload either reuses the published ID or installs
+//  * the first ordinary empty string, which has a real header. */
+// if (ordinary && !n && *copy_slot(L,value)) {
+//     Buffer *buf = *copy_slot(L,value);
+//     L->length = buf->len;
+//     L->data = buf->bytes+copy_prefix(buf->len);
+//     return value;
+// }
+// if (n || ordinary) {
+//     size_t prefix = ordinary ? copy_prefix((size_t)n) : 0;
+//     size_t size = ordinary ? string_allocation((size_t)n) : sizeof(Buffer)+(size_t)n+1;
+//     if (!size) abort();
+//     if (ordinary) reserve_copy(owner(L),(size_t)n);
+//     Buffer *buf = client_resize(L,NULL,ordinary ? LUA_TSTRING : 0,size);
+//     if (!buf) {
+//         drain_payload(L,(size_t)n,status==LX_OUTPUT ? stdout : NULL);
+//         if (status == LX_OUTPUT) continue;
+//         if (ordinary) {
+//             /* Finish draining the failed export before collecting.
+//              * The stack slot still owns the converted string. */
+//             request(L,"forgetstring",value,0,NULL,0);
+//             if (!retried) {
+//                 retried=1;
+//                 request(L,"emergency",0,0,NULL,0);
+//                 goto retry_request;
+//             }
+//         }
+//         client_oom(L);
+//     }
+//     if (!transfer(L->fd,buf->bytes+prefix,n,0)) abort();
+//     buf->bytes[prefix+n] = 0;
+//     if (status == LX_OUTPUT) {
+//         fwrite(buf->bytes,1,n,stdout);
+//         client_resize(L,buf,size,0);
+//         continue;
+//     }
+//     if (status == LX_DONE && !strcmp(op,"dump")) {
+//         buf->len = n;
+//         shared(L)->dump = buf;
+//         return value;
+//     }
+//     if (ordinary) {
+//         publish_copy(owner(L),buf,value,(size_t)n);
+//         L->data = buf->bytes+prefix;
+//         return value;
+//     }
+// END client_string_export
+
+// BEGIN worker_string_push
+// "cstring" => {
+//     let peer = self.peer.as_mut().ok_or("no host")?;
+//     let text = peer.copies.c_string(a, data)?;
+//     self.observe_string_allocation(&text);
+//     #[cfg(target_os = "linux")]
+//     if b != 0 {
+//         n = i64::from(self.host_string_allocation_due(&text));
+//     }
+//     s.values.push(Bytes(text));
+// }
+// "tostring" => {
+//     let value = match x {
+//         Bytes(value) => value,
+//         Int(_) | Float(_) => {
+//             let value = Rc::new(render(&x));
+//             s.put(a, Bytes(value.clone()))?;
+//             self.observe_string_allocation(&value);
+//             value
+//         }
+//         _ => return Ok((0, vec![])),
+//     };
+//     let peer = self.peer.as_mut().ok_or("no host")?;
+//     // Equal byte strings can have distinct external owners.
+//     if let Some((handle, _, _)) = peer
+//         .external
+//         .iter()
+//         .find(|(_, weak, _)| weak.as_ptr() == Rc::as_ptr(&value))
+//     {
+//         n = handle.wire(Kind::External);
+//     } else {
+//         return peer.copies.expose(&value);
+//     }
+// }
+// "push" => s.values.push(match a {
+//     0 => {
+//         #[cfg(target_os = "linux")]
+//         if b != 0 {
+//             n = i64::from(self.host_allocation_due(0));
+//         }
+//         Nil
+//     }
+//     1 => Bool(b != 0),
+//     2 => UpvalueId(b as u64),
+//     3 => Int(b),
+//     4 => {
+//         let text = Rc::new(data);
+//         self.observe_string_allocation(&text);
+//         #[cfg(target_os = "linux")]
+//         if b != 0 {
+//             n = i64::from(self.host_string_allocation_due(&text));
+//         }
+//         Bytes(text)
+//     }
+//     5 => Float(super::host_number::decode(b)),
+//     6 => Table(self.guest_table()?),
+//     _ => return Err("bad tag".into()),
+// }),
+// END worker_string_push
+
+// BEGIN string_layout
+// pub(super) fn string_bytes(len: usize, fresh: bool) -> u128 {
+//     if !fresh {
+//         return 0;
+//     }
+//     let offset = if len <= 40 { 24 } else { 32 };
+//     offset + len as u128 + 1
+// }
+// END string_layout
+
+// BEGIN published_string_identity
+// pub(super) fn published(&self, bytes: &Rc<Vec<u8>>) -> Option<i64> {
+//     let key = if shared_identity(bytes.len()) {
+//         Identity::Short(bytes.as_ref().clone())
+//     } else {
+//         Identity::Long(Rc::as_ptr(bytes))
+//     };
+//     self.entries.get(&key).map(|copy| copy.id)
+// }
+// END published_string_identity

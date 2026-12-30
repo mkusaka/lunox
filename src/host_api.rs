@@ -2119,14 +2119,21 @@ impl Lua {
             "createtable" | "tablelayout" | "tablecommit" => {
                 let array = usize::try_from(a).map_err(|_| "negative array size")?;
                 let hash = usize::try_from(b).map_err(|_| "negative hash size")?;
+                let layout = super::storage::host_capacity(array, hash)?;
+                #[cfg(target_os = "linux")]
+                let bytes = usize::try_from(layout[0] + layout[1]).unwrap_or(usize::MAX);
                 if op == "tablecommit" {
                     let id = table_id(s.get(-1))?;
                     self.tables[id].reserve(array, hash)?;
+                    #[cfg(target_os = "linux")]
+                    if self.host_allocation_due(bytes) {
+                        self.host_allocation_step(&s.values);
+                    }
                     return Ok((0, payload));
                 }
                 let id = self.guest_table()?;
                 if op == "tablelayout" {
-                    for size in super::storage::host_capacity(array, hash)? {
+                    for size in layout {
                         payload.extend_from_slice(&size.to_le_bytes());
                     }
                 } else {
@@ -2135,6 +2142,18 @@ impl Lua {
                 s.values.push(Table(id));
                 let peer = self.peer.as_mut().ok_or("no host")?;
                 n = peer.identity(super::gc::Object::Table(id))?;
+                #[cfg(target_os = "linux")]
+                if op == "createtable" && self.host_allocation_due(bytes) {
+                    // The client still needs to allocate the C identity.
+                    // Only then can an automatic step invoke finalizers.
+                    n = -n;
+                }
+            }
+            #[cfg(target_os = "linux")]
+            "allocationgc" => {
+                if self.host_allocation_due(0) {
+                    self.host_allocation_step(&s.values);
+                }
             }
             "ud" | "readud" => {
                 let slots = count(b)?;
@@ -2171,7 +2190,9 @@ impl Lua {
                     // The arena already accounts for the backing slot.
                     // Check GC only after the C block is visible and rooted.
                     let payload = size.saturating_add(slots * 16);
-                    self.host_gc_after_userdata(&s.values, payload);
+                    if self.host_allocation_due(payload) {
+                        self.host_allocation_step(&s.values);
+                    }
                 }
             }
             "udid" => {
@@ -2311,6 +2332,10 @@ impl Lua {
                 let peer = self.peer.as_mut().ok_or("no host")?;
                 let text = peer.copies.c_string(a, data)?;
                 self.observe_string_allocation(&text);
+                #[cfg(target_os = "linux")]
+                if b != 0 {
+                    n = i64::from(self.host_string_allocation_due(&text));
+                }
                 s.values.push(Bytes(text));
             }
             "tostring" => {
@@ -2337,13 +2362,23 @@ impl Lua {
                 }
             }
             "push" => s.values.push(match a {
-                0 => Nil,
+                0 => {
+                    #[cfg(target_os = "linux")]
+                    if b != 0 {
+                        n = i64::from(self.host_allocation_due(0));
+                    }
+                    Nil
+                }
                 1 => Bool(b != 0),
                 2 => UpvalueId(b as u64),
                 3 => Int(b),
                 4 => {
                     let text = Rc::new(data);
                     self.observe_string_allocation(&text);
+                    #[cfg(target_os = "linux")]
+                    if b != 0 {
+                        n = i64::from(self.host_string_allocation_due(&text));
+                    }
                     Bytes(text)
                 }
                 5 => Float(super::host_number::decode(b)),

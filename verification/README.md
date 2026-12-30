@@ -4251,6 +4251,59 @@ spare list stays nonempty. While it has more than two entries it strictly
 decreases, and after a partial success at most one new frame is needed on
 the next successful attempt. This does not imply eventual allocation.
 
+### Automatic allocation checkpoints
+
+[userdata_gc.rs](userdata_gc.rs) connects the C allocation retry,
+userdata publication and automatic collector gate. The allocation
+model advances the handle only after the client obtains storage.
+The worker appends the published value before charging the bounded
+user-value layout. Stopped collection, finalization and a missing
+channel skip the automatic charge. When the collector is due,
+`automatic_checkpoint` presents the full live stack, including the
+new userdata, to the step and restores the old root prefix and GC top.
+The proof assumes those roots are honored by the collector.
+
+The automatic reservation uses the negative top to distinguish it
+from explicit C collection. A valid deferred reply retains any
+capacity already acquired and preserves the pending finalizer batch.
+An invalid reply leaves the reservation ledger unchanged and defers
+the same batch. The source checker pins insertion of deferred
+finalizers into the root queue. Allocation success and transport
+completion are required for finalizer progress.
+
+The release projection distinguishes a rejected publication, which
+unlinks the client block directly, from a completed worker sweep.
+The worker removes the live mapping before queuing its wire handle.
+At request completion the client unlinks the block and passes the
+original base and size to its allocator exactly once. This assumes
+one live record per handle, correct sweep eligibility after
+finalization and resurrection, and successful delivery of the
+release message. It does not verify allocator internals or recovery
+from an interrupted connection.
+
+The table checkpoint shares the userdata gate. The default client
+receives a negative table identity only when a step is due, installs
+the corresponding positive identity before requesting `allocationgc`,
+then rechecks the gate with a zero byte charge. With a custom
+allocator, nonempty capacity parts must be accepted and committed
+before a step. The checker compares both request routes and their
+ordering with the implementation.
+
+The ABI string path uses the same `allocationgc` followup after
+`lua_pushlstring` or a non-null `lua_pushstring` finishes exporting its
+C pointer. The charge is zero for an existing published copy or the
+permanent memory-error string. A new ordinary string is charged its
+modeled object bytes, with a 40-byte short-string cutoff and saturation
+at the machine limit. A field-key push requests no automatic check.
+A null C string pushes nil and checks existing debt without a string
+export. The copy model covers the first allocation refusal, forgetting
+that copy ID before emergency retry, and final refusal with no automatic
+followup. The followup rechecks the collector without counting string
+bytes twice. The checker pins short-vs-long publication lookup, the
+layout calculation, worker hint and client export ordering. It assumes
+the published copy remains rooted through the followup and abstracts
+pointer validity and allocator outcomes.
+
 ### Pattern capture selection
 
 [pattern_capture.rs](pattern_capture.rs) checks the production capture lookup,

@@ -1621,24 +1621,31 @@ const char *lua_pushlstring(lua_State *L,const char *s,size_t n) {
     if (!string_allocation(n)) {
         lua_pushliteral(L,"memory allocation error: block too big");lua_error(L);
     }
-    request(L,"push",4,0,s,n);
-    return lua_tostring(L,-1);
+    int64_t step=request(L,"push",4,1,s,n);
+    const char *text=lua_tostring(L,-1);
+    if (step) R("allocationgc",0,0);
+    return text;
 }
-static void push_cstring(lua_State *L,const char *s) {
+static int64_t push_cstring(lua_State *L,const char *s,int check_gc) {
     /* Lua uses the low unsigned-int bits modulo 53. Only the row
      * number, never the address, goes to the VM. */
     unsigned bucket=(unsigned)(uintptr_t)s % 53;
-    request(L,"cstring",bucket,0,s,strlen(s));
+    return request(L,"cstring",bucket,check_gc,s,strlen(s));
 }
 
 const char *lua_pushstring(lua_State *L,const char *s) {
-    if (!s) { lua_pushnil(L); return NULL; }
-    push_cstring(L,s);
-    return lua_tostring(L,-1);
+    if (!s) {
+        if (R("push",0,1)) R("allocationgc",0,0);
+        return NULL;
+    }
+    int64_t step=push_cstring(L,s,1);
+    const char *text=lua_tostring(L,-1);
+    if (step) R("allocationgc",0,0);
+    return text;
 }
 
 static void push_field_key(lua_State *L,const char *key) {
-    push_cstring(L,key);
+    (void)push_cstring(L,key,0);
     /* Enforce a custom allocator's quota for the lookup key. The
      * default allocator needs no C-visible copy of temporary keys. */
     if (shared(L)->alloc!=luaL_alloc) (void)lua_tostring(L,-1);
@@ -1730,7 +1737,11 @@ void lua_createtable(lua_State *L,int narr,int nrec) {
     if (narr<0) narr=0;
     if (nrec<0) nrec=0;
     if ((!narr && !nrec) || shared(L)->alloc==luaL_alloc) {
-        identity(L,R("createtable",narr,nrec),LUA_TTABLE);
+        int64_t id=R("createtable",narr,nrec);
+        int64_t key=table_identity(id);
+        if (!key) abort();
+        identity(L,key,LUA_TTABLE);
+        if (id<0) R("allocationgc",0,0);
         return;
     }
     /* Custom allocators may impose both per-request and live-byte

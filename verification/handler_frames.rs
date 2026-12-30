@@ -621,20 +621,28 @@ verus! {
     }
 
     // The forwarded diagnostic comes out of the C caller. Lua's
-    // visible failure row uses the leaf registers plus that one value.
-    fn expose_implicit_row(registers: &[u64], caller: &mut Vec<u64>) -> (row: Vec<u64>)
-        requires registers@.len() < usize::MAX,
+    // visible failure row appends it after the registers and optional label.
+    fn expose_implicit_row(
+        registers: &[u64], caller: &mut Vec<u64>, label: Option<u64>,
+    ) -> (row: Vec<u64>)
+        requires
+            registers@.len() + (if old(caller)@.len() == 0 { 0int }
+                else if label.is_some() { 2int } else { 1int }) <= usize::MAX,
         ensures
             old(caller)@.len() == 0 ==> final(caller)@ == old(caller)@ && row@ == registers@,
-            old(caller)@.len() > 0 ==> final(caller)@ == old(caller)@.drop_last()
-                && row@ == registers@.push(old(caller)@.last()),
+            old(caller)@.len() > 0 ==> ({
+                let prefix = if label.is_some() { registers@.push(label.unwrap()) } else { registers@ };
+                &&& final(caller)@ == old(caller)@.drop_last()
+                &&& row@ == prefix.push(old(caller)@.last())
+                &&& label.is_some() ==> row@[registers@.len() as int] == label.unwrap()
+                    && row@.len() == registers@.len() + 2
+            }),
     {
         let error = caller.pop();
         let mut row = Vec::new();
         let mut i = 0;
         while i < registers.len()
             invariant i <= registers@.len(), row@ == registers@.take(i as int),
-                registers@.len() < usize::MAX,
             decreases registers.len() - i,
         {
             row.push(registers[i]);
@@ -643,6 +651,9 @@ verus! {
         }
         assert(row@ =~= registers@);
         if let Some(diagnostic) = error {
+            if let Some(label) = label {
+                row.push(label);
+            }
             row.push(diagnostic);
         }
         row
@@ -1283,10 +1294,62 @@ verus! {
 // END bridge_entry
 
 // BEGIN bridge_error_slots
-// pub(super) fn bridge_error_slots(&self) -> Values {
-//     self.regs.iter().map(|slot| slot.borrow().clone()).collect()
+// pub(super) fn bridge_error_slots(&self, error: Option<&Value>) -> Values {
+//     let mut slots: Values = self.regs.iter().map(|slot| slot.borrow().clone()).collect();
+//     if let Some(Value::Bytes(message)) = error
+//         && let Some(label) = self.operand_label()
+//         && message.ends_with(label.as_bytes())
+//     {
+//         slots.push(super::bytes(&label));
+//     }
+//     slots
 // }
 // END bridge_error_slots
+
+// BEGIN operand_label
+// fn operand_label(&self) -> Option<String> {
+//     let pc = self.pc.checked_sub(1)?;
+//     let proto = &self.function.proto;
+//     let ins = Instruction(*proto.code.get(pc)?);
+//     let op = ins.opcode().ok()?;
+//     let reg = match op {
+//         Opcode::Mmbin => {
+//             if matches!(self.read(ins.a()).ok()?, Value::Int(_) | Value::Float(_)) {
+//                 ins.b()
+//             } else {
+//                 ins.a()
+//             }
+//         }
+//         Opcode::Mmbini
+//         | Opcode::Mmbink
+//         | Opcode::Settable
+//         | Opcode::Seti
+//         | Opcode::Setfield
+//         | Opcode::Call
+//         | Opcode::Tailcall => ins.a(),
+//         Opcode::Gettable
+//         | Opcode::Geti
+//         | Opcode::Getfield
+//         | Opcode::SelfOp
+//         | Opcode::Unm
+//         | Opcode::Bnot
+//         | Opcode::Len => ins.b(),
+//         Opcode::Concat if ins.b() == 2 => {
+//             if matches!(
+//                 self.read(ins.a()).ok()?,
+//                 Value::Int(_) | Value::Float(_) | Value::Bytes(_)
+//             ) {
+//                 ins.a() + 1
+//             } else {
+//                 ins.a()
+//             }
+//         }
+//         _ => return None,
+//     };
+//     let (key, kind) = super::symbols::register(proto, pc, reg)?;
+//     Some(format!(" ({kind} '{}')", String::from_utf8_lossy(key)))
+// }
+// END operand_label
 
 // BEGIN require_bridge_entry
 // self.native_depth += 1;
@@ -1327,7 +1390,7 @@ verus! {
 //     // The C caller forwarded the leaf's diagnostic. Expose
 //     // the real Lua register row and remove that duplicate.
 //     let error = caller.peer_values().pop();
-//     slots = leaf.bridge_error_slots();
+//     slots = leaf.bridge_error_slots(error.as_ref());
 //     slots.extend(error);
 // }
 // if !self.threads.closing_self()

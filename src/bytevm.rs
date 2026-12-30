@@ -510,22 +510,19 @@ mod verification;
 
 impl Frame {
     #[cfg(all(feature = "c-host", target_os = "linux"))]
-    pub(super) fn bridge_error_slots(&self) -> Values {
-        self.regs.iter().map(|slot| slot.borrow().clone()).collect()
+    pub(super) fn bridge_error_slots(&self, error: Option<&Value>) -> Values {
+        let mut slots: Values = self.regs.iter().map(|slot| slot.borrow().clone()).collect();
+        if let Some(Value::Bytes(message)) = error
+            && let Some(label) = self.operand_label()
+            && message.ends_with(label.as_bytes())
+        {
+            slots.push(super::bytes(&label));
+        }
+        slots
     }
 
-    // A failing instruction leaves the active registers below the error
-    // object. luaG_typeerror can also leave the operand description on
-    // that stack. Recover it only for an actual fault in this Lua frame.
     #[cfg(feature = "c-host")]
-    pub(super) fn host_error_slots(
-        &mut self,
-        debug: &mut super::debug::DebugState,
-        message: &mut String,
-    ) -> Option<Values> {
-        if debug.stack.last()? != &Value::Function(self.owner?) {
-            return None;
-        }
+    fn operand_label(&self) -> Option<String> {
         let pc = self.pc.checked_sub(1)?;
         let proto = &self.function.proto;
         let ins = Instruction(*proto.code.get(pc)?);
@@ -564,9 +561,25 @@ impl Frame {
             }
             _ => return None,
         };
+        let (key, kind) = super::symbols::register(proto, pc, reg)?;
+        Some(format!(" ({kind} '{}')", String::from_utf8_lossy(key)))
+    }
+
+    // A failing instruction leaves the active registers below the error
+    // object. luaG_typeerror can also leave the operand description on
+    // that stack. Recover it only for an actual fault in this Lua frame.
+    #[cfg(feature = "c-host")]
+    pub(super) fn host_error_slots(
+        &mut self,
+        debug: &mut super::debug::DebugState,
+        message: &mut String,
+    ) -> Option<Values> {
+        if debug.stack.last()? != &Value::Function(self.owner?) {
+            return None;
+        }
+        let pc = self.pc.checked_sub(1)?;
         let mut slots: Values = self.regs.iter().map(|cell| cell.borrow().clone()).collect();
-        if let Some((key, kind)) = super::symbols::register(proto, pc, reg) {
-            let label = format!(" ({kind} '{}')", String::from_utf8_lossy(key));
+        if let Some(label) = self.operand_label() {
             if message.ends_with(" value") {
                 message.push_str(&label);
             }
@@ -1834,8 +1847,17 @@ impl Lua {
                     // CALL sets the stack top. Dead temporaries above it must
                     // not retain weak keys through a collection in the callee.
                     r.spill.truncate(split_range(end, r.regs.len()).1);
-                    for dead in &r.regs[end.min(r.regs.len())..] {
-                        dead.replace(Value::Nil);
+                    // A direct setmetatable on a plain table neither reenters
+                    // Lua nor uses stack slots beyond its two arguments. On
+                    // return the caller's full register window is live again.
+                    let untouched = matches!(callee, Value::Native("setmetatable"))
+                        && !self.debug_state.hook_enabled
+                        && matches!(argv.as_slice(), [Value::Table(id), Value::Table(_) | Value::Nil]
+                            if self.table_metatable(*id).is_none());
+                    if !untouched {
+                        for dead in &r.regs[end.min(r.regs.len())..] {
+                            dead.replace(Value::Nil);
+                        }
                     }
                     if name == Opcode::Tailcall {
                         if !r.closers.values.is_empty() {

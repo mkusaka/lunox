@@ -5689,6 +5689,7 @@ fn charged_boundary(index: usize, base: Option<usize>) -> bool {
         if rust.count(closures) != 1:
             raise ValueError("review shared upvalue identity and closure census order")
     if name == "string_bytes":
+        rust = rust.replace("pub(super) fn string_bytes(", "fn string_bytes(")
         charge = """impl StringCensus {
     fn charge(&mut self, key: super::ByteKey) -> u128 {
         #[cfg(feature = "c-host")]
@@ -7977,6 +7978,7 @@ def check_handler_frames():
         ("coroutine", "fn finish_require_trace"),
         ("coroutine", "pub(super) fn bridge_entry"),
         ("bytevm", "pub(super) fn bridge_error_slots"),
+        ("bytevm", "fn operand_label"),
         ("host_api", "pub(super) fn host_callback"),
         ("debug", "pub(super) fn nested_base_throw"),
         ("debug", "pub(super) fn sole_base_throw"),
@@ -8200,6 +8202,48 @@ def check_register_fragment():
     print("register wire tags, operand methods and selected dispatch arms match")
 
 
+def check_userdata_gc():
+    model = (ROOT / "verification/userdata_gc.rs").read_text(encoding="utf8")
+    for name, path in (
+        ("userdata_create", "c-host/client.c"),
+        ("userdata_publish", "c-host/client.c"),
+        ("allocation_retry", "c-host/child_alloc.inc"),
+        ("worker_userdata", "src/host_api.rs"),
+        ("allocation_checkpoint", "src/host_control.rs"),
+        ("reservation_protocol", "src/host_control.rs"),
+        ("finalize_refusal", "src/gc.rs"),
+        ("deferred_root", "src/gc.rs"),
+        ("userdata_retire", "src/gc.rs"),
+        ("userdata_delivery", "src/host_api.rs"),
+        ("userdata_unlink", "c-host/alloc.inc"),
+        ("userdata_rejection", "c-host/client.c"),
+        ("userdata_dispose_reply", "c-host/client.c"),
+        ("worker_table", "src/host_api.rs"),
+        ("client_table", "c-host/client.c"),
+        ("table_identity_decode", "c-host/reply_frame.h"),
+        ("client_string_push", "c-host/client.c"),
+        ("client_string_export", "c-host/client.c"),
+        ("worker_string_push", "src/host_api.rs"),
+        ("string_layout", "src/gc.rs"),
+        ("published_string_identity", "src/host_copies.rs"),
+        ("finalizer_reply", "c-host/client.c"),
+        ("allocation_reservation_reply", "c-host/client.c"),
+        ("allocation_release_boundary", "src/host_api.rs"),
+    ):
+        source = (ROOT / path).read_text(encoding="utf8")
+        marker = rf"^// BEGIN {name}\n(.*?)^// END {name}$"
+        blocks = re.findall(marker, model, re.M | re.S)
+        if len(blocks) != 1:
+            raise ValueError(f"expected one automatic GC excerpt for {name}")
+        excerpt = "\n".join(
+            line.removeprefix("// ") if line != "//" else "" for line in blocks[0].splitlines()
+        )
+        if not any(source.count(indent(excerpt, " " * width)) == 1
+                   for width in (0, 4, 8, 12, 16, 20)):
+            raise ValueError(f"review automatic allocation GC protocol in {name}")
+    print("automatic allocation and userdata GC excerpts match")
+
+
 if __name__ == "__main__":
     check_calendar()
     check_loaded_name()
@@ -8207,6 +8251,7 @@ if __name__ == "__main__":
     check_hex_format()
     check_math_order()
     check_handler_frames()
+    check_userdata_gc()
     check_register_fragment()
     for entry in KERNELS:
         check(*entry)

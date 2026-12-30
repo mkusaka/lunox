@@ -144,6 +144,12 @@ int main(void) {
     uint64_t limit;
     __CPROVER_havoc_object(&tag);
     __CPROVER_havoc_object(&value);
+    int64_t key=table_identity(value);
+    assert((key>0)==(value!=0 && value!=INT64_MIN));
+    if (key) {
+        assert(key>0 && (value<0 ? -key : key)==value);
+        assert(table_identity(-key)==key && table_identity(key)==key);
+    }
     __CPROVER_havoc_object(&length);
     __CPROVER_havoc_object(&pending);
     __CPROVER_havoc_object(&limit);

@@ -57,17 +57,28 @@ impl Lua {
     }
 
     #[cfg(target_os = "linux")]
-    pub(super) fn host_gc_after_userdata(&mut self, stack: &[Value], bytes: usize) {
+    pub(super) fn host_allocation_due(&mut self, bytes: usize) -> bool {
         if self.gc_paused
             || self.finalizing()
             || !super::CHANNEL.with(|channel| channel.get().is_some())
         {
-            return;
+            return false;
         }
         self.collector.charge(bytes);
-        if !self.collector.due() {
-            return;
-        }
+        self.collector.due()
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) fn host_string_allocation_due(&mut self, text: &std::rc::Rc<Vec<u8>>) -> bool {
+        let fresh = text.as_slice() != b"not enough memory"
+            && self.peer.as_ref().unwrap().copies.published(text).is_none();
+        let bytes =
+            usize::try_from(crate::vm::gc::string_bytes(text.len(), fresh)).unwrap_or(usize::MAX);
+        self.host_allocation_due(bytes)
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) fn host_allocation_step(&mut self, stack: &[Value]) {
         let thread = self.threads.current;
         let peer = self.peer.as_mut().unwrap();
         let prefix = super::thread_prefix(&peer.call_bases, thread);

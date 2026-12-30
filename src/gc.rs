@@ -206,7 +206,7 @@ fn guest_userdata_layout() {
     assert_eq!(offset / 16, units as u128);
 }
 
-fn string_bytes(len: usize, fresh: bool) -> u128 {
+pub(super) fn string_bytes(len: usize, fresh: bool) -> u128 {
     if !fresh {
         return 0;
     }

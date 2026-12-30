@@ -1516,7 +1516,7 @@ impl Lua {
                     // The C caller forwarded the leaf's diagnostic. Expose
                     // the real Lua register row and remove that duplicate.
                     let error = caller.peer_values().pop();
-                    slots = leaf.bridge_error_slots();
+                    slots = leaf.bridge_error_slots(error.as_ref());
                     slots.extend(error);
                 }
                 if !self.threads.closing_self()

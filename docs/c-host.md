@@ -209,8 +209,8 @@ and control flow through callbacks.
   explicit error, integer division by zero, or indexing nil. The
   nested-loader test edits all four guards in source and dumped code,
   collects between edits, and checks error replacement during cleanup.
-  A temporary above the arguments of `setmetatable` can still read
-  as nil after division by zero where Lua retains a closure.
+  A hook-free two-argument `setmetatable` on a plain table preserves
+  the temporary closure above its arguments for post-error inspection.
   Exact register contents and close timing across arbitrary nested
   Lua and C loader failures remain open.
   C package openers take default paths from the client's Lua headers.
@@ -669,10 +669,14 @@ and control flow through callbacks.
   call also reserves the finalizer records and stack before dispatch.
   The allocator test refuses this stack growth and checks that the next
   collection runs the deferred finalizer exactly once. A C
-  `lua_newuserdatauv` allocation also checks whether an automatic step
-  is due after it roots the new userdata. A finalizer can reenter C on
-  this path and allocate another userdata without recursively collecting.
-  Other allocation paths and shutdown have separate entry points.
+  `lua_newuserdatauv`, `lua_createtable`, `lua_pushlstring` or
+  `lua_pushstring` allocation also checks whether an automatic step is due
+  after rooting the new object. Tables wait until their C identity and
+  initial capacity have been reserved. String pushes wait until the
+  client allocator has published the returned bytes. A finalizer can
+  reenter C on these paths and allocate userdata without recursively
+  collecting. Other allocation paths and shutdown have separate entry
+  points.
   A direct call on a child selects its callback pointer, running thread
   and debug state, and restores the caller on success or error.
   During the call, the child can read and write the parent's C stack

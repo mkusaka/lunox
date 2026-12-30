@@ -1897,6 +1897,38 @@ static void package_nested_reentry(void) {
         "        end\n"
         "    end\n"
         "end\n")==LUA_OK);
+    assert(luaL_dostring(L,
+        "for _,mode in ipairs{'source','debug','strip'} do\n"
+        " for _,kind in ipairs{'division','index'} do\n"
+        " local function make(kind)\n"
+        "    return function()\n"
+        "        local guard <close> = setmetatable({},{__close=function() end})\n"
+        "        if kind=='division' then return 1//0 end\n"
+        "        local x=nil; return x.missing\n"
+        "    end\n"
+        " end\n"
+        " if mode~='source' then make=assert(load(string.dump(make,mode=='strip'))) end\n"
+        " local leaf=make(kind)\n"
+        " package.searchers={function() return function(name)\n"
+        "    if name=='inner' then loader_call(leaf,setmetatable({},{__close=function() end})) end\n"
+        "    return require('inner')\n"
+        " end end}\n"
+        " local co=coroutine.create(require)\n"
+        " local ok,e=coroutine.resume(co,'outer')\n"
+        " assert(not ok and e:find(kind=='division' and 'divide by zero' or 'index a nil value',1,true))\n"
+        " local _,guard=debug.getlocal(co,0,1)\n"
+        " local _,temp=debug.getlocal(co,0,4)\n"
+        " assert(temp==getmetatable(guard).__close,mode)\n"
+        " local at=5\n"
+        " if kind=='index' and mode~='strip' then\n"
+        "    assert(select(2,debug.getlocal(co,0,at))==\" (local 'x')\")\n"
+        "    at=at+1\n"
+        " end\n"
+        " assert(select(2,debug.getlocal(co,0,at))==e)\n"
+        " assert(debug.getlocal(co,0,at+1)==nil)\n"
+        " assert(not coroutine.close(co))\n"
+        " end\n"
+        "end\n")==LUA_OK);
     lua_close(L);
 }
 

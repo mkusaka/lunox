@@ -28,6 +28,13 @@ static inline size_t path_suffix(size_t len,size_t marker) {
     return len-marker-2;
 }
 
+/* A negative table identity requests a GC step once the client has
+ * installed its address. Zero denotes an invalid wire identity. */
+static inline int64_t table_identity(int64_t wire) {
+    if (wire==INT64_MIN) return 0;
+    return wire<0 ? -wire : wire;
+}
+
 static inline int read_binding_valid(int64_t file,int64_t thread) {
     return file<0 && file!=INT64_MIN && thread>=0;
 }

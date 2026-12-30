@@ -8471,7 +8471,8 @@ static int guest_finalizer(lua_State *L) {
     return 0;
 }
 
-typedef struct { int phase, finalized; } AutoFinalizer;
+typedef enum { AUTO_USERDATA, AUTO_TABLE, AUTO_BINARY_STRING, AUTO_C_STRING } AutoAllocation;
+typedef struct { int phase, finalized; AutoAllocation allocation; } AutoFinalizer;
 
 static int automatic_finalizer(lua_State *L) {
     AutoFinalizer *probe=lua_touserdata(L,lua_upvalueindex(1));
@@ -8493,17 +8494,41 @@ static int allocate_while_collecting(lua_State *L) {
 
     probe->phase=1;
     lua_gc(L,LUA_GCRESTART);
-    unsigned char *payload=lua_newuserdatauv(L,1u<<20,0);
-    assert(probe->finalized==1 && lua_touserdata(L,-1)==payload);
-    *payload=0x53;
+    if (probe->allocation==AUTO_TABLE) {
+        lua_createtable(L,4096,256);
+        assert(probe->finalized==1 && lua_istable(L,-1) && lua_topointer(L,-1));
+        lua_pushinteger(L,0x53);
+        lua_rawseti(L,-2,4096);
+    } else if (probe->allocation==AUTO_USERDATA) {
+        unsigned char *payload=lua_newuserdatauv(L,1u<<20,0);
+        assert(probe->finalized==1 && lua_touserdata(L,-1)==payload);
+        *payload=0x53;
+    } else {
+        size_t size=1u<<20;
+        char *source=malloc(size+1);
+        assert(source);
+        memset(source,'x',size);
+        source[size]=0;
+        const char *text;
+        if (probe->allocation==AUTO_BINARY_STRING) {
+            source[1]=0;
+            text=lua_pushlstring(L,source,size);
+        } else {
+            text=lua_pushstring(L,source);
+        }
+        assert(probe->finalized==1 && text && !memcmp(text,source,size+1));
+        assert(lua_tostring(L,-1)==text);
+        free(source);
+    }
     probe->phase=2;
     lua_gc(L,LUA_GCSTOP);
     return 1;
 }
 
-static void automatic_userdata_finalizer(void) {
-    AutoFinalizer probe={0};
-    lua_State *L=luaL_newstate();
+static void automatic_allocation_finalizer(AutoAllocation allocation,int custom) {
+    AutoFinalizer probe={.allocation=allocation};
+    Ledger ledger={0};
+    lua_State *L=custom ? lua_newstate(tracked_alloc,&ledger,1) : luaL_newstate();
     assert(L);
     lua_gc(L,LUA_GCSTOP);
     lua_gc(L,LUA_GCPARAM,LUA_GCPSTEPSIZE,0);
@@ -8518,10 +8543,19 @@ static void automatic_userdata_finalizer(void) {
     lua_pushcfunction(L,allocate_while_collecting);
     lua_pushlightuserdata(L,&probe);
     assert(lua_pcall(L,1,1,0)==LUA_OK);
-    unsigned char *payload=lua_touserdata(L,-1);
-    assert(payload && *payload==0x53 && probe.finalized==1);
+    if (allocation==AUTO_TABLE) {
+        assert(lua_rawgeti(L,-1,4096)==LUA_TNUMBER && lua_tointeger(L,-1)==0x53);
+    } else if (allocation==AUTO_USERDATA) {
+        unsigned char *payload=lua_touserdata(L,-1);
+        assert(payload && *payload==0x53);
+    } else {
+        size_t size;
+        const char *text=lua_tolstring(L,-1,&size);
+        assert(text && size==(1u<<20) && text[0]=='x' && !text[size]);
+        assert(text[1]==(allocation==AUTO_BINARY_STRING ? 0 : 'x'));
+    }
     lua_close(L);
-    assert(probe.finalized==1);
+    assert(probe.finalized==1 && !ledger.live);
 }
 
 static void guest_finalizer_reservation(void) {
@@ -8640,7 +8674,13 @@ static void alloc_test(void) {
     for (int fail=0;fail<=3;fail++) final_layout(fail,0);
     final_layout(0,1);
     guest_finalizer_reservation();
-    automatic_userdata_finalizer();
+    automatic_allocation_finalizer(AUTO_USERDATA,0);
+    automatic_allocation_finalizer(AUTO_TABLE,0);
+    automatic_allocation_finalizer(AUTO_TABLE,1);
+    automatic_allocation_finalizer(AUTO_BINARY_STRING,0);
+    automatic_allocation_finalizer(AUTO_BINARY_STRING,1);
+    automatic_allocation_finalizer(AUTO_C_STRING,0);
+    automatic_allocation_finalizer(AUTO_C_STRING,1);
     frame_layout(0);
     frame_layout(1);
     direct_child_call();
