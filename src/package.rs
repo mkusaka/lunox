@@ -115,15 +115,41 @@ impl Lua {
         Ok(Search::Missing(Value::bytes(message)))
     }
 
+    // luaL_checkstring converts numbers in their original slots. This
+    // matters if checking another argument later fails on a resumed stack.
+    fn library_arguments(
+        &mut self,
+        name: &str,
+        mut args: Values,
+        order: &[usize],
+    ) -> Result<Values> {
+        for &position in order {
+            let index = position - 1;
+            match args.get(index) {
+                Some(Value::Bytes(_)) => {}
+                Some(value @ (Value::Int(_) | Value::Float(_))) => {
+                    let text = Value::bytes(super::render(value));
+                    #[cfg(all(feature = "c-host", target_os = "linux"))]
+                    if self.peer.is_some() {
+                        self.host_error_part(&text, || args.clone())?;
+                    }
+                    args[index] = text;
+                }
+                None | Some(Value::Nil) if position > 2 => {}
+                _ => return self.base_argument(name, args, position, Some("string")),
+            }
+        }
+        Ok(args)
+    }
+
     // Match Lua's generic build. A caller may prepopulate the registry
     // cache. Recognize opaque entries without loading or dereferencing them.
-    pub(super) fn load_library(&mut self, args: &[Value]) -> Result<Values> {
+    pub(super) fn load_library(&mut self, args: Values) -> Result<Values> {
+        let args = self.library_arguments("loadlib", args, &[1, 2])?;
         let path = self.module_name("loadlib", args.first())?;
-        let init = string_arg(args.get(1), None).ok_or_else(|| {
-            self.caller_location(self.base_type_error("loadlib", 2, "string", args.get(1)))
-        })?;
+        let global = matches!(args.get(1), Some(Value::Bytes(init)) if init.first() == Some(&b'*'));
         let registered = self.registered_library(path)?;
-        if registered && init.first() == Some(&b'*') {
+        if registered && global {
             return Ok(vec![Value::Bool(true)]);
         }
         Ok(vec![
@@ -163,17 +189,18 @@ impl Lua {
     }
 
     pub(super) fn search_path(&mut self, args: Values) -> Result<Values> {
-        let field = |index: usize, default: Option<&'static [u8]>| {
-            let value = args.get(index);
-            string_arg(value, default).ok_or_else(|| {
-                self.caller_location(self.base_type_error("searchpath", index + 1, "string", value))
-            })
+        // The pinned GCC reference evaluates the four nested string
+        // checks from right to left. C itself leaves this order unspecified.
+        let args = self.library_arguments("searchpath", args, &[4, 3, 2, 1])?;
+        let field = |index: usize, default: &'static [u8]| match args.get(index) {
+            Some(Value::Bytes(data)) => crate::stdlib::option_name(data),
+            _ => default,
         };
-        let name = field(0, None)?;
-        let path = field(1, None)?;
-        let sep = field(2, Some(b"."))?;
-        let dir = field(3, Some(std::path::MAIN_SEPARATOR_STR.as_bytes()))?;
-        Ok(match self.find_module(&name, &path, &sep, &dir)? {
+        let name = field(0, b"");
+        let path = field(1, b"");
+        let sep = field(2, b".");
+        let dir = field(3, std::path::MAIN_SEPARATOR_STR.as_bytes());
+        Ok(match self.find_module(name, path, sep, dir)? {
             Search::Found(filename, _) => vec![Value::bytes(filename)],
             Search::Missing(reason) => vec![Value::Nil, reason],
         })
@@ -472,6 +499,20 @@ impl Lua {
         if hosted {
             Self::host_search_end()?;
             if frame.promoted {
+                // A failed unprotected search retains the promoted box in
+                // its live C slot. A later debug.setlocal redirects __close.
+                if result.is_err()
+                    && self.debug_state.require_base.is_some()
+                    && self.debug_state.retry_depth == Some(self.native_depth)
+                    && self.debug_state.failed.is_some()
+                    && !self.threads.closing_self()
+                    && self.threads.peer_failure.as_ref().is_some_and(|failure| {
+                        failure.id == self.threads.current && failure.deferred.is_empty()
+                    })
+                {
+                    self.debug_state.require_closers.push(frame.marker);
+                    return result;
+                }
                 return self.unwind(vec![frame.marker], result);
             }
         }
@@ -492,7 +533,36 @@ impl Lua {
             if searcher == Value::Nil {
                 break;
             }
-            let found = self.call(searcher, vec![name.clone()])?;
+            #[cfg(all(feature = "c-host", target_os = "linux"))]
+            let rejected = self.rejected_searcher(&searcher);
+            let found = self.call(searcher, vec![name.clone()]);
+            #[cfg(all(feature = "c-host", target_os = "linux"))]
+            if let Err(message) = &found
+                && let Some(chain) = rejected
+            {
+                let error = self.take_protected_error(message);
+                let pushed = !self.host_allocation_error(&error);
+                let marker = frame.promoted.then_some(4);
+                if self.host_error_with_marker(marker, || {
+                    let mut slots = vec![
+                        frame.argument.borrow().clone(),
+                        frame.loaded.borrow().clone(),
+                        frame.searchers.borrow().clone(),
+                        frame.marker.borrow().clone(),
+                    ];
+                    slots.extend(chain);
+                    slots.push(name.clone());
+                    if pushed {
+                        slots.push(error.clone());
+                    }
+                    slots
+                })? {
+                    // Reset now owns the promoted box through API slot four.
+                    frame.promoted = false;
+                }
+                return self.raise(error);
+            }
+            let found = found?;
             match at(&found, 0) {
                 func @ (Value::Function(_) | Value::Native(_)) => {
                     let data = self.require_slot(at(&found, 1));
@@ -681,6 +751,8 @@ mod tests {
             fail("bad argument #1 to 'require' (string expected, got no value)", require)
             fail("bad argument #1 to 'package.searchpath' (string expected, got boolean)", package.searchpath, false, "")
             fail("bad argument #2 to 'package.searchpath' (string expected, got no value)", package.searchpath, "x")
+            fail("bad argument #2 to 'package.searchpath' (string expected, got no value)", package.searchpath)
+            fail("bad argument #4 to 'package.searchpath' (string expected, got boolean)", package.searchpath, nil, nil, false, true)
             fail("bad argument #3 to 'package.searchpath' (string expected, got boolean)", package.searchpath, "x", "", false)
             fail("bad argument #4 to 'package.searchpath' (string expected, got boolean)", package.searchpath, "x", "", nil, false)
             package.path, package.cpath = false, false

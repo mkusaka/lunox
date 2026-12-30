@@ -2032,10 +2032,14 @@ impl Lua {
                     }
                     env.varargs = Varargs::Hidden(locals::shared_extra(extra));
                 } else {
-                    let packed = self.table_lib("table.pack", extra)?;
-                    let id = table_id(at(&packed, 0))?;
-                    env.bind(name, Value::Table(id));
-                    env.varargs = Varargs::Named(id);
+                    let value = match self.debug_state.take_hook_vararg() {
+                        Some(value) => value,
+                        None => at(&self.table_lib("table.pack", extra)?, 0),
+                    };
+                    if let Value::Table(id) = value {
+                        env.varargs = Varargs::Named(id);
+                    }
+                    env.bind(name, value);
                 }
             }
             match self.block_from(&mut env, &closure.body, 0)? {
@@ -2647,7 +2651,11 @@ impl Lua {
                     self.one(env, limit)?,
                     self.one(env, step)?,
                 )
-                .map_err(|err| self.context(err, env, init))?;
+                .map_err(|err| {
+                    let prefix =
+                        debug::statement_location(env, None).or_else(|| self.error_location(0));
+                    self.for_error(prefix, err)
+                })?;
                 self.count_hook()?;
                 self.count_hook()?;
                 let Some(mut control) = control else {
@@ -2735,6 +2743,14 @@ impl Lua {
     }
 
     fn raise_base_error(&mut self, mut value: Value, level: i32) -> Result<Values> {
+        #[cfg(feature = "c-host")]
+        if self.debug_state.require_base.is_some()
+            && self.debug_state.retry_depth == Some(self.native_depth)
+            && self.debug_state.failed.is_some()
+        {
+            self.debug_state.require_prefix =
+                (level > 0 && matches!(value, Value::Bytes(_))).then(|| value.clone());
+        }
         if let Value::Bytes(message) = &value
             && level > 0
         {
@@ -3195,7 +3211,10 @@ impl Lua {
                 Some(Value::Bytes(label)) => {
                     detail.extend_from_slice(crate::stdlib::option_name(&label));
                 }
-                _ => detail.extend_from_slice(self.diagnostic_type(v).as_bytes()),
+                _ if matches!(v, Value::UpvalueId(_)) => {
+                    detail.extend_from_slice(b"light userdata")
+                }
+                _ => detail.extend_from_slice(crate::stdlib::type_name(v).as_bytes()),
             },
         }
         detail
@@ -3635,7 +3654,7 @@ impl Lua {
             }
             _ if name.starts_with("table.") => return self.table_lib(name, args),
             "loadfile" | "dofile" => return self.load_file(name, args),
-            "package.loadlib" => return self.load_library(&args),
+            "package.loadlib" => return self.load_library(args),
             "package.searchpath" => return self.search_path(args),
             "package.lua_searcher" | "package.native_searcher" | "package.root_searcher" => {
                 let module = self.module_name(name, args.first())?;

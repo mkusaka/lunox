@@ -209,3 +209,157 @@ verus! {
         }
     }
 }
+
+verus! {
+    // A source hook lazily creates spare cells only on the first miss.
+    // The caller appends the saved registry table after that padding.
+    fn hook_gap(registers: u8, live: usize) -> (gap: usize)
+        ensures
+            gap <= u8::MAX, gap<usize::MAX,
+            live+gap==if registers>live { registers as int } else { live as int },
+    {
+        // START RUST
+        usize::from(registers).saturating_sub(live)
+        // END RUST
+    }
+
+    fn hook_cell(stack: usize, level: usize, depth: usize, live: usize, index: usize) -> (cell: Option<usize>)
+        ensures
+            cell.is_some() == (level+depth==stack && live<=index),
+            match cell {
+                Some(i) => live+i==index,
+                None => true,
+            },
+    {
+        // START RUST
+        if stack.checked_sub(level) == Some(depth) {
+            index.checked_sub(live)
+        } else {
+            None
+        }
+        // END RUST
+    }
+
+    // Additional calls move the relative level only. A different
+    // activation, even with the same slot number, is never selected.
+    proof fn nested(stack:nat,level:nat,depth:nat,extra:nat,other:nat)
+        requires level+depth==stack, other!=level+extra,
+        ensures (level+extra)+depth==stack+extra, other+depth!=stack+extra,
+    {}
+}
+
+verus! {
+    // A separate negative-index edit can affect the variable suffix
+    // only. This is independent of spare registers and the registry table.
+    fn extra_writeback(values:&mut Vec<usize>,count:usize,extra:&Vec<usize>)
+        requires count+extra.len()==old(values).len(),
+        ensures
+            final(values).len()==old(values).len(),
+            forall |j:int| 0<=j<final(values).len() ==> #[trigger] final(values)@[j]==
+                if j<count {old(values)@[j]} else {extra@[j-count]},
+    {
+        let mut i=0usize;
+        while i<extra.len()
+            invariant
+                i<=extra.len(), count+extra.len()==values.len()==old(values).len(),
+                forall |j:int| 0<=j<values.len() ==> #[trigger] values@[j]==
+                    if count<=j<count+i {extra@[j-count]} else {old(values)@[j]},
+            decreases extra.len()-i,
+        {
+            values.set(count+i,extra[i]);
+            i+=1;
+        }
+    }
+}
+
+verus! {
+    // Names and values are opaque identities. Some(nil) is a real write.
+    type Value = u64;
+    type Values = Vec<Value>;
+
+    fn edit_local(name: Value, slot: &mut Value, replacement: Option<Value>) -> (out: Values)
+        ensures
+            match replacement {
+                Some(v) => *final(slot)==v && out@==seq![name],
+                None => *final(slot)==*old(slot) && out@==seq![name,*old(slot)],
+            },
+    {
+        // START RUST
+        if let Some(v) = replacement {
+            *slot = v;
+            vec![name]
+        } else {
+            vec![name, slot.clone()]
+        }
+        // END RUST
+    }
+
+    // The selected frame after C int narrowing. Each address is a cell
+    // identity, so a captured binding and its aliases observe one write.
+    struct Window {
+        stack:usize, level:usize, depth:usize,
+        live:Vec<(usize,Value)>, extra:Vec<usize>, suffix:Vec<usize>,
+        vararg:Value, temporary:Value,
+    }
+
+    spec fn address(w:&Window,n:i64) -> Option<(usize,Value)> {
+        let i=n-1;
+        let j=i-w.live.len();
+        if 1<=-n<=w.extra.len() {Some((w.extra@[-n-1],w.vararg))}
+        else if 0<=i<w.live.len() {Some(w.live@[i])}
+        else if w.level+w.depth==w.stack && 0<=j<w.suffix.len() {
+            Some((w.suffix@[j],w.temporary))
+        } else {None}
+    }
+
+    fn locate(w:&Window,n:i64) -> (at:Option<(usize,Value)>)
+        requires i32::MIN<=n<=i32::MAX,
+        ensures at==address(w,n),
+    {
+        if n<0 {
+            let i=(-n-1) as usize;
+            if i<w.extra.len() {return Some((w.extra[i],w.vararg));}
+        } else if n>0 {
+            let i=(n-1) as usize;
+            if i<w.live.len() {return Some(w.live[i]);}
+            if let Some(j)=hook_cell(w.stack,w.level,w.depth,w.live.len(),i) {
+                if j<w.suffix.len() {return Some((w.suffix[j],w.temporary));}
+            }
+        }
+        None
+    }
+
+    // The outer None projects the absent-local result, distinct from a
+    // successful lookup of a slot containing the Lua nil value.
+    fn access(w:&Window,n:i64,heap:&mut [Value],replacement:Option<Value>)
+        -> (out:Option<Values>)
+        requires
+            i32::MIN<=n<=i32::MAX,
+            forall |i:usize,label:Value| address(w,n)==Some((i,label)) ==> i<old(heap).len(),
+        ensures
+            final(heap).len()==old(heap).len(),
+            match address(w,n) {
+                None => out.is_none() && final(heap)@==old(heap)@,
+                Some((i,label)) => out.is_some() && match replacement {
+                    None => out.unwrap()@==seq![label,old(heap)@[i as int]] &&
+                            final(heap)@==old(heap)@,
+                    Some(v) => out.unwrap()@==seq![label] &&
+                               final(heap)@==old(heap)@.update(i as int,v),
+                },
+            },
+    {
+        match locate(w,n) {
+            None => None,
+            Some((i,label)) => {
+                assert(i<heap.len());
+                let mut slot=heap[i];
+                let result=edit_local(label,&mut slot,replacement);
+                heap[i]=slot;
+                if replacement.is_none() {
+                    assert(heap@ =~= old(heap)@);
+                }
+                Some(result)
+            },
+        }
+    }
+}

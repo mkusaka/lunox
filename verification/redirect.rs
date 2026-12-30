@@ -37,7 +37,7 @@ verus! {
     // pub(super) fn call_redirect(&self, value: &Value, redirects: &mut u8) -> Result<Value, String> {
     //     let next = self
     //         .metamethod(value, "__call")
-    //         .ok_or_else(|| format!("attempt to call a {} value", self.diagnostic_type(value)))?;
+    //         .ok_or_else(|| self.typed_message(b"attempt to call a ", value, b" value"))?;
     //     *redirects = next_redirect(*redirects).ok_or("'__call' chain too long")?;
     //     Ok(next)
     // }
@@ -209,9 +209,15 @@ verus! {
         preflight_dispatch(before,head(route,peer),args,0);
     }
 
-    // No frame was entered when direct resume failed. The target was
-    // never inserted as a receiver. The previous receivers are already
-    // part of args and retain their reverse traversal order.
+    // The terminal non-function is preceded by the newly inserted
+    // target on exhaustion. A missing raw handler pushes no slot.
+    spec fn inserted(h:Heap,last:int) -> Seq<int> {
+        match h(last) {
+            Target::Forward(next) => seq![next],
+            _ => Seq::empty(),
+        }
+    }
+
     spec fn failed_base(prefix:Seq<int>,last:int,actual:Seq<int>,error:int,oom:bool) -> Seq<int> {
         let slots=prefix.push(last)+actual;
         if oom {slots} else {slots.push(error)}
@@ -230,11 +236,15 @@ verus! {
                 Result::TypeError(last)
             } else { Result::TooLong },
             ({
-                let slots=failed_base(prefix,last,arguments(route,args),error,oom).push(error);
-                let start=prefix.len()+1;
+                let slots=failed_base(prefix+inserted(h,last),last,arguments(route,args),error,oom).push(error);
+                let start=prefix.len()+inserted(h,last).len()+1;
                 &&& slots.len()==start+route.len()+args.len()+(if oom {1int} else {2int})
                 &&& slots.take(prefix.len() as int)==prefix
-                &&& slots[prefix.len() as int]==last
+                &&& slots[start-1]==last
+                &&& match h(last) {
+                    Target::Forward(next) => start==prefix.len()+2 && slots[prefix.len() as int]==next,
+                    _ => start==prefix.len()+1,
+                }
                 &&& forall |i:int| 0<=i<route.len() ==> #[trigger] saved_slot(slots,start,i)==route[route.len()-1-i]
                 &&& forall |i:int| 0<=i<args.len() ==> #[trigger] saved_slot(slots,start+route.len(),i)==args[i]
                 &&& slots.last()==error
@@ -243,11 +253,18 @@ verus! {
     {
         route_result(h,route,last,args,0);
         let actual=arguments(route,args);
-        let slots=failed_base(prefix,last,actual,error,oom).push(error);
-        let start=prefix.len()+1;
-        let before=prefix.push(last)+actual;
+        let slots=failed_base(prefix+inserted(h,last),last,actual,error,oom).push(error);
+        let start=prefix.len()+inserted(h,last).len()+1;
+        let front=prefix+inserted(h,last);
+        let before=front.push(last)+actual;
         assert(slots.take(before.len() as int) =~= before);
         assert(slots.take(prefix.len() as int) =~= prefix);
+        assert(slots[start-1]==last);
+        if let Target::Forward(next)=h(last) {
+            assert(inserted(h,last)[0]==next);
+            assert(front[prefix.len() as int]==next);
+            assert(slots[prefix.len() as int]==next);
+        }
         assert forall |i:int| 0<=i<route.len() implies
             #[trigger] saved_slot(slots,start,i)==route[route.len()-1-i] by {
             assert(slots[start+i]==actual[i]);
@@ -257,6 +274,80 @@ verus! {
             #[trigger] saved_slot(slots,start+route.len(),i)==args[i] by {
             assert(slots[start+route.len()+i]==actual[route.len()+i]);
             assert(actual[route.len()+i]==args[i]);
+        }
+    }
+
+    // BEGIN SEARCHER
+    // pub(super) fn rejected_searcher(&self, target: &Value) -> Option<super::Values> {
+    //     let base = self.debug_state.require_base?;
+    //     if matches!(target, Value::Function(_) | Value::Native(_))
+    //         || base != self.debug_state.stack.len().checked_sub(1)?
+    //     {
+    //         return None;
+    //     }
+    //     let mut chain = vec![target.clone()];
+    //     let mut redirects = 0;
+    //     while let Some(next) = self.metamethod(chain.last()?, "__call") {
+    //         chain.push(next);
+    //         // The receiver is already on the stack at the chain limit.
+    //         let Some(depth) = next_redirect(redirects) else {
+    //             break;
+    //         };
+    //         if matches!(chain.last()?, Value::Function(_) | Value::Native(_)) {
+    //             return None;
+    //         }
+    //         redirects = depth;
+    //     }
+    //     chain.reverse();
+    //     Some(chain)
+    // }
+    // END SEARCHER
+
+    // A rejected module searcher has a four-slot prefix and a
+    // single name argument. Reverse the observed lookup path, including
+    // the terminal insertion, to reconstruct luaD_precall's slots.
+    proof fn rejected_searcher(h:Heap,prefix:Seq<int>,route:Seq<int>,last:int,
+                               name:int,error:int,oom:bool)
+        requires
+            prefix.len()==4, follows(h,route,last), route.len()<=15,
+            h(last)==Target::Missing || (route.len()==15 && h(last) is Forward),
+        ensures ({
+            let path=route.push(last)+inserted(h,last);
+            let row=prefix+arguments(path,seq![name]);
+            let slots=failed_base(prefix+inserted(h,last),last,arguments(route,seq![name]),error,oom).push(error);
+            &&& slots.take(row.len() as int)==row
+            &&& slots[3]==prefix[3]
+            &&& slots[row.len()-1]==name
+            &&& slots.len()==row.len()+(if oom {1int} else {2int})
+            &&& h(last) is Forward && !oom ==> slots.len()==24
+        }),
+    {
+        failed_resume(h,prefix,route,last,seq![name],error,oom);
+        let path=route.push(last)+inserted(h,last);
+        let row=prefix+arguments(path,seq![name]);
+        let slots=failed_base(prefix+inserted(h,last),last,arguments(route,seq![name]),error,oom).push(error);
+        assert(inserted(h,last).len()<=1);
+        assert(slots.take(row.len() as int) =~= row) by {
+            assert forall |i:int| 0<=i<row.len() implies #[trigger] row[i]==slots[i] by {
+                if i<4 {
+                    assert(slots.take(4)[i]==prefix[i]);
+                } else if i==row.len()-1 {
+                    assert(saved_slot(slots,path.len()+4,0)==name);
+                } else {
+                    let index=path.len()+3-i;
+                    assert(row[i]==path[index]);
+                    if index<route.len() {
+                        assert(path[index]==route[index]);
+                        let start=5+inserted(h,last).len();
+                        assert(saved_slot(slots,start,i-start)==route[index]);
+                    } else if index==route.len() {
+                        assert(path[index]==last);
+                    } else {
+                        assert(h(last) is Forward);
+                        assert(path[index]==inserted(h,last)[0]);
+                    }
+                }
+            }
         }
     }
 

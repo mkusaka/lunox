@@ -41,28 +41,21 @@ pub fn render(v: &Value) -> Vec<u8> {
 // Integer iteration depends on the original types of the initial value
 // and step. A numeric string in either position forces float iteration.
 // Mixed comparison with the limit avoids rounding i64::MAX up to 2^63.
+#[derive(Debug, PartialEq)]
+pub(crate) enum ForError {
+    Operand(&'static str, Value),
+    Message(&'static str),
+}
+
 pub(crate) fn numeric_for(
     initial: Value,
     limit: Value,
     step: Value,
-) -> Result<(Value, Value, Value), String> {
-    let invalid = |which: &str, value: &Value| {
-        let kind = match value {
-            Nil => "nil",
-            Bool(_) => "boolean",
-            Int(_) | Float(_) => "number",
-            Bytes(_) => "string",
-            Table(_) => "table",
-            Userdata(_) => "FILE*",
-            Function(_) | Native(_) => "function",
-            Thread(_) => "thread",
-            UpvalueId(_) => "userdata",
-        };
-        format!("bad 'for' {which} (number expected, got {kind})")
-    };
+) -> Result<(Value, Value, Value), ForError> {
+    let invalid = |which, value: &Value| ForError::Operand(which, value.clone());
     if matches!((&initial, &step), (Int(_), Int(_))) {
         if step == Int(0) {
-            return Err("'for' step is zero".into());
+            return Err(ForError::Message("'for' step is zero"));
         }
         let bound = numeric(&limit).ok_or_else(|| invalid("limit", &limit))?;
         return Ok((initial, bound, step));
@@ -71,7 +64,7 @@ pub(crate) fn numeric_for(
     let delta = as_float(&step).map_err(|_| invalid("step", &step))?;
     let start = as_float(&initial).map_err(|_| invalid("initial value", &initial))?;
     if delta == 0.0 {
-        return Err("'for' step is zero".into());
+        return Err(ForError::Message("'for' step is zero"));
     }
     Ok((Float(start), Float(bound), Float(delta)))
 }

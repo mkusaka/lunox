@@ -818,6 +818,235 @@ static void package_frames(void) {
     assert(!ledger.live);
 }
 
+/* The pinned reference compiler evaluates ll_searchpath's last
+ * argument first. Successful numeric conversions survive a later error. */
+static void package_arguments(void) {
+    lua_State *L=luaL_newstate();
+    assert(L);
+    luaL_openlibs(L);
+    for (int search=0;search<=1;search++) {
+        for (int present=0;present<=1;present++) {
+            lua_State *T=lua_newthread(L);
+            assert(lua_getglobal(T,"package")==LUA_TTABLE);
+            assert(lua_getfield(T,-1,search ? "searchpath" : "loadlib")==LUA_TFUNCTION);
+            lua_remove(T,-2);
+            if (present) {
+                lua_pushboolean(T,0);
+                lua_pushinteger(T,123);
+                lua_pushinteger(T,5);
+                lua_pushinteger(T,7);
+            }
+            int n=0;
+            assert(lua_resume(T,L,present ? 4 : 0,&n)==LUA_ERRRUN);
+            assert(n==(present ? 8 : 4) && lua_gettop(T)==n && lua_rawequal(T,-1,-2));
+            assert(!strcmp(lua_tostring(T,-3),search ? "package.searchpath" : "package.loadlib"));
+            assert(strstr(lua_tostring(T,-1),search && !present ? "#2" : "#1"));
+            if (present) {
+                assert(lua_isboolean(T,1));
+                for (int i=2;i<=4;i++) assert(lua_type(T,i)==(search ? LUA_TSTRING : LUA_TNUMBER));
+            }
+            lua_pop(L,1);
+        }
+    }
+    lua_close(L);
+}
+
+/* An unprotected throw in a searcher or loader leaves both its Lua
+ * activation and require's mutable C temporaries live until reset. */
+static void package_nested_failure(void) {
+    lua_State *L=luaL_newstate();
+    assert(L);
+    luaL_openlibs(L);
+    assert(luaL_dostring(L,
+        "package.searchers={function(k) if k=='search' then error('x',0) end; "
+        "return function(name,info) "
+        "local kept={42}; assert(name=='loader' and info[1]==19); "
+        "local ok=pcall(error,'caught',0); assert(not ok); error('x',0) end,{19} end}; "
+        "local co=coroutine.create(require); local ok,why=coroutine.resume(co,'loader'); "
+        "assert(not ok and why=='x'); collectgarbage(); "
+        "assert(debug.getinfo(co,2,'f').func==require); "
+        "local label,info=debug.getlocal(co,2,5); assert(label=='(C temporary)' and info[1]==19); "
+        "local n,v=debug.getlocal(co,1,3); assert(n=='kept' and v[1]==42); "
+        "assert(debug.setlocal(co,2,5,{37})==label); collectgarbage(); "
+        "assert(select(2,debug.getlocal(co,2,5))[1]==37); "
+        "local closed,err=coroutine.close(co); assert(not closed and err=='x'); "
+        "assert(debug.getinfo(co,2)==nil); "
+        "package.searchers={function() local ok=pcall(error,'caught'); "
+        "assert(not ok); return function() return 123 end end}; "
+        "assert(coroutine.wrap(require)('ok')==123); "
+        "package.searchers={function() error('x',0) end}"
+    )==LUA_OK);
+    for (int level=0;level<2;level++) {
+        if (level) assert(luaL_dostring(L,"package.searchers={function() error('x') end}")==LUA_OK);
+        lua_State *T=lua_newthread(L);
+        lua_getglobal(T,"require");
+        lua_pushliteral(T,"search");
+        int n=0;
+        assert(lua_resume(T,L,1,&n)==LUA_ERRRUN);
+        assert(n==2+level && n==lua_gettop(T) && lua_rawequal(T,-1,-2));
+        assert(!strcmp(lua_tostring(T,1),"x"));
+        lua_Debug ar;
+        assert(lua_getstack(T,2,&ar));
+        assert(!strcmp(lua_getlocal(T,&ar,1),"(C temporary)"));
+        assert(!strcmp(lua_tostring(T,-1),"search"));
+        lua_pop(T,1);
+        assert(lua_closethread(T,L)==LUA_ERRRUN);
+        lua_pop(L,1);
+    }
+    lua_close(L);
+}
+
+/* A promoted search buffer is a to-be-closed slot belonging to
+ * require. Unprotected errors leave it live until the caller resets. */
+static void package_buffer_failure(void) {
+    lua_State *L=luaL_newstate();
+    assert(L);
+    luaL_openlibs(L);
+    assert(luaL_dostring(L,
+        "local released,observed=0,nil; local reason=string.rep('!',1400); "
+        "local function watch(name) "
+        "local _,box=debug.getlocal(2,4); local mt=getmetatable(box); "
+        "assert(mt==debug.getregistry()['_UBOX*']); local old=mt.__close; "
+        "mt.__close=function(obj,err) if obj==box then "
+        "released=released+1; observed=err; mt.__close=old end; return old(obj,err) end; "
+        "if name=='search' then error('x',0) end; return function() error('x',0) end end; "
+        "package.searchers={function() return reason end,watch}; "
+        "for _,name in ipairs({'search','loader'}) do "
+        "local co=coroutine.create(require); local ok,err=coroutine.resume(co,name); "
+        "assert(not ok and err=='x'); collectgarbage(); assert(released==0); "
+        "local closed,why=coroutine.close(co); assert(not closed and why=='x'); "
+        "assert(released==1 and observed=='x'); released=0; observed=nil end; "
+        "local ok,why=pcall(require,'caught'); "
+        "assert(not ok and why=='x' and released==1 and observed=='x'); "
+        "package.searchers[2]=function() return function() error('x',0) end end; "
+        "local co=coroutine.create(require); local ok=coroutine.resume(co,'redirected'); "
+        "assert(not ok); local updates=0; local weak=setmetatable({},{__mode='v'}); "
+        "local replacement=setmetatable({7},{__close=function(obj,e) "
+        "assert(obj[1]==7 and e=='x'); updates=updates+1 end}); "
+        "weak[1]=replacement; assert(debug.setlocal(co,2,4,replacement)=='(C temporary)'); "
+        "replacement=nil; collectgarbage(); collectgarbage(); assert(weak[1][1]==7); "
+        "local closed,err=coroutine.close(co); assert(not closed and err=='x' and updates==1); "
+        "collectgarbage(); collectgarbage(); assert(weak[1]==nil)"
+    )==LUA_OK);
+    assert(luaL_dostring(L,
+        "local reason=string.rep('!',1400); local boxes={}; local order=''; "
+        "local function search(name) local _,v=debug.getlocal(2,4); boxes[v]=name; "
+        "if name=='outer' then local mt=getmetatable(v); local old=mt.__close; "
+        "mt.__close=function(obj,e) old(obj,e); if boxes[obj] then "
+        "order=order..boxes[obj]..e; if boxes[obj]=='inner' then error('y',0) end end end; "
+        "return function() local x=require('inner'); return x end end; "
+        "return function() error('x',0) end end; "
+        "package.searchers={function() return reason end,search}; "
+        "local co=coroutine.create(require); local ok,err=coroutine.resume(co,'outer'); "
+        "assert(not ok and err=='x' and order==''); collectgarbage(); "
+        "local closed,e=coroutine.close(co); "
+        "assert(not closed and e=='y' and order=='innerxoutery')"
+    )==LUA_OK);
+    lua_close(L);
+}
+
+static void resume_binary_type(void) {
+    static const char expected[]="attempt to call a raw\xffname value";
+    lua_State *L=luaL_newstate();
+    assert(L);
+    luaL_openlibs(L);
+    assert(luaL_dostring(L,
+        "direct=setmetatable({},{__name='raw\\255name'}); package.searchers={direct}"
+    )==LUA_OK);
+    for (int package=0;package<2;package++) {
+        lua_State *T=lua_newthread(L);
+        lua_getglobal(T,package ? "require" : "direct");
+        lua_pushliteral(T,"absent");
+        int n=0;
+        assert(lua_resume(T,L,1,&n)==LUA_ERRRUN);
+        assert(n==(package ? 8 : 4) && n==lua_gettop(T) && lua_rawequal(T,-1,-2));
+        size_t size=0;
+        const char *body=lua_tolstring(T,-1,&size);
+        assert(body && size==sizeof(expected)-1 && !memcmp(body,expected,size));
+        assert(lua_closethread(T,L)==LUA_ERRRUN);
+        lua_pop(L,1);
+    }
+    lua_close(L);
+}
+
+/* On the sixteenth redirect luaD_precall inserts the new target
+ * before the four-bit chain counter rejects it. Keep a distinct terminal
+ * so omission cannot be hidden by repeated receivers in a cycle. */
+static void resume_call_limit(void) {
+    for (int count=15;count<=16;count++) {
+        lua_State *L=luaL_newstate();
+        assert(L);
+        luaL_openlibs(L);
+        lua_pushinteger(L,count);
+        lua_setglobal(L,"depth");
+        assert(luaL_dostring(L,
+            "direct=false; if depth==16 then direct=function() error('entered') end end; "
+            "for i=depth,1,-1 do direct=setmetatable({i},{__call=direct}) end"
+        )==LUA_OK);
+        lua_State *T=lua_newthread(L);
+        lua_pushinteger(T,37);
+        assert(lua_getglobal(T,"direct")==LUA_TTABLE);
+        lua_pushliteral(T,"argument");
+        int n=0;
+        assert(lua_resume(T,L,1,&n)==LUA_ERRRUN);
+        assert(n==count+5 && n==lua_gettop(T));
+        assert(lua_tointeger(T,1)==37 && lua_rawequal(T,-1,-2));
+        assert(!strcmp(lua_tostring(T,-3),"argument"));
+        if (count==16) {
+            assert(lua_isfunction(T,2));
+            assert(!strcmp(lua_tostring(T,-1),"'__call' chain too long"));
+        } else {
+            assert(lua_isboolean(T,2) && !lua_toboolean(T,2));
+            assert(!strcmp(lua_tostring(T,-1),"attempt to call a boolean value"));
+        }
+        lua_gc(L,LUA_GCCOLLECT);
+        for (int i=0;i<count;i++) {
+            assert(lua_rawgeti(T,3+i,1)==LUA_TNUMBER);
+            assert(lua_tointeger(T,-1)==count-i);
+            lua_pop(T,1);
+        }
+        assert(lua_closethread(T,L)==LUA_ERRRUN);
+        lua_close(L);
+    }
+}
+
+/* A rejected call leaves each attempted receiver below the name.
+ * Lua inserts the sixteenth __call before reporting chain exhaustion. */
+static void package_bad_searcher(void) {
+    const char *setup[]={
+        "package.searchers={false}",
+        "package.searchers={setmetatable({},{__call=false})}",
+        "local t={}; setmetatable(t,{__call=t}); package.searchers={t}",
+        "package.searchers={function() return string.rep('!',1400) end,false}"
+    };
+    for (int test=0;test<4;test++) {
+        lua_State *L=luaL_newstate();
+        assert(L);
+        luaL_openlibs(L);
+        assert(luaL_dostring(L,setup[test])==LUA_OK);
+        lua_State *T=lua_newthread(L);
+        assert(lua_getglobal(T,"require")==LUA_TFUNCTION);
+        lua_pushliteral(T,"absent");
+        int n=0;
+        assert(lua_resume(T,L,1,&n)==LUA_ERRRUN);
+        assert(n==(test==2 ? 24 : test==1 ? 9 : 8) && lua_gettop(T)==n);
+        lua_gc(L,LUA_GCCOLLECT);
+        assert(lua_istable(T,2) && lua_istable(T,3) && lua_rawequal(T,1,-3));
+        assert(lua_type(T,4)==(test==3 ? LUA_TUSERDATA : LUA_TLIGHTUSERDATA));
+        assert(lua_rawequal(T,-1,-2));
+        if (test==2) {
+            assert(!strcmp(lua_tostring(T,-1),"'__call' chain too long"));
+            for (int i=5;i<=21;i++) assert(lua_istable(T,i) && lua_rawequal(T,5,i));
+        } else {
+            assert(!strcmp(lua_tostring(T,-1),"attempt to call a boolean value"));
+            assert(lua_isboolean(T,5) && !lua_toboolean(T,5));
+            if (test==1) assert(lua_istable(T,6));
+        }
+        assert(lua_closethread(T,L)==LUA_ERRRUN);
+        lua_close(L);
+    }
+}
+
 static void package_failures(void) {
     lua_State *L=luaL_newstate();
     assert(L);
@@ -1022,7 +1251,13 @@ static void fresh_library_quotas(void) {
     closure_quotas();
     package_reentry();
     package_frames();
+    package_arguments();
     package_failures();
+    package_nested_failure();
+    package_buffer_failure();
+    resume_binary_type();
+    resume_call_limit();
+    package_bad_searcher();
     package_search_paths();
     package_loadlib();
     package_closures();

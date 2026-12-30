@@ -116,6 +116,55 @@ verus! {
         // END RUST
     }
 
+    // The private base position precedes the visible prefix (which
+    // already includes the function). At exactly 20 free slots, Lua
+    // enters the growth path before installing a new CallInfo.
+    fn callback_target(prefix: usize, values: usize, capacity: usize) -> (out: Option<usize>)
+        ensures
+            out.is_some() == (prefix+values+21<=MAX && capacity<=MAX),
+            out.is_some() ==> prefix+values+21<=out.unwrap()<=MAX,
+            out.is_some() ==> capacity<=out.unwrap(),
+            out.is_some() && 21<=capacity<MAX ==>
+                (out.unwrap()>capacity)==(prefix+values+21>=capacity),
+            prefix==1 && values==0 && capacity==21 ==> out==Some(31usize),
+            prefix+values==19 && capacity==40 ==> out==Some(60usize),
+            prefix+values==18 && capacity==40 ==> out==Some(40usize),
+    {
+        // START RUST
+        stack_target(prefix.saturating_add(values), 20, capacity)
+        // END RUST
+    }
+
+    fn direct_entry(prefix:usize, slots:usize, nargs:usize, capacity:usize)
+        -> (target:Option<usize>)
+        requires nargs+2<=slots, prefix+slots<=MAX, 21<=capacity<MAX,
+        ensures
+            target.is_some()==(prefix+slots+20<=MAX),
+            target.is_some() ==> (target.unwrap()>capacity)==(prefix+slots+20>=capacity),
+    {
+        let base=call_prefix(prefix,slots,nargs);
+        callback_target(base,nargs,capacity)
+    }
+
+    // The allocator's refusal leaves both the caller's stack prefix and
+    // the unentered function visible. Only the diagnostic is appended.
+    proof fn rejected_entry(before:Seq<int>, nargs:int, message:int)
+        requires 0<=nargs<before.len(),before.len()<MAX,
+        ensures ({
+            let i=before.len()-nargs;
+            let slots=before.take(i);
+            let args=before.skip(i);
+            let after=slots+args.push(message);
+            &&& after==before.push(message)
+            &&& after.len()<=MAX
+            &&& after[i-1]==before[i-1]
+            &&& after.last()==message
+        }),
+    {
+        let i=before.len()-nargs;
+        assert(before.take(i)+before.skip(i).push(message) =~= before.push(message));
+    }
+
     fn frame_target(prefix: usize, values: usize, extra: usize, capacity: usize) -> (target: Option<usize>)
         ensures
             target.is_some() == (prefix + values + 1 + extra <= MAX && capacity <= MAX),
@@ -391,7 +440,7 @@ verus! {
 
     fn reserve_stack(s: &mut ApiStack, prefix: usize, n: i64, capacity: i64) -> (out: i64)
         requires
-            old(s).values.request.is_none(), 40<=capacity<=MAX,
+            old(s).values.request.is_none(), 21<=capacity<=MAX,
         ensures
             final(s).values.count==old(s).values.count,
             ({
@@ -429,7 +478,7 @@ verus! {
             0<=last<bases.len(),
             bases@[last].0==parent,
             forall |i:int| last<i<bases.len() ==> (#[trigger] bases@[i]).0!=parent,
-            old(s).values.request.is_none(), 40<=capacity<=MAX,
+            old(s).values.request.is_none(), 21<=capacity<=MAX,
         ensures
             final(s).values.count==old(s).values.count,
             ({

@@ -11,7 +11,15 @@ use std::cmp::Ordering;
 // luaL_checkoption compares C strings. Ordinary Lua byte strings and
 // paths passed to a host loader must keep their original length.
 pub(crate) fn option_name(bytes: &[u8]) -> &[u8] {
-    bytes.split(|&b| b == 0).next().unwrap_or_default()
+    &bytes[..option_length(bytes)]
+}
+
+fn option_length(bytes: &[u8]) -> usize {
+    let mut n = 0;
+    while n < bytes.len() && bytes[n] != 0 {
+        n += 1;
+    }
+    n
 }
 
 fn text(s: &str) -> Value {
@@ -38,24 +46,43 @@ fn numeric_span(bytes: &[u8]) -> (usize, usize, bool) {
     (lo, hi, negative)
 }
 
+fn radix_step(value: u64, base: u32, byte: u8) -> Option<u64> {
+    let digit = match byte {
+        b'0'..=b'9' => byte - b'0',
+        b'A'..=b'Z' => byte - b'A' + 10,
+        b'a'..=b'z' => byte - b'a' + 10,
+        _ => return None,
+    };
+    if digit as u32 >= base {
+        return None;
+    }
+    Some(value.wrapping_mul(base as u64).wrapping_add(digit as u64))
+}
+
+fn radix_integer(bytes: &[u8], base: u32, negative: bool) -> Option<i64> {
+    if bytes.is_empty() {
+        return None;
+    }
+    let mut value = 0u64;
+    let mut i = 0;
+    while i < bytes.len() {
+        value = radix_step(value, base, bytes[i])?;
+        i += 1;
+    }
+    if negative {
+        value = 0u64.wrapping_sub(value);
+    }
+    Some(value as i64)
+}
+
 fn numeric_string(bytes: &[u8], base: Option<u32>) -> Option<Value> {
     let (lo, hi, negative) = numeric_span(bytes);
+    if let Some(radix) = base {
+        return radix_integer(&bytes[lo..hi], radix, negative).map(Int);
+    }
     let unsigned = str::from_utf8(&bytes[lo..hi]).ok()?;
     if unsigned.is_empty() {
         return None;
-    }
-    if let Some(radix) = base {
-        let mut result = 0_i64;
-        for c in unsigned.chars() {
-            result = result
-                .wrapping_mul(radix.into())
-                .wrapping_add(c.to_digit(radix)?.into());
-        }
-        return Some(Int(if negative {
-            result.wrapping_neg()
-        } else {
-            result
-        }));
     }
     if let Some(n) = crate::lexer::decimal_integer(unsigned.as_bytes(), negative) {
         return Some(Int(n));
@@ -608,6 +635,30 @@ pub fn call(name: &str, args: Vec<Value>) -> Result<Vec<Value>, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn explicit_base_digit_and_wraparound() {
+        for base in 2..=36 {
+            for byte in 0..=255u8 {
+                for value in [0, 1, 42, i64::MAX as u64, u64::MAX] {
+                    let expected = char::from(byte).to_digit(base).map(|digit| {
+                        (u128::from(value) * u128::from(base) + u128::from(digit)) as u64
+                    });
+                    assert_eq!(radix_step(value, base, byte), expected);
+                }
+            }
+        }
+        assert_eq!(
+            numeric_string(b" -10000000000000001 ", Some(16)),
+            Some(Int(-1))
+        );
+        assert_eq!(
+            numeric_string(b"+18446744073709551616", Some(10)),
+            Some(Int(0))
+        );
+        assert_eq!(numeric_string(b" + ", Some(10)), None);
+        assert_eq!(numeric_string(b"1\0", Some(2)), None);
+    }
 
     #[test]
     fn mixed_comparison_at_integer_limits() -> Result<(), String> {

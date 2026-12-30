@@ -284,6 +284,51 @@ static void aux_native_transfers(lua_State *L) {
     lua_pop(L, 1);
 }
 
+static int aux_vararg_phase;
+
+static void aux_vararg_hook(lua_State *L, lua_Debug *ar) {
+    assert(lua_getinfo(L, "Sr", ar));
+    if (strcmp(ar->what, "Lua")) return;
+    assert(ar->event == LUA_HOOKCALL && ar->ftransfer == 1 && ar->ntransfer == 1);
+    lua_Debug frame;
+    assert(lua_getstack(L, 0, &frame));
+    if (aux_vararg_phase == 0) {
+        assert(lua_getlocal(L, &frame, -1) && lua_tointeger(L, -1) == 3);
+        lua_pop(L, 1);
+        assert(lua_getlocal(L, &frame, -3) == NULL);
+        lua_pushinteger(L, 81);
+        assert(lua_setlocal(L, &frame, -1));
+        lua_pushnil(L);
+        assert(lua_setlocal(L, &frame, -2));
+        assert(lua_getlocal(L, &frame, -2) && lua_isnil(L, -1));
+        lua_pop(L, 1);
+    } else {
+        assert(aux_vararg_phase == 1 && lua_getlocal(L, &frame, -1) == NULL);
+        const char *name = lua_getlocal(L, &frame, 2);
+        assert(name && !strcmp(name, "values") && lua_istable(L, -1));
+        lua_pushinteger(L, 91);
+        lua_rawseti(L, -2, 1);
+        lua_pop(L, 1);
+    }
+    ++aux_vararg_phase;
+}
+
+static void aux_vararg_transfers(lua_State *L) {
+    const char src[] =
+        "local function f(x,...) return ... end "
+        "local function g(x,...values) return values,... end "
+        "local a,b=f(1,3,5); local t,c,d=g(1,3,5); return a,b,t,c,d";
+    assert(luaL_loadbuffer(L, src, sizeof(src)-1, "=extras") == LUA_OK);
+    aux_vararg_phase = 0;
+    lua_sethook(L, aux_vararg_hook, LUA_MASKCALL, 0);
+    assert(lua_pcall(L, 0, 5, 0) == LUA_OK);
+    lua_sethook(L, NULL, 0, 0);
+    assert(aux_vararg_phase == 2);
+    assert(lua_tointeger(L, -5) == 81 && lua_isnil(L, -4));
+    assert(lua_istable(L, -3) && lua_tointeger(L, -2) == 91 && lua_tointeger(L, -1) == 5);
+    lua_pop(L, 5);
+}
+
 static int aux_failure(lua_State *L) {
     return luaL_error(L, "error %d (%s)", 42, lua_tostring(L, 1));
 }
@@ -984,6 +1029,7 @@ static void aux_test(lua_State *L) {
     aux_tail_calls(L);
     aux_tail_hooks(L);
     aux_native_transfers(L);
+    aux_vararg_transfers(L);
     lua_register(L, "aux_badtype", aux_badtype);
     lua_register(L, "aux_failure", aux_failure);
     const char type_src[] = "local t = setmetatable({}, {__name='widget'})\naux_badtype(t)";

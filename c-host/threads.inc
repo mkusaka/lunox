@@ -43,7 +43,7 @@ int lua_closethread(lua_State *L,lua_State *from) {
     reset_stack(L);
     return status;
 }
-static void reset_stack(lua_State *L) {
+static size_t reset_stack_size(lua_State *L) {
     cancel_continuations(L,0);
     L->stack.base_limit=0;
     L->callback_growth=0;
@@ -54,9 +54,14 @@ static void reset_stack(lua_State *L) {
         void *data=client_resize(L,L->stack.data,L->stack.bytes,bytes);
         if (data) {
             L->stack.data=data; L->stack.bytes=(uint32_t)bytes;
-            R("stackbytes",bytes,0);
+            return bytes;
         }
     }
+    return 0;
+}
+static void reset_stack(lua_State *L) {
+    size_t bytes=reset_stack_size(L);
+    if (bytes) R("stackbytes",bytes,0);
 }
 int lua_yieldk(lua_State *L,int n,lua_KContext ctx,lua_KFunction k) {
 

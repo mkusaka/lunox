@@ -544,6 +544,10 @@ and control flow through callbacks.
   Reset also honors slots marked with `lua_toclose` on the base stack
   before a thread starts. They close after pending callback slots,
   including on a self-close, and can replace the error.
+  Once the close methods finish, self-close and the Lua library's
+  `coroutine.close` reset the same C backing stack as `lua_closethread`.
+  A refused shrink keeps the previous allocation and capacity. The
+  callback's private unwind signal never becomes a guest string.
   A failed `error` or `assert` retains the thrown value, plus the
   original text when Lua adds a source location.
   Pending closers in those frames run on reset and

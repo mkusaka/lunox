@@ -134,6 +134,29 @@ impl Returning {
     }
 }
 
+// A successful write returns only the label. A read returns the label
+// and the existing value, including nil.
+fn edit_local(name: Value, slot: &mut Value, replacement: Option<Value>) -> Values {
+    if let Some(v) = replacement {
+        *slot = v;
+        vec![name]
+    } else {
+        vec![name, slot.clone()]
+    }
+}
+
+fn hook_gap(registers: u8, live: usize) -> usize {
+    usize::from(registers).saturating_sub(live)
+}
+
+fn hook_cell(stack: usize, level: usize, depth: usize, live: usize, index: usize) -> Option<usize> {
+    if stack.checked_sub(level) == Some(depth) {
+        index.checked_sub(live)
+    } else {
+        None
+    }
+}
+
 // Keep the suffix in the active hook's root scope. A replacement made
 // through setlocal must survive collection after that call has returned.
 pub(super) struct HookWindow {
@@ -165,7 +188,7 @@ impl HookWindow {
             && let Some(Some(closure)) = functions.get(id)
             && let Ok(frame) = closure.compile_frame()
         {
-            let gap = usize::from(frame.proto.max_stack).saturating_sub(live);
+            let gap = hook_gap(frame.proto.max_stack, live);
             let mut cells = self.cells.borrow_mut();
             cells.resize(gap + 1, Value::Nil);
             cells.swap(0, gap);
@@ -240,6 +263,20 @@ impl Locals {
         if let Some(values) = &self.extra {
             roots.extra(values);
         }
+    }
+
+    #[cfg(feature = "c-host")]
+    pub(super) fn trace_caller(&self, visit: &mut impl FnMut(&Value)) {
+        for (_, slot) in self.bindings.iter() {
+            visit(&slot.borrow());
+        }
+        if let Some(extra) = &self.extra {
+            extra.borrow().iter().for_each(visit);
+        }
+    }
+
+    pub(super) fn replace_extra(&mut self, extra: Option<Extra>) -> Option<Extra> {
+        std::mem::replace(&mut self.extra, extra)
     }
 
     // Use the same register prefix as the debugger without replacing
@@ -444,28 +481,23 @@ impl Lua {
             let Some(slot) = values.get_mut((n.unsigned_abs() - 1) as usize) else {
                 return Ok(vec![Value::Nil]);
             };
-            let name = bytes("(vararg)");
-            if let Some(v) = replacement {
-                *slot = v;
-                return Ok(vec![name]);
-            }
-            return Ok(vec![name, slot.clone()]);
+            return Ok(edit_local(bytes("(vararg)"), slot, replacement));
         }
         let Some((name, slot)) = frame.bindings.get(index) else {
             if n > 0
                 && let Some(window) = &mut state.hook_window
-                && state.stack.len().checked_sub(level) == Some(window.depth)
+                && let Some(cell) = hook_cell(
+                    state.stack.len(),
+                    level,
+                    window.depth,
+                    frame.bindings.len(),
+                    index,
+                )
             {
-                let live = frame.bindings.len();
-                window.expand(&self.functions, live);
+                window.expand(&self.functions, frame.bindings.len());
                 let mut cells = window.cells.borrow_mut();
-                if let Some(slot) = cells.get_mut(index - live) {
-                    let name = bytes("(temporary)");
-                    if let Some(v) = replacement {
-                        *slot = v;
-                        return Ok(vec![name]);
-                    }
-                    return Ok(vec![name, slot.clone()]);
+                if let Some(slot) = cells.get_mut(cell) {
+                    return Ok(edit_local(bytes("(temporary)"), slot, replacement));
                 }
             }
             return Ok(vec![Value::Nil]);

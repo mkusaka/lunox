@@ -390,7 +390,7 @@ position, 1.5× growth and byte accounting for five emergency slots.
 The source-checked `reserve_stack` body attempts reservation exactly
 for valid requests. Failure returns zero. A return of one fits the
 current capacity and a larger reply covers the entire request within
-the limit. The model assumes an initial capacity of at least 40 and
+the limit. The model admits capacities down to the 21 slots left by reset and
 abstracts storage allocation as an arbitrary success or failure. It
 does not assume the C allocator can commit the proposed growth.
 `thread_prefix` scans outstanding calls backwards. The loop invariant
@@ -405,6 +405,16 @@ the wire frame and the function slot stays below the visible arguments.
 The check assumes a well-formed caller prefix and a direct call without
 a suspended intermediate frame. The C shrink harness separately checks
 that a proposed shrink preserves the current top and reserved positions.
+The checked `callback_target` includes the function and the private
+base slot in a C callback's 20-slot minimum. Equality causes growth
+below the stack limit. In particular a reset followed by a no-argument
+entry grows from 21 to 31 slots, and 18 visible arguments grow a fresh
+40-slot stack to 60. `direct_entry` derives this boundary from the
+direct call wire layout. `rejected_entry` reconstructs the unentered
+base, arguments and memory error when a fresh resume cannot grow.
+The tests cover direct and resumed callbacks with and without a
+prefix and allocation refusal. This does not count hidden register
+frames or verify the foreign allocator.
 The same file checks the executable prefix calculation shared by C return
 and yield. The sequence proof relates a saved prefix to the resumed
 arguments and one-based result slots. The C hook test removes the
@@ -2134,9 +2144,13 @@ verbatim and pins handler lookup and receiver insertion in both dispatch
 paths. The path proof assumes stable raw handlers before invocation.
 When a direct resume fails before entering a frame, `failed_resume`
 checks the target and the positions of all earlier receivers, original
-arguments and the one or two error slots above the saved base. The source checker pins
-both the failed dispatch and restoration of its slots. The proof assumes
-the stored prefix belongs to the active thread.
+arguments and the one or two error slots above the saved base. Exhaustion
+inserts the sixteenth raw handler before reporting the error. A missing
+handler inserts nothing. The module searcher model compares the reversed
+lookup path with this layout above require's four temporary slots. The
+source checker pins the failed dispatch, restoration of its slots and
+the rejected searcher lookup. The model assumes the stored prefix
+belongs to the active thread and the raw handlers remain stable.
 For the same heap, the preflight proof shows that omitting receiver
 insertion still selects exactly the C callback reached by dispatch,
 including failed lookups and overlong chains. The checker pins the
@@ -2223,6 +2237,15 @@ the order and the bytecode writeback. The checks assume all three edited
 slots have the same numeric type and do not model callback execution. These
 checks use Kani's floating-point and cast semantics.
 
+A NaN operand or infinities of opposite signs would produce an unordered
+sum. The interpreter exits before the invalid addition. The harness derives
+these conditions independently from exponent, sign and mantissa bits and
+checks that the original index payload survives. For malformed triples
+a separate harness covers integer, binary64 and table slots with arbitrary
+payloads and checks that rejection leaves all three unchanged. This last
+property describes Lunox's error handling. It makes no claim about running
+the C VM with malformed loop slots.
+
 The decimal loop composition in [loops.rs](loops.rs) starts from the raw
 byte slice. It proves the bounds and whitespace and sign rules used by
 `numeric_span`, including empty inputs and sign-only strings. A valid
@@ -2230,6 +2253,14 @@ decimal integer then uses the signed recurrence and the exact integer
 trip count. The outer optional result separates the fallback path from
 a valid empty loop. UTF-8 validation, nondecimal conversion and the
 floating fallback are separate obligations.
+
+[radix.rs](radix.rs) covers the separate explicit-base branch of
+`tonumber`. For bases 2 through 36, each ASCII digit advances an
+unsigned accumulator modulo 2^64. An invalid digit rejects the entire
+slice, including any suffix. The final sign uses wrapping subtraction.
+The unit test compares all 256 byte values at each base against Rust's
+digit conversion for five accumulator values. The base argument is
+assumed to have passed integer validation.
 
 ## Next checks against the runtime
 
@@ -2550,11 +2581,29 @@ establish equality of absolute VM memory counts.
 [hook_count.rs](hook_count.rs) checks the protected top of a register
 transfer, including surplus arguments of fixed-arity calls. Its writeback
 model proves that arbitrary edits above the transfer cannot overwrite
-the caller's argument suffix. The guard compares the top calculation
+the caller's argument suffix in the fixed-parameter pass. The separate
+negative-index pass writes only that suffix and preserves all fixed
+parameters when the extra-argument lengths agree. The guard compares the top calculation
 and checks the order of padding, hook-table insertion and bounded
 writeback. This assumes the supplied register window and transfer size
 and does not model stale bytes outside the register file or prove the
 native-library argument prefixes.
+
+The checked source-window helpers count missing cells up to the
+compiled maximum and identify the requested offset past the ordinary
+bindings. Nested calls move the relative level without changing the
+target depth. Only a binding miss in that frame can trigger source
+lowering. Unrepresented spare cells start nil. The model makes no
+claim about stale storage from earlier C activations.
+
+The local-edit proof composes the selected frame's signed index,
+ordinary slots, negative varargs and the matching hook suffix. A miss
+leaves all cells unchanged. Reads return both name and value. A write,
+including nil, returns only the label and updates exactly the selected
+identity, so all aliases see that edit. The Rust body for vararg and
+hook cells is compared directly. The model assumes in-range cell
+identities and the already selected frame and does not model borrowing
+or allocation failure.
 
 The same file checks the production counter transition.
 Within each segment of fixed period, delivery occurs at multiples of the
@@ -2652,6 +2701,15 @@ position, source metadata and collected stack
 contents are inputs. The proof does not establish frame identity after
 a return and subsequent stack reuse. Lua fixtures exercise both sides
 of the 22-row threshold on suspended threads.
+
+The host hook model in the same file proves synchronization after
+an API request for independent frame slots. Changed API values take priority,
+otherwise changes through debugger locals propagate back to the API.
+The common prefix agrees, any suffix outside the shorter view stays
+unchanged and a second synchronization preserves the result. The
+checker guards the runtime capture and synchronization excerpt and
+the request boundary. Representation identities are inputs. This
+does not prove alias freedom or ownership of external strings.
 
 The [debug option validator](info_options.rs) accepts exactly the
 Lua 5.5 `debug.getinfo` flags through the first NUL and proves the
@@ -2779,6 +2837,26 @@ accounts for every intervening Lua activation. The C fixture denies each
 growth separately on a fresh coroutine and checks the input position.
 A missing format becomes nil and fails only when read. The host test
 checks the consumed byte and subsequent EOF independently.
+
+### Main thread accounting
+
+[host_switch.rs](host_switch.rs) proves the checked `test_count`
+method returns the cardinality of the state keys together with thread
+zero. Removing the one main slot from that total gives the number of
+distinct child keys, including when a direct resume or reset has already
+inserted the main record. The proof assumes a valid state map with fewer
+than `usize::MAX` entries. The checked `has_thread`
+method tests membership in the same union. For any iteration order of
+stack overrides, `inventory` derives the child count and per-row
+presence flags required by the [host stack census](host_stack.rs).
+Uniqueness of override keys and byte limits remain census preconditions.
+The string loop shortcut still rejects every nonempty state map.
+
+In the LP64 C fixture `main_thread_counts`, a first empty call adds
+64 bytes of saved call information. A reset reduces the stack by
+304 bytes on either a fresh or a previously resumed thread. Repeated
+resets preserve the total. The child case also checks its own 936-byte
+initial charge.
 
 ### Coroutine debug state handoff
 
@@ -3011,9 +3089,16 @@ binding cells and a strictly ordered subsequence of close positions, the
 cursor starts at zero, consumes a marker exactly at its position and
 ends with none left. The separate heap lemma models a fresh cell per
 copied binding. Debugger writes and writes through the original capture
-then affect different cells. The source guard pins the loop. Establishing
-the input invariants from arbitrary control flow and modeling allocation
-and borrow failures remain open.
+then affect different cells. The source guard checks binding creation, registration,
+the saved depth, the backward jump and the detachment loop. Given a
+fresh slot, a successful bind with or without a marker preserves distinct
+identities and strictly increasing marker positions. Further declarations
+preserve a saved cursor. At a backward jump the split at that cursor gives
+valid marker ranges for the retained prefix and leaving suffix. See
+[backward-close.lua](../tests/lua/backward-close.lua) for shadowing across
+repeated jumps. The proofs assume that dispatch chooses the matching
+checkpoint. Deriving that choice from arbitrary control flow, allocation
+failure and dynamic borrow checks remain open.
 
 ### Finalizer reservation arithmetic
 

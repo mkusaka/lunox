@@ -81,4 +81,6 @@ pub(crate) enum Reply {
     SearchPath = 218,
     #[cfg(target_os = "linux")]
     BeginResult = 219,
+    #[cfg(target_os = "linux")]
+    ResetStack = 220,
 }

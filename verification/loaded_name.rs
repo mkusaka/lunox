@@ -116,6 +116,39 @@ verus! {
         &&& forall |i:int| 0<=i<n ==> #[trigger] bytes[i]!=0
     }
 
+    fn option_length(bytes: &[u8]) -> (out: usize)
+        ensures c_length(bytes@,out as int),
+    {
+        // START RUST
+        let mut n = 0;
+        while n < bytes.len() && bytes[n] != 0
+            invariant
+                n<=bytes.len(),
+                forall |i:int| 0<=i<n ==> #[trigger] bytes@[i]!=0,
+            decreases bytes.len()-n,
+        {
+            n += 1;
+        }
+        n
+        // END RUST
+    }
+
+    proof fn same_label(left:Seq<u8>,right:Seq<u8>,n:int,m:int)
+        requires c_length(left,n), c_length(right,m),
+        ensures (left.take(n)==right.take(m)) == (n==m &&
+            forall |i:int| 0<=i<n ==> #[trigger] left[i]==#[trigger] right[i]),
+    {
+        if left.take(n)==right.take(m) {
+            assert(n==m);
+            assert forall |i:int| 0<=i<n implies #[trigger] left[i]==#[trigger] right[i] by {
+                assert(left.take(n)[i]==left[i]);
+                assert(right.take(m)[i]==right[i]);
+            }
+        } else if n==m && forall |i:int| 0<=i<n ==> #[trigger] left[i]==#[trigger] right[i] {
+            assert(left.take(n)=~=right.take(m));
+        }
+    }
+
     spec fn global_prefix(bytes:Seq<u8>) -> bool {
         bytes.len()>=3 && bytes[0]==95 && bytes[1]==71 && bytes[2]==46
     }
@@ -212,6 +245,6 @@ verus! {
 
 // BEGIN option_name
 // pub(crate) fn option_name(bytes: &[u8]) -> &[u8] {
-//     bytes.split(|&b| b == 0).next().unwrap_or_default()
+//     &bytes[..option_length(bytes)]
 // }
 // END option_name

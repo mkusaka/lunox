@@ -345,6 +345,78 @@ verus! {
             ((#[trigger] pos[k] < i) == (k < j))
     }
 
+    // One successful Env::bind, followed by the optional registration at
+    // this exact position. A shadowing declaration gets its own identity.
+    proof fn bind_marker(ids: Seq<int>, pos: Seq<int>, base:int, cell:int, mark:bool)
+        requires ids.no_duplicates(), !ids.contains(cell),
+            close_indices(pos,base,ids.len() as int),
+        ensures ids.push(cell).no_duplicates(),
+            close_indices(if mark {pos.push(ids.len() as int)} else {pos},
+                          base, ids.len() as int+1),
+            ids.push(cell)[ids.len() as int]==cell,
+    {
+        let more=ids.push(cell);
+        assert forall |i:int,j:int| 0<=i<more.len() && 0<=j<more.len() && i!=j
+            implies #[trigger] more[i]!=#[trigger] more[j] by {
+            if i<ids.len() { assert(ids.contains(ids[i])); }
+            if j<ids.len() { assert(ids.contains(ids[j])); }
+        }
+        let end=ids.len() as int;
+        let next=if mark {pos.push(end)} else {pos};
+        assert forall |i:int| 0<=i<next.len() implies base<=#[trigger] next[i]<end+1 by {
+            if i<pos.len() { assert(next[i]==pos[i]); }
+        }
+        assert forall |i:int,j:int| 0<=i<j<next.len() implies
+            #[trigger] next[i]<#[trigger] next[j] by {
+            assert(next[i]==pos[i]);
+            if j<pos.len() { assert(next[j]==pos[j]); }
+        }
+    }
+
+    // A backward jump restores the saved pair (cut, depth). The marker
+    // suffix is passed to detach_scope and the prefix survives the pop.
+    proof fn split_markers(ids:Seq<int>, pos:Seq<int>, base:int, cut:int, depth:int)
+        requires ids.no_duplicates(), close_indices(pos,base,ids.len() as int),
+            base<=cut<=ids.len(), cursor(pos,cut,depth),
+        ensures close_indices(pos.skip(depth),cut,ids.len() as int),
+            close_indices(pos.take(depth),base,cut), ids.take(cut).no_duplicates(),
+            cursor(pos.skip(depth),cut,0),
+    {
+        let tail=pos.skip(depth);
+        let head=pos.take(depth);
+        assert forall |i:int| 0<=i<tail.len() implies cut<=#[trigger] tail[i]<ids.len() by {
+            assert(tail[i]==pos[depth+i]);
+        }
+        assert forall |i:int,j:int| 0<=i<j<tail.len() implies
+            #[trigger] tail[i]<#[trigger] tail[j] by {
+            assert(pos[depth+i]<pos[depth+j]);
+        }
+        assert forall |i:int| 0<=i<head.len() implies base<=#[trigger] head[i]<cut by {
+            assert(head[i]==pos[i]);
+        }
+        assert forall |i:int,j:int| 0<=i<j<head.len() implies
+            #[trigger] head[i]<#[trigger] head[j] by {
+            assert(pos[i]<pos[j]);
+        }
+        let kept=ids.take(cut);
+        assert forall |i:int,j:int| 0<=i<kept.len() && 0<=j<kept.len() && i!=j
+            implies #[trigger] kept[i]!=#[trigger] kept[j] by {
+            assert(ids[i]!=ids[j]);
+        }
+        detach_start(tail,cut,ids.len() as int);
+    }
+
+    proof fn retain_checkpoint(pos:Seq<int>,cut:int,depth:int,end:int,mark:bool)
+        requires cursor(pos,cut,depth), cut<=end,
+        ensures cursor(if mark {pos.push(end)} else {pos},cut,depth),
+    {
+        let next=if mark {pos.push(end)} else {pos};
+        assert forall |i:int| 0<=i<next.len() implies
+            ((#[trigger] next[i]<cut)==(i<depth)) by {
+            if i<pos.len() { assert(next[i]==pos[i]); }
+        }
+    }
+
     proof fn detach_start(pos: Seq<int>, base: int, end: int)
         requires close_indices(pos,base,end),
         ensures cursor(pos,base,0),

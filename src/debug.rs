@@ -111,7 +111,18 @@ pub(super) struct DebugState {
     pub(super) failed: Option<Vec<FailedFrame>>,
     pub(super) failed_at: Option<usize>,
     pub(super) retry_depth: Option<usize>,
+    // On a failed unprotected require, its C slots and the Lua frames
+    // above them remain inspectable until the thread is reset.
+    #[cfg(feature = "c-host")]
+    pub(super) require_base: Option<usize>,
+    #[cfg(feature = "c-host")]
+    pub(super) require_prefix: Option<Value>,
+    #[cfg(all(feature = "c-host", target_os = "linux"))]
+    pub(super) require_closers: Vec<super::Slot>,
     pub(super) hook_window: Option<super::locals::HookWindow>,
+    // A mutable named vararg table is prepared before its entry hook.
+    // Carry its identity into binding, even if the hook disables itself.
+    hook_vararg: Option<(usize, Value)>,
     // A present empty prefix denotes a native throw.
     pub(super) overflow_site: Option<Vec<u8>>,
     argument_bytes: std::cell::Cell<Option<Box<[u8]>>>,
@@ -315,6 +326,12 @@ impl DebugState {
         }
     }
 
+    pub(super) fn operand_bytes(&self, text: &str) -> Option<Box<[u8]>> {
+        self.argument_bytes
+            .take()
+            .filter(|raw| String::from_utf8_lossy(raw) == text)
+    }
+
     // Both the chunk name and the function alias can contain arbitrary
     // Lua bytes. Join them before rendering the Rust error text.
     #[cold]
@@ -356,8 +373,35 @@ impl DebugState {
         }
     }
 
+    #[cfg(feature = "c-host")]
+    pub(super) fn nested_base_throw(&self) -> bool {
+        self.failed.as_ref().is_some_and(|trace| {
+            trace.len() > 1
+                && matches!(
+                    trace[0].activation.as_deref().map(|frame| &frame.function),
+                    Some(Value::Native("error" | "assert"))
+                )
+        })
+    }
+
+    pub(super) fn take_hook_vararg(&mut self) -> Option<Value> {
+        if self.hook_vararg.as_ref()?.0 == self.stack.len() {
+            self.hook_vararg.take().map(|(_, table)| table)
+        } else {
+            None
+        }
+    }
+
     pub(super) fn pop(&mut self) {
+        // A failed dispatch may have stopped before binding the table.
+        if self.hook_vararg.is_some() {
+            let _ = self.take_hook_vararg();
+        }
         self.stack.pop();
+        #[cfg(feature = "c-host")]
+        if self.require_base == Some(self.stack.len()) {
+            self.require_base = None;
+        }
         self.sites.pop();
         self.locals.pop();
     }
@@ -770,22 +814,32 @@ impl Lua {
         // below its own call. External C hooks do not use this dispatcher.
         let hook_table =
             (self.debug_state.hook_token < 0).then(|| self.get_literal(self.registry, b"_HOOKKEY"));
-        let Some(frame) = self.debug_state.locals.last_mut() else {
-            return Ok(false);
-        };
+        let mut vararg_name = None;
         let mut lua = false;
         let mut register_top = None;
         let mut fixed_arguments = false;
+        let mut hidden_arguments = false;
         let mut entry_line = None;
         let mut names = Vec::<Rc<str>>::new();
         if let Some(Value::Function(id)) = self.debug_state.stack.last() {
             if let Some(f) = self.byte_functions.get(id) {
                 lua = true;
                 fixed_arguments = !returning && f.proto.flags & 3 == 0;
+                hidden_arguments = !returning && f.proto.flags & 1 != 0;
                 register_top = Some(usize::from(f.proto.max_stack));
                 if !returning {
                     let pc = usize::from(f.proto.flags & 3 != 0);
                     entry_line = Some(Position::Byte(f.clone(), pc).line());
+                    if pc != 0 && f.proto.line_defined != 0 {
+                        let name = f
+                            .proto
+                            .debug
+                            .locals
+                            .get(usize::from(f.proto.num_params))
+                            .and_then(|v| v.name.as_deref())
+                            .unwrap_or(b"(temporary)");
+                        vararg_name = Some(Rc::<str>::from(String::from_utf8_lossy(name).as_ref()));
+                    }
                     for i in 0..usize::from(f.proto.num_params) {
                         let name = f
                             .proto
@@ -800,11 +854,24 @@ impl Lua {
             } else if let Some(Some(f)) = self.functions.get(*id) {
                 lua = true;
                 fixed_arguments = !returning && f.variadic.is_none();
+                hidden_arguments = !returning
+                    && f.variadic
+                        .as_ref()
+                        .is_some_and(|name| name.is_empty() || f.indexed_only);
                 if !returning {
                     entry_line = Some(i64::from(
                         *f.lines.statements.first().unwrap_or(&f.lines.return_line),
                     ));
                     names.extend(f.params.iter().map(|name| Rc::from(name.as_str())));
+                    if f.lines.first != 0
+                        && let Some(name) = &f.variadic
+                    {
+                        vararg_name = Some(Rc::from(if name.is_empty() {
+                            "(vararg table)"
+                        } else {
+                            name.as_str()
+                        }));
+                    }
                 }
             }
         }
@@ -814,6 +881,26 @@ impl Lua {
         } else {
             values.len()
         };
+        let vararg_slot = if let Some(name) = vararg_name {
+            let value = if hidden_arguments {
+                Value::Nil
+            } else {
+                let args = values.get(count..).unwrap_or_default().to_vec();
+                at(&self.table_lib("table.pack", args)?, 0)
+            };
+            Some((name, Rc::new(RefCell::new(value))))
+        } else {
+            None
+        };
+        let Some(frame) = self.debug_state.locals.last_mut() else {
+            return Ok(false);
+        };
+        // VARARGPREP precedes the call hook. Its negative-index slots
+        // already exist even though ntransfer counts only fixed arguments.
+        let saved_extra = hidden_arguments.then(|| {
+            let tail = values.get(count..).unwrap_or_default();
+            frame.replace_extra(super::locals::shared_extra(tail.to_vec()))
+        });
         let registers = frame.hook_registers();
         frame.materialize();
         let slots = Rc::make_mut(&mut frame.bindings);
@@ -837,6 +924,9 @@ impl Lua {
                 names.get(i).cloned().unwrap_or_else(|| Rc::from(temporary)),
                 Rc::new(RefCell::new(at(values, i))),
             ));
+        }
+        if let Some(slot) = &vararg_slot {
+            slots.push(slot.clone());
         }
         // A Lua hook protects the entire register window. On entry to
         // fixed-arity calls, explicit surplus arguments also remain visible.
@@ -892,10 +982,25 @@ impl Lua {
             {
                 *value = slot.borrow().clone();
             }
+            if let Some(saved) = saved_extra
+                && let Some(extra) = frame.replace_extra(saved)
+            {
+                for (value, edit) in values.iter_mut().skip(count).zip(extra.borrow().iter()) {
+                    value.clone_from(edit);
+                }
+            }
             if prefix > 0 {
                 Rc::make_mut(&mut frame.bindings).truncate(base - prefix);
             }
             frame.transfer = (0, 0);
+        }
+        if result.is_ok()
+            && !hidden_arguments
+            && let Some((_, slot)) = vararg_slot
+        {
+            let value = slot.borrow().clone();
+            self.roots.value(&value);
+            self.debug_state.hook_vararg = Some((self.debug_state.stack.len(), value));
         }
         result.map(|_| true)
     }

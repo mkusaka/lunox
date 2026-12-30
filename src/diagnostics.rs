@@ -129,7 +129,10 @@ impl Lua {
     // The VM creates a diagnostic only when there is no existing
     // thrown object. Keep an allocator failure as its own error value.
     pub(super) fn generated_diagnostic(&mut self, message: &str) -> Value {
-        let value = super::bytes(message);
+        self.diagnostic_value(super::bytes(message))
+    }
+
+    pub(super) fn diagnostic_value(&mut self, value: Value) -> Value {
         #[cfg(all(feature = "c-host", target_os = "linux"))]
         if let Err(reason) = self.host_string_result(&value) {
             return self
@@ -279,27 +282,54 @@ impl Lua {
         label: Option<(&[u8], &'static str)>,
     ) -> String {
         let mut raw = prefix.unwrap_or_default();
+        let original = self.debug_state.operand_bytes(&message);
+        let body = original.as_deref().unwrap_or(message.as_bytes());
         let conversion = message == "number has no integer representation";
         if let Some((name, kind)) = label
             && (conversion || message.ends_with(" value"))
         {
             let (start, end) = if conversion {
-                message.split_at("number".len())
+                body.split_at("number".len())
             } else {
-                (message.as_str(), "")
+                (body, &b""[..])
             };
-            raw.extend_from_slice(start.as_bytes());
+            raw.extend_from_slice(start);
             raw.extend_from_slice(b" (");
             raw.extend_from_slice(kind.as_bytes());
             raw.extend_from_slice(b" '");
             raw.extend_from_slice(crate::stdlib::option_name(name));
             raw.extend_from_slice(b"')");
-            raw.extend_from_slice(end.as_bytes());
-        } else if raw.is_empty() {
+            raw.extend_from_slice(end);
+        } else if raw.is_empty() && original.is_none() {
             return message;
         } else {
-            raw.extend_from_slice(message.as_bytes());
+            raw.extend_from_slice(body);
         }
+        self.diagnostic_bytes(raw)
+    }
+
+    #[cold]
+    pub(super) fn for_error(
+        &mut self,
+        prefix: Option<Vec<u8>>,
+        err: crate::ops::ForError,
+    ) -> String {
+        let mut raw = prefix.unwrap_or_default();
+        match err {
+            crate::ops::ForError::Message(message) => raw.extend_from_slice(message.as_bytes()),
+            crate::ops::ForError::Operand(which, value) => {
+                raw.extend_from_slice(
+                    format!("bad 'for' {which} (number expected, got ").as_bytes(),
+                );
+                raw.extend_from_slice(&self.type_bytes(&value));
+                raw.push(b')');
+            }
+        }
+        self.diagnostic_bytes(raw)
+    }
+
+    #[cold]
+    fn diagnostic_bytes(&mut self, raw: Vec<u8>) -> String {
         match String::from_utf8(raw) {
             Ok(text) => text,
             Err(error) => {
@@ -313,16 +343,22 @@ impl Lua {
         }
     }
 
-    pub(super) fn diagnostic_type(&self, value: &Value) -> String {
+    #[cold]
+    pub(super) fn type_bytes(&self, value: &Value) -> Vec<u8> {
         if matches!(value, Value::Table(_) | Value::Userdata(_))
             && let Some(Value::Bytes(name)) = self.metamethod(value, "__name")
         {
-            return String::from_utf8_lossy(&name).into_owned();
+            return crate::stdlib::option_name(&name).to_vec();
         }
-        if matches!(value, Value::UpvalueId(_)) {
-            return "light userdata".into();
-        }
-        type_name(value).into()
+        type_name(value).as_bytes().to_vec()
+    }
+
+    #[cold]
+    pub(super) fn typed_message(&self, before: &[u8], value: &Value, after: &[u8]) -> String {
+        let mut raw = before.to_vec();
+        raw.extend_from_slice(&self.type_bytes(value));
+        raw.extend_from_slice(after);
+        self.debug_state.argument_text(raw)
     }
 
     #[cold]
@@ -402,11 +438,9 @@ impl Lua {
                 value,
                 Value::Table(_) | Value::Userdata(_) | Value::UpvalueId(_)
             )
+            && let Some(prefix) = message.strip_suffix(&format!("{} value", type_name(value)))
         {
-            return message.replace(
-                &format!("a {} value", type_name(value)),
-                &format!("a {} value", self.diagnostic_type(value)),
-            );
+            return self.typed_message(prefix.as_bytes(), value, b" value");
         }
         message
     }
@@ -417,7 +451,7 @@ impl Lua {
     pub(super) fn call_redirect(&self, value: &Value, redirects: &mut u8) -> Result<Value, String> {
         let next = self
             .metamethod(value, "__call")
-            .ok_or_else(|| format!("attempt to call a {} value", self.diagnostic_type(value)))?;
+            .ok_or_else(|| self.typed_message(b"attempt to call a ", value, b" value"))?;
         *redirects = next_redirect(*redirects).ok_or("'__call' chain too long")?;
         Ok(next)
     }
@@ -432,6 +466,34 @@ impl Lua {
             Value::Function(_) | Value::Native(_) => Ok(()),
             _ => self.check_call_chain(value).map(drop),
         }
+    }
+
+    // Keep the attempted receiver slots only for a rejected searcher.
+    // Raw __call lookup is side-effect free. Let the normal dispatcher
+    // produce the diagnostic, including arbitrary bytes in __name.
+    #[cfg(all(feature = "c-host", target_os = "linux"))]
+    pub(super) fn rejected_searcher(&self, target: &Value) -> Option<super::Values> {
+        let base = self.debug_state.require_base?;
+        if matches!(target, Value::Function(_) | Value::Native(_))
+            || base != self.debug_state.stack.len().checked_sub(1)?
+        {
+            return None;
+        }
+        let mut chain = vec![target.clone()];
+        let mut redirects = 0;
+        while let Some(next) = self.metamethod(chain.last()?, "__call") {
+            chain.push(next);
+            // The receiver is already on the stack at the chain limit.
+            let Some(depth) = next_redirect(redirects) else {
+                break;
+            };
+            if matches!(chain.last()?, Value::Function(_) | Value::Native(_)) {
+                return None;
+            }
+            redirects = depth;
+        }
+        chain.reverse();
+        Some(chain)
     }
 
     #[inline(never)]

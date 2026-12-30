@@ -4577,9 +4577,153 @@ static void native_cursor_quota(void) {
 
 #include "library_test.inc"
 
+static int reset_alias(lua_State *L) {
+    lua_State *alias=L;
+    lua_closethread(L,alias);
+    abort(); /* The close unwinds to the resume boundary. */
+}
+
+static void self_stack_counts(void) {
+    if (sizeof(void *)!=8 || LUA_EXTRASPACE!=8) return;
+    for (int child=0;child<2;++child) {
+        for (int grow=0;grow<2;++grow) {
+            for (int refuse=0;refuse<2;++refuse) {
+                Ledger state={0};
+                lua_State *L=lua_newstate(tracked_alloc,&state,1);
+                assert(L);
+                lua_gc(L,LUA_GCSTOP);
+                lua_State *t=child ? lua_newthread(L) : L;
+                lua_State *from=child ? L : NULL;
+                size_t before=reported_bytes(L);
+                if (grow) assert(lua_checkstack(t,400));
+                size_t initial=reported_bytes(L);
+                state.watch_stack=grow ? (401+5)*16 : 720;
+                state.refuse_shrink=refuse;
+                lua_pushcfunction(t,reset_alias);
+                int n=-1;
+                assert(lua_resume(t,from,0,&n)==LUA_OK && n==0);
+                assert(lua_status(t)==LUA_OK && !lua_gettop(t));
+                assert(state.resized==416);
+                assert(reported_bytes(L)==(refuse ? initial : before-304)+64);
+                state.refuse_shrink=0;
+                assert(lua_closethread(t,from)==LUA_OK);
+                assert(reported_bytes(L)==before-304+64);
+                lua_close(L);
+                assert(!state.live);
+            }
+        }
+    }
+}
+
+static int fail_alias_close(lua_State *L) {
+    lua_pushinteger(L,79);
+    return lua_error(L);
+}
+
+static int close_alias_argument(lua_State *L) {
+    lua_toclose(L,1);
+    return reset_alias(L);
+}
+
+static void self_stack_errors(void) {
+    if (sizeof(void *)!=8 || LUA_EXTRASPACE!=8) return;
+    for (int child=0;child<2;++child) {
+        Ledger state={0};
+        lua_State *L=lua_newstate(tracked_alloc,&state,1);
+        assert(L);
+        lua_gc(L,LUA_GCSTOP);
+        lua_State *t=child ? lua_newthread(L) : L;
+        lua_State *from=child ? L : NULL;
+        assert(lua_checkstack(t,400));
+        lua_pushcfunction(t,close_alias_argument);
+        lua_newtable(t);
+        lua_newtable(t);
+        lua_pushcfunction(t,fail_alias_close);
+        lua_setfield(t,-2,"__close");
+        lua_setmetatable(t,-2);
+        state.watch_stack=(401+5)*16;
+        int n=-1;
+        assert(lua_resume(t,from,1,&n)==LUA_ERRRUN);
+        assert(state.resized==416);
+        assert(lua_status(t)==LUA_ERRRUN && n==2 && lua_gettop(t)==2);
+        assert(lua_tointeger(t,1)==79 && lua_tointeger(t,2)==79);
+        assert(lua_closethread(t,from)==LUA_ERRRUN);
+        assert(lua_status(t)==LUA_OK && lua_gettop(t)==1 && lua_tointeger(t,1)==79);
+        assert(lua_closethread(t,from)==LUA_OK && !lua_gettop(t));
+        lua_close(L);
+        assert(!state.live);
+    }
+}
+
+static int yield_before_reset(lua_State *L) {
+    return lua_yield(L,0);
+}
+
+static void library_stack_reset(void) {
+    if (sizeof(void *)!=8 || LUA_EXTRASPACE!=8) return;
+    for (int mode=0;mode<4;++mode) {
+        for (int refuse=0;refuse<2;++refuse) {
+            Ledger state={0};
+            lua_State *L=lua_newstate(tracked_alloc,&state,1);
+            assert(L);
+            luaL_openlibs(L);
+            lua_gc(L,LUA_GCSTOP);
+            lua_State *t=lua_newthread(L);
+            assert(lua_checkstack(t,400));
+            if (mode) {
+                lua_pushcfunction(t,mode==1 ? yield_before_reset :
+                                  mode==2 ? fail_alias_close : reset_alias);
+                int n=-1;
+                int status=lua_resume(t,L,0,&n);
+                assert(status==(mode==1 ? LUA_YIELD : mode==2 ? LUA_ERRRUN : LUA_OK));
+            }
+            lua_getglobal(L,"coroutine");
+            lua_getfield(L,-1,"close");
+            lua_pushvalue(L,1);
+            state.watch_stack=mode==3 ? 416 : (401+5)*16;
+            state.refuse_shrink=refuse;
+            assert(lua_pcall(L,1,2,0)==LUA_OK);
+            assert(state.resized==416);
+            assert(lua_status(t)==LUA_OK && !lua_gettop(t));
+            assert(lua_toboolean(L,-2)==(mode!=2));
+            if (mode==2) assert(lua_tointeger(L,-1)==79);
+            state.reject=1;
+            assert(lua_checkstack(t,100)==(refuse && mode!=3));
+            state.reject=0;
+            lua_close(L);
+            assert(!state.live);
+        }
+    }
+}
+
 static int checked_entry(lua_State *L) {
     assert(lua_gettop(L)==17);
     return 0;
+}
+
+static int enter_child(lua_State *L) {
+    lua_pushcfunction(L,checked_entry);
+    for (int i=0;i<17;++i) lua_pushinteger(L,i);
+    lua_call(L,17,0);
+    return 0;
+}
+
+static void nested_stack_counts(void) {
+    if (sizeof(void *)!=8 || LUA_EXTRASPACE!=8) return;
+    for (int direct=0;direct<2;++direct) {
+        lua_State *L=luaL_newstate();
+        assert(L);
+        lua_gc(L,LUA_GCSTOP);
+        size_t before=reported_bytes(L);
+        lua_pushcfunction(L,enter_child);
+        int n=-1;
+        int status=direct ? lua_pcall(L,0,0,0) : lua_resume(L,NULL,0,&n);
+        assert(status==LUA_OK && lua_gettop(L)==0);
+        /* Two function positions plus the base and 17 arguments leave
+         * exactly 20 slots, irrespective of how the parent was entered. */
+        assert(reported_bytes(L)==before+2*64+320);
+        lua_close(L);
+    }
 }
 
 static void entry_stack_counts(void) {
@@ -5837,6 +5981,10 @@ static void alloc_test(void) {
     shutdown_main_stack();
     main_thread_counts();
     entry_stack_counts();
+    nested_stack_counts();
+    self_stack_counts();
+    self_stack_errors();
+    library_stack_reset();
     main_resume_debug();
     parked_caller_yield();
     suspended_caller_slots();

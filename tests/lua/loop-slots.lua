@@ -17,6 +17,12 @@ assert(edit(1,4,1,7,1)=="1,2")
 assert(edit(1,3,1,9,math.maxinteger)=="1,"..math.mininteger..","..(math.mininteger+1))
 assert(edit(1.0,4.0,1.0,8,0.0)=="1.0")
 assert(edit(1.0,4.0,1.0,8,2.0)=="1.0,3.0")
+-- A debugger can inject an unordered bound, index or step after FORPREP.
+for slot=7,9 do
+  assert(edit(1.0,4.0,1.0,slot,0/0)=="1.0")
+end
+assert(edit(1.0,4.0,math.huge,9,-math.huge)=="1.0")
+assert(edit(4.0,1.0,-math.huge,9,math.huge)=="4.0")
 assert(edit(4.0,1.0,-1.0,7,3.0)=="4.0,3.0")
 assert(not pcall(edit,1,4,0,7,2))
 assert(not pcall(edit,1.0,4.0,0.0,7,2.0))

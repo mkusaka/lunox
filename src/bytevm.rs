@@ -1307,7 +1307,14 @@ impl Lua {
                 if more {
                     r.concat = Some((start, right));
                 }
-                let operation = self.prepare_binary("..", r.read(left)?, r.read(right)?)?;
+                let lhs = r.read(left)?;
+                let bad = match lhs {
+                    Value::Int(_) | Value::Float(_) | Value::Bytes(_) => right,
+                    _ => left,
+                };
+                let operation = self
+                    .prepare_binary("..", lhs, r.read(right)?)
+                    .map_err(|err| self.register_error(r, bad, err))?;
                 // Temporary strings must advance incremental GC even if
                 // this loop creates no tables or closures.
                 if let Operation::Ready(Value::Bytes(data)) = &operation {
@@ -1473,7 +1480,9 @@ impl Lua {
                         Opcode::Not => "not",
                         _ => "#",
                     };
-                    let operation = self.prepare_unary(op, r.read(b)?)?;
+                    let operation = self
+                        .prepare_unary(op, r.read(b)?)
+                        .map_err(|err| self.register_error(r, b, err))?;
                     if let Some(step) = r.evaluate(operation, Destination::Register(a))? {
                         return Ok(step);
                     }
@@ -1606,9 +1615,14 @@ impl Lua {
                 Opcode::Varargprep => {
                     const PF_VATAB: u8 = 2;
                     if p.flags & PF_VATAB != 0 {
-                        let args = with_extra(extra, <[Value]>::to_vec);
-                        let packed = self.table_lib("table.pack", args)?;
-                        r.write(fixed, at(&packed, 0))?;
+                        let value = match self.debug_state.take_hook_vararg() {
+                            Some(value) => value,
+                            None => {
+                                let args = with_extra(extra, <[Value]>::to_vec);
+                                at(&self.table_lib("table.pack", args)?, 0)
+                            }
+                        };
+                        r.write(fixed, value)?;
                     }
                 }
                 Opcode::Getvarg => {
@@ -1695,7 +1709,14 @@ impl Lua {
                         r.read(a)?,
                         r.read(a + 1)?,
                         r.read(a + 2)?,
-                    )? {
+                    )
+                    .map_err(|err| {
+                        let mut prefix = self.instruction_prefix(r);
+                        if prefix.is_none() && r.function.proto.source.is_none() {
+                            prefix = Some(b"?:?: ".to_vec());
+                        }
+                        self.for_error(prefix, err)
+                    })? {
                         r.write(a, control.counter)?;
                         r.write(a + 1, control.step)?;
                         r.write(a + 2, control.index)?;

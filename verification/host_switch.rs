@@ -64,6 +64,74 @@ spec fn permission(t:&Threads,id:usize,depth:usize) -> bool {
 }
 
 impl Threads {
+    fn test_count(&self) -> (out: usize)
+        requires hash_map_inv(&self.states),self.states@.dom().len()<usize::MAX,
+        ensures
+            out>=1,
+            out==self.states@.dom().insert(0usize).len(),
+            out-1==self.states@.dom().remove(0usize).len(),
+    {
+        broadcast use {group_hash_axioms,vstd::laws_eq::group_laws_eq};
+        let ghost ids=self.states@.dom();
+        proof {
+            if ids.contains(0usize) {
+                assert(ids.remove(0usize).insert(0usize) =~= ids);
+                assert(ids.insert(0usize) =~= ids);
+            } else {
+                assert(ids.remove(0usize) =~= ids);
+            }
+        }
+        // START RUST
+        let n = self.states.len();
+        if self.states.contains_key(&0) {
+            n
+        } else {
+            n + 1
+        }
+        // END RUST
+    }
+
+    fn has_thread(&self, id: usize) -> (out: bool)
+        requires hash_map_inv(&self.states),
+        ensures out==self.states@.dom().insert(0usize).contains(id),
+    {
+        broadcast use {group_hash_axioms,vstd::laws_eq::group_laws_eq};
+        // START RUST
+        id == 0 || self.states.contains_key(&id)
+        // END RUST
+    }
+
+    // Construct the live inventory inputs of host_stack::census from
+    // any iteration order of stack overrides, including stale rows.
+    fn inventory(&self, entries:&[(usize,usize,usize)]) -> (out:(usize,Vec<bool>))
+        requires hash_map_inv(&self.states),self.states@.dom().len()<usize::MAX,
+        ensures ({
+            let live=self.states@.dom().insert(0usize);
+            &&& live.contains(0)
+            &&& live.len()==out.0+1
+            &&& out.1.len()==entries.len()
+            &&& forall |j:int| 0<=j<entries.len() ==>
+                #[trigger] out.1@[j]==live.contains(entries@[j].0)
+        }),
+    {
+        let children=self.test_count()-1;
+        let mut present=Vec::<bool>::new();
+        let mut i=0usize;
+        while i<entries.len()
+            invariant
+                hash_map_inv(&self.states),
+                i<=entries.len(),
+                present.len()==i,
+                forall |j:int| 0<=j<i ==> #[trigger] present@[j]==
+                    self.states@.dom().insert(0usize).contains(entries@[j].0),
+            decreases entries.len()-i,
+        {
+            present.push(self.has_thread(entries[i].0));
+            i+=1;
+        }
+        (children,present)
+    }
+
     fn is_yieldable(&self, id: usize, depth: usize) -> (out: bool)
         requires hash_map_inv(&self.states),hash_map_inv(&self.debug),
         ensures out==permission(self,id,depth),

@@ -20,6 +20,8 @@ KERNELS = [
     ("bytevm", "fragments/debug_join", "direct_captures"),
     ("bytevm", "joined", "live_upvalues"),
     ("coroutine", "host_status", "host_lua_status"),
+    ("coroutine", "host_switch", "test_count"),
+    ("coroutine", "host_switch", "has_thread"),
     ("coroutine", "host_switch", "is_yieldable"),
     ("coroutine", "host_switch", "enter"),
     ("coroutine", "host_switch", "leave"),
@@ -69,6 +71,9 @@ KERNELS = [
     ("debug", "hook_count", "set_host_hook"),
     ("debug", "hook_count", "count_event"),
     ("debug", "hook_count", "hook_top"),
+    ("locals", "hook_count", "edit_local"),
+    ("locals", "hook_count", "hook_gap"),
+    ("locals", "hook_count", "hook_cell"),
     ("debug", "hook_count", "hook_flags"),
     ("storage", "deferred", "compact_sparse"),
     ("storage", "deferred", "field_candidate"),
@@ -113,6 +118,7 @@ KERNELS = [
     ("host_api", "host_stack", "call_prefix"),
     ("host_api", "host_stack", "transfer_prefix"),
     ("host_api", "host_stack", "thread_prefix"),
+    ("host_api", "host_stack", "callback_target"),
     ("host_api", "host_stack", "frame_target"),
     ("host_api", "host_stack", "reserve_stack"),
     ("host_files", "host_input", "read_binding"),
@@ -259,6 +265,9 @@ KERNELS = [
     ("register_loop", "batch", "batch"),
     ("lexer", "lexer", "identifier_len"),
     ("lexer", "lexer", "literal_run"),
+    ("stdlib", "loaded_name", "option_length"),
+    ("stdlib", "radix", "radix_step"),
+    ("stdlib", "radix", "radix_integer"),
     ("stdlib", "loops", "number_space"),
     ("stdlib", "loops", "numeric_span"),
     ("lexer", "loops", "signed_digit"),
@@ -398,10 +407,15 @@ def check(module, model, name):
         host = (ROOT / "src/host_api.rs").read_text(encoding="utf8")
         wire = """            let mut error_status = 0;
             if let Err(e) = &result {
-                let error = self
-                    .pending_error
-                    .take()
-                    .unwrap_or_else(|| self.generated_diagnostic(e));
+                let error = self.pending_error.take().unwrap_or_else(|| {
+                    // A self-close unwinds past this request. Its private
+                    // signal must never allocate a guest diagnostic.
+                    if self.threads.closing_self() {
+                        bytes(e)
+                    } else {
+                        self.generated_diagnostic(e)
+                    }
+                });
                 if self.host_allocation_error(&error) {
                     error_status = 4;
                 }
@@ -556,6 +570,51 @@ def check(module, model, name):
 }"""
         if (ROOT / "src/locals.rs").read_text(encoding="utf8").count(detachment) != 1:
             raise ValueError("review detached binding and close marker order")
+        vm_source = (ROOT / "src/vm.rs").read_text(encoding="utf8")
+        registration = (
+            """    fn bind(&mut self, name: &str, value: Value) {
+        let slot = Rc::new(RefCell::new(value));
+        // Share the spelling across debug bindings, lexical scopes and
+        // captured maps. Shadowing still creates an independent cell.
+        let name: Rc<str> = Rc::from(name);
+        Rc::make_mut(&mut self.bindings).push((name.clone(), slot.clone()));
+        self.locals.insert(name, slot);
+    }""",
+            """                for (i, name) in names.iter().enumerate() {
+                    env.bind(name, at(&values, i));
+                    if closing == Some(i) {
+                        env.closing = true;
+                        closers.push(env.locals[name.as_str()].clone());
+                    }
+                }""",
+            """                        bindings.push((pc, closers.len(), name, old));""",
+            """                        let index = bindings.partition_point(|entry| entry.0 < target);
+                        if let Some(&(_, depth, _, _)) = bindings.get(index) {
+                            if depth < closers.len() {
+                                let base = env
+                                    .bindings
+                                    .len()
+                                    .checked_sub(bindings.len() - index)
+                                    .ok_or("invalid goto binding depth")?;
+                                self.leave_block(
+                                    env,
+                                    base,
+                                    closers.split_off(depth),
+                                    Ok(Flow::Continue),
+                                )?;
+                            }
+                            for (_, _, name, old) in bindings.drain(index..).rev() {
+                                Rc::make_mut(&mut env.bindings).pop();
+                                if let Some(slot) = old {
+                                    env.locals.insert(Rc::from(name.as_str()), slot);
+                                } else {
+                                    env.locals.remove(name.as_str());
+                                }
+                            }
+                            env.closing = inherited_close || !closers.is_empty();""",
+        )
+        if any(vm_source.count(fragment) != 1 for fragment in registration):
+            raise ValueError("review close marker registration and goto split")
     if name == "writes_register":
         opcode = (ROOT / "src/opcode.rs").read_text(encoding="utf8")
         names = re.findall(r'^    (\w+) => "[A-Z0-9]+",$', opcode, re.M)
@@ -800,7 +859,14 @@ def check(module, model, name):
                 if more {
                     r.concat = Some((start, right));
                 }
-                let operation = self.prepare_binary("..", r.read(left)?, r.read(right)?)?;
+                let lhs = r.read(left)?;
+                let bad = match lhs {
+                    Value::Int(_) | Value::Float(_) | Value::Bytes(_) => right,
+                    _ => left,
+                };
+                let operation = self
+                    .prepare_binary("..", lhs, r.read(right)?)
+                    .map_err(|err| self.register_error(r, bad, err))?;
                 // Temporary strings must advance incremental GC even if
                 // this loop creates no tables or closures.
                 if let Operation::Ready(Value::Bytes(data)) = &operation {
@@ -1857,6 +1923,18 @@ impl HostStrings {
                     visit(&slot.borrow());
                 }
             }
+            #[cfg(all(feature = "c-host", target_os = "linux"))]
+            for marker in &debug.require_closers {
+                visit(&marker.borrow());
+            }
+            #[cfg(feature = "c-host")]
+            if let Some(base) = debug.require_base
+                && let Some(callers) = debug.locals.get(base..debug.locals.len().saturating_sub(1))
+            {
+                for frame in callers {
+                    frame.trace_caller(&mut visit);
+                }
+            }
             for value in &debug.stack {
                 visit(value);
             }
@@ -1883,6 +1961,16 @@ impl HostStrings {
     }"""
         if re.sub(r"(?m)^ *//[^\n]*\n", "", coroutine).count(trace) != 1:
             raise ValueError("thread slot or activation trace changed")
+        caller_trace = """    pub(super) fn trace_caller(&self, visit: &mut impl FnMut(&Value)) {
+        for (_, slot) in self.bindings.iter() {
+            visit(&slot.borrow());
+        }
+        if let Some(extra) = &self.extra {
+            extra.borrow().iter().for_each(visit);
+        }
+    }"""
+        if (ROOT / "src/locals.rs").read_text(encoding="utf8").count(caller_trace) != 1:
+            raise ValueError("restored native caller slot or vararg trace changed")
         thread_filter = """    pub(super) fn retain(&mut self, mut live: impl FnMut(usize) -> bool) {
         self.states.retain(|id, _| live(*id));
         self.debug.retain(|id, _| live(*id));
@@ -2189,6 +2277,8 @@ impl HostStrings {
                 self.threads.swap_peer_slots(id, &mut slots);
             }
             let result = self.close_target(id, id == 0, false)?;
+            #[cfg(target_os = "linux")]
+            self.host_reset_stack(id)?;
             self.threads.test_slots.remove(&id);
             return Ok(result);
         }
@@ -2336,28 +2426,23 @@ impl HostStrings {
             let Some(slot) = values.get_mut((n.unsigned_abs() - 1) as usize) else {
                 return Ok(vec![Value::Nil]);
             };
-            let name = bytes("(vararg)");
-            if let Some(v) = replacement {
-                *slot = v;
-                return Ok(vec![name]);
-            }
-            return Ok(vec![name, slot.clone()]);
+            return Ok(edit_local(bytes("(vararg)"), slot, replacement));
         }
         let Some((name, slot)) = frame.bindings.get(index) else {
             if n > 0
                 && let Some(window) = &mut state.hook_window
-                && state.stack.len().checked_sub(level) == Some(window.depth)
+                && let Some(cell) = hook_cell(
+                    state.stack.len(),
+                    level,
+                    window.depth,
+                    frame.bindings.len(),
+                    index,
+                )
             {
-                let live = frame.bindings.len();
-                window.expand(&self.functions, live);
+                window.expand(&self.functions, frame.bindings.len());
                 let mut cells = window.cells.borrow_mut();
-                if let Some(slot) = cells.get_mut(index - live) {
-                    let name = bytes("(temporary)");
-                    if let Some(v) = replacement {
-                        *slot = v;
-                        return Ok(vec![name]);
-                    }
-                    return Ok(vec![name, slot.clone()]);
+                if let Some(slot) = cells.get_mut(cell) {
+                    return Ok(edit_local(bytes("(temporary)"), slot, replacement));
                 }
             }
             return Ok(vec![Value::Nil]);
@@ -2633,6 +2718,14 @@ impl HostStrings {
         while !self.debug_state.stack.is_empty() {
             self.debug_state.pop();
         }
+        #[cfg(all(feature = "c-host", target_os = "linux"))]
+        if !self.debug_state.require_closers.is_empty() {
+            // Failure capture encounters nested require frames innermost
+            // first. unwind consumes from the opposite end.
+            let mut markers = std::mem::take(&mut self.debug_state.require_closers);
+            markers.reverse();
+            outcome = self.unwind(markers, outcome);
+        }
         for activation in stack.into_iter().rev() {
             if let Activation::Api(frame) = activation {
                 outcome = frame.close(self, outcome);
@@ -2651,6 +2744,25 @@ impl HostStrings {
         }
         outcome
     }"""
+        require_box = """            if frame.promoted {
+                // A failed unprotected search retains the promoted box in
+                // its live C slot. A later debug.setlocal redirects __close.
+                if result.is_err()
+                    && self.debug_state.require_base.is_some()
+                    && self.debug_state.retry_depth == Some(self.native_depth)
+                    && self.debug_state.failed.is_some()
+                    && !self.threads.closing_self()
+                    && self.threads.peer_failure.as_ref().is_some_and(|failure| {
+                        failure.id == self.threads.current && failure.deferred.is_empty()
+                    })
+                {
+                    self.debug_state.require_closers.push(frame.marker);
+                    return result;
+                }
+                return self.unwind(vec![frame.marker], result);
+            }"""
+        if (ROOT / "src/package.rs").read_text(encoding="utf8").count(require_box) != 1:
+            raise ValueError("review deferred require buffer ownership")
         if coroutine.count(select_base) != 1 or coroutine.count(finish_close) != 1:
             raise ValueError("review base marker selection and activation close order")
         bytevm = (ROOT / "src/bytevm.rs").read_text(encoding="utf8")
@@ -2832,6 +2944,16 @@ impl HostStrings {
                 or rust.count("let f = &state.stack[index];") != 1):
             raise ValueError("review lua_getinfo level selection")
     if name == "frame_level":
+        blocks = re.findall(r"^// BEGIN HookSlots\n(.*?)^// END HookSlots$", verus, re.M | re.S)
+        if len(blocks) != 1:
+            raise ValueError("expected one host hook slot projection")
+        excerpt = "\n".join(line[2:].removeprefix(" ") for line in blocks[0].splitlines())
+        peer = (ROOT / "src/host_api.rs").read_text()
+        capture = "let mut hook = host_debug::HookSlots::capture(self, s);"
+        sync = "if let Some(hook) = &mut hook {\n                hook.sync(s);"
+        if (rust.count(excerpt) != 1 or peer.count(capture) != 1 or peer.count(sync) != 1
+                or peer.index(capture) >= peer.index(sync)):
+            raise ValueError("review C hook slots and API writeback")
         if (rust.count("let level = frame_level(depth(vm, thread), id).ok_or(") != 1
                 or rust.count("let Some(index) = super::super::debug::frame_index(depth(vm, thread), a)") != 1
                 or rust.count("(index + 1) as i64") != 1
@@ -2878,6 +3000,18 @@ impl HostStrings {
         body = rust[rust.index("    fn info(&mut self,"):rust.index("    pub(super) fn debug_library(")]
         if any(body.count(x) != 1 for x in order) or sorted(order, key=body.index) != order:
             raise ValueError("review debug option and stack-level validation order")
+    if name == "hook_gap":
+        expansion = """        if let Some(id) = self.source.take()
+            && let Some(Some(closure)) = functions.get(id)
+            && let Ok(frame) = closure.compile_frame()
+        {
+            let gap = hook_gap(frame.proto.max_stack, live);
+            let mut cells = self.cells.borrow_mut();
+            cells.resize(gap + 1, Value::Nil);
+            cells.swap(0, gap);
+        }"""
+        if rust.count(expansion) != 1 or rust.count("window.expand(") != 1:
+            raise ValueError("review on-demand source register projection")
     if name == "hook_top":
         order = (
             "let base = slots.len();",
@@ -2893,6 +3027,15 @@ impl HostStrings {
         if (any(transfer.count(step) != 1 for step in order)
                 or tuple(sorted(order, key=transfer.index)) != order):
             raise ValueError("review register protection and hook writeback")
+        extra = """            if let Some(saved) = saved_extra
+                && let Some(extra) = frame.replace_extra(saved)
+            {
+                for (value, edit) in values.iter_mut().skip(count).zip(extra.borrow().iter()) {
+                    value.clone_from(edit);
+                }
+            }"""
+        if transfer.count(extra) != 1 or transfer.index(extra) < transfer.index(order[-1]):
+            raise ValueError("review separate negative-index writeback")
     if name == "hook_flags":
         clauses = """        while i < mask.len() && mask[i] != 0
             invariant
@@ -3052,6 +3195,30 @@ impl HostStrings {
     if name == "constant_words":
         if rust.count("const SMALL: usize = 8;") != 1:
             raise ValueError("compiler inline literal capacity changed")
+    if name == "callback_target":
+        resume = (ROOT / "src/coroutine.rs").read_text(encoding="utf8")
+        direct = """            let thread = self.threads.current;
+            let prefix = thread_prefix(&self.peer.as_ref().unwrap().call_bases, thread);
+            if prefix != 0 && !self.callback_space(thread, prefix, args.len())? {
+                self.host_quota_error()?;
+            }"""
+        fresh = """        if needs_body
+            && let Some(Value::Function(function)) = slots.last()
+            && matches!(self.callbacks.get(function), Some(super::Callback::Peer(h)) if *h > 0)
+            && !self.callback_space(id, slots.len(), nargs)?
+        {
+            let memory = bytes("not enough memory");
+            self.begin_refusal_reset(id, memory.clone());
+            slots.extend(args);
+            slots.push(memory);
+            let n = resume_count(true, false, slots.len(), 0).ok_or("stack overflow")?;
+            return Ok((4, n.to_le_bytes().to_vec()));
+        }
+        if needs_body && let Some(body) = slots.pop() {"""
+        if (rust.count(direct) != 1 or resume.count(fresh) != 1
+                or rust.count("let target = callback_target(prefix, values, capacity)") != 1
+                or rust.count("self.grow_host_stack(id, target)") != 1):
+            raise ValueError("review C entry frame reservation and refusal")
     if name == "thread_baseline":
         stacks = """    pub(super) fn thread_cost(&self, threads: &super::coroutine::Threads) -> u128 {
         let mut total = thread_baseline(threads.test_count() - 1);
@@ -3164,7 +3331,10 @@ impl HostStrings {
             if source.count("const NATIVE_LIMIT: usize = 200;") != 1:
                 raise ValueError("review handler overflow and reserve depth")
         diagnostic = """    pub(super) fn generated_diagnostic(&mut self, message: &str) -> Value {
-        let value = super::bytes(message);
+        self.diagnostic_value(super::bytes(message))
+    }
+
+    pub(super) fn diagnostic_value(&mut self, value: Value) -> Value {
         #[cfg(all(feature = "c-host", target_os = "linux"))]
         if let Err(reason) = self.host_string_result(&value) {
             return self
@@ -3374,6 +3544,7 @@ impl HostStrings {
         for label, source, signature in (
             ("REDIRECT", rust, "pub(super) fn call_redirect"),
             ("PREFLIGHT", rust, "pub(super) fn check_call_chain"),
+            ("SEARCHER", rust, "pub(super) fn rejected_searcher"),
             ("PEER", debug, "fn peer_entry"),
         ):
             block = rf"^    // BEGIN {label}\n(.*?)^    // END {label}$"
@@ -3419,9 +3590,17 @@ if let Err(message) = &method
     // including receivers inserted by earlier redirects.
     let id = failure.id;
     let mut slots = self.threads.peer_prefix.remove(&id).unwrap_or_default();
+    // A missing handler inserts nothing. An overlong
+    // chain already inserted the final raw handler.
+    slots.extend(self.metamethod(&target, "__call"));
     slots.push(target);
     slots.extend(args);
-    let error = self.generated_diagnostic(message);
+    // No debug_call ran to restore a binary __name.
+    let error = if let Some(raw) = self.debug_state.operand_bytes(message) {
+        self.diagnostic_value(Value::bytes(raw.into_vec()))
+    } else {
+        self.generated_diagnostic(message)
+    };
     if !self.host_allocation_error(&error) {
         slots.push(error.clone());
     }
@@ -3553,6 +3732,40 @@ let method = method?;
         excerpt = "".join(line.removeprefix("    // ") for line in blocks[0].splitlines(True))
         if not methods[0].endswith(indent(excerpt, " " * 8) + "    }"):
             raise ValueError("review sparse compaction, insertion and revival against the model")
+    if name == "option_length":
+        step = """        while n < bytes.len() && bytes[n] != 0
+            invariant
+                n<=bytes.len(),
+                forall |i:int| 0<=i<n ==> #[trigger] bytes@[i]!=0,
+            decreases bytes.len()-n,
+        {"""
+        if verus.count(step) != 1:
+            raise ValueError("review C string termination and slice boundaries")
+        verus = verus.replace(step, "        while n < bytes.len() && bytes[n] != 0 {")
+    if name == "radix_integer":
+        step = """        while i < bytes.len()
+            invariant
+                2<=base<=36, 0<bytes.len(), i<=bytes.len(),
+                prefix(bytes@,i as nat,base)==Some(value),
+            decreases bytes.len()-i,
+        {
+            let parsed = radix_step(value, base, bytes[i]);
+            proof {
+                let n=(i+1) as nat;
+                assert((n-1) as nat==i);
+                assert(bytes@[n-1]==bytes@[i as int]);
+                assert(prefix(bytes@,n,base)==parsed);
+                if parsed.is_none() {
+                    reject(bytes@,n,bytes@.len(),base);
+                }
+            }
+            value = parsed?;"""
+        if (verus.count(step) != 1
+                or rust.count("return radix_integer(&bytes[lo..hi], radix, negative).map(Int);") != 1
+                or rust.count("if !(2..=36).contains(&radix)") != 1):
+            raise ValueError("review explicit-base routing and digit recurrence")
+        verus = verus.replace(step, """        while i < bytes.len() {
+            value = radix_step(value, base, bytes[i])?;""")
     if name == "numeric_span":
         # Only annotations may differ inside the two trimming scans.
         for annotation in (
@@ -4037,6 +4250,8 @@ let method = method?;
             functions.push(id);"""
         if release.count(table) != 1 or release.count(function) != 1:
             raise ValueError("review cleanup before free list publication")
+    if model == "host_switch" and name in ("test_count", "has_thread"):
+        rust = rust.replace(f"pub(super) fn {name}(", f"fn {name}(")
     if name == "is_yieldable":
         observe = "Value::Bool(self.threads.is_yieldable(id, self.depth))"
         if rust.count(observe) != 1:
@@ -4101,7 +4316,7 @@ let method = method?;
             rust = rust.replace("seed = RandomState::new().hash_one(0_u64) as u32;",
                                 "seed = self.next_seed();")
     if name in ("sort_get", "sort_swap", "partition", "sort_range", "identity",
-                "host_lua_status", "is_yieldable", "enter", "leave", "switch",
+                "host_lua_status", "test_count", "has_thread", "is_yieldable", "enter", "leave", "switch",
                 "value", "sequence_read", "copy_index",
                 "close_metamethod", "protected_error", "set_host_hook", "frame", "mark", "restore", "finish_mark", "batch", "pop_from", "pause_hook", "take_destination",
                 "threshold", "due", "charges_until_due", "forget_wrapper", "truncate", "accept", "complete", "evaluate"):

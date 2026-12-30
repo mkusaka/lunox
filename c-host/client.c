@@ -417,6 +417,7 @@ static void send_context(lua_State *L,int64_t tid) {
     shared(main)->peer_custom=(int)custom;
 }
 
+static size_t reset_stack_size(lua_State *L);
 static int dispatch_hook(lua_State *L, int64_t handle);
 static int foreign_close(lua_State *,int64_t);
 
@@ -1038,6 +1039,18 @@ retry_request:
             }
             unsigned char reply[40]="linestack";
             int64_t actual=t ? t->stack.bytes : 0;
+            memcpy(reply+16,&actual,8);
+            if (!transfer(L->fd,reply,sizeof(reply),1)) abort();
+            continue;
+        }
+        if (status == LX_RESET_STACK) {
+            /* Self-close unwinds past lua_closethread. The worker has
+             * now finished the close methods and needs the actual size. */
+            lua_State *t=try_thread_state(L,value);
+            if (!t) abort();
+            (void)reset_stack_size(t);
+            unsigned char reply[40]="resetstack";
+            int64_t actual=t->stack.bytes;
             memcpy(reply+16,&actual,8);
             if (!transfer(L->fd,reply,sizeof(reply),1)) abort();
             continue;

@@ -560,6 +560,14 @@ impl Lua {
         self.capture_native(function, WRAP_ENTRY, Thread(thread))
     }
 
+    pub(super) fn host_require_target(&self, target: &Value) -> bool {
+        let Function(id) = target else {
+            return false;
+        };
+        matches!(self.callbacks.get(id), Some(Callback::Peer(handle))
+            if *handle < 0 && self.native_id("require") == Ok(*handle))
+    }
+
     fn native_id(&self, name: &str) -> Result<i64> {
         let index = self
             .peer
@@ -644,7 +652,23 @@ impl Lua {
             if pattern {
                 return self.call_gmatch(state);
             }
-            return self.call_random(name, state, &args);
+            // Captured random closures run here without a host_finish
+            // round trip. Both append results above all input arguments.
+            let results = self.call_random(name, state, &args)?;
+            if self.debug_state.hook_mask & 2 != 0
+                && !self.debug_state.busy
+                && self.debug_state.stack.last() == Some(&Function(id))
+                && let Some(frame) = self.debug_state.locals.last_mut()
+            {
+                let temporary: Rc<str> = Rc::from("(C temporary)");
+                let slots = Rc::make_mut(&mut frame.bindings);
+                slots.clear();
+                slots.extend(
+                    args.into_iter()
+                        .map(|value| (temporary.clone(), Rc::new(RefCell::new(value)))),
+                );
+            }
+            return Ok(results);
         }
         let mut s = ApiStack::new(&[], vec![])?;
         if args.len() > MAX {
@@ -668,7 +692,7 @@ impl Lua {
             handle,
             &(self.threads.current as i64).to_le_bytes(),
         )?;
-        self.host_session(&mut s)
+        self.host_callback_session(&mut s, vec![])
     }
     pub(super) fn host_allocation_error(&self, error: &Value) -> bool {
         matches!(error, Bytes(s) if self.peer.as_ref().is_some_and(|peer| {
@@ -826,7 +850,24 @@ impl Lua {
             handle,
             &(self.threads.current as i64).to_le_bytes(),
         )?;
-        self.host_run(s, closing, None)
+        self.host_callback_session(s, closing)
+    }
+
+    // Direct calls already park the callee's function slot. A resumed
+    // callback instead gets its own base, including any pre-resume
+    // values. A nested call sees this base even after a continuation.
+    fn host_callback_session(&mut self, s: &mut ApiStack, closing: Vec<usize>) -> Result<Values> {
+        let id = self.threads.current;
+        let peer = self.peer.as_mut().ok_or("no host")?;
+        if !matches!(&self.threads.peer_failure, Some(f) if f.id == id)
+            || thread_prefix(&peer.call_bases, id) != 0
+        {
+            return self.host_run(s, closing, None);
+        }
+        peer.call_bases.push((id, self.threads.resumed_prefix(id)));
+        let outcome = self.host_run(s, closing, None);
+        self.peer.as_mut().unwrap().call_bases.pop();
+        outcome
     }
     // A yielding call unwinds the original C invocation. A protected error
     // in a yieldable function also resumes through k, even without a yield.
@@ -1138,6 +1179,31 @@ impl Lua {
     #[cfg(target_os = "linux")]
     pub(super) fn host_new_closure(&mut self, id: usize, slots: usize) -> Result<()> {
         self.host_register_object(super::gc::Object::Function(id), [slots as u64, 0])
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) fn host_reset_stack(&mut self, id: usize) -> Result<()> {
+        let Some(peer) = self.peer.as_mut() else {
+            return Ok(());
+        };
+        if !peer.thread_handles.contains(&id) {
+            return Ok(());
+        }
+        let tid = i64::try_from(id).map_err(|_| "invalid reset thread")?;
+        send(Reply::ResetStack, tid, &[])?;
+        let (op, actual, reserved, data) = receive().map_err(|e| e.to_string())?;
+        let sizes = peer.stack_bytes.entry(id).or_insert((720, 0));
+        // A refused shrink retains the previous capacity. Keep cached
+        // CallInfo bytes independent of the resized stack.
+        if op != "resetstack"
+            || reserved != 0
+            || !data.is_empty()
+            || (actual != 416 && usize::try_from(actual) != Ok(sizes.0))
+        {
+            return Err("invalid stack reset reply".into());
+        }
+        sizes.0 = actual as usize;
+        Ok(())
     }
 
     // In-process clients need a stable thread address and a copy of the
@@ -1544,10 +1610,15 @@ impl Lua {
             }
             let mut error_status = 0;
             if let Err(e) = &result {
-                let error = self
-                    .pending_error
-                    .take()
-                    .unwrap_or_else(|| self.generated_diagnostic(e));
+                let error = self.pending_error.take().unwrap_or_else(|| {
+                    // A self-close unwinds past this request. Its private
+                    // signal must never allocate a guest diagnostic.
+                    if self.threads.closing_self() {
+                        bytes(e)
+                    } else {
+                        self.generated_diagnostic(e)
+                    }
+                });
                 if self.host_allocation_error(&error) {
                     error_status = 4;
                 }

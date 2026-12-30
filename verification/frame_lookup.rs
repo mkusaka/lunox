@@ -182,3 +182,117 @@ verus! {
         out
     }
 }
+
+// Independent register cells. Tags denote representation identities,
+// which distinguish signed zero and externally owned byte strings.
+mod hook_slots {
+use super::*;
+verus! {
+    spec fn chosen(old_value:u64, local:u64, stack:u64) -> u64 {
+        if stack!=old_value {stack} else {local}
+    }
+
+    // A child callback may use setlocal while a host request is active.
+    // An actual API overwrite wins. A second sync has no further effect.
+    proof fn priority(before:u64,local:u64,stack:u64)
+        ensures
+            stack!=before ==> chosen(before,local,stack)==stack,
+            stack==before ==> chosen(before,local,stack)==local,
+            ({
+                let x=chosen(before,local,stack);
+                chosen(x,x,x)==x
+            }),
+    {}
+
+    fn sync(before:&mut Vec<u64>,local:&mut Vec<u64>,stack:&mut Vec<u64>)
+        requires old(before).len()==old(local).len(),
+        ensures
+            final(before).len()==old(before).len(),
+            final(local).len()==old(local).len(),
+            final(stack).len()==old(stack).len(),
+            forall |j:int| 0<=j<old(local).len() && j<old(stack).len() ==> {
+                let x=chosen(old(before)@[j],old(local)@[j],old(stack)@[j]);
+                &&& #[trigger] final(local)@[j]==x
+                &&& final(stack)@[j]==x
+                &&& final(before)@[j]==x
+            },
+            forall |j:int| old(stack).len()<=j<old(local).len() ==> (
+                #[trigger] final(local)@[j]==old(local)@[j] &&
+                final(before)@[j]==old(before)@[j]),
+            forall |j:int| old(local).len()<=j<old(stack).len() ==>
+                #[trigger] final(stack)@[j]==old(stack)@[j],
+    {
+        let mut i=0usize;
+        while i<local.len() && i<stack.len()
+            invariant
+                i<=local.len()==before.len(),
+                i<=stack.len(),
+                local.len()==old(local).len(),
+                before.len()==old(before).len(),
+                stack.len()==old(stack).len(),
+                forall |j:int| 0<=j<before.len() ==> #[trigger] before@[j]==
+                    if j<i {chosen(old(before)@[j],old(local)@[j],old(stack)@[j])}
+                    else {old(before)@[j]},
+                forall |j:int| 0<=j<local.len() ==> #[trigger] local@[j]==
+                    if j<i {chosen(old(before)@[j],old(local)@[j],old(stack)@[j])}
+                    else {old(local)@[j]},
+                forall |j:int| 0<=j<stack.len() ==> #[trigger] stack@[j]==
+                    if j<i {chosen(old(before)@[j],old(local)@[j],old(stack)@[j])}
+                    else {old(stack)@[j]},
+            decreases local.len()-i,
+        {
+            assert(local@[i as int]==old(local)@[i as int]);
+            assert(before@[i as int]==old(before)@[i as int]);
+            assert(stack@[i as int]==old(stack)@[i as int]);
+            if before[i]!=stack[i] {
+                local.set(i,stack[i]);
+                before.set(i,stack[i]);
+            } else if before[i]!=local[i] {
+                stack.set(i,local[i]);
+                before.set(i,local[i]);
+            }
+            i+=1;
+        }
+    }
+}
+}
+
+// BEGIN HookSlots
+// pub(in super::super) fn unchanged(left: &Value, right: &Value) -> bool {
+//     match (left, right) {
+//         (Float(a), Float(b)) => a.to_bits() == b.to_bits(),
+//         (Bytes(a), Bytes(b)) => Rc::ptr_eq(a, b),
+//         _ => left == right,
+//     }
+// }
+//
+// pub(super) struct HookSlots(Vec<(super::super::Slot, Value)>);
+//
+// impl HookSlots {
+//     pub(super) fn capture(vm: &Lua, stack: &ApiStack) -> Option<Self> {
+//         // Call and return hooks can edit transfers through the API
+//         // stack too. Only the separate yield operation needs permission.
+//         if stack.status != "HOOK" {
+//             return None;
+//         }
+//         let frame = vm.debug_state.locals.last()?;
+//         let slots = frame
+//             .bindings
+//             .iter()
+//             .map(|(_, slot)| (slot.clone(), slot.borrow().clone()));
+//         Some(Self(slots.collect()))
+//     }
+//
+//     pub(super) fn sync(&mut self, stack: &mut ApiStack) {
+//         for ((slot, before), value) in self.0.iter_mut().zip(&mut stack.values) {
+//             if !unchanged(before, value) {
+//                 slot.replace(value.clone());
+//                 *before = value.clone();
+//             } else if !unchanged(before, &slot.borrow()) {
+//                 *value = slot.borrow().clone();
+//                 *before = value.clone();
+//             }
+//         }
+//     }
+// }
+// END HookSlots

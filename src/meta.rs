@@ -684,12 +684,13 @@ impl Lua {
                 std::mem::swap(&mut a, &mut b);
             }
             if matches!(op, "<" | ">" | "<=" | ">=") {
-                let (left, right) = (self.diagnostic_type(&a), self.diagnostic_type(&b));
-                return Err(if left == right {
-                    format!("attempt to compare two {left} values")
+                let (left, right) = (self.type_bytes(&a), self.type_bytes(&b));
+                let raw = if left == right {
+                    [b"attempt to compare two ".as_slice(), &left, b" values"].concat()
                 } else {
-                    format!("attempt to compare {left} with {right}")
-                });
+                    [b"attempt to compare ".as_slice(), &left, b" with ", &right].concat()
+                };
+                return Err(self.debug_state.argument_text(raw));
             }
             if op != ".." && matches!((&a, &b), (Value::Bytes(_), _) | (_, Value::Bytes(_))) {
                 let operand = if number(&a) { &b } else { &a };
@@ -698,9 +699,10 @@ impl Lua {
                 } else {
                     "arithmetic"
                 };
-                return Err(format!(
-                    "attempt to perform {kind} on a {} value",
-                    self.diagnostic_type(operand)
+                return Err(self.typed_message(
+                    format!("attempt to perform {kind} on a ").as_bytes(),
+                    operand,
+                    b" value",
                 ));
             }
             let operand = if stringlike(&a) { &b } else { &a };

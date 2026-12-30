@@ -48,7 +48,11 @@ impl Control {
         }
     }
 
-    pub fn prepare(initial: Value, limit: Value, step: Value) -> Result<Option<Self>, String> {
+    pub fn prepare(
+        initial: Value,
+        limit: Value,
+        step: Value,
+    ) -> Result<Option<Self>, crate::ops::ForError> {
         let (index, limit, step) = crate::ops::numeric_for(initial, limit, step)?;
         let counter = match (&index, limit, &step) {
             (Int(start), bound, Int(delta)) => {
@@ -60,7 +64,7 @@ impl Control {
                         };
                         end
                     }
-                    _ => return Err("invalid numeric limit".into()),
+                    _ => return Err(crate::ops::ForError::Message("invalid numeric limit")),
                 };
                 let Some(remaining) = integer_remaining(*start, end, *delta) else {
                     return Ok(None);
@@ -73,7 +77,7 @@ impl Control {
                 }
                 Float(end)
             }
-            _ => return Err("invalid numeric loop".into()),
+            _ => return Err(crate::ops::ForError::Message("invalid numeric loop")),
         };
         Ok(Some(Self {
             counter,
@@ -92,7 +96,12 @@ impl Control {
                 *x = next;
             }
             (Float(end), Float(delta), Float(x)) => {
-                let next = *x + delta;
+                // Lua stops when the sum is unordered. Keep the original index
+                // (including its NaN payload) without evaluating an invalid sum.
+                if x.is_nan() || delta.is_nan() || (x.is_infinite() && *x == -*delta) {
+                    return Ok(false);
+                }
+                let next = *x + *delta;
                 let active = if *delta > 0.0 {
                     next <= *end
                 } else {
@@ -111,16 +120,22 @@ impl Control {
 
 #[test]
 fn extreme_counts_and_rounding() -> Result<(), String> {
-    let mut all = Control::prepare(Int(i64::MIN), Int(i64::MAX), Int(1))?.unwrap();
+    let mut all = Control::prepare(Int(i64::MIN), Int(i64::MAX), Int(1))
+        .unwrap()
+        .unwrap();
     assert_eq!(all.counter, Int(-1));
     assert!(all.advance()?);
     assert_eq!(all.counter, Int(-2));
-    let mut desc = Control::prepare(Int(i64::MAX), Int(i64::MIN), Int(i64::MIN))?.unwrap();
+    let mut desc = Control::prepare(Int(i64::MAX), Int(i64::MIN), Int(i64::MIN))
+        .unwrap()
+        .unwrap();
     assert!(desc.advance()?);
     assert_eq!(desc.index, Int(-1));
     assert!(!desc.advance()?);
     for (limit, step, end) in [(2.99, 1, 2), (-2.99, -1, -2)] {
-        let mut c = Control::prepare(Int(0), Float(limit), Int(step))?.unwrap();
+        let mut c = Control::prepare(Int(0), Float(limit), Int(step))
+            .unwrap()
+            .unwrap();
         while c.advance()? {}
         assert_eq!(c.index, Int(end));
     }
@@ -259,7 +274,13 @@ fn float_slots_after_debug_edit() {
     let step = f64::from_bits(kani::any());
     let index = f64::from_bits(kani::any());
     let mut control = Control::from_slots([Float(limit), Float(step), Float(index)]);
-    let sum = index + step;
+    // Characterize undefined sums independently by the IEEE encodings.
+    let magnitude = |x: f64| x.to_bits() & (u64::MAX >> 1);
+    let inf = f64::INFINITY.to_bits();
+    let unordered = magnitude(index) > inf
+        || magnitude(step) > inf
+        || (magnitude(index) == inf && (index.to_bits() ^ step.to_bits()) == 1 << 63);
+    let sum = if unordered { f64::NAN } else { index + step };
     let keep = if 0.0 < step {
         sum <= limit
     } else {
@@ -279,6 +300,76 @@ fn float_slots_after_debug_edit() {
     assert_eq!(result.to_bits(), if keep { sum } else { index }.to_bits());
 }
 
+// The C VM expects well-typed control slots. Lunox also defines rejection
+// of malformed triples. Preserve the exact payload, even for signaling NaNs.
+#[cfg(any(test, kani))]
+fn check_rejected_slots(kinds: [u8; 3], bits: [u64; 3]) {
+    fn slot(kind: u8, payload: u64) -> Value {
+        match kind {
+            0 => Int(payload as i64),
+            1 => Float(f64::from_bits(payload)),
+            _ => Value::Table(payload as usize),
+        }
+    }
+    fn preserved(value: Value, kind: u8, payload: u64) -> bool {
+        match value {
+            Int(i) => kind == 0 && i as u64 == payload,
+            Float(f) => kind == 1 && f.to_bits() == payload,
+            Value::Table(t) => kind >= 2 && t == payload as usize,
+            _ => false,
+        }
+    }
+    if kinds == [0; 3] || kinds == [1; 3] {
+        return;
+    }
+    let mut state = Control::from_slots([
+        slot(kinds[0], bits[0]),
+        slot(kinds[1], bits[1]),
+        slot(kinds[2], bits[2]),
+    ]);
+    assert!(state.advance().is_err());
+    assert!(preserved(state.counter, kinds[0], bits[0]));
+    assert!(preserved(state.step, kinds[1], bits[1]));
+    assert!(preserved(state.index, kinds[2], bits[2]));
+}
+
+#[cfg(kani)]
+#[kani::proof]
+fn malformed_slot_transition_is_atomic() {
+    check_rejected_slots(kani::any(), kani::any());
+}
+
+#[test]
+fn mixed_numeric_slots_reject_before_writing() {
+    for a in 0..3 {
+        for b in 0..3 {
+            for c in 0..3 {
+                check_rejected_slots([a, b, c], [0x7ff0_0000_0000_0011, u64::MAX, 1 << 63]);
+            }
+        }
+    }
+}
+
+#[test]
+fn unordered_float_advance_preserves_index_bits() {
+    for bits in [0x7ff0_0000_0000_0001, 0xfff8_0000_0000_0042] {
+        let nan = f64::from_bits(bits);
+        for (index, step) in [
+            (nan, 1.0),
+            (-0.0, nan),
+            (f64::INFINITY, f64::NEG_INFINITY),
+            (f64::NEG_INFINITY, f64::INFINITY),
+        ] {
+            let mut control = Control::from_slots([Float(0.0), Float(step), Float(index)]);
+            assert!(!control.advance().unwrap());
+            let Float(after) = control.index else {
+                panic!("index type changed")
+            };
+            assert_eq!(index.to_bits(), after.to_bits());
+        }
+    }
+}
+
 #[test]
 fn limit_rounding_at_every_binary_exponent() {
     for exponent in 0..=2047_u64 {
@@ -290,4 +381,39 @@ fn limit_rounding_at_every_binary_exponent() {
             }
         }
     }
+}
+
+// Invalid operands keep their identity until the VM resolves __name.
+// Include a failed conversion in each position and both zero signs.
+#[cfg(kani)]
+#[kani::proof]
+fn for_conversion_precedence() {
+    use crate::Value::Table;
+    use crate::ops::{ForError, numeric_for};
+    fn input(kind: u8, id: usize) -> Value {
+        match kind {
+            0 => Table(id),
+            1 => Int(0),
+            2 => Int(1),
+            3 => Float(-0.0),
+            _ => Float(1.0),
+        }
+    }
+    let [a, b, c] = kani::any::<[u8; 3]>();
+    let result = numeric_for(input(a, 1), input(b, 2), input(c, 3));
+    let integer = (1..=2).contains(&a) && (1..=2).contains(&c);
+    let expected = if integer && c == 1 {
+        Some(ForError::Message("'for' step is zero"))
+    } else if b == 0 {
+        Some(ForError::Operand("limit", Table(2)))
+    } else if c == 0 {
+        Some(ForError::Operand("step", Table(3)))
+    } else if a == 0 {
+        Some(ForError::Operand("initial value", Table(1)))
+    } else if c == 1 || c == 3 {
+        Some(ForError::Message("'for' step is zero"))
+    } else {
+        None
+    };
+    assert_eq!(result.err(), expected);
 }
