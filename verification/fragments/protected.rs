@@ -279,3 +279,6 @@ mod pending;
 
 #[path = "ordinary.rs"]
 mod ordinary;
+
+#[path = "retry.rs"]
+mod retry;

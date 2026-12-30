@@ -131,3 +131,19 @@ through the heap snapshot at its own callback. These snapshots may
 differ arbitrarily, subject to address validity. Static close traces
 project the cell to its value at dispatch. The proof abstracts over
 reference counting, register detachment, debugger writes and collection.
+
+### Reentrant message handlers
+
+[The retry proof](fragments/retry.rs) checks the production depth step
+for every machine-sized starting depth. Lua's native entry at depth 200
+raises overflow before executing the handler. Depth 201 receives that
+error and depth 220 ends recovery. Starting from depth 3 therefore
+allows 196 regular calls and 19 reserve calls. The reserve also covers
+a handler that fails on overflow itself.
+
+For a sequence of callback reports, `retry` proves the depth and argument
+at each attempt, stopping at the first success or exactly at exhaustion.
+It produces the same `Failure` type consumed by the protected-close proofs.
+The model takes callback results after first-result selection and nil
+normalization, pending error values and overflow text as inputs.
+It does not derive callback behavior or diagnostic source locations.

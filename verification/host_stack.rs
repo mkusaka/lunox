@@ -38,6 +38,8 @@ verus! {
         requires children <= u64::MAX,
         ensures total == children * 216 + (children + 1) * ((40 + 5) * 16),
     {
+        assert((40int + 5) * 16 == 720);
+        assert(children * 216 + (children + 1) * 720 == 720 + children * 936) by(nonlinear_arith);
         // START RUST
         720 + children as u128 * 936
         // END RUST

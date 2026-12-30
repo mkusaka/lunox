@@ -2539,11 +2539,11 @@ impl Lua {
                 let previous = std::mem::replace(&mut self.close_handler, active);
                 let outcome = self.call(first, arguments.collect());
                 let handler = std::mem::replace(&mut self.close_handler, previous);
-                self.native_depth -= 1;
-                let mut out = match outcome {
+                // The protected native frame is live until its message
+                // handler finishes, including any recursive attempts.
+                let result = match outcome {
                     Err(msg) if self.threads.closing_self() || self.exit_request.is_some() => {
-                        self.debug_state.failed = previous_trace;
-                        return Err(msg);
+                        Err(msg)
                     }
                     Err(msg) => {
                         let handled = if let Some(f) = finish_close_error(handler) {
@@ -2551,14 +2551,16 @@ impl Lua {
                         } else {
                             self.take_protected_error(&msg)
                         };
-                        self.debug_state.failed = previous_trace;
-                        return Ok(vec![Value::Bool(false), handled]);
+                        Ok(vec![Value::Bool(false), handled])
                     }
-                    Ok(values) => values,
+                    Ok(mut values) => {
+                        values.insert(0, Value::Bool(true));
+                        Ok(values)
+                    }
                 };
+                self.native_depth -= 1;
                 self.debug_state.failed = previous_trace;
-                out.insert(0, Value::Bool(true));
-                return Ok(out);
+                return result;
             }
             "select" => {
                 let n = args.len() as i64;

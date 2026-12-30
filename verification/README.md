@@ -97,6 +97,11 @@ skipping suffixes preserves open-list acceptance over all raw words.
 This covers extended SETLIST and NEWTABLE without assuming that any
 other instruction passes the structural validator.
 
+The projected `validate_tree` composes descriptor and body checks on
+every descendant. `nested_trace` follows any existing child index path
+and applies the top proof to that exact code slice. The path must exist
+and the supplied execution must follow permitted control edges.
+
 The same unit verifies `run_tops` for arbitrary finite traces of raw PCs.
 No visited PC can be an arithmetic or EXTRAARG suffix. Edges may fall
 through by one or two words or transfer from a skip, conditional, jump

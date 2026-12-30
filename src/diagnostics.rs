@@ -1,5 +1,5 @@
 //! Resolve lexical names only when a Lua operation fails or calls a function.
-use super::{Env, Expr, Lua, Rc, Value};
+use super::{Env, Expr, Lua, NATIVE_LIMIT, Rc, Value};
 use crate::stdlib::type_name;
 
 pub(super) fn symbol<'a>(env: &Env, expr: &'a Expr) -> Option<(&'a str, &'static str)> {
@@ -71,6 +71,19 @@ fn next_redirect(count: u8) -> Option<u8> {
     if count >= 15 { None } else { Some(count + 1) }
 }
 
+// At the limit Lua raises a new error before entering guest code. Its
+// handler runs one level deeper, in the emergency reserve. Exhausting
+// that reserve bypasses all further attempts (Lua 5.5 luaE_checkcstack).
+fn next_handler_depth(depth: usize) -> Option<(usize, bool)> {
+    if depth >= NATIVE_LIMIT / 10 * 11 - 1 {
+        None
+    } else if depth + 1 == NATIVE_LIMIT {
+        Some((depth + 2, true))
+    } else {
+        Some((depth + 1, false))
+    }
+}
+
 impl Lua {
     // Lua passes the original object (even nil) into the message handler.
     // Only the final error returned from protection substitutes a missing value.
@@ -106,9 +119,11 @@ impl Lua {
         #[cfg(feature = "c-host")]
         let mut exhausted = true;
         let mut result = super::bytes("error in error handling");
-        for depth in initial + 1..=super::NATIVE_LIMIT {
+        let mut current = initial;
+        while let Some((depth, overflow)) = next_handler_depth(current) {
+            current = depth;
             self.native_depth = depth;
-            if depth == super::NATIVE_LIMIT {
+            if overflow {
                 error = super::bytes("C stack overflow");
             }
             match self.call(handler.clone(), vec![error]) {
@@ -264,5 +279,55 @@ fn nested_overflow_is_scoped_to_the_active_error_handler() -> super::Result<()> 
         assert(explicit == msg)
     "#,
     )?;
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn recursive_message_handlers_have_one_overflow_and_a_bounded_reserve() -> super::Result<()> {
+    let source = br#"
+        local function run(expected)
+            local first = {}
+            local function raise() error(first,0) end
+            local function attempt(stop)
+                local n,overflow = 0,nil
+                local function handler(e)
+                    n = n+1
+                    if n==1 then
+                        assert(e==first)
+                    elseif e=="C stack overflow" then
+                        overflow=n
+                    else
+                        assert(e.previous==n-1)
+                    end
+                    if stop==n then return e,"discard" end
+                    error({previous=n},0)
+                end
+                local ok,result=xpcall(raise,handler)
+                assert(not ok)
+                if stop==5 then
+                    assert(n==5 and result.previous==4 and overflow==nil)
+                else
+                    assert(overflow==expected, tostring(overflow))
+                    if stop then
+                        assert(result=="C stack overflow" and n==expected)
+                    else
+                        assert(result=="error in error handling" and n==expected+18)
+                    end
+                end
+            end
+            attempt(5)
+            attempt(expected)
+            attempt(nil)
+            attempt(expected)
+        end
+        run(197)
+        coroutine.wrap(run)(196)
+        assert(pcall(run,196))
+    "#;
+    Lua::new().run(source)?;
+    let p = crate::codegen::compile_chunk(source, b"=message-handler")?;
+    crate::validate::validate(&p)?;
+    Lua::new().run_bytecode(&crate::chunk::dump(&p, false)?)?;
     Ok(())
 }

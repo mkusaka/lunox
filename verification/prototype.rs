@@ -5,7 +5,7 @@ verus! {
 const HIDDEN_ARGS:u8=1;
 const TABLE_ARGS:u8=2;
 
-struct Upvalue {
+pub(crate) struct Upvalue {
     in_stack:bool,
     index:u8,
     kind:u8,
@@ -73,20 +73,21 @@ spec fn descriptor(params:u8,stack:u8,flags:u8,upvalues:nat,words:nat) -> bool {
 verus! {
 // Project away instruction operands and debug metadata. The caller's
 // checks may reject additional prototypes regardless of this result.
-struct Node {
-    params:u8,
-    stack:u8,
-    flags:u8,
-    words:usize,
-    upvalues:Vec<Upvalue>,
-    children:Vec<Node>,
+pub(crate) struct Node {
+    pub(crate) params:u8,
+    pub(crate) stack:u8,
+    pub(crate) flags:u8,
+    pub(crate) code:Vec<u32>,
+    pub(crate) operands:Vec<bool>,
+    pub(crate) upvalues:Vec<Upvalue>,
+    pub(crate) children:Vec<Node>,
 }
 
-spec fn sound(p:&Node,budget:nat) -> bool
+pub(crate) closed spec fn sound(p:&Node,budget:nat) -> bool
     decreases budget,
 {
     &&& budget>0
-    &&& descriptor(p.params,p.stack,p.flags,p.upvalues@.len(),p.words as nat)
+    &&& descriptor(p.params,p.stack,p.flags,p.upvalues@.len(),p.code@.len())
     &&& forall |i:int| #![trigger p.children@[i]] 0<=i<p.children.len() ==> {
         let child=p.children@[i];
         &&& sound(&child,(budget-1) as nat)
@@ -95,20 +96,20 @@ spec fn sound(p:&Node,budget:nat) -> bool
     }
 }
 
-fn check_tree(p:&Node,depth:usize) -> (ok:bool)
+pub(crate) fn check_tree(p:&Node,depth:usize) -> (ok:bool)
     requires depth<=101,
     ensures ok==sound(p,(101-depth) as nat),
     decreases 101-depth,
 {
     if depth>100 { return false; }
-    if valid_descriptor(p.params,p.stack,p.flags,p.upvalues.len(),p.words).is_err() {
+    if valid_descriptor(p.params,p.stack,p.flags,p.upvalues.len(),p.code.len()).is_err() {
         return false;
     }
     let mut i=0usize;
     while i<p.children.len()
         invariant
             depth<=100, i<=p.children.len(),
-            descriptor(p.params,p.stack,p.flags,p.upvalues@.len(),p.words as nat),
+            descriptor(p.params,p.stack,p.flags,p.upvalues@.len(),p.code@.len()),
             forall |k:int| #![trigger p.children@[k]] 0<=k<i ==> {
                 let child=p.children@[k];
                 &&& sound(&child,(100-depth) as nat)

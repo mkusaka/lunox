@@ -11,6 +11,7 @@ from textwrap import dedent, indent
 
 ROOT = Path(__file__).resolve().parents[1]
 KERNELS = [
+    ("diagnostics", "fragments/retry", "next_handler_depth"),
     ("bytevm", "fragments/live_close", "rebind_closers"),
     ("diagnostics", "redirect", "next_redirect"),
     ("vm", "fragments/ordinary", "begin_close_error"),
@@ -793,6 +794,48 @@ def check(module, model, name):
             if verus.count(stmt) != 1:
                 raise ValueError("select_prefix proof statement changed")
             verus = verus.replace(stmt + "\n", "")
+    if name == "next_handler_depth":
+        vm = (ROOT / "src/vm.rs").read_text(encoding="utf8")
+        for source in (vm, verus):
+            if source.count("const NATIVE_LIMIT: usize = 200;") != 1:
+                raise ValueError("review handler overflow and reserve depth")
+        loop = """        let initial = self.native_depth;
+        #[cfg(feature = "c-host")]
+        let mut exhausted = true;
+        let mut result = super::bytes("error in error handling");
+        let mut current = initial;
+        while let Some((depth, overflow)) = next_handler_depth(current) {
+            current = depth;
+            self.native_depth = depth;
+            if overflow {
+                error = super::bytes("C stack overflow");
+            }
+            match self.call(handler.clone(), vec![error]) {
+                Ok(results) => {
+                    #[cfg(feature = "c-host")]
+                    {
+                        exhausted = false;
+                    }
+                    result = Self::protected_error(super::at(&results, 0));
+                    break;
+                }
+                Err(msg) => {
+                    error = self
+                        .pending_error
+                        .take()
+                        .unwrap_or_else(|| super::bytes(&msg))
+                }
+            }
+        }
+        #[cfg(feature = "c-host")]
+        {
+            self.handler_exhausted = exhausted;
+        }
+        self.native_depth = initial;
+        self.threads.overflow_handler = previous;
+        result"""
+        if rust.count(loop) != 1:
+            raise ValueError("review retry, first result and depth restoration")
     if name == "next_redirect":
         blocks = re.findall(r"^    // BEGIN REDIRECT\n(.*?)^    // END REDIRECT$", verus, re.M | re.S)
         methods = re.findall(r"^    pub\(super\) fn call_redirect\(.*?^    \}", rust, re.M | re.S)

@@ -865,7 +865,12 @@ impl Lua {
                 ..FailedCallback::default()
             })
         });
+        // lua_resume enters one native level above its caller. A remote
+        // main state already has its host entry counted.
+        let outer_depth = self.native_depth;
+        self.native_depth += usize::from(!remote_main);
         let mut outcome = start.and_then(|()| self.run_protected_stack(&mut stack, action));
+        self.native_depth = outer_depth;
         #[cfg(feature = "c-host")]
         if let Some(saved) = saved {
             let frame = std::mem::replace(&mut self.threads.peer_failure, saved).unwrap();

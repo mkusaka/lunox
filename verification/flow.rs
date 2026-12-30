@@ -655,3 +655,110 @@ fn loop_edges(prep:Instruction,tail:Instruction,generic:bool,header:usize,len:us
 
 #[path = "fragments/continuation.rs"]
 mod continuation;
+
+#[path = "prototype.rs"]
+mod prototype;
+use prototype::Node;
+
+verus! {
+spec fn body_ok(p:&Node) -> bool {
+    &&& admitted(p.code@,p.code.len() as int)
+    &&& shaped(p.code@)
+    &&& p.flags!=0 ==> p.code.len()>0 && tag(p.code@[0])==83
+    &&& p.operands.len()==p.code.len()
+    &&& forall |i:int| 0<=i<p.code.len() && !suffix(p.code@[i]) ==> #[trigger] p.operands@[i]
+}
+
+spec fn bodies(p:&Node,budget:nat) -> bool
+    decreases budget,
+{
+    &&& budget>0
+    &&& body_ok(p)
+    &&& forall |i:int| 0<=i<p.children.len() ==>
+        bodies(&p.children@[i],(budget-1) as nat)
+}
+
+// Validation interleaves the descriptor checks and scans. Neither
+// mutates the prototype, so successful validation supplies both facts.
+fn scan_bodies(p:&Node,depth:usize) -> (ok:bool)
+    requires depth<=101,
+    ensures ok ==> bodies(p,(101-depth) as nat),
+    decreases 101-depth,
+{
+    if depth>100 || p.code.len()!=p.operands.len() { return false; }
+    if p.flags!=0 && (p.code.len()==0 || p.code[0]&127!=83) { return false; }
+    if !checked_scan(&p.code,&p.operands) { return false; }
+    assert(body_ok(p));
+    let mut i=0usize;
+    while i<p.children.len()
+        invariant
+            depth<=100, body_ok(p), i<=p.children.len(),
+            forall |k:int| 0<=k<i ==> bodies(&p.children@[k],(100-depth) as nat),
+        decreases p.children.len()-i,
+    {
+        if !scan_bodies(&p.children[i],depth+1) { return false; }
+        i+=1;
+    }
+    true
+}
+
+fn validate_tree(p:&Node) -> (ok:bool)
+    ensures ok ==> prototype::sound(p,101) && bodies(p,101),
+{
+    prototype::check_tree(p,0) && scan_bodies(p,0)
+}
+
+spec fn descendant<'a>(p:&'a Node,path:Seq<usize>) -> Option<&'a Node>
+    decreases path.len(),
+{
+    if path.len()==0 { Some(p) }
+    else if path.first()>=p.children.len() { None }
+    else { descendant(&p.children@[path.first() as int],path.drop_first()) }
+}
+
+proof fn selected_body(p:&Node,path:Seq<usize>,budget:nat)
+    requires bodies(p,budget),descendant(p,path).is_some(),
+    ensures body_ok(descendant(p,path).unwrap()),path.len()<budget,
+    decreases path.len(),
+{
+    if path.len()>0 {
+        let i=path.first() as int;
+        assert(bodies(&p.children@[i],(budget-1) as nat));
+        selected_body(&p.children@[i],path.drop_first(),(budget-1) as nat);
+    }
+}
+}
+
+// Resolve a nested function by its sequence of CLOSURE child indices.
+// A permitted trace may revisit a PC arbitrarily often. No static
+// unrolling bound is imposed on the number of executed instructions.
+verus! {
+fn nested_trace(root:&Node,indices:&[usize],trace:&Vec<(usize,usize)>)
+    requires
+        prototype::sound(root,101), bodies(root,101),
+        descendant(root,indices@).is_some(),
+        forall |i:int| 0<=i<trace.len() ==> #[trigger] permitted(
+            descendant(root,indices@).unwrap().code@,trace@,i),
+{
+    proof { selected_body(root,indices@,101); }
+    let mut node=root;
+    assert(indices@.skip(0) =~= indices@);
+    let mut i=0usize;
+    while i<indices.len()
+        invariant
+            i<=indices.len(),
+            descendant(root,indices@).is_some(),
+            descendant(node,indices@.skip(i as int))==descendant(root,indices@),
+        decreases indices.len()-i,
+    {
+        let ghost rest=indices@.skip(i as int);
+        assert(rest.first()==indices@[i as int]);
+        assert(rest.drop_first() =~= indices@.skip(i+1));
+        node=&node.children[indices[i]];
+        i+=1;
+    }
+    assert(indices@.skip(i as int).len()==0);
+    assert(descendant(root,indices@)==Some(node));
+    run_tops(&node.code,trace);
+}
+}
