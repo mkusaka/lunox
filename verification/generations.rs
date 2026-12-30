@@ -113,6 +113,13 @@ impl<K: Ord> Collector<K> {
     {
         proof {
             axiom_spec_btree_set_len(&c.old);
+            let count=c.old@.len() as int;
+            assert(count==c.base);
+            assert(clamp(count-c.base)==0);
+            assert(clamp(count-count)==0);
+            assert(clamp(clamp(count-c.base)*100)==0);
+            assert(clamp(clamp(count-c.base)*c.majorminor)==0);
+            assert(clamp(clamp(count-count)*100)==0);
             assert(clamp(c.base*c.minormajor)>=0);
         }
         // START RUST

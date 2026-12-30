@@ -354,6 +354,11 @@ fn scan_raw(code:&Vec<u32>,widths:&Vec<usize>) -> (ok:bool)
         // END RUST
     }
 
+spec fn complete_word(code:Seq<u32>,i:int) -> bool {
+    &&& tag(code[i])<85
+    &&& wide(code[i]) ==> i+1<code.len() && tag(code[i+1])==expected_extension(code[i])
+}
+
 spec fn sequential(code:Seq<u32>,i:int) -> bool {
     let op=tag(code[i]);
     op!=56 && !(69<=op<=72) ==> i+(if wide(code[i]) { 2int } else { 1int })<code.len()
@@ -365,6 +370,7 @@ spec fn sequential(code:Seq<u32>,i:int) -> bool {
 fn checked_scan(code:&Vec<u32>,operands:&Vec<bool>) -> (ok:bool)
     requires operands.len()==code.len(),
     ensures ok ==> code.len()>0 && admitted(code@,code.len() as int) && shaped(code@)
+        && (forall |i:int| 0<=i<code.len() && !suffix(code@[i]) ==> #[trigger] complete_word(code@,i))
         && (forall |i:int| 0<=i<code.len() && !suffix(code@[i]) ==> #[trigger] sequential(code@,i))
         && (forall |i:int| 0<=i<code.len() ==> #[trigger] local_edges(code@,i))
         && (forall |i:int| 0<=i<code.len() ==> #[trigger] safe_edges(code@,i))
@@ -376,6 +382,7 @@ fn checked_scan(code:&Vec<u32>,operands:&Vec<bool>) -> (ok:bool)
     while i<code.len()
         invariant
             operands.len()==code.len(), widths.len()==i, i<=code.len(),
+            forall |j:int| 0<=j<i && #[trigger] widths@[j]>0 ==> complete_word(code@,j),
             forall |j:int| 0<=j<i && #[trigger] widths@[j]>0 ==> sequential(code@,j),
             forall |j:int| 0<=j<i ==> #[trigger] local_edges(code@,j),
             forall |j:int| 0<=j<i ==> #[trigger] checked(code@,widths@,j),
@@ -387,6 +394,7 @@ fn checked_scan(code:&Vec<u32>,operands:&Vec<bool>) -> (ok:bool)
             instruction_width(code.as_slice(),i).unwrap_or(0)
         } else { 0 };
         if width>0 && needs_successor(code[i]) && width>=code.len()-i { return false; }
+        assert(width>0 ==> complete_word(code@,i as int));
         assert(width>0 ==> sequential(code@,i as int));
         let ghost prior=widths@;
         widths.push(width);
@@ -400,6 +408,8 @@ fn checked_scan(code:&Vec<u32>,operands:&Vec<bool>) -> (ok:bool)
     }
     let result=scan_raw(code,&widths);
     if result {
+        assert forall |j:int| 0<=j<code.len() && !suffix(code@[j]) implies
+            #[trigger] complete_word(code@,j) by { assert(widths@[j]>0); }
         assert forall |j:int| 0<=j<code.len() && !suffix(code@[j]) implies
             #[trigger] sequential(code@,j) by { assert(widths@[j]>0); }
         assert forall |j:int| 0<=j<code.len() && !suffix(code@[j]) implies
@@ -690,6 +700,7 @@ use prototype::Node;
 verus! {
 spec fn body_ok(p:&Node) -> bool {
     &&& p.code.len()>0
+    &&& forall |i:int| 0<=i<p.code.len() && !suffix(p.code@[i]) ==> #[trigger] complete_word(p.code@,i)
     &&& forall |i:int| 0<=i<p.code.len() && !suffix(p.code@[i]) ==> #[trigger] sequential(p.code@,i)
     &&& admitted(p.code@,p.code.len() as int)
     &&& shaped(p.code@)
@@ -984,8 +995,13 @@ fn dispatch_pc(node:&Node,start:usize,take:bool) -> (dest:Option<usize>)
             jump_pc(&mut pc,code.len(),ins.bx() as i64).unwrap();
         }
         _ => {
-            if op==4 || op==19 || (op==78 && ins.0&32768!=0) || (21<=op && op<=45) {
-                fetch_word(code,&mut pc).unwrap();
+            assert(complete_word(c,i));
+            if op==4 || op==19 || (op==78 && ins.0&32768!=0) {
+                fetch_extra(code,&mut pc).unwrap();
+                assert(paired(c,i+1));
+            } else if 21<=op && op<=45 {
+                let helper=fetch_arithmetic(code,&mut pc).unwrap();
+                assert(tag(helper.0)==expected_extension(ins.0));
                 assert(paired(c,i+1));
             }
             assert(pc<code.len());

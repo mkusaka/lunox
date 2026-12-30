@@ -257,22 +257,22 @@ mod policy {
 use super::*;
 verus! {
     #[derive(Clone,Copy,PartialEq,Eq,Structural)]
-    enum Mode {
+    pub(super) enum Mode {
         Generational,
         Incremental,
     }
 
-    struct Collector {
-        work: Vec<usize>,
-        mode: Mode,
-        stepsize: usize,
-        pause: usize,
-        minormul: usize,
-        base: usize,
-        debt: usize,
+    pub(super) struct Collector {
+        pub(super) work: Vec<usize>,
+        pub(super) mode: Mode,
+        pub(super) stepsize: usize,
+        pub(super) pause: usize,
+        pub(super) minormul: usize,
+        pub(super) base: usize,
+        pub(super) debt: usize,
     }
 
-    spec fn trigger_level(c:&Collector) -> int {
+    pub(super) closed spec fn trigger_level(c:&Collector) -> int {
         if c.work@.len()>0 {
             if c.stepsize>0 {c.stepsize as int} else {1}
         } else {
