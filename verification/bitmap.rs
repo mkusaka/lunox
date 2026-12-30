@@ -2194,6 +2194,13 @@ fn allocate_between_slices(
         let (obj,nt,nf)=out;
         let next=live.insert(label(obj));
         &&& (obj is Function)==function && !(obj is Thread)
+        &&& (match obj {
+            Object::Table(id) => nf==f && final(functions)@==old(functions)@
+                && pick(t,old(tables)@,id,nt,final(tables)@),
+            Object::Function(id) => nt==t && final(tables)@==old(tables)@
+                && pick(f,old(functions)@,id,nf,final(functions)@),
+            Object::Thread(_) => false,
+        })
         &&& t<=nt && f<=nf && valid(nt,nf,obj)
         &&& !live.contains(label(obj)) && !work.contains(obj)
         &&& arena_bound(nt,nf,next)
@@ -2397,7 +2404,7 @@ fn sweep_after_drain(
 // membership only from maps keyed by that kind of object.
 mod cleanup {
 use super::{Object,work_partition,free_ok,release,label,sweep_cut,sweep_cost,pick,
-            release_step,clear_off_stack,sweep_debit};
+            release_step,clear_off_stack,sweep_debit,allocate_between_slices,arena_bound};
 use std::collections::HashMap;
 use vstd::prelude::*;
 use vstd::std_specs::hash::{group_hash_axioms,hash_map_inv};
@@ -2550,6 +2557,57 @@ impl Threads {
                 assert(xs.contains(k));
             }
         }
+    }
+
+    // Run the allocator against the same survivor partition and map
+    // invariants returned by release_payload. The metadata itself is
+    // not mutated until the caller installs the new object's bindings.
+    fn allocate_clean<C,S,F>(
+        m:&Metadata<C,S,F>, t:usize, f:usize, tables:&mut Vec<usize>,
+        functions:&mut Vec<usize>, function:bool,
+        Ghost(live):Ghost<ISet<int>>, Ghost(work):Ghost<Seq<Object>>,
+    ) -> (out:(Object,usize,usize))
+        requires
+            arena_bound(t,f,live),
+            work_partition(t,f,live,work,old(tables)@,old(functions)@),
+            free_ok(t,false,live,old(tables)@),free_ok(f,true,live,old(functions)@),
+            function ==> old(functions).len()>0 || f<usize::MAX,
+            !function ==> old(tables).len()>0 || t<usize::MAX,
+            clean(m,false,old(tables)@),clean(m,true,old(functions)@),
+            confined(m,false,t),confined(m,true,f),
+        ensures ({
+            let (obj,nt,nf)=out;
+            let next=live.insert(label(obj));
+            &&& (obj is Function)==function
+            &&& !work.contains(obj) && !live.contains(label(obj))
+            &&& arena_bound(nt,nf,next)
+            &&& work_partition(nt,nf,next,work,final(tables)@,final(functions)@)
+            &&& free_ok(nt,false,next,final(tables)@)
+            &&& free_ok(nf,true,next,final(functions)@)
+            &&& clean(m,false,final(tables)@) && clean(m,true,final(functions)@)
+            &&& confined(m,false,nt) && confined(m,true,nf)
+            &&& (match obj {
+                Object::Table(id) => id<nt && vacant(m,false,id),
+                Object::Function(id) => id<nf && vacant(m,true,id),
+                Object::Thread(_) => false,
+            })
+        }),
+    {
+        let ghost a=tables@;
+        let ghost b=functions@;
+        let result=allocate_between_slices(t,f,tables,functions,function,Ghost(live),Ghost(work));
+        proof {
+            match result.0 {
+                Object::Table(id) => {
+                    clean_pick(m,false,t,a,id,result.1,tables@);
+                }
+                Object::Function(id) => {
+                    clean_pick(m,true,f,b,id,result.2,functions@);
+                }
+                Object::Thread(_) => { assert(false); }
+            }
+        }
+        result
     }
 
 impl<C,S,F> Metadata<C,S,F> {

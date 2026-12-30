@@ -84,6 +84,8 @@ KERNELS = [
     ("host_api", "host_stack", "thread_baseline"),
     ("host_api", "host_stack", "replace_stack"),
     ("host_api", "host_stack", "stack_target"),
+    ("host_api", "host_stack", "call_prefix"),
+    ("host_api", "host_stack", "frame_target"),
     ("reader", "host_input", "write_end"),
     ("reader", "host_input", "line_tail"),
     ("host_input", "host_input", "input_count"),
@@ -116,6 +118,8 @@ KERNELS = [
     ("host_copies", "copies", "retain_copy"),
     ("bytevm", "fragments/constructor", "list_key"),
     ("bytevm", "concat", "concat_pair"),
+    ("bytevm", "concat", "fetch_word"),
+    ("validate", "concat", "register_span"),
     ("vm", "selection", "select_offset"),
     ("table_growth", "identity", "slot_key"),
     ("table_growth", "identity", "array_offset"),
@@ -359,7 +363,99 @@ def check(module, model, name):
                     }
                     continue;
                 }
-                let (left, right, more) = concat_pair(start, end);"""
+                let (left, right, more) = concat_pair(start, end);
+                if more {
+                    r.concat = Some((start, right));
+                }
+                let operation = self.prepare_binary("..", r.read(left)?, r.read(right)?)?;
+                // Temporary strings must advance incremental GC even if
+                // this loop creates no tables or closures.
+                if let Operation::Ready(Value::Bytes(data)) = &operation {
+                    self.collector.charge(data.len().saturating_add(24));
+                }
+                if let Some(step) = r.evaluate(operation, Destination::Register(left))? {
+                    return Ok(step);
+                }
+                continue;
+            }"""
+        opcode = (ROOT / "src/opcode.rs").read_text(encoding="utf8")
+        validate = (ROOT / "src/validate.rs").read_text(encoding="utf8")
+        table = (ROOT / "src/table.rs").read_text(encoding="utf8")
+        names = re.findall(r'^    (\w+) => "[A-Z0-9]+",$', opcode, re.M)
+        if len(names) != 85 or names[53] != "Concat":
+            raise ValueError("review CONCAT wire tag")
+        for field, shift in (("a", 7), ("b", 16)):
+            expression = f"((self.0 >> {shift}) & 255) as usize"
+            if (f"pub const fn {field}(self) -> usize {{\n        {expression}\n    }}" not in opcode
+                    or verus.count(expression) != 1):
+                raise ValueError("review CONCAT operand decoding")
+        admit = """        Concat => {
+            if b < 2 {
+                return Err("concatenation needs at least two values".into());
+            }
+            span(a, b)?;
+        }"""
+        install = """                Opcode::Concat => {
+                    if b < 2 {
+                        return Err("missing concat operands".into());
+                    }
+                    r.concat = Some((a, a + b));
+                }"""
+        read_write = """    fn reg(&self, n: usize) -> Result<&Slot> {
+        self.regs.get(n).ok_or_else(|| "invalid register".into())
+    }
+
+    fn read(&self, n: usize) -> Result<Value> {
+        Ok(self.reg(n)?.borrow().clone())
+    }
+
+    fn write(&self, n: usize, v: Value) -> Result<()> {
+        self.reg(n)?.replace(v);
+        Ok(())
+    }"""
+        pair = """    pub(super) fn prepare_binary(&mut self, op: &str, a: Value, b: Value) -> Result<Operation> {
+        let number = |v: &Value| matches!(v, Value::Int(_) | Value::Float(_));
+        let stringlike = |v: &Value| number(v) || matches!(v, Value::Bytes(_));
+        if op == ".." && stringlike(&a) && stringlike(&b) {
+            // A short empty string preserves the other operand, including
+            // an external string's owner. External empties are long strings.
+            #[cfg(feature = "c-host")]
+            if let (Value::Bytes(x), Value::Bytes(y), Some(peer)) = (&a, &b, &self.peer) {
+                if y.is_empty() && !peer.is_external(y) {
+                    return Ok(Operation::Ready(a));
+                }
+                if x.is_empty() && !peer.is_external(x) {
+                    return Ok(Operation::Ready(b));
+                }
+            }
+            let left = super::table::as_string(&a)?;
+            let right = super::table::as_string(&b)?;
+            let len = left
+                .len()
+                .checked_add(right.len())
+                .ok_or("string length overflow")?;
+            let mut out = crate::stdlib::string_buffer(len, |n| self.test_alloc(n))?;
+            out.extend_from_slice(&left);
+            out.extend_from_slice(&right);
+            let value = Value::bytes(out);
+            #[cfg(all(feature = "c-host", target_os = "linux"))]
+            self.host_string_result(&value)?;
+            return Ok(Operation::Ready(value));
+        }"""
+        fetch = """            let ins = r.fetch()?;
+            let name = ins.opcode()?;
+            let (a, b, c) = (ins.a(), ins.b(), ins.c());"""
+        ready = """            Operation::Ready(v) => {
+                self.complete(dest, v)?;
+                Ok(None)
+            }"""
+        if (validate.count(admit) != 1 or "if !register_span(base, len, top) {" not in validate
+                or any(block not in rust for block in (install, read_write, fetch, ready,
+                    "fetch_word(&self.function.proto.code, &mut self.pc)",
+                    "Destination::Register(reg) => self.write(reg, value),"))
+                or meta.count(pair) != 1
+                or "Value::Bytes(bytes) => Ok(std::borrow::Cow::Borrowed(bytes))," not in table):
+            raise ValueError("review CONCAT validation, fetch and ready register write")
         tree = """                while values.len() > 1 {
                     if let Some((start, value)) =
                         self.concat_run(0, values.len(), |i| Ok(values[i].clone()))?

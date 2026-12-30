@@ -301,20 +301,35 @@ static int aux_file_error(lua_State *L, const char *action, const char *name, in
     return LUA_ERRFILE;
 }
 
+static int aux_first(FILE *file, int *comment) {
+    int first=getc(file);
+    if (first==0xef && getc(file)==0xbb && getc(file)==0xbf) first=getc(file);
+    *comment=first=='#';
+    if (*comment) {
+        while (first!=EOF && first!='\n') first=getc(file);
+        first=getc(file);
+    }
+    return first;
+}
+
 int luaL_loadfilex(lua_State *L, const char *filename, const char *mode) {
     const char *chunk = filename ? lua_pushfstring(L, "@%s", filename)
                                  : lua_pushliteral(L, "=stdin");
     errno = 0;
-    AuxFile input = {.file = filename ? fopen(filename, "rb") : stdin};
+    AuxFile input = {.file = filename ? fopen(filename, "r") : stdin};
     if (!input.file) return aux_file_error(L, "open", filename, errno);
-    int first = getc(input.file);
-    if (first == 0xef && getc(input.file) == 0xbb && getc(input.file) == 0xbf)
-        first = getc(input.file);
-    if (first == '#') {
-        while (first != EOF && first != '\n') first = getc(input.file);
-        if (first != EOF) first = getc(input.file);
-        if (first != LUA_SIGNATURE[0]) input.bytes[input.prefix++] = '\n';
-    }
+    int comment;
+    int first = aux_first(input.file, &comment);
+    if (first == LUA_SIGNATURE[0]) {
+        /* Named binary inputs are reopened even on POSIX. A second open
+         * of a non-seekable path need not see the original first byte. */
+        if (filename) {
+            errno = 0;
+            input.file = freopen(filename, "rb", input.file);
+            if (!input.file) return aux_file_error(L, "reopen", filename, errno);
+            first = aux_first(input.file, &comment);
+        }
+    } else if (comment) input.bytes[input.prefix++] = '\n';
     if (first != EOF) input.bytes[input.prefix++] = (char)first;
     int status = lua_load(L, aux_read, &input, chunk, mode);
     int failed = ferror(input.file);

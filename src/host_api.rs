@@ -42,6 +42,8 @@ pub(super) struct Peer {
     patterns: std::collections::HashMap<i64, super::ScalarCallback>,
     thread_handles: std::collections::HashSet<usize>,
     stack_bytes: std::collections::HashMap<usize, usize>,
+    // Coroutine and stack prefix beneath a direct host call.
+    call_base: (usize, usize),
     identities: std::collections::BTreeMap<super::gc::Object, i64>,
     next_identity: i64,
     released_identities: Vec<i64>,
@@ -298,6 +300,31 @@ fn stack_target(top: usize, n: usize, capacity: usize) -> Option<usize> {
     }
 }
 
+fn call_prefix(prefix: usize, slots: usize, nargs: usize) -> usize {
+    let skip = slots.saturating_sub(nargs.saturating_add(1));
+    prefix.saturating_add(skip)
+}
+
+fn frame_target(prefix: usize, values: usize, extra: usize, capacity: usize) -> Option<usize> {
+    stack_target(prefix.saturating_add(values), extra, capacity)
+}
+
+fn reserve_stack(s: &mut ApiStack, prefix: usize, n: i64, capacity: i64) -> i64 {
+    let (Ok(extra), Ok(capacity)) = (usize::try_from(n), usize::try_from(capacity)) else {
+        return 0;
+    };
+    let Some(target) = frame_target(prefix, s.values.len(), extra, capacity) else {
+        return 0;
+    };
+    if s.values.try_reserve_exact(extra).is_err() {
+        0
+    } else if target > capacity {
+        target as i64
+    } else {
+        1
+    }
+}
+
 // Source, name and mode share one frame. Checked suffix lengths keep
 // malformed frames from indexing outside the input even on 32-bit hosts.
 fn load_boundaries(total: usize, name: usize, mode: usize) -> Option<(usize, usize)> {
@@ -391,6 +418,7 @@ impl Lua {
             patterns: Default::default(),
             thread_handles: Default::default(),
             stack_bytes: Default::default(),
+            call_base: (0, 0),
             // The client reserves these two addresses before publishing
             // the state. Keep the ordinals synchronized with init_roots.
             identities: [
@@ -1008,6 +1036,14 @@ impl Lua {
                 (&mut other, &mut markers)
             };
             let mut paused = None;
+            let previous = self.peer.as_ref().unwrap().call_base;
+            let prefix = if previous.0 == id { previous.1 } else { 0 };
+            if matches!(op.as_str(), "pcall" | "pcallk" | "callk") {
+                // The wire includes the error handler after the arguments.
+                // The callee begins above the caller's function slot.
+                let base = call_prefix(prefix, stack.values.len(), count(a)?);
+                self.peer.as_mut().unwrap().call_base = (id, base);
+            }
             let result = match op.as_str() {
                 // The caller has drained its previous reply. Keep both
                 // stacks rooted, skip hooks and defer guest finalizers.
@@ -1079,8 +1115,10 @@ impl Lua {
                     let r = self.coroutine("coroutine.isyieldable", vec![Thread(id)])?;
                     Ok((i64::from(truth(&at(&r, 0))), vec![]))
                 }
+                "checkstack" => Ok((reserve_stack(stack, prefix, a, b), vec![])),
                 _ => self.host_step(stack, &op, a, b, data, close),
             };
+            self.peer.as_mut().unwrap().call_base = previous;
             if let Err(e) = &result {
                 stack
                     .values
@@ -1355,23 +1393,6 @@ impl Lua {
             }
             "xin" => s.values.append(&mut self.peer.as_mut().unwrap().transfer),
             "top" => n = s.top(),
-            "checkstack" => {
-                let (Ok(extra), Ok(capacity)) = (usize::try_from(a), usize::try_from(b)) else {
-                    return Ok((0, payload));
-                };
-                let Some(target) = stack_target(s.values.len(), extra, capacity) else {
-                    return Ok((0, payload));
-                };
-                // Reserve private slots before asking the client to grow.
-                // A refusal leaves the visible capacity unchanged.
-                n = if s.values.try_reserve_exact(extra).is_err() {
-                    0
-                } else if target > capacity {
-                    target as i64
-                } else {
-                    1
-                };
-            }
             "toclose" | "closeslot" => {
                 let slot = count(if a < 0 { s.top() + 1 + a } else { a })?;
                 if slot == 0 || slot > s.values.len() {

@@ -27,6 +27,8 @@ int lua_closethread(lua_State *L,lua_State *from) {
     if(from && owner(from)!=owner(L)) abort();
     int status=(int)R("reset",0,0);
     cancel_continuations(L,0);
+    L->base_limit=0;
+    L->callback_growth=0;
     /* Reset to the base frame. On a refused shrink keep the previous
      * block and capacity, as luaD_reallocstack does. */
     if (L->stack.data) {

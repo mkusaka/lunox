@@ -135,6 +135,12 @@ static void check_stack(void) {
     size_t bytes = stack_bytes(slots);
     assert(bytes >= 80 && bytes <= UINT32_MAX);
     assert(stack_slots(bytes) == slots);
+    size_t top=arbitrary_size(), limit=arbitrary_size();
+    size_t target=shrink_slots(slots,top,limit);
+    if (target) {
+        assert(target>=44 && target<slots && target>top && target>limit);
+        assert(3*target<2*slots);
+    }
 }
 
 static void check_userdata(size_t alignment) {

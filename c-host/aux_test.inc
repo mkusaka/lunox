@@ -304,7 +304,7 @@ static void load_modes(lua_State *L) {
     r.calls=0;
     r.split=at+4;
     assert(lua_load(L,mode_part,&r,"=split","B")==LUA_ERRSYNTAX && r.calls==1);
-    assert(strstr(lua_tostring(L,-1),"truncated fixed buffer"));
+    assert(!strcmp(lua_tostring(L,-1),"split: bad binary format (truncated fixed buffer)"));
     lua_pop(L,1);
     /* Ordinary binary loads can split a literal. Neither mode needs an
      * EOF callback after a complete prototype. */
@@ -316,6 +316,13 @@ static void load_modes(lua_State *L) {
     r.calls=0;
     r.split=chunk.used;
     assert(!lua_load(L,mode_part,&r,"=binary",NULL) && r.calls==1);
+    lua_pop(L,1);
+    r=(ModeReader){"\x1b???",4,2,0};
+    assert(lua_load(L,mode_part,&r,"@reader","b")==LUA_ERRSYNTAX && r.calls==2);
+    assert(!strcmp(lua_tostring(L,-1),"reader: bad binary format (not a binary chunk)"));
+    lua_pop(L,1);
+    assert(luaL_loadbufferx(L,LUA_SIGNATURE,4,NULL,NULL)==LUA_ERRSYNTAX);
+    assert(!strcmp(lua_tostring(L,-1),"?: bad binary format (truncated chunk)"));
     lua_pop(L,1);
     r=(ModeReader){"return 7",8,1,0};
     assert(lua_load(L,mode_part,&r,"=text","B")==LUA_ERRSYNTAX && r.calls==1);
@@ -436,6 +443,28 @@ static void aux_test(lua_State *L) {
     assert(status == LUA_OK && lua_pcall(L, 0, 1, 0) == LUA_OK);
     assert(lua_tointeger(L, -1) == 42);
     lua_pop(L, 1);
+    ConstructorChunk binary={0};
+    assert(!luaL_loadstring(L,"return 53"));
+    assert(!lua_dump(L,save_constructor,&binary,0));
+    lua_pop(L,1);
+    file=fopen(name,"wbx");
+    assert(file && fputs("\xef\xbb\xbf#!lunox\n",file)>=0);
+    assert(fwrite(binary.bytes,1,binary.used,file)==binary.used && !fclose(file));
+    status=luaL_loadfilex(L,name,"b");
+    assert(!remove(name));
+    assert(status==LUA_OK && !lua_pcall(L,0,1,0));
+    assert(lua_tointeger(L,-1)==53);
+    lua_pop(L,1);
+    /* With only one signature byte in a pipe the reopened path yields
+     * an empty text chunk. The first byte must not be replayed. */
+    int fds[2];
+    assert(!pipe(fds));
+    assert(write(fds[1],LUA_SIGNATURE,1)==1 && !close(fds[1]));
+    char path[64];
+    snprintf(path,sizeof(path),"/proc/self/fd/%d",fds[0]);
+    status=luaL_loadfilex(L,path,"t");
+    assert(!close(fds[0]));
+    assert(status==LUA_OK && !lua_pcall(L,0,0,0));
     errno = EACCES;
     assert(luaL_loadfile(L, ".") == LUA_ERRFILE);
     assert(!strcmp(lua_tostring(L, -1), "cannot read ."));

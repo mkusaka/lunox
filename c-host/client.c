@@ -100,6 +100,8 @@ struct lua_State {
     Buffer **copies;
     size_t copy_count, copy_capacity;
     Capacity stack;
+    size_t base_limit;
+    int callback_growth;
     uint64_t table_layout[2];
     Identity **identities;
     Identity *upvalues, *spare_upvalues;
@@ -972,12 +974,20 @@ int lua_checkstack(lua_State *L,int n) {
     if (n<0) return 0;
     size_t capacity=stack_slots(L->stack.bytes);
     int64_t target=R("checkstack",n,capacity);
-    if (target<=1) return (int)target;
+    if (!target) return 0;
+    size_t limit=0;
+    if (!L->handler) limit=1+(size_t)lua_gettop(L)+(size_t)n;
+    if (target==1) {
+        if (limit>L->base_limit) L->base_limit=limit;
+        return 1;
+    }
     size_t bytes=stack_bytes((size_t)target);
     /* Lua disables emergency collection while stack pointers move. */
     void *data=client_resize(L,L->stack.data,L->stack.bytes,bytes);
     if (!data) return 0;
     L->stack=(Capacity){data,bytes};
+    if (limit>L->base_limit) L->base_limit=limit;
+    if (L->handler) L->callback_growth=1;
     R("stackbytes",bytes,0);
     return 1;
 }
@@ -1181,6 +1191,21 @@ void lua_concat(lua_State *L,int n) {
 void lua_len(lua_State *L,int i) { R("len",i,0); }
 int luaL_ref(lua_State *L,int i) { return R("ref",i,0); }
 void luaL_unref(lua_State *L,int i,int n) { if(n>=0) R("unref",i,n); }
+/* Once the main thread is back at its base frame, no callback needs
+ * its former reservation. Keep every successful base-frame request. */
+static void shrink_callback_stack(lua_State *L) {
+    if (L!=owner(L) || L->handler || !L->callback_growth) return;
+    size_t top=1+(size_t)lua_gettop(L);
+    size_t target=shrink_slots(stack_slots(L->stack.bytes),top,L->base_limit);
+    if (!target) return;
+    size_t bytes=stack_bytes(target);
+    void *data=client_resize(L,L->stack.data,L->stack.bytes,bytes);
+    if (!data) return;
+    L->stack=(Capacity){data,bytes};
+    L->callback_growth=0;
+    R("stackbytes",bytes,0);
+}
+
 int lua_gc(lua_State *L,int op,...) {
     if (op < 0 || op > LUA_GCPARAM) return -1;
     va_list ap;
@@ -1195,8 +1220,10 @@ int lua_gc(lua_State *L,int op,...) {
     size_t amount = op == LUA_GCSTEP ? va_arg(ap, size_t) : 0;
     va_end(ap);
     int result=R("gc",op,amount);
-    if ((op==LUA_GCCOLLECT && result>=0) || (op==LUA_GCSTEP && result>0))
+    if ((op==LUA_GCCOLLECT && result>=0) || (op==LUA_GCSTEP && result>0)) {
         shrink_copies(owner(L));
+        shrink_callback_stack(L);
+    }
     return result;
 }
 
@@ -1553,6 +1580,26 @@ int luaL_callmeta(lua_State *L,int i,const char *key) {
     if(luaL_getmetafield(L,i,key)==LUA_TNIL) return 0;
     lua_pushvalue(L,i);lua_call(L,1,1);return 1;
 }
+/* Allocate the parser's closure before requesting another reader block.
+ * A complete 5.5.1 header (40 bytes) and its upvalue count form a valid
+ * but necessarily incomplete prefix. Use the codec's probe to check that
+ * prefix, so a malformed header cannot turn into an allocation error. */
+static FunctionAddress *parser_closure(lua_State *L,const char *source,size_t size,
+                                       const char *mode) {
+    enum { HEADER_BYTES=40 };
+    size_t slots=1;
+    if (size && source[0]==LUA_SIGNATURE[0]) {
+        if (size<=HEADER_BYTES || (mode && !strpbrk(mode,"bB")) ||
+            !request(L,"binarymore",0,0,source,HEADER_BYTES+1)) return NULL;
+        slots=(unsigned char)source[HEADER_BYTES];
+    } else if (mode && !strchr(mode,'t')) return NULL;
+    size_t bytes=sizeof(FunctionAddress)+slots*sizeof(void *);
+    FunctionAddress *fn=retry_resize(L,NULL,LUA_TFUNCTION,bytes);
+    if (!fn) client_oom(L);
+    fn->bytes=bytes;
+    return fn;
+}
+
 /* Both buffer and reader loads protect the complete parse, including
  * handling chunk names, modes and the loaded function's C address.
  * A borrowed contiguous buffer needs no second copy on the C side. */
@@ -1565,6 +1612,7 @@ static int protected_load(lua_State *L,lua_Reader read_fn,void *ud,
     jmp_buf *previous=L->handler;
     char *volatile bytes=NULL;
     FixedInput *volatile parts=NULL;
+    FunctionAddress *volatile pending=NULL;
     volatile size_t capacity=0;
     int status;
     L->handler=&scope;
@@ -1615,6 +1663,7 @@ static int protected_load(lua_State *L,lua_Reader read_fn,void *ud,
             memcpy(bytes+size,chunk,len);
             size+=len;
             source=bytes;
+            if (!pending) pending=parser_closure(L,source,size,mode);
             if (fixed) {
                 if (!request(L,"fixedmore",0,0,source,size)) break;
             } else if (source[0]==LUA_SIGNATURE[0] && size>=threshold) {
@@ -1625,6 +1674,7 @@ static int protected_load(lua_State *L,lua_Reader read_fn,void *ud,
         /* A name length of -1 reuses the
          * source (luaL_loadstring). A mode length of -1 denotes NULL. */
         size_t len=read_fn ? size : input_len;
+        if (!read_fn || !len) pending=parser_closure(L,source,len,mode);
         const char *label=name ? name : "?";
         int64_t namesize=(int64_t)strlen(label);
         int64_t modesize=mode ? (int64_t)strlen(mode) : -1;
@@ -1636,7 +1686,12 @@ static int protected_load(lua_State *L,lua_Reader read_fn,void *ud,
         int64_t result=exchange(L,"loadbuffer",namesize,modesize,source,len,label,mode,
                                 read_fn ? parts : &contiguous);
         if (result<0 && result!=INT64_MIN) {
-            identity(L,-result,LUA_TFUNCTION);
+            if (pending) {
+                publish_function(L,-result,pending,pending->bytes,NULL);
+                pending=NULL;
+            } else {
+                identity(L,-result,LUA_TFUNCTION);
+            }
             status=LUA_OK;
         } else {
             status=(int)result;
@@ -1647,6 +1702,7 @@ static int protected_load(lua_State *L,lua_Reader read_fn,void *ud,
     }
     L->handler=previous;
     L->reading=reading;
+    if (pending) client_resize(L,pending,pending->bytes,0);
     while (parts) {
         FixedInput *part=parts;
         parts=part->previous;

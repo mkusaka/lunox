@@ -34,6 +34,45 @@ verus! {
         // END RUST
     }
 
+    fn call_prefix(prefix: usize, slots: usize, nargs: usize) -> (base: usize)
+        requires
+            nargs + 2 <= slots,
+            prefix + slots <= MAX,
+        ensures
+            prefix < base < prefix + slots,
+            base + nargs + 1 == prefix + slots,
+    {
+        // START RUST
+        let skip = slots.saturating_sub(nargs.saturating_add(1));
+        prefix.saturating_add(skip)
+        // END RUST
+    }
+
+    fn frame_target(prefix: usize, values: usize, extra: usize, capacity: usize) -> (target: Option<usize>)
+        ensures
+            target.is_some() == (prefix + values + 1 + extra <= MAX && capacity <= MAX),
+            target.is_some() ==> prefix + values + 1 + extra <= target.unwrap() <= MAX,
+            target.is_some() ==> capacity <= target.unwrap(),
+    {
+        // START RUST
+        stack_target(prefix.saturating_add(values), extra, capacity)
+        // END RUST
+    }
+
+    // The trailing handler is a wire argument. The function itself
+    // becomes a private slot below the callee's visible arguments.
+    fn enter_and_reserve(prefix: usize, slots: usize, nargs: usize,
+                         extra: usize, capacity: usize) -> (target: Option<usize>)
+        requires nargs + 2 <= slots, prefix + slots <= MAX,
+        ensures
+            target.is_some() == (prefix + slots + extra <= MAX && capacity <= MAX),
+            target.is_some() ==> prefix + slots + extra <= target.unwrap() <= MAX,
+            target.is_some() ==> capacity <= target.unwrap(),
+    {
+        let base = call_prefix(prefix, slots, nargs);
+        frame_target(base, nargs, extra, capacity)
+    }
+
     fn thread_baseline(children: usize) -> (total: u128)
         requires children <= u64::MAX,
         ensures total == children * 216 + (children + 1) * ((40 + 5) * 16),

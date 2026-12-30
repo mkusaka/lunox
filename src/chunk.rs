@@ -77,6 +77,62 @@ const HEADER: &[u8; 40] = b"\x1bLua\x55\0\x19\x93\r\n\x1a\n\
     \x08\x88\xa9\xff\xff\xff\xff\xff\xff\
     \x08\x00\x00\x00\x00\x00\x28\x77\xc0";
 
+// Each field is read completely before Lua checks its contents. These
+// are also the callback boundaries used when writing the header.
+const HEADER_FIELDS: [(usize, &str); 12] = [
+    (4, "not a binary chunk"),
+    (5, "version mismatch"),
+    (6, "format mismatch"),
+    (12, "corrupted chunk"),
+    (13, "int size mismatch"),
+    (17, "int format mismatch"),
+    (18, "instruction size mismatch"),
+    (22, "instruction format mismatch"),
+    (23, "Lua integer size mismatch"),
+    (31, "Lua integer format mismatch"),
+    (32, "Lua number size mismatch"),
+    (40, "Lua number format mismatch"),
+];
+
+fn header_error(data: &[u8], exact: bool) -> &'static str {
+    if exact {
+        return if HEADER.starts_with(data) {
+            "truncated Lua chunk header"
+        } else {
+            "unsupported Lua chunk header"
+        };
+    }
+    let mut start = 0;
+    for (end, reason) in HEADER_FIELDS {
+        if data.len() < end {
+            break;
+        }
+        if data[start..end] != HEADER[start..end] {
+            return reason;
+        }
+        start = end;
+    }
+    "truncated chunk"
+}
+
+pub(crate) fn load_error(label: &[u8], reason: &str) -> Vec<u8> {
+    let name = match label {
+        [b'=' | b'@', rest @ ..] => rest,
+        [0x1b, ..] => b"binary string",
+        _ => label,
+    };
+    let reason = match reason {
+        "truncated vector" => "truncated chunk",
+        "varint overflow" | "integer out of range" => "integer overflow",
+        "unknown string index" => "invalid string index",
+        "null string constant" => "bad format for constant string",
+        "invalid constant tag" => "invalid constant",
+        "inconsistent chunk" => "corrupted chunk",
+        other => other,
+    };
+    [name, b": bad binary format (", reason.as_bytes(), b")"].concat()
+}
+
 fn validate(p: &Proto) -> Result<()> {
     if p.max_stack < p.num_params || p.upvalues.len() > 255 {
         return Err("invalid function descriptor".into());
@@ -472,7 +528,7 @@ pub(crate) fn load_fixed(data: &[u8], literals: &mut FixedLiterals) -> Result<Pr
 pub(crate) fn fixed_needs_more(data: &[u8]) -> bool {
     matches!(
         decode(data, false, BufferMode::Probe, None, None),
-        Err(ref e) if e == "truncated chunk" || e == "truncated Lua chunk header"
+        Err(ref e) if e == "truncated chunk"
     )
 }
 
@@ -482,12 +538,7 @@ pub(crate) fn fixed_needs_more(data: &[u8]) -> bool {
 pub(crate) fn binary_threshold(data: &[u8]) -> usize {
     let mut needed = data.len().saturating_add(1);
     match decode(data, false, BufferMode::Ordinary, None, Some(&mut needed)) {
-        Err(e)
-            if matches!(
-                e.as_str(),
-                "truncated chunk" | "truncated vector" | "truncated Lua chunk header"
-            ) =>
-        {
+        Err(e) if matches!(e.as_str(), "truncated chunk" | "truncated vector") => {
             needed.min(MAX_BYTES + 1)
         }
         _ => 0,
@@ -504,11 +555,8 @@ fn decode(
     if data.len() > MAX_BYTES {
         return Err("chunk too large".into());
     }
-    if data.len() < HEADER.len() && HEADER.starts_with(data) {
-        return Err("truncated Lua chunk header".into());
-    }
     if !data.starts_with(HEADER) {
-        return Err("unsupported Lua chunk header".into());
+        return Err(header_error(data, exact).into());
     }
     let mut reader = Reader {
         mode,
@@ -781,9 +829,7 @@ fn encode<const FRAMED: bool>(proto: &Proto, strip: bool, flag_mask: u8) -> Resu
         remaining_bytes: MAX_BYTES,
     };
     if FRAMED {
-        // Signature, version, format, marker and four width/value pairs.
-        let header = [4, 5, 6, 12, 13, 17, 18, 22, 23, 31, 32, 40];
-        writer.ends.extend(header);
+        writer.ends.extend(HEADER_FIELDS.map(|(end, _)| end as u32));
     }
     writer.byte(u8::try_from(proto.upvalues.len()).map_err(|_| "too many upvalues")?);
     writer.proto(proto, 0)?;
@@ -996,6 +1042,23 @@ mod tests {
         assert_eq!(dump(&p, false)?, ordinary);
         assert_eq!(dump_live(&load(&fixed)?, false)?, ordinary);
         Ok(())
+    }
+
+    #[test]
+    fn bad_header_fields_require_their_last_byte() {
+        let mut start = 1;
+        for (end, reason) in HEADER_FIELDS {
+            let mut bad = *HEADER;
+            bad[start] ^= 1;
+            for n in start..end {
+                assert_eq!(header_error(&bad[..n], false), "truncated chunk");
+                assert!(binary_threshold(&bad[..n]) > n);
+            }
+            assert_eq!(load_lua(&bad[..end]).unwrap_err(), reason);
+            assert_eq!(binary_threshold(&bad[..end]), 0);
+            start = end;
+        }
+        assert_eq!(start, HEADER.len());
     }
 
     #[test]

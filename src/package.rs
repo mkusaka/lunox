@@ -165,7 +165,7 @@ impl Lua {
 }
 
 impl Lua {
-    pub(super) fn open_package(&mut self) {
+    pub(super) fn open_package(&mut self, libraries: super::BuiltinIds, io: usize) {
         let package = self.alloc();
         let preload = self.alloc();
         let loaded = self.alloc();
@@ -185,29 +185,23 @@ impl Lua {
         table.install_field(b"cpath", bytes(""));
         table.install_field(b"path", bytes("./?.lua;./?/init.lua"));
 
-        // The global table precedes package.loaded in the arena. Borrow
-        // both once and keep all module values aliased to their original IDs.
-        let (before, tail) = self.tables.split_at_mut(loaded);
-        let globals: &mut super::Table = &mut before[0];
+        let globals: &mut super::Table = &mut self.tables[0];
         globals.install_field(b"package", Value::Table(package));
         globals.install_field(b"require", Value::Native("require"));
-        let cache: &mut super::Table = &mut tail[0];
+        let cache: &mut super::Table = &mut self.tables[loaded];
         cache.reserve_fields(9);
-        for name in [
-            "_G",
-            "io",
-            "debug",
-            "coroutine",
-            "package",
-            "math",
-            "table",
-            "string",
-            "utf8",
+        for (name, id) in [
+            ("_G", 0),
+            ("io", io),
+            ("debug", libraries.debug),
+            ("coroutine", libraries.coroutine),
+            ("package", package),
+            ("math", libraries.math),
+            ("table", libraries.table),
+            ("string", libraries.string),
+            ("utf8", libraries.utf8),
         ] {
-            let library = globals
-                .get_name(name.as_bytes())
-                .expect("installed library");
-            cache.install_field(name.as_bytes(), library);
+            cache.install_field(name.as_bytes(), Value::Table(id));
         }
         self.tables[searchers].install_array([Value::Native("package.preloader")]);
         self.modules = [package, preload, loaded];

@@ -37,6 +37,25 @@ class Case:
     diagnostic: bytes | tuple = b""
 
 
+EXIT_CLOSERS = """
+    local token = {}
+    local function guard(name)
+        return setmetatable({}, {__close=function(_, ...)
+            collectgarbage()
+            print(name, select('#', ...), (...) == token)
+            if name == "inner" then error(token, 0) end
+        end})
+    end
+    local outer <close> = guard("outer")
+    local function exit()
+        local middle <close> = guard("middle")
+        local inner <close> = guard("inner")
+        os.exit(7, true)
+    end
+    exit()
+"""
+
+
 CASES = [
     # Generic C Lua assumes a terminal when built without isatty support.
     # Select batch or interactive input explicitly for both engines.
@@ -103,6 +122,9 @@ CASES = [
     Case("file-error", ("fail.lua",), status=1, diagnostic=b"fail.lua:1: file failure"),
     Case("eval-error", ("-e", "error('stop')", "-eprint(1)"), status=1,
          diagnostic=b"(command line):1: stop"),
+    Case("exit-close-errors", ("-",), EXIT_CLOSERS.encode(), status=7),
+    Case("exit-close-errors-register", ("-",),
+         ("assert(load(string.dump(function() " + EXIT_CLOSERS + " end)))()").encode(), status=7),
     Case("exit-false", ("-e", "os.exit(false,true)"), status=1),
     Case("exit-finalize", ("-e", "t=setmetatable({},{__gc=function() print('done') end});"
                            "os.exit(true,true)")),

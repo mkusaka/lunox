@@ -62,7 +62,7 @@ impl Lua {
         self.stderr = Some(Box::new(stream));
     }
 
-    pub(super) fn open_io(&mut self) {
+    pub(super) fn open_io(&mut self) -> usize {
         let module = self.alloc();
         let stdout = self.alloc();
         self.stdout_id = stdout;
@@ -80,6 +80,7 @@ impl Lua {
             "io.".len(),
             &["io.write", "io.output", "io.flush", "io.type"],
         );
+        module
     }
 
     fn plain_text<'a>(&self, value: &'a Value, digits: &'a mut [u8; 20]) -> Option<&'a [u8]> {

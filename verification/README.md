@@ -223,6 +223,12 @@ C I/O and the number parser are covered by the shared cursor test.
 [host_stack.rs](host_stack.rs) checks explicit C API stack requests
 against the one-million-slot limit, including the private function
 position, 1.5× growth and byte accounting for five emergency slots.
+For a valid direct call, `enter_and_reserve` composes the caller prefix
+with the callee reservation. The trailing error handler is removed from
+the wire frame and the function slot stays below the visible arguments.
+The check assumes a well-formed caller prefix and a direct call without
+a suspended intermediate frame. The C shrink harness separately checks
+that a proposed shrink preserves the current top and reserved positions.
 The production census starts with one default stack per live thread and
 one LP64 state block per child. Replacing a default cost with an approved
 capacity preserves the sum and its bound, including on shrink. `census`
@@ -891,7 +897,10 @@ their own maps, both lists preserve that property. `clean_pick` carries
 the invariant through allocation and shows that a reused slot has no
 stale metadata in those maps. If the maps also have no entries beyond
 the arena, `detached_domain` preserves that bound and `clean_pick`
-establishes the same vacancy for freshly appended slots. The checker
+establishes the same vacancy for freshly appended slots. `allocate_clean`
+combines these results with `allocate_between_slices`. The selected slot
+is absent from pending work and all relevant maps, and the updated
+partition and domain support another sweep step. The checker
 matches the dispatch, removal order and `forget_wrapper` implementation. The
 proof excludes reader effects, test-heap bookkeeping and peer disposal.
 
@@ -1657,7 +1666,17 @@ empty-string exceptions and the first overflowing length addition.
 A fallback identifies an ineligible operand among the final three or
 a window too short to group. `grouped_step` proves the exact byte length,
 unchanged neighboring slots and a strictly smaller continuation window.
-The checker pins `concat_run` and the tree and register dispatch sites.
+The `checked_concat` model starts at an in-range PC. It checks the wire
+tag, operand count and register span. Rejection leaves the projected
+state unchanged. On an admitted instruction, the source-checked
+`fetch_word` advances the PC once. Each `visit` joins either the selected
+group or the rightmost pair, preserving the concatenation represented by
+the shrinking window. `execute` terminates with the complete byte string
+in register A and unchanged registers outside the original window.
+The checker pins the opcode number, validator arm, fetch, ordinary
+byte-string conversion, pair and group dispatch, and ready write.
+This slice assumes ordinary byte-string operands, disjoint register cells,
+a representable total length and no intervening hook or collection effect.
 The proof uses vectors for strings and assumes successful reads and
 allocation. Register lifetimes remain outside the model. The actual reference-counted representation, conversion of
 numbers, hooks, collection, yielding and `__concat` are outside this model.

@@ -333,6 +333,9 @@ impl Lua {
                     Some(Value::Bool(false)) => 1,
                     Some(code) => integer(code)?,
                 };
+                // A new shutdown starts without an error object. If a
+                // closer fails, outer frames inherit its pending value.
+                self.pending_error = None;
                 self.exit_request = Some(ExitRequest {
                     status,
                     close: args.get(1).is_some_and(super::truth),

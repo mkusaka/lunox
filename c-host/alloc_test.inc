@@ -16,6 +16,8 @@ typedef struct {
     size_t userdata, limit, strings, threads;
     size_t arrays, hashes, denied;
     int reject_threads, child_pressure, block_buckets, growth, shrink;
+    size_t watch_stack, resized;
+    int refuse_shrink;
     size_t userdata_calls, userdata_bytes;
     int fail_userdata_once;
     size_t userdata_limit;
@@ -49,6 +51,10 @@ static void *tracked_alloc(void *ud, void *ptr, size_t old, size_t size) {
         return NULL;
     }
     if (!ptr && ledger->reject_initial_stack && size==(2*LUA_MINSTACK+5)*16) return NULL;
+    if (ptr && old==ledger->watch_stack && old) {
+        ledger->resized=size;
+        if (ledger->refuse_shrink && size<old) return NULL;
+    }
     if (ptr && old==1024 && size==2048) {
         ++ledger->growth;
         if (ledger->block_buckets) return NULL;
@@ -1570,7 +1576,14 @@ static void load_anchors(lua_State *L, Ledger *state) {
     assert(luaL_loadstring(L,"return 42")==LUA_ERRMEM);
     state->reject_tag=0;
     lua_pop(L,1);
+    state->reject_tag=LUA_TFUNCTION;
+    assert(lua_load(L,anchored_reader,&probe,"=anchor","t")==LUA_ERRMEM);
+    state->reject_tag=0;
+    assert(probe.calls==1 && lua_gettop(L)==2);
+    lua_pop(L,1);
+    probe=(LoadProbe){0};
     assert(lua_load(L,anchored_reader,&probe,"=anchor","t")==LUA_OK);
+    if (sizeof(void *)==8) assert(state->function_bytes==40);
     assert(probe.calls==3 && lua_gettop(L)==2 && lua_isfunction(L,2));
     lua_call(L,0,1);
     assert(lua_tointeger(L,2)==42 && lua_tointeger(L,1)==79);
@@ -1654,7 +1667,49 @@ static void load_literals(lua_State *L, Ledger *state) {
     lua_pop(L,1);
 }
 
+typedef struct { const ConstructorChunk *chunk; size_t split; int calls; } PrefixReader;
+
+static const char *prefix_reader(lua_State *L,void *ud,size_t *n) {
+    (void)L;
+    PrefixReader *r=ud;
+    if (++r->calls==1) {
+        *n=r->split;
+        return r->chunk->bytes;
+    }
+    if (r->calls==2) {
+        *n=r->chunk->used-r->split;
+        return r->chunk->bytes+r->split;
+    }
+    *n=0;
+    return NULL;
+}
+
+static void binary_closure_quota(lua_State *L,Ledger *state) {
+    ConstructorChunk chunk={0};
+    assert(!luaL_loadstring(L,"return function() return 17 end"));
+    lua_call(L,0,1);
+    assert(!lua_dump(L,save_constructor,&chunk,0));
+    lua_pop(L,1);
+    assert(chunk.used>41 && chunk.bytes[40]==0);
+    for (size_t split=40;split<=41;split++) {
+        PrefixReader r={&chunk,split,0};
+        state->reject_tag=LUA_TFUNCTION;
+        int status=lua_load(L,prefix_reader,&r,"=quota","b");
+        state->reject_tag=0;
+        assert(status==LUA_ERRMEM && r.calls==(split==40 ? 2 : 1));
+        if (sizeof(void *)==8) assert(state->function_bytes==32);
+        lua_pop(L,1);
+    }
+    chunk.bytes[1]='?';
+    state->reject_tag=LUA_TFUNCTION;
+    int status=luaL_loadbufferx(L,chunk.bytes,chunk.used,"=quota","b");
+    state->reject_tag=0;
+    assert(status==LUA_ERRSYNTAX);
+    lua_pop(L,1);
+}
+
 static void load_quotas(lua_State *L, Ledger *state) {
+    binary_closure_quota(L,state);
     assert(lua_gettop(L)==0);
     lua_pushinteger(L,79);
     load_anchors(L,state);
@@ -2143,6 +2198,31 @@ static void check_pointer_format(lua_State *L,int index) {
     lua_pop(L,2);
 }
 
+static void long_display_quota(lua_State *L, Ledger *state) {
+    assert(!lua_gettop(L));
+    char name[2*LUAL_BUFFERSIZE];
+    memset(name,'Q',sizeof(name));
+    lua_newtable(L);
+    lua_newtable(L);
+    lua_pushlstring(L,name,sizeof(name));
+    lua_setfield(L,-2,"__name");
+    lua_setmetatable(L,1);
+    char suffix[64];
+    int n=snprintf(suffix,sizeof(suffix),": %p",lua_topointer(L,1));
+    assert(n>0 && (size_t)n<sizeof(suffix));
+    lua_pushcfunction(L,buffer_to_text);
+    lua_pushvalue(L,1);
+    state->reject_tag=LUA_TUSERDATA;
+    int status=lua_pcall(L,1,1,0);
+    state->reject_tag=0;
+    assert(status==LUA_OK && lua_gettop(L)==2);
+    size_t len;
+    const char *text=lua_tolstring(L,2,&len);
+    assert(text && len==sizeof(name)+(size_t)n && !memcmp(text,name,sizeof(name)));
+    assert(!strcmp(text+sizeof(name),suffix));
+    lua_settop(L,0);
+}
+
 static void display_identity(lua_State *L) {
     static int key;
     assert(!lua_gettop(L) && lua_checkstack(L,40));
@@ -2315,6 +2395,7 @@ static void native_string_quota(void) {
     guest_load_quotas(L,&state);
     native_table_quotas(L,&state);
     display_identity(L);
+    long_display_quota(L,&state);
     pattern_quota(L,&state);
     borrowed_text(L,&state);
     static const struct { int result; size_t len; const char *source; } scripts[]={
@@ -2367,6 +2448,40 @@ static void native_string_quota(void) {
 static int push_empty(lua_State *L) {
     lua_pushlstring(L,NULL,0);
     return 1;
+}
+
+static int large_callback(lua_State *L) {
+    assert(!lua_gettop(L) && lua_checkstack(L,4096));
+    lua_gc(L,LUA_GCCOLLECT);
+    return 0;
+}
+
+static void callback_capacity(void) {
+    for (int prefix=0;prefix<3;prefix++) {
+        Ledger state={0};
+        lua_State *L=lua_newstate(tracked_alloc,&state,1);
+        assert(L);
+        for (int i=0;i<prefix;i++) lua_pushinteger(L,i);
+        if (prefix) assert(lua_checkstack(L,30));
+        state.watch_stack=720;
+        lua_pushcfunction(L,large_callback);
+        assert(!lua_pcall(L,0,0,0));
+        assert(state.resized==(size_t)(4096+prefix+2+5)*16);
+        state.watch_stack=state.resized;
+        state.resized=0;
+        state.refuse_shrink=1;
+        lua_gc(L,LUA_GCCOLLECT);
+        size_t live=prefix ? (size_t)prefix+32 : 22;
+        assert(state.resized==(2*live+5)*16);
+        state.resized=0;
+        state.refuse_shrink=0;
+        lua_gc(L,LUA_GCCOLLECT);
+        assert(state.resized==(2*live+5)*16);
+        assert(lua_gettop(L)==prefix);
+        for (int i=0;i<prefix;i++) assert(lua_tointeger(L,i+1)==i);
+        lua_close(L);
+        assert(!state.live);
+    }
 }
 
 static void empty_identity(void) {
@@ -2437,6 +2552,7 @@ static void short_bucket_pressure(void) {
 }
 
 static void alloc_test(void) {
+    callback_capacity();
     empty_identity();
     short_bucket_pressure();
     native_string_quota();

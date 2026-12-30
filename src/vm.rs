@@ -141,6 +141,17 @@ use storage::Table;
 
 type TableSlot = std::cell::LazyCell<Table>;
 
+// Only needed during construction. Keep the exact assigned IDs for
+// package.loaded and the string metatable without re-reading globals.
+struct BuiltinIds {
+    math: usize,
+    debug: usize,
+    string: usize,
+    coroutine: usize,
+    table: usize,
+    utf8: usize,
+}
+
 // A closure captures bindings at declaration, sharing the cells of those
 // bindings. Objects only contain numeric references into the owning VM.
 type Slot = Rc<RefCell<Value>>;
@@ -388,7 +399,9 @@ pub struct Lua {
     api_closures: HashMap<usize, bool>,
     test_dispatch: Option<&'static test_api::Dispatch>,
     callback_slots: HashMap<usize, Vec<Slot>>,
-    random: crate::random::Random,
+    // The C host owns distinct exposed streams. The ordinary VM only
+    // needs its simulation stream when a random function first runs.
+    random: Option<crate::random::Random>,
     byte_functions: HashMap<usize, Rc<bytevm::ByteFn>>,
     exported: std::collections::BTreeSet<gc::Object>,
     free_tables: Vec<usize>,
@@ -452,7 +465,7 @@ impl Lua {
             api_closures: HashMap::new(),
             test_dispatch: None,
             callback_slots: HashMap::new(),
-            random: crate::random::Random::default(),
+            random: None,
             byte_functions: HashMap::new(),
             exported: Default::default(),
             free_tables: Vec::new(),
@@ -492,15 +505,15 @@ impl Lua {
             command_diagnostics: false,
             final_script: false,
         };
-        lua.init();
-        lua.init_string_metatable();
-        lua.open_io();
-        lua.open_package();
+        let libraries = lua.init();
+        lua.init_string_metatable(libraries.string);
+        let io = lua.open_io();
+        lua.open_package(libraries, io);
         lua.open_registry();
         lua
     }
 
-    fn init(&mut self) {
+    fn init(&mut self) -> BuiltinIds {
         // Only the global placeholder exists at this point. Populate it
         // outside the arena so appending lazy libraries cannot invalidate
         // the borrow or force another initialization check for each name.
@@ -543,9 +556,10 @@ impl Lua {
                     table
                 }));
                 globals.install_field($module.as_bytes(), Value::Table(id));
+                id
             }};
         }
-        library!(
+        let math = library!(
             "math",
             32,
             "random",
@@ -574,7 +588,7 @@ impl Lua {
             "type",
             "ult"; math_constants
         );
-        library!(
+        let debug = library!(
             "debug",
             16,
             "debug",
@@ -594,11 +608,11 @@ impl Lua {
             "setuservalue",
             "upvaluejoin"
         );
-        library!(
+        let string = library!(
             "string", 17, "gmatch", "dump", "byte", "char", "pack", "unpack", "packsize", "format",
             "find", "match", "gsub", "len", "lower", "rep", "reverse", "sub", "upper"
         );
-        library!(
+        let coroutine = library!(
             "coroutine",
             8,
             "create",
@@ -634,12 +648,21 @@ impl Lua {
                 "rawset",
             ],
         );
-        library!(
+        let table = library!(
             "table", 8, "insert", "remove", "concat", "unpack", "pack", "move", "sort", "create"
         );
         globals.install_natives(0, &["type", "tonumber"]);
-        library!("utf8", 8, "char", "codes", "codepoint", "len", "offset"; utf8_constants);
+        let utf8 =
+            library!("utf8", 8, "char", "codes", "codepoint", "len", "offset"; utf8_constants);
         self.tables[0] = slot;
+        BuiltinIds {
+            math,
+            debug,
+            string,
+            coroutine,
+            table,
+            utf8,
+        }
     }
 
     /// Bind a Rust callback as a global Lua function.
@@ -1179,9 +1202,22 @@ impl Lua {
     }
 
     fn eval(&mut self, env: &Env, expr: &Expr) -> Result<Values> {
+        let values = self.eval_scoped(expr, |vm| vm.eval_inner(env, expr))?;
+        self.roots.values(&values);
+        Ok(values)
+    }
+
+    // The caller either roots the results immediately or discards them.
+    // Both uses must pay the same fuel, depth and allocation charges.
+    #[inline]
+    fn eval_scoped(
+        &mut self,
+        expr: &Expr,
+        evaluate: impl FnOnce(&mut Self) -> Result<Values>,
+    ) -> Result<Values> {
         self.tick()?;
         let mark = self.roots.mark();
-        let result = self.guarded(|vm| vm.eval_inner(env, expr));
+        let result = self.guarded(evaluate);
         if let Ok(values) = &result
             && matches!(
                 expr,
@@ -1192,9 +1228,6 @@ impl Lua {
             self.collector.charge(data.len().saturating_add(24));
         }
         self.roots.restore(mark);
-        if let Ok(values) = &result {
-            self.roots.values(values);
-        }
         result
     }
 
@@ -1454,55 +1487,56 @@ impl Lua {
                 }
                 Value::Function(id)
             }
-            Expr::Call(..) | Expr::Method(..) => {
-                if let Expr::Call(target, args, line) = expr
-                    && !self.debug_state.hook_enabled
-                    && self.budget.is_none()
-                    && self.depth < 16
-                    && let Some(values) = self.simple_string_call(env, target, args)
-                {
-                    self.debug_state.source_line(*line);
-                    return Ok(values);
-                }
-                if let Expr::Call(target, args, line) = expr
-                    && let [index, Expr::Vararg] = args.as_slice()
-                    && let Varargs::Hidden(extra) = &env.varargs
-                {
-                    // Evaluate both expressions once, before borrowing the
-                    // varargs. Either expression may change the debug hooks.
-                    let f = self.one(env, target)?;
-                    let index = self.one(env, index)?;
-                    if matches!(f, Value::Native("select"))
-                        && let Some(values) = locals::with_extra(extra.as_ref(), |v| {
-                            self.select_tail(&index, v.len(), v)
-                        })
-                    {
-                        self.tick()?; // the vararg expression
-                        if let Some(l) = self.debug_state.locals.last_mut() {
-                            l.source(env)
-                        }
-                        self.debug_state.source_line(*line);
-                        return Ok(values);
-                    }
-                    let mut argv = vec![index];
-                    argv.extend(self.eval(env, &Expr::Vararg)?);
-                    if let Some(l) = self.debug_state.locals.last_mut() {
-                        l.source(env)
-                    }
-                    self.debug_state.source_line(*line);
-                    self.check_callable(&f)
-                        .map_err(|err| self.context_at(err, env, target, Some(*line)))?;
-                    return self.call_named(f, argv, symbol(env, target));
-                }
-                let (f, args) = self.prepare_call(env, expr)?;
-                let name = match expr {
-                    Expr::Call(target, _, _) => symbol(env, target),
-                    _ => symbol(env, expr),
-                };
-                return self.call_named(f, args, name);
-            }
+            Expr::Call(..) | Expr::Method(..) => return self.eval_call(env, expr),
         };
         Ok(vec![v])
+    }
+
+    fn eval_call(&mut self, env: &Env, expr: &Expr) -> Result<Values> {
+        if let Expr::Call(target, args, line) = expr
+            && !self.debug_state.hook_enabled
+            && self.budget.is_none()
+            && self.depth < 16
+            && let Some(values) = self.simple_string_call(env, target, args)
+        {
+            self.debug_state.source_line(*line);
+            return Ok(values);
+        }
+        if let Expr::Call(target, args, line) = expr
+            && let [index, Expr::Vararg] = args.as_slice()
+            && let Varargs::Hidden(extra) = &env.varargs
+        {
+            // Evaluate both expressions once, before borrowing the
+            // varargs. Either expression may change the debug hooks.
+            let f = self.one(env, target)?;
+            let index = self.one(env, index)?;
+            if matches!(f, Value::Native("select"))
+                && let Some(values) =
+                    locals::with_extra(extra.as_ref(), |v| self.select_tail(&index, v.len(), v))
+            {
+                self.tick()?; // the vararg expression
+                if let Some(l) = self.debug_state.locals.last_mut() {
+                    l.source(env)
+                }
+                self.debug_state.source_line(*line);
+                return Ok(values);
+            }
+            let mut argv = vec![index];
+            argv.extend(self.eval(env, &Expr::Vararg)?);
+            if let Some(l) = self.debug_state.locals.last_mut() {
+                l.source(env)
+            }
+            self.debug_state.source_line(*line);
+            self.check_callable(&f)
+                .map_err(|err| self.context_at(err, env, target, Some(*line)))?;
+            return self.call_named(f, argv, symbol(env, target));
+        }
+        let (f, args) = self.prepare_call(env, expr)?;
+        let name = match expr {
+            Expr::Call(target, _, _) => symbol(env, target),
+            _ => symbol(env, expr),
+        };
+        self.call_named(f, args, name)
     }
 
     // Evaluate the receiver and arguments in the caller's lexical scope
@@ -1763,7 +1797,9 @@ impl Lua {
     fn execute(&mut self, env: &mut Env, block: &Block) -> Result<Values> {
         match self.block(env, block)? {
             Flow::Continue => {
-                if let Some(chunk) = &env.captured {
+                if self.debug_state.hook_enabled
+                    && let Some(chunk) = &env.captured
+                {
                     self.implicit_return_hook(chunk.lines.return_line)?;
                 }
                 Ok(vec![])
@@ -1866,6 +1902,49 @@ impl Lua {
         }
     }
 
+    // Share close dispatch across source, register and host unwind paths.
+    // Lua 5.5 passes only the receiver on normal completion or clean exit.
+    #[inline(never)]
+    fn call_closer(
+        &mut self,
+        value: Value,
+        clean_exit: bool,
+        error: Option<&str>,
+        pending: Option<&Value>,
+    ) -> Result<Values> {
+        let Some(method) = self.close_metamethod(&value) else {
+            return Err(if error.is_some() {
+                "attempt to call a nil value"
+            } else {
+                "attempt to call a nil value (metamethod 'close')"
+            }
+            .into());
+        };
+        let args = if let Some(msg) = error.filter(|_| !clean_exit) {
+            let object = pending.cloned().unwrap_or_else(|| bytes(msg));
+            vec![value, Self::protected_error(object)]
+        } else {
+            vec![value]
+        };
+        // A native API frame has no closing instruction or inferred name.
+        let name = if self
+            .debug_state
+            .stack
+            .last()
+            .is_some_and(|caller| self.is_host_callable(caller))
+        {
+            None
+        } else {
+            Some(("close", "metamethod"))
+        };
+        let suspended = error.and_then(|_| self.debug_state.suspend_failed());
+        let result = self.call_named(method, args, name);
+        if let Some(frames) = suspended {
+            self.debug_state.restore_failed(frames);
+        }
+        result
+    }
+
     fn unwind<T, C: CloseTarget>(&mut self, closers: Vec<C>, mut outcome: Result<T>) -> Result<T> {
         let mark = self.roots.mark();
         C::root_all(&mut self.roots, &closers);
@@ -1879,8 +1958,7 @@ impl Lua {
                     break;
                 }
                 shutdown = self.exit_request.take();
-                clean_exit = true;
-                self.pending_error = None;
+                clean_exit = self.pending_error.is_none();
             }
             let transformed = shutdown.is_none()
                 && outcome
@@ -1890,43 +1968,12 @@ impl Lua {
             // out of the VM's pending slot until this invocation finishes.
             let pending = self.pending_error.take();
             let value = target.current();
-            let result = match self.close_metamethod(&value) {
-                Some(method) => {
-                    let mut args = vec![value];
-                    if clean_exit {
-                        args.push(Value::Nil);
-                    } else if let Err(msg) = &outcome {
-                        args.push(Self::protected_error(
-                            pending.clone().unwrap_or_else(|| bytes(msg)),
-                        ));
-                    }
-                    // Lua attributes an implicit close to the caller's
-                    // closing instruction. A native API frame has no such
-                    // instruction, so its closer has no inferred name.
-                    let name = if self
-                        .debug_state
-                        .stack
-                        .last()
-                        .is_some_and(|caller| self.is_host_callable(caller))
-                    {
-                        None
-                    } else {
-                        Some(("close", "metamethod"))
-                    };
-                    let suspended = if outcome.is_err() {
-                        self.debug_state.suspend_failed()
-                    } else {
-                        None
-                    };
-                    let result = self.call_named(method, args, name);
-                    if let Some(frames) = suspended {
-                        self.debug_state.restore_failed(frames);
-                    }
-                    result
-                }
-                None if outcome.is_err() => Err("attempt to call a nil value".into()),
-                None => Err("attempt to call a nil value (metamethod 'close')".into()),
-            };
+            let result = self.call_closer(
+                value,
+                clean_exit,
+                outcome.as_ref().err().map(String::as_str),
+                pending.as_ref(),
+            );
             match result {
                 Ok(_) => {
                     self.pending_error = pending;
@@ -1935,6 +1982,15 @@ impl Lua {
                 Err(msg) => {
                     if outcome.is_ok() && shutdown.is_none() {
                         self.failed_normal_close(&msg);
+                    }
+                    // The exit guard replaces the Rust error string at
+                    // call boundaries. Preserve an implicit error object
+                    // just as we preserve an explicit one from error().
+                    if shutdown.is_some()
+                        && self.exit_request.is_none()
+                        && self.pending_error.is_none()
+                    {
+                        self.pending_error = Some(bytes(&msg));
                     }
                     clean_exit = false;
                     outcome = Err(msg);
@@ -1949,11 +2005,12 @@ impl Lua {
     fn block(&mut self, env: &mut Env, block: &Block) -> Result<Flow> {
         let mut closers = Vec::new();
         let result = self.statements(env, block, &mut closers);
-        if !closers.is_empty() {
-            self.roots.env(env);
-            if let Some(locals) = self.debug_state.locals.last_mut() {
-                locals.source(env);
-            }
+        if closers.is_empty() {
+            return result;
+        }
+        self.roots.env(env);
+        if let Some(locals) = self.debug_state.locals.last_mut() {
+            locals.source(env);
         }
         self.close_targets(closers, result)
     }
@@ -2050,7 +2107,9 @@ impl Lua {
                 }
             }
             self.gc_checkpoint();
-            if !matches!(stmt, Stmt::Label(_) | Stmt::Do(_) | Stmt::Repeat(..)) {
+            if self.debug_state.hook_enabled
+                && !matches!(stmt, Stmt::Label(_) | Stmt::Do(_) | Stmt::Repeat(..))
+            {
                 self.statement_hook(env, stmt, false)?;
             }
             env.statement = std::ptr::from_ref(stmt).addr();
@@ -2099,7 +2158,9 @@ impl Lua {
                 return Ok(Flow::Return(self.list(env, exprs)?));
             }
             Stmt::Call(expr) => {
-                self.eval(env, expr)?;
+                // The parser has already classified this as a call. Skip
+                // the general expression dispatch and temporary result roots.
+                self.eval_scoped(expr, |vm| vm.eval_call(env, expr))?;
             }
             Stmt::Global(names, exprs) => {
                 let values = self.list(env, exprs)?;
@@ -2519,7 +2580,20 @@ impl Lua {
                 Ok(p)
             }) {
                 Ok(p) => p,
-                Err(msg) => return Ok(vec![Value::Nil, bytes(&msg)]),
+                Err(msg) => {
+                    let number;
+                    let label: &[u8] = match args.get(1) {
+                        Some(Value::Bytes(s)) => crate::stdlib::option_name(s),
+                        Some(n @ (Value::Int(_) | Value::Float(_))) => {
+                            number = render(n);
+                            &number
+                        }
+                        _ if matches!(args.first(), Some(Value::Bytes(_))) => data,
+                        _ => b"=(load)",
+                    };
+                    let message = crate::chunk::load_error(label, &msg);
+                    return Ok(vec![Value::Nil, Value::bytes(message)]);
+                }
             };
             #[cfg(all(feature = "c-host", target_os = "linux"))]
             if fixed {
@@ -2907,8 +2981,8 @@ impl Lua {
             name if name.starts_with("coroutine.") => return self.coroutine(name, args),
             "string.dump" => self.dump_function(first, args.get(1).is_some_and(truth))?,
             name if name.starts_with("__") => self.string_arithmetic(name, &args)?,
-            "math.random" => return self.random.random(&args),
-            "math.randomseed" => return self.random.randomseed(&args),
+            "math.random" => return self.random.get_or_insert_default().random(&args),
+            "math.randomseed" => return self.random.get_or_insert_default().randomseed(&args),
             _ => {
                 return crate::stdlib::call(name, args).map_err(|err| {
                     if err == "number expected"
@@ -3210,6 +3284,26 @@ mod tests {
     }
 
     #[test]
+    fn first_random_call_initializes_a_replayable_stream() -> Result<()> {
+        let mut vm = Lua::new();
+        vm.run(b"assert(math.abs(-2) == 2)")?;
+        assert!(vm.random.is_none());
+        vm.run(
+            br#"
+            local a,b = math.randomseed()
+            local x,y = math.random(0), math.random()
+            math.randomseed(a,b)
+            assert(x == math.random(0) and y == math.random())
+            "#,
+        )?;
+        assert!(vm.random.is_some());
+        let mut seeded = Lua::new();
+        seeded.run(b"math.randomseed(42); assert(math.random() == 0.9308121780395682)")?;
+        assert!(seeded.random.is_some());
+        Ok(())
+    }
+
+    #[test]
     fn aliases_survive_bootstrap_and_global_replacement() -> Result<()> {
         let mut vm = Lua::new();
         vm.run(
@@ -3432,6 +3526,38 @@ mod tests {
             local values = object:method(1, d, pair())
             check(values.n == 4 and values[2] == "d" and values[3] == 8)
             check(object:method().n == 0 and count == 5)
+            "#,
+        )?;
+        Ok(())
+    }
+
+    #[test]
+    fn discarded_calls_preserve_fuel_and_effects() -> Result<()> {
+        let mut vm = Lua::new();
+        vm.set_budget(Some(20));
+        vm.run(b"assert(true)")?;
+        let remaining = vm.budget;
+        vm.set_budget(Some(20));
+        vm.run(b"local x = assert(true)")?;
+        assert_eq!(vm.budget, remaining);
+        vm.set_budget(None);
+        vm.run(
+            br#"
+            local t = {calls = 0}
+            function t:add(x)
+                self.calls = self.calls + x
+                return self, {}, function() end
+            end
+            local function f(...)
+                select(1, ...)
+                t:add(...)
+                t.add(t, ...)
+            end
+            f(3)
+            collectgarbage()
+            assert(t.calls == 6)
+            local ok, err = pcall(function() error(t, 0) end)
+            assert(not ok and err == t)
             "#,
         )?;
         Ok(())

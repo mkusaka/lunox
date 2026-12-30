@@ -96,6 +96,16 @@ static inline size_t stack_bytes(size_t slots) {
     return (slots + 5) * 16;
 }
 
+/* Base CallInfo reserves one private slot and LUA_MINSTACK. Lua adds
+ * one spare position before applying the strict 3x shrink threshold. */
+static inline size_t shrink_slots(size_t capacity,size_t top,size_t limit) {
+    if (capacity>1000000 || top>capacity || limit>capacity) return 0;
+    size_t live=limit>top ? limit : top;
+    if (live<21) live=21;
+    ++live;
+    return capacity>3*live ? 2*live : 0;
+}
+
 static inline size_t stack_slots(size_t bytes) {
     return bytes / 16 - 5;
 }

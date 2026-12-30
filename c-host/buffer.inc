@@ -170,9 +170,13 @@ const char *luaL_tolstring(lua_State *L, int i, size_t *len) {
             luaL_error(L, "'__tostring' must return a string");
     } else {
         switch (lua_type(L, i)) {
-        case LUA_TNUMBER:
+        case LUA_TNUMBER: {
+            char text[LUA_N2SBUFFSZ];
+            if (!lua_numbertocstring(L,i,text)) client_oom(L);
+            lua_pushstring(L,text);
+            break;
+        }
         case LUA_TSTRING:
-            /* Convert the duplicate, preserving the original number. */
             lua_pushvalue(L, i);
             break;
         case LUA_TBOOLEAN:
@@ -184,15 +188,9 @@ const char *luaL_tolstring(lua_State *L, int i, size_t *len) {
         default: {
             int type = luaL_getmetafield(L, i, "__name");
             const char *kind = type == LUA_TSTRING ? lua_tostring(L, -1) : luaL_typename(L, i);
-            char suffix[64];
-            int n = snprintf(suffix, sizeof(suffix), ": %p", (void *)lua_topointer(L, i));
-            if (n < 0 || (size_t)n >= sizeof(suffix))
-                buffer_error(L, "cannot format pointer");
-            luaL_Buffer b;
-            luaL_buffinit(L, &b);
-            luaL_addstring(&b, kind);
-            luaL_addlstring(&b, suffix, (size_t)n);
-            luaL_pushresult(&b);
+            /* Long labels use the formatter's private scratch storage,
+             * never a closeable luaL_Buffer userdata. */
+            lua_pushfstring(L, "%s: %p", kind, (void *)lua_topointer(L, i));
             if (type != LUA_TNIL) lua_remove(L, -2);
             break;
         }

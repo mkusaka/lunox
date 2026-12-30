@@ -97,12 +97,11 @@ const STRING_ARITHMETIC: [(&str, &str); 8] = [
 ];
 
 impl Lua {
-    pub(super) fn init_string_metatable(&mut self) {
+    pub(super) fn init_string_metatable(&mut self, string: usize) {
         let mt = self.alloc();
-        let library = self.get_literal(0, b"string");
         let table: &mut super::Table = &mut self.tables[mt];
         table.reserve_fields(9);
-        table.install_field(b"__index", library);
+        table.install_field(b"__index", Value::Table(string));
         for (event, _) in STRING_ARITHMETIC {
             table.install_field(event.as_bytes(), Value::Native(event));
         }

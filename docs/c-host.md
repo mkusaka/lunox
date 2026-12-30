@@ -106,7 +106,11 @@ and control flow through callbacks.
   Do not reuse an open state after fork.
 * `lua_load` keeps a parser anchor table above the caller's prefix for
   the duration of reader callbacks. If the allocator refuses this table,
-  the load returns `LUA_ERRMEM` without entering the reader. With a
+  the load returns `LUA_ERRMEM` without entering the reader. Text loads
+  reserve a closure after the first reader block. Binary loads wait for
+  the header and upvalue count. A refused reservation prevents further
+  reader calls. Parser errors and reader exceptions release unpublished
+  reservations. With a
   custom allocator, guest `load` and `loadfile` report allocation failures
   for the anchor or resulting closure as nil and an error message.
   Short identifiers and debug names are interned on load. A live
@@ -119,7 +123,9 @@ and control flow through callbacks.
   string containing the same bytes gives `LUA_ERRRUN`.
   Ordinary binary readers in Lua and C stop after the first complete
   prototype without requesting an extra block for EOF. They may split
-  instruction vectors and long strings across callbacks.
+  instruction vectors and long strings across callbacks. Header checks
+  wait for the complete field and report the chunk name and the specific
+  mismatch, including the numeric width or format.
   C loaders accept fixed binary mode `B`. A fixed reader can split a
   header, but each instruction array, line array and long string must
   fit within a single reader block. Keep those blocks unchanged while
@@ -131,7 +137,9 @@ and control flow through callbacks.
   storage. The [CBMC harness](../verification/host_bounds.c) checks
   literal offsets including the trailing NUL. Mode
   rejection reads at most one nonempty reader block. Lua's `load` and
-  `loadfile` reject `B` before invoking a reader.
+  `loadfile` reject `B` before invoking a reader. The C helper
+  `luaL_loadfilex` reopens named binary inputs and skips the BOM and
+  first-line comment again. Standard input is read in one pass.
 * `lua_dump` presents the writer with individual serialized fields and
   keeps a temporary string index on the stack. A nonzero return stops
   further callbacks. A successful dump ends with a null pointer and
@@ -259,6 +267,8 @@ and control flow through callbacks.
   its original string. `tostring` also preserves a string supplied by its
   caller or a metamethod and charges for newly rendered values. For
   object labels the client formats the same address as `luaL_tolstring`.
+  Long `__name` values use the formatter's scratch storage without
+  requiring a userdata allocation in `luaL_tolstring`.
   The `%p` conversion in `string.format` uses the same object address as
   `lua_topointer`, including ordinary and external strings. Lua formats
   null pointers as `(null)` for this conversion. The standalone VM keeps
@@ -351,6 +361,10 @@ and control flow through callbacks.
   position. On LP64 the guest count includes 216 bytes per child state
   and 16 bytes per stack slot including five extra slots. Explicit growth
   and reset update this count only after successful allocation.
+  Direct calls account for the caller prefix and function position.
+  After a callback grows the stack, an explicit full collection on the
+  main base frame can release the excess. The host retains earlier
+  base-frame reservations and retries a refused shrink on the next cycle.
   The allocator reserves the initial stack before publication
   and resizes it on explicit growth or thread reset. Stack reallocations
   never trigger an emergency collection. A refused shrink preserves the

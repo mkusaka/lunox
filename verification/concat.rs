@@ -213,3 +213,211 @@ verus! {
         result
     }
 }
+
+verus! {
+// Replacing a suffix by its concatenation preserves the meaning of
+// the whole open CONCAT window, including all unevaluated operands.
+proof fn collapse(before:Seq<Vec<u8>>,after:Seq<Vec<u8>>,base:int,first:int,end:int)
+    requires
+        0<=base<=first<end<=before.len(), after.len()==before.len(),
+        after[first]@==suffix(before,first,end),
+        forall |i:int| base<=i<first ==> #[trigger] after[i]==before[i],
+    ensures suffix(after,base,first+1)==suffix(before,base,end),
+    decreases first-base,
+{
+    if base<first {
+        assert(after[base]==before[base]);
+        collapse(before,after,base+1,first,end);
+    }
+}
+
+proof fn shorter(r:Seq<Vec<u8>>,base:int,i:int,end:int)
+    requires 0<=base<=i<end<=r.len(),
+    ensures suffix(r,i,end).len()<=suffix(r,base,end).len(),
+    decreases i-base,
+{
+    if base<i {
+        shorter(r,base+1,i,end);
+        assert(suffix(r,base,end)==r[base]@+suffix(r,base+1,end));
+    }
+}
+
+spec fn ordinary(strings:Seq<bool>,flags:Seq<bool>,base:int,end:int) -> bool {
+    forall |i:int| base<=i<end ==> (#[trigger] strings[i] && !flags[i])
+}
+
+// One visit to the continuation. Its cursor is the exclusive end of
+// the active window. base+1 denotes no further pending operation.
+fn visit(r:&mut Vec<Vec<u8>>,strings:&Vec<bool>,flags:&Vec<bool>,base:usize,end:usize)
+    -> (next:usize)
+    requires
+        base+2<=end<=old(r).len(), strings.len()==old(r).len(), flags.len()==old(r).len(),
+        ordinary(strings@,flags@,base as int,end as int),
+        suffix(old(r)@,base as int,end as int).len()<=usize::MAX,
+    ensures
+        base<next<end, final(r).len()==old(r).len(),
+        suffix(final(r)@,base as int,next as int)==suffix(old(r)@,base as int,end as int),
+        forall |i:int| 0<=i<old(r).len() && (i<base || i>=end) ==>
+            #[trigger] final(r)@[i]==old(r)@[i],
+{
+    let ghost init=r@;
+    if end-base>2 {
+        match grouped_step(r,strings,flags,base,end) {
+            Scan::Group(first,_) => {
+                proof {
+                    assert forall |i:int| base<=i<first implies #[trigger] r@[i]==init[i] by {}
+                    collapse(init,r@,base as int,first as int,end as int);
+                }
+                return first+1;
+            }
+            Scan::Overflow(i) => {
+                proof { shorter(init,base as int,i as int,end as int); }
+                assert(false);
+                return base;
+            }
+            Scan::Pair(_) => { assert(r@==init); }
+        }
+    }
+    let (left,right,more)=concat_pair(base,end);
+    assert(r@==init);
+    proof {
+        shorter(init,base as int,left as int,end as int);
+        assert(suffix(init,right as int,end as int)==init[right as int]@);
+        assert(suffix(init,left as int,end as int)==init[left as int]@+init[right as int]@);
+        assert(r@[left as int]@.len()+r@[right as int]@.len()<=usize::MAX);
+    }
+    let mut bytes=r[left].clone();
+    bytes.extend_from_slice(&r[right]);
+    assert(bytes@==suffix(init,left as int,end as int));
+    r.set(left,bytes);
+    proof {
+        assert forall |i:int| base<=i<left implies #[trigger] r@[i]==init[i] by {}
+        collapse(init,r@,base as int,left as int,end as int);
+    }
+    if more {right} else {base+1}
+}
+
+fn execute(r:&mut Vec<Vec<u8>>,strings:&Vec<bool>,flags:&Vec<bool>,base:usize,end:usize)
+    requires
+        base+2<=end<=old(r).len(), strings.len()==old(r).len(), flags.len()==old(r).len(),
+        ordinary(strings@,flags@,base as int,end as int),
+        suffix(old(r)@,base as int,end as int).len()<=usize::MAX,
+    ensures
+        final(r).len()==old(r).len(),
+        final(r)@[base as int]@==suffix(old(r)@,base as int,end as int),
+        forall |i:int| 0<=i<old(r).len() && (i<base || i>=end) ==>
+            #[trigger] final(r)@[i]==old(r)@[i],
+{
+    let ghost init=r@;
+    let ghost target=suffix(init,base as int,end as int);
+    let mut top=end;
+    while top>base+1
+        invariant
+            init==old(r)@, r@.len()==init.len(), base<top<=end<=r.len(),
+            strings.len()==r.len(), flags.len()==r.len(),
+            ordinary(strings@,flags@,base as int,end as int),
+            target==suffix(init,base as int,end as int), target.len()<=usize::MAX,
+            suffix(r@,base as int,top as int)==target,
+            forall |i:int| 0<=i<init.len() && (i<base || i>=end) ==> #[trigger] r@[i]==init[i],
+        decreases top,
+    {
+        assert(ordinary(strings@,flags@,base as int,top as int));
+        let ghost prior=r@;
+        top=visit(r,strings,flags,base,top);
+        assert forall |i:int| 0<=i<init.len() && (i<base || i>=end) implies
+            #[trigger] r@[i]==init[i] by {
+            assert(r@[i]==prior[i]);
+            assert(prior[i]==init[i]);
+        }
+    }
+    assert(top==base+1);
+    assert(suffix(r@,base as int,top as int)==r@[base as int]@);
+}
+}
+
+verus! {
+#[derive(Clone,Copy)]
+struct Instruction(u32);
+
+spec fn a_of(w:u32) -> int { ((w>>7)&255u32) as int }
+spec fn b_of(w:u32) -> int { ((w>>16)&255u32) as int }
+
+impl Instruction {
+    fn a(self) -> (n:usize)
+        ensures n == a_of(self.0),
+    {
+        ((self.0 >> 7) & 255) as usize
+    }
+    fn b(self) -> (n:usize)
+        ensures n == b_of(self.0),
+    {
+        ((self.0 >> 16) & 255) as usize
+    }
+}
+
+    fn fetch_word(code: &[u32], pc: &mut usize) -> (out: Option<Instruction>)
+        ensures
+            out.is_some()==(*old(pc)<code.len()),
+            out.is_some() ==> out.unwrap().0==code@[*old(pc) as int],
+            *final(pc)==*old(pc)+(if *old(pc)<code.len() {1int} else {0int}),
+    {
+        assert(code.len()<=usize::MAX);
+        // START RUST
+        let word = *code.get(*pc)?;
+        *pc += 1;
+        Some(Instruction(word))
+        // END RUST
+    }
+
+    fn register_span(base: usize, len: usize, top: usize) -> (fits: bool)
+        ensures fits == (base as int + len as int <= top as int),
+    {
+        // START RUST
+        base <= top && len <= top - base
+        // END RUST
+    }
+
+spec fn admitted(word:u32,top:int) -> bool {
+    (word&127u32)==53 && b_of(word)>=2 && a_of(word)+b_of(word)<=top
+}
+
+// Validation precedes execution. A rejected word does not enter the
+// dispatch loop. An admitted word is fetched exactly once.
+fn checked_concat(code:&[u32],pc:&mut usize,r:&mut Vec<Vec<u8>>,
+                  strings:&Vec<bool>,flags:&Vec<bool>) -> (ok:bool)
+    requires
+        *old(pc)<code.len(), strings.len()==old(r).len(), flags.len()==old(r).len(),
+        ({
+            let w=code@[*old(pc) as int];
+            let a=a_of(w);
+            let end=a+b_of(w);
+            admitted(w,old(r).len() as int) ==> (
+                ordinary(strings@,flags@,a,end)
+                && suffix(old(r)@,a,end).len()<=usize::MAX)
+        }),
+    ensures ({
+        let w=code@[*old(pc) as int];
+        let a=a_of(w);
+        let end=a+b_of(w);
+        &&& ok==admitted(w,old(r).len() as int)
+        &&& *final(pc)==*old(pc)+(if ok {1int} else {0int})
+        &&& final(r).len()==old(r).len()
+        &&& !ok ==> final(r)@==old(r)@
+        &&& ok ==> final(r)@[a]@==suffix(old(r)@,a,end)
+        &&& forall |i:int| 0<=i<old(r).len() && (i<a || i>=end) ==>
+            #[trigger] final(r)@[i]==old(r)@[i]
+    }),
+{
+    let w=code[*pc];
+    let check=Instruction(w);
+    if w&127!=53 || check.b()<2 || !register_span(check.a(),check.b(),r.len()) {
+        return false;
+    }
+    let ins=fetch_word(code,pc).unwrap();
+    assert(ins.0==w);
+    let a=ins.a();
+    let b=ins.b();
+    execute(r,strings,flags,a,a+b);
+    true
+}
+}

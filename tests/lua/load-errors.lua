@@ -13,6 +13,25 @@ do
   end
 end
 
+do
+  local binary = string.dump(function() end)
+  local function bad(data, label, expected)
+    local f, message = load(data, label)
+    assert(f == nil and message == expected, message)
+  end
+  bad(binary:sub(1, 2), nil, "binary string: bad binary format (truncated chunk)")
+  bad(binary:sub(1, 4) .. "?", "@x", "x: bad binary format (version mismatch)")
+  bad(binary:sub(1, 12) .. "?", "=y", "y: bad binary format (int size mismatch)")
+  bad(binary:sub(1, 32) .. "12345678", "z\0more", "z: bad binary format (Lua number format mismatch)")
+  local calls = 0
+  local f, message = load(function()
+    calls = calls + 1
+    assert(calls <= 2)
+    return calls == 1 and "\27?" or "??"
+  end)
+  assert(f == nil and calls == 2 and message == "(load): bad binary format (not a binary chunk)")
+end
+
 -- A reader error becomes load's second result. The protected call itself succeeds.
 local original, replacement = {}, {}
 local function reader()
