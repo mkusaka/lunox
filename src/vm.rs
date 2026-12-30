@@ -1441,7 +1441,8 @@ impl Lua {
             }
             places.push(place);
         }
-        let values = self.fixed_list(env, exprs, targets.len())?;
+        let rhs = self.roots.mark();
+        let mut values = self.fixed_list(env, exprs, targets.len())?;
         for (i, place) in places.into_iter().enumerate().rev() {
             let value = at(&values, i);
             match place {
@@ -1449,12 +1450,24 @@ impl Lua {
                     self.destination(env, &targets[i], &slot).replace(value);
                 }
                 Target::Field(base, key) => {
-                    self.assign_op(base.read(self, env), key.read(self, env), value)
+                    let operation = self
+                        .assign_op(base.read(self, env), key.read(self, env), value)
                         .map_err(|err| match &targets[i] {
                             Expr::Index(base, _) => self.context(err, env, base),
                             _ => err,
-                        })?
-                        .finish(self)?;
+                        })?;
+                    if matches!(operation, meta::Operation::Call(..)) {
+                        // The setter receives a copy of this value, but it can
+                        // still edit earlier register slots before their turn.
+                        values.resize(targets.len(), Value::Nil);
+                        let start = self.stage_operands(None, &mut values, rhs);
+                        let result = operation.finish(self);
+                        if result.is_err() {
+                            self.capture_operands();
+                        }
+                        self.restore_operands(start, None, &mut values);
+                        result?;
+                    }
                 }
             }
         }

@@ -3837,7 +3837,11 @@ impl HostStrings {
     if name == "adjusted_arity":
         vm = "".join((ROOT / "src/vm.rs").read_text().split())
         emitter = "".join(rust.split())
-        if (vm.count("letvalues=self.fixed_list(env,exprs,targets.len())?;") != 1
+        registers = "".join((ROOT / "src/bytevm.rs").read_text().split())
+        if (vm.count("letrhs=self.roots.mark();letmutvalues=self.fixed_list(env,exprs,targets.len())?;") != 1
+                or vm.count("values.resize(targets.len(),Value::Nil);letstart=self.stage_operands(None,&mutvalues,rhs);") != 1
+                or vm.count("letresult=operation.finish(self);ifresult.is_err(){self.capture_operands();}self.restore_operands(start,None,&mutvalues);result?;") != 1
+                or registers.count("locals.registers(&f,pc,&r.regs,extra,usize::from(p.max_stack));") != 1
                 or vm.count("for(i,place)inplaces.into_iter().enumerate().rev(){letvalue=at(&values,i);") != 1
                 or vm.count("self.scalar_argument(env,expr,None,&mutout,base)?") != 1
                 or emitter.count("letarity=adjusted_arity(count,i).ok_or(") != 1
@@ -7034,6 +7038,7 @@ def check_mixed_order(sources, model):
 
     fraction_bits = 52
     cutoff = 1023 + fraction_bits
+    overflow = 1023 + 64
     for name, op in (("small", "<"), ("large", ">=")):
         expected = f"""#[cfg(kani)]
 #[kani::proof]
@@ -7059,11 +7064,32 @@ fn mixed_{name}_binary64() {{
         f"(ite (= exponent 0) {cutoff - 1} (- {cutoff} exponent))",
         "(ite (= exponent 0) 0 m)",
         "(= (mod q 2) 1)",
+        f"(< exponent {overflow})",
+        f"(<= {overflow} exponent)",
+        "(<= 1 s 2048)",
+        "(>= s 4096)",
+        "(< exponent 2047)",
     ):
         if smt.count(term) != 1:
             raise ValueError(f"review binary64 arithmetic model for {term}")
-    if smt.count("(check-sat)") != 11:
+    if smt.count("(check-sat)") != 16:
         raise ValueError("review mixed ordering proof obligations")
+
+    bits = (ROOT / "verification/mixed_bits.smt2").read_text(encoding="utf8")
+    bits = re.sub(r";[^\n]*", "", bits)
+    for term in (
+        f"(bvlshr raw (_ bv{fraction_bits} 64))",
+        f"(bvsub (_ bv{cutoff} 64) exp)",
+        f"(bvsub exp (_ bv{cutoff} 64))",
+        f"(bvult exp (_ bv{overflow} 64))",
+        f"(bvugt k (_ bv{fraction_bits} 64))",
+        f"(bvugt j (_ bv{overflow - cutoff - 1} 64))",
+        f"((_ zero_extend {fraction_bits}) x)",
+    ):
+        if bits.count(term) != 1:
+            raise ValueError(f"review binary64 bit model for {term}")
+    if bits.count("(check-sat)") != 5:
+        raise ValueError("review mixed ordering bit obligations")
 
 
 def check_math_order():

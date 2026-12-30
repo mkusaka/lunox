@@ -1,10 +1,15 @@
 """Check the job-to-evidence mapping without a GitHub connection."""
 import unittest
+from unittest.mock import patch
 import qualify as q
 
 
 class Report(unittest.TestCase):
     def setUp(self):
+        # Exercise hypothetical complete evidence independently of the live ledger.
+        ledger = patch.dict(q.gate["OPEN"], {}, clear=True)
+        ledger.start()
+        self.addCleanup(ledger.stop)
         self.sha = "b" * 40
 
         def jobs(names, workflow, run):
@@ -34,6 +39,17 @@ class Report(unittest.TestCase):
 
     def failures(self):
         return q.gate["missing"](q.assemble(self.sha, self.ci, self.ext, self.review), self.sha)
+
+    def test_green_jobs_and_review_cannot_clear_repository_obligations(self):
+        for key in ("in-process-abi", "vm-refinement"):
+            with patch.dict(q.gate["OPEN"], {key: ["pending"]}):
+                for reported in ([], ["pending"], ["pending", "other"]):
+                    self.review["checks"][key]["open"] = reported
+                    row = q.assemble(self.sha, self.ci, self.ext, self.review)["checks"][key]
+                    self.assertFalse(row["passed"])
+                    self.assertEqual(row["open"], reported or ["pending"])
+                    self.assertEqual(self.failures(), [key])
+                self.review["checks"][key]["open"] = []
 
     def test_every_job_required(self):
         self.assertEqual(self.failures(), [])

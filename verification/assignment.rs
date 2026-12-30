@@ -569,6 +569,32 @@ fn fixed_value(prefix:&[u64], tail:&[u64], total:usize, i:usize) -> (value:u64)
     if offset < tail.len() {tail[offset]} else {0}
 }
 
+// Observe one arbitrary RHS register. A callback edits one cell only
+// after receiving its own copied argument. This includes a nil-filled
+// cell in the adjusted tail and edits to already consumed cells.
+fn edited_store(prefix:&[u64], tail:&[u64], total:usize, slot:usize,
+                writer:usize, cell:usize, replacement:u64) -> (out:u64)
+    requires slot < total, writer < total, cell < total, total <= 254,
+    ensures out == (if slot == cell && slot < writer {replacement}
+                    else {adjusted(prefix@,tail@,slot as int)}),
+{
+    let mut value = fixed_value(prefix,tail,total,slot);
+    let mut i = total;
+    while i > slot + 1
+        invariant
+            slot < i <= total, total <= 254,
+            value == (if slot == cell && i <= writer {replacement}
+                      else {adjusted(prefix@,tail@,slot as int)}),
+        decreases i,
+    {
+        i -= 1;
+        if i == writer && cell == slot {
+            value = replacement;
+        }
+    }
+    value
+}
+
 // Observe one arbitrary destination. Earlier indices overwrite later
 // aliases. An error can interrupt the stores at any suffix boundary.
 spec fn winner(targets:Seq<u64>, key:u64, first:int, hit:Option<usize>) -> bool {

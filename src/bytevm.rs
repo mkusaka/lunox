@@ -1623,6 +1623,13 @@ impl Lua {
                         }
                     })?;
                     if let Some(step) = r.evaluate(operation, Destination::Discard)? {
+                        // __newindex runs above the full caller frame, not
+                        // the prefix exposed by a preceding RHS call.
+                        let pc = r.pc - 1;
+                        if let Some(locals) = self.debug_state.locals.last_mut() {
+                            locals.registers(&f, pc, &r.regs, extra, usize::from(p.max_stack));
+                        }
+                        self.debug_state.byte_line(f.clone(), pc);
                         return Ok(step);
                     }
                 }

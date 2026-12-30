@@ -18,6 +18,9 @@
   A green workflow or a passing release evidence index alone cannot close
   these obligations. When one remains, continue with its next actionable
   step. A status request does not suspend ongoing work.
+- Read OPEN in scripts/check-release.py on every restart. Keep it in sync
+  with unresolved implementation and proof work. Retire a specific entry
+  only with a verifiable resolution. Passing jobs cannot retire entries.
 - Match the in-process Lua 5.5.1 ABI against unchanged clients and plugins.
   Check allocator behavior, lifetimes, callbacks, errors and threading
   in addition to exported symbols. Retain reproductions for differences.

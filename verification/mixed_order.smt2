@@ -100,10 +100,12 @@
 ; factor of two and the significand is strictly less than 2^53.
 (declare-const exponent Int)
 (declare-const fraction Int)
+(define-fun denominator-bits () Int (ite (= exponent 0) 1074 (- 1075 exponent)))
+(define-fun significand () Int (+ fraction (ite (= exponent 0) 0 m)))
 (push)
 (assert (and (<= 0 exponent) (< exponent 1075) (<= 0 fraction) (< fraction m)))
-(assert (or (< (ite (= exponent 0) 1074 (- 1075 exponent)) 1)
-            (>= (+ fraction (ite (= exponent 0) 0 m)) h)))
+(assert (or (< denominator-bits 1)
+            (>= significand h)))
 (check-sat)
 (pop)
 (declare-const neg Bool)
@@ -145,6 +147,72 @@
 (assert (and (valid a u) (bounded a u ra) (<= (- limit) a) (< a limit)))
 (assert (or (and (< b (- limit)) (<= ra b))
             (and (>= b limit) (>= a b))))
+(check-sat)
+(pop)
+
+; Compare the bit oracle with exact signed-rational order. NaN has no
+; ordered rank. Infinite magnitudes use the same branch as finite
+; magnitudes of at least 2^64. Let s be the positive denominator.
+(define-fun cmp ((lhs Int) (rhs Int)) Int
+  (ite (< lhs rhs) (- 1) (ite (> lhs rhs) 1 0)))
+(define-fun unsigned-rank ((mag Int) (whole Int) (rem Int)) Int
+  (ite (and (= mag whole) (> rem 0)) (- 1) (cmp mag whole)))
+
+; E<1023 gives a denominator of at least 2^53. The whole part is
+; zero. The remainder flag tests the encoding without its sign bit.
+(push)
+(assert (and (<= 0 exponent) (< exponent 1023)
+             (<= 0 fraction) (< fraction m) (>= s h)))
+(assert (or (< denominator-bits 53)
+            (not (< significand s)) (< significand 0)
+            (distinct (> significand 0) (or (> exponent 0) (> fraction 0)))))
+(check-sat)
+(pop)
+
+; For E=1023..1074 the right shift gives q and the low bits give r.
+; Include the whole-number branch (s=1) and the q=0 case above.
+(push)
+(assert (and (>= q 0) (> s 0) (<= 0 r) (< r s) (>= a 0)))
+(assert (or (and (<= 1023 exponent 1074) (not (<= 1 denominator-bits 52)))
+            (distinct (unsigned-rank a q r) (cmp (* a s) x))))
+(check-sat)
+(pop)
+
+; Normalizing a signed zero before testing the sign is necessary.
+; When both arguments are negative the order of magnitudes reverses.
+; x is the unsigned numerator, neg is the sign bit, a the integer.
+(define-fun negative () Bool (and neg (distinct x 0)))
+(define-fun mag-order () Int (cmp (* (ite (< a 0) (- a) a) s) x))
+(define-fun signed-rank () Int
+  (ite (distinct (< a 0) negative)
+       (ite negative 1 (- 1))
+       (ite negative (- mag-order) mag-order)))
+(push)
+(assert (and (>= x 0) (> s 0)))
+(assert (distinct signed-rank (cmp (* a s) z)))
+(check-sat)
+(pop)
+
+; E=1075..1086 shifts the significand left by at most eleven.
+; Every possible factor through 2^11 fits the unsigned destination.
+(push)
+(assert (and (<= 1075 exponent) (< exponent 1087)
+             (<= 0 fraction) (< fraction m) (<= 1 s 2048)))
+(assert (or (not (<= 0 (- exponent 1075) 11))
+            (< (* significand s) m)
+            (>= (* significand s) (* 2 limit))))
+(check-sat)
+(pop)
+
+; E>=1087 finite numbers have a factor of at least 2^12. The
+; unsigned magnitude of every signed integer, including MIN, is less.
+(push)
+(assert (and (<= 1087 exponent) (< exponent 2047)
+             (<= 0 fraction) (< fraction m) (>= s 4096)
+             (<= (- limit) a) (< a limit)))
+(assert (or (< (- exponent 1075) 12)
+            (< (* significand s) (* 2 limit))
+            (not (= (cmp (ite (< a 0) (- a) a) (* significand s)) (- 1)))))
 (check-sat)
 (pop)
 (pop)
@@ -213,7 +281,8 @@
 
 ; The separate Kani oracle splits on the encoded exponent. Its integer
 ; shifts implement the whole part and its remainder flag identifies
-; the strict fractional case. Non-finite encodings are handled by Kani.
+; the strict fractional case. Checks 12-16 cover the finite rank rules.
+; Non-finite encodings are handled by the Kani harnesses.
 ; BEGIN stdlib::binary64_rank
 ; fn binary64_rank(i: i64, raw: u64) -> Option<Ordering> {
 ;     let exp = (raw >> 52) & 0x7ff;

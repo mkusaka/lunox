@@ -274,3 +274,16 @@ The control's code mapping at the stdin probe occupied 196 KiB and
 1,028 KiB respectively. Fat LTO reduced Lunox's code residency to
 788 KiB while its startup ratios fell to 0.8823 and 0.8656. Compare
 wall times as well as memory before selecting a profile.
+
+## Outstanding implementation work
+
+The OPEN ledger in [check-release.py](../scripts/check-release.py) records
+known unresolved ABI and proof obligations. Both commands use the ledger
+from the checkout being assessed. Run them in the candidate revision.
+Qualification merges outstanding items into the review. The release
+validator independently rejects green reports while entries remain.
+Record additional findings even if they are absent from the ledger.
+When closing an item, link the implementation and verification evidence
+in the corresponding ABI or verification notes and update the ledger
+in the same change. Timing regressions are computed from the candidate's
+individual observations on each run.

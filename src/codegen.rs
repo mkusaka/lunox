@@ -3332,6 +3332,17 @@ print(obj:sum(1),get():sum(2),obj:abcdefghijklmnopqrstuvwxyz0123456789abcdef(3),
     }
 
     #[test]
+    fn setters_edit_pending_result_slots() -> Result<()> {
+        let source = include_bytes!("../tests/lua/assignment-setters.lua");
+        crate::Lua::new().run(source)?;
+        let proto = compile_chunk(source, b"=setters")?;
+        for strip in [false, true] {
+            crate::Lua::new().run_bytecode(&crate::chunk::dump(&proto, strip)?)?;
+        }
+        Ok(())
+    }
+
+    #[test]
     fn indexed_store_order_matches_lua_5_5_1() -> Result<()> {
         // Expected output collected by executing these chunks with Lua 5.5.1.
         for (source, expected) in [

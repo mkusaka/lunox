@@ -17,6 +17,34 @@ REQUIRED = [
 ]
 
 
+# Keep known implementation gaps under review in the same tree as the
+# implementation. Human evidence cannot erase these by submitting open=[].
+# Retire an entry with its implementation and verification evidence.
+OPEN = {
+    "in-process-abi": [
+        "Nested Lua and C loader failure frames, slot edits and close timing",
+        "Allocator accounting, collection and finalization across host callbacks",
+        "Callback depth on fallback worker stacks",
+    ],
+    "vm-refinement": [
+        "Refine source evaluation and compiler output to Lua 5.5.1 semantics",
+        "Compose register dispatch, metamethod calls, effects and errors",
+        "Relate suspension, protected calls and native reentry to concrete frames",
+        "Prove heap reachability, allocation failure and finalization across transitions",
+    ],
+}
+
+
+def include_open(checks):
+    for key, pending in OPEN.items():
+        if pending:
+            decision = checks[key]
+            reported = decision.get("open")
+            extra = reported if isinstance(reported, list) else []
+            decision["open"] = pending + [item for item in extra if item not in pending]
+            decision["passed"] = False
+
+
 def performance_gaps(rounds):
     """Return each mode and workload still requiring investigation."""
     cases = {"startup", "sum", "table", "calls", "strings"}
@@ -80,7 +108,7 @@ def missing(report, sha):
     if not isinstance(rows, dict):
         return ["checks"]
     return [name for name in REQUIRED if not (
-        isinstance(rows.get(name), dict) and rows[name].get("passed") is True
+        not OPEN.get(name) and isinstance(rows.get(name), dict) and rows[name].get("passed") is True
         and isinstance(rows[name].get("evidence"), str)
         and rows[name]["evidence"].strip()
         and (name not in {"in-process-abi", "vm-refinement", "matched-dynamic"}

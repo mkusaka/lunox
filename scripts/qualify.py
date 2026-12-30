@@ -119,6 +119,7 @@ def assemble(sha, ci, extended, review):
     require("documentation licenses upstream-policy", "pins")
     if set(checks) != set(gate["REQUIRED"]):
         raise ValueError("qualification criteria have changed")
+    gate["include_open"](checks)
     return {"revision": sha, "checks": checks}
 
 

@@ -45,7 +45,9 @@ jobs:
           ./verus-x86-linux/z3 -smt2 verification/loop_visits.smt2 > "$RUNNER_TEMP/visits"
           diff -u <(printf 'unsat\n%.0s' {1..6}) "$RUNNER_TEMP/visits"
           ./verus-x86-linux/z3 -smt2 verification/mixed_order.smt2 > "$RUNNER_TEMP/mixed_order"
-          diff -u <(printf 'unsat\n%.0s' {1..11}) "$RUNNER_TEMP/mixed_order"
+          diff -u <(printf 'unsat\n%.0s' {1..16}) "$RUNNER_TEMP/mixed_order"
+          ./verus-x86-linux/z3 -smt2 verification/mixed_bits.smt2 > "$RUNNER_TEMP/mixed_bits"
+          diff -u <(printf 'unsat\n%.0s' {1..5}) "$RUNNER_TEMP/mixed_bits"
           python3 scripts/check_proof_bodies.py
           status=0
           for unit in verification/*.rs; do

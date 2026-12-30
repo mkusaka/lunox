@@ -3285,7 +3285,7 @@ apply to arbitrary floating-point sequences. The ordinary
 both operand orders and a callback that switches the remaining comparisons
 from metamethod dispatch to mixed numeric operands.
 
-[Mixed ordering](mixed_order.smt2) checks eleven integer arithmetic
+[Mixed ordering](mixed_order.smt2) checks sixteen integer arithmetic
 obligations with Z3. It models binary64 conversion as rounding to the
 nearest grid point, breaking ties toward an even significand. It first
 checks the nearest-point rule and monotonicity for arbitrary signed
@@ -3295,7 +3295,12 @@ power-of-two boundaries. For the fractional case it admits every
 significand below 2^53 and every integer denominator of at least two.
 This includes all subnormals. It proves the two neighboring integers
 lie in the exact range and reduces both strict comparisons to those
-endpoints. This is an arithmetic model of the binary64 encoding and
+endpoints. The last five obligations check the oracle's zero and
+subunit cases, ordering by quotient and remainder, sign reversal,
+unsigned shift range and overflow cutoff. These use the binary64
+significand and exponent interpretation, with right shifts and masks
+modeled by Euclidean quotient and remainder. NaNs and infinities are
+covered separately by the Kani harnesses. This is an arithmetic model of the binary64 encoding and
 rounding rule. The Kani harnesses exercise the Rust conversions.
 The source guard checks the primitive dispatch, operand directions,
 exact integer conversion, comparator and bit-level oracle against the
@@ -3303,6 +3308,17 @@ reviewed excerpts. It also checks that the Kani exponent predicates
 partition all encodings at 1075 and that the model enumerates every
 integer spacing from 1 to 1024. These checks detect source drift.
 The arithmetic model assumes IEEE round-to-nearest, ties-to-even.
+
+[Binary64 fields](mixed_bits.smt2) checks five bit-vector obligations
+for the oracle used by the mixed ordering harnesses. It compares shifts
+and masks with independent IEEE field slices, including both zeros,
+infinities and NaNs, and checks the unsigned magnitude of every signed
+integer against a widened absolute value. For each fractional shift,
+it reconstructs the significand from quotient and bounded remainder
+using 116-bit intermediates. The same widening checks that the integral
+shift discards no high bits below the overflow threshold. These facts
+supply the field and division interpretations in the integer model.
+The source guard checks the shared shift limits and exponent cutoffs.
 
 For binary64 and signed 64-bit integers, the production comparison is
 exact by cases. NaNs remain unordered. Every float at least 2^63 exceeds
@@ -3624,6 +3640,13 @@ and resolved targets. It treats nil as zero and excludes callback
 writes to other locations. Source guards check the assignment loops
 and nil fill. The regression fixture covers mutable earlier results,
 weak collection, parenthesized calls and failing setters.
+
+`edited_store` projects one setter edit onto any adjusted RHS slot.
+The copied argument of the current setter is unaffected. Only an earlier
+index can still observe the change. Guards check operand staging across
+the callback and the register view for SET instructions. This model
+assumes a resolved slot number and excludes additional table or key
+temporaries, nested callback effects and arbitrary debug-frame layouts.
 
 The declaration projection in [assignment.rs](assignment.rs) distinguishes
 the receiver before initialization, the one checked after the RHS and

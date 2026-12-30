@@ -2,6 +2,7 @@
 from pathlib import Path
 import runpy
 import unittest
+from unittest.mock import patch
 
 gate = runpy.run_path(str(Path(__file__).with_name("check-release.py")))
 required = gate["REQUIRED"]
@@ -11,6 +12,10 @@ revision = "a" * 40
 
 class Qualification(unittest.TestCase):
     def setUp(self):
+        # Exercise hypothetical complete evidence independently of the live ledger.
+        ledger = patch.dict(gate["OPEN"], {}, clear=True)
+        ledger.start()
+        self.addCleanup(ledger.stop)
         self.rows = {key: dict(passed=True, evidence=f"test-{key}") for key in required}
         self.report = dict(revision=revision, checks=self.rows)
 
@@ -51,6 +56,11 @@ class Qualification(unittest.TestCase):
             self.assertEqual(missing(self.report, revision), ["matched-dynamic"])
         pair[0] = [2_000_000] * 10 + [1_200_000] + [1] * 10
         self.assertEqual(missing(self.report, revision), [])
+
+    def test_known_obligations_block_even_a_preassembled_green_report(self):
+        for key in ("in-process-abi", "vm-refinement"):
+            with patch.dict(gate["OPEN"], {key: ["unresolved"]}):
+                self.assertEqual(missing(self.report, revision), [key])
 
     def test_revision(self):
         self.assertEqual(missing(self.report, revision), [])
