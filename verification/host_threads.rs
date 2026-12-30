@@ -667,3 +667,65 @@ fn failed_callbacks(mut inner:Vec<u64>,mut callers:Vec<Vec<u64>>,base:Vec<u64>,
     (visible,count,deferred)
 }
 }
+
+verus! {
+// Absolute depths in a resumed, unprotected C callback. The first
+// active_len debug frames remain installed while nested calls unwind.
+// As in failed_callbacks, u64 values are opaque identities, not addresses.
+fn resumed_calls(mut stack: Vec<u64>, active_len: usize)
+    -> (out: (Vec<u64>, usize))
+    requires 0 < active_len <= stack.len(),
+    ensures out.0@ == stack@, out.1 == stack.len() - active_len,
+{
+    let ghost original = stack@;
+    let resume_prefix = active_len.saturating_sub(1);
+    let mut unprotected = stack.len() - 1;
+    let mut saved = Vec::new();
+    while unprotected != resume_prefix
+        invariant
+            0 < active_len <= stack.len() <= original.len() <= usize::MAX,
+            resume_prefix + 1 == active_len,
+            unprotected + 1 == stack.len(),
+            stack.len() + saved.len() == original.len(),
+            forall |i: int| 0 <= i < stack.len() ==> #[trigger] stack@[i] == original[i],
+            forall |i: int| 0 <= i < saved.len() ==>
+                #[trigger] saved@[i] == original[original.len()-1-i],
+        decreases unprotected
+    {
+        let ghost prior = saved@;
+        assert(stack@[stack.len() as int-1] == original[stack.len() as int-1]);
+        let function = stack.pop().unwrap();
+        assert(function == original[stack.len() as int]);
+        saved.push(function);
+        assert forall |i: int| 0 <= i < saved.len() implies
+            #[trigger] saved@[i] == original[original.len()-1-i] by {
+            if i < prior.len() { assert(saved@[i] == prior[i]); }
+        }
+        unprotected -= 1;
+    }
+    assert(stack.len() == active_len);
+    let count = saved.len();
+    while !saved.is_empty()
+        invariant
+            0 < active_len <= stack.len() <= original.len() <= usize::MAX,
+            count + active_len == original.len(),
+            stack.len() + saved.len() == original.len(),
+            forall |i: int| 0 <= i < stack.len() ==> #[trigger] stack@[i] == original[i],
+            forall |i: int| 0 <= i < saved.len() ==>
+                #[trigger] saved@[i] == original[original.len()-1-i],
+        decreases saved.len()
+    {
+        let ghost prior = stack@;
+        assert(saved@[saved.len() as int-1] == original[stack.len() as int]);
+        let function = saved.pop().unwrap();
+        assert(function == original[stack.len() as int]);
+        stack.push(function);
+        assert forall |i: int| 0 <= i < stack.len() implies
+            #[trigger] stack@[i] == original[i] by {
+            if i < prior.len() { assert(stack@[i] == prior[i]); }
+        }
+    }
+    assert(stack@ =~= original);
+    (stack, count)
+}
+}

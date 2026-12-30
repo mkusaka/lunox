@@ -210,6 +210,7 @@ enum Attribute {
 enum LocalKind {
     Mutable,
     ReadOnly,
+    Vararg,
     // The reference compiler can elide the final constant in a declaration.
     Foldable,
     Int(i64),
@@ -486,7 +487,10 @@ impl Parser<'_> {
             .filter(|binding| {
                 matches!(
                     binding,
-                    Binding::Local(_, LocalKind::Mutable | LocalKind::ReadOnly)
+                    Binding::Local(
+                        _,
+                        LocalKind::Mutable | LocalKind::ReadOnly | LocalKind::Vararg
+                    )
                 )
             })
             .count();
@@ -895,21 +899,22 @@ impl Parser<'_> {
         Ok(global(wildcard.unwrap_or(false)))
     }
 
-    fn check_environment(&self, name: &str) -> Parsed<()> {
-        if self.resolve("_ENV")?.0 {
+    // Identify a named vararg before lowering implicit environment
+    // accesses. An inner binding may shadow it in any lexical block.
+    fn check_environment(&self, name: &str) -> Parsed<bool> {
+        let (global, kind) = self.resolve("_ENV")?;
+        if global {
             return Err(
                 self.semantic_error(&format!("_ENV is global when accessing variable '{name}'"))
             );
         }
-        Ok(())
+        Ok(kind == LocalKind::Vararg)
     }
 
     fn variable(&mut self, assignment: bool, function: bool) -> Parsed<Expr> {
         let name = self.name()?;
         let (global, kind) = self.resolve(&name)?;
-        if global {
-            self.check_environment(&name)?;
-        }
+        let vararg_env = global && self.check_environment(&name)?;
         let direct = if function {
             self.peek() == &Token::Sym("(")
         } else {
@@ -928,12 +933,14 @@ impl Parser<'_> {
             LocalKind::Float(bits) => return Ok(Expr::Float(f64::from_bits(bits))),
             _ => self.check_capture(if global { "_ENV" } else { &name })?,
         }
-        // An explicit global can shadow an active local of the same name.
-        if global
-            && self
-                .bindings
-                .iter()
-                .any(|b| matches!(b, Binding::Local(n, _) if n == &name))
+        // Make the receiver explicit for both vararg analysis and
+        // globals that shadow an active local of the same name.
+        if vararg_env
+            || (global
+                && self
+                    .bindings
+                    .iter()
+                    .any(|b| matches!(b, Binding::Local(n, _) if n == &name)))
         {
             return Ok(Expr::Index(
                 Box::new(Expr::Var("_ENV".into())),
@@ -1298,7 +1305,7 @@ impl Parser<'_> {
             && !name.is_empty()
         {
             self.bindings
-                .push(Binding::Local(name.clone(), LocalKind::ReadOnly));
+                .push(Binding::Local(name.clone(), LocalKind::Vararg));
         }
         let old = (self.loops, self.vararg);
         self.loops = 0;

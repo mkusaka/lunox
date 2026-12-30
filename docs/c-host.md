@@ -509,7 +509,9 @@ and control flow through callbacks.
   keeps the original error value unless a closer replaces it.
   During conversion, `debug.getlocal` can inspect the current placeholder
   or buffer. Changing that slot redirects the closer. Nested formatters
-  retain separate storage handles, including across collections.
+  retain separate storage handles, including across collections. Each
+  conversion reads the current argument, including a replacement made
+  with `debug.setlocal` by an earlier `__tostring`.
   `table.concat`, `utf8.char`, `string.dump`, template-only `string.gsub` and
   `string.pack` use one reservation based on the final byte count.
   `os.date` also accounts for its last 250-byte conversion window.

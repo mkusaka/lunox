@@ -78,3 +78,91 @@ get = nil
 collectgarbage()
 collectgarbage()
 assert(previous[1] == nil)
+
+-- Implicit globals read the lexical _ENV parameter. A pure lookup
+-- uses hidden varargs, including when the key is supplied implicitly.
+local function inspect_env(real)
+    local label, v = debug.getlocal(2, 1)
+    local neg = debug.getlocal(2, -1)
+    if real then
+        assert(type(v) == "table" and neg == nil)
+    else
+        assert(v == nil and neg ~= nil)
+    end
+    return label
+end
+local function identity()
+    local info = debug.getinfo(1, "n")
+    return info.name, info.namewhat
+end
+local function implicit(..._ENV)
+    local label = inspect_env(false)
+    local name, kind = _ENV[1]()
+    return n, _ENV.n, _ENV._ENV, _ENV[2], name, kind, label
+end
+local count, explicit, nested, number, name, kind, label = implicit(identity, 71)
+assert(count == 2 and explicit == 2 and nested == nil and number == 71)
+assert(name == "?" and kind == (label == "_ENV" and "global" or "field"))
+
+local function assign(..._ENV)
+    n = 1
+    inspect_env(true)
+    return n, ...
+end
+local a, b, c = assign(13, 14)
+assert(a == 1 and b == 13 and c == nil)
+
+local function capture(..._ENV)
+    local function inner() return n end
+    inspect_env(true)
+    return inner
+end
+local read = capture(1, 2, 3)
+collectgarbage()
+assert(read() == 3)
+
+local mt = {__index = {fallback=23}}
+local set = setmetatable
+local function alias(..._ENV)
+    local saved = _ENV
+    inspect_env(true)
+    set(saved, mt)
+    return fallback, saved[1]
+end
+local x, y = alias(19)
+assert(x == 23 and y == 19)
+
+local function shadow_env(..._ENV)
+    inspect_env(false)
+    local before = n
+    do
+        local _ENV = {n=31, [1]=13}
+        before = before + n + _ENV[1]
+    end
+    return before, n
+end
+local prior, after = shadow_env(6, 7)
+assert(prior == 46 and after == 2)
+
+local function missing(..._ENV) return unknown() end
+local ok, message = pcall(missing, 1)
+assert(not ok and message:find("attempt to call a nil value", 1, true))
+local loaded = assert(load([[
+return function(..._ENV)
+    local first = _ENV[1]
+    local count = n
+    return first, count
+end
+]], "=env-lines"))()
+local lines = {}
+debug.sethook(function(event, line)
+    if debug.getinfo(2, "f").func == loaded then
+        lines[#lines+1] = event..(line or "")
+    end
+end, "clr")
+local first, total = loaded(71, 72)
+debug.sethook()
+assert(first == 71 and total == 2)
+assert(table.concat(lines, ",") == "call,line2,line3,line4,return")
+local readonly, why = load("return function(..._ENV) _ENV={} end")
+assert(not readonly and why:find("attempt to assign to const variable '_ENV'", 1, true))

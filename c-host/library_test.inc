@@ -1213,6 +1213,42 @@ static void live_substitution_close(void) {
     lua_close(L);
 }
 
+static void format_changed_arguments(void) {
+    lua_State *L=luaL_newstate();
+    assert(L);
+    luaL_openlibs(L);
+    assert(!luaL_dostring(L,
+        "local token,entered={},0\n"
+        "local second=setmetatable({},{__tostring=function()\n"
+        " entered=entered+1\n"
+        " assert(debug.setlocal(2,5,17)=='(C temporary)')\n"
+        " return 'B'\n"
+        "end})\n"
+        "local first=setmetatable({},{__tostring=function()\n"
+        " entered=entered+1\n"
+        " assert(debug.setlocal(2,3,23)=='(C temporary)')\n"
+        " assert(debug.setlocal(2,4,second)=='(C temporary)')\n"
+        " collectgarbage()\n"
+        " return 'A'\n"
+        "end})\n"
+        "for _,prefix in ipairs({'',string.rep('S',905)}) do\n"
+        " local s=string.format(prefix..'%s%d%s%q',first,'bad',false,{})\n"
+        " assert(s==prefix..'A23B17')\n"
+        "end\n"
+        "assert(entered==4)\n"
+        "local source=setmetatable({},{__tostring=function()\n"
+        " local later=setmetatable({},{__tostring=function() error(token,0) end})\n"
+        " assert(debug.setlocal(2,3,later)=='(C temporary)')\n"
+        " later=nil\n"
+        " collectgarbage()\n"
+        " return 'ok'\n"
+        "end})\n"
+        "local ok,e=pcall(string.format,'%s%s',source,'unchanged')\n"
+        "assert(not ok and e==token)\n"
+    ));
+    lua_close(L);
+}
+
 static void partial_pack_close(void) {
     for (int edit=0;edit<2;edit++) {
         lua_State *L=luaL_newstate();
@@ -1893,6 +1929,7 @@ static void fresh_library_quotas(void) {
     partial_format_close();
     partial_substitution_close();
     live_substitution_close();
+    format_changed_arguments();
     partial_pack_close();
     substitution_box_slots();
     substitution_box_close();

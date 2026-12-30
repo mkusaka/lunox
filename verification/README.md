@@ -273,6 +273,13 @@ caller prefix in unwind order and returns one visible error above the
 inner prefix on transport failure, or two on an explicit throw of the
 same value. The `shared_memory_throw` fixture exercises two concurrent
 failed frames retaining the same interned message before either closes.
+`resumed_calls` checks arbitrary nested unprotected callbacks above a
+resumed C frame. Given one debug identity per activation and a nonempty
+installed prefix through the resumed frame, unwinding records just the
+nested calls. Replaying those identities in reverse restores the original
+stack, including repeated functions, without duplicating the prefix.
+The checker pins the depth scope, nested increment and decrement, save
+and restoration order. The model assumes balanced debug push and pop.
 `callback_result` composes these steps for an innermost callback.
 A direct throw keeps the top slot even with a memory marker, whereas
 a reported memory failure contributes only the final error value.

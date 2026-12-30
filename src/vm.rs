@@ -442,6 +442,20 @@ impl Env {
         slot
     }
 
+    fn hidden_argument(&self, name: &str) -> bool {
+        let Some(f) = &self.captured else {
+            return false;
+        };
+        f.indexed_only
+            && f.variadic.as_deref() == Some(name)
+            && (!self.locals.contains_key(name)
+                || !self
+                    .bindings
+                    .iter()
+                    .skip(f.params.len() + 1)
+                    .any(|(local, _)| local.as_ref() == name))
+    }
+
     fn globals(&self, vm: &Lua) -> Value {
         self.resolve(vm, "_ENV", &self.locals["_ENV"])
             .borrow()
@@ -1790,15 +1804,7 @@ impl Lua {
             Expr::Table(fields) => self.table_expression(env, fields)?,
             Expr::Index(base, key)
                 if let Expr::Var(name) = base.as_ref()
-                    && let Some(f) = &env.captured
-                    && f.indexed_only
-                    && f.variadic.as_ref() == Some(name)
-                    && (!env.locals.contains_key(name)
-                        || !env
-                            .bindings
-                            .iter()
-                            .skip(f.params.len() + 1)
-                            .any(|(local, _)| local.as_ref() == name))
+                    && env.hidden_argument(name)
                     && let Varargs::Hidden(values) = &env.varargs =>
             {
                 let key = Key::new(self.one(env, key)?);

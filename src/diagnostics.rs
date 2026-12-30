@@ -48,6 +48,11 @@ fn symbol<'a>(env: &Env, expr: &'a Expr) -> Option<(&'a [u8], &'static str)> {
             };
             match key.as_ref() {
                 Expr::Bytes(key) => Some((key.as_slice(), kind)),
+                // GETVARG reads a register key. Unlike GETI, even a
+                // small integer key has no embedded field name.
+                Expr::Int(_) if matches!(base, Expr::Var(name) if env.hidden_argument(name)) => {
+                    Some((b"?", kind))
+                }
                 Expr::Int(i) if u8::try_from(*i).is_ok() => Some((b"integer index", "field")),
                 _ => Some((b"?", kind)),
             }

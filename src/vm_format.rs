@@ -218,6 +218,13 @@ impl Lua {
         let promoted_args: Option<Values> = None;
         let output = apply_converting(template, &args[1..top], |step| {
             let (kind, v, malformed, _room) = match step {
+                #[cfg(all(feature = "c-host", target_os = "linux"))]
+                FormatStep::Argument(index, current) => {
+                    if let Some(slots) = &promoted_args {
+                        *current = slots.get(index).cloned();
+                    }
+                    return Ok(Vec::new());
+                }
                 FormatStep::Reserve(_size) => {
                     #[cfg(all(feature = "c-host", target_os = "linux"))]
                     if self.peer.is_some() {

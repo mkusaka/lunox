@@ -3,7 +3,7 @@
 use crate::compiler::{Block, Expr, Stmt};
 
 pub(crate) fn indexed_only(name: &str, body: &Block) -> bool {
-    !name.is_empty() && name != "_ENV" && scan(name, body, None)
+    !name.is_empty() && scan(name, body, None)
 }
 
 fn scan(name: &str, body: &Block, test: Option<&Expr>) -> bool {
@@ -27,7 +27,8 @@ fn scan(name: &str, body: &Block, test: Option<&Expr>) -> bool {
                 }
                 expr(rhs)
             }
-            Stmt::Global(_, values) | Stmt::Return(values) => values.iter().all(expr),
+            Stmt::Global(_, values) => name != "_ENV" && values.iter().all(expr),
+            Stmt::Return(values) => values.iter().all(expr),
             Stmt::Assign(targets, values) => {
                 targets.iter().all(|target| match target {
                     Expr::Var(v) => v != name,

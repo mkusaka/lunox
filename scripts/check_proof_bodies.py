@@ -746,6 +746,21 @@ def check(module, model, name):
         if (host.count(classify) != 1 or host.count(defer) != 1 or host.index(classify) >= host.index(defer)
                 or rust.count(expose) != 1 or api.count(exchange) != 1):
             raise ValueError("review callback failure classification, deferred frames and exposure")
+        nested_begin = """                && failure.id == id
+                && self.debug_state.stack.len() == failure.unprotected + 1
+            {
+                failure.unprotected += 1;
+                true"""
+        nested_end = """            if unprotected {
+                self.threads.peer_failure.as_mut().unwrap().unprotected -= 1;
+            }"""
+        restore_failed = """                    for function in frame.failed_calls.into_iter().rev() {
+                        self.debug_state.push(function);
+                    }"""
+        if (host.count(nested_begin) != 1 or host.count(nested_end) != 1
+                or host.index(nested_begin) >= host.index(nested_end)
+                or rust.count(restore_failed) != 1 or rust.index(expose) >= rust.index(restore_failed)):
+            raise ValueError("review resumed native depth and failed callback order")
         publish = """            let caller = self.threads.current;
             let current = id == caller;
             let mut markers = vec![];
