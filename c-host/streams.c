@@ -224,6 +224,92 @@ static void nested_file(lua_State *L) {
     assert(state.written==2051 && state.reads==1 && state.seeks>=1);
 }
 
+static void nested_standard(lua_State *L) {
+    NestedIO state={.L=L};
+    cookie_io_functions_t callbacks={
+        .read=nested_read,.write=nested_write,.seek=nested_seek
+    };
+    FILE *saved=stdout;
+    FILE *cookie=fopencookie(&state,"w+",callbacks);
+    assert(cookie && !setvbuf(cookie,NULL,_IONBF,0));
+    stdout=cookie;
+    assert(luaopen_io(L)==1);
+    stdout=saved;
+    lua_getfield(L,-1,"stdout");
+    state.view=luaL_checkudata(L,-1,LUA_FILEHANDLE);
+    lua_setglobal(L,"captured");
+    lua_pop(L,1);
+    assert(luaopen_io(L)==1);
+    lua_pop(L,1);
+    run(L,"ticks=0; assert(captured:write(string.rep('q',2051))); "
+          "assert(captured:seek('set')==0); assert(captured:read('n')==7); "
+          "assert(ticks>=3); captured=nil; collectgarbage()");
+    assert(state.written==2051 && state.reads==1 && state.seeks>=1);
+    assert(!fclose(cookie));
+}
+
+typedef struct {
+    lua_State *L;
+    luaL_Stream *view;
+    int mode, position, writes;
+} InspectIO;
+
+static ssize_t inspect_write(void *cookie,const char *data,size_t length) {
+    InspectIO *state=cookie;
+    lua_State *L=state->L;
+    assert(lua_gettop(L)==2);
+    assert(!strcmp(lua_tostring(L,1),"q") && lua_touserdata(L,2)==state->view);
+    assert(length==1 && *data=='q');
+    state->writes++;
+    return 1;
+}
+
+static ssize_t inspect_read(void *cookie,char *data,size_t length) {
+    InspectIO *state=cookie;
+    lua_State *L=state->L;
+    if (state->mode==0) {
+        assert(lua_gettop(L)==(state->position<2 ? 3 : 4));
+        assert(!strcmp(lua_tostring(L,1),"n") && !strcmp(lua_tostring(L,2),"n"));
+        assert(lua_touserdata(L,3)==state->view);
+        if (state->position>=2) assert(lua_tointeger(L,4)==7);
+    } else {
+        assert(lua_gettop(L)==2 && !strcmp(lua_tostring(L,1),"control"));
+        assert(!strcmp(lua_tostring(L,2),"n"));
+        assert(lua_touserdata(L,lua_upvalueindex(1))==state->view);
+    }
+    if (!length || state->position>=5) return 0;
+    *data="7 8 9"[state->position++];
+    return 1;
+}
+
+static void inspect_io(lua_State *L) {
+    InspectIO state={.L=L};
+    FILE *in=stdin,*out=stdout;
+    FILE *cookie=fopencookie(&state,"w+",(cookie_io_functions_t){
+        .read=inspect_read, .write=inspect_write
+    });
+    assert(cookie && !setvbuf(cookie,NULL,_IONBF,0));
+    stdin=stdout=cookie;
+    assert(luaopen_io(L)==1);
+    stdin=in;
+    stdout=out;
+    lua_getfield(L,-1,"stdout");
+    state.view=luaL_checkudata(L,-1,LUA_FILEHANDLE);
+    lua_pop(L,1);
+    run(L,"assert(io.write('q') and io.flush())");
+    assert(state.writes==1);
+    lua_getfield(L,-1,"stdin");
+    state.view=luaL_checkudata(L,-1,LUA_FILEHANDLE);
+    lua_pop(L,2);
+    run(L,"local a,b=io.read('n','n'); assert(a==7 and b==8)");
+    state.mode=1;
+    run(L,"local iter=io.input():lines('n'); assert(iter('control')==9)");
+    assert(state.position==5);
+    assert(luaopen_io(L)==1);
+    lua_pop(L,1);
+    assert(!fclose(cookie));
+}
+
 static ssize_t short_write(void *cookie,const char *data,size_t length) {
     size_t *room=cookie;
     (void)data;
@@ -420,19 +506,27 @@ static void redirected_streams(void) {
     lua_State *L=luaL_newstate();
     assert(L);
     luaL_openlibs(L);
-    run(L,"assert(io.stdin:write('in',42) and io.stdin:flush()); "
+    FILE *bound_in=stdin,*bound_out=stdout,*bound_err=stderr;
+    stdin=in;
+    stdout=out;
+    stderr=err;
+    assert(luaopen_io(L)==1);
+    lua_setglobal(L,"second");
+    run(L,"assert(io.stdin~=second.stdin and io.input()==second.stdin); "
+          "assert(io.stdout~=second.stdout and io.output()==second.stdout); "
+          "assert(io.stdout:setvbuf('line')); "
+          "assert(io.stdin:write('in',42) and io.stdin:flush()); "
+          "assert(io.stdin:seek('set')==0 and io.stdin:read(2)=='in'); "
           "assert(io.stdout:write('13 hello\\n') and io.stdout:seek('set')==0); "
           "assert(io.stdout:read('n')==13 and io.stdout:lines()()==' hello'); "
           "assert(io.stderr:write('err') and io.stderr:seek('set')==0); "
           "assert(io.stderr:read('a')=='err')");
-    rewind(stdin);
+    assert(__flbf(bound_out));
+    rewind(bound_in);
     char text[4];
-    assert(fread(text,1,4,stdin)==4 && !memcmp(text,"in42",4));
+    assert(fread(text,1,4,bound_in)==4 && !memcmp(text,"in42",4));
     lua_close(L);
-    assert(!fclose(stdin) && !fclose(stdout) && !fclose(stderr));
-    stdin=in;
-    stdout=out;
-    stderr=err;
+    assert(!fclose(bound_in) && !fclose(bound_out) && !fclose(bound_err));
 }
 #endif
 
@@ -510,6 +604,8 @@ int main(int argc,char **argv) {
     assert(lua_tointeger(L,-1)==ESPIPE && !strcmp(lua_tostring(L,-2),strerror(ESPIPE)));
     lua_pop(L,2);
     nested_file(L);
+    nested_standard(L);
+    inspect_io(L);
     write_failures(L);
     caller_file(L,4);
     lua_close(L);

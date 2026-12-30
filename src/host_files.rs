@@ -1,6 +1,7 @@
 //! Linux cookie streams share the VM's bounded, in-memory file storage.
 //! Only files supplied by C admit synchronous nested API calls. VM-owned
 //! cookies run under a FILE lock and use the restricted storage path.
+use super::super::reader::FileCall;
 use super::*;
 
 const FILE_BLOCK: usize = 1024;
@@ -37,18 +38,13 @@ impl Lua {
     // payload must be drained before a callback reads another reply.
     fn file_exchange(
         &mut self,
-        args: &[Value],
+        stack: &mut ApiStack,
         request: Reply,
         header: i64,
         payload: &[u8],
     ) -> Result<(i64, i64, Vec<u8>)> {
-        let mut stack = ApiStack::new(&[], args.to_vec())?;
-        stack.registry = Table(self.registry);
-        if matches!(request, Reply::WriteFile) {
-            if payload.len() > FILE_BLOCK {
-                return Err("oversized file block".into());
-            }
-            stack.values.push(args[0].clone());
+        if matches!(request, Reply::WriteFile) && payload.len() > FILE_BLOCK {
+            return Err("oversized file block".into());
         }
         let mut response = FileReply {
             name: if matches!(request, Reply::Input) {
@@ -59,7 +55,7 @@ impl Lua {
             received: None,
         };
         send(request, header, payload)?;
-        self.host_run(&mut stack, vec![], Some(&mut response))?;
+        self.host_run(stack, vec![], Some(&mut response))?;
         response
             .received
             .ok_or_else(|| "missing file response".into())
@@ -68,11 +64,11 @@ impl Lua {
     pub(in crate::vm) fn caller_input(
         &mut self,
         raw: i64,
-        args: &[Value],
+        stack: &mut ApiStack,
         request: i64,
     ) -> std::io::Result<Vec<u8>> {
         let (error, _, data) = self
-            .file_exchange(args, Reply::Input, request, &(-raw).to_le_bytes())
+            .file_exchange(stack, Reply::Input, request, &(-raw).to_le_bytes())
             .map_err(std::io::Error::other)?;
         input_result(request, error, data)
     }
@@ -80,14 +76,14 @@ impl Lua {
     pub(in crate::vm) fn caller_operation(
         &mut self,
         raw: i64,
-        args: &[Value],
+        stack: &mut ApiStack,
         op: i64,
         value: i64,
     ) -> Result<i64> {
         let mut payload = [0; 16];
         payload[..8].copy_from_slice(&op.to_le_bytes());
         payload[8..].copy_from_slice(&value.to_le_bytes());
-        let (result, _, data) = self.file_exchange(args, Reply::FileOperation, -raw, &payload)?;
+        let (result, _, data) = self.file_exchange(stack, Reply::FileOperation, -raw, &payload)?;
         if result < -4095 || !data.is_empty() {
             return Err("invalid file operation reply".into());
         }
@@ -97,13 +93,13 @@ impl Lua {
     pub(in crate::vm) fn caller_write(
         &mut self,
         raw: i64,
-        args: &[Value],
+        stack: &mut ApiStack,
         bytes: &[u8],
         count: &mut i64,
     ) -> Result<i64> {
         for block in bytes.chunks(FILE_BLOCK) {
             let (result, written, data) =
-                self.file_exchange(args, Reply::WriteFile, -raw, block)?;
+                self.file_exchange(stack, Reply::WriteFile, -raw, block)?;
             if !(-4095..=0).contains(&result) || !data.is_empty() {
                 return Err("invalid file write reply".into());
             }
@@ -221,6 +217,20 @@ impl Lua {
         Ok(Some(value))
     }
 
+    // An IO opener captures its own FILE pointers. Retrieve the userdata
+    // handle, never a pointer or a fresh lookup of the process globals.
+    pub(in super::super) fn standard_handle(&self, id: usize) -> Option<i64> {
+        let peer = self.peer.as_ref()?;
+        Some(peer.objects.get(&id)?.0.wire(Kind::Userdata))
+    }
+
+    pub(in super::super) fn flush_print_output(&mut self) -> Result<()> {
+        if !self.output.is_empty() {
+            send(Reply::Output, 0, &self.take_output())?;
+        }
+        Ok(())
+    }
+
     pub(in super::super) fn host_file_handle(&self, file: &Value) -> Option<i64> {
         let Userdata(id) = file else {
             return None;
@@ -253,11 +263,13 @@ impl Lua {
         let len = data.len();
         let result = match op {
             "vread" if (1..=65536).contains(&b) => {
-                self.read_io_inner("reader.read", &[file, Int(b)], true)
+                self.read_io_inner("reader.read", &[file, Int(b)], FileCall::Cookie)
             }
-            "vwrite" if len <= 65536 => {
-                self.read_io_inner("reader.write", &[file, Value::bytes(data)], true)
-            }
+            "vwrite" if len <= 65536 => self.read_io_inner(
+                "reader.write",
+                &[file, Value::bytes(data)],
+                FileCall::Cookie,
+            ),
             "vseek" => {
                 let origin = match data.as_slice() {
                     [0] => "set",
@@ -265,9 +277,13 @@ impl Lua {
                     [2] => "end",
                     _ => return (-22, vec![]),
                 };
-                self.read_io_inner("reader.seek", &[file, bytes(origin), Int(b)], true)
+                self.read_io_inner(
+                    "reader.seek",
+                    &[file, bytes(origin), Int(b)],
+                    FileCall::Cookie,
+                )
             }
-            "vclose" => self.read_io_inner("reader.close", &[file], true),
+            "vclose" => self.read_io_inner("reader.close", &[file], FileCall::Cookie),
             _ => return (-22, vec![]),
         };
         let Ok(result) = result else {

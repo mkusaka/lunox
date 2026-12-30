@@ -178,13 +178,14 @@ impl Lua {
             }
             let mut call = vec![file];
             call.extend_from_slice(args);
-            return self.read_io(
+            return self.read_io_inner(
                 if name == "io.write" {
                     "reader.write"
                 } else {
                     "reader.flush"
                 },
                 &call,
+                super::reader::FileCall::Default,
             );
         }
         let mut destination = stdout.clone();

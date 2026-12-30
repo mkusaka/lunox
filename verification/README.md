@@ -228,7 +228,12 @@ It assumes complete transport and leaves payload contents and callback
 effects to their respective checks.
 
 [host_input.rs](host_input.rs) checks bounded requests, exact lookahead
-encoding and reply lengths for every wire command. The count-read proof
+encoding and reply lengths for every wire command. Its `callback_values`
+proof checks the ordered argument frame for explicit methods, default
+streams and iterator control arguments. Each Lua value has an opaque
+token preserved by cloning. The proof assumes space for two additional
+slots and a valid caller kind. Closure sharing, libc behavior and nested
+stack operations are exercised by the C fixture. The count-read proof
 shows that a nonempty accepted chunk advances without exceeding the
 requested length. For each write reply the checked worker accepts only
 nonnegative progress within the requested size and a representable
@@ -248,6 +253,12 @@ and the number parser are covered by the shared cursor test.
 [host_stack.rs](host_stack.rs) checks explicit C API stack requests
 against the one-million-slot limit, including the private function
 position, 1.5× growth and byte accounting for five emergency slots.
+The source-checked `reserve_stack` body attempts reservation exactly
+for valid requests. Failure returns zero. A return of one fits the
+current capacity and a larger reply covers the entire request within
+the limit. The model assumes an initial capacity of at least 40 and
+abstracts storage allocation as an arbitrary success or failure. It
+does not assume the C allocator can commit the proposed growth.
 For a valid direct call, `enter_and_reserve` composes the caller prefix
 with the callee reservation. The trailing error handler is removed from
 the wire frame and the function slot stays below the visible arguments.
@@ -419,6 +430,15 @@ entire active spill, the round trip preserves all value identities,
 including nils and repetitions, and leaves earlier registers intact.
 This assumes disjoint slots, a representable top, reuse eligibility
 and no intervening mutation.
+
+For an open CALL or VARARG feeding CALL or TAILCALL, `spilled_call`
+uses the validated successor and the consumer's decoded A and B fields.
+It derives the lower bound on the producer base from the bytecode
+validator and consumes the logical top exactly once. Under the same
+adoption assumptions, `collect_after_store` reconstructs the full
+argument vector, including intervening fixed registers when the
+consumer starts earlier. This projects register cells to their values
+and does not require a particular allocation strategy for the result.
 
 For shorter scalar overwrites, `receive_prefix` in
 [selection.rs](selection.rs) proves that the visible range up to the
@@ -1982,3 +2002,33 @@ growth. Growth can fail twice and shrinkage can fail independently.
 Rehashing must preserve all addresses, IDs and lengths, with every node
 in exactly one correct bucket. This finite check assumes a returning
 allocator and does not cover arbitrary chain lengths or Rust reachability.
+
+## Debug-library integer arguments
+
+[The debug index unit](debug_indices.rs) verifies the runtime narrowing
+of any Lua integer to the signed low 32 bits before stack lookup.
+The bit-vector proof distinguishes negative vararg positions from
+positive local, upvalue and userdata indices. The checker guards these
+conversion sites and the stack levels for getinfo, getlocal and
+setlocal. This assumes Lua's 32-bit C int conversion on supported hosts.
+The conversion proof does not establish which stack frame is active.
+
+For a selected register frame the materialization model filters the
+debug entries at the current PC, pairs them in order with register
+addresses and extends them with temporary labels. It derives the
+visible count as the larger of the active count and the temporary
+limit, capped by the number of registers. Lookup after narrowing
+selects the corresponding register for a positive visible index or
+the corresponding extra slot for an in-range negative index. Zero
+and out-of-range positions select none. Varargs are supplied after
+visibility filtering. The checker guards the materialization and
+access code. String decoding and mutation of shared cells are outside
+this projection.
+
+At level zero in the debug library's own thread, the argument view
+includes the explicit thread when present. The checked `temporary`
+helper and `current` model prove that reads reach all original argument
+slots while writes see at most the optional thread, level, position
+and replacement. The call's own temporary slots expire on return.
+The host API bypasses this library-specific view. Suspended host
+callbacks use their actual API stack.

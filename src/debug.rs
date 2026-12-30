@@ -6,6 +6,12 @@ use std::borrow::Cow;
 #[path = "traceback.rs"]
 mod traceback;
 
+// Lua's debug library narrows each stack level and position to C int
+// before distinguishing local slots from negative vararg positions.
+pub(super) fn debug_integer(n: i64) -> i64 {
+    n as i32 as i64
+}
+
 #[derive(Default)]
 pub(super) struct UpvalueIds {
     entries: Vec<(std::rc::Weak<std::cell::RefCell<Value>>, u64)>,
@@ -780,7 +786,7 @@ impl Lua {
         let f = match target {
             Value::Native(_) | Value::Function(_) => target,
             v => {
-                let level = integer(&v)?;
+                let level = debug_integer(integer(&v)?);
                 let state = if let Some(id) = thread.filter(|id| *id != self.threads.current) {
                     let Some(state) = self.threads.saved_debug(id) else {
                         return Ok(Value::Nil);
@@ -954,10 +960,10 @@ impl Lua {
     pub(super) fn debug_library(&mut self, name: &str, args: &[Value]) -> Result<Values> {
         let first = at(args, 0);
         let result = match name {
-            "debug.getlocal" | "debug.setlocal" => return self.debug_local(name=="debug.setlocal",args),
+            "debug.getlocal" | "debug.setlocal" => return self.debug_local(name=="debug.setlocal",args,true),
             "debug.getuservalue" => {
                 if let Value::Userdata(id)=first && let Some(slots)=self.test_user_slots(id){
-                    let index=args.get(1).map(integer).transpose()?.unwrap_or(1);
+                    let index=debug_integer(args.get(1).filter(|v| !matches!(v,Value::Nil)).map(integer).transpose()?.unwrap_or(1));
                     if index>0 && index as usize<=slots{
                         return Ok(vec![self.get(id,Value::Int(index)), Value::Bool(true)]);
                     }
@@ -966,7 +972,7 @@ impl Lua {
             }
             "debug.setuservalue" => match first {
                 Value::Userdata(id) => {
-                    let index=args.get(2).map(integer).transpose()?.unwrap_or(1);
+                    let index=debug_integer(args.get(2).filter(|v| !matches!(v,Value::Nil)).map(integer).transpose()?.unwrap_or(1));
                     if index>0 && self.test_user_slots(id).is_some_and(|n|index as usize<=n){
                         self.set(id,Key::Int(index),at(args,1));
                         first
@@ -990,7 +996,7 @@ impl Lua {
                 target => self.info(None,target,at(args,1))?,
             },
             "debug.upvalueid" => {
-                let index = integer(&at(args, 1))?.wrapping_sub(1) as usize;
+                let index = debug_integer(integer(&at(args, 1))?).wrapping_sub(1) as usize;
                 let Value::Function(id) = first else {
                     if matches!(first, Value::Native(_)) { return Ok(vec![Value::Nil]); }
                     return Err("function expected".into());
@@ -1004,8 +1010,8 @@ impl Lua {
                 if self.callbacks.contains_key(&dest) || self.callbacks.contains_key(&src) {
                     return Err("Lua function expected".into());
                 }
-                let i = integer(&at(args, 1))?.wrapping_sub(1) as usize;
-                let j = integer(&at(args, 3))?.wrapping_sub(1) as usize;
+                let i = debug_integer(integer(&at(args, 1))?).wrapping_sub(1) as usize;
+                let j = debug_integer(integer(&at(args, 3))?).wrapping_sub(1) as usize;
                 let (name, _) = self.upvalue_at(dest, i).ok_or("invalid upvalue index")?;
                 let (_, slot) = self.upvalue_at(src, j).ok_or("invalid upvalue index")?;
                 if let Some(f) = self.byte_functions.get_mut(&dest) {
@@ -1023,7 +1029,7 @@ impl Lua {
                     if matches!(first, Value::Native(_)) { return Ok(vec![]); }
                     return Err("function expected".into());
                 };
-                let index = integer(&at(args, 1))?.wrapping_sub(1) as usize;
+                let index = debug_integer(integer(&at(args, 1))?).wrapping_sub(1) as usize;
                 let Some((key, slot)) = self.upvalue_at(id, index) else { return Ok(vec![]); };
                 if name == "debug.getupvalue" { return Ok(vec![key, slot.borrow().clone()]); }
                 slot.replace(args.get(2).ok_or("missing upvalue")?.clone());

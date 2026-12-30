@@ -11,6 +11,8 @@ from textwrap import dedent, indent
 
 ROOT = Path(__file__).resolve().parents[1]
 KERNELS = [
+    ("debug", "debug_indices", "debug_integer"),
+    ("locals", "debug_indices", "temporary"),
     ("ops", "fragments/registration", "truth"),
     ("vm", "fragments/registration", "needs_close"),
     ("bytevm", "fragments/registration", "add"),
@@ -87,6 +89,8 @@ KERNELS = [
     ("host_api", "host_stack", "stack_target"),
     ("host_api", "host_stack", "call_prefix"),
     ("host_api", "host_stack", "frame_target"),
+    ("host_api", "host_stack", "reserve_stack"),
+    ("reader", "host_input", "callback_values"),
     ("reader", "host_input", "write_end"),
     ("reader", "host_input", "line_tail"),
     ("reader", "host_input", "standard_operation"),
@@ -976,6 +980,71 @@ def check(module, model, name):
             if verus.count(loop) != 1:
                 raise ValueError("child_environment annotations changed")
             verus = verus.replace(loop, loop.splitlines()[0] + " {")
+    if name == "temporary":
+        host = (ROOT / "src/host_debug.rs").read_text(encoding="utf8")
+        debug = (ROOT / "src/debug.rs").read_text(encoding="utf8")
+        if (host.count("vm.debug_local(write, &args, false)?") != 1
+                or debug.count('self.debug_local(name=="debug.setlocal",args,true)') != 1
+                or rust.count("if library && level == 0 && thread.is_none_or(|id| id == self.threads.current)") != 1
+                or rust.count("if !temporary(index, raw.len(), write, thread.is_some())") != 1):
+            raise ValueError("review level-zero debug-library argument selection")
+    if name == "debug_integer":
+        locals_rs = (ROOT / "src/locals.rs").read_text(encoding="utf8")
+        bindings = """        let active = proto
+            .debug
+            .locals
+            .iter()
+            .filter(|v| (v.start_pc..v.end_pc).contains(&(pc as u32)));
+        for (local, slot) in active.zip(regs.iter()) {
+            let label = local.name.as_deref().unwrap_or(b"(temporary)");
+            bindings.push((
+                Rc::from(String::from_utf8_lossy(label).as_ref()),
+                slot.clone(),
+            ));
+        }
+        let visible = limit.min(regs.len());
+        if visible > bindings.len() {
+            let label: Rc<str> = Rc::from("(temporary)");
+            bindings.extend(
+                regs[bindings.len()..visible]
+                    .iter()
+                    .map(|slot| (label.clone(), slot.clone())),
+            );
+        }"""
+        address = """        frame.materialize();
+        if n < 0 {
+            let Some(extra) = &frame.extra else {
+                return Ok(vec![Value::Nil]);
+            };
+            let mut values = extra.borrow_mut();
+            let Some(slot) = values.get_mut((n.unsigned_abs() - 1) as usize) else {
+                return Ok(vec![Value::Nil]);
+            };
+            let name = bytes("(vararg)");
+            if let Some(v) = replacement {
+                *slot = v;
+                return Ok(vec![name]);
+            }
+            return Ok(vec![name, slot.clone()]);
+        }
+        let Some((name, slot)) = frame.bindings.get(index) else {
+            return Ok(vec![Value::Nil]);
+        };
+        if let Some(v) = replacement {
+            slot.replace(v);"""
+        if locals_rs.count(bindings) != 1 or locals_rs.count(address) != 1:
+            raise ValueError("review debugger binding materialization and slot access")
+        narrowing = "(#[verifier::truncate] (n as i32)) as i64"
+        if verus.count(narrowing) != 1:
+            raise ValueError("review 32-bit debug argument truncation")
+        verus = verus.replace(narrowing, "n as i32 as i64")
+        if (locals_rs.count("debug_integer(integer(&at(args, 1))?)") != 1
+                or locals_rs.count("usize::try_from(debug_integer(integer(&target)?))") != 1
+                or rust.count("debug_integer(integer(&v)?)") != 1
+                or rust.count("debug_integer(integer(&at(args, 1))?).wrapping_sub(1)") != 3
+                or rust.count("debug_integer(integer(&at(args, 3))?).wrapping_sub(1)") != 1
+                or rust.count("debug_integer(args.get(") != 2):
+            raise ValueError("review debug-library index conversions")
     if name == "rebind_closers":
         clauses = """        while i != 0
             invariant

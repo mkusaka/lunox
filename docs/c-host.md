@@ -159,7 +159,10 @@ and control flow through callbacks.
   Each IO opener publishes fresh `luaL_Stream` userdata and the
   registry's `FILE*`, `_IO_input` and `_IO_output` entries. Standard
   output and error writes and flushes go to the matching C streams.
-  Reopening the library shares the underlying standard descriptors.
+  Each opener captures the current standard `FILE*` values. Reassigning a
+  process stream affects later openers and leaves existing wrappers bound
+  to the original stream. Keep that stream open while its wrappers remain
+  usable.
   Reads, writes and seeks use the C stream's actual access mode, including
   standard streams redirected to update files or nonseekable pipes. Standard input reads
   and flushes share the host cursor. A read can block waiting for input.
@@ -192,7 +195,14 @@ and control flow through callbacks.
   before invoking the writer. A non-owning wrapper can borrow a named
   workspace stream. Root the original userdata, for example in a user
   value of the wrapper, and detach the wrapper before closing the owner.
-  Standard streams must use non-reentrant stdio operations.
+  Explicit methods on captured standard files use the same nested
+  callback support. During native I/O a callback sees the receiver on a
+  method call and the appended registry file on a default-stream call.
+  A line iterator preserves its first control argument and closure slots.
+  Earlier read results remain visible during later conversions. Internal
+  auxiliary buffer placeholders are not exposed.
+  The process stream used by `print` must remain
+  non-reentrant.
   The [CBMC harness](../verification/host_bounds.c) checks reply sizes
   against C read buffers and progress of successful writes.
   Writes to native files convert each argument immediately before writing

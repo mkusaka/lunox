@@ -98,6 +98,71 @@ fn write_live(pipe: &mut dyn WritePipe, id: usize, args: &[Value]) -> Result<Val
     Ok(vec![Value::Userdata(id)])
 }
 
+// A FILE callback sees the C library function's argument layout. The
+// registry lookup appends the default file, a method receives self first,
+// and a lines iterator keeps its control argument and closure cells.
+pub(super) enum FileCall {
+    Method,
+    Default,
+    #[cfg(all(feature = "c-host", target_os = "linux"))]
+    Cookie,
+    #[cfg(all(feature = "c-host", target_os = "linux"))]
+    Lines(Value, Vec<super::Slot>),
+}
+
+#[cfg(all(feature = "c-host", target_os = "linux"))]
+fn callback_values(
+    file: &Value,
+    fields: &[Value],
+    control: Option<&Value>,
+    default: bool,
+    write: bool,
+) -> Values {
+    let mut frame = Vec::with_capacity(fields.len() + if write && !default { 2 } else { 1 });
+    if !default {
+        frame.push(control.unwrap_or(file).clone());
+    }
+    frame.extend_from_slice(fields);
+    if default || write {
+        frame.push(file.clone());
+    }
+    frame
+}
+
+impl FileCall {
+    fn is_cookie(&self) -> bool {
+        #[cfg(all(feature = "c-host", target_os = "linux"))]
+        {
+            matches!(self, Self::Cookie)
+        }
+        #[cfg(not(all(feature = "c-host", target_os = "linux")))]
+        {
+            false
+        }
+    }
+
+    #[cfg(all(feature = "c-host", target_os = "linux"))]
+    fn callback_stack(
+        &self,
+        registry: usize,
+        args: &[Value],
+        write: bool,
+    ) -> Result<super::test_stack::ApiStack> {
+        let (file, fields) = args.split_first().ok_or("missing file receiver")?;
+        let control = match self {
+            Self::Lines(control, _) => Some(control),
+            _ => None,
+        };
+        let values = callback_values(file, fields, control, matches!(self, Self::Default), write);
+        let mut stack = super::test_stack::ApiStack::new(&[], values)?;
+        stack.registry = Value::Table(registry);
+        if let Self::Lines(_, slots) = self {
+            stack.upvalues.clone_from(slots);
+        }
+        Ok(stack)
+    }
+}
+
 enum Pipe {
     Live(Box<dyn WritePipe>),
     Read(CommandStatus),
@@ -389,7 +454,7 @@ impl Cursor {
     // Validate only the format being consumed. A failed allocation, EOF
     // or an I/O error stops the read before later formats are examined.
     fn read_checked(&mut self, args: &[Value], host: Option<&mut Lua>) -> Result<Values> {
-        Self::read_fields(args, host, |format, _vm, _capacity| {
+        Self::read_fields(args, host, |format, _vm, _capacity, _previous| {
             #[cfg(all(feature = "c-host", target_os = "linux"))]
             let mut vm = _vm;
             self.read_one(format, |_used| {
@@ -405,7 +470,12 @@ impl Cursor {
     fn read_fields(
         args: &[Value],
         host: Option<&mut Lua>,
-        mut read: impl FnMut(Format, Option<&mut Lua>, &mut usize) -> Result<std::io::Result<Value>>,
+        mut read: impl FnMut(
+            Format,
+            Option<&mut Lua>,
+            &mut usize,
+            &[Value],
+        ) -> Result<std::io::Result<Value>>,
     ) -> Result<Values> {
         #[cfg(all(feature = "c-host", target_os = "linux"))]
         let host = host.filter(|vm| vm.peer.is_some());
@@ -420,7 +490,8 @@ impl Cursor {
                 false
             };
             let mut capacity = 1024;
-            let result = read(format, host.as_deref_mut(), &mut capacity)?.map_err(io_failure);
+            let result =
+                read(format, host.as_deref_mut(), &mut capacity, &values)?.map_err(io_failure);
             #[cfg(all(feature = "c-host", target_os = "linux"))]
             if let Some(vm) = host.as_deref_mut() {
                 if boxed || capacity > 1024 {
@@ -678,12 +749,8 @@ fn temporary_error(code: i64) -> Values {
 }
 
 #[cfg(all(feature = "c-host", target_os = "linux"))]
-#[allow(clippy::manual_unwrap_or)] // Keep the exhaustive match shared with Verus.
 fn host_buffer_size(size: Option<i64>) -> i64 {
-    match size {
-        Some(n) => n,
-        None => 1024,
-    }
+    size.unwrap_or(1024)
 }
 
 #[cfg(all(feature = "c-host", target_os = "linux"))]
@@ -1341,23 +1408,46 @@ impl Lua {
 
     // No borrow of a registered cursor can cross a call into libc.
     #[cfg(all(feature = "c-host", target_os = "linux"))]
-    fn caller_io(&mut self, name: &str, raw: i64, args: &[Value]) -> Result<Values> {
+    fn caller_io(
+        &mut self,
+        name: &str,
+        raw: i64,
+        args: &[Value],
+        standard: bool,
+        origin: &FileCall,
+    ) -> Result<Values> {
+        let mut stack = origin.callback_stack(self.registry, args, name == "reader.write")?;
+        if standard && matches!(name, "reader.write" | "reader.flush") {
+            self.flush_print_output()?;
+        }
         let fields = &args[1..];
         let (op, offset) = match name {
             "reader.read" => {
-                return Cursor::read_fields(fields, Some(self), |format, vm, capacity| {
-                    let vm = vm.ok_or("no host")?;
-                    host_input::read_field(
-                        vm,
-                        &format,
-                        |vm, used| vm.host_read_chunk(used, capacity),
-                        |vm, request| vm.caller_input(raw, args, request),
-                    )
-                });
+                return Cursor::read_fields(
+                    fields,
+                    Some(self),
+                    |format, vm, capacity, previous| {
+                        if let Some(value) = previous.last() {
+                            stack.values.push(value.clone());
+                        }
+                        let vm = vm.ok_or("no host")?;
+                        host_input::read_field(
+                            vm,
+                            &format,
+                            |vm, used| vm.host_read_chunk(used, capacity),
+                            |vm, request| vm.caller_input(raw, &mut stack, request),
+                        )
+                    },
+                );
             }
             "reader.write" => {
                 let mut count = 0;
-                for arg in fields {
+                let first = if matches!(origin, FileCall::Default) {
+                    1
+                } else {
+                    2
+                };
+                for (index, arg) in fields.iter().enumerate() {
                     let number;
                     let data = match arg {
                         Value::Bytes(bytes) => bytes.as_slice(),
@@ -1365,15 +1455,15 @@ impl Lua {
                             number = render(arg);
                             number.as_slice()
                         }
-                        _ => return Err("string expected".into()),
+                        _ => return Err(self.bad_argument("write", index + first, "string", arg)),
                     };
                     let end = write_end(0, count as usize, data.len(), MAX_SIZE);
-                    if !end.is_some_and(|n| self.readers.usage.permits(0, n)) {
+                    if !standard && !end.is_some_and(|n| self.readers.usage.permits(0, n)) {
                         let mut values = failure("file data limit exceeded", 27);
                         values.push(Value::Int(count));
                         return Ok(values);
                     }
-                    let result = self.caller_write(raw, args, data, &mut count)?;
+                    let result = self.caller_write(raw, &mut stack, data, &mut count)?;
                     if result < 0 {
                         let mut values = temporary_error(result);
                         values.push(Value::Int(count));
@@ -1390,7 +1480,7 @@ impl Lua {
             }
             _ => return Err("unsupported file operation".into()),
         };
-        let result = self.caller_operation(raw, args, op, offset)?;
+        let result = self.caller_operation(raw, &mut stack, op, offset)?;
         Ok(if result < 0 {
             temporary_error(result)
         } else if name == "reader.seek" {
@@ -1401,7 +1491,7 @@ impl Lua {
     }
 
     pub(super) fn read_io(&mut self, name: &str, args: &[Value]) -> Result<Values> {
-        let result = self.read_io_inner(name, args, false);
+        let result = self.read_io_inner(name, args, FileCall::Method);
         #[cfg(all(feature = "c-host", target_os = "linux"))]
         if matches!(name, "reader.close" | "reader.finish")
             && let Some(value) = args.first()
@@ -1417,7 +1507,7 @@ impl Lua {
         &mut self,
         name: &str,
         args: &[Value],
-        _from_stdio: bool,
+        origin: FileCall,
     ) -> Result<Values> {
         match name {
             "reader.execute" | "reader.popen" => return self.command(name, args),
@@ -1473,7 +1563,7 @@ impl Lua {
                 } else {
                     args
                 });
-                return self.read_io(
+                return self.read_io_inner(
                     if auto {
                         "reader.auto_lines"
                     } else if is_lines {
@@ -1482,6 +1572,7 @@ impl Lua {
                         "reader.read"
                     },
                     &call,
+                    FileCall::Default,
                 );
             }
             _ => {}
@@ -1521,7 +1612,7 @@ impl Lua {
                 });
             }
             if !matches!(name, "reader.lines" | "reader.auto_lines") {
-                return self.caller_io(name, raw, args);
+                return self.caller_io(name, raw, args, false, &origin);
             }
         }
         #[cfg(feature = "c-host")]
@@ -1537,6 +1628,17 @@ impl Lua {
         if stdin || stdout {
             #[cfg(all(feature = "c-host", target_os = "linux"))]
             if self.readers.host_streams.contains_key(id) {
+                if matches!(
+                    name,
+                    "reader.write"
+                        | "reader.flush"
+                        | "reader.read"
+                        | "reader.setvbuf"
+                        | "reader.seek"
+                ) && let Some(raw) = self.standard_handle(*id)
+                {
+                    return self.caller_io(name, raw, args, true, &origin);
+                }
                 let role = if stdin {
                     0
                 } else if channel == self.stdout_id {
@@ -1768,7 +1870,7 @@ impl Lua {
                 Ok(vec![Value::Bool(true)])
             }
             "reader.read" if !cursor.readable => Ok(failure("file not open for reading", 9)),
-            "reader.read" => cursor.read_checked(args, (!_from_stdio).then_some(self)),
+            "reader.read" => cursor.read_checked(args, (!origin.is_cookie()).then_some(self)),
             "reader.seek" => cursor.seek(args),
             "reader.write" if !cursor.writable => Ok(failure("file not open for writing", 9)),
             "reader.write" if cursor.sink.is_some() => {

@@ -220,3 +220,63 @@ verus! {
         total
     }
 }
+
+// Model Vec's fallible reservation by an arbitrary success flag. The
+// attempted count is observable even when allocation fails.
+verus! {
+    struct Storage {
+        count:usize,
+        accepts:bool,
+        request:Option<usize>,
+    }
+    struct ApiStack { values:Storage }
+
+    impl Storage {
+        fn len(&self) -> (n:usize)
+            ensures n==self.count,
+        { self.count }
+
+        fn try_reserve_exact(&mut self,extra:usize) -> (r:Result<(),()>)
+            ensures
+                final(self).request==Some(extra),
+                final(self).count==old(self).count,
+                final(self).accepts==old(self).accepts,
+                r.is_ok()==old(self).accepts,
+        {
+            self.request=Some(extra);
+            if self.accepts {Ok(())} else {Err(())}
+        }
+    }
+
+    fn reserve_stack(s: &mut ApiStack, prefix: usize, n: i64, capacity: i64) -> (out: i64)
+        requires
+            old(s).values.request.is_none(), 40<=capacity<=MAX,
+        ensures
+            final(s).values.count==old(s).values.count,
+            ({
+                let need=prefix+old(s).values.count+1+n;
+                let valid=n>=0 && need<=MAX;
+                &&& final(s).values.request.is_some()==valid
+                &&& valid ==> final(s).values.request.unwrap()==n
+                &&& (out!=0)==(valid && old(s).values.accepts)
+                &&& out==1 ==> need<=capacity
+                &&& out!=0 && out!=1 ==> capacity<out<=MAX && need<=out
+            }),
+        {
+        // START RUST
+        let (Ok(extra), Ok(capacity)) = (usize::try_from(n), usize::try_from(capacity)) else {
+            return 0;
+        };
+        let Some(target) = frame_target(prefix, s.values.len(), extra, capacity) else {
+            return 0;
+        };
+        if s.values.try_reserve_exact(extra).is_err() {
+            0
+        } else if target > capacity {
+            target as i64
+        } else {
+            1
+        }
+        // END RUST
+    }
+}

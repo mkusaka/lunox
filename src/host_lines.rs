@@ -21,7 +21,11 @@ impl Lua {
         Ok(())
     }
 
-    pub(super) fn call_lines(&mut self, slots: &[super::super::Slot]) -> Result<Values> {
+    pub(super) fn call_lines(
+        &mut self,
+        slots: &[super::super::Slot],
+        _control: Option<&Value>,
+    ) -> Result<Values> {
         let [file, n, auto, formats @ ..] = slots else {
             return Err("missing line iterator state".into());
         };
@@ -33,6 +37,13 @@ impl Lua {
         let formats = formats.get(..count).ok_or("missing line iterator format")?;
         let mut args = vec![file];
         args.extend(formats.iter().map(|v| v.borrow().clone()));
+        #[cfg(target_os = "linux")]
+        let result = self.read_io_inner(
+            "reader.read",
+            &args,
+            super::super::reader::FileCall::Lines(_control.cloned().unwrap_or(Nil), slots.to_vec()),
+        )?;
+        #[cfg(not(target_os = "linux"))]
         let result = self.read_io("reader.read", &args)?;
         if result.first() != Some(&Nil) {
             return Ok(result);

@@ -304,3 +304,41 @@ fn expose(regs:&mut Vec<Slot>,spill:&mut SpillBuffer,len:usize,extent:usize)
     }
 }
 }
+
+verus! {
+// The open consumer can begin before the producer's register window.
+// Re-read every intervening register, then copy the adopted tail.
+pub fn collect_after_store(regs:&mut Vec<Slot>,start:usize,buf:&mut Vec<Slot>,
+                           previous:usize,begin:usize,end:usize) -> (args:Vec<Slot>)
+    requires
+        eligible(start,old(buf).len(),old(regs).len(),previous),
+        begin<=start, start+old(buf).len()==end,
+    ensures
+        args@==old(regs)@.subrange(begin as int,start as int)+old(buf)@,
+        final(regs)@.take(begin as int)==old(regs)@.take(begin as int),
+        final(regs)@.skip(begin as int)+final(buf)@.skip(final(regs).len()-start)==args@,
+{
+    let fixed=store(regs,start,buf,previous);
+    let ghost expected=old(regs)@.subrange(begin as int,start as int)+old(buf)@;
+    assert(regs@.take(begin as int) =~= old(regs)@.take(begin as int));
+    assert(regs@.skip(begin as int)+buf@.skip(fixed as int) =~= expected);
+    let mut args=Vec::new();
+    let mut i=begin;
+    while i<end
+        invariant
+            begin<=i<=end, args.len()==i-begin, begin<=start,
+            regs.len()==start+fixed, start+buf.len()==end,
+            expected==regs@.skip(begin as int)+buf@.skip(fixed as int),
+            args@==expected.take(i-begin),
+        decreases end-i,
+    {
+        let slot=if i<regs.len() {regs[i]} else {buf[i-start]};
+        assert(slot==expected[i-begin]);
+        args.push(slot);
+        i+=1;
+        assert(args@ =~= expected.take(i-begin));
+    }
+    assert(args@ =~= expected);
+    args
+}
+}

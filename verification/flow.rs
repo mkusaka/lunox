@@ -1161,3 +1161,45 @@ fn spilled_return(node:&Node,start:usize,regs:&mut Vec<open_results::Slot>,
     open_results::roundtrip(regs,a,values,prior_len);
 }
 }
+
+verus! {
+// Validated open CALL or VARARG feeding CALL or TAILCALL. Dispatch
+// determines the successor and validation supplies the lower bound.
+// Assume scalar adoption and no intervening debugger mutation.
+fn spilled_call(node:&Node,start:usize,regs:&mut Vec<open_results::Slot>,
+                values:&mut Vec<open_results::Slot>,previous:usize)
+                -> (args:Vec<open_results::Slot>)
+    requires
+        body_ok(node),start+1<node.code.len(),
+        ({
+            let w=node.code@[start as int];
+            let next=node.code@[start+1];
+            &&& (tag(w)==68 || tag(w)==80) && ((w>>24)&255u32)==0
+            &&& (tag(next)==68 || tag(next)==69) && ((next>>16)&255u32)==0
+            &&& open_results::eligible(base(w) as usize,old(values).len(),old(regs).len(),previous)
+            &&& base(w)+old(values).len()<=usize::MAX
+        }),
+    ensures ({
+        let begin=base(node.code@[start+1])+1;
+        let a=base(node.code@[start as int]);
+        &&& args@==old(regs)@.subrange(begin,a)+old(values)@
+        &&& final(regs)@.take(begin)==old(regs)@.take(begin)
+        &&& final(regs)@.skip(begin)+final(values)@.skip(final(regs).len()-a)==args@
+    }),
+{
+    let next=dispatch_pc(node,start,true).unwrap();
+    assert(next==start+1);
+    let w=Instruction(node.code[start]);
+    let call=Instruction(node.code[next]);
+    let a=w.a();
+    let ghost word=call.0;
+    assert(((word >> 7) & 255u32)<=255u32) by(bit_vector);
+    let begin=call.a()+1;
+    proof {consumer_range(node.code@,next as int,0);}
+    assert(begin<=a);
+    let mut top=Some(open_top(a,values.len()).unwrap());
+    let end=result_end(&mut top,begin,call.b()).unwrap();
+    assert(top.is_none());
+    open_results::collect_after_store(regs,a,values,previous,begin,end)
+}
+}

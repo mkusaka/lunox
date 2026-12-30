@@ -1,5 +1,6 @@
 //! View lexical bindings without copying their values. Numeric levels count
 //! down from the active native debug call, just like the Lua stack API.
+use super::debug::debug_integer;
 use super::{Env, Key, Lua, Rc, RefCell, Result, Slot, Value, Values, Varargs, at, bytes};
 use crate::stdlib::integer;
 
@@ -135,14 +136,25 @@ impl Locals {
     }
 }
 
+// getlocal sees all arguments. setlocal truncates its stack to the
+// optional thread, level, position and replacement before lookup.
+fn temporary(index: usize, argc: usize, write: bool, thread: bool) -> bool {
+    index < argc && (!write || index < if thread { 4 } else { 3 })
+}
+
 impl Lua {
-    pub(super) fn debug_local(&mut self, write: bool, args: &[Value]) -> Result<Values> {
-        let (thread, args) = match args {
+    pub(super) fn debug_local(
+        &mut self,
+        write: bool,
+        raw: &[Value],
+        library: bool,
+    ) -> Result<Values> {
+        let (thread, args) = match raw {
             [Value::Thread(id), tail @ ..] => (Some(*id), tail),
-            _ => (None, args),
+            _ => (None, raw),
         };
         let target = at(args, 0);
-        let n = integer(&at(args, 1))?;
+        let n = debug_integer(integer(&at(args, 1))?);
         let index = usize::try_from(n.wrapping_sub(1)).unwrap_or(usize::MAX);
         if !write {
             if let Value::Function(id) = target {
@@ -167,7 +179,8 @@ impl Lua {
                 return Ok(vec![Value::Nil]);
             }
         }
-        let level = usize::try_from(integer(&target)?).map_err(|_| "level out of range")?;
+        let level =
+            usize::try_from(debug_integer(integer(&target)?)).map_err(|_| "level out of range")?;
         let replacement = if write {
             Some(args.get(2).ok_or("value expected")?.clone())
         } else {
@@ -188,10 +201,17 @@ impl Lua {
             }
             return Ok(vec![name, slot.clone()]);
         }
-        if level == 0 && thread.is_none() && !write {
-            return Ok(match args.get(index) {
-                Some(v) => vec![bytes("(C temporary)"), v.clone()],
-                None => vec![Value::Nil],
+        if library && level == 0 && thread.is_none_or(|id| id == self.threads.current) {
+            if !temporary(index, raw.len(), write, thread.is_some()) {
+                return Ok(vec![Value::Nil]);
+            }
+            // This call's own C temporaries expire as it returns. For a
+            // write only the name remains observable to the caller.
+            let name = bytes("(C temporary)");
+            return Ok(if write {
+                vec![name]
+            } else {
+                vec![name, raw[index].clone()]
             });
         }
         let state = if let Some(thread) = thread {
@@ -230,6 +250,58 @@ impl Lua {
         }
         Ok(vec![bytes(name), slot.borrow().clone()])
     }
+}
+
+#[test]
+fn debug_positions_narrow_before_slot_selection() -> Result<()> {
+    let src = br#"
+        local big = 0x100000001
+        local function inspect(a, ...)
+            local name,v = debug.getlocal(big,big)
+            assert(name=="a" and v==11)
+            assert(debug.getinfo(big, "u").nparams==1)
+            assert(debug.setlocal(big,big,42)=="a" and a==42)
+            name,v = debug.getlocal(1,math.maxinteger)
+            assert(name=="(vararg)" and v==23)
+            assert(debug.setlocal(1,-big,33)=="(vararg)" and (...)==33)
+            assert(debug.getlocal(1,math.mininteger)==nil)
+            assert(debug.getlocal(1,0x80000000)==nil)
+            assert(debug.getinfo(math.maxinteger)==nil)
+        end
+        inspect(11,23)
+        assert(debug.getlocal(inspect,big)=="a")
+        local function make(n) return function() return n end end
+        local left,right = make(1),make(2)
+        assert(debug.getupvalue(left,big)=="n")
+        assert(debug.setupvalue(left,big,3)=="n" and left()==3)
+        assert(debug.upvalueid(left,big)==debug.upvalueid(left,1))
+        debug.upvaluejoin(left,big,right,big)
+        assert(left()==2)
+
+        local function run()
+            local self = coroutine.running()
+            local tag = "(C temporary)"
+            local k,v = debug.getlocal(self,0,1)
+            assert(k==tag and v==self)
+            k,v = debug.getlocal(0,4,"extra",false)
+            assert(k==tag and v==false)
+            k,v = debug.getlocal(self,0,4,"extra")
+            assert(k==tag and v=="extra")
+            assert(debug.setlocal(0,1,"discarded")==tag)
+            assert(debug.setlocal(0,3,nil)==tag)
+            assert(debug.setlocal(0,4,true,"extra")==nil)
+            assert(debug.setlocal(self,0,4,nil)==tag)
+            assert(debug.setlocal(self,0,5,true,"extra")==nil)
+            assert(debug.setlocal(0,-1,nil)==nil)
+            assert(debug.setlocal(self,0,0,nil)==nil)
+        end
+        run()
+        coroutine.wrap(run)()
+    "#;
+    Lua::new().run(src)?;
+    let proto = crate::codegen::compile_chunk(src, b"=debug-indices")?;
+    Lua::new().run_bytecode(&crate::chunk::dump(&proto, false)?)?;
+    Ok(())
 }
 
 #[test]

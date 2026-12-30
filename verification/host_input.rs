@@ -2,6 +2,40 @@
 use vstd::prelude::*;
 
 verus! {
+    // Abstract values as tokens. A clone preserves its token.
+    type Value = u64;
+    type Values = Vec<Value>;
+
+    fn callback_values(
+        file: &Value,
+        fields: &[Value],
+        control: Option<&Value>,
+        default: bool,
+        write: bool,
+    ) -> (frame: Values)
+        requires
+            fields.len()+2 <= usize::MAX,
+            control.is_some() ==> !default && !write,
+        ensures
+            frame.len() == fields.len() + if write && !default {2int} else {1int},
+            default ==> frame@ =~= fields@.push(*file),
+            !default && write ==> frame@ =~= (seq![*file]+fields@).push(*file),
+            !default && !write && control.is_none() ==> frame@ =~= seq![*file]+fields@,
+            control.is_some() ==> frame@ =~= seq![*control.unwrap()]+fields@,
+    {
+        // START RUST
+        let mut frame = Vec::with_capacity(fields.len() + if write && !default { 2 } else { 1 });
+        if !default {
+            frame.push(control.unwrap_or(file).clone());
+        }
+        frame.extend_from_slice(fields);
+        if default || write {
+            frame.push(file.clone());
+        }
+        frame
+        // END RUST
+    }
+
     fn input_count(goal: usize, done: usize) -> (result: Option<i64>)
         ensures
             result.is_some() == (done <= goal),
@@ -114,10 +148,7 @@ verus! {
             size.is_some() ==> (wire as u64) == (size.unwrap() as u64),
     {
         // START RUST
-        match size {
-            Some(n) => n,
-            None => 1024,
-        }
+        size.unwrap_or(1024)
         // END RUST
     }
 

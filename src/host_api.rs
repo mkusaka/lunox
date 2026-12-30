@@ -513,7 +513,7 @@ impl Lua {
                     .get(&id)
                     .ok_or("missing line iterator")?
                     .clone();
-                return self.call_lines(&slots);
+                return self.call_lines(&slots, args.first());
             }
             let pattern = name == host_gmatch::NAME;
             let state = self
@@ -1562,7 +1562,7 @@ impl Lua {
                     .ok_or("invalid builtin")?;
                 if b != 0 && matches!(*name, host_gmatch::NAME | host_lines::NAME) {
                     let results = if *name == host_lines::NAME {
-                        self.call_lines(&s.upvalues)?
+                        self.call_lines(&s.upvalues, s.values.first())?
                     } else {
                         let state = s.upvalues.get(2).ok_or("missing pattern state")?;
                         let state = state.borrow().clone();

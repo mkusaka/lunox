@@ -227,7 +227,7 @@ pub(super) fn step(
                 Int(b),
                 if write { s.get(-1) } else { Nil },
             ];
-            let result = vm.debug_local(write, &args)?;
+            let result = vm.debug_local(write, &args, false)?;
             if write && matches!(result.first(), Some(Bytes(_))) {
                 s.pop()?;
             }

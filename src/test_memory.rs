@@ -651,6 +651,9 @@ mod tests {
             assert(v==nil and p)
             assert(debug.setuservalue(u,function() return 3 end,2)==u)
             assert(debug.setuservalue(u,123,4)==nil)
+            assert(debug.setuservalue(u,42,0x100000001)==u)
+            assert(debug.getuservalue(u,-4294967295)==42)
+            assert(debug.setuservalue(u,17,nil)==u and debug.getuservalue(u,nil)==17)
             collectgarbage()
             assert(debug.getuservalue(u,2)()==3)
             u=nil
