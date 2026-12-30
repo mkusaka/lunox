@@ -43,11 +43,11 @@ static void *client_resize(lua_State *L, void *ptr, size_t old, size_t size) {
  * allocator calls. Only grow the catalog for a new, distinct handle.
  * Keep all previously published indices valid after allocation failure. */
 static void *grow_catalog(lua_State *L, void *data, size_t n, size_t initial, size_t width) {
-    if (n > SIZE_MAX / width / 2 || n > INT64_MAX / 2) return NULL;
-    size_t bytes = n * width;
-    if (n > initial) return client_resize(L,data,bytes,2*bytes);
-    void *grown = client_resize(L,NULL,0,2*bytes);
-    if (grown) memcpy(grown,data,bytes);
+    size_t bytes = catalog_bytes(n,width);
+    if (!bytes) return NULL;
+    if (n > initial) return client_resize(L,data,bytes/2,bytes);
+    void *grown = client_resize(L,NULL,0,bytes);
+    if (grown) memcpy(grown,data,bytes/2);
     return grown;
 }
 

@@ -1651,18 +1651,9 @@ impl Generator<'_> {
             lowering::emit_immediate(&mut self.proto.code, encoded, byte(dest)?, byte(reg)?);
             return Ok(true);
         }
-        let opcode = match op {
-            "+" => "ADDK",
-            "-" => "SUBK",
-            "*" => "MULK",
-            "%" => "MODK",
-            "^" => "POWK",
-            "/" => "DIVK",
-            "//" => "IDIVK",
-            "&" if matches!(value, Constant::Int(_)) => "BANDK",
-            "|" if matches!(value, Constant::Int(_)) => "BORK",
-            "~" if matches!(value, Constant::Int(_)) => "BXORK",
-            _ => return Ok(false),
+        let Some(event) = lowering::indexed_event(event, flip, matches!(value, Constant::Int(_)))
+        else {
+            return Ok(false);
         };
         let index = self.constant(value);
         if !short_constant(index) {
@@ -1670,8 +1661,10 @@ impl Generator<'_> {
         }
         let mut next = dest;
         let reg = self.operand(operand, &mut next)?;
-        self.emit(opcode, dest, reg, index)?;
-        self.emit_k("MMBINK", reg, index, event, flip)?;
+        let (word, helper) =
+            lowering::indexed_pair(event, flip, byte(dest)?, byte(reg)?, byte(index)?);
+        self.proto.code.push(word);
+        self.proto.code.push(helper);
         Ok(true)
     }
 

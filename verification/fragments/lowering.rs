@@ -6,7 +6,7 @@ pub(super) open spec fn packed(op:u32, a:u8, b:u8, c:u8) -> u32 {
     op | ((a as u32) << 7) | ((b as u32) << 16) | ((c as u32) << 24)
 }
 
-proof fn fields(op:u32, a:u8, b:u8, c:u8)
+pub(super) proof fn fields(op:u32, a:u8, b:u8, c:u8)
     requires op < 128,
     ensures
         tag(packed(op,a,b,c)) == op,
@@ -451,4 +451,111 @@ spec fn projected(names:Seq<&str>, bindings:Seq<(String,usize)>) -> bool {
         None
         // END RUST
     }
+}
+
+// Expose only the decoded helper fields to the fallback proof. The
+// Immediate representation stays private to the lowering module.
+verus! {
+pub(super) proof fn immediate_fields(i:Immediate,event:usize,flip:bool,v:i64,dest:u8,reg:u8)
+    requires correct(i,event,flip,v),
+    ensures ({
+        let words = emitted(Seq::empty(),i,dest,reg);
+        let w = words[1];
+        words.len() == 2 && tag(w) == 47 && a_of(w) == reg && b_of(w)-127 == v
+            && c_of(w) == event && (w & (1u32 << 15) != 0) == flip
+    }),
+{
+    fallback_fields(reg,i.original,i.event,i.flip);
+    assert(1u32 << 15 == 32768u32) by(bit_vector);
+}
+}
+
+verus! {
+pub(super) open spec fn allowed(event:usize,flip:bool,integer:bool) -> bool {
+    6 <= event <= 15 && (event <= 12 || integer)
+        && (!flip || event == 6 || event == 8 || 13 <= event)
+}
+
+    pub(super) fn indexed_event(event: usize, flip: bool, integer: bool) -> (out: Option<u8>)
+        ensures
+            out.is_some() == allowed(event,flip,integer),
+            out.is_some() ==> out.unwrap() == event,
+    {
+        // START RUST
+        match (event, flip, integer) {
+            (6, _, _) | (8, _, _) | (7, false, _) | (9..=12, false, _) | (13..=15, _, true) => {
+                Some(event as u8)
+            }
+            _ => None,
+        }
+        // END RUST
+    }
+
+    pub(super) fn indexed_pair(event: u8, flip: bool, dest: u8, reg: u8, index: u8) -> (pair: (u32, u32))
+        requires 6 <= event <= 15,
+        ensures
+            tag(pair.0) == event+16, a_of(pair.0) == dest, b_of(pair.0) == reg,
+            c_of(pair.0) == index, pair.0 & 32768u32 == 0,
+            tag(pair.1) == 48, a_of(pair.1) == reg, b_of(pair.1) == index,
+            c_of(pair.1) == event, (pair.1 & (1u32 << 15) != 0) == flip,
+    {
+        proof {
+            fields((event+16) as u32,dest,reg,index);
+            let w = packed(48,reg,index,event) | ((flip as u32) << 15);
+            assert(w & 127u32 == 48u32 && (w >> 7) & 255u32 == reg as u32
+                && (w >> 16) & 255u32 == index as u32 && (w >> 24) & 255u32 == event as u32
+                && (w & (1u32 << 15) != 0u32) == flip) by(bit_vector)
+                requires w == 48u32 | ((reg as u32) << 7) | ((index as u32) << 16)
+                    | ((event as u32) << 24) | ((flip as u32) << 15);
+        }
+        // START RUST
+        let op = 16 + event as u32;
+        let word = op | ((dest as u32) << 7) | ((reg as u32) << 16) | ((index as u32) << 24);
+        let helper = 48 | ((reg as u32) << 7) | ((index as u32) << 16) | ((event as u32) << 24);
+        (word, helper | ((flip as u32) << 15))
+        // END RUST
+    }
+
+spec fn binary(event:usize,x:Value,y:Value) -> Value {
+    assign(Assignment{event,dest:0,lhs:0,rhs:1},seq![x,y])[0]
+}
+
+proof fn commute(event:usize,x:i64,y:i64)
+    requires allowed(event,true,true),
+    ensures binary(event,Value::Int(x),Value::Int(y)) == binary(event,Value::Int(y),Value::Int(x)),
+{
+    assert(x.wrapping_add(y) == y.wrapping_add(x)) by(bit_vector);
+    assert(x.wrapping_mul(y) == y.wrapping_mul(x)) by(bit_vector);
+    assert((x & y) == (y & x) && (x | y) == (y | x) && (x ^ y) == (y ^ x)) by(bit_vector);
+}
+
+fn compile_indexed(r:&mut Frame,event:usize,flip:bool,dest:u8,reg:u8,index:u8) -> (out:Result<()>)
+    requires
+        old(r).pc == old(r).code.len(), old(r).pc+2 <= usize::MAX,
+        dest < old(r).regs.len(), reg < old(r).regs.len(), old(r).regs@[reg as int] is Int,
+        index < old(r).constants.len(), old(r).constants@[index as int] is Int,
+        allowed(event,flip,true), event != 10, event != 11,
+        event == 9 || event == 12 ==> old(r).constants@[index as int]->Int_0 != 0,
+    ensures
+        out.is_ok(), final(r).pc == old(r).pc+2,
+        final(r).constants@ == old(r).constants@,
+        ({
+            let x = old(r).regs@[reg as int];
+            let y = old(r).constants@[index as int];
+            let value = if flip { binary(event,y,x) } else { binary(event,x,y) };
+            final(r).regs@ == old(r).regs@.update(dest as int,value)
+        }),
+{
+    let e = indexed_event(event,flip,true).unwrap();
+    let (word,helper) = indexed_pair(e,flip,dest,reg,index);
+    r.code.push(word);
+    r.code.push(helper);
+    proof {
+        let x = r.regs@[reg as int];
+        let y = r.constants@[index as int];
+        if flip { commute(event,x->Int_0,y->Int_0); }
+        assert(arithmetic_value(word,r.regs@,r.constants@) == binary(event,x,y));
+    }
+    step(r)
+}
 }

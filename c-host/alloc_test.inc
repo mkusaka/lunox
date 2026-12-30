@@ -562,6 +562,33 @@ static void *close_other_state(void *ud, void *ptr, size_t old, size_t size) {
     return NULL;
 }
 
+static void load_quotas(lua_State *L, Ledger *state) {
+    assert(lua_gettop(L)==0);
+    lua_pushinteger(L,79);
+    const char source[]="return 57";
+    const char name[]="=chunk with a long name used only for denial and recovery";
+    state->reject=1;
+    assert(luaL_loadbufferx(L,source,sizeof(source)-1,name,"t")==LUA_ERRMEM);
+    assert(lua_gettop(L)==2 && lua_tointeger(L,1)==79);
+    assert(!strcmp(lua_tostring(L,-1),"not enough memory"));
+    lua_pop(L,1);
+    state->reject=0;
+    assert(!luaL_loadbufferx(L,source,sizeof(source)-1,NULL,"t"));
+    state->reject=1;
+    const void *fn=lua_topointer(L,-1);
+    assert(fn && lua_topointer(L,-1)==fn);
+    assert(luaL_loadbufferx(L,source,sizeof(source)-1,NULL,"t")==LUA_ERRMEM);
+    assert(lua_gettop(L)==3 && lua_topointer(L,-2)==fn);
+    state->reject=0;
+    lua_pop(L,1);
+    lua_call(L,0,1);
+    assert(lua_tointeger(L,2)==57 && lua_tointeger(L,1)==79);
+    lua_settop(L,0);
+    assert(luaL_loadstring(L,LUA_SIGNATURE)==LUA_ERRSYNTAX);
+    assert(strstr(lua_tostring(L,-1),"binary chunk"));
+    lua_pop(L,1);
+}
+
 static void stack_quotas(lua_State *L, Ledger *state) {
     lua_State *t=lua_newthread(L);
     lua_pushinteger(t,31);
@@ -677,6 +704,7 @@ static void alloc_test(void) {
     object_lifetimes(L, &state);
     table_quotas(L, &state);
     stack_quotas(L, &state);
+    load_quotas(L, &state);
     lua_pushcfunction(L, ordinary_strings);
     int ordinary = lua_pcall(L, 0, 0, 0);
     state.reject = 0;

@@ -1,6 +1,7 @@
 //! Atomic graph tracing and incremental sweep from live VM roots.
 use super::{Env, Key, Lua, Slot, Value, Varargs};
 use std::collections::{BTreeMap, BTreeSet};
+use std::rc::Rc;
 
 // Lua 5.5.1 default 64-bit layout. A light C function is a value,
 // while a C closure embeds TValue slots and a Lua closure stores pointers.
@@ -108,7 +109,48 @@ pub(super) struct Mark {
     objects: usize,
 }
 
+// A nested call can replace the value inside a register without
+// changing its slot. CLOSE, on the other hand, can detach a captured
+// register while preserving its current value. Compare identity only.
+fn slot_prefix(old: &[Slot], want: &[Slot]) -> usize {
+    let mut n = 0;
+    while n < old.len() && n < want.len() && Rc::ptr_eq(&old[n], &want[n]) {
+        n += 1;
+    }
+    n
+}
+
+fn root_slots(slots: &mut Vec<Slot>, base: usize, regs: &[Slot], captures: &[Slot]) {
+    let old = &slots[base..];
+    let fixed = slot_prefix(old, regs);
+    let shared = if fixed == regs.len() {
+        slot_prefix(&old[fixed..], captures)
+    } else {
+        0
+    };
+    slots.truncate(base + fixed + shared);
+    slots.extend_from_slice(&regs[fixed..]);
+    slots.extend_from_slice(&captures[shared..]);
+}
+
 impl Roots {
+    pub(super) fn frame(
+        &mut self,
+        previous: Option<Mark>,
+        regs: &[Slot],
+        captures: &[Slot],
+    ) -> Mark {
+        let mut base = self.mark();
+        if let Some(mark) = previous {
+            self.extras.truncate(mark.extras);
+            self.objects.truncate(mark.objects);
+            base = self.mark();
+            base.slots = base.slots.min(mark.slots);
+        }
+        root_slots(&mut self.slots, base.slots, regs, captures);
+        base
+    }
+
     pub(super) fn mark(&self) -> Mark {
         Mark {
             slots: self.slots.len(),
@@ -356,7 +398,7 @@ impl Lua {
         }
         self.metatables.insert(id, mt);
         // Adding __gc to a metatable later does not mark earlier instances.
-        if self.tables[mt].contains_key(&Key::bytes(b"__gc".to_vec()))
+        if self.tables[mt].contains_key(&Key::literal(b"__gc"))
             && self.finalizers.registered.insert(id)
         {
             self.finalizers.order.push(id);
@@ -442,15 +484,39 @@ impl Lua {
         };
         match action {
             // Use the guest ABI layout for tables. Other objects remain
-            // estimates, excluding shared code and upvalue cells.
+            // estimates, excluding shared code.
             b"count" => {
                 let mut bytes = (self.tables.len() - self.free_tables.len()) as u128 * 48;
-                // Source closures retain a lexical environment, not a list
-                // of captured slots. Avoid running codegen during a GC query.
-                let source = self.functions.iter().flatten().count();
-                bytes += source as u128 * closure_bytes(false, 0);
+                // UpVals are shared by every closure over the same
+                // binding. The active chunk already owns its environment.
+                let mut seen = BTreeSet::new();
+                let root = self
+                    .debug_state
+                    .root_chunk
+                    .as_ref()
+                    .and_then(|chunk| chunk.locals.get("_ENV"));
+                if let Some(slot) = root {
+                    seen.insert(super::Rc::as_ptr(slot));
+                }
+                let mut account = |slots: &[Slot]| {
+                    let mut size = closure_bytes(false, slots.len());
+                    for slot in slots {
+                        if seen.insert(super::Rc::as_ptr(slot)) {
+                            size += 40;
+                        }
+                    }
+                    size
+                };
+                for closure in self.functions.iter().flatten() {
+                    // Use debug's lexical resolution. The source evaluator
+                    // retains more locals than the compiled function uses.
+                    bytes += match closure.compile_frame() {
+                        Ok(frame) => account(&frame.upvalues),
+                        Err(_) => closure_bytes(false, 0),
+                    };
+                }
                 for function in self.byte_functions.values() {
-                    bytes += closure_bytes(false, function.upvalues.len());
+                    bytes += account(&function.upvalues);
                 }
                 for slots in self.callback_slots.values() {
                     bytes += closure_bytes(true, slots.len());
@@ -960,6 +1026,45 @@ impl Lua {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn frame_refresh_preserves_live_slot_identity_and_rolls_back_other_roots() {
+        let cell = || Rc::new(std::cell::RefCell::new(Value::Nil));
+        let parent = cell();
+        let first = cell();
+        let old = cell();
+        let detached = cell();
+        let mut roots = Roots::default();
+        roots.slot(&parent);
+        let base = roots.frame(
+            None,
+            &[first.clone(), old.clone()],
+            std::slice::from_ref(&old),
+        );
+        roots.value(&Value::Table(33));
+        roots.slot(&cell());
+        let live = first.borrow_mut();
+        // An equal value in a distinct cell may be mutated independently.
+        let base = roots.frame(
+            Some(base),
+            &[first.clone(), detached.clone()],
+            std::slice::from_ref(&old),
+        );
+        drop(live);
+        assert!(roots.objects.is_empty());
+        assert_eq!(roots.slots.len(), 4);
+        for (got, want) in roots.slots.iter().zip([&parent, &first, &detached, &old]) {
+            assert!(Rc::ptr_eq(got, want));
+        }
+        *old.borrow_mut() = Value::Table(7);
+        assert_eq!(*roots.slots[2].borrow(), Value::Nil);
+        assert_eq!(*roots.slots[3].borrow(), Value::Table(7));
+        let base = roots.frame(Some(base), std::slice::from_ref(&first), &[]);
+        assert_eq!(roots.slots.len(), 2);
+        roots.restore(base);
+        assert_eq!(roots.slots.len(), 1);
+        assert!(Rc::ptr_eq(&roots.slots[0], &parent));
+    }
 
     #[test]
     fn finalizers_suppress_debug_hooks_and_restore_the_caller() -> super::super::Result<()> {

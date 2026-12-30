@@ -13,6 +13,7 @@
 #include <lua.h>
 #include <lauxlib.h>
 #include <lualib.h>
+#include "bounds.h"
 
 #if LUA_VERSION_NUM != 505 || __BYTE_ORDER__ != __ORDER_LITTLE_ENDIAN__
 #error "Requires Lua 5.5 and little endian"
@@ -634,13 +635,11 @@ void lua_closeslot(lua_State *L,int i) { R("closeslot",i,0); }
 int lua_absindex(lua_State *L,int i) { return i>0 || i<=LUA_REGISTRYINDEX ? i : lua_gettop(L)+i+1; }
 int lua_checkstack(lua_State *L,int n) {
     if (n<0) return 0;
-    /* Default Lua 5.5 layout, including the five emergency slots. */
-    enum { SLOT_BYTES=16, EXTRA=5 };
     if (owner(L)->alloc!=luaL_alloc) {
-        size_t capacity=L->stack.data ? L->stack.bytes/SLOT_BYTES-EXTRA : 2*LUA_MINSTACK;
+        size_t capacity=L->stack.data ? stack_slots(L->stack.bytes) : 2*LUA_MINSTACK;
         int64_t target=R("checkstack",n,capacity);
         if (target<=1) return (int)target;
-        size_t bytes=((size_t)target+EXTRA)*SLOT_BYTES;
+        size_t bytes=stack_bytes((size_t)target);
         void *data=client_resize(L,L->stack.data,L->stack.bytes,bytes);
         if (!data) return 0;
         L->stack=(Capacity){data,bytes};
@@ -751,7 +750,7 @@ void lua_pushcclosure(lua_State *L,lua_CFunction fn,int n) {
 lua_CFunction lua_tocfunction(lua_State *L,int i) {
     int64_t h=R("cfunc",i,0);
     if (h<0) {
-        uint64_t index=-(h+1);
+        uint64_t index=pointer_index(h);
         return index<sizeof(natives)/sizeof(*natives) ? natives[index] : NULL;
     }
     return h && (uint64_t)h<=owner(L)->count ? owner(L)->callbacks[h-1] : NULL;
@@ -866,10 +865,6 @@ static void init_default_warning(lua_State *L) {
     lua_setwarnf(L, default_warning, L);
 }
 
-int luaL_loadbufferx(lua_State *L,const char *s,size_t n,const char *name,const char *mode) {
-    lua_pushstring(L,name);lua_pushstring(L,mode);return request(L,"load",0,0,s,n);
-}
-int luaL_loadstring(lua_State *L,const char *s) { return luaL_loadbuffer(L,s,strlen(s),s); }
 /* A writer can call the API, dump a second function or raise to the
  * enclosing handler. Keep the current dump private to this invocation. */
 static int write_dump(lua_State *L, lua_Writer write, void *ud, Buffer *block) {
@@ -995,7 +990,7 @@ void lua_pushlightuserdata(lua_State *L,void *p) {
         }
         main->pointers[main->npointers++]=p;
     }
-    R("push",2,-(int64_t)(i+1));
+    R("push",2,pointer_handle(i));
 }
 void *lua_touserdata(lua_State *L,int i) {
     if(lua_type(L,i)==LUA_TUSERDATA) {
@@ -1006,7 +1001,7 @@ void *lua_touserdata(lua_State *L,int i) {
     }
     int64_t h=R("ptr",i,0);
     if (h>=0) return upvalue_address(L,h);
-    uint64_t index=-(h+1);
+    uint64_t index=pointer_index(h);
     return index<owner(L)->npointers ? owner(L)->pointers[index] : NULL;
 }
 int lua_rawgetp(lua_State *L,int i,const void *key) {
@@ -1075,49 +1070,72 @@ int luaL_callmeta(lua_State *L,int i,const char *key) {
     if(luaL_getmetafield(L,i,key)==LUA_TNIL) return 0;
     lua_pushvalue(L,i);lua_call(L,1,1);return 1;
 }
-int lua_load(lua_State *L,lua_Reader read_fn,void *ud,const char *name,const char *mode) {
-    /* Reader errors must return through lua_load, including when the
-     * reader raises after earlier chunks have been copied. */
+/* Both buffer and reader loads protect the complete parse, including
+ * handling chunk names, modes and the loaded function's C address.
+ * A borrowed contiguous buffer needs no second copy on the C side. */
+static int protected_load(lua_State *L,lua_Reader read_fn,void *ud,
+                          const char *input,size_t input_len,const char *name,const char *mode) {
     int base=lua_gettop(L);
     int reading=L->reading;
     L->reading=1;
     jmp_buf scope;
     jmp_buf *previous=L->handler;
     char *volatile bytes=NULL;
-    volatile size_t size=0;
+    volatile size_t capacity=0;
     int status;
     L->handler=&scope;
     switch (setjmp(scope)) {
     case 4: status=LUA_ERRMEM; break;
     default: status=LUA_ERRRUN; break;
-    case 0:
-        for (;;) {
+    case 0: {
+        size_t size=0;
+        while (read_fn) {
             size_t len=0;
             const char *chunk=read_fn(L,ud,&len);
-            if(!chunk || !len) {
-                status=luaL_loadbufferx(L,bytes,size,name?name:"?",mode);
-                break;
+            if (!chunk || !len) break;
+            size_t target=reader_capacity(size,len,capacity,LUNOX_PAYLOAD_LIMIT);
+            if (!target) client_oom(L);
+            if (target>capacity) {
+                char *p=client_resize(L,bytes,capacity,target);
+                if (!p && target>size+len) {
+                    target=size+len;
+                    p=client_resize(L,bytes,capacity,target);
+                }
+                if (!p) client_oom(L);
+                capacity=target;
+                bytes=p;
             }
-            char *p=len<=LUNOX_PAYLOAD_LIMIT-size ? client_resize(L,bytes,size,size+len) : NULL;
-            if(!p) {
-                const char msg[]="not enough memory";
-                request(L,"push",4,0,msg,sizeof(msg)-1);
-                status=LUA_ERRMEM;
-                break;
-            }
-            bytes=p;
             memcpy(bytes+size,chunk,len);
             size+=len;
         }
+        if (input_len>LUNOX_PAYLOAD_LIMIT) client_oom(L);
+        lua_pushstring(L,name ? name : "?");
+        lua_pushstring(L,mode);
+        status=request(L,"load",0,0,read_fn ? bytes : input,read_fn ? size : input_len);
+        if (status==LUA_OK) identity(L,R("dbptr",-1,0),LUA_TFUNCTION);
+        break;
+    }
     }
     L->handler=previous;
     L->reading=reading;
-    client_resize(L,bytes,size,0);
+    client_resize(L,bytes,capacity,0);
     if (status!=LUA_OK && lua_gettop(L)>base+1) {
         lua_replace(L,base+1);
         lua_settop(L,base+1);
     }
     return status;
+}
+
+int lua_load(lua_State *L,lua_Reader read_fn,void *ud,const char *name,const char *mode) {
+    return protected_load(L,read_fn,ud,NULL,0,name,mode);
+}
+
+int luaL_loadbufferx(lua_State *L,const char *s,size_t n,const char *name,const char *mode) {
+    return protected_load(L,NULL,NULL,s,n,name,mode);
+}
+
+int luaL_loadstring(lua_State *L,const char *s) {
+    return luaL_loadbufferx(L,s,strlen(s),s,"t");
 }
 
 /* A userdata block stays in the host. The worker owns its metatable,

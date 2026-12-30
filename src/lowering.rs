@@ -62,6 +62,25 @@ pub(super) fn emit_immediate(code: &mut Vec<u32>, i: Immediate, dest: u8, reg: u
     code.push(helper | ((i.flip as u32) << 15));
 }
 
+// Events ADD..IDIV map to numeric constants. BAND, BOR and BXOR
+// require integer constants. Only commutative events permit reversal.
+pub(super) fn indexed_event(event: usize, flip: bool, integer: bool) -> Option<u8> {
+    match (event, flip, integer) {
+        (6, _, _) | (8, _, _) | (7, false, _) | (9..=12, false, _) | (13..=15, _, true) => {
+            Some(event as u8)
+        }
+        _ => None,
+    }
+}
+
+// ADDK..BXORK (22..=31) are followed by MMBINK (48).
+pub(super) fn indexed_pair(event: u8, flip: bool, dest: u8, reg: u8, index: u8) -> (u32, u32) {
+    let op = 16 + event as u32;
+    let word = op | ((dest as u32) << 7) | ((reg as u32) << 16) | ((index as u32) << 24);
+    let helper = 48 | ((reg as u32) << 7) | ((index as u32) << 16) | ((event as u32) << 24);
+    (word, helper | ((flip as u32) << 15))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -103,6 +122,37 @@ mod tests {
                         Instruction::abc("MMBINI", 127, original, event as u8, flip)?.0,
                     ]
                 );
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn indexed_fields_match_abc() -> Result<(), String> {
+        let names = [
+            "ADDK", "SUBK", "MULK", "MODK", "POWK", "DIVK", "IDIVK", "BANDK", "BORK", "BXORK",
+        ];
+        for (i, name) in names.iter().enumerate() {
+            for flip in [false, true] {
+                for integer in [false, true] {
+                    let event = indexed_event(i + 6, flip, integer);
+                    let bits = matches!(*name, "BANDK" | "BORK" | "BXORK");
+                    let commutative = bits || matches!(*name, "ADDK" | "MULK");
+                    assert_eq!(
+                        event.is_some(),
+                        (!bits || integer) && (!flip || commutative)
+                    );
+                    if let Some(event) = event {
+                        for index in 0..=u8::MAX {
+                            let (word, helper) = indexed_pair(event, flip, 254, 19, index);
+                            assert_eq!(word, Instruction::abc(name, 254, 19, index, false)?.0);
+                            assert_eq!(
+                                helper,
+                                Instruction::abc("MMBINK", 19, index, (i + 6) as u8, flip)?.0
+                            );
+                        }
+                    }
+                }
             }
         }
         Ok(())

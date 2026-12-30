@@ -196,3 +196,6 @@ proof fn after_write(log:Seq<Entry>, left:usize, right:usize, key:Value, v:Value
     last_write(log,entry,Address{table:right,key});
 }
 }
+
+#[path = "issued.rs"]
+mod issued;

@@ -73,6 +73,21 @@ checks the loaded path, a binary string exceeding 16 MiB, callbacks with
 thread-local state, extraspace, concurrent independent states and absence
 of child processes. UBSan instruments the C facade and consumers.
 
+[host_bounds.c](../verification/host_bounds.c) checks the arithmetic
+in the same [header](../c-host/bounds.h) that the C facade compiles.
+Run from the repository root with CBMC 6.11.0, also bundled with Kani
+0.69.0.
+
+```sh
+cbmc verification/host_bounds.c --unsigned-overflow-check --conversion-check --verbosity 5
+```
+
+The checks cover positive reader chunks with a valid current buffer,
+catalog growth for four- and eight-byte pointer entries, handle encoding
+and decoding, and explicit stack allocation sizes up to the default limit.
+They exclude allocator internals, transport, signal delivery and control
+flow through callbacks.
+
 ## Operating limits
 
 * Use trusted scripts and clients. A fault in the host or the adapter

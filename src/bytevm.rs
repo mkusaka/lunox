@@ -354,25 +354,23 @@ impl Frame {
     // The mark lives only for a single activation. A coroutine that resumes
     // in a new dynamic context must push a fresh set of roots.
     pub(super) fn activate(&mut self, vm: &mut Lua) {
-        self.mark = Some(vm.roots.mark());
+        self.mark = None;
+        self.refresh(vm);
+    }
+
+    fn refresh(&mut self, vm: &mut Lua) {
+        self.mark = Some(
+            vm.roots
+                .frame(self.mark, &self.regs, &self.function.upvalues),
+        );
         if let Some(id) = self.owner {
             vm.roots.value(&Value::Function(id));
-        }
-        for cell in self.regs.iter().chain(&self.function.upvalues) {
-            vm.roots.slot(cell);
         }
         vm.roots.extra(&self.varargs);
         vm.roots.values(&self.closers.values);
         if let Some((_, Some(values))) = &self.closing {
             vm.roots.values(values);
         }
-    }
-
-    fn refresh(&mut self, vm: &mut Lua) {
-        if let Some(mark) = self.mark.take() {
-            vm.roots.restore(mark);
-        }
-        self.activate(vm);
     }
 
     pub(super) fn trace(&self, visit: &mut impl FnMut(&Value)) {

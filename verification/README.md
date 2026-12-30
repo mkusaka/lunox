@@ -84,6 +84,16 @@ discipline or that register contents match.
 The source checker also compares `register_span` in [frame.rs](frame.rs)
 against the validator.
 
+The same file checks `slot_prefix` and `root_slots` from the collector.
+For arbitrary register and upvalue windows, refreshing a frame leaves
+the precise caller prefix, then each register and each capture in order,
+including aliases. It models `Rc::ptr_eq` as equality of immutable cell
+identities, assumes a valid caller boundary and sufficient capacity to
+allocate, and does not model payload mutation or reachability. The
+checker removes the exact loop clauses and one extensional equality
+assertion. A Rust regression covers detached cells holding equal values,
+aliased captures, mutations and removal of temporary roots.
+
 ## C ownership notifications
 
 Two Kani harnesses in [host_lifetime.rs](../src/host_lifetime.rs) check
@@ -127,7 +137,9 @@ pointer lifetimes remain outside these results.
 [host_stack.rs](host_stack.rs) checks explicit C API stack requests
 against the one-million-slot limit, including the private function
 position, 1.5× growth and byte accounting for five emergency slots. This
-does not account for hidden Rust frames.
+does not account for hidden Rust frames. The [C host checks](../docs/c-host.md)
+also cover the shared C growth and index arithmetic with CBMC in
+[host_bounds.c](host_bounds.c).
 
 ## Register transition simulation
 
@@ -207,6 +219,13 @@ pairing and negation conditions checked in
 [validate.rs](../src/validate.rs). The source checker compares the complete
 `arithmetic_operands` kernel, the event list order and offset with [bytevm.rs](../src/bytevm.rs), plus the
 operator-to-method mapping and operand priority in [meta.rs](../src/meta.rs).
+
+[issued.rs](fragments/issued.rs) runs the register, immediate and indexed
+emitters and passes their second word to `select_method`. It proves
+selection for every emitted event and arbitrary current operands,
+including after hook writes. The statement covers original argument
+order and immediates even when the primary opcode uses negation.
+It assumes that execution reaches the helper.
 
 `select_method` composes those reconstructed operands with raw lookup in
 the binding write log. Table metatables use individual slots, numbers
@@ -631,6 +650,14 @@ registers. This assumes the same binding order and excludes cloning,
 sorting and hash table construction. Codegen regression tests compare
 serialized child prototypes byte for byte with those generated inside
 a real parent, including nested closures and shadowing of `_ENV`.
+
+`compile_indexed` proves that lowering an integer operation with a
+short constant index agrees with register-register source semantics.
+For a constant on the left the proof establishes commutativity of the
+admitted operations under wrapping or bitwise arithmetic. The checker
+compares the production selection and word encoding for every indexed
+event, including cases with floating-point results for which only
+encoding and fallback selection are covered.
 
 The same unit proves the production immediate selection and emission
 functions for all signed integers, event numbers and operand orders.

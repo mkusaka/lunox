@@ -118,6 +118,18 @@ for a in (-17, -1, 0, 1, 17):
         CASES[f"div-{a}-{b}"] = f"local a,b={a},{b}; print(a//b,a%b,(a//b)*b+a%b)"
 
 
+for captured in ("x", "i", "x,i", "print"):
+    CASES["gc-upvalue-" + captured] = f"""
+        local x=42
+        local t=table.create(32,0)
+        collectgarbage("collect")
+        collectgarbage("stop")
+        local before=collectgarbage("count")
+        for i=1,32 do t[i]=function() return {captured} end end
+        local after=collectgarbage("count")
+        print((after-before)*1024)
+    """
+
 CASES["load-binary-suffix"] = """
 local x = 3
 local function f() return x end

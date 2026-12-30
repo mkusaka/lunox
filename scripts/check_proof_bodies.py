@@ -11,6 +11,8 @@ from textwrap import dedent, indent
 
 ROOT = Path(__file__).resolve().parents[1]
 KERNELS = [
+    ("lowering", "fragments/lowering", "indexed_event"),
+    ("lowering", "fragments/lowering", "indexed_pair"),
     ("host_api", "host_stack", "stack_target"),
     ("chunk", "fragments/constants", "string_budget"),
     ("chunk", "fragments/constants", "string_field"),
@@ -62,6 +64,8 @@ KERNELS = [
     ("bytevm", "flow", "jump_pc"),
     ("bytevm", "flow", "paired_jump"),
     ("validate", "frame", "register_span"),
+    ("gc", "frame", "slot_prefix"),
+    ("gc", "frame", "root_slots"),
     ("bytevm", "register", "primitive_integer"),
     ("bytevm", "fragments/fallback", "arithmetic_operands"),
     ("ops", "register", "shift"),
@@ -103,6 +107,25 @@ def check(module, model, name):
         definitions = re.findall(record, rust, re.M | re.S)
         if len(definitions) != 1 or definitions != re.findall(record, verus, re.M | re.S):
             raise ValueError("Immediate fields mismatch")
+    if name == "slot_prefix":
+        if rust.count("use std::rc::Rc;") != 1:
+            raise ValueError("root cell identity must use std::rc::Rc")
+        clauses = """
+            invariant
+                n<=old.len(), n<=want.len(),
+                forall |j:int| 0<=j<n ==> old@[j]==want@[j],
+            decreases old.len()-n,
+        {"""
+        if verus.count(clauses) != 1:
+            raise ValueError("slot_prefix loop annotations changed")
+        verus = verus.replace(clauses, " {")
+    if name == "root_slots":
+        rust = re.sub(r"^(fn root_slots\(.*\)) \{$", r"\1 -> () {", rust, flags=re.M)
+        assertion = ("        assert(original.take(base+fixed+shared) =~= original.take(base as int)"
+                     "+regs@.take(fixed as int)+captures@.take(shared as int));\n")
+        if verus.count(assertion) != 1:
+            raise ValueError("root_slots extensional equality lemma changed")
+        verus = verus.replace(assertion, "")
     if name == "capture_position":
         clauses = """        while n != 0
             invariant

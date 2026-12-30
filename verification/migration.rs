@@ -292,7 +292,7 @@ spec fn width(i:nat) -> nat
 spec fn prefix(h:Seq<usize>, n:nat) -> nat
     decreases n,
 {
-    if n == 0 { 0 } else { prefix(h,(n-1) as nat) + h[n-1] }
+    if n == 0 { 0 } else { prefix(h,(n-1) as nat) + (h[n-1] as nat) }
 }
 
 spec fn histogram(h:Seq<usize>, total:usize) -> bool {
