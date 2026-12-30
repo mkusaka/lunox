@@ -23,6 +23,7 @@ const char lua_ident[] = "$LuaVersion: " LUA_COPYRIGHT " $$LuaAuthors: " LUA_AUT
 typedef struct Buffer {
     struct Buffer *next;
     size_t len;
+    int64_t id;
     char bytes[];
 } Buffer;
 
@@ -62,6 +63,7 @@ struct lua_State {
     Continuation *pending;
     jmp_buf *handler;
     Buffer **strings;
+    Buffer **copies;
     Buffer *scratch;
     HostObject *objects;
     size_t nobjects, free_object;
@@ -81,6 +83,7 @@ _Static_assert(offsetof(ThreadBox,state)==LUA_EXTRASPACE,"Lua extraspace alignme
 typedef struct {
     ThreadBox thread;
     Buffer *strings[256];
+    Buffer *copies[256];
     struct External *external[256];
 } StateBox;
 
@@ -163,11 +166,28 @@ static void cancel_continuations(lua_State *L, int64_t after) {
     }
 }
 
+/* The VM sends one copy for a new ordinary string ID, then only its ID
+ * on cache hits. Drop the copy after every corresponding owner is gone. */
+static Buffer **copy_slot(lua_State *L, int64_t id) {
+    if (id <= 1) abort();
+    Buffer **slot = &owner(L)->copies[id % 256];
+    while (*slot && (*slot)->id != id) slot = &(*slot)->next;
+    return slot;
+}
+
+static void release_copy(lua_State *L, Buffer **slot) {
+    Buffer *buf = *slot;
+    if (!buf) abort();
+    *slot = buf->next;
+    client_resize(L,buf,sizeof(*buf)+buf->len+1,0);
+}
+
 static void release(lua_State *L) {
     close(L->fd);
     if (pthread_join(L->vm_thread,NULL)) abort();
     release_external(L);
     for (size_t i=0;i<256;i++) {
+        while (L->copies[i]) release_copy(L,&L->copies[i]);
         while (L->strings[i]) {
             Buffer *next = L->strings[i]->next;
             client_resize(L,L->strings[i],sizeof(Buffer)+L->strings[i]->len+1,0);
@@ -272,6 +292,10 @@ static int64_t request(lua_State *L, const char *op, int64_t a, int64_t b,
             if (n!=8 || !transfer(L->fd,&L->resume_count,8,0)) abort();
             return value;
         }
+        if (status == 112 && !n) {
+            release_copy(L,copy_slot(L,value));
+            continue;
+        }
         if (status == 108 && !n) {
             dispose_handle(L,value);
             continue;
@@ -280,9 +304,17 @@ static int64_t request(lua_State *L, const char *op, int64_t a, int64_t b,
             lua_warning(L,"",(int)value);
             continue;
         }
+        int ordinary = status == 0 && value > 1 && !strcmp(op,"tostring");
+        if (ordinary && !n) {
+            Buffer *buf = *copy_slot(L,value);
+            if (!buf) abort();
+            L->length = buf->len;
+            L->data = buf->bytes;
+            return value;
+        }
         if (n) {
             size_t size = sizeof(Buffer)+(size_t)n+1;
-            Buffer *buf = client_resize(L,NULL,0,size);
+            Buffer *buf = client_resize(L,NULL,ordinary ? LUA_TSTRING : 0,size);
             if (!buf) {
                 char discard[1024];
                 while (n) {
@@ -292,6 +324,7 @@ static int64_t request(lua_State *L, const char *op, int64_t a, int64_t b,
                     n -= part;
                 }
                 if (status == 101 || status == 103) continue;
+                if (ordinary) request(L,"forgetstring",value,0,NULL,0);
                 client_oom(L);
             }
             if (!transfer(L->fd,buf->bytes,n,0)) abort();
@@ -302,7 +335,16 @@ static int64_t request(lua_State *L, const char *op, int64_t a, int64_t b,
                 client_resize(L,buf,size,0);
                 continue;
             }
-            /* Retain one stable buffer per distinct byte sequence. */
+            if (ordinary) {
+                Buffer **head = &owner(L)->copies[value % 256];
+                buf->id = value;
+                buf->len = n;
+                buf->next = *head;
+                *head = buf;
+                L->data = buf->bytes;
+                return value;
+            }
+            /* Debug metadata may remain visible after the next API call. */
             unsigned bucket=string_bucket(L,buf->bytes,(size_t)n);
             Buffer *it=owner(L)->strings[bucket];
             while (it && (it->len!=(size_t)n || memcmp(it->bytes,buf->bytes,n))) it=it->next;

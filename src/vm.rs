@@ -26,12 +26,16 @@ pub enum Value {
     UpvalueId(u64),
 }
 
+#[path = "byte_key.rs"]
+mod byte_key;
+use byte_key::ByteKey;
+
 #[derive(Clone, Eq, PartialEq, Ord, PartialOrd, Hash)]
 enum Key {
     Bool(bool),
     Int(i64),
     Float(u64),
-    Bytes(Rc<Vec<u8>>),
+    Bytes(ByteKey),
     Table(usize),
     Userdata(usize),
     Function(usize),
@@ -43,13 +47,21 @@ enum Key {
 impl Value {
     /// Construct an immutable Lua byte string. Clones share its storage.
     pub fn bytes(data: Vec<u8>) -> Self {
-        Self::Bytes(Rc::new(data))
+        Self::Bytes(ByteKey::Shared(Rc::new(data)))
     }
 }
 
 impl Key {
+    fn shared(data: Rc<Vec<u8>>) -> Self {
+        Self::Bytes(ByteKey::Shared(data))
+    }
+
+    fn literal(data: &'static [u8]) -> Self {
+        Self::Bytes(ByteKey::Static(data))
+    }
+
     fn bytes(data: Vec<u8>) -> Self {
-        Self::Bytes(Rc::new(data))
+        Self::Bytes(ByteKey::Shared(Rc::new(data)))
     }
 
     fn new(v: Value) -> Option<Self> {
@@ -64,7 +76,7 @@ impl Key {
             Value::Float(x) => Self::Float(x.to_bits()),
             Value::Bool(x) => Self::Bool(x),
             Value::Int(x) => Self::Int(x),
-            Value::Bytes(x) => Self::Bytes(x),
+            Value::Bytes(x) => Self::shared(x),
             Value::Table(x) => Self::Table(x),
             Value::Userdata(x) => Self::Userdata(x),
             Value::Function(x) => Self::Function(x),
@@ -79,7 +91,7 @@ impl Key {
             Self::Bool(x) => Value::Bool(*x),
             Self::Int(x) => Value::Int(*x),
             Self::Float(x) => Value::Float(f64::from_bits(*x)),
-            Self::Bytes(x) => Value::Bytes(x.clone()),
+            Self::Bytes(x) => Value::Bytes(x.shared()),
             Self::Table(x) => Value::Table(*x),
             Self::Userdata(x) => Value::Userdata(*x),
             Self::Function(x) => Value::Function(*x),
@@ -360,8 +372,8 @@ impl Lua {
         // Hints only. Preserve insertion order and let new libraries grow.
         self.tables[0].reserve(0, 40).expect("small global table");
         let mut recent = None;
-        self.tables[0].insert(Key::bytes(b"_G".to_vec()), Value::Table(0));
-        self.tables[0].insert(Key::bytes(b"_VERSION".to_vec()), bytes("Lua 5.5"));
+        self.tables[0].insert(Key::literal(b"_G"), Value::Table(0));
+        self.tables[0].insert(Key::literal(b"_VERSION"), bytes("Lua 5.5"));
         for &name in [
             "math.random",
             "math.randomseed",
@@ -428,7 +440,7 @@ impl Lua {
                 let id = if let Some((_, id)) = recent.filter(|(last, _)| *last == module) {
                     id
                 } else {
-                    let key = Key::bytes(module.as_bytes().to_vec());
+                    let key = Key::literal(module.as_bytes());
                     let id = if let Some(Value::Table(id)) = self.tables[0].get(&key) {
                         id
                     } else {
@@ -451,13 +463,13 @@ impl Lua {
             } else {
                 (0, name)
             };
-            self.tables[id].insert(Key::bytes(field.as_bytes().to_vec()), Value::Native(name));
+            self.tables[id].insert(Key::literal(field.as_bytes()), Value::Native(name));
         }
         if let Value::Table(utf8) = self.get(0, bytes("utf8")) {
             let pattern = b"[\0-\x7f\xc2-\xfd][\x80-\xbf]*";
             self.set(
                 utf8,
-                Key::bytes(b"charpattern".to_vec()),
+                Key::literal(b"charpattern"),
                 Value::bytes(pattern.to_vec()),
             );
         }
@@ -468,7 +480,7 @@ impl Lua {
                 ("maxinteger", Value::Int(i64::MAX)),
                 ("mininteger", Value::Int(i64::MIN)),
             ] {
-                self.set(math, Key::bytes(field.as_bytes().to_vec()), value);
+                self.set(math, Key::literal(field.as_bytes()), value);
             }
         }
     }

@@ -101,10 +101,67 @@ pub(super) struct Frame {
     top: Option<usize>,
     // Values past maxstacksize cannot be operands of a regular instruction.
     // Plain scalars here need neither a GC root nor a separately shared slot.
-    spill: Values,
+    spill: Spill,
     // CALL clears everything above its arguments. Retain the logical
     // extent for debug hooks without rewriting an already-cleared tail.
     spill_extent: usize,
+}
+
+// Owned results can stay in their original allocation. The prefix is
+// moved into ordinary register cells and its vacant slots hold only nil.
+// The remaining values are always scalars with no GC edges.
+#[derive(Default)]
+struct Spill {
+    buffer: Values,
+    prefix: usize,
+}
+
+impl Spill {
+    fn tail(&self) -> &[Value] {
+        &self.buffer[self.prefix..]
+    }
+
+    fn truncate(&mut self, len: usize) {
+        if len < self.tail().len() {
+            self.buffer.truncate(self.prefix + len);
+        }
+    }
+
+    fn overwrite(&mut self, tail: &[Value]) {
+        if self.tail().len() > tail.len() {
+            self.buffer[self.prefix..][..tail.len()].clone_from_slice(tail);
+        } else {
+            self.prefix = 0;
+            self.buffer.clear();
+            self.buffer.extend_from_slice(tail);
+        }
+    }
+}
+
+fn scalar(v: &Value) -> bool {
+    matches!(
+        v,
+        Value::Nil | Value::Bool(_) | Value::Int(_) | Value::Float(_)
+    )
+}
+
+// Reuse the incoming allocation only when it overwrites every live spill
+// value. Otherwise the untouched suffix must remain observable to hooks.
+fn adopt_prefix(start: usize, count: usize, registers: usize, old: usize) -> Option<usize> {
+    let fixed = registers.checked_sub(start)?;
+    let tail = count.checked_sub(fixed)?;
+    (tail != 0 && tail >= old).then_some(fixed)
+}
+
+fn return_len(range: (usize, usize), registers: usize, spill: (usize, usize)) -> Option<usize> {
+    let (begin, end) = range;
+    let (prefix, tail) = spill;
+    let aligned = registers.checked_sub(begin) == Some(prefix);
+    if aligned && end > registers && end - registers <= tail {
+        Some(end - begin)
+    } else {
+        None
+    }
 }
 
 // Fixed results encode their arity plus one. Only an open consumer
@@ -164,7 +221,7 @@ impl Frame {
             regs: Rc::new(regs),
             pc: 0,
             top: None,
-            spill: vec![],
+            spill: Spill::default(),
             spill_extent: 0,
         })
     }
@@ -220,7 +277,7 @@ impl Frame {
 
     pub(super) fn accept(&mut self, results: Values) -> Result<()> {
         match self.waiting.take().ok_or("no suspended call")? {
-            Destination::Results(start, count) => self.store_results(start, count, &results),
+            Destination::Results(start, count) => self.store_owned(start, count, results),
             dest => self.complete(dest, at(&results, 0)),
         }
     }
@@ -334,6 +391,7 @@ impl Frame {
             .ok_or("invalid register range")?;
         let tail = self
             .spill
+            .tail()
             .get(..spill_end)
             .ok_or("invalid open result range")?;
         let mut values = Vec::with_capacity(fixed.len() + tail.len());
@@ -342,13 +400,31 @@ impl Frame {
         Ok(values)
     }
 
+    // The frame is leaving with no pending close methods. If RETURN
+    // starts where the producer wrote its results, restore its prefix
+    // from the live cells (which may have changed) and move the buffer.
+    fn return_range(&mut self, begin: usize, end: usize) -> Result<Values> {
+        let layout = (self.spill.prefix, self.spill.tail().len());
+        if let Some(len) = return_len((begin, end), self.regs.len(), layout) {
+            let mut values = std::mem::take(&mut self.spill).buffer;
+            self.spill_extent = 0;
+            values.truncate(len);
+            for (dst, cell) in values.iter_mut().zip(&self.regs[begin..]) {
+                *dst = cell.borrow().clone();
+            }
+            return Ok(values);
+        }
+        self.range(begin, end)
+    }
+
     // Debug hooks can read and replace even temporary values. Materialize
     // before exposing the frame, or if a later open list needs GC roots.
     fn materialize_spill(&mut self) {
         if self.spill_extent != 0 {
             let regs = Rc::make_mut(&mut self.regs);
             let end = regs.len() + self.spill_extent;
-            regs.extend(self.spill.drain(..).map(slot));
+            let spill = std::mem::take(&mut self.spill);
+            regs.extend(spill.buffer.into_iter().skip(spill.prefix).map(slot));
             regs.resize_with(end, || slot(Value::Nil));
             self.spill_extent = 0;
         }
@@ -356,6 +432,29 @@ impl Frame {
 
     fn end(&mut self, start: usize, count: usize) -> Result<usize> {
         result_end(&mut self.top, start, count).ok_or_else(|| "missing open result list".into())
+    }
+
+    fn store_owned(&mut self, start: usize, count: usize, mut vals: Values) -> Result<()> {
+        let old = self.spill.tail().len();
+        if count == 0
+            && let Some(fixed) = adopt_prefix(start, vals.len(), self.regs.len(), old)
+            && vals[fixed..].iter().all(scalar)
+        {
+            let end = start
+                .checked_add(vals.len())
+                .ok_or("open result overflow")?;
+            for (cell, value) in self.regs[start..].iter().zip(&mut vals) {
+                cell.replace(std::mem::replace(value, Value::Nil));
+            }
+            self.top = Some(end);
+            self.spill_extent = self.spill_extent.max(vals.len() - fixed);
+            self.spill = Spill {
+                buffer: vals,
+                prefix: fixed,
+            };
+            return Ok(());
+        }
+        self.store_results(start, count, &vals)
     }
 
     fn store_results(&mut self, start: usize, count: usize, vals: &[Value]) -> Result<()> {
@@ -370,19 +469,11 @@ impl Frame {
             if end > self.regs.len() {
                 let fixed = self.regs.len() - start;
                 let tail = &vals[fixed..];
-                if tail.iter().all(|v| {
-                    matches!(
-                        v,
-                        Value::Nil | Value::Bool(_) | Value::Int(_) | Value::Float(_)
-                    )
-                }) {
+                if tail.iter().all(scalar) {
                     // Keep any slots above the new top until CALL clears
                     // them. A shorter result list does not write those slots.
                     self.spill_extent = self.spill_extent.max(tail.len());
-                    if self.spill.len() < tail.len() {
-                        self.spill.resize(tail.len(), Value::Nil);
-                    }
-                    self.spill[..tail.len()].clone_from_slice(tail);
+                    self.spill.overwrite(tail);
                     fixed
                 } else {
                     self.materialize_spill();
@@ -854,11 +945,11 @@ impl Lua {
                         && matches!(callee, Value::Native("select"))
                         && a + 1 < r.regs.len()
                         && end > r.regs.len()
-                        && let Some(tail) = r.spill.get(..end - r.regs.len())
+                        && let Some(tail) = r.spill.tail().get(..end - r.regs.len())
                         && let Some(values) = self.select_tail(&r.read(a + 1)?, end - a - 2, tail)
                     {
                         r.spill.truncate(end - r.regs.len());
-                        r.store_results(a, c, &values)?;
+                        r.store_owned(a, c, values)?;
                         r.refresh(self);
                         continue;
                     }
@@ -894,10 +985,10 @@ impl Lua {
                 }
                 Opcode::Return => {
                     let end = r.end(a, b)?;
-                    let values = r.range(a, end)?;
                     if r.closers.values.is_empty() {
-                        return Ok(Step::End(ByteExit::Return(values)));
+                        return Ok(Step::End(ByteExit::Return(r.return_range(a, end)?)));
                     }
+                    let values = r.range(a, end)?;
                     self.roots.values(&values);
                     r.closing = Some((0, Some(values)));
                 }
@@ -932,7 +1023,7 @@ impl Lua {
                 Opcode::Vararg => {
                     let id = table_id(r.read(b)?)?;
                     let vals = self.expand_varargs(id, c.checked_sub(1))?;
-                    r.store_results(a, c, &vals)?;
+                    r.store_owned(a, c, vals)?;
                     if c == 0 {
                         r.refresh(self);
                     }
@@ -1131,11 +1222,63 @@ mod tests {
         frame.store_results(1, 0, &values)?;
         values[900] = Value::Table(1);
         frame.store_results(1, 0, &values)?;
-        assert!(frame.spill.is_empty());
+        assert!(frame.spill.tail().is_empty());
         let mut traced = false;
         frame.trace(&mut |v| traced |= *v == Value::Table(1));
         assert!(traced);
         assert_eq!(frame.range(1, 1025)?, values);
+        Ok(())
+    }
+
+    #[test]
+    fn owned_results_reuse_the_buffer_and_read_live_registers_on_return() -> Result<()> {
+        let proto = Proto {
+            max_stack: 3,
+            ..Proto::default()
+        };
+        let mut frame = Frame::new(Rc::new(ByteFn::loaded(proto, Value::Nil)), vec![])?;
+        let mut values = vec![Value::Nil; 16384];
+        values[0] = Value::Table(7);
+        values[1] = Value::bytes(b"fixed".to_vec());
+        values[2] = Value::Bool(false);
+        values[16383] = Value::Int(33);
+        let original = values.as_ptr();
+        frame.waiting = Some(Destination::Results(1, 0));
+        frame.accept(values)?;
+        assert_eq!(frame.spill.buffer.as_ptr(), original);
+        assert_eq!(frame.spill.buffer[..2], [Value::Nil, Value::Nil]);
+        let mut traced = false;
+        frame.trace(&mut |v| traced |= *v == Value::Table(7));
+        assert!(traced);
+        frame.write(1, Value::Int(55))?;
+        let end = frame.end(1, 0)?;
+        let expected = frame.range(1, end)?;
+        let results = frame.return_range(1, end)?;
+        assert_eq!(results.as_ptr(), original);
+        assert_eq!(results, expected);
+        Ok(())
+    }
+
+    #[test]
+    fn shorter_open_writes_preserve_slots_until_truncated_or_materialized() -> Result<()> {
+        let proto = Proto {
+            max_stack: 3,
+            ..Proto::default()
+        };
+        let mut frame = Frame::new(Rc::new(ByteFn::loaded(proto, Value::Nil)), vec![])?;
+        frame.store_owned(1, 0, (1..=10).map(Value::Int).collect())?;
+        frame.store_owned(2, 0, vec![Value::Bool(true), Value::Int(-1)])?;
+        assert_eq!(frame.range(3, 5)?, [Value::Int(-1), Value::Int(4)]);
+        frame.spill.truncate(3);
+        frame.store_results(2, 0, &[Value::Nil, Value::Bool(false)])?;
+        frame.materialize_spill();
+        assert_eq!(frame.regs.len(), 11);
+        assert_eq!(frame.read(3)?, Value::Bool(false));
+        assert_eq!(frame.read(5)?, Value::Int(5));
+        assert_eq!(frame.read(6)?, Value::Nil);
+        frame.store_owned(10, 0, vec![Value::Nil, Value::Table(9)])?;
+        assert!(frame.spill.tail().is_empty());
+        assert_eq!(frame.read(11)?, Value::Table(9));
         Ok(())
     }
 

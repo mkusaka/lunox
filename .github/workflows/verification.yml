@@ -91,7 +91,19 @@ jobs:
             echo "Dump and reload"
             python3 scripts/bench.py --samples 21 --cpu --registers "$@"
           }
+          src=target/reference/lua-5.5.1/src
+          check_dynamic() {
+            readelf -lW "$1" | grep 'INTERP'
+            readelf -dW "$1" | grep 'NEEDED'
+            readelf -dW "$1" | grep -F 'Shared library: [libc.so.6]'
+          }
+          check_dynamic "$src/lua"
+          check_dynamic target/release/lunox
           echo 'Both executables dynamically linked'
+          bench_pair
+          echo 'Dynamic Linux CLI with packed relocations'
+          cargo linux-dynamic
+          check_dynamic target/release/lunox
           bench_pair
           python3 scripts/bench.py --samples 21 --paths --cpu
           python3 scripts/bench.py --samples 21 --paths --cpu --registers

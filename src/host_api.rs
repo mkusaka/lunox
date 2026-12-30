@@ -21,6 +21,7 @@ pub(super) struct Peer {
     // Keep the raised object distinct from a message handler's result.
     allocation_error: std::rc::Weak<Vec<u8>>,
     external: Vec<(Handle, std::rc::Weak<Vec<u8>>)>,
+    copies: host_copies::Copies,
     pub(super) swept: bool,
     pub(super) disposed: Vec<i64>,
     closing: std::collections::HashMap<usize, Vec<usize>>,
@@ -28,6 +29,8 @@ pub(super) struct Peer {
 }
 #[path = "host_control.rs"]
 mod host_control;
+#[path = "host_copies.rs"]
+mod host_copies;
 #[path = "host_debug.rs"]
 mod host_debug;
 const MAX: usize = 1_000_000;
@@ -172,6 +175,7 @@ impl Lua {
             transfer: vec![],
             allocation_error: std::rc::Weak::new(),
             external: vec![],
+            copies: Default::default(),
             swept: false,
             disposed: vec![],
             closing: Default::default(),
@@ -492,6 +496,11 @@ impl Lua {
                 peer.external.retain(|(handle, bytes)| {
                     handle.retain_external(bytes.strong_count(), |wire| peer.disposed.push(wire))
                 });
+                let mut released = vec![];
+                peer.copies.sweep(&mut released);
+                for id in released {
+                    send(112, id, &[])?;
+                }
                 for handle in peer.disposed.drain(..) {
                     send(108, handle, &[])?;
                 }
@@ -718,22 +727,27 @@ impl Lua {
                     .push((handle, Rc::downgrade(&value)));
                 s.values.push(Bytes(value));
             }
+            "forgetstring" => self.peer.as_mut().ok_or("no host")?.copies.forget(a),
             "tostring" => {
+                let value = match x {
+                    Bytes(value) => value,
+                    Int(_) | Float(_) => {
+                        let value = Rc::new(host_text(&x));
+                        s.put(a, Bytes(value.clone()))?;
+                        value
+                    }
+                    _ => return Ok((0, vec![])),
+                };
+                let peer = self.peer.as_mut().ok_or("no host")?;
                 // Equal byte strings can have distinct external owners.
-                if let Bytes(value) = &x
-                    && let Some(peer) = &self.peer
-                    && let Some((handle, _)) = peer
-                        .external
-                        .iter()
-                        .find(|(_, weak)| weak.upgrade().is_some_and(|v| Rc::ptr_eq(&v, value)))
+                if let Some((handle, _)) = peer
+                    .external
+                    .iter()
+                    .find(|(_, weak)| weak.as_ptr() == Rc::as_ptr(&value))
                 {
                     n = handle.wire(Kind::External);
-                } else if matches!(x, Bytes(_) | Int(_) | Float(_)) {
-                    payload = host_text(&x);
-                    n = 1;
-                    if !matches!(x, Bytes(_)) {
-                        s.put(a, Value::bytes(payload.clone()))?
-                    }
+                } else {
+                    return peer.copies.expose(&value);
                 }
             }
             "push" => s.values.push(match a {

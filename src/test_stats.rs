@@ -18,7 +18,7 @@ impl Lua {
                 for table in &self.tables {
                     for (key, value) in table.stored_entries() {
                         if let Key::Bytes(s) = &key {
-                            visit(s);
+                            visit(&s.shared());
                         }
                         if let Value::Bytes(s) = value {
                             visit(s);
@@ -81,7 +81,7 @@ mod tests {
         let weak = Rc::downgrade(&s);
         vm.set(id, Key::Int(1), Value::Bytes(s.clone()));
         vm.set(id, Key::Int(2), Value::bytes(s.as_ref().clone()));
-        vm.set(id, Key::Bytes(s), Table(id));
+        vm.set(id, Key::shared(s), Table(id));
         vm.set(id, Key::Int(3), Value::bytes(vec![b'x'; 41]));
         let next = vm.test_stats("T.querystr")?;
         let Int(before) = initial[1] else { panic!() };

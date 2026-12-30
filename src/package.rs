@@ -170,8 +170,8 @@ impl Lua {
         let preload = self.alloc();
         let loaded = self.alloc();
         let searchers = self.alloc();
-        self.set(0, Key::bytes(b"package".to_vec()), Value::Table(package));
-        self.set(0, Key::bytes(b"require".to_vec()), Value::Native("require"));
+        self.set(0, Key::literal(b"package"), Value::Table(package));
+        self.set(0, Key::literal(b"require"), Value::Native("require"));
         for (name, id) in [
             ("preload", preload),
             ("loaded", loaded),
@@ -179,7 +179,7 @@ impl Lua {
         ] {
             self.set(
                 package,
-                Key::bytes(name.as_bytes().to_vec()),
+                Key::literal(name.as_bytes()),
                 Value::Table(id),
             );
         }
@@ -196,21 +196,21 @@ impl Lua {
         ] {
             self.set(
                 loaded,
-                Key::bytes(name.as_bytes().to_vec()),
+                Key::literal(name.as_bytes()),
                 self.get(0, bytes(name)),
             );
         }
         let config = format!("{}\n;\n?\n!\n-\n", std::path::MAIN_SEPARATOR);
         self.set(
             package,
-            Key::bytes(b"loadlib".to_vec()),
+            Key::literal(b"loadlib"),
             Value::Native("package.loadlib"),
         );
-        self.set(package, Key::bytes(b"config".to_vec()), bytes(&config));
-        self.set(package, Key::bytes(b"cpath".to_vec()), bytes(""));
+        self.set(package, Key::literal(b"config"), bytes(&config));
+        self.set(package, Key::literal(b"cpath"), bytes(""));
         self.set(
             package,
-            Key::bytes(b"path".to_vec()),
+            Key::literal(b"path"),
             bytes("./?.lua;./?/init.lua"),
         );
         self.set(searchers, Key::Int(1), Value::Native("package.preloader"));
@@ -264,7 +264,7 @@ impl Lua {
                             module = Value::Bool(true);
                         }
                     }
-                    self.set(loaded, Key::Bytes(text.clone()), module.clone());
+                    self.set(loaded, Key::shared(text.clone()), module.clone());
                     return Ok(vec![module, data]);
                 }
                 Value::Bytes(reason) => reasons.push(String::from_utf8_lossy(&reason).into_owned()),

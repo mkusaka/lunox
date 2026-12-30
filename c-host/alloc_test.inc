@@ -4,9 +4,9 @@
 
 typedef union {
     max_align_t align;
-    struct { size_t size; int userdata; };
+    struct { size_t size; int userdata, string; };
 } Allocation;
-typedef struct { size_t live; int reject; size_t userdata; size_t limit; } Ledger;
+typedef struct { size_t live; int reject; size_t userdata; size_t limit; size_t strings; } Ledger;
 
 static void *tracked_alloc(void *ud, void *ptr, size_t old, size_t size) {
     Ledger *ledger = ud;
@@ -17,6 +17,7 @@ static void *tracked_alloc(void *ud, void *ptr, size_t old, size_t size) {
             assert(ledger->live);
             --ledger->live;
             if (block->userdata) --ledger->userdata;
+            if (block->string) --ledger->strings;
             free(block);
         }
         return NULL;
@@ -30,6 +31,8 @@ static void *tracked_alloc(void *ud, void *ptr, size_t old, size_t size) {
         ++ledger->live;
         p->userdata = old == LUA_TUSERDATA;
         if (p->userdata) ++ledger->userdata;
+        p->string = (old & 15) == LUA_TSTRING;
+        if (p->string) ++ledger->strings;
     }
     p->size = size;
     return p+1;
@@ -45,6 +48,38 @@ static int alloc_callback(lua_State *L) {
 }
 
 static const char *aux_format(lua_State *L, const char *fmt, ...);
+
+static int ordinary_strings(lua_State *L) {
+    void *ud = NULL;
+    lua_getallocf(L, &ud);
+    Ledger *state = ud;
+    const char *short_string = lua_pushliteral(L, "shared bytes");
+    char text[2048];
+    memset(text, 'x', sizeof(text));
+    text[5] = 0;
+    const char *first = lua_pushlstring(L, text, sizeof(text));
+    const char *second = lua_pushlstring(L, text, sizeof(text));
+    assert(first != second && lua_rawequal(L, 2, 3));
+    lua_gc(L, LUA_GCCOLLECT);
+    size_t held = state->strings;
+    assert(held >= 3);
+    lua_pop(L, 1);
+    lua_gc(L, LUA_GCCOLLECT);
+    assert(state->strings + 1 == held);
+    size_t len = 0;
+    state->reject = 1;
+    assert(lua_tolstring(L, 2, &len) == first && len == sizeof(text));
+    assert(!memcmp(first, text, len) && first[len] == 0);
+    assert(lua_pushliteral(L, "shared bytes") == short_string);
+    state->reject = 0;
+    lua_remove(L, 1);
+    lua_gc(L, LUA_GCCOLLECT);
+    assert(lua_tostring(L, 2) == short_string);
+    lua_remove(L, 1);
+    lua_gc(L, LUA_GCCOLLECT);
+    assert(state->strings + 2 == held);
+    return 0;
+}
 
 static int conversion_without_allocator(lua_State *L) {
     void *ud = NULL;
@@ -280,6 +315,10 @@ static void alloc_test(void) {
 
     allocation_lifetimes(L, &state);
     thread_lifetimes(L, &state);
+    lua_pushcfunction(L, ordinary_strings);
+    int ordinary = lua_pcall(L, 0, 0, 0);
+    state.reject = 0;
+    assert(ordinary == LUA_OK);
     lua_pushcfunction(L, conversion_without_allocator);
     int converted = lua_pcall(L, 0, 0, 0);
     state.reject = 0;

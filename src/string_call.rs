@@ -57,7 +57,7 @@ impl Lua {
                 let Value::Table(id) = raw(name)? else {
                     return None;
                 };
-                self.tables[id].get(&Key::Bytes(field.clone()))?
+                self.tables[id].get(&Key::shared(field.clone()))?
             }
             _ => return None,
         };

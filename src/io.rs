@@ -20,13 +20,13 @@ impl Lua {
         self.install_metatable(stderr, mt);
         self.set(
             module,
-            Key::bytes(b"stderr".to_vec()),
+            Key::literal(b"stderr"),
             Value::Userdata(stderr),
         );
-        self.set(0, Key::bytes(b"io".to_vec()), Value::Table(module));
+        self.set(0, Key::literal(b"io"), Value::Table(module));
         self.set(
             module,
-            Key::bytes(b"stdout".to_vec()),
+            Key::literal(b"stdout"),
             Value::Userdata(stdout),
         );
         for (id, key, name) in [
@@ -35,7 +35,7 @@ impl Lua {
             (module, "flush", "io.flush"),
             (module, "type", "io.type"),
         ] {
-            self.set(id, Key::bytes(key.as_bytes().to_vec()), Value::Native(name));
+            self.set(id, Key::literal(key.as_bytes()), Value::Native(name));
         }
     }
 

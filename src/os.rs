@@ -263,7 +263,7 @@ impl Lua {
         };
         self.clock_origin = Some(Instant::now());
         for table in [0, self.modules[2]] {
-            self.set(table, Key::bytes(b"os".to_vec()), Value::Table(id));
+            self.set(table, Key::literal(b"os"), Value::Table(id));
         }
         for name in [
             "os.clock",
@@ -275,7 +275,7 @@ impl Lua {
         ] {
             self.set(
                 id,
-                Key::bytes(name.as_bytes()[3..].to_vec()),
+                Key::literal(&name.as_bytes()[3..]),
                 Value::Native(name),
             );
         }

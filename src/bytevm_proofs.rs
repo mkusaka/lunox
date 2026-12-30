@@ -227,3 +227,52 @@ fn float_mul_preserves_operands_and_product_bits() {
     };
     assert_eq!(actual.to_bits(), product);
 }
+
+#[kani::proof]
+fn adoption_overwrites_every_live_spill_slot() {
+    let start = kani::any::<usize>();
+    let count = kani::any::<usize>();
+    let registers = kani::any::<usize>();
+    let old = kani::any::<usize>();
+    let prefix = super::adopt_prefix(start, count, registers, old);
+    let top = start as u128 + count as u128;
+    assert_eq!(
+        prefix.is_some(),
+        start <= registers && top > registers as u128 && top >= registers as u128 + old as u128
+    );
+    if let Some(fixed) = prefix {
+        assert_eq!(start + fixed, registers);
+        assert!(fixed < count);
+        let i = kani::any::<usize>();
+        if i < old {
+            assert!(fixed + i < count);
+        }
+        if let Some(end) = start.checked_add(count) {
+            let layout = (fixed, count - fixed);
+            let len = super::return_len((start, end), registers, layout);
+            assert_eq!(len, Some(count));
+        }
+    }
+}
+
+#[kani::proof]
+fn reused_return_slots_match_the_register_and_spill_range() {
+    let begin = kani::any::<usize>();
+    let end = kani::any::<usize>();
+    let regs = kani::any::<usize>();
+    let prefix = kani::any::<usize>();
+    let tail = kani::any::<usize>();
+    kani::assume(prefix.checked_add(tail).is_some());
+    if let Some(len) = super::return_len((begin, end), regs, (prefix, tail)) {
+        assert_eq!(begin + prefix, regs);
+        assert_eq!(begin + len, end);
+        assert!(prefix < len && len <= prefix + tail);
+        let i = kani::any::<usize>();
+        if i < prefix {
+            assert!(begin + i < regs);
+        } else if i < len {
+            assert!(i - prefix < tail);
+            assert_eq!(begin + i, regs + (i - prefix));
+        }
+    }
+}

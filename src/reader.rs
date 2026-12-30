@@ -688,8 +688,8 @@ impl Lua {
     pub(super) fn create_file_metatable(&mut self) -> usize {
         let mt = self.alloc();
         let methods = self.alloc();
-        self.set(mt, Key::bytes(b"__index".to_vec()), Value::Table(methods));
-        self.set(mt, Key::bytes(b"__name".to_vec()), bytes("FILE*"));
+        self.set(mt, Key::literal(b"__index"), Value::Table(methods));
+        self.set(mt, Key::literal(b"__name"), bytes("FILE*"));
         for (key, name) in [
             ("read", "reader.read"),
             ("lines", "reader.lines"),
@@ -701,23 +701,23 @@ impl Lua {
         ] {
             self.set(
                 methods,
-                Key::bytes(key.as_bytes().to_vec()),
+                Key::literal(key.as_bytes()),
                 Value::Native(name),
             );
         }
         self.set(
             mt,
-            Key::bytes(b"__close".to_vec()),
+            Key::literal(b"__close"),
             Value::Native("reader.finish"),
         );
         self.set(
             mt,
-            Key::bytes(b"__tostring".to_vec()),
+            Key::literal(b"__tostring"),
             Value::Native("reader.describe"),
         );
         self.set(
             mt,
-            Key::bytes(b"__gc".to_vec()),
+            Key::literal(b"__gc"),
             Value::Native("reader.finish"),
         );
         self.readers.file_metatable = Some(mt);

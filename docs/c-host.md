@@ -87,9 +87,12 @@ of child processes. UBSan instruments the C facade and consumers.
   and hash seed. The client owns userdata payloads and external strings.
   Handles and copied bytes cross the channel. Returned strings retain
   stable storage while live. After sweep the next response frees discarded
-  userdata and external strings without remaining VM references. Finalizers
-  may resurrect objects. Deleted table keys may keep bytes alive until
-  compaction. Ordinary string copies, dumps and thread handles can remain
+  userdata, external strings and exported ordinary strings without remaining
+  VM references. Repeated reads of an exported string reuse its pointer
+  without asking the client allocator for memory. Equal ordinary strings
+  of up to 40 bytes share an export. Longer strings use allocation identity.
+  Finalizers may resurrect objects. Deleted table keys may keep bytes alive
+  until compaction. Debug metadata, dumps and thread handles can remain
   until close. The C allocator does not bound total process memory.
 * Respect stack preconditions and the one-million-slot ceiling. Unprotected
   errors invoke the panic function and abort if it returns. A protected

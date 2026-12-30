@@ -328,7 +328,7 @@ impl Lua {
                         total += size_of::<Vec<u8>>() + s.capacity();
                     }
                 };
-                if let Key::Bytes(s) = &k {
+                if let Key::Bytes(super::ByteKey::Shared(s)) = &k {
                     charge(s);
                 }
                 if let Value::Bytes(s) = v {

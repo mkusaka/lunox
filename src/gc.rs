@@ -379,7 +379,7 @@ impl Lua {
                 for table in &self.tables {
                     bytes += table.storage_bytes();
                     for (key, value) in table.stored_entries() {
-                        if let Key::Bytes(s) = key {
+                        if let Key::Bytes(super::ByteKey::Shared(s)) = key {
                             bytes += s.capacity();
                         }
                         if let Value::Bytes(s) = value {

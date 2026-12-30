@@ -6,3 +6,29 @@
 - Preserve evidence boundaries between executable tests, bounded checks, model proofs and proofs of the implementation. Re-run relevant checks after optimization.
 - Keep workflow actions pinned to full commit IDs. Run pinact run -u after editing workflows and review the diff.
 - Keep private data, machine-specific paths, generated binaries and local build directories out of commits.
+
+## Completion checks for the Lua port
+
+- Resume from the current main revision and the last unresolved obligation.
+  Maintain four independent work streams when available. Refill an idle
+  stream from open implementation, proof, differential or performance work.
+- Keep an explicit list of outstanding ABI behaviors, proof obligations
+  and performance regressions. Check docs/c-host.md, verification/README.md,
+  docs/porting.md and the latest benchmark logs before declaring completion.
+  A green workflow or a passing release evidence index alone cannot close
+  these obligations. When one remains, continue with its next actionable
+  step. A status request does not suspend ongoing work.
+- Match the in-process Lua 5.5.1 ABI against unchanged clients and plugins.
+  Check allocator behavior, lifetimes, callbacks, errors and threading
+  in addition to exported symbols. Retain reproductions for differences.
+- Verify the implementation against the specification. List assumptions,
+  counterexamples and missing refinement steps. Do not promote a model
+  theorem, harness count or finite test into a whole-VM proof.
+- After verification, compare the dynamically linked executables on the
+  same runner with the unchanged five-case benchmark. Check source and
+  register results separately. Both geometric mean speedups must exceed
+  1.0. Record repeat runs and investigate reversals. Static results belong
+  in a separate comparison. Recheck correctness after each optimization.
+- Before reporting completion, check all of the above against the same
+  revision along with the actual outcomes of CI and Extended checks.
+  Preserve open work across handoffs and record external blockers precisely.
