@@ -20,6 +20,7 @@ pub(super) fn call_symbol<'a>(env: &Env, call: &'a Expr) -> Option<(&'a [u8], &'
 
 fn symbol<'a>(env: &Env, expr: &'a Expr) -> Option<(&'a [u8], &'static str)> {
     match expr {
+        Expr::Bytes(text) => Some((text.as_slice(), "constant")),
         Expr::Var(name) => {
             let kind = if !env.locals.contains_key(name.as_str()) {
                 "global"
@@ -35,11 +36,22 @@ fn symbol<'a>(env: &Env, expr: &'a Expr) -> Option<(&'a [u8], &'static str)> {
             };
             Some((name.as_bytes(), kind))
         }
-        Expr::Index(_, key) => match key.as_ref() {
-            Expr::Bytes(key) => Some((key.as_slice(), "field")),
-            Expr::Int(i) if u8::try_from(*i).is_ok() => Some((b"integer index", "field")),
-            _ => Some((b"?", "field")),
-        },
+        Expr::Index(base, key) => {
+            let mut base = base.as_ref();
+            while let Expr::Paren(inner) = base {
+                base = inner.as_ref();
+            }
+            let kind = if matches!(base, Expr::Var(name) if name == "_ENV") {
+                "global"
+            } else {
+                "field"
+            };
+            match key.as_ref() {
+                Expr::Bytes(key) => Some((key.as_slice(), kind)),
+                Expr::Int(i) if u8::try_from(*i).is_ok() => Some((b"integer index", "field")),
+                _ => Some((b"?", kind)),
+            }
+        }
         Expr::Method(_, name, _, _) => {
             // Lua lowers long keys through GETTABLE. Only SELF identifies
             // a method for argument numbers and debug tracebacks.
@@ -72,27 +84,6 @@ pub(super) fn uses_field(caller: Option<&super::Closure>, name: &[u8]) -> bool {
         .iter()
         .position(|c| matches!(c,crate::chunk::Constant::Bytes(key) if key.as_slice()==name))
         .is_some_and(|index| !crate::codegen::can_emit_self(index, name.len()))
-}
-
-fn describe(message: String, env: &Env, expr: &Expr) -> String {
-    let Some((name, kind)) = symbol(env, expr) else {
-        return message;
-    };
-    let Ok(name) = str::from_utf8(crate::stdlib::option_name(name)) else {
-        return message;
-    };
-    let kind = if kind == "method" && uses_field(env.captured.as_deref(), name.as_bytes()) {
-        "field"
-    } else {
-        kind
-    };
-    if message == "number has no integer representation" {
-        format!("number ({kind} '{name}') has no integer representation")
-    } else if message.ends_with(" value") {
-        format!("{message} ({kind} '{name}')")
-    } else {
-        message
-    }
 }
 
 // Hidden __call receivers keep their own ordinals. In a method call
@@ -228,8 +219,15 @@ impl Lua {
         if self.test_heap.is_some() && message == "not enough memory" {
             return message;
         }
-        let message = describe(message, env, expr);
-        if let Some(prefix) =
+        let label = symbol(env, expr).map(|(name, kind)| {
+            let kind = if kind == "method" && uses_field(env.captured.as_deref(), name) {
+                "field"
+            } else {
+                kind
+            };
+            (name, kind)
+        });
+        let message = if let Some(prefix) =
             super::debug::statement_location(env, line).or_else(|| self.error_location(0))
         {
             if self.native_depth == NATIVE_LIMIT - 1 && self.debug_state.overflow_site.is_none() {
@@ -238,6 +236,48 @@ impl Lua {
             format!("{}{message}", String::from_utf8_lossy(&prefix))
         } else {
             message
+        };
+        self.operand_error(message, label)
+    }
+
+    // A lexical label is a Lua byte string read as a C string. Keep the
+    // original bytes in the protected error even if Rust cannot render them.
+    #[cold]
+    pub(super) fn operand_error(
+        &mut self,
+        message: String,
+        label: Option<(&[u8], &'static str)>,
+    ) -> String {
+        let Some((name, kind)) = label else {
+            return message;
+        };
+        let (start, end) = if message.ends_with("number has no integer representation") {
+            message.split_at(message.len() - " has no integer representation".len())
+        } else if message.ends_with(" value") {
+            (message.as_str(), "")
+        } else {
+            return message;
+        };
+        let raw = [
+            start.as_bytes(),
+            b" (",
+            kind.as_bytes(),
+            b" '",
+            crate::stdlib::option_name(name),
+            b"')",
+            end.as_bytes(),
+        ]
+        .concat();
+        match String::from_utf8(raw) {
+            Ok(text) => text,
+            Err(error) => {
+                let bytes = error.into_bytes();
+                let text = String::from_utf8_lossy(&bytes).into_owned();
+                if self.pending_error.is_none() {
+                    self.pending_error = Some(Value::bytes(bytes));
+                }
+                text
+            }
         }
     }
 

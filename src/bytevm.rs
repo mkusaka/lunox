@@ -425,6 +425,18 @@ fn arithmetic_operands(r: &Frame, helper: Instruction) -> Result<(Value, Value)>
     }
 }
 
+// MMBIN has two registers and ignores k. For MMBINI/K the flip
+// exchanges the sole register with an unnameable immediate or constant.
+fn blame_register(a: usize, b: usize, registers: bool, flip: bool, second: bool) -> Option<usize> {
+    if registers {
+        Some(if second { b } else { a })
+    } else if flip == second {
+        Some(a)
+    } else {
+        None
+    }
+}
+
 fn fetch_extra(code: &[u32], pc: &mut usize) -> Result<usize> {
     let word = fetch_word(code, pc).ok_or("missing instruction")?;
     if word.opcode()? != Opcode::Extraarg {
@@ -1097,6 +1109,36 @@ impl Lua {
         err
     }
 
+    #[cold]
+    fn register_error(&mut self, r: &Frame, reg: usize, err: String) -> String {
+        let message = self.instruction_error(r, err);
+        let label = super::symbols::register(&r.function.proto, r.pc - 1, reg);
+        self.operand_error(message, label)
+    }
+
+    #[cold]
+    fn arithmetic_error(&mut self, r: &Frame, helper: Instruction, err: String) -> String {
+        let conversion = err == "number has no integer representation";
+        if !(conversion || err.starts_with("attempt to perform ") && err.ends_with(" value")) {
+            return err;
+        }
+        // The helper describes the guest expression before any immediate
+        // negation, operand exchange or writes made by a count hook.
+        let Ok((left, _)) = arithmetic_operands(r, helper) else {
+            return err;
+        };
+        let second = match left {
+            Value::Int(_) => true,
+            Value::Float(x) => !conversion || crate::stdlib::exact_int(x).is_some(),
+            _ => false,
+        };
+        let registers = helper.opcode() == Ok(Opcode::Mmbin);
+        match blame_register(helper.a(), helper.b(), registers, helper.k(), second) {
+            Some(reg) => self.register_error(r, reg, err),
+            None => self.instruction_error(r, err),
+        }
+    }
+
     fn arithmetic_helper(&mut self, r: &Frame, helper: Instruction) -> Result<Operation> {
         // The compiler can flip operands or replace subtraction
         // with addition of the negated immediate. The helper
@@ -1111,6 +1153,7 @@ impl Lua {
             .ok_or("invalid binary metamethod")?;
         let (left, right) = arithmetic_operands(r, helper)?;
         self.prepare_binary_fallback(event, left, right)
+            .map_err(|err| self.arithmetic_error(r, helper, err))
     }
 
     fn live_upvalues<'a>(&'a self, frame: &'a Frame) -> &'a [Slot] {
@@ -1292,7 +1335,7 @@ impl Lua {
                         if name == Opcode::Gettabup {
                             err
                         } else {
-                            super::symbols::index_error(p, r.pc - 1, b, err)
+                            self.register_error(r, b, err)
                         }
                     })?;
                     if let Some(step) = r.evaluate(operation, Destination::Register(a))? {
@@ -1318,7 +1361,7 @@ impl Lua {
                         if name == Opcode::Settabup {
                             err
                         } else {
-                            super::symbols::index_error(p, r.pc - 1, a, err)
+                            self.register_error(r, a, err)
                         }
                     })?;
                     if let Some(step) = r.evaluate(operation, Destination::Discard)? {
@@ -1423,10 +1466,8 @@ impl Lua {
                     let end = r.end(a + 1, b)?;
                     let callee = r.read(a)?;
                     if !matches!(callee, Value::Native(_) | Value::Function(_)) {
-                        self.check_callable(&callee).map_err(|err| {
-                            let message = super::symbols::index_error(p, r.pc - 1, a, err);
-                            self.instruction_error(r, message)
-                        })?;
+                        self.check_callable(&callee)
+                            .map_err(|err| self.register_error(r, a, err))?;
                     }
                     // An open scalar spill lies above every fixed register.
                     // A pure select needs only its count or a borrowed suffix;
@@ -1676,9 +1717,11 @@ impl Lua {
                     {
                         self.arithmetic_helper(r, helper)?
                     } else if name == Opcode::Shli {
-                        self.prepare_binary(op, rhs, lhs)?
+                        self.prepare_binary(op, rhs, lhs)
+                            .map_err(|err| self.arithmetic_error(r, helper, err))?
                     } else {
-                        self.prepare_binary(op, lhs, rhs)?
+                        self.prepare_binary(op, lhs, rhs)
+                            .map_err(|err| self.arithmetic_error(r, helper, err))?
                     };
                     if let Some(step) = r.evaluate(value, Destination::Register(a))? {
                         return Ok(step);

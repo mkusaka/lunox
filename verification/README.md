@@ -287,6 +287,10 @@ C-locale transition table. For arbitrary finite slices it establishes the
 consumed prefix, the first unconsumed byte and the 200-byte limit excluding
 leading spaces. Buffered and host readers use the same transition.
 The proof excludes the library's numeric conversion and the host transport.
+The file-mode proof recognizes all default Linux Lua 5.5 modes through
+the first NUL and returns the exact one- or two-byte access prefix.
+The stock stream fixture covers accepted and rejected extensions.
+This proof excludes filesystem behavior.
 
 [host_stack.rs](host_stack.rs) checks explicit C API stack requests
 against the one-million-slot limit, including the private function
@@ -1745,6 +1749,14 @@ after the write leaves the selected name intact. This assumes decoded
 register effects and targets and compares the runtime update with a
 recursive search over those events.
 
+The [loaded function name proof](loaded_name.rs) shows that the
+two-level search selects the first matching alias uniquely or finds
+none. It also checks stripping the `_G.` prefix at the first NUL for
+arbitrary bytes. The model takes raw equality, live string keys and
+sparse iteration order as inputs. The checker compares the search and
+byte handling excerpts with production code. Lua and C fixtures cover
+registry replacement, deleted aliases and non-UTF-8 names.
+
 The [argument position proof](redirect.rs) checks that hidden receivers
 retain their own argument numbers, that a method reports the next slot
 as self and that ordinary arguments are numbered without underflow.
@@ -2410,6 +2422,27 @@ three locations when the edited row and surviving aliases no longer
 contain it. This excludes independent references from other roots.
 `truncated_error_slots`, `replaced_failure` and `close_exposed_register`
 check weak references, GC timing and the Lua-facing close result.
+
+The C `lua_xmove` request names both threads. On a valid cross-thread
+move it appends the visible source suffix in one request. The source
+and destination refer to API rows, excluding private stack prefixes.
+The model in `host_stack.rs` uses the checked subtraction from
+`transfer_prefix`, checks no-op and refusal branches, and proves ordered
+delivery, conservation, reversibility and preservation of unrelated
+rows. It also proves that restoring a parked caller gives the same
+visible stacks when the caller is the source, destination or neither.
+It assumes distinct valid identities for a real move, an initial backing
+row for each thread (empty if absent), successful reservation and normal
+vector operations. The wire and Rust request bodies are source-checked.
+Transport interruption, C stack capacity and reentrant debug callbacks
+are outside this proof. The C fixtures exercise both parked callers and
+failed register frames with open upvalues.
+
+For two distinct failed register frames, `transfer_and_collect` in
+`failed_slots.rs` composes draining, appending, synchronization and
+atomic clearing. It reconstructs both visible rows and verifies the
+contents of every new destination register and every cleared source
+cell. It assumes disjoint register banks with no intervening guest code.
 
 ### Errors during ordinary scope unwinding
 

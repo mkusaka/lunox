@@ -12,8 +12,7 @@ int lua_status(lua_State *L) { return L->hook_yielded ? LUA_YIELD : (int)R("stat
 void lua_xmove(lua_State *from,lua_State *to,int n) {
     if (from==to || !n) return;
     if (owner(from)!=owner(to) || n<0) abort();
-    request(from,"xout",n,0,NULL,0);
-    request(to,"xin",0,0,NULL,0);
+    request(from,"xmove",n,to->tid,NULL,0);
 }
 int lua_resume(lua_State *L,lua_State *from,int nargs,int *nresults) {
     if(from && owner(from)!=owner(L)) abort();

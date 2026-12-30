@@ -374,3 +374,100 @@ verus! {
         reserve_stack(s,prefix,n,capacity)
     }
 }
+
+// Transfer a visible suffix between distinct API stacks. A parked
+// parent's private prefix stays separate from its active API row.
+verus! {
+    type ApiRows = Map<usize, Seq<int>>;
+
+    spec fn transfer_rows(rows: ApiRows, from: usize, to: usize, n: int) -> ApiRows {
+        if from == to || n <= 0 || n > rows[from].len() {
+            rows
+        } else {
+            let start = rows[from].len() - n;
+            rows.insert(from, rows[from].take(start))
+                .insert(to, rows[to] + rows[from].skip(start))
+        }
+    }
+
+    fn checked_transfer(len: usize, n: usize, from: usize, to: usize, present: bool, room: bool)
+        -> (result: Option<usize>)
+        ensures
+            from == to || n == 0 ==> result == Some(len),
+            from != to && n != 0 ==> result.is_some() == (n <= len && present && room),
+            from != to && result.is_some() ==> result.unwrap() + n == len,
+    {
+        if from == to || n == 0 {
+            return Some(len);
+        }
+        let start = transfer_prefix(len, n);
+        if !present || !room { None } else { start }
+    }
+
+    proof fn move_suffix(rows: ApiRows, from: usize, to: usize, n: int)
+        requires
+            rows.dom().contains(from), rows.dom().contains(to),
+            from != to, 0 <= n <= rows[from].len(),
+        ensures ({
+            let out = transfer_rows(rows, from, to, n);
+            let src = rows[from];
+            let dst = rows[to];
+            &&& out.dom() == rows.dom()
+            &&& out[from].len() + n == src.len()
+            &&& out[to].len() == dst.len() + n
+            &&& out[from] + out[to].skip(dst.len() as int) == src
+            &&& out[to].take(dst.len() as int) == dst
+            &&& forall|i:int| 0 <= i < n ==>
+                #[trigger] out[to][dst.len()+i] == src[src.len()-n+i]
+            &&& forall|id:usize| id != from && id != to && rows.dom().contains(id) ==>
+                #[trigger] out[id] == rows[id]
+            &&& transfer_rows(out, to, from, n) == rows
+        }),
+    {
+        let out = transfer_rows(rows, from, to, n);
+        let src = rows[from];
+        let dst = rows[to];
+        assert(out.dom() =~= rows.dom());
+        assert(out[to].take(dst.len() as int) =~= dst);
+        assert(out[to].skip(dst.len() as int) =~= src.skip(src.len()-n));
+        assert(out[from] + out[to].skip(dst.len() as int) =~= src);
+        assert(transfer_rows(out, to, from, n) =~= rows);
+    }
+
+    // The VM takes the source row out of the map. A distinct active
+    // caller has been parked there before the move. The caller can be
+    // either endpoint or neither, including a sibling-to-sibling move.
+    proof fn parked_move(rows: ApiRows, active: Seq<int>, caller: usize,
+                         from: usize, to: usize, n: int)
+        requires
+            rows.dom().contains(caller), rows.dom().contains(from), rows.dom().contains(to),
+            from != to, 0 < n <= (if from == caller { active } else { rows[from] }).len(),
+        ensures ({
+            let parked = if from == caller { rows } else { rows.insert(caller, active) };
+            let src = if from == caller { active } else { parked[from] };
+            let start = src.len() - n;
+            let delivered = parked.insert(to, parked[to] + src.skip(start));
+            let stored = if from == caller { delivered }
+                else { delivered.insert(from, src.take(start)) };
+            let resumed = if from == caller { src.take(start) } else { stored[caller] };
+            let final_rows = if from == caller { stored }
+                else { stored.insert(caller, rows[caller]) };
+            let visible = transfer_rows(rows.insert(caller, active), from, to, n);
+            &&& final_rows[caller] == rows[caller]
+            &&& final_rows.insert(caller, resumed) == visible
+            &&& caller != from && caller != to ==> resumed == active
+        }),
+    {
+        let parked = if from == caller { rows } else { rows.insert(caller, active) };
+        let src = if from == caller { active } else { parked[from] };
+        let start = src.len() - n;
+        let delivered = parked.insert(to, parked[to] + src.skip(start));
+        let stored = if from == caller { delivered }
+            else { delivered.insert(from, src.take(start)) };
+        let resumed = if from == caller { src.take(start) } else { stored[caller] };
+        let final_rows = if from == caller { stored }
+            else { stored.insert(caller, rows[caller]) };
+        assert(final_rows.insert(caller, resumed) =~=
+            transfer_rows(rows.insert(caller, active), from, to, n));
+    }
+}

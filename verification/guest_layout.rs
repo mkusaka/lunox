@@ -117,8 +117,8 @@ proof fn distinct_long(src:Seq<StringRef>, a:StringRef, b:StringRef)
 pub(crate) type Occurrence = (StringRef,Option<u64>);
 
 pub(crate) struct StringCensus {
-    short:BTreeSet<u64>,
-    long:BTreeSet<u64>,
+    pub(crate) short:BTreeSet<u64>,
+    pub(crate) long:BTreeSet<u64>,
     pub(crate) external:BTreeSet<u64>,
 }
 

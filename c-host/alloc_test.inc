@@ -1535,6 +1535,100 @@ static int fail_collectible(lua_State *L) {
     return lua_error(L);
 }
 
+static lua_State *move_parent, *move_sibling;
+
+static int exchange_stacks(lua_State *t) {
+    assert(lua_gettop(t)==2 && lua_tointeger(t,1)==30);
+    /* t is running while the parent is parked inside lua_resume. */
+    lua_xmove(t,move_parent,1);
+    assert(lua_gettop(t)==1 && lua_tointeger(move_parent,-1)==40);
+    lua_xmove(move_parent,move_sibling,2);
+    assert(lua_tointeger(move_sibling,1)==20 && lua_tointeger(move_sibling,2)==40);
+    lua_pushinteger(move_sibling,50);
+    lua_xmove(move_sibling,t,2);
+    assert(lua_gettop(t)==3 && lua_tointeger(t,2)==40 && lua_tointeger(t,3)==50);
+    lua_xmove(move_sibling,move_parent,1);
+    return 3;
+}
+
+static void parked_stack_moves(void) {
+    lua_State *L=luaL_newstate();
+    assert(L);
+    move_parent=L;
+    lua_State *t=lua_newthread(L);
+    move_sibling=lua_newthread(L);
+    lua_pushinteger(L,10);
+    lua_pushinteger(L,20);
+    lua_pushcfunction(t,exchange_stacks);
+    lua_pushinteger(t,30);
+    lua_pushinteger(t,40);
+    lua_xmove(t,L,0);
+    lua_xmove(L,L,2);
+    assert(lua_gettop(L)==4 && lua_gettop(t)==3);
+    int n;
+    assert(lua_resume(t,L,2,&n)==LUA_OK && n==3);
+    assert(lua_gettop(L)==4 && lua_gettop(move_sibling)==0);
+    assert(lua_tointeger(L,3)==10 && lua_tointeger(L,4)==20);
+    assert(lua_tointeger(t,1)==30 && lua_tointeger(t,2)==40 && lua_tointeger(t,3)==50);
+    lua_close(L);
+    move_parent=move_sibling=NULL;
+}
+
+static void move_failed_slots(void) {
+    lua_State *L=luaL_newstate();
+    assert(L);
+    lua_State *a=lua_newthread(L), *b=lua_newthread(L);
+    assert(luaL_loadstring(a,"local x=11; function readx() return x end; "
+        "local t=nil; return t.bad")==LUA_OK);
+    assert(luaL_loadstring(b,"local y=12; function ready() return y end; "
+        "local t=nil; return t.bad")==LUA_OK);
+    int n;
+    assert(lua_resume(a,L,0,&n)==LUA_ERRRUN);
+    assert(lua_resume(b,L,0,&n)==LUA_ERRRUN);
+    lua_settop(a,1);
+    lua_settop(b,0);
+    lua_xmove(a,b,1);
+    assert(lua_gettop(a)==0 && lua_tointeger(b,1)==11);
+    lua_pushinteger(L,22);
+    lua_xmove(L,a,1);
+    lua_gc(L,LUA_GCCOLLECT);
+    lua_getglobal(L,"readx");
+    lua_call(L,0,1);
+    lua_getglobal(L,"ready");
+    lua_call(L,0,1);
+    assert(lua_tointeger(L,-2)==22 && lua_tointeger(L,-1)==11);
+    lua_close(L);
+}
+
+static int moved_arguments(lua_State *t,int status,lua_KContext ctx) {
+    assert(status==LUA_YIELD && ctx==1);
+    assert(lua_gettop(t)==2 && lua_tointeger(t,1)==22 && lua_tointeger(t,2)==77);
+    return 2;
+}
+
+static int suspend_for_move(lua_State *t) {
+    lua_pushinteger(t,44);
+    return lua_yieldk(t,1,1,moved_arguments);
+}
+
+static void move_yielded_suffix(void) {
+    lua_State *L=luaL_newstate();
+    assert(L);
+    lua_State *t=lua_newthread(L);
+    lua_pushinteger(t,999);
+    lua_pushcfunction(t,suspend_for_move);
+    lua_pushinteger(t,22);
+    int n;
+    assert(lua_resume(t,L,1,&n)==LUA_YIELD && n==1);
+    lua_xmove(t,L,1);
+    assert(lua_gettop(t)==1 && lua_tointeger(L,-1)==44);
+    lua_pushinteger(L,77);
+    lua_xmove(L,t,1);
+    assert(lua_resume(t,L,1,&n)==LUA_OK && n==3);
+    assert(lua_tointeger(t,1)==999 && lua_tointeger(t,2)==22 && lua_tointeger(t,3)==77);
+    lua_close(L);
+}
+
 static void close_exposed_register(void) {
     lua_State *L=luaL_newstate();
     assert(L);
@@ -2864,6 +2958,24 @@ static void lua_thread_handles(lua_State *L, Ledger *state) {
         assert(status == LUA_ERRMEM && state->threads == baseline);
         lua_pop(L, 1);
 
+        if (wrap) {
+            /* Refuse the C closure after creating its captured thread.
+             * A failed publication must not keep the thread alive. */
+            lua_getfield(L, 1, name);
+            lua_pushcfunction(L, check_snapshot);
+            state->function_bytes = 0;
+            state->reject_tag = LUA_TFUNCTION;
+            status = lua_pcall(L, 1, 1, 0);
+            state->reject_tag = 0;
+            assert(status == LUA_ERRMEM && lua_gettop(L) == 2);
+            assert(!strcmp(lua_tostring(L, -1), "not enough memory"));
+            if (sizeof(void *) == 8) assert(state->function_bytes == 32+16);
+            lua_pop(L, 1);
+            lua_gc(L, LUA_GCCOLLECT);
+            lua_gc(L, LUA_GCCOLLECT);
+            assert(state->threads == baseline);
+        }
+
         memset(lua_getextraspace(L), 0x3a, LUA_EXTRASPACE);
         lua_getfield(L, 1, name);
         lua_pushcfunction(L, check_snapshot);
@@ -3953,6 +4065,9 @@ static void alloc_test(void) {
     truncated_error_slots();
     replaced_failure();
     close_exposed_register();
+    parked_stack_moves();
+    move_failed_slots();
+    move_yielded_suffix();
     close_base_slots();
     shutdown_main_stack();
     main_resume_debug();

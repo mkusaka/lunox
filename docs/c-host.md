@@ -207,6 +207,10 @@ and control flow through callbacks.
   callback support. During native I/O a callback sees the receiver on a
   method call and the appended registry file on a default-stream call.
   A line iterator preserves its first control argument and closure slots.
+  When a child accesses a caller stream, a callback inspecting the parent
+  sees the coroutine argument of `coroutine.resume`. A wrapper exposes
+  its thread upvalue. During closure the parent retains the original
+  `coroutine.close` arguments or the failed wrapper's error object.
   Earlier read results remain visible during later conversions. Inside
   a descriptorless native read callback the inline `luaL_Buffer` is a
   light-userdata stack slot. Its address is valid only during the read.
@@ -325,6 +329,10 @@ and control flow through callbacks.
   null pointers as `(null)` for this conversion. The standalone VM keeps
   opaque IDs. Only printable text returns to the worker. Avoid showing
   those diagnostic strings to untrusted audiences.
+  `coroutine.wrap` returns a native closure with one mutable thread
+  upvalue. A closure rebuilt from its C entry and that upvalue resumes
+  the same coroutine but has independent upvalue storage. Replacing the
+  thread before or after suspension redirects subsequent calls.
   A `string.gmatch` iterator exposes its source, pattern and 576-byte
   state as three upvalues on 64-bit Linux. A C closure made from that
   function and those upvalues shares the cursor. Captures are charged

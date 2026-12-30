@@ -21,6 +21,8 @@ use super::test_memory::LIBRARIES;
 #[path = "host_files.rs"]
 mod host_files;
 
+const WRAP_ENTRY: &str = "coroutine.wrap closure";
+
 // A native FILE callback may make nested API requests before returning
 // the result of the interrupted stdio operation.
 struct FileReply {
@@ -41,7 +43,6 @@ pub(super) struct Peer {
     #[cfg(target_os = "linux")]
     file_methods: usize,
     natives: Vec<&'static str>,
-    transfer: Values,
     // Keep the raised object distinct from a message handler's result.
     allocation_error: std::rc::Weak<Vec<u8>>,
     external: Vec<(Handle, std::rc::Weak<Vec<u8>>, bool)>,
@@ -430,6 +431,7 @@ impl Lua {
             "utf8.codes.lax",
             host_gmatch::NAME,
             host_lines::NAME,
+            WRAP_ENTRY,
         ];
         for table in &vm.tables {
             for (_, value) in table.stored_entries() {
@@ -472,7 +474,6 @@ impl Lua {
             #[cfg(target_os = "linux")]
             file_methods,
             natives,
-            transfer: vec![],
             allocation_error: std::rc::Weak::new(),
             external: vec![],
             copies: host_copies::Copies::initial()?,
@@ -534,6 +535,34 @@ impl Lua {
         }
         send(Reply::Done, 0, &[])
     }
+    #[cfg(target_os = "linux")]
+    pub(super) fn host_wrapper(&mut self, function: usize, thread: usize) -> Result<()> {
+        let index = self
+            .peer
+            .as_ref()
+            .ok_or("no host")?
+            .natives
+            .binary_search(&WRAP_ENTRY)
+            .map_err(|_| "missing coroutine wrapper")?;
+        self.host_register_object(super::gc::Object::Function(function), [1, 1])?;
+        self.callbacks
+            .insert(function, Callback::Peer(-(index as i64 + 1)));
+        self.callback_slots
+            .insert(function, vec![Rc::new(RefCell::new(Thread(thread)))]);
+        Ok(())
+    }
+
+    // lua_setupvalue can redirect a wrapper before or after a yield.
+    // A native clone owns different cells, even when it resumes the same
+    // thread. Resolve the thread once, as luaB_auxwrap does on entry.
+    fn call_host_wrapper(&mut self, cells: &[super::Slot], args: Values) -> Result<Values> {
+        let slot = cells.first().ok_or("missing wrapped coroutine")?;
+        let Thread(id) = slot.borrow().clone() else {
+            return Err("thread expected".into());
+        };
+        self.resume_wrapped_from(id, args, Some(cells))
+    }
+
     pub(super) fn host_callback(&mut self, handle: i64, id: usize, args: Values) -> Result<Values> {
         if handle < 0 {
             let name = *self
@@ -543,13 +572,17 @@ impl Lua {
                 .natives
                 .get(count(!handle)?)
                 .ok_or("invalid host builtin")?;
-            if name == host_lines::NAME {
+            if matches!(name, host_lines::NAME | WRAP_ENTRY) {
                 let slots = self
                     .callback_slots
                     .get(&id)
-                    .ok_or("missing line iterator")?
+                    .ok_or("missing closure cells")?
                     .clone();
-                return self.call_lines(&slots, args.first());
+                return if name == WRAP_ENTRY {
+                    self.call_host_wrapper(&slots, args)
+                } else {
+                    self.call_lines(&slots, args.first())
+                };
             }
             let pattern = name == host_gmatch::NAME;
             let state = self
@@ -1052,9 +1085,75 @@ impl Lua {
         Ok(())
     }
 
+    // The selected stack is the source. Any other thread, including a
+    // parked caller, has its visible row in test_slots. Keep the transfer
+    // in a single request so no callback can see an unrooted suffix.
+    fn host_move(&mut self, from: usize, src: &mut Values, to: usize, n: usize) -> Result<()> {
+        if from == to || n == 0 {
+            return Ok(());
+        }
+        let start = transfer_prefix(src.len(), n).ok_or("stack underflow")?;
+        if !self.threads.has_thread(to) {
+            return Err("invalid thread".into());
+        }
+        let dst = self.host_slots(to);
+        dst.try_reserve(n).map_err(|_| "not enough memory")?;
+        let mut row = std::mem::take(dst);
+        let loaded = if (to != self.threads.current || self.depth == 0)
+            && let Some(frame) = self.threads.failed_lua(to)
+        {
+            Some((frame, frame.load_error_slots(&mut row)))
+        } else {
+            None
+        };
+        row.extend(src.drain(start..));
+        if let Some((frame, before)) = loaded {
+            frame.sync_error_slots(&mut row, &before);
+        }
+        *self.host_slots(to) = row;
+        Ok(())
+    }
+
     fn host_session(&mut self, s: &mut ApiStack) -> Result<Values> {
         self.host_run(s, vec![], None)
     }
+    // A Lua coroutine library call has its own native argument frame.
+    // A callback running on the child can inspect the caller through its
+    // lua_State. Save any outer C frame independently of this one.
+    pub(super) fn host_coroutine_caller<T>(
+        &mut self,
+        mut values: Values,
+        wrapped: Option<&[super::Slot]>,
+        run: impl FnOnce(&mut Self) -> T,
+    ) -> T {
+        let caller = self.threads.current;
+        let mark = self.roots.mark();
+        std::mem::swap(self.host_slots(caller), &mut values);
+        self.roots.values(&values);
+        let upvalues = wrapped.unwrap_or_default().to_vec();
+        let peer = self.peer.as_mut().unwrap();
+        let parked = peer.parked.insert(caller, ("OK".into(), upvalues));
+        let closing = peer.closing.remove(&caller);
+        if let Some((_, cells)) = &parked {
+            for cell in cells {
+                self.roots.value(&cell.borrow());
+            }
+        }
+        let result = run(self);
+        *self.host_slots(caller) = values;
+        let peer = self.peer.as_mut().unwrap();
+        peer.parked.remove(&caller);
+        peer.closing.remove(&caller);
+        if let Some(frame) = parked {
+            peer.parked.insert(caller, frame);
+        }
+        if let Some(markers) = closing {
+            peer.closing.insert(caller, markers);
+        }
+        self.roots.restore(mark);
+        result
+    }
+
     // A marker belongs to the slot, even when lua_copy replaces its value.
     fn host_run(
         &mut self,
@@ -1315,6 +1414,9 @@ impl Lua {
                 "pcallk" | "callk" => {
                     self.on_host_thread(id, |vm| vm.host_step(stack, "pcall", a, b, data, close))
                 }
+                "xmove" => self
+                    .host_move(id, &mut stack.values, count(b)?, count(a)?)
+                    .map(|()| (0, vec![])),
                 "resume" => self.host_resume(id, &mut stack.values, count(a)?, close),
                 "reset" => self
                     .host_reset(id, &mut stack.values, close, false)
@@ -1620,15 +1722,6 @@ impl Lua {
                     -1
                 }
             }
-            "xout" => {
-                let i = s
-                    .values
-                    .len()
-                    .checked_sub(count(a)?)
-                    .ok_or("stack underflow")?;
-                self.peer.as_mut().unwrap().transfer = s.values.split_off(i)
-            }
-            "xin" => s.values.append(&mut self.peer.as_mut().unwrap().transfer),
             "top" => n = s.top(),
             "toclose" | "closeslot" => {
                 let slot = count(if a < 0 { s.top() + 1 + a } else { a })?;
@@ -1756,8 +1849,10 @@ impl Lua {
                     .natives
                     .get(count(a)?)
                     .ok_or("invalid builtin")?;
-                if b != 0 && matches!(*name, host_gmatch::NAME | host_lines::NAME) {
-                    let results = if *name == host_lines::NAME {
+                if b != 0 && matches!(*name, host_gmatch::NAME | host_lines::NAME | WRAP_ENTRY) {
+                    let results = if *name == WRAP_ENTRY {
+                        self.call_host_wrapper(&s.upvalues, s.values.clone())?
+                    } else if *name == host_lines::NAME {
                         self.call_lines(&s.upvalues, s.values.first())?
                     } else {
                         let state = s.upvalues.get(2).ok_or("missing pattern state")?;

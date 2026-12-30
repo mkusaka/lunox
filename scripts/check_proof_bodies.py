@@ -31,6 +31,7 @@ KERNELS = [
     ("diagnostics", "fragments/retry", "next_handler_depth"),
     ("bytevm", "fragments/live_close", "rebind_closers"),
     ("symbols", "writer", "writer_step"),
+    ("bytevm", "writer", "blame_register"),
     ("diagnostics", "redirect", "argument_position"),
     ("diagnostics", "redirect", "next_redirect"),
     ("vm", "fragments/ordinary", "begin_close_error"),
@@ -105,6 +106,7 @@ KERNELS = [
     ("host_files", "host_input", "promotion_request"),
     ("reader", "host_input", "number_step"),
     ("reader", "host_input", "number_span"),
+    ("reader", "host_input", "file_mode"),
     ("reader", "host_input", "callback_values"),
     ("reader", "host_input", "write_end"),
     ("reader", "host_input", "line_tail"),
@@ -315,6 +317,22 @@ def check(module, model, name):
             declaration, = re.findall(rf"^enum {variant} \{{.*?^\}}$", rust, re.S | re.M)
             if verus.count(indent(declaration, "    ")) != 1:
                 raise ValueError(f"{variant} declaration differs from the scanner proof")
+    if name == "file_mode":
+        annotated = """        while i < mode.len()
+            invariant
+                access(mode@),
+                1<=core<=2,
+                core==access_width(mode@),
+                core<=i<=mode.len(),
+                binary_tail(mode@,core as int)==binary_tail(mode@,i as int),
+            decreases mode.len()-i,
+        {
+            assert(binary_tail(mode@,i as int)==(mode@[i as int]==0 ||
+                (mode@[i as int]==98 && binary_tail(mode@,i+1))));
+"""
+        if verus.count(annotated) != 1:
+            raise ValueError("file mode proof annotations changed")
+        verus = verus.replace(annotated, "        while i < mode.len() {\n")
     if name == "number_span":
         annotated = """        while end < data.len()
             invariant
@@ -2142,6 +2160,40 @@ def check(module, model, name):
         if choice not in rust or diagnosis not in (ROOT / "src/diagnostics.rs").read_text():
             raise ValueError("review SELF lowering and method classification")
     if name == "transfer_prefix":
+        wire = (ROOT / "c-host/threads.inc").read_text(encoding="utf8")
+        host_move = """    fn host_move(&mut self, from: usize, src: &mut Values, to: usize, n: usize) -> Result<()> {
+        if from == to || n == 0 {
+            return Ok(());
+        }
+        let start = transfer_prefix(src.len(), n).ok_or("stack underflow")?;
+        if !self.threads.has_thread(to) {
+            return Err("invalid thread".into());
+        }
+        let dst = self.host_slots(to);
+        dst.try_reserve(n).map_err(|_| "not enough memory")?;
+        let mut row = std::mem::take(dst);
+        let loaded = if (to != self.threads.current || self.depth == 0)
+            && let Some(frame) = self.threads.failed_lua(to)
+        {
+            Some((frame, frame.load_error_slots(&mut row)))
+        } else {
+            None
+        };
+        row.extend(src.drain(start..));
+        if let Some((frame, before)) = loaded {
+            frame.sync_error_slots(&mut row, &before);
+        }
+        *self.host_slots(to) = row;
+        Ok(())
+    }"""
+        request = """void lua_xmove(lua_State *from,lua_State *to,int n) {
+    if (from==to || !n) return;
+    if (owner(from)!=owner(to) || n<0) abort();
+    request(from,"xmove",n,to->tid,NULL,0);
+}"""
+        if (wire.count(request) != 1 or rust.count(host_move) != 1
+                or rust.count(".host_move(id, &mut stack.values, count(b)?, count(a)?)") != 1):
+            raise ValueError("review xmove suffix, caller parking and failed frame ownership")
         for count in ("results", "b"):
             if rust.count(f"transfer_prefix(s.values.len(), count({count})?)") != 1:
                 raise ValueError("review host result and yield transfer boundaries")
@@ -2656,6 +2708,29 @@ def check(module, model, name):
     print(f"{name} matches")
 
 
+def check_loaded_name():
+    model = (ROOT / "verification/loaded_name.rs").read_text()
+    for module, signature in (
+        ("storage", "    pub(super) fn named_entries"),
+        ("traceback", "    fn loaded_name"),
+        ("traceback", "    pub(in crate::vm) fn display_name"),
+        ("stdlib", "pub(crate) fn option_name"),
+    ):
+        rust = (ROOT / f"src/{module}.rs").read_text()
+        name = signature.split()[-1]
+        spaces = "    " if signature.startswith(" ") else ""
+        pattern = rf"^{re.escape(signature)}(?:<'a>)?\(.*?^{spaces}\}}$"
+        methods = re.findall(pattern, rust, re.M | re.S)
+        block = rf"^// BEGIN {name}\n(.*?)^// END {name}$"
+        excerpts = re.findall(block, model, re.M | re.S)
+        if len(methods) != 1 or len(excerpts) != 1:
+            raise ValueError(f"expected one definition and model excerpt for {name}")
+        excerpt = "\n".join(line.removeprefix("// ") for line in excerpts[0].splitlines())
+        if dedent(methods[0]) != excerpt:
+            raise ValueError(f"review lookup order, depth and byte handling in {name}")
+    print("loaded callback name search and C string boundaries match")
+
+
 def check_register_fragment():
     source = (ROOT / "src/bytevm.rs").read_text(encoding="utf8")
     opcode = (ROOT / "src/opcode.rs").read_text(encoding="utf8")
@@ -2764,6 +2839,7 @@ def check_register_fragment():
 
 
 if __name__ == "__main__":
+    check_loaded_name()
     check_register_fragment()
     for entry in KERNELS:
         check(*entry)

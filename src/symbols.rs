@@ -22,15 +22,6 @@ pub(super) fn call_site(p: &Proto, pc: usize) -> Option<(&[u8], &'static str)> {
     register(p, pc, call.a())
 }
 
-pub(super) fn index_error(p: &Proto, pc: usize, reg: usize, message: String) -> String {
-    if message.ends_with(" value")
-        && let Some((key, kind)) = register(p, pc, reg)
-    {
-        return format!("{message} ({kind} '{}')", String::from_utf8_lossy(key));
-    }
-    message
-}
-
 // Lua only trusts an assignment if no earlier jump can skip it
 // and still reach the use. A branch in a later argument therefore
 // cannot erase a previously resolved function name.
@@ -86,7 +77,14 @@ fn definition(p: &Proto, mut stop: usize, reg: usize) -> Option<usize> {
     state.1
 }
 
-pub(super) fn register(p: &Proto, mut pc: usize, mut reg: usize) -> Option<(&[u8], &'static str)> {
+enum Origin<'a> {
+    Binding(&'a [u8], &'static str),
+    Writer(usize, Instruction),
+}
+
+// Like basicgetobjname, stop before interpreting a table access. Only
+// local and upvalue names identify _ENV and only constants name keys.
+fn origin(p: &Proto, mut pc: usize, mut reg: usize) -> Option<Origin<'_>> {
     loop {
         if let Some(local) = p
             .debug
@@ -95,7 +93,7 @@ pub(super) fn register(p: &Proto, mut pc: usize, mut reg: usize) -> Option<(&[u8
             .filter(|v| (v.start_pc..v.end_pc).contains(&(pc as u32)))
             .nth(reg)
         {
-            return Some((local.name.as_deref()?, "local"));
+            return Some(Origin::Binding(local.name.as_deref()?, "local"));
         }
         let pos = definition(p, pc, reg)?;
         let ins = Instruction(p.code[pos]);
@@ -105,70 +103,63 @@ pub(super) fn register(p: &Proto, mut pc: usize, mut reg: usize) -> Option<(&[u8
                 pc = pos;
                 continue;
             }
-            "GETUPVAL" => Some((p.debug.upvalue_names.get(ins.b())?.as_deref()?, "upvalue")),
-            "GETTABUP" => {
-                let name = p
-                    .debug
+            "GETUPVAL" => Some(Origin::Binding(
+                p.debug
                     .upvalue_names
                     .get(ins.b())
-                    .and_then(Option::as_deref);
-                let kind = if name.is_some_and(|n| n != b"_ENV") {
-                    "field"
-                } else {
-                    "global"
-                };
-                Some((field(p, ins.c())?, kind))
-            }
-            "SELF" => Some((field(p, ins.c())?, "method")),
-            "GETFIELD" => Some((field(p, ins.c())?, "field")),
-            "GETI" => Some((b"integer index", "field")),
-            "GETTABLE" | "GETVARG" => {
-                // Wide global accesses materialize both _ENV and the key.
-                // LOADKX stores its full index in the following EXTRAARG.
-                let mut start = pos.checked_sub(1)?;
-                // Wide method calls copy the receiver between the key load
-                // and the lookup. That move does not overwrite the key.
-                let copy = Instruction(p.code[start]);
-                let method = copy.name() == Ok("MOVE")
-                    && copy.a() == ins.a() + 1
-                    && copy.b() == ins.b()
-                    && ins.c() == ins.a() + 2;
-                if method {
-                    start = start.checked_sub(1)?;
+                    .and_then(Option::as_deref)
+                    .unwrap_or(b"?"),
+                "upvalue",
+            )),
+            "LOADK" => Some(Origin::Binding(field(p, ins.bx())?, "constant")),
+            "LOADKX" => {
+                let extra = Instruction(*p.code.get(pos + 1)?);
+                if extra.name().ok()? != "EXTRAARG" {
+                    return None;
                 }
-                let last = Instruction(p.code[start]);
-                let index = match last.name().ok()? {
-                    "LOADK" if last.a() == ins.c() => last.bx(),
-                    "EXTRAARG" => {
-                        start = start.checked_sub(1)?;
-                        let key = Instruction(p.code[start]);
-                        if key.name().ok()? != "LOADKX" || key.a() != ins.c() {
-                            return Some((b"?", "field"));
-                        }
-                        last.ax()
-                    }
-                    _ => return Some((b"?", "field")),
-                };
-                let env = !method
-                    && start
-                        .checked_sub(1)
-                        .map(|i| Instruction(p.code[i]))
-                        .is_some_and(|load| {
-                            load.name() == Ok("GETUPVAL")
-                                && load.a() == ins.b()
-                                && p.debug
-                                    .upvalue_names
-                                    .get(load.b())
-                                    .and_then(Option::as_deref)
-                                    == Some(b"_ENV")
-                        });
-                Some((
-                    field(p, index).unwrap_or(b"?"),
-                    if env { "global" } else { "field" },
-                ))
+                Some(Origin::Binding(field(p, extra.ax())?, "constant"))
             }
-            _ => None,
+            _ => Some(Origin::Writer(pos, ins)),
         };
+    }
+}
+
+pub(super) fn register(p: &Proto, pc: usize, reg: usize) -> Option<(&[u8], &'static str)> {
+    let (pos, ins) = match origin(p, pc, reg)? {
+        Origin::Binding(name, kind) => return Some((name, kind)),
+        Origin::Writer(pos, ins) => (pos, ins),
+    };
+    let kind = || match origin(p, pos, ins.b()) {
+        Some(Origin::Binding(b"_ENV", "local" | "upvalue")) => "global",
+        _ => "field",
+    };
+    match ins.name().ok()? {
+        "GETTABUP" => {
+            let name = p
+                .debug
+                .upvalue_names
+                .get(ins.b())
+                .and_then(Option::as_deref);
+            Some((
+                field(p, ins.c())?,
+                if name == Some(b"_ENV") {
+                    "global"
+                } else {
+                    "field"
+                },
+            ))
+        }
+        "SELF" => Some((field(p, ins.c())?, "method")),
+        "GETFIELD" => Some((field(p, ins.c())?, kind())),
+        "GETI" => Some((b"integer index", "field")),
+        "GETTABLE" | "GETVARG" => {
+            let key = match origin(p, pos, ins.c()) {
+                Some(Origin::Binding(name, "constant")) => name,
+                _ => b"?",
+            };
+            Some((key, kind()))
+        }
+        _ => None,
     }
 }
 

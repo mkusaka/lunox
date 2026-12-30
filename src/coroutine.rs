@@ -1361,8 +1361,50 @@ impl Lua {
         })
     }
 
+    fn library_resume(
+        &mut self,
+        id: usize,
+        args: Values,
+        _wrapped: Option<&[super::Slot]>,
+    ) -> std::result::Result<Values, Value> {
+        #[cfg(feature = "c-host")]
+        if self.peer.is_some() {
+            // auxresume has already moved all supplied arguments to the
+            // child. Only coroutine.resume keeps the explicit receiver.
+            let frame = if _wrapped.is_some() {
+                vec![]
+            } else {
+                vec![Value::Thread(id)]
+            };
+            return self.host_coroutine_caller(frame, _wrapped, |vm| vm.resume_thread(id, args));
+        }
+        self.resume_thread(id, args)
+    }
+
+    fn library_close(
+        &mut self,
+        id: usize,
+        _args: &[Value],
+        _wrapped: Option<&[super::Slot]>,
+    ) -> Result<Option<Value>> {
+        #[cfg(feature = "c-host")]
+        if self.peer.is_some() {
+            return self.host_coroutine_caller(_args.to_vec(), _wrapped, |vm| vm.close_thread(id));
+        }
+        self.close_thread(id)
+    }
+
     pub(super) fn resume_wrapped(&mut self, id: usize, args: Values) -> Result<Values> {
-        match self.resume_thread(id, args) {
+        self.resume_wrapped_from(id, args, None)
+    }
+
+    pub(super) fn resume_wrapped_from(
+        &mut self,
+        id: usize,
+        args: Values,
+        wrapper: Option<&[super::Slot]>,
+    ) -> Result<Values> {
+        match self.library_resume(id, args, wrapper) {
             Ok(values) => Ok(values),
             Err(error) => {
                 // Lua never prefixes an allocator failure with a location.
@@ -1374,7 +1416,10 @@ impl Lua {
                     _ => None,
                 };
                 let error = if matches!(self.threads.states.get(&id), Some(State::Failed(..))) {
-                    self.close_thread(id)?.unwrap_or(error)
+                    // auxwrap moves the failed result to the caller before
+                    // asking the child to run its pending close methods.
+                    self.library_close(id, std::slice::from_ref(&error), wrapper)?
+                        .unwrap_or(error)
                 } else {
                     error
                 };
@@ -1390,6 +1435,15 @@ impl Lua {
                 self.raise(error)
             }
         }
+    }
+
+    fn register_wrapper(&mut self, function: usize, thread: usize) -> Result<()> {
+        #[cfg(all(feature = "c-host", target_os = "linux"))]
+        if self.peer.is_some() {
+            return self.host_wrapper(function, thread);
+        }
+        self.threads.wrappers.insert(function, thread);
+        Ok(())
     }
 
     pub(super) fn coroutine(&mut self, name: &str, mut args: Values) -> Result<Values> {
@@ -1429,7 +1483,7 @@ impl Lua {
                     self.host_register_thread(id)?;
                 }
                 if let Value::Function(f) = result {
-                    self.threads.wrappers.insert(f, id);
+                    self.register_wrapper(f, id)?;
                 }
                 self.threads.states.insert(id, State::New(target));
                 self.threads.inherit_hook(id, &self.debug_state);
@@ -1462,7 +1516,7 @@ impl Lua {
             }
             "coroutine.resume" => {
                 args.remove(0);
-                match self.resume_thread(id, args) {
+                match self.library_resume(id, args, None) {
                     Ok(mut values) => {
                         values.insert(0, Value::Bool(true));
                         Ok(values)
@@ -1470,7 +1524,7 @@ impl Lua {
                     Err(error) => Ok(vec![Value::Bool(false), error]),
                 }
             }
-            "coroutine.close" => match self.close_thread(id)? {
+            "coroutine.close" => match self.library_close(id, &args, None)? {
                 Some(error) => Ok(vec![Value::Bool(false), error]),
                 None => Ok(vec![Value::Bool(true)]),
             },

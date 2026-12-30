@@ -114,7 +114,11 @@ static void invalid_arguments(lua_State *L) {
     run(L,"assert(f:close()); f=nil; closed=nil; closed_iter=nil; "
           "local modes=os.tmpname(); local g=assert(io.open(modes,'w+bbb')); "
           "assert(g:write('k') and g:seek('set')==0 and g:read('a')=='k'); "
-          "assert(g:close() and os.remove(modes)); "
+          "assert(g:close()); "
+          "for _,mode in ipairs{'r','w+','a+bb','abbb','rb\\0tail','r+\\0x'} do "
+          "assert(assert(io.open(modes,mode)):close()) end; "
+          "for _,mode in ipairs{'','+','b','rb+','r++','wr','a+x','r b','\\0w'} do "
+          "assert(not pcall(io.open,modes,mode)) end; assert(os.remove(modes)); "
           "local path=os.tmpname(); local f=assert(io.open(path,'w+b')); "
           "assert(not pcall(f.write,f,'a',23,{},'later')); "
           "assert(f:seek()==3 and f:seek('set')==0 and f:read('a')=='a23'); "
@@ -424,6 +428,110 @@ static void nested_print(lua_State *L) {
           "assert(f:seek('set')==0 and f:read('a')=='z' and f:close()); print_tick=nil");
     stdout=saved;
     assert(state.step==6 && !fclose(cookie));
+}
+
+
+typedef struct { lua_State *parent,*child; int step; } ChildIO;
+
+static int capture_child(lua_State *L) {
+    ChildIO *state=lua_touserdata(L,lua_upvalueindex(1));
+    state->child=L;
+    return 0;
+}
+
+static ssize_t observe_parent(void *cookie,const char *data,size_t n) {
+    ChildIO *state=cookie;
+    lua_State *L=state->child,*parent=state->parent;
+    int step=state->step++;
+    assert(step<6 && n==(step==1 ? 1100 : 1) && *data=="qxwWce"[step]);
+    assert(L && L!=parent && lua_gettop(L)==3);
+    int wrapped=step==2 || step==3 || step==5;
+    int expected=step==4 ? 2 : step<2 || step==5;
+    assert(lua_gettop(parent)==expected);
+    if (wrapped) assert(lua_tothread(parent,lua_upvalueindex(1))==L);
+    else {
+        assert(lua_type(parent,lua_upvalueindex(1))==LUA_TNONE);
+        assert(lua_tothread(parent,1)==L);
+    }
+    if (step==4) assert(lua_tointeger(parent,2)==42);
+    if (step==5) assert(strstr(lua_tostring(parent,1),"oops"));
+    lua_getglobal(L,"child_tick");
+    assert(lua_pcall(L,0,0,0)==LUA_ERRRUN);
+    lua_pop(L,1);
+    lua_gc(L,LUA_GCCOLLECT);
+    assert(lua_gettop(parent)==expected && lua_gettop(L)==3);
+    return (ssize_t)n;
+}
+
+static int wrap_value(lua_State *L,int index,int arg) {
+    lua_pushvalue(L,index);
+    lua_pushinteger(L,arg);
+    assert(lua_pcall(L,1,1,0)==LUA_OK);
+    int result=(int)luaL_checkinteger(L,-1);
+    lua_pop(L,1);
+    return result;
+}
+
+static void wrap_closures(lua_State *L) {
+    int top=lua_gettop(L),first=top+1,second=top+2,alias=top+3;
+    run(L,"local function f(x) return coroutine.yield(x+1)+2 end; "
+          "local function g(x) return coroutine.yield(x+10)+20 end; "
+          "return coroutine.wrap(f),coroutine.wrap(g)");
+    lua_CFunction entry=lua_tocfunction(L,first);
+    assert(entry && lua_iscfunction(L,first) && entry==lua_tocfunction(L,second));
+    assert(!lua_rawequal(L,first,second));
+    const char *name=lua_getupvalue(L,first,1);
+    assert(name && !*name && lua_isthread(L,-1));
+    lua_State *a=lua_tothread(L,-1);
+    lua_pushcclosure(L,entry,1);
+    assert(entry==lua_tocfunction(L,alias) && !lua_getupvalue(L,alias,2));
+    void *cell=lua_upvalueid(L,first,1);
+    assert(cell && cell!=lua_upvalueid(L,alias,1));
+    /* Redirect the first closure before either thread has run. */
+    assert(lua_getupvalue(L,second,1));
+    lua_State *b=lua_tothread(L,-1);
+    assert(a!=b && lua_setupvalue(L,first,1));
+    assert(wrap_value(L,first,3)==13 && lua_status(b)==LUA_YIELD);
+    assert(wrap_value(L,alias,4)==5 && lua_status(a)==LUA_YIELD);
+    lua_gc(L,LUA_GCCOLLECT);
+    /* Redirect a suspended closure and resume both from different aliases. */
+    assert(lua_getupvalue(L,alias,1) && lua_tothread(L,-1)==a);
+    assert(lua_setupvalue(L,first,1) && lua_upvalueid(L,first,1)==cell);
+    assert(wrap_value(L,first,7)==9 && lua_status(a)==LUA_OK);
+    assert(wrap_value(L,second,8)==28 && lua_status(b)==LUA_OK);
+    lua_pushvalue(L,alias);
+    assert(lua_pcall(L,0,0,0)==LUA_ERRRUN);
+    assert(strstr(lua_tostring(L,-1),"dead coroutine"));
+    lua_settop(L,top);
+}
+
+
+static void child_streams(lua_State *L) {
+    ChildIO state={.parent=L};
+    luaL_Stream *f=lua_newuserdatauv(L,sizeof(*f),0);
+    *f=(luaL_Stream){0};
+    luaL_setmetatable(L,LUA_FILEHANDLE);
+    f->f=fopencookie(&state,"w",(cookie_io_functions_t){.write=observe_parent});
+    assert(f->f && !setvbuf(f->f,NULL,_IONBF,0));
+    f->closef=nested_close;
+    lua_setglobal(L,"child_sink");
+    lua_pushlightuserdata(L,&state);
+    lua_pushcclosure(L,capture_child,1);
+    lua_setglobal(L,"capture_child");
+    run(L,"function child_tick() error('nested') end; "
+          "local s=coroutine.create(function() capture_child(); child_sink:write('q'); "
+          "coroutine.yield(); child_sink:write(string.rep('x',1100)) end); "
+          "assert(coroutine.resume(s,42)); assert(coroutine.resume(s,17,33)); "
+          "local w=coroutine.wrap(function() capture_child(); child_sink:write('w'); "
+          "coroutine.yield(); child_sink:write('W') end); w(1); w(2,3); "
+          "local function closer(c) return setmetatable({},{__close=function() "
+          "child_sink:write(c) end}) end; "
+          "s=coroutine.create(function() capture_child(); local t <close> = closer('c'); "
+          "coroutine.yield() end); assert(coroutine.resume(s)); assert(coroutine.close(s,42)); "
+          "w=coroutine.wrap(function() capture_child(); local t <close> = closer('e'); "
+          "error('oops') end); assert(not pcall(w)); assert(child_sink:close()); "
+          "capture_child=nil; child_tick=nil; child_sink=nil");
+    assert(state.step==6);
 }
 
 
@@ -930,6 +1038,8 @@ int main(int argc,char **argv) {
     assert(lua_tointeger(L,-1)==ESPIPE && !strcmp(lua_tostring(L,-2),strerror(ESPIPE)));
     lua_pop(L,2);
     silent_errors(L);
+    wrap_closures(L);
+    child_streams(L);
     nested_print(L);
     nested_file(L);
     nested_standard(L);

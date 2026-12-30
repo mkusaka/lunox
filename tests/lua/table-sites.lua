@@ -215,4 +215,79 @@ end
 wide(255,false,1,"method")
 wide(256,false,2,"field")
 wide(300,true,1,"method")
+
+-- Only the binding named _ENV gives a global call site. Stripped
+-- bytecode retains the field constants but loses the binding names.
+local function environment(stripped)
+    local function inspect(f,label)
+        local ok,msg=xpcall(f,debug.traceback)
+        assert(not ok and msg:match("\n\t([^\n]+)")=="[C]: in "..label,msg)
+    end
+    _ENV.test_environment=type
+    local kind=stripped and "field" or "global"
+    inspect(function() return _ENV.test_environment() end,kind.." 'test_environment'")
+    inspect(function()
+        local _ENV=_ENV
+        return _ENV.test_environment()
+    end,kind.." 'test_environment'")
+    local env=_ENV
+    inspect(function() return env.test_environment() end,"field 'test_environment'")
+    local key="test_environment"
+    inspect(function() return _ENV[key]() end,kind.." '?'")
+    local g=type
+    inspect(function() return g() end,stripped and "upvalue '?'" or "upvalue 'g'")
+    _ENV.test_environment=nil
+end
+environment(false)
+assert(load(string.dump(environment)))(false)
+assert(load(string.dump(environment,true)))(true)
+
+local function operands()
+    local function raises(f,name)
+        local ok,msg=pcall(f)
+        local suffix=" ("..name..")"
+        assert(not ok and msg:sub(-#suffix)==suffix,msg)
+    end
+    local t={}
+    raises(function() return ("plain")() end,"constant 'plain'")
+    raises(function() return ("b\0n")() end,"constant 'b'")
+    raises(function() return ("a\255b")() end,"constant 'a\255b'")
+    raises(function() return t["b\0n"]() end,"field 'b'")
+    raises(function() return t["a\255b"]() end,"field 'a\255b'")
+    raises(function() return t["b\0n"].x end,"field 'b'")
+    raises(function() return t["a\255b"].x end,"field 'a\255b'")
+    raises(function() t["b\0n"].x=1 end,"field 'b'")
+    raises(function() t["a\255b"].x=1 end,"field 'a\255b'")
+end
+operands()
+assert(load(string.dump(operands)))()
+assert(load(string.dump(operands,true)))()
+
+local function arithmetic(stripped)
+    local function raises(f,suffix)
+        local ok,msg=pcall(f)
+        assert(not ok and msg:sub(-#suffix)==suffix,msg)
+    end
+    local t={}
+    local fraction,integer=1.5,2
+    local left="nil value (field 'left')"
+    local right="nil value (field 'right')"
+    local field="number (upvalue '"..(stripped and "?" or "fraction").."') has no integer representation"
+    raises(function() return t.left+t.right end,left)
+    raises(function() return t.left-1 end,left)
+    raises(function() return 1+t.right end,right)
+    raises(function() return 1<<t.right end,right)
+    raises(function() return integer+t.right end,right)
+    raises(function() return t.left>>2 end,left)
+    raises(function() return fraction&t.right end,right)
+    raises(function() return fraction&integer end,field)
+    raises(function() return integer&fraction end,field)
+    raises(function() return 2|fraction end,field)
+    raises(function() return fraction|2 end,field)
+    raises(function() return "a"&2 end,"string value (constant 'a')")
+    raises(function() return t["a\255b"]+2 end,"nil value (field 'a\255b')")
+end
+arithmetic(false)
+assert(load(string.dump(arithmetic)))(false)
+assert(load(string.dump(arithmetic,true)))(true)
 print('table sites ok')

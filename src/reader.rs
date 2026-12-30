@@ -858,6 +858,30 @@ fn buffer_mode(args: &[Value]) -> Result<(usize, bool)> {
     Ok((if mode == 0 { 0 } else { size }, mode == 2))
 }
 
+// Lua 5.5 accepts [rwa], an optional plus and zero or more binary
+// extensions. Return the access mode prefix before extensions.
+fn file_mode(mode: &[u8]) -> Option<usize> {
+    if mode.is_empty() || !matches!(mode[0], b'r' | b'w' | b'a') {
+        return None;
+    }
+    let core = if mode.len() > 1 && mode[1] == b'+' {
+        2
+    } else {
+        1
+    };
+    let mut i = core;
+    while i < mode.len() {
+        if mode[i] == 0 {
+            return Some(core);
+        }
+        if mode[i] != b'b' {
+            return None;
+        }
+        i += 1;
+    }
+    Some(core)
+}
+
 fn filename(arg: Option<&Value>) -> Result<Vec<u8>> {
     match arg {
         Some(Value::Bytes(s)) => Ok(s.to_vec()),
@@ -1287,14 +1311,10 @@ impl Lua {
         // io.open reserves its userdata before checking the mode or path.
         // In particular, denial must never truncate an existing file.
         let reserved = self.reserve_host_file()?;
-        // l_checkmode accepts any number of trailing binary extensions.
-        let mut mode = crate::stdlib::option_name(mode);
-        while let Some(shorter) = mode.strip_suffix(b"b") {
-            mode = shorter;
-        }
-        if !matches!(mode, b"r" | b"w" | b"a" | b"r+" | b"w+" | b"a+") {
+        let Some(width) = file_mode(mode) else {
             return Err(self.file_location(self.argument_error("open", 2, "invalid mode")));
-        }
+        };
+        let mode = &mode[..width];
         if self.readers.virtual_sinks
             && matches!(mode, b"w" | b"a")
             && matches!(path.as_slice(), b"/dev/null" | b"/dev/full")
@@ -2219,6 +2239,27 @@ impl Lua {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn open_mode_matches_reverse_extension_scan() {
+        // Every five-byte word from the grammar plus NUL and one invalid
+        // byte. NUL also represents every shorter input.
+        let alphabet = b"rwa+b\0x";
+        for mut word in 0..alphabet.len().pow(5) {
+            let mut mode = [0; 5];
+            for byte in &mut mode {
+                *byte = alphabet[word % alphabet.len()];
+                word /= alphabet.len();
+            }
+            let mut prefix = crate::stdlib::option_name(&mode);
+            while let Some(shorter) = prefix.strip_suffix(b"b") {
+                prefix = shorter;
+            }
+            let expected = matches!(prefix, b"r" | b"w" | b"a" | b"r+" | b"w+" | b"a+")
+                .then_some(prefix.len());
+            assert_eq!(file_mode(&mode), expected, "{mode:?}");
+        }
+    }
 
     fn input(path: Option<&[u8]>) -> Result<Vec<u8>> {
         match path {

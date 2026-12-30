@@ -1477,6 +1477,7 @@ impl Lua {
                             Value::Int(_) => b,
                             Value::Float(x)
                                 if matches!(*op, "&" | "|" | "~" | "<<" | ">>")
+                                    && matches!(right, Value::Int(_) | Value::Float(_))
                                     && crate::stdlib::exact_int(*x).is_none() =>
                             {
                                 a

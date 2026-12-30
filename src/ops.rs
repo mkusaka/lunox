@@ -168,7 +168,16 @@ pub fn binary(op: &str, a: Value, b: Value) -> Result<Value, String> {
             return Ok(Value::bytes(buf));
         }
         "&" | "|" | "~" | "<<" | ">>" => {
-            let (x, y) = (bit_operand(&a)?, bit_operand(&b)?);
+            // A type error takes precedence over a failed integer
+            // conversion. Check the right type only on that error path.
+            let x = bit_operand(&a).map_err(|err| {
+                if matches!(a, Float(_)) && !matches!(b, Int(_) | Float(_) | Bytes(_)) {
+                    invalid(op, &b)
+                } else {
+                    err
+                }
+            })?;
+            let y = bit_operand(&b)?;
             return Ok(Int(match op {
                 "&" => x & y,
                 "|" => x | y,

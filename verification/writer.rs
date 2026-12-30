@@ -84,4 +84,24 @@ verus! {
         }
         state.1
     }
+
+    // Spec orders the locations just as arithmetic_operands orders the
+    // values, with None for detached constants and immediates.
+    fn blame_register(a: usize, b: usize, registers: bool, flip: bool, second: bool) -> (out: Option<usize>)
+        ensures ({
+            let rhs = if registers { Some(b) } else { None };
+            let pair = if flip && !registers { (rhs,Some(a)) } else { (Some(a),rhs) };
+            out == if second { pair.1 } else { pair.0 }
+        }),
+    {
+        // START RUST
+        if registers {
+            Some(if second { b } else { a })
+        } else if flip == second {
+            Some(a)
+        } else {
+            None
+        }
+        // END RUST
+    }
 }

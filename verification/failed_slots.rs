@@ -252,4 +252,83 @@ verus! {
             }
         }
     }
+
+    // A direct xmove has no intervening guest execution. In particular
+    // the live register identities do not change between load and sync.
+    spec fn after_move(s: State, row: Seq<int>) -> State {
+        let edited = State { regs: s.regs, stack: row };
+        sync(edited, snapshot(s), overlap(edited))
+    }
+
+    spec fn after_collection(s: State, row: Seq<int>) -> State {
+        let out = after_move(s, row);
+        clear(out, out.regs.len() as int)
+    }
+
+    proof fn edited_view(s: State, row: Seq<int>)
+        ensures ({
+            let out = after_move(s, row);
+            let marked = after_collection(s, row);
+            &&& load(out) == row
+            &&& load(marked) == row
+            &&& marked.regs.len() == s.regs.len()
+            &&& forall|i:int| 0 <= i < s.regs.len() ==>
+                #[trigger] marked.regs[i] == if i < row.len() { row[i] } else { 0 }
+            &&& forall|i:int| 0 <= i < row.len() ==>
+                #[trigger] marked.stack[i] == if i < s.regs.len() { 0 } else { row[i] }
+        }),
+    {
+        let edited = State { regs: s.regs, stack: row };
+        let out = after_move(s, row);
+        let marked = after_collection(s, row);
+        prefix(edited, snapshot(s), overlap(edited), 0);
+        atomic_preserves_view(out);
+        clearing(out, out.regs.len() as int, 0);
+        assert(load(out) =~= row) by {
+            assert forall|i:int| 0 <= i < row.len() implies load(out)[i] == row[i] by {
+                next_request(s, edited, i);
+            }
+        }
+        assert forall|i:int| 0 <= i < s.regs.len() implies
+            #[trigger] marked.regs[i] == if i < row.len() { row[i] } else { 0 } by {
+            if i < row.len() { lend(marked, i); }
+        }
+        assert forall|i:int| 0 <= i < row.len() implies
+            #[trigger] marked.stack[i] == if i < s.regs.len() { 0 } else { row[i] } by {
+            next_request(s, edited, i);
+        }
+    }
+
+    // Disjoint source and destination frames. Both can hold live open
+    // cells, with spill/error positions extending beyond either bank.
+    proof fn transfer_and_collect(src: State, dst: State, n: int)
+        requires 0 <= n <= src.stack.len(),
+        ensures ({
+            let cut = src.stack.len() - n;
+            let a = after_collection(src, load(src).take(cut));
+            let b = after_collection(dst, load(dst) + load(src).skip(cut));
+            &&& load(a).len() == cut
+            &&& load(b).len() == dst.stack.len() + n
+            &&& load(a) + load(b).skip(dst.stack.len() as int) == load(src)
+            &&& load(b).take(dst.stack.len() as int) == load(dst)
+            &&& forall|i:int| cut <= i < src.regs.len() ==> #[trigger] a.regs[i] == 0
+            &&& forall|j:int| 0 <= j < n && dst.stack.len() + j < dst.regs.len() ==>
+                #[trigger] b.regs[dst.stack.len()+j] == load(src)[cut+j]
+        }),
+    {
+        let cut = src.stack.len() - n;
+        let left = load(src).take(cut);
+        let right = load(dst) + load(src).skip(cut);
+        let a = after_collection(src, left);
+        let b = after_collection(dst, right);
+        edited_view(src, left);
+        edited_view(dst, right);
+        assert(load(b).take(dst.stack.len() as int) =~= load(dst));
+        assert(load(b).skip(dst.stack.len() as int) =~= load(src).skip(cut));
+        assert(load(a) + load(b).skip(dst.stack.len() as int) =~= load(src));
+        assert forall|j:int| 0 <= j < n && dst.stack.len()+j < dst.regs.len() implies
+            #[trigger] b.regs[dst.stack.len()+j] == load(src)[cut+j] by {
+            assert(right[dst.stack.len()+j] == load(src).skip(cut)[j]);
+        }
+    }
 }

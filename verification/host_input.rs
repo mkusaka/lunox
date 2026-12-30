@@ -302,6 +302,61 @@ verus! {
         // END RUST
     }
 
+    spec fn access(data: Seq<u8>) -> bool {
+        data.len()>0 && (data[0]==114 || data[0]==119 || data[0]==97)
+    }
+
+    spec fn access_width(data: Seq<u8>) -> int {
+        if data.len()>=2 && data[1]==43 { 2 } else { 1 }
+    }
+
+    // A NUL ends the C string. The suffix after it is immaterial.
+    spec fn binary_tail(data: Seq<u8>, i: int) -> bool
+        recommends i>=0
+        decreases data.len()-i
+    {
+        i>=data.len() || data[i]==0 || (data[i]==98 && binary_tail(data,i+1))
+    }
+
+    fn file_mode(mode: &[u8]) -> (width: Option<usize>)
+        ensures
+            width.is_some() == (access(mode@) && binary_tail(mode@,access_width(mode@))),
+            width.is_some() ==> width.unwrap()==access_width(mode@),
+            width.is_some() ==> 1<=width.unwrap()<=2 && width.unwrap()<=mode.len(),
+    {
+        // START RUST
+        if mode.is_empty() || !matches!(mode[0], b'r' | b'w' | b'a') {
+            return None;
+        }
+        let core = if mode.len() > 1 && mode[1] == b'+' {
+            2
+        } else {
+            1
+        };
+        let mut i = core;
+        while i < mode.len()
+            invariant
+                access(mode@),
+                1<=core<=2,
+                core==access_width(mode@),
+                core<=i<=mode.len(),
+                binary_tail(mode@,core as int)==binary_tail(mode@,i as int),
+            decreases mode.len()-i,
+        {
+            assert(binary_tail(mode@,i as int)==(mode@[i as int]==0 ||
+                (mode@[i as int]==98 && binary_tail(mode@,i+1))));
+            if mode[i] == 0 {
+                return Some(core);
+            }
+            if mode[i] != b'b' {
+                return None;
+            }
+            i += 1;
+        }
+        Some(core)
+        // END RUST
+    }
+
     fn print_binding(wire: i64, len: usize, tab: bool) -> (binding: Option<(i64, i64)>)
         ensures
             binding.is_some() == (wire!=0 && len<=i64::MAX),
