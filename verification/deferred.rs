@@ -1712,8 +1712,11 @@ verus! {
     //             self.register_error(r, b, err)
     //         }
     //     })?;
-    //     if let Some(step) = r.evaluate(operation, Destination::Register(a))? {
-    //         self.expose_index_call(r);
+    //     if let Some(step) = r.evaluate_visible(
+    //         operation,
+    //         Destination::Register(a),
+    //         &mut self.debug_state,
+    //     )? {
     //         return Ok(step);
     //     }
     // }

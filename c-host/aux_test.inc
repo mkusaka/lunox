@@ -1640,7 +1640,43 @@ static void aux_load_depth(lua_State *L) {
     assert(!lua_gettop(L));
 }
 
+static int missing_type_argument(lua_State *L) {
+    return luaL_typeerror(L,(int)lua_tointeger(L,1),"sample");
+}
+
+static void missing_type_names(void) {
+    lua_State *L=luaL_newstate();
+    assert(L);
+    const char *const names[]={"no value","word","number","boolean","table"};
+    for (int mode=0; mode<5; ++mode) {
+        lua_pushnil(L);
+        lua_newtable(L);
+        switch (mode) {
+        case 0: lua_pushnil(L); break;
+        case 1: lua_pushliteral(L,"word\0tail"); break;
+        case 2: lua_pushinteger(L,123); break;
+        case 3: lua_pushboolean(L,0); break;
+        default: lua_newtable(L); break;
+        }
+        lua_setfield(L,-2,"__name");
+        lua_setmetatable(L,-2);
+        lua_pop(L,1);
+        for (int arg=2; arg<=3; ++arg) {
+            lua_pushcfunction(L,missing_type_argument);
+            lua_pushinteger(L,arg);
+            assert(lua_pcall(L,1,0,0)==LUA_ERRRUN);
+            const char *actual=arg==2 || mode==1 ? names[mode] : "no value";
+            char expected[96];
+            snprintf(expected,sizeof(expected),"bad argument #%d to '?' (sample expected, got %s)",arg,actual);
+            assert(!strcmp(lua_tostring(L,-1),expected));
+            lua_pop(L,1);
+        }
+    }
+    lua_close(L);
+}
+
 static void aux_test(lua_State *L) {
+    missing_type_names();
     load_modes(L);
     aux_load_depth(L);
     aux_check_errors(L);

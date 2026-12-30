@@ -2908,9 +2908,8 @@ impl Lua {
         loaded: Option<Vec<u8>>,
     ) -> Result<Values> {
         if let Some((index, detail)) = typed {
-            if let Some(value) = slots.get(index - 1)
-                && let Some(label) = self.metamethod(value, "__name")
-            {
+            let value = slots.get(index - 1).unwrap_or(&Value::Nil);
+            if let Some(label) = self.metamethod(value, "__name") {
                 slots.push(label);
             }
             let detail = Value::bytes(detail);

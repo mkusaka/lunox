@@ -1501,51 +1501,7 @@ impl Lua {
                 continue;
             }
             if op == "finish" {
-                if matches!(a, -2 | -3 | -6) {
-                    let handle = if a == -3 {
-                        let handle = i64::from_le_bytes(
-                            data.try_into().map_err(|_| "invalid continuation")?,
-                        );
-                        if handle <= 0 {
-                            return Err("invalid continuation".into());
-                        }
-                        Some(handle)
-                    } else {
-                        None
-                    };
-                    let start =
-                        transfer_prefix(s.values.len(), count(b)?).ok_or("invalid yield count")?;
-                    if closing.last().is_some_and(|&slot| slot > start) {
-                        return Err("yield across a closing slot".into());
-                    }
-                    let values = s.values.split_off(start);
-                    if s.status == "HOOK" {
-                        if !self.host_hook_yieldable() || handle.is_some() || !values.is_empty() {
-                            return Err("invalid hook yield".into());
-                        }
-                        self.debug_state.hook_yield = true;
-                        return Ok(values);
-                    }
-                    let values = self.test_yield(values, &s.values)?;
-                    if !self.debug_state.busy {
-                        let slots = std::mem::replace(s, ApiStack::new(&[], vec![])?);
-                        let continuation = if a == -6 {
-                            send(Reply::RetainFrame, self.threads.current as i64, &[])?;
-                            super::test_api::ApiContinuation::bare_yield(slots, closing)
-                        } else {
-                            super::test_api::ApiContinuation::peer(slots, closing, handle)
-                        };
-                        self.threads.api_request = Some((None, Box::new(continuation)));
-                    }
-                    return Ok(values);
-                }
-                if s.status == "ROOT" && self.host_status(0) != 0 {
-                    // lua_close unwinds only the main stack. Errors raised
-                    // during this protected shutdown do not escape to C.
-                    self.host_reset(0, &mut s.values, &mut closing, true)?;
-                    return Ok(vec![]);
-                }
-                return self.host_finish(s, a, closing, b == 1);
+                return self.host_end_request(s, closing, a, b, data);
             }
             let mark = self.roots.mark();
             // Hold the request target across reentrant calls and GC.
@@ -1827,51 +1783,7 @@ impl Lua {
                 hook.sync(s);
             }
             self.roots.restore(mark);
-            // Deliver reclamation only at a request boundary. Finalizers
-            // can reenter the client and resurrect userdata before sweep.
-            if let Some(peer) = &mut self.peer
-                && std::mem::take(&mut peer.swept)
-            {
-                // Dead iterator cursors can own the last reference to
-                // an external source or pattern. Drop them before sweep.
-                for handle in &peer.disposed {
-                    peer.patterns.remove(handle);
-                }
-                peer.external.retain(|(handle, bytes, _)| {
-                    handle.retain_external(bytes.strong_count(), |wire| peer.disposed.push(wire))
-                });
-                let mut released = vec![];
-                let mut copies = std::mem::take(&mut peer.copies);
-                let external = self.peer.as_ref().unwrap().external_layout().map(|p| p.0);
-                copies.sweep(&mut released, Some(self), &s.values, external);
-                let peer = self.peer.as_mut().unwrap();
-                peer.copies = copies;
-                for id in released {
-                    send(Reply::ReleaseCopy, id, &[])?;
-                }
-                let handles = &mut peer.thread_handles;
-                let dead = handles.extract_if(|id| !self.threads.has_thread(*id));
-                for id in dead {
-                    peer.closing.remove(&id);
-                    peer.stack_bytes.remove(&id);
-                    send(Reply::ReleaseThread, id as i64, &[])?;
-                }
-                for id in peer.released_identities.drain(..) {
-                    send(Reply::ReleaseIdentity, id, &[])?;
-                }
-                for handle in peer.disposed.drain(..) {
-                    #[cfg(target_os = "linux")]
-                    peer.files.remove(&handle);
-                    #[cfg(target_os = "linux")]
-                    peer.caller_userdata.remove(&handle);
-                    peer.streams.remove(&handle);
-                    send(Reply::Dispose, handle, &[])?;
-                }
-            }
-            let output = self.take_output();
-            if !output.is_empty() {
-                send(Reply::Output, 0, &output)?
-            }
+            self.host_flush_releases(s)?;
             // Unwind nested callback sessions to the root before closing.
             // Only the C caller can terminate the embedding process.
             if self.exit_request.is_some() {
@@ -1902,6 +1814,112 @@ impl Lua {
             }
         }
     }
+    // An active call never needs the finish or reclamation temporaries
+    // until after nested requests have returned.
+    #[inline(never)]
+    fn host_end_request(
+        &mut self,
+        s: &mut ApiStack,
+        mut closing: Vec<usize>,
+        a: i64,
+        b: i64,
+        data: Vec<u8>,
+    ) -> Result<Values> {
+        if matches!(a, -2 | -3 | -6) {
+            let handle = if a == -3 {
+                let handle =
+                    i64::from_le_bytes(data.try_into().map_err(|_| "invalid continuation")?);
+                if handle <= 0 {
+                    return Err("invalid continuation".into());
+                }
+                Some(handle)
+            } else {
+                None
+            };
+            let start = transfer_prefix(s.values.len(), count(b)?).ok_or("invalid yield count")?;
+            if closing.last().is_some_and(|&slot| slot > start) {
+                return Err("yield across a closing slot".into());
+            }
+            let values = s.values.split_off(start);
+            if s.status == "HOOK" {
+                if !self.host_hook_yieldable() || handle.is_some() || !values.is_empty() {
+                    return Err("invalid hook yield".into());
+                }
+                self.debug_state.hook_yield = true;
+                return Ok(values);
+            }
+            let values = self.test_yield(values, &s.values)?;
+            if !self.debug_state.busy {
+                let slots = std::mem::replace(s, ApiStack::new(&[], vec![])?);
+                let continuation = if a == -6 {
+                    send(Reply::RetainFrame, self.threads.current as i64, &[])?;
+                    super::test_api::ApiContinuation::bare_yield(slots, closing)
+                } else {
+                    super::test_api::ApiContinuation::peer(slots, closing, handle)
+                };
+                self.threads.api_request = Some((None, Box::new(continuation)));
+            }
+            return Ok(values);
+        }
+        if s.status == "ROOT" && self.host_status(0) != 0 {
+            // lua_close unwinds only the main stack. Errors raised
+            // during this protected shutdown do not escape to C.
+            self.host_reset(0, &mut s.values, &mut closing, true)?;
+            return Ok(vec![]);
+        }
+        self.host_finish(s, a, closing, b == 1)
+    }
+
+    #[inline(never)]
+    fn host_flush_releases(&mut self, s: &ApiStack) -> Result<()> {
+        // Deliver reclamation only at a request boundary. Finalizers
+        // can reenter the client and resurrect userdata before sweep.
+        if let Some(peer) = &mut self.peer
+            && std::mem::take(&mut peer.swept)
+        {
+            // Dead iterator cursors can own the last reference to
+            // an external source or pattern. Drop them before sweep.
+            for handle in &peer.disposed {
+                peer.patterns.remove(handle);
+            }
+            peer.external.retain(|(handle, bytes, _)| {
+                handle.retain_external(bytes.strong_count(), |wire| peer.disposed.push(wire))
+            });
+            let mut released = vec![];
+            let mut copies = std::mem::take(&mut peer.copies);
+            let external = self.peer.as_ref().unwrap().external_layout().map(|p| p.0);
+            copies.sweep(&mut released, Some(self), &s.values, external);
+            let peer = self.peer.as_mut().unwrap();
+            peer.copies = copies;
+            for id in released {
+                send(Reply::ReleaseCopy, id, &[])?;
+            }
+            let handles = &mut peer.thread_handles;
+            let dead = handles.extract_if(|id| !self.threads.has_thread(*id));
+            for id in dead {
+                peer.closing.remove(&id);
+                peer.stack_bytes.remove(&id);
+                send(Reply::ReleaseThread, id as i64, &[])?;
+            }
+            for id in peer.released_identities.drain(..) {
+                send(Reply::ReleaseIdentity, id, &[])?;
+            }
+            for handle in peer.disposed.drain(..) {
+                #[cfg(target_os = "linux")]
+                peer.files.remove(&handle);
+                #[cfg(target_os = "linux")]
+                peer.caller_userdata.remove(&handle);
+                peer.streams.remove(&handle);
+                send(Reply::Dispose, handle, &[])?;
+            }
+        }
+        let output = self.take_output();
+        if !output.is_empty() {
+            send(Reply::Output, 0, &output)?
+        }
+        Ok(())
+    }
+
     // LUA_RIDX_GLOBALS can be replaced independently of the original
     // environment. Existing closures keep their own _ENV upvalue.
     fn host_globals(&self) -> Value {

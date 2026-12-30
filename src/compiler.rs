@@ -1402,13 +1402,24 @@ impl Parser<'_> {
     }
 
     fn assignment_or_call(&mut self) -> Parsed<Stmt> {
-        let mut next = self.prefix(true)?;
+        let next = self.prefix(true)?;
         if matches!(next, Expr::Call(..) | Expr::Method(..))
             && !matches!(self.peek(), Token::Sym("," | "="))
         {
             return Ok(Stmt::Call(next));
         }
-        let mut targets = Vec::new();
+        self.assignment(next)
+    }
+
+    // A call statement needs neither assignment target storage nor
+    // the additional parser-depth checks for comma-separated lvalues.
+    #[inline(never)]
+    fn assignment(&mut self, mut next: Expr) -> Parsed<Stmt> {
+        let mut targets = if matches!(self.peek(), Token::Sym("=")) {
+            Vec::with_capacity(1)
+        } else {
+            Vec::new()
+        };
         let depth = self.parser_depth;
         loop {
             if !matches!(next, Expr::Var(_) | Expr::Index(..)) {
@@ -1540,9 +1551,15 @@ impl Parser<'_> {
             prefix.push(binding);
         };
         let mut values = if self.eat("=") {
-            // No instruction executes for the declaration itself. Start
-            // on the first initializer even across a line break after '='.
-            if let Some(line) = self.token_lines.get(self.position)
+            // NEWTABLE is emitted before consuming the opening brace,
+            // while '=' is still the last token. A scalar initializer
+            // instead starts on its first expression line.
+            let start = if self.peek() == &Token::Sym("{") {
+                self.position - 1
+            } else {
+                self.position
+            };
+            if let Some(line) = self.token_lines.get(start)
                 && let Some(statement) = self.lines.last_mut()
             {
                 *statement = *line;
@@ -2121,6 +2138,28 @@ mod tests {
             let body = compile(source.as_bytes())?;
             assert_eq!(body.len(), 5);
             assert_eq!(body.capacity(), Block::with_capacity(body.len()).capacity());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn lone_assignment_targets_reserve_only_one_expression() -> Parsed<()> {
+        let block = compile(b"f(); x=1,2; t.x=g(); t[k]=v; a,b = b,a")?;
+        assert!(matches!(block[0], Stmt::Call(_)));
+        for stmt in &block[1..4] {
+            let Stmt::Assign(targets, _) = stmt else {
+                panic!("expected assignment");
+            };
+            assert_eq!(targets.len(), 1);
+            assert_eq!(targets.capacity(), Vec::<Expr>::with_capacity(1).capacity());
+        }
+        assert!(matches!(&block[4], Stmt::Assign(t, v) if t.len() == 2 && v.len() == 2));
+        for input in ["a", "f() = 1", "f(), b = 1,2", "a, b() = 1,2"] {
+            assert!(
+                compile(input.as_bytes())
+                    .unwrap_err()
+                    .contains("syntax error")
+            );
         }
         Ok(())
     }

@@ -2913,9 +2913,14 @@ tables remain live in their own bindings. The source evaluator scans
 up to four levels for explicit calls before conservatively retaining
 the prefix. `explicit_call_visible` proves that a path to an explicit
 call in the projected expression graph cannot be missed, including paths
-longer than the lookahead. Parentheses and unary wrappers are collapsed.
-This assumes the supplied child edges and prefix selection. It does not
-model implicit metamethod calls.
+longer than the lookahead. Parentheses and logical NOT wrappers
+are collapsed. Arithmetic, comparisons, indexing, other unary operations
+and concatenation also retain the prefix because they can invoke
+metamethods. This assumes the supplied child edges and prefix selection.
+`callback_reduction` proves that an edit below a pending CONCAT pair
+survives the reduction. Edits to either consumed operand cannot overwrite
+the returned result. This models one successful callback with separate
+argument copies and assumes the projected temporary layout.
 For one indexed store, `edited_field` proves that edits to the projected
 prefix return to the correct saved receiver and key, even when their
 values alias. Live lexical slots and immediate keys occupy no additional
@@ -3042,7 +3047,13 @@ CONCAT on two or more byte strings. For any valid starting window the
 result in each destination slot equals the concatenation of the original
 suffix beginning there. Other slots are unchanged. The checker compares
 the runtime `concat_pair` body used to choose the operands, destination
-and continuation on the pairwise path. The grouped path instead
+and continuation on the pairwise path. `metamethod_limit` bounds the
+debug view by the frame size for all seven register evaluation sites.
+`concat_callback` proves that both pair operands are visible, then
+the next callback sees one fewer slot while retaining the result cell.
+Other metamethods expose the full register frame. These statements concern
+callback entry and assume the validated window and event selection.
+The grouped path instead
 writes only the first slot. The `grouped` loop proves that copying a
 selected run forward into a single buffer yields the same suffix at
 that slot. On a stable snapshot of reads and external-string flags,

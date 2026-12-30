@@ -275,10 +275,15 @@ int luaL_argerror(lua_State *L, int arg, const char *reason) {
 }
 
 int luaL_typeerror(lua_State *L, int arg, const char *expected) {
-    int type = lua_type(L, arg);
-    const char *actual = type == LUA_TLIGHTUSERDATA ? "light userdata" : lua_typename(L, type);
-    if (type != LUA_TNONE && luaL_getmetafield(L, arg, "__name") == LUA_TSTRING)
+    /* A missing argument uses nil's metatable. A non-string field
+     * remains on the stack during the subsequent type query. */
+    const char *actual;
+    if (luaL_getmetafield(L, arg, "__name") == LUA_TSTRING)
         actual = lua_tostring(L, -1);
+    else {
+        int type = lua_type(L, arg);
+        actual = type == LUA_TLIGHTUSERDATA ? "light userdata" : lua_typename(L, type);
+    }
     return luaL_argerror(L, arg, lua_pushfstring(L, "%s expected, got %s", expected, actual));
 }
 

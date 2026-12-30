@@ -189,6 +189,7 @@ KERNELS = [
     ("bytevm", "fragments/constructor", "list_key"),
     ("bytevm", "concat", "concat_window"),
     ("bytevm", "concat", "concat_pair"),
+    ("bytevm", "concat", "metamethod_limit"),
     ("bytevm", "concat", "fetch_word"),
     ("gc", "concat", "charge"),
     ("validate", "concat", "register_span"),
@@ -839,12 +840,12 @@ def check(module, model, name):
                 or host.count("self.host_finish(s, a, closing, b == 1)") != 1
                 or host.count("self.host_finish(s, -1, closing, false)") != 1):
             raise ValueError("review deferred native record ownership")
-        bare = """                        let continuation = if a == -6 {
-                            send(Reply::RetainFrame, self.threads.current as i64, &[])?;
-                            super::test_api::ApiContinuation::bare_yield(slots, closing)
-                        } else {
-                            super::test_api::ApiContinuation::peer(slots, closing, handle)
-                        };"""
+        bare = """                let continuation = if a == -6 {
+                    send(Reply::RetainFrame, self.threads.current as i64, &[])?;
+                    super::test_api::ApiContinuation::bare_yield(slots, closing)
+                } else {
+                    super::test_api::ApiContinuation::peer(slots, closing, handle)
+                };"""
         api = (ROOT / "src/test_api.rs").read_text(encoding="utf8")
         resume = """        if let Some((Some(_), next)) = &mut lua.threads.api_request
             && next.returning.is_some()
@@ -1477,6 +1478,37 @@ impl FailedCallback {
     }"""
         if rust.count(save) != 1 or rust.count("concat: Option<(u16, u16)>,") != 1:
             raise ValueError("review pending concat bounds and storage")
+    if name == "metamethod_limit":
+        evaluate = """    fn evaluate_visible(
+        &mut self,
+        op: Operation,
+        dest: Destination,
+        debug: &mut super::debug::DebugState,
+    ) -> Result<Option<Step>> {
+        if let Operation::Call(_, _, event) = &op {
+            // Metamethods run above the caller frame, except CONCAT
+            // which uses the current right edge of its shrinking run.
+            let pair = match (&dest, *event) {
+                (Destination::Register(left), "concat") => Some(*left),
+                _ => None,
+            };
+            let pc = self.pc.saturating_sub(1);
+            let limit = metamethod_limit(usize::from(self.function.proto.max_stack), pair);
+            if let Some(locals) = debug.locals.last_mut() {
+                locals.registers(&self.function, pc, &self.regs, self.varargs.as_ref(), limit);
+            }
+            debug.byte_line(self.function.clone(), pc);
+        }
+        self.evaluate(op, dest)
+    }"""
+        registers = "".join(rust.split())
+        if (rust.count(evaluate) != 1
+                or registers.count("r.evaluate_visible(") != 7
+                or registers.count("r.evaluate_visible(operation,Destination::Register(a),&mutself.debug_state,)?") != 2
+                or registers.count("r.evaluate_visible(op,Destination::Register(target),&mutself.debug_state)?") != 1
+                or registers.count("r.evaluate_visible(value,Destination::Register(a),&mutself.debug_state)?") != 1
+                or registers.count("r.evaluate_visible(operation,Destination::Test(ins.k()),&mutself.debug_state,)?") != 1):
+            raise ValueError("review register visibility before a metamethod call")
     if name == "concat_pair":
         meta = (ROOT / "src/meta.rs").read_text(encoding="utf8")
         vm = (ROOT / "src/vm.rs").read_text(encoding="utf8")
@@ -1578,7 +1610,11 @@ impl FailedCallback {
                 if let Operation::Ready(Value::Bytes(data)) = &operation {
                     self.collector.charge(data.len().saturating_add(24));
                 }
-                if let Some(step) = r.evaluate(operation, Destination::Register(left))? {
+                if let Some(step) = r.evaluate_visible(
+                    operation,
+                    Destination::Register(left),
+                    &mut self.debug_state,
+                )? {
                     return Ok(step);
                 }
                 continue;
@@ -1718,7 +1754,18 @@ impl FailedCallback {
                     } else {
                         let right = values.pop().ok_or("empty concat")?;
                         let left = values.pop().ok_or("empty concat")?;
-                        values.push(self.binary_op("..", left, right)?);
+                        let operation = self.prepare_binary("..", left, right)?;
+                        let result = if let meta::Operation::Call(_, args, _) = &operation {
+                            let earlier = values.len();
+                            values.extend_from_slice(args);
+                            let result =
+                                self.source_metamethod(env, "..", operation, &mut values, base)?;
+                            values.truncate(earlier);
+                            result
+                        } else {
+                            operation.finish(self)?
+                        };
+                        values.push(result);
                     }
                 }
                 values.pop().ok_or("empty concat")?
@@ -1817,7 +1864,19 @@ impl FailedCallback {
                         let operation = self.prepare_binary(op, left, right).map_err(|err| {
                             self.context_at(err, env, operand, lines.map(|pair| pair.0))
                         })?;
-                        let mut result = self.finish_binary(op, operation)?;
+                        let mut result = if let meta::Operation::Call(_, args, _) = &operation {
+                            let mut slots = Vec::with_capacity(2);
+                            let reverse = matches!(*op, ">" | ">=");
+                            if *op == ".." || Self::source_temporary(env, a) {
+                                slots.push(at(args, usize::from(reverse)));
+                            }
+                            if *op == ".." || Self::source_temporary(env, b) {
+                                slots.push(at(args, usize::from(!reverse)));
+                            }
+                            self.source_metamethod(env, op, operation, &mut slots, base)?
+                        } else {
+                            self.finish_binary(op, operation)?
+                        };
                         if let Some((_, end)) = lines {
                             if *op == ".." && self.debug_state.hook_enabled {
                                 self.operand_line(*end, Some(&mut result), &mut [], base)?;
@@ -3857,9 +3916,10 @@ impl HostStrings {
         if (vm.count("letrhs=self.roots.mark();letmutvalues=self.fixed_list(env,exprs,targets.len())?;") != 1
                 or vm.count("values.resize(targets.len(),Value::Nil);letstart=self.stage_operands(None,&mutvalues,rhs);") != 1
                 or vm.count("letresult=operation.finish(self);ifresult.is_err(){self.capture_operands();}self.restore_operands(start,None,&mutvalues);result?;") != 1
-                or registers.count("self.expose_index_call(r);returnOk(step);") != 2
-                or registers.count("locals.registers(f,pc,&frame.regs,frame.varargs.as_ref(),usize::from(f.proto.max_stack),);") != 1
                 or vm.count("Expr::Var(name)=>!env.locals.contains_key(name.as_str()),") != 1
+                or registers.count("r.evaluate_visible(operation,Destination::Register(a),&mutself.debug_state,)?") != 2
+                or registers.count("letlimit=metamethod_limit(usize::from(self.function.proto.max_stack),pair);") != 1
+                or registers.count("r.evaluate_visible(operation,Destination::Discard,&mutself.debug_state)?") != 1
                 or vm.count("for(i,place)inplaces.into_iter().enumerate().rev(){letvalue=at(&values,i);") != 1
                 or vm.count("self.scalar_argument(env,expr,None,&mutout,base)?") != 1
                 or emitter.count("letarity=adjusted_arity(count,i).ok_or(") != 1
@@ -4014,14 +4074,7 @@ impl HostStrings {
         let mut slots = Vec::with_capacity(3);
         slots.extend(first);
         slots.extend(last);
-        let stored = match rhs.fallthrough_operand() {
-            Expr::Var(name) => env
-                .locals
-                .get(name)
-                .is_none_or(|cell| env.captured_slot(name, cell)),
-            expr => !expr.deferred_key(),
-        };
-        if stored {
+        if Self::source_temporary(env, rhs) {
             slots.push(at(args, 2));
         }
         slots
@@ -6442,13 +6495,13 @@ let method = method?;
             peer.identities.remove(&object);
             return self.host_quota_error();
         }"""
-        cleanup = """                let handles = &mut peer.thread_handles;
-                let dead = handles.extract_if(|id| !self.threads.has_thread(*id));
-                for id in dead {
-                    peer.closing.remove(&id);
-                    peer.stack_bytes.remove(&id);
-                    send(Reply::ReleaseThread, id as i64, &[])?;
-                }"""
+        cleanup = """            let handles = &mut peer.thread_handles;
+            let dead = handles.extract_if(|id| !self.threads.has_thread(*id));
+            for id in dead {
+                peer.closing.remove(&id);
+                peer.stack_bytes.remove(&id);
+                send(Reply::ReleaseThread, id as i64, &[])?;
+            }"""
         if (threads.count(registration) != 1 or threads.count("id == 0 || self.states.contains_key(&id)") != 1
                 or rust.count(accepted) != 1 or rust.count(refused) != 1 or rust.count(cleanup) != 1):
             raise ValueError("review wrapper constructor order, refusal and child handle drain")
@@ -6471,13 +6524,13 @@ let method = method?;
             peer.identities.remove(&object);
             return self.host_quota_error();
         }"""
-        cleanup = """                let handles = &mut peer.thread_handles;
-                let dead = handles.extract_if(|id| !self.threads.has_thread(*id));
-                for id in dead {
-                    peer.closing.remove(&id);
-                    peer.stack_bytes.remove(&id);
-                    send(Reply::ReleaseThread, id as i64, &[])?;
-                }"""
+        cleanup = """            let handles = &mut peer.thread_handles;
+            let dead = handles.extract_if(|id| !self.threads.has_thread(*id));
+            for id in dead {
+                peer.closing.remove(&id);
+                peer.stack_bytes.remove(&id);
+                send(Reply::ReleaseThread, id as i64, &[])?;
+            }"""
         if (threads.count(registration) != 1 or threads.count("id == 0 || self.states.contains_key(&id)") != 1
                 or rust.count(accepted) != 1 or rust.count(refused) != 1 or rust.count(cleanup) != 1):
             raise ValueError("review wrapper constructor order, refusal and child handle drain")
@@ -6500,13 +6553,13 @@ let method = method?;
             peer.identities.remove(&object);
             return self.host_quota_error();
         }"""
-        cleanup = """                let handles = &mut peer.thread_handles;
-                let dead = handles.extract_if(|id| !self.threads.has_thread(*id));
-                for id in dead {
-                    peer.closing.remove(&id);
-                    peer.stack_bytes.remove(&id);
-                    send(Reply::ReleaseThread, id as i64, &[])?;
-                }"""
+        cleanup = """            let handles = &mut peer.thread_handles;
+            let dead = handles.extract_if(|id| !self.threads.has_thread(*id));
+            for id in dead {
+                peer.closing.remove(&id);
+                peer.stack_bytes.remove(&id);
+                send(Reply::ReleaseThread, id as i64, &[])?;
+            }"""
         if (threads.count(registration) != 1 or threads.count("id == 0 || self.states.contains_key(&id)") != 1
                 or rust.count(accepted) != 1 or rust.count(refused) != 1 or rust.count(cleanup) != 1):
             raise ValueError("review wrapper constructor order, refusal and child handle drain")
@@ -6522,9 +6575,9 @@ let method = method?;
     Identity *node=*slot;
     if (!node) return;  /* client allocation was rejected */
     *slot=node->next;"""
-        delivery = """                for id in peer.released_identities.drain(..) {
-                    send(Reply::ReleaseIdentity, id, &[])?;
-                }"""
+        delivery = """            for id in peer.released_identities.drain(..) {
+                send(Reply::ReleaseIdentity, id, &[])?;
+            }"""
         receipt = """        if (status == LX_RELEASE_IDENTITY && !n) {
             release_identity(L,identity_slot(L,value));
             continue;
@@ -6924,22 +6977,26 @@ let method = method?;
     // Bound repeated inspection of a deeply nested expression. Beyond
     // the lookahead we keep the prefix visible unconditionally.
     fn may_call(mut expr: &Expr, depth: u8) -> bool {
-        while let Expr::Paren(inner) | Expr::Unary(_, inner) = expr {
+        while let Expr::Paren(inner) | Expr::Unary("not", inner) = expr {
             expr = inner;
         }
         let Some(next) = depth.checked_sub(1) else {
             return true;
         };
         match expr {
-            Expr::Call(..) | Expr::Method(..) => true,
             Expr::Table(fields) => Self::fields_call(fields, next),
-            Expr::Concat(parts) => parts.iter().any(|part| Self::may_call(part, next)),
-            Expr::Binary(_, a, b, _) | Expr::Index(a, b) => {
+            Expr::Binary("and" | "or", a, b, _) => {
                 Self::may_call(a, next) || Self::may_call(b, next)
             }
-            Expr::Chain(first, steps) => {
-                Self::may_call(first, next) || steps.iter().any(|(_, e)| Self::may_call(e, next))
-            }
+            // These operations can dispatch a metamethod even when
+            // every operand is a simple local.
+            Expr::Call(..)
+            | Expr::Method(..)
+            | Expr::Concat(..)
+            | Expr::Unary(..)
+            | Expr::Index(..)
+            | Expr::Binary(..)
+            | Expr::Chain(..) => true,
             _ => false,
         }
     }
@@ -7088,10 +7145,88 @@ let method = method?;
                     }
                     _ => self.one(env, key)?,
                 };
-                self.lookup_op(table.read(self, env), k)
-                    .map_err(|err| self.context(err, env, base))?
-                    .finish(self)?
+                let receiver = table.read(self, env);
+                let operation = self
+                    .lookup_op(receiver.clone(), k)
+                    .map_err(|err| self.context(err, env, base))?;
+                if let meta::Operation::Call(_, args, _) = &operation {
+                    let upfield = matches!(base.as_ref(), Expr::Var(n) if env.locals.contains_key(n.as_str()))
+                        && matches!(key.fallthrough_operand(), Expr::Bytes(s) if !env.save_field(true, s));
+                    let saved = (!upfield && Self::source_temporary(env, base)).then_some(receiver);
+                    let local = matches!(key.fallthrough_operand(), Expr::Var(n)
+                        if env.locals.get(n).is_some_and(|cell| !env.captured_slot(n, cell)));
+                    let index = (!local).then(|| at(args, 1));
+                    let (first, last) = Self::field_prefix(env, expr, saved, index);
+                    let mut slots: Values = first.into_iter().chain(last).collect();
+                    self.source_metamethod(env, "index", operation, &mut slots, mark)?
+                } else {
+                    operation.finish(self)?
+                }
             }"""
+        source_dispatch = """    fn source_temporary(env: &Env, expr: &Expr) -> bool {
+        match expr.fallthrough_operand() {
+            Expr::Var(name) => env
+                .locals
+                .get(name)
+                .is_none_or(|cell| env.captured_slot(name, cell)),
+            expr => !expr.deferred_key(),
+        }
+    }
+
+    // The callback arguments are copies. Its caller can still edit
+    // an enclosing call's prefix or an earlier concatenation operand.
+    #[cold]
+    fn source_metamethod(
+        &mut self,
+        env: &Env,
+        op: &str,
+        operation: meta::Operation,
+        slots: &mut [Value],
+        mark: gc::Mark,
+    ) -> Result<Value> {
+        if let Some(frame) = self.debug_state.locals.last_mut() {
+            frame.source(env);
+        }
+        let start = self.stage_operands(None, slots, mark);
+        let result = self.finish_binary(op, operation);
+        if result.is_err() {
+            self.capture_operands();
+        }
+        self.restore_operands(start, None, slots);
+        result
+    }
+
+    fn eval_scalar(&mut self, env: &Env, expr: &Expr) -> Result<Value> {
+        let v = match expr {
+            Expr::Nil => Value::Nil,
+            Expr::Bool(x) => Value::Bool(*x),
+            Expr::Int(x) => Value::Int(*x),
+            Expr::Float(x) => Value::Float(*x),
+            Expr::Bytes(s) => Value::Bytes(s.clone()),
+            Expr::Var(name) => match env.locals.get(name.as_str()) {
+                Some(cell) => env.resolve(self, name, cell).borrow().clone(),
+                None => {
+                    let globals = env.globals(self);
+                    self.lookup_identifier(globals, name)?.finish(self)?
+                }
+            },
+            Expr::Vararg | Expr::Call(..) | Expr::Method(..) => unreachable!("open result"),
+            Expr::Paren(e) => self.one(env, e)?,
+            Expr::Unary(op, e) => {
+                let mark = self.roots.mark();
+                let value = self.one(env, e)?;
+                let operation = self
+                    .prepare_unary(op, value)
+                    .map_err(|err| self.context(err, env, e))?;
+                if let meta::Operation::Call(_, args, _) = &operation {
+                    let mut slots = Self::source_temporary(env, e).then(|| at(args, 0));
+                    self.source_metamethod(env, op, operation, slots.as_mut_slice(), mark)?
+                } else {
+                    operation.finish(self)?
+                }
+            }"""
+        if vm.count(source_dispatch) != 1:
+            raise ValueError("review source dispatch operand staging and restoration")
         if vm.count(indexed_operand) != 1:
             raise ValueError("review saved operand across computed table key")
         if (vm.count(constructor) != 1

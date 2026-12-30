@@ -1,5 +1,5 @@
 //! Right-associative CONCAT on a nonempty window of byte strings.
-//! No host callbacks, pending metamethod or observable allocation failure.
+//! The callback proof models visibility at entry, not callback execution.
 use vstd::prelude::*;
 
 verus! {
@@ -45,6 +45,40 @@ verus! {
         // START RUST
         (end - 2, end - 1, end > start + 2)
         // END RUST
+    }
+
+    fn metamethod_limit(frame: usize, pair: Option<usize>) -> (out: usize)
+        ensures
+            out<=frame,
+            out==match pair {
+                None => frame as int,
+                Some(left) => if left+2<=frame {left+2} else {frame as int},
+            },
+    {
+        // START RUST
+        match pair {
+            Some(left) => left.saturating_add(2).min(frame),
+            None => frame,
+        }
+        // END RUST
+    }
+
+    // The next pair always exposes exactly one fewer slot. The left
+    // slot remains live so the callback result replaces that argument.
+    fn concat_callback(frame:usize,start:usize,end:usize)
+        requires start+2<=end<=frame,
+    {
+        let (left,right,more)=concat_pair(start,end);
+        let limit=metamethod_limit(frame,Some(left));
+        assert(limit==end);
+        assert(start<=left<right<limit);
+        if more {
+            let (next,_,_)=concat_pair(start,right);
+            let after=metamethod_limit(frame,Some(next));
+            assert(after+1==limit);
+            assert(next<left<after);
+        }
+        assert(metamethod_limit(frame,None)==frame);
     }
 
     spec fn suffix(r: Seq<Vec<u8>>, i: int, end: int) -> Seq<u8>

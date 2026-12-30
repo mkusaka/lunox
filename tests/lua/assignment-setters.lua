@@ -292,3 +292,53 @@ do
     end
     assert(assign(a,b)==3 and a[4]==10 and b[4]==20)
 end
+
+local callbacks = assert(load([==[
+
+-- Arithmetic, lookup, unary and comparison callbacks run above the
+-- full caller. CONCAT's second callback sees a shorter operand window.
+do
+    local a,b = {},{}
+    local function outer(x,y) return x end
+    local function inspect()
+        assert(select(2,debug.getlocal(2,1))==outer)
+        assert(select(2,debug.getlocal(2,2))==11)
+        assert(debug.setlocal(2,2,42)=="(temporary)")
+        collectgarbage()
+        return 1
+    end
+    local count=0
+    local function concat()
+        count=count+1
+        assert(select(2,debug.getlocal(2,1))==outer)
+        if count==1 then
+            assert(select(2,debug.getlocal(2,5))==a)
+            assert(debug.setlocal(2,2,42))
+        else
+            assert(select(2,debug.getlocal(2,4))=="result")
+            assert(debug.getlocal(2,5)==nil)
+        end
+        return "result"
+    end
+    setmetatable(a,{__add=inspect,__len=inspect,__index=inspect,
+                    __unm=inspect,__lt=inspect,__concat=concat})
+    local cases={
+        function() return outer(11,a+b) end,
+        function() return outer(11,#a) end,
+        function() return outer(11,-a) end,
+        function() return outer(11,a[1]) end,
+        function() return outer(11,a.x) end,
+        function() return outer(11,a<b) end,
+        function() return outer(11,a..a..a) end,
+    }
+    for _,f in ipairs(cases) do
+        count=0
+        assert(f()==42)
+    end
+    assert(count==2)
+end
+]==], "=metamethod-frames"))
+callbacks()
+for _, strip in ipairs({false,true}) do
+    assert(load(string.dump(callbacks,strip)))()
+end

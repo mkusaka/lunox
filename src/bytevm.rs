@@ -857,6 +857,29 @@ impl Frame {
         }
     }
 
+    fn evaluate_visible(
+        &mut self,
+        op: Operation,
+        dest: Destination,
+        debug: &mut super::debug::DebugState,
+    ) -> Result<Option<Step>> {
+        if let Operation::Call(_, _, event) = &op {
+            // Metamethods run above the caller frame, except CONCAT
+            // which uses the current right edge of its shrinking run.
+            let pair = match (&dest, *event) {
+                (Destination::Register(left), "concat") => Some(*left),
+                _ => None,
+            };
+            let pc = self.pc.saturating_sub(1);
+            let limit = metamethod_limit(usize::from(self.function.proto.max_stack), pair);
+            if let Some(locals) = debug.locals.last_mut() {
+                locals.registers(&self.function, pc, &self.regs, self.varargs.as_ref(), limit);
+            }
+            debug.byte_line(self.function.clone(), pc);
+        }
+        self.evaluate(op, dest)
+    }
+
     fn evaluate(&mut self, op: Operation, dest: Destination) -> Result<Option<Step>> {
         match op {
             Operation::Ready(v) => {
@@ -1105,6 +1128,13 @@ fn concat_pair(start: usize, end: usize) -> (usize, usize, bool) {
     (end - 2, end - 1, end > start + 2)
 }
 
+fn metamethod_limit(frame: usize, pair: Option<usize>) -> usize {
+    match pair {
+        Some(left) => left.saturating_add(2).min(frame),
+        None => frame,
+    }
+}
+
 // SETLIST always writes from the first slot after its encoded base.
 fn list_key(base: i64, i: usize) -> i64 {
     base + i as i64 + 1
@@ -1250,23 +1280,6 @@ impl Lua {
             self.retain_loader_closers(&mut frame.closers.values);
         }
         frame.close(self, result)
-    }
-
-    // Index metamethods run above the full register frame. A preceding
-    // CALL might have exposed only the prefix below its result slot.
-    fn expose_index_call(&mut self, frame: &Frame) {
-        let pc = frame.pc - 1;
-        let f = &frame.function;
-        if let Some(locals) = self.debug_state.locals.last_mut() {
-            locals.registers(
-                f,
-                pc,
-                &frame.regs,
-                frame.varargs.as_ref(),
-                usize::from(f.proto.max_stack),
-            );
-        }
-        self.debug_state.byte_line(f.clone(), pc);
     }
 
     fn invoke_register(
@@ -1432,7 +1445,9 @@ impl Lua {
         let mut skip_hook = match r.suspension.paused_hook.take() {
             Some(Pause::Arithmetic(helper, target)) => {
                 let op = self.arithmetic_helper(r, helper)?;
-                if let Some(step) = r.evaluate(op, Destination::Register(target))? {
+                if let Some(step) =
+                    r.evaluate_visible(op, Destination::Register(target), &mut self.debug_state)?
+                {
                     return Ok(step);
                 }
                 false
@@ -1520,7 +1535,11 @@ impl Lua {
                 if let Operation::Ready(Value::Bytes(data)) = &operation {
                     self.collector.charge(data.len().saturating_add(24));
                 }
-                if let Some(step) = r.evaluate(operation, Destination::Register(left))? {
+                if let Some(step) = r.evaluate_visible(
+                    operation,
+                    Destination::Register(left),
+                    &mut self.debug_state,
+                )? {
                     return Ok(step);
                 }
                 continue;
@@ -1610,8 +1629,11 @@ impl Lua {
                             self.register_error(r, b, err)
                         }
                     })?;
-                    if let Some(step) = r.evaluate(operation, Destination::Register(a))? {
-                        self.expose_index_call(r);
+                    if let Some(step) = r.evaluate_visible(
+                        operation,
+                        Destination::Register(a),
+                        &mut self.debug_state,
+                    )? {
                         return Ok(step);
                     }
                 }
@@ -1640,8 +1662,9 @@ impl Lua {
                             self.register_error(r, a, err)
                         }
                     })?;
-                    if let Some(step) = r.evaluate(operation, Destination::Discard)? {
-                        self.expose_index_call(r);
+                    if let Some(step) =
+                        r.evaluate_visible(operation, Destination::Discard, &mut self.debug_state)?
+                    {
                         return Ok(step);
                     }
                 }
@@ -1688,7 +1711,11 @@ impl Lua {
                     let operation = self
                         .prepare_unary(op, r.read(b)?)
                         .map_err(|err| self.register_error(r, b, err))?;
-                    if let Some(step) = r.evaluate(operation, Destination::Register(a))? {
+                    if let Some(step) = r.evaluate_visible(
+                        operation,
+                        Destination::Register(a),
+                        &mut self.debug_state,
+                    )? {
                         return Ok(step);
                     }
                 }
@@ -1733,7 +1760,11 @@ impl Lua {
                         _ => Value::Int(ins.sb()),
                     };
                     let operation = self.prepare_binary(op, r.read(a)?, rhs)?;
-                    if let Some(step) = r.evaluate(operation, Destination::Test(ins.k()))? {
+                    if let Some(step) = r.evaluate_visible(
+                        operation,
+                        Destination::Test(ins.k()),
+                        &mut self.debug_state,
+                    )? {
                         return Ok(step);
                     }
                 }
@@ -2023,7 +2054,9 @@ impl Lua {
                         self.prepare_binary(op, lhs, rhs)
                             .map_err(|err| self.arithmetic_error(r, helper, err))?
                     };
-                    if let Some(step) = r.evaluate(value, Destination::Register(a))? {
+                    if let Some(step) =
+                        r.evaluate_visible(value, Destination::Register(a), &mut self.debug_state)?
+                    {
                         return Ok(step);
                     }
                 }

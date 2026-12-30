@@ -1550,14 +1550,7 @@ impl Lua {
         let mut slots = Vec::with_capacity(3);
         slots.extend(first);
         slots.extend(last);
-        let stored = match rhs.fallthrough_operand() {
-            Expr::Var(name) => env
-                .locals
-                .get(name)
-                .is_none_or(|cell| env.captured_slot(name, cell)),
-            expr => !expr.deferred_key(),
-        };
-        if stored {
+        if Self::source_temporary(env, rhs) {
             slots.push(at(args, 2));
         }
         slots
@@ -1833,22 +1826,26 @@ impl Lua {
     // Bound repeated inspection of a deeply nested expression. Beyond
     // the lookahead we keep the prefix visible unconditionally.
     fn may_call(mut expr: &Expr, depth: u8) -> bool {
-        while let Expr::Paren(inner) | Expr::Unary(_, inner) = expr {
+        while let Expr::Paren(inner) | Expr::Unary("not", inner) = expr {
             expr = inner;
         }
         let Some(next) = depth.checked_sub(1) else {
             return true;
         };
         match expr {
-            Expr::Call(..) | Expr::Method(..) => true,
             Expr::Table(fields) => Self::fields_call(fields, next),
-            Expr::Concat(parts) => parts.iter().any(|part| Self::may_call(part, next)),
-            Expr::Binary(_, a, b, _) | Expr::Index(a, b) => {
+            Expr::Binary("and" | "or", a, b, _) => {
                 Self::may_call(a, next) || Self::may_call(b, next)
             }
-            Expr::Chain(first, steps) => {
-                Self::may_call(first, next) || steps.iter().any(|(_, e)| Self::may_call(e, next))
-            }
+            // These operations can dispatch a metamethod even when
+            // every operand is a simple local.
+            Expr::Call(..)
+            | Expr::Method(..)
+            | Expr::Concat(..)
+            | Expr::Unary(..)
+            | Expr::Index(..)
+            | Expr::Binary(..)
+            | Expr::Chain(..) => true,
             _ => false,
         }
     }
@@ -2088,6 +2085,39 @@ impl Lua {
         result
     }
 
+    fn source_temporary(env: &Env, expr: &Expr) -> bool {
+        match expr.fallthrough_operand() {
+            Expr::Var(name) => env
+                .locals
+                .get(name)
+                .is_none_or(|cell| env.captured_slot(name, cell)),
+            expr => !expr.deferred_key(),
+        }
+    }
+
+    // The callback arguments are copies. Its caller can still edit
+    // an enclosing call's prefix or an earlier concatenation operand.
+    #[cold]
+    fn source_metamethod(
+        &mut self,
+        env: &Env,
+        op: &str,
+        operation: meta::Operation,
+        slots: &mut [Value],
+        mark: gc::Mark,
+    ) -> Result<Value> {
+        if let Some(frame) = self.debug_state.locals.last_mut() {
+            frame.source(env);
+        }
+        let start = self.stage_operands(None, slots, mark);
+        let result = self.finish_binary(op, operation);
+        if result.is_err() {
+            self.capture_operands();
+        }
+        self.restore_operands(start, None, slots);
+        result
+    }
+
     fn eval_scalar(&mut self, env: &Env, expr: &Expr) -> Result<Value> {
         let v = match expr {
             Expr::Nil => Value::Nil,
@@ -2105,10 +2135,17 @@ impl Lua {
             Expr::Vararg | Expr::Call(..) | Expr::Method(..) => unreachable!("open result"),
             Expr::Paren(e) => self.one(env, e)?,
             Expr::Unary(op, e) => {
+                let mark = self.roots.mark();
                 let value = self.one(env, e)?;
-                self.prepare_unary(op, value)
-                    .map_err(|err| self.context(err, env, e))?
-                    .finish(self)?
+                let operation = self
+                    .prepare_unary(op, value)
+                    .map_err(|err| self.context(err, env, e))?;
+                if let meta::Operation::Call(_, args, _) = &operation {
+                    let mut slots = Self::source_temporary(env, e).then(|| at(args, 0));
+                    self.source_metamethod(env, op, operation, slots.as_mut_slice(), mark)?
+                } else {
+                    operation.finish(self)?
+                }
             }
             Expr::Chain(first, steps) => {
                 let mut value = self.one(env, first)?;
@@ -2144,7 +2181,18 @@ impl Lua {
                     } else {
                         let right = values.pop().ok_or("empty concat")?;
                         let left = values.pop().ok_or("empty concat")?;
-                        values.push(self.binary_op("..", left, right)?);
+                        let operation = self.prepare_binary("..", left, right)?;
+                        let result = if let meta::Operation::Call(_, args, _) = &operation {
+                            let earlier = values.len();
+                            values.extend_from_slice(args);
+                            let result =
+                                self.source_metamethod(env, "..", operation, &mut values, base)?;
+                            values.truncate(earlier);
+                            result
+                        } else {
+                            operation.finish(self)?
+                        };
+                        values.push(result);
                     }
                 }
                 values.pop().ok_or("empty concat")?
@@ -2243,7 +2291,19 @@ impl Lua {
                         let operation = self.prepare_binary(op, left, right).map_err(|err| {
                             self.context_at(err, env, operand, lines.map(|pair| pair.0))
                         })?;
-                        let mut result = self.finish_binary(op, operation)?;
+                        let mut result = if let meta::Operation::Call(_, args, _) = &operation {
+                            let mut slots = Vec::with_capacity(2);
+                            let reverse = matches!(*op, ">" | ">=");
+                            if *op == ".." || Self::source_temporary(env, a) {
+                                slots.push(at(args, usize::from(reverse)));
+                            }
+                            if *op == ".." || Self::source_temporary(env, b) {
+                                slots.push(at(args, usize::from(!reverse)));
+                            }
+                            self.source_metamethod(env, op, operation, &mut slots, base)?
+                        } else {
+                            self.finish_binary(op, operation)?
+                        };
                         if let Some((_, end)) = lines {
                             if *op == ".." && self.debug_state.hook_enabled {
                                 self.operand_line(*end, Some(&mut result), &mut [], base)?;
@@ -2274,9 +2334,23 @@ impl Lua {
                     }
                     _ => self.one(env, key)?,
                 };
-                self.lookup_op(table.read(self, env), k)
-                    .map_err(|err| self.context(err, env, base))?
-                    .finish(self)?
+                let receiver = table.read(self, env);
+                let operation = self
+                    .lookup_op(receiver.clone(), k)
+                    .map_err(|err| self.context(err, env, base))?;
+                if let meta::Operation::Call(_, args, _) = &operation {
+                    let upfield = matches!(base.as_ref(), Expr::Var(n) if env.locals.contains_key(n.as_str()))
+                        && matches!(key.fallthrough_operand(), Expr::Bytes(s) if !env.save_field(true, s));
+                    let saved = (!upfield && Self::source_temporary(env, base)).then_some(receiver);
+                    let local = matches!(key.fallthrough_operand(), Expr::Var(n)
+                        if env.locals.get(n).is_some_and(|cell| !env.captured_slot(n, cell)));
+                    let index = (!local).then(|| at(args, 1));
+                    let (first, last) = Self::field_prefix(env, expr, saved, index);
+                    let mut slots: Values = first.into_iter().chain(last).collect();
+                    self.source_metamethod(env, "index", operation, &mut slots, mark)?
+                } else {
+                    operation.finish(self)?
+                }
             }
             Expr::Function(params, variadic, body, lines) => {
                 let closure = Some(Rc::new(Closure {
@@ -2674,13 +2748,9 @@ impl Lua {
     #[inline]
     fn native_target(&self, target: &Value) -> bool {
         if let Value::Function(id) = target {
-            #[cfg(feature = "c-host")]
-            if !self.callbacks.is_empty()
-                && matches!(self.callbacks.get(id), Some(Callback::Peer(_)))
-            {
-                return true;
-            }
-            return self.threads.wrapper(*id).is_some();
+            // An iterator or registered scalar callback has no Lua
+            // frame to replace the caller, just like a C peer.
+            return self.callbacks.contains_key(id) || self.threads.wrapper(*id).is_some();
         }
         matches!(target, Value::Native(_))
     }
@@ -4217,22 +4287,29 @@ impl Lua {
         expected: &str,
         value: Option<&Value>,
     ) -> String {
-        self.argument_detail(name, index, &self.base_type_detail(expected, value))
+        self.argument_detail(
+            name,
+            index,
+            &self.base_type_detail(expected, value, index == 1),
+        )
     }
 
-    fn base_type_detail(&self, expected: &str, value: Option<&Value>) -> Vec<u8> {
+    fn base_type_detail(&self, expected: &str, value: Option<&Value>, next_slot: bool) -> Vec<u8> {
         let mut detail = format!("{expected} expected, got ").into_bytes();
-        match value {
-            None => detail.extend_from_slice(b"no value"),
-            Some(v) => match self.metamethod(v, "__name") {
-                Some(Value::Bytes(label)) => {
-                    detail.extend_from_slice(crate::stdlib::option_name(&label));
-                }
-                _ if matches!(v, Value::UpvalueId(_)) => {
-                    detail.extend_from_slice(b"light userdata")
-                }
-                _ => detail.extend_from_slice(crate::stdlib::type_name(v).as_bytes()),
-            },
+        // luaL_getmetafield sees nil for an absent slot. A non-string
+        // field remains at the top during the subsequent lua_type call,
+        // so it can occupy the first missing argument but no later one.
+        let field = self.metamethod(value.unwrap_or(&Value::Nil), "__name");
+        if let Some(Value::Bytes(label)) = &field {
+            detail.extend_from_slice(crate::stdlib::option_name(label));
+        } else {
+            let actual = value.or(if next_slot { field.as_ref() } else { None });
+            let kind = match actual {
+                Some(Value::UpvalueId(_)) => "light userdata",
+                Some(v) => crate::stdlib::type_name(v),
+                None => "no value",
+            };
+            detail.extend_from_slice(kind.as_bytes());
         }
         detail
     }
@@ -4271,7 +4348,8 @@ impl Lua {
         expected: Option<&str>,
         reason: &str,
     ) -> Result<Values> {
-        let detail = expected.map(|kind| self.base_type_detail(kind, args.get(index - 1)));
+        let detail = expected
+            .map(|kind| self.base_type_detail(kind, args.get(index - 1), index == args.len() + 1));
         let (body, _loaded) =
             self.argument_parts(name, index, detail.as_deref().unwrap_or(reason.as_bytes()));
         #[cfg(all(feature = "c-host", target_os = "linux"))]

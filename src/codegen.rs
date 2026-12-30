@@ -534,6 +534,21 @@ struct Generator<'a> {
 }
 
 impl Generator<'_> {
+    // Statement lines exclude nested bodies. Estimate five instructions
+    // per statement plus the implicit return, with a bounded reservation
+    // even for a caller-supplied line table. Both vectors can still grow.
+    fn reserve_body(&mut self) {
+        if let Some(lines) = self.lines {
+            let hint = lines
+                .len()
+                .saturating_mul(5)
+                .saturating_add(1)
+                .clamp(2, 256);
+            self.proto.code.reserve_exact(hint);
+            self.proto.debug.line_deltas.reserve_exact(hint);
+        }
+    }
+
     // Record instruction ranges lazily, including opcodes written directly
     // into the code vector. Lua reserves -128 for an absolute line record.
     fn flush_lines(&mut self) {
@@ -749,9 +764,12 @@ impl Generator<'_> {
                 .collect(),
             exits: Vec::new(),
             inside_closing_scope: false,
-            captured: Vec::new(),
+            // First-use order is still determined by upvalue_slot. Only
+            // use the lexical count as a hint, bounded by the wire limit.
+            captured: Vec::with_capacity(info.captures.len().min(u8::MAX as usize)),
             outer,
         };
+        child.reserve_body();
         // Fixed parameters are visible at PC zero to debug.getlocal(f,n).
         // The vararg table is bound only once VARARGPREP has executed.
         child.begin_locals();
@@ -1876,7 +1894,17 @@ impl Generator<'_> {
                     self.store_field(Op::Settable, dest, index, value, next)?;
                 }
             } else if i + 1 == fields.len() && self.multiple(value, next, 0)? {
+                // Publishing open results continues on the final call
+                // line when the closing brace shares that line.
+                let previous = self.line;
+                if let Expr::Call(_, _, line) | Expr::Method(_, _, _, line) = value {
+                    self.line = *line;
+                }
                 self.table_instruction(false, dest, 0, stored)?;
+                if self.line != previous {
+                    self.flush_lines();
+                    self.line = previous;
+                }
                 pending = 0;
             } else {
                 self.expr(value, next)?;
@@ -2269,6 +2297,7 @@ pub(crate) fn lower_main(
     source: Option<Vec<u8>>,
 ) -> Result<Lowered> {
     let mut generator = main_generator(lines, source);
+    generator.reserve_body();
     generator.emit(Op::Varargprep, 0, 0, 0)?;
     // As for nested functions, the implicit return still sees locals.
     generator.statements(block, false)?;
@@ -2384,6 +2413,19 @@ mod tests {
             assert_eq!(bytes, text.as_bytes());
             assert_eq!(bytes.as_ptr(), original);
         }
+    }
+
+    #[test]
+    fn line_reservations_allow_dense_code_and_sparse_bodies() -> Result<()> {
+        let dense = format!("return {}", ["1"; 60].join(","));
+        let sparse = format!("{} return 2", "do end ".repeat(100));
+        for source in [dense.as_bytes(), sparse.as_bytes(), b""] {
+            let actual = compile_chunk(source, b"=reserve")?;
+            let baseline = generate(&compile(source)?)?;
+            assert_eq!(actual.code, baseline.code);
+            assert_eq!(actual.debug.line_deltas.len(), actual.code.len());
+        }
+        Ok(())
     }
 
     #[test]

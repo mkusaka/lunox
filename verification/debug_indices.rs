@@ -925,3 +925,36 @@ proof fn explicit_call_visible(edges:Set<(int,int)>,calls:Set<int>,path:Seq<int>
     }
 }
 }
+
+verus! {
+// A CONCAT callback sees the whole pending run. Its argument copies
+// are already separate, so only edits below the reduced pair survive.
+// A second callback sees the retained prefix followed by the result.
+proof fn callback_reduction(outer:Seq<Slot>,parts:Seq<Slot>,i:int,edit:Slot,result:Slot)
+    requires parts.len()>=2,0<=i<outer.len()+parts.len(),
+    ensures ({
+        let before=outer+parts;
+        let changed=before.update(i,edit);
+        let next=changed.take(before.len()-2).push(result);
+        &&& next.len()+1==before.len()
+        &&& next.last()==result
+        &&& i<before.len()-2 ==> next[i]==edit
+        &&& before.len()-2<=i ==> next==before.take(before.len()-2).push(result)
+        &&& i<outer.len() ==> next.take(outer.len() as int)==outer.update(i,edit)
+        &&& i>=outer.len() ==> next.take(outer.len() as int)==outer
+    }),
+{
+    let before=outer+parts;
+    let changed=before.update(i,edit);
+    let kept=changed.take(before.len()-2);
+    let next=kept.push(result);
+    if before.len()-2<=i {
+        assert(kept =~= before.take(before.len()-2));
+    }
+    if i<outer.len() {
+        assert(next.take(outer.len() as int) =~= outer.update(i,edit));
+    } else {
+        assert(next.take(outer.len() as int) =~= outer);
+    }
+}
+}

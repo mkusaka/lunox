@@ -272,3 +272,28 @@ do
     wide()
     assert(last[5]==44 and next(original)==nil)
 end
+
+assert(load([=[
+    local function child() return 1 end
+    local function make()
+        local a =
+            {child()}
+        return a
+    end
+    local function run(f)
+        local first = debug.getinfo(f,"S").linedefined
+        local seen = {}
+        debug.sethook(function(_,line)
+            if debug.getinfo(2,"f").func==f then
+                seen[#seen+1]=line-first
+            end
+        end,"l")
+        local t=f()
+        debug.sethook()
+        assert(t[1]==1 and table.concat(seen,",")=="1,2,3")
+    end
+    run(make)
+    local binary=assert(load(string.dump(make)))
+    debug.setupvalue(binary,1,child)
+    run(binary)
+]=], "=constructor-lines"))()
