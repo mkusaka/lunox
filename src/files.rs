@@ -87,7 +87,7 @@ impl Lua {
     pub(super) fn dofile_chunk(&mut self, args: Values) -> Result<Value> {
         let loaded = self.file_chunk("dofile", args)?;
         match at(&loaded, 0) {
-            Value::Nil => Err(String::from_utf8_lossy(&render(&at(&loaded, 1))).into_owned()),
+            Value::Nil => Err(self.debug_state.argument_text(render(&at(&loaded, 1)))),
             function => Ok(function),
         }
     }
@@ -123,10 +123,28 @@ impl Lua {
             Some(Value::Bytes(path)) => Some(std::rc::Rc::unwrap_or_clone(path)),
             _ => None,
         };
+        // Only the C-host workspace models C string filenames. A Rust
+        // FileLoader receives the original bytes, including embedded NULs.
+        #[cfg(feature = "c-host")]
+        let filename = filename.map(|mut path| {
+            if self.peer.is_some() {
+                path.truncate(crate::stdlib::option_name(&path).len());
+            }
+            path
+        });
         let mode = args.next().unwrap_or(Value::Nil);
         let data = match reader(filename.as_deref()) {
             Ok(data) if self.input_fits(data.len()) => data,
             Ok(_) => return Ok(vec![Value::Nil, bytes("file data limit exceeded")]),
+            #[cfg(feature = "c-host")]
+            Err(message) if self.peer.is_some() && message == "no such file" => {
+                let reason = super::reader::io_failure(std::io::Error::from_raw_os_error(2));
+                let mut detail = b"cannot open ".to_vec();
+                detail.extend_from_slice(filename.as_deref().unwrap_or(b"stdin"));
+                detail.extend_from_slice(b": ");
+                detail.extend_from_slice(&render(&reason[1]));
+                return Ok(vec![Value::Nil, Value::bytes(detail)]);
+            }
             Err(message) => return Ok(vec![Value::Nil, bytes(&message)]),
         };
         let label = filename.map_or_else(
@@ -151,12 +169,20 @@ mod tests {
         let mut vm = Lua::new();
         vm.run(b"assert(loadfile == nil and dofile == nil)")?;
         assert!(vm.load_file("dofile", vec![]).is_err());
-        vm.set_file_loader(|_| Err("denied".into()));
+        vm.set_file_loader(|path| {
+            if path == Some(b"missing\0tail".as_slice()) {
+                Err("no such file".into())
+            } else {
+                Err("denied".into())
+            }
+        });
         vm.run(
             br#"
             local f, err = loadfile("missing")
             assert(f == nil and err == "denied")
             assert(not pcall(dofile, "missing"))
+            local ok, reason = pcall(dofile, "missing\0tail")
+            assert(not ok and reason == "no such file")
         "#,
         )?;
         Ok(())

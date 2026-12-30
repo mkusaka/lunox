@@ -1970,7 +1970,37 @@ static void package_closures(void) {
     assert(!ledger.live);
 }
 
+/* Lua option errors retain arbitrary bytes. The guest file loaders
+ * share io.open's C-string path convention in the virtual workspace. */
+static void file_option_bytes(void) {
+    lua_State *L=luaL_newstate();
+    assert(L);
+    luaL_openlibs(L);
+    assert(luaL_dostring(L,
+        "local f=assert(io.tmpfile())\n"
+        "for _,fn in ipairs{f.seek,f.setvbuf} do\n"
+        " local ok,msg=pcall(fn,f,\"\\255(\\0ignored\")\n"
+        " assert(not ok and msg:find(\"invalid option '\\255('\",1,true))\n"
+        " assert(not msg:find(\"ignored\",1,true))\n"
+        "end\n"
+        "assert(f:close())\n"
+        "local path=\"lx-missing-\\255.lua\"\n"
+        "local fn,msg=loadfile(path..\"\\0ignored\")\n"
+        "assert(not fn and msg==\"cannot open \"..path..\": No such file or directory\")\n"
+        "local ok,reason=pcall(dofile,path..\"\\0ignored\")\n"
+        "assert(not ok and reason==msg)\n"
+        "local temp=os.tmpname()\n"
+        "local writer=assert(io.open(temp,\"w\"))\n"
+        "assert(writer:write(\"return 16\") and writer:close())\n"
+        "assert(assert(loadfile(temp..\"\\0ignored\"))()==16)\n"
+        "assert(dofile(temp..\"\\0ignored\")==16)\n"
+        "assert(os.remove(temp))\n"
+    )==LUA_OK);
+    lua_close(L);
+}
+
 static void fresh_library_quotas(void) {
+    file_option_bytes();
     closure_quotas();
     package_reentry();
     package_frames();

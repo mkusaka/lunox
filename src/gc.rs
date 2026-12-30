@@ -1598,9 +1598,13 @@ impl Lua {
             while callers.peek().is_some_and(|root| root.1 <= i) {
                 remember(cycle, &callers.next().unwrap().2);
             }
-            remember(cycle, function);
+            let frame = self.debug_state.locals.get(i);
+            remember(
+                cycle,
+                frame.map_or(function, |f| f.original_function(function)),
+            );
             active += 1;
-            if let Some(frame) = self.debug_state.locals.get(i) {
+            if let Some(frame) = frame {
                 frame.visit_host_slots(function, |value| {
                     remember(cycle, value);
                     active += 1;

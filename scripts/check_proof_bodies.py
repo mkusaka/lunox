@@ -32,6 +32,7 @@ KERNELS = [
     ("coroutine", "host_switch", "switch"),
     ("host_lines", "line_fields", "line_fields"),
     ("locals", "debug_indices", "temporary"),
+    ("locals", "debug_indices", "hidden_offset"),
     ("ops", "fragments/registration", "truth"),
     ("vm", "fragments/registration", "needs_close"),
     ("bytevm", "fragments/registration", "add"),
@@ -1835,8 +1836,12 @@ impl FailedCallback {
         // Hidden varargs leave the original function and cleared fixed
         // arguments below the extras, then copy the function and params.
         if let Some(fixed) = self.hidden_fixed {
-            for _ in 0..fixed {
-                visit(&Value::Nil);
+            if let Some(slots) = &self.original {
+                slots[1..].iter().for_each(&mut visit);
+            } else {
+                for _ in 0..fixed {
+                    visit(&Value::Nil);
+                }
             }
             if let Some(extra) = &self.extra
                 && let Ok(values) = extra.try_borrow()
@@ -1859,20 +1864,17 @@ impl FailedCallback {
             }
         }
     }"""
-        source_hidden = """        #[cfg(feature = "c-host")]
-        {
-            self.hidden_fixed = matches!(env.varargs, Varargs::Hidden(_))
-                .then(|| env.captured.as_ref().map_or(0, |f| f.params.len()));
-        }
+        source_hidden = """        self.hidden_fixed = match env.varargs {
+            Varargs::Hidden(_) => {
+                u8::try_from(env.captured.as_ref().map_or(0, |f| f.params.len())).ok()
+            }
+            _ => None,
+        };
         self.extra = match &env.varargs {
             Varargs::Hidden(args) => args.clone(),
             _ => None,
         };"""
-        register_hidden = """        #[cfg(feature = "c-host")]
-        {
-            self.hidden_fixed =
-                (function.proto.flags & 1 != 0).then_some(usize::from(function.proto.num_params));
-        }
+        register_hidden = """        self.hidden_fixed = (function.proto.flags & 1 != 0).then_some(function.proto.num_params);
         self.extra = extra.filter(|_| function.proto.flags & 1 != 0).cloned();"""
         if any(locals_source.count(part) != 1 for part in (host_slots, source_hidden, register_hidden)):
             raise ValueError("review active register limits and readable lexical bindings")
@@ -1959,21 +1961,25 @@ impl FailedCallback {
                         })
                         .peekable();
                     for (i, function) in debug.stack.iter().enumerate() {
-                        visit(function);
                         active += 1;
                         // Only the innermost callback exposes its slots
                         // in the editable API row below.
                         if i + 1 == debug.stack.len() {
+                            visit(function);
                             break;
                         }
                         if let Some((_, slots)) = parents.next_if(|(depth, _)| *depth == i + 1) {
+                            visit(function);
                             slots.iter().for_each(&mut visit);
                             active += slots.len();
                         } else if let Some(frame) = debug.locals.get(i) {
+                            visit(frame.original_function(function));
                             frame.visit_host_slots(function, |value| {
                                 visit(value);
                                 active += 1;
                             });
+                        } else {
+                            visit(function);
                         }
                     }
                 }
@@ -2114,9 +2120,13 @@ impl HostStrings {
             while callers.peek().is_some_and(|root| root.1 <= i) {
                 remember(cycle, &callers.next().unwrap().2);
             }
-            remember(cycle, function);
+            let frame = self.debug_state.locals.get(i);
+            remember(
+                cycle,
+                frame.map_or(function, |f| f.original_function(function)),
+            );
             active += 1;
-            if let Some(frame) = self.debug_state.locals.get(i) {
+            if let Some(frame) = frame {
                 frame.visit_host_slots(function, |value| {
                     remember(cycle, value);
                     active += 1;
@@ -2991,6 +3001,66 @@ impl HostStrings {
             if verus.count(loop) != 1:
                 raise ValueError("child_environment annotations changed")
             verus = verus.replace(loop, loop.splitlines()[0] + " {")
+    if name == "hidden_offset":
+        original = """    pub(super) fn enter_hidden(&mut self, count: usize) {
+        self.hidden_fixed = u8::try_from(count).ok();
+    }
+
+    pub(super) fn trace_original(&self, visit: &mut impl FnMut(&Value)) {
+        if let Some(slots) = &self.original {
+            slots.iter().for_each(visit);
+        }
+    }
+
+    #[cfg(feature = "c-host")]
+    pub(super) fn original_function<'a>(&'a self, function: &'a Value) -> &'a Value {
+        self.original.as_ref().map_or(function, |slots| &slots[0])
+    }
+
+    fn relocated(
+        &mut self,
+        function: &Value,
+        index: usize,
+        live: usize,
+        label: &str,
+        replacement: Option<Value>,
+    ) -> Option<Values> {
+        let fixed = self.hidden_fixed?;
+        let (prefix, offset) = hidden_offset(index, live, fixed)?;
+        if prefix {
+            // Ordinary calls need no allocation. The first debugger write
+            // makes the discarded prefix observable until this call ends.
+            if self.original.is_none() && replacement.is_none() {
+                let value = if offset == 0 {
+                    function.clone()
+                } else {
+                    Value::Nil
+                };
+                return Some(vec![bytes(label), value]);
+            }
+            let slots = self.original.get_or_insert_with(|| {
+                let mut slots = vec![Value::Nil; usize::from(fixed) + 1];
+                slots[0] = function.clone();
+                slots.into_boxed_slice()
+            });
+            return Some(edit_local(
+                bytes(label),
+                slots.get_mut(offset)?,
+                replacement,
+            ));
+        }
+        let mut values = self.extra.as_ref()?.borrow_mut();
+        Some(edit_local(
+            bytes(label),
+            values.get_mut(offset)?,
+            replacement,
+        ))
+    }"""
+        debugger = (ROOT / "src/debug.rs").read_text(encoding="utf8")
+        if (rust.count(original) != 1
+                or debugger.count("for (function, frame) in self.stack.iter().zip(&self.locals) {\n            frame.trace_original(&mut visit);") != 1
+                or debugger.count("let saved_extra = hidden_arguments.then(|| {\n            frame.enter_hidden(count);") != 1):
+            raise ValueError("review relocated vararg slot aliases and roots")
     if name == "temporary":
         host = (ROOT / "src/host_debug.rs").read_text(encoding="utf8")
         debug = (ROOT / "src/debug.rs").read_text(encoding="utf8")
@@ -3593,6 +3663,19 @@ impl HostStrings {
                 let mut cells = window.cells.borrow_mut();
                 if let Some(slot) = cells.get_mut(cell) {
                     return Ok(edit_local(bytes("(temporary)"), slot, replacement));
+                }
+            }
+            let live = frame.bindings.len();
+            if n > 0 && level > 0 {
+                let label = match state.stack.iter().rev().nth(level) {
+                    Some(Value::Native(_)) => "(C temporary)",
+                    _ => "(temporary)",
+                };
+                if let Some(function) = state.stack.iter().rev().nth(level - 1)
+                    && let Some(child) = state.locals.iter_mut().rev().nth(level - 1)
+                    && let Some(values) = child.relocated(function, index, live, label, replacement)
+                {
+                    return Ok(values);
                 }
             }
             return Ok(vec![Value::Nil]);

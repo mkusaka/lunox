@@ -358,6 +358,38 @@ fn parse_options(argv: &[OsString]) -> Result<ControlFlow<ExitCode, Options<'_>>
     }))
 }
 
+// Both index lists follow the original argv order. Only -e and -l
+// need a second owner after startup code can replace the global arg.
+struct CommandInputs<'a> {
+    hidden: &'a [usize],
+    commands: &'a [Command],
+    payloads: Vec<Rc<Vec<u8>>>,
+}
+
+impl CommandInputs<'_> {
+    #[inline(never)]
+    fn option(&mut self, i: usize, arg: OsString) -> Option<Rc<Vec<u8>>> {
+        if self.hidden.first() == Some(&i) {
+            self.hidden = &self.hidden[1..];
+            return None;
+        }
+        let bytes = Rc::new(arg.into_encoded_bytes());
+        while let Some((command, rest)) = self.commands.split_first() {
+            match command {
+                Command::Warnings => self.commands = rest,
+                Command::Eval(at, _) | Command::Module(at, _) => {
+                    if *at == i {
+                        self.payloads.push(bytes.clone());
+                        self.commands = rest;
+                    }
+                    break;
+                }
+            }
+        }
+        Some(bytes)
+    }
+}
+
 #[inline(never)]
 fn run_commands(
     lua: &mut Lua,
@@ -366,18 +398,19 @@ fn run_commands(
     final_command: bool,
 ) -> Result<(), String> {
     let count = commands.len();
+    let mut payloads = inputs.iter();
     for (i, cmd) in commands.into_iter().enumerate() {
         match cmd {
-            Command::Eval(at, offset) => {
-                let code = &inputs[at][offset..];
+            Command::Eval(_, offset) => {
+                let code = &payloads.next().ok_or("missing command input")?[offset..];
                 if i + 1 == count && final_command {
                     lua.mark_final_script();
                 }
                 execute(lua, code, false, false, b"=(command line)")?;
             }
             Command::Warnings => lua.enable_warnings(true),
-            Command::Module(at, offset) => {
-                let spec = &inputs[at][offset..];
+            Command::Module(_, offset) => {
+                let spec = &payloads.next().ok_or("missing command input")?[offset..];
                 let (global, module) = if let Some(pos) = spec.iter().position(|b| *b == b'=') {
                     (&spec[..pos], &spec[pos + 1..])
                 } else {
@@ -478,39 +511,28 @@ fn run() -> Result<ExitCode, String> {
         .get(index)
         .filter(|p| literal || p.as_os_str() != std::ffi::OsStr::new("-"))
         .cloned();
-    // Only -e and -l can need their bytes after startup replaces arg.
-    // Retain the original prefix through the last such command. Transfer
-    // ordinary script arguments directly to Lua without a second owner.
     let argc = argv.len();
-    let retained = commands
-        .iter()
-        .rev()
-        .find_map(|cmd| match cmd {
-            Command::Eval(at, _) | Command::Module(at, _) => Some(*at + 1),
-            Command::Warnings => None,
-        })
-        .unwrap_or(0);
-    let mut inputs = Vec::with_capacity(retained);
-    let mut flags = host_flags.into_iter().peekable();
+    let mut inputs = CommandInputs {
+        hidden: &host_flags,
+        commands: &commands,
+        payloads: Vec::new(),
+    };
     let visible = argv.into_iter().enumerate().filter_map(|(i, arg)| {
-        let hidden = flags.next_if_eq(&i).is_some();
-        if hidden && i >= retained {
-            return None;
+        if i != 0 && i < index {
+            inputs.option(i, arg)
+        } else {
+            Some(Rc::new(arg.into_encoded_bytes()))
         }
-        let bytes = Rc::new(arg.into_encoded_bytes());
-        if i < retained {
-            inputs.push(Rc::clone(&bytes));
-        }
-        (!hidden).then_some(bytes)
     });
     lua.set_arg_strings(visible, script_index);
+    let payloads = inputs.payloads;
     let status = (|| -> Result<(), String> {
         let implicit_stdin = !has_eval && !version && !interactive;
         if use_env {
             startup(&mut lua, files)?;
         }
         if !commands.is_empty() {
-            run_commands(&mut lua, commands, &inputs, index == argc && !interactive)?;
+            run_commands(&mut lua, commands, &payloads, index == argc && !interactive)?;
         }
         if index < argc || implicit_stdin {
             let mut filename;
@@ -588,6 +610,38 @@ fn main() -> ExitCode {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn retain_only_command_payloads() {
+        use super::{Command, CommandInputs, Rc};
+        let mut inputs = CommandInputs {
+            hidden: &[1, 4],
+            commands: &[
+                Command::Warnings,
+                Command::Module(3, 2),
+                Command::Eval(6, 0),
+            ],
+            payloads: Vec::new(),
+        };
+        let visible: Vec<_> = [
+            "--allow-env",
+            "-W",
+            "-lm=math",
+            "--temp-files",
+            "-e",
+            "print(m)",
+        ]
+        .into_iter()
+        .enumerate()
+        .filter_map(|(i, arg)| inputs.option(i + 1, arg.into()))
+        .collect();
+        assert_eq!(visible.len(), 4);
+        assert_eq!(inputs.payloads.len(), 2);
+        assert!(Rc::ptr_eq(&inputs.payloads[0], &visible[1]));
+        assert!(Rc::ptr_eq(&inputs.payloads[1], &visible[3]));
+        assert_eq!(Rc::strong_count(&visible[0]), 1);
+        assert_eq!(Rc::strong_count(&visible[2]), 1);
+    }
+
     #[test]
     fn stdin_keeps_exact_prefix_and_spills_once() -> std::io::Result<()> {
         use std::borrow::Cow;

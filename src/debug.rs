@@ -619,6 +619,7 @@ impl DebugState {
             visit(value);
         }
         for (function, frame) in self.stack.iter().zip(&self.locals) {
+            frame.trace_original(&mut visit);
             if matches!(function, Value::Native("pcall" | "xpcall")) {
                 for (_, slot) in frame.bindings.iter() {
                     visit(&slot.borrow());
@@ -1041,6 +1042,7 @@ impl Lua {
         // VARARGPREP precedes the call hook. Its negative-index slots
         // already exist even though ntransfer counts only fixed arguments.
         let saved_extra = hidden_arguments.then(|| {
+            frame.enter_hidden(count);
             let tail = values.get(count..).unwrap_or_default();
             frame.replace_extra(super::locals::shared_extra(tail.to_vec()))
         });

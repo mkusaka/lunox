@@ -1568,14 +1568,26 @@ impl Lua {
         } else {
             host_buffering(fields)
         };
+        self.control_request(name, fields, request)
+    }
+
+    fn control_request<T>(&self, name: &str, fields: &[Value], request: Result<T>) -> Result<T> {
         request.map_err(|reason| {
             let message = match reason.as_str() {
+                "invalid buffer size" => return reason,
                 "integer expected" => self.base_type_error(name, 3, "number", fields.get(1)),
                 "number has no integer representation" => self.argument_error(name, 3, &reason),
                 _ => match filename(fields.first()) {
                     Ok(option) => {
-                        let option = String::from_utf8_lossy(crate::stdlib::option_name(&option));
-                        self.argument_error(name, 2, &format!("invalid option '{option}'"))
+                        // luaL_checkoption quotes bytes through the first
+                        // NUL, even when the option is not valid UTF-8.
+                        let detail = [
+                            b"invalid option '".as_slice(),
+                            crate::stdlib::option_name(&option),
+                            b"'",
+                        ]
+                        .concat();
+                        self.argument_detail(name, 2, &detail)
                     }
                     Err(_) => self.base_type_error(name, 2, "string", fields.first()),
                 },
@@ -1889,7 +1901,7 @@ impl Lua {
                 "reader.close" => return Ok(vec![Value::Nil, bytes("cannot close standard file")]),
                 "reader.seek" => return Ok(failure("illegal seek", 29)),
                 "reader.setvbuf" => {
-                    buffer_mode(&args[1..])?;
+                    self.control_request("setvbuf", &args[1..], buffer_mode(&args[1..]))?;
                     return Ok(vec![Value::Bool(true)]);
                 }
                 "reader.flush" if stdin => return Ok(vec![Value::Bool(true)]),
@@ -1990,7 +2002,9 @@ impl Lua {
                         Err(error) => io_failure(error),
                     });
                 }
-                "reader.setvbuf" if buffer_mode(args)?.0 != 0 => {
+                "reader.setvbuf"
+                    if self.control_request("setvbuf", args, buffer_mode(args))?.0 != 0 =>
+                {
                     return Ok(failure("live pipes are unbuffered", 22));
                 }
                 _ => {}
@@ -2099,7 +2113,7 @@ impl Lua {
             "reader.read" => {
                 cursor.read_checked(args, (!origin.is_cookie()).then_some(self), &origin)
             }
-            "reader.seek" => cursor.seek(args),
+            "reader.seek" => self.control_request("seek", args, cursor.seek(args)),
             #[cfg(feature = "c-host")]
             "reader.write" if !cursor.writable && self.peer.is_some() => {
                 for (index, arg) in args.iter().enumerate() {
@@ -2239,7 +2253,8 @@ impl Lua {
             }
             "reader.flush" => Ok(vec![Value::Bool(true)]),
             "reader.setvbuf" => {
-                (cursor.buffer_size, cursor.line_buffered) = buffer_mode(args)?;
+                (cursor.buffer_size, cursor.line_buffered) =
+                    self.control_request("setvbuf", args, buffer_mode(args))?;
                 Ok(vec![Value::Bool(true)])
             }
             _ => Err("unsupported read operation".into()),
@@ -2321,6 +2336,11 @@ mod tests {
             assert(f:seek("set\0cur", 2) == 2)
             assert(f:seek("cur\0set", 2) == 4)
             assert(not pcall(f.seek, f, "cu\0r"))
+            for _,method in ipairs{f.seek,f.setvbuf} do
+                local ok,msg=pcall(method,f,"\255(\0ignored")
+                assert(not ok and msg:find("invalid option '\255('",1,true))
+                assert(not msg:find("ignored",1,true))
+            end
             f:close()
             "#,
         )?;

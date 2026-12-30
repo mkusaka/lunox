@@ -148,3 +148,42 @@ for _, width in ipairs({1000000, 1000001, 1073741823}) do
     local success, failure = pcall(open, width, 1)
     assert(not success and failure:match("stack overflow$"))
 end
+
+-- Hidden varargs relocate the function. The abandoned function slot
+-- and cleared parameters are still mutable through the caller. Its
+-- last temporary and the callee's negative position share one cell.
+local function relocated(a, b, ...)
+    coroutine.yield()
+    return a, b, ...
+end
+local function caller(...)
+    local x, y, z = relocated(...)
+    return x, y, z
+end
+local function check_prefix(f)
+    local thread = coroutine.create(f)
+    assert(coroutine.resume(thread, 11, 22, 33))
+    local function read(i)
+        local label, value = debug.getlocal(thread, 2, i)
+        assert(label == "(temporary)")
+        return value
+    end
+    assert(read(2) == relocated and read(3) == nil and read(4) == nil)
+    assert(read(5) == 33 and debug.getlocal(thread, 2, 6) == nil)
+    assert(debug.setlocal(thread, 2, 2, {42}) == "(temporary)")
+    assert(debug.setlocal(thread, 2, 3, {43}) == "(temporary)")
+    assert(debug.setlocal(thread, 2, 5, 44) == "(temporary)")
+    collectgarbage()
+    assert(read(2)[1] == 42 and read(3)[1] == 43)
+    assert(select(2, debug.getlocal(thread, 1, -1)) == 44)
+    assert(debug.setlocal(thread, 1, -1, 45) == "(vararg)")
+    assert(read(5) == 45)
+    local ok, x, y, z = coroutine.resume(thread)
+    assert(ok and x == 11 and y == 22 and z == 45)
+end
+check_prefix(caller)
+for _, strip in ipairs({false, true}) do
+    local dumped = assert(load(string.dump(caller, strip)))
+    assert(debug.setupvalue(dumped, 1, relocated))
+    check_prefix(dumped)
+end

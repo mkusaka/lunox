@@ -38,3 +38,21 @@ local proxy = setmetatable({}, {
 })
 assert(os.time(proxy) == 951825600)
 print(table.concat(events, " "))
+
+-- In the UTC GNU reference, a supplied daylight-saving flag asks
+-- mktime to subtract one hour. Zero and the empty string are true
+-- in Lua. A second call sees the normalized false flag instead.
+for _,flag in ipairs{true,0,"",{}} do
+    local d={year=1970,month=1,day=1,hour=0,isdst=flag}
+    assert(os.time(d)==-3600)
+    assert(d.year==1969 and d.month==12 and d.day==31 and d.hour==23)
+    assert(d.isdst==false and os.time(d)==-3600)
+end
+local d={year=1970,month=1,day=1,hour=0,isdst=false}
+assert(os.time(d)==0 and d.hour==0 and d.isdst==false)
+
+-- A decimal overflowing the timestamp range and a hexadecimal
+-- integer wrapping to 1 have distinct interpretations.
+assert(os.date("!%S","\v +0x10000000000000001\r")=="01")
+assert(os.date("!%S","0x1.8p1")=="03")
+assert(not pcall(os.date,"!%S","9223372036854775808"))

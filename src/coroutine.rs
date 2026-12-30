@@ -453,21 +453,25 @@ impl Threads {
                         })
                         .peekable();
                     for (i, function) in debug.stack.iter().enumerate() {
-                        visit(function);
                         active += 1;
                         // Only the innermost callback exposes its slots
                         // in the editable API row below.
                         if i + 1 == debug.stack.len() {
+                            visit(function);
                             break;
                         }
                         if let Some((_, slots)) = parents.next_if(|(depth, _)| *depth == i + 1) {
+                            visit(function);
                             slots.iter().for_each(&mut visit);
                             active += slots.len();
                         } else if let Some(frame) = debug.locals.get(i) {
+                            visit(frame.original_function(function));
                             frame.visit_host_slots(function, |value| {
                                 visit(value);
                                 active += 1;
                             });
+                        } else {
+                            visit(function);
                         }
                     }
                 }

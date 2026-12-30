@@ -3615,6 +3615,7 @@ fn sweep_after_drain(
     // A lazy register prefix wins over materialized bindings.
     struct HostLocals {
         hidden:Option<(usize,Vec<Value>)>,
+        original:Vec<Value>,
         registers:Option<(Vec<Option<Value>>,usize)>,
         bindings:Vec<Option<Value>>,
     }
@@ -3656,32 +3657,42 @@ fn sweep_after_drain(
         }
     }
 
-    spec fn cleared(base:Seq<Value>,n:int) -> Seq<Value>
+    // Missing original cells are the old function and cleared parameters.
+    spec fn original_slot(slots:Seq<Value>,i:int,default_value:Value) -> Value {
+        if 0<=i<slots.len() {slots[i]} else {default_value}
+    }
+
+    spec fn original_row(base:Seq<Value>,slots:Seq<Value>,n:int) -> Seq<Value>
         decreases n
     {
-        if n<=0 {base} else {cleared(base,n-1).push(Value::Nil)}
+        if n<=0 {base} else {
+            original_row(base,slots,n-1).push(original_slot(slots,n,Value::Nil))
+        }
     }
 
     spec fn hidden_row(base:Seq<Value>,function:Value,frame:HostLocals) -> Seq<Value> {
+        let first=base.push(original_slot(frame.original@,0,function));
         match frame.hidden {
-            Some((fixed,extra))=>(cleared(base,fixed as int)+extra@).push(function),
-            None=>base,
+            Some((fixed,extra))=>(original_row(first,frame.original@,fixed as int)+extra@).push(function),
+            None=>first,
         }
     }
 
     fn read_hidden(out:&mut Vec<Value>,function:Value,frame:&HostLocals)
         ensures final(out)@==hidden_row(old(out)@,function,*frame),
     {
+        let slots=&frame.original;
+        out.push(if slots.len()==0 {function} else {slots[0]});
         let ghost base=out@;
         if let Some((fixed,extra))=&frame.hidden {
             let mut i=0usize;
             while i<*fixed
-                invariant i<=*fixed,out@==cleared(base,i as int),
+                invariant i<=*fixed,out@==original_row(base,slots@,i as int),
                 decreases *fixed-i
             {
-                out.push(Value::Nil);
-                assert(out@==cleared(base,i+1));
                 i+=1;
+                out.push(if i<slots.len() {slots[i]} else {Value::Nil});
+                assert(out@==original_row(base,slots@,i as int));
             }
             append_frame_group(out,extra.as_slice());
             out.push(function);
@@ -3728,10 +3739,10 @@ fn sweep_after_drain(
         decreases n
     {
         if n<=0 {Seq::empty()} else {
-            let base=(active_stack(functions,frames,groups,n-1)+groups[n-1]@).push(functions[n-1]);
+            let base=active_stack(functions,frames,groups,n-1)+groups[n-1]@;
             if n<=frames.len() {
                 host_local_values(hidden_row(base,functions[n-1],frames[n-1]),frames[n-1])
-            } else {base}
+            } else {base.push(functions[n-1])}
         }
     }
 
@@ -3771,11 +3782,10 @@ fn sweep_after_drain(
             append_frame_group(&mut roots,groups[i].as_slice());
             left=left.saturating_sub(groups[i].len());
             assert(parked_count(groups@,i+1)==parked_count(groups@,i as int)+groups@[i as int].len());
-            roots.push(functions[i]);
             if i<frames.len() {
                 read_hidden(&mut roots,functions[i],&frames[i]);
                 read_frame_slots(&mut roots,&frames[i]);
-            }
+            } else {roots.push(functions[i]);}
             assert(roots@==active_stack(functions@,frames@,groups@,i+1));
             i+=1;
         }
@@ -4497,7 +4507,7 @@ fn sweep_after_drain(
             if 0<=prior.0<parents.len() && parents[prior.0].0==n {
                 (prior.0+1,base+parents[prior.0].1@)
             } else if n<=frames.len() {
-                (prior.0,host_local_values(hidden_row(base,functions[n-1],frames[n-1]),frames[n-1]))
+                (prior.0,host_local_values(hidden_row(prior.1,functions[n-1],frames[n-1]),frames[n-1]))
             } else {(prior.0,base)}
         }
     }
@@ -4648,14 +4658,14 @@ fn sweep_after_drain(
                 (used as int,raw@)==suspended_slots(functions@,frames@,parents@,i as int),
             decreases functions.len()-i
         {
-            raw.push(functions[i]);
             if used<parents.len() && parents[used].0==i+1 {
+                raw.push(functions[i]);
                 append_frame_group(&mut raw,parents[used].1.as_slice());
                 used+=1;
             } else if i<frames.len() {
                 read_hidden(&mut raw,functions[i],&frames[i]);
                 read_frame_slots(&mut raw,&frames[i]);
-            }
+            } else {raw.push(functions[i]);}
             assert((used as int,raw@)==suspended_slots(functions@,frames@,parents@,i+1));
             i+=1;
         }

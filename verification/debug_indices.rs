@@ -505,3 +505,59 @@ fn setup(args:&[u64],raw:Option<i64>,slots:Option<&[Slot]>,heap:&mut [u64]) -> (
 
 #[path = "fragments/debug_join.rs"]
 mod debug_join;
+
+verus! {
+    fn hidden_offset(index: usize, live: usize, fixed: u8) -> (out: Option<(bool, usize)>)
+        ensures
+            out.is_none() == (index < live),
+            (live <= index <= live + fixed) ==> out == Some((true, (index-live) as usize)),
+            index > live + fixed ==> out == Some((false, (index-live-fixed-1) as usize)),
+    {
+        // START RUST
+        let Some(offset) = index.checked_sub(live) else {
+            return None;
+        };
+        if offset <= fixed as usize {
+            Some((true, offset))
+        } else {
+            Some((false, offset - fixed as usize - 1))
+        }
+        // END RUST
+    }
+
+    // The caller's visible registers end before the callee's old function.
+    // Each following position up to the relocated function is addressable.
+    fn relocated_slot(index: usize, live: usize, fixed: u8,
+                      prefix: &[Slot], extra: &[Slot]) -> (out: Option<Slot>)
+        requires prefix.len()==fixed+1,
+        ensures
+            out.is_some()==(live<=index<live+prefix.len()+extra.len()),
+            live<=index<live+prefix.len() ==> out==Some(prefix@[index-live]),
+            live+prefix.len()<=index<live+prefix.len()+extra.len() ==>
+                out==Some(extra@[index-live-prefix.len()]),
+    {
+        let Some((original, offset))=hidden_offset(index,live,fixed) else {return None;};
+        if original {
+            assert(index<=live+fixed);
+            assert(offset<prefix.len());
+            Some(prefix[offset])
+        } else if offset<extra.len() {
+            Some(extra[offset])
+        } else {None}
+    }
+
+    fn relocated_alias(index: usize, live: usize, fixed: u8, prefix: &[Slot], extra: &[Slot],
+                       entries: &[Local], pc: u32, regs: &[Slot], limit: usize, raw: i64) -> (out:(Option<Slot>,Option<Slot>))
+        requires
+            prefix.len()==fixed+1,
+            1<=-signed(raw)<=extra.len(),
+            index==live+prefix.len()-signed(raw)-1,
+        ensures
+            out.0==out.1, out.0==Some(extra@[-signed(raw)-1]),
+    {
+        let parent=relocated_slot(index,live,fixed,prefix,extra);
+        let child=select(entries,pc,regs,limit,extra,raw);
+        assert(parent==child);
+        (parent,child)
+    }
+}

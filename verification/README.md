@@ -1526,8 +1526,11 @@ readable locals, if present, before appending the current arguments.
 `read_frame_slots` uses the bounded register prefix when a lazy view
 exists, otherwise the binding sequence. A failed borrow contributes
 nothing and a readable nil still occupies a slot. For a hidden
-vararg frame, `read_hidden` inserts the cleared fixed parameters, the
-readable extras and the function copy before the current parameters.
+vararg frame, `read_hidden` emits the original function and cleared
+fixed parameters, readable extras and function copy before the current
+parameters. Debugger edits override only the corresponding original
+cells. The projection takes these edits as input and assumes a complete
+prefix of one plus the fixed count whenever the prefix is materialized.
 A packed vararg table already occupies an ordinary binding.
 
 `caller_slots` counts direct same-thread C calls, removes at most that
@@ -3246,6 +3249,17 @@ and out-of-range positions select none. Varargs are supplied after
 visibility filtering. The checker guards the materialization and
 access code. String decoding and mutation of shared cells are outside
 this projection.
+
+A hidden-vararg callee moves its function and fixed arguments past
+the extras. Beyond the caller's ordinary slots, `hidden_offset` and
+`relocated_slot` prove the split into original function, cleared
+parameters and extras, including the upper cutoff. `relocated_alias`
+shows that a positive position in the extra region and the matching
+negative callee position resolve to the same slot. This assumes the
+supplied caller limit and adjacent hidden frame. The Rust implementation
+materializes the discarded prefix only on a write and traces its edited
+values for active and suspended stacks. The vararg-replace fixture
+checks edits in both directions across collection and resumption.
 
 At level zero in the debug library's own thread, the argument view
 includes the explicit thread when present. The checked `temporary`

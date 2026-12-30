@@ -221,12 +221,81 @@ pub(super) struct Locals {
     pub(super) transfer: (usize, usize),
     pub(super) bindings: Bindings,
     extra: Option<Extra>,
-    #[cfg(feature = "c-host")]
-    hidden_fixed: Option<usize>,
+    hidden_fixed: Option<u8>,
+    original: Option<Box<[Value]>>,
     view: Option<RegisterView>,
 }
 
+// VARARGPREP moves the function past its arguments. The old function
+// and cleared parameters are distinct from the live copies. The extras
+// still alias the callee's negative positions.
+fn hidden_offset(index: usize, live: usize, fixed: u8) -> Option<(bool, usize)> {
+    let Some(offset) = index.checked_sub(live) else {
+        return None;
+    };
+    if offset <= fixed as usize {
+        Some((true, offset))
+    } else {
+        Some((false, offset - fixed as usize - 1))
+    }
+}
+
 impl Locals {
+    pub(super) fn enter_hidden(&mut self, count: usize) {
+        self.hidden_fixed = u8::try_from(count).ok();
+    }
+
+    pub(super) fn trace_original(&self, visit: &mut impl FnMut(&Value)) {
+        if let Some(slots) = &self.original {
+            slots.iter().for_each(visit);
+        }
+    }
+
+    #[cfg(feature = "c-host")]
+    pub(super) fn original_function<'a>(&'a self, function: &'a Value) -> &'a Value {
+        self.original.as_ref().map_or(function, |slots| &slots[0])
+    }
+
+    fn relocated(
+        &mut self,
+        function: &Value,
+        index: usize,
+        live: usize,
+        label: &str,
+        replacement: Option<Value>,
+    ) -> Option<Values> {
+        let fixed = self.hidden_fixed?;
+        let (prefix, offset) = hidden_offset(index, live, fixed)?;
+        if prefix {
+            // Ordinary calls need no allocation. The first debugger write
+            // makes the discarded prefix observable until this call ends.
+            if self.original.is_none() && replacement.is_none() {
+                let value = if offset == 0 {
+                    function.clone()
+                } else {
+                    Value::Nil
+                };
+                return Some(vec![bytes(label), value]);
+            }
+            let slots = self.original.get_or_insert_with(|| {
+                let mut slots = vec![Value::Nil; usize::from(fixed) + 1];
+                slots[0] = function.clone();
+                slots.into_boxed_slice()
+            });
+            return Some(edit_local(
+                bytes(label),
+                slots.get_mut(offset)?,
+                replacement,
+            ));
+        }
+        let mut values = self.extra.as_ref()?.borrow_mut();
+        Some(edit_local(
+            bytes(label),
+            values.get_mut(offset)?,
+            replacement,
+        ))
+    }
+
     pub(super) fn empty(bindings: Bindings) -> Self {
         Self {
             redirects: 0,
@@ -234,8 +303,8 @@ impl Locals {
             transfer: (0, 0),
             bindings,
             extra: None,
-            #[cfg(feature = "c-host")]
             hidden_fixed: None,
+            original: None,
             view: None,
         }
     }
@@ -243,11 +312,12 @@ impl Locals {
     pub(super) fn source(&mut self, env: &Env) {
         self.view = None;
         self.bindings = env.bindings.clone();
-        #[cfg(feature = "c-host")]
-        {
-            self.hidden_fixed = matches!(env.varargs, Varargs::Hidden(_))
-                .then(|| env.captured.as_ref().map_or(0, |f| f.params.len()));
-        }
+        self.hidden_fixed = match env.varargs {
+            Varargs::Hidden(_) => {
+                u8::try_from(env.captured.as_ref().map_or(0, |f| f.params.len())).ok()
+            }
+            _ => None,
+        };
         self.extra = match &env.varargs {
             Varargs::Hidden(args) => args.clone(),
             _ => None,
@@ -264,11 +334,7 @@ impl Locals {
         extra: Option<&Extra>,
         limit: usize,
     ) {
-        #[cfg(feature = "c-host")]
-        {
-            self.hidden_fixed =
-                (function.proto.flags & 1 != 0).then_some(usize::from(function.proto.num_params));
-        }
+        self.hidden_fixed = (function.proto.flags & 1 != 0).then_some(function.proto.num_params);
         self.extra = extra.filter(|_| function.proto.flags & 1 != 0).cloned();
         self.view = Some(RegisterView {
             function: function.clone(),
@@ -311,8 +377,12 @@ impl Locals {
         // Hidden varargs leave the original function and cleared fixed
         // arguments below the extras, then copy the function and params.
         if let Some(fixed) = self.hidden_fixed {
-            for _ in 0..fixed {
-                visit(&Value::Nil);
+            if let Some(slots) = &self.original {
+                slots[1..].iter().for_each(&mut visit);
+            } else {
+                for _ in 0..fixed {
+                    visit(&Value::Nil);
+                }
             }
             if let Some(extra) = &self.extra
                 && let Ok(values) = extra.try_borrow()
@@ -574,6 +644,19 @@ impl Lua {
                 let mut cells = window.cells.borrow_mut();
                 if let Some(slot) = cells.get_mut(cell) {
                     return Ok(edit_local(bytes("(temporary)"), slot, replacement));
+                }
+            }
+            let live = frame.bindings.len();
+            if n > 0 && level > 0 {
+                let label = match state.stack.iter().rev().nth(level) {
+                    Some(Value::Native(_)) => "(C temporary)",
+                    _ => "(temporary)",
+                };
+                if let Some(function) = state.stack.iter().rev().nth(level - 1)
+                    && let Some(child) = state.locals.iter_mut().rev().nth(level - 1)
+                    && let Some(values) = child.relocated(function, index, live, label, replacement)
+                {
+                    return Ok(values);
                 }
             }
             return Ok(vec![Value::Nil]);
