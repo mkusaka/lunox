@@ -95,7 +95,7 @@ The model does not verify conversion to IEEE 754 or numeric operations
 on these symbolic values. LEN reads a supplied byte length, with no
 proof that the token and length came from an actual string. TFORPREP
 swaps the control and closing slots and jumps to the iterator call.
-The trace must stop there because TFORCALL itself is outside the model.
+A scalar trace stops there. A mixed trace can execute TFORCALL and the following TFORLOOP.
 
 The numeric loop transitions use the same integer kernels as
 [loops.rs](loops.rs). They require both the jump target and control
@@ -233,10 +233,10 @@ and open SETLIST inputs.
 
 ## Mixed register and binding traces
 
-[interleave.rs](fragments/interleave.rs) composes four executable
+[interleave.rs](fragments/interleave.rs) composes five executable
 step functions in the same Verus unit. Any finite trace can interleave
-53 register tags, 11 binding tags, three hidden argument tags and two
-constructor tags, provided each executed step meets its fragment's
+53 register tags, 11 binding tags, three hidden argument tags, two
+constructor tags and two continuing call tags, provided each executed step meets its fragment's
 preconditions. A single program counter follows
 the actual branch and skip decisions of the model. The register window
 must occupy distinct consecutive cells starting at zero. Upvalues can
@@ -258,14 +258,38 @@ exactly the cells, table write log, next table identity and program
 counter specified by the
 recursive transition on this common store. This is a simulation between
 models. The runtime does not copy the register window this way. The
-proof leaves the representation of shared runtime cells open. Fixed
-calls and returns remain a separate theorem over the 53-tag fragment.
+proof leaves the representation of shared runtime cells open.
+
+### Mixed calls and exits
+
+[calls.rs](fragments/calls.rs) interprets an opaque token as an index
+into a fixed set of resolved, nonvariadic function templates. Each
+template has a register count, arity, constants, code and a fuel witness.
+The call proof builds a fresh register window, executes the existing
+53-tag scalar interpreter and checks the return instruction reached
+after that many steps. The witness supplies no result values.
+
+CALL takes B−1 arguments, discards excess arguments, fills missing
+parameters with nil and requests C−1 results. Its writes specify the
+value of every cell, including cleared dead temporaries in the caller
+and untouched cells outside the window. TFORCALL passes A+1 and A+3,
+keeps A+2 intact and writes C results starting at A+3. Both require
+fixed lists. A subsequent TFORLOOP uses the new control value.
+
+The `complete` theorem composes a mixed prefix with a terminal RETURN,
+RETURN0, RETURN1 or TAILCALL. It checks the final list of values and
+the accumulated table write log and allocation counter. A pure Lua
+tail target forwards the entire result list, with no continuation in
+the caller. There are no pending closers, open result lists, hooks,
+observable retired slots, native targets or suspended continuations.
+The callee cannot invoke another function or observe mutable caller
+state. Actual closure lookup and physical stack reuse remain open.
 
 ## Tags outside the mixed trace
 
-Of the 85 [wire tags](../src/opcode.rs), 69 can start a mixed-model
-step under the restrictions above. The remaining 16 include 12 primary
-operations and four suffix words. The count describes the model. Only
+Of the 85 [wire tags](../src/opcode.rs), 71 can start a continuing
+mixed-model step and four can end it under the restrictions above.
+The remaining ten include six primary operations and four suffix words. The count describes the model. Only
 the selected runtime bodies and dispatch arms listed above are compared
 directly with [bytevm.rs](../src/bytevm.rs).
 
@@ -274,9 +298,6 @@ directly with [bytevm.rs](../src/bytevm.rs).
 | 26, 27, 38, 39 | POWK, DIVK, POW, DIV | Floating-point conversion, exponentiation and division |
 | 46–48 | MMBIN, MMBINI, MMBINK | Arithmetic suffixes consumed on success. Operand reconstruction is checked separately, dynamic dispatch remains open |
 | 53 | CONCAT | Byte-string reduction is checked separately. String allocation and resumable metamethod calls remain open |
-| 68, 70–72 | CALL, RETURN, RETURN0, RETURN1 | Separate fixed-call theorem over a restricted callee. Mixed traces have no call stack or open result lists |
-| 69 | TAILCALL | Frame replacement and native tail-call continuations |
-| 76 | TFORCALL | Iterator invocation and placement of its results before TFORLOOP |
 | 79 | CLOSURE | Capture addresses are checked separately. Function creation and registration remain open |
 | 84 | EXTRAARG | Suffix consumed by LOADKX, NEWTABLE and extended SETLIST |
 

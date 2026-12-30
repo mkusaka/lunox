@@ -13,6 +13,9 @@ struct Address { table:usize, key:Value }
 struct Entry { at:Address, value:Value }
 
 struct Layout {
+    bodies:Vec<crate::Frame>,
+    arity:Vec<usize>,
+    budget:Vec<usize>,
     hidden:bool,
     fixed:usize,
     args:Vec<Value>,
@@ -315,3 +318,6 @@ mod capture;
 
 #[path = "constructor.rs"]
 mod constructor;
+
+#[path = "calls.rs"]
+mod calls;
