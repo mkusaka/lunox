@@ -1,6 +1,6 @@
 //! Pending CLOSE and RETURN across yielding normal close methods.
 use super::{CloseStack,Value};
-use crate::{sorted,drained};
+use crate::{sorted,drained,Slot};
 use vstd::prelude::*;
 
 verus! {
@@ -9,7 +9,7 @@ type PendingClose = Option<(usize, Option<Values>)>;
 
 enum CloseAction {
     Continue,
-    Call(Value),
+    Call(Slot),
     Return(Values),
 }
 

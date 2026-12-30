@@ -128,9 +128,13 @@ fn dispatch(ids:&Vec<usize>,reports:&Vec<Report>,active:&mut bool,
 verus! {
 #[derive(Clone,Copy,Structural,PartialEq,Eq)]
 enum Value { Nil, Token(u64) }
+// With live close registrations, Slot projects to a cell identity.
+// Static traces can equivalently project its value at dispatch.
+type Slot = Value;
+
 struct CloseStack {
     registers:Vec<usize>,
-    values:Vec<Value>,
+    values:Vec<Slot>,
 }
 
 spec fn sorted(regs:Seq<usize>) -> bool {
@@ -138,7 +142,7 @@ spec fn sorted(regs:Seq<usize>) -> bool {
 }
 
 impl CloseStack {
-    fn pop_from(&mut self, reg: usize) -> (out: Option<Value>)
+    fn pop_from(&mut self, reg: usize) -> (out: Option<Slot>)
         requires old(self).registers.len()==old(self).values.len(),
         ensures ({
             let regs=old(self).registers@;
@@ -297,3 +301,6 @@ fn quiet_snapshot(ids:&Vec<usize>,mts:&Vec<Option<usize>>,std:Standard,
 
 #[path = "fragments/protected.rs"]
 mod protected;
+
+#[path = "fragments/live_close.rs"]
+mod live_close;

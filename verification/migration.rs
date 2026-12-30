@@ -558,7 +558,7 @@ proof fn tally_entry(before:Seq<usize>,after:Seq<usize>,src:Items,
         counted(before,src,limit), live(src)<usize::MAX,
         before.len()==after.len(),
         chosen.is_some() ==> chosen.unwrap()<before.len(),
-        forall |i:nat| i<before.len() ==> (
+        forall |i:nat| #![trigger window(i,limit)] i<before.len() ==> (
             (chosen.is_some() && chosen.unwrap()==i) <==>
             (entry.1.is_some() && window(i,limit)<=entry.0<window(i+1,limit))),
         forall |j:int| 0<=j<before.len() ==> #[trigger] after[j] == before[j]

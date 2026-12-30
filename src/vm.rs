@@ -195,6 +195,35 @@ struct Closure {
     locals: HashMap<Rc<str>, Slot>,
 }
 
+// The native API can hand off a concrete value. Lua locals remain
+// mutable through the debugger until each individual close is invoked.
+trait CloseTarget: Sized {
+    fn root_all(roots: &mut gc::Roots, targets: &[Self]);
+    fn current(self) -> Value;
+}
+
+impl CloseTarget for Value {
+    fn root_all(roots: &mut gc::Roots, targets: &[Self]) {
+        roots.values(targets);
+    }
+
+    fn current(self) -> Value {
+        self
+    }
+}
+
+impl CloseTarget for Slot {
+    fn root_all(roots: &mut gc::Roots, targets: &[Self]) {
+        for slot in targets {
+            roots.slot(slot);
+        }
+    }
+
+    fn current(self) -> Value {
+        self.borrow().clone()
+    }
+}
+
 enum Operand {
     Live(Slot),
     Saved(Value),
@@ -1680,21 +1709,36 @@ impl Lua {
             .or_else(|| self.metamethod(&Value::Nil, "__call").map(|_| Value::Nil))
     }
 
+    fn needs_close(&self, name: &str, value: &Value) -> Result<bool> {
+        if !truth(value) {
+            return Ok(false);
+        }
+        if self.metamethod(value, "__close").is_none() {
+            return Err(format!("variable '{name}' got a non-closable value"));
+        }
+        Ok(true)
+    }
+
     fn register_close(&self, closers: &mut Values, name: &str, value: Value) -> Result<()> {
-        if truth(&value) {
-            if self.metamethod(&value, "__close").is_none() {
-                return Err(format!("variable '{name}' got a non-closable value"));
-            }
+        if self.needs_close(name, &value)? {
             closers.push(value);
         }
         Ok(())
     }
 
-    fn close_scope(&mut self, closers: Values, mut outcome: Result<Flow>) -> Result<Flow> {
+    fn close_scope(&mut self, closers: Values, outcome: Result<Flow>) -> Result<Flow> {
+        self.close_targets(closers, outcome)
+    }
+
+    fn close_targets<C: CloseTarget>(
+        &mut self,
+        closers: Vec<C>,
+        mut outcome: Result<Flow>,
+    ) -> Result<Flow> {
         if closers.is_empty() {
             return outcome;
         }
-        self.roots.values(&closers);
+        C::root_all(&mut self.roots, &closers);
         // A call in a return expression must finish before any surrounding
         // variables are closed. Preserve all results while unwinding.
         if let Ok(Flow::TailCall(f, args)) = outcome {
@@ -1735,12 +1779,12 @@ impl Lua {
         }
     }
 
-    fn unwind<T>(&mut self, closers: Values, mut outcome: Result<T>) -> Result<T> {
+    fn unwind<T, C: CloseTarget>(&mut self, closers: Vec<C>, mut outcome: Result<T>) -> Result<T> {
         let mark = self.roots.mark();
-        self.roots.values(&closers);
+        C::root_all(&mut self.roots, &closers);
         let mut shutdown = None;
         let mut clean_exit = false;
-        for value in closers.into_iter().rev() {
+        for target in closers.into_iter().rev() {
             // Closing the state unwinds the main thread as a normal return.
             // Suspend the exit guard only while running the cleanup methods.
             if let Some(request) = self.exit_request {
@@ -1758,6 +1802,7 @@ impl Lua {
             // A close method may itself run pcall. Keep the original error
             // out of the VM's pending slot until this invocation finishes.
             let pending = self.pending_error.take();
+            let value = target.current();
             let result = match self.close_metamethod(&value) {
                 Some(method) => {
                     let mut args = vec![value];
@@ -1820,7 +1865,7 @@ impl Lua {
                 locals.source(env);
             }
         }
-        self.close_scope(closers, result)
+        self.close_targets(closers, result)
     }
 
     fn for_in(
@@ -1830,6 +1875,7 @@ impl Lua {
         names: &[String],
         iter: &[Value],
         body: &Block,
+        close_slot: Option<&Slot>,
     ) -> Result<Flow> {
         let mut control = at(iter, 2);
         let mark = self.roots.mark();
@@ -1847,8 +1893,11 @@ impl Lua {
             }
             let mut scope = env.clone();
             for i in [0, 1, 3] {
-                Rc::make_mut(&mut scope.bindings)
-                    .push((Rc::from("(for state)"), Rc::new(RefCell::new(at(iter, i)))));
+                let cell = match (i, close_slot) {
+                    (3, Some(slot)) => slot.clone(),
+                    _ => Rc::new(RefCell::new(at(iter, i))),
+                };
+                Rc::make_mut(&mut scope.bindings).push((Rc::from("(for state)"), cell));
             }
             for (i, name) in names.iter().enumerate() {
                 scope.bind(name, at(&vals, i));
@@ -1861,7 +1910,12 @@ impl Lua {
         }
     }
 
-    fn statements(&mut self, env: &mut Env, block: &Block, closers: &mut Values) -> Result<Flow> {
+    fn statements(
+        &mut self,
+        env: &mut Env,
+        block: &Block,
+        closers: &mut Vec<Slot>,
+    ) -> Result<Flow> {
         let mark = self.roots.mark();
         let result = self.statement_loop(env, block, closers);
         self.roots.restore(mark);
@@ -1872,7 +1926,7 @@ impl Lua {
         &mut self,
         env: &mut Env,
         block: &Block,
-        closers: &mut Values,
+        closers: &mut Vec<Slot>,
     ) -> Result<Flow> {
         // Save slot identities, not the values in the slots. A backward jump
         // forgets locals declared after the label but retains earlier writes.
@@ -1883,7 +1937,7 @@ impl Lua {
         while let Some(stmt) = block.get(pc) {
             self.roots.restore(mark);
             self.roots.env(env);
-            self.roots.values(closers);
+            Slot::root_all(&mut self.roots, closers);
             self.tick()?;
             match stmt {
                 Stmt::Label(_) => seen_label = true,
@@ -1941,7 +1995,7 @@ impl Lua {
         Ok(Flow::Continue)
     }
 
-    fn statement(&mut self, env: &mut Env, stmt: &Stmt, closers: &mut Values) -> Result<Flow> {
+    fn statement(&mut self, env: &mut Env, stmt: &Stmt, closers: &mut Vec<Slot>) -> Result<Flow> {
         match stmt {
             Stmt::Label(_) => {}
             Stmt::Goto(label) => return Ok(Flow::Goto(label.clone())),
@@ -1979,12 +2033,18 @@ impl Lua {
             }
             Stmt::Local(names, exprs) | Stmt::CloseLocal(names, exprs, _) => {
                 let values = self.list(env, exprs)?;
-                if let Stmt::CloseLocal(_, _, index) = stmt {
+                let closing = if let Stmt::CloseLocal(_, _, index) = stmt {
                     let name = names.get(*index).ok_or("invalid close variable index")?;
-                    self.register_close(closers, name, at(&values, *index))?;
-                }
+                    self.needs_close(name, &at(&values, *index))?
+                        .then_some(*index)
+                } else {
+                    None
+                };
                 for (i, name) in names.iter().enumerate() {
                     env.bind(name, at(&values, i));
+                    if closing == Some(i) {
+                        closers.push(env.locals[name.as_str()].clone());
+                    }
                 }
             }
             Stmt::LocalFunction(name, expr) => {
@@ -2032,7 +2092,7 @@ impl Lua {
                     .statements(&mut scope, body, &mut pending)
                     .and_then(|flow| {
                         self.roots.env(&scope);
-                        self.roots.values(&pending);
+                        Slot::root_all(&mut self.roots, &pending);
                         if matches!(flow, Flow::Continue) {
                             self.statement_hook(env, stmt, false)?;
                         }
@@ -2049,7 +2109,7 @@ impl Lua {
                 {
                     locals.source(&scope);
                 }
-                let flow = self.close_scope(pending, result)?;
+                let flow = self.close_targets(pending, result)?;
                 self.roots.restore(mark);
                 match flow {
                     Flow::Continue => {}
@@ -2127,9 +2187,14 @@ impl Lua {
                 self.check_callable(&at(&iter, 0))
                     .map_err(|err| self.context(err, env, &Expr::Nil))?;
                 let mut pending = Vec::new();
-                self.register_close(&mut pending, "(for state)", at(&iter, 3))?;
-                let result = self.for_in(env, stmt, names, &iter, body);
-                let flow = self.close_scope(pending, result)?;
+                let close = at(&iter, 3);
+                if self.needs_close("(for state)", &close)? {
+                    let slot = Rc::new(RefCell::new(close));
+                    self.roots.slot(&slot);
+                    pending.push(slot);
+                }
+                let result = self.for_in(env, stmt, names, &iter, body, pending.first());
+                let flow = self.close_targets(pending, result)?;
                 if !matches!(flow, Flow::Continue) {
                     return Ok(flow);
                 }
@@ -2700,6 +2765,80 @@ mod warnings;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn close_methods_read_the_live_local_after_debug_writes() -> Result<()> {
+        let source = br#"
+            local mt={__close=function(self,e)
+                if self.update then
+                    local name=debug.setlocal(2,2,setmetatable({label='third'},getmetatable(self)))
+                    assert(name)
+                    collectgarbage()
+                else
+                    log=log..self.label..(e and "!" or ".")
+                end
+            end}
+            local function f(change,fail)
+                do
+                    local item <close> = setmetatable({label="first"},mt)
+                    assert(debug.setlocal(1,3,setmetatable({label="second"},mt)))
+                    if fail then error("fail",0) end
+                    if change then return true end
+                end
+                return false
+            end
+            for _,wrap in ipairs{false,true} do
+                log=""
+                local function go()
+                    assert(f(true,false))
+                    assert(not f(false,false))
+                    assert(not pcall(f,false,true))
+                end
+                if wrap then coroutine.wrap(go)() else go() end
+                assert(log=="second.second.second!")
+            end
+            local function g(returning)
+                do
+                    local outer <close> = setmetatable({label="first"},mt)
+                    local inner <close> = setmetatable({update=true},mt)
+                    if returning then return end
+                end
+            end
+            for _,wrap in ipairs{false,true} do
+                log=""
+                local function go()
+                    g(true)
+                    g(false)
+                end
+                if wrap then coroutine.wrap(go)() else go() end
+                assert(log=="third.third.")
+            end
+            local function iterate(_,i)
+                i = (i or 0)+1
+                if i<=2 then return i end
+            end
+            local function loop()
+                for i in iterate,nil,nil,setmetatable({label="first"},mt) do
+                    if i==1 then
+                        assert(debug.setlocal(1,3,setmetatable({label="second"},mt)))
+                    else
+                        collectgarbage()
+                        local _,item=debug.getlocal(1,3)
+                        assert(item.label=="second")
+                    end
+                end
+            end
+            log=""
+            loop()
+            coroutine.wrap(loop)()
+            assert(log=="second.second.")
+        "#;
+        Lua::new().run(source)?;
+        let p = crate::codegen::compile_chunk(source, b"=live-close")?;
+        crate::validate::validate(&p)?;
+        Lua::new().run_bytecode(&crate::chunk::dump(&p, false)?)?;
+        Ok(())
+    }
 
     #[test]
     fn only_the_owning_context_consumes_the_close_handler_marker() {

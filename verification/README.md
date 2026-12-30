@@ -82,6 +82,11 @@ or a parent upvalue in range. Root upvalues can come from the caller.
 Instruction-specific checks, including the variadic prologue, are
 separate and can reject a structurally valid tree.
 
+Kani checks the width against symbolic opcode families for arbitrary pairs
+of 32-bit words. It also checks the arithmetic event, left operand and
+right operand against the wire numbers, including both sign-reversed
+immediate forms. This does not prove the result of a guest metamethod.
+
 The source-checked `instruction_width` accepts only valid starts,
 reports the encoded width and requires the exact extension tag for a
 two-word operation. `checked_scan` derives the local contract for

@@ -1319,7 +1319,7 @@ impl Lua {
                 let size = count(if a < 0 { s.top() + 1 + a } else { a })?;
                 if closing.last().is_some_and(|&last| last > size) {
                     let start = closing.partition_point(|&slot| slot <= size);
-                    let values = closing
+                    let values: Vec<Value> = closing
                         .drain(start..)
                         .map(|slot| s.get(slot as i64))
                         .collect();

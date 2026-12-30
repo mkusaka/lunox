@@ -116,3 +116,18 @@ includes zero resources and failure in the last method. The proof
 assumes balanced nested execution with no change of owner. It does
 not establish that executing the guest handler in different debug or
 thread contexts produces equal outputs.
+
+### Live registrations
+
+Lua locals and generic-for resources can be replaced by `debug.setlocal`.
+A registration keeps its cell alive. Dispatch reads the current contents,
+including a replacement made by a previous close method.
+[The live close proof](fragments/live_close.rs) checks the production
+`rebind_closers` loop after CLOSE detaches captured registers. The
+untouched prefix retains its original cells, and every registration
+at or above the boundary points at its corresponding current register.
+`observe` composes this with reverse draining and projects each cell
+through the heap snapshot at its own callback. These snapshots may
+differ arbitrarily, subject to address validity. Static close traces
+project the cell to its value at dispatch. The proof abstracts over
+reference counting, register detachment, debugger writes and collection.

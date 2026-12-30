@@ -47,6 +47,46 @@ verus! {
         // END RUST
     }
 
+    fn line_tail(length: usize, newline: Option<usize>, capacity: usize) -> (tail: usize)
+        requires newline.is_some() ==> newline.unwrap() < length,
+        ensures
+            tail <= length,
+            capacity == 0 || newline.is_none() ==> tail == 0,
+            capacity > 0 ==> tail < capacity,
+            newline.is_some() ==> newline.unwrap() < length - tail,
+            newline.is_some() && length - newline.unwrap() - 1 < capacity
+                ==> tail == length - newline.unwrap() - 1,
+    {
+        // START RUST
+        match newline {
+            Some(i) if capacity > 0 => {
+                let suffix = length - i - 1;
+                if suffix < capacity {
+                    suffix
+                } else {
+                    suffix % capacity
+                }
+            }
+            _ => 0,
+        }
+        // END RUST
+    }
+
+    fn line_write_slices(start: usize, length: usize, newline: Option<usize>, capacity: usize)
+        -> (bounds: (usize, usize))
+        requires
+            start+length <= usize::MAX,
+            newline.is_some() ==> newline.unwrap() < length,
+        ensures
+            start <= bounds.0 <= start+length,
+            bounds.0-start == length-bounds.1,
+            start+length-bounds.0 == bounds.1,
+            newline.is_some() ==> start+newline.unwrap() < bounds.0,
+    {
+        let tail = line_tail(length,newline,capacity);
+        (start+length-tail,tail)
+    }
+
     fn advance_read(goal: usize, done: usize, received: usize) -> (next: Option<usize>)
         requires done < goal,
         ensures

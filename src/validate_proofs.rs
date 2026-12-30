@@ -97,3 +97,65 @@ fn open_adjacency_handles_all_pending_bases() {
         assert_eq!(next, output);
     }
 }
+
+// Independent wire oracle for the fast instruction and its metamethod
+// fallback. ADDI/SUB and SHRI/SHL reverse the signed immediate. In biased
+// encoding this requires a sum of 254, including the unpaired +128 case.
+#[kani::proof]
+fn fallback_pairs_respect_wire_events() {
+    let word: u32 = kani::any();
+    let other: u32 = kani::any();
+    let tag = word & 127;
+    kani::assume((21..=45).contains(&tag));
+    let event = other >> 24;
+    let lhs = (word >> 16) & 255;
+    let rhs = word >> 24;
+    let a = (other >> 7) & 255;
+    let b = (other >> 16) & 255;
+    let valid = match tag {
+        21 => (event == 6 && b == rhs) || (event == 7 && b + rhs == 254),
+        22..=31 => event == tag - 16 && b == rhs,
+        32 => event == 16 && b == rhs,
+        33 => (event == 17 && b == rhs) || (event == 16 && b + rhs == 254),
+        _ => event == tag - 28 && b == rhs,
+    };
+    let ins = Instruction(word);
+    let name = ins.opcode().unwrap();
+    let helper = Instruction(other);
+    let ok = check_helper(name, ins, helper).is_ok();
+    assert_eq!(ok, valid && lhs == a);
+    let width = instruction_width(&[word, other], 0);
+    let suffix = match tag {
+        21 | 32 | 33 => Opcode::Mmbini,
+        22..=31 => Opcode::Mmbink,
+        _ => Opcode::Mmbin,
+    };
+    assert_eq!(width == Some(2), helper.opcode() == Ok(suffix));
+    if ok && width.is_some() {
+        assert!((6..=17).contains(&helper.c()));
+        assert_eq!(helper.a(), ins.b());
+    }
+}
+
+#[kani::proof]
+fn instruction_pair_length_matches_wire_tags() {
+    let word = Instruction(kani::any());
+    let second = Instruction(kani::any());
+    use Opcode::*;
+    let required = match word.opcode() {
+        Err(_) | Ok(Extraarg | Mmbin | Mmbink | Mmbini) => None,
+        Ok(Loadkx | Newtable) => Some(Extraarg),
+        Ok(Setlist) if word.k() => Some(Extraarg),
+        Ok(Addi | Shli | Shri) => Some(Mmbini),
+        Ok(Addk | Subk | Mulk | Modk | Powk | Divk | Idivk | Bandk | Bork | Bxork) => Some(Mmbink),
+        Ok(Add | Sub | Mul | Mod | Pow | Div | Idiv | Band | Bor | Bxor | Shl | Shr) => Some(Mmbin),
+        _ => {
+            assert_eq!(instruction_width(&[word.0], 0), Some(1));
+            assert_eq!(instruction_width(&[word.0, second.0], 0), Some(1));
+            return;
+        }
+    };
+    assert_eq!(instruction_width(&[word.0], 0), None);
+    let expected = required.filter(|&op| second.opcode() == Ok(op)).map(|_| 2);
+    assert_eq!(instruction_width(&[word.0, second.0], 0), expected);
+}

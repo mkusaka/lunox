@@ -2,6 +2,9 @@
 #include <assert.h>
 #include <stdio.h>
 #include <string.h>
+#ifdef __GLIBC__
+#include <stdio_ext.h>
+#endif
 #include <lua.h>
 #include <lauxlib.h>
 #include <lualib.h>
@@ -20,6 +23,31 @@ static void check_description(lua_State *L) {
     else strcpy(expected,"file (closed)");
     assert(!strcmp(luaL_tolstring(L,-1,NULL),expected));
     lua_pop(L,1);
+}
+
+static void line_boundaries(lua_State *L) {
+    run(L,"assert(io.stdout:setvbuf('line'))");
+#ifdef __GLIBC__
+    assert(__flbf(stdout));
+#endif
+    run(L,"local path=os.tmpname(); local f=assert(io.open(path,'w')); "
+          "assert(f:setvbuf('line')); f:write('alpha\\nbeta'); "
+          "local r=assert(io.open(path)); local before=r:read('a'); r:close(); "
+          "f:flush(); r=assert(io.open(path)); local after=r:read('a'); r:close(); "
+          "f:close(); assert(os.remove(path)); "
+          "assert(before=='alpha\\n' and after=='alpha\\nbeta')");
+    run(L,"local f=assert(io.tmpfile()); f:write('xy'); f:seek('set'); "
+          "local nextline=f:lines(1,'?'); assert(not pcall(nextline)); "
+          "assert(f:seek()==1 and f:read(1)=='y'); "
+          "assert(f:read(1,'?')==nil); assert(nextline()==nil); "
+          "assert(f:close()); assert(not pcall(nextline)); "
+          "return io.stdout:lines('l')");
+    assert(lua_tocfunction(L,-1));
+    assert(lua_getupvalue(L,-1,4) && !strcmp(lua_tostring(L,-1),"l"));
+    lua_pop(L,2);
+    run(L,"local f=assert(io.tmpfile()); f:write('ab'); f:seek('set'); "
+          "local iter=f:lines(1); f=nil; collectgarbage(); "
+          "assert(iter()=='a'); collectgarbage(); assert(iter()=='b' and iter()==nil)");
 }
 
 static void line_closures(lua_State *L) {
@@ -89,6 +117,7 @@ int main(void) {
     lua_State *L=luaL_newstate();
     assert(L);
     luaL_openlibs(L);
+    line_boundaries(L);
     run(L,"return io.stderr");
     check_description(L);
     lua_pop(L,1);

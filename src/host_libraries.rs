@@ -103,6 +103,21 @@ impl Lua {
         }
         let command = i64::from(stderr) + 2 * i64::from(flush);
         send(201, command, data).map_err(std::io::Error::other)?;
+        Self::stream_result()
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(in super::super) fn host_setvbuf(
+        &mut self,
+        role: i64,
+        mode: i64,
+        size: usize,
+    ) -> std::io::Result<()> {
+        send(202, role + 3 * mode, &(size as u64).to_le_bytes()).map_err(std::io::Error::other)?;
+        Self::stream_result()
+    }
+
+    fn stream_result() -> std::io::Result<()> {
         let (op, error, _, reply) = receive()?;
         if op != "streamdone" || !reply.is_empty() {
             return Err(std::io::Error::other("invalid stream reply"));

@@ -311,6 +311,27 @@ static void read_quotas(lua_State *L,Ledger *ledger) {
     }
 }
 
+static void open_quotas(lua_State *L,Ledger *ledger) {
+    luaL_openselectedlibs(L,LUA_OSLIBK,0);
+    assert(!luaL_dostring(L,"path=os.tmpname(); local f=assert(first.open(path,'w')); "
+                          "f:write('preserved'); assert(f:close())"));
+    const char *scripts[]={
+        "return first.open(path,'w')",
+        "return first.open(path,'invalid')",
+        "return first.open(path..'.absent','r')"
+    };
+    for (size_t i=0;i<sizeof(scripts)/sizeof(*scripts);i++) {
+        assert(!luaL_loadstring(L,scripts[i]));
+        ledger->reject_tag=LUA_TUSERDATA;
+        int status=lua_pcall(L,0,1,0);
+        ledger->reject_tag=0;
+        assert(status==LUA_ERRMEM);
+        lua_pop(L,1);
+    }
+    assert(!luaL_dostring(L,"local f=assert(first.open(path,'r')); local data=f:read('a'); "
+                          "f:close(); assert(os.remove(path)); assert(data=='preserved')"));
+}
+
 /* Iterators expose the same callable C closure even on output streams.
  * A later invalid format is reached only after a successful read. */
 static void line_closures(lua_State *L, Ledger *ledger, FILE *file) {
@@ -396,6 +417,7 @@ static void io_quotas(void) {
     lua_pop(L,1);
     standard_descriptors(L);
     read_quotas(L,&ledger);
+    open_quotas(L,&ledger);
     lua_getglobal(L,"first");
     lua_getfield(L,1,"tmpfile");
     ledger.reject_tag=LUA_TUSERDATA;

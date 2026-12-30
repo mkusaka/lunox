@@ -528,6 +528,21 @@ impl Cursor {
     }
 }
 
+// A newline comes from rposition on the pending write.
+fn line_tail(length: usize, newline: Option<usize>, capacity: usize) -> usize {
+    match newline {
+        Some(i) if capacity > 0 => {
+            let suffix = length - i - 1;
+            if suffix < capacity {
+                suffix
+            } else {
+                suffix % capacity
+            }
+        }
+        _ => 0,
+    }
+}
+
 fn buffer_mode(args: &[Value]) -> Result<(usize, bool)> {
     let mode = filename(args.first())?;
     let mode = crate::stdlib::option_name(&mode);
@@ -841,15 +856,29 @@ impl Lua {
 
     fn add_reader(&mut self, data: Vec<u8>) -> Result<(Value, Handle)> {
         self.readers.usage.check_open(data.len())?;
-        let id = self.guest_table()?;
+        let reserved = self.reserve_host_file()?;
+        self.finish_reader(reserved, data)
+    }
+
+    fn reserve_host_file(&mut self) -> Result<Option<usize>> {
+        #[cfg(all(feature = "c-host", target_os = "linux"))]
+        if !self.readers.host_streams.is_empty() {
+            let id = self.guest_table()?;
+            self.allocate_host_stream(id, 3)?;
+            return Ok(Some(id));
+        }
+        Ok(None)
+    }
+
+    fn finish_reader(&mut self, reserved: Option<usize>, data: Vec<u8>) -> Result<(Value, Handle)> {
+        let id = match reserved {
+            Some(id) => id,
+            None => self.guest_table()?,
+        };
         let mt = self
             .readers
             .file_metatable
             .ok_or("file library unavailable")?;
-        #[cfg(all(feature = "c-host", target_os = "linux"))]
-        if !self.readers.host_streams.is_empty() {
-            self.allocate_host_stream(id, 3)?;
-        }
         self.install_metatable(id, mt);
         let handle = Cursor::handle(data, &self.readers.usage)?;
         self.readers.handles.insert(id, handle.clone());
@@ -917,6 +946,9 @@ impl Lua {
     }
 
     fn open_file(&mut self, path: Vec<u8>, mode: &[u8]) -> Result<Values> {
+        // io.open reserves its userdata before checking the mode or path.
+        // In particular, denial must never truncate an existing file.
+        let reserved = self.reserve_host_file()?;
         let mode = mode.strip_suffix(b"b").unwrap_or(mode);
         if !matches!(mode, b"r" | b"w" | b"a" | b"r+" | b"w+" | b"a+") {
             return Err("invalid mode".into());
@@ -925,7 +957,7 @@ impl Lua {
             && matches!(mode, b"w" | b"a")
             && matches!(path.as_slice(), b"/dev/null" | b"/dev/full")
         {
-            let (file, handle) = self.add_reader(Vec::new())?;
+            let (file, handle) = self.finish_reader(reserved, Vec::new())?;
             let mut state = handle.borrow_mut();
             let cursor = state.as_mut().ok_or("closed file")?;
             cursor.sink = Some(if path == b"/dev/null" {
@@ -959,7 +991,7 @@ impl Lua {
         }
         if writable {
             // The userdata needs one slot. Its metatable and methods are shared.
-            if self.table_budget == Some(0) {
+            if reserved.is_none() && self.table_budget == Some(0) {
                 return Err("table allocation budget exceeded".into());
             }
             let writer = self
@@ -979,7 +1011,7 @@ impl Lua {
                 return Ok(failure(&e, 13));
             }
         }
-        let (file, handle) = self.add_reader(data)?;
+        let (file, handle) = self.finish_reader(reserved, data)?;
         let mut state = handle.borrow_mut();
         let cursor = state.as_mut().ok_or("closed file")?;
         cursor.readable = mode[0] == b'r' || mode.ends_with(b"+");
@@ -1229,7 +1261,30 @@ impl Lua {
                 "reader.close" => return Ok(vec![Value::Nil, bytes("cannot close standard file")]),
                 "reader.seek" => return Ok(failure("illegal seek", 29)),
                 "reader.setvbuf" => {
-                    buffer_mode(&args[1..])?;
+                    let (_size, _line) = buffer_mode(&args[1..])?;
+                    #[cfg(all(feature = "c-host", target_os = "linux"))]
+                    if self.readers.host_streams.contains_key(id) {
+                        let role = if stdin {
+                            0
+                        } else if channel == self.stdout_id {
+                            1
+                        } else {
+                            2
+                        };
+                        let mode = if _line {
+                            2
+                        } else if crate::stdlib::option_name(&filename(args.get(1))?) == b"no" {
+                            0
+                        } else {
+                            1
+                        };
+                        if let Err(err) = self.host_setvbuf(role, mode, _size) {
+                            return Ok(failure(
+                                &err.to_string(),
+                                i64::from(err.raw_os_error().unwrap_or(5)),
+                            ));
+                        }
+                    }
                     return Ok(vec![Value::Bool(true)]);
                 }
                 "reader.flush" if stdin => return Ok(vec![Value::Bool(true)]),
@@ -1442,8 +1497,14 @@ impl Lua {
                 if !parts.is_empty() {
                     let end = start + parts.len();
                     let pending = cursor.pending.saturating_add(parts.len());
-                    let flush = pending >= cursor.buffer_size
-                        || (cursor.line_buffered && parts.contains(&b'\n'));
+                    let newline = cursor
+                        .line_buffered
+                        .then(|| parts.iter().rposition(|&b| b == b'\n'))
+                        .flatten();
+                    let flush = pending >= cursor.buffer_size || newline.is_some();
+                    // Keep the suffix following the last complete line
+                    // private until the next flush, even after a seek.
+                    let tail = line_tail(parts.len(), newline, cursor.buffer_size);
                     let old = cursor.data.len();
                     let growth = end.saturating_sub(old);
                     if flush && cursor.path.is_some() {
@@ -1455,10 +1516,12 @@ impl Lua {
                             .map_err(|_| "file allocation failed")?;
                         updated.extend_from_slice(&cursor.data);
                         updated.resize(old.max(end), 0);
-                        updated[start..end].copy_from_slice(&parts);
-                        if let Err(err) = cursor.commit(writer, &updated) {
+                        let visible = end - tail;
+                        updated[start..visible].copy_from_slice(&parts[..parts.len() - tail]);
+                        if let Err(err) = cursor.commit(writer, &updated[..old.max(visible)]) {
                             return Ok(failure(&err, 13));
                         }
+                        updated[visible..end].copy_from_slice(&parts[parts.len() - tail..]);
                         cursor.replace_data(updated);
                     } else {
                         cursor
@@ -1469,7 +1532,7 @@ impl Lua {
                         cursor.data[start..end].copy_from_slice(&parts);
                         cursor.usage.bytes.set(cursor.usage.bytes.get() + growth);
                     }
-                    cursor.pending = if flush { 0 } else { pending };
+                    cursor.pending = if flush { tail } else { pending };
                     cursor.position = end;
                 }
                 Ok(vec![Value::Userdata(*id)])

@@ -11,6 +11,7 @@ from textwrap import dedent, indent
 
 ROOT = Path(__file__).resolve().parents[1]
 KERNELS = [
+    ("bytevm", "fragments/live_close", "rebind_closers"),
     ("diagnostics", "redirect", "next_redirect"),
     ("vm", "fragments/ordinary", "begin_close_error"),
     ("vm", "fragments/ordinary", "record_close_success"),
@@ -66,6 +67,7 @@ KERNELS = [
     ("host_api", "host_stack", "thread_baseline"),
     ("host_api", "host_stack", "replace_stack"),
     ("host_api", "host_stack", "stack_target"),
+    ("reader", "host_input", "line_tail"),
     ("host_input", "host_input", "input_count"),
     ("host_input", "host_input", "pushback"),
     ("host_api", "host_input", "stdin_reply_fits"),
@@ -462,7 +464,9 @@ def check(module, model, name):
         if let Some(extra) = &self.varargs {
             extra.borrow().iter().for_each(&mut *visit);
         }
-        self.closers.values.iter().for_each(visit);
+        for cell in &self.closers.values {
+            visit(&cell.borrow());
+        }
     }""") != 1:
             raise ValueError("review bytevm roots against trace_frame")
         frame = (ROOT / "src/test_api.rs").read_text(encoding="utf8")
@@ -535,6 +539,26 @@ def check(module, model, name):
             if verus.count(loop) != 1:
                 raise ValueError("child_environment annotations changed")
             verus = verus.replace(loop, loop.splitlines()[0] + " {")
+    if name == "rebind_closers":
+        clauses = """        while i != 0
+            invariant
+                i<=registers.len()==cells.len()==old(cells).len(),
+                sorted(registers@),
+                forall |j:int| 0<=j<registers.len() ==> #[trigger] registers@[j]<current.len(),
+                forall |j:int| 0<=j<i ==> #[trigger] cells@[j]==old(cells)@[j],
+                forall |j:int| i<=j<registers.len() ==> #[trigger] cells@[j]==current@[registers@[j] as int]
+                    && registers@[j]>=base,
+            decreases i,
+        {"""
+        if verus.count(clauses) != 1:
+            raise ValueError("rebind_closers loop annotations changed")
+        verus = verus.replace(clauses, "        while i != 0 {")
+        for call in ("rebind_closers(&r.closers.registers, &mut r.closers.values, &r.regs, a)",
+                     "self.closers.pop_from(0).map(|cell| cell.borrow().clone())",
+                     "CloseAction::Call(cell) => {\n                    let value = cell.borrow().clone();",
+                     "for cell in &self.closers.values {\n            vm.roots.slot(cell);"):
+            if rust.count(call) != 1:
+                raise ValueError("close cell selection or roots changed")
     if name == "advance_close":
         for call in ("match advance_close(&mut r.closers, &mut r.closing)",
                      "vm.roots.values(pending_results(&self.closing));",

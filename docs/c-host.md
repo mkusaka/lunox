@@ -129,8 +129,14 @@ and control flow through callbacks.
   The [CBMC harness](../verification/host_bounds.c) checks reply sizes
   against C read buffers and progress of successful writes.
   Line iterators expose their file, format count, auto-close flag and
-  formats as C closure upvalues. Reconstructing an iterator with
+  formats as C closure upvalues. Invalid formats are checked when reached,
+  so a previous EOF suppresses them. Reconstructing an iterator with
   `lua_pushcclosure` shares the file cursor with the original.
+  Standard `setvbuf` requests reach the matching C stream. Virtual files
+  buffer Lua writes in the VM. Line mode exposes complete lines and keeps
+  a partial suffix pending. The [line tail proof](../verification/host_input.rs)
+  checks the split bounds given the last newline index. A custom allocator
+  can refuse `io.open` before the path is opened or truncated.
 * The OS library offers UTC calendar functions
   and the adapter uses [virtual temporary files](virtual-files.md). Opening
   the OS library exposes `os.exit`, which **terminates the embedding process**

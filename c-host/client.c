@@ -649,12 +649,23 @@ retry_request:
             input_reply(L,value);
             continue;
         }
-        if (status == 201) {
-            if (value<0 || value>3) abort();
-            FILE *stream=(value & 1) ? stderr : stdout;
-            int64_t error=drain_payload(L,(size_t)n,stream);
-            if (!error && (value & 2) && fflush(stream))
-                error=errno ? errno : EIO;
+        if (status == 201 || status == 202) {
+            int64_t error=0;
+            if (status==202) {
+                uint64_t size;
+                const int modes[]={_IONBF,_IOFBF,_IOLBF};
+                FILE *streams[]={stdin,stdout,stderr};
+                if (value<0 || value>=9 || n!=8 || !transfer(L->fd,&size,8,0)) abort();
+                errno=0;
+                if (setvbuf(streams[value%3],NULL,modes[value/3],(size_t)size))
+                    error=errno ? errno : EIO;
+            } else {
+                if (value<0 || value>3) abort();
+                FILE *stream=(value & 1) ? stderr : stdout;
+                error=drain_payload(L,(size_t)n,stream);
+                if (!error && (value & 2) && fflush(stream))
+                    error=errno ? errno : EIO;
+            }
             unsigned char reply[40]="streamdone";
             memcpy(reply+16,&error,8);
             if (!transfer(L->fd,reply,sizeof(reply),1)) abort();

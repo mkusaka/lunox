@@ -15,14 +15,14 @@ pub(super) enum ByteExit {
 #[derive(Default)]
 struct CloseStack {
     registers: Vec<usize>,
-    values: Values,
+    values: Vec<Slot>,
 }
 
 type PendingClose = Option<(usize, Option<Values>)>;
 
 enum CloseAction {
     Continue,
-    Call(Value),
+    Call(Slot),
     Return(Values),
 }
 
@@ -50,19 +50,37 @@ fn pending_results(pending: &PendingClose) -> &[Value] {
     }
 }
 
+fn rebind_closers(
+    registers: &[usize],
+    cells: &mut [Slot],
+    current: &[Slot],
+    base: usize,
+) -> Option<()> {
+    let mut i = registers.len();
+    while i != 0 {
+        i -= 1;
+        let reg = registers[i];
+        if reg < base {
+            return Some(());
+        }
+        *cells.get_mut(i)? = current.get(reg)?.clone();
+    }
+    Some(())
+}
+
 impl CloseStack {
-    fn add(&mut self, vm: &Lua, reg: usize, value: Value, name: &str) -> Result<()> {
+    fn add(&mut self, vm: &Lua, reg: usize, cell: &Slot, value: &Value, name: &str) -> Result<()> {
         if self.registers.last().is_some_and(|&last| last >= reg) {
             return Err("out of order to-be-closed register".into());
         }
-        vm.register_close(&mut self.values, name, value)?;
-        if self.values.len() > self.registers.len() {
+        if vm.needs_close(name, value)? {
+            self.values.push(cell.clone());
             self.registers.push(reg);
         }
         Ok(())
     }
 
-    fn pop_from(&mut self, reg: usize) -> Option<Value> {
+    fn pop_from(&mut self, reg: usize) -> Option<Slot> {
         if *self.registers.last()? < reg {
             return None;
         }
@@ -450,7 +468,9 @@ impl Frame {
         if let Some(extra) = &self.varargs {
             vm.roots.extra(extra);
         }
-        vm.roots.values(&self.closers.values);
+        for cell in &self.closers.values {
+            vm.roots.slot(cell);
+        }
         vm.roots.values(pending_results(&self.closing));
     }
 
@@ -465,7 +485,9 @@ impl Frame {
         if let Some(extra) = &self.varargs {
             extra.borrow().iter().for_each(&mut *visit);
         }
-        self.closers.values.iter().for_each(visit);
+        for cell in &self.closers.values {
+            visit(&cell.borrow());
+        }
     }
 
     pub(super) fn paused_hook(&self) -> bool {
@@ -503,7 +525,7 @@ impl Frame {
     }
 
     pub(super) fn next_closer(&mut self) -> Option<Value> {
-        self.closers.pop_from(0)
+        self.closers.pop_from(0).map(|cell| cell.borrow().clone())
     }
 
     pub(super) fn close<T>(self, vm: &mut Lua, outcome: Result<T>) -> Result<T> {
@@ -891,7 +913,8 @@ impl Lua {
                 self.gc_checkpoint();
             }
             match advance_close(&mut r.closers, &mut r.closing) {
-                CloseAction::Call(value) => {
+                CloseAction::Call(cell) => {
+                    let value = cell.borrow().clone();
                     if r.spill_extent != 0 {
                         r.materialize_spill();
                         r.refresh(self);
@@ -1263,8 +1286,14 @@ impl Lua {
                         .nth(a)
                         .and_then(|v| v.name.as_deref())
                         .unwrap_or(b"?");
-                    r.closers
-                        .add(self, a, r.read(a)?, &String::from_utf8_lossy(name))?;
+                    let cell = r.regs.get(a).ok_or("invalid register")?;
+                    r.closers.add(
+                        self,
+                        a,
+                        cell,
+                        &cell.borrow(),
+                        &String::from_utf8_lossy(name),
+                    )?;
                 }
                 Opcode::Close => {
                     for cell in Rc::make_mut(&mut r.regs)
@@ -1274,6 +1303,10 @@ impl Lua {
                         let v = cell.borrow().clone();
                         *cell = slot(v);
                     }
+                    // CLOSE detached the captured cells. Debugger writes
+                    // now address the new register cells, as do later closes.
+                    rebind_closers(&r.closers.registers, &mut r.closers.values, &r.regs, a)
+                        .ok_or("invalid close register")?;
                     r.closing = Some((a, None));
                     r.refresh(self);
                 }
@@ -1309,7 +1342,8 @@ impl Lua {
                 }
                 Opcode::Tforprep => {
                     let close = r.read(a + 3)?;
-                    r.closers.add(self, a + 2, close.clone(), "(for state)")?;
+                    r.closers
+                        .add(self, a + 2, &r.regs[a + 2], &close, "(for state)")?;
                     r.write(a + 3, r.read(a + 2)?)?;
                     r.write(a + 2, close)?;
                     r.jump(ins.bx() as i64)?;
