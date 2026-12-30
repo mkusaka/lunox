@@ -1,4 +1,4 @@
-use super::{Key, Value};
+use super::{Key, Value, storage::Table};
 
 // Classify raw binary64 bits independently of fract() and the range
 // conversion. Subnormal values are non-integral except for signed zero.
@@ -41,6 +41,52 @@ fn binary64_key_domains() {
         None => assert!(nan),
         _ => unreachable!(),
     }
+}
+
+// Link the actual normalization to the actual table routing. The
+// mathematical classifier recovers the offset from the raw bits
+// without using the Key returned by the implementation.
+#[kani::proof]
+fn normalized_numeric_keys_select_their_physical_offset() {
+    fn expected_offset(integer: i128) -> Option<usize> {
+        if integer >= 1 && integer <= usize::MAX as i128 {
+            Some((integer - 1) as usize)
+        } else {
+            None
+        }
+    }
+
+    let signed = kani::any::<i64>();
+    let stored = Key::new(Value::Int(signed)).unwrap();
+    assert_eq!(
+        Table::key_proof_offset(&stored),
+        expected_offset(signed as i128)
+    );
+
+    let bits = kani::any::<u64>();
+    let exponent = (bits >> 52) & 0x7ff;
+    let fraction = bits & ((1u64 << 52) - 1);
+    // Only positive, exact integers from 1 through i64::MAX can route
+    // to array slots. In particular, neither signed zero nor 2^63 fits.
+    let expected = if bits >> 63 == 0 && (1023..1086).contains(&exponent) {
+        let significand = (1u64 << 52) | fraction;
+        if exponent >= 1075 {
+            expected_offset((significand << (exponent - 1075)) as i128)
+        } else {
+            let shift = 1075 - exponent;
+            if fraction & ((1u64 << shift) - 1) == 0 {
+                expected_offset((significand >> shift) as i128)
+            } else {
+                None
+            }
+        }
+    } else {
+        None
+    };
+    let offset = Key::new(Value::Float(f64::from_bits(bits)))
+        .as_ref()
+        .and_then(Table::key_proof_offset);
+    assert_eq!(offset, expected);
 }
 
 // References with the same numeric identifier in separate namespaces

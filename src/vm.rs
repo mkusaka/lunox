@@ -2754,7 +2754,9 @@ impl Lua {
             {
                 // resume_target restores those C frames from failed_calls.
                 // Keep only the caller itself in the handler's capture.
-                trace.clear();
+                if self.debug_state.require_bridge.is_none() {
+                    trace.clear();
+                }
                 failure.require_peer = true;
             }
         }
@@ -2957,7 +2959,7 @@ impl Lua {
             // the representation before entry so effects occur only once.
             #[cfg(feature = "c-host")]
             if executable.is_none()
-                && self.direct_loader_frame()
+                && (self.direct_loader_frame() || self.bridge_entry())
                 && let Some(Some(closure)) = self.functions.get(id)
             {
                 executable = closure.compile_frame().ok().map(Rc::new);
@@ -4649,6 +4651,9 @@ impl Lua {
         if integer_slot == Some(3) && self.finalizing() {
             return Ok(vec![Value::Int(-1)]);
         }
+        #[cfg(feature = "c-host")]
+        let result = self.control_guest_gc(&args)?;
+        #[cfg(not(feature = "c-host"))]
         let result = self.control_gc(&args)?;
         #[cfg(all(feature = "c-host", target_os = "linux"))]
         if matches!(result, Value::Bytes(_)) {
@@ -4814,6 +4819,12 @@ impl Lua {
         let previous_trace = self.debug_state.failed.take();
         self.debug_state.failed = handler.as_ref().map(|_| Vec::new());
         self.native_depth += 1;
+        #[cfg(all(feature = "c-host", target_os = "linux"))]
+        if name == "call" {
+            self.debug_state.failed = Some(Vec::new());
+            self.debug_state.retry_depth = Some(self.native_depth);
+            self.debug_state.bridge_entry = Some(self.debug_state.stack.len());
+        }
         let active = handler.map(|function| self.active_handler(function, true));
         // An inner pcall must mask an outer xpcall as well.
         let previous = std::mem::replace(&mut self.close_handler, active);
@@ -4856,6 +4867,39 @@ impl Lua {
             }
         };
         self.native_depth -= 1;
+        #[cfg(all(feature = "c-host", target_os = "linux"))]
+        if name == "call" {
+            self.debug_state.retry_depth = Some(self.native_depth);
+            self.debug_state.bridge_entry = None;
+            if self
+                .threads
+                .peer_failure
+                .as_ref()
+                .is_some_and(|f| f.bridge_frame.is_some())
+            {
+                // The register frame owns the leaf's guards and locals.
+                self.debug_state.require_bridge = Some((1, 0));
+                return result;
+            }
+            if let Ok(values) = &result
+                && let [Value::Bool(false), error] = values.as_slice()
+                && self.debug_state.nested_base_throw()
+                && let Some(trace) = &self.debug_state.failed
+                && let Some(failure) = &mut self.threads.peer_failure
+                && failure.deferred.is_empty()
+            {
+                let mut slots: Values =
+                    self.debug_state.require_prefix.take().into_iter().collect();
+                slots.push(error.clone());
+                let api = test_stack::ApiStack::new(&[], slots)?;
+                failure
+                    .deferred
+                    .push(test_api::ApiContinuation::peer(api, vec![], None));
+                self.debug_state.require_bridge =
+                    Some((trace.len(), self.debug_state.require_closers.len()));
+                return result;
+            }
+        }
         self.debug_state.failed = previous_trace;
         result
     }

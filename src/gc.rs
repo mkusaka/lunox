@@ -1812,7 +1812,7 @@ impl Lua {
     // A host charge advances the next checkpoint, not the work quota.
     // Lua signals a pause only after the sweep, never at a minor step.
     #[cfg(feature = "c-host")]
-    fn host_gc_step(&mut self, size: i64) -> bool {
+    pub(super) fn host_gc_step(&mut self, size: i64) -> bool {
         if self.collector.mode == Mode::Generational {
             self.gc_step(0);
             return false;

@@ -347,6 +347,11 @@ int main(void) {
     }
     assert(!worker_interval(0,8u<<20,7000000));
     assert(!worker_interval(1,(8u<<20)-1,7000000));
+    assert(reply_frame_fits(LX_RESERVE_FINALIZERS,1000000,0,0,LUNOX_PAYLOAD_LIMIT));
+    assert(reply_frame_fits(LX_RESERVE_FINALIZERS,-1000000,0,0,LUNOX_PAYLOAD_LIMIT));
+    assert(!reply_frame_fits(LX_RESERVE_FINALIZERS,0,0,0,LUNOX_PAYLOAD_LIMIT));
+    assert(!reply_frame_fits(LX_RESERVE_FINALIZERS,INT64_MIN,0,0,LUNOX_PAYLOAD_LIMIT));
+    assert(!reply_frame_fits(LX_RESERVE_FINALIZERS,-1000001,0,0,LUNOX_PAYLOAD_LIMIT));
     assert(reply_frame_fits(LX_OPEN_FORMAT,1025,8,0,LUNOX_PAYLOAD_LIMIT));
     assert(!reply_frame_fits(LX_OPEN_FORMAT,1024,8,0,LUNOX_PAYLOAD_LIMIT));
     assert(!reply_frame_fits(LX_OPEN_FORMAT,1025,7,0,LUNOX_PAYLOAD_LIMIT));

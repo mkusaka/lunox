@@ -9,13 +9,18 @@ impl Lua {
         let Some(peer) = &mut self.peer else {
             return Ok(true);
         };
-        let Some(top) = peer.gc_top else {
+        let Some((top, c_collection)) = peer.gc_top else {
             return Ok(true);
         };
         if top > 1_000_000 {
             return Ok(false);
         }
-        send(Reply::ReserveFinalizers, top as i64, &[])?;
+        let top = top as i64;
+        send(
+            Reply::ReserveFinalizers,
+            if c_collection { top } else { -top },
+            &[],
+        )?;
         let (op, stack, frames, data) = super::receive().map_err(|e| e.to_string())?;
         if !matches!(op.as_str(), "reserved" | "deferred")
             || !data.is_empty()
@@ -29,6 +34,50 @@ impl Lua {
         peer.stack_bytes
             .insert(self.threads.current, (stack as usize, frames as usize));
         Ok(op == "reserved")
+    }
+
+    pub(in crate::vm) fn control_guest_gc(&mut self, args: &[Value]) -> Result<Value> {
+        let thread = self.threads.current;
+        let Some(peer) = self
+            .peer
+            .as_ref()
+            .filter(|peer| peer.call_bases.last().is_some_and(|(id, _)| *id == thread))
+        else {
+            return self.control_gc(args);
+        };
+        // The waiting API exchange belongs to this thread. Include the
+        // parked C prefix and the live Lua activations before reserving
+        // finalizer call records and stack space on the client.
+        let prefix = peer.gc_prefix(thread, self.debug_state.stack.len());
+        let top = prefix + self.vararg_top(args.len());
+        let previous = self.peer.as_mut().unwrap().gc_top.replace((top, false));
+        let result = self.control_gc(args);
+        self.peer.as_mut().unwrap().gc_top = previous;
+        result
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) fn host_gc_after_userdata(&mut self, stack: &[Value], bytes: usize) {
+        if self.gc_paused
+            || self.finalizing()
+            || !super::CHANNEL.with(|channel| channel.get().is_some())
+        {
+            return;
+        }
+        self.collector.charge(bytes);
+        if !self.collector.due() {
+            return;
+        }
+        let thread = self.threads.current;
+        let peer = self.peer.as_mut().unwrap();
+        let prefix = super::thread_prefix(&peer.call_bases, thread);
+        let previous = peer.gc_top.replace((prefix + 1 + stack.len(), false));
+        let mark = self.roots.mark();
+        self.roots.values(stack);
+        self.plan_host_step(stack);
+        self.host_gc_step(0);
+        self.roots.restore(mark);
+        self.peer.as_mut().unwrap().gc_top = previous;
     }
 
     // Each part is a synchronous callback. Keep the argument slots across

@@ -8452,6 +8452,102 @@ static void final_layout(int fail,int grown) {
     lua_close(L);
     assert(!log.ledger.bytes);
 }
+static void *guest_final_alloc(void *ud,void *p,size_t old,size_t size) {
+    FinalLedger *log=ud;
+    if (log->fail && p && size==1040) {
+        ++log->step;
+        return NULL;
+    }
+    return startup_alloc(&log->ledger,p,old,size);
+}
+
+static int guest_finalizer(lua_State *L) {
+    void *ud;
+    lua_getallocf(L,&ud);
+    FinalLedger *log=ud;
+    assert(lua_gettop(L)==1 && lua_istable(L,1));
+    assert(lua_gc(L,LUA_GCISRUNNING)==-1);
+    ++log->calls;
+    return 0;
+}
+
+typedef struct { int phase, finalized; } AutoFinalizer;
+
+static int automatic_finalizer(lua_State *L) {
+    AutoFinalizer *probe=lua_touserdata(L,lua_upvalueindex(1));
+    assert(lua_gettop(L)==1 && lua_istable(L,1));
+    assert(probe->phase==1 && !probe->finalized);
+    ++probe->finalized;
+    assert(lua_gc(L,LUA_GCISRUNNING)==-1);
+    void *nested=lua_newuserdatauv(L,32,0);
+    assert(lua_touserdata(L,-1)==nested && probe->finalized==1);
+    return 0;
+}
+
+static int allocate_while_collecting(lua_State *L) {
+    AutoFinalizer *probe=lua_touserdata(L,1);
+    // Publishing userdata while stopped must leave the finalizer pending.
+    (void)lua_newuserdatauv(L,1u<<20,0);
+    assert(!probe->finalized);
+    lua_pop(L,1);
+
+    probe->phase=1;
+    lua_gc(L,LUA_GCRESTART);
+    unsigned char *payload=lua_newuserdatauv(L,1u<<20,0);
+    assert(probe->finalized==1 && lua_touserdata(L,-1)==payload);
+    *payload=0x53;
+    probe->phase=2;
+    lua_gc(L,LUA_GCSTOP);
+    return 1;
+}
+
+static void automatic_userdata_finalizer(void) {
+    AutoFinalizer probe={0};
+    lua_State *L=luaL_newstate();
+    assert(L);
+    lua_gc(L,LUA_GCSTOP);
+    lua_gc(L,LUA_GCPARAM,LUA_GCPSTEPSIZE,0);
+    lua_newtable(L);
+    lua_newtable(L);
+    lua_pushlightuserdata(L,&probe);
+    lua_pushcclosure(L,automatic_finalizer,1);
+    lua_setfield(L,-2,"__gc");
+    lua_setmetatable(L,-2);
+    lua_pop(L,1);
+
+    lua_pushcfunction(L,allocate_while_collecting);
+    lua_pushlightuserdata(L,&probe);
+    assert(lua_pcall(L,1,1,0)==LUA_OK);
+    unsigned char *payload=lua_touserdata(L,-1);
+    assert(payload && *payload==0x53 && probe.finalized==1);
+    lua_close(L);
+    assert(probe.finalized==1);
+}
+
+static void guest_finalizer_reservation(void) {
+    FinalLedger log={0};
+    lua_State *L=lua_newstate(guest_final_alloc,&log,1);
+    assert(L);
+    lua_gc(L,LUA_GCSTOP);
+    luaL_openselectedlibs(L,LUA_GLIBK,0);
+    assert(luaL_loadstring(L,"return collectgarbage('collect')")==LUA_OK);
+    lua_newtable(L);
+    lua_newtable(L);
+    lua_pushcfunction(L,guest_finalizer);
+    lua_setfield(L,-2,"__gc");
+    lua_setmetatable(L,-2);
+    lua_pop(L,1);
+
+    log.fail=1;
+    assert(lua_pcall(L,0,0,0)==LUA_OK);
+    assert(!log.calls && log.step==1);
+    log.fail=0;
+    assert(lua_gc(L,LUA_GCCOLLECT)==0 && log.calls==1);
+    assert(lua_gc(L,LUA_GCCOLLECT)==0 && log.calls==1);
+    lua_close(L);
+    assert(!log.ledger.bytes);
+}
+
 typedef struct {
     StartupLedger ledger;
     int hold, count, ids[7];
@@ -8543,6 +8639,8 @@ static void alloc_test(void) {
     finalizer_order(1);
     for (int fail=0;fail<=3;fail++) final_layout(fail,0);
     final_layout(0,1);
+    guest_finalizer_reservation();
+    automatic_userdata_finalizer();
     frame_layout(0);
     frame_layout(1);
     direct_child_call();

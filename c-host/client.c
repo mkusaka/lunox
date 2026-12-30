@@ -442,9 +442,9 @@ static size_t shrink_callback_stack(lua_State *L,size_t top) {
 
 /* Sweep unused records before reserving the two spare CallInfos.
  * Bit 1 keeps the outer lua_gc from immediately sweeping them again. */
-static void reserve_finalizers(lua_State *L,size_t top) {
+static void reserve_finalizers(lua_State *L,size_t top,int c_collection) {
     sweep_frames(L);
-    (void)shrink_callback_stack(L,top);
+    if (c_collection) (void)shrink_callback_stack(L,top);
     size_t count;
     int ok=reserve_frames(L,&count);
     size_t capacity=stack_slots(L->stack.bytes);
@@ -460,7 +460,7 @@ static void reserve_finalizers(lua_State *L,size_t top) {
             L->callback_growth|=1;
         }
     }
-    L->callback_growth|=2;
+    if (c_collection) L->callback_growth|=2;
     unsigned char reply[40]={0};
     memcpy(reply,ok ? "reserved" : "deferred",8);
     int64_t stack=L->stack.bytes, frames=count*sizeof(CallFrame);
@@ -1346,7 +1346,9 @@ retry_request:
             continue;
         }
         if (status == LX_RESERVE_FINALIZERS) {
-            reserve_finalizers(L,(size_t)value);
+            /* A negative request comes from Lua collectgarbage, with
+             * no enclosing lua_gc to consume the sweep flag. */
+            reserve_finalizers(L,(size_t)(value<0 ? -value : value),value>0);
             continue;
         }
         if (status == LX_NEW_THREAD && !n) {

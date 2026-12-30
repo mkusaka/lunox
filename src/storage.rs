@@ -1014,6 +1014,11 @@ impl Table {
         None
     }
 
+    #[cfg(kani)]
+    pub(super) fn key_proof_offset(key: &Key) -> Option<usize> {
+        Self::offset(key)
+    }
+
     fn offset(key: &Key) -> Option<usize> {
         let Key::Int(n) = key else { return None };
         growth::array_offset(*n)

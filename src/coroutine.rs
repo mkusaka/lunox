@@ -179,6 +179,7 @@ pub(super) struct FailedCallback {
     base_error_depth: Option<usize>,
     pub(super) failed_calls: Values,
     pub(super) require_frame: Option<Box<Frame>>,
+    pub(super) bridge_frame: Option<Box<Frame>>,
     pub(super) require_peer: bool,
     pub(super) deferred: Vec<super::test_api::ApiContinuation>,
 }
@@ -300,6 +301,13 @@ impl Threads {
                         if base == target)
                 });
                 let Some(position) = position else {
+                    let level = if let Some((inner, _)) =
+                        self.debug.get(&id).and_then(|debug| debug.require_bridge)
+                    {
+                        level.checked_sub(inner)?.checked_add(1)?
+                    } else {
+                        level
+                    };
                     if failed
                         && let Some(Activation::Api(frame)) = stack.iter_mut().rev().nth(level)
                         && frame.direct
@@ -515,6 +523,10 @@ impl Threads {
         {
             failure.failed_calls.iter().for_each(&mut visit);
             if let Some(frame) = &failure.require_frame {
+                frame.trace(&mut visit);
+            }
+            #[cfg(target_os = "linux")]
+            if let Some(frame) = &failure.bridge_frame {
                 frame.trace(&mut visit);
             }
             for frame in &failure.deferred {
@@ -1497,7 +1509,18 @@ impl Lua {
                 } else {
                     Vec::new()
                 };
+                #[cfg(target_os = "linux")]
+                if let Some(leaf) = &frame.bridge_frame
+                    && let Some(caller) = frame.deferred.first_mut()
+                {
+                    // The C caller forwarded the leaf's diagnostic. Expose
+                    // the real Lua register row and remove that duplicate.
+                    let error = caller.peer_values().pop();
+                    slots = leaf.bridge_error_slots();
+                    slots.extend(error);
+                }
                 if !self.threads.closing_self()
+                    && frame.bridge_frame.is_none()
                     && let Some(inner) = frame.deferred.first_mut()
                 {
                     inner.swap_peer_slots(&mut slots);
@@ -1520,6 +1543,7 @@ impl Lua {
                         self.debug_state.push(function);
                     }
                 } else if !self.threads.closing_self()
+                    && frame.bridge_frame.is_none()
                     && self.pending_error.is_none()
                     && let Some(Activation::Lua(inner)) = stack.last_mut()
                     && let Some(registers) = inner.host_error_slots(&mut self.debug_state, message)
@@ -1536,6 +1560,10 @@ impl Lua {
                 for pending in frame.deferred.into_iter().rev() {
                     pending.trace(|v| self.roots.value(v));
                     stack.push(Activation::Api(Box::new(pending)));
+                }
+                #[cfg(target_os = "linux")]
+                if let Some(leaf) = frame.bridge_frame {
+                    stack.push(Activation::Lua(leaf));
                 }
                 self.threads.test_slots.insert(id, slots);
             }
@@ -1623,6 +1651,12 @@ impl Lua {
         #[cfg(all(feature = "c-host", target_os = "linux"))]
         for marker in &markers {
             self.roots.slot(marker);
+        }
+        #[cfg(all(feature = "c-host", target_os = "linux"))]
+        if let Some((_, count)) = self.debug_state.require_bridge.take() {
+            // The nested Lua scope sits above the C caller's own slots.
+            let inner = markers.drain(..count).rev().collect();
+            outcome = self.unwind(inner, outcome);
         }
         // Visit every boundary, including zero after the last pop.
         // A pending require buffer may need closing on an empty stack.
@@ -2731,6 +2765,16 @@ fn resume_count(entered: bool, yielded: bool, top: usize, n: usize) -> Option<i6
 
 #[cfg(feature = "c-host")]
 impl Lua {
+    pub(super) fn bridge_entry(&self) -> bool {
+        #[cfg(target_os = "linux")]
+        if let Some(base) = self.debug_state.bridge_entry {
+            return self.debug_state.stack.len() == base + 1
+                && self.debug_state.retry_depth == Some(self.native_depth)
+                && self.debug_state.failed.as_ref().is_some_and(Vec::is_empty);
+        }
+        false
+    }
+
     pub(super) fn direct_loader_frame(&self) -> bool {
         self.debug_state.require_base.is_some_and(|base| {
             self.debug_state.stack.len().checked_sub(2) == Some(base)
@@ -2772,7 +2816,12 @@ impl Lua {
             .is_some_and(|frame| frame.require_peer);
         // resume_target restores the peer from failed_calls. Keep the Lua
         // loaders and intervening require frames in the handler trace.
-        if peer
+        if peer && self.debug_state.require_bridge.is_some() {
+            // The full trace already contains the failed C caller.
+            if let Some(frame) = &mut self.threads.peer_failure {
+                frame.failed_calls.pop();
+            }
+        } else if peer
             && let Some(trace) = &mut self.debug_state.failed
             && trace.len() > 1
         {

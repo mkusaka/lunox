@@ -1005,6 +1005,7 @@ impl FailedCallback {
             return outcome;
         }"""
         expose = """                if !self.threads.closing_self()
+                    && frame.bridge_frame.is_none()
                     && let Some(inner) = frame.deferred.first_mut()
                 {
                     inner.swap_peer_slots(&mut slots);"""
@@ -2744,7 +2745,7 @@ impl HostStrings {
                 raise ValueError("review sweep saturation assertions")
             verus = verus.replace(line + "\n", "")
     if name == "step_credit":
-        host = """    fn host_gc_step(&mut self, size: i64) -> bool {
+        host = """    pub(super) fn host_gc_step(&mut self, size: i64) -> bool {
         if self.collector.mode == Mode::Generational {
             self.gc_step(0);
             return false;
@@ -3227,6 +3228,10 @@ impl HostStrings {
         {
             failure.failed_calls.iter().for_each(&mut visit);
             if let Some(frame) = &failure.require_frame {
+                frame.trace(&mut visit);
+            }
+            #[cfg(target_os = "linux")]
+            if let Some(frame) = &failure.bridge_frame {
                 frame.trace(&mut visit);
             }
             for frame in &failure.deferred {
@@ -4698,6 +4703,12 @@ impl HostStrings {
         #[cfg(all(feature = "c-host", target_os = "linux"))]
         for marker in &markers {
             self.roots.slot(marker);
+        }
+        #[cfg(all(feature = "c-host", target_os = "linux"))]
+        if let Some((_, count)) = self.debug_state.require_bridge.take() {
+            // The nested Lua scope sits above the C caller's own slots.
+            let inner = markers.drain(..count).rev().collect();
+            outcome = self.unwind(inner, outcome);
         }
         // Visit every boundary, including zero after the last pop.
         // A pending require buffer may need closing on an empty stack.
@@ -6371,6 +6382,63 @@ let method = method?;
                 or numeric.count("decimal_integer(unsigned.as_bytes(), negative)") != 1):
             raise ValueError("decimal integer conversion routing changed")
     if name == "migration_slot":
+        vm = (ROOT / "src/vm.rs").read_text(encoding="utf8")
+        stdlib = (ROOT / "src/stdlib.rs").read_text(encoding="utf8")
+        byte_key = (ROOT / "src/byte_key.rs").read_text(encoding="utf8")
+        actual_keys = re.findall(
+            r"^#\[derive\(Clone, Eq, PartialEq, Ord, PartialOrd, Hash\)\]\nenum KeyRef<'a> \{(.*?)^\}",
+            vm, re.M | re.S,
+        )
+        projected_keys = re.findall(r"^enum NormalizedKey \{(.*?)^\}", verus, re.M | re.S)
+        if len(actual_keys) != 1 or len(projected_keys) != 1:
+            raise ValueError("expected matching concrete and projected migration key variants")
+        schema = actual_keys[0].replace("Bytes(byte_key::ByteKey<'a>)", "Bytes(Seq<u8>)")
+        schema = schema.replace("Native(&'static str)", "Native(Seq<u8>)")
+        if schema != projected_keys[0]:
+            raise ValueError("review migration key namespace and payload projection")
+        normalize = """    fn new(v: Value) -> Option<Self> {
+        Some(match v {
+            Value::Nil => return None,
+            Value::Float(x) if x.is_nan() => return None,
+            Value::Float(x) => match crate::stdlib::exact_int(x) {
+                Some(i) => Self::Int(i),
+                None => Self::Float(x.to_bits()),
+            },
+            Value::Bool(x) => Self::Bool(x),
+            Value::Int(x) => Self::Int(x),
+            Value::Bytes(x) => Self::shared(x),
+            Value::Table(x) => Self::Table(x),
+            Value::Userdata(x) => Self::Userdata(x),
+            Value::Function(x) => Self::Function(x),
+            Value::Thread(x) => Self::Thread(x),
+            Value::Native(x) => Self::Native(x),
+            Value::UpvalueId(x) => Self::UpvalueId(x),
+        })
+    }"""
+        exact_key_integer = """pub(crate) fn exact_int(n: f64) -> Option<i64> {
+    ((i64::MIN as f64..-(i64::MIN as f64)).contains(&n) && n.fract() == 0.0).then_some(n as i64)
+}"""
+        byte_equality = """impl PartialEq for ByteKey<'_> {
+    fn eq(&self, other: &Self) -> bool {
+        self.as_slice() == other.as_slice()
+    }
+}"""
+        if (vm.count(normalize) != 1 or stdlib.count(exact_key_integer) != 1
+                or byte_key.count(byte_equality) != 1):
+            raise ValueError("review normalized numeric keys and borrowed/shared byte equality")
+        key_harnesses = (ROOT / "src/key_proofs.rs").read_text(encoding="utf8")
+        harness_offset = """    #[cfg(kani)]
+    pub(super) fn key_proof_offset(key: &Key) -> Option<usize> {
+        Self::offset(key)
+    }"""
+        harness_route = """    let offset = Key::new(Value::Float(f64::from_bits(bits)))
+        .as_ref()
+        .and_then(Table::key_proof_offset);
+    assert_eq!(offset, expected);"""
+        if (rust.count(harness_offset) != 1
+                or key_harnesses.count("fn normalized_numeric_keys_select_their_physical_offset()") != 1
+                or key_harnesses.count(harness_route) != 1):
+            raise ValueError("review the Kani normalization-to-array offset bridge")
         checked_total = '        let total = self.live.checked_add(1).ok_or("table overflow")?;'
         if rust.count("\n" + checked_total + "\n") != 1:
             raise ValueError("review the representable live total for table migration")
@@ -7907,6 +7975,8 @@ def check_handler_frames():
     for module, signature in (
         ("traceback", "pub(in crate::vm) fn restore_handler_frames"),
         ("coroutine", "fn finish_require_trace"),
+        ("coroutine", "pub(super) fn bridge_entry"),
+        ("bytevm", "pub(super) fn bridge_error_slots"),
         ("host_api", "pub(super) fn host_callback"),
         ("debug", "pub(super) fn nested_base_throw"),
         ("debug", "pub(super) fn sole_base_throw"),
@@ -7931,6 +8001,15 @@ def check_handler_frames():
         ("host_api", "host_finish_failure"),
         ("host_api", "host_protection_step"),
         ("coroutine", "protected_loader_capture"),
+        ("host_api", "require_bridge_dispatch"),
+        ("vm", "require_bridge_capture"),
+        ("vm", "require_bridge_entry"),
+        ("bytevm", "require_bridge_leaf"),
+        ("coroutine", "require_bridge_resume_slots"),
+        ("coroutine", "require_bridge_resume_stack"),
+        ("coroutine", "require_bridge_roots"),
+        ("coroutine", "require_bridge_close"),
+        ("coroutine", "require_bridge_level"),
     ):
         rust = (ROOT / f"src/{module}.rs").read_text(encoding="utf8")
         marker = rf"^// BEGIN {name}\n(.*?)^// END {name}$"
@@ -7940,7 +8019,7 @@ def check_handler_frames():
         excerpt = "\n".join(line.removeprefix("// ") if line != "//" else ""
                             for line in blocks[0].splitlines())
         if dedent(rust).count(excerpt) != 1 and not any(
-            rust.count(indent(excerpt, " " * width)) == 1 for width in (8, 12, 24)
+            rust.count(indent(excerpt, " " * width)) == 1 for width in (8, 12, 16, 20, 24)
         ):
             raise ValueError(f"review protected peer boundary in {name}")
     for module, branch in (

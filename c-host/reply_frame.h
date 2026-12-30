@@ -86,7 +86,7 @@ static inline int reply_frame_fits(int64_t status, int64_t value, int64_t n,
     case LX_BEGIN_READ: case LX_FILE_STATE:
         return n == 0;
     case LX_GROW_READ: return !n || (n==LUNOX_FILE_BLOCK && value==n);
-    case LX_RESERVE_FINALIZERS: return !n && value > 0 && value <= 1000000;
+    case LX_RESERVE_FINALIZERS: return !n && value && value >= -1000000 && value <= 1000000;
     case LX_WARNING: return value == 0 || value == 1;
     case LX_NEW_THREAD: return n == 0 && value > 0;
     case LX_STRING_COPY: return 1;  /* includes the first empty string */

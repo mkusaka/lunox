@@ -79,7 +79,8 @@ pub(super) struct Peer {
     streams: std::collections::HashMap<i64, host_random::Stream>,
     patterns: std::collections::HashMap<i64, host_gmatch::IteratorFn>,
     thread_handles: std::collections::HashSet<usize>,
-    gc_top: Option<usize>,
+    // The bool identifies an active C lua_gc request.
+    gc_top: Option<(usize, bool)>,
     stack_bytes: std::collections::HashMap<usize, (usize, usize)>,
     // Coroutine and stack prefix beneath a direct host call.
     call_bases: Vec<(usize, usize)>,
@@ -2061,7 +2062,26 @@ impl Lua {
             "xpcall"
         };
         let outer = std::mem::take(&mut self.handler_exhausted);
-        let result = self.native(f, args);
+        #[cfg(target_os = "linux")]
+        let bridge = op == "call"
+            && f == "pcall"
+            && self.debug_state.require_base.is_some()
+            && self.debug_state.retry_depth == Some(self.native_depth)
+            && self.debug_state.failed.as_ref().is_some_and(Vec::is_empty)
+            && self.threads.peer_failure.as_ref().is_some_and(|frame| {
+                frame.id == self.threads.current
+                    && frame.unprotected == self.debug_state.stack.len()
+                    && frame.deferred.is_empty()
+            })
+            && matches!(args.first(), Some(Function(id)) if self.byte_functions.contains_key(id)
+                || self.functions.get(*id).is_some_and(Option::is_some));
+        #[cfg(not(target_os = "linux"))]
+        let bridge = false;
+        let result = if bridge {
+            self.native_protected("call", args, None)
+        } else {
+            self.native(f, args)
+        };
         let exhausted = std::mem::replace(&mut self.handler_exhausted, outer);
         let mut r = result?.into_iter();
         if r.next() == Some(Bool(true)) {
@@ -2146,6 +2166,13 @@ impl Lua {
                     .objects
                     .insert(id, (handle, size, slots));
                 s.values.push(Userdata(id));
+                #[cfg(target_os = "linux")]
+                if op == "ud" {
+                    // The arena already accounts for the backing slot.
+                    // Check GC only after the C block is visible and rooted.
+                    let payload = size.saturating_add(slots * 16);
+                    self.host_gc_after_userdata(&s.values, payload);
+                }
             }
             "udid" => {
                 if let Userdata(id) = x
@@ -2595,7 +2622,7 @@ impl Lua {
             "gc" => {
                 let peer = self.peer.as_mut().unwrap();
                 let prefix = thread_prefix(&peer.call_bases, self.threads.current);
-                let previous = peer.gc_top.replace(prefix + 1 + s.values.len());
+                let previous = peer.gc_top.replace((prefix + 1 + s.values.len(), true));
                 if a == 5 {
                     self.plan_host_step(&s.values);
                 }

@@ -509,6 +509,11 @@ fn open_top(start: usize, results: usize) -> Option<usize> {
 mod verification;
 
 impl Frame {
+    #[cfg(all(feature = "c-host", target_os = "linux"))]
+    pub(super) fn bridge_error_slots(&self) -> Values {
+        self.regs.iter().map(|slot| slot.borrow().clone()).collect()
+    }
+
     // A failing instruction leaves the active registers below the error
     // object. luaG_typeerror can also leave the operand description on
     // that stack. Recover it only for an actual fault in this Lua frame.
@@ -1244,6 +1249,24 @@ impl Lua {
         let mut frame = Frame::new(f, args)?;
         frame.owner = owner;
         let result = self.run_frame(&mut frame);
+        #[cfg(all(feature = "c-host", target_os = "linux"))]
+        if result.is_err()
+            && self.bridge_entry()
+            && self.pending_error.is_none()
+            && owner.is_some()
+            && !frame.normal_close()
+            && !self.threads.closing_self()
+            && let Some(failure) = &mut self.threads.peer_failure
+            && failure.id == self.threads.current
+            && failure.deferred.is_empty()
+        {
+            if let Some(mark) = frame.mark.take() {
+                self.roots.restore(mark);
+            }
+            frame.exposed_error = Some(std::cell::Cell::new(frame.regs.len()));
+            failure.bridge_frame = Some(Box::new(frame));
+            return result;
+        }
         #[cfg(feature = "c-host")]
         if result.is_err()
             && self.direct_loader_frame()

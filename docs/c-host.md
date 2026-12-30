@@ -204,6 +204,13 @@ and control flow through callbacks.
   Lua guards at reset. Changing either Lua guard through the debug API
   changes which value closes. With a protected inner require the C slot
   and inner guard close immediately, and the outer loader can return.
+  If the callback enters another Lua function through synchronous
+  `lua_call`, the inner Lua guard closes before the C guard on an
+  explicit error, integer division by zero, or indexing nil. The
+  nested-loader test edits all four guards in source and dumped code,
+  collects between edits, and checks error replacement during cleanup.
+  A temporary above the arguments of `setmetatable` can still read
+  as nil after division by zero where Lua retains a closure.
   Exact register contents and close timing across arbitrary nested
   Lua and C loader failures remain open.
   C package openers take default paths from the client's Lua headers.
@@ -658,8 +665,14 @@ and control flow through callbacks.
   the next separation. Both collection and shutdown process older
   batches first, newest registration first within a batch. The order
   test defers three pairs and then adds a seventh object.
-  This covers the explicit collector
-  path. Automatic collections and shutdown have separate entry points.
+  A Lua `collectgarbage` call running on the thread of an active C API
+  call also reserves the finalizer records and stack before dispatch.
+  The allocator test refuses this stack growth and checks that the next
+  collection runs the deferred finalizer exactly once. A C
+  `lua_newuserdatauv` allocation also checks whether an automatic step
+  is due after it roots the new userdata. A finalizer can reenter C on
+  this path and allocate another userdata without recursively collecting.
+  Other allocation paths and shutdown have separate entry points.
   A direct call on a child selects its callback pointer, running thread
   and debug state, and restores the caller on success or error.
   During the call, the child can read and write the parent's C stack

@@ -1815,6 +1815,91 @@ static void package_nested_peer(void) {
     lua_close(L);
 }
 
+/* lua_call propagates an error through C without catching it. */
+static int loader_call(lua_State *L) {
+    lua_toclose(L,2);
+    lua_pushvalue(L,1);
+    lua_call(L,0,0);
+    return 0;
+}
+
+static void package_nested_reentry(void) {
+    lua_State *L=luaL_newstate();
+    assert(L);
+    luaL_openlibs(L);
+    lua_register(L,"loader_call",loader_call);
+    assert(luaL_dostring(L,
+        "local function run(mode,caught,replace,kind)\n"
+        "    local seen,marker,newer={},{},{}\n"
+        "    local function record(name)\n"
+        "        return setmetatable({name=name},{__close=function(self,e)\n"
+        "            seen[#seen+1]=self.name..((e==marker or (kind~='explicit' and type(e)=='string')) and '!' or e==newer and '+' or e==nil and '-' or '?')\n"
+        "            if self.name=='leaf' and replace then error(newer,0) end\n"
+        "        end})\n"
+        "    end\n"
+        "    local function make(record,marker,caught,kind)\n"
+        "        local function leaf()\n"
+        "            local sub <close> = record('leaf')\n"
+        "            if kind=='explicit' then error(marker,0) end\n"
+        "            if kind=='division' then return 42//0 end\n"
+        "            local x=nil\n"
+        "            return x.missing\n"
+        "        end\n"
+        "        return function(name,data)\n"
+        "            local guard <close> = record(name)\n"
+        "            if name=='inner' then loader_call(leaf,record('peer')) end\n"
+        "            if caught then\n"
+        "                local ok,err=pcall(require,'inner')\n"
+        "                assert(not ok)\n"
+        "                return err\n"
+        "            end\n"
+        "            return require('inner')\n"
+        "        end\n"
+        "    end\n"
+        "    if mode~='source' then make=assert(load(string.dump(make,mode=='strip'))) end\n"
+        "    local loader=make(record,marker,caught,kind)\n"
+        "    package.searchers={function(n) return loader,n..'!' end}\n"
+        "    local co=coroutine.create(require)\n"
+        "    local ok,e=coroutine.resume(co,'outer')\n"
+        "    if kind~='explicit' and not (caught and replace) then\n"
+        "        local text=kind=='division' and 'divide by zero' or 'index a nil value'\n"
+        "        assert(type(e)=='string' and e:find(text,1,true),tostring(e))\n"
+        "        marker=e\n"
+        "    end\n"
+        "    local final=replace and newer or marker\n"
+        "    assert(ok==caught and e==(caught and final or marker))\n"
+        "    if not caught then\n"
+        "        assert(#seen==0,table.concat(seen,','))\n"
+        "        for _,entry in ipairs{{1,1,'leaf'},{2,2,'peer'},{3,3,'inner'},{5,3,'outer'}} do\n"
+        "            local level,index,name=table.unpack(entry)\n"
+        "            if kind~='explicit' then level=level-1 end\n"
+        "            local key,value=debug.getlocal(co,level,index)\n"
+        "            assert(key and value.name==name,name)\n"
+        "            local updated=record(name)\n"
+        "            assert(debug.setlocal(co,level,index,updated)==key)\n"
+        "            collectgarbage('collect')\n"
+        "            assert(select(2,debug.getlocal(co,level,index))==updated)\n"
+        "        end\n"
+        "    end\n"
+        "    local closed,err=coroutine.close(co)\n"
+        "    assert(closed==caught and (caught and err==nil or err==final))\n"
+        "    local suffix=replace and '+' or '!'\n"
+        "    local want='leaf!,peer'..suffix..',inner'..suffix..',outer'..(caught and '-' or suffix)\n"
+        "    assert(table.concat(seen,',')==want,table.concat(seen,','))\n"
+        "    package.loaded.outer=nil\n"
+        "end\n"
+        "for _,mode in ipairs{'source','debug','strip'} do\n"
+        "    for _,caught in ipairs{false,true} do\n"
+        "        for _,replace in ipairs{false,true} do\n"
+        "            for _,kind in ipairs{'explicit','division','index'} do\n"
+        "                run(mode,caught,replace,kind)\n"
+        "            end\n"
+        "        end\n"
+        "    end\n"
+        "end\n")==LUA_OK);
+    lua_close(L);
+}
+
 static void package_loader_callbacks(void) {
     lua_State *L=luaL_newstate();
     assert(L);
@@ -2473,6 +2558,7 @@ static void fresh_library_quotas(void) {
     package_loader_callbacks();
     package_nested_closers();
     package_nested_peer();
+    package_nested_reentry();
     package_lua_frame();
     resume_binary_type();
     resume_call_limit();

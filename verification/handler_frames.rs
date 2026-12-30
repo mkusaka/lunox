@@ -271,19 +271,83 @@ verus! {
             has_record, has_function, has_closers)
     }
 
-    spec fn loader_trace(trace: Seq<Option<Frame>>, peer: bool) -> Seq<Option<Frame>> {
-        if peer && trace.len() > 1 { trace.skip(1) } else { trace }
+    fn admit_require_bridge(
+        plain_call: bool, calls_pcall_adapter: bool, require_active: bool, retry: bool,
+        empty_trace: bool, owner: bool, at_unprotected_depth: bool, deferred: bool, lua_target: bool,
+    ) -> (bridge: bool)
+        ensures bridge == (plain_call && calls_pcall_adapter && require_active && retry
+            && empty_trace && owner && at_unprotected_depth && !deferred && lua_target),
+    {
+        plain_call && calls_pcall_adapter && require_active && retry && empty_trace
+            && owner && at_unprotected_depth && !deferred && lua_target
     }
 
-    // The peer callback's own failed chain is reattached separately.
-    // Keep the direct require activation, or remove just the first
-    // callee when the trace also holds nested Lua/require activations.
-    fn publish_loader(live:&mut Vec<Frame>,trace:&mut Vec<Option<Frame>>,overflow:bool,
+    fn capture_implicit_leaf(
+        entry: Option<usize>, stack_len: usize, retry: bool, empty_trace: bool,
+        failed: bool, pending_error: bool, owned_frame: bool, normal_close: bool,
+        resetting: bool, owner: bool, deferred: bool,
+    ) -> (capture: bool)
+        requires entry.is_some() ==> entry.unwrap() < usize::MAX,
+        ensures capture == (entry.is_some() && stack_len == entry.unwrap() + 1
+            && retry && empty_trace && failed && !pending_error && owned_frame
+            && !normal_close && !resetting && owner && !deferred),
+    {
+        if let Some(base) = entry {
+            stack_len == base + 1 && retry && empty_trace && failed && !pending_error
+                && owned_frame && !normal_close && !resetting && owner && !deferred
+        } else {
+            false
+        }
+    }
+
+    // An implicit failure keeps its live leaf frame and has no promoted
+    // close prefix. Explicit failures reserve their synthetic API
+    // continuation only after the implicit branch has returned.
+    fn capture_require_bridge(
+        trace: &mut Option<Vec<Option<Frame>>>, previous: Option<Vec<Option<Frame>>>,
+        bridge_call: bool, implicit_leaf: bool, failed_pair: bool, nested_throw: bool,
+        peer: bool, deferred: bool, close_count: usize,
+    ) -> (bridge: (Option<(usize, usize)>, bool))
+        ensures
+            bridge.0.is_some() == (bridge_call && (implicit_leaf
+                || (failed_pair && nested_throw && peer && !deferred && old(trace).is_some()))),
+            bridge.1 == (bridge_call && !implicit_leaf && failed_pair && nested_throw
+                && peer && !deferred && old(trace).is_some()),
+            bridge_call && implicit_leaf ==> bridge.0 == Some((1, 0)) && !bridge.1,
+            bridge.1 ==> bridge.0 == Some(((*old(trace)).unwrap().len(), close_count)),
+            bridge.0.is_some() ==> *final(trace) == *old(trace),
+            bridge.0.is_none() ==> *final(trace) == previous,
+    {
+        if bridge_call && implicit_leaf {
+            return (Some((1, 0)), false);
+        }
+        if bridge_call && failed_pair && nested_throw && peer && !deferred {
+            if let Some(rows) = &*trace {
+                return (Some((rows.len(), close_count)), true);
+            }
+        }
+        *trace = previous;
+        (None, false)
+    }
+
+    spec fn loader_trace(trace: Seq<Option<Frame>>, peer: bool, bridge: bool) -> Seq<Option<Frame>> {
+        if peer && !bridge && trace.len() > 1 { trace.skip(1) } else { trace }
+    }
+
+    spec fn peer_tail(failures: Seq<Frame>, peer: bool, bridge: bool) -> Seq<Frame> {
+        if peer && bridge && failures.len() > 0 { failures.drop_last() } else { failures }
+    }
+
+    // Normal peers remove the leading callee from the captured trace.
+    // The bridge already captured both Lua rows and the C caller, so
+    // it preserves the trace and removes the duplicate failed call.
+    fn publish_loader(live:&mut Vec<Frame>,trace:&mut Vec<Option<Frame>>,
+                      calls:&mut Vec<Frame>,overflow:bool,
                       failed:bool,pending:bool,resetting:bool,owner:bool,deferred:bool,
-                      base_throw:bool,registers:bool,peer:bool,slots:bool) -> (ok:bool)
+                      base_throw:bool,registers:bool,peer:bool,slots:bool,bridge:bool) -> (ok:bool)
         requires old(live).len()+old(trace).len()<=usize::MAX,
         ensures ({
-            let rows = loader_trace(old(trace)@, peer);
+            let rows = loader_trace(old(trace)@, peer, bridge);
             &&& ok == (failed && !resetting && owner
                 && (peer
                     || (!deferred && ((pending && base_throw && old(trace).len()>1)
@@ -293,21 +357,25 @@ verus! {
             &&& ok ==> extension(old(live)@,rows,final(live)@)
             &&& ok && deferred ==> peer
             &&& ok && peer && old(trace).len()==1 ==> final(live).len()==old(live).len()+1
-            &&& ok && peer && old(trace).len()>1 ==>
+            &&& ok && peer && !bridge && old(trace).len()>1 ==>
                 final(live).len()==old(live).len()+old(trace).len()-1
+            &&& ok && peer && bridge ==> final(live).len()==old(live).len()+old(trace).len()
             &&& ok && !peer ==> final(live).len()>=old(live).len()+2
             &&& !ok ==> final(live)@==old(live)@
             &&& final(trace).len()==0
+            &&& final(calls)@==peer_tail(old(calls)@,peer,bridge)
         }),
     {
         let base=live.len();
         let direct=(registers && !pending && trace.len()==2)
             || (!pending && slots && trace.len()>1);
         let thrown=pending && base_throw && trace.len()>1;
-        if peer && trace.len()>1 {
+        if peer && bridge {
+            calls.pop();
+        } else if peer && trace.len()>1 {
             trace.remove(0);
         }
-        assert(trace@ == loader_trace(old(trace)@, peer));
+        assert(trace@ == loader_trace(old(trace)@, peer, bridge));
         if failed && !resetting && owner && (peer || ((direct || thrown) && !deferred)) {
             let _=expose(live,trace,overflow);
         }
@@ -321,11 +389,11 @@ verus! {
     proof fn restored_peer(before:Seq<Frame>,trace:Seq<Option<Frame>>,parent:Seq<Frame>,
                            failures:Seq<Frame>,level:int)
         requires
-            extension(before,loader_trace(trace,true),parent),
+            extension(before,loader_trace(trace,true,false),parent),
             trace.len()>0, failures.len()>0,
-            0<=level<failures.len()+loader_trace(trace,true).len(),
+            0<=level<failures.len()+loader_trace(trace,true,false).len(),
         ensures ({
-            let rows=loader_trace(trace,true);
+            let rows=loader_trace(trace,true,false);
             let after=parent+Seq::new(failures.len(),|i:int| failures[failures.len()-1-i]);
             let index=after.len()-1-level;
             let retained=level-failures.len() + if trace.len()>1 { 1int } else { 0int };
@@ -349,7 +417,263 @@ verus! {
             assert(frames[index-parent.len()]==failures[level]);
         } else {
             assert(after[index]==parent[index]);
-            assert(Some(parent[index])==loader_trace(trace,true)[level-failures.len()]);
+            assert(Some(parent[index])==loader_trace(trace,true,false)[level-failures.len()]);
+        }
+    }
+
+    proof fn restored_bridge(
+        before: Seq<Frame>, trace: Seq<Option<Frame>>, parent: Seq<Frame>,
+        failures: Seq<Frame>, level: int,
+    )
+        requires
+            extension(before, trace, parent), failures.len() > 0,
+            0 <= level < failures.len() - 1 + trace.len(),
+        ensures ({
+            let tail = peer_tail(failures, true, true);
+            let after = parent + Seq::new(tail.len(), |i:int| tail[tail.len() - 1 - i]);
+            let position = after.len() - 1 - level;
+            &&& after.len() == before.len() + trace.len() + failures.len() - 1
+            &&& after.take(before.len() as int) == before
+            &&& level < tail.len() ==> after[position] == failures[level]
+            &&& level >= tail.len() ==> Some(after[position]) == trace[level - tail.len()]
+        }),
+    {
+        let tail = peer_tail(failures, true, true);
+        let frames = Seq::new(tail.len(), |i:int| tail[tail.len() - 1 - i]);
+        let after = parent + frames;
+        let position = after.len() - 1 - level;
+        assert(after.take(before.len() as int) =~= before) by {
+            assert forall |i:int| 0 <= i < before.len() implies #[trigger] after[i] == before[i] by {
+                assert(after[i] == parent[i]);
+            }
+        }
+        if level < tail.len() {
+            assert(after[position] == frames[position - parent.len()]);
+            assert(tail[level] == failures[level]);
+        } else {
+            assert(after[position] == parent[position]);
+            assert(Some(parent[position]) == trace[level - tail.len()]);
+        }
+    }
+
+    fn bridge_parent_level(level: usize, inner: Option<usize>) -> (parent: Option<usize>)
+        ensures
+            inner.is_none() ==> parent == Some(level),
+            inner.is_some() ==> (
+                parent.is_some() == (inner.unwrap() <= level && level - inner.unwrap() + 1 <= usize::MAX)
+                && (parent.is_some() ==> parent.unwrap() == level - inner.unwrap() + 1)
+            ),
+    {
+        if let Some(inner) = inner {
+            level.checked_sub(inner)?.checked_add(1)
+        } else {
+            Some(level)
+        }
+    }
+
+    // finish_close drains the first count captured markers, feeds them
+    // to unwind in reverse input order, and leaves the other markers
+    // for the ordinary boundary walk around the C caller.
+    proof fn bridge_closer_order(markers: Seq<int>, count: nat, step: int)
+        requires count <= markers.len(), 0 <= step < count,
+        ensures ({
+            let prefix = markers.take(count as int);
+            let remaining = markers.skip(count as int);
+            let unwind_input = Seq::new(count, |i:int| prefix[count - 1 - i]);
+            &&& prefix + remaining == markers
+            &&& unwind_input[count - 1 - step] == markers[step]
+            &&& remaining.len() == markers.len() - count
+        }),
+    {
+        let prefix = markers.take(count as int);
+        let remaining = markers.skip(count as int);
+        assert(prefix + remaining =~= markers);
+        let unwind_input = Seq::new(count, |i:int| prefix[count - 1 - i]);
+        assert(unwind_input[count - 1 - step] == prefix[step]);
+        assert(prefix[step] == markers[step]);
+    }
+
+    enum BridgeActivation {
+        Lua(u64),
+        Api(u64),
+    }
+
+    struct BridgeOwner {
+        synthetic: Option<u64>,
+        leaf: Option<u64>,
+    }
+
+    spec fn exclusive_bridge(owner: &BridgeOwner) -> bool {
+        owner.synthetic.is_none() || owner.leaf.is_none()
+    }
+
+    // The branch kind is determined by error capture. An implicit leaf
+    // keeps its Lua frame, while an explicit error takes the synthetic API
+    // continuation. A previously occupied bridge is never overwritten.
+    fn capture_bridge_owner(owner: &mut BridgeOwner, implicit: bool, token: u64)
+        requires old(owner).synthetic.is_none(), old(owner).leaf.is_none(),
+        ensures
+            exclusive_bridge(final(owner)),
+            final(owner).leaf == if implicit { Some(token) } else { None },
+            final(owner).synthetic == if implicit { None } else { Some(token) },
+    {
+        if implicit {
+            owner.leaf = Some(token);
+        } else {
+            owner.synthetic = Some(token);
+        }
+    }
+
+    spec fn reversed_peer_frames(calls: Seq<u64>) -> Seq<BridgeActivation> {
+        Seq::new(calls.len(), |i:int| BridgeActivation::Api(calls[calls.len() - 1 - i]))
+    }
+
+    spec fn bridge_top(owner: &BridgeOwner) -> Seq<BridgeActivation> {
+        if owner.leaf.is_some() {
+            seq![BridgeActivation::Lua(owner.leaf.unwrap())]
+        } else if owner.synthetic.is_some() {
+            seq![BridgeActivation::Api(owner.synthetic.unwrap())]
+        } else {
+            Seq::empty()
+        }
+    }
+
+    // Move ownership of the leaf or synthetic API frame onto the stack.
+    // The C continuations were saved innermost first. The physical push
+    // order is reversed so the close walk pops the innermost one first.
+    fn attach_bridge(
+        stack: &mut Vec<BridgeActivation>, calls: &[u64], owner: &mut BridgeOwner,
+    )
+        requires
+            exclusive_bridge(old(owner)),
+            old(stack)@.len() + calls@.len() + bridge_top(old(owner)).len() <= usize::MAX,
+        ensures
+            final(stack)@ == old(stack)@ + reversed_peer_frames(calls@) + bridge_top(old(owner)),
+            final(owner).synthetic.is_none(), final(owner).leaf.is_none(),
+    {
+        let ghost outer = stack@;
+        let mut i = calls.len();
+        while i > 0
+            invariant
+                i <= calls@.len(),
+                *owner == *old(owner),
+                stack@.len() == outer.len() + calls@.len() - i,
+                outer.len() + calls@.len() + bridge_top(old(owner)).len() <= usize::MAX,
+                forall |j:int| 0 <= j < stack@.len() ==> {
+                    let row = #[trigger] stack@[j];
+                    if j < outer.len() { row == outer[j] }
+                    else { row == BridgeActivation::Api(calls@[calls@.len() + outer.len() - 1 - j]) }
+                },
+            decreases i,
+        {
+            i -= 1;
+            stack.push(BridgeActivation::Api(calls[i]));
+        }
+        assert(stack@ =~= outer + reversed_peer_frames(calls@)) by {
+            assert forall |j:int| 0 <= j < stack@.len() implies
+                #[trigger] stack@[j] == (outer + reversed_peer_frames(calls@))[j] by {
+                if j >= outer.len() {
+                    assert((outer + reversed_peer_frames(calls@))[j] ==
+                        reversed_peer_frames(calls@)[j - outer.len()]);
+                }
+            }
+        }
+        let synthetic = owner.synthetic.take();
+        if let Some(leaf) = owner.leaf.take() {
+            assert(synthetic.is_none());
+            stack.push(BridgeActivation::Lua(leaf));
+        } else if let Some(api) = synthetic {
+            stack.push(BridgeActivation::Api(api));
+        }
+        assert(stack@ =~= outer + reversed_peer_frames(calls@) + bridge_top(old(owner)));
+    }
+
+    fn transfer_failed_bridge(
+        stack: &mut Vec<BridgeActivation>, calls: &[u64], implicit: bool, token: u64,
+    )
+        requires old(stack)@.len() + calls@.len() + 1 <= usize::MAX,
+        ensures ({
+            let added = if implicit { BridgeActivation::Lua(token) } else { BridgeActivation::Api(token) };
+            final(stack)@ == old(stack)@ + reversed_peer_frames(calls@) + seq![added]
+        }),
+    {
+        let mut owner = BridgeOwner { synthetic: None, leaf: None };
+        capture_bridge_owner(&mut owner, implicit, token);
+        attach_bridge(stack, calls, &mut owner);
+    }
+
+    // An exposed leaf register row cannot be replaced by the ordinary
+    // innermost C row or by a pre-existing outer Lua activation.
+    fn choose_implicit_row(
+        has_leaf: bool, has_caller: bool, resetting: bool,
+        pending_error: bool, outer_lua_failure: bool,
+    ) -> (choices: (bool, bool, bool))
+        ensures
+            choices.0 == (has_leaf && has_caller),
+            choices.1 == (!has_leaf && !resetting && has_caller),
+            choices.2 == (!choices.1 && !has_leaf && !resetting && !pending_error && outer_lua_failure),
+            choices.0 ==> !choices.1 && !choices.2,
+    {
+        let leaf = has_leaf && has_caller;
+        let native = !has_leaf && !resetting && has_caller;
+        let lua = !native && !has_leaf && !resetting && !pending_error && outer_lua_failure;
+        (leaf, native, lua)
+    }
+
+    // The forwarded diagnostic comes out of the C caller. Lua's
+    // visible failure row uses the leaf registers plus that one value.
+    fn expose_implicit_row(registers: &[u64], caller: &mut Vec<u64>) -> (row: Vec<u64>)
+        requires registers@.len() < usize::MAX,
+        ensures
+            old(caller)@.len() == 0 ==> final(caller)@ == old(caller)@ && row@ == registers@,
+            old(caller)@.len() > 0 ==> final(caller)@ == old(caller)@.drop_last()
+                && row@ == registers@.push(old(caller)@.last()),
+    {
+        let error = caller.pop();
+        let mut row = Vec::new();
+        let mut i = 0;
+        while i < registers.len()
+            invariant i <= registers@.len(), row@ == registers@.take(i as int),
+                registers@.len() < usize::MAX,
+            decreases registers.len() - i,
+        {
+            row.push(registers[i]);
+            assert(row@ =~= registers@.take(i as int + 1));
+            i += 1;
+        }
+        assert(row@ =~= registers@);
+        if let Some(diagnostic) = error {
+            row.push(diagnostic);
+        }
+        row
+    }
+
+    // The reset walk pops the implicit Lua leaf before any C peer
+    // continuation and before the surrounding loader activations.
+    proof fn implicit_bridge_close_order(
+        outer: Seq<BridgeActivation>, calls: Seq<u64>, leaf: u64, step: int,
+    )
+        requires 0 <= step < 1 + calls.len() + outer.len(),
+        ensures ({
+            let stack = outer + reversed_peer_frames(calls) + seq![BridgeActivation::Lua(leaf)];
+            let position = stack.len() - 1 - step;
+            &&& 0 <= position < stack.len()
+            &&& step == 0 ==> stack[position] == BridgeActivation::Lua(leaf)
+            &&& 0 < step <= calls.len() ==> stack[position] == BridgeActivation::Api(calls[step - 1])
+            &&& calls.len() < step ==> stack[position] == outer[position]
+        }),
+    {
+        let peers = reversed_peer_frames(calls);
+        let below = outer + peers;
+        let stack = below + seq![BridgeActivation::Lua(leaf)];
+        let position = stack.len() - 1 - step;
+        if 0 < step <= calls.len() {
+            assert(stack[position] == below[position]);
+            assert(below[position] == peers[position - outer.len()]);
+            assert(peers[position - outer.len()] == BridgeActivation::Api(calls[step - 1]));
+        } else if calls.len() < step {
+            assert(stack[position] == below[position]);
+            assert(below[position] == outer[position]);
         }
     }
 
@@ -504,7 +828,12 @@ verus! {
 //         .is_some_and(|frame| frame.require_peer);
 //     // resume_target restores the peer from failed_calls. Keep the Lua
 //     // loaders and intervening require frames in the handler trace.
-//     if peer
+//     if peer && self.debug_state.require_bridge.is_some() {
+//         // The full trace already contains the failed C caller.
+//         if let Some(frame) = &mut self.threads.peer_failure {
+//             frame.failed_calls.pop();
+//         }
+//     } else if peer
 //         && let Some(trace) = &mut self.debug_state.failed
 //         && trace.len() > 1
 //     {
@@ -602,7 +931,9 @@ verus! {
 //         {
 //             // resume_target restores those C frames from failed_calls.
 //             // Keep only the caller itself in the handler's capture.
-//             trace.clear();
+//             if self.debug_state.require_bridge.is_none() {
+//                 trace.clear();
+//             }
 //             failure.require_peer = true;
 //         }
 //     }
@@ -859,3 +1190,200 @@ verus! {
 //     self.debug_state.retry_depth = Some(self.native_depth);
 // }
 // END protected_loader_capture
+
+// BEGIN require_bridge_dispatch
+// #[cfg(target_os = "linux")]
+// let bridge = op == "call"
+//     && f == "pcall"
+//     && self.debug_state.require_base.is_some()
+//     && self.debug_state.retry_depth == Some(self.native_depth)
+//     && self.debug_state.failed.as_ref().is_some_and(Vec::is_empty)
+//     && self.threads.peer_failure.as_ref().is_some_and(|frame| {
+//         frame.id == self.threads.current
+//             && frame.unprotected == self.debug_state.stack.len()
+//             && frame.deferred.is_empty()
+//     })
+//     && matches!(args.first(), Some(Function(id)) if self.byte_functions.contains_key(id)
+//         || self.functions.get(*id).is_some_and(Option::is_some));
+// #[cfg(not(target_os = "linux"))]
+// let bridge = false;
+// let result = if bridge {
+//     self.native_protected("call", args, None)
+// } else {
+//     self.native(f, args)
+// };
+// END require_bridge_dispatch
+
+// BEGIN require_bridge_capture
+// self.native_depth -= 1;
+// #[cfg(all(feature = "c-host", target_os = "linux"))]
+// if name == "call" {
+//     self.debug_state.retry_depth = Some(self.native_depth);
+//     self.debug_state.bridge_entry = None;
+//     if self
+//         .threads
+//         .peer_failure
+//         .as_ref()
+//         .is_some_and(|f| f.bridge_frame.is_some())
+//     {
+//         // The register frame owns the leaf's guards and locals.
+//         self.debug_state.require_bridge = Some((1, 0));
+//         return result;
+//     }
+//     if let Ok(values) = &result
+//         && let [Value::Bool(false), error] = values.as_slice()
+//         && self.debug_state.nested_base_throw()
+//         && let Some(trace) = &self.debug_state.failed
+//         && let Some(failure) = &mut self.threads.peer_failure
+//         && failure.deferred.is_empty()
+//     {
+//         let mut slots: Values =
+//             self.debug_state.require_prefix.take().into_iter().collect();
+//         slots.push(error.clone());
+//         let api = test_stack::ApiStack::new(&[], slots)?;
+//         failure
+//             .deferred
+//             .push(test_api::ApiContinuation::peer(api, vec![], None));
+//         self.debug_state.require_bridge =
+//             Some((trace.len(), self.debug_state.require_closers.len()));
+//         return result;
+//     }
+// }
+// END require_bridge_capture
+
+// BEGIN require_bridge_close
+// #[cfg(all(feature = "c-host", target_os = "linux"))]
+// if let Some((_, count)) = self.debug_state.require_bridge.take() {
+//     // The nested Lua scope sits above the C caller's own slots.
+//     let inner = markers.drain(..count).rev().collect();
+//     outcome = self.unwind(inner, outcome);
+// }
+// END require_bridge_close
+
+// BEGIN require_bridge_level
+// let level = if let Some((inner, _)) =
+//     self.debug.get(&id).and_then(|debug| debug.require_bridge)
+// {
+//     level.checked_sub(inner)?.checked_add(1)?
+// } else {
+//     level
+// };
+// END require_bridge_level
+
+// BEGIN bridge_entry
+// pub(super) fn bridge_entry(&self) -> bool {
+//     #[cfg(target_os = "linux")]
+//     if let Some(base) = self.debug_state.bridge_entry {
+//         return self.debug_state.stack.len() == base + 1
+//             && self.debug_state.retry_depth == Some(self.native_depth)
+//             && self.debug_state.failed.as_ref().is_some_and(Vec::is_empty);
+//     }
+//     false
+// }
+// END bridge_entry
+
+// BEGIN bridge_error_slots
+// pub(super) fn bridge_error_slots(&self) -> Values {
+//     self.regs.iter().map(|slot| slot.borrow().clone()).collect()
+// }
+// END bridge_error_slots
+
+// BEGIN require_bridge_entry
+// self.native_depth += 1;
+// #[cfg(all(feature = "c-host", target_os = "linux"))]
+// if name == "call" {
+//     self.debug_state.failed = Some(Vec::new());
+//     self.debug_state.retry_depth = Some(self.native_depth);
+//     self.debug_state.bridge_entry = Some(self.debug_state.stack.len());
+// }
+// END require_bridge_entry
+
+// BEGIN require_bridge_leaf
+// #[cfg(all(feature = "c-host", target_os = "linux"))]
+// if result.is_err()
+//     && self.bridge_entry()
+//     && self.pending_error.is_none()
+//     && owner.is_some()
+//     && !frame.normal_close()
+//     && !self.threads.closing_self()
+//     && let Some(failure) = &mut self.threads.peer_failure
+//     && failure.id == self.threads.current
+//     && failure.deferred.is_empty()
+// {
+//     if let Some(mark) = frame.mark.take() {
+//         self.roots.restore(mark);
+//     }
+//     frame.exposed_error = Some(std::cell::Cell::new(frame.regs.len()));
+//     failure.bridge_frame = Some(Box::new(frame));
+//     return result;
+// }
+// END require_bridge_leaf
+
+// BEGIN require_bridge_resume_slots
+// #[cfg(target_os = "linux")]
+// if let Some(leaf) = &frame.bridge_frame
+//     && let Some(caller) = frame.deferred.first_mut()
+// {
+//     // The C caller forwarded the leaf's diagnostic. Expose
+//     // the real Lua register row and remove that duplicate.
+//     let error = caller.peer_values().pop();
+//     slots = leaf.bridge_error_slots();
+//     slots.extend(error);
+// }
+// if !self.threads.closing_self()
+//     && frame.bridge_frame.is_none()
+//     && let Some(inner) = frame.deferred.first_mut()
+// {
+//     inner.swap_peer_slots(&mut slots);
+//     if matches!(self.pending_error, Some(Value::Nil))
+//         && let Some(top) = slots.last_mut()
+//     {
+//         // luaG_errormsg substitutes only after the handler.
+//         // A failed substitution leaves the original nil.
+//         let replacement = self.generated_diagnostic("<no error object>");
+//         *top = if self.host_allocation_error(&replacement) {
+//             Value::Nil
+//         } else {
+//             replacement.clone()
+//         };
+//         self.pending_error = Some(replacement);
+//     }
+//     // The outer callback remains in the debug stack.
+//     // Native call boundaries popped the failed callees.
+//     for function in frame.failed_calls.into_iter().rev() {
+//         self.debug_state.push(function);
+//     }
+// } else if !self.threads.closing_self()
+//     && frame.bridge_frame.is_none()
+//     && self.pending_error.is_none()
+//     && let Some(Activation::Lua(inner)) = stack.last_mut()
+//     && let Some(registers) = inner.host_error_slots(&mut self.debug_state, message)
+// {
+//     slots = registers;
+//     let error = self.generated_diagnostic(message);
+//     if !self.host_allocation_error(&error) {
+//         slots.push(error.clone());
+//     }
+//     self.pending_error = Some(error);
+// }
+// END require_bridge_resume_slots
+
+// BEGIN require_bridge_resume_stack
+// // C callbacks exited innermost first. Rebuild their stack
+// // order so finish_close passes each error to the next slot.
+// for pending in frame.deferred.into_iter().rev() {
+//     pending.trace(|v| self.roots.value(v));
+//     stack.push(Activation::Api(Box::new(pending)));
+// }
+// #[cfg(target_os = "linux")]
+// if let Some(leaf) = frame.bridge_frame {
+//     stack.push(Activation::Lua(leaf));
+// }
+// END require_bridge_resume_stack
+
+// BEGIN require_bridge_roots
+// #[cfg(target_os = "linux")]
+// if let Some(frame) = &failure.bridge_frame {
+//     frame.trace(&mut visit);
+// }
+// END require_bridge_roots

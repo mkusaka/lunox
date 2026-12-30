@@ -40,7 +40,10 @@ static int shape(int64_t tag, int64_t value, int64_t length, uint64_t limit) {
     if (tag == 216) return !length && value>=0 && value<=1;
     if (tag == 214) return (!value && !length) || (value && length==16);
     if (tag == 213) return value > INT64_MIN && value <= -1 && length == 16;
-    if (tag == 212) return !length && value > 0 && value <= 1000000;
+    if (tag == 212) {
+        __int128 magnitude = value < 0 ? -(__int128)value : value;
+        return !length && magnitude >= 1 && magnitude <= 1000000;
+    }
     if (tag == 211) return length == 16 && value >= -1 && value <= 1024 && value != 0;
     if (tag == 206) return value >= 0 && length == 8;
     return 0;
@@ -227,6 +230,11 @@ int main(void) {
             }
         }
         if (tag == LX_CANCEL_FRAME) assert(value>0 && length==sizeof(int64_t));
+        if (tag == LX_RESERVE_FINALIZERS) {
+            assert(value != INT64_MIN);
+            int64_t top = value<0 ? -value : value;
+            assert(top>0 && top<=1000000);
+        }
         if (tag == LX_RESET_FRAMES) assert(value>=0 && !length);
         if (tag == LX_LINE_STACK) {
             assert(length==sizeof(int64_t));

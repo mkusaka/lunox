@@ -122,6 +122,12 @@ pub(super) struct DebugState {
     pub(super) require_closers: Vec<super::Slot>,
     #[cfg(all(feature = "c-host", target_os = "linux"))]
     pub(super) require_close_depth: Option<usize>,
+    // A synchronous lua_call inside a loader callback has no guest
+    // protection boundary. Keep its Lua depth and inner close prefix.
+    #[cfg(feature = "c-host")]
+    pub(super) require_bridge: Option<(usize, usize)>,
+    #[cfg(all(feature = "c-host", target_os = "linux"))]
+    pub(super) bridge_entry: Option<usize>,
     pub(super) hook_window: Option<super::locals::HookWindow>,
     // A mutable named vararg table is prepared before its entry hook.
     // Carry its identity into binding, even if the hook disables itself.

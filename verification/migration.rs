@@ -1693,4 +1693,351 @@ proof fn before_sparse_insert(
     drain_index_size(prior, capacity);
 }
 
+
+// The model preserves the runtime key's variant and payload. Byte slices
+// represent the contents of either borrowed or shared ByteKey storage.
+enum NormalizedKey {
+    Bool(bool),
+    Int(i64),
+    Float(u64),
+    Bytes(Seq<u8>),
+    Table(usize),
+    Userdata(usize),
+    Function(usize),
+    Thread(usize),
+    Native(Seq<u8>),
+    UpvalueId(u64),
+}
+
+type KeyRows = Seq<(NormalizedKey, Option<int>)>;
+
+spec fn array_key_offset(key: NormalizedKey) -> Option<usize> {
+    match key {
+        NormalizedKey::Int(n) if 1 <= n <= usize::MAX => Some((n - 1) as usize),
+        _ => None,
+    }
+}
+
+// A finite set of observed keys supplies identities for the opaque
+// namespace. Equal keys share the same choice, distinct keys cannot
+// select the same slot, and every opaque identity is negative.
+spec fn key_supported(key: NormalizedKey, opaque: Seq<NormalizedKey>) -> bool {
+    array_key_offset(key).is_some()
+        || exists |i:int| 0 <= i < opaque.len() && #[trigger] opaque[i] == key
+}
+
+spec fn migration_key(key: NormalizedKey, opaque: Seq<NormalizedKey>) -> Key {
+    match array_key_offset(key) {
+        Some(offset) => offset as int,
+        None => -1 - (choose |i:int| 0 <= i < opaque.len() && #[trigger] opaque[i] == key),
+    }
+}
+
+proof fn key_projection(left: NormalizedKey, right: NormalizedKey, opaque: Seq<NormalizedKey>)
+    requires key_supported(left, opaque), key_supported(right, opaque),
+    ensures
+        (migration_key(left, opaque) == migration_key(right, opaque)) <==> left == right,
+        0 <= migration_key(left, opaque) <==> array_key_offset(left).is_some(),
+{
+    if array_key_offset(left).is_none() {
+        let i = choose |i:int| 0 <= i < opaque.len() && #[trigger] opaque[i] == left;
+        assert(opaque[i] == left);
+    }
+    if array_key_offset(right).is_none() {
+        let j = choose |j:int| 0 <= j < opaque.len() && #[trigger] opaque[j] == right;
+        assert(opaque[j] == right);
+    }
+}
+
+proof fn projected_array_key(i: usize, opaque: Seq<NormalizedKey>, capacity: nat)
+    requires i < i64::MAX, i < usize::MAX,
+    ensures
+        array_key_offset(NormalizedKey::Int((i + 1) as i64)) == Some(i),
+        migration_key(NormalizedKey::Int((i + 1) as i64), opaque) == i,
+        dense(migration_key(NormalizedKey::Int((i + 1) as i64), opaque), capacity) <==>
+            i < capacity,
+{}
+
+spec fn supported_rows(rows: KeyRows, opaque: Seq<NormalizedKey>) -> bool {
+    forall |i:int| 0 <= i < rows.len() ==> key_supported((#[trigger] rows[i]).0, opaque)
+}
+
+spec fn project_key_rows(rows: KeyRows, opaque: Seq<NormalizedKey>) -> Items {
+    Seq::new(rows.len(), |i:int| (migration_key(rows[i].0, opaque), rows[i].1))
+}
+
+spec fn project_key_index(
+    rows: KeyRows, index: Map<NormalizedKey, int>, opaque: Seq<NormalizedKey>,
+) -> Map<Key, int>
+    decreases rows.len(),
+{
+    if rows.len() == 0 {
+        Map::empty()
+    } else {
+        let previous = project_key_index(rows.drop_last(), index, opaque);
+        let last = rows.len() - 1;
+        let key = rows.last().0;
+        if index.dom().contains(key) && index[key] == last {
+            previous.insert(migration_key(key, opaque), last)
+        } else {
+            previous
+        }
+    }
+}
+
+proof fn projected_key_index_sound(
+    rows: KeyRows, index: Map<NormalizedKey, int>, opaque: Seq<NormalizedKey>, key: Key,
+)
+    ensures ({
+        let projected = project_key_index(rows, index, opaque);
+        projected.dom().contains(key) ==> 0 <= projected[key] < rows.len()
+            && migration_key(rows[projected[key]].0, opaque) == key
+            && index.dom().contains(rows[projected[key]].0)
+            && index[rows[projected[key]].0] == projected[key]
+    }),
+    decreases rows.len(),
+{
+    if rows.len() > 0 {
+        let last = rows.len() - 1;
+        let prior = rows.drop_last();
+        let row = rows.last();
+        let previous = project_key_index(prior, index, opaque);
+        assert(row == rows[last]);
+        projected_key_index_sound(prior, index, opaque, key);
+        if previous.dom().contains(key) {
+            assert(rows[previous[key]] == prior[previous[key]]);
+        }
+    }
+}
+
+proof fn projected_key_index_complete(
+    rows: KeyRows, index: Map<NormalizedKey, int>, opaque: Seq<NormalizedKey>, slot: int,
+)
+    requires
+        supported_rows(rows, opaque),
+        0 <= slot < rows.len(),
+        index.dom().contains(rows[slot].0), index[rows[slot].0] == slot,
+    ensures ({
+        let projected = project_key_index(rows, index, opaque);
+        let key = migration_key(rows[slot].0, opaque);
+        projected.dom().contains(key) && projected[key] == slot
+    }),
+    decreases rows.len(),
+{
+    let last = rows.len() - 1;
+    let prior = rows.drop_last();
+    assert(rows.last() == rows[last]);
+    if slot < last {
+        assert(prior[slot] == rows[slot]);
+        assert forall |i:int| 0 <= i < prior.len() implies
+            key_supported((#[trigger] prior[i]).0, opaque) by {
+            assert(prior[i] == rows[i]);
+        }
+        projected_key_index_complete(prior, index, opaque, slot);
+        let current = rows[last].0;
+        if index.dom().contains(current) && index[current] == last {
+            assert(current != rows[slot].0);
+            key_projection(current, rows[slot].0, opaque);
+        }
+    }
+}
+
+spec fn runtime_indexed_source(
+    array: Seq<Option<int>>, sparse: KeyRows, index: Map<NormalizedKey, int>,
+) -> bool {
+    &&& forall |key:NormalizedKey| (#[trigger] index.dom().contains(key)) ==>
+        0 <= index[key] < sparse.len() && sparse[index[key]].0 == key
+    &&& forall |i:int| 0 <= i < sparse.len() && (#[trigger] sparse[i]).1.is_some() ==>
+        !(array_key_offset(sparse[i].0).is_some() && array_key_offset(sparse[i].0).unwrap() < array.len())
+        && index.dom().contains(sparse[i].0) && index[sparse[i].0] == i
+}
+
+// Convert the concrete array's implicit integer keys and the normalized
+// sparse index to the invariant consumed by the migration theorem.
+proof fn project_indexed_source(
+    array: Seq<Option<int>>, sparse: KeyRows, index: Map<NormalizedKey, int>,
+    opaque: Seq<NormalizedKey>,
+)
+    requires runtime_indexed_source(array, sparse, index), supported_rows(sparse, opaque),
+    ensures indexed_source(
+        Seq::new(array.len(), |i:int| (i, array[i])),
+        project_key_rows(sparse, opaque),
+        project_key_index(sparse, index, opaque),
+    ),
+{
+    let a = Seq::new(array.len(), |i:int| (i, array[i]));
+    let s = project_key_rows(sparse, opaque);
+    let slots = project_key_index(sparse, index, opaque);
+    assert forall |i:int| 0 <= i < a.len() implies (#[trigger] a[i]).0 == i by {}
+    assert forall |key:Key| (#[trigger] slots.dom().contains(key)) implies
+        0 <= slots[key] < s.len() && s[slots[key]].0 == key by {
+        projected_key_index_sound(sparse, index, opaque, key);
+    }
+    assert forall |i:int| 0 <= i < s.len() && (#[trigger] s[i]).1.is_some() implies
+        !(0 <= s[i].0 < a.len()) && slots.dom().contains(s[i].0) && slots[s[i].0] == i by {
+        let key = sparse[i].0;
+        key_projection(key, key, opaque);
+        assert(sparse[i].1 == s[i].1);
+        assert(index.dom().contains(key) && index[key] == i);
+        projected_key_index_complete(sparse, index, opaque, i);
+    }
+}
+
+
+proof fn normalized_index_lookup(
+    rows: KeyRows, index: Map<NormalizedKey, int>, opaque: Seq<NormalizedKey>,
+    key: NormalizedKey,
+)
+    requires
+        supported_rows(rows, opaque), key_supported(key, opaque),
+        index.dom().contains(key) ==> 0 <= index[key] < rows.len() && rows[index[key]].0 == key,
+    ensures index_slot(project_key_index(rows, index, opaque), migration_key(key, opaque))
+        == if index.dom().contains(key) { Some(index[key]) } else { None },
+{
+    let encoded = migration_key(key, opaque);
+    let projected = project_key_index(rows, index, opaque);
+    if index.dom().contains(key) {
+        projected_key_index_complete(rows, index, opaque, index[key]);
+    }
+    if projected.dom().contains(encoded) {
+        projected_key_index_sound(rows, index, opaque, encoded);
+        let slot = projected[encoded];
+        key_projection(rows[slot].0, key, opaque);
+        assert(rows[slot].0 == key);
+    }
+}
+
+spec fn runtime_stored_value(
+    array: Seq<Option<int>>, sparse: KeyRows, index: Map<NormalizedKey, int>, key: NormalizedKey,
+) -> Option<int> {
+    match array_key_offset(key) {
+        Some(offset) if offset < array.len() => array[offset as int],
+        _ if index.dom().contains(key) => sparse[index[key]].1,
+        _ => None,
+    }
+}
+
+proof fn normalized_key_survives_migration(
+    array: Seq<Option<int>>, sparse: KeyRows, index: Map<NormalizedKey, int>,
+    opaque: Seq<NormalizedKey>, key: NormalizedKey, capacity: nat,
+)
+    requires
+        runtime_indexed_source(array, sparse, index),
+        supported_rows(sparse, opaque), key_supported(key, opaque),
+    ensures published_value(
+        drain(Seq::new(array.len(), |i:int| (i, array[i])) + project_key_rows(sparse, opaque),
+            capacity),
+        migration_key(key, opaque),
+    ) == runtime_stored_value(array, sparse, index, key),
+{
+    let a = Seq::new(array.len(), |i:int| (i, array[i]));
+    let s = project_key_rows(sparse, opaque);
+    let slots = project_key_index(sparse, index, opaque);
+    let encoded = migration_key(key, opaque);
+    project_indexed_source(array, sparse, index, opaque);
+    normalized_index_lookup(sparse, index, opaque, key);
+    key_projection(key, key, opaque);
+    indexed_source_lookup(a, s, slots, capacity, encoded);
+    if 0 <= encoded < a.len() {
+        assert(a[encoded].1 == array[encoded]);
+    } else if index.dom().contains(key) {
+        assert(s[index[key]].1 == sparse[index[key]].1);
+    }
+}
+
+
+// No separate key inventory is required for one lookup. Use the sparse
+// snapshot plus the query as the finite universe of opaque identities.
+spec fn observed_keys(rows: KeyRows, query: NormalizedKey) -> Seq<NormalizedKey> {
+    Seq::new(rows.len(), |i:int| rows[i].0).push(query)
+}
+
+proof fn migrated_normalized_lookup(
+    array: Seq<Option<int>>, sparse: KeyRows, index: Map<NormalizedKey, int>,
+    key: NormalizedKey, capacity: nat,
+)
+    requires runtime_indexed_source(array, sparse, index),
+    ensures ({
+        let universe = observed_keys(sparse, key);
+        published_value(
+            drain(Seq::new(array.len(), |i:int| (i, array[i])) + project_key_rows(sparse, universe),
+                capacity),
+            migration_key(key, universe),
+        ) == runtime_stored_value(array, sparse, index, key)
+    }),
+{
+    let universe = observed_keys(sparse, key);
+    assert(universe[sparse.len() as int] == key);
+    assert(key_supported(key, universe));
+    assert forall |i:int| 0 <= i < sparse.len() implies
+        key_supported((#[trigger] sparse[i]).0, universe) by {
+        assert(universe[i] == sparse[i].0);
+    }
+    normalized_key_survives_migration(array, sparse, index, universe, key, capacity);
+}
+
+
+// Kani checks these classification inputs against the raw IEEE bits,
+// and checks Table::offset on the actual key returned by Key::new.
+spec fn float_key(bits: u64, nan: bool, exact_integer: Option<i64>) -> Option<NormalizedKey> {
+    if nan {
+        None
+    } else if exact_integer.is_some() {
+        Some(NormalizedKey::Int(exact_integer.unwrap()))
+    } else {
+        Some(NormalizedKey::Float(bits))
+    }
+}
+
+spec fn numerical_offset(exact_integer: Option<i64>) -> Option<usize> {
+    if exact_integer.is_some() && 1 <= exact_integer.unwrap() <= usize::MAX {
+        Some((exact_integer.unwrap() - 1) as usize)
+    } else {
+        None
+    }
+}
+
+proof fn numeric_key_offset(bits: u64, nan: bool, exact_integer: Option<i64>, integer: i64)
+    requires nan ==> exact_integer.is_none(),
+    ensures
+        array_key_offset(NormalizedKey::Int(integer)) == numerical_offset(Some(integer)),
+        float_key(bits, nan, exact_integer).is_some() == !nan,
+        (if let Some(key) = float_key(bits, nan, exact_integer) {
+            array_key_offset(key)
+        } else {
+            None
+        }) == numerical_offset(exact_integer),
+{}
+
+proof fn migrated_binary64_lookup(
+    array: Seq<Option<int>>, sparse: KeyRows, index: Map<NormalizedKey, int>,
+    bits: u64, nan: bool, exact_integer: Option<i64>, capacity: nat,
+)
+    requires runtime_indexed_source(array, sparse, index), nan ==> exact_integer.is_none(),
+    ensures ({
+        let key = float_key(bits, nan, exact_integer);
+        &&& key.is_none() == nan
+        &&& key.is_some() ==> ({
+            let key = key.unwrap();
+            let universe = observed_keys(sparse, key);
+            let encoded = migration_key(key, universe);
+            let fresh = drain(
+                Seq::new(array.len(), |i:int| (i, array[i])) + project_key_rows(sparse, universe),
+                capacity);
+            &&& published_value(fresh, encoded) == runtime_stored_value(array, sparse, index, key)
+            &&& numerical_offset(exact_integer).is_some() ==> encoded == numerical_offset(exact_integer).unwrap()
+            &&& numerical_offset(exact_integer).is_none() ==> encoded < 0
+        })
+    }),
+{
+    numeric_key_offset(bits, nan, exact_integer, 0);
+    if let Some(key) = float_key(bits, nan, exact_integer) {
+        let universe = observed_keys(sparse, key);
+        assert(universe[sparse.len() as int] == key);
+        assert(key_supported(key, universe));
+        migrated_normalized_lookup(array, sparse, index, key, capacity);
+        key_projection(key, key, universe);
+    }
+}
+
 }

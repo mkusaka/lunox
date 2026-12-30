@@ -2438,7 +2438,11 @@ and reconstructs its exact sign and magnitude, including signed zero
 and the minimum integer. NaNs yield no key. Residual floats preserve
 their bits. The same harness checks that an integral float cannot
 resume iteration from an integer slot, consistent with Lua's
-`findindex`. A second harness checks round trips for booleans, reference
+`findindex`. The Kani numeric routing harness composes `Key::new` and
+the actual table offset calculation for arbitrary binary64 bits and
+signed integers. Its oracle independently reconstructs exact positive
+integers from the sign, exponent and significand, then applies the
+target's `usize` bound. Another harness checks round trips for booleans, reference
 IDs, light userdata and two representative native names, and rejection
 of nil. Kani compares borrowed and shared byte names of independent
 lengths up to four, with arbitrary bytes. A separate harness compares
@@ -3143,6 +3147,22 @@ compares the step and loop after removing only the proof annotations.
 
 ### Physical migration model
 
+`normalized_key_survives_migration` bridges the Rust key variants and
+the physical migration model. An integer with a representable array
+offset projects to its zero-based offset. Every other key, including
+out-of-range integers and residual float bits, receives a disjoint
+negative identity from a finite snapshot of the observed keys. The
+projection preserves key equality and variant tags, carries the
+concrete sparse index to the abstract one and proves that a normalized
+query reads the same value after publishing the new layout. Array
+slots receive their implicit one-based integer keys. The checker
+compares the key variants, normalization and byte equality with the
+runtime. Numeric normalization and offset round trips rely on the
+separate Kani checks. The projection assumes correct byte contents and
+object identities, a valid concrete sparse index and successful
+reservation. It does not verify the internals of Rust's hash map.
+
+
 `layout_refines` checks the array length, nil padding, pre-push sparse
 index, live count and indexed reads after any finite drain. The resulting
 read theorem follows the runtime's array-first lookup. Given distinct
@@ -3595,6 +3615,31 @@ includes ordinary Lua helpers. It also checks thread ownership and retry state. 
 restores the unprotected depth and records the peer when both deferred
 slots and failed C calls exist. The checker compares the host callback,
 closer capture and failure publication paths with their excerpts.
+For a synchronous C `lua_call` into a Lua closure inside a loader,
+`capture_require_bridge` retains the inner failure trace when the
+synthetic continuation can be reserved. It records the inner trace
+length and close prefix. `publish_loader` keeps the full Lua/C/require
+trace and omits the duplicate C caller from the separate failed-call
+chain. `restored_bridge` establishes the debugger order of both
+remaining sequences. `bridge_parent_level` rejects access to C parent
+slots from inside the captured Lua trace and translates later levels
+past the synthetic continuation. `bridge_closer_order` proves that the
+inner close prefix is consumed in capture order before the later
+boundary walk. The source checker pins bridge dispatch, capture,
+publication, parent-slot translation and close order. The projection
+takes the captured frames, their ownership, the duplicate C caller
+position and successful continuation reservation as inputs.
+The implicit bridge ownership model checks the leaf capture gate for a
+failing, owned bytecode frame at the recorded bridge depth. A detached
+Lua leaf takes precedence over creation of an explicit throw's synthetic
+API continuation. Publication transfers ownership to the reconstructed
+stack. The visible failure row contains the leaf registers followed by
+the diagnostic removed from the C caller. The reset walk visits the Lua
+leaf before the C peer continuations and surrounding loader activations.
+The source checker pins capture, tracing of the owned frame, the
+register projection and the push order. The proof takes valid register
+contents and continuation snapshots as inputs and does not execute
+the close callbacks themselves.
 `protected_peer_failure` composes the protected opcode boundary with
 the nested-loader gate and callback return. Under its depth and
 frame-classification premises, a protected failure leaves the outer
