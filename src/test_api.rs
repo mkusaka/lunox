@@ -140,6 +140,11 @@ pub(super) struct ApiContinuation {
 
 impl ApiContinuation {
     #[cfg(feature = "c-host")]
+    pub(super) fn peer_values(&mut self) -> &mut Values {
+        &mut self.slots.values
+    }
+
+    #[cfg(feature = "c-host")]
     pub(super) fn swap_peer_slots(&mut self, slots: &mut Values) {
         std::mem::swap(&mut self.slots.values, slots);
     }

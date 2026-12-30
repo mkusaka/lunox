@@ -546,7 +546,9 @@ impl Generator<'_> {
         // to-be-closed slot prevents shortening this return.
         child.statements(body, false)?;
         child.line = info.return_line;
-        child.return_values(0, 1)?;
+        // A also bounds the visible temporary registers in a stripped
+        // return hook, even though B=1 transfers no values.
+        child.return_values(child.top, 1)?;
         child.specialize_returns()?;
         byte(child.captured.len())?;
         for name in &child.captured {
@@ -1948,7 +1950,7 @@ pub(crate) fn lower(
         return Err("break outside loop".into());
     }
     generator.line = generator.previous_line;
-    generator.return_values(0, 1)?;
+    generator.return_values(generator.top, 1)?;
     generator.finish_debug();
     Ok(generator.proto)
 }
@@ -2187,7 +2189,7 @@ mod tests {
                     Instruction::abc("SETUPVAL", 0, 0, 0, false)?.0,
                     Instruction::abc("GETUPVAL", 1, index, 0, false)?.0,
                     Instruction::abc("RETURN1", 1, 2, 0, false)?.0,
-                    Instruction::abc("RETURN0", 0, 1, 0, false)?.0,
+                    Instruction::abc("RETURN0", 1, 1, 0, false)?.0,
                 ],
                 "{source}"
             );
@@ -2658,7 +2660,7 @@ a=1
                 Instruction::abc("VARARGPREP", 0, 0, 0, false)?.0,
                 Instruction::abc("VARARG", 2, 1, 0, false)?.0,
                 Instruction::abc("RETURN", 2, 0, 2, true)?.0,
-                Instruction::abc("RETURN", 0, 1, 2, true)?.0,
+                Instruction::abc("RETURN", 2, 1, 2, true)?.0,
             ]
         );
         for (case, op, prefix, open) in [
@@ -2716,7 +2718,7 @@ a=1
                         Instruction::abc(name, result, 0, 1, false)?.0,
                         Instruction::abc("MMBIN", 0, 1, event, false)?.0,
                         Instruction::abc("RETURN1", result, 2, 0, false)?.0,
-                        Instruction::abc("RETURN0", 0, 1, 0, false)?.0,
+                        Instruction::abc("RETURN0", 2, 1, 0, false)?.0,
                     ],
                     "{source}"
                 );
@@ -2734,7 +2736,7 @@ a=1
                     Instruction::abc("CALL", 3, 3, 2, false)?.0,
                     Instruction::abc("MOVE", reg, 3, 0, false)?.0,
                     Instruction::abc("RETURN1", reg, 2, 0, false)?.0,
-                    Instruction::abc("RETURN0", 0, 1, 0, false)?.0,
+                    Instruction::abc("RETURN0", 3, 1, 0, false)?.0,
                 ],
                 "{source}"
             );
@@ -2754,7 +2756,7 @@ a=1
                         Instruction::abc("MOVE", 2, l, 0, false)?.0,
                         Instruction::abc("MOVE", 3, r, 0, false)?.0,
                         Instruction::abc("RETURN", 2, 3, 0, true)?.0,
-                        Instruction::abc("RETURN0", 0, 1, 0, false)?.0,
+                        Instruction::abc("RETURN0", 2, 1, 0, false)?.0,
                     ],
                     "{source}"
                 );
@@ -2775,7 +2777,7 @@ a=1
                     Instruction::abc("MOVE", 3, 1, 0, false)?.0,
                     Instruction::abc("MOVE", 4, 2, 0, false)?.0,
                     Instruction::abc("RETURN", 3, 3, 0, true)?.0,
-                    Instruction::abc("RETURN0", 0, 1, 0, false)?.0,
+                    Instruction::abc("RETURN0", 3, 1, 0, false)?.0,
                 ],
                 "{source}"
             );
@@ -2915,6 +2917,37 @@ a=1
                 vec![crate::Value::Int(5)]
             );
         }
+        Ok(())
+    }
+
+    #[test]
+    fn stripped_implicit_return_retains_the_live_register_count() -> Result<()> {
+        crate::Lua::new().run(
+            br#"
+            local function f(a)
+                local x = a+1
+                local y = x+1
+            end
+            local stripped = assert(load(string.dump(f, true)))
+            local seen = 0
+            debug.sethook(function(ev)
+                if ev == 'return' and debug.getinfo(2,'f').func == stripped then
+                    for i=1,3 do
+                        local key,value=debug.getlocal(2,i)
+                        assert(key=='(temporary)' and value==i+6)
+                    end
+                    seen=seen+1
+                end
+            end,'r')
+            stripped(7)
+            debug.sethook()
+            assert(seen==1)
+            "#,
+        )?;
+        let p = compile_chunk(b"local x=1;local y=x+1", b"=main")?;
+        let last = Instruction(*p.code.last().ok_or("missing return")?);
+        assert_eq!((last.name()?, last.a(), last.b()), ("RETURN", 2, 1));
+        crate::validate::validate(&p)?;
         Ok(())
     }
 

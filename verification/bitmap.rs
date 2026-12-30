@@ -1194,6 +1194,96 @@ spec fn wrapper_slot(wrapper:Option<usize>) -> Seq<Value> {
     match wrapper { None => Seq::empty(), Some(t) => seq![Value::Thread(t)] }
 }
 
+// Each of the state, debug, API-slot and host-prefix maps is filtered
+// separately. No equality of their domains is assumed.
+spec fn thread_filter<V>(map:Map<usize,V>,seen:Set<Object>) -> Map<usize,V> {
+    map.restrict(map.dom().filter(|i:usize| seen.contains(Object::Thread(i))))
+}
+
+proof fn thread_entry<V>(map:Map<usize,V>,seen:Set<Object>,i:usize)
+    ensures
+        thread_filter(map,seen).contains_key(i)==(map.contains_key(i) && seen.contains(Object::Thread(i))),
+        thread_filter(map,seen).contains_key(i) ==> thread_filter(map,seen)[i]==map[i],
+{
+    let kept=map.dom().filter(|k:usize| seen.contains(Object::Thread(k)));
+    assert(kept.contains(i)==(map.contains_key(i) && seen.contains(Object::Thread(i))));
+}
+
+proof fn head_carries(xs:Seq<Value>,obj:Object)
+    requires xs.len()>0,value_object(xs[0])==Some(obj),
+    ensures carries(xs,obj),
+    decreases xs.len(),
+{
+    if xs.len()==1 {
+        assert(xs.last()==xs[0]);
+    } else {
+        assert(xs.drop_last()[0]==xs[0]);
+        head_carries(xs.drop_last(),obj);
+    }
+}
+
+// A reachable wrapper emits the thread first, so filtering cannot
+// remove or change the wrapped thread's state or any of its side data.
+proof fn wrapped_entry<V>(h:Heap,arena:ISet<int>,seen:Set<Object>,f:usize,i:usize,
+                          callbacks:Seq<Value>,upvalues:Seq<Value>,locals:Seq<Value>,map:Map<usize,V>)
+    requires
+        gc_graph::completed(h,arena,object_code(),seen),
+        seen.contains(Object::Function(f)),
+        strong_row(h,Object::Function(f),wrapper_slot(Some(i))+callbacks+upvalues+locals),
+    ensures
+        seen.contains(Object::Thread(i)),
+        thread_filter(map,seen).contains_key(i)==map.contains_key(i),
+        map.contains_key(i) ==> thread_filter(map,seen)[i]==map[i],
+{
+    let slots=wrapper_slot(Some(i))+callbacks+upvalues+locals;
+    let t=Object::Thread(i);
+    let u=label(Object::Function(f));
+    let v=label(t);
+    assert(slots[0]==Value::Thread(i));
+    head_carries(slots,t);
+    decode_identity(t);
+    assert(h.edges.contains((u,v)));
+    assert(gc_graph::reachable(h).contains(u));
+    if !gc_graph::reachable(h).contains(v) {
+        gc_graph::separate(h,v);
+        assert(false);
+    }
+    assert(seen.contains(t));
+    thread_entry(map,seen,i);
+}
+
+// Unlike table and closure slots, thread IDs never come from a free
+// list. Failure at MAX must not wrap around to the main thread.
+fn thread_successor(counter:usize) -> (out:Option<usize>)
+    ensures
+        (out is None)==(counter==usize::MAX),
+        match out { Some(id) => id==counter+1 && id>0, None => true },
+{
+    counter.checked_add(1)
+}
+
+proof fn fresh_thread<V>(map:Map<usize,V>,seen:Set<Object>,counter:usize,id:usize,state:V)
+    requires
+        forall |k:usize| #[trigger] map.contains_key(k) ==> k<=counter,
+        id==counter+1,
+    ensures
+        !map.contains_key(id),!thread_filter(map,seen).contains_key(id),
+        forall |k:usize| #[trigger] thread_filter(map,seen).insert(id,state).contains_key(k)
+            ==> k<=id,
+        forall |k:usize| #[trigger] thread_filter(map,seen).contains_key(k)
+            ==> thread_filter(map,seen).insert(id,state)[k]==map[k],
+{
+    let kept=thread_filter(map,seen);
+    thread_entry(map,seen,id);
+    assert forall |k:usize| #[trigger] kept.insert(id,state).contains_key(k) implies k<=id by {
+        if k!=id { thread_entry(map,seen,k); }
+    }
+    assert forall |k:usize| #[trigger] kept.contains_key(k) implies kept.insert(id,state)[k]==map[k] by {
+        thread_entry(map,seen,k);
+        assert(k!=id);
+    }
+}
+
 fn scan_function(id:usize,wrapper:Option<usize>,callbacks:&[Value],upvalues:&[Value],locals:&[Value],
                  Ghost(h):Ghost<Heap>,Ghost(m):Ghost<ISet<int>>) -> (out:Vec<Object>)
     requires strong_row(h,Object::Function(id),wrapper_slot(wrapper)+callbacks@+upvalues@+locals@),
@@ -1338,21 +1428,21 @@ spec fn thread_slots(prefix:Seq<Value>,state:ThreadState,activations:Seq<Value>)
 }
 
 // Without c-host, failed is None. The snapshot otherwise carries the
-// self-close API continuations in peer_failure iteration order.
-spec fn callback_slots(id:usize,failed:Option<usize>,closers:Seq<ActivationView>) -> Seq<Value> {
-    if failed==Some(id) { stack_values(closers) } else { Seq::empty() }
+// failed function identities followed by deferred API continuations.
+spec fn callback_slots(id:usize,failed:Option<usize>,calls:Seq<Value>,closers:Seq<ActivationView>) -> Seq<Value> {
+    if failed==Some(id) { calls+stack_values(closers) } else { Seq::empty() }
 }
 
 // The failed-thread error precedes that stream. New threads visit only
 // the entry function after their peer, callback, test and debug slots.
 fn scan_thread(id:usize,peer:&[Value],test:&[Value],bindings:&[Value],debug:&[Value],
-               failed:Option<usize>,closers:&[ActivationView],
+               failed:Option<usize>,calls:&[Value],closers:&[ActivationView],
                state:ThreadState,frames:&[ActivationView],Ghost(h):Ghost<Heap>,
                Ghost(m):Ghost<ISet<int>>) -> (out:Vec<Object>)
     requires strong_row(h,Object::Thread(id),
-        thread_slots(peer@+callback_slots(id,failed,closers@)+test@+bindings@+debug@,state,stack_values(frames@))),
+        thread_slots(peer@+callback_slots(id,failed,calls@,closers@)+test@+bindings@+debug@,state,stack_values(frames@))),
     ensures
-        out@==slot_objects(thread_slots(peer@+callback_slots(id,failed,closers@)+test@+bindings@+debug@,state,stack_values(frames@))),
+        out@==slot_objects(thread_slots(peer@+callback_slots(id,failed,calls@,closers@)+test@+bindings@+debug@,state,stack_values(frames@))),
         gc_graph::scan(h,m,object_code(),Object::Thread(id),out@,Seq::empty()),
 {
     let mut out=Vec::new();
@@ -1361,15 +1451,17 @@ fn scan_thread(id:usize,peer:&[Value],test:&[Value],bindings:&[Value],debug:&[Va
     assert(Seq::<Value>::empty()+peer@ =~= peer@);
     if let Some(owner)=failed {
         if owner==id {
+            append_slots(&mut out,calls,Ghost(peer@));
             let pending=trace_stack(closers);
-            append_slots(&mut out,pending.as_slice(),Ghost(peer@));
+            append_slots(&mut out,pending.as_slice(),Ghost(peer@+calls@));
+            proof { vstd::seq_lib::lemma_concat_associative(peer@,calls@,pending@); }
         }
     }
     assert(peer@+Seq::<Value>::empty() =~= peer@);
-    append_slots(&mut out,test,Ghost(peer@+callback_slots(id,failed,closers@)));
-    append_slots(&mut out,bindings,Ghost(peer@+callback_slots(id,failed,closers@)+test@));
-    append_slots(&mut out,debug,Ghost(peer@+callback_slots(id,failed,closers@)+test@+bindings@));
-    let ghost prefix=peer@+callback_slots(id,failed,closers@)+test@+bindings@+debug@;
+    append_slots(&mut out,test,Ghost(peer@+callback_slots(id,failed,calls@,closers@)));
+    append_slots(&mut out,bindings,Ghost(peer@+callback_slots(id,failed,calls@,closers@)+test@));
+    append_slots(&mut out,debug,Ghost(peer@+callback_slots(id,failed,calls@,closers@)+test@+bindings@));
+    let ghost prefix=peer@+callback_slots(id,failed,calls@,closers@)+test@+bindings@+debug@;
     match state {
         ThreadState::Inactive => {}
         ThreadState::New(f) => append_slot(&mut out,&f,Ghost(prefix)),

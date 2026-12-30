@@ -615,10 +615,19 @@ impl Lua {
             // stack even when it has no pending close method. A self-close
             // bypasses every protection boundary and discards that stack.
             let expose = !resetting && failure.deferred.is_empty();
-            if expose && results == -5 {
-                s.values.pop(); // client_oom's own slot
+            if !resetting {
+                if !expose || results == -5 {
+                    // The forwarded callee error and client_oom's own
+                    // slot are not caller temporaries.
+                    s.values.pop();
+                }
+                if failure.unprotected != 0
+                    && let Some(function) = self.debug_state.stack.last()
+                {
+                    failure.failed_calls.push(function.clone());
+                }
             }
-            if expose || !closing.is_empty() {
+            if !resetting || !closing.is_empty() {
                 let stack = std::mem::replace(s, ApiStack::new(&[], vec![])?);
                 failure
                     .deferred

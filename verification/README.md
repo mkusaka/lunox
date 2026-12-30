@@ -864,8 +864,8 @@ The executable models `scan_function` and `scan_thread` establish the same
 `gc_graph::scan` contract without deferred edges. They project object
 references in order from supplied slots. Functions visit the wrapper
 thread, callback slots, bytecode upvalues and closure locals. Threads
-visit peer values, pending C self-close frames only for the failed callback’s
-own thread, then test and debug values. They visit the entry function for a new
+visit peer values, then the failed function identities and deferred C
+frames only for the failed callback’s own thread, then test and debug values. They visit the entry function for a new
 thread or the error and activation values for a failed one. Suspended
 threads visit activation values without an error prefix. The source
 checker pins these dispatch sites and both frame visitors. `trace_stack`
@@ -1030,6 +1030,13 @@ entry can alias this identity. `weak_rows` applies the two decisions to
 each physical slot with fixed snapshots. It preserves the position and
 key of each slot, clears only values and excludes the new identity from
 every live pair. Tombstones can retain a dead sparse key for iteration.
+For threads, `thread_filter` models map retention by restricting each
+domain independently. A reachable function wrapper keeps its thread
+and every existing binding for that ID in the state, debug, slot and
+host-prefix maps. `thread_successor` checks overflow, and `fresh_thread`
+shows that publishing a new ID preserves surviving bindings, assuming
+the counter already bounds all existing IDs. The map restriction models
+the contract of `HashMap::retain` and assumes a correct standard library.
 The checker pins both retain passes and
 thread filtering before candidate selection. The proof takes
 drained traces as inputs and requires accurate registration and root

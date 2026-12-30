@@ -116,6 +116,7 @@ enum State {
 pub(super) struct FailedCallback {
     pub(super) id: usize,
     pub(super) unprotected: usize,
+    pub(super) failed_calls: Values,
     pub(super) deferred: Vec<super::test_api::ApiContinuation>,
 }
 
@@ -160,9 +161,29 @@ impl Threads {
 
     #[cfg(feature = "c-host")]
     pub(super) fn visible_callback(&self, id: usize) -> bool {
-        self.peer_prefix.contains_key(&id)
-            && matches!(self.states.get(&id), Some(State::Suspended(stack))
-                if matches!(stack.last(), Some(Activation::Api(frame)) if frame.direct))
+        let stack = match self.states.get(&id) {
+            Some(State::Suspended(stack)) if self.peer_prefix.contains_key(&id) => stack,
+            Some(State::Failed(stack, ..)) => stack,
+            _ => return false,
+        };
+        matches!(stack.last(), Some(Activation::Api(frame)) if frame.direct)
+    }
+
+    #[cfg(feature = "c-host")]
+    pub(super) fn failed_parent(&mut self, id: usize, level: usize) -> Option<&mut Values> {
+        if level == 0 {
+            return None;
+        }
+        let State::Failed(stack, ..) = self.states.get_mut(&id)? else {
+            return None;
+        };
+        let Activation::Api(frame) = stack.iter_mut().rev().nth(level)? else {
+            return None;
+        };
+        if !frame.direct {
+            return None;
+        }
+        Some(frame.peer_values())
     }
 
     #[cfg(feature = "c-host")]
@@ -248,6 +269,7 @@ impl Threads {
         if let Some(failure) = &self.peer_failure
             && failure.id == id
         {
+            failure.failed_calls.iter().for_each(&mut visit);
             for frame in &failure.deferred {
                 frame.trace(&mut visit);
             }
@@ -919,6 +941,11 @@ impl Lua {
                     && let Some(inner) = frame.deferred.first_mut()
                 {
                     inner.swap_peer_slots(&mut slots);
+                    // The outer callback remains in the debug stack.
+                    // Native call boundaries popped the failed callees.
+                    for function in frame.failed_calls.into_iter().rev() {
+                        self.debug_state.push(function);
+                    }
                 }
                 // C callbacks exited innermost first. Rebuild their stack
                 // order so finish_close passes each error to the next slot.

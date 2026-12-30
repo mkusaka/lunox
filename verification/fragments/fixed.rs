@@ -68,7 +68,7 @@ fn run(mut caller:Frame,a:u8,event:usize,d:u8,count:u8) -> (out:Result<Frame>)
     let mut code = Vec::new();
     if !emit_register(&mut code,event,d,0,1) { return Err(()); }
     code.push(encode(72,d,2,0,false));
-    code.push(encode(71,0,1,0,false));
+    code.push(encode(71,2,1,0,false));
     let mut regs = Vec::new();
     regs.push(Nil);
     regs.push(Nil);
@@ -125,7 +125,7 @@ fn overwrite(token:u64,x:i64,y:i64,event:usize,d:u8,to:u8) -> (out:Result<Value>
     code.push(encode(68,3,3,2,false));
     code.push(encode(0,to,3,0,false));
     code.push(encode(72,to,2,0,false));
-    code.push(encode(71,0,1,0,false));
+    code.push(encode(71,3,1,0,false));
     let mut caller = Frame{regs,constants:Vec::new(),code,pc:0};
     step(&mut caller)?;
     step(&mut caller)?;
@@ -194,7 +194,7 @@ fn pair_call(caller:&mut Frame,l:u8,r:u8) -> (out:Result<()>)
     code.push(encode(0,3,r,0,false));
     let ret = encode(70,2,3,0,true);
     code.push(ret);
-    code.push(encode(71,0,1,0,false));
+    code.push(encode(71,2,1,0,false));
     let mut regs = Vec::new();
     regs.push(Nil);
     regs.push(Nil);
@@ -240,7 +240,7 @@ fn pair(token:u64,x:Value,y:Value,first:u8,second:u8,l:u8,r:u8) -> (out:Result<(
     code.push(encode(0,3,1,0,false));
     code.push(encode(0,4,2,0,false));
     code.push(encode(70,3,3,0,true));
-    code.push(encode(71,0,1,0,false));
+    code.push(encode(71,3,1,0,false));
     let mut caller = Frame{regs,code,constants:Vec::new(),pc:0};
     step(&mut caller)?;
     step(&mut caller)?;

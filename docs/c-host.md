@@ -424,7 +424,7 @@ and control flow through callbacks.
   A close error reaches the remaining methods and is visible both at the
   reset base and as the error result of `lua_resume`.
   Refused resume attempts leave the result count untouched.
-  While a direct C callback is suspended, its stack slots are visible
+  When a direct C callback yields or fails, its stack slots are visible
   through the thread and debug APIs. The caller's prefix stays rooted
   until it reappears on return or the thread is closed.
   Transport failure and process-wide exhaustion can still

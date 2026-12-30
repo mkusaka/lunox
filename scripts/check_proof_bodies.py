@@ -873,6 +873,7 @@ def check(module, model, name):
         if let Some(failure) = &self.peer_failure
             && failure.id == id
         {
+            failure.failed_calls.iter().for_each(&mut visit);
             for frame in &failure.deferred {
                 frame.trace(&mut visit);
             }
@@ -912,6 +913,22 @@ def check(module, model, name):
     }"""
         if re.sub(r"(?m)^ *//[^\n]*\n", "", coroutine).count(trace) != 1:
             raise ValueError("thread slot or activation trace changed")
+        thread_filter = """    pub(super) fn retain(&mut self, mut live: impl FnMut(usize) -> bool) {
+        self.states.retain(|id, _| live(*id));
+        self.debug.retain(|id, _| live(*id));
+        self.test_slots.retain(|id, _| live(*id));
+        #[cfg(feature = "c-host")]
+        self.peer_prefix.retain(|id, _| live(*id));
+    }
+
+    pub(super) fn wrapper(&self, id: usize) -> Option<usize> {
+        self.wrappers.get(&id).copied()
+    }"""
+        next_id = 'self.threads.next = self.threads.next.checked_add(1).ok_or("too many threads")?;'
+        if (coroutine.count(thread_filter) != 1 or coroutine.count(next_id) != 2
+                or coroutine.count("self.threads.next =") != 2
+                or coroutine.count("let id = self.threads.next;") != 2):
+            raise ValueError("thread map retention, wrapper resolution or monotonic IDs changed")
         frame = (ROOT / "src/bytevm.rs").read_text(encoding="utf8")
         if frame.count("""    pub(super) fn trace(&self, visit: &mut impl FnMut(&Value)) {
         if let Some(id) = self.owner {

@@ -187,19 +187,23 @@ impl Lua {
             None
         };
         #[cfg(feature = "c-host")]
-        if level == 0
-            && let Some(id) = thread
-            && self.threads.visible_callback(id)
-        {
-            let Some(slot) = self.host_slots(id).get_mut(index) else {
-                return Ok(vec![Value::Nil]);
+        if let Some(id) = thread {
+            let slots = if level == 0 && self.threads.visible_callback(id) {
+                Some(self.host_slots(id))
+            } else {
+                self.threads.failed_parent(id, level)
             };
-            let name = bytes("(C temporary)");
-            if let Some(value) = replacement {
-                *slot = value;
-                return Ok(vec![name]);
+            if let Some(slots) = slots {
+                let Some(slot) = slots.get_mut(index) else {
+                    return Ok(vec![Value::Nil]);
+                };
+                let name = bytes("(C temporary)");
+                if let Some(value) = replacement {
+                    *slot = value;
+                    return Ok(vec![name]);
+                }
+                return Ok(vec![name, slot.clone()]);
             }
-            return Ok(vec![name, slot.clone()]);
         }
         if library && level == 0 && thread.is_none_or(|id| id == self.threads.current) {
             if !temporary(index, raw.len(), write, thread.is_some()) {
