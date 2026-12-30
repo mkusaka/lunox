@@ -4659,7 +4659,7 @@ impl HostStrings {
             }
         }"""
         if (rust.count(trim) != 1 or rust.count("top.set(slots.len());") != 1
-                or rust.count("self.exposed_error = Some(std::cell::Cell::new(self.regs.len()));") != 1):
+                or rust.count("self.exposed_error = Some(std::cell::Cell::new(self.regs.len()));") != 2):
             raise ValueError("review dead API register suffix during atomic marking")
         threads = (ROOT / "src/coroutine.rs").read_text(encoding="utf8")
         handoff = """                frame.push(err);
@@ -9304,6 +9304,14 @@ def check_handler_frames():
         ("host_api", "require_bridge_dispatch"),
         ("vm", "require_bridge_capture"),
         ("vm", "require_bridge_entry"),
+        ("bytevm", "require_bridge_park"),
+        ("coroutine", "require_bridge_heap_guard"),
+        ("coroutine", "require_bridge_heap_save"),
+        ("coroutine", "require_bridge_explicit_heap"),
+        ("bytevm", "require_bridge_explicit_helper"),
+        ("vm", "require_bridge_retain_closers"),
+        ("debug", "require_bridge_base_throw"),
+        ("gc", "require_bridge_root_restore"),
         ("bytevm", "require_bridge_leaf"),
         ("coroutine", "require_bridge_resume_slots"),
         ("coroutine", "require_bridge_resume_stack"),
@@ -10588,6 +10596,84 @@ fn primitive_math_with_mul(
             or codegen.count(condition_jump) != 1
             or codegen.count("fn short_constant(index: usize) -> bool {\n    u8::try_from(index).is_ok()") != 1):
         raise ValueError("review source comparison selection and patched conditional jump")
+    logical_values = """                if matches!(*op, "and" | "or") {
+                    if lhs == dest {
+                        self.emit_k(Op::Test, dest, 0, 0, *op == "or")?;
+                    } else {
+                        self.emit_k(Op::Testset, dest, lhs, 0, *op == "or")?;
+                    }
+                    let skip = self.reserve_jump()?;
+                    self.expr(right, dest)?;
+                    return self.patch(skip);
+                }"""
+    logical_local_returns = """    fn return_statement(&mut self, exprs: &[Expr]) -> Result<()> {
+        if let [expr] = exprs
+            && let Expr::Var(name) = expr.unparen()
+            && let Some(reg) = self.local(name)
+        {
+            return self.return_values(reg, 2);
+        }"""
+    logical_return_emit = """    fn return_values(&mut self, base: usize, count: usize) -> Result<()> {
+        self.emit_k(Op::Return, base, count, self.return_adjustment(), true)
+    }"""
+    logical_result_list = """    fn list(&mut self, exprs: &[Expr], base: usize) -> Result<usize> {
+        for (i, expr) in exprs.iter().enumerate() {
+            if i + 1 == exprs.len() && self.multiple(expr, base + i, 0)? {
+                return Ok(0);
+            }
+            self.expr(expr, base + i)?;
+        }
+        Ok(exprs.len() + 1)
+    }"""
+    logical_short_return = """    let short = match (word >> 16) & 255 {
+        1 => Opcode::Return0,
+        2 => Opcode::Return1,
+        _ => return Some(long),
+    };
+    Some((word & 0x00ff_7f80) | short as u32)
+}"""
+    ops = (ROOT / "src/ops.rs").read_text(encoding="utf8")
+    truth_body = """pub fn truth(v: &Value) -> bool {
+    !matches!(v, Nil | Bool(false))
+}"""
+    fixed_return = "Opcode::Return1 => return Ok(Step::End(ByteExit::Return(vec![r.read(a)?]))),"
+    local_copy = "Place::Local(reg) => self.emit(Op::Move, dest, reg, 0),"
+    if (any(codegen.count(part) != 1 for part in (
+                logical_values, logical_local_returns, logical_return_emit,
+                logical_result_list, logical_short_return, local_copy))
+            or ops.count(truth_body) != 1 or source.count(fixed_return) != 1):
+        raise ValueError("review logical source selection and single-result return")
+    comparison_value = """    fn binary(&mut self, op: &str, reg: usize, lhs: usize, rhs: usize) -> Result<()> {
+        if op == ".." {
+            return self.emit(Op::Concat, reg, 2, 0);
+        }
+        let Some(event) = Self::arithmetic(op) else {
+            let word = lowering::relation(op, byte(lhs)?, byte(rhs)?, true)
+                .ok_or("unknown binary operator")?;
+            self.proto.code.push(word);
+            self.proto.code.extend(lowering::boolean_words(byte(reg)?));
+            return Ok(());
+        };
+        self.register_math(event, reg, lhs, rhs)
+    }"""
+    comparison_left = """                let mut next = dest;
+                let lhs = if *op == ".." {
+                    self.expr(left, dest)?;
+                    next += 1;
+                    dest
+                } else {
+                    self.operand(left, &mut next)?
+                };"""
+    comparison_right = """                self.expr(right, next)?;
+                if let Some((line, _)) = span {
+                    self.flush_lines();
+                    self.line = *line;
+                }
+                self.binary(op, dest, lhs, next)?;"""
+    if (any(codegen.count(part) != 1 for part in (
+                comparison_value, comparison_left, comparison_right))
+            or ops.count('("not", v) => Ok(Bool(!truth(&v)))') != 1):
+        raise ValueError("review comparison value materialization and NOT evaluation")
     print("register wire tags, operand methods and selected dispatch arms match")
 
 

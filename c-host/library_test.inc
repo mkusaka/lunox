@@ -1967,9 +1967,11 @@ static void package_nested_reentry(void) {
         "end\n")==LUA_OK);
     assert(luaL_dostring(L,
         "for _,mode in ipairs{'source','debug','strip'} do\n"
-        "    for _,depth in ipairs{1,2,5} do\n"
+        "    for _,depth in ipairs{1,2,5,16} do\n"
         "        for _,caught in ipairs{false,true} do\n"
-        "            for _,kind in ipairs{'division','explicit','index','arith','length','compare','assign','extra','hidden','hook'} do\n"
+        "            local cases=depth>5 and {'division','explicit','index'} or\n"
+        "                {'division','explicit','index','arith','length','compare','assign','extra','hidden','hook'}\n"
+        "            for _,kind in ipairs(cases) do\n"
         "                local seen={}\n"
         "                local function guard(n)\n"
         "                    return setmetatable({n=n},{__close=function(self,e) seen[#seen+1]=self.n end})\n"

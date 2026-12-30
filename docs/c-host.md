@@ -213,9 +213,12 @@ and control flow through callbacks.
   collects between edits, and checks error replacement during cleanup.
   A hook-free two-argument `setmetatable` on a plain table preserves
   the temporary closure above its arguments for post-error inspection.
-  The recursive fixture checks one, two and five recursive calls,
+  The recursive fixture checks one, two, five and sixteen recursive calls,
   including protected failures and editing every pending guard before
-  resetting the coroutine. For a non-callable local, the diagnostic
+  resetting the coroutine. Deep unprotected loader errors retain the
+  heap frames above their native callers. Explicit errors retain the
+  editable close slots with the native error frame.
+  For a non-callable local, the diagnostic
   follows the actual arguments, including an open result list.
   On Linux the loader bridge restores the overlap between
   a returning Lua frame and the direct caller before

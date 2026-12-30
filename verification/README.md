@@ -3776,9 +3776,25 @@ at signed 32-bit boundaries.
 The register theorem `branch::short_circuit` executes the TEST or TESTSET
 word with a patched jump followed by a fallback MOVE. It preserves all
 other registers and selects the original left or right value, including
-when either or both operands alias the destination. It assumes resolved
-local operands and the corresponding encoded words. It does not prove
-that every source expression uses this branch.
+when either or both operands alias the destination.
+`branch::logical_condition_return` composes that value with a condition's
+TEST and either fixed single-result return. Only nil and false are falsy.
+The result has the truth of source `and` or `or` and retains the exact
+selected operand. The checker ties the model to resolved local operands,
+conditional lowering, the return register and runtime truth. The proof
+covers one connective with resolved local operands and short returns.
+Bytecode tests also exercise literals, nested expressions, skipped calls
+and the single-value behavior of a call used as a logical operand.
+
+`branch::negated_comparison` executes the compiled register comparison,
+Boolean materialization and in-place NOT for all six relations on ready
+integer operands. With two NOTs, the comparison's Boolean is used
+directly. The destination can alias the right operand. If it aliases
+the left operand, both inputs must share that register. All other
+registers are preserved. Source checks tie the composition to the
+compiler's operand order, Boolean materialization and NOT lowering.
+Bytecode tests additionally cover comparison metamethods, exceptions
+before the right operand, and skipped operands under negated connectives.
 
 ### C child publication on allocation failure
 
@@ -4938,3 +4954,16 @@ returned frame. For a successful return hook, `bridge_hook_edit` checks
 that a replacement is visible at the relocated offset, leaves distinct
 cells intact and excludes the dispatcher suffix. It assumes the exposed
 cell limit. Hook dispatch, failure and tail-call reuse remain open.
+
+For deep nested loader failures, the heap parking model moves frames
+into the saved list from innermost to outermost. It consumes each
+active root mark and exposes the first frame only when the saved list
+was empty. The root model is per component and assumes marks stay at
+or above the surrounding caller's root boundary. For explicit base
+throws, the saved synthetic error row and the Lua close cells have
+separate owners. The model drains eligible heap frame close cells in
+innermost-first frame order and reverse registration order. The reset
+walk consumes that captured prefix in the same order before ordinary
+close processing. The source checks cover the eligibility branches,
+root restoration, transfer, and existing reset path. The model takes
+frame eligibility and the root boundary as inputs.

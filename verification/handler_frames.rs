@@ -874,6 +874,175 @@ verus! {
         callable_failure_row(registers.as_slice(), forwarded, label, matching_suffix)
     }
 
+    #[derive(Clone, Copy, PartialEq, Eq, Structural)]
+    struct ParkedLua {
+        id: u64,
+        mark: Option<usize>,
+        exposed: bool,
+    }
+
+    spec fn parked(frame: ParkedLua, expose: bool) -> ParkedLua {
+        ParkedLua { id: frame.id, mark: None, exposed: frame.exposed || expose }
+    }
+
+    // A root lane is one append-only Roots component. Restoring a mark
+    // truncates that lane; the same argument applies to every component.
+    fn park_heap_bridge(
+        source: &mut Vec<ParkedLua>, saved: &mut Vec<ParkedLua>, root: &mut usize,
+        floor: usize,
+    )
+        requires
+            *old(root) >= floor,
+            old(source)@.len() + old(saved)@.len() <= usize::MAX,
+            forall |i:int| 0 <= i < old(source)@.len() ==>
+                #[trigger] old(source)@[i].mark.is_some() ==>
+                old(source)@[i].mark.unwrap() >= floor,
+        ensures
+            final(source)@.len() == 0,
+            final(saved)@.len() == old(saved)@.len() + old(source)@.len(),
+            forall |i:int| 0 <= i < final(saved)@.len() ==>
+                #[trigger] final(saved)@[i] == if i < old(saved)@.len() { old(saved)@[i] } else {
+                    parked(old(source)@[final(saved)@.len() - 1 - i], i == 0)
+                },
+            floor <= *final(root) <= *old(root),
+            forall |i:int| 0 <= i < old(source)@.len() ==>
+                #[trigger] old(source)@[i].mark.is_some() ==>
+                *final(root) <= old(source)@[i].mark.unwrap(),
+    {
+        let ghost initial = source@;
+        let ghost prefix = saved@;
+        while source.len() > 0
+            invariant
+                source@ == initial.take(source@.len() as int),
+                source@.len() <= initial.len(),
+                saved@.len() + source@.len() == prefix.len() + initial.len(),
+                prefix.len() + initial.len() <= usize::MAX,
+                forall |i:int| 0 <= i < saved@.len() ==>
+                    #[trigger] saved@[i] == if i < prefix.len() { prefix[i] } else {
+                        parked(initial[prefix.len() + initial.len() - 1 - i], i == 0)
+                    },
+                floor <= *root <= *old(root),
+                forall |i:int| 0 <= i < initial.len() ==> #[trigger] initial[i].mark.is_some()
+                    ==> initial[i].mark.unwrap() >= floor,
+                forall |i:int| source@.len() <= i < initial.len() ==>
+                    #[trigger] initial[i].mark.is_some() ==> *root <= initial[i].mark.unwrap(),
+            decreases source@.len(),
+        {
+            let mut frame = source.pop().unwrap();
+            assert(frame == initial[source@.len() as int]);
+            if let Some(mark) = frame.mark.take() {
+                *root = (*root).min(mark);
+            }
+            if saved.is_empty() {
+                frame.exposed = true;
+            }
+            saved.push(frame);
+        }
+    }
+
+    spec fn reversed_slots(slots: Seq<u64>) -> Seq<u64> {
+        Seq::new(slots.len(), |i:int| slots[slots.len() - 1 - i])
+    }
+
+    spec fn explicit_heap_slots(stack: Seq<Seq<u64>>) -> Seq<u64>
+        decreases stack.len(),
+    {
+        if stack.len() == 0 {
+            Seq::empty()
+        } else {
+            reversed_slots(stack.last()) + explicit_heap_slots(stack.drop_last())
+        }
+    }
+
+    // The explicit error row is already represented independently.
+    // Reverse the heap walk, then reverse each local registration list.
+    // An ineligible capture leaves both the resource owner and order intact.
+    fn explicit_heap_closers(
+        stack: &mut Vec<Vec<u64>>, pending: &mut Vec<u64>, eligible: bool,
+        Ghost(before): Ghost<Seq<Seq<u64>>>,
+    )
+        requires
+            before.len() == old(stack)@.len(),
+            forall |i:int| 0 <= i < before.len() ==> #[trigger] old(stack)@[i]@ == before[i],
+            old(pending)@.len() + explicit_heap_slots(before).len() <= usize::MAX,
+        ensures
+            final(stack)@.len() == before.len(),
+            if eligible {
+                &&& final(pending)@ == old(pending)@ + explicit_heap_slots(before)
+                &&& forall |i:int| 0 <= i < before.len() ==> #[trigger] final(stack)@[i]@.len() == 0
+            } else {
+                &&& final(pending)@ == old(pending)@
+                &&& final(stack)@ == old(stack)@
+            },
+    {
+        if !eligible {
+            return;
+        }
+        let ghost prefix = pending@;
+        let mut i = stack.len();
+        assert(before.take(i as int) =~= before);
+        while i > 0
+            invariant
+                stack@.len() == before.len(), i <= before.len(),
+                forall |j:int| 0 <= j < before.len() ==> #[trigger] stack@[j]@ ==
+                    if j < i { before[j] } else { Seq::empty() },
+                pending@ + explicit_heap_slots(before.take(i as int)) ==
+                    prefix + explicit_heap_slots(before),
+                prefix.len() + explicit_heap_slots(before).len() <= usize::MAX,
+            decreases i,
+        {
+            let ghost prev = pending@;
+            proof {
+                assert(before.take(i as int).last() == before[i - 1]);
+                assert(before.take(i as int).drop_last() =~= before.take(i - 1));
+            }
+            i -= 1;
+            let mut count = stack[i].len();
+            while count > 0
+                invariant
+                    stack@.len() == before.len(), i < before.len(),
+                    forall |j:int| 0 <= j < before.len() ==> #[trigger] stack@[j]@ ==
+                        if j <= i { before[j] } else { Seq::empty() },
+                    count <= before[i as int].len(),
+                    pending@ == prev + reversed_slots(before[i as int]).take(before[i as int].len() - count),
+                    prev + reversed_slots(before[i as int]) + explicit_heap_slots(before.take(i as int)) ==
+                        prefix + explicit_heap_slots(before),
+                    prefix.len() + explicit_heap_slots(before).len() <= usize::MAX,
+                decreases count,
+            {
+                count -= 1;
+                pending.push(stack[i][count]);
+                assert(reversed_slots(before[i as int]).take(before[i as int].len() - count) =~=
+                    reversed_slots(before[i as int]).take(before[i as int].len() - count - 1)
+                        .push(before[i as int][count as int]));
+            }
+            assert(reversed_slots(before[i as int]).take(before[i as int].len() as int) =~= reversed_slots(before[i as int]));
+            stack.set(i, Vec::new());
+        }
+    }
+
+    // At reset the explicit prefix is fed to unwind in reverse; pop
+    // order is the original prefix followed by ordinary close processing.
+    proof fn explicit_heap_reset_order(
+        earlier: Seq<u64>, heap: Seq<Seq<u64>>, later: Seq<u64>, step: int,
+    )
+        requires 0 <= step < earlier.len() + explicit_heap_slots(heap).len(),
+        ensures ({
+            let captured = earlier + explicit_heap_slots(heap);
+            let pending = captured + later;
+            let unwind_input = reversed_slots(pending.take(captured.len() as int));
+            &&& pending.skip(captured.len() as int) == later
+            &&& unwind_input[unwind_input.len() - 1 - step]
+                == if step < earlier.len() { earlier[step] }
+                   else { explicit_heap_slots(heap)[step - earlier.len()] }
+        }),
+    {
+        let captured = earlier + explicit_heap_slots(heap);
+        let pending = captured + later;
+        assert(pending.take(captured.len() as int) =~= captured);
+        assert(pending.skip(captured.len() as int) =~= later);
+    }
+
     // The reset walk and reverse debugger lookup share this ordering.
     // For an implicit bridge the debugger's C lookup uses the same
     // level unchanged: Lua indices cannot select a C continuation.
@@ -1651,12 +1820,7 @@ verus! {
 //     && failure.id == self.threads.current
 //     && failure.deferred.is_empty()
 // {
-//     if let Some(mark) = frame.mark.take() {
-//         self.roots.restore(mark);
-//     }
-//     if failure.bridge_frames.is_empty() {
-//         frame.exposed_error = Some(std::cell::Cell::new(frame.regs.len()));
-//     }
+//     frame.park_bridge(&mut self.roots, failure.bridge_frames.is_empty());
 //     failure.bridge_frames.push(frame);
 //     return result;
 // }
@@ -1796,3 +1960,126 @@ verus! {
 //     self.diagnostic_bytes(raw)
 // }
 // END failed_call_operand_error
+
+// BEGIN require_bridge_park
+// pub(super) fn park_bridge(&mut self, roots: &mut super::gc::Roots, leaf: bool) {
+//     if let Some(mark) = self.mark.take() {
+//         roots.restore(mark);
+//     }
+//     if leaf {
+//         self.exposed_error = Some(std::cell::Cell::new(self.regs.len()));
+//     }
+// }
+// END require_bridge_park
+
+// BEGIN require_bridge_heap_guard
+// let park_bridge = self.bridge_entry()
+//     && !self.threads.closing_self()
+//     && self.pending_error.is_none()
+//     && result
+//         .as_ref()
+//         .is_err_and(|message| message != STACK_OVERFLOW)
+//     && !stack.is_empty()
+//     && stack.iter().all(|activation| {
+//         matches!(activation, Activation::Lua(f)
+//         if f.owner.is_some() && !f.normal_close() && f.last_instruction().is_some())
+//     });
+// END require_bridge_heap_guard
+
+// BEGIN require_bridge_heap_save
+// if park_bridge
+//     && let Some(failure) = &mut self.threads.peer_failure
+//     && failure.id == self.threads.current
+//     && failure.deferred.is_empty()
+// {
+//     for activation in stack.into_iter().rev() {
+//         if let Activation::Lua(mut frame) = activation {
+//             frame.park_bridge(&mut self.roots, failure.bridge_frames.is_empty());
+//             failure.bridge_frames.push(*frame);
+//         }
+//     }
+//     return result;
+// }
+// END require_bridge_heap_save
+
+// BEGIN require_bridge_explicit_heap
+// if self.debug_state.bridge_entry.is_some()
+//     && self.pending_error.is_some()
+//     && (self.debug_state.sole_base_throw() || self.debug_state.nested_base_throw())
+//     && stack
+//         .iter()
+//         .all(|entry| matches!(entry, Activation::Lua(frame) if !frame.normal_close()))
+// {
+//     for entry in stack.iter_mut().rev() {
+//         if let Activation::Lua(frame) = entry {
+//             frame.retain_throw_closers(self);
+//         }
+//     }
+// }
+// END require_bridge_explicit_heap
+
+// BEGIN require_bridge_explicit_helper
+// pub(super) fn retain_throw_closers(&mut self, vm: &mut Lua) {
+//     vm.retain_loader_closers(&mut self.closers.values);
+// }
+// END require_bridge_explicit_helper
+
+// BEGIN require_bridge_retain_closers
+// fn retain_loader_closers(&mut self, slots: &mut Vec<Slot>) {
+//     if !slots.is_empty()
+//         && self.debug_state.require_base.is_some()
+//         && self.debug_state.retry_depth == Some(self.native_depth)
+//         && self.debug_state.failed.is_some()
+//         && (self.pending_error.is_none()
+//             || self.debug_state.sole_base_throw()
+//             || self.debug_state.nested_base_throw()
+//             || self
+//                 .threads
+//                 .peer_failure
+//                 .as_ref()
+//                 .is_some_and(|f| f.require_peer))
+//         && !self.threads.closing_self()
+//         && self.threads.peer_failure.as_ref().is_some_and(|failure| {
+//             failure.id == self.threads.current
+//                 && (failure.deferred.is_empty() || failure.require_peer)
+//         })
+//     {
+//         self.debug_state
+//             .require_closers
+//             .extend(slots.drain(..).rev());
+//     }
+// }
+// END require_bridge_retain_closers
+
+// BEGIN require_bridge_base_throw
+// pub(super) fn sole_base_throw(&self) -> bool {
+//     self.failed.as_ref().is_some_and(|trace| {
+//         trace.len() == 1
+//             && matches!(
+//                 trace[0].activation.as_deref().map(|frame| &frame.function),
+//                 Some(Value::Native("error" | "assert"))
+//             )
+//     })
+// }
+//
+// #[cfg(feature = "c-host")]
+// pub(super) fn nested_base_throw(&self) -> bool {
+//     self.failed.as_ref().is_some_and(|trace| {
+//         trace.len() > 1
+//             && matches!(
+//                 trace[0].activation.as_deref().map(|frame| &frame.function),
+//                 Some(Value::Native("error" | "assert"))
+//             )
+//     })
+// }
+// END require_bridge_base_throw
+
+// BEGIN require_bridge_root_restore
+// pub(super) fn restore(&mut self, mark: Mark) {
+//     self.slots.truncate(mark.slots);
+//     self.extras.truncate(mark.extras);
+//     self.objects.truncate(mark.objects);
+//     #[cfg(feature = "c-host")]
+//     self.host_stacks.truncate(mark.host_stacks);
+// }
+// END require_bridge_root_restore

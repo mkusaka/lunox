@@ -2579,6 +2579,176 @@ mod tests {
     }
 
     #[test]
+    fn negated_comparison_materializes_one_boolean() -> Result<()> {
+        for (op, predicate) in [
+            ("==", false),
+            ("~=", true),
+            ("<", true),
+            ("<=", true),
+            (">", false),
+            (">=", false),
+        ] {
+            let source = format!(
+                "local function single(a,b) return not (a {op} b) end
+                 local function double(a,b) return not not (a {op} b) end
+                 return single(1,2), double(1,2)"
+            );
+            let proto = compile_chunk(source.as_bytes(), b"=negated-comparison")?;
+            for (child, single) in proto.protos.iter().zip([true, false]) {
+                let words: Vec<_> = child.code.iter().copied().map(Instruction).collect();
+                let [load, compare, jump, no, yes, next, ..] = words.as_slice() else {
+                    panic!("expected a materialized comparison");
+                };
+                assert_eq!((load.opcode()?, load.a(), load.b()), (Op::Move, 2, 1));
+                assert!(matches!(compare.opcode()?, Op::Eq | Op::Lt | Op::Le));
+                assert_eq!((jump.opcode()?, jump.sj()), (Op::Jmp, 1));
+                assert_eq!((no.opcode()?, no.a()), (Op::Lfalseskip, 2));
+                assert_eq!((yes.opcode()?, yes.a()), (Op::Loadtrue, 2));
+                if single {
+                    assert_eq!((next.opcode()?, next.a(), next.b()), (Op::Not, 2, 2));
+                    assert_eq!((words[6].opcode()?, words[6].a()), (Op::Return1, 2));
+                } else {
+                    assert_eq!((next.opcode()?, next.a()), (Op::Return1, 2));
+                }
+            }
+            let out = crate::Lua::new().run_bytecode(&crate::chunk::dump(&proto, true)?)?;
+            assert_eq!(
+                out,
+                [
+                    crate::Value::Bool(!predicate),
+                    crate::Value::Bool(predicate)
+                ]
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn negated_comparison_preserves_observable_order() -> Result<()> {
+        let source = br#"
+            local trace = ''
+            local meta = {__lt = function(a, b)
+                trace = trace .. a.name .. b.name
+                return ''
+            end}
+            local function left()
+                trace = trace .. 'L'
+                return setmetatable({name='a'}, meta)
+            end
+            local function right()
+                trace = trace .. 'R'
+                return setmetatable({name='b'}, meta)
+            end
+            local function fail()
+                trace = trace .. 'F'
+                error('left failed')
+            end
+            local single = not (left() > right())
+            local double = not not (left() > right())
+            local disjunction = not ((left() > right()) or fail())
+            local conjunction = not ((right() == left()) and fail())
+            local ok = pcall(function() return not not (fail() > right()) end)
+            return single, double, disjunction, conjunction, ok, trace
+        "#;
+        use crate::Value::{self, Bool};
+        let proto = compile_chunk(source, b"=negated-comparison-order")?;
+        let out = crate::Lua::new().run_bytecode(&crate::chunk::dump(&proto, true)?)?;
+        assert_eq!(out, crate::Lua::new().run(source)?);
+        assert_eq!(
+            out,
+            [
+                Bool(false),
+                Bool(true),
+                Bool(false),
+                Bool(true),
+                Bool(false),
+                Value::bytes(b"LRbaLRbaLRbaRLF".to_vec())
+            ]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn logical_locals_feed_conditions_and_fixed_returns() -> Result<()> {
+        let source = br#"
+            local function either(x, y, fallback)
+                local value = x or y
+                if value then return value end
+                return fallback
+            end
+            return either(0, 'right', 'fallback'),
+                   either(false, '', 'fallback'),
+                   either(nil, false, 'fallback')
+        "#;
+        let proto = compile_chunk(source, b"=logical-local-condition")?;
+        let nested = &proto.protos[0];
+        let words: Vec<_> = nested.code.iter().copied().map(Instruction).collect();
+        let [testset, skip_right, copy, test, skip_return, yes, no, ..] = words.as_slice() else {
+            panic!("expected short-circuit condition and two returns");
+        };
+        assert_eq!(
+            (testset.opcode()?, testset.a(), testset.b(), testset.k()),
+            (Op::Testset, 3, 0, true)
+        );
+        assert_eq!((skip_right.opcode()?, skip_right.sj()), (Op::Jmp, 1));
+        assert_eq!((copy.opcode()?, copy.a(), copy.b()), (Op::Move, 3, 1));
+        assert_eq!((test.opcode()?, test.a(), test.k()), (Op::Test, 3, false));
+        assert_eq!((skip_return.opcode()?, skip_return.sj()), (Op::Jmp, 1));
+        assert_eq!((yes.opcode()?, yes.a(), yes.b()), (Op::Return1, 3, 2));
+        assert_eq!((no.opcode()?, no.a(), no.b()), (Op::Return1, 2, 2));
+        let out = crate::Lua::new().run_bytecode(&crate::chunk::dump(&proto, true)?)?;
+        assert_eq!(out, crate::Lua::new().run(source)?);
+        assert_eq!(
+            out,
+            [
+                crate::Value::Int(0),
+                crate::Value::bytes(b"".to_vec()),
+                crate::Value::bytes(b"fallback".to_vec())
+            ]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn logical_return_skips_rhs_and_keeps_each_selected_value() -> Result<()> {
+        let source = br#"
+            local seen = 0
+            local function fail() error('unexpected right operand') end
+            local function mark(n)
+                seen = seen * 10 + n
+                return n, 'extra'
+            end
+            local function values()
+                return false and fail(), nil and fail(), 0 or fail(), '' or fail(),
+                       true and mark(1), false or mark(2)
+            end
+            local a, b, c, d, e, f, g = values()
+            if (false or b) and fail() then error('unexpected condition') end
+            return a, b, c, d, e, f, g, seen, not (nil and fail()), not (0 or fail())
+        "#;
+        use crate::Value::{self, Bool, Int, Nil};
+        let proto = compile_chunk(source, b"=logical-return-effects")?;
+        let out = crate::Lua::new().run_bytecode(&crate::chunk::dump(&proto, true)?)?;
+        assert_eq!(out, crate::Lua::new().run(source)?);
+        assert_eq!(
+            out,
+            [
+                Bool(false),
+                Nil,
+                Int(0),
+                Value::bytes(b"".to_vec()),
+                Int(1),
+                Int(2),
+                Nil,
+                Int(12),
+                Bool(true),
+                Bool(false)
+            ]
+        );
+        Ok(())
+    }
+
+    #[test]
     fn captured_float_comparisons_match_reference_forms() -> Result<()> {
         for (condition, expected, operand, float_bit, values) in [
             ("x == 1.0", Op::Eqi, 1, 1, [1, 0, 0, 0]),

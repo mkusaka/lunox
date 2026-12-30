@@ -172,6 +172,8 @@ fn boolean_expression(r:&mut Frame,op:&str,a:u8,b:u8,dest:u8,continuation:u32) -
     ensures
         out.is_ok(), final(r).pc == old(r).pc+4, final(r).pc+1 == final(r).code.len(),
         final(r).code@[final(r).pc as int] == continuation,
+        forall |i:int| 0 <= i < old(r).code.len() ==>
+            #[trigger] final(r).code@[i] == old(r).code@[i],
         final(r).constants@ == old(r).constants@,
         final(r).regs@ == old(r).regs@.update(dest as int,
             Bool(holds(op@,old(r).regs@[a as int]->Int_0,old(r).regs@[b as int]->Int_0))),
@@ -189,6 +191,61 @@ fn boolean_expression(r:&mut Frame,op:&str,a:u8,b:u8,dest:u8,continuation:u32) -
     step(r)?;
     step(r)
 }
+
+// For NOT of a ready integer comparison, the compiler first materializes
+// the Boolean after moving the right operand into the destination,
+// then negates it there. For a pair of
+// NOTs around a comparison it uses the original Boolean and emits no NOT.
+fn negated_comparison(
+    r: &mut Frame, op: &str, a: u8, b: u8, dest: u8, double: bool, continuation: u32,
+) -> (out: Result<()>)
+    requires
+        known(op@), old(r).pc == old(r).code.len(), old(r).pc + 7 <= usize::MAX,
+        a < old(r).regs.len(), b < old(r).regs.len(), dest < old(r).regs.len(),
+        old(r).regs@[a as int] is Int, old(r).regs@[b as int] is Int,
+        a != dest || a == b,
+    ensures
+        out.is_ok(),
+        final(r).pc == old(r).pc + if double { 5int } else { 6int },
+        final(r).pc + 1 == final(r).code.len(),
+        final(r).code@[final(r).pc as int] == continuation,
+        final(r).constants@ == old(r).constants@,
+        ({
+            let before = old(r).regs@;
+            let pred = holds(op@, before[a as int]->Int_0, before[b as int]->Int_0);
+            &&& ({
+                let load = final(r).code@[old(r).pc as int];
+                tag(load) == 0 && a_of(load) == dest && b_of(load) == b
+            })
+            &&& final(r).regs@ == before.update(dest as int, Bool(if double { pred } else { !pred }))
+            &&& (!double ==> ({
+                let instruction = final(r).code@[old(r).pc + 5];
+                tag(instruction) == 51 && a_of(instruction) == dest && b_of(instruction) == dest
+            }))
+        }),
+{
+    let pc = r.pc;
+    let ghost before = r.regs@;
+    let ghost pred = holds(op@, before[a as int]->Int_0, before[b as int]->Int_0);
+    let copy = abc::encode(0, dest, b, 0, false);
+    r.code.push(copy);
+    step(r)?;
+    assert(r.regs@[a as int] == before[a as int]);
+    assert(r.regs@[dest as int] == before[b as int]);
+    if double {
+        boolean_expression(r, op, a, dest, dest, continuation)?;
+    } else {
+        let not_word = abc::encode(51, dest, dest, 0, false);
+        boolean_expression(r, op, a, dest, dest, not_word)?;
+        r.code.push(continuation);
+        step(r)?;
+        assert(r.code@[pc + 5] == not_word);
+    }
+    assert(r.code@[pc as int] == copy);
+    assert(r.regs@ =~= before.update(dest as int, Bool(if double { pred } else { !pred })));
+    Ok(())
+}
+
 }
 
 verus! {
@@ -574,8 +631,10 @@ fn short_circuit(r:&mut Frame,left:u8,right:u8,dest:u8,is_or:bool,
     requires
         old(r).pc==old(r).code.len(), old(r).pc+4<=usize::MAX,
         left<old(r).regs.len(),right<old(r).regs.len(),dest<old(r).regs.len(),
-        test==(if left==dest {form(66,dest,0,is_or)} else {form(67,dest,left,is_or)}),
-        copy==form(0,dest,right,false),
+        tag(test) == if left == dest { 66u32 } else { 67u32 },
+        a_of(test) == dest, b_of(test) == if left == dest { 0 } else { left as int },
+        (test & 32768u32 != 0) == is_or,
+        tag(copy) == 0, a_of(copy) == dest, b_of(copy) == right,
     ensures
         out.is_ok(), final(r).pc==old(r).pc+3, final(r).pc+1==final(r).code.len(),
         final(r).code@[final(r).pc as int]==continuation,
@@ -592,9 +651,7 @@ fn short_circuit(r:&mut Frame,left:u8,right:u8,dest:u8,is_or:bool,
     r.code.push(continuation);
     let ghost before=r.regs@;
     proof {
-        form_fields(66,dest,0,is_or);
-        form_fields(67,dest,left,is_or);
-        form_fields(0,dest,right,false);
+        assert((1u32 << 15) == 32768u32) by (bit_vector);
         assert(taken(test,before)==(live(before[left as int])==is_or));
     }
     step(r)?;
@@ -606,4 +663,63 @@ fn short_circuit(r:&mut Frame,left:u8,right:u8,dest:u8,is_or:bool,
     }
     Ok(())
 }
+
+// Lua's logical operators select an operand value. Their
+// condition tests truth separately and preserves that value.
+spec fn logical_value(left: Value, right: Value, is_or: bool) -> Value {
+    if live(left) == is_or { left } else { right }
+}
+
+spec fn logical_truth(left: Value, right: Value, is_or: bool) -> bool {
+    if is_or { live(left) || live(right) } else { live(left) && live(right) }
+}
+
+// Compose the logical value with condition's non-comparison TEST and
+// a fixed single-result return in either arm. The true arm returns the
+// computed value (already in a local); the false arm returns a local.
+fn logical_condition_return(
+    r: &mut Frame, left: u8, right: u8, dest: u8, fallback: u8, is_or: bool,
+) -> (out: Result<Value>)
+    requires
+        old(r).pc == old(r).code.len(), old(r).pc + 7 <= usize::MAX,
+        left < old(r).regs.len(), right < old(r).regs.len(),
+        dest < old(r).regs.len(), fallback < old(r).regs.len(), fallback != dest,
+    ensures
+        out.is_ok(),
+        ({
+            let before = old(r).regs@;
+            let selected = logical_value(before[left as int], before[right as int], is_or);
+            let truth = logical_truth(before[left as int], before[right as int], is_or);
+            let pc = old(r).pc as int;
+            &&& live(selected) == truth
+            &&& final(r).regs@ == before.update(dest as int, selected)
+            &&& final(r).constants@ == old(r).constants@
+            &&& final(r).pc == if truth { pc + 6 } else { pc + 7 }
+            &&& out == Ok(if truth { selected } else { before[fallback as int] })
+            &&& tag(final(r).code@[pc + 5]) == 72 && a_of(final(r).code@[pc + 5]) == dest
+            &&& b_of(final(r).code@[pc + 5]) == 2
+            &&& tag(final(r).code@[pc + 6]) == 72 && a_of(final(r).code@[pc + 6]) == fallback
+            &&& b_of(final(r).code@[pc + 6]) == 2
+        }),
+{
+    let pc = r.pc;
+    let test = if left == dest { abc::encode(66, dest, 0, 0, is_or) }
+        else { abc::encode(67, dest, left, 0, is_or) };
+    let copy = abc::encode(0, dest, right, 0, false);
+    let condition = abc::encode(66, dest, 0, 0, false);
+    let ghost before = r.regs@;
+    short_circuit(r, left, right, dest, is_or, test, copy, condition)?;
+    r.code.push(jump_word(pc + 4, pc + 6).unwrap());
+    r.code.push(abc::encode(72, dest, 2, 0, false));
+    r.code.push(abc::encode(72, fallback, 2, 0, false));
+    proof {
+        assert((1u32 << 15) == 32768u32) by (bit_vector);
+        assert(taken(condition, r.regs@) == !live(r.regs@[dest as int]));
+        assert(r.regs@[dest as int] == logical_value(before[left as int], before[right as int], is_or));
+    }
+    step(r)?;
+    let ret = r.fetch()?;
+    r.read(ret.a())
+}
+
 }

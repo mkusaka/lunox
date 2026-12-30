@@ -852,6 +852,21 @@ impl Frame {
         }
     }
 
+    #[cfg(all(feature = "c-host", target_os = "linux"))]
+    pub(super) fn park_bridge(&mut self, roots: &mut super::gc::Roots, leaf: bool) {
+        if let Some(mark) = self.mark.take() {
+            roots.restore(mark);
+        }
+        if leaf {
+            self.exposed_error = Some(std::cell::Cell::new(self.regs.len()));
+        }
+    }
+
+    #[cfg(all(feature = "c-host", target_os = "linux"))]
+    pub(super) fn retain_throw_closers(&mut self, vm: &mut Lua) {
+        vm.retain_loader_closers(&mut self.closers.values);
+    }
+
     pub(super) fn normal_close(&self) -> bool {
         self.closing.is_some()
     }
@@ -1297,12 +1312,7 @@ impl Lua {
             && failure.id == self.threads.current
             && failure.deferred.is_empty()
         {
-            if let Some(mark) = frame.mark.take() {
-                self.roots.restore(mark);
-            }
-            if failure.bridge_frames.is_empty() {
-                frame.exposed_error = Some(std::cell::Cell::new(frame.regs.len()));
-            }
+            frame.park_bridge(&mut self.roots, failure.bridge_frames.is_empty());
             failure.bridge_frames.push(frame);
             return result;
         }

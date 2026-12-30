@@ -744,6 +744,20 @@ impl Lua {
             Ok(Stop::Yield(_)) => Err("attempt to yield across a non-yieldable boundary".into()),
             Err(message) => Err(message),
         };
+        // A nested unprotected loader keeps its Lua frames until reset,
+        // including the heap part of a deeply recursive call.
+        #[cfg(all(feature = "c-host", target_os = "linux"))]
+        let park_bridge = self.bridge_entry()
+            && !self.threads.closing_self()
+            && self.pending_error.is_none()
+            && result
+                .as_ref()
+                .is_err_and(|message| message != STACK_OVERFLOW)
+            && !stack.is_empty()
+            && stack.iter().all(|activation| {
+                matches!(activation, Activation::Lua(f)
+                if f.owner.is_some() && !f.normal_close() && f.last_instruction().is_some())
+            });
         // The first heap activation already occupies the caller's debug
         // slot. Retain the other Lua positions for the outer xpcall handler.
         if self.debug_state.failed.is_some() {
@@ -773,6 +787,36 @@ impl Lua {
                     *locals = first.failed_locals(pc);
                 }
                 self.debug_state.byte_line(f, pc);
+            }
+        }
+        #[cfg(all(feature = "c-host", target_os = "linux"))]
+        if park_bridge
+            && let Some(failure) = &mut self.threads.peer_failure
+            && failure.id == self.threads.current
+            && failure.deferred.is_empty()
+        {
+            for activation in stack.into_iter().rev() {
+                if let Activation::Lua(mut frame) = activation {
+                    frame.park_bridge(&mut self.roots, failure.bridge_frames.is_empty());
+                    failure.bridge_frames.push(*frame);
+                }
+            }
+            return result;
+        }
+        // Explicit base throws keep their own error frame. Preserve
+        // the enclosing Lua cells in the same order as direct calls.
+        #[cfg(all(feature = "c-host", target_os = "linux"))]
+        if self.debug_state.bridge_entry.is_some()
+            && self.pending_error.is_some()
+            && (self.debug_state.sole_base_throw() || self.debug_state.nested_base_throw())
+            && stack
+                .iter()
+                .all(|entry| matches!(entry, Activation::Lua(frame) if !frame.normal_close()))
+        {
+            for entry in stack.iter_mut().rev() {
+                if let Activation::Lua(frame) = entry {
+                    frame.retain_throw_closers(self);
+                }
             }
         }
         // run_protected_stack has restored its caller's native depth.
