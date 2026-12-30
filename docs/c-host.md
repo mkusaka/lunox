@@ -126,6 +126,9 @@ and control flow through callbacks.
   This cannot interrupt a blocking native operation.
 * The custom Lua allocator covers C storage. Rust uses its own allocator
   and hash seed. The client owns userdata payloads and external strings.
+  State creation reserves the registry and global table addresses, the
+  registry array for a custom allocator, and the fixed memory-error string.
+  A refusal releases already acquired blocks before returning a null state.
   On 64-bit Linux userdata uses one client allocation for the handle,
   aligned user-value reservation and payload, including zero-byte payloads.
   The VM keeps user-value references separately. Denied userdata,
@@ -173,7 +176,13 @@ and control flow through callbacks.
   of up to 40 bytes share an export. Longer strings use allocation identity.
   Zero-terminated pushes and field/global names share a per-state 53-row,
   two-entry cache. Explicit-length pushes bypass it. Collection clears
-  entries whose only owner is the cache.
+  entries whose only owner is the cache. For `lua_concat`, an ordinary
+  empty string preserves the opposite string's address, while an external
+  empty string participates in copying. A new concatenation result requests
+  custom-allocator storage before the call returns.
+  Short external string keys (up to 40 bytes) are copied into ordinary
+  strings on insertion. Values and longer keys retain their external
+  owners. The guest count includes the header, excluding client storage.
   Finalizers may resurrect objects. Deleted table keys may keep bytes alive
   until compaction. Dump buffers are released after the writer returns
   or raises an error. Keep a Lua reference to every coroutine in use.

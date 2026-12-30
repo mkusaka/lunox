@@ -116,7 +116,7 @@ struct lua_State {
     int64_t next_object;
     size_t length;
     char numeral[LUA_N2SBUFFSZ];
-    char memory_error[sizeof("not enough memory")];
+    Buffer *memory_error;
     const char *data;
 };
 
@@ -152,6 +152,8 @@ static void init_hook_updates(lua_State *L) {
 
 static void init_default_warning(lua_State *L);
 static void send_hook_updates(lua_State *L);
+static void release_copy(lua_State *L,Buffer **slot);
+static void release_identity(lua_State *L,Identity **slot);
 #define LUNOX_PAYLOAD_LIMIT ((size_t)PTRDIFF_MAX - sizeof(Buffer) - 1)
 #include "alloc.inc"
 
@@ -456,6 +458,7 @@ static void release(lua_State *L) {
         release_stack(t);
         client_resize(L,lua_getextraspace(t),sizeof(ThreadBox),0);
     }
+    release_copy(L,&L->memory_error);
     release_stack(L);
     client_resize(L,lua_getextraspace(L),sizeof(StateBox),0);
 }
@@ -1005,7 +1008,11 @@ int lua_next(lua_State *L,int i) { return R("next",i,0); }
 int lua_rawequal(lua_State *L,int a,int b) { return R("equal",a,b); }
 int lua_compare(lua_State *L,int a,int b,int op) { return R(op==LUA_OPEQ?"eq":op==LUA_OPLT?"lt":"le",a,b); }
 void lua_arith(lua_State *L,int op) { R("arith",op,0); }
-void lua_concat(lua_State *L,int n) { R("concat",n,0); }
+void lua_concat(lua_State *L,int n) {
+    /* Only a newly built string requires a custom allocation here.
+     * An empty-string shortcut or __concat may return an existing value. */
+    if (R("concat",n,owner(L)->alloc!=luaL_alloc)) (void)lua_tostring(L,-1);
+}
 void lua_len(lua_State *L,int i) { R("len",i,0); }
 int luaL_ref(lua_State *L,int i) { return R("ref",i,0); }
 void luaL_unref(lua_State *L,int i,int n) { if(n>=0) R("unref",i,n); }

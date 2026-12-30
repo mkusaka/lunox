@@ -1,5 +1,5 @@
 //! Atomic graph tracing and incremental sweep from live VM roots.
-use super::{Env, Key, Lua, Slot, Value, Varargs};
+use super::{Env, Key, Lua, Slot, TableSlot, Value, Varargs};
 use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
 
@@ -35,6 +35,8 @@ fn guest_closure_layout() {
 struct StringCensus {
     short: BTreeSet<super::ByteKey>,
     long: BTreeSet<*const u8>,
+    #[cfg(feature = "c-host")]
+    external: BTreeSet<*const Vec<u8>>,
 }
 
 // Default LP64 Lua build with 16-byte LUAI_MAXALIGN. User values
@@ -82,6 +84,12 @@ fn guest_string_layout() {
 
 impl StringCensus {
     fn charge(&mut self, key: super::ByteKey) -> u128 {
+        #[cfg(feature = "c-host")]
+        if let super::ByteKey::Shared(bytes) = &key
+            && self.external.contains(&Rc::as_ptr(bytes))
+        {
+            return 0;
+        }
         let len = key.as_slice().len();
         let fresh = if len <= 40 {
             self.short.insert(key)
@@ -613,6 +621,15 @@ impl Lua {
                     bytes += closure_bytes(true, slots.len());
                 }
                 let mut strings = StringCensus::default();
+                // Only the header belongs to Lua. The client keeps the
+                // payload until the VM sends a release after collection.
+                #[cfg(feature = "c-host")]
+                if let Some(peer) = &self.peer {
+                    for (ptr, owned) in peer.external_layout() {
+                        strings.external.insert(ptr);
+                        bytes += super::host_lifetime::external_bytes(owned);
+                    }
+                }
                 for (id, table) in self.tables.iter().enumerate() {
                     if let Some(payload) = self.test_userdata_len(id) {
                         let slots = self.test_user_slots(id).unwrap_or(0);
@@ -844,10 +861,16 @@ impl Lua {
                                 (weak_keys, weak_values) = edges::weak_mode(&mode);
                             }
                         }
+                        // Unopened slots are empty or contain only scalar
+                        // library bindings. Metatables are separate edges
+                        // and must be traced even before the first write.
+                        let Some(table) = TableSlot::get(&self.tables[id]) else {
+                            continue;
+                        };
                         if weak_keys || weak_values {
                             weak_tables.push((id, weak_values));
                         }
-                        for (key, value) in self.tables[id].stored_entries() {
+                        for (key, value) in table.stored_entries() {
                             let (strong, target) = edges::entry_edges(
                                 weak_keys,
                                 weak_values,
@@ -1105,6 +1128,28 @@ impl Lua {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unopened_tables_have_no_hidden_edges_and_keep_their_metatables() {
+        let mut vm = Lua::new();
+        vm.enable_os();
+        let Value::Table(id) = vm.get_literal(0, b"debug") else {
+            panic!("missing debug library")
+        };
+        let mt = vm.alloc();
+        vm.install_metatable(id, mt);
+        vm.collect_live();
+        assert!(!vm.free_tables.contains(&mt));
+        assert!(TableSlot::get(&vm.tables[id]).is_none());
+        for slot in &vm.tables {
+            if TableSlot::get(slot).is_none() {
+                for (key, value) in slot.stored_entries() {
+                    assert!(Object::from_key(&key).is_none());
+                    assert!(Object::from_value(value).is_none());
+                }
+            }
+        }
+    }
 
     #[test]
     fn checkpoint_charges_include_the_triggering_visit() {

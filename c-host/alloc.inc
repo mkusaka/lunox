@@ -66,13 +66,16 @@ static void *retry_resize(lua_State *L,void *ptr,size_t old,size_t bytes) {
 /* The ordinary interned memory error must be readable even when
  * the allocator is still rejecting every request. */
 static const char *memory_error_text(lua_State *L, size_t *len) {
-    if (len) *len = sizeof(L->memory_error)-1;
-    return owner(L)->memory_error;
+    Buffer *message=owner(L)->memory_error;
+    if (len) *len=message->len;
+    return message->bytes;
 }
 
 static _Noreturn void client_oom(lua_State *L) {
     /* Avoid allocating another client buffer while reporting an error. */
-    request(L, "push", 4, 0, memory_error_text(L,NULL), sizeof(L->memory_error)-1);
+    size_t len;
+    const char *message=memory_error_text(L,&len);
+    request(L, "push", 4, 0, message, len);
     if (L->handler) longjmp(*L->handler, 4);
     lua_error(L);
     abort();
@@ -169,7 +172,7 @@ const char *lua_pushexternalstring(lua_State *L, const char *s, size_t len,
         *e = (External){*head, handle, s, len};
     }
     *head = e;
-    request(L, "external", handle, 0, s, len);
+    request(L, "external", handle, dispose != NULL, s, len);
     return s;
 }
 
@@ -249,6 +252,33 @@ static int init_stack(lua_State *L) {
     return 1;
 }
 
+/* serve_c_host assigns the first two table ordinals to the registry
+ * and global table. Incomplete states cannot run an emergency cycle. */
+enum { REGISTRY_ID=3, GLOBALS_ID=4 };
+
+static int init_roots(lua_State *L) {
+    for (int id=REGISTRY_ID; id<=GLOBALS_ID; ++id) {
+        ObjectAddress *root=client_resize(L,NULL,LUA_TTABLE,sizeof(*root));
+        if (!root) return 0;
+        *root=(ObjectAddress){.identity={NULL,id}};
+        L->identities[id]=&root->identity;
+        if (id==REGISTRY_ID && L->alloc!=luaL_alloc) {
+            size_t bytes=LUA_RIDX_LAST*9+4;
+            void *array=client_resize(L,NULL,0,bytes);
+            if (!array) return 0;
+            root->capacity[1]=(Capacity){array,bytes};
+        }
+    }
+    static const char text[]="not enough memory";
+    size_t bytes=string_allocation(sizeof(text)-1);
+    Buffer *message=client_resize(L,NULL,LUA_TSTRING,bytes);
+    if (!message) return 0;
+    *message=(Buffer){NULL,sizeof(text)-1,INT64_MIN};
+    memcpy(message->bytes,text,sizeof(text));
+    L->memory_error=message;
+    return 1;
+}
+
 lua_State *lua_newstate(lua_Alloc f, void *ud, unsigned seed) {
     if (!f) return NULL;
     StateBox *box = f(ud,NULL,LUA_TTHREAD,sizeof(*box));
@@ -263,7 +293,6 @@ lua_State *lua_newstate(lua_Alloc f, void *ud, unsigned seed) {
     L->callback_capacity = L->pointer_capacity = INITIAL_HANDLES;
     L->main = L;
     L->debug_pool = &box->debug_pool;
-    memcpy(L->memory_error, "not enough memory", sizeof(L->memory_error));
     L->strings = box->strings;
     L->copies = box->copies;
     L->identities = box->identities;
@@ -273,7 +302,10 @@ lua_State *lua_newstate(lua_Alloc f, void *ud, unsigned seed) {
     L->objects = box->objects;
     lua_setallocf(L,f,ud);
     L->seed = seed;
-    if (init_stack(L) && start_vm(L)) return L;
+    if (init_stack(L) && init_roots(L) && start_vm(L)) return L;
+    if (L->memory_error) release_copy(L,&L->memory_error);
+    release_identity(L,&L->identities[GLOBALS_ID]);
+    release_identity(L,&L->identities[REGISTRY_ID]);
     if (L->stack.data) client_resize(L,L->stack.data,L->stack.bytes,0);
     client_resize(L,box,sizeof(*box),0);
     return NULL;

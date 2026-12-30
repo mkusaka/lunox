@@ -21,7 +21,7 @@ pub(super) struct Peer {
     transfer: Values,
     // Keep the raised object distinct from a message handler's result.
     allocation_error: std::rc::Weak<Vec<u8>>,
-    external: Vec<(Handle, std::rc::Weak<Vec<u8>>)>,
+    external: Vec<(Handle, std::rc::Weak<Vec<u8>>, bool)>,
     copies: host_copies::Copies,
     thread_handles: std::collections::HashSet<usize>,
     identities: std::collections::BTreeMap<super::gc::Object, i64>,
@@ -34,6 +34,18 @@ pub(super) struct Peer {
 }
 
 impl Peer {
+    pub(super) fn is_external(&self, value: &Rc<Vec<u8>>) -> bool {
+        self.external
+            .iter()
+            .any(|(_, weak, _)| weak.as_ptr() == Rc::as_ptr(value))
+    }
+
+    pub(super) fn external_layout(&self) -> impl Iterator<Item = (*const Vec<u8>, bool)> {
+        self.external
+            .iter()
+            .map(|(_, weak, owned)| (weak.as_ptr(), *owned))
+    }
+
     // Wire IDs 0 and 2 denote non-objects and light functions. An object
     // slot can be reused before its old release reaches the client.
     fn identity(&mut self, object: super::gc::Object) -> Result<i64> {
@@ -258,8 +270,14 @@ impl Lua {
             external: vec![],
             copies: Default::default(),
             thread_handles: Default::default(),
-            identities: Default::default(),
-            next_identity: 2,
+            // The client reserves these two addresses before publishing
+            // the state. Keep the ordinals synchronized with init_roots.
+            identities: [
+                (super::gc::Object::Table(vm.registry), 3),
+                (super::gc::Object::Table(0), 4),
+            ]
+            .into(),
+            next_identity: 4,
             released_identities: vec![],
             swept: false,
             disposed: vec![],
@@ -272,8 +290,14 @@ impl Lua {
         for k in ["_LOADED", "_PRELOAD", "_IO_output"] {
             let value = vm.get(vm.registry, bytes(k));
             vm.roots.value(&value);
-            vm.set(vm.registry, Key::bytes(k.as_bytes().to_vec()), Nil);
         }
+        // Drop the bootstrap library keys and their spare hash capacity.
+        // Registry slot four must trigger the first public array growth.
+        vm.tables[vm.registry].clear();
+        vm.tables[vm.registry].reserve(3, 0)?;
+        vm.set(vm.registry, Key::Int(1), Bool(false));
+        vm.set(vm.registry, Key::Int(2), Table(0));
+        vm.set(vm.registry, Key::Int(3), Thread(0));
         vm.host_session(&mut s)?;
         let exit = vm.take_exit_request();
         if let Some(request) = exit
@@ -335,13 +359,7 @@ impl Lua {
         if results < 0
             && let Bytes(message) = s.get(-1)
             && message.as_slice() == b"not enough memory"
-            && !self
-                .peer
-                .as_ref()
-                .unwrap()
-                .external
-                .iter()
-                .any(|(_, s)| s.as_ptr() == Rc::as_ptr(&message))
+            && !self.peer.as_ref().unwrap().is_external(&message)
         {
             self.mark_allocation_error(&message);
         }
@@ -773,7 +791,7 @@ impl Lua {
             if let Some(peer) = &mut self.peer
                 && std::mem::take(&mut peer.swept)
             {
-                peer.external.retain(|(handle, bytes)| {
+                peer.external.retain(|(handle, bytes, _)| {
                     handle.retain_external(bytes.strong_count(), |wire| peer.disposed.push(wire))
                 });
                 let mut released = vec![];
@@ -831,6 +849,55 @@ impl Lua {
     // environment. Existing closures keep their own _ENV upvalue.
     fn host_globals(&self) -> Value {
         self.get(self.registry, Int(2))
+    }
+
+    // The C API concatenates from the right. A short empty string
+    // returns the other string unchanged, including an external owner.
+    // External strings of length zero do not have that shortcut.
+    fn host_concat(&mut self, s: &mut ApiStack, count: usize) -> Result<bool> {
+        let base = s.values.len().checked_sub(count).ok_or("missing values")?;
+        let mut value = if count == 0 { bytes("") } else { s.pop()? };
+        let mut fresh = false;
+        while s.values.len() > base {
+            let left = s.pop()?;
+            if let (Bytes(a), Bytes(b)) = (&left, &value) {
+                let peer = self.peer.as_ref().ok_or("no host")?;
+                if b.is_empty() && !peer.is_external(b) {
+                    value = left;
+                    fresh = false;
+                    continue;
+                }
+                if a.is_empty() && !peer.is_external(a) {
+                    continue;
+                }
+                // Gather the adjacent byte strings in a single copy.
+                let mut start = s.values.len();
+                let add = |n: usize, m| n.checked_add(m).ok_or("string length overflow");
+                let mut len = add(a.len(), b.len())?;
+                while start > base
+                    && let Bytes(prefix) = &s.values[start - 1]
+                {
+                    len = add(len, prefix.len())?;
+                    start -= 1;
+                }
+                let mut out = crate::stdlib::string_buffer(len, |n| self.test_alloc(n))?;
+                for part in s.values.drain(start..) {
+                    if let Bytes(text) = part {
+                        out.extend_from_slice(&text);
+                    }
+                }
+                out.extend_from_slice(a);
+                out.extend_from_slice(b);
+                value = Value::bytes(out);
+                fresh = true;
+            } else {
+                let textual = |v: &Value| matches!(v, Bytes(_) | Int(_) | Float(_));
+                fresh = textual(&left) && textual(&value);
+                value = self.binary_op("..", left, value)?;
+            }
+        }
+        s.values.push(value);
+        Ok(fresh)
     }
 
     fn host_step(
@@ -1037,7 +1104,7 @@ impl Lua {
                     .as_mut()
                     .ok_or("no host")?
                     .external
-                    .push((handle, Rc::downgrade(&value)));
+                    .push((handle, Rc::downgrade(&value), b != 0));
                 s.values.push(Bytes(value));
             }
             "cstring" => {
@@ -1056,10 +1123,10 @@ impl Lua {
                 };
                 let peer = self.peer.as_mut().ok_or("no host")?;
                 // Equal byte strings can have distinct external owners.
-                if let Some((handle, _)) = peer
+                if let Some((handle, _, _)) = peer
                     .external
                     .iter()
-                    .find(|(_, weak)| weak.as_ptr() == Rc::as_ptr(&value))
+                    .find(|(_, weak, _)| weak.as_ptr() == Rc::as_ptr(&value))
                 {
                     n = handle.wire(Kind::External);
                 } else {
@@ -1318,11 +1385,8 @@ impl Lua {
                 s.values.push(v);
             }
             "concat" => {
-                let mut v = if a == 0 { bytes("") } else { s.pop()? };
-                for _ in 1..count(a)? {
-                    v = self.binary_op("..", s.pop()?, v)?
-                }
-                s.values.push(v)
+                let fresh = self.host_concat(s, count(a)?)?;
+                n = i64::from(fresh && b != 0);
             }
             "gc" | "gcparam" | "setwarn" => n = self.host_control(op, a, b, data)?,
             "dump" => match self.dump_function(s.get(-1), a != 0) {

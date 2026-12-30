@@ -753,6 +753,17 @@ impl Lua {
         if value == Value::Nil {
             self.tables[id].remove(&key);
         } else {
+            // Lua internalizes external short strings when using them
+            // as keys. Values and long keys keep the original owner.
+            #[cfg(feature = "c-host")]
+            let key = if let Key::Bytes(ByteKey::Shared(text)) = &key
+                && host_lifetime::internalize_key(text.len())
+                && self.peer.as_ref().is_some_and(|p| p.is_external(text))
+            {
+                Key::bytes(text.as_ref().clone())
+            } else {
+                key
+            };
             self.collector.store(id, &key, &value);
             self.tables[id].insert(key, value);
         }

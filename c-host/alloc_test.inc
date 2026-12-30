@@ -571,6 +571,60 @@ static int oversized_string(lua_State *L) {
     return 1;
 }
 
+static int concatenate(lua_State *L) {
+    lua_concat(L,lua_gettop(L));
+    return 1;
+}
+
+static void concat_quota(lua_State *L, Ledger *state) {
+    assert(!lua_gettop(L));
+    static const char data[]="0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ";
+    const char *original=lua_pushexternalstring(L,data,sizeof(data)-1,NULL,NULL);
+    const void *identity=lua_topointer(L,1);
+    lua_pushliteral(L,"");
+    state->reject=1;
+    lua_concat(L,2);
+    assert(lua_tostring(L,1)==original && lua_topointer(L,1)==identity);
+    lua_pushliteral(L,"");
+    lua_insert(L,1);
+    lua_concat(L,2);
+    assert(lua_tostring(L,1)==original && lua_topointer(L,1)==identity);
+    state->reject=0;
+    for (int empty=0; empty<=1; ++empty) {
+        for (int retry=0; retry<=1; ++retry) {
+            lua_pushcfunction(L,concatenate);
+            lua_pushvalue(L,1);
+            if (empty) lua_pushexternalstring(L,"",0,NULL,NULL);
+            else {
+                lua_pushlstring(L,"a\0b",3);
+                lua_pushvalue(L,1);
+            }
+            state->reject_tag=retry ? 0 : LUA_TSTRING;
+            int status=lua_pcall(L,empty ? 2 : 3,1,0);
+            state->reject_tag=0;
+            if (!retry) assert(status==LUA_ERRMEM);
+            else {
+                assert(status==LUA_OK);
+                state->reject=1;
+                size_t len;
+                const char *result=lua_tolstring(L,2,&len);
+                assert(result && result!=original);
+                size_t size=sizeof(data)-1;
+                assert(len==(empty ? size : 2*size+3));
+                assert(!memcmp(data,result,size));
+                if (!empty) {
+                    assert(!memcmp(result+size,"a\0b",3));
+                    assert(!memcmp(result+size+3,data,size));
+                }
+                state->reject=0;
+            }
+            lua_pop(L,1);
+            assert(lua_topointer(L,1)==identity);
+        }
+    }
+    lua_pop(L,1);
+}
+
 static void string_quota(lua_State *L, Ledger *state) {
     assert(!lua_gettop(L));
     char data[41];
@@ -1282,7 +1336,51 @@ static void lua_thread_handles(lua_State *L, Ledger *state) {
 
 #include "library_test.inc"
 
+static int first_registry_ref(lua_State *L) {
+    lua_pushinteger(L,81);
+    lua_pushinteger(L,luaL_ref(L,LUA_REGISTRYINDEX));
+    return 1;
+}
+
+static void startup_quota(void) {
+    Ledger state={0};
+    for (int i=0; i<3; ++i) {
+        state.reject_tag=i==0 ? LUA_TTABLE : i==1 ? LUA_TSTRING : 0;
+        state.deny_part=i==2 ? LUA_RIDX_LAST*9+4 : 0;
+        assert(!lua_newstate(tracked_alloc,&state,1) && !state.live);
+    }
+    state.deny_part=0;
+    lua_State *L=lua_newstate(tracked_alloc,&state,1);
+    assert(L);
+    state.reject=1;
+    const void *registry=lua_topointer(L,LUA_REGISTRYINDEX);
+    lua_pushglobaltable(L);
+    const void *globals=lua_topointer(L,1);
+    const char *msg=lua_pushliteral(L,"not enough memory");
+    assert(registry && globals && registry!=globals && msg);
+    assert(lua_topointer(L,2)!=msg);
+    state.reject=0;
+    lua_settop(L,0);
+    for (int retry=0; retry<=1; ++retry) {
+        lua_pushcfunction(L,first_registry_ref);
+        state.denied=0;
+        state.deny_part=retry ? 0 : 40;
+        int status=lua_pcall(L,0,1,0);
+        state.deny_part=0;
+        if (retry) assert(status==LUA_OK && lua_tointeger(L,1)==4);
+        else assert(status==LUA_ERRMEM && state.denied==40 && lua_tostring(L,1)==msg);
+        lua_pop(L,1);
+    }
+    lua_gc(L,LUA_GCCOLLECT);
+    assert(lua_topointer(L,LUA_REGISTRYINDEX)==registry);
+    lua_pushglobaltable(L);
+    assert(lua_topointer(L,1)==globals);
+    lua_close(L);
+    assert(!state.live);
+}
+
 static void alloc_test(void) {
+    startup_quota();
     fresh_library_quotas();
     base_rawset_quota();
     move_quota();
@@ -1347,6 +1445,7 @@ static void alloc_test(void) {
     weak_table_retry(L, &state);
     library_quotas(L, &state);
     string_quota(L, &state);
+    concat_quota(L, &state);
     cached_api_strings(L, &state);
     stack_quotas(L, &state);
     load_quotas(L, &state);

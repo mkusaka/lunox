@@ -34,12 +34,58 @@ static void userdata_counts(lua_State *L, Ledger *ledger) {
     lua_gc(L,LUA_GCRESTART);
 }
 
+static void external_keys(lua_State *L) {
+    Ledger storage={0};
+    static const char fixed[]="an external string";
+    lua_gc(L,LUA_GCSTOP);
+    size_t start=reported_bytes(L);
+    assert(lua_pushexternalstring(L,fixed,sizeof(fixed)-1,NULL,NULL)==fixed);
+    assert(reported_bytes(L)==start+32);
+    lua_pop(L,1);
+    lua_gc(L,LUA_GCCOLLECT);
+    assert(reported_bytes(L)==start);
+    for (size_t len=40; len<=41; ++len) {
+        lua_createtable(L,1,1);
+        char *s=tracked_alloc(&storage,NULL,0,len+1);
+        assert(s);
+        memset(s,'z',len);
+        s[7]=s[len]=0;
+        size_t before=reported_bytes(L);
+        assert(lua_pushexternalstring(L,s,len,tracked_alloc,&storage)==s);
+        assert(reported_bytes(L)==before+48);
+        lua_pushvalue(L,2);
+        lua_rawseti(L,1,1);
+        assert(reported_bytes(L)==before+48);
+        lua_pushinteger(L,73);
+        lua_rawset(L,1);
+        lua_gc(L,LUA_GCCOLLECT);
+        assert(storage.live==1);
+        assert(lua_rawgeti(L,1,1)==LUA_TSTRING && lua_tostring(L,-1)==s);
+        lua_pop(L,1);
+        lua_pushnil(L);
+        lua_rawseti(L,1,1);
+        lua_gc(L,LUA_GCCOLLECT);
+        assert(storage.live==(len>40));
+        lua_pushnil(L);
+        assert(lua_next(L,1) && lua_tointeger(L,-1)==73);
+        size_t size=0;
+        const char *key=lua_tolstring(L,-2,&size);
+        assert(key && size==len && !key[7] && key[len-1]=='z');
+        if (len>40) assert(key==s);
+        lua_settop(L,0);
+        lua_gc(L,LUA_GCCOLLECT);
+        assert(!storage.live);
+    }
+    lua_gc(L,LUA_GCRESTART);
+}
+
 static void fresh_library_quotas(void) {
     Ledger ledger={0};
     lua_State *L=lua_newstate(tracked_alloc,&ledger,1);
     assert(L);
     lua_gc(L,LUA_GCCOLLECT);
     userdata_counts(L,&ledger);
+    external_keys(L);
     lua_pushliteral(L,"fresh");
     assert(!lua_getmetatable(L,-1));
     lua_pop(L,1);

@@ -561,10 +561,42 @@ impl Lua {
         result.map(|_| true)
     }
 
+    fn dispatch_entry(&mut self, f: Value, mut args: Values) -> Result<Values> {
+        // invoke_named already rooted this native and its arguments. With
+        // no entry hook they cannot change before the first dispatch, and
+        // a native needs neither __call redirection nor the tail-call loop.
+        if !self.debug_state.hook_enabled {
+            return match f {
+                Value::Native(name) => self.native(name, args),
+                _ => self.dispatch(f, args, true),
+            };
+        }
+        let exposed = self.transfer_values("call", &mut args)?;
+        // The string arithmetic library leaves the original arguments
+        // below its result. UNM consumes only the second conversion.
+        if !self.debug_state.busy
+            && self.debug_state.mask.contains(&b'r')
+            && let Value::Native(event) = f
+            && event.starts_with("__")
+            && let Some(x) = args.first().and_then(crate::stdlib::numeric)
+            && args
+                .get(1)
+                .is_none_or(|v| crate::stdlib::numeric(v).is_some())
+            && let Some(frame) = self.debug_state.locals.last_mut()
+        {
+            use std::{cell::RefCell, rc::Rc};
+            let slots = Rc::make_mut(&mut frame.bindings);
+            for v in args.iter().cloned().chain((event == "__unm").then_some(x)) {
+                slots.push((Rc::from("(C temporary)"), Rc::new(RefCell::new(v))));
+            }
+        }
+        self.dispatch(f, args, !exposed)
+    }
+
     pub(super) fn debug_call(
         &mut self,
         f: Value,
-        mut args: Values,
+        args: Values,
         name: Option<(&str, &'static str)>,
     ) -> Result<Values> {
         if self.test_heap.is_some()
@@ -575,36 +607,14 @@ impl Lua {
         }
         self.debug_state.push(f.clone());
         self.debug_state.set_call_name(name);
-        let result = self
-            .transfer_values("call", &mut args)
-            .and_then(|exposed| {
-                // The string arithmetic library leaves the original arguments
-                // below its result. UNM consumes only the second conversion.
-                if !self.debug_state.busy
-                    && self.debug_state.mask.contains(&b'r')
-                    && let Value::Native(event) = f
-                    && event.starts_with("__")
-                    && let Some(x) = args.first().and_then(crate::stdlib::numeric)
-                    && args
-                        .get(1)
-                        .is_none_or(|v| crate::stdlib::numeric(v).is_some())
-                    && let Some(frame) = self.debug_state.locals.last_mut()
-                {
-                    use std::{cell::RefCell, rc::Rc};
-                    let slots = Rc::make_mut(&mut frame.bindings);
-                    for v in args.iter().cloned().chain((event == "__unm").then_some(x)) {
-                        slots.push((Rc::from("(C temporary)"), Rc::new(RefCell::new(v))));
-                    }
-                }
-                self.dispatch(f, args, !exposed)
-            })
-            .and_then(|mut v| {
-                if !self.debug_state.native_yield && self.debug_state.hook_enabled {
-                    self.roots.values(&v);
-                    self.transfer_hook("return", &mut v)?;
-                }
-                Ok(v)
-            });
+        // A native can enable return hooks during the call.
+        let result = self.dispatch_entry(f, args).and_then(|mut v| {
+            if !self.debug_state.native_yield && self.debug_state.hook_enabled {
+                self.roots.values(&v);
+                self.transfer_hook("return", &mut v)?;
+            }
+            Ok(v)
+        });
         if result.is_err() && self.debug_state.failed.is_some() {
             self.record_failed_call();
         }
@@ -1349,6 +1359,27 @@ fn register_hooks_count_paired_branches_as_one_instruction() -> Result<()> {
         assert(tally(false)==tally(true))
     "#;
     let p = crate::codegen::compile_chunk(input, b"=paired")?;
+    Lua::new().run_bytecode(&crate::chunk::dump(&p, false)?)?;
+    Ok(())
+}
+
+#[test]
+fn native_entry_keeps_the_frame_and_checks_return_hooks_after_dispatch() -> Result<()> {
+    let src = br#"
+        local n = 0
+        debug.sethook(function(e) if e == "return" then n = n + 1 end end, "r")
+        local first = n
+        debug.sethook()
+        assert(first == 1)
+        local t = setmetatable({}, {__tostring = function()
+            collectgarbage()
+            assert(debug.getinfo(2, "f").func == tostring)
+            return "alive"
+        end})
+        assert(tostring(t) == "alive")
+    "#;
+    Lua::new().run(src)?;
+    let p = crate::codegen::compile_chunk(src, b"=native-entry")?;
     Lua::new().run_bytecode(&crate::chunk::dump(&p, false)?)?;
     Ok(())
 }

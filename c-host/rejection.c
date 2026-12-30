@@ -6,7 +6,7 @@
 #include <stddef.h>
 
 typedef union { size_t bytes; max_align_t alignment; } Prefix;
-static size_t live, disposals, deny;
+static size_t live, disposals, deny, attempts, fail_step;
 
 static void *tracked(void *ud, void *p, size_t old, size_t bytes) {
     (void)ud;
@@ -17,7 +17,7 @@ static void *tracked(void *ud, void *p, size_t old, size_t bytes) {
         free(block);
         return NULL;
     }
-    if (bytes==deny) return NULL;
+    if (++attempts==fail_step || bytes==deny) return NULL;
     if (!block) ++live;
     block=realloc(block,sizeof(*block)+bytes);
     assert(block);
@@ -43,7 +43,7 @@ void run_vm(void (*ready)(uintptr_t,int), uintptr_t token,
     assert(!socketpair(AF_UNIX,SOCK_STREAM,0,pair));
     ready(token,pair[0]);
     int fd=pair[1];
-    int64_t next=3;
+    int64_t next=GLOBALS_ID+1;
     char error[8193];
     memset(error,'!',sizeof(error));
     for (;;) {
@@ -127,8 +127,17 @@ static void rehash(lua_State *L) {
 }
 
 int main(void) {
+    /* Fail each successive startup reservation once. Retrying before
+     * initialization finished would incorrectly publish a new state. */
+    for (fail_step=1; fail_step<=6; ++fail_step) {
+        attempts=0;
+        assert(!lua_newstate(tracked,NULL,1) && !live && attempts==fail_step);
+    }
+    fail_step=0;
     lua_State *L=lua_newstate(tracked,NULL,1);
     assert(L);
+    Identity *roots[256];
+    memcpy(roots,L->identities,sizeof(roots));
     rehash(L);
     /* Force bucket reuse even for monotonically increasing handles. */
     for (size_t i=1; i<=300; ++i) {
@@ -137,7 +146,7 @@ int main(void) {
         rejected(L,LUA_TTABLE);
         assert(disposals==i);
         for (size_t j=0; j<256; ++j)
-            assert(!L->objects[j] && !L->external[j] && !L->identities[j]);
+            assert(!L->objects[j] && !L->external[j] && L->identities[j]==roots[j]);
     }
     lua_close(L);
     assert(!live);

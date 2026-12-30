@@ -9,6 +9,14 @@ pub(super) enum Kind {
     External,
 }
 
+pub(super) fn internalize_key(length: usize) -> bool {
+    length <= 40
+}
+
+pub(super) fn external_bytes(owned: bool) -> u128 {
+    if owned { 48 } else { 32 }
+}
+
 impl Handle {
     pub(super) fn new(id: i64) -> Option<Self> {
         (id > 0).then_some(Self(id))
@@ -90,4 +98,27 @@ fn handles_survive_repeated_sweeps_until_last_reference() {
         Handle::new(i64::MAX).unwrap().wire(Kind::Userdata),
         i64::MAX
     );
+}
+
+#[cfg(kani)]
+#[kani::proof]
+fn external_key_only_reference_survives_exactly_for_long_strings() {
+    let len = kani::any::<usize>();
+    let owned = kani::any::<bool>();
+    let others = kani::any::<usize>();
+    let live = others.saturating_add(usize::from(!internalize_key(len)));
+    let id = Handle::new(1).unwrap();
+    let mut released = 0;
+    let retained = id.retain_external(live, |_| released += external_bytes(owned));
+    assert_eq!(retained, others != 0 || len >= 41);
+    assert_eq!(released != 0, !retained);
+    assert_eq!(external_bytes(owned), 32 + 16 * u128::from(owned));
+}
+
+#[test]
+fn external_key_ownership_at_the_short_string_limit() {
+    for size in [0, 1, 39, 40, 41, usize::MAX] {
+        assert_eq!(internalize_key(size), size < 41);
+    }
+    assert_eq!((external_bytes(false), external_bytes(true)), (32, 48));
 }
