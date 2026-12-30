@@ -44,7 +44,7 @@ running the local differential and benchmark scripts.
 | --- | --- | --- |
 | M7 compatibility and properties | `ohm nextest run --locked --workspace --all-features`, `ohm test --doc`, `ohm clippy --locked --all-targets --all-features -- -D warnings` | Unit and integration results, properties, minimized regressions, no unexplained skips |
 | M7 differential execution | `scripts/compat.py`, `scripts/generated.py`, `scripts/bytecode.py`, `scripts/upstream.py` | Separate direct execution, bidirectional chunk loading and official suite results |
-| M8 test strength | Extended checks for fuzz, coverage, opcodes and operators | Preserve reproductions, inspect surviving mutations and uncovered branches |
+| M8 test strength | Extended checks for fuzz, coverage and all three shards each of opcodes and operators | Preserve reproductions, inspect surviving mutations and uncovered branches |
 | M9 verification | Kani on the Rust crate and Verus on the [models and arithmetic kernels](../verification/README.md) | Record each harness, domain and assumption separately. Recheck after changes |
 | M10 performance | `python3 scripts/bench.py --samples 21` | Paired medians, command output equality, build flags and reference version |
 | M11 operational tests | `ohm run --release --example soak -- 100000` and `python3 scripts/upstream.py --large`, `python3 scripts/heavy.py` | Repeated invocations, error recovery, memory high-water mark and GC latency |

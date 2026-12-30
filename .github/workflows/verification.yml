@@ -19,7 +19,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        suite: [verus, kani, operators, opcodes, coverage, fuzz, upstream, soak]
+        suite: [verus, kani, operators-0, operators-1, operators-2, opcodes-0, opcodes-1, opcodes-2, coverage, fuzz, upstream, soak]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -50,20 +50,24 @@ jobs:
           "${KANI_HOME:-$HOME/.kani}/kani-0.69.0/bin/cbmc" verification/host_bounds.c --unsigned-overflow-check --conversion-check --verbosity 5
           "${KANI_HOME:-$HOME/.kani}/kani-0.69.0/bin/cbmc" verification/host_hooks.c --unsigned-overflow-check --conversion-check --unwind 5 --unwinding-assertions --verbosity 5
           cargo kani --lib --no-default-features --jobs=2 --output-format=terse
-      - if: matrix.suite == 'operators' || matrix.suite == 'opcodes'
+      - if: startsWith(matrix.suite, 'operators-') || startsWith(matrix.suite, 'opcodes-')
         uses: taiki-e/install-action@fe39cc19c8f6b1bc171c48a13a5da942d7cdecbd # v2.91.13
         with:
-          tool: nextest,cargo-mutants
+          tool: nextest,cargo-mutants@27.1.0
           fallback: none
-      - if: matrix.suite == 'operators' || matrix.suite == 'opcodes'
+      - if: startsWith(matrix.suite, 'operators-') || startsWith(matrix.suite, 'opcodes-')
         env:
           NEXTEST_PROFILE: mutation
           NEXTEST_TEST_THREADS: 2
           # Keep two incremental builds hot and avoid relinking debug info.
           CARGO_PROFILE_TEST_INCREMENTAL: 'true'
           CARGO_PROFILE_TEST_DEBUG: '0'
-          MUTATION_FILE: ${{ matrix.suite == 'operators' && 'src/ops.rs' || 'src/opcode.rs' }}
-        run: cargo mutants --jobs 2 --test-tool=nextest --file "$MUTATION_FILE" --timeout 60
+          MUTATION_FILE: ${{ startsWith(matrix.suite, 'operators-') && 'src/ops.rs' || 'src/opcode.rs' }}
+          MUTATION_SUITE: ${{ matrix.suite }}
+        run: |
+          # All three zero-based shards discover the same mutants before shuffling.
+          cargo mutants --shard "${MUTATION_SUITE##*-}/3" --jobs 2 \
+            --test-tool=nextest --file "$MUTATION_FILE" --timeout 60
       - if: matrix.suite == 'soak'
         run: |
           cargo build --release --locked --example soak

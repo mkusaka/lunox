@@ -621,3 +621,67 @@ verus! {
         assert(discovered(m,Seq::empty()) =~= m);
     }
 }
+
+verus! {
+    type State = (ISet<int>,Seq<int>,Pending);
+    type Trace = Seq<(State,Seq<int>,Seq<(int,int)>)>;
+
+    spec fn view(s:State) -> Work {
+        (true,s.0,discovered(s.0,s.1),s.2)
+    }
+
+    // Each record contains the pre-pop state and the two edge streams.
+    // Only a first visit reads either stream.
+    spec fn stack_trace(h:Heap,start:State,steps:Trace,end:State) -> bool
+        decreases steps.len(),
+    {
+        if steps.len()==0 { start==end }
+        else {
+            let (s,ready,list)=steps.last();
+            let (m,stack,p)=s;
+            &&& stack_trace(h,start,steps.drop_last(),s)
+            &&& stack.len()>0
+            &&& ({
+                let u=stack.last();
+                &&& end.0==m.insert(u)
+                &&& end.1==lifo(h,m,stack,p,ready)
+                &&& end.2==(if m.contains(u) { p } else { consume(p,u,list) })
+                &&& !m.contains(u) ==> enqueues(h,m,u,list)
+                &&& !m.contains(u) ==> (forall |v:int| #[trigger] ready.contains(v)
+                    == outgoing(h,m,u,v))
+            })
+        }
+    }
+
+    proof fn preserves(h:Heap,start:State,steps:Trace,end:State,closed:ISet<int>)
+        requires stack_trace(h,start,steps,end), invariant_at(h,view(start),closed),
+                 round(h,closed)==closed,
+        ensures invariant_at(h,view(end),closed),
+        decreases steps.len(),
+    {
+        if steps.len()>0 {
+            let (s,ready,list)=steps.last();
+            let (m,stack,p)=s;
+            preserves(h,start,steps.drop_last(),s,closed);
+            lifo_refines(h,m,stack,p,ready,list);
+            run(h,view(s),seq![(stack.last(),list)],closed);
+        }
+    }
+
+    proof fn collect(h:Heap,roots:Seq<int>,steps:Trace,m:ISet<int>,p:Pending,n:nat)
+        requires
+            forall |v:int| #[trigger] roots.contains(v)==h.roots.contains(v),
+            stack_trace(h,(ISet::empty(),roots,Map::empty()),steps,(m,Seq::empty(),p)),
+            reach(h,n+1)==reach(h,n),
+        ensures m==reach(h,n), indexed(h,m,p), round(h,m)==m, h.roots.subset_of(m),
+    {
+        keeps_roots(h,n);
+        queue_initial(h,reach(h,n));
+        assert(indexed(h,ISet::empty(),Map::empty()));
+        assert(discovered(ISet::empty(),roots) =~= h.roots);
+        let end=(m,Seq::<int>::empty(),p);
+        preserves(h,(ISet::empty(),roots,Map::empty()),steps,end,reach(h,n));
+        empty_stack(m,p);
+        drained_is_least(h,view(end),n);
+    }
+}

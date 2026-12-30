@@ -13,8 +13,9 @@ import sys
 
 gate = runpy.run_path(str(Path(__file__).with_name("check-release.py")))
 CI = {"test", "pins", "portable (macos-latest)", "portable (windows-latest)"}
-EXTENDED = {f"verify ({name})" for name in
-            "operators opcodes coverage upstream soak fuzz verus kani".split()}
+MUTATIONS = {f"verify ({suite}-{i})" for suite in ("operators", "opcodes") for i in range(3)}
+EXTENDED = MUTATIONS | {f"verify ({name})" for name in
+            "coverage upstream soak fuzz verus kani".split()}
 MANUAL = {"in-process-abi", "vm-refinement", "matched-dynamic",
           "language", "stdlib", "official-suite", "resource-limits",
           "assumptions-reviewed", "documentation", "licenses", "upstream-policy"}
@@ -110,7 +111,7 @@ def assemble(sha, ci, extended, review):
     require("fuzz", "verify (fuzz)")
     require("memory gc-pause soak", "verify (soak)")
     require("resource-limits", "test", "verify (soak)")
-    require("mutation", "verify (operators)", "verify (opcodes)")
+    require("mutation", *sorted(MUTATIONS))
     require("proofs assumptions-reviewed", "verify (kani)", "verify (verus)")
     require("documentation licenses upstream-policy", "pins")
     if set(checks) != set(gate["REQUIRED"]):

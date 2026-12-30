@@ -2359,6 +2359,49 @@ a=1
     }
 
     #[test]
+    fn hidden_vararg_forwarding_matches_proof_words() -> Result<()> {
+        let p = compile_chunk(b"return function(x, ...) return ... end", b"=forward")?;
+        let child = &p.protos[0];
+        assert_eq!(child.num_params, 1);
+        assert_eq!(child.flags, PF_VAHID);
+        assert_eq!(
+            child.code,
+            [
+                Instruction::abc("VARARGPREP", 0, 0, 0, false)?.0,
+                Instruction::abc("VARARG", 2, 1, 0, false)?.0,
+                Instruction::abc("RETURN", 2, 0, 2, true)?.0,
+                Instruction::abc("RETURN", 0, 1, 2, true)?.0,
+            ]
+        );
+        for (case, op, prefix, open) in [
+            ("return f(1, 2)", "TAILCALL", 0, false),
+            ("return f(g())", "TAILCALL", 0, true),
+            ("return 4, f(1, 2)", "CALL", 1, false),
+            ("return 4, f(g())", "CALL", 1, true),
+        ] {
+            let source = format!("return function(f, g) {case} end");
+            let proto = compile_chunk(source.as_bytes(), b"=caller")?;
+            let words = &proto.protos[0].code;
+            let i = words
+                .iter()
+                .rposition(|w| Instruction(*w).name() == Ok(op))
+                .ok_or("missing call")?;
+            let start = 2;
+            let base = start + prefix;
+            let argc = if open { 0 } else { 3 };
+            assert_eq!(
+                words[i],
+                Instruction::abc(op, base, argc, 0, op == "TAILCALL")?.0
+            );
+            assert_eq!(
+                words[i + 1],
+                Instruction::abc("RETURN", start, 0, 0, true)?.0
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
     fn tailcall_only_for_unadjusted_final_calls() -> Result<()> {
         for (source, expected) in [
             ("return f(...)", true),

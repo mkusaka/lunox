@@ -156,22 +156,28 @@ spec fn arguments(r:Frame,w:u32) -> Seq<Value> {
 spec fn call_site(r:Frame) -> bool {
     let w = r.code@[r.pc as int];
     let ret = r.code@[r.pc+1];
-    r.pc+1 < r.code.len() && tag(w)==68 && c(w)==0
+    r.pc+1 < r.code.len() && ((tag(w)==68 && c(w)==0) || tag(w)==69)
     && (b(w)==0 ==> r.top.is_some()) && base(w)+1 <= end_of(r,w) <= r.regs.len()
-    && tag(ret)==70 && base(ret)==base(w) && b(ret)==0
+    && tag(ret)==70 && base(ret)<=base(w) && b(ret)==0
+    && (tag(w)==69 ==> base(ret)==base(w))
     && r.suspension.waiting.is_none() && r.suspension.paused_hook.is_none()
 }
 
 spec fn forwarding(code:Seq<u32>,fixed:usize,size:usize,n:nat) -> bool {
-    code.len()==3 && tag(code[0])==83 && tag(code[1])==80 && code[1] & 32768u32 == 0
+    code.len()>=3 && tag(code[0])==83 && tag(code[1])==80 && code[1] & 32768u32 == 0
     && b(code[1])==fixed && c(code[1])==0 && fixed <= base(code[1]) < size
     && base(code[1])+n <= size
     && tag(code[2])==70 && base(code[2])==base(code[1]) && b(code[2])==0
 }
 
+spec fn prefix(caller:Frame) -> Seq<Value> {
+    caller.regs@.subrange(base(caller.code@[caller.pc+1]),base(caller.code@[caller.pc as int]))
+}
+
 // A resolved hidden-vararg callee with body "return ...". Fetch the
-// caller's CALL, initialize the callee, execute VARARGPREP/VARARG/RETURN,
-// then deliver its results and execute the caller's open RETURN.
+// caller's CALL or TAILCALL, initialize the callee and execute
+// VARARGPREP/VARARG/RETURN. For an ordinary call, deliver the results
+// and execute the caller's open RETURN including any leading values.
 fn forward(mut caller:Frame,body:Vec<u32>,fixed:usize,size:usize) -> (out:Result<Values>)
     requires
         call_site(caller),
@@ -179,7 +185,7 @@ fn forward(mut caller:Frame,body:Vec<u32>,fixed:usize,size:usize) -> (out:Result
             extras(arguments(caller,caller.code@[caller.pc as int]),fixed,true).len()),
     ensures
         out.is_ok(),
-        out.unwrap()@ == extras(arguments(caller,caller.code@[caller.pc as int]),fixed,true),
+        out.unwrap()@ == prefix(caller) + extras(arguments(caller,caller.code@[caller.pc as int]),fixed,true),
 {
     let ghost original = caller;
     let call = fetch_word(&caller.code,&mut caller.pc).unwrap();
@@ -187,7 +193,8 @@ fn forward(mut caller:Frame,body:Vec<u32>,fixed:usize,size:usize) -> (out:Result
     let end = result_end(&mut caller.top,a+1,call.b()).unwrap();
     let args = collect(&caller.regs,a+1,end);
     assert(args@ == arguments(original,call.0));
-    caller.suspension.waiting = Some(Destination::Results(a,call.c()));
+    let tail = call.opcode()? == Opcode::Tailcall;
+    if !tail { caller.suspension.waiting = Some(Destination::Results(a,call.c())); }
     let (regs,extra) = bind(args,fixed,size,true);
     let mut child = Frame {regs, code:body, top:None,pc:0,
         suspension:Suspension {waiting:None,paused_hook:None}};
@@ -203,12 +210,16 @@ fn forward(mut caller:Frame,body:Vec<u32>,fixed:usize,size:usize) -> (out:Result
     let values = collect(&child.regs,ret.a(),limit);
     assert(values@ =~= extra@);
     assert(values.len() <= end-a-1);
+    if tail {
+        assert(values@ =~= prefix(original) + extra@);
+        return Ok(values);
+    }
     caller.accept(values)?;
     let final_ret = fetch_word(&caller.code,&mut caller.pc).unwrap();
     if final_ret.opcode()? != Opcode::Return { return Err("expected RETURN"); }
     let last = result_end(&mut caller.top,final_ret.a(),final_ret.b()).unwrap();
     let out = collect(&caller.regs,final_ret.a(),last);
-    assert(out@ =~= extra@);
+    assert(out@ =~= prefix(original) + extra@);
     Ok(out)
 }
 
@@ -240,24 +251,27 @@ fn forward(mut caller:Frame,body:Vec<u32>,fixed:usize,size:usize) -> (out:Result
 // already resolved. No output, branch decision or returned count is an
 // input of this theorem. The final register of the caller is the final
 // argument, or the callee itself in the zero-argument case.
-fn emit_forward(regs:Values,a:u8,fixed:u8,size:u8,open:bool) -> (out:Result<Values>)
+fn emit_forward(regs:Values,a:u8,fixed:u8,size:u8,open:bool,start:u8,tail:bool) -> (out:Result<Values>)
     requires
-        a < regs.len() <= 255, fixed < size,
-        fixed + extras(regs@.skip(a+1),fixed as usize,true).len() <= size,
+        start <= a < regs.len() <= 255, fixed+1 < size, tail ==> start == a,
+        fixed+1 + extras(regs@.skip(a+1),fixed as usize,true).len() <= size,
     ensures
-        out.is_ok(), out.unwrap()@ == extras(regs@.skip(a+1),fixed as usize,true),
+        out.is_ok(), out.unwrap()@ == regs@.subrange(start as int,a as int)
+            + extras(regs@.skip(a+1),fixed as usize,true),
 {
     let count = if open { 0u8 } else { (regs.len() - a as usize) as u8 };
     let top = if open { Some(regs.len()) } else { None };
     let mut code = Vec::new();
-    code.push(abc_bits(68,a,count,0,false));
-    code.push(abc_bits(70,a,0,0,true));
+    code.push(abc_bits(if tail {69} else {68},a,count,0,tail));
+    code.push(abc_bits(70,start,0,0,true));
     let caller = Frame {regs,top,code,pc:0,
         suspension:Suspension {waiting:None,paused_hook:None}};
     let mut body = Vec::new();
     body.push(abc_bits(83,0,0,0,false));
-    body.push(abc_bits(80,fixed,fixed,0,false));
-    body.push(abc_bits(70,fixed,0,fixed+1,true));
+    // The compiler reserves one private vararg position after the formals.
+    body.push(abc_bits(80,fixed+1,fixed,0,false));
+    body.push(abc_bits(70,fixed+1,0,fixed+1,true));
+    body.push(abc_bits(70,0,1,fixed+1,true));
     proof {
         assert(call_site(caller));
         assert(arguments(caller,caller.code@[0]) =~= caller.regs@.skip(a+1));

@@ -284,13 +284,16 @@ this theorem.
 [arguments.rs](fragments/arguments.rs) verifies the production
 `abc_bits` encoder for every seven-bit opcode and all operand bytes,
 including both values of K. Its `emit_forward` theorem generates and
-executes both word streams with this encoder. It starts from a
-caller CALL through a resolved hidden-vararg function whose body is
-VARARGPREP, VARARG, RETURN. The caller accepts the open list and
-returns it using a second open RETURN. Both fixed and open argument
-ranges come from the caller's registers and current top. The result is
-exactly the argument suffix beyond the formal parameters. The separate
-binding theorem checks nil padding, unused register initialization and
+executes both word streams with this encoder. The caller uses CALL or
+TAILCALL to enter a resolved hidden-vararg function running VARARGPREP,
+VARARG and RETURN. An ordinary caller accepts the open list and returns
+it with any preceding values. A tail caller transfers control directly.
+Both fixed and open argument ranges come from the caller's registers
+and current top. After any preceding values, the result is exactly the
+argument suffix beyond the formal parameters. The compiler regression
+`hidden_vararg_forwarding_matches_proof_words` checks the private
+vararg position and the emitted CALL, TAILCALL and RETURN fields for
+four concrete callers. The separate binding theorem checks nil padding, unused register initialization and
 the optimized drain after moving arguments. The checker compares
 `hole_prefix` and `argument_gap`, excluding only the specific loop proof
 clauses. The model requires both result windows to fit without spills.
@@ -570,6 +573,9 @@ The LIFO step theorem recovers the discovered set as the union of the
 marked set and the sequence of pending stack elements. Popping the last
 element, appending its waiting bucket and then its ready successors
 implements one abstract step. An empty stack implies a drained state.
+For any finite trace of these steps starting with the root sequence
+and ending with an empty stack, the marked set equals the stabilized
+round result. The trace need not deduplicate the stack or the roots.
 These results assume accurate edge enumeration for each expansion and
 a fixed graph of strong and ephemeron edges during the atomic pass.
 The model does not prove the BTreeMap implementation or enumerate roots.
