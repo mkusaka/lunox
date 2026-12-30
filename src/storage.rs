@@ -328,7 +328,9 @@ static GLOBAL_HINTS: [u8; 128] = {
     let mut hints = [u8::MAX; 128];
     let mut i = 0;
     while i < GLOBAL_FIELDS.len() {
-        let bucket = global_bucket(GLOBAL_FIELDS[i].0.as_bytes());
+        let name = GLOBAL_FIELDS[i].0.as_bytes();
+        assert!(name.len() >= 2 && name.len() <= 14);
+        let bucket = global_bucket(name);
         assert!(hints[bucket] == u8::MAX);
         hints[bucket] = i as u8;
         i += 1;

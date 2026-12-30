@@ -15,6 +15,31 @@ fn invoke(args: &[&str], stdin: &[u8]) -> io::Result<Output> {
 }
 
 #[test]
+fn syntax_errors_show_the_command_or_stdin_label() -> io::Result<()> {
+    for (args, input, expected) in [
+        (
+            vec!["-e", "a="],
+            "",
+            "(command line):1: unexpected symbol near <eof>",
+        ),
+        (vec!["-"], "a=\n", "stdin:2: unexpected symbol near <eof>"),
+        (vec![], "@", "stdin:1: unexpected symbol near '@'"),
+        (
+            vec!["-"],
+            "#!/usr/bin/env lua\nif true then\n",
+            "stdin:3: 'end' expected (to close 'if' at line 2) near <eof>",
+        ),
+    ] {
+        let output = invoke(&args, input.as_bytes())?;
+        assert_eq!(output.status.code(), Some(1));
+        assert!(output.stdout.is_empty());
+        let err = String::from_utf8_lossy(&output.stderr);
+        assert!(err.trim_end().ends_with(expected), "{err}");
+    }
+    Ok(())
+}
+
+#[test]
 fn eval_chunks_share_globals() -> io::Result<()> {
     let output = invoke(&["-e", "x = 41", "-eprint(x + 1)"], b"")?;
     assert!(output.status.success());

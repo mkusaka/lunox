@@ -193,6 +193,23 @@ verus! {
         hinted_probe(fields,name,i);
     }
 
+    // The installation-time collision checks guarantee a candidate for
+    // each installed name. A rejected candidate then proves absence, even
+    // for a shorter prefix of the global catalog (embedded or no argv).
+    proof fn directory_miss(fields: Fields, name: Key, slot: int)
+        requires unique(fields),
+                 forall|i:int| 0 <= i < fields.len() && #[trigger] fields[i] == name ==> i == slot,
+                 !(0 <= slot < fields.len() && fields[slot] == name),
+        ensures scan(fields,name).is_none(), find(build(fields),name).is_none(),
+    {
+        index_refines_scan(fields,name);
+        if let Some(i) = scan(fields,name) {
+            assert(fields[i] == name);
+            assert(i == slot);
+            assert(false);
+        }
+    }
+
     // A tombstone is a valid cursor even though get returns no value.
     // Values are opaque identities, with None denoting a removed value.
     spec fn read(values: Seq<Option<int>>, slot: Option<int>) -> Option<int> {
@@ -1784,22 +1801,64 @@ verus! {
     //     slots
     // }
     // END NATIVE INDEX
+    // BEGIN GLOBAL DIRECTORY
+    // static GLOBAL_HINTS: [u8; 128] = {
+    //     let mut hints = [u8::MAX; 128];
+    //     let mut i = 0;
+    //     while i < GLOBAL_FIELDS.len() {
+    //         let name = GLOBAL_FIELDS[i].0.as_bytes();
+    //         assert!(name.len() >= 2 && name.len() <= 14);
+    //         let bucket = global_bucket(name);
+    //         assert!(hints[bucket] == u8::MAX);
+    //         hints[bucket] = i as u8;
+    //         i += 1;
+    //     }
+    //     hints
+    // };
+    // END GLOBAL DIRECTORY
+    // BEGIN MATH CONSTANTS
+    // fn math_fields() -> [(&'static [u8], Value); 4] {
+    //     [
+    //         (b"pi", Value::Float(std::f64::consts::PI)),
+    //         (b"huge", Value::Float(f64::INFINITY)),
+    //         (b"maxinteger", Value::Int(i64::MAX)),
+    //         (b"mininteger", Value::Int(i64::MIN)),
+    //     ]
+    // }
+    // END MATH CONSTANTS
+    // BEGIN MATH INSTALL
+    // fn math_constants(table: &mut Table) {
+    //     for (field, value) in math_fields() {
+    //         table.insert(Key::literal(field), value);
+    //     }
+    // }
+    // END MATH INSTALL
     // BEGIN NATIVE READ
     // fn lookup_field(&self, id: usize, key: &[u8]) -> Option<Value> {
     //     let slot = &self.tables[id];
     //     if let Some(table) = TableSlot::get(slot) {
     //         return table.get_name(key);
     //     }
-    //     if id == 0
-    //         && let Some(value) = self.initial_globals.lookup(key)
-    //     {
-    //         return Some(value);
+    //     if id == 0 {
+    //         let value = self.initial_globals.lookup(key);
+    //         if value.is_some() || key != b"_VERSION" {
+    //             return value;
+    //         }
     //     }
     //     if self.original_libraries
     //         && let Some(module) = library(id)
-    //         && let Some(field) = module.lookup(key)
     //     {
-    //         return Some(Value::Native(field));
+    //         if let Some(field) = module.lookup(key) {
+    //             return Some(Value::Native(field));
+    //         }
+    //         if id == Builtin::Math.id() {
+    //             return math_fields()
+    //                 .into_iter()
+    //                 .find_map(|(name, value)| (name == key).then_some(value));
+    //         }
+    //         if id != Builtin::Utf8.id() || key != b"charpattern" {
+    //             return None;
+    //         }
     //     }
     //     slot.get_name(key)
     // }

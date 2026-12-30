@@ -599,6 +599,15 @@ impl HostCycle {
 }
 
 #[cfg(feature = "c-host")]
+fn host_thread_charge(prefix: usize, resume: usize, active: usize, args: usize) -> usize {
+    prefix
+        .max(resume)
+        .saturating_add(active)
+        .saturating_add(args)
+        .saturating_add(2)
+}
+
+#[cfg(feature = "c-host")]
 fn prototype_charge(constants: usize, upvalues: usize, children: usize, locals: usize) -> usize {
     1 + constants + upvalues + children + locals
 }
@@ -754,6 +763,38 @@ pub(super) struct Collector {
     minormul: usize,
     majorminor: usize,
     minormajor: usize,
+}
+
+// An empty sweep list still costs one step. Subtract before rounding
+// up so even the largest saturating counter remains representable.
+#[cfg(any(feature = "c-host", test))]
+fn list_sweeps(n: usize) -> usize {
+    if n == 0 { 1 } else { (n - 1) / 20 + 1 }
+}
+
+#[cfg(any(feature = "c-host", test))]
+fn all_sweeps(
+    objects: usize,
+    separate: usize,
+    candidates: usize,
+    registered: usize,
+    pending: usize,
+) -> usize {
+    let ordinary = objects.saturating_sub(separate).saturating_add(candidates);
+    let a = list_sweeps(ordinary);
+    let b = list_sweeps(registered);
+    let c = list_sweeps(pending);
+    a + b + c + 4
+}
+
+#[test]
+fn sweep_charges_saturate_before_rounding() {
+    for n in [0, 1, 19, 20, 21, 40, 41, usize::MAX - 1, usize::MAX] {
+        assert_eq!(list_sweeps(n), n.div_ceil(20).max(1));
+        assert_eq!(all_sweeps(n, usize::MAX, 0, 0, 0), 7);
+    }
+    let max = usize::MAX;
+    assert_eq!(all_sweeps(max, 1, max, max, max), 3 * max.div_ceil(20) + 4);
 }
 
 #[cfg(any(feature = "c-host", kani))]
@@ -1433,7 +1474,6 @@ impl Lua {
             peer.gc_prefix(self.threads.current, self.debug_state.stack.len())
         });
         let resume = self.threads.host_prefix(self.threads.current);
-        let prefix = prefix.max(resume.len());
         for value in resume {
             remember(cycle, value);
         }
@@ -1463,7 +1503,7 @@ impl Lua {
         for value in stack {
             remember(cycle, value);
         }
-        let charge = prefix + active + stack.len() + 2;
+        let charge = host_thread_charge(prefix, resume.len(), active, stack.len());
         if self.threads.current == 0 {
             cycle.thread_work = Some(charge);
         } else {
@@ -1475,7 +1515,12 @@ impl Lua {
                 std::mem::take(&mut cycle.stack_objects),
             ));
             let (body, row) = self.threads.host_step_row(0);
-            cycle.thread_work = Some(2 + row.len() + usize::from(body.is_some()));
+            cycle.thread_work = Some(host_thread_charge(
+                0,
+                0,
+                usize::from(body.is_some()),
+                row.len(),
+            ));
             for value in body.into_iter().chain(row) {
                 remember(cycle, value);
             }
@@ -1596,7 +1641,12 @@ impl Lua {
                         continue;
                     }
                     let (body, row) = self.threads.host_step_row(id);
-                    left = left.saturating_sub(2 + row.len() + usize::from(body.is_some()));
+                    left = left.saturating_sub(host_thread_charge(
+                        0,
+                        0,
+                        usize::from(body.is_some()),
+                        row.len(),
+                    ));
                     for value in body.into_iter().chain(row) {
                         if let Value::Bytes(bytes) = value {
                             cycle.strings.record(super::ByteKey::Shared(bytes.clone()));
@@ -1724,14 +1774,13 @@ impl Lua {
                 work.extend(leading.iter().copied());
                 self.sweep_objects(leading.len(), false);
             }
-            let ordinary = ordinary
-                .saturating_sub(separate)
-                .saturating_add(self.collector.work.len());
-            let batches = |n: usize| n.div_ceil(20).max(1);
-            self.collector.cycle.sweep_steps = batches(ordinary)
-                + batches(self.finalizers.order.len())
-                + batches(self.finalizers.deferred.len())
-                + 4;
+            self.collector.cycle.sweep_steps = all_sweeps(
+                ordinary,
+                separate,
+                self.collector.work.len(),
+                self.finalizers.order.len(),
+                self.finalizers.deferred.len(),
+            );
             return false;
         }
         let batches = work.div_ceil(20);

@@ -192,20 +192,35 @@ pub(crate) fn lex_with_lines(
 // Recover the spelling and final line only on a parse error. Keeping a second
 // copy of each literal would penalize all successful compilations.
 #[cold]
-pub(crate) fn token_at(source: &[u8], index: usize) -> Option<(&[u8], usize)> {
+pub(crate) fn token_at(source: &[u8], index: usize) -> Option<(String, usize)> {
     let mut scanner = Scanner {
         rest: source,
         token: source,
         line: 1,
         token_line: 1,
     };
-    for _ in 0..=index {
+    for _ in 0..index {
         scanner.next_token().ok()?;
     }
-    Some((
-        &scanner.token[..scanner.token.len() - scanner.rest.len()],
-        scanner.line,
-    ))
+    let token = scanner.next_token().ok()?;
+    let raw = &scanner.token[..scanner.token.len() - scanner.rest.len()];
+    // Lua quotes the scanner buffer, including delimiters but with
+    // escapes and physical newlines already decoded. Its %s stops at NUL.
+    let decoded;
+    let text = match token {
+        Token::Eof => return Some(("<eof>".to_owned(), scanner.line)),
+        Token::Bytes(bytes) => {
+            let width = if let [b'[', rest @ ..] = raw {
+                rest.iter().position(|&c| c == b'[')? + 2
+            } else {
+                1
+            };
+            decoded = [&raw[..width], bytes.as_slice(), &raw[raw.len() - width..]].concat();
+            decoded.split(|&c| c == 0).next()?
+        }
+        _ => raw,
+    };
+    Some((format!("'{}'", String::from_utf8_lossy(text)), scanner.line))
 }
 
 struct Scanner<'a> {

@@ -423,6 +423,16 @@ impl LiteralPool {
     }
 }
 
+// Function-local labels are visible to nested blocks, but only the
+// declaring block can resolve jumps to them. Each active statements()
+// has a distinct nesting level until it removes its labels at exit.
+struct VisibleLabel {
+    line: u32,
+    level: usize,
+    index: usize,
+    depth: usize,
+}
+
 struct Parser<'a> {
     #[cfg(feature = "c-host")]
     functions: usize,
@@ -440,7 +450,7 @@ struct Parser<'a> {
     loops: usize,
     vararg: bool,
     bindings: Vec<Binding>,
-    labels: Option<HashMap<String, u32>>,
+    labels: Option<HashMap<String, VisibleLabel>>,
     literals: LiteralPool,
     pending: Vec<(String, usize, u32)>,
 }
@@ -556,16 +566,8 @@ impl Parser<'_> {
 
     #[cold]
     fn error_at(&self, position: usize, message: &str) -> String {
-        let line = self
-            .token_lines
-            .get(position)
-            .or_else(|| self.token_lines.last())
-            .copied()
-            .unwrap_or(1);
-        let token = match crate::lexer::token_at(self.input, position) {
-            Some((text, _)) if !text.is_empty() => format!("'{}'", String::from_utf8_lossy(text)),
-            _ => "<eof>".to_owned(),
-        };
+        let (token, line) =
+            crate::lexer::token_at(self.input, position).unwrap_or_else(|| ("<eof>".to_owned(), 1));
         format!("chunk:{line}: {message} near {token}")
     }
 
@@ -596,14 +598,16 @@ impl Parser<'_> {
 
     #[cold]
     fn missing_symbol(&self, symbol: &str, opening: Option<(&str, u32)>) -> String {
-        if let Some((opener, line)) = opening
-            && self.token_lines.get(self.position) != Some(&line)
+        let (token, line) = crate::lexer::token_at(self.input, self.position)
+            .unwrap_or_else(|| ("<eof>".to_owned(), 1));
+        if let Some((opener, first)) = opening
+            && line != first as usize
         {
-            return self.error(&format!(
-                "'{symbol}' expected (to close '{opener}' at line {line})"
-            ));
+            return format!(
+                "chunk:{line}: '{symbol}' expected (to close '{opener}' at line {first}) near {token}"
+            );
         }
-        self.error(&format!("'{symbol}' expected"))
+        format!("chunk:{line}: '{symbol}' expected near {token}")
     }
 
     fn name(&mut self) -> Parsed<String> {
@@ -659,7 +663,7 @@ impl Parser<'_> {
     fn statements(&mut self) -> Parsed<(Block, Option<String>)> {
         let base = self.bindings.len();
         let first_jump = self.pending.len();
-        let mut labels = None;
+        let mut labeled = false;
         self.enter()?;
         let mut body = Vec::new();
         while !self.at_end() {
@@ -670,36 +674,8 @@ impl Parser<'_> {
             let first_token = self.position;
             self.lines.push(self.token_lines[self.position]);
             if self.eat("::") {
-                let start = body.len();
-                loop {
-                    let name = self.name()?;
-                    self.expect("::")?;
-                    body.push(Stmt::Label(name));
-                    while self.eat(";") {}
-                    if !self.eat("::") {
-                        break;
-                    }
-                    self.lines.push(self.token_lines[self.position - 1]);
-                }
-                // Lua installs consecutive labels in reverse order after
-                // consuming the whole run of no-op statements.
-                for (offset, statement) in body[start..].iter().enumerate().rev() {
-                    let Stmt::Label(name) = statement else {
-                        unreachable!()
-                    };
-                    if let Some(line) = self
-                        .labels
-                        .get_or_insert_with(HashMap::new)
-                        .insert(name.clone(), self.lines[line_index + offset])
-                    {
-                        return Err(self.semantic_error(&format!(
-                            "label '{name}' already defined on line {line}"
-                        )));
-                    }
-                    labels
-                        .get_or_insert_with(HashMap::new)
-                        .insert(name.clone(), (start + offset, self.bindings.len()));
-                }
+                self.label_run(&mut body, line_index)?;
+                labeled = true;
                 continue;
             }
             if self.eat("goto") {
@@ -763,8 +739,8 @@ impl Parser<'_> {
             }
             body.push(stmt);
         }
-        let violation = if let Some(labels) = labels {
-            self.finish_labels(&body, labels, base, first_jump)
+        let violation = if labeled {
+            self.finish_labels(&body, base, first_jump)
         } else {
             // No declarations can consume a jump here. Propagate only
             // jumps introduced by this block, without splitting the vector.
@@ -778,13 +754,46 @@ impl Parser<'_> {
     }
 
     #[cold]
-    fn finish_labels(
-        &mut self,
-        body: &Block,
-        labels: HashMap<String, (usize, usize)>,
-        base: usize,
-        first_jump: usize,
-    ) -> Option<String> {
+    fn label_run(&mut self, body: &mut Block, line_index: usize) -> Parsed<()> {
+        let start = body.len();
+        loop {
+            let name = self.name()?;
+            self.expect("::")?;
+            body.push(Stmt::Label(name));
+            while self.eat(";") {}
+            if !self.eat("::") {
+                break;
+            }
+            self.lines.push(self.token_lines[self.position - 1]);
+        }
+        // Lua installs consecutive labels in reverse order after
+        // consuming the whole run of no-op statements.
+        for (offset, statement) in body[start..].iter().enumerate().rev() {
+            let Stmt::Label(name) = statement else {
+                unreachable!()
+            };
+            let label = VisibleLabel {
+                line: self.lines[line_index + offset],
+                level: self.nesting,
+                index: start + offset,
+                depth: self.bindings.len(),
+            };
+            if let Some(old) = self
+                .labels
+                .get_or_insert_with(HashMap::new)
+                .insert(name.clone(), label)
+            {
+                return Err(self.semantic_error(&format!(
+                    "label '{name}' already defined on line {}",
+                    old.line
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    #[cold]
+    fn finish_labels(&mut self, body: &Block, base: usize, first_jump: usize) -> Option<String> {
         // Resolve in the innermost block first. A jump leaving this block
         // cannot use its locals to enter a new scope in the outer block.
         if self.pending.len() > first_jump {
@@ -793,9 +802,13 @@ impl Parser<'_> {
             } else {
                 body.iter().rposition(|s| !matches!(s, Stmt::Label(_)))
             };
+            let labels = self.labels.as_ref().expect("block has labels");
             for (name, depth, line) in self.pending.split_off(first_jump) {
-                if let Some(&(index, target)) = labels.get(&name) {
-                    if target > depth && last.is_some_and(|end| index < end) {
+                if let Some(label) = labels
+                    .get(&name)
+                    .filter(|label| label.level == self.nesting)
+                {
+                    if label.depth > depth && last.is_some_and(|end| label.index < end) {
                         let local = match &self.bindings[depth] {
                             Binding::Local(n, _) | Binding::Global(n, _) => n.as_str(),
                             Binding::Wildcard(_) => "*",
@@ -810,8 +823,10 @@ impl Parser<'_> {
             }
         }
         if let Some(visible) = self.labels.as_mut() {
-            for name in labels.keys() {
-                visible.remove(name);
+            for stmt in body {
+                if let Stmt::Label(name) = stmt {
+                    visible.remove(name);
+                }
             }
         }
         None
@@ -1541,6 +1556,13 @@ mod tests {
     fn delimiters_use_the_opening_line_and_the_actual_error_token() {
         for (source, message) in [
             ("do", "1: 'end' expected near <eof>"),
+            ("local [[\na]]", "2: <name> expected near '[[a]]'"),
+            ("local 'a\\0b'", "1: <name> expected near ''a'"),
+            ("local 'a\\z \n b'", "2: <name> expected near ''ab''"),
+            (
+                "if true then return 1 [=[x\r\ny]=]",
+                "2: 'end' expected (to close 'if' at line 1) near '[=[x\ny]=]'",
+            ),
             (
                 "f(1\n",
                 "2: ')' expected (to close '(' at line 1) near <eof>",
@@ -1729,12 +1751,19 @@ mod tests {
             "do ::a:: end ::a::",
             "::a:: local function f() ::a:: end",
             "::a:: local x=1 goto a",
+            "::a:: do ::b:: do ::c:: goto a end goto b end",
+            "do ::x:: end do ::x:: goto x end ::x::",
+            "do goto a ::b:: end do ::b:: end ::a::",
+            "::x:: do local function f() ::x:: goto x end ::y:: goto x end",
         ] {
             assert!(compile(source.as_bytes()).is_ok(), "{source}");
         }
         for source in [
             "goto missing",
             "goto a do ::a:: end",
+            "do ::a:: end do ::b:: goto a end",
+            "do ::b:: goto a end local n=1 ::a:: return n",
+            "::a:: do ::b:: end do ::a:: end",
             "::a:: local function f() goto a end",
             "::a:: do ::a:: end",
             "goto a local x ::a:: return x",

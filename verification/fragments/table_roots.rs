@@ -114,7 +114,35 @@ impl Sequence {
         // END RUST
     }
 
-    fn copy_index(&mut self, src: &Value, from: i64, dst: &Value, to: i64) -> (r: Result<()>)
+    fn sequence_write(
+        &mut self,
+        dst: &Value,
+        to: i64,
+        value: Value,
+        _args: &[Value],
+        _copied: bool,
+    ) -> (r: Result<()>)
+        requires old(self).roots.objects@.len()+old(self).write@.len()<=usize::MAX,
+        ensures
+            r==Ok(()),
+            final(self).roots.objects@==old(self).roots.objects@+old(self).write@,
+            final(self).roots.slots@==old(self).roots.slots@,
+            final(self).roots.extras@==old(self).roots.extras@,
+            final(self).assignment==Some((*dst,to,value,old(self).roots.objects.len())),
+    {
+        // START RUST
+        self.assign_value(dst.clone(), Key::Int(to), value)
+        // END RUST
+    }
+
+    fn copy_index(
+        &mut self,
+        src: &Value,
+        from: i64,
+        dst: &Value,
+        to: i64,
+        args: &[Value],
+    ) -> (r: Result<()>)
         requires
             old(self).roots.objects@.len()+old(self).read@.len()<=usize::MAX,
             old(self).roots.objects@.len()+old(self).write@.len()<usize::MAX,
@@ -137,10 +165,99 @@ impl Sequence {
         self.tick()?;
         let mark = self.roots.mark();
         let value = self.sequence_read(src, from)?;
-        self.assign_value(dst.clone(), Key::Int(to), value)?;
+        self.sequence_write(dst, to, value, args, true)?;
         self.roots.restore(mark);
         Ok(())
         // END RUST
     }
 }
+}
+
+// A redirect list contains consecutive non-callable handler targets.
+// Its terminal response is either a callback or a missing handler.
+verus! {
+    #[derive(Clone,Copy)]
+    enum SetTarget {
+        Table(u64),
+        Other,
+    }
+
+    spec fn terminal_anchor(dst:SetTarget,hops:Seq<SetTarget>,callback:bool) -> Option<Value> {
+        if hops.len()>=2000 || callback {None}
+        else {
+            let target=if hops.len()==0 {dst} else {hops.last()};
+            match target {
+                SetTarget::Table(id)=>Some(Value::Object(id)),
+                SetTarget::Other=>None,
+            }
+        }
+    }
+
+    fn anchor_after(dst:SetTarget,hops:&[SetTarget],callback:bool) -> (out:Option<Value>)
+        ensures out==terminal_anchor(dst,hops@,callback),
+    {
+        let mut target=dst;
+        let mut i=0usize;
+        while i<2000
+            invariant
+                i<=2000,i<=hops.len(),
+                target==if i==0 {dst} else {hops@[i-1]},
+            decreases 2000-i
+        {
+            if i==hops.len() {
+                if callback {return None;}
+                return match target {
+                    SetTarget::Table(id)=>Some(Value::Object(id)),
+                    SetTarget::Other=>None,
+                };
+            }
+            target=hops[i];
+            i+=1;
+        }
+        None
+    }
+
+    fn refused_write(args:&[Value],copied:bool,value:Value,anchor:Value)
+        -> (row:Vec<Value>)
+        requires args.len()+2<=usize::MAX,
+        ensures ({
+            let operands=if copied {args@.push(value)} else {args@};
+            &&& row@==operands.push(anchor)
+            &&& row.len()==args.len()+if copied {2int} else {1int}
+            &&& row@.take(args.len() as int)==args@
+            &&& row@.last()==anchor
+            &&& copied ==> row@[args.len() as int]==value
+        }),
+    {
+        let mut row=Vec::new();
+        let mut j=0usize;
+        while j<args.len()
+            invariant j<=args.len(),row@==args@.take(j as int),
+            decreases args.len()-j
+        {
+            assert(row@.push(args@[j as int]) =~= args@.take(j+1));
+            row.push(args[j]);
+            j+=1;
+        }
+        assert(row@ =~= args@);
+        if copied {row.push(value);}
+        row.push(anchor);
+        assert(row@.take(args.len() as int) =~= args@);
+        row
+    }
+
+    fn retained_write(args:&[Value],copied:bool,value:Value,
+                      dst:SetTarget,hops:&[SetTarget],callback:bool)
+        -> (out:Option<Vec<Value>>)
+        requires args.len()+2<=usize::MAX,
+        ensures ({
+            let anchor=terminal_anchor(dst,hops@,callback);
+            let operands=if copied {args@.push(value)} else {args@};
+            &&& out.is_some()==anchor.is_some()
+            &&& out.is_some() ==> out.unwrap()@==operands.push(anchor.unwrap())
+        }),
+    {
+        let anchor=anchor_after(dst,hops,callback)?;
+        Some(refused_write(args,copied,value,anchor))
+    }
 }

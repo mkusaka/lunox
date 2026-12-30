@@ -105,11 +105,18 @@ impl Lua {
                 self.base_failure(name, args, index, None, &reason)
             }
             _ => {
+                // The parser uses char::from(byte) for invalid options.
+                // luaL_error's %c writes exactly that original byte.
+                let body = if reason.starts_with("invalid format option '") && !reason.is_ascii() {
+                    reason.chars().map(|c| c as u8).collect()
+                } else {
+                    reason.into_bytes()
+                };
                 #[cfg(all(feature = "c-host", target_os = "linux"))]
                 if self.peer.is_some() {
-                    return self.host_located_error(args, reason.into_bytes());
+                    return self.host_located_error(args, body);
                 }
-                Err(self.caller_location(reason))
+                Err(self.caller_location(self.debug_state.argument_text(body)))
             }
         }
     }
@@ -128,7 +135,7 @@ impl Lua {
             unreachable!()
         };
         let mut temporary = None;
-        let output = apply_converting(template, &args[1..top], |kind, v| {
+        let output = apply_converting(template, &args[1..top], |kind, v, malformed| {
             if kind == b'p' {
                 #[cfg(all(feature = "c-host", target_os = "linux"))]
                 if self.peer.is_some()
@@ -143,8 +150,8 @@ impl Lua {
             };
             // A modified %s checks for embedded zeros before popping its
             // converted value. Leave it available for a rejected argument.
-            if text.contains(&0) {
-                temporary = Some(Value::Bytes(text.clone()));
+            if malformed || text.contains(&0) {
+                temporary = Some((Value::Bytes(text.clone()), malformed));
             }
             Ok(std::rc::Rc::unwrap_or_clone(text))
         });
@@ -152,6 +159,9 @@ impl Lua {
             Ok(bytes) => Value::bytes(bytes),
             Err(FormatError::Nested(message)) => return Err(message),
             Err(FormatError::Syntax(body)) => {
+                if let Some((text, true)) = temporary {
+                    args.push(text);
+                }
                 #[cfg(all(feature = "c-host", target_os = "linux"))]
                 if self.peer.is_some() {
                     return self.host_located_error(args, body);
@@ -160,7 +170,7 @@ impl Lua {
             }
             Err(FormatError::Argument(index, reason)) => {
                 if reason == "string contains zeros"
-                    && let Some(text) = temporary
+                    && let Some((text, _)) = temporary
                 {
                     args.push(text);
                 }

@@ -323,7 +323,7 @@ pub(crate) fn apply_with(
     args: &[Value],
     mut stringify: impl FnMut(&Value) -> Result<Vec<u8>, String>,
 ) -> Result<Vec<u8>, String> {
-    apply_converting(template, args, |kind, value| match kind {
+    apply_converting(template, args, |kind, value, _| match kind {
         b'p' => Ok(opaque_pointer(value)),
         _ => stringify(value),
     })
@@ -341,7 +341,12 @@ pub(crate) enum FormatError {
 
 // The diagnostic quotes the complete conversion, including width digits
 // beyond the two accepted by a valid specification.
-fn invalid_spec(input: &[u8]) -> FormatError {
+fn invalid_spec(
+    input: &[u8],
+    position: usize,
+    arg: &Value,
+    convert: &mut impl FnMut(u8, &Value, bool) -> Result<Vec<u8>, String>,
+) -> FormatError {
     let n = input
         .iter()
         .take_while(|c| b"-+#0 .123456789".contains(c))
@@ -351,6 +356,26 @@ fn invalid_spec(input: &[u8]) -> FormatError {
         return FormatError::Syntax(b"invalid format (too long)".to_vec());
     }
     let kind = input.get(n).copied().unwrap_or(0);
+    // str_format validates integer and decimal arguments before the
+    // modifiers. A malformed %s still runs __tostring and checks zeros.
+    // %c, %a and %A instead validate their modifiers first.
+    if b"diuoxX".contains(&kind) {
+        if let Err(reason) = integer(arg) {
+            return FormatError::Argument(position, reason);
+        }
+    } else if b"feEgG".contains(&kind) {
+        if let Err(reason) = as_float(arg) {
+            return FormatError::Argument(position, reason);
+        }
+    } else if kind == b's' {
+        match convert(kind, arg, true) {
+            Err(reason) => return FormatError::Nested(reason),
+            Ok(text) if text.contains(&0) => {
+                return FormatError::Argument(position, "string contains zeros".into());
+            }
+            Ok(_) => {}
+        }
+    }
     let end = n + usize::from(kind != 0);
     let form = &input[..end];
     let text = if kind == b'q' {
@@ -371,7 +396,7 @@ fn invalid_spec(input: &[u8]) -> FormatError {
 pub(crate) fn apply_converting(
     mut template: &[u8],
     args: &[Value],
-    mut convert: impl FnMut(u8, &Value) -> Result<Vec<u8>, String>,
+    mut convert: impl FnMut(u8, &Value, bool) -> Result<Vec<u8>, String>,
 ) -> Result<Vec<u8>, FormatError> {
     let mut out = Vec::new();
     let mut values = args.iter();
@@ -388,13 +413,14 @@ pub(crate) fn apply_converting(
                 .next()
                 .ok_or_else(|| FormatError::Argument(position, "no value".into()))?;
             let original = template;
-            let spec = Spec::parse(&mut template).map_err(|_| invalid_spec(original))?;
+            let spec = Spec::parse(&mut template)
+                .map_err(|_| invalid_spec(original, position, arg, &mut convert))?;
             // An error thrown by __tostring belongs to that call, even if
             // its text coincides with a formatter diagnostic.
             let mut nested = false;
             let value = spec
                 .value(arg, &mut |kind, input| {
-                    convert(kind, input).inspect_err(|_| nested = true)
+                    convert(kind, input, false).inspect_err(|_| nested = true)
                 })
                 .map_err(|reason| {
                     if nested {

@@ -1,3 +1,4 @@
+#include <math.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <stdlib.h>
@@ -6002,7 +6003,204 @@ static void unpack_error_slots(void) {
     }
 }
 
+static void sequence_growth_slots(void) {
+    for (int mode=0;mode<7;++mode) {
+        Ledger state={0};
+        lua_State *L=lua_newstate(diagnostic_alloc,&state,1);
+        assert(L);
+        luaL_openselectedlibs(L,LUA_GLIBK|LUA_TABLIBK,0);
+        lua_State *t=lua_newthread(L);
+        /* Reserve the activation before refusing table growth. */
+        lua_getglobal(t,"type");lua_pushnil(t);lua_call(t,1,0);
+        lua_getglobal(t,"table");
+        lua_getfield(t,-1,mode<3 || mode==6 ? "insert" : "move");
+        lua_remove(t,-2);
+        lua_createtable(t,mode>=2 && mode<6,0);
+        if (mode>=2 && mode<6) {
+            lua_pushinteger(t,17);
+            lua_rawseti(t,-2,1);
+        }
+        if (mode==6) {
+            lua_newtable(t);
+            lua_newtable(t);
+            lua_pushvalue(t,-1);lua_xmove(t,L,1);
+            lua_setfield(t,-2,"__newindex");
+            lua_setmetatable(t,-2);
+            lua_pushinteger(t,42);
+        } else if (mode<3) {
+            if (mode) lua_pushinteger(t,1);
+            lua_pushinteger(t,42);
+        } else {
+            lua_pushinteger(t,1);
+            lua_pushinteger(t,1);
+            lua_pushinteger(t,mode==3 ? 2 : mode==4 ? 1 : 2048);
+            if (mode>=4) lua_newtable(t);
+        }
+        int nargs=lua_gettop(t)-1,n;
+        state.reject=1;
+        int status=lua_resume(t,L,nargs,&n);
+        state.reject=0;
+        int copied=mode>=2 && mode<6;
+        assert(status==LUA_ERRMEM && n==nargs+copied+2);
+        assert(!strcmp(lua_tostring(t,n),"not enough memory"));
+        lua_gc(L,LUA_GCCOLLECT);
+        if (copied) assert(lua_tointeger(t,n-2)==17 && lua_rawlen(t,1)==1);
+        if (mode==6) {
+            lua_pushvalue(t,n-1);lua_xmove(t,L,1);
+            assert(lua_rawequal(L,-1,-2));
+        } else {
+            assert(lua_rawequal(t,n-1,mode==4 || mode==5 ? 5 : 1));
+        }
+        int index=mode==2 || mode==3 ? 2 : mode==5 ? 2048 : 1;
+        assert(lua_rawgeti(t,n-1,index)==LUA_TNIL);
+        lua_close(L);
+        assert(!state.live);
+    }
+}
+
+static int denied_write(lua_State *L) {
+    int mode=(int)lua_tointeger(L,lua_upvalueindex(1));
+    void *ud=NULL;
+    lua_getallocf(L,&ud);
+    Ledger *state=ud;
+    lua_newtable(L);
+    if (mode==0 || mode==1) lua_pushinteger(L,1);
+    if (mode==2 || mode==3) {
+        lua_pushstring(L,"field_name");
+        lua_pop(L,1);
+    }
+    if (mode==6 || mode==7) lua_pushnil(L);
+    if (mode==8) lua_pushnumber(L,NAN);
+    if (mode==9) {
+        lua_newtable(L);
+        lua_newtable(L);
+        lua_setfield(L,-2,"__newindex");
+        lua_setmetatable(L,1);
+    }
+    lua_pushinteger(L,42);
+    state->reject=mode<=5 || mode==9;
+    switch (mode) {
+    case 0: case 6: case 8: lua_settable(L,1); break;
+    case 1: case 7: lua_rawset(L,1); break;
+    case 2: lua_setfield(L,1,"field_name"); break;
+    case 3: lua_setglobal(L,"field_name"); break;
+    case 4: case 9: lua_seti(L,1,1); break;
+    case 5: lua_rawseti(L,1,1); break;
+    }
+    abort();
+}
+
+static void setter_failure_slots(void) {
+    static const int expected[]={5,4,5,5,4,3,6,5,6,4};
+    for (int mode=0;mode<10;++mode) {
+        Ledger state={0};
+        lua_State *L=lua_newstate(diagnostic_alloc,&state,1);
+        assert(L);
+        lua_State *t=lua_newthread(L);
+        lua_pushinteger(t,mode);
+        lua_pushcclosure(t,denied_write,1);
+        int n,status=lua_resume(t,L,0,&n);
+        state.reject=0;
+        assert(n==expected[mode] && n==lua_gettop(t));
+        if (mode>=6 && mode<=8) {
+            assert(status==LUA_ERRRUN && lua_rawequal(t,n-1,n));
+            assert(!strcmp(lua_tostring(t,n),mode==8 ? "table index is NaN" : "table index is nil"));
+        } else {
+            assert(status==LUA_ERRMEM && !strcmp(lua_tostring(t,n),"not enough memory"));
+        }
+        int last=n-(status==LUA_ERRMEM ? 1 : 2);
+        if (mode==1 || mode==5 || mode==7) {
+            assert(lua_tointeger(t,last)==42);
+        } else if (mode==3) {
+            lua_pushglobaltable(t);
+            assert(lua_rawequal(t,last,-1));
+        } else if (mode==9) {
+            assert(lua_getmetatable(t,1));
+            lua_getfield(t,-1,"__newindex");
+            assert(lua_rawequal(t,last,-1));
+        } else assert(lua_rawequal(t,last,1));
+        lua_close(L);
+        assert(!state.live);
+    }
+}
+
+static void pack_option_errors(void) {
+    static const struct {const char *call,*body;} cases[]={
+        {"packsize('Xc')","missing size for format option 'c'"},
+        {"packsize('X!0')","integral size (0) out of limits [1,16]"},
+        {"packsize('X\\0')","bad argument #1 to 'packsize' (invalid next option for option 'X')"},
+        {"packsize('i2147483648')","integral size (-2147483648) out of limits [1,16]"},
+        {"packsize('c999999999999999999999')","invalid format option '9'"},
+        {"packsize('B\\255')","invalid format option '\377'"},
+        {"pack('X\\128')","invalid format option '\200'"},
+        {"unpack('B\\255','x')","invalid format option '\377'"}
+    };
+    Ledger state={0};
+    lua_State *L=lua_newstate(diagnostic_alloc,&state,1);
+    assert(L);
+    luaL_openselectedlibs(L,LUA_GLIBK|LUA_STRLIBK,0);
+    for (size_t i=0;i<sizeof(cases)/sizeof(*cases);++i) {
+        char source[96],expected[132];
+        int len=snprintf(source,sizeof(source),"string.%s",cases[i].call);
+        assert(len>0 && (size_t)len<sizeof(source));
+        snprintf(expected,sizeof(expected),"w:1: %s",cases[i].body);
+        assert(!luaL_loadbuffer(L,source,(size_t)len,"=w"));
+        assert(lua_pcall(L,0,0,0)==LUA_ERRRUN);
+        assert(!strcmp(lua_tostring(L,-1),expected));
+        lua_pop(L,1);
+    }
+    lua_close(L);
+    assert(!state.live);
+}
+
+static void format_validation_order(void) {
+    static const struct {const char *form,*detail; int result;} cases[]={
+        {"%+u","bad argument #2 to 'format' (number expected, got table)",0},
+        {"%100f","bad argument #2 to 'format' (number expected, got table)",0},
+        {"%100a","invalid conversion specification: '%100a'",0},
+        {"%#c","invalid conversion specification: '%#c'",0},
+        {"%100s","invalid conversion specification: '%100s'",1},
+        {"%+s","bad argument #2 to 'format' (string contains zeros)",2},
+        {"%000000000000000000000s","invalid format (too long)",0}
+    };
+    Ledger state={0};
+    lua_State *L=lua_newstate(diagnostic_alloc,&state,1);
+    assert(L);
+    luaL_openselectedlibs(L,LUA_GLIBK|LUA_STRLIBK,0);
+    assert(!luaL_dostring(L,
+        "obj=setmetatable({},{__tostring=function() calls=calls+1; return text end})"));
+    for (size_t i=0;i<sizeof(cases)/sizeof(*cases);++i) {
+        lua_pushinteger(L,0);lua_setglobal(L,"calls");
+        if (cases[i].result==2) lua_pushlstring(L,"N\0L",3);
+        else lua_pushliteral(L,"value");
+        lua_setglobal(L,"text");
+        lua_State *t=lua_newthread(L);
+        char source[96],expected[128];
+        int len=snprintf(source,sizeof(source),"string.format('%s',obj)",cases[i].form);
+        assert(len>0 && (size_t)len<sizeof(source));
+        snprintf(expected,sizeof(expected),"w:1: %s",cases[i].detail);
+        assert(!luaL_loadbuffer(t,source,(size_t)len,"=w"));
+        int n;
+        assert(lua_resume(t,L,0,&n)==LUA_ERRRUN);
+        assert(!strcmp(lua_tostring(t,n),expected));
+        lua_getglobal(L,"calls");
+        assert(lua_tointeger(L,-1)==!!cases[i].result);
+        if (cases[i].result) {
+            assert(n==6 && lua_islightuserdata(t,3));
+            lua_getglobal(t,"text");
+            assert(lua_rawequal(t,4,-1));
+        }
+        lua_pop(L,2);
+    }
+    lua_close(L);
+    assert(!state.live);
+}
+
 static void native_string_quota(void) {
+    format_validation_order();
+    pack_option_errors();
+    setter_failure_slots();
+    sequence_growth_slots();
     unpack_error_slots();
     pack_error_slots();
     format_error_slots();

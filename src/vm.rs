@@ -185,7 +185,8 @@ impl Builtin {
 }
 
 // One field list drives both initial native reads and the materialized
-// table. Constants and missing names always use the regular initializer.
+// table. Numeric constants need no shared identity. String constants
+// still come from the initializer so rawget returns the same allocation.
 struct Library {
     name: &'static str,
     hint: usize,
@@ -213,6 +214,15 @@ const fn native_directory(fields: &[&str], start: usize) -> [u8; 128] {
         i += 1;
     }
     slots
+}
+
+fn math_fields() -> [(&'static [u8], Value); 4] {
+    [
+        (b"pi", Value::Float(std::f64::consts::PI)),
+        (b"huge", Value::Float(f64::INFINITY)),
+        (b"maxinteger", Value::Int(i64::MAX)),
+        (b"mininteger", Value::Int(i64::MIN)),
+    ]
 }
 
 impl Library {
@@ -815,13 +825,8 @@ impl Lua {
             table.insert(key, Value::bytes(pattern.to_vec()));
         }
         fn math_constants(table: &mut Table) {
-            for (field, value) in [
-                ("pi", Value::Float(std::f64::consts::PI)),
-                ("huge", Value::Float(f64::INFINITY)),
-                ("maxinteger", Value::Int(i64::MAX)),
-                ("mininteger", Value::Int(i64::MIN)),
-            ] {
-                table.insert(Key::literal(field.as_bytes()), value);
+            for (field, value) in math_fields() {
+                table.insert(Key::literal(field), value);
             }
         }
         // Reserve the IDs immediately, including aliases in package.loaded
@@ -933,10 +938,32 @@ impl Lua {
         )
     }
 
+    // Preserve byte labels for guest load errors. Command-line failures
+    // use the same source projection through the dispatcher's String API.
+    #[cold]
+    fn parse_diagnostic(label: &[u8], message: &str) -> Vec<u8> {
+        let mut source = debug::error_source(label);
+        let location = message
+            .strip_prefix("chunk:")
+            .or_else(|| message.strip_prefix("line "))
+            .unwrap_or(message);
+        source.push(b':');
+        source.extend_from_slice(location.as_bytes());
+        source
+    }
+
     fn run_source_values(&mut self, source: &[u8], args: Values, name: &[u8]) -> Result<Values> {
         let label = Rc::new(name.to_vec());
         let (body, lines) =
-            crate::compiler::parse_named(source, Some(label.clone()), self.test_heap.is_some())?;
+            crate::compiler::parse_named(source, Some(label.clone()), self.test_heap.is_some())
+                .map_err(|message| {
+                    if self.command_diagnostics && name != b"=?" {
+                        String::from_utf8_lossy(&Self::parse_diagnostic(name, &message))
+                            .into_owned()
+                    } else {
+                        message
+                    }
+                })?;
         let mut env = Env {
             statement: 0,
             closing: false,
@@ -1103,16 +1130,26 @@ impl Lua {
         if let Some(table) = TableSlot::get(slot) {
             return table.get_name(key);
         }
-        if id == 0
-            && let Some(value) = self.initial_globals.lookup(key)
-        {
-            return Some(value);
+        if id == 0 {
+            let value = self.initial_globals.lookup(key);
+            if value.is_some() || key != b"_VERSION" {
+                return value;
+            }
         }
         if self.original_libraries
             && let Some(module) = library(id)
-            && let Some(field) = module.lookup(key)
         {
-            return Some(Value::Native(field));
+            if let Some(field) = module.lookup(key) {
+                return Some(Value::Native(field));
+            }
+            if id == Builtin::Math.id() {
+                return math_fields()
+                    .into_iter()
+                    .find_map(|(name, value)| (name == key).then_some(value));
+            }
+            if id != Builtin::Utf8.id() || key != b"charpattern" {
+                return None;
+            }
         }
         slot.get_name(key)
     }
@@ -3179,16 +3216,7 @@ impl Lua {
                         .insert(id, Rc::new(bytevm::ByteFn::loaded(proto, env)));
                     return Ok(vec![Value::Function(id)]);
                 }
-                Err(msg) => {
-                    let mut source = debug::error_source(&label);
-                    let location = msg
-                        .strip_prefix("chunk:")
-                        .or_else(|| msg.strip_prefix("line "))
-                        .unwrap_or(&msg);
-                    source.push(b':');
-                    source.extend_from_slice(location.as_bytes());
-                    return diagnostic(self, source);
-                }
+                Err(msg) => return diagnostic(self, Self::parse_diagnostic(&label, &msg)),
             };
             self.guest_function(Some(Rc::new(Closure {
                 lines,
@@ -4303,6 +4331,27 @@ print(temps())
     }
 
     #[test]
+    fn command_parser_labels_are_limited_to_source_failures() {
+        let mut vm = Lua::new();
+        let invalid = b"return (42";
+        let label = b"@/private/dir/name.lua";
+        assert_eq!(
+            vm.run_script_named(invalid, &[], label).unwrap_err(),
+            "chunk:1: ')' expected near <eof>"
+        );
+        vm.enable_command_diagnostics();
+        assert_eq!(
+            vm.run_script_named(invalid, &[], label).unwrap_err(),
+            "name.lua:1: ')' expected near <eof>"
+        );
+        assert_eq!(
+            vm.run_script_named(br#"error("chunk:kept",0)"#, &[], label)
+                .unwrap_err(),
+            "chunk:kept"
+        );
+    }
+
+    #[test]
     fn first_command_write_overrides_unmaterialized_fields_in_both_engines() -> Result<()> {
         let source = br#"
             local before = print
@@ -4460,7 +4509,8 @@ print(temps())
                 assert!(TableSlot::get(&vm.tables[id]).is_none());
             }
             assert_eq!(vm.lookup_field(id, b"abs\0"), None);
-            assert!(TableSlot::get(&vm.tables[id]).is_some());
+            assert!(TableSlot::get(&vm.tables[id]).is_none());
+            TableSlot::force(&vm.tables[id]);
             for &field in module.fields {
                 let key = &field.as_bytes()[prefix..];
                 assert_eq!(vm.lookup_field(id, key), Some(Value::Native(field)));
@@ -4477,8 +4527,50 @@ print(temps())
     }
 
     #[test]
+    fn constant_and_absent_fields_match_forced_tables() {
+        for vm in [Lua::new(), Lua::new_command()] {
+            for id in 0..=Builtin::Utf8.id() {
+                let probes = [
+                    b"pi".as_slice(),
+                    b"huge",
+                    b"maxinteger",
+                    b"mininteger",
+                    b"prinx",
+                    b"os",
+                    b"arg",
+                    b"charpattern\0",
+                    b"_VERSION\0",
+                    b"",
+                    &[255; 15],
+                ];
+                let before = probes.map(|key| vm.lookup_field(id, key));
+                assert!(TableSlot::get(&vm.tables[id]).is_none());
+                let string = if id == 0 {
+                    b"_VERSION".as_slice()
+                } else {
+                    b"charpattern"
+                };
+                let first = vm.lookup_field(id, string);
+                if id == 0 || id == Builtin::Utf8.id() {
+                    let Some(Value::Bytes(a)) = first else {
+                        panic!("missing string")
+                    };
+                    let Value::Bytes(b) = vm.get_literal(id, string) else {
+                        panic!("missing string")
+                    };
+                    assert!(Rc::ptr_eq(&a, &b));
+                }
+                let table = TableSlot::force(&vm.tables[id]);
+                assert_eq!(before, probes.map(|key| table.get_name(key)));
+            }
+        }
+    }
+
+    #[test]
     fn module_aliases_do_not_require_all_native_fields() -> Result<()> {
         let script = br#"
+            assert(prinx == nil and string.missing == nil and math.pi > 3)
+            assert(math.maxinteger > 0 and math.mininteger < 0 and math.huge > math.maxinteger)
             local a,b,c = math.abs,debug.getinfo,string.dump
             local d,e,f = coroutine.yield,table.concat,utf8.len
             assert(a(-3) == 3 and e({"a", "b"}) == "ab" and f("abc") == 3)

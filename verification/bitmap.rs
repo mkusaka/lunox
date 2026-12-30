@@ -3745,6 +3745,162 @@ fn sweep_after_drain(
         (roots,left)
     }
 
+    type CallerRoot = (usize,usize,Value);
+    type AtDepth = (usize,Value);
+
+    // Every first entry for a deeper caller advances the insertion
+    // boundary. An entry for another thread cannot move that boundary.
+    spec fn stop_level(items:Seq<CallerRoot>,id:usize,frames:usize,n:int) -> usize
+        decreases n
+    {
+        if n<=0 {0usize} else {
+            let before=stop_level(items,id,frames,n-1);
+            let (thread,at,_)=items[n-1];
+            let level=if at<frames {at} else {frames};
+            if thread==id && before<level {level} else {before}
+        }
+    }
+
+    spec fn placements(items:Seq<CallerRoot>,id:usize,frames:usize,n:int) -> Seq<AtDepth>
+        decreases n
+    {
+        if n<=0 {Seq::empty()} else {
+            let before=placements(items,id,frames,n-1);
+            let (thread,_,v)=items[n-1];
+            if thread==id {before.push((stop_level(items,id,frames,n),v))} else {before}
+        }
+    }
+
+    spec fn stamp(row:Seq<Value>,level:usize) -> Seq<AtDepth> {
+        Seq::new(row.len(),|i:int| (level,row[i]))
+    }
+
+    spec fn row_order(groups:Seq<Vec<Value>>,n:int) -> Seq<AtDepth>
+        decreases n
+    {
+        if n<=0 {Seq::empty()} else {
+            row_order(groups,n-1)+stamp(groups[n-1]@,(n-1) as usize)
+        }
+    }
+
+    spec fn with_open_row(groups:Seq<Vec<Value>>,row:Seq<Value>) -> Seq<AtDepth> {
+        row_order(groups,groups.len() as int)+stamp(row,groups.len() as usize)
+    }
+
+    proof fn old_groups(before:Seq<Vec<Value>>,next:Vec<Value>,n:int)
+        requires 0<=n<=before.len(),
+        ensures
+            row_order(before.push(next),n)==row_order(before,n),
+            parked_count(before.push(next),n)==parked_count(before,n),
+        decreases n
+    {
+        if n>0 {
+            old_groups(before,next,n-1);
+            assert(before.push(next)[n-1]==before[n-1]);
+        }
+    }
+
+    // Finish the open row and any skipped levels without changing
+    // the recorded positions, order or number of retained values.
+    fn fill_groups(groups:&mut Vec<Vec<Value>>,mut row:Vec<Value>,end:usize)
+        -> (tail:Vec<Value>)
+        requires old(groups).len()<=end,
+        ensures
+            final(groups).len()==end,
+            with_open_row(final(groups)@,tail@)==with_open_row(old(groups)@,row@),
+            parked_count(final(groups)@,end as int)+tail.len()==
+                parked_count(old(groups)@,old(groups).len() as int)+row.len(),
+            old(groups).len()<end ==> tail.len()==0,
+    {
+        let ghost order=with_open_row(groups@,row@);
+        let ghost count=parked_count(groups@,groups.len() as int)+row.len();
+        while groups.len()<end
+            invariant
+                old(groups).len()<=groups.len()<=end,
+                with_open_row(groups@,row@)==order,
+                parked_count(groups@,groups.len() as int)+row.len()==count,
+                old(groups).len()<groups.len() ==> row.len()==0,
+            decreases end-groups.len()
+        {
+            let ghost prior=groups@;
+            let ghost n=groups.len() as int;
+            let ghost added=row@;
+            proof { old_groups(groups@,row,n); }
+            groups.push(row);
+            row=Vec::new();
+            assert(row_order(groups@,n)==row_order(prior,n));
+            assert(parked_count(groups@,n)==parked_count(prior,n));
+            assert(row_order(groups@,n+1)==row_order(prior,n)+stamp(added,n as usize));
+            assert(parked_count(groups@,n+1)==parked_count(prior,n)+added.len());
+            assert(with_open_row(groups@,row@) =~= row_order(groups@,n+1));
+        }
+        row
+    }
+
+    fn caller_groups(items:&[CallerRoot],id:usize,frames:usize) -> (out:Vec<Vec<Value>>)
+        requires frames<usize::MAX,
+        ensures
+            out.len()==frames+1,
+            row_order(out@,out.len() as int)==placements(items@,id,frames,items.len() as int),
+            parked_count(out@,out.len() as int)==placements(items@,id,frames,items.len() as int).len(),
+    {
+        let mut groups:Vec<Vec<Value>>=Vec::new();
+        let mut row=Vec::new();
+        let mut i=0usize;
+        assert(with_open_row(groups@,row@) =~= Seq::empty());
+        while i<items.len()
+            invariant
+                i<=items.len(),frames<usize::MAX,
+                groups.len()<=frames,
+                groups.len()==stop_level(items@,id,frames,i as int),
+                with_open_row(groups@,row@)==placements(items@,id,frames,i as int),
+                parked_count(groups@,groups.len() as int)+row.len()==
+                    placements(items@,id,frames,i as int).len(),
+            decreases items.len()-i
+        {
+            let (thread,depth,value)=items[i];
+            if thread==id {
+                let level=groups.len().max(depth.min(frames));
+                assert(level==stop_level(items@,id,frames,i+1));
+                row=fill_groups(&mut groups,row,level);
+                let ghost before=row@;
+                row.push(value);
+                assert(stamp(row@,level) =~= stamp(before,level).push((level,value)));
+                assert(with_open_row(groups@,row@) =~=
+                    placements(items@,id,frames,i as int).push((level,value)));
+            }
+            assert(groups.len()==stop_level(items@,id,frames,i+1));
+            assert(with_open_row(groups@,row@)==placements(items@,id,frames,i+1));
+            i+=1;
+        }
+        let tail=fill_groups(&mut groups,row,frames+1);
+        assert(tail.len()==0);
+        assert(with_open_row(groups@,tail@) =~= row_order(groups@,groups.len() as int));
+        groups
+    }
+
+
+    fn grouped_snapshot(functions:&[Value],frames:&[HostLocals],stack:&[Value],
+                        prefix:usize,items:&[CallerRoot],id:usize)
+        -> (out:(Vec<Value>,usize,Vec<Vec<Value>>))
+        requires functions.len()<usize::MAX,
+        ensures ({
+            let n=functions.len();
+            let placed=placements(items@,id,functions.len(),items.len() as int);
+            let groups=out.2@;
+            let active=active_stack(functions@,frames@,groups,n as int)+groups[n as int]@;
+            &&& groups.len()==n+1
+            &&& row_order(groups,groups.len() as int)==placed
+            &&& parked_count(groups,groups.len() as int)==placed.len()
+            &&& out.0@==active+stack@
+            &&& out.1==if prefix>=placed.len() {prefix-placed.len()} else {0}
+        }),
+    {
+        let groups=caller_groups(items,id,functions.len());
+        let (roots,left)=main_snapshot(functions,frames,stack,prefix,groups.as_slice());
+        (roots,left,groups)
+    }
+
     spec fn root_table(value:Value) -> Option<usize> {
         match value { Value::Table(id)|Value::Userdata(id)=>Some(id), _=>None }
     }
@@ -4237,6 +4393,23 @@ fn sweep_after_drain(
         }
     }
 
+    fn host_thread_charge(prefix: usize, resume: usize, active: usize, args: usize) -> (out: usize)
+        ensures ({
+            let parked=if prefix>=resume {prefix as int} else {resume as int};
+            let total=parked+active+args+2;
+            &&& out>=2
+            &&& out==if total<=usize::MAX {total} else {usize::MAX as int}
+        }),
+    {
+        // START RUST
+        prefix
+            .max(resume)
+            .saturating_add(active)
+            .saturating_add(args)
+            .saturating_add(2)
+        // END RUST
+    }
+
     fn thread_snapshot(t:usize,f:usize,id:usize,new:Option<(Value,usize)>,
                        mut api:Vec<(Value,usize)>) -> (row:HostRow)
         requires
@@ -4265,7 +4438,8 @@ fn sweep_after_drain(
         cells.append(&mut api);
         assert(cells@==expected);
         let entries=strong_entries(t,f,cells.as_slice());
-        HostRow{id:token,array:0,nodes:0,units:Some(cells.len()+1),
+        let charge=host_thread_charge(0,0,0,cells.len());
+        HostRow{id:token,array:0,nodes:0,units:Some(charge-1),
                 mt:None,mode:Vec::new(),range:false,entries}
     }
 
@@ -4296,7 +4470,7 @@ fn sweep_after_drain(
                 && out.2.unwrap().cells@==cells
         }),
     {
-        let charge=prefix.max(base.len())+active.len()+2;
+        let charge=host_thread_charge(prefix,base.len(),active.len(),0);
         let ghost before=base@;
         let mut i=0usize;
         assert(before+active@.take(0) =~= before);
@@ -4310,7 +4484,7 @@ fn sweep_after_drain(
         }
         assert(active@.take(i as int) =~= active@);
         if current==0 {(charge,base,None)}
-        else {(main.len()+2,main,Some(RunningThread{id:current,charge,cells:base}))}
+        else {(host_thread_charge(0,0,0,main.len()),main,Some(RunningThread{id:current,charge,cells:base}))}
     }
 
     // Project take_if to a guarded take. Popping a different thread
@@ -4407,7 +4581,7 @@ fn sweep_after_drain(
         let (mut seen,mut waiting)=seed_primitives(registry,primitive);
         let initial=stack_strings(stack);
         let mut strings=initial;
-        let thread=prefix+stack.len()+2;
+        let thread=host_thread_charge(prefix,0,0,stack.len());
         let mut visits=Vec::new();
         let mut i=0usize;
         let mut drained=false;
@@ -4551,29 +4725,38 @@ fn sweep_after_drain(
         if n<=0 {1} else {(n-1)/20+1}
     }
 
-    fn list_sweeps(n:usize) -> (batches:usize)
+    fn list_sweeps(n: usize) -> (batches: usize)
         ensures
             batches==list_batches(n as int),1<=batches,
             n>0 ==> (batches-1)*20<n<=batches*20,
             (batches-1)*20<=usize::MAX,
     {
-        if n==0 {1} else {(n-1)/20+1}
+        // START RUST
+        if n == 0 { 1 } else { (n - 1) / 20 + 1 }
+        // END RUST
     }
 
-    fn all_sweeps(objects:usize,separate:usize,candidates:usize,registered:usize,pending:usize)
-        -> (batches:usize)
+    fn all_sweeps(
+        objects: usize,
+        separate: usize,
+        candidates: usize,
+        registered: usize,
+        pending: usize,
+    ) -> (batches: usize)
         ensures
             batches==list_batches(ordinary_items(objects as int,separate,candidates))
                 +list_batches(registered as int)+list_batches(pending as int)+4,
             batches>=7,
     {
-        let ordinary=objects.saturating_sub(separate).saturating_add(candidates);
+        // START RUST
+        let ordinary = objects.saturating_sub(separate).saturating_add(candidates);
         assert(ordinary==ordinary_items(objects as int,separate,candidates));
-        let a=list_sweeps(ordinary);
-        let b=list_sweeps(registered);
-        let c=list_sweeps(pending);
+        let a = list_sweeps(ordinary);
+        let b = list_sweeps(registered);
+        let c = list_sweeps(pending);
         assert(a+b+c+4<=usize::MAX);
-        a+b+c+4
+        a + b + c + 4
+        // END RUST
     }
 
     fn host_plan(costs:&[usize], visits:&[usize], quota:usize, refill:u64, request:i64,

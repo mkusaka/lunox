@@ -42,6 +42,12 @@ impl<'a> Format<'a> {
                 .ok_or("invalid format option size")?;
             value = Some(n);
             self.rest = rest;
+            // getnum stops before consuming another digit unless every
+            // possible next digit fits. Leftover digits remain options.
+            let max = usize::try_from(i64::MAX).unwrap_or(usize::MAX);
+            if n > (max - 9) / 10 {
+                break;
+            }
         }
         value
             .or(default)
@@ -51,7 +57,8 @@ impl<'a> Format<'a> {
     fn small_size(&mut self, default: usize) -> Result<usize> {
         let n = self.size(Some(default))?;
         if !(1..=16).contains(&n) {
-            return Err(format!("integral size ({n}) out of limits [1,16]"));
+            // The reference diagnostic formats the low C int with %d.
+            return Err(format!("integral size ({}) out of limits [1,16]", n as i32));
         }
         Ok(n)
     }
@@ -81,7 +88,12 @@ impl<'a> Format<'a> {
                     .ok_or("invalid next option for option 'X'")?;
                 self.rest = tail;
                 kind = next;
-                if matches!(kind, b'c' | b'z' | b'X' | b' ' | b'!' | b'=' | b'<' | b'>') {
+                // X parses its following option before checking whether
+                // that option has a usable alignment.
+                if kind == b'!' {
+                    self.small_size(align_of::<f64>().max(align_of::<i64>()))?;
+                }
+                if matches!(kind, 0 | b'X' | b' ' | b'!' | b'=' | b'<' | b'>') {
                     return Err("invalid next option for option 'X'".into());
                 }
             }
@@ -98,6 +110,9 @@ impl<'a> Format<'a> {
                 b'z' => 0,
                 _ => return Err(format!("invalid format option '{}'", char::from(kind))),
             };
+            if align_only && (kind == b'c' || size == 0) {
+                return Err("invalid next option for option 'X'".into());
+            }
             let align = if kind == b'c' {
                 1
             } else {

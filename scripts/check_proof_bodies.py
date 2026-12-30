@@ -217,8 +217,11 @@ KERNELS = [
     ("storage", "bitmap", "traversal_charge"),
     ("gc", "bitmap", "start_host_cycle"),
     ("gc", "bitmap", "prototype_charge"),
+    ("gc", "bitmap", "host_thread_charge"),
     ("gc", "bitmap", "advance_work"),
     ("gc", "bitmap", "step_credit"),
+    ("gc", "bitmap", "list_sweeps"),
+    ("gc", "bitmap", "all_sweeps"),
     ("coroutine", "bitmap", "forget_wrapper"),
     ("gc", "generations", "finish_mark"),
     ("gc", "string_batch", "charge_count"),
@@ -242,6 +245,7 @@ KERNELS = [
     ("table", "table_move", "gap_edges"),
     ("gc", "fragments/table_roots", "value"),
     ("table", "fragments/table_roots", "sequence_read"),
+    ("table", "fragments/table_roots", "sequence_write"),
     ("table", "fragments/table_roots", "copy_index"),
     ("table", "table_sort", "sort_pivot"),
     ("table", "table_sort", "sort_halves"),
@@ -1353,7 +1357,6 @@ impl HostStrings {
             peer.gc_prefix(self.threads.current, self.debug_state.stack.len())
         });
         let resume = self.threads.host_prefix(self.threads.current);
-        let prefix = prefix.max(resume.len());
         for value in resume {
             remember(cycle, value);
         }
@@ -1383,7 +1386,7 @@ impl HostStrings {
         for value in stack {
             remember(cycle, value);
         }
-        let charge = prefix + active + stack.len() + 2;
+        let charge = host_thread_charge(prefix, resume.len(), active, stack.len());
         if self.threads.current == 0 {
             cycle.thread_work = Some(charge);
         } else {
@@ -1395,7 +1398,12 @@ impl HostStrings {
                 std::mem::take(&mut cycle.stack_objects),
             ));
             let (body, row) = self.threads.host_step_row(0);
-            cycle.thread_work = Some(2 + row.len() + usize::from(body.is_some()));
+            cycle.thread_work = Some(host_thread_charge(
+                0,
+                0,
+                usize::from(body.is_some()),
+                row.len(),
+            ));
             for value in body.into_iter().chain(row) {
                 remember(cycle, value);
             }
@@ -1516,7 +1524,12 @@ impl HostStrings {
                         continue;
                     }
                     let (body, row) = self.threads.host_step_row(id);
-                    left = left.saturating_sub(2 + row.len() + usize::from(body.is_some()));
+                    left = left.saturating_sub(host_thread_charge(
+                        0,
+                        0,
+                        usize::from(body.is_some()),
+                        row.len(),
+                    ));
                     for value in body.into_iter().chain(row) {
                         if let Value::Bytes(bytes) = value {
                             cycle.strings.record(super::ByteKey::Shared(bytes.clone()));
@@ -1590,6 +1603,12 @@ impl HostStrings {
         if verus.count(annotated) != 1:
             raise ValueError("review work prefix annotations")
         verus = verus.replace(annotated, "        while cursor < costs.len() && budget != 0 {\n")
+    if name == "all_sweeps":
+        for line in ("        assert(ordinary==ordinary_items(objects as int,separate,candidates));",
+                     "        assert(a+b+c+4<=usize::MAX);"):
+            if verus.count(line) != 1:
+                raise ValueError("review sweep saturation assertions")
+            verus = verus.replace(line + "\n", "")
     if name == "step_credit":
         host = """    fn host_gc_step(&mut self, size: i64) -> bool {
         if self.collector.mode == Mode::Generational {
@@ -1664,14 +1683,13 @@ impl HostStrings {
                 work.extend(leading.iter().copied());
                 self.sweep_objects(leading.len(), false);
             }
-            let ordinary = ordinary
-                .saturating_sub(separate)
-                .saturating_add(self.collector.work.len());
-            let batches = |n: usize| n.div_ceil(20).max(1);
-            self.collector.cycle.sweep_steps = batches(ordinary)
-                + batches(self.finalizers.order.len())
-                + batches(self.finalizers.deferred.len())
-                + 4;
+            self.collector.cycle.sweep_steps = all_sweeps(
+                ordinary,
+                separate,
+                self.collector.work.len(),
+                self.finalizers.order.len(),
+                self.finalizers.deferred.len(),
+            );
             return false;
         }
         let batches = work.div_ceil(20);
@@ -4048,6 +4066,9 @@ let method = method?;
             ("NATIVE CANDIDATE", vm, r"^    fn lookup\(&self, key: &\[u8\]\) -> Option<&\x27static str> \{.*?^    \}"),
             ("NATIVE BUCKET", vm, r"^const fn native_bucket\(.*?^\}"),
             ("NATIVE INDEX", vm, r"^const fn native_directory\(.*?^\}"),
+            ("GLOBAL DIRECTORY", rust, r"^static GLOBAL_HINTS: .*?^\};"),
+            ("MATH CONSTANTS", vm, r"^fn math_fields\(.*?^\}"),
+            ("MATH INSTALL", vm, r"^        fn math_constants\(.*?^        \}"),
             ("NATIVE READ", vm, r"^    fn lookup_field\(.*?^    \}"),
             ("RECYCLE", vm, r"^    fn alloc\(.*?^    \}"),
             ("IDENTIFIER", vm, r"^    (?:pub\(super\) )?fn lookup_identifier\(.*?^    \}"),
@@ -4660,9 +4681,55 @@ let method = method?;
             rust = rust.replace("        use std::hash::{BuildHasher, RandomState};\n", "")
             rust = rust.replace("seed = RandomState::new().hash_one(0_u64) as u32;",
                                 "seed = self.next_seed();")
+    if name == "sequence_write":
+        host = """        #[cfg(all(feature = "c-host", target_os = "linux"))]
+        if self.peer.is_some() {
+            // lua_seti keeps the source slot live. A slow table insertion
+            // also anchors the final destination, after any redirects.
+            // Separate dispatch so a throwing __newindex callback keeps
+            // its own frame instead of acquiring these temporary slots.
+            let operation = self.assign_op(dst.clone(), Value::Int(to), value.clone());
+            if operation.is_err()
+                && let Some(anchor) = self.slow_set_anchor(dst)
+            {
+                self.host_error_frame(|| {
+                    let mut slots = _args.to_vec();
+                    if _copied {
+                        slots.push(value);
+                    }
+                    slots.push(anchor);
+                    slots
+                })?;
+            }
+            return operation?.finish(self).map(drop);
+        }
+"""
+        anchor = """    pub(super) fn slow_set_anchor(&self, dst: &Value) -> Option<Value> {
+        let mut target = dst.clone();
+        for _ in 0..2000 {
+            match self.metamethod(&target, "__newindex") {
+                Some(Value::Native(_) | Value::Function(_)) => return None,
+                Some(next) => target = next,
+                None => return matches!(target, Value::Table(_)).then_some(target),
+            }
+        }
+        None
+    }"""
+        direct = """                        let operation = self.assign_op(table.clone(), key, value);
+                        if operation.is_err()
+                            && let Some(anchor) = self.slow_set_anchor(&table)
+                        {
+                            s.values.push(anchor);
+                        }
+                        operation?.finish(self)?;
+                    }"""
+        api = (ROOT / "src/host_api.rs").read_text(encoding="utf8")
+        if rust.count(host) != 1 or rust.count(anchor) != 1 or api.count(direct) != 1:
+            raise ValueError("review failed sequence write anchors and retained operands")
+        rust = rust.replace(host, "")
     if name in ("sort_get", "sort_swap", "partition", "sort_range", "identity",
                 "host_lua_status", "test_count", "has_thread", "is_yieldable", "enter", "leave", "switch",
-                "value", "sequence_read", "copy_index",
+                "value", "sequence_read", "sequence_write", "copy_index",
                 "close_metamethod", "protected_error", "set_host_hook", "frame", "mark", "restore", "finish_mark", "batch", "pop_from", "pause_hook", "take_destination",
                 "threshold", "due", "charges_until_due", "forget_wrapper", "truncate", "accept", "complete", "evaluate"):
         methods = re.findall(rf"^    (?:pub\(super\) )?fn {name}\(.*?^    \}}$", rust, re.M | re.S)

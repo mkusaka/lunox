@@ -2241,7 +2241,13 @@ impl Lua {
                     if op.starts_with("raw") {
                         self.raw_set(table_id(table)?, Key::writable(key)?, value, integer_key)?
                     } else {
-                        self.assign_op(table, key, value)?.finish(self)?;
+                        let operation = self.assign_op(table.clone(), key, value);
+                        if operation.is_err()
+                            && let Some(anchor) = self.slow_set_anchor(&table)
+                        {
+                            s.values.push(anchor);
+                        }
+                        operation?.finish(self)?;
                     }
                     s.values.truncate(base);
                 } else {

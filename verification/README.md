@@ -1432,9 +1432,13 @@ and trailing handler. It retains all arena and byte values in order.
 `main_snapshot` inserts the resulting caller groups before their
 callee frames and any trailing group before the current API arguments.
 Only the unprojected part of the caller width is charged in addition.
-The grouping by thread and saved depth is a projection input. The
-checker pins both the recording and restoration of the saved list
-as well as the traversal of the filtered groups.
+`caller_groups` filters the saved list by thread and inserts each
+value at its recorded frame depth, clamped to the last boundary.
+A shallower entry following a deeper entry stays at the current
+boundary, matching the forward-only iterator. `grouped_snapshot`
+proves the order, total count and residual caller width for those
+groups. The checker pins the recording and restoration of the saved
+list as well as the traversal of the filtered groups.
 
 After the initial graph drains, `host_stack_plan` records projected
 objects in API stack order using the existing visited set. Repeated
@@ -1506,6 +1510,13 @@ and the snapshot walk. The proof assumes that shared prototype IDs
 supply the same row, all prototype tokens are disjoint from arena and
 thread tokens, lowering succeeds, and capture reads and name and
 constant byte counts are supplied accurately.
+
+The source-checked `host_thread_charge` combines the larger of the saved
+API and pre-resume widths with active slots, arguments and two base
+units. It saturates at the machine limit for every possible input.
+The main replay, dormant thread projection and running stack split
+use this same helper and establish exact charges for representable
+totals.
 
 `thread_rows` prepends the pre-resume slots to the running stack.
 Their width overlaps the saved API prefix. If a child is running,
@@ -1608,6 +1619,10 @@ and deferred lists. `all_sweeps` deducts that count before adding
 ordinary mark candidates. It rounds each of the three post-atomic lists
 up to groups of twenty with at least one group apiece, then adds four
 transition batches. This sum fits even for three maximal lengths.
+The body checker compares both `list_sweeps` and `all_sweeps` with the
+production functions and pins the argument order at the atomic step.
+It removes only the two checked arithmetic assertions from these bodies.
+The counts supplied by the trace still depend on the snapshot assumptions.
 
 `sweep_and_invoke` proves that only remaining budget can start callbacks.
 Each callback costs ten units and exact exhaustion requires another
@@ -1658,8 +1673,8 @@ stack width and every byte position. The resulting image and residual
 caller width drive the propagation and sweep proof. The history
 witness describes the mathematical image, without an independently
 supplied executable stack. Function capture widths, normalized
-slotless userdata edges, caller grouping and the mark partition are
-still inputs to this composition.
+slotless userdata edges, the groups supplied by `grouped_snapshot`
+and the mark partition are inputs to this composition.
 
 ## Loop optimizations and frame bounds
 
@@ -2445,7 +2460,17 @@ the frame proof. A successful read adds only its primary collectable
 identity. A completed copy restores the exact caller roots, even if both
 callbacks produced arbitrary additional object identities. The model
 abstracts the callbacks as appending temporary objects and assumes
-allocation succeeds. It does not model callback errors or stack mutation.
+allocation succeeds. It uses the ordinary `sequence_write` branch.
+
+For failed writes before callback dispatch, the checker pins the Linux
+sequence branch, the nonraw C API branch and the shared anchor walk.
+`anchor_after` follows consecutive non-callable redirects. A final
+table with no handler is retained only when reached in fewer than
+2,000 redirects. A callback, a non-table endpoint or exhaustion leaves
+no anchor. `retained_write` preserves the operands, adds the read result
+only for a sequence copy, then appends the anchor. The raw lookup
+transcript and dispatch failure are inputs. Error installation and
+effects inside callbacks remain outside this projection.
 
 ## In-place sorting
 

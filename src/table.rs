@@ -246,14 +246,71 @@ impl Lua {
         Ok(())
     }
 
+    // On a failed slow assignment, luaV_finishset has already pushed
+    // the final table as a GC root. Retry only the bounded raw lookup,
+    // never the write or a guest callback. Non-table targets and cycles
+    // fail before the anchor is pushed.
+    #[cfg(feature = "c-host")]
+    #[cold]
+    pub(super) fn slow_set_anchor(&self, dst: &Value) -> Option<Value> {
+        let mut target = dst.clone();
+        for _ in 0..2000 {
+            match self.metamethod(&target, "__newindex") {
+                Some(Value::Native(_) | Value::Function(_)) => return None,
+                Some(next) => target = next,
+                None => return matches!(target, Value::Table(_)).then_some(target),
+            }
+        }
+        None
+    }
+
+    fn sequence_write(
+        &mut self,
+        dst: &Value,
+        to: i64,
+        value: Value,
+        _args: &[Value],
+        _copied: bool,
+    ) -> Result<()> {
+        #[cfg(all(feature = "c-host", target_os = "linux"))]
+        if self.peer.is_some() {
+            // lua_seti keeps the source slot live. A slow table insertion
+            // also anchors the final destination, after any redirects.
+            // Separate dispatch so a throwing __newindex callback keeps
+            // its own frame instead of acquiring these temporary slots.
+            let operation = self.assign_op(dst.clone(), Value::Int(to), value.clone());
+            if operation.is_err()
+                && let Some(anchor) = self.slow_set_anchor(dst)
+            {
+                self.host_error_frame(|| {
+                    let mut slots = _args.to_vec();
+                    if _copied {
+                        slots.push(value);
+                    }
+                    slots.push(anchor);
+                    slots
+                })?;
+            }
+            return operation?.finish(self).map(drop);
+        }
+        self.assign_value(dst.clone(), Key::Int(to), value)
+    }
+
     // Lua consumes the read result and discards any __newindex
     // results before the next iteration. In particular, a proxy can
     // collect the previous object during the next __index callback.
-    fn copy_index(&mut self, src: &Value, from: i64, dst: &Value, to: i64) -> Result<()> {
+    fn copy_index(
+        &mut self,
+        src: &Value,
+        from: i64,
+        dst: &Value,
+        to: i64,
+        args: &[Value],
+    ) -> Result<()> {
         self.tick()?;
         let mark = self.roots.mark();
         let value = self.sequence_read(src, from)?;
-        self.assign_value(dst.clone(), Key::Int(to), value)?;
+        self.sequence_write(dst, to, value, args, true)?;
         self.roots.restore(mark);
         Ok(())
     }
@@ -323,7 +380,7 @@ impl Lua {
             let ordered = ordered || self.peer.is_some();
             let copy = |vm: &mut Self, n: i64| -> Result<()> {
                 let i = if reverse { span - n } else { n };
-                vm.copy_index(&source, first + i, &dest, target + i)
+                vm.copy_index(&source, first + i, &dest, target + i, &args)
             };
             let sparse = match (&source, &dest) {
                 (Value::Table(a), Value::Table(b)) if !ordered && self.budget.is_none() => {
@@ -585,7 +642,7 @@ impl Lua {
                 let end = len.wrapping_add(1);
                 let (pos, value) = match args.as_slice() {
                     [_, value] => {
-                        self.assign_value(target.clone(), Key::Int(end), value.clone())?;
+                        self.sequence_write(&target, end, value.clone(), &args, false)?;
                         return Ok(Vec::new());
                     }
                     [_, index, value] => match crate::stdlib::integer(index) {
@@ -606,10 +663,10 @@ impl Lua {
                 }
                 let mut i = end;
                 while i > pos {
-                    self.copy_index(&target, i - 1, &target, i)?;
+                    self.copy_index(&target, i - 1, &target, i, &args)?;
                     i -= 1;
                 }
-                self.assign_value(target.clone(), Key::Int(pos), value.clone())?;
+                self.sequence_write(&target, pos, value.clone(), &args, false)?;
                 Ok(Vec::new())
             }
             "table.remove" => {
@@ -624,8 +681,16 @@ impl Lua {
                     return self.base_failure(name, args, 2, None, "position out of bounds");
                 }
                 let value = self.sequence_read(&target, pos)?;
+                #[cfg(all(feature = "c-host", target_os = "linux"))]
+                let args = if self.peer.is_some() && pos < len {
+                    let mut slots = args;
+                    slots.push(value.clone());
+                    slots
+                } else {
+                    args
+                };
                 for i in pos..len {
-                    self.copy_index(&target, i + 1, &target, i)?;
+                    self.copy_index(&target, i + 1, &target, i, &args)?;
                 }
                 self.assign_value(target.clone(), Key::Int(len.max(pos)), Value::Nil)?;
                 Ok(vec![value])
