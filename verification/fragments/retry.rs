@@ -299,3 +299,62 @@ fn recover_live(stack:&mut super::CloseStack,current:&[crate::Slot],heaps:&[Vec<
     Some((events,calls,result))
 }
 }
+
+verus! {
+    fn overflow_site(previous: Option<Vec<u8>>, success: bool, location: Vec<u8>) -> (out: Option<Vec<u8>>)
+        ensures out==if success {None} else if previous.is_some() {previous} else {Some(location)},
+    {
+        // START RUST
+        if success {
+            None
+        } else if previous.is_some() {
+            previous
+        } else {
+            Some(location)
+        }
+        // END RUST
+    }
+
+// Frames are ordered from outermost to innermost. None denotes success,
+// which absorbs failures below it. Some(empty) is a native throw.
+spec fn origin(frames:Seq<Option<Vec<u8>>>,i:int) -> Option<Vec<u8>>
+    decreases frames.len()-i,
+{
+    if i>=frames.len() || frames[i].is_none() {None}
+    else if i+1<frames.len() && frames[i+1].is_some() {origin(frames,i+1)}
+    else {frames[i]}
+}
+
+proof fn present(frames:Seq<Option<Vec<u8>>>,i:int)
+    requires 0<=i<=frames.len(),
+    ensures origin(frames,i).is_some()==(i<frames.len() && frames[i].is_some()),
+    decreases frames.len()-i,
+{
+    if i<frames.len() {present(frames,i+1);}
+}
+
+fn propagate(mut frames:Vec<Option<Vec<u8>>>) -> (out:Option<Vec<u8>>)
+    ensures out==origin(frames@,0),
+{
+    let ghost all=frames@;
+    let mut site=None;
+    while !frames.is_empty()
+        invariant
+            frames.len()<=all.len(), frames@==all.take(frames.len() as int),
+            site==origin(all,frames.len() as int),
+        decreases frames.len(),
+    {
+        let event=frames.pop()?;
+        proof {
+            present(all,frames.len()+1);
+            assert(event==all[frames.len() as int]);
+            assert(frames@ =~= all.take(frames.len() as int));
+        }
+        site=match event {
+            Some(line)=>overflow_site(site,false,line),
+            None=>overflow_site(site,true,Vec::new()),
+        };
+    }
+    site
+}
+}

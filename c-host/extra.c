@@ -84,6 +84,72 @@ static void redirect_cache(lua_State *L) {
     lua_pop(L,3);
 }
 
+static void mutation_cursors(lua_State *L) {
+    assert(lua_gettop(L)==0);
+    lua_createtable(L,8,2);
+    lua_pushinteger(L,8);
+    assert(!lua_next(L,1) && lua_gettop(L)==1);
+    lua_pushnumber(L,3.0);
+    lua_pushinteger(L,33);
+    lua_rawset(L,1);
+    lua_pushnumber(L,2.5);
+    lua_pushinteger(L,25);
+    lua_rawset(L,1);
+    lua_pushinteger(L,2);
+    assert(lua_next(L,1) && lua_isinteger(L,2));
+    assert(lua_tointeger(L,2)==3 && lua_tointeger(L,3)==33);
+    lua_pop(L,1);
+    lua_pushnil(L);
+    lua_rawseti(L,1,3);
+    assert(lua_next(L,1) && !lua_isinteger(L,2));
+    assert(lua_tonumber(L,2)==2.5 && lua_tointeger(L,3)==25);
+    lua_pop(L,2);
+    lua_pushinteger(L,8);
+    assert(lua_next(L,1) && lua_tonumber(L,2)==2.5);
+    lua_pop(L,2);
+
+    /* Grow both parts, then delete each yielded key before resuming.
+     * The iteration order within the hash part is intentionally opaque. */
+    for (int i=1;i<=48;++i) {
+        lua_pushinteger(L,i);
+        lua_rawseti(L,1,i);
+    }
+    for (int i=1;i<=12;++i) {
+        lua_pushfstring(L,"k%d",i);
+        lua_pushboolean(L,1);
+        lua_rawset(L,1);
+    }
+    int seen=0;
+    lua_pushnil(L);
+    while (lua_next(L,1)) {
+        assert(++seen<=61);
+        lua_pop(L,1);
+        lua_pushvalue(L,2);
+        lua_pushnil(L);
+        lua_rawset(L,1);
+    }
+    assert(seen==61 && lua_gettop(L)==1);
+    lua_pop(L,1);
+
+    lua_createtable(L,8,2);
+    lua_newtable(L);
+    lua_pushliteral(L,"v");
+    lua_setfield(L,2,"__mode");
+    lua_setmetatable(L,1);
+    lua_newtable(L);
+    lua_rawseti(L,1,2);
+    lua_pushboolean(L,1);
+    lua_setfield(L,1,"live");
+    lua_gc(L,LUA_GCCOLLECT);
+    lua_gc(L,LUA_GCCOLLECT);
+    assert(lua_rawgeti(L,1,2)==LUA_TNIL);
+    lua_pop(L,1);
+    lua_pushinteger(L,2);
+    assert(lua_next(L,1) && !strcmp(lua_tostring(L,2),"live"));
+    assert(lua_toboolean(L,3));
+    lua_pop(L,3);
+}
+
 static void check_cursors(lua_State *L) {
     const lua_Number invalid[] = {1.0, -0.0, NAN};
     for (size_t i = 0; i < sizeof invalid / sizeof *invalid; ++i) {
@@ -252,6 +318,7 @@ int main(int argc, char **argv) {
     assignment_keys(L);
     check_cursors(L);
     redirect_cache(L);
+    mutation_cursors(L);
     replacement_globals(L);
     signed_nan(L);
     assert(lua_gettop(L) == 0);

@@ -376,7 +376,7 @@ fn checked_scan(code:&Vec<u32>,operands:&Vec<bool>) -> (ok:bool)
         invariant
             operands.len()==code.len(), widths.len()==i, i<=code.len(),
             forall |j:int| 0<=j<i && #[trigger] widths@[j]>0 ==> sequential(code@,j),
-            forall |j:int| 0<=j<i ==> #[trigger] safe_edges(code@,j),
+            forall |j:int| 0<=j<i ==> #[trigger] local_edges(code@,j),
             forall |j:int| 0<=j<i ==> #[trigger] checked(code@,widths@,j),
             forall |j:int| 0<=j<i && #[trigger] widths@[j]>0 ==> operands@[j],
         decreases code.len()-i,
@@ -393,6 +393,9 @@ fn checked_scan(code:&Vec<u32>,operands:&Vec<bool>) -> (ok:bool)
             if j<i { assert(checked(code@,prior,j)); }
         }
         i+=1;
+    }
+    assert forall |k:int| 0<=k<code.len() implies #[trigger] safe_edges(code@,k) by {
+        compose_edges(code@,k);
     }
     let result=scan_raw(code,&widths);
     if result {
@@ -876,27 +879,49 @@ spec fn safe_edges(code:Seq<u32>,i:int) -> bool {
     forall |j:int| #[trigger] transfers(code,i,j) ==> 0<=j<code.len() && entry(code[j])
 }
 
-fn verify_edges(code:&[u32],i:usize) -> (out:Result<()>)
-    requires i<code.len(),
-    ensures out.is_ok() ==> safe_edges(code@,i as int),
-{
-    assert(code.len()<=usize::MAX);
-    let w=Instruction(code[i]);
-    let next=i+1;
-    match w.0&127 {
-        6 => target(code,next,1)?,
-        56 => target(code,next,w.sj())?,
-        57..=67 => {
-            target(code,next,1)?;
-            let jump=Instruction(code[next]);
-            if jump.0&127!=56 { return Err("missing JMP"); }
-            target(code,next+1,jump.sj())?;
-        }
-        73 | 77 => target(code,next,-(w.bx() as i64))?,
-        74 => target(code,next,w.bx() as i64+1)?,
-        75 => target(code,next,w.bx() as i64)?,
-        _ => {}
-    }
-    Ok(())
+spec fn local_edges(code:Seq<u32>,i:int) -> bool {
+    if 57<=tag(code[i])<=67 {
+        i+2<code.len() && entry(code[i+2]) && tag(code[i+1])==56
+    } else { safe_edges(code,i) }
 }
+
+proof fn compose_edges(code:Seq<u32>,i:int)
+    requires 0<=i<code.len(), forall |j:int| 0<=j<code.len() ==> #[trigger] local_edges(code,j),
+    ensures safe_edges(code,i),
+{
+    assert(local_edges(code,i));
+    if 57<=tag(code[i])<=67 {
+        assert(local_edges(code,i+1));
+        assert(safe_edges(code,i+1));
+        assert forall |j:int| #[trigger] transfers(code,i,j) implies 0<=j<code.len() && entry(code[j]) by {
+            if j!=i+2 { assert(transfers(code,i+1,j)); }
+        }
+    }
+}
+
+    fn verify_edges(code: &[u32], i: usize) -> (out: std::result::Result<(), &'static str>)
+        requires i<code.len(),
+        ensures out.is_ok() ==> local_edges(code@,i as int),
+    {
+        assert(code.len()<=usize::MAX);
+        // START RUST
+        let w = Instruction(code[i]);
+        let next = i + 1;
+        match w.0 & 127 {
+            6 => target(code, next, 1)?,
+            56 => target(code, next, w.sj())?,
+            57..=67 => {
+                target(code, next, 1)?;
+                if code[next] & 127 != 56 {
+                    return Err("missing JMP");
+                }
+            }
+            73 | 77 => target(code, next, -(w.bx() as i64))?,
+            74 => target(code, next, w.bx() as i64 + 1)?,
+            75 => target(code, next, w.bx() as i64)?,
+            _ => {}
+        }
+        Ok(())
+        // END RUST
+    }
 }

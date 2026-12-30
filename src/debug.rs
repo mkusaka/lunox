@@ -39,6 +39,16 @@ impl UpvalueIds {
 
 type CallName = (Cow<'static, str>, &'static str);
 
+fn overflow_site(previous: Option<Vec<u8>>, success: bool, location: Vec<u8>) -> Option<Vec<u8>> {
+    if success {
+        None
+    } else if previous.is_some() {
+        previous
+    } else {
+        Some(location)
+    }
+}
+
 fn frame_name(function: Option<&Value>, name: &str) -> Cow<'static, str> {
     if let Some(&Value::Native(full)) = function {
         if name == full {
@@ -78,6 +88,8 @@ pub(super) struct DebugState {
     empty_bindings: Option<super::locals::Bindings>,
     pub(super) failed: Option<Vec<Vec<u8>>>,
     pub(super) failed_at: Option<usize>,
+    // A present empty prefix denotes a native throw.
+    pub(super) overflow_site: Option<Vec<u8>>,
 }
 
 // Defer line-table decoding to inspection. Most calls never ask for it.
@@ -674,6 +686,17 @@ impl Lua {
             }
             Ok(v)
         });
+        // The next recursive error at this depth originates at the
+        // innermost throwing frame. Preserve its line before popping it.
+        if self.native_depth == super::NATIVE_LIMIT - 1 {
+            let previous = self.debug_state.overflow_site.take();
+            let location = if result.is_err() && previous.is_none() {
+                self.error_location(0).unwrap_or_default()
+            } else {
+                Vec::new()
+            };
+            self.debug_state.overflow_site = overflow_site(previous, result.is_ok(), location);
+        }
         // A recursive message handler runs before the failed handler's
         // frame is discarded. Its caller owns cleanup of these frames.
         if result.is_err() && retain_failure {

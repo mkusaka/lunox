@@ -11,6 +11,8 @@ from textwrap import dedent, indent
 
 ROOT = Path(__file__).resolve().parents[1]
 KERNELS = [
+    ("debug", "fragments/retry", "overflow_site"),
+    ("storage", "deferred", "array_resume"),
     ("coroutine", "fragments/protected", "normal_close_depth"),
     ("gc", "fragments/handler_roots", "slot"),
     ("storage", "deferred", "fast_placement"),
@@ -119,6 +121,7 @@ KERNELS = [
     ("validate", "prototype", "valid_captures"),
     ("validate", "flow", "instruction_width"),
     ("validate", "flow", "needs_successor"),
+    ("validate", "flow", "verify_edges"),
     ("validate", "flow", "top_flow"),
     ("validate", "flow", "advance_top"),
     ("validate", "flow", "check_entry"),
@@ -195,6 +198,7 @@ def check(module, model, name):
             }
         })?;
         check_op(p, pc).map_err(|err| format!("instruction {pc}: {err}"))?;
+        verify_edges(&p.code, pc).map_err(|err| format!("instruction {pc}: {err}"))?;
         let width = instruction_width(&p.code, pc)
             .ok_or_else(|| format!("instruction {pc}: invalid instruction width"))?;
         if needs_successor(word.0) && pc + width >= p.code.len() {
@@ -858,6 +862,18 @@ def check(module, model, name):
             if verus.count(stmt) != 1:
                 raise ValueError("select_prefix proof statement changed")
             verus = verus.replace(stmt + "\n", "")
+    if name == "overflow_site":
+        transition = """        if self.native_depth == super::NATIVE_LIMIT - 1 {
+            let previous = self.debug_state.overflow_site.take();
+            let location = if result.is_err() && previous.is_none() {
+                self.error_location(0).unwrap_or_default()
+            } else {
+                Vec::new()
+            };
+            self.debug_state.overflow_site = overflow_site(previous, result.is_ok(), location);
+        }"""
+        if rust.count(transition) != 1:
+            raise ValueError("review native overflow source propagation")
     if name == "next_handler_depth":
         vm = (ROOT / "src/vm.rs").read_text(encoding="utf8")
         for source in (vm, verus):
@@ -875,7 +891,11 @@ def check(module, model, name):
             current = depth;
             self.native_depth = depth;
             if overflow {
-                error = super::bytes("C stack overflow");
+                let mut text = self.debug_state.overflow_site.take().unwrap_or_default();
+                text.extend_from_slice(b"C stack overflow");
+                error = Value::bytes(text);
+            } else if depth == NATIVE_LIMIT - 1 {
+                self.debug_state.overflow_site = None;
             }
             let before = self.debug_state.stack.len();
             match self.invoke_scoped(handler.clone(), vec![error], None, true) {
@@ -977,7 +997,12 @@ def check(module, model, name):
             raise ValueError("review deferred lookup and normalized key domains")
         meta = (ROOT / "src/meta.rs").read_text()
         byte_key = (ROOT / "src/byte_key.rs").read_text()
+        host = (ROOT / "src/host_api.rs").read_text()
         for label, source, pattern in (
+            ("ITERATE", rust, r"^    pub\(super\) fn next\(.*?^    \}"),
+            ("SUFFIX", rust, r"^    fn entries_from\(.*?^    \}"),
+            ("LUA NEXT", vm, r'^            "next" => \{.*?^            \}'),
+            ("C NEXT", host, r'^            "next" => \{.*?^            \}'),
             ("BYTE VIEW", byte_key, r"^    (?:pub\(super\) )?fn as_slice\(.*?^    \}"),
             ("BYTE EQUALITY", byte_key, r"^    (?:pub\(super\) )?fn eq\(.*?^    \}"),
             ("BYTE HASH", byte_key, r"^    (?:pub\(super\) )?fn hash<H: Hasher>\(.*?^    \}"),

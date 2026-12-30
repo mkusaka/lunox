@@ -1,5 +1,5 @@
 //! VM-buffered standard output. No direct host descriptors are exposed.
-use super::{Key, Lua, Result, Value, Values, bytes, render};
+use super::{Lua, Result, Value, Values, bytes, render};
 
 pub(super) fn output_fits(limit: Option<usize>, written: usize, count: usize) -> bool {
     limit.is_none_or(|max| count <= max.saturating_sub(written))

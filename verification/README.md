@@ -105,8 +105,10 @@ The induction over executed prefixes derives PC bounds and excludes
 auxiliary words at each step, including after a backward jump. It uses
 the source-checked `needs_successor` to exclude a final fallthrough.
 Kani checks this classification against the decoded opcode over all words.
-The model calls the Rust `target` kernel for both test outcomes,
-forward and backward loop transfers, skips and direct jumps. It derives
+The scanner calls the source-checked `verify_edges` and `target` kernels.
+A comparison checks its skip and the presence of JMP. `compose_edges`
+uses validation of that adjacent JMP to cover the other outcome. The
+same proof covers loop transfers, skips and direct jumps. It derives
 the target-entry property before applying `run_tops`. These checks assume
 successful operand validation and do not prove callback control flow.
 
@@ -1357,6 +1359,20 @@ and sparse hole counts change exactly once per newly removed value.
 Runtime tests cover 256 masks before and after indexing, each applied
 twice with a pre-existing hole. This does not verify standard-library
 hash table internals.
+
+The iteration proof compares the executable `array_resume` kernel with
+Lua's allocated-array rule, including uninitialized suffixes. Dense
+positions precede sparse positions. The first live entry in either
+suffix advances a bounded rank and yields the value at its own key.
+Deleting the current key preserves the successor, weak sweeps preserve
+the cursor position, and live keys remain valid cursors after migration.
+These results assume unique sparse keys and no live sparse duplicate
+inside the reserved array. The proof checks that routing survives
+writes within a reservation and arbitrary sweeps. The checker pins the
+table scan and the two Lua and C entry paths. `iteration.lua` and
+`mutation_cursors` exercise integer and fractional cursors, raw deletion,
+growth, and weak collection. Lua does not specify hash iteration order
+or stable positions across new insertions.
 
 The [call redirect proof](redirect.rs) checks the four-bit redirect
 counter and the ordering of all receivers before the original arguments.

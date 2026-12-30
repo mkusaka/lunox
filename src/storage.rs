@@ -207,6 +207,17 @@ fn compact_sparse(holes: usize, len: usize) -> bool {
     holes > 16 && holes >= len / 2
 }
 
+// Lua's findindex accepts every integer slot in the allocated array,
+// including an uninitialized suffix. Clamp only the subsequent scan so
+// an accepted cursor never forms a slice beyond the materialized prefix.
+#[inline]
+fn array_resume(offset: Option<usize>, capacity: usize, prefix: usize) -> Option<usize> {
+    match offset {
+        Some(i) if i < capacity => Some((i + 1).min(prefix)),
+        _ => None,
+    }
+}
+
 // Physical limits of the last raw probe. A deleted hash key remains
 // a cursor and is not a free slot. Never grow either container here.
 fn fast_placement(
@@ -862,12 +873,8 @@ impl Table {
         if self.is_range() {
             let i = match key {
                 None => 0,
-                Some(key) => {
-                    Self::offset(&key)
-                        .filter(|&i| i < self.live)
-                        .ok_or("invalid key to 'next'")?
-                        + 1
-                }
+                Some(key) => array_resume(Self::offset(&key), self.array.capacity(), self.live)
+                    .ok_or("invalid key to 'next'")?,
             };
             return Ok((i < self.live).then(|| {
                 let k = growth::slot_key(i);
@@ -877,8 +884,10 @@ impl Table {
         let (array, sparse) = match key {
             None => (0, 0),
             Some(k) => {
-                if let Some(i) = Self::offset(&k).filter(|&i| i < self.array.len()) {
-                    (i + 1, 0)
+                if let Some(start) =
+                    array_resume(Self::offset(&k), self.array.capacity(), self.array.len())
+                {
+                    (start, 0)
                 } else {
                     (
                         self.array.len(),

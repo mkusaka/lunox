@@ -203,3 +203,15 @@ handler is needed, exact resource consumption and the final value on
 both paths. The projected stack in `project` arranges these observations
 in registration order for the reverse-pop model. The VM reads the cells
 lazily. The snapshots and method lookup results remain external inputs.
+
+### Overflow source location
+
+The error immediately preceding the overflow can be raised in a Lua
+helper, the handler itself or a native function. `propagate` in
+[retry.rs](fragments/retry.rs) uses the production `overflow_site`
+transition to prove that a successful frame absorbs deeper failures
+and a contiguous chain of failing frames retains the innermost prefix.
+A native throw has an empty prefix. The proof assumes the location
+attached to each frame. It does not decode line tables or format paths.
+The runtime regression covers direct arithmetic, calling nil, a nested
+Lua helper, a protected inner error and three native failures.

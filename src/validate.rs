@@ -73,6 +73,7 @@ fn check_proto(p: &Proto, depth: usize) -> Result<()> {
             }
         })?;
         check_op(p, pc).map_err(|err| format!("instruction {pc}: {err}"))?;
+        verify_edges(&p.code, pc).map_err(|err| format!("instruction {pc}: {err}"))?;
         let width = instruction_width(&p.code, pc)
             .ok_or_else(|| format!("instruction {pc}: invalid instruction width"))?;
         if needs_successor(word.0) && pc + width >= p.code.len() {
@@ -266,6 +267,28 @@ fn needs_successor(word: u32) -> bool {
     !matches!(word & 127, 56 | 69..=72)
 }
 
+// Each conditional checks the skip and requires the following JMP.
+// The scanner validates that JMP at its own PC, including the target.
+fn verify_edges(code: &[u32], i: usize) -> std::result::Result<(), &'static str> {
+    let w = Instruction(code[i]);
+    let next = i + 1;
+    match w.0 & 127 {
+        6 => target(code, next, 1)?,
+        56 => target(code, next, w.sj())?,
+        57..=67 => {
+            target(code, next, 1)?;
+            if code[next] & 127 != 56 {
+                return Err("missing JMP");
+            }
+        }
+        73 | 77 => target(code, next, -(w.bx() as i64))?,
+        74 => target(code, next, w.bx() as i64 + 1)?,
+        75 => target(code, next, w.bx() as i64)?,
+        _ => {}
+    }
+    Ok(())
+}
+
 fn check_op(p: &Proto, pc: usize) -> Result<()> {
     let ins = Instruction(p.code[pc]);
     use Opcode::*;
@@ -332,10 +355,7 @@ fn check_op(p: &Proto, pc: usize) -> Result<()> {
             span(a, b.saturating_sub(1))?;
             return Ok(());
         }
-        Jmp => {
-            target(&p.code, next, ins.sj())?;
-            return Ok(());
-        }
+        Jmp => {}
         Move | Unm | Bnot | Not | Len | Geti => {
             reg(a)?;
             reg(b)?;
@@ -355,7 +375,6 @@ fn check_op(p: &Proto, pc: usize) -> Result<()> {
             if require(p, next, Loadtrue)?.a() != a {
                 return Err("boolean result uses different registers".into());
             }
-            target(&p.code, next, 1)?;
         }
         Getupval | Setupval => {
             reg(a)?;
@@ -454,7 +473,6 @@ fn check_op(p: &Proto, pc: usize) -> Result<()> {
                 constant(b)?;
             }
             require(p, next, Jmp)?;
-            target(&p.code, next, 1)?;
         }
         Call | Tailcall => {
             span(a, b.max(1))?;
@@ -469,7 +487,6 @@ fn check_op(p: &Proto, pc: usize) -> Result<()> {
             if !loop_matches(ins, tail, false) {
                 return Err("numeric loop uses different registers".into());
             }
-            target(&p.code, next, ins.bx() as i64 + 1)?;
         }
         Tforprep => {
             span(a, 4)?;
@@ -491,7 +508,6 @@ fn check_op(p: &Proto, pc: usize) -> Result<()> {
         Forloop | Tforloop => {
             span(a, if name == Forloop { 3 } else { 4 })?;
             loop_header(p, pc, ins, name == Tforloop)?;
-            target(&p.code, next, -(ins.bx() as i64))?;
         }
         Closure => {
             reg(a)?;

@@ -127,7 +127,11 @@ impl Lua {
             current = depth;
             self.native_depth = depth;
             if overflow {
-                error = super::bytes("C stack overflow");
+                let mut text = self.debug_state.overflow_site.take().unwrap_or_default();
+                text.extend_from_slice(b"C stack overflow");
+                error = Value::bytes(text);
+            } else if depth == NATIVE_LIMIT - 1 {
+                self.debug_state.overflow_site = None;
             }
             let before = self.debug_state.stack.len();
             match self.invoke_scoped(handler.clone(), vec![error], None, true) {
@@ -169,12 +173,12 @@ impl Lua {
         result
     }
 
-    pub(super) fn context(&self, message: String, env: &Env, expr: &Expr) -> String {
+    pub(super) fn context(&mut self, message: String, env: &Env, expr: &Expr) -> String {
         self.context_at(message, env, expr, None)
     }
 
     pub(super) fn context_at(
-        &self,
+        &mut self,
         message: String,
         env: &Env,
         expr: &Expr,
@@ -187,6 +191,9 @@ impl Lua {
         if let Some(prefix) =
             super::debug::statement_location(env, line).or_else(|| self.error_location(0))
         {
+            if self.native_depth == NATIVE_LIMIT - 1 && self.debug_state.overflow_site.is_none() {
+                self.debug_state.overflow_site = Some(prefix.clone());
+            }
             format!("{}{message}", String::from_utf8_lossy(&prefix))
         } else {
             message
@@ -383,6 +390,37 @@ fn recursive_handlers_retain_live_slots_until_recovery() -> super::Result<()> {
     "#;
     Lua::new().run(source)?;
     let p = crate::codegen::compile_chunk(source, b"=handler-roots")?;
+    crate::validate::validate(&p)?;
+    Lua::new().run_bytecode(&crate::chunk::dump(&p, false)?)?;
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn native_overflow_uses_the_innermost_throwing_location() -> super::Result<()> {
+    let source = br#"local function run(kind)
+    local n=0
+    local function helper() local a; return a+1 end
+    local function h(e)
+        n=n+1
+        if tostring(e):find("C stack overflow",1,true) then return e end
+        if kind==1 then error("e",0) end
+        if kind==2 then local a;return a+1 end
+        if kind==3 then assert(false) end
+        if kind==4 then string.byte({}) end
+        if kind==5 then local x=helper();return x end
+        if kind==6 then pcall(error,"e");local a;return a+1 end
+        if kind==7 then local a;return a() end
+    end
+    local ok,r=xpcall(function()error("body")end,h)
+    local line=({[2]=8,[5]=3,[6]=12,[7]=13})[kind]
+    local expected=(line and ("origin:"..line..": ") or "").."C stack overflow"
+    assert(not ok and r==expected, kind.." "..r)
+end
+for i=1,7 do run(i);coroutine.wrap(run)(i) end
+"#;
+    Lua::new().run_script_named(source, &[], b"=origin")?;
+    let p = crate::codegen::compile_chunk(source, b"=origin")?;
     crate::validate::validate(&p)?;
     Lua::new().run_bytecode(&crate::chunk::dump(&p, false)?)?;
     Ok(())

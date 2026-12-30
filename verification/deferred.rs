@@ -2034,4 +2034,313 @@ verus! {
         index_refines_scan(next.sparse.keys,q);
         borrowed_read(next,name);
     }
+
+    // BEGIN ITERATE
+    // pub(super) fn next(&self, key: Option<Key>) -> Result<Option<(Key, Value)>> {
+    //     if self.is_range() {
+    //         let i = match key {
+    //             None => 0,
+    //             Some(key) => array_resume(Self::offset(&key), self.array.capacity(), self.live)
+    //                 .ok_or("invalid key to 'next'")?,
+    //         };
+    //         return Ok((i < self.live).then(|| {
+    //             let k = growth::slot_key(i);
+    //             (Key::Int(k), Value::Int(k))
+    //         }));
+    //     }
+    //     let (array, sparse) = match key {
+    //         None => (0, 0),
+    //         Some(k) => {
+    //             if let Some(start) =
+    //                 array_resume(Self::offset(&k), self.array.capacity(), self.array.len())
+    //             {
+    //                 (start, 0)
+    //             } else {
+    //                 (
+    //                     self.array.len(),
+    //                     self.sparse_slot(&k).ok_or("invalid key to 'next'")? + 1,
+    //                 )
+    //             }
+    //         }
+    //     };
+    //     Ok(self
+    //         .entries_from(array, sparse)
+    //         .next()
+    //         .map(|(k, v)| (k, v.clone())))
+    // }
+    // END ITERATE
+
+    // BEGIN SUFFIX
+    // fn entries_from(&self, array: usize, sparse: usize) -> impl Iterator<Item = (Key, &Value)> {
+    //     self.array[array..]
+    //         .iter()
+    //         .enumerate()
+    //         .filter(|(_, v)| **v != Value::Nil)
+    //         .map(move |(i, v)| (Key::Int(growth::slot_key(array + i)), v))
+    //         .chain(
+    //             self.sparse[sparse..]
+    //                 .iter()
+    //                 .filter(|(_, v)| *v != Value::Nil)
+    //                 .map(|(k, v)| (k.clone(), v)),
+    //         )
+    // }
+    // END SUFFIX
+
+    // BEGIN LUA NEXT
+    // "next" => {
+    //     let tab = &self.tables[table_id(first)?];
+    //     let key = at(&args, 1);
+    //     let pair = tab.next(if key == Value::Nil {
+    //         None
+    //     } else {
+    //         Some(Key::cursor(key).ok_or("invalid key to 'next'")?)
+    //     })?;
+    //     if let Some((k, v)) = pair {
+    //         return Ok(vec![k.value(), v]);
+    //     }
+    //     Value::Nil
+    // }
+    // END LUA NEXT
+
+    // BEGIN C NEXT
+    // "next" => {
+    //     let key = s.pop()?;
+    //     // Raw C operations do not introduce call or return hooks.
+    //     let r = self.native("next", vec![x, key])?;
+    //     if at(&r, 0) != Nil {
+    //         n = 1;
+    //         s.values.extend(r)
+    //     }
+    // }
+    // END C NEXT
+
+    fn array_resume(offset: Option<usize>, capacity: usize, prefix: usize) -> (out: Option<usize>)
+        ensures out==match offset {
+            Some(i) if i<capacity => Some(if i<prefix { (i+1) as usize } else { prefix }),
+            _ => None,
+        },
+        out.is_some() ==> out.unwrap()<=prefix,
+    {
+        // START RUST
+        match offset {
+            Some(i) if i < capacity => Some((i + 1).min(prefix)),
+            _ => None,
+        }
+        // END RUST
+    }
+
+    // An absent cursor starts at both zero offsets. A positive integer
+    // inside the allocation is accepted even in the uninitialized tail.
+    // A sparse tombstone keeps its slot until compaction or rehash.
+    type Start = (int,int);
+    spec fn resume(t:Mixed,cap:nat,cursor:Option<Key>) -> Option<Start> {
+        match cursor {
+            None => Some((0,0)),
+            Some(k) => if 0<=offset(k)<cap {
+                let index=if offset(k)<t.array.len() { offset(k)+1 } else { t.array.len() as int };
+                Some((index,0))
+            } else {
+                match find(build(t.sparse.keys),k) {
+                    Some(i)=>Some((t.array.len() as int,i+1)),
+                    None=>None,
+                }
+            },
+        }
+    }
+
+    proof fn valid_resume(t:Mixed,cap:nat,k:Key)
+        requires coherent(t),t.array.len()<=cap,
+        ensures
+            get(t,k).is_some() ==> resume(t,cap,Some(k)).is_some(),
+            match resume(t,cap,Some(k)) {
+                None=>true,
+                Some((a,s))=>0<=a<=t.array.len() && 0<=s<=t.sparse.values.len(),
+            },
+    {
+        deferred_read(t.sparse,k);
+        index_refines_scan(t.sparse.keys,k);
+    }
+
+    // Seek over each suffix in iteration order, skipping nil values.
+    spec fn seek(vs:Values,i:int) -> Option<int>
+        decreases vs.len()-i,
+    {
+        if i<0 || i>=vs.len() { None }
+        else if vs[i].is_some() { Some(i) } else { seek(vs,i+1) }
+    }
+
+    proof fn first_live(vs:Values,i:int)
+        requires 0<=i<=vs.len(),
+        ensures match seek(vs,i) {
+            None => forall|j:int| i<=j<vs.len() ==> vs[j].is_none(),
+            Some(n) => i<=n<vs.len() && vs[n].is_some() &&
+                forall|j:int| i<=j<n ==> vs[j].is_none(),
+        },
+        decreases vs.len()-i,
+    {
+        if i<vs.len() && vs[i].is_none() { first_live(vs,i+1); }
+    }
+
+    spec fn successor(t:Mixed,start:Start) -> Option<(Key,int)> {
+        match seek(t.array,start.0) {
+            Some(i)=>Some((Key::Int((i+1) as i64),t.array[i].unwrap())),
+            None=>match seek(t.sparse.values,start.1) {
+                Some(i)=>Some((t.sparse.keys[i],t.sparse.values[i].unwrap())),
+                None=>None,
+            },
+        }
+    }
+
+    proof fn seek_after_update(vs:Values,i:int,j:int)
+        requires 0<=j<i<=vs.len(),
+        ensures seek(vs.update(j,None),i)==seek(vs,i),
+        decreases vs.len()-i,
+    {
+        if i<vs.len() && vs[i].is_none() { seek_after_update(vs,i+1,j); }
+    }
+
+    // Deleting the current key changes only an already traversed slot.
+    // For an index in the empty suffix, the absence of a live sparse
+    // duplicate means that there is nothing to delete.
+    proof fn delete_cursor(t:Mixed,cap:nat,k:Key,start:Start)
+        requires routed(t,cap),resume(t,cap,Some(k))==Some(start),
+        ensures ({
+            let next=modify(t,k,None,0);
+            resume(next,cap,Some(k))==Some(start) && successor(next,start)==successor(t,start)
+        }),
+    {
+        let next=modify(t,k,None,0);
+        let s=t.sparse;
+        valid_resume(t,cap,k);
+        first_live(t.array,start.0);
+        first_live(s.values,start.1);
+        if dense(t,k) {
+            seek_after_update(t.array,start.0,offset(k));
+            if let Some(i)=seek(t.array,start.0) { assert(t.array[i]==next.array[i]); }
+        } else {
+            index_refines_scan(s.keys,k);
+            if build(s.keys).contains_key(k) {
+                let j=build(s.keys)[k];
+                if 0<=offset(k)<cap {
+                    deferred_read(s,k);
+                    assert(observe(s,k).is_none());
+                    assert(s.values[j].is_none());
+                    assert(s.values.update(j,None) =~= s.values);
+                } else {
+                    seek_after_update(s.values,start.1,j);
+                    if let Some(i)=seek(s.values,start.1) { assert(s.values[i]==next.sparse.values[i]); }
+                }
+            }
+        }
+    }
+
+    // Weak sweeping can remove many entries in one pass. The same
+    // cursor still identifies the same suffix. Its next pair is now
+    // the first surviving dense or sparse entry.
+    proof fn retained_cursor(t:Mixed,cap:nat,d:Decisions,s:Decisions,k:Key)
+        requires coherent(t),d.len()==t.array.len(),s.len()==t.sparse.values.len(),
+        ensures resume(retain(t,d,s),cap,Some(k))==resume(t,cap,Some(k)),
+    {}
+
+    proof fn resumed_after_resize(t:Mixed,cap:nat,k:Key)
+        requires coherent(t),t.array.len()<=i64::MAX,cap<=i64::MAX,get(t,k).is_some(),
+        ensures resume(resize_table(t,cap),cap,Some(k)).is_some(),
+    {
+        migrated(t,cap,k);
+        valid_resume(resize_table(t,cap),cap,k);
+    }
+
+    proof fn locate_slot(s:State,i:int)
+        requires valid(s),0<=i<s.keys.len(),
+        ensures
+            find(build(s.keys),s.keys[i])==Some(i),
+            observe(s,s.keys[i])==s.values[i],
+    {
+        let k=s.keys[i];
+        index_refines_scan(s.keys,k);
+        deferred_read(s,k);
+        match scan(s.keys,k) {
+            Some(j)=>{ if j!=i { assert(s.keys[i]!=s.keys[j]); } },
+            None=>{ assert(s.keys[i]!=k); },
+        }
+    }
+
+    // The rank is the number of physical slots already visited. Each
+    // next call that returns a pair strictly increases it, so an iteration
+    // without new insertions cannot loop or yield the same key twice.
+    proof fn progress(t:Mixed,cap:nat,start:Start,k:Key,v:int)
+        requires
+            routed(t,cap),0<=start.0<=t.array.len(),0<=start.1<=t.sparse.values.len(),
+            start.1==0 || start.0==t.array.len(),
+            successor(t,start)==Some((k,v)),
+        ensures
+            get(t,k)==Some(v),
+            match resume(t,cap,Some(k)) {
+                None=>false,
+                Some((a,s))=>0<=a<=t.array.len() && 0<=s<=t.sparse.values.len() &&
+                    (s==0 || a==t.array.len()) &&
+                    start.0+start.1<a+s<=t.array.len()+t.sparse.values.len(),
+            },
+    {
+        first_live(t.array,start.0);
+        first_live(t.sparse.values,start.1);
+        match seek(t.array,start.0) {
+            Some(i)=>{
+                assert(start.1==0);
+                assert(offset(k)==i);
+            },
+            None=>{
+                if let Some(j)=seek(t.sparse.values,start.1) {
+                    locate_slot(t.sparse,j);
+                    assert(observe(t.sparse,k).is_some());
+                    assert(!(0<=offset(k)<cap));
+                }
+            },
+        }
+    }
+
+    // Every surviving sparse key is outside the allocated array. A
+    // current-key deletion (or any weak sweep) preserves this property.
+    proof fn routing_after_sweep(t:Mixed,cap:nat,d:Decisions,s:Decisions)
+        requires routed(t,cap),d.len()==t.array.len(),s.len()==t.sparse.values.len(),
+        ensures routed(retain(t,d,s),cap),
+    {
+        let next=retain(t,d,s);
+        retain_refines(t,d,s,Key::Bool(false));
+        assert forall|k:Key| 0<=offset(k)<cap implies
+            #[trigger] observe(next.sparse,k).is_none() by {
+            sparse_filter(t.sparse,s,k);
+            assert(observe(t.sparse,k).is_none());
+        }
+    }
+
+    proof fn routing_after_write(t:Mixed,cap:nat,k:Key,v:Option<int>,h:nat,full:bool)
+        requires
+            routed(t,cap),
+            advance(t,Update::Write(k,v,h,cap,full)).array.len()<=cap,
+        ensures routed(advance(t,Update::Write(k,v,h,cap,full)),cap),
+    {
+        let ready=prepare_write(t,k,v,cap,full);
+        let next=modify(ready,k,v,h);
+        prepared(t,k,v,cap,full,k);
+        mixed_write(ready,k,v,h,k);
+        if v.is_some() && t.array.len()<=offset(k)
+            && (offset(k)<cap || (offset(k)==t.array.len() && full)) {
+            let n=(offset(k)+1-t.array.len()) as nat;
+            assert(k is Int);
+            pad_prefix(t,n,k);
+            assert(ready.array.len()==offset(k)+1);
+            grow_routed(t,cap,n,k);
+        }
+        assert forall|j:Key| 0<=offset(j)<cap implies
+            #[trigger] observe(next.sparse,j).is_none() by {
+            assert(observe(ready.sparse,j).is_none());
+            if !dense(ready,k) {
+                if let Some(x)=v {
+                    assert(k!=j);
+                    preserves(ready.sparse,Change::Store(k,x,h),j);
+                } else { preserves(ready.sparse,Change::Remove(k),j); }
+            }
+        }
+    }
 }
