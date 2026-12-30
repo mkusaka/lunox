@@ -574,16 +574,19 @@ the production scalar helpers.
   A separate multiplication harness checks MUL and MULK with an
   arbitrary signed 64-bit accumulator and a factor from 0 through 255.
 
-- The four floating-point harnesses exercise the actual numeric fast path
-  for binary64 addition, subtraction and multiplication, and integer/float
-  subtraction in both orders. The comparison uses Rust operators in Kani,
-  distinguishes signed zeros and permits different NaN payloads. It checks
-  operand selection and promotion, not the target processor or libm.
-  The binary64 pair proofs exclude operations that generate a new NaN
-  from two non-NaN operands because CBMC rejects the operation itself.
-  Input NaNs remain in scope. The test `invalid_infinite_operations_produce_nan`
-  checks all 26 excluded opcode and operand pairs, including signed zeros,
-  both signs of infinity and both orders for multiplication.
+- The addition and subtraction harnesses compare the actual numeric fast
+  path with Rust binary64 operators. Mixed subtraction checks integer
+  promotion in both orders. They distinguish signed zeros and permit
+  different NaN payloads. CBMC rejects a new NaN from non-NaN operands,
+  so the add and subtract proofs exclude those infinity pairs.
+- For MUL and MULK, the runtime supplies the Rust binary64 multiplication
+  operator to an inline generic helper. Kani checks that the helper invokes
+  it once with the precise operand bits in order, including mixed integer
+  promotion, and returns every possible product bit pattern unchanged.
+  This covers NaNs and signed zeros without assuming a rounding algorithm.
+  Correctness of the hardware operator and its binding in the caller are
+  trusted. The test `invalid_infinite_operations_produce_nan` exercises
+  the actual operators for all 26 invalid opcode and operand pairs.
 
 A separate [validator harness](../src/validate_proofs.rs) compares the
 consumer and producer offsets returned by `top_flow` to the wire bits of

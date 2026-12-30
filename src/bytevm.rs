@@ -428,6 +428,18 @@ fn primitive_integer(op: Opcode, x: i64, y: i64) -> Option<i64> {
 // Primitive +, - and * never consult metatables for two numbers. Preserve
 // modulo-2^64 integer arithmetic and promote mixed pairs to Lua floats.
 fn primitive_math(op: Opcode, lhs: &Value, rhs: &Value) -> Option<Value> {
+    primitive_math_with_mul(op, lhs, rhs, <f64 as std::ops::Mul>::mul)
+}
+
+// Keep the multiplication primitive separate so the verifier can check
+// the VM's operand and result transport for an arbitrary binary64 product.
+#[inline]
+fn primitive_math_with_mul(
+    op: Opcode,
+    lhs: &Value,
+    rhs: &Value,
+    multiply: impl FnOnce(f64, f64) -> f64,
+) -> Option<Value> {
     use Opcode::{Add, Addi, Addk, Mul, Mulk, Sub, Subk};
     use Value::{Float, Int};
     let (x, y) = match (lhs, rhs) {
@@ -440,7 +452,7 @@ fn primitive_math(op: Opcode, lhs: &Value, rhs: &Value) -> Option<Value> {
     Some(Float(match op {
         Add | Addi | Addk => x + y,
         Sub | Subk => x - y,
-        Mul | Mulk => x * y,
+        Mul | Mulk => multiply(x, y),
         _ => return None,
     }))
 }

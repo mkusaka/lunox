@@ -198,15 +198,32 @@ fn float_sub_preserves_binary64_results() {
 }
 
 #[kani::proof]
-fn float_mul_preserves_binary64_results() {
+fn float_mul_preserves_operands_and_product_bits() {
+    use super::Value::{Float, Int};
     let x = f64::from_bits(kani::any());
     let y = f64::from_bits(kani::any());
-    kani::assume(!(x.is_infinite() && y == 0.0));
-    kani::assume(!(y.is_infinite() && x == 0.0));
+    let n = kani::any::<i64>();
+    let (lhs, rhs, a, b) = match kani::any::<u8>() {
+        0 => (Int(n), Float(y), n as f64, y),
+        1 => (Float(x), Int(n), x, n as f64),
+        _ => (Float(x), Float(y), x, y),
+    };
     let op = if kani::any() {
         Opcode::Mul
     } else {
         Opcode::Mulk
     };
-    check_float_result(op, x, y, x * y);
+    let product = kani::any::<u64>();
+    let mut called = false;
+    let result = super::primitive_math_with_mul(op, &lhs, &rhs, |left, right| {
+        called = true;
+        assert_eq!(left.to_bits(), a.to_bits());
+        assert_eq!(right.to_bits(), b.to_bits());
+        f64::from_bits(product)
+    });
+    assert!(called);
+    let Some(Float(actual)) = result else {
+        panic!("expected a float")
+    };
+    assert_eq!(actual.to_bits(), product);
 }
