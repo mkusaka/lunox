@@ -139,7 +139,7 @@ pub(crate) fn parse_bounded(
         loops: 0,
         vararg: true,
         labels: HashMap::new(),
-        literals: HashSet::new(),
+        literals: LiteralPool::default(),
         pending: Vec::new(),
         bindings: vec![Binding::Local("_ENV".into(), LocalKind::Mutable)],
     };
@@ -159,7 +159,9 @@ pub(crate) fn parse_bounded(
             source: name,
             return_line,
             statements: Rc::new(parser.lines),
-            ..Default::default()
+            first: 0,
+            last: 0,
+            captures: Rc::default(),
         },
         parser.deep,
     ))
@@ -268,6 +270,40 @@ fn capture_start(scopes: &[FunctionScope], index: usize) -> usize {
     n
 }
 
+// Keep short source chunks out of the hash table. Promote all prior
+// entries together so nested prototypes always reuse the same Rc.
+#[derive(Default)]
+struct LiteralPool {
+    inline: [Option<Rc<Vec<u8>>>; 4],
+    index: HashSet<Rc<Vec<u8>>>,
+}
+
+impl LiteralPool {
+    fn intern(&mut self, bytes: Vec<u8>) -> Rc<Vec<u8>> {
+        if self.index.is_empty() {
+            for slot in &mut self.inline {
+                let Some(existing) = slot else {
+                    let value = Rc::new(bytes);
+                    *slot = Some(value.clone());
+                    return value;
+                };
+                if existing.as_slice() == bytes.as_slice() {
+                    return existing.clone();
+                }
+            }
+            self.index.reserve(self.inline.len() + 1);
+            self.index
+                .extend(self.inline.iter_mut().filter_map(Option::take));
+        }
+        if let Some(existing) = self.index.get(&bytes) {
+            return existing.clone();
+        }
+        let value = Rc::new(bytes);
+        self.index.insert(value.clone());
+        value
+    }
+}
+
 struct Parser<'a> {
     limit: usize,
     deep: bool,
@@ -283,7 +319,7 @@ struct Parser<'a> {
     vararg: bool,
     bindings: Vec<Binding>,
     labels: HashMap<String, u32>,
-    literals: HashSet<Rc<Vec<u8>>>,
+    literals: LiteralPool,
     pending: Vec<(String, usize, u32)>,
 }
 
@@ -355,12 +391,7 @@ impl Parser<'_> {
     // A chunk and its nested prototypes share the lexical string table.
     // Separately compiled chunks and runtime concatenations stay independent.
     fn literal(&mut self, bytes: Vec<u8>) -> Expr {
-        if let Some(existing) = self.literals.get(&bytes) {
-            return Expr::Bytes(existing.clone());
-        }
-        let value = Rc::new(bytes);
-        self.literals.insert(value.clone());
-        Expr::Bytes(value)
+        Expr::Bytes(self.literals.intern(bytes))
     }
 
     fn peek(&self) -> &Token {
@@ -389,6 +420,7 @@ impl Parser<'_> {
         self.error_at(self.position.saturating_sub(1), message)
     }
 
+    #[cold]
     fn error_at(&self, position: usize, message: &str) -> String {
         let line = self
             .token_lines
@@ -1262,6 +1294,36 @@ impl Parser<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn literal_identity_survives_promotion_and_nested_functions() -> Parsed<()> {
+        let mut pool = LiteralPool::default();
+        let empty = pool.intern(Vec::new());
+        for byte in [0, 127, 255] {
+            let first = pool.intern(vec![byte]);
+            assert!(Rc::ptr_eq(&first, &pool.intern(vec![byte])));
+        }
+        assert!(pool.index.is_empty());
+        pool.intern(vec![0, 255]);
+        assert_eq!(pool.index.len(), 5);
+        assert!(Rc::ptr_eq(&empty, &pool.intern(Vec::new())));
+        let source = b"return 'a','b','c','d','e',function() return 'a' end";
+        let chunk = compile(source)?;
+        let [Stmt::Return(values)] = chunk.as_slice() else {
+            panic!("missing literal list");
+        };
+        let [Expr::Bytes(first), .., Expr::Function(_, _, body, _)] = values.as_slice() else {
+            panic!("missing nested function");
+        };
+        let [Stmt::Return(nested)] = body.as_slice() else {
+            panic!("missing nested return");
+        };
+        let [Expr::Bytes(last)] = nested.as_slice() else {
+            panic!("missing repeated literal");
+        };
+        assert!(Rc::ptr_eq(first, last));
+        Ok(())
+    }
 
     #[test]
     fn every_binary_operator_pair_obeys_precedence() -> Parsed<()> {

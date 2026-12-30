@@ -191,6 +191,7 @@ pub(crate) fn lex_with_lines(
 
 // Recover the original spelling only on a parse error. Keeping a second
 // copy of each literal would penalize all successful compilations.
+#[cold]
 pub(crate) fn spelling_at(source: &[u8], index: usize) -> Option<&[u8]> {
     let mut scanner = Scanner {
         rest: source,
@@ -220,6 +221,7 @@ fn digit(byte: u8) -> Option<u32> {
 }
 
 impl Scanner<'_> {
+    #[cold]
     fn diagnostic(&self, message: &str) -> String {
         let len = self.token.len() - self.rest.len();
         let text = &self.token[..len];
@@ -486,12 +488,14 @@ impl Scanner<'_> {
         {
             self.pop();
         }
-        let raw = str::from_utf8(&source[..source.len() - self.rest.len()])
-            .map_err(|_| "malformed number")?;
+        let raw = &source[..source.len() - self.rest.len()];
+        // The integer parser already validates every byte as ASCII.
+        if !hex && let Some(n) = decimal_integer(raw, false) {
+            return Ok(Token::Int(n));
+        }
+        let raw = str::from_utf8(raw).map_err(|_| "malformed number")?;
         if hex {
             hex_number(&raw[2..]).ok_or("malformed number")
-        } else if let Some(n) = decimal_integer(raw.as_bytes(), false) {
-            Ok(Token::Int(n))
         } else {
             raw.parse()
                 .map(Token::Float)
@@ -790,6 +794,23 @@ mod tests {
                 Eof
             ])
         );
+    }
+
+    #[test]
+    fn decimal_tokens_keep_overflow_and_malformed_suffixes() {
+        assert_eq!(
+            lex(b"00012 9223372036854775807 9223372036854775808 42e0"),
+            Ok(vec![
+                Int(12),
+                Int(i64::MAX),
+                Float(9223372036854775808.0),
+                Float(42.0),
+                Eof
+            ])
+        );
+        for bad in ["1a", "2_", "3e+", "4.2.0"] {
+            assert!(lex(bad.as_bytes()).is_err());
+        }
     }
 
     #[test]

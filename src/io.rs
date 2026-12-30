@@ -64,7 +64,6 @@ impl Lua {
 
     pub(super) fn open_io(&mut self) {
         let module = self.alloc();
-        self.tables[module].reserve_fields(6);
         let stdout = self.alloc();
         self.stdout_id = stdout;
         let stderr = self.alloc();
@@ -72,10 +71,12 @@ impl Lua {
         let mt = self.create_file_metatable();
         self.install_metatable(stdout, mt);
         self.install_metatable(stderr, mt);
-        self.tables[module].install_field(b"stderr", Value::Userdata(stderr));
         self.tables[0].install_field(b"io", Value::Table(module));
-        self.tables[module].install_field(b"stdout", Value::Userdata(stdout));
-        self.tables[module].install_natives(
+        let table: &mut super::Table = &mut self.tables[module];
+        table.reserve_fields(6);
+        table.install_field(b"stderr", Value::Userdata(stderr));
+        table.install_field(b"stdout", Value::Userdata(stdout));
+        table.install_natives(
             "io.".len(),
             &["io.write", "io.output", "io.flush", "io.type"],
         );

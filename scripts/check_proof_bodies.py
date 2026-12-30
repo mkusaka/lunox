@@ -144,6 +144,7 @@ KERNELS = [
     ("gc", "frame", "slot_prefix"),
     ("gc", "frame", "root_slots"),
     ("gc", "bitmap", "step_credit"),
+    ("coroutine", "bitmap", "forget_wrapper"),
     ("gc", "generations", "finish_mark"),
     ("gc", "string_batch", "charge_count"),
     ("gc", "string_batch", "percent_ceiling"),
@@ -631,6 +632,20 @@ def check(module, model, name):
     }"""
         if code.count(sweep) != 1:
             raise ValueError("sweep budget, cleanup or free-list transfer changed")
+        storage = (ROOT / "src/storage.rs").read_text(encoding="utf8")
+        reset = """    pub(super) fn clear(&mut self) {
+        *self = Self::new();
+    }
+    pub(super) fn len(&self) -> usize {
+        self.live
+    }"""
+        empty = """    pub(super) fn new() -> Self {
+        Self::default()
+    }"""
+        if (storage.count(reset) != 1 or storage.count(empty) != 1
+                or "#[derive(Default)]\npub(super) struct Table {" not in storage
+                or "    live: usize," not in storage):
+            raise ValueError("review sweep length and empty table projection")
         vm = (ROOT / "src/vm.rs").read_text(encoding="utf8")
         table_alloc = """    fn alloc(&mut self) -> usize {
         if let Some(id) = self.free_tables.pop() {
@@ -1273,7 +1288,20 @@ def check(module, model, name):
         verus = verus.replace(step, """        while i < digits.len() {
             let next = signed_digit(value, digits[i], negative)?;""")
         numeric = (ROOT / "src/stdlib.rs").read_text(encoding="utf8")
-        if (rust.count("decimal_integer(raw.as_bytes(), false)") != 1
+        route = """        let raw = &source[..source.len() - self.rest.len()];
+        // The integer parser already validates every byte as ASCII.
+        if !hex && let Some(n) = decimal_integer(raw, false) {
+            return Ok(Token::Int(n));
+        }
+        let raw = str::from_utf8(raw).map_err(|_| "malformed number")?;
+        if hex {
+            hex_number(&raw[2..]).ok_or("malformed number")
+        } else {
+            raw.parse()
+                .map(Token::Float)
+                .map_err(|_| "malformed number")
+        }"""
+        if (rust.count(route) != 1
                 or numeric.count("decimal_integer(unsigned.as_bytes(), negative)") != 1):
             raise ValueError("decimal integer conversion routing changed")
     if name == "migration_slot":
@@ -1425,6 +1453,34 @@ def check(module, model, name):
             raise ValueError("stable string-loop checkpoint changed")
         signature = "fn finish_mark(&mut self, full: bool, minor: bool, live: usize)"
         rust = rust.replace(signature + " {", signature + " -> () {")
+    if name == "forget_wrapper":
+        rust = rust.replace("fn forget_wrapper(&mut self, id: usize) {",
+                            "fn forget_wrapper(&mut self, id: usize) -> () {")
+        vm = (ROOT / "src/vm.rs").read_text(encoding="utf8")
+        fields = ("metatables: HashMap<usize, usize>,", "callbacks: HashMap<usize, Callback>,",
+                  "callback_slots: HashMap<usize, Vec<Slot>>,", "api_closures: HashMap<usize, bool>,",
+                  "byte_functions: HashMap<usize, Rc<bytevm::ByteFn>>,")
+        if ("wrappers: HashMap<usize, usize>," not in rust
+                or any(vm.count(field) != 1 for field in fields)):
+            raise ValueError("review sweep metadata projection")
+        gc = (ROOT / "src/gc.rs").read_text(encoding="utf8")
+        sweep = gc.split("    fn sweep(&mut self,", 1)[1].split("\n    }", 1)[0]
+        detach = verus.split("    fn detach(&mut self,obj:Object)", 1)[1].split("\n    }", 1)[0]
+        pattern = (r"(?m)^ *(Object::(?:Table|Function)\(id\) => \{|"
+                   r"self\.(?:metatables|callbacks|callback_slots|api_closures|byte_functions|threads)"
+                   r"\.(?:remove|forget_wrapper)\(&?id\);)$")
+        actual = re.findall(pattern, sweep)
+        if len(actual) != 8 or actual != re.findall(pattern, detach):
+            raise ValueError("review metadata detach dispatch and order")
+        release = verus.split("fn release_payload<K,C,S,F>", 1)[1].split("\n}", 1)[0]
+        table = """            sizes.set(id,0);
+            metadata.detach(obj);
+            tables.push(id);"""
+        function = """            closures.set(id,None);
+            metadata.detach(obj);
+            functions.push(id);"""
+        if release.count(table) != 1 or release.count(function) != 1:
+            raise ValueError("review cleanup before free list publication")
     if name == "truncate":
         rust = rust.replace("fn truncate(&mut self, len: usize) {",
                             "fn truncate(&mut self, len: usize) -> () {")
@@ -1432,7 +1488,7 @@ def check(module, model, name):
         rust = rust.replace("fn restore(&mut self, mark: Mark) {",
                             "fn restore(&mut self, mark: Mark) -> () {")
     if name in ("protected_error", "set_host_hook", "frame", "mark", "restore", "finish_mark", "batch", "pop_from", "pause_hook", "take_destination",
-                "threshold", "due", "charges_until_due", "truncate", "accept", "complete", "evaluate"):
+                "threshold", "due", "charges_until_due", "forget_wrapper", "truncate", "accept", "complete", "evaluate"):
         methods = re.findall(rf"^    (?:pub\(super\) )?fn {name}\(.*?^    \}}$", rust, re.M | re.S)
         if len(methods) != 1:
             raise ValueError(f"expected exactly one {name} method")

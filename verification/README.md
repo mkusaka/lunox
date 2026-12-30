@@ -873,8 +873,27 @@ cost fits the supplied budget, the slice drains the worklist and returns
 the exact unspent credit. On any drain, `reclaimed` states that an
 in-range table or function is free if and only if it is unmarked.
 Threads are handled separately. The checker pins the production sweep
-dispatch. The model excludes table and
-closure metadata cleanup and peer disposal.
+dispatch. `release_payload` carries one pop through mutable table length
+and closure slot vectors. It resets the released length or clears the
+closure, preserves the other slots and transfers the same identity to a
+free list. `clear_off_stack` shows that resetting the length leaves the
+remaining sweep cost unchanged because no duplicate identity remains.
+The source checker pins the length and reset projection in storage.
+The `cleanup` module projects six arena maps onto standard-library
+`HashMap` values. Given well-formed maps, detaching a table removes only
+its metatable entry. Detaching a function removes its callback, slots,
+API flag, coroutine wrapper and bytecode, leaving the metatable map
+unchanged even when the same integer names a table. The mutable release
+calls this cleanup on the object just popped, before publishing its index
+to the free list. The same transition proves the budget and metadata
+postconditions. If existing free indices have no attached entries in
+their own maps, both lists preserve that property. `clean_pick` carries
+the invariant through allocation and shows that a reused slot has no
+stale metadata in those maps. If the maps also have no entries beyond
+the arena, `detached_domain` preserves that bound and `clean_pick`
+establishes the same vacancy for freshly appended slots. The checker
+matches the dispatch, removal order and `forget_wrapper` implementation. The
+proof excludes reader effects, test-heap bookkeeping and peer disposal.
 
 `allocate_id` models the shared last-in, first-out rule of the table and
 function allocators. `reuse_during_sweep` proves that a successful pop

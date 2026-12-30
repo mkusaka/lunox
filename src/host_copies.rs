@@ -54,7 +54,7 @@ fn retain_copy(released: &mut Vec<i64>, id: i64, live: usize, alias: bool) -> bo
 }
 
 impl Copies {
-    // IDs 0, 1 and MIN are missing, empty and memory-error sentinels.
+    // IDs 0, 1 and MIN are missing, reserved and memory-error sentinels.
     // C has reserved the next 49 copies before starting this worker.
     pub(super) fn initial() -> super::Result<Self> {
         // The standalone protocol example has no C bootstrap allocations.
@@ -100,24 +100,31 @@ impl Copies {
     }
 
     pub(super) fn expose(&mut self, bytes: &Rc<Vec<u8>>) -> super::Result<(i64, Vec<u8>)> {
+        self.expose_bytes(bytes, Some(bytes))
+            .map(|(wire, payload, _)| (wire, payload))
+    }
+
+    // Parsed identifiers and debug names can lack Rc storage. Their
+    // interned copies are kept alive by the short-name scan at sweep.
+    pub(super) fn expose_bytes(
+        &mut self,
+        bytes: &[u8],
+        owner: Option<&Rc<Vec<u8>>>,
+    ) -> super::Result<(i64, Vec<u8>, bool)> {
         use std::collections::hash_map::Entry;
-        if bytes.is_empty() {
-            return Ok((1, vec![]));
-        }
         // The C state reserves this string before any protected call.
         // No external handle can encode MIN, and external ownership is
         // resolved before this method. Never enqueue a release for it.
-        if bytes.as_slice() == b"not enough memory" {
-            return Ok((i64::MIN, vec![]));
+        if bytes == b"not enough memory" {
+            return Ok((i64::MIN, vec![], false));
         }
-        let ptr = Rc::as_ptr(bytes);
         let key = if shared_identity(bytes.len()) {
-            Identity::Short(bytes.as_ref().clone())
+            Identity::Short(bytes.to_vec())
         } else {
-            Identity::Long(ptr)
+            Identity::Long(Rc::as_ptr(owner.ok_or("missing long string owner")?))
         };
-        let (copy, payload) = match self.entries.entry(key) {
-            Entry::Occupied(entry) => (entry.into_mut(), vec![]),
+        let (copy, payload, fresh) = match self.entries.entry(key) {
+            Entry::Occupied(entry) => (entry.into_mut(), vec![], false),
             Entry::Vacant(entry) => {
                 let next = next_copy(self.last);
                 self.last = next.ok_or("string id overflow")?;
@@ -126,11 +133,13 @@ impl Copies {
                     length: bytes.len(),
                     owners: HashMap::new(),
                 });
-                (copy, bytes.as_ref().clone())
+                (copy, bytes.to_vec(), true)
             }
         };
-        copy.owners.insert(ptr, Rc::downgrade(bytes));
-        Ok((copy.id, payload))
+        if let Some(owner) = owner {
+            copy.owners.insert(Rc::as_ptr(owner), Rc::downgrade(owner));
+        }
+        Ok((copy.id, payload, fresh))
     }
 
     // Only the ID and length outlive a dead long string until sweep.
@@ -233,7 +242,7 @@ impl Copies {
 
 #[test]
 fn copy_identity_tracks_every_owner_and_retries_failed_exports() -> super::Result<()> {
-    for len in [1, 40, 41, 4096] {
+    for len in [0, 1, 40, 41, 4096] {
         let mut copies = Copies::default();
         let a = Rc::new(vec![0; len]);
         let b = Rc::new(vec![0; len]);

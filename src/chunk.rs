@@ -9,6 +9,18 @@ type Result<T> = std::result::Result<T, String>;
 // LUAI_MAXSHORTLEN in the standard Lua 5.5.1 build.
 pub(crate) const MAX_SHORT_STRING: usize = 40;
 const MAX_DEPTH: usize = 100;
+const PF_FIXED: u8 = 4;
+
+// Only mark an already validated, bounded tree. Decode ignores the
+// incoming marker: the current load mode determines it for every child.
+// The runtime still owns its storage and uses only the low two flags
+// for argument handling.
+pub(crate) fn mark_fixed(proto: &mut Proto) {
+    proto.flags |= PF_FIXED;
+    for child in &mut proto.protos {
+        mark_fixed(child);
+    }
+}
 const MAX_BYTES: usize = 64 * 1024 * 1024;
 const MAX_ENTRIES: usize = 2_000_000;
 
@@ -361,7 +373,7 @@ impl<'a> Reader<'a> {
             line_defined: self.int()?,
             last_line_defined: self.int()?,
             num_params: self.byte()?,
-            flags: self.byte()? & !4,
+            flags: self.byte()? & !PF_FIXED,
             max_stack: self.byte()?,
             ..Proto::default()
         };
@@ -574,6 +586,7 @@ struct Writer<'a, const FRAMED: bool> {
     ends: Vec<u32>,
     data: Vec<u8>,
     strings: StringIds<'a>,
+    flag_mask: u8,
     strip: bool,
     remaining_entries: usize,
     remaining_bytes: usize,
@@ -677,7 +690,7 @@ impl<'a, const FRAMED: bool> Writer<'a, FRAMED> {
         self.int(p.line_defined)?;
         self.int(p.last_line_defined)?;
         self.byte(p.num_params);
-        self.byte(p.flags & !4);
+        self.byte(p.flags & self.flag_mask);
         self.byte(p.max_stack);
         self.count(p.code.len())?;
         self.align();
@@ -743,21 +756,26 @@ impl<'a, const FRAMED: bool> Writer<'a, FRAMED> {
 
 /// Encode a prototype, optionally omitting source names and all debug records.
 pub fn dump(proto: &Proto, strip: bool) -> Result<Vec<u8>> {
-    encode::<false>(proto, strip)
+    encode::<false>(proto, strip, !PF_FIXED)
+}
+
+pub(crate) fn dump_live(proto: &Proto, strip: bool) -> Result<Vec<u8>> {
+    encode::<false>(proto, strip, u8::MAX)
 }
 
 #[cfg(feature = "c-host")]
 pub(crate) fn dump_blocks(proto: &Proto, strip: bool) -> Result<Vec<u8>> {
-    encode::<true>(proto, strip)
+    encode::<true>(proto, strip, u8::MAX)
 }
 
-fn encode<const FRAMED: bool>(proto: &Proto, strip: bool) -> Result<Vec<u8>> {
+fn encode<const FRAMED: bool>(proto: &Proto, strip: bool, flag_mask: u8) -> Result<Vec<u8>> {
     let mut data = Vec::with_capacity(128);
     data.extend_from_slice(HEADER);
     let mut writer = Writer::<FRAMED> {
         ends: Vec::new(),
         data,
         strings: StringIds::default(),
+        flag_mask,
         strip,
         remaining_entries: MAX_ENTRIES,
         remaining_bytes: MAX_BYTES,
@@ -965,6 +983,18 @@ mod tests {
         assert_eq!(load_fixed(&bytes, &mut literals)?, p);
         assert_eq!(literals.len(), 1);
         assert_eq!(literals[0].0, start);
+        Ok(())
+    }
+
+    #[test]
+    fn fixed_flags_are_live_metadata_only() -> Result<()> {
+        let mut p = fixture();
+        let ordinary = dump(&p, false)?;
+        mark_fixed(&mut p);
+        let fixed = dump_live(&p, false)?;
+        assert_ne!(fixed, ordinary);
+        assert_eq!(dump(&p, false)?, ordinary);
+        assert_eq!(dump_live(&load(&fixed)?, false)?, ordinary);
         Ok(())
     }
 

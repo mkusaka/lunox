@@ -117,7 +117,7 @@ fn bind_slots(
 
 impl ByteFn {
     pub(super) fn dump(&self, strip: bool) -> Result<Vec<u8>> {
-        crate::chunk::dump(&self.proto, strip)
+        crate::chunk::dump_live(&self.proto, strip)
     }
 
     pub(super) fn loaded(proto: Proto, env: Value) -> Self {

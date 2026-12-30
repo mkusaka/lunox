@@ -109,8 +109,12 @@ and control flow through callbacks.
   the load returns `LUA_ERRMEM` without entering the reader. With a
   custom allocator, guest `load` and `loadfile` report allocation failures
   for the anchor or resulting closure as nil and an error message.
+  Short identifiers and debug names are interned on load. A live
+  prototype keeps its short names available across a collection.
   Source and binary loads reserve ordinary string literals, including
-  nested function constants, before publishing the function. A reader
+  nested function constants, before publishing the function. A Lua reader
+  that installs a custom allocator before returning its first block also
+  subjects the loaded closure and its literals to that allocator. A reader
   raising the interned memory message returns `LUA_ERRMEM`. An external
   string containing the same bytes gives `LUA_ERRRUN`.
   Ordinary binary readers in Lua and C stop after the first complete
@@ -120,7 +124,9 @@ and control flow through callbacks.
   header, but each instruction array, line array and long string must
   fit within a single reader block. Keep those blocks unchanged while
   any loaded functions or constants are live. Long literal constants
-  retain their original C addresses. The internal `luaL_loadfilex`
+  retain their original C addresses. Both `lua_dump` and `string.dump`
+  preserve the fixed flag on every prototype. Reloading in ordinary mode
+  clears it, regardless of the encoded flag. The internal `luaL_loadfilex`
   scratch buffer is copied. The worker keeps decoded values in owned
   storage. The [CBMC harness](../verification/host_bounds.c) checks
   literal offsets including the trailing NUL. Mode
@@ -297,6 +303,9 @@ and control flow through callbacks.
   VM references. Repeated reads of an exported string reuse its pointer
   without asking the client allocator for memory. Equal ordinary strings
   of up to 40 bytes share an export. Longer strings use allocation identity.
+  An ordinary empty string has a 25-byte allocation with a stable
+  identity across table resizes. An external empty string keeps its
+  own handle. Both can be reclaimed when unreachable.
   Each new short export checks the intern table's load. Doubling
   or halving the pointer array preserves string addresses, including
   after a refused resize. Direct full collections and completed C steps

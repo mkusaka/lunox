@@ -135,16 +135,25 @@ impl Lua {
         let compiled = self.byte_functions.get(&id).cloned();
         let closure = self.functions.get(id).and_then(Clone::clone);
         let mut result = Ok(());
-        let mut charge = |_: &[u8], owner: Option<&Rc<Vec<u8>>>| {
-            if result.is_ok()
-                && let Some(text) = owner
-            {
-                result = self.host_string_handle(text).map(|_| ());
+        let mut charge = |bytes: &[u8], owner: Option<&Rc<Vec<u8>>>| {
+            if result.is_err() {
+                return;
             }
+            result = match owner {
+                Some(text) => self.host_string_handle(text),
+                None if bytes.len() <= crate::chunk::MAX_SHORT_STRING => {
+                    self.host_copy_string(bytes, None)
+                }
+                None => return,
+            }
+            .map(|_| ());
         };
         if let Some(f) = compiled {
             prototype(&f.proto, &mut charge);
         } else if let Some(f) = closure {
+            if let Some(label) = &f.lines.source {
+                charge(label, Some(label));
+            }
             source(&f.body, &mut charge);
         }
         result

@@ -167,20 +167,32 @@ impl Lua {
 impl Lua {
     pub(super) fn open_package(&mut self) {
         let package = self.alloc();
-        self.tables[package].reserve_fields(7);
         let preload = self.alloc();
         let loaded = self.alloc();
-        self.tables[loaded].reserve_fields(9);
         let searchers = self.alloc();
-        self.tables[0].install_field(b"package", Value::Table(package));
-        self.tables[0].install_field(b"require", Value::Native("require"));
+        let table: &mut super::Table = &mut self.tables[package];
+        table.reserve_fields(7);
         for (name, id) in [
             ("preload", preload),
             ("loaded", loaded),
             ("searchers", searchers),
         ] {
-            self.tables[package].install_field(name.as_bytes(), Value::Table(id));
+            table.install_field(name.as_bytes(), Value::Table(id));
         }
+        let config = [std::path::MAIN_SEPARATOR_STR, "\n;\n?\n!\n-\n"].concat();
+        table.install_field(b"loadlib", Value::Native("package.loadlib"));
+        table.install_field(b"config", Value::bytes(config.into_bytes()));
+        table.install_field(b"cpath", bytes(""));
+        table.install_field(b"path", bytes("./?.lua;./?/init.lua"));
+
+        // The global table precedes package.loaded in the arena. Borrow
+        // both once and keep all module values aliased to their original IDs.
+        let (before, tail) = self.tables.split_at_mut(loaded);
+        let globals: &mut super::Table = &mut before[0];
+        globals.install_field(b"package", Value::Table(package));
+        globals.install_field(b"require", Value::Native("require"));
+        let cache: &mut super::Table = &mut tail[0];
+        cache.reserve_fields(9);
         for name in [
             "_G",
             "io",
@@ -192,14 +204,11 @@ impl Lua {
             "string",
             "utf8",
         ] {
-            let library = self.get_literal(0, name.as_bytes());
-            self.tables[loaded].install_field(name.as_bytes(), library);
+            let library = globals
+                .get_name(name.as_bytes())
+                .expect("installed library");
+            cache.install_field(name.as_bytes(), library);
         }
-        let config = [std::path::MAIN_SEPARATOR_STR, "\n;\n?\n!\n-\n"].concat();
-        self.tables[package].install_field(b"loadlib", Value::Native("package.loadlib"));
-        self.tables[package].install_field(b"config", Value::bytes(config.into_bytes()));
-        self.tables[package].install_field(b"cpath", bytes(""));
-        self.tables[package].install_field(b"path", bytes("./?.lua;./?/init.lua"));
         self.tables[searchers].install_array([Value::Native("package.preloader")]);
         self.modules = [package, preload, loaded];
     }

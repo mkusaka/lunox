@@ -542,6 +542,18 @@ static void callback_text_quota(void) {
         }
         lua_settop(L,0);
     }
+    /* The reader enters load with the default allocator, then switches
+     * it before the parser has seen the first byte of source. */
+    assert(!luaL_loadstring(L,
+        "local arm=...; local first=true; return load(function() "
+        "if first then first=false; arm(); "
+        "return \"return 'abcdefghijklmnopqrstuvwxyz0123456789ABCDEFGHIJ'\" end end)"));
+    lua_pushcfunction(L,arm_text_quota);
+    int status=lua_pcall(L,1,2,0);
+    assert(lua_getallocf(L,NULL)==reject_new_text);
+    lua_setallocf(L,luaL_alloc,NULL);
+    assert(status==LUA_OK && lua_isnil(L,1));
+    assert(!strcmp(lua_tostring(L,2),"not enough memory"));
     lua_close(L);
 }
 
@@ -1574,7 +1586,38 @@ static const char *memory_reader(lua_State *L, void *external, size_t *n) {
     return NULL;
 }
 
+static int push_loaded_name(lua_State *L) {
+    lua_pushliteral(L,"quartz_loader_identifier");
+    return 1;
+}
+
+static void load_identifiers(lua_State *L, Ledger *state) {
+    static const char source[]="local quartz_loader_identifier=7; return quartz_loader_identifier";
+    ConstructorChunk chunk={0};
+    for (int binary=0;binary<=1;binary++) {
+        const char *input=binary ? chunk.bytes : source;
+        size_t len=binary ? chunk.used : sizeof(source)-1;
+        lua_gc(L,LUA_GCCOLLECT);
+        state->reject_tag=LUA_TSTRING;
+        int status=luaL_loadbufferx(L,input,len,"",binary?"b":"t");
+        state->reject_tag=0;
+        assert(status==LUA_ERRMEM && lua_gettop(L)==1);
+        lua_pop(L,1);
+        assert(!luaL_loadbufferx(L,input,len,"",binary?"b":"t"));
+        lua_gc(L,LUA_GCCOLLECT);
+        lua_pushcfunction(L,push_loaded_name);
+        state->reject_tag=LUA_TSTRING;
+        status=lua_pcall(L,0,1,0);
+        state->reject_tag=0;
+        assert(status==LUA_OK && !strcmp(lua_tostring(L,-1),"quartz_loader_identifier"));
+        lua_pop(L,1);
+        if (!binary) assert(!lua_dump(L,save_constructor,&chunk,0));
+        lua_pop(L,1);
+    }
+}
+
 static void load_literals(lua_State *L, Ledger *state) {
+    load_identifiers(L,state);
     static const char source[]=
         "return function() return 'abcdefghijklmnopqrstuvwxyz\\0000123456789ABCDEF' end";
     static const char expected[]="abcdefghijklmnopqrstuvwxyz\0000123456789ABCDEF";
@@ -2321,6 +2364,42 @@ static void native_string_quota(void) {
     assert(!state.live);
 }
 
+static int push_empty(lua_State *L) {
+    lua_pushlstring(L,NULL,0);
+    return 1;
+}
+
+static void empty_identity(void) {
+    Ledger state={0};
+    lua_State *L=lua_newstate(tracked_alloc,&state,1);
+    assert(L && lua_checkstack(L,110));
+    lua_gc(L,LUA_GCSTOP);
+    size_t before=reported_bytes(L);
+    const char *data=lua_pushlstring(L,NULL,0);
+    const void *id=lua_topointer(L,1);
+    assert(data && !*data && id && id!=data);
+    assert(reported_bytes(L)==before+25);
+    assert(lua_pushstring(L,"")==data && lua_topointer(L,2)==id);
+    for (int i=0;i<90;++i) {
+        char key[8];
+        int n=snprintf(key,sizeof(key),"e%03d",i);
+        lua_pushlstring(L,key,(size_t)n);
+    }
+    assert(state.growth==1 && lua_topointer(L,1)==id && lua_tostring(L,2)==data);
+    lua_settop(L,1);
+    lua_gc(L,LUA_GCCOLLECT);
+    assert(state.shrink==1 && lua_topointer(L,1)==id && lua_tostring(L,1)==data);
+    lua_pop(L,1);
+    lua_gc(L,LUA_GCCOLLECT);
+    lua_pushcfunction(L,push_empty);
+    state.reject_tag=LUA_TSTRING;
+    int status=lua_pcall(L,0,1,0);
+    state.reject_tag=0;
+    assert(status==LUA_ERRMEM);
+    lua_close(L);
+    assert(!state.live);
+}
+
 static void short_bucket_pressure(void) {
     for (int block=0;block<=1;block++) {
         Ledger state={0};
@@ -2358,6 +2437,7 @@ static void short_bucket_pressure(void) {
 }
 
 static void alloc_test(void) {
+    empty_identity();
     short_bucket_pressure();
     native_string_quota();
     native_cursor_quota();

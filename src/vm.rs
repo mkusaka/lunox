@@ -501,10 +501,15 @@ impl Lua {
     }
 
     fn init(&mut self) {
-        // Hints only. Preserve insertion order and let new libraries grow.
-        self.tables[0].reserve(0, 40).expect("small global table");
-        self.tables[0].install_field(b"_G", Value::Table(0));
-        self.tables[0].install_field(b"_VERSION", bytes("Lua 5.5"));
+        // Only the global placeholder exists at this point. Populate it
+        // outside the arena so appending lazy libraries cannot invalidate
+        // the borrow or force another initialization check for each name.
+        debug_assert_eq!(self.tables.len(), 1);
+        let mut slot = TableSlot::default();
+        let globals: &mut Table = &mut slot;
+        globals.reserve(0, 40).expect("small global table");
+        globals.install_field(b"_G", Value::Table(0));
+        globals.install_field(b"_VERSION", bytes("Lua 5.5"));
         fn utf8_constants(table: &mut Table) {
             let pattern = b"[\0-\x7f\xc2-\xfd][\x80-\xbf]*";
             let key = Key::literal(b"charpattern");
@@ -526,8 +531,8 @@ impl Lua {
         // have no VM references and cannot run guest code.
         macro_rules! library {
             ($module:literal, $hint:literal, $($field:literal),+ $(; $finish:ident)?) => {{
-                let id = self.alloc();
-                self.tables[id] = TableSlot::new(|| {
+                let id = self.tables.len();
+                self.tables.push(TableSlot::new(|| {
                     let mut table = Table::new();
                     table.reserve_fields($hint);
                     table.install_natives(
@@ -536,8 +541,8 @@ impl Lua {
                     );
                     $($finish(&mut table);)?
                     table
-                });
-                self.tables[0].install_field($module.as_bytes(), Value::Table(id));
+                }));
+                globals.install_field($module.as_bytes(), Value::Table(id));
             }};
         }
         library!(
@@ -605,7 +610,7 @@ impl Lua {
             "close",
             "status"
         );
-        self.tables[0].install_natives(
+        globals.install_natives(
             0,
             &[
                 "warn",
@@ -632,8 +637,9 @@ impl Lua {
         library!(
             "table", 8, "insert", "remove", "concat", "unpack", "pack", "move", "sort", "create"
         );
-        self.tables[0].install_natives(0, &["type", "tonumber"]);
+        globals.install_natives(0, &["type", "tonumber"]);
         library!("utf8", 8, "char", "codes", "codepoint", "len", "offset"; utf8_constants);
+        self.tables[0] = slot;
     }
 
     /// Bind a Rust callback as a global Lua function.
@@ -1053,15 +1059,44 @@ impl Lua {
     }
 
     fn list(&mut self, env: &Env, exprs: &[Expr]) -> Result<Values> {
-        if let [only] = exprs {
+        self.argument_list(env, exprs, None)
+    }
+
+    fn argument_list(
+        &mut self,
+        env: &Env,
+        exprs: &[Expr],
+        receiver: Option<Value>,
+    ) -> Result<Values> {
+        // Scalar leaves cannot expand. For other single expressions,
+        // reuse the evaluator's result allocation, including open lists.
+        let scalar = exprs.last().is_some_and(|expr| {
+            matches!(
+                expr,
+                Expr::Nil
+                    | Expr::Bool(_)
+                    | Expr::Int(_)
+                    | Expr::Float(_)
+                    | Expr::Bytes(_)
+                    | Expr::Var(_)
+            )
+        });
+        if let (false, None, [only]) = (scalar, &receiver, exprs) {
             return self.eval(env, only);
         }
-        let mut out = Vec::with_capacity(exprs.len());
+        let mut out = Vec::with_capacity(exprs.len() + usize::from(receiver.is_some()));
+        if let Some(value) = receiver {
+            out.push(value);
+        }
         if let Some((last, rest)) = exprs.split_last() {
             for expr in rest {
                 out.push(self.one(env, expr)?);
             }
-            out.extend(self.eval(env, last)?);
+            if scalar {
+                out.push(self.one(env, last)?);
+            } else {
+                out.extend(self.eval(env, last)?);
+            }
         }
         Ok(out)
     }
@@ -1091,10 +1126,29 @@ impl Lua {
             Expr::Int(v) => Some(Value::Int(*v)),
             Expr::Float(v) => Some(Value::Float(*v)),
             Expr::Bytes(v) => Some(Value::Bytes(v.clone())),
-            Expr::Var(name) => env
-                .locals
-                .get(name.as_str())
-                .map(|slot| slot.borrow().clone()),
+            Expr::Var(name) => {
+                self.tick()?;
+                if let Some(slot) = env.locals.get(name) {
+                    if self.depth >= 64 {
+                        return Err("C stack overflow".into());
+                    }
+                    let value = slot.borrow().clone();
+                    self.roots.value(&value);
+                    return Ok(value);
+                }
+                // The environment can delegate lookup to guest code.
+                // Keep eval's depth and root boundaries around that call.
+                let mark = self.roots.mark();
+                let result = self.guarded(|vm| {
+                    let globals = env.locals["_ENV"].borrow().clone();
+                    vm.lookup_identifier(globals, name)?.finish(vm)
+                });
+                self.roots.restore(mark);
+                if let Ok(value) = &result {
+                    self.roots.value(value);
+                }
+                return result;
+            }
             _ => None,
         };
         if let Some(value) = simple {
@@ -1472,8 +1526,7 @@ impl Lua {
                     .map_err(|err| self.context(err, env, base))?
                     .finish(self)?;
                 self.roots.value(&f);
-                let mut argv = vec![recv];
-                argv.extend(self.list(env, args)?);
+                let argv = self.argument_list(env, args, Some(recv))?;
                 if let Some(l) = self.debug_state.locals.last_mut() {
                     l.source(env);
                 }
@@ -2339,19 +2392,16 @@ impl Lua {
         }
         // C lua_load owns its anchor on the API stack. Guest loaders
         // need a separate root across reader callbacks, including GC.
+        // A reader can change the allocator before the first source
+        // byte. Keep its load on the protected path even when the
+        // allocator is initially the default.
         #[cfg(all(feature = "c-host", target_os = "linux"))]
         if !allow_fixed
-            && self.peer.as_ref().is_some_and(|peer| peer.custom_allocator)
-            && matches!(
-                args.first(),
-                Some(
-                    Value::Bytes(_)
-                        | Value::Int(_)
-                        | Value::Float(_)
-                        | Value::Function(_)
-                        | Value::Native(_)
-                )
-            )
+            && self.peer.as_ref().is_some_and(|peer| match args.first() {
+                Some(Value::Function(_) | Value::Native(_)) => true,
+                Some(Value::Bytes(_) | Value::Int(_) | Value::Float(_)) => peer.custom_allocator,
+                _ => false,
+            })
         {
             let saved = self.debug_state.failed.as_ref().map_or(0, Vec::len);
             let anchor = self.guest_table()?;
@@ -2461,8 +2511,11 @@ impl Lua {
             } else {
                 crate::chunk::load_lua(data)
             };
-            let proto = match decoded.and_then(|p| {
+            let proto = match decoded.and_then(|mut p| {
                 crate::validate::validate(&p)?;
+                if fixed {
+                    crate::chunk::mark_fixed(&mut p);
+                }
                 Ok(p)
             }) {
                 Ok(p) => p,
@@ -3157,6 +3210,28 @@ mod tests {
     }
 
     #[test]
+    fn aliases_survive_bootstrap_and_global_replacement() -> Result<()> {
+        let mut vm = Lua::new();
+        vm.run(
+            br#"
+            local loaded = package.loaded
+            for _, name in ipairs({"_G","math","string","debug","utf8","coroutine","io","table","package"}) do
+                assert(loaded[name] == _G[name] and require(name) == _G[name])
+            end
+            assert(debug.getregistry()._LOADED == loaded)
+            assert(debug.getmetatable(io.stdout) == debug.getmetatable(io.stderr))
+            local original = string
+            string = false
+            collectgarbage()
+            assert(loaded.string == original and require("string") == original)
+            assert(debug.getmetatable("").__index == original)
+            string = original
+            "#,
+        )?;
+        Ok(())
+    }
+
+    #[test]
     fn bootstrap_preserves_scalar_storage_and_guest_accounting() -> Result<()> {
         let vm = Lua::new();
         for (id, table) in vm.tables.iter().enumerate() {
@@ -3310,6 +3385,55 @@ mod tests {
         ",
         )?;
         assert_eq!(v, vec![Value::Int(10)]);
+        Ok(())
+    }
+
+    #[test]
+    fn scalar_lookup_matches_evaluator_limits_and_open_arguments() -> Result<()> {
+        let mut vm = Lua::new();
+        let mut env = Env {
+            locals: scope::Scope::environment(Value::Table(0)),
+            ..Env::default()
+        };
+        env.bind("local_name", Value::Int(42));
+        for name in ["print", "missing", "local_name"] {
+            let expr = Expr::Var(name.into());
+            for depth in [0, 63, 64] {
+                for fuel in [0, 1] {
+                    vm.depth = depth;
+                    vm.set_budget(Some(fuel));
+                    let expected = vm.eval(&env, &expr).map(|v| at(&v, 0));
+                    let left = vm.budget;
+                    vm.set_budget(Some(fuel));
+                    assert_eq!(vm.one(&env, &expr), expected);
+                    assert_eq!(vm.budget, left);
+                    assert_eq!(vm.depth, depth);
+                }
+            }
+        }
+        vm.depth = 0;
+        vm.set_budget(None);
+        vm.run(
+            br#"
+            local gc, setmt, check, pack = collectgarbage, setmetatable, assert, table.pack
+            local count = 0
+            local function pair() return 8, nil end
+            local object = { method = function(self, ...) return pack(...) end }
+            local _ENV = setmt({}, { __index = function(_, name)
+                count = count + 1
+                if name == "target" then
+                    return function(...) return pack(...) end
+                end
+                gc()
+                return name
+            end })
+            local result = target(a, b, c, pair())
+            check(result.n == 5 and result[1] == "a" and result[3] == "c" and result[4] == 8)
+            local values = object:method(1, d, pair())
+            check(values.n == 4 and values[2] == "d" and values[3] == 8)
+            check(object:method().n == 0 and count == 5)
+            "#,
+        )?;
         Ok(())
     }
 

@@ -4,7 +4,7 @@ use super::*;
 
 impl Lua {
     pub(in crate::vm) fn external_file_open(raw: i64) -> Result<bool> {
-        send(208, raw, &[])?;
+        send(HostReply::FileIsOpen as i64, raw, &[])?;
         let (op, state, _, data) = receive().map_err(|e| e.to_string())?;
         if op != "foreign" || !data.is_empty() {
             return Err("invalid stream state".into());
@@ -20,7 +20,11 @@ impl Lua {
         let mut stack = ApiStack::new(&[], vec![])?;
         stack.registry = Table(self.registry);
         stack.values = args.to_vec();
-        send(209, raw, &(self.threads.current as i64).to_le_bytes())?;
+        send(
+            HostReply::FileClose as i64,
+            raw,
+            &(self.threads.current as i64).to_le_bytes(),
+        )?;
         self.host_session(&mut stack)
     }
 
@@ -28,12 +32,12 @@ impl Lua {
         let mut payload = [0; 16];
         payload[..8].copy_from_slice(&op.to_le_bytes());
         payload[8..].copy_from_slice(&value.to_le_bytes());
-        send(210, id, &payload)?;
+        send(HostReply::TemporaryControl as i64, id, &payload)?;
         Self::temporary_result()
     }
 
     pub(in crate::vm) fn temporary_write(id: i64, data: &[u8]) -> Result<i64> {
-        send(207, id, data)?;
+        send(HostReply::TemporaryWrite as i64, id, data)?;
         Self::temporary_result()
     }
 
@@ -64,7 +68,7 @@ impl Lua {
             return Ok(false);
         }
         let count = i64::try_from(count).map_err(|_| "resulting string too large")?;
-        send(203, count, &[])?;
+        send(HostReply::ReadBegin as i64, count, &[])?;
         if self.read_box_reply()? != 1 {
             return Err("invalid read buffer acknowledgement".into());
         }
@@ -80,7 +84,7 @@ impl Lua {
             return Ok(());
         }
         let count = i64::try_from(used).map_err(|_| "resulting string too large")?;
-        send(205, count, &[])?;
+        send(HostReply::ReadGrow as i64, count, &[])?;
         *capacity = usize::try_from(self.read_box_reply()?).map_err(|_| "invalid read capacity")?;
         if capacity.saturating_sub(used) < 1024 {
             return Err("short read capacity".into());
@@ -93,7 +97,7 @@ impl Lua {
             Some(Bytes(text)) => text.clone(),
             _ => Rc::new(Vec::new()),
         };
-        send(204, text.len() as i64, &text)?;
+        send(HostReply::ReadPublish as i64, text.len() as i64, &text)?;
         let handle = Handle::new(self.read_box_reply()?).ok_or("invalid read buffer owner")?;
         self.peer
             .as_mut()

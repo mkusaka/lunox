@@ -877,7 +877,6 @@ impl Lua {
     // debug.setmetatable replaces it on every currently open stream.
     pub(super) fn create_file_metatable(&mut self) -> usize {
         let mt = self.alloc();
-        self.tables[mt].reserve_fields(5);
         let methods = self.alloc();
         self.tables[methods] = super::TableSlot::new(|| {
             let mut table = super::Table::new();
@@ -896,11 +895,13 @@ impl Lua {
             );
             table
         });
-        self.tables[mt].install_field(b"__index", Value::Table(methods));
-        self.tables[mt].install_field(b"__name", bytes("FILE*"));
-        self.tables[mt].install_field(b"__close", Value::Native("reader.finish"));
-        self.tables[mt].install_field(b"__tostring", Value::Native("reader.describe"));
-        self.tables[mt].install_field(b"__gc", Value::Native("reader.finish"));
+        let table: &mut super::Table = &mut self.tables[mt];
+        table.reserve_fields(5);
+        table.install_field(b"__index", Value::Table(methods));
+        table.install_field(b"__name", bytes("FILE*"));
+        table.install_field(b"__close", Value::Native("reader.finish"));
+        table.install_field(b"__tostring", Value::Native("reader.describe"));
+        table.install_field(b"__gc", Value::Native("reader.finish"));
         self.readers.file_metatable = Some(mt);
         mt
     }

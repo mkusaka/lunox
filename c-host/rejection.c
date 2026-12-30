@@ -85,7 +85,7 @@ void run_vm(void (*ready)(uintptr_t,int), uintptr_t token,
             continue;
         }
         if (!strcmp(op,"literal")) {
-            int64_t plan[]={206,11,8,42};
+            int64_t plan[]={FixedLiteral,11,8,42};
             assert(transfer(fd,plan,sizeof(plan),1));
             assert(transfer(fd,op,sizeof(op),0) && transfer(fd,words,sizeof(words),0));
             assert(!strcmp(op,"literalready") && !words[1] && !words[2]);

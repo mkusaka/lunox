@@ -1747,6 +1747,7 @@ proof fn release_step(t:usize,f:usize,live:ISet<int>,work:Seq<Object>,
         let next_b=release(b,true,obj);
         &&& valid(t,f,obj) && !(obj is Thread) && !live.contains(label(obj))
         &&& !listed(a,false,obj) && !listed(b,true,obj)
+        &&& !work.drop_last().contains(obj)
         &&& free_ok(t,false,live,next_a) && free_ok(f,true,live,next_b)
         &&& work_partition(t,f,live,work.drop_last(),next_a,next_b)
     }),
@@ -1805,6 +1806,38 @@ spec fn sweep_cost(work:Seq<Object>,sizes:Seq<usize>) -> int
             _ => 0int,
         };
         sweep_cost(work.drop_last(),sizes)+1+surcharge
+    }
+}
+
+// Replacing a released table by an empty table must not change the
+// frozen length snapshot used to debit the rest of this slice.
+proof fn clear_off_stack(work:Seq<Object>,sizes:Seq<usize>,id:usize)
+    requires id<sizes.len(), !work.contains(Object::Table(id)),
+    ensures sweep_cost(work,sizes.update(id as int,0))==sweep_cost(work,sizes),
+    decreases work.len(),
+{
+    if work.len()>0 {
+        let rest=work.drop_last();
+        assert(rest.push(work.last()) =~= work);
+        let removed=Object::Table(id);
+        assert(!rest.contains(removed)) by {
+            if rest.contains(removed) {
+                let i=choose |i:int| 0<=i<rest.len() && rest[i]==removed;
+                assert(work[i]==removed);
+                assert(work.contains(removed));
+            }
+        }
+        assert(work.contains(work.last())) by { assert(work[work.len()-1]==work.last()); }
+        clear_off_stack(rest,sizes,id);
+        match work.last() {
+            Object::Table(k) => {
+                assert(k!=id);
+                if k<sizes.len() {
+                    assert(sizes.update(id as int,0)[k as int]==sizes[k as int]);
+                }
+            }
+            _ => {}
+        }
     }
 }
 
@@ -2358,5 +2391,273 @@ fn sweep_after_drain(
             }
         }
     }
+}
+
+// The two identity spaces share numeric indices. A release removes
+// membership only from maps keyed by that kind of object.
+mod cleanup {
+use super::{Object,work_partition,free_ok,release,label,sweep_cut,sweep_cost,pick,
+            release_step,clear_off_stack,sweep_debit};
+use std::collections::HashMap;
+use vstd::prelude::*;
+use vstd::std_specs::hash::{group_hash_axioms,hash_map_inv};
+
+verus! {
+    pub(super) struct Threads {
+        pub(super) wrappers:HashMap<usize,usize>,
+    }
+
+impl Threads {
+    pub(super) fn forget_wrapper(&mut self, id: usize) -> (out: ())
+        requires hash_map_inv(&old(self).wrappers),
+        ensures hash_map_inv(&final(self).wrappers),
+            final(self).wrappers@==old(self).wrappers@.remove(id),
+    {
+        broadcast use {group_hash_axioms,vstd::laws_eq::group_laws_eq};
+        // START RUST
+        self.wrappers.remove(&id);
+        // END RUST
+    }
+}
+
+    struct Metadata<C,S,F> {
+        metatables:HashMap<usize,usize>,
+        callbacks:HashMap<usize,C>,
+        callback_slots:HashMap<usize,Vec<S>>,
+        api_closures:HashMap<usize,bool>,
+        threads:Threads,
+        byte_functions:HashMap<usize,F>,
+    }
+
+    spec fn valid<C,S,F>(m:&Metadata<C,S,F>) -> bool {
+        &&& hash_map_inv(&m.metatables)
+        &&& hash_map_inv(&m.callbacks)
+        &&& hash_map_inv(&m.callback_slots)
+        &&& hash_map_inv(&m.api_closures)
+        &&& hash_map_inv(&m.threads.wrappers)
+        &&& hash_map_inv(&m.byte_functions)
+    }
+
+    spec fn without<V>(m:Map<usize,V>,obj:Object) -> Map<usize,V> {
+        match obj {
+            Object::Function(id) => m.remove(id),
+            _ => m,
+        }
+    }
+
+    spec fn detached<C,S,F>(before:&Metadata<C,S,F>,after:&Metadata<C,S,F>,obj:Object) -> bool {
+        &&& after.metatables@==(match obj {
+            Object::Table(id) => before.metatables@.remove(id),
+            _ => before.metatables@,
+        })
+        &&& after.callbacks@==without(before.callbacks@,obj)
+        &&& after.callback_slots@==without(before.callback_slots@,obj)
+        &&& after.api_closures@==without(before.api_closures@,obj)
+        &&& after.threads.wrappers@==without(before.threads.wrappers@,obj)
+        &&& after.byte_functions@==without(before.byte_functions@,obj)
+    }
+
+    spec fn vacant<C,S,F>(m:&Metadata<C,S,F>,functions:bool,id:usize) -> bool {
+        if functions {
+            &&& !m.callbacks@.contains_key(id)
+            &&& !m.callback_slots@.contains_key(id)
+            &&& !m.api_closures@.contains_key(id)
+            &&& !m.threads.wrappers@.contains_key(id)
+            &&& !m.byte_functions@.contains_key(id)
+        } else {
+            !m.metatables@.contains_key(id)
+        }
+    }
+
+    spec fn clean<C,S,F>(m:&Metadata<C,S,F>,functions:bool,xs:Seq<usize>) -> bool {
+        forall |id:usize| #[trigger] xs.contains(id) ==> vacant(m,functions,id)
+    }
+
+    spec fn confined<C,S,F>(m:&Metadata<C,S,F>,functions:bool,limit:usize) -> bool {
+        forall |id:usize| id>=limit ==> #[trigger] vacant(m,functions,id)
+    }
+
+    proof fn detached_domain<C,S,F>(before:&Metadata<C,S,F>,after:&Metadata<C,S,F>,
+                                    obj:Object,functions:bool,limit:usize)
+        requires detached(before,after,obj),confined(before,functions,limit),
+        ensures confined(after,functions,limit),
+    {
+        assert forall |id:usize| id>=limit implies #[trigger] vacant(after,functions,id) by {
+            assert(vacant(before,functions,id));
+            match obj {
+                Object::Table(_) => {}
+                Object::Function(_) => {}
+                Object::Thread(_) => {}
+            }
+        }
+    }
+
+    // The same index can refer to both a table and a function. Track
+    // each free list separately through releases of either kind.
+    proof fn clean_release<C,S,F>(before:&Metadata<C,S,F>,after:&Metadata<C,S,F>,
+                                  obj:Object,functions:bool,xs:Seq<usize>)
+        requires detached(before,after,obj),clean(before,functions,xs),
+        ensures clean(after,functions,release(xs,functions,obj)),
+    {
+        let next=release(xs,functions,obj);
+        assert forall |id:usize| #[trigger] next.contains(id) implies vacant(after,functions,id) by {
+            if xs.contains(id) {
+                assert(vacant(before,functions,id));
+            } else {
+                let i=choose |i:int| 0<=i<next.len() && next[i]==id;
+                if i<xs.len() {
+                    assert(xs[i]==id);
+                    assert(xs.contains(id));
+                }
+                assert(i==xs.len());
+                match obj {
+                    Object::Table(k) => { assert(!functions && k==id); }
+                    Object::Function(k) => { assert(functions && k==id); }
+                    Object::Thread(_) => { assert(false); }
+                }
+            }
+            match obj {
+                Object::Table(_) => {}
+                Object::Function(_) => {}
+                Object::Thread(_) => {}
+            }
+        }
+    }
+
+    proof fn clean_pick<C,S,F>(m:&Metadata<C,S,F>,functions:bool,limit:usize,
+                               xs:Seq<usize>,id:usize,next:usize,rest:Seq<usize>)
+        requires clean(m,functions,xs),pick(limit,xs,id,next,rest),
+        ensures
+            clean(m,functions,rest), xs.len()>0 ==> vacant(m,functions,id),
+            confined(m,functions,limit) ==> vacant(m,functions,id) && confined(m,functions,next),
+    {
+        if confined(m,functions,limit) {
+            assert(limit<=next);
+            assert forall |k:usize| k>=next implies #[trigger] vacant(m,functions,k) by {
+                assert(k>=limit);
+            }
+            if xs.len()==0 {
+                assert(id==limit);
+                assert(vacant(m,functions,id));
+            }
+        }
+        if xs.len()>0 {
+            assert(xs[xs.len()-1]==id);
+            assert(xs.contains(id));
+            assert forall |k:usize| #[trigger] rest.contains(k) implies vacant(m,functions,k) by {
+                let i=choose |i:int| 0<=i<rest.len() && rest[i]==k;
+                assert(xs[i]==k);
+                assert(xs.contains(k));
+            }
+        }
+    }
+
+impl<C,S,F> Metadata<C,S,F> {
+    fn detach(&mut self,obj:Object)
+        requires valid(old(self)),
+        ensures
+            valid(final(self)),
+            detached(old(self),final(self),obj),
+    {
+        broadcast use {group_hash_axioms,vstd::laws_eq::group_laws_eq};
+        match obj {
+            Object::Table(id) => {
+                self.metatables.remove(&id);
+            }
+            Object::Function(id) => {
+                self.callbacks.remove(&id);
+                self.callback_slots.remove(&id);
+                self.api_closures.remove(&id);
+                self.threads.forget_wrapper(id);
+                self.byte_functions.remove(&id);
+            }
+            Object::Thread(_) => {}
+        }
+    }
+}
+
+// Mutable projection of the same release. Table payloads are represented
+// by their live count. A closure is present or absent in its arena slot.
+fn release_payload<K,C,S,F>(metadata:&mut Metadata<C,S,F>,
+                      work:&mut Vec<Object>,tables:&mut Vec<usize>,functions:&mut Vec<usize>,
+                      sizes:&mut Vec<usize>,closures:&mut Vec<Option<K>>,
+                      credit:usize,Ghost(live):Ghost<ISet<int>>) -> (left:usize)
+    requires
+        credit>0, old(work).len()>0, valid(old(metadata)),
+        work_partition(old(sizes).len(),old(closures).len(),live,
+                       old(work)@,old(tables)@,old(functions)@),
+        free_ok(old(sizes).len(),false,live,old(tables)@),
+        free_ok(old(closures).len(),true,live,old(functions)@),
+    ensures
+        valid(final(metadata)),
+        detached(old(metadata),final(metadata),old(work)@.last()),
+        final(sizes).len()==old(sizes).len(), final(closures).len()==old(closures).len(),
+        confined(old(metadata),false,old(sizes).len()) ==>
+            confined(final(metadata),false,final(sizes).len()),
+        confined(old(metadata),true,old(closures).len()) ==>
+            confined(final(metadata),true,final(closures).len()),
+        clean(old(metadata),false,old(tables)@) ==> clean(final(metadata),false,final(tables)@),
+        clean(old(metadata),true,old(functions)@) ==> clean(final(metadata),true,final(functions)@),
+        final(work)@==old(work)@.drop_last(),
+        final(tables)@==release(old(tables)@,false,old(work)@.last()),
+        final(functions)@==release(old(functions)@,true,old(work)@.last()),
+        work_partition(final(sizes).len(),final(closures).len(),live,
+                       final(work)@,final(tables)@,final(functions)@),
+        free_ok(final(sizes).len(),false,live,final(tables)@),
+        free_ok(final(closures).len(),true,live,final(functions)@),
+        !live.contains(label(old(work)@.last())),
+        match old(work)@.last() {
+            Object::Table(id) => final(sizes)@==old(sizes)@.update(id as int,0)
+                && final(closures)@==old(closures)@,
+            Object::Function(id) => final(closures)@==old(closures)@.update(id as int,None)
+                && final(sizes)@==old(sizes)@,
+            Object::Thread(_) => false,
+        },
+        sweep_cut(old(work)@,final(work)@,old(sizes)@,credit,left),
+        sweep_cost(final(work)@,final(sizes)@)==sweep_cost(final(work)@,old(sizes)@),
+{
+    let ghost before=work@;
+    let ghost original=sizes@;
+    proof {
+        release_step(sizes.len(),closures.len(),live,before,tables@,functions@);
+        assert(before.take(before.len() as int) =~= before);
+        assert(sweep_cut(before,before,original,credit,credit));
+    }
+    let obj=work.pop().unwrap();
+    let mut remaining=credit-1;
+    match obj {
+        Object::Table(id) => {
+            remaining=remaining.saturating_sub(sizes[id]);
+            sizes.set(id,0);
+            metadata.detach(obj);
+            tables.push(id);
+            proof { clear_off_stack(work@,original,id); }
+        }
+        Object::Function(id) => {
+            closures.set(id,None);
+            metadata.detach(obj);
+            functions.push(id);
+        }
+        Object::Thread(_) => {}
+    }
+    proof {
+        sweep_debit(before,before,original,credit,credit,remaining);
+        if confined(old(metadata),false,old(sizes).len()) {
+            detached_domain(old(metadata),metadata,obj,false,old(sizes).len());
+        }
+        if confined(old(metadata),true,old(closures).len()) {
+            detached_domain(old(metadata),metadata,obj,true,old(closures).len());
+        }
+        if clean(old(metadata),false,old(tables)@) {
+            clean_release(old(metadata),metadata,obj,false,old(tables)@);
+        }
+        if clean(old(metadata),true,old(functions)@) {
+            clean_release(old(metadata),metadata,obj,true,old(functions)@);
+        }
+    }
+    remaining
+}
+
+}
 }
 }

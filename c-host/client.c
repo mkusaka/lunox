@@ -38,6 +38,8 @@ typedef struct Buffer {
 typedef union { LUAI_MAXALIGN; } HostAlign;
 
 #include "resize_types.h"
+#include "replies.inc"
+;
 
 /* Negative local IDs distinguish variable-size closure records. */
 typedef struct {
@@ -639,13 +641,13 @@ retry_request:
             L->data=small_metadata(L,(size_t)n);
             return value;
         }
-        if (status==209) {
+        if (status==FileClose) {
             int64_t tid;
             if (n!=8 || !transfer(L->fd,&tid,8,0) || tid<0) abort();
             invoke(thread_state(L,tid),value,-2);
             continue;
         }
-        if (status==208 && !n) {
+        if (status==FileIsOpen && !n) {
             foreign_reply(L,value);
             continue;
         }
@@ -655,7 +657,7 @@ retry_request:
             input_reply(L,value,id ? temporary_stream(L,id) : stdin);
             continue;
         }
-        if (status == 206) {
+        if (status == FixedLiteral) {
             unsigned char reply[40]="literalready";
             int64_t length;
             if (n!=8 || value<0 || !transfer(L->fd,&length,8,0) || length<=40) abort();
@@ -664,24 +666,24 @@ retry_request:
             if (!transfer(L->fd,reply,sizeof(reply),1)) abort();
             continue;
         }
-        if (status >= 203 && status <= 205) {
+        if (status == ReadBegin || status == ReadPublish || status == ReadGrow) {
             unsigned char reply[40]="readbox";
-            if (status==204 ? value!=n : n!=0) abort();
+            if (status==ReadPublish ? value!=n : n!=0) abort();
             int64_t result;
-            if (status==203) result=begin_read(L,&read_box,value);
-            else if (status==205) result=grow_read(L,&read_box,value);
+            if (status==ReadBegin) result=begin_read(L,&read_box,value);
+            else if (status==ReadGrow) result=grow_read(L,&read_box,value);
             else result=finish_read(L,&read_box,(size_t)n);
             memcpy(reply+16,&result,8);
             if (!transfer(L->fd,reply,sizeof(reply),1)) abort();
             continue;
         }
-        if (status == 210 || status == 207) {
-            temporary_reply(L,value,status==207,(size_t)n);
+        if (status == TemporaryControl || status == TemporaryWrite) {
+            temporary_reply(L,value,status==TemporaryWrite,(size_t)n);
             continue;
         }
-        if (status == 201 || status == 202) {
+        if (status == StreamWrite || status == StreamBuffer) {
             int64_t error=0;
-            if (status==202) {
+            if (status==StreamBuffer) {
                 uint64_t size;
                 const int modes[]={_IONBF,_IOFBF,_IOLBF};
                 FILE *streams[]={stdin,stdout,stderr};
@@ -790,7 +792,7 @@ retry_request:
         if (status == 124) {
             /* The VM is still inside a native call. A refusal must drain
              * the bytes and reply before guest error handling can run. */
-            if (!n || *copy_slot(L,value)) abort();
+            if (*copy_slot(L,value)) abort();
             unsigned char reply[40]="objectready";
             size_t size=string_allocation((size_t)n);
             reserve_copy(owner(L),(size_t)n);
@@ -851,14 +853,15 @@ retry_request:
             continue;
         }
         int ordinary = status == 0 && string_id(value).kind==STRING_COPY && !strcmp(op,"tostring");
-        if (ordinary && !n) {
+        /* An empty payload either reuses the published ID or installs
+         * the first ordinary empty string, which has a real header. */
+        if (ordinary && !n && *copy_slot(L,value)) {
             Buffer *buf = *copy_slot(L,value);
-            if (!buf) abort();
             L->length = buf->len;
             L->data = buf->bytes+copy_prefix(buf->len);
             return value;
         }
-        if (n) {
+        if (n || ordinary) {
             size_t prefix = ordinary ? copy_prefix((size_t)n) : 0;
             size_t size = ordinary ? string_allocation((size_t)n) : sizeof(Buffer)+(size_t)n+1;
             if (!size) abort();
@@ -1379,7 +1382,7 @@ static void *string_identity(lua_State *L,int64_t wire) {
     StringId id=string_id(wire);
     switch (id.kind) {
     case STRING_MISSING: return NULL;
-    case STRING_EMPTY: return owner(L)->copies;
+    case STRING_EMPTY: return &owner(L)->copies;
     case STRING_OOM: return owner(L)->memory_error;
     case STRING_EXTERNAL: return *external_slot(L,id.handle);
     case STRING_COPY: return *copy_slot(L,id.handle);

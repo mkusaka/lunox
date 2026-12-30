@@ -18,6 +18,8 @@ use super::test_memory::LIBRARIES;
 #[path = "host_files.rs"]
 mod host_files;
 
+include!("../c-host/replies.inc");
+
 pub(super) struct Peer {
     #[cfg(target_os = "linux")]
     files: std::collections::HashMap<i64, usize>,
@@ -783,7 +785,11 @@ impl Lua {
             return Ok(());
         }
         for (offset, text) in literals {
-            send(206, offset as i64, &(text.len() as i64).to_le_bytes())?;
+            send(
+                HostReply::FixedLiteral as i64,
+                offset as i64,
+                &(text.len() as i64).to_le_bytes(),
+            )?;
             let (op, id, _, data) = receive().map_err(|e| e.to_string())?;
             if op != "literalready" || !data.is_empty() {
                 return Err("invalid fixed literal reply".into());
@@ -811,8 +817,14 @@ impl Lua {
         {
             return Ok(handle.wire(Kind::External));
         }
-        let (wire, payload) = peer.copies.expose(text)?;
-        if !payload.is_empty() && !Self::host_reserve(124, wire, &payload)? {
+        self.host_copy_string(text, Some(text))
+    }
+
+    #[cfg(target_os = "linux")]
+    fn host_copy_string(&mut self, bytes: &[u8], owner: Option<&Rc<Vec<u8>>>) -> Result<i64> {
+        let peer = self.peer.as_mut().ok_or("no host")?;
+        let (wire, payload, fresh) = peer.copies.expose_bytes(bytes, owner)?;
+        if fresh && !Self::host_reserve(124, wire, &payload)? {
             peer.copies.forget(wire);
             self.host_quota_error()?;
         }

@@ -239,7 +239,40 @@ static const char *mode_part(lua_State *L, void *ud, size_t *len) {
     return NULL;
 }
 
+static void fixed_dump_flags(lua_State *L) {
+    static ConstructorChunk original;
+    ConstructorChunk fixed={0}, ordinary={0};
+    if (!original.used) {
+        assert(!luaL_loadstring(L,"return function(a) return a*3 end"));
+        assert(!lua_dump(L,save_constructor,&original,0));
+        lua_pop(L,1);
+    }
+    assert(!luaL_loadbufferx(L,original.bytes,original.used,"=fixed","B"));
+    assert(!lua_dump(L,save_constructor,&fixed,0));
+    assert(original.used==fixed.used);
+    int flags=0;
+    for (size_t i=0;i<fixed.used;i++) {
+        if (original.bytes[i]==fixed.bytes[i]) continue;
+        assert((original.bytes[i]^fixed.bytes[i])==4);
+        ++flags;
+    }
+    assert(flags==2);
+    lua_getglobal(L,"string");
+    lua_getfield(L,-1,"dump");
+    lua_pushvalue(L,-3);
+    lua_call(L,1,1);
+    size_t n;
+    const char *guest=lua_tolstring(L,-1,&n);
+    assert(guest && n==fixed.used && !memcmp(guest,fixed.bytes,n));
+    lua_pop(L,3);
+    assert(!luaL_loadbufferx(L,fixed.bytes,fixed.used,"=ordinary","b"));
+    assert(!lua_dump(L,save_constructor,&ordinary,0));
+    assert(original.used==ordinary.used && !memcmp(original.bytes,ordinary.bytes,ordinary.used));
+    lua_pop(L,1);
+}
+
 static void load_modes(lua_State *L) {
+    fixed_dump_flags(L);
     /* A fixed buffer stays live for the lifetime of its functions. */
     static ConstructorChunk chunk;
     static const char payload[]="abcdefghijklmnopqrstuvwxyz0123456789ABCDEF";

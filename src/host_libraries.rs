@@ -102,7 +102,7 @@ impl Lua {
             send(101, 0, &self.take_output()).map_err(std::io::Error::other)?;
         }
         let command = i64::from(stderr) + 2 * i64::from(flush);
-        send(201, command, data).map_err(std::io::Error::other)?;
+        send(HostReply::StreamWrite as i64, command, data).map_err(std::io::Error::other)?;
         Self::stream_result()
     }
 
@@ -113,7 +113,12 @@ impl Lua {
         mode: i64,
         size: usize,
     ) -> std::io::Result<()> {
-        send(202, role + 3 * mode, &(size as u64).to_le_bytes()).map_err(std::io::Error::other)?;
+        send(
+            HostReply::StreamBuffer as i64,
+            role + 3 * mode,
+            &(size as u64).to_le_bytes(),
+        )
+        .map_err(std::io::Error::other)?;
         Self::stream_result()
     }
 

@@ -299,7 +299,7 @@ impl Lua {
     pub(super) fn open_registry(&mut self) {
         let registry = self.alloc();
         self.registry = registry;
-        let table = &mut self.tables[registry];
+        let table: &mut super::Table = &mut self.tables[registry];
         table.reserve_fields(3);
         for (key, value) in [
             ("_PRELOAD", Value::Table(self.modules[1])),
