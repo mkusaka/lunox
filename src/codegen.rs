@@ -380,10 +380,20 @@ fn same_literal(left: &Constant, right: &Constant) -> bool {
 pub(crate) struct Origin {
     pub key: std::rc::Rc<Vec<u32>>,
     pub names: Vec<std::rc::Rc<Vec<u8>>>,
-    pub children: std::rc::Rc<Vec<Origin>>,
+    pub children: Option<std::rc::Rc<Vec<Origin>>>,
 }
 
 impl Origin {
+    // Leaves have no descendant identities to share. Keep their own
+    // key distinct even when the body contains no instructions.
+    pub(crate) fn share(children: Vec<Self>) -> Option<std::rc::Rc<Vec<Self>>> {
+        (!children.is_empty()).then(|| std::rc::Rc::new(children))
+    }
+
+    pub(crate) fn children(&self) -> &[Self] {
+        self.children.as_deref().map_or(&[], Vec::as_slice)
+    }
+
     pub(crate) fn names(proto: &Proto) -> impl Iterator<Item = &Vec<u8>> {
         proto
             .source
@@ -402,7 +412,7 @@ impl Origin {
                     .filter_map(|name| owners.get(&name.as_ptr()).cloned())
                     .collect()
             },
-            children: std::rc::Rc::new(
+            children: Self::share(
                 proto
                     .protos
                     .iter()
@@ -609,7 +619,7 @@ impl Generator<'_> {
                 .filter(|s| s.len() > crate::chunk::MAX_SHORT_STRING)
                 .cloned()
                 .collect(),
-            children: std::rc::Rc::new(lowered.children),
+            children: Origin::share(lowered.children),
         });
         self.proto.protos.push(lowered.proto);
         self.proto

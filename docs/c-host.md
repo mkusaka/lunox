@@ -507,7 +507,8 @@ and control flow through callbacks.
   Lua can grow these buffers in several stages, so the size and timing
   of allocator calls can differ.
   `string.format` reserves 120 bytes before checking each conversion
-  and 418 before formatting a `%f`. The worker roots the box across
+  and 418 before validating `%f` modifiers. Quoted strings grow the
+  buffer in stages as escapes accumulate. The worker roots the box across
   callbacks. The client keeps the active handles in call order outside
   the payload and verifies the innermost handle on growth and release.
   Conversion errors leave registered bytes for the closer. Publication

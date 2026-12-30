@@ -1374,7 +1374,7 @@ def check(module, model, name):
             proto.debug.locals.len(),
         );
         let children = origin
-            .children
+            .children()
             .iter()
             .map(|child| Rc::as_ptr(&child.key))
             .collect();
@@ -1398,7 +1398,7 @@ def check(module, model, name):
                 strings.record(super::ByteKey::Shared(Rc::new(name.clone())));
             }
         }
-        todo.extend(proto.protos.iter().zip(origin.children.iter()));
+        todo.extend(proto.protos.iter().zip(origin.children().iter()));
     }
     cycle.discover_prototype(Rc::as_ptr(&function.origin.key));
 }"""
@@ -1446,13 +1446,16 @@ def check(module, model, name):
         }
         Ok(Some(bytes))
     }"""),
-            (codegen, "children: std::rc::Rc::new(lowered.children),"),
+            (codegen, "children: Origin::share(lowered.children),"),
+            (codegen, "children: Self::share("),
+            (codegen, "(!children.is_empty()).then(|| std::rc::Rc::new(children))"),
+            (codegen, "self.children.as_deref().map_or(&[], Vec::as_slice)"),
             (codegen, ".map(|child| Self::decoded(child, owners))"),
             (codegen, "self.proto.protos.push(lowered.proto);"),
             (dump, "key: self.lines.statements.clone(),"),
-            (dump, "children: std::rc::Rc::new(lowered.children),"),
+            (dump, "children: crate::codegen::Origin::share(lowered.children),"),
             (bytevm, "origin: crate::codegen::Origin::decoded(&proto, names),"),
-            (bytevm, "origin: f.origin.children[ins.bx()].clone(),"),
+            (bytevm, "origin: f.origin.children()[ins.bx()].clone(),"),
         ):
             if source.count(edge) != 1:
                 raise ValueError("review lexical and decoded prototype identities")
@@ -4147,7 +4150,7 @@ impl HostStrings {
                         bytes += strings.charge(super::ByteKey::Shared(Rc::new(name.clone())));
                     }
                 }
-                pending.extend(proto.protos.iter().zip(origin.children.iter()));
+                pending.extend(proto.protos.iter().zip(origin.children().iter()));
             }
         }
         bytes
@@ -5253,6 +5256,33 @@ let method = method?;
         rust = rust.replace("fn restore(&mut self, mark: Mark) {",
                             "fn restore(&mut self, mark: Mark) -> () {")
     if name == "value":
+        # Inputs are retained through evaluation and the entry hook.
+        # Only a caller-owned register copy may become a dead temporary.
+        bytevm = (ROOT / "src/bytevm.rs").read_text(encoding="utf8")
+        coroutine = (ROOT / "src/coroutine.rs").read_text(encoding="utf8")
+        temporary = """    pub(super) fn temporary(&self, mark: Mark, index: usize, cell: &Slot) -> bool {
+        Rc::strong_count(cell) == 2
+            && mark
+                .slots
+                .checked_add(index)
+                .and_then(|i| self.slots.get(i))
+                .is_some_and(|root| Rc::ptr_eq(root, cell))
+    }"""
+        transfer = """        let caller = self.roots.mark();
+        self.roots.value(&callee);
+        self.roots.values(&args);
+        let result = self.invoke_evaluated(callee, args, None, caller);
+        self.roots.restore(caller);
+        result"""
+        if (rust.count(temporary) != 1 or bytevm.count(transfer) != 1
+                or bytevm.count(".invoke_evaluated(") != 1
+                or bytevm.count(".enumerate().skip(first).take(args.len())") != 1
+                or bytevm.count("let first = *a + 1;") != 1
+                or bytevm.count("|| !vm.roots.temporary(mark, i, cell)\n            {\n                continue;") != 1
+                or bytevm.count("if !moved && !self.direct_lua_call(vm, *a, *id) {\n                return false;\n            }\n            cell.replace(Value::Nil);") != 1
+                or bytevm.count("if name.is_some() || !frame.release_arguments(self, &callee, &args)") != 1
+                or coroutine.count("caller.release_arguments(self, &target, &args);") != 1):
+            raise ValueError("review direct callee argument handoff and private register ownership")
         # The source expression boundary retains the original operands.
         # Host calls and protected handlers still need invoke_scoped.
         vm = (ROOT / "src/vm.rs").read_text(encoding="utf8")

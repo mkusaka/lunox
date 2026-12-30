@@ -6382,7 +6382,48 @@ static void preformat_slots(void) {
     assert(!state.live);
 }
 
+static void quote_buffer_slots(void) {
+    for (int mode=0;mode<4;mode++) for (int refuse=0;refuse<2;refuse++) {
+        Ledger state={0};
+        lua_State *L=lua_newstate(diagnostic_alloc,&state,1);
+        assert(L);
+        luaL_openselectedlibs(L,LUA_GLIBK|LUA_STRLIBK,0);
+        lua_State *t=lua_newthread(L);
+        lua_getglobal(t,"string");lua_getfield(t,-1,"format");lua_remove(t,-2);
+        char text[1600];
+        if (mode<2) {
+            lua_pushliteral(t,"%q");
+            memset(text,mode==0 ? 'X' : '"',sizeof(text));
+            lua_pushlstring(t,text,mode==0 ? sizeof(text) : sizeof(text)/2);
+        } else {
+            memset(text,'X',607);
+            strcpy(text+607,mode==2 ? "%123f" : "%123456789012345678901f");
+            lua_pushstring(t,text);lua_pushinteger(t,4);
+        }
+        state.watch_stack=1536;
+        state.limit=refuse ? 1536 : 0;
+        if (mode>=2 && refuse) state.deny_part=1536;
+        int n,status=lua_resume(t,L,2,&n);
+        state.limit=state.deny_part=0;
+        if (mode<2) assert(state.resized==2304);
+        if (mode==3) {
+            assert(status==LUA_ERRRUN && n==5 && lua_islightuserdata(t,3));
+            assert(!state.denied && strstr(lua_tostring(t,n),"too long"));
+        } else if (refuse) {
+            assert(status==LUA_ERRMEM && n==5 && lua_type(t,3)==LUA_TUSERDATA);
+            assert(state.denied==(mode==2 ? 1536 : 2304));
+            assert(lua_rawequal(t,4,5) && !strcmp(lua_tostring(t,5),"not enough memory"));
+        } else if (mode==2) {
+            assert(status==LUA_ERRRUN && n==5 && lua_type(t,3)==LUA_TUSERDATA);
+            assert(strstr(lua_tostring(t,n),"invalid conversion specification"));
+        } else assert(status==LUA_OK && n==1 && lua_rawlen(t,1)==1602);
+        assert(lua_closethread(t,L)==status);
+        lua_close(L);assert(!state.live);
+    }
+}
+
 static void format_buffer_slots(void) {
+    quote_buffer_slots();
     preformat_slots();
     static const struct {size_t prefix;const char *item;size_t output;int box,operand;} cases[]={
         {904,"%d",1,0,0},{905,"%d",1,1,0},

@@ -603,6 +603,67 @@ fn project_names(names:&[DebugName],owners:&[NameOwner]) -> (out:(Vec<ProtoVisit
     (visits,used)
 }
 
+// Gray prototype discovery records an occurrence even when its owner
+// already appeared among the constants. A missing long owner allocates
+// a fresh copy. Short names are keyed by content regardless of owner.
+spec fn sweep_name(names:Seq<DebugName>,owners:Seq<NameOwner>,fallback:Seq<u64>,i:int)
+    -> SweepString
+{
+    let (n,key,_)=names[i];
+    let k=long_prefix(names,i);
+    let id=if n>40 && 0<=k<owners.len() {owners[k].1} else {fallback[i]};
+    (n,key,Some(id))
+}
+
+spec fn sweep_name_row(names:Seq<DebugName>,owners:Seq<NameOwner>,fallback:Seq<u64>)
+    -> Seq<SweepString>
+{
+    Seq::new(names.len(),|i:int| sweep_name(names,owners,fallback,i))
+}
+
+fn sweep_names(mut history:Vec<SweepString>,names:&[DebugName],owners:&[NameOwner],
+               fallback:&[u64],fixed:&BTreeSet<u64>) -> (out:(Vec<SweepString>,usize))
+    requires
+        history.len()+names.len()<=usize::MAX,names.len()==fallback.len(),
+        obeys_cmp::<u64>(),obeys_cmp_concrete_eq::<u64>(),btree_set_inv(fixed),
+        borrowed_key_ordering_matches::<u64,u64>(),
+    ensures ({
+        let row=history@+sweep_name_row(names@,owners@,fallback@);
+        &&& out.0@==row
+        &&& out.1==sweep_set(row,row.len() as int,fixed@).len()
+        &&& out.1<=history.len()+names.len()
+    }),
+{
+    let (visits,_)=project_names(names,owners);
+    let mut extra=Vec::new();
+    let mut i=0usize;
+    while i<names.len()
+        invariant
+            i==extra.len(),i<=names.len(),visits.len()==names.len(),
+            names.len()==fallback.len(),
+            forall |j:int| 0<=j<names.len() ==>
+                (#[trigger] visits@[j])==name_item(names@,owners@,j),
+            forall |j:int| 0<=j<i ==>
+                (#[trigger] extra@[j])==sweep_name(names@,owners@,fallback@,j),
+        decreases names.len()-i
+    {
+        let (n,key,_)=names[i];
+        let id=match visits[i] {
+            ProtoVisit::Constant((_,Some(id)),false)=>id,
+            _=>fallback[i],
+        };
+        let item=(n,key,Some(id));
+        assert(visits@[i as int]==name_item(names@,owners@,i as int));
+        assert(item==sweep_name(names@,owners@,fallback@,i as int));
+        extra.push(item);
+        i+=1;
+    }
+    assert(extra@ =~= sweep_name_row(names@,owners@,fallback@));
+    history.append(&mut extra);
+    let count=sweep_identities(history.as_slice(),fixed);
+    (history,count)
+}
+
 proof fn shared_debug_name(before:ProtoState,n:usize,key:u64,data:u64,id:u64,ext:Set<u64>)
     requires n>40,before.1,
              ext.contains(id) || seen(before.2).contains((false,data)),
@@ -709,6 +770,118 @@ fn charge_prototypes(c:&mut StringCensus,src:&[ProtoVisit],Ghost(h):Ghost<Seq<St
         i+=1;
     }
     total
+}
+
+type ConstantRef=(Occurrence,bool);
+
+spec fn constant_row(keys:Seq<ConstantRef>) -> Seq<ProtoVisit> {
+    Seq::new(keys.len(),|i:int| ProtoVisit::Constant(keys[i].0,keys[i].1))
+}
+
+spec fn debug_row(names:Seq<DebugName>,owners:Seq<NameOwner>) -> Seq<ProtoVisit> {
+    Seq::new(names.len(),|i:int| name_item(names,owners,i))
+}
+
+spec fn record_stream(prior:Seq<ProtoVisit>,id:u64,counts:[usize;7],fixed:bool,
+                      keys:Seq<ConstantRef>,names:Seq<DebugName>,owners:Seq<NameOwner>)
+    -> Seq<ProtoVisit>
+{
+    prior.push(ProtoVisit::Head(id,counts,fixed))+constant_row(keys)+debug_row(names,owners)
+}
+
+proof fn common_visits(a:Seq<ProtoVisit>,b:Seq<ProtoVisit>,n:int,h:Seq<StringRef>,ext:Set<u64>)
+    requires
+        0<=n<=a.len(),n<=b.len(),
+        forall |j:int| 0<=j<n ==> (#[trigger] a[j])==b[j],
+    ensures proto_walk(a,n,h,ext)==proto_walk(b,n,h,ext),
+    decreases n
+{
+    if n>0 {
+        common_visits(a,b,n-1,h,ext);
+        assert(a[n-1]==b[n-1]);
+    }
+}
+
+// Each body contains only constants and debug names, so a repeated
+// header disables every following visit up to the next record.
+proof fn repeat_record(prior:Seq<ProtoVisit>,id:u64,counts:[usize;7],fixed:bool,
+                       keys:Seq<ConstantRef>,names:Seq<DebugName>,owners:Seq<NameOwner>,
+                       h:Seq<StringRef>,ext:Set<u64>,n:int)
+    requires
+        prior.len()<n<=prior.len()+1+keys.len()+names.len(),
+        proto_walk(prior,prior.len() as int,h,ext).0.contains(id),
+    ensures ({
+        let before=proto_walk(prior,prior.len() as int,h,ext);
+        let src=record_stream(prior,id,counts,fixed,keys,names,owners);
+        proto_walk(src,n,h,ext)==(before.0,false,before.2,before.3)
+    }),
+    decreases n
+{
+    let src=record_stream(prior,id,counts,fixed,keys,names,owners);
+    let before=proto_walk(prior,prior.len() as int,h,ext);
+    let k=n-1;
+    if k==prior.len() {
+        assert forall |j:int| 0<=j<k implies (#[trigger] prior[j])==src[j] by {};
+        common_visits(prior,src,k,h,ext);
+        assert(src[k]==ProtoVisit::Head(id,counts,fixed));
+        assert(before.0.insert(id) =~= before.0);
+    } else {
+        repeat_record(prior,id,counts,fixed,keys,names,owners,h,ext,k);
+        let j=k-prior.len()-1;
+        if j<keys.len() {
+            assert(src[k]==ProtoVisit::Constant(keys[j].0,keys[j].1));
+        } else {
+            assert(src[k]==name_item(names,owners,j-keys.len()));
+        }
+    }
+    assert(proto_walk(src,n,h,ext)==proto_step(proto_walk(src,k,h,ext),src[k],ext));
+}
+
+fn charge_record(c:&mut StringCensus,mut prior:Vec<ProtoVisit>,id:u64,counts:[usize;7],fixed:bool,
+                 keys:&[ConstantRef],names:&[DebugName],owners:&[NameOwner],Ghost(h):Ghost<Seq<StringRef>>)
+    -> (total:u128)
+    requires
+        usize::MAX<=u64::MAX,obeys_cmp::<u64>(),obeys_cmp_concrete_eq::<u64>(),
+        borrowed_key_ordering_matches::<u64,u64>(),tracks(old(c),h),
+        prior.len()+1+keys.len()+names.len()<=usize::MAX,
+        (prior.len()+1+keys.len()+names.len())*per_item_bound()<=u128::MAX,
+    ensures ({
+        let src=record_stream(prior@,id,counts,fixed,keys@,names@,owners@);
+        let out=proto_walk(src,src.len() as int,h,old(c).external@);
+        let before=proto_walk(prior@,prior.len() as int,h,old(c).external@);
+        &&& tracks(final(c),out.2) && final(c).external@==old(c).external@
+        &&& total==out.3
+        &&& before.0.contains(id) ==> total==before.3 && tracks(final(c),before.2)
+    }),
+{
+    let ghost start=prior@;
+    let ghost ext=c.external@;
+    let mut constants=Vec::new();
+    let mut i=0usize;
+    while i<keys.len()
+        invariant
+            constants.len()==i<=keys.len(),
+            forall |j:int| 0<=j<i ==>
+                (#[trigger] constants@[j])==ProtoVisit::Constant(keys@[j].0,keys@[j].1),
+        decreases keys.len()-i
+    {
+        let (key,flag)=keys[i];
+        constants.push(ProtoVisit::Constant(key,flag));
+        i+=1;
+    }
+    assert(constants@ =~= constant_row(keys@));
+    let (mut debug,_)=project_names(names,owners);
+    assert(debug@ =~= debug_row(names@,owners@));
+    prior.push(ProtoVisit::Head(id,counts,fixed));
+    prior.append(&mut constants);
+    prior.append(&mut debug);
+    assert(prior@==record_stream(start,id,counts,fixed,keys@,names@,owners@));
+    proof {
+        if proto_walk(start,start.len() as int,h,ext).0.contains(id) {
+            repeat_record(start,id,counts,fixed,keys@,names@,owners@,h,ext,prior.len() as int);
+        }
+    }
+    charge_prototypes(c,prior.as_slice(),Ghost(h))
 }
 
 // Thread bytes are supplied by the stack census. The OOM token denotes

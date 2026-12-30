@@ -98,7 +98,7 @@ impl Lua {
                         bytes += strings.charge(super::ByteKey::Shared(Rc::new(name.clone())));
                     }
                 }
-                pending.extend(proto.protos.iter().zip(origin.children.iter()));
+                pending.extend(proto.protos.iter().zip(origin.children().iter()));
             }
         }
         bytes
@@ -640,7 +640,7 @@ fn queue_prototype(function: &super::bytevm::ByteFn, cycle: &mut HostCycle) {
             proto.debug.locals.len(),
         );
         let children = origin
-            .children
+            .children()
             .iter()
             .map(|child| Rc::as_ptr(&child.key))
             .collect();
@@ -664,7 +664,7 @@ fn queue_prototype(function: &super::bytevm::ByteFn, cycle: &mut HostCycle) {
                 strings.record(super::ByteKey::Shared(Rc::new(name.clone())));
             }
         }
-        todo.extend(proto.protos.iter().zip(origin.children.iter()));
+        todo.extend(proto.protos.iter().zip(origin.children().iter()));
     }
     cycle.discover_prototype(Rc::as_ptr(&function.origin.key));
 }

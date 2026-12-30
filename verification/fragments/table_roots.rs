@@ -83,6 +83,66 @@ proof fn evaluated_call(
     assert((scanned+temporary).take(prefix.len() as int) =~= prefix);
 }
 
+// After binding, the lexical slots or register cells contain the
+// current values. A replacement can remove the last reference to an
+// original object. The outer expression's prefix is still an owner.
+proof fn bound_parameters(caller:Seq<u64>, operands:Seq<u64>, current:Seq<u64>, id:u64)
+    ensures
+        ((caller+operands).take(caller.len() as int)+current).contains(id)
+            == (caller.contains(id) || current.contains(id)),
+{
+    assert((caller+operands).take(caller.len() as int) =~= caller);
+    let live=caller+current;
+    if live.contains(id) {
+        let i=choose |i:int| 0<=i<live.len() && live[i]==id;
+        if i<caller.len() {
+            assert(caller[i]==id);
+            assert(caller.contains(id));
+        } else {
+            assert(current[i-caller.len()]==id);
+            assert(current.contains(id));
+        }
+    }
+    if caller.contains(id) {
+        let i=choose |i:int| 0<=i<caller.len() && caller[i]==id;
+        assert(live[i]==id);
+        assert(live.contains(id));
+    }
+    if current.contains(id) {
+        let i=choose |i:int| 0<=i<current.len() && current[i]==id;
+        assert(live[caller.len()+i]==id);
+        assert(live.contains(id));
+    }
+}
+
+// The active frame owns one reference to each cell. A pointer-equal
+// root contributes another. Aliases count all other strong owners,
+// including open upvalues and to-be-closed markers.
+proof fn retired_register(
+    before:Seq<Value>, fixed:Seq<Value>, after:Seq<Value>, spill:Seq<Value>,
+    roots:Seq<u64>, base:int, i:int, cell:u64, owners:nat, aliases:nat,
+)
+    requires
+        0<=base, 0<=i<(before+fixed+after).len(),
+        base+i<roots.len() && roots[base+i]==cell ==> owners>=2+aliases,
+    ensures ({
+        let regs=before+fixed+after;
+        let args=fixed+spill;
+        let retired=before.len()<=i<before.len()+fixed.len()
+            && base+i<roots.len() && roots[base+i]==cell && owners==2
+            && (regs[i] is Object);
+        &&& retired ==> aliases==0
+        &&& retired ==> 0<=i-before.len()<args.len()
+        &&& retired ==> regs[i]==args[i-before.len()]
+        &&& (i<before.len() || before.len()+fixed.len()<=i) ==> !retired
+    }),
+{
+    if before.len()<=i<before.len()+fixed.len() {
+        assert((before+fixed+after)[i]==fixed[i-before.len()]);
+        assert((fixed+spill)[i-before.len()]==fixed[i-before.len()]);
+    }
+}
+
 struct Sequence {
     roots:Roots,
     result:Value,

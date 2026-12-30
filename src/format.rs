@@ -29,15 +29,6 @@ fn digits(input: &mut &[u8]) -> usize {
 
 impl<'a> Spec<'a> {
     fn parse(input: &mut &'a [u8]) -> Result<Self, String> {
-        if input
-            .iter()
-            .take_while(|b| b"-+#0 .123456789".contains(b))
-            .take(21)
-            .count()
-            > 20
-        {
-            return Err("format too long".into());
-        }
         let len = input.iter().take_while(|b| b"-+#0 ".contains(b)).count();
         let (flags, rest) = input.split_at(len);
         *input = rest;
@@ -344,18 +335,11 @@ pub(crate) enum FormatError {
 // beyond the two accepted by a valid specification.
 fn invalid_spec(
     input: &[u8],
+    n: usize,
     position: usize,
     arg: &Value,
     convert: &mut impl FnMut(u8, &Value, bool) -> Result<Vec<u8>, String>,
 ) -> FormatError {
-    let n = input
-        .iter()
-        .take_while(|c| b"-+#0 .123456789".contains(c))
-        .take(21)
-        .count();
-    if n > 20 {
-        return FormatError::Syntax(b"invalid format (too long)".to_vec());
-    }
     let kind = input.get(n).copied().unwrap_or(0);
     // str_format validates integer and decimal arguments before the
     // modifiers. A malformed %s still runs __tostring and checks zeros.
@@ -434,18 +418,31 @@ pub(crate) fn apply_converting(
             let arg = values
                 .next()
                 .ok_or_else(|| FormatError::Argument(position, "no value".into()))?;
-            let original = template;
-            let spec = Spec::parse(&mut template).map_err(|_| {
-                invalid_spec(original, position, arg, &mut |kind, value, malformed| {
-                    convert(FormatStep::Convert(kind, value, malformed, None))
-                })
-            })?;
-            // Lua prepares 120 bytes for every item, or 110 plus
-            // DBL_MAX_10_EXP for %f. Only an untruncated string can
-            // outgrow that space in luaL_addvalue.
-            if spec.kind == b'f' {
+            // getformat reads all modifiers before checkformat decides
+            // whether they are valid. Even a malformed %f needs MAX_ITEMF.
+            let modifiers = template
+                .iter()
+                .take_while(|c| b"-+#0 .123456789".contains(c))
+                .take(21)
+                .count();
+            if modifiers > 20 {
+                return Err(FormatError::Syntax(b"invalid format (too long)".to_vec()));
+            }
+            if template.get(modifiers) == Some(&b'f') {
                 prepare_format(out.len() + 418, &mut capacity, &mut convert)?;
             }
+            let original = template;
+            let spec = Spec::parse(&mut template).map_err(|_| {
+                invalid_spec(
+                    original,
+                    modifiers,
+                    position,
+                    arg,
+                    &mut |kind, value, malformed| {
+                        convert(FormatStep::Convert(kind, value, malformed, None))
+                    },
+                )
+            })?;
             let room = spec.precision.is_none().then_some(capacity - out.len());
             // An error thrown by __tostring belongs to that call, even if
             // its text coincides with a formatter diagnostic.
@@ -464,6 +461,14 @@ pub(crate) fn apply_converting(
                 })?;
             if value.len() > OUTPUT_LIMIT - out.len() {
                 return Err(FormatError::Syntax(b"formatted string too large".to_vec()));
+            }
+            // addquoted appends one character or a short escape at a
+            // time. Every growth therefore uses the geometric capacity,
+            // unlike luaL_addvalue which adds a whole %s in one call.
+            if spec.kind == b'q' {
+                while out.len() + value.len() > capacity {
+                    prepare_format(capacity + 1, &mut capacity, &mut convert)?;
+                }
             }
             out.extend(value);
         }

@@ -572,11 +572,18 @@ fn dispatch_preserves_root_membership_across_transfers_and_retries() {
     assert_eq!(before || (scan && after), before || after);
     assert!(!reuse);
 
-    // The loop restores its mark, retaining only the caller's roots.
-    // An arbitrary retry must rescan and maintain this invariant.
+    // A redirect retains the original transfer. After a Lua bind,
+    // the retry instead starts at the caller's prefix. Either way, the
+    // next target and operands have to be scanned from scratch.
+    let caller = kani::any::<bool>();
+    let bound = kani::any::<bool>();
+    let retained = if bound { caller } else { caller || before };
     let retry = kani::any::<bool>();
     let scan = need_dispatch_scan(&mut reuse);
-    assert_eq!(before || (scan && retry), before || retry);
+    assert_eq!(
+        retained || (scan && retry),
+        caller || (!bound && before) || retry
+    );
     assert!(!reuse);
 }
 

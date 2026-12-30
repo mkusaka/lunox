@@ -744,33 +744,38 @@ impl Frame {
         else {
             return false;
         };
-        if args.is_empty()
-            || !self.regs.get(*a).is_some_and(
-                |cell| matches!(*cell.borrow(), Value::Function(current) if current == *id),
-            )
-            || !(vm.byte_functions.contains_key(id)
-                || vm.functions.get(*id).is_some_and(Option::is_some))
-            || !self
+        let mut moved = false;
+        let first = *a + 1;
+        for (i, cell) in self.regs.iter().enumerate().skip(first).take(args.len()) {
+            if !matches!(
+                *cell.borrow(),
+                Value::Table(_) | Value::Function(_) | Value::Thread(_) | Value::Userdata(_)
+            ) || !vm.roots.temporary(mark, i, cell)
+            {
+                continue;
+            }
+            // Scalar-only calls never need a second function lookup or
+            // instruction decode. Validate once, before the first write.
+            if !moved && !self.direct_lua_call(vm, *a, *id) {
+                return false;
+            }
+            cell.replace(Value::Nil);
+            moved = true;
+        }
+        moved
+    }
+
+    fn direct_lua_call(&self, vm: &Lua, a: usize, id: usize) -> bool {
+        self.regs
+            .get(a)
+            .is_some_and(|cell| matches!(*cell.borrow(), Value::Function(current) if current == id))
+            && (vm.byte_functions.contains_key(&id)
+                || vm.functions.get(id).is_some_and(Option::is_some))
+            && self
                 .pc
                 .checked_sub(1)
                 .and_then(|pc| self.function.proto.code.get(pc))
                 .is_some_and(|word| matches!(Instruction(*word).opcode(), Ok(Opcode::Call)))
-        {
-            return false;
-        }
-        let mut moved = false;
-        let first = *a + 1;
-        for (i, cell) in self.regs.iter().enumerate().skip(first).take(args.len()) {
-            if matches!(
-                *cell.borrow(),
-                Value::Table(_) | Value::Function(_) | Value::Thread(_) | Value::Userdata(_)
-            ) && vm.roots.temporary(mark, i, cell)
-            {
-                cell.replace(Value::Nil);
-                moved = true;
-            }
-        }
-        moved
     }
 
     // lua_error transfers the thrown object out of the argument slot.
@@ -1801,7 +1806,7 @@ impl Lua {
                         self.host_new_closure(id, upvalues.len())?;
                     }
                     let child = ByteFn {
-                        origin: f.origin.children[ins.bx()].clone(),
+                        origin: f.origin.children()[ins.bx()].clone(),
                         proto,
                         upvalues,
                     };
@@ -2005,6 +2010,13 @@ mod tests {
         let captured = frame.regs[2].clone();
         let args = [Value::Table(1), Value::Table(2)];
         assert!(!frame.release_arguments(&vm, &Value::Native("print"), &args));
+        let active = frame.mark.replace(vm.roots.mark());
+        assert!(!frame.release_arguments(&vm, &callee, &args));
+        frame.mark = active;
+        frame.write(0, Value::Nil)?;
+        assert!(!frame.release_arguments(&vm, &callee, &args));
+        assert_eq!(frame.read(1)?, Value::Table(1));
+        frame.write(0, callee.clone())?;
         assert!(frame.release_arguments(&vm, &callee, &args));
         assert_eq!(frame.read(1)?, Value::Nil);
         assert_eq!(*captured.borrow(), Value::Table(2));

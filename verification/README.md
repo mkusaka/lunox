@@ -1642,6 +1642,14 @@ of the preceding long-name count and the number of supplied owners.
 Short names never advance it. A source-only owner list may run out
 before local names. The checker pins the source, upvalue and debug
 local order alongside the decoded long-string registration.
+
+`charge_record` appends one header, its string constants and the
+projected names to a supplied visit prefix. It runs the same census over
+this stream starting from the supplied pre-prototype string history.
+`repeat_record` proves that a previously seen header suppresses the
+entire appended body, even if an unmatched long name or a constant in
+that body would have incurred a new charge. The owner set, byte total
+and string history are preserved. The active flag is cleared.
 The returned string history feeds the table census. The proof takes the owner tokens,
 traversal order, fixed-string tests and input lengths as given and
 requires the record count times the worst per-record cost to fit.
@@ -1735,6 +1743,13 @@ owner handles and the saturating sum. The proof takes stable identity
 tokens as input and checks the occurrence count against replayed slots.
 It assumes the tokens describe those slots and does not verify the
 lifetime semantics of Rust weak references.
+
+`sweep_names` appends the prototype debug-name occurrences to a supplied
+sweep history and runs the same identity counter. It uses the shared
+owner token from `project_names`, even if the payload was already charged
+as a constant. Unmatched names use the supplied temporary owner tokens.
+The proof assumes these tokens describe the newly allocated copies.
+The short-name fixed catalog and content deduplication still apply.
 
 `checked_host_cycle` connects the two stages. On successful replay,
 the charge stream and distinct string count feed the pause proof,
@@ -2615,6 +2630,17 @@ The lemma assumes the operand coverage established by expression
 evaluation. Hook substitutions and retries still use the dispatch scan.
 `tests/lua/evaluated-call.lua` exercises a fresh receiver, a method
 returned by a metamethod, and a sparse open list under collection.
+
+`bound_parameters` proves that restoring the caller prefix before tracing
+the current parameters keeps exactly their combined object membership.
+`retired_register` proves that a cleared argument is in the copied fixed
+interval and has no other strong owner. It assumes accurate reference
+counts and the caller's register partition before any hook edits. The
+checker pins the matching root test and direct Lua call sites. The model
+does not prove hook scheduling, frame construction, or the reference
+count implementation. `tests/lua/live-arguments.lua` observes weak
+references after fixed and variadic parameter writes, a call in a close
+scope, and a coroutine suspension.
 
 For failed writes before callback dispatch, the checker pins the Linux
 sequence branch, the nonraw C API branch and the shared anchor walk.
