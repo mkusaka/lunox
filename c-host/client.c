@@ -239,6 +239,7 @@ static Buffer **copy_slot(lua_State *L, int64_t id) {
     return slot;
 }
 
+_Static_assert(sizeof(luaL_Stream)==16 && _Alignof(luaL_Stream)==8, "stream layout");
 _Static_assert(sizeof(HostObject)==32 && (_Alignof(HostAlign)==8 || _Alignof(HostAlign)==16), "userdata layout");
 _Static_assert(sizeof(Buffer)==24 && sizeof(OwnedExternal)==48, "string layout");
 
@@ -385,6 +386,7 @@ static void send_context(lua_State *L,int64_t tid) {
 }
 
 static int dispatch_hook(lua_State *L, int64_t handle);
+static int foreign_close(lua_State *,int64_t);
 
 static void invoke(lua_State *L, int64_t handle, int resuming) {
     if (!resuming && (handle <= 0 || (uint64_t)handle > owner(L)->count)) abort();
@@ -398,7 +400,8 @@ static void invoke(lua_State *L, int64_t handle, int resuming) {
     volatile int result = -1;
     switch (setjmp(scope)) {
         case 0:
-            if (resuming<0) result=dispatch_hook(L,handle);
+            if (resuming==-2) result=foreign_close(L,handle);
+            else if (resuming<0) result=dispatch_hook(L,handle);
             else if (resuming) {
                 Continuation k=take_k(L,handle);
                 result=k.resume(L,resuming,k.ctx);
@@ -629,9 +632,19 @@ retry_request:
             L->data=small_metadata(L,(size_t)n);
             return value;
         }
+        if (status==209) {
+            int64_t tid;
+            if (n!=8 || !transfer(L->fd,&tid,8,0) || tid<0) abort();
+            invoke(thread_state(L,tid),value,-2);
+            continue;
+        }
+        if (status==208 && !n) {
+            foreign_reply(L,value);
+            continue;
+        }
         if (status == 126) {
             int64_t id=0;
-            if (n && (n!=8 || !transfer(L->fd,&id,8,0) || id<=0)) abort();
+            if (n && (n!=8 || !transfer(L->fd,&id,8,0) || !id)) abort();
             input_reply(L,value,id ? temporary_stream(L,id) : stdin);
             continue;
         }
@@ -1382,7 +1395,7 @@ static void pointer_reply(lua_State *L,int64_t id,unsigned tag) {
     case 9: p=(void *)(uintptr_t)callback_address(L,id);break;
     case 10: { /* FILE* display uses the stream, not the userdata address. */
         HostObject *obj=*object_slot(L,id);
-        if (obj->bytes<obj->offset || obj->bytes-obj->offset!=sizeof(luaL_Stream)) abort();
+        if (!stream_payload_fits(obj->bytes,obj->offset)) abort();
         luaL_Stream *stream=(luaL_Stream *)((unsigned char *)obj+obj->offset);
         if (stream->closef) p=stream->f;
         break;

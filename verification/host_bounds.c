@@ -154,6 +154,18 @@ static void check_userdata(size_t alignment) {
     if (total) {
         assert(total <= (size_t)INT64_MAX && total >= prefix);
         assert(total - prefix == payload);
+        assert(stream_payload_fits(total,prefix) == (payload>=16));
+    }
+}
+
+static void check_stream_payload(void) {
+    size_t bytes=arbitrary_size(), offset=arbitrary_size();
+    unsigned __int128 end=(unsigned __int128)offset+16;
+    int ok=stream_payload_fits(bytes,offset);
+    assert(ok==(offset>=sizeof(HostObject) && offset%8==0 && end<=bytes));
+    if (ok) {
+        assert(offset+16<=bytes);
+        assert(offset!=0);
     }
 }
 
@@ -217,6 +229,7 @@ int main(void) {
     check_decode();
     check_stack();
     check_load();
+    check_stream_payload();
     check_userdata(8);
     check_userdata(16);
     return 0;

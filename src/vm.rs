@@ -2538,6 +2538,42 @@ impl Lua {
         }
     }
 
+    // luaL_typeerror consults __name even for a primitive metatable.
+    // A missing parameter has no type and is distinct from explicit nil.
+    fn base_type_error(
+        &self,
+        name: &str,
+        index: usize,
+        expected: &str,
+        value: Option<&Value>,
+    ) -> String {
+        let kind = match value {
+            None => "no value".to_owned(),
+            Some(v) => match self.metamethod(v, "__name") {
+                Some(Value::Bytes(label)) => {
+                    String::from_utf8_lossy(label.split(|&b| b == 0).next().unwrap_or_default())
+                        .into_owned()
+                }
+                _ => self.diagnostic_type(v),
+            },
+        };
+        self.argument_error(name, index, &format!("{expected} expected, got {kind}"))
+    }
+
+    fn base_table(&self, name: &str, args: &[Value]) -> Result<usize> {
+        match args.first() {
+            Some(Value::Table(id)) => Ok(*id),
+            other => Err(self.base_type_error(name, 1, "table", other)),
+        }
+    }
+
+    fn require_values(&self, name: &str, args: &[Value], count: usize) -> Result<()> {
+        if args.len() < count {
+            return Err(self.argument_error(name, args.len() + 1, "value expected"));
+        }
+        Ok(())
+    }
+
     #[inline(never)]
     fn native_library(&mut self, name: &str, mut args: Values) -> Result<Values> {
         let first = at(&args, 0);
@@ -2551,27 +2587,33 @@ impl Lua {
                 return Err("bad argument #1 to 'tostring' (value expected)".into());
             }
             "tostring" => self.tostring_result(first)?,
-            "rawequal" => binary("==", first, at(&args, 1))?,
+            "rawequal" => {
+                self.require_values(name, &args, 2)?;
+                binary("==", first, at(&args, 1))?
+            }
             "rawlen" => match first {
                 Value::Table(id) => Value::Int(self.len(id)),
                 Value::Bytes(s) => Value::Int(s.len() as i64),
-                _ => return Err("table or string expected".into()),
+                _ => return Err(self.base_type_error(name, 1, "table or string", args.first())),
             },
-            "getmetatable" => self.metatable_of(&first),
+            "getmetatable" => {
+                self.require_values(name, &args, 1)?;
+                self.metatable_of(&first)
+            }
             "setmetatable" => {
-                let id = table_id(first.clone())
-                    .map_err(|_| self.bad_argument(name, 1, "table", &first))?;
+                let id = self.base_table(name, &args)?;
+                let mt = match args.get(1) {
+                    Some(Value::Table(mt)) => Some(*mt),
+                    Some(Value::Nil) => None,
+                    other => return Err(self.base_type_error(name, 2, "nil or table", other)),
+                };
                 if self.metamethod(&first, "__metatable").is_some() {
                     return Err("cannot change a protected metatable".into());
                 }
-                match args.get(1) {
-                    Some(Value::Table(mt)) => {
-                        self.install_metatable(id, *mt);
-                    }
-                    Some(Value::Nil) => {
-                        self.metatables.remove(&id);
-                    }
-                    _ => return Err("nil or table expected".into()),
+                if let Some(mt) = mt {
+                    self.install_metatable(id, mt);
+                } else {
+                    self.metatables.remove(&id);
                 }
                 first
             }
@@ -2706,7 +2748,7 @@ impl Lua {
                 Value::Nil
             }
             "next" => {
-                let tab = &self.tables[table_id(first)?];
+                let tab = &self.tables[self.base_table(name, &args)?];
                 let key = at(&args, 1);
                 let pair = tab.next(if key == Value::Nil {
                     None
@@ -2718,9 +2760,16 @@ impl Lua {
                 }
                 Value::Nil
             }
-            "rawget" => self.get(table_id(first)?, at(&args, 1)),
+            "rawget" => {
+                let id = self.base_table(name, &args)?;
+                self.require_values(name, &args, 2)?;
+                self.get(id, at(&args, 1))
+            }
             "rawset" => {
-                let id = table_id(first)?;
+                let id = self.base_table(name, &args)?;
+                // Validate both arguments before normalizing the key or
+                // mutating the table. An omitted value is not deletion.
+                self.require_values(name, &args, 3)?;
                 let key = Key::writable(at(&args, 1))?;
                 self.raw_set(id, key, at(&args, 2), false)?;
                 Value::Table(id)

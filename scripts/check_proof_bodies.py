@@ -11,6 +11,9 @@ from textwrap import dedent, indent
 
 ROOT = Path(__file__).resolve().parents[1]
 KERNELS = [
+    ("diagnostics", "fragments/retry", "protected_error"),
+    ("vm", "fragments/protected", "at"),
+    ("bytevm", "fragments/continuation", "error_argument"),
     ("debug", "fragments/retry", "overflow_site"),
     ("storage", "deferred", "array_resume"),
     ("coroutine", "fragments/protected", "normal_close_depth"),
@@ -676,6 +679,24 @@ def check(module, model, name):
     if name == "record_close_success":
         signature = "fn record_close_success(active: &mut Option<CloseHandler>, transformed: bool)"
         rust = rust.replace(signature + " {", signature + " -> () {")
+    if name == "error_argument":
+        coroutine = (ROOT / "src/coroutine.rs").read_text(encoding="utf8")
+        direct = """        if matches!(ins.opcode(), Ok(Opcode::Call | Opcode::Tailcall))
+            && let Some(arg) =
+                error_argument(&self.suspension.waiting, ins.a(), ins.b(), self.regs.len())
+            && matches!(*self.regs[arg - 1].borrow(), Value::Native("error"))
+        {
+            self.regs[arg].replace(Value::Nil);
+        }"""
+        raised = """                        if result.is_err()
+                            && matches!(target, Value::Native("error"))
+                            && self.pending_error.is_some()
+                            && let Some(Activation::Lua(frame)) = stack.last()
+                        {
+                            frame.release_error_argument();
+                        }"""
+        if rust.count(direct) != 1 or coroutine.count(raised) != 1:
+            raise ValueError("review failed error argument transfer")
     if name == "normal_close_depth":
         clauses = """        while i != 0
             invariant
@@ -1260,7 +1281,7 @@ def check(module, model, name):
     if name == "restore":
         rust = rust.replace("fn restore(&mut self, mark: Mark) {",
                             "fn restore(&mut self, mark: Mark) -> () {")
-    if name in ("set_host_hook", "frame", "mark", "restore", "finish_mark", "batch", "pop_from", "pause_hook", "take_destination",
+    if name in ("protected_error", "set_host_hook", "frame", "mark", "restore", "finish_mark", "batch", "pop_from", "pause_hook", "take_destination",
                 "threshold", "due", "charges_until_due", "accept", "complete", "evaluate"):
         methods = re.findall(rf"^    (?:pub\(super\) )?fn {name}\(.*?^    \}}$", rust, re.M | re.S)
         if len(methods) != 1:

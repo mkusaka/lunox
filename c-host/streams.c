@@ -87,6 +87,72 @@ static void line_closures(lua_State *L) {
     run(L,"assert(source:close()); source=nil");
 }
 
+typedef struct {
+    luaL_Stream file;
+    int raises;
+} CallerStream;
+
+static int closes;
+static int close_caller_file(lua_State *L) {
+    CallerStream *s=luaL_checkudata(L,1,LUA_FILEHANDLE);
+    assert(!s->file.closef && s->file.f);
+    ++closes;
+    lua_getglobal(L,"io");
+    lua_getfield(L,-1,"type");
+    lua_pushvalue(L,1);
+    lua_call(L,1,1);
+    assert(!strcmp(lua_tostring(L,-1),"closed file"));
+    lua_pop(L,2);
+    assert(!fclose(s->file.f));
+    s->file.f=NULL;
+    if (s->raises) return luaL_error(L,"caller close");
+    lua_pushboolean(L,1);
+    lua_pushinteger(L,91);
+    return 2;
+}
+
+static void caller_file(lua_State *L,int mode) {
+    CallerStream *s=lua_newuserdatauv(L,sizeof(*s),1);
+    *s=(CallerStream){0};
+    if (mode==1) {
+        luaL_getmetatable(L,LUA_FILEHANDLE);
+        assert(lua_setmetatable(L,-2));
+    } else luaL_setmetatable(L,LUA_FILEHANDLE);
+    s->file.f=tmpfile();
+    assert(s->file.f);
+    s->file.closef=close_caller_file;
+    s->raises=mode==1;
+    assert(fputs("2.5 ab\n",s->file.f)>=0 && !fseek(s->file.f,0,SEEK_SET));
+    check_description(L);
+    lua_setglobal(L,"caller");
+}
+
+static void caller_files(lua_State *L) {
+    caller_file(L,0);
+    run(L,"assert(io.type(caller)=='file'); assert(caller:read('n')==2.5); "
+          "assert(caller:lines()()==' ab'); assert(caller:seek('end')==7); "
+          "assert(caller:write('c\\0d')); assert(caller:flush())");
+    lua_getglobal(L,"caller");
+    CallerStream *s=luaL_checkudata(L,-1,LUA_FILEHANDLE);
+    char bytes[3];
+    assert(!fseek(s->file.f,7,SEEK_SET) && fread(bytes,1,3,s->file.f)==3);
+    assert(!memcmp(bytes,"c\0d",3));
+    run(L,"local ok,n=caller:close(); assert(ok and n==91); "
+          "assert(io.type(caller)=='closed file'); assert(not pcall(caller.close,caller))");
+    assert(closes==1 && !s->file.closef);
+    lua_pop(L,1);
+    caller_file(L,1);
+    run(L,"local ok,msg=pcall(io.close,caller); assert(not ok and msg:find('caller close')); "
+          "assert(io.type(caller)=='closed file')");
+    assert(closes==2);
+    caller_file(L,2);
+    run(L,"caller=nil; collectgarbage(); collectgarbage()");
+    assert(closes==3);
+    caller_file(L,3);
+    run(L,"do local f <close> = caller end; assert(io.type(caller)=='closed file')");
+    assert(closes==4);
+}
+
 static int temporary_descriptor(lua_State *L) {
     run(L,"fdfile=assert(io.tmpfile()); assert(fdfile:setvbuf('no')); return fdfile");
     luaL_Stream *s=luaL_checkudata(L,-1,LUA_FILEHANDLE);
@@ -163,6 +229,19 @@ static void virtual_streams(lua_State *L) {
 /* The adapter bounds guest file data. A native descriptor remains under
  * the embedding application's control. Exercise both sides separately. */
 static void descriptor_limits(lua_State *L) {
+    /* Changing the Lua metatable alone must not grant the worker
+     * permission to interpret arbitrary bytes as host pointers. */
+    CallerStream *s=lua_newuserdatauv(L,sizeof(*s),0);
+    *s=(CallerStream){{tmpfile(),close_caller_file},0};
+    assert(s->file.f);
+    lua_pushvalue(L,-1);
+    lua_setglobal(L,"unregistered");
+    run(L,"debug.setmetatable(unregistered,debug.getmetatable(io.stdout)); "
+          "assert(io.type(unregistered)==nil); "
+          "assert(not pcall(unregistered.read,unregistered,1)); "
+          "debug.setmetatable(unregistered,nil)");
+    assert(!closes && !fclose(s->file.f));
+    lua_pop(L,1);
     int fd=temporary_descriptor(L);
     const off_t limit=64*1024*1024;
     run(L,"assert(fdfile:seek('set',64*1024*1024)); "
@@ -205,6 +284,7 @@ int main(int argc,char **argv) {
     assert(!file->closef);
     lua_pop(L,1);
     line_closures(L);
+    caller_files(L);
     descriptor_lifetimes(L);
     virtual_streams(L);
     assert(getc(stdin)=='!');
@@ -221,7 +301,9 @@ int main(int argc,char **argv) {
         "assert(io.read(1024)==string.rep('0',1024)); "
         "assert(io.read(2)=='01'); assert(io.read('a')=='a\\0b'); "
         "assert(io.read(2048)==nil and io.read(0)==nil and io.read('l')==nil and io.read('a')=='')");
+    caller_file(L,4);
     lua_close(L);
+    assert(closes==5);
     puts(" streams ok");
     return 0;
 }

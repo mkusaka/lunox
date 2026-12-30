@@ -652,6 +652,13 @@ impl Lua {
                             };
                             continue;
                         }
+                        if result.is_err()
+                            && matches!(target, Value::Native("error"))
+                            && self.pending_error.is_some()
+                            && let Some(Activation::Lua(frame)) = stack.last()
+                        {
+                            frame.release_error_argument();
+                        }
                         if result.is_err() && self.threads.yield_depth == Some(self.depth + 1) {
                             // Unhandled coroutine errors retain the failing native
                             // frame until coroutine.close releases the stack.

@@ -139,6 +139,22 @@ enum Destination {
     Discard,
 }
 
+fn error_argument(
+    waiting: &Option<Destination>,
+    callee: usize,
+    operands: usize,
+    len: usize,
+) -> Option<usize> {
+    let Some(Destination::Results(start, _)) = waiting else {
+        return None;
+    };
+    if *start != callee || operands == 1 {
+        return None;
+    }
+    let arg = start.checked_add(1)?;
+    if arg < len { Some(arg) } else { None }
+}
+
 pub(super) enum Step {
     HookYield,
     Call(Value, Values, Option<(&'static str, &'static str)>),
@@ -488,6 +504,28 @@ impl Frame {
         }
         for cell in &self.closers.values {
             visit(&cell.borrow());
+        }
+    }
+
+    // lua_error transfers the thrown object out of the argument slot.
+    // A suspended CALL must not keep a second reference after the message
+    // handler has replaced its parameter. A tail transfer may have removed
+    // the frame that actually called error, so check the callee as well.
+    pub(super) fn release_error_argument(&self) {
+        let Some(&word) = self
+            .pc
+            .checked_sub(1)
+            .and_then(|pc| self.function.proto.code.get(pc))
+        else {
+            return;
+        };
+        let ins = Instruction(word);
+        if matches!(ins.opcode(), Ok(Opcode::Call | Opcode::Tailcall))
+            && let Some(arg) =
+                error_argument(&self.suspension.waiting, ins.a(), ins.b(), self.regs.len())
+            && matches!(*self.regs[arg - 1].borrow(), Value::Native("error"))
+        {
+            self.regs[arg].replace(Value::Nil);
         }
     }
 

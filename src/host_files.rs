@@ -3,6 +3,27 @@
 use super::*;
 
 impl Lua {
+    pub(in crate::vm) fn external_file_open(raw: i64) -> Result<bool> {
+        send(208, raw, &[])?;
+        let (op, state, _, data) = receive().map_err(|e| e.to_string())?;
+        if op != "foreign" || !data.is_empty() {
+            return Err("invalid stream state".into());
+        }
+        match state {
+            0 => Ok(false),
+            1 => Ok(true),
+            _ => Err("recursive file stream".into()),
+        }
+    }
+
+    pub(in crate::vm) fn close_c_file(&mut self, raw: i64, args: &[Value]) -> Result<Values> {
+        let mut stack = ApiStack::new(&[], vec![])?;
+        stack.registry = Table(self.registry);
+        stack.values = args.to_vec();
+        send(209, raw, &(self.threads.current as i64).to_le_bytes())?;
+        self.host_session(&mut stack)
+    }
+
     pub(in crate::vm) fn temporary_operation(id: i64, op: i64, value: i64) -> Result<i64> {
         let mut payload = [0; 16];
         payload[..8].copy_from_slice(&op.to_le_bytes());
@@ -90,7 +111,10 @@ impl Lua {
             return Ok(None);
         };
         let raw = handle.wire(Kind::Userdata);
-        if !self.readers.host_streams.contains_key(&id) && peer.files.get(&raw) != Some(&id) {
+        if !self.readers.host_streams.contains_key(&id)
+            && peer.files.get(&raw) != Some(&id)
+            && self.readers.c_files.get(&id) != Some(&raw)
+        {
             return Ok(None);
         }
         let suffix = self.host_suffix(raw, 10, false)?;

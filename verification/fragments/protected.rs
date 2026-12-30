@@ -4,6 +4,23 @@ use super::{CloseStack,Value};
 use vstd::prelude::*;
 
 verus! {
+// Token 0 projects the literal used for a missing protected object.
+// User replies may contain the same string.
+fn bytes(text:&str) -> (out:Value)
+    requires text@=="<no error object>"@,
+    ensures out==Value::Token(0),
+{
+    Value::Token(0)
+}
+
+    fn at(values: &[Value], i: usize) -> (out: Value)
+        ensures out==if i<values.len() {values@[i as int]} else {Value::Nil},
+    {
+        // START RUST
+        values.get(i).cloned().unwrap_or(Value::Nil)
+        // END RUST
+    }
+
 struct Frame {
     closing:Option<usize>,
 }

@@ -143,6 +143,8 @@ pub(super) struct Readers {
     // Public luaL_Stream handles refer to the existing VM channels.
     #[cfg(feature = "c-host")]
     pub(super) host_streams: HashMap<usize, usize>,
+    #[cfg(all(feature = "c-host", target_os = "linux"))]
+    pub(super) c_files: HashMap<usize, i64>,
     usage: Rc<Usage>,
     handles: HashMap<usize, Handle>,
     stdin: Option<Handle>,
@@ -221,6 +223,8 @@ impl Readers {
     pub(super) fn remove(&mut self, id: usize) {
         #[cfg(feature = "c-host")]
         self.host_streams.remove(&id);
+        #[cfg(all(feature = "c-host", target_os = "linux"))]
+        self.c_files.remove(&id);
         // The in-memory output stream may have been replaced by io.output
         // without an explicit close. Publish any pending bytes on collection.
         if let Some(handle) = self.handles.remove(&id)
@@ -243,6 +247,14 @@ impl Readers {
         #[cfg(feature = "c-host")]
         if self.host_streams.contains_key(id) {
             return Some("file");
+        }
+        #[cfg(all(feature = "c-host", target_os = "linux"))]
+        if let Some(raw) = self.c_files.get(id) {
+            return Some(if Lua::external_file_open(*raw).ok()? {
+                "file"
+            } else {
+                "closed file"
+            });
         }
         if self.stdin_id == Some(*id) || self.stderr_id == Some(*id) {
             return Some("file");
@@ -929,6 +941,30 @@ impl Lua {
             if self.metatables.get(id) == Some(&mt))
     }
 
+    // Only explicit C API metatable assignments register foreign bytes.
+    // A guest calling debug.setmetatable cannot mint a C stream.
+    #[cfg(all(feature = "c-host", target_os = "linux"))]
+    pub(super) fn register_c_file(&mut self, id: usize, raw: i64, active: bool) -> Result<()> {
+        if !active {
+            if self.readers.c_files.remove(&id).is_some() {
+                self.readers.handles.remove(&id);
+            }
+            return Ok(());
+        }
+        if !self.readers.c_files.contains_key(&id) {
+            let handle = Cursor::handle(Vec::new(), &self.readers.usage)?;
+            {
+                let mut state = handle.borrow_mut();
+                let cursor = state.as_mut().ok_or("closed file")?;
+                cursor.writable = true;
+                cursor.host_input = Some(-raw);
+            }
+            self.readers.handles.insert(id, handle);
+            self.readers.c_files.insert(id, raw);
+        }
+        Ok(())
+    }
+
     fn add_reader(&mut self, data: Vec<u8>) -> Result<(Value, Handle)> {
         self.readers.usage.check_open(data.len())?;
         let reserved = self.reserve_host_file()?;
@@ -1335,6 +1371,24 @@ impl Lua {
             && let Some(text) = self.host_file_description(*id)?
         {
             return Ok(vec![text]);
+        }
+        #[cfg(all(feature = "c-host", target_os = "linux"))]
+        if let Some(&raw) = self.readers.c_files.get(id) {
+            if !Self::external_file_open(raw)? {
+                return if name == "reader.finish" {
+                    Ok(Vec::new())
+                } else {
+                    Err("attempt to use a closed file".into())
+                };
+            }
+            if matches!(name, "reader.close" | "reader.finish") {
+                let result = self.close_c_file(raw, args)?;
+                return Ok(if name == "reader.finish" {
+                    Vec::new()
+                } else {
+                    result
+                });
+            }
         }
         #[cfg(feature = "c-host")]
         let channel = *self.readers.host_streams.get(id).unwrap_or(id);

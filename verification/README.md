@@ -112,6 +112,15 @@ same proof covers loop transfers, skips and direct jumps. It derives
 the target-entry property before applying `run_tops`. These checks assume
 successful operand validation and do not prove callback control flow.
 
+The unbatched control-flow projection `dispatch_pc` computes the next
+PC from a validated body and one branch decision. It invokes the same
+fetch and jump kernels and derives that the destination is an instruction
+start, or terminates at a return or tail call. `drive` constructs a trace
+from an arbitrary finite sequence of branch decisions and result counts
+that leave space for an eight-bit base. `drive_tops` applies the top
+invariants directly to that trace. Guest decisions and result counts are
+inputs. This does not establish value semantics or loop acceleration.
+
 The same unit verifies `run_tops` for arbitrary finite traces of raw PCs.
 No visited PC can be an arithmetic or EXTRAARG suffix. Edges may fall
 through by one or two words or transfer from a skip, conditional, jump

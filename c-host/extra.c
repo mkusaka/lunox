@@ -150,6 +150,78 @@ static void mutation_cursors(lua_State *L) {
     lua_pop(L,3);
 }
 
+static int resume_cursor(lua_State *L) {
+    return lua_next(L,1) ? 2 : 0;
+}
+
+static void hash_cursors(lua_State *L) {
+    assert(lua_gettop(L)==0);
+    lua_createtable(L,0,32);
+    const struct { lua_Number number; lua_Integer integer; } aliases[] = {
+        {-0.0,0}, {3.0,3}, {0x1p53,9007199254740992LL}, {-0x1p63,LUA_MININTEGER}
+    };
+    for (size_t i=0; i<sizeof aliases/sizeof *aliases; ++i) {
+        lua_pushnumber(L,aliases[i].number);
+        lua_pushboolean(L,1);
+        lua_rawset(L,1);
+        assert(lua_rawgeti(L,1,aliases[i].integer)==LUA_TBOOLEAN);
+        lua_pop(L,1);
+        for (int deleted=0; deleted<=1; ++deleted) {
+            if (deleted) {
+                lua_pushnil(L);
+                lua_rawseti(L,1,aliases[i].integer);
+            }
+            lua_pushcfunction(L,resume_cursor);
+            lua_pushvalue(L,1);
+            lua_pushnumber(L,aliases[i].number);
+            assert(lua_pcall(L,2,0,0)==LUA_ERRRUN);
+            assert(!strcmp(lua_tostring(L,-1),"invalid key to 'next'"));
+            lua_pop(L,1);
+            lua_pushinteger(L,aliases[i].integer);
+            assert(!lua_next(L,1));
+        }
+    }
+
+    const lua_Number floats[] = {0x1p63,-0x1.0000000000001p63,INFINITY,-INFINITY,0.125};
+    for (size_t i=0; i<sizeof floats/sizeof *floats; ++i) {
+        lua_pushnumber(L,floats[i]);
+        lua_pushinteger(L,(lua_Integer)i);
+        lua_rawset(L,1);
+    }
+    lua_pushboolean(L,1);
+    lua_setfield(L,1,"removed");
+    lua_pushnil(L);
+    lua_setfield(L,1,"removed");
+    lua_pushcfunction(L,resume_cursor);
+    lua_pushvalue(L,1);
+    lua_pushliteral(L,"removed");
+    assert(lua_pcall(L,2,0,0)==LUA_OK);
+    for (int i=1;i<=128;++i) {
+        if (i==3) continue;
+        lua_pushboolean(L,1);
+        lua_rawseti(L,1,i);
+    }
+    lua_pushcfunction(L,resume_cursor);
+    lua_pushvalue(L,1);
+    lua_pushliteral(L,"removed");
+    assert(lua_pcall(L,2,0,0)==LUA_ERRRUN);
+    assert(!strcmp(lua_tostring(L,-1),"invalid key to 'next'"));
+    lua_pop(L,1);
+    lua_pushinteger(L,3);
+    assert(lua_next(L,1) && lua_tointeger(L,2)==4);
+    lua_pop(L,2);
+    for (size_t i=0; i<sizeof floats/sizeof *floats; ++i) {
+        lua_pushnumber(L,floats[i]);
+        assert(lua_rawget(L,1)==LUA_TNUMBER && lua_tointeger(L,2)==(lua_Integer)i);
+        lua_pop(L,1);
+        lua_pushcfunction(L,resume_cursor);
+        lua_pushvalue(L,1);
+        lua_pushnumber(L,floats[i]);
+        assert(lua_pcall(L,2,0,0)==LUA_OK);
+    }
+    lua_pop(L,1);
+}
+
 static void check_cursors(lua_State *L) {
     const lua_Number invalid[] = {1.0, -0.0, NAN};
     for (size_t i = 0; i < sizeof invalid / sizeof *invalid; ++i) {
@@ -319,6 +391,7 @@ int main(int argc, char **argv) {
     check_cursors(L);
     redirect_cache(L);
     mutation_cursors(L);
+    hash_cursors(L);
     replacement_globals(L);
     signed_nan(L);
     assert(lua_gettop(L) == 0);

@@ -127,8 +127,42 @@ static int attach_file(lua_State *L,int64_t id,luaL_Stream *view,int temporary) 
     return 1;
 }
 
+/* Only a host-created userdata explicitly assigned the file metatable
+ * through the C API can reach this path. The host owns its stream. */
+static luaL_Stream *foreign_view(lua_State *L,int64_t id) {
+    HostObject *obj=*object_slot(L,id);
+    if (!stream_payload_fits(obj->bytes,obj->offset)) abort();
+    return (luaL_Stream *)((unsigned char *)obj+obj->offset);
+}
+
+static void foreign_reply(lua_State *L,int64_t id) {
+    luaL_Stream *view=foreign_view(L,id);
+    int64_t active=view->closef && view->f;
+    /* A cookie belonging to this same worker would need the worker to
+     * process a nested request while waiting for the current one. */
+    if (active) {
+        for (VirtualFile *f=owner(L)->virtual_files; f; f=f->next)
+            if (!f->temporary && view->f==f->file) active=-1;
+    }
+    unsigned char reply[40]="foreign";
+    memcpy(reply+16,&active,8);
+    if (!transfer(L->fd,reply,sizeof(reply),1)) abort();
+}
+
+static int foreign_close(lua_State *L,int64_t id) {
+    luaL_Stream *view=foreign_view(L,id);
+    lua_CFunction closef=view->closef;
+    view->closef=NULL;
+    return closef ? closef(L) : 0;
+}
+
 /* Never dispatch a nested operation on a cookie while Rust is waiting. */
 static FILE *temporary_stream(lua_State *L,int64_t id) {
+    if (id<0 && id!=INT64_MIN) {
+        luaL_Stream *view=foreign_view(L,-id);
+        if (!view->f || !view->closef) abort();
+        return view->f;
+    }
     for (VirtualFile *f=owner(L)->virtual_files; f; f=f->next) {
         if (f->id==id && f->temporary && f->file) return f->file;
     }
@@ -148,7 +182,8 @@ static void temporary_reply(lua_State *L,int64_t id,int write,size_t len) {
             if (fseeko(file,(off_t)op[1],modes[op[0]])) result=-1;
             else result=ftello(file);
         } else if (op[0]==3) result=fflush(file) ? -1 : 0;
-        else if (op[0]==4) result=ftello(file);
+        else if (op[0]==4) result=id<0 ? 0 : ftello(file);
+        else if (op[0]==5 && id<0) result=0;
         else if (op[0]==5) {
             struct stat info;
             result=fstat(fileno(file),&info) ? -1 : info.st_size;

@@ -36,8 +36,26 @@ spec fn level(d:int,n:int) -> int {
         // END RUST
     }
 
-#[derive(Clone, Copy)]
-struct Reply { ok:bool, value:Value }
+struct Lua;
+impl Lua {
+    pub(super) fn protected_error(value: Value) -> (out: Value)
+        ensures out==if value==Value::Nil {Value::Token(0)} else {value},
+    {
+        // START RUST
+        if value == Value::Nil {
+            super::bytes("<no error object>")
+        } else {
+            value
+        }
+        // END RUST
+    }
+}
+
+struct Reply { ok:bool, value:Value, returns:Vec<Value> }
+
+spec fn selected(rs:Seq<Value>) -> Value {
+    if rs.len()==0 || rs[0]==Value::Nil {Value::Token(0)} else {rs[0]}
+}
 
 struct Attempt { depth:usize, arg:Value }
 
@@ -55,8 +73,8 @@ spec fn trace(d:int,raw:Value,overflow:Value,replies:Seq<Reply>,calls:Seq<Attemp
     })
 }
 
-// A successful reply represents its first return after the protected
-// nil substitution. A failure carries the original pending error object.
+// A successful reply contains the entire returned list. Only a failure
+// uses the raw pending object in the value field, which may be nil.
 fn retry(initial:usize,raw:Value,overflow:Value,exhausted:Value,replies:&[Reply])
     -> (out:(Failure,bool,Vec<Attempt>))
     requires replies.len()>=capacity(initial as int),
@@ -70,7 +88,7 @@ fn retry(initial:usize,raw:Value,overflow:Value,exhausted:Value,replies:&[Reply]
             n==capacity(initial as int) && failure.handled==exhausted
                 && forall |i:int| 0<=i<n ==> !(#[trigger] replies@[i]).ok
         } else {
-            n>0 && replies@[n-1].ok && failure.handled==replies@[n-1].value
+            n>0 && replies@[n-1].ok && failure.handled==selected(replies@[n-1].returns@)
                 && forall |i:int| 0<=i<n-1 ==> !(#[trigger] replies@[i]).ok
         }
     }),
@@ -98,9 +116,10 @@ fn retry(initial:usize,raw:Value,overflow:Value,exhausted:Value,replies:&[Reply]
         assert(calls@[i as int].arg==input(initial as int,raw,overflow,replies@,i as int));
         assert(calls@[i as int].depth==level(initial as int,i+1));
         assert(trace(initial as int,raw,overflow,replies@,calls@));
-        let report=replies[i];
+        let report=&replies[i];
         if report.ok {
-            return (Failure{raw,handled:report.value},false,calls);
+            let handled=Lua::protected_error(super::at(&report.returns,0));
+            return (Failure{raw,handled},false,calls);
         }
         error=report.value;
     }
@@ -124,7 +143,7 @@ spec fn pick(rs:Seq<Reply>,start:int,stop:int,exhausted:Value) -> Value
     decreases stop-start,
 {
     if start>=stop { exhausted }
-    else if rs[start].ok { rs[start].value }
+    else if rs[start].ok { selected(rs[start].returns@) }
     else { pick(rs,start+1,stop,exhausted) }
 }
 
@@ -133,7 +152,7 @@ proof fn first(rs:Seq<Reply>,i:int,stop:int,at:int,exhausted:Value)
         0<=i<=at<=stop<=rs.len(),
         at<stop ==> rs[at].ok,
         forall |j:int| i<=j<at ==> !(#[trigger] rs[j]).ok,
-    ensures pick(rs,i,stop,exhausted)==if at==stop {exhausted} else {rs[at].value},
+    ensures pick(rs,i,stop,exhausted)==if at==stop {exhausted} else {selected(rs[at].returns@)},
     decreases at-i,
 {
     if i<at {

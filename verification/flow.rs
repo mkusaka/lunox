@@ -366,6 +366,7 @@ fn checked_scan(code:&Vec<u32>,operands:&Vec<bool>) -> (ok:bool)
     requires operands.len()==code.len(),
     ensures ok ==> code.len()>0 && admitted(code@,code.len() as int) && shaped(code@)
         && (forall |i:int| 0<=i<code.len() && !suffix(code@[i]) ==> #[trigger] sequential(code@,i))
+        && (forall |i:int| 0<=i<code.len() ==> #[trigger] local_edges(code@,i))
         && (forall |i:int| 0<=i<code.len() ==> #[trigger] safe_edges(code@,i))
         && (forall |i:int| 0<=i<code.len() && !suffix(code@[i]) ==> #[trigger] operands@[i]),
 {
@@ -692,6 +693,7 @@ spec fn body_ok(p:&Node) -> bool {
     &&& forall |i:int| 0<=i<p.code.len() && !suffix(p.code@[i]) ==> #[trigger] sequential(p.code@,i)
     &&& admitted(p.code@,p.code.len() as int)
     &&& shaped(p.code@)
+    &&& forall |i:int| 0<=i<p.code.len() ==> #[trigger] local_edges(p.code@,i)
     &&& forall |i:int| 0<=i<p.code.len() ==> #[trigger] safe_edges(p.code@,i)
     &&& p.flags!=0 ==> p.code.len()>0 && tag(p.code@[0])==83
     &&& p.operands.len()==p.code.len()
@@ -769,10 +771,7 @@ spec fn follows_word(code:Seq<u32>,path:Seq<(usize,usize)>,i:int) -> bool {
     &&& output(code[pc]).is_some() ==> output(code[pc]).unwrap()+path[i].1<=usize::MAX
     &&& if i==0 { pc==0 } else {
         let prev=path[i-1].0 as int;
-        let op=tag(code[prev]);
-        let can_continue=op!=6 && !(56<=op<=67) && !(69<=op<=72) && op!=75;
-        (can_continue && pc==prev+(if wide(code[prev]) { 2int } else { 1int }))
-            || transfers(code,prev,pc)
+        edge(code,prev,pc)
     }
 }
 
@@ -924,4 +923,152 @@ proof fn compose_edges(code:Seq<u32>,i:int)
         Ok(())
         // END RUST
     }
+}
+
+// Project the unbatched interpreter onto its program counter. The
+// outcome of a test (possibly a resumed one) or loop is supplied by
+// the caller. No destination PC or instruction length is supplied.
+verus! {
+spec fn edge(code:Seq<u32>,i:int,j:int) -> bool {
+    let op=tag(code[i]);
+    let can_continue=op!=6 && !(56<=op<=67) && !(69<=op<=72) && op!=75;
+    (can_continue && j==i+(if wide(code[i]) { 2int } else { 1int }))
+        || transfers(code,i,j)
+}
+
+fn dispatch_pc(node:&Node,start:usize,take:bool) -> (dest:Option<usize>)
+    requires body_ok(node), start<node.code.len(), !suffix(node.code@[start as int]),
+    ensures
+        dest.is_none()==(69<=tag(node.code@[start as int])<=72),
+        dest.is_some() ==> edge(node.code@,start as int,dest.unwrap() as int),
+        dest.is_some() ==> dest.unwrap()<node.code.len()
+            && !suffix(node.code@[dest.unwrap() as int]),
+{
+    let code=node.code.as_slice();
+    let ghost i=start as int;
+    let ghost c=code@;
+    assert(safe_edges(c,i));
+    assert(sequential(c,i));
+    assert(paired(c,i));
+    let mut pc=start;
+    let ins=fetch_word(code,&mut pc).unwrap();
+    let op=ins.0&127;
+    match op {
+        69..=72 => return None,
+        6 => {
+            assert(transfers(c,i,i+2));
+            jump_pc(&mut pc,code.len(),1).unwrap();
+        }
+        56 => {
+            assert(transfers(c,i,i+1+delta(ins.0)));
+            jump_pc(&mut pc,code.len(),ins.sj()).unwrap();
+        }
+        57..=67 => {
+            // A conditional has a required JMP. Its presence comes
+            // from the local validator, independently of the outcome.
+            assert(local_edges(c,i));
+            assert(transfers(c,i,i+2));
+            assert(transfers(c,i,i+2+delta(c[i+1])));
+            conditional_edge(code,&mut pc,take).unwrap();
+        }
+        _ if (op==73 || op==77) && take => {
+            assert(transfers(c,i,i+1-bx_of(ins.0)));
+            jump_pc(&mut pc,code.len(),-(ins.bx() as i64)).unwrap();
+        }
+        74 if take => {
+            assert(transfers(c,i,i+2+bx_of(ins.0)));
+            jump_pc(&mut pc,code.len(),ins.bx() as i64+1).unwrap();
+        }
+        75 => {
+            assert(transfers(c,i,i+1+bx_of(ins.0)));
+            jump_pc(&mut pc,code.len(),ins.bx() as i64).unwrap();
+        }
+        _ => {
+            if op==4 || op==19 || (op==78 && ins.0&32768!=0) || (21<=op && op<=45) {
+                fetch_word(code,&mut pc).unwrap();
+                assert(paired(c,i+1));
+            }
+            assert(pc<code.len());
+            assert(paired(c,pc as int));
+            assert(!suffix(c[pc as int]));
+        }
+    }
+    assert(edge(c,i,pc as int));
+    proof { if transfers(c,i,pc as int) { assert(entry(c[pc as int])); } }
+    Some(pc)
+}
+}
+
+verus! {
+// Construct a trace from abstract branch decisions and result counts.
+// Counts leave room for any encoded 8-bit result base. The projection
+// stops at the first return, tail call or the end of the supplied fuel.
+spec fn valid_row(c:Seq<u32>,events:Seq<(bool,usize)>,path:Seq<(usize,usize)>,i:int) -> bool {
+    &&& follows_word(c,path,i)
+    &&& path[i].0<c.len()
+    &&& !suffix(c[path[i].0 as int])
+    &&& path[i].1==events[i].1
+}
+
+spec fn driven(c:Seq<u32>,events:Seq<(bool,usize)>,path:Seq<(usize,usize)>) -> bool {
+    forall |i:int| 0<=i<path.len() ==> #[trigger] valid_row(c,events,path,i)
+}
+
+fn drive(node:&Node,events:&[(bool,usize)]) -> (path:Vec<(usize,usize)>)
+    requires
+        body_ok(node),
+        forall |i:int| 0<=i<events.len() ==> #[trigger] events@[i].1<=usize::MAX-255,
+    ensures
+        path.len()<=events.len(),
+        driven(node.code@,events@,path@),
+        path.len()<events.len() ==> path.len()>0
+            && 69<=tag(node.code@[path@.last().0 as int])<=72,
+{
+    let ghost c=node.code@;
+    assert(paired(c,0));
+    let mut pc=0usize;
+    let mut path:Vec<(usize,usize)>=Vec::new();
+    while path.len()<events.len()
+        invariant
+            c==node.code@, body_ok(node), pc<c.len(), !suffix(c[pc as int]),
+            path.len()<=events.len(),
+            if path.len()==0 { pc==0 } else { edge(c,path@.last().0 as int,pc as int) },
+            forall |i:int| 0<=i<events.len() ==> #[trigger] events@[i].1<=usize::MAX-255,
+            driven(node.code@,events@,path@),
+        decreases events.len()-path.len(),
+    {
+        let k=path.len();
+        let (take,count)=events[k];
+        let ghost before=path@;
+        path.push((pc,count));
+        proof {
+            let w=c[pc as int];
+            assert(((w>>7)&255u32)<=255u32) by(bit_vector);
+            assert(count<=usize::MAX-255);
+            assert(follows_word(c,path@,k as int));
+            assert forall |j:int| 0<=j<path.len() implies #[trigger] valid_row(c,events@,path@,j) by {
+                if j<k { assert(valid_row(c,events@,before,j)); } else { assert(j==k); }
+            }
+            assert(driven(c,events@,path@));
+        }
+        match dispatch_pc(node,pc,take) {
+            None => return path,
+            Some(next) => pc=next,
+        }
+    }
+    path
+}
+
+fn drive_tops(node:&Node,events:&[(bool,usize)])
+    requires
+        body_ok(node),
+        forall |i:int| 0<=i<events.len() ==> #[trigger] events@[i].1<=usize::MAX-255,
+{
+    let path=drive(node,events);
+    assert forall |j:int| 0<=j<path.len() implies #[trigger] follows_word(node.code@,path@,j) by {
+        assert(valid_row(node.code@,events@,path@,j));
+    }
+    proof { trace_prefix(node,path@,path.len() as nat); }
+    run_tops(&node.code,&path);
+}
 }

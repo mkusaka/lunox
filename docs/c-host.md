@@ -153,6 +153,15 @@ and control flow through callbacks.
   descriptor. No host path is resolved. Keep the userdata rooted while
   using the stream on the state owner thread. Close it through Lua or
   its `closef`.
+  A C client can store a `luaL_Stream` at the start of its own userdata
+  and assign the IO library's file metatable through `lua_setmetatable`
+  or `luaL_setmetatable`. Populate both fields before exposing it to Lua.
+  The close callback may reenter Lua, return multiple values or raise.
+  The adapter clears `closef` before calling it. Merely assigning the
+  metatable through Lua's debug library does not register native pointers.
+  Use synchronous stdio streams whose read, write and seek operations
+  do not call back into this state. The adapter rejects a wrapper around
+  its own virtual file cookie to avoid a recursive transport request.
   The [CBMC harness](../verification/host_bounds.c) checks reply sizes
   against C read buffers and progress of successful writes.
   Line iterators expose their file, format count, auto-close flag and

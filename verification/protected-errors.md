@@ -144,9 +144,12 @@ a handler that fails on overflow itself.
 For a sequence of callback reports, `retry` proves the depth and argument
 at each attempt, stopping at the first success or exactly at exhaustion.
 It produces the same `Failure` type consumed by the protected-close proofs.
-The model takes callback results after first-result selection and nil
-normalization, pending error values and overflow text as inputs.
-It does not derive callback behavior or diagnostic source locations.
+The model takes entire return lists, raw pending values and diagnostic
+text as inputs. The production `at` and `protected_error` bodies select
+only the first successful result. A missing result or nil becomes
+`<no error object>`, projected to token zero. Failed attempts pass their
+raw object, including nil, unmodified until the overflow step. The model
+does not derive callback behavior or diagnostic source locations.
 
 ### Failed handler roots
 
@@ -160,9 +163,19 @@ the prior prefix followed by the registered identities from each failed
 handler, even with aliases. Nested register frames preserve that prefix
 and final cleanup restores the original three root vectors. This assumes
 representable lengths and supplied live bindings. It does not establish
-minimal liveness of suspended registers. In particular, a suspended
-throwing activation can still retain the initial argument after a
-coroutine handler clears its own copy.
+minimal liveness of all suspended registers.
+
+[The error argument proof](fragments/continuation.rs) covers the
+direct CALL and TAILCALL path after a native `error` has handed off
+its pending object. A matching results continuation with an argument
+selects exactly the slot after the callee. An explicitly empty argument list, an
+invalid offset, a mismatched callee or a different kind of continuation
+leave all slots unchanged. The register model clears just this duplicate
+and preserves the pending value, PC and continuation. The runtime
+additionally checks the opcode and native target. The weak-value test
+now includes the original error as well as later retries in a coroutine.
+This models distinct register slots, without assumptions about when a
+particular collection runs.
 
 ### A failing normal close
 

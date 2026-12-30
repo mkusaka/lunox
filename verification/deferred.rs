@@ -2092,7 +2092,7 @@ verus! {
 
     // BEGIN LUA NEXT
     // "next" => {
-    //     let tab = &self.tables[table_id(first)?];
+    //     let tab = &self.tables[self.base_table(name, &args)?];
     //     let key = at(&args, 1);
     //     let pair = tab.next(if key == Value::Nil {
     //         None

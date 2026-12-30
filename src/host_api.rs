@@ -21,6 +21,8 @@ mod host_files;
 pub(super) struct Peer {
     #[cfg(target_os = "linux")]
     files: std::collections::HashMap<i64, usize>,
+    #[cfg(target_os = "linux")]
+    caller_userdata: std::collections::HashSet<i64>,
     catalog: usize,
     pub(super) templates: Vec<bool>,
     string_mt: usize,
@@ -379,6 +381,8 @@ impl Lua {
             custom_allocator: false,
             #[cfg(target_os = "linux")]
             files: Default::default(),
+            #[cfg(target_os = "linux")]
+            caller_userdata: Default::default(),
             streams: Default::default(),
             patterns: Default::default(),
             thread_handles: Default::default(),
@@ -1109,6 +1113,8 @@ impl Lua {
                 for handle in peer.disposed.drain(..) {
                     #[cfg(target_os = "linux")]
                     peer.files.remove(&handle);
+                    #[cfg(target_os = "linux")]
+                    peer.caller_userdata.remove(&handle);
                     peer.streams.remove(&handle);
                     send(108, handle, &[])?;
                 }
@@ -1248,6 +1254,14 @@ impl Lua {
                 };
                 let handle = Handle::new(raw).ok_or("invalid userdata handle")?;
                 let id = self.guest_table()?;
+                #[cfg(target_os = "linux")]
+                if size >= std::mem::size_of::<[usize; 2]>() {
+                    self.peer
+                        .as_mut()
+                        .ok_or("no host")?
+                        .caller_userdata
+                        .insert(raw);
+                }
                 self.peer
                     .as_mut()
                     .ok_or("no host")?
@@ -1646,6 +1660,16 @@ impl Lua {
             "setmt" => {
                 let mt = s.pop()?;
                 self.set_raw_metatable(&x, if mt == Nil { None } else { Some(table_id(mt)?) });
+                #[cfg(target_os = "linux")]
+                if let Userdata(id) = x
+                    && let Some(peer) = self.peer.as_ref()
+                    && let Some((handle, _, _)) = peer.objects.get(&id)
+                {
+                    let raw = handle.wire(Kind::Userdata);
+                    if peer.caller_userdata.contains(&raw) {
+                        self.register_c_file(id, raw, self.has_file_metatable(&x))?;
+                    }
+                }
                 n = 1
             }
             "rawlen" => {

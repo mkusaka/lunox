@@ -108,6 +108,13 @@ static inline size_t userdata_bytes(uint16_t slots, size_t align, size_t len) {
     return offset + len;
 }
 
+/* LP64 luaL_Stream has two pointer fields. Zero offset denotes an
+ * internal box and can never be interpreted as a host file. */
+static inline int stream_payload_fits(size_t bytes, size_t offset) {
+    return offset >= sizeof(HostObject) && offset % 8 == 0 &&
+           offset <= bytes && bytes - offset >= 16;
+}
+
 /* A load frame sends contiguous chunks separately. The complete body
  * must fit one signed length before sending any header bytes. */
 static inline int load_fits(size_t source, size_t name, size_t mode, size_t limit) {

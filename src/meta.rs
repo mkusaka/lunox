@@ -436,7 +436,9 @@ impl Lua {
                     return Ok(None);
                 }
             }
-            len = len.checked_add(text.len()).ok_or("string length overflow")?;
+            len = len
+                .checked_add(text.len())
+                .ok_or("string length overflow")?;
             start -= 1;
         }
         if end - start < 3 {

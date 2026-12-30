@@ -369,7 +369,7 @@ fn recursive_handlers_retain_live_slots_until_recovery() -> super::Result<()> {
                 if clear then v=nil end
                 collectgarbage()
                 if count<8 then error({count+1},0) end
-                for i=clear and 2 or 1,7 do
+                for i=1,7 do
                     if clear then
                         assert(weak[i]==nil)
                     else

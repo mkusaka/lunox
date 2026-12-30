@@ -365,3 +365,54 @@ fn instruction_hook(r:&mut Frame,values:Values) -> (word:Instruction)
 
 #[path = "arguments.rs"]
 mod arguments;
+
+verus! {
+spec fn direct_error(waiting:Option<Destination>,callee:usize,operands:usize,len:usize) -> bool {
+    match waiting {
+        Some(Destination::Results(start,_))=>start==callee && operands!=1 && start+1<len,
+        _=>false,
+    }
+}
+
+    fn error_argument(
+        waiting: &Option<Destination>,
+        callee: usize,
+        operands: usize,
+        len: usize,
+    ) -> (out: Option<usize>)
+        ensures
+            out.is_some()==direct_error(*waiting,callee,operands,len),
+            out.is_some() ==> out.unwrap()==callee+1 && 0<out.unwrap()<len,
+    {
+        // START RUST
+        let Some(Destination::Results(start, _)) = waiting else {
+            return None;
+        };
+        if *start != callee || operands == 1 {
+            return None;
+        }
+        let arg = start.checked_add(1)?;
+        if arg < len { Some(arg) } else { None }
+        // END RUST
+    }
+
+// The pending object lives independently after a native error. Clear
+// just the hidden argument copy in a direct suspended CALL or TAILCALL.
+fn release(frame:&mut Frame,callee:usize,operands:usize,error:Value,pending:Value) -> (out:Value)
+    ensures
+        out==pending,
+        final(frame).suspension==old(frame).suspension,
+        final(frame).top==old(frame).top && final(frame).pc==old(frame).pc,
+        final(frame).regs@==if direct_error(old(frame).suspension.waiting,callee,operands,old(frame).regs.len())
+                && old(frame).regs@[callee as int]==error {
+            old(frame).regs@.update(callee+1,Value::Nil)
+        } else {old(frame).regs@},
+{
+    if let Some(arg)=error_argument(&frame.suspension.waiting,callee,operands,frame.regs.len()) {
+        if frame.regs[arg-1]==error {
+            frame.regs.set(arg,Value::Nil);
+        }
+    }
+    pending
+}
+}
