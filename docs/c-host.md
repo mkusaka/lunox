@@ -493,6 +493,11 @@ and control flow through callbacks.
   error or delegate to the original method in either case. The closer
   can edit both pending results for an unchanged substitution. For a
   changed substitution only the new string is present until close ends.
+  If `string.pack` rejects a field after emitting more than 1024 bytes,
+  the partial buffer holds the prior bytes. A protected failure closes
+  it immediately. An unprotected failed resume keeps its editable slot
+  until reset or close. A throwing `__tostring` is evaluated once and
+  keeps the original error value unless a closer replaces it.
   `table.concat`, `utf8.char`, `string.dump`, `string.gsub` and
   `string.pack` use one reservation based on the final byte count.
   `os.date` also accounts for its last 250-byte conversion window.

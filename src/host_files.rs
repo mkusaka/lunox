@@ -423,6 +423,42 @@ impl Lua {
         Ok(())
     }
 
+    // A failed pack retains only the bytes already written. Reserve
+    // their box before building the diagnostic so an earlier allocation
+    // failure has priority. Never repeat value conversions.
+    pub(in crate::vm) fn host_partial_buffer(
+        &mut self,
+        mut args: Values,
+        prefix: &[u8],
+        diagnose: impl FnOnce(&mut Self, Values) -> Result<Values>,
+    ) -> Result<Values> {
+        if prefix.len() <= FILE_BLOCK || !CHANNEL.with(|ch| ch.get().is_some()) {
+            return diagnose(self, args);
+        }
+        args.pop().ok_or("missing inline buffer slot")?;
+        let top = args.len();
+        let count = i64::try_from(prefix.len()).map_err(|_| "packed string too large")?;
+        let (stack, status) = self.begin_host_buffer(Reply::BeginResult, count, &args)?;
+        if status != 1 {
+            self.host_buffer_failure(stack.values, top, status == -1, status)?;
+            return Err("missing partial buffer".into());
+        }
+        let Some(boxed @ Userdata(_)) = stack.values.get(top).cloned() else {
+            return Err("missing partial buffer".into());
+        };
+        send(Reply::ScratchResult, count, prefix)?;
+        if Self::read_box_status()? != 1 {
+            return Err("invalid scratch buffer reply".into());
+        }
+        self.roots.value(&boxed);
+        let outcome = diagnose(self, stack.values);
+        if self.host_format_marker(top, &boxed) {
+            outcome
+        } else {
+            self.unwind(vec![boxed], outcome)
+        }
+    }
+
     fn host_boxed_result(
         &mut self,
         size: usize,

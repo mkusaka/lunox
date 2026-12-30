@@ -53,7 +53,8 @@ impl Lua {
         }
         let mut index = 1;
         let mut interrupted = false;
-        let packed = pack::pack_with(&format, |string| {
+        let mut out = Vec::new();
+        let packed = pack::pack_with(&format, &mut out, |string| {
             let slot = index;
             index += 1;
             if string {
@@ -63,9 +64,17 @@ impl Lua {
             Ok(super::at(&args, slot))
         });
         let value = match packed {
-            Ok(bytes) => bytes,
+            Ok(()) => Value::bytes(out),
             Err(reason) if interrupted => return Err(reason),
-            Err(reason) => return self.pack_failure(name, args, index, reason),
+            Err(reason) => {
+                #[cfg(all(feature = "c-host", target_os = "linux"))]
+                if self.peer.is_some() {
+                    return self.host_partial_buffer(args, &out, |vm, slots| {
+                        vm.pack_failure(name, slots, index, reason)
+                    });
+                }
+                return self.pack_failure(name, args, index, reason);
+            }
         };
         #[cfg(all(feature = "c-host", target_os = "linux"))]
         if self.peer.is_some() {

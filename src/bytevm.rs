@@ -1718,7 +1718,7 @@ impl Lua {
                 }
                 Opcode::Vararg => {
                     let vals = self
-                        .expand_varargs(r.read(b)?, c.checked_sub(1))
+                        .expand_varargs(r.read(b)?, c.checked_sub(1), usize::from(p.max_stack))
                         .map_err(|err| self.instruction_error(r, err))?;
                     r.store_owned(a, c, vals)?;
                     if c == 0 {

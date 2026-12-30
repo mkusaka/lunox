@@ -619,6 +619,14 @@ fn vararg_count(n: i64, wanted: Option<usize>) -> Option<usize> {
     }
 }
 
+fn vararg_width(total: usize, prefix: usize) -> usize {
+    total.saturating_sub(prefix)
+}
+
+fn vararg_space(used: usize, count: usize) -> bool {
+    used <= 1_000_000 && count <= 1_000_000 - used
+}
+
 fn table_id(value: Value) -> Result<usize> {
     match value {
         Value::Table(id) => Ok(id),
@@ -1364,7 +1372,7 @@ impl Lua {
             }
             places.push(place);
         }
-        let values = self.list(env, exprs)?;
+        let values = self.fixed_list(env, exprs, targets.len())?;
         for (i, place) in places.into_iter().enumerate().rev() {
             let value = at(&values, i);
             match place {
@@ -1406,6 +1414,24 @@ impl Lua {
         self.argument_list(env, exprs, None)
     }
 
+    // Like a fixed-width VARARG instruction, only probe as many raw
+    // entries as there are remaining destinations. Even zero validates n.
+    fn fixed_list(&mut self, env: &Env, exprs: &[Expr], count: usize) -> Result<Values> {
+        let Some((last @ Expr::Vararg, prefix)) = exprs.split_last() else {
+            return self.list(env, exprs);
+        };
+        let wanted = Some(vararg_width(count, prefix.len()));
+        if prefix.is_empty() {
+            return self.eval_width(env, last, wanted);
+        }
+        let mut out = Vec::with_capacity(count.max(prefix.len()));
+        for expr in prefix {
+            out.push(self.one(env, expr)?);
+        }
+        out.extend(self.eval_width(env, last, wanted)?);
+        Ok(out)
+    }
+
     fn argument_list(
         &mut self,
         env: &Env,
@@ -1438,17 +1464,41 @@ impl Lua {
         Ok(out)
     }
 
+    // Lua reserves the base stack slot and each activation has a
+    // function slot. Omit unknown source temporaries and native prefixes.
+    fn vararg_top(&self, live: usize) -> usize {
+        let depth = self.debug_state.stack.len();
+        let mut used = 1 + depth + live;
+        for (function, frame) in self
+            .debug_state
+            .stack
+            .iter()
+            .zip(&self.debug_state.locals)
+            .take(depth.saturating_sub(1))
+        {
+            let source = match function {
+                Value::Nil => true,
+                Value::Function(id) => self.functions.get(*id).is_some_and(Option::is_some),
+                _ => false,
+            };
+            used += frame.caller_slots(source);
+        }
+        used
+    }
+
     // Named varargs are mutable tables. Expansion uses raw integer lookup
     // and the current n field, independent of shadowing and metamethods.
-    fn expand_varargs(&self, value: Value, wanted: Option<usize>) -> Result<Values> {
+    fn expand_varargs(&self, value: Value, wanted: Option<usize>, live: usize) -> Result<Values> {
         let id = table_id(value)?;
         let count = match self.get_literal(id, b"n") {
             Value::Int(n) => vararg_count(n, wanted),
             _ => None,
         }
         .ok_or("vararg table has no proper 'n'")?;
-        if count > 1_000_000 {
-            return Err("too many varargs to expand".into());
+        // An open result cannot occupy the entire Lua stack. Fixed
+        // operands instead inspect only the validated prefix above.
+        if wanted.is_none() && !vararg_space(self.vararg_top(live), count) {
+            return Err("stack overflow".into());
         }
         Ok((1..=count)
             .map(|i| self.get(id, Value::Int(i as i64)))
@@ -1507,7 +1557,7 @@ impl Lua {
                 Varargs::Hidden(v) => locals::with_extra(v.as_ref(), |args| at(args, 0)),
                 Varargs::Named(slot) => at(
                     &self
-                        .expand_varargs(slot.borrow().clone(), Some(1))
+                        .expand_varargs(slot.borrow().clone(), Some(1), env.bindings.len())
                         .map_err(|err| self.context(err, env, expr))?,
                     0,
                 ),
@@ -1530,13 +1580,20 @@ impl Lua {
     }
 
     fn eval(&mut self, env: &Env, expr: &Expr) -> Result<Values> {
+        self.eval_width(env, expr, None)
+    }
+
+    fn eval_width(&mut self, env: &Env, expr: &Expr, wanted: Option<usize>) -> Result<Values> {
         let values = self.eval_scoped(expr, |vm| match expr {
             Expr::Call(..) | Expr::Method(..) => vm.eval_call(env, expr),
             Expr::Vararg => match &env.varargs {
                 Varargs::None => Err("unexpected '...'".into()),
-                Varargs::Hidden(v) => Ok(locals::with_extra(v.as_ref(), <[Value]>::to_vec)),
+                Varargs::Hidden(v) => Ok(locals::with_extra(v.as_ref(), |args| {
+                    let count = args.len().min(wanted.unwrap_or(args.len()));
+                    args[..count].to_vec()
+                })),
                 Varargs::Named(slot) => vm
-                    .expand_varargs(slot.borrow().clone(), None)
+                    .expand_varargs(slot.borrow().clone(), wanted, env.bindings.len())
                     .map_err(|err| vm.context(err, env, expr)),
             },
             _ => vm.eval_scalar(env, expr).map(|v| vec![v]),
@@ -2735,7 +2792,7 @@ impl Lua {
                 self.eval_scoped(expr, |vm| vm.eval_call(env, expr))?;
             }
             Stmt::Global(names, exprs) => {
-                let values = self.list(env, exprs)?;
+                let values = self.fixed_list(env, exprs, names.len())?;
                 for (i, name) in names.iter().enumerate().rev() {
                     let globals = env.globals(self);
                     let key = bytes(name);
@@ -2755,7 +2812,7 @@ impl Lua {
                 }
             }
             Stmt::Local(names, exprs) | Stmt::CloseLocal(names, exprs, _) => {
-                let values = self.list(env, exprs)?;
+                let values = self.fixed_list(env, exprs, names.len())?;
                 let closing = if let Stmt::CloseLocal(_, _, index) = stmt {
                     let name = names.get(*index).ok_or("invalid close variable index")?;
                     self.needs_close(name, &at(&values, *index))?
@@ -2919,7 +2976,7 @@ impl Lua {
                 }
             }
             Stmt::ForIn(names, exprs, body) => {
-                let iter = self.list(env, exprs)?;
+                let iter = self.fixed_list(env, exprs, 4)?;
                 self.check_callable(&at(&iter, 0))
                     .map_err(|err| self.context(err, env, &Expr::Nil))?;
                 let mut pending = Vec::new();

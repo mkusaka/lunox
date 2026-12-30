@@ -201,34 +201,37 @@ fn grow(output: &mut Vec<u8>, n: usize) -> Result<()> {
 
 pub(super) fn pack(format: &[u8], args: &[Value]) -> Result<Value> {
     let mut args = args.iter();
-    pack_with(format, |_| {
+    let mut out = Vec::new();
+    pack_with(format, &mut out, |_| {
         args.next()
             .cloned()
             .ok_or_else(|| "missing value to pack".into())
-    })
+    })?;
+    Ok(Value::bytes(out))
 }
 
 // The VM supplies values on demand. A numeric argument is converted in
 // place only after all preceding fields and padding have succeeded.
+// The caller retains the initialized prefix if a later field fails.
 pub(crate) fn pack_with(
     format: &[u8],
+    out: &mut Vec<u8>,
     mut next: impl FnMut(bool) -> Result<Value>,
-) -> Result<Value> {
+) -> Result<()> {
     let mut fields = Format::new(format);
-    let mut out = Vec::new();
     while let Some(f) = fields.next(out.len())? {
-        grow(&mut out, f.pad)?;
+        grow(out, f.pad)?;
         if f.len > MAX_OUTPUT - out.len() {
             return Err("packed string too long".into());
         }
         if f.kind == b'x' {
-            grow(&mut out, f.len)?;
+            grow(out, f.len)?;
             continue;
         }
         let value = &next(matches!(f.kind, b'c' | b'z' | b's'))?;
         match f.kind {
-            b'f' => f.write(&mut out, (as_float(value)? as f32).to_bits().into()),
-            b'n' | b'd' => f.write(&mut out, as_float(value)?.to_bits().into()),
+            b'f' => f.write(out, (as_float(value)? as f32).to_bits().into()),
+            b'n' | b'd' => f.write(out, as_float(value)?.to_bits().into()),
             b'c' | b'z' | b's' => {
                 let Bytes(bytes) = value else {
                     return Err("string expected".into());
@@ -245,7 +248,7 @@ pub(crate) fn pack_with(
                         1
                     }
                     _ => {
-                        f.write_integer(&mut out, bytes.len() as i64)
+                        f.write_integer(out, bytes.len() as i64)
                             .map_err(|_| "string length does not fit in given size")?;
                         0
                     }
@@ -254,12 +257,12 @@ pub(crate) fn pack_with(
                     return Err("packed string too long".into());
                 }
                 out.extend_from_slice(bytes);
-                grow(&mut out, trailing)?;
+                grow(out, trailing)?;
             }
-            _ => f.write_integer(&mut out, integer(value)?)?,
+            _ => f.write_integer(out, integer(value)?)?,
         }
     }
-    Ok(Value::bytes(out))
+    Ok(())
 }
 
 pub(crate) fn packsize(format: &[u8]) -> Result<Value> {

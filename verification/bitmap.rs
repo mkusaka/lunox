@@ -4548,6 +4548,83 @@ fn sweep_after_drain(
         }
     }
 
+    // Recover the complete output slice for a specified protected frame.
+    // In particular, an empty saved row still shadows lexical bindings.
+    proof fn saved_parent_row(f:Seq<Value>,frames:Seq<HostLocals>,
+                              p:Seq<(usize,Vec<Value>)>,i:int)
+        requires
+            ordered_parents(p,f.len() as int),
+            0<=i<p.len(),
+        ensures ({
+            let d=p[i].0 as int;
+            let prior=suspended_slots(f,frames,p,d-1);
+            let out=suspended_slots(f,frames,p,d);
+            &&& prior.0==i && out.0==i+1
+            &&& out.1==prior.1.push(f[d-1])+p[i].1@
+        }),
+    {
+        let d=p[i].0 as int;
+        assert(1<=d<=f.len());
+        parent_cursor(f,frames,p,d-1);
+        let prior=suspended_slots(f,frames,p,d-1);
+        let k=prior.0;
+        assert(k<=i);
+        if k<i {
+            assert(p[k].0<p[i].0);
+            assert(p[k].0>d-1);
+            assert(false);
+        }
+        assert(k==i);
+    }
+
+    // Appending the interrupted callee preserves the cursor precondition.
+    // The caller is at depth d; older boundaries are strictly shallower.
+    proof fn park_nested(outer:Seq<(usize,Vec<Value>)>,d:usize,row:Vec<Value>,
+                         inner:Seq<(usize,Vec<Value>)>,end:int)
+        requires
+            1<=d<=end,
+            ordered_parents(outer,d-1),
+            ordered_parents(inner,end),
+            forall |i:int| 0<=i<inner.len() ==> d<(#[trigger] inner[i]).0,
+        ensures ordered_parents(outer.push((d,row))+inner,end),
+    {
+        let all=outer.push((d,row))+inner;
+        let k=outer.len() as int;
+        assert forall |i:int| 0<=i<all.len() implies
+            1<=(#[trigger] all[i]).0<=end by {
+            if i<k {
+                assert(all[i]==outer[i]);
+            } else if i==k {
+                assert(all[i]==(d,row));
+            } else {
+                assert(all[i]==inner[i-k-1]);
+            }
+        }
+        assert forall |i:int,j:int| 0<=i<j<all.len() implies
+            (#[trigger] all[i]).0<(#[trigger] all[j]).0 by {
+            if i<k {
+                assert(all[i]==outer[i]);
+                assert(all[i].0<d);
+            } else if i==k {
+                assert(all[i]==(d,row));
+            } else {
+                assert(all[i]==inner[i-k-1]);
+            }
+            if j<k {
+                assert(all[j]==outer[j]);
+                assert(outer[i].0<outer[j].0);
+            } else if j==k {
+                assert(all[j]==(d,row));
+            } else {
+                assert(all[j]==inner[j-k-1]);
+                assert(d<all[j].0);
+                if k<i {
+                    assert(inner[i-k-1].0<inner[j-k-1].0);
+                }
+            }
+        }
+    }
+
     spec fn caller_cells(functions:Seq<Value>,frames:Seq<HostLocals>,
                          parents:Seq<(usize,Vec<Value>)>,widths:Seq<usize>)
         -> Seq<(Value,usize)>

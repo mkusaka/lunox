@@ -1593,8 +1593,15 @@ the proof consumes one saved C row instead of the lexical bindings.
 For strictly increasing protection depths in the caller range,
 `parent_cursor` proves after every frame that the consumed rows are
 exactly those at or below that depth. All are consumed by the end.
-The projection assumes complete debug and capture snapshots, ordered
-protection depths and representable tokens.
+`saved_parent_row` proves that each matching boundary appends its
+function and exactly the saved values, even for an empty argument row.
+`park_nested` proves the ordering invariant survives appending a callee
+when the interrupted caller's depth lies strictly between older and
+deeper boundaries. The checker pins that depth, the argument prefix
+and the append order. The projection assumes complete debug and capture
+snapshots, correct relative depth bounds and representable tokens.
+The C regression checks step counts for distinct and shared tables
+parked at two or three depths, then the reverse continuation order.
 
 `host_transcript` replays a sequence of table snapshots. The next ID
 must match the top of the pending stack. The initial graph must drain
@@ -2199,7 +2206,17 @@ values. Positive indices beyond the end select an empty suffix. Zero,
 out-of-range negative indices and unavailable prefixes require fallback.
 For named varargs, `vararg_count` checks the Lua 5.5 integer range
 before truncating the raw reads to the requested width. Every one-based
-index is within the declared count. Source checks tie both evaluators
+index is within the declared count. `vararg_width` computes the number
+of destinations left after the fixed prefix, including zero. Even a
+discarded tail validates the raw count after evaluating that prefix.
+For open lists, `vararg_space` proves the one-million-slot limit for any
+given stack projection without a wrapping sum. The projection includes
+the reserved slot, each active function, saved register call offsets,
+hidden register argument prefixes and current registers or source
+bindings. Unrepresented native prefixes and source temporaries may
+reduce the true remaining space. The correspondence of these projected
+depths to the complete reference stack remains open.
+Source checks tie both evaluators
 to the live parameter slot and raw table lookup, including the lexical
 binding root. These checks do not prove `Rc` identity, GC scheduling,
 the table implementation or allocation success.

@@ -28,6 +28,27 @@ verus! {
         // END RUST
     }
 
+    fn vararg_width(total: usize, prefix: usize) -> (out: usize)
+        ensures
+            out == if prefix < total {total-prefix} else {0},
+            out > 0 ==> prefix+out == total,
+            out == 0 <==> total <= prefix,
+    {
+        // START RUST
+        total.saturating_sub(prefix)
+        // END RUST
+    }
+
+    fn vararg_space(used: usize, count: usize) -> (fits: bool)
+        ensures
+            fits <==> used + count <= 1000000,
+            !fits ==> used + count > 1000000,
+    {
+        // START RUST
+        used <= 1_000_000 && count <= 1_000_000 - used
+        // END RUST
+    }
+
 // Every raw integer probe is representable and within the declared count.
 proof fn vararg_index(n:i64, count:usize, i:usize)
     requires count <= n <= 1073741823, i < count,

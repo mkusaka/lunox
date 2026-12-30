@@ -186,6 +186,8 @@ KERNELS = [
     ("gc", "concat", "charge"),
     ("validate", "concat", "register_span"),
     ("vm", "selection", "select_offset"),
+    ("vm", "selection", "vararg_space"),
+    ("vm", "selection", "vararg_width"),
     ("vm", "selection", "vararg_count"),
     ("vm", "selection", "selector_prefix"),
     ("vm", "assignment", "assignment_conflict"),
@@ -925,13 +927,30 @@ def check(module, model, name):
                 };"""
         if rust.count(parts) != 1:
             raise ValueError("review loadbuffer mode, name and source ownership")
+    if name == "vararg_space":
+        compact = "".join(rust.split())
+        if (compact.count("ifwanted.is_none()&&!vararg_space(self.vararg_top(live),count){") != 1
+                or compact.count("used+=frame.caller_slots(source);") != 1):
+            raise ValueError("review open vararg capacity and stack projection")
+    if name == "vararg_width":
+        compact = "".join(rust.split())
+        if any(compact.count(edge) != count for edge, count in (
+            ("self.fixed_list(env,exprs,targets.len())?", 1),
+            ("self.fixed_list(env,exprs,names.len())?", 2),
+            ("self.fixed_list(env,exprs,4)?", 1),
+            ("letSome((last@Expr::Vararg,prefix))=exprs.split_last()else{", 1),
+            ("letwanted=Some(vararg_width(count,prefix.len()));", 1),
+            ("self.eval_width(env,last,wanted)", 2),
+            ("self.eval_width(env,expr,None)", 1),
+        )):
+            raise ValueError("review fixed-width and open vararg consumers")
     if name == "vararg_count":
         compact = "".join(rust.split())
         uses = (
             'env.bind(name,value);letslot=env.locals.get(name).ok_or("missingvarargbinding")?;'
             'env.varargs=Varargs::Named(slot.clone());',
-            'Varargs::Named(slot)=>at(&self.expand_varargs(slot.borrow().clone(),Some(1))',
-            'Varargs::Named(slot)=>vm.expand_varargs(slot.borrow().clone(),None)',
+            'Varargs::Named(slot)=>at(&self.expand_varargs(slot.borrow().clone(),Some(1),env.bindings.len())',
+            'Varargs::Named(slot)=>vm.expand_varargs(slot.borrow().clone(),wanted,env.bindings.len())',
             'letid=table_id(value)?;letcount=matchself.get_literal(id,b"n"){'
             'Value::Int(n)=>vararg_count(n,wanted),_=>None,}',
             'Ok((1..=count).map(|i|self.get(id,Value::Int(iasi64))).collect())',
@@ -940,7 +959,7 @@ def check(module, model, name):
         regs = "".join((ROOT / "src/bytevm.rs").read_text().split())
         if (any(compact.count(edge) != 1 for edge in uses)
                 or gc.count("self.slots.extend(env.bindings.iter().map(|(_,s)|s.clone()));") != 1
-                or regs.count("self.expand_varargs(r.read(b)?,c.checked_sub(1))") != 1):
+                or regs.count("self.expand_varargs(r.read(b)?,c.checked_sub(1),usize::from(p.max_stack))") != 1):
             raise ValueError("review live named vararg slots, roots and raw reads")
     if name == "selector_prefix":
         split = """                let Some(start) = selector_prefix(i, args.len()) else {
@@ -1527,6 +1546,48 @@ def check(module, model, name):
         api = (ROOT / "src/test_api.rs").read_text(encoding="utf8")
         if api.count(saved_values) != 1:
             raise ValueError("review suspended C caller stack projection")
+        parent_depth = """        let original = self.debug_state.stack.len();
+        let mut frames = vec![Activation::Protected(handler, Some(original))];
+        let depth = self.threads.yield_depth.replace(self.depth + 1);
+        let result = self.run_protected_stack(&mut frames, ByteExit::TailCall(target, args));
+        self.threads.yield_depth = depth;
+        match result {
+            Ok(Stop::Yield(values)) => {
+                self.threads.peer_callee = frames;
+                Ok((true, values))
+            }"""
+        parent_append = """        continuation.trace(|v| self.roots.value(v));
+        stack.push(Activation::Api(continuation));
+        #[cfg(feature = "c-host")]
+        if !self.threads.peer_callee.is_empty() {
+            let mut callee = std::mem::take(&mut self.threads.peer_callee);
+            self.activate_stack(&mut callee);
+            stack.append(&mut callee);
+        }"""
+        parent_slots = """        let args = s.values.split_off(base + 1);
+        let target = s.pop()?;
+        let handler = (handler != Nil).then_some(handler);
+        let previous = std::mem::take(&mut self.handler_exhausted);
+        let result = self.host_nested_call(target, args, handler);
+        let exhausted = std::mem::replace(&mut self.handler_exhausted, previous);
+        let (paused, mut values) = result?;
+        if paused {
+            let slots = std::mem::replace(s, ApiStack::new(&[], vec![])?);
+            let frame = super::test_api::ApiContinuation::peer_call(
+                slots,
+                std::mem::take(closing),
+                handle,
+                results,
+                protected,
+            );
+            self.threads.api_request = Some((None, Box::new(frame)));
+            self.debug_state.native_yield = true;
+            return Ok((1, values));
+        }"""
+        host_calls = (ROOT / "src/host_api.rs").read_text(encoding="utf8")
+        if (coroutine.count(parent_depth) != 1 or coroutine.count(parent_append) != 1
+                or host_calls.count(parent_slots) != 1):
+            raise ValueError("review parked C slots, protection depth and nested callee order")
         thread_row = """    pub(super) fn host_step_row(
         &self,
         id: usize,
@@ -5144,7 +5205,7 @@ let method = method?;
                 Varargs::Hidden(v) => locals::with_extra(v.as_ref(), |args| at(args, 0)),
                 Varargs::Named(slot) => at(
                     &self
-                        .expand_varargs(slot.borrow().clone(), Some(1))
+                        .expand_varargs(slot.borrow().clone(), Some(1), env.bindings.len())
                         .map_err(|err| self.context(err, env, expr))?,
                     0,
                 ),

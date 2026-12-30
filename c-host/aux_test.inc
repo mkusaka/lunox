@@ -314,6 +314,26 @@ static void aux_binary_hook(lua_State *L, lua_Debug *ar) {
     assert(lua_setlocal(L, &frame, ar->ftransfer));
 }
 
+static void aux_vararg_capacity(lua_State *L) {
+    int original = lua_gettop(L);
+    const char src[] = "return function(width,...values) values.n=width; return ... end";
+    assert(luaL_loadbuffer(L, src, sizeof(src)-1, "=capacity") == LUA_OK);
+    assert(lua_pcall(L, 0, 1, 0) == LUA_OK);
+    /* The function, width and named table already occupy stack slots. */
+    const lua_Integer widths[] = {999997, 1000000, 1073741823, 1073741824};
+    for (size_t i = 0; i < sizeof(widths) / sizeof(widths[0]); ++i) {
+        lua_pushvalue(L, -1);
+        lua_pushinteger(L, widths[i]);
+        assert(lua_pcall(L, 1, LUA_MULTRET, 0) == LUA_ERRRUN);
+        const char *message = lua_tostring(L, -1);
+        assert(message && strstr(message, widths[i] == 1073741824
+            ? "vararg table has no proper 'n'" : "stack overflow"));
+        lua_pop(L, 1);
+    }
+    lua_pop(L, 1);
+    assert(lua_gettop(L) == original);
+}
+
 static void aux_binary_transfers(lua_State *L) {
     const char src[] = "local p=string.pack('Bc2',65,12); "
                        "local a,b=string.unpack('B',123); "
@@ -1140,6 +1160,59 @@ static void suspended_c_collector_steps(void) {
     }
 }
 
+static int layer_depth, layer_count, layer_alias, layer_protected;
+
+static int return_gc_layer(lua_State *L, int status, lua_KContext ctx) {
+    assert(status==LUA_YIELD && ctx==layer_depth);
+    --layer_depth;
+    int n=lua_gettop(L);
+    assert(n==3 || n==6);
+    for (int i=1;i<=n;++i) assert(lua_istable(L,i));
+    return 0;
+}
+
+static int park_gc_layer(lua_State *L) {
+    if (layer_depth==layer_count) return lua_yield(L,0);
+    ++layer_depth;
+    int n=layer_depth==layer_count ? 0 : lua_gettop(L);
+    lua_pushcfunction(L,park_gc_layer);
+    for (int i=1;i<=n;++i) {
+        if (layer_alias) lua_pushvalue(L,i);
+        else lua_createtable(L,(i-1)*3,0);
+    }
+    if (layer_protected) lua_pcallk(L,n,0,0,layer_depth,return_gc_layer);
+    else lua_callk(L,n,0,layer_depth,return_gc_layer);
+    abort(); /* Every chain must suspend. */
+}
+
+static void suspended_parent_steps(void) {
+    /* Lua 5.5.1 steps for one, two or three distinct sets of 3/6 tables.
+     * Forwarding the same set walks all parents but marks each table once. */
+    static const int charges[][2]={{18,21},{21,27},{24,34}};
+    for (layer_count=2;layer_count<=3;++layer_count)
+    for (layer_alias=0;layer_alias<=1;++layer_alias)
+    for (layer_protected=0;layer_protected<=1;++layer_protected)
+    for (int count=3;count<=6;count+=3) {
+        lua_State *L=luaL_newstate();
+        assert(L);
+        lua_gc(L,LUA_GCINC);
+        lua_gc(L,LUA_GCSTOP);
+        lua_gc(L,LUA_GCPARAM,LUA_GCPSTEPMUL,100);
+        lua_State *T=lua_newthread(L);
+        lua_pushcfunction(T,park_gc_layer);
+        for (int j=0;j<count;++j) lua_createtable(T,j*3,0);
+        int n=0;
+        layer_depth=0;
+        assert(lua_resume(T,L,count,&n)==LUA_YIELD && !n);
+        lua_gc(L,LUA_GCPARAM,LUA_GCPSTEPSIZE,8);
+        lua_gc(L,LUA_GCCOLLECT);
+        assert(forced_cycle(L)==charges[layer_alias ? 0 : layer_count-1][count==6]);
+        assert(lua_status(T)==LUA_YIELD && !lua_gettop(T));
+        assert(lua_resume(T,L,0,&n)==LUA_OK && !n && !layer_depth);
+        lua_close(L);
+    }
+}
+
 static void standard_yield_slots(void) {
     /* coroutine.yield leaves its results in editable C temporaries
      * above the suspended Lua caller without creating a continuation. */
@@ -1176,6 +1249,7 @@ static void standard_yield_slots(void) {
 }
 
 static void collector_steps(void) {
+    suspended_parent_steps();
     standard_yield_slots();
     suspended_c_collector_steps();
     suspended_lua_collector_steps();
@@ -1529,6 +1603,7 @@ static void aux_test(lua_State *L) {
     aux_tail_calls(L);
     aux_tail_hooks(L);
     aux_native_transfers(L);
+    aux_vararg_capacity(L);
     aux_binary_transfers(L);
     aux_protected_slots(L);
     aux_vararg_transfers(L);

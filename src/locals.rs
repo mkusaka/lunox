@@ -325,6 +325,36 @@ impl Locals {
         }
     }
 
+    // Lower bound for the part of this frame below its callee. For
+    // ordinary register calls the saved A operand is the exact cut.
+    pub(super) fn caller_slots(&self, source: bool) -> usize {
+        use crate::opcode::{Instruction, Opcode};
+        let extra = self
+            .extra
+            .as_ref()
+            .and_then(|args| args.try_borrow().ok())
+            .map_or(0, |args| args.len());
+        if let Some(view) = &self.view {
+            let proto = &view.function.proto;
+            let visible = match proto.code.get(view.pc).copied().map(Instruction) {
+                Some(i) if matches!(i.opcode(), Ok(Opcode::Call | Opcode::Tailcall)) => {
+                    i.a().min(view.limit)
+                }
+                _ => 0,
+            };
+            if proto.flags & 1 != 0 {
+                // Hidden extras relocate the function and fixed arguments.
+                return visible + 1 + usize::from(proto.num_params) + extra;
+            }
+            return visible;
+        }
+        if source {
+            self.bindings.len() + extra
+        } else {
+            0
+        }
+    }
+
     pub(super) fn hook_registers(&self) -> Option<Rc<Vec<Slot>>> {
         self.view.as_ref().map(|view| view.regs.clone())
     }

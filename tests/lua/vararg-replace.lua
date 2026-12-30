@@ -92,3 +92,59 @@ debug.sethook(function()
 end, "c")
 local released, visible, expanded = after_hook(5, 6)
 assert(released and visible == 64 and expanded == 64)
+
+-- A huge valid n must never cause an open expansion in a fixed list.
+local function fixed(...values)
+    values.n = 1073741823
+    local a, b, c = ...
+    assert(a == 31 and b == 32 and c == nil)
+    a, b = 99, ...
+    assert(a == 99 and b == 31)
+    a = 77, ...
+    assert(a == 77)
+    values[1] = function() end
+    for _ in ... do error("unexpected iteration") end
+end
+fixed(31, 32)
+
+local function discarded(...values)
+    values.n = -1
+    local function first()
+        error("prefix wins", 0)
+    end
+    local a = first(), ...
+    return a
+end
+local ok, err = pcall(discarded, 1)
+assert(not ok and err == "prefix wins")
+
+local function zero(...values)
+    values.n = -1
+    local a = 3, ...
+    return a
+end
+local valid, reason = pcall(zero, 1)
+assert(not valid and reason:match("vararg table has no proper 'n'$"))
+
+local effects = 0
+local function during_prefix(...values)
+    values.n = 0
+    local function invalidate()
+        effects = effects + 1
+        values.n = false
+        return 9
+    end
+    local x = invalidate(), ...
+    return x
+end
+local passed, message = pcall(during_prefix, 1)
+assert(not passed and effects == 1 and message:match("vararg table has no proper 'n'$"))
+
+local function open(width, ...values)
+    values.n = width
+    return ...
+end
+for _, width in ipairs({1000000, 1000001, 1073741823}) do
+    local success, failure = pcall(open, width, 1)
+    assert(not success and failure:match("stack overflow$"))
+end

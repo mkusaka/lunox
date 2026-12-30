@@ -1023,6 +1023,85 @@ static void edited_comparison_failure(void) {
     }
 }
 
+/* A later invalid field leaves the earlier bytes in a closeable box.
+ * The direct resume exposes the marker while pcall closes it immediately. */
+static void partial_format_close(void) {
+    lua_State *L=luaL_newstate();
+    assert(L);
+    luaL_openlibs(L);
+    assert(!luaL_dostring(L,
+        "local text=string.rep('X',1100)\n"
+        "local mt=debug.getregistry()['_UBOX*']\n"
+        "local old=mt.__close\n"
+        "local count,last=0,nil\n"
+        "mt.__close=function(box,e)\n"
+        " count=count+1; last=e; old(box,e)\n"
+        "end\n"
+        "local token,side={},0\n"
+        "local obj=setmetatable({},{__tostring=function()\n"
+        " side=side+1\n"
+        " error(token,0)\n"
+        "end})\n"
+        "local function check(n,item,box,...)\n"
+        " local before=count\n"
+        " local fmt=text:sub(1,n)..item\n"
+        " local ok,e=pcall(string.format,fmt,...)\n"
+        " assert(not ok and count==before+box,item..' '..n)\n"
+        " if box>0 then assert(e==last,item) end\n"
+        " return e\n"
+        "end\n"
+        "check(904,'%d',0)\n"
+        "check(905,'%d',1)\n"
+        "check(904,'%!',0,1)\n"
+        "check(905,'%!',1,1)\n"
+        "check(606,'%f',0,{})\n"
+        "check(607,'%f',1,{})\n"
+        "check(1100,'%q',1,{})\n"
+        "check(905,'%.2s',1,'a\\0b')\n"
+        "assert(check(905,'%s',1,obj)==token and side==1)\n"
+        "collectgarbage(); collectgarbage()\n"
+        "assert(count==6 and side==1)\n"
+        "mt.__close=old\n"));
+    lua_close(L);
+}
+
+static void partial_pack_close(void) {
+    for (int edit=0;edit<2;edit++) {
+        lua_State *L=luaL_newstate();
+        assert(L);
+        luaL_openlibs(L);
+        lua_State *T=lua_newthread(L);
+        assert(luaL_dostring(T,
+            "text=string.rep('x',1100); bad='a\\0b'; order=''; "
+            "local mt=debug.getregistry()['_UBOX*']; local old=mt.__close; "
+            "mt.__close=function(box,e) order=order..'b'; message=e; old(box,e) end; "
+            "nextbox=setmetatable({},{__close=function(_,e) order=order..'r'; message=e end}); "
+            "return string.pack,'c1100z',text,bad"
+        )==LUA_OK);
+        int n=0;
+        assert(lua_resume(T,L,3,&n)==LUA_ERRRUN);
+        assert(n==8 && n==lua_gettop(T) && lua_isnil(T,4));
+        assert(lua_type(T,5)==LUA_TUSERDATA && lua_rawequal(T,7,8));
+        assert(strstr(lua_tostring(T,8),"string contains zeros"));
+        if (edit) {
+            assert(lua_getglobal(T,"nextbox")==LUA_TTABLE);
+            lua_replace(T,5);
+        }
+        assert(luaL_dostring(L,"collectgarbage(); assert(order=='')")==LUA_OK);
+        assert(lua_closethread(T,L)==LUA_ERRRUN);
+        lua_getglobal(L,"order");
+        assert(!strcmp(lua_tostring(L,-1),edit ? "r" : "b"));
+        lua_pop(L,1);
+        assert(luaL_dostring(L,
+            "assert(message:find('string contains zeros',1,true)); order=''; "
+            "local ok,e=pcall(string.pack,'c1100z',text,bad); "
+            "assert(not ok and e==message and order=='b'); "
+            "collectgarbage(); collectgarbage(); assert(order=='b')"
+        )==LUA_OK);
+        lua_close(L);
+    }
+}
+
 static void substitution_box_slots(void) {
     lua_State *L=luaL_newstate();
     assert(L);
@@ -1662,6 +1741,8 @@ static void fresh_library_quotas(void) {
     package_buffer_failure();
     native_comparison_failure();
     edited_comparison_failure();
+    partial_format_close();
+    partial_pack_close();
     substitution_box_slots();
     substitution_box_close();
     math_comparison_slots();
