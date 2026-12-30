@@ -49,13 +49,6 @@ typedef struct {
 } FunctionAddress;
 _Static_assert(sizeof(FunctionAddress)==32,"closure_extent LP64 header");
 
-typedef struct Continuation {
-    struct Continuation *next;
-    int64_t handle, tid;
-    lua_KContext ctx;
-    lua_KFunction resume;
-} Continuation;
-
 #include "hook_updates.h"
 _Static_assert(ATOMIC_INT_LOCK_FREE == 2, "signal-safe hook publication");
 enum {
@@ -195,14 +188,23 @@ static int transfer(int fd, void *buf, size_t len, int writing) {
 static int64_t save_k(lua_State *L,lua_KFunction k,lua_KContext ctx) {
     lua_State *main=owner(L);
     if(shared(main)->next_handle==INT64_MAX) abort();
+    int64_t handle=++shared(main)->next_handle;
+    Continuation saved={NULL,handle,L->tid,ctx,k};
+    if (suspend_frame(L->frames,L->handler,saved)) return handle;
+    /* A host boundary without its own CallFrame needs separate storage. */
     Continuation *entry=client_resize(main,NULL,0,sizeof(*entry));
     if(!entry) client_oom(L);
-    *entry=(Continuation){shared(main)->pending,++shared(main)->next_handle,L->tid,ctx,k};
+    *entry=(Continuation){shared(main)->pending,handle,L->tid,ctx,k};
     shared(main)->pending=entry;
     return entry->handle;
 }
 
-static Continuation take_k(lua_State *L,int64_t handle) {
+static Continuation take_k(lua_State *L,int64_t handle,CallFrame *frame) {
+    if (frame) {
+        Continuation saved=frame->suspended;
+        if (saved.tid!=L->tid || saved.handle!=handle) abort();
+        return saved;
+    }
     lua_State *main=owner(L);
     Continuation **link=&shared(main)->pending;
     while(*link && (*link)->handle!=handle) link=&(*link)->next;
@@ -216,6 +218,7 @@ static Continuation take_k(lua_State *L,int64_t handle) {
 /* Drop frames unwound by an error or a reset. Older frames can still be
  * live when a nested callback raises inside a protected call. */
 static void cancel_continuations(lua_State *L, int64_t after) {
+    cancel_frames(L->frames,after);
     Continuation **link=&shared(L)->pending;
     while (*link && (*link)->handle>after) {
         Continuation *entry=*link;
@@ -390,7 +393,7 @@ static void release(lua_State *L) {
         client_resize(L,shared(L)->callbacks,shared(L)->callback_capacity*sizeof(*shared(L)->callbacks),0);
     if (shared(L)->pointer_capacity > INITIAL_HANDLES)
         client_resize(L,shared(L)->pointers,shared(L)->pointer_capacity*sizeof(*shared(L)->pointers),0);
-    while(shared(L)->pending) take_k(L,shared(L)->pending->handle);
+    while(shared(L)->pending) take_k(L,shared(L)->pending->handle,NULL);
     while (L->next_thread) {
         lua_State *t = L->next_thread;
         L->next_thread = t->next_thread;
@@ -469,7 +472,7 @@ static void reserve_finalizers(lua_State *L,size_t top) {
 static CallFrame *enter_frame(lua_State *L,int64_t handle) {
     CallFrame **slot=&L->frames;
     size_t depth=1;
-    while (*slot && (*slot)->handler) {
+    while (*slot && frame_busy(*slot)) {
         slot=&(*slot)->next;
         depth++;
     }
@@ -503,7 +506,9 @@ static void invoke(lua_State *L, int64_t handle, int resuming) {
             if (resuming==-2) result=foreign_close(L,handle);
             else if (resuming<0) result=dispatch_hook(L,handle);
             else if (resuming) {
-                Continuation k=take_k(L,handle);
+                frame=unpark_frame(L->frames,handle);
+                Continuation k=take_k(L,handle,frame);
+                if (frame) frame->handler=L->handler;
                 result=k.resume(L,resuming,k.ctx);
             } else result=callback_at(L,frame->callback-1)(L);
             break;
@@ -522,7 +527,7 @@ static void invoke(lua_State *L, int64_t handle, int resuming) {
     L->hook_yielded = previous_yield;
     if (result!=-4) send_context(L,0);
     unsigned char local[40];
-    unsigned char *header=frame ? frame->reply : local;
+    unsigned char *header=frame_reply(frame,local);
     memset(header,0,40);
     memcpy(header,"finish",6);
     int64_t value = result;
@@ -1760,7 +1765,7 @@ static int call_client(lua_State *L,int nargs,int results,int err,
     int64_t handle=save_k(L,k,ctx);
     int status=(int)request(L,op,nargs,results,(const char *)&handle,8);
     if(status==LUA_YIELD) longjmp(*L->handler,3);
-    take_k(L,handle);
+    take_k(L,handle,unpark_frame(L->frames,handle));
     return status;
 }
 int lua_pcallk(lua_State *L,int nargs,int results,int err,lua_KContext ctx,lua_KFunction k) {

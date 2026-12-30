@@ -4773,6 +4773,80 @@ static int counted_entry(lua_State *L) {
     return 0;
 }
 
+static int counted_continuation(lua_State *L,int status,lua_KContext ctx) {
+    assert(status==LUA_YIELD && ctx==42);
+    lua_pushcfunction(L,counted_entry);
+    lua_call(L,0,0);
+    return 0;
+}
+
+static int park_inner(lua_State *L) {
+    return lua_yieldk(L,0,42,counted_continuation);
+}
+
+static int park_outer(lua_State *L) {
+    lua_pushcfunction(L,park_inner);
+    lua_callk(L,0,0,42,counted_continuation);
+    abort();
+}
+
+static void parked_frame_counts(void) {
+    if (sizeof(void *)!=8 || LUA_EXTRASPACE!=8) return;
+    for (int child=0;child<2;++child) {
+        for (int nested=0;nested<2;++nested) {
+            for (int mode=0;mode<3;++mode) {
+                lua_State *L=luaL_newstate();
+                assert(L);
+                lua_gc(L,LUA_GCSTOP);
+                lua_State *t=child ? lua_newthread(L) : L;
+                lua_State *from=child ? L : NULL;
+                size_t paused=reported_bytes(L)+(nested ? 128 : 64);
+                lua_pushcfunction(t,nested ? park_outer : park_inner);
+                int n=-1;
+                assert(lua_resume(t,from,0,&n)==LUA_YIELD && n==0);
+                assert(reported_bytes(L)==paused);
+                if (mode) lua_gc(L,LUA_GCCOLLECT);
+                assert(reported_bytes(L)==paused);
+                if (mode==2) {
+                    /* Cancelling every parked continuation releases both
+                     * records for reuse. The stack regrows from 21 to 31. */
+                    assert(lua_closethread(t,from)==LUA_OK);
+                    lua_pushcfunction(t,counted_entry);
+                }
+                assert(lua_resume(t,from,0,&n)==LUA_OK && n==0);
+                assert(reported_bytes(L)==(mode==2 ? paused-144 : paused+64));
+                lua_close(L);
+            }
+        }
+    }
+}
+
+static int pause_without_memory(lua_State *L) {
+    void *ud;
+    lua_getallocf(L,&ud);
+    ((Ledger *)ud)->reject=1;
+    return lua_yieldk(L,0,42,counted_continuation);
+}
+
+static void parked_frame_pressure(void) {
+    for (int child=0;child<2;++child) {
+        Ledger state={0};
+        lua_State *L=lua_newstate(tracked_alloc,&state,1);
+        assert(L);
+        lua_gc(L,LUA_GCSTOP);
+        lua_State *t=child ? lua_newthread(L) : L;
+        lua_State *from=child ? L : NULL;
+        lua_pushcfunction(t,pause_without_memory);
+        int n=-1;
+        int status=lua_resume(t,from,0,&n);
+        assert(state.reject && status==LUA_YIELD && n==0);
+        state.reject=0;
+        assert(lua_resume(t,from,0,&n)==LUA_OK && n==0);
+        lua_close(L);
+        assert(state.live==0);
+    }
+}
+
 /* A direct main-thread resume or reset creates a state record, but
  * neither allocates a second thread header or initial stack. */
 static void main_thread_counts(void) {
@@ -6809,6 +6883,8 @@ static void alloc_test(void) {
     main_thread_counts();
     entry_stack_counts();
     nested_stack_counts();
+    parked_frame_counts();
+    parked_frame_pressure();
     self_stack_counts();
     self_stack_errors();
     library_stack_reset();

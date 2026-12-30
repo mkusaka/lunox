@@ -453,9 +453,14 @@ which records survive, the reported size and single releases. The same
 harness passes each surviving list to the production reservation routine
 with success or refusal of either allocation. It checks list order, the
 exact charge including any partial pair, and reuse of existing spares,
-assuming
-a valid acyclic list and an allocator that returns normally. Suspended
-continuations and hidden Rust frames are outside these bounds. The [C host checks](../docs/c-host.md)
+assuming a valid acyclic list and an allocator that returns normally.
+Each record in the live prefix may be executing or suspended. A second
+check uses two ordered positive handles and distinct callback scopes.
+It verifies that resuming the child preserves its parent and cancelling
+newer continuations keeps the checkpoint alive. It checks the saved
+payload and selection of a separate reply buffer while suspended.
+Control transfers and hidden Rust frames remain outside these bounds.
+The [C host checks](../docs/c-host.md)
 also cover the shared C growth and index arithmetic with CBMC in
 [host_bounds.c](host_bounds.c). The finalizer reservation check uses
 the production stack target for arbitrary top positions and capacities

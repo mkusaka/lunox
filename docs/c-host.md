@@ -171,6 +171,15 @@ and control flow through callbacks.
   Each nested search has its own client-side `luaL_Buffer`. Longer error
   lists promote its placeholder to a closeable userdata allocated by
   the caller. No buffer pointer crosses into the worker.
+  A failed `lua_resume` of `require` can expose the cache, searchers and
+  accumulated diagnostic below the error. A rejected searcher also leaves
+  its attempted receivers and the module name. An unprotected `error`
+  or `assert` inside a Lua searcher or loader retains its caller's live
+  slots for `debug.getlocal` and `debug.setlocal`. A promoted buffer stays
+  open until reset, which closes the current value in the marked slot.
+  The fixtures check these cases separately from caught failures.
+  Exact register contents and close timing across arbitrary nested
+  Lua and C loader failures remain open.
   C package openers take default paths from the client's Lua headers.
   Versioned `LUA_PATH` and `LUA_CPATH` variables take precedence over the
   corresponding unversioned variables. A truthy registry `LUA_NOENV`
@@ -515,6 +524,11 @@ and control flow through callbacks.
   and reset update this count only after successful allocation.
   Direct calls account for the caller prefix and function position.
   Ordinary native callbacks reuse 64-byte call records per thread.
+  A suspended C continuation keeps its record until resumption or
+  cancellation. The record stores the continuation in the space used
+  for the return header on ordinary calls. A callback can therefore
+  yield after its allocator starts refusing new allocations. Host
+  boundaries without a call record still use a separate allocation.
   An explicit full collection visits each surviving thread, keeps
   its first unused record and frees every second unused record.
   When an explicit C collection reaches pending finalizers, the client

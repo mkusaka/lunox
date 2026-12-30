@@ -3,7 +3,7 @@
 static size_t sweep_frames(lua_State *L) {
     CallFrame *keep=L->frames;
     size_t count=0;
-    while (keep && keep->handler) { count++; keep=keep->next; }
+    while (keep && frame_busy(keep)) { count++; keep=keep->next; }
     if (!keep || !keep->next) return 0;
     while (keep) {
         count++;
@@ -25,7 +25,7 @@ static void shrink_frames(lua_State *L) {
 static int reserve_frames(lua_State *L,size_t *total) {
     CallFrame **slot=&L->frames;
     size_t depth=0;
-    while (*slot && (*slot)->handler) { depth++; slot=&(*slot)->next; }
+    while (*slot && frame_busy(*slot)) { depth++; slot=&(*slot)->next; }
     *total=depth;
     while (*slot) {
         (*total)++;
