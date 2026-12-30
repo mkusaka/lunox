@@ -18,9 +18,48 @@ impl Lua {
     // first growth even if the allocator refuses the second one.
     #[cfg(target_os = "linux")]
     fn line_stack(&mut self, values: usize, extra: usize) -> Result<bool> {
+        self.library_stack(values, extra, 0)
+    }
+
+    // A direct C call records its function slot in call_bases. A new
+    // coroutine keeps that slot and any leading values in peer_prefix.
+    #[cfg(target_os = "linux")]
+    pub(in crate::vm) fn host_result_space(&mut self, values: usize, extra: usize) -> Result<bool> {
+        self.library_stack(
+            values,
+            extra,
+            self.threads.resumed_prefix(self.threads.current),
+        )
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(in crate::vm) fn host_slice_space(&mut self, args: &[Value], utf8: bool) -> Result<bool> {
+        let Some(Bytes(source)) = args.first() else {
+            return Ok(true);
+        };
+        let len = source.len() as i64;
+        let Ok([start, end]) = crate::stdlib::slice_positions(args, len, false) else {
+            return Ok(true);
+        };
+        // UTF-8 checks both endpoints before reserving one result per
+        // byte, even if decoding later fails or returns fewer values.
+        if utf8 && (start < 1 || end > len) {
+            return Ok(true);
+        }
+        let start = start.max(1);
+        let end = end.min(len);
+        if start > end {
+            return Ok(true);
+        }
+        self.host_result_space(args.len(), (end - start + 1) as usize)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn library_stack(&mut self, values: usize, extra: usize, fallback: usize) -> Result<bool> {
         let id = self.threads.current;
         let peer = self.peer.as_mut().ok_or("no host")?;
         let prefix = thread_prefix(&peer.call_bases, id);
+        let prefix = if prefix == 0 { fallback } else { prefix };
         let sizes = peer.stack_bytes.entry(id).or_insert((720, 0));
         let capacity = (sizes.0 / 16).checked_sub(5).ok_or("invalid stack size")?;
         let Some(target) = frame_target(prefix, values, extra, capacity) else {

@@ -1627,12 +1627,22 @@ debug local and upvalue descriptor. A non-fixed prototype also owns
 4 bytes per instruction, one per line delta and 8 per absolute line.
 Even seven maximal 64-bit lengths fit the 128-bit result.
 
-`charge_prototypes` consumes flattened prototype records after the
-external string owners are installed. It charges the first occurrence
-of each owner and suppresses every duplicate body until the next head.
-Constants and short names use the existing string census. Long names
-are charged by length on each new prototype. The returned string
-history feeds the table census. The proof takes the owner tokens,
+`GuestLayout` holds the prototype stream independently of the optional
+C host. In standalone builds `seed_strings` starts with an empty string
+history and runs `charge_prototypes`. With a host, it installs exported
+strings and external owners first. Both paths charge the first occurrence
+of each prototype owner and suppress duplicate bodies until the next head.
+Constants and short names use the existing string census. `debug_visit`
+projects a long name with a shared owner as `ProtoVisit::Constant` with
+the fixed flag clear. `shared_debug_name` proves an external owner or
+a previously seen payload incurs no additional charge. A long name
+without a retained owner uses `ProtoVisit::Name` and is charged by length.
+`project_names` proves the position in the owner list equals the smaller
+of the preceding long-name count and the number of supplied owners.
+Short names never advance it. A source-only owner list may run out
+before local names. The checker pins the source, upvalue and debug
+local order alongside the decoded long-string registration.
+The returned string history feeds the table census. The proof takes the owner tokens,
 traversal order, fixed-string tests and input lengths as given and
 requires the record count times the worst per-record cost to fit.
 The source check pins the array order, fixed mask, lexical identity
@@ -3063,8 +3073,12 @@ in-range local ordinals to zero-based positions. `access_exposed`
 proves that failed lookups preserve the whole row, reads push exactly
 the selected representation, and successful writes consume the top
 replacement while leaving every other surviving slot unchanged.
-The checker compares the index helper and pins the host access branch.
-Selection of the exposed frame and capacity for a push are inputs.
+For frame tokens, `exposed_request` combines the level lookup and the
+slot operation. Only the current top token can take this branch, outside
+hooks and with a current, visible or applicable failed Lua frame. The
+checker compares the index helper and pins the dispatch through the
+direct reply. The proof assumes the supplied frame flags and capacity
+to push. It stops before delegated lookups and function-name queries.
 
 The host hook model in the same file proves synchronization after
 an API request for independent frame slots. Changed API values take priority,
@@ -3323,6 +3337,13 @@ not establish the validity of individual markers or the effects of
 closing a resource.
 
 ### Failed Lua register frames on the C API stack
+
+`failed_local` connects an in-range debugger request on the newest failed
+Lua activation to loading, synchronization and tail clearing. A subsequent
+read after collection observes the selected identity appended for a read,
+or the replacement consumed and applied to a surviving slot for a write.
+The proof assumes a stable frame, distinct register cells, no intervening
+callback and capacity to append on a read.
 
 `failed_slots.rs` proves by induction over the exposed prefix that loading
 and committing an unedited row preserves every register and the next API

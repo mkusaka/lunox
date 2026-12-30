@@ -262,6 +262,21 @@ fn relative(pos: i64, len: i64) -> i64 {
     if pos < 0 { (len + pos + 1).max(0) } else { pos }
 }
 
+// string.byte and utf8.codepoint default the final position to
+// the initial one. string.sub and utf8.len extend to the last byte.
+pub(crate) fn slice_positions(
+    args: &[Value],
+    len: i64,
+    to_end: bool,
+) -> Result<[i64; 2], (usize, String)> {
+    let start = relative(opt_int(args.get(1), 1).map_err(|reason| (2, reason))?, len);
+    let end = relative(
+        opt_int(args.get(2), if to_end { -1 } else { start }).map_err(|reason| (3, reason))?,
+        len,
+    );
+    Ok([start, end])
+}
+
 fn utf_char(code: i64, output: &mut Vec<u8>) -> Result<(), String> {
     if !(0..=0x7fff_ffff).contains(&code) {
         return Err("value out of range".into());
@@ -325,15 +340,8 @@ pub(crate) fn utf8(name: &str, args: &[Value]) -> Result<Vec<Value>, Utf8Error> 
     }
     let len = s.len() as i64;
     let count = name == "utf8.len";
-    let start = relative(
-        opt_int(args.get(1), 1).map_err(|e| Utf8Error::Integer(2, e))?,
-        len,
-    );
-    let end = relative(
-        opt_int(args.get(2), if count { -1 } else { start })
-            .map_err(|e| Utf8Error::Integer(3, e))?,
-        len,
-    );
+    let [start, end] =
+        slice_positions(args, len, count).map_err(|(i, e)| Utf8Error::Integer(i, e))?;
     if start < 1 || (count && start > len + 1) {
         return Err(Utf8Error::Argument(
             2,
@@ -620,9 +628,9 @@ pub(crate) fn string_with_prefix(
             if name == "string.sub" && matches!(args.get(1), None | Some(Nil)) {
                 return Err("index expected".into());
             }
-            let start = relative(opt_int(args.get(1), 1)?, len);
-            let default = if name == "string.sub" { -1 } else { start };
-            let end = relative(opt_int(args.get(2), default)?, len).min(len);
+            let [start, end] =
+                slice_positions(args, len, name == "string.sub").map_err(|(_, e)| e)?;
+            let end = end.min(len);
             let slice = s
                 .get((start.max(1) - 1) as usize..end as usize)
                 .unwrap_or_default();

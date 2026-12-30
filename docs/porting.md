@@ -345,5 +345,8 @@ ordinary long strings once per backing allocation. The reference probe
 checks a repeated 40-byte value and two distinct 41-byte strings, one
 of which has a second reference. The increase is 213 bytes. This table census
 does not include string-table resizing or strings reachable only from
-frames. Both paths visit prototype names and constants. Copied
-long debug names can overcount shared storage.
+frames. Both paths visit prototype names and constants. Long source labels retain the parser's shared owner.
+For executable chunks each long debug string retains the wire definition
+it references, including backreferences to constants. Standalone debug
+vectors in the public Proto remain owned copies. Source-local names with
+no retained owner remain estimates.

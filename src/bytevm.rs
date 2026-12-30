@@ -5,7 +5,7 @@ pub(super) mod register_loop;
 use super::locals::{extra_field, shared_extra, with_extra};
 use super::meta::Operation;
 use super::{Key, Lua, Rc, RefCell, Result, Slot, Value, Values, at, table_id, truth};
-use crate::chunk::{Constant, Proto, Upvalue, load_lua};
+use crate::chunk::{Constant, Proto, Upvalue};
 use crate::opcode::{Instruction, Opcode};
 
 pub(super) enum ByteExit {
@@ -139,11 +139,15 @@ impl ByteFn {
     }
 
     pub(super) fn loaded(proto: Proto, env: Value) -> Self {
+        Self::with_names(proto, env, &crate::chunk::NameOwners::new())
+    }
+
+    pub(super) fn with_names(proto: Proto, env: Value, names: &crate::chunk::NameOwners) -> Self {
         let upvalues = (0..proto.upvalues.len())
             .map(|i| slot(if i == 0 { env.clone() } else { Value::Nil }))
             .collect();
         Self {
-            origin: crate::codegen::Origin::decoded(&proto),
+            origin: crate::codegen::Origin::decoded(&proto, names),
             proto,
             upvalues,
         }
@@ -729,6 +733,46 @@ impl Frame {
         }
     }
 
+    // CALL moves its temporary operands into the Lua callee. Its
+    // caller exposes only registers below A to the debugger. Preserve
+    // cells with any other owner, including a captured register.
+    pub(super) fn release_arguments(&self, vm: &Lua, target: &Value, args: &[Value]) -> bool {
+        let Value::Function(id) = target else {
+            return false;
+        };
+        let (Some(mark), Some(Destination::Results(a, _))) = (self.mark, &self.suspension.waiting)
+        else {
+            return false;
+        };
+        if args.is_empty()
+            || !self.regs.get(*a).is_some_and(
+                |cell| matches!(*cell.borrow(), Value::Function(current) if current == *id),
+            )
+            || !(vm.byte_functions.contains_key(id)
+                || vm.functions.get(*id).is_some_and(Option::is_some))
+            || !self
+                .pc
+                .checked_sub(1)
+                .and_then(|pc| self.function.proto.code.get(pc))
+                .is_some_and(|word| matches!(Instruction(*word).opcode(), Ok(Opcode::Call)))
+        {
+            return false;
+        }
+        let mut moved = false;
+        let first = *a + 1;
+        for (i, cell) in self.regs.iter().enumerate().skip(first).take(args.len()) {
+            if matches!(
+                *cell.borrow(),
+                Value::Table(_) | Value::Function(_) | Value::Thread(_) | Value::Userdata(_)
+            ) && vm.roots.temporary(mark, i, cell)
+            {
+                cell.replace(Value::Nil);
+                moved = true;
+            }
+        }
+        moved
+    }
+
     // lua_error transfers the thrown object out of the argument slot.
     // A suspended CALL must not keep a second reference after the message
     // handler has replaced its parameter. A tail transfer may have removed
@@ -1100,12 +1144,12 @@ impl Lua {
     }
 
     pub(super) fn run_bytecode_values(&mut self, data: &[u8], args: Values) -> Result<Values> {
-        let proto = load_lua(data)?;
+        let (proto, names) = crate::chunk::executable(data, None)?;
         crate::validate::validate(&proto)?;
         // Bytecode frames have a function handle from entry. Debug
         // lookups read its prototype directly. Keep root_source for a
         // surrounding source frame whose handle is still lazy.
-        let function = Rc::new(ByteFn::loaded(proto, Value::Table(0)));
+        let function = Rc::new(ByteFn::with_names(proto, Value::Table(0), &names));
         let main = self.alloc_function(None);
         self.byte_functions.insert(main, function.clone());
         self.debug_state.push(Value::Function(main));
@@ -1165,6 +1209,26 @@ impl Lua {
         frame.close(self, result)
     }
 
+    fn invoke_register(
+        &mut self,
+        frame: &Frame,
+        callee: Value,
+        args: Values,
+        name: Option<(&'static str, &'static str)>,
+    ) -> Result<Values> {
+        if name.is_some() || !frame.release_arguments(self, &callee, &args) {
+            return self.invoke_named(callee, args, name);
+        }
+        // No callback or collection between clearing the caller's
+        // private cells and rooting the transfer.
+        let caller = self.roots.mark();
+        self.roots.value(&callee);
+        self.roots.values(&args);
+        let result = self.invoke_evaluated(callee, args, None, caller);
+        self.roots.restore(caller);
+        result
+    }
+
     fn run_frame(&mut self, frame: &mut Frame) -> Result<ByteExit> {
         loop {
             match self.step_frame(frame)? {
@@ -1174,14 +1238,17 @@ impl Lua {
                     // Keep the ordinary result roots if a close handler
                     // could run during an error while accepting results.
                     let values = if frame.closers.values.is_empty() {
-                        self.invoke_named(callee, args, name)?
+                        self.invoke_register(frame, callee, args, name)?
                     } else {
                         self.roots.park(
                             &frame.closers.values,
                             self.threads.current,
                             self.native_depth,
                         );
-                        let result = self.call_named(callee, args, name);
+                        let result = self.invoke_register(frame, callee, args, name);
+                        if let Ok(values) = &result {
+                            self.roots.values(values);
+                        }
                         self.roots
                             .unpark(&mut frame.closers.values, result.is_err());
                         result?
@@ -1915,6 +1982,33 @@ mod tests {
         vm.run_bytecode(&dump(&p, false)?)?;
         vm.debug_state.pop();
         assert_eq!(vm.take_output(), b"=inner\t=outer\n");
+        Ok(())
+    }
+
+    #[test]
+    fn only_call_arguments_with_exclusive_slots_are_retired() -> Result<()> {
+        let mut vm = Lua::new();
+        let callee = vm.run(b"return function(a, b) return b end")?.remove(0);
+        let proto = Proto {
+            max_stack: 4,
+            code: vec![Opcode::Call as u32],
+            ..Proto::default()
+        };
+        let mut frame = Frame::new(Rc::new(ByteFn::loaded(proto, Value::Nil)), vec![])?;
+        frame.pc = 1;
+        frame.suspension.waiting = Some(Destination::Results(0, 1));
+        frame.write(0, callee.clone())?;
+        frame.write(1, Value::Table(1))?;
+        frame.write(2, Value::Table(2))?;
+        frame.write(3, Value::Table(3))?;
+        frame.activate(&mut vm);
+        let captured = frame.regs[2].clone();
+        let args = [Value::Table(1), Value::Table(2)];
+        assert!(!frame.release_arguments(&vm, &Value::Native("print"), &args));
+        assert!(frame.release_arguments(&vm, &callee, &args));
+        assert_eq!(frame.read(1)?, Value::Nil);
+        assert_eq!(*captured.borrow(), Value::Table(2));
+        assert_eq!(frame.read(3)?, Value::Table(3));
         Ok(())
     }
 

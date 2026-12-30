@@ -245,6 +245,9 @@ and control flow through callbacks.
   Explicit methods on captured standard files use the same nested
   callback support. During native I/O a callback sees the receiver on a
   method call and the appended registry file on a default-stream call.
+  Linux `string.unpack` checks for two free slots per option, including
+  padding and byte-order changes. A refusal keeps earlier decoded fields
+  on the failed thread and precedes variable-length content checks.
   A line iterator preserves its first control argument and closure slots.
   When a child accesses a caller stream, a callback inspecting the parent
   sees the coroutine argument of `coroutine.resume`. A wrapper exposes
@@ -557,6 +560,10 @@ and control flow through callbacks.
   Mutations between steps, weak keys, function captures, allocation
   charges and finalizers can also change cycle lengths.
 * Respect stack preconditions and the one-million-slot ceiling.
+  On Linux, `string.byte`, `utf8.codepoint` and `table.unpack` reserve
+  result slots before decoding or reading elements. UTF-8 uses the byte
+  count of the requested interval as an upper bound. A refused growth
+  raises the library's runtime error and leaves the arguments visible.
   `lua_checkstack` reserves Rust slots and counts the private function
   position. On LP64 the guest count includes 216 bytes per child state
   and 16 bytes per stack slot including five extra slots. Explicit growth

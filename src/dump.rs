@@ -153,6 +153,13 @@ impl Closure {
             upvalues,
             origin: crate::codegen::Origin {
                 key: self.lines.statements.clone(),
+                names: self
+                    .lines
+                    .source
+                    .iter()
+                    .filter(|s| s.len() > crate::chunk::MAX_SHORT_STRING)
+                    .cloned()
+                    .collect(),
                 children: std::rc::Rc::new(lowered.children),
             },
         })

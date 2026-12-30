@@ -16,9 +16,19 @@ impl Lua {
                 return self.base_argument(name, args, 2, Some("string"));
             }
             let mut result = Vec::new();
-            let outcome = pack::unpack_into(&format, &args[1..], &mut result, |_value| {
-                #[cfg(all(feature = "c-host", target_os = "linux"))]
-                self.host_string_result(_value)?;
+            let outcome = pack::unpack_into(&format, &args[1..], &mut result, |step| {
+                match step {
+                    pack::UnpackStep::Reserve(_prior) => {
+                        #[cfg(all(feature = "c-host", target_os = "linux"))]
+                        if self.peer.is_some() && !self.host_result_space(args.len() + _prior, 2)? {
+                            return Err("stack overflow (too many results)".into());
+                        }
+                    }
+                    pack::UnpackStep::Publish(_value) => {
+                        #[cfg(all(feature = "c-host", target_os = "linux"))]
+                        self.host_string_result(_value)?;
+                    }
+                }
                 Ok(())
             });
             return match outcome {

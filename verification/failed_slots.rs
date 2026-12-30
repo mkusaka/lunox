@@ -3,6 +3,8 @@
 //! included). Zero denotes nil. Registers denote distinct storage cells.
 //! The callee can change any of the live register values through aliases.
 use vstd::prelude::*;
+#[path = "frame_lookup.rs"]
+mod frame_lookup;
 
 verus! {
     struct State {
@@ -645,6 +647,57 @@ verus! {
         commit_slots(regs, slots, saved);
         assert(image(regs@, slots@) == after_move(before, row));
         clear_tail(regs, slots.as_slice());
+    }
+
+    // A debugger request on the failed top Lua activation. The lent
+    // values are current register identities even if the API vector
+    // still holds nil placeholders. No callback runs during this edit.
+    fn failed_local(regs:&mut Vec<u64>,slots:&mut Vec<u64>,depth:usize,
+                    ordinal:i64,write:bool) -> (reply:Option<bool>)
+        requires
+            depth>0,
+            0<ordinal<=old(slots).len(),
+            !write ==> old(slots).len()<usize::MAX,
+        ensures ({
+            let before=image(old(regs)@,old(slots)@);
+            let after=image(final(regs)@,final(slots)@);
+            let source=load(before);
+            let observed=load(after);
+            &&& reply==Some(true)
+            &&& after==after_collection(before,observed)
+            &&& !write ==> observed==source.push(source[ordinal-1])
+            &&& write ==> observed.len()+1==source.len()
+            &&& write ==> forall |j:int| 0<=j<observed.len() ==>
+                (#[trigger] observed[j])==if j+1==ordinal {source.last()} else {source[j]}
+        }),
+    {
+        let ghost before=image(regs@,slots@);
+        let saved=load_slots(regs.as_slice(),slots);
+        let ghost loaded=slots@;
+        let reply=frame_lookup::lookup::exposed_request(
+            depth,depth,false,false,true,false,ordinal,write,slots,
+        );
+        assert(reply==Some(true));
+        let ghost row=tokens(slots@);
+        proof {
+            assert(load(before)==tokens(loaded));
+            if write {
+                assert(row.len()+1==loaded.len());
+                assert forall |j:int| 0<=j<row.len() implies
+                    (#[trigger] row[j])==if j+1==ordinal {
+                        load(before).last()
+                    } else {load(before)[j]} by {
+                    assert(slots@[j]==if j+1==ordinal {loaded.last()} else {loaded[j]});
+                    assert(load(before).last()==loaded.last() as int);
+                }
+            } else {
+                assert(slots@==loaded.push(loaded[ordinal-1]));
+                assert(row =~= load(before).push(load(before)[ordinal-1]));
+            }
+        }
+        commit_and_clear(regs,slots,saved.as_slice(),Ghost(before));
+        proof { edited_view(before,row); }
+        reply
     }
 
     // Successful transfer between distinct exposed failed frames.

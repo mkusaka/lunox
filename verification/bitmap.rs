@@ -5345,7 +5345,7 @@ fn sweep_after_drain(
 // The two identity spaces share numeric indices. A release removes
 // membership only from maps keyed by that kind of object.
 mod cleanup {
-use crate::guest_layout::{HostLayout,host_ready,host_projection,seed_strings,function_cost,function_census};
+use crate::guest_layout::{GuestLayout,seed_ready,seed_projection,seed_strings,function_cost,function_census};
 use crate::guest_layout::{StringCensus,StringRef,Occurrence,charge_strings,tracks,census,visited};
 use vstd::laws_cmp::{obeys_cmp,obeys_cmp_concrete_eq};
 use vstd::std_specs::btree::borrowed_key_ordering_matches;
@@ -5962,7 +5962,7 @@ fn measured_tables<C,S,F>(m:&Metadata<C,S,F>,free:&[usize],rows:&[RawUsage],prio
 // charge before any template or userdata deduction.
 fn guest_bytes<C,S,F>(m:&Metadata<C,S,F>,free:&[usize],rows:&[RawUsage],
                       root:Option<u64>,locals:&[Vec<u64>],upvalues:&[Vec<u64>],slots:&[usize],
-                      peer:Option<&HostLayout>,Ghost(live):Ghost<ISet<int>>) -> (out:u128)
+                      layout:&GuestLayout,Ghost(live):Ghost<ISet<int>>) -> (out:u128)
     requires
         usize::MAX<=u64::MAX,valid_maps(m),
         free_ok(rows.len(),false,live,free@),clean(m,false,free@),
@@ -5970,27 +5970,27 @@ fn guest_bytes<C,S,F>(m:&Metadata<C,S,F>,free:&[usize],rows:&[RawUsage],
         borrowed_key_ordering_matches::<u64,u64>(),
         forall |i:int| 0<=i<rows.len() ==> (#[trigger] rows@[i]).2.len()<=9223372036854775807int,
         locals.len()<=288230376151711744int,upvalues.len()<=288230376151711744int,
-        slots.len()<=288230376151711744int,host_ready(peer),
+        slots.len()<=288230376151711744int,seed_ready(layout),
         function_cost(root,locals@,upvalues@,slots@)<=u128::MAX,
         ({
-            let (history,ids,host)=host_projection(peer);
-            let prior=function_cost(root,locals@,upvalues@,slots@)+host;
+            let (history,ids,seed)=seed_projection(layout);
+            let prior=function_cost(root,locals@,upvalues@,slots@)+seed;
             let usage=measured(m.templates@,rows@,history,ids,rows@.len()).0;
             &&& prior<=u128::MAX
             &&& prior+48*(rows.len()-free.len())+charges(m.templates@,&m.users,usage,rows@.len())<=u128::MAX
         }),
     ensures ({
-        let (history,ids,host)=host_projection(peer);
+        let (history,ids,seed)=seed_projection(layout);
         let usage=measured(m.templates@,rows@,history,ids,rows@.len()).0;
-        out==function_cost(root,locals@,upvalues@,slots@)+host
+        out==function_cost(root,locals@,upvalues@,slots@)+seed
             +48*(rows.len()-free.len()-replacements(m.templates@,user_ids(&m.users),rows@.len()))
             +charges(m.templates@,&m.users,usage,rows@.len())
     }),
 {
     let functions=function_census(root,locals,upvalues,slots);
-    let (mut strings,host)=seed_strings(peer);
-    let ghost history=host_projection(peer).0;
-    measured_tables(m,free,rows,functions+host,&mut strings,Ghost(history),Ghost(live))
+    let (mut strings,seed)=seed_strings(layout);
+    let ghost history=seed_projection(layout).0;
+    measured_tables(m,free,rows,functions+seed,&mut strings,Ghost(history),Ghost(live))
 }
 
     spec fn confined<C,S,F>(m:&Metadata<C,S,F>,functions:bool,limit:usize) -> bool {

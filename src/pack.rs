@@ -64,18 +64,32 @@ impl<'a> Format<'a> {
     }
 
     fn next(&mut self, pos: usize) -> Result<Option<Field>> {
+        self.next_with(pos, || Ok(()))
+    }
+
+    // Even options without a field check for two free slots in unpack.
+    fn next_with(
+        &mut self,
+        pos: usize,
+        mut skipped: impl FnMut() -> Result<()>,
+    ) -> Result<Option<Field>> {
         while let Some((&initial, tail)) = self.rest.split_first() {
             self.rest = tail;
             let mut kind = initial;
             match kind {
                 0 => return Ok(None),
-                b' ' => continue,
+                b' ' => {
+                    skipped()?;
+                    continue;
+                }
                 b'<' | b'>' | b'=' => {
                     self.little = kind == b'<' || (kind == b'=' && NATIVE_LE);
+                    skipped()?;
                     continue;
                 }
                 b'!' => {
                     self.alignment = self.small_size(align_of::<f64>().max(align_of::<i64>()))?;
+                    skipped()?;
                     continue;
                 }
                 _ => {}
@@ -288,13 +302,18 @@ pub(super) fn unpack(format: &[u8], args: &[Value]) -> Result<Vec<Value>> {
     Ok(result)
 }
 
+pub(crate) enum UnpackStep<'a> {
+    Reserve(usize),
+    Publish(&'a Value),
+}
+
 // Commit each decoded field independently. The caller can reject a
 // string allocation without losing earlier results on the C stack.
 pub(crate) fn unpack_into(
     format: &[u8],
     args: &[Value],
     result: &mut Vec<Value>,
-    mut publish: impl FnMut(&Value) -> Result<()>,
+    mut step: impl FnMut(UnpackStep<'_>) -> Result<()>,
 ) -> Result<()> {
     let Some(Bytes(input)) = args.first() else {
         return Err("data string expected".into());
@@ -306,10 +325,13 @@ pub(crate) fn unpack_into(
     }
     let mut fields = Format::new(format);
     let short = "data string too short";
-    while let Some(f) = fields.next(pos)? {
+    while let Some(f) = fields.next_with(pos, || step(UnpackStep::Reserve(result.len())))? {
         pos += f.pad;
         let data = input.get(pos..).and_then(|s| s.get(..f.len)).ok_or(short)?;
         pos += f.len;
+        // The fixed field must fit before the check. Variable-length
+        // contents and integer overflow are diagnosed after the check.
+        step(UnpackStep::Reserve(result.len()))?;
         if result.len() >= 1_000_000 {
             return Err("too many unpacked values".into());
         }
@@ -336,7 +358,7 @@ pub(crate) fn unpack_into(
             _ => Int(f.read_integer(data)?),
         };
         if matches!(value, Bytes(_)) {
-            publish(&value)?;
+            step(UnpackStep::Publish(&value))?;
         }
         result.push(value);
     }

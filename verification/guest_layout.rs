@@ -523,6 +523,105 @@ spec fn proto_step(before:ProtoState,item:ProtoVisit,ext:Set<u64>) -> ProtoState
     }
 }
 
+// A retained long name can share its payload with a constant, another
+// name, or an externally owned string. The two identities are the data
+// pointer and the Vec owner, respectively.
+fn debug_visit(n:usize,key:u64,fixed:bool,owner:Option<(u64,u64)>) -> (out:ProtoVisit)
+    ensures out==match owner {
+        Some((data,id)) if n>40=>ProtoVisit::Constant(((n,key,data),Some(id)),false),
+        _=>ProtoVisit::Name(n,key,fixed),
+    },
+{
+    if n>40 {
+        if let Some((data,id))=owner {
+            return ProtoVisit::Constant(((n,key,data),Some(id)),false);
+        }
+    }
+    ProtoVisit::Name(n,key,fixed)
+}
+
+type DebugName=(usize,u64,bool);
+type NameOwner=(u64,u64);
+
+spec fn long_prefix(names:Seq<DebugName>,n:int) -> int
+    decreases n
+{
+    if n<=0 {0int}
+    else {long_prefix(names,n-1)+(if names[n-1].0>40 {1int} else {0int})}
+}
+
+spec fn name_item(names:Seq<DebugName>,owners:Seq<NameOwner>,i:int) -> ProtoVisit {
+    let (n,key,fixed)=names[i];
+    let slot=long_prefix(names,i);
+    if n>40 && 0<=slot<owners.len() {
+        let (data,id)=owners[slot];
+        ProtoVisit::Constant(((n,key,data),Some(id)),false)
+    } else {
+        ProtoVisit::Name(n,key,fixed)
+    }
+}
+
+// The decoder supplies all long owners in name order. Lowered source
+// functions can have just a shared source label. Short names must not
+// consume an owner, even when they are fixed or aliases of constants.
+fn project_names(names:&[DebugName],owners:&[NameOwner]) -> (out:(Vec<ProtoVisit>,usize))
+    ensures
+        out.0.len()==names.len(),
+        out.1==if long_prefix(names@,names.len() as int)<owners.len() {
+            long_prefix(names@,names.len() as int)
+        } else {owners.len() as int},
+        forall |k:int| 0<=k<names.len() ==>
+            (#[trigger] out.0@[k])==name_item(names@,owners@,k),
+{
+    let mut used=0usize;
+    let mut i=0usize;
+    let mut visits=Vec::new();
+    while i<names.len()
+        invariant
+            visits.len()==i<=names.len(),used<=owners.len(),
+            0<=long_prefix(names@,i as int)<=i,
+            used==if long_prefix(names@,i as int)<owners.len() {
+                long_prefix(names@,i as int)
+            } else {owners.len() as int},
+            forall |k:int| 0<=k<i ==>
+                (#[trigger] visits@[k])==name_item(names@,owners@,k),
+        decreases names.len()-i
+    {
+        let ghost prior=long_prefix(names@,i as int);
+        let (n,key,fixed)=names[i];
+        let owner=if n>40 && used<owners.len() {
+            let pair=owners[used];
+            used+=1;
+            Some(pair)
+        } else {None};
+        let item=debug_visit(n,key,fixed,owner);
+        assert(item==name_item(names@,owners@,i as int));
+        visits.push(item);
+        assert(long_prefix(names@,i+1)==prior+(if n>40 {1int} else {0int}));
+        i+=1;
+    }
+    (visits,used)
+}
+
+proof fn shared_debug_name(before:ProtoState,n:usize,key:u64,data:u64,id:u64,ext:Set<u64>)
+    requires n>40,before.1,
+             ext.contains(id) || seen(before.2).contains((false,data)),
+    ensures ({
+        let item=ProtoVisit::Constant(((n,key,data),Some(id)),false);
+        &&& proto_step(before,item,ext).3==before.3
+        &&& proto_step(before,ProtoVisit::Name(n,key,false),ext).3==before.3+string_cost(n)
+    }),
+{
+    let text=(n,key,data);
+    if !ext.contains(id) {
+        let next=before.2.push(text);
+        assert(next.drop_last() =~= before.2);
+        assert(next.last()==text);
+        assert(seen(before.2).contains(identity(text)));
+        assert(census(next)==census(before.2));
+    }
+}
+
 spec fn proto_walk(src:Seq<ProtoVisit>,n:int,h:Seq<StringRef>,ext:Set<u64>) -> ProtoState
     decreases n
 {
@@ -614,45 +713,55 @@ fn charge_prototypes(c:&mut StringCensus,src:&[ProtoVisit],Ghost(h):Ghost<Seq<St
 
 // Thread bytes are supplied by the stack census. The OOM token denotes
 // the contents of the borrowed 17-byte diagnostic on the host path.
-pub(crate) struct HostLayout {
+struct HostLayout {
     threads:StackSnapshot,
     extra_kib:u32,
     oom:u64,
     copies:Vec<Export>,
     external:Vec<(u64,bool)>,
+}
+
+// Both configurations charge prototypes. Only the thread, export and
+// external owner prefix depends on a C host.
+pub(crate) struct GuestLayout {
+    peer:Option<HostLayout>,
     prototypes:Vec<ProtoVisit>,
 }
 
-pub(crate) closed spec fn host_projection(peer:Option<&HostLayout>) -> (Seq<StringRef>,Set<u64>,int) {
-    match peer {
-        None=>(Seq::empty(),Set::empty(),0),
+pub(crate) closed spec fn seed_projection(layout:&GuestLayout) -> (Seq<StringRef>,Set<u64>,int) {
+    match &layout.peer {
+        None=>{
+            let ids=Set::<u64>::empty();
+            let protos=proto_walk(layout.prototypes@,layout.prototypes.len() as int,Seq::empty(),ids);
+            (protos.2,ids,protos.3)
+        },
         Some(p)=>{
             let memory=(17usize,p.oom,0u64);
             let (history,orphan)=exports(p.copies@,seq![memory],p.copies@.len());
             let (ids,headers)=owners(p.external@,p.external@.len());
-            let protos=proto_walk(p.prototypes@,p.prototypes.len() as int,history,ids);
+            let protos=proto_walk(layout.prototypes@,layout.prototypes.len() as int,history,ids);
             (protos.2,ids,1624+128*8+stack_cost(&p.threads)+p.extra_kib*1024
                 +census(history)+orphan+headers+protos.3)
         },
     }
 }
 
-pub(crate) closed spec fn host_ready(peer:Option<&HostLayout>) -> bool {
-    &&& host_projection(peer).2<=u128::MAX
-    &&& match peer {
-        Some(p)=>stack_ok(&p.threads) && p.copies.len()<=9223372036854775807int
-            && p.prototypes.len()*per_item_bound()<=u128::MAX,
+pub(crate) closed spec fn seed_ready(layout:&GuestLayout) -> bool {
+    &&& seed_projection(layout).2<=u128::MAX
+    &&& layout.prototypes.len()*per_item_bound()<=u128::MAX
+    &&& match &layout.peer {
+        Some(p)=>stack_ok(&p.threads) && p.copies.len()<=9223372036854775807int,
         None=>true,
     }
 }
 
-pub(crate) fn seed_strings(peer:Option<&HostLayout>) -> (out:(StringCensus,u128))
+pub(crate) fn seed_strings(layout:&GuestLayout) -> (out:(StringCensus,u128))
     requires
-        usize::MAX<=u64::MAX,host_ready(peer),
+        usize::MAX<=u64::MAX,seed_ready(layout),
         obeys_cmp::<u64>(),obeys_cmp_concrete_eq::<u64>(),
         borrowed_key_ordering_matches::<u64,u64>(),
     ensures ({
-        let (history,ids,cost)=host_projection(peer);
+        let (history,ids,cost)=seed_projection(layout);
         &&& tracks(&out.0,history)
         &&& out.0.external@==ids
         &&& out.1==cost
@@ -664,7 +773,11 @@ pub(crate) fn seed_strings(peer:Option<&HostLayout>) -> (out:(StringCensus,u128)
     let ghost empty=Seq::<StringRef>::empty();
     assert(seen(empty)==Set::<(bool,u64)>::empty());
     assert(tracks(&strings,empty));
-    let Some(p)=peer else {return (strings,0);};
+    let Some(p)=&layout.peer else {
+        assert(strings.external@ =~= Set::<u64>::empty());
+        let bytes=charge_prototypes(&mut strings,layout.prototypes.as_slice(),Ghost(empty));
+        return (strings,bytes);
+    };
     let threads=charge_stacks(&p.threads);
     let memory=(17usize,p.oom,0u64);
     let ghost initial=seq![memory];
@@ -674,8 +787,8 @@ pub(crate) fn seed_strings(peer:Option<&HostLayout>) -> (out:(StringCensus,u128)
     let ghost after=exports(p.copies@,initial,p.copies@.len());
     assert(a+b==census(after.0)+after.1);
     let c=install_owners(&mut strings,p.external.as_slice(),Ghost(after.0));
-    let d=charge_prototypes(&mut strings,p.prototypes.as_slice(),Ghost(after.0));
-    assert(host_projection(peer).2==1624+128*8+threads+p.extra_kib*1024+a+b+c+d);
+    let d=charge_prototypes(&mut strings,layout.prototypes.as_slice(),Ghost(after.0));
+    assert(seed_projection(layout).2==1624+128*8+threads+p.extra_kib*1024+a+b+c+d);
     let bytes=1624+128*8+threads+(p.extra_kib as u128)*1024+a+b+c+d;
     (strings,bytes)
 }

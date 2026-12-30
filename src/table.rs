@@ -636,6 +636,10 @@ impl Lua {
                 return Ok(Vec::new());
             }
             let count = start.abs_diff(end) as usize + 1;
+            #[cfg(all(feature = "c-host", target_os = "linux"))]
+            if self.peer.is_some() && !self.host_result_space(args.len(), count)? {
+                return self.host_located_error(args, b"too many results to unpack".to_vec());
+            }
             let mut chain = [0; 8];
             if let Value::Table(id) = source
                 && self.budget.is_none()

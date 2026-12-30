@@ -212,7 +212,13 @@ enum BufferMode {
     Probe,
 }
 
+// The public Proto owns byte vectors. During executable decoding only,
+// relate long debug vectors to their exact wire definitions. Their
+// backing buffers cannot move before the Origin tree consumes the map.
+pub(crate) type NameOwners = std::collections::BTreeMap<*const u8, Rc<Vec<u8>>>;
+
 struct Reader<'a> {
+    owners: Option<NameOwners>,
     mode: BufferMode,
     exact: bool,
     data: &'a [u8],
@@ -377,7 +383,21 @@ impl<'a> Reader<'a> {
     }
 
     fn string(&mut self) -> Result<Option<Vec<u8>>> {
-        Ok(self.wire_string()?.map(|entry| entry.raw.to_vec()))
+        let track = self.owners.is_some();
+        let Some(entry) = self.wire_string()? else {
+            return Ok(None);
+        };
+        let bytes = entry.raw.to_vec();
+        if track && bytes.len() > MAX_SHORT_STRING {
+            let owner = entry
+                .shared
+                .get_or_insert_with(|| Rc::new(bytes.clone()))
+                .clone();
+            if let Some(owners) = &mut self.owners {
+                owners.insert(bytes.as_ptr(), owner);
+            }
+        }
+        Ok(Some(bytes))
     }
 
     fn shared_string(&mut self) -> Result<Option<Rc<Vec<u8>>>> {
@@ -525,19 +545,21 @@ impl<'a> Reader<'a> {
 
 /// Decode exactly one standard Lua 5.5 chunk. Trailing data is rejected.
 pub fn load(data: &[u8]) -> Result<Proto> {
-    decode(data, true, BufferMode::Ordinary, None, None)
+    decode(data, true, BufferMode::Ordinary, None, None, None)
 }
 
 // lua_load stops at the end of the first prototype. The VM validates
 // all decoded instructions separately before evaluating that prototype.
+#[cfg(test)]
 pub(crate) fn load_lua(data: &[u8]) -> Result<Proto> {
-    decode(data, false, BufferMode::Ordinary, None, None)
+    decode(data, false, BufferMode::Ordinary, None, None, None)
 }
 
 pub(crate) type FixedLiterals = Vec<(usize, Rc<Vec<u8>>)>;
 
+#[cfg(all(test, feature = "c-host"))]
 pub(crate) fn load_fixed(data: &[u8], literals: &mut FixedLiterals) -> Result<Proto> {
-    decode(data, false, BufferMode::Fixed, Some(literals), None)
+    decode(data, false, BufferMode::Fixed, Some(literals), None, None)
 }
 
 // Stop a fixed reader at the first complete prototype, at a malformed
@@ -545,7 +567,7 @@ pub(crate) fn load_fixed(data: &[u8], literals: &mut FixedLiterals) -> Result<Pr
 #[cfg(feature = "c-host")]
 pub(crate) fn fixed_needs_more(data: &[u8]) -> bool {
     matches!(
-        decode(data, false, BufferMode::Probe, None, None),
+        decode(data, false, BufferMode::Probe, None, None, None),
         Err(ref e) if e == "truncated chunk"
     )
 }
@@ -555,12 +577,33 @@ pub(crate) fn fixed_needs_more(data: &[u8]) -> bool {
 // wait for its declared extent before probing the accumulated prefix again.
 pub(crate) fn binary_threshold(data: &[u8]) -> usize {
     let mut needed = data.len().saturating_add(1);
-    match decode(data, false, BufferMode::Ordinary, None, Some(&mut needed)) {
+    match decode(
+        data,
+        false,
+        BufferMode::Ordinary,
+        None,
+        Some(&mut needed),
+        None,
+    ) {
         Err(e) if matches!(e.as_str(), "truncated chunk" | "truncated vector") => {
             needed.min(MAX_BYTES + 1)
         }
         _ => 0,
     }
+}
+
+pub(crate) fn executable(
+    data: &[u8],
+    fixed: Option<&mut FixedLiterals>,
+) -> Result<(Proto, NameOwners)> {
+    let mode = if fixed.is_some() {
+        BufferMode::Fixed
+    } else {
+        BufferMode::Ordinary
+    };
+    let mut owners = NameOwners::new();
+    let proto = decode(data, false, mode, fixed, None, Some(&mut owners))?;
+    Ok((proto, owners))
 }
 
 fn decode(
@@ -569,6 +612,7 @@ fn decode(
     mode: BufferMode,
     literals: Option<&mut FixedLiterals>,
     threshold: Option<&mut usize>,
+    owners: Option<&mut NameOwners>,
 ) -> Result<Proto> {
     if data.len() > MAX_BYTES {
         return Err("chunk too large".into());
@@ -577,6 +621,7 @@ fn decode(
         return Err(header_error(data, exact).into());
     }
     let mut reader = Reader {
+        owners: owners.as_ref().map(|_| NameOwners::new()),
         mode,
         exact,
         data,
@@ -594,6 +639,9 @@ fn decode(
     let proto = proto?;
     if usize::from(n) != proto.upvalues.len() || (exact && reader.pos != data.len()) {
         return Err("inconsistent chunk".into());
+    }
+    if let (Some(out), Some(names)) = (owners, reader.owners) {
+        *out = names;
     }
     if let Some(out) = literals {
         // Each wire definition owns one shared value even when nested
@@ -972,6 +1020,39 @@ mod tests {
         let bytes = dump(&p, false)?;
         assert_eq!(load(&bytes)?, p);
         assert_eq!(dump(&load(&bytes)?, false)?, bytes);
+        Ok(())
+    }
+
+    #[test]
+    fn executable_names_follow_wire_identity_per_load() -> Result<()> {
+        let mut p = fixture();
+        let label = vec![b'x'; 64];
+        p.source = Some(label.clone());
+        p.debug.locals[0].name = Some(label.clone());
+        p.debug.upvalue_names[0] = Some(label.clone());
+        let mut child = fixture();
+        child.source = Some(label.clone());
+        p.protos = vec![child];
+        p.constants.push(Constant::Bytes(Rc::new(label)));
+        let bytes = dump(&p, false)?;
+        let (decoded, owners) = executable(&bytes, None)?;
+        assert_eq!(decoded, p);
+        let Constant::Bytes(owner) = decoded.constants.last().unwrap() else {
+            return Err("expected string literal".into());
+        };
+        for name in [
+            &decoded.source,
+            &decoded.protos[0].source,
+            &decoded.debug.locals[0].name,
+            &decoded.debug.upvalue_names[0],
+        ] {
+            let key = name.as_ref().unwrap().as_ptr();
+            assert!(Rc::ptr_eq(&owners[&key], owner));
+        }
+        let (other, separate) = executable(&bytes, None)?;
+        let key = other.source.as_ref().unwrap().as_ptr();
+        assert!(!Rc::ptr_eq(&separate[&key], owner));
+        assert!(executable(&dump(&p, true)?, None)?.1.is_empty());
         Ok(())
     }
 

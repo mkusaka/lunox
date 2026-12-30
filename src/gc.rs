@@ -86,14 +86,14 @@ impl Lua {
                         bytes += strings.charge(super::ByteKey::Shared(text.clone()));
                     }
                 }
-                for name in proto
-                    .source
-                    .iter()
-                    .chain(proto.debug.upvalue_names.iter().flatten())
-                    .chain(proto.debug.locals.iter().filter_map(|v| v.name.as_ref()))
-                {
+                let mut owners = origin.names.iter();
+                for name in crate::codegen::Origin::names(proto) {
                     if name.len() > crate::chunk::MAX_SHORT_STRING {
-                        bytes += string_bytes(name.len(), true);
+                        if let Some(owner) = owners.next() {
+                            bytes += strings.charge(super::ByteKey::Shared(owner.clone()));
+                        } else {
+                            bytes += string_bytes(name.len(), true);
+                        }
                     } else if !fixed_host_string(name) {
                         bytes += strings.charge(super::ByteKey::Shared(Rc::new(name.clone())));
                     }
@@ -353,6 +353,18 @@ impl Roots {
         self.slots.truncate(mark.slots);
         self.extras.truncate(mark.extras);
         self.objects.truncate(mark.objects);
+    }
+
+    // The active register and its matching root are the only two
+    // owners of an unaliased cell. Captures and close slots each hold
+    // an additional owner. A stale frame mark must never suffice.
+    pub(super) fn temporary(&self, mark: Mark, index: usize, cell: &Slot) -> bool {
+        Rc::strong_count(cell) == 2
+            && mark
+                .slots
+                .checked_add(index)
+                .and_then(|i| self.slots.get(i))
+                .is_some_and(|root| Rc::ptr_eq(root, cell))
     }
 
     // A nested debug.setlocal may replace a vararg during a call.
@@ -642,19 +654,15 @@ fn queue_prototype(function: &super::bytevm::ByteFn, cycle: &mut HostCycle) {
                 strings.record(super::ByteKey::Shared(bytes.clone()));
             }
         }
-        for name in proto
-            .source
-            .iter()
-            .chain(proto.debug.upvalue_names.iter().flatten())
-            .chain(
-                proto
-                    .debug
-                    .locals
-                    .iter()
-                    .filter_map(|local| local.name.as_ref()),
-            )
-        {
-            strings.record(super::ByteKey::Shared(Rc::new(name.clone())));
+        let mut owners = origin.names.iter();
+        for name in crate::codegen::Origin::names(proto) {
+            if name.len() > crate::chunk::MAX_SHORT_STRING
+                && let Some(owner) = owners.next()
+            {
+                strings.record(super::ByteKey::Shared(owner.clone()));
+            } else {
+                strings.record(super::ByteKey::Shared(Rc::new(name.clone())));
+            }
         }
         todo.extend(proto.protos.iter().zip(origin.children.iter()));
     }

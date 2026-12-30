@@ -1574,7 +1574,7 @@ impl Lua {
                 .next()
                 .unwrap_or(Value::Nil));
         }
-        let [value] = self.eval_scoped(expr, |vm| vm.eval_scalar(env, expr).map(|v| [v]))?;
+        let [value] = self.eval_scoped(expr, |vm, _| vm.eval_scalar(env, expr).map(|v| [v]))?;
         self.roots.value(&value);
         Ok(value)
     }
@@ -1584,8 +1584,8 @@ impl Lua {
     }
 
     fn eval_width(&mut self, env: &Env, expr: &Expr, wanted: Option<usize>) -> Result<Values> {
-        let values = self.eval_scoped(expr, |vm| match expr {
-            Expr::Call(..) | Expr::Method(..) => vm.eval_call(env, expr),
+        let values = self.eval_scoped(expr, |vm, caller| match expr {
+            Expr::Call(..) | Expr::Method(..) => vm.eval_call(env, expr, caller),
             Expr::Vararg => match &env.varargs {
                 Varargs::None => Err("unexpected '...'".into()),
                 Varargs::Hidden(v) => Ok(locals::with_extra(v.as_ref(), |args| {
@@ -1608,11 +1608,11 @@ impl Lua {
     fn eval_scoped<T: AsRef<[Value]>>(
         &mut self,
         expr: &Expr,
-        evaluate: impl FnOnce(&mut Self) -> Result<T>,
+        evaluate: impl FnOnce(&mut Self, gc::Mark) -> Result<T>,
     ) -> Result<T> {
         self.tick()?;
         let mark = self.roots.mark();
-        let result = self.guarded(evaluate);
+        let result = self.guarded(|vm| evaluate(vm, mark));
         if let Ok(values) = &result
             && matches!(
                 expr,
@@ -1891,7 +1891,7 @@ impl Lua {
     // eval_scoped restores the temporary roots before eval roots the
     // returned values. Between those steps only byte debt is updated;
     // neither guest code nor a collection checkpoint can run.
-    fn eval_call(&mut self, env: &Env, expr: &Expr) -> Result<Values> {
+    fn eval_call(&mut self, env: &Env, expr: &Expr, caller: gc::Mark) -> Result<Values> {
         if let Expr::Call(target, args, line) = expr
             && !self.debug_state.hook_enabled
             && self.budget.is_none()
@@ -1929,23 +1929,24 @@ impl Lua {
             self.debug_state.source_line(*line);
             self.check_callable(&f)
                 .map_err(|err| self.context_at(err, env, target, Some(*line)))?;
-            return self.invoke_evaluated(f, argv, call_symbol(env, expr));
+            return self.invoke_evaluated(f, argv, call_symbol(env, expr), caller);
         }
         let (f, args) = self.prepare_call(env, expr)?;
-        self.invoke_evaluated(f, args, call_symbol(env, expr))
+        self.invoke_evaluated(f, args, call_symbol(env, expr), caller)
     }
 
-    // Only eval_call may use this entry. Its enclosing eval_scoped
-    // retains every result of one and eval, plus the resolved method.
+    // The expression owns its operand roots until Lua binds the live
+    // parameters. Native calls keep these roots until eval_scoped ends.
     // Do not scan a potentially large open argument list a second time.
     fn invoke_evaluated(
         &mut self,
         f: Value,
         args: Values,
         name: Option<(&[u8], &'static str)>,
+        caller: gc::Mark,
     ) -> Result<Values> {
         self.check_exit()?;
-        let result = self.guarded(|vm| vm.debug_call(f, args, name, false));
+        let result = self.guarded(|vm| vm.debug_call(f, args, name, false, caller));
         self.check_exit()?;
         result
     }
@@ -2067,7 +2068,9 @@ impl Lua {
         let mark = self.roots.mark();
         self.roots.value(&f);
         self.roots.values(&args);
-        let result = self.guarded(|vm| vm.debug_call(f, args, name, retain_failure));
+        // Generic, protected and host invocations retain their inputs.
+        let retained = self.roots.mark();
+        let result = self.guarded(|vm| vm.debug_call(f, args, name, retain_failure, retained));
         self.roots.restore(mark);
         self.check_exit()?;
         result
@@ -2115,12 +2118,13 @@ impl Lua {
         mut args: Values,
         mut already_rooted: bool,
         mut redirects: u8,
+        caller: gc::Mark,
     ) -> Result<Values> {
         let mut tail = false;
-        let mark = self.roots.mark();
+        let mut mark = self.roots.mark();
         loop {
             self.roots.restore(mark);
-            // The caller retains the original values for this entire call.
+            // Keep input roots through hooks, redirection and binding.
             // A transfer hook can replace them. __call and tail calls must
             // also root their own target and argument list on every retry.
             if need_dispatch_scan(&mut already_rooted) {
@@ -2186,6 +2190,10 @@ impl Lua {
                 executable = closure.compile_frame().ok().map(Rc::new);
             }
             if let Some(proto) = executable {
+                // Frame construction binds the arguments before its first
+                // checkpoint. A tail retry must also start at this prefix.
+                mark = caller;
+                self.roots.restore(mark);
                 let stripped =
                     proto.proto.source.is_none() && proto.proto.debug.line_deltas.is_empty();
                 match self.run_proto(proto, args, Some(id)).map_err(|err| {
@@ -2283,6 +2291,11 @@ impl Lua {
                     env.varargs = Varargs::Named(slot.clone());
                 }
             }
+            // The body traces the live parameter cells and hidden list.
+            // Retaining the expression's original copies as well would
+            // keep replaced parameters alive through a guest collection.
+            mark = caller;
+            self.roots.restore(mark);
             match self.block_from(&mut env, &closure.body, 0)? {
                 Flow::Continue => {
                     self.implicit_return_hook(&env, closure.lines.return_line)?;
@@ -2789,7 +2802,7 @@ impl Lua {
             Stmt::Call(expr) => {
                 // The parser has already classified this as a call. Skip
                 // the general expression dispatch and temporary result roots.
-                self.eval_scoped(expr, |vm| vm.eval_call(env, expr))?;
+                self.eval_scoped(expr, |vm, caller| vm.eval_call(env, expr, caller))?;
             }
             Stmt::Global(names, exprs) => {
                 let values = self.fixed_list(env, exprs, names.len())?;
@@ -3321,17 +3334,13 @@ impl Lua {
         self.test_alloc(data.len())?;
         let id = if binary_chunk {
             let mut literals = Vec::new();
-            let decoded = if fixed {
-                crate::chunk::load_fixed(data, &mut literals)
-            } else {
-                crate::chunk::load_lua(data)
-            };
-            let proto = match decoded.and_then(|mut p| {
+            let decoded = crate::chunk::executable(data, fixed.then_some(&mut literals));
+            let (proto, names) = match decoded.and_then(|(mut p, names)| {
                 crate::validate::validate(&p)?;
                 if fixed {
                     crate::chunk::mark_fixed(&mut p);
                 }
-                Ok(p)
+                Ok((p, names))
             }) {
                 Ok(p) => p,
                 Err(msg) => {
@@ -3355,7 +3364,7 @@ impl Lua {
             }
             let id = self.guest_function(None)?;
             self.byte_functions
-                .insert(id, Rc::new(bytevm::ByteFn::loaded(proto, env)));
+                .insert(id, Rc::new(bytevm::ByteFn::with_names(proto, env, &names)));
             id
         } else {
             let label = match args.get(1) {
@@ -3770,6 +3779,11 @@ impl Lua {
         if self.argument_string(&mut args, 0)?.is_none() {
             return self.base_argument(name, args, 1, Some("string"));
         }
+        #[cfg(all(feature = "c-host", target_os = "linux"))]
+        if name == "utf8.codepoint" && self.peer.is_some() && !self.host_slice_space(&args, true)? {
+            return self
+                .host_located_error(args, b"stack overflow (string slice too long)".to_vec());
+        }
         match crate::stdlib::utf8(name, &args) {
             Ok(results) => Ok(results),
             Err(Utf8Error::Integer(index, reason)) => {
@@ -4155,6 +4169,16 @@ impl Lua {
                         && let Err(reason) = crate::stdlib::integer(value)
                     {
                         return self.base_integer_error(name, args, 3, &reason);
+                    }
+                    #[cfg(all(feature = "c-host", target_os = "linux"))]
+                    if name == "string.byte"
+                        && self.peer.is_some()
+                        && !self.host_slice_space(&args, false)?
+                    {
+                        return self.host_located_error(
+                            args,
+                            b"stack overflow (string slice too long)".to_vec(),
+                        );
                     }
                     crate::stdlib::string(name, &args, self.pattern_work)?
                 };
@@ -5312,6 +5336,17 @@ print(temps())
             end
             "#,
         )?;
+        Ok(())
+    }
+
+    #[test]
+    fn bound_arguments_release_temporary_copies() -> Result<()> {
+        let source = include_bytes!("../tests/lua/live-arguments.lua");
+        Lua::new().run(source)?;
+        let proto = crate::codegen::compile_chunk(source, b"=live-arguments")?;
+        for strip in [false, true] {
+            Lua::new().run_bytecode(&crate::chunk::dump(&proto, strip)?)?;
+        }
         Ok(())
     }
 

@@ -2,7 +2,7 @@
 //! one-based tokens from the opposite end so nested calls preserve them.
 use vstd::prelude::*;
 
-mod lookup {
+pub(crate) mod lookup {
 use super::*;
 verus! {
     pub(super) fn frame_index(depth: usize, level: i64) -> (out: Option<usize>)
@@ -83,6 +83,35 @@ verus! {
             slots.push(value);
         }
         true
+    }
+
+    // The client supplies a frame token rather than a function.
+    // None stops at token rejection or before delegating to debug_local.
+    pub(crate) fn exposed_request(depth:usize,token:usize,current:bool,visible:bool,
+                       failed_lua:bool,hook:bool,ordinal:i64,write:bool,
+                       slots:&mut Vec<u64>) -> (reply:Option<bool>)
+        requires !write ==> old(slots).len()<usize::MAX,
+        ensures ({
+            let before=old(slots)@;
+            let after=final(slots)@;
+            let exposed=current || visible || (failed_lua && ordinal>0);
+            let direct=token>0 && token==depth && exposed && !hook;
+            &&& reply.is_some()==direct
+            &&& (reply==Some(true))==(direct && 0<ordinal<=before.len())
+            &&& reply!=Some(true) ==> after==before
+            &&& reply==Some(true) && !write ==> after==before.push(before[ordinal-1])
+            &&& reply==Some(true) && write ==> after.len()+1==before.len()
+            &&& reply==Some(true) && write ==> forall |j:int| 0<=j<after.len() ==>
+                (#[trigger] after[j])==if j+1==ordinal {before.last()} else {before[j]}
+        }),
+    {
+        let Some(level)=frame_level(depth,token) else { return None; };
+        let failed=level==0 && ordinal>0 && failed_lua;
+        if (current || visible || failed) && level==0 && !hook {
+            Some(access_exposed(slots,ordinal,write))
+        } else {
+            None
+        }
     }
 
     // The same activation can be inspected from a deeper callback.

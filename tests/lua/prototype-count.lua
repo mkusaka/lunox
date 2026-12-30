@@ -18,3 +18,12 @@ local f = assert(load("", "=a"))
 check("", 234)
 check(dump(f), 234)
 check(dump(f, true), 232)
+
+-- Long source names are shared by nested prototypes, not interned
+-- across independent decodes. The 64-byte source costs 32 + 64 + 1.
+local body = "return function() return function() end end"
+local long = string.rep("x", 64)
+local short_dump = dump(assert(load(body, "=a")))
+local long_dump = dump(assert(load(body, long)))
+check(short_dump, 536)
+check(long_dump, 633)

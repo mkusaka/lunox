@@ -4377,6 +4377,51 @@ static void child_pressure(void) {
     assert(!state.live);
 }
 
+static void result_stack_slots(void) {
+    static const char *const module[]={"string","utf8","table","utf8","utf8"};
+    static const char *const method[]={"byte","codepoint","unpack","codepoint","codepoint"};
+    for (int mode=0;mode<5;mode++) for (int refuse=0;refuse<2;refuse++) {
+        Ledger state={0};
+        lua_State *L=lua_newstate(diagnostic_alloc,&state,1);
+        assert(L);
+        luaL_openselectedlibs(L,LUA_GLIBK|LUA_STRLIBK|LUA_UTF8LIBK|LUA_TABLIBK,0);
+        for (int size=34;size<=100;size+=size==35 ? 65 : 1) {
+            lua_State *t=lua_newthread(L);
+            lua_getglobal(t,module[mode]);lua_getfield(t,-1,method[mode]);lua_remove(t,-2);
+            if (mode==2) lua_newtable(t);
+            else {
+                char bytes[100];
+                for (int i=0;i<100;i++) bytes[i]=mode==3 ? (i%2 ? '\xa0' : '\xc2') : 'x';
+                if (mode==4) bytes[0]='\xff';
+                lua_pushlstring(t,bytes,sizeof(bytes));
+            }
+            lua_pushinteger(t,1);lua_pushinteger(t,size);
+            state.watch_stack=720;state.resized=0;
+            state.limit=refuse ? 720 : 0;state.denied=0;
+            int n,status=lua_resume(t,L,3,&n);
+            size_t expected=size==34 ? 0 : size==35 ? 1040 : 1760;
+            assert(state.resized==expected && state.denied==(refuse ? expected : 0));
+            state.limit=state.watch_stack=0;
+            int blocked=refuse && expected;
+            if (blocked || mode==4) {
+                const char *message=!blocked ? "invalid UTF-8 code" :
+                    mode==2 ? "too many results to unpack" : "stack overflow (string slice too long)";
+                assert(status==LUA_ERRRUN && n==5 && lua_gettop(t)==5);
+                assert(lua_type(t,1)==(mode==2 ? LUA_TTABLE : LUA_TSTRING));
+                assert(lua_tointeger(t,2)==1 && lua_tointeger(t,3)==size);
+                assert(!strcmp(lua_tostring(t,4),message) && lua_rawequal(t,4,5));
+            } else {
+                assert(status==LUA_OK && n==(mode==3 ? (size+1)/2 : size));
+                if (mode==2) assert(lua_isnil(t,n));
+                else assert(lua_tointeger(t,n)==(mode==3 ? 160 : 'x'));
+            }
+            assert(lua_closethread(t,L)==status);
+            lua_pop(L,1);
+        }
+        lua_close(L);assert(!state.live);
+    }
+}
+
 static void stack_quotas(lua_State *L, Ledger *state) {
     assert(!lua_gettop(L));
     lua_gc(L,LUA_GCCOLLECT);
@@ -6892,7 +6937,42 @@ static void pack_error_slots(void) {
     }
 }
 
+static void unpack_stack_slots(void) {
+    static const char *const option[]={"","B","x","Xh"," ","<","!4","z","s1","I4","Q"};
+    for (size_t i=0;i<sizeof(option)/sizeof(*option);i++) {
+        Ledger state={0};
+        lua_State *L=lua_newstate(diagnostic_alloc,&state,1);
+        assert(L);luaL_openselectedlibs(L,LUA_GLIBK|LUA_STRLIBK,0);
+        lua_State *t=lua_newthread(L);
+        lua_getglobal(t,"string");lua_getfield(t,-1,"unpack");lua_remove(t,-2);
+        char format[40],data[35];
+        memset(format,'B',34);strcpy(format+34,option[i]);memset(data,'A',sizeof(data));
+        lua_pushstring(t,format);lua_pushlstring(t,data,sizeof(data));
+        state.watch_stack=720;state.limit=720;
+        int n,status=lua_resume(t,L,2,&n);
+        state.limit=0;
+        int reserve=i>=1 && i<=9;
+        assert(state.resized==(reserve ? 1040 : 0) && state.denied==state.resized);
+        if (!i) {
+            assert(status==LUA_OK && n==35 && lua_tointeger(t,35)==35);
+        } else {
+            assert(status==LUA_ERRRUN && n==(i==9 ? 40 : 38) && lua_gettop(t)==n);
+            for (int j=3;j<=36;j++) assert(lua_tointeger(t,j)=='A');
+            assert(lua_rawequal(t,n-1,n));
+            const char *message=lua_tostring(t,n);
+            if (i==9) {
+                assert(lua_isfunction(t,37) && lua_istable(t,38));
+                assert(!strcmp(message,"stack overflow (not enough stack)"));
+            } else if (reserve) assert(!strcmp(message,"stack overflow (too many results)"));
+            else assert(strstr(message,"invalid format option"));
+        }
+        assert(lua_closethread(t,L)==status);
+        lua_close(L);assert(!state.live);
+    }
+}
+
 static void unpack_error_slots(void) {
+    unpack_stack_slots();
     static const struct {const char *call,*message; int count,refused;} cases[]={
         {"unpack()","bad argument #1 to 'unpack' (string expected, got no value)",3,1},
         {"unpack('i')","bad argument #2 to 'unpack' (string expected, got no value)",4,2},
@@ -8034,6 +8114,7 @@ static void alloc_test(void) {
     concat_quota(L, &state);
     diagnostic_quota(L, &state);
     cached_api_strings(L, &state);
+    result_stack_slots();
     stack_quotas(L, &state);
     load_literals(L, &state);
     load_quotas(L, &state);

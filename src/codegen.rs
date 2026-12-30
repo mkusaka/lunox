@@ -373,20 +373,42 @@ fn same_literal(left: &Constant, right: &Constant) -> bool {
     }
 }
 
-// The public Proto is a serializable value. Keep the host collector's
+// The public Proto is a serializable value. Keep the collector's
 // per-load identities outside it, in exactly the same child index order.
 // Source clones retain the lexical statement vector, even for empty bodies.
 #[derive(Clone)]
 pub(crate) struct Origin {
     pub key: std::rc::Rc<Vec<u32>>,
+    pub names: Vec<std::rc::Rc<Vec<u8>>>,
     pub children: std::rc::Rc<Vec<Origin>>,
 }
 
 impl Origin {
-    pub(crate) fn decoded(proto: &Proto) -> Self {
+    pub(crate) fn names(proto: &Proto) -> impl Iterator<Item = &Vec<u8>> {
+        proto
+            .source
+            .iter()
+            .chain(proto.debug.upvalue_names.iter().flatten())
+            .chain(proto.debug.locals.iter().filter_map(|v| v.name.as_ref()))
+    }
+
+    pub(crate) fn decoded(proto: &Proto, owners: &crate::chunk::NameOwners) -> Self {
         Self {
             key: Default::default(),
-            children: std::rc::Rc::new(proto.protos.iter().map(Self::decoded).collect()),
+            names: if owners.is_empty() {
+                Vec::new()
+            } else {
+                Self::names(proto)
+                    .filter_map(|name| owners.get(&name.as_ptr()).cloned())
+                    .collect()
+            },
+            children: std::rc::Rc::new(
+                proto
+                    .protos
+                    .iter()
+                    .map(|child| Self::decoded(child, owners))
+                    .collect(),
+            ),
         }
     }
 }
@@ -581,6 +603,12 @@ impl Generator<'_> {
         let index = self.proto.protos.len();
         self.children.push(Origin {
             key: info.statements.clone(),
+            names: info
+                .source
+                .iter()
+                .filter(|s| s.len() > crate::chunk::MAX_SHORT_STRING)
+                .cloned()
+                .collect(),
             children: std::rc::Rc::new(lowered.children),
         });
         self.proto.protos.push(lowered.proto);

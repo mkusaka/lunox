@@ -1197,14 +1197,19 @@ impl Lua {
         self.debug_state.retain_native(retained.chain(suffix));
     }
 
-    fn dispatch_entry(&mut self, f: Value, mut args: Values) -> Result<Values> {
+    fn dispatch_entry(
+        &mut self,
+        f: Value,
+        mut args: Values,
+        caller: super::gc::Mark,
+    ) -> Result<Values> {
         // The caller rooted this native and its arguments. With
         // no entry hook they cannot change before the first dispatch, and
         // a native needs neither __call redirection nor the tail-call loop.
         if !self.debug_state.hook_enabled {
             return match f {
                 Value::Native(name) => self.native(name, args),
-                _ => self.dispatch(f, args, true, 0),
+                _ => self.dispatch(f, args, true, 0, caller),
             };
         }
         let (f, redirects) =
@@ -1237,7 +1242,7 @@ impl Lua {
                 slots.push((Rc::from("(C temporary)"), Rc::new(RefCell::new(v))));
             }
         }
-        self.dispatch(f, args, !exposed, redirects)
+        self.dispatch(f, args, !exposed, redirects, caller)
     }
 
     pub(super) fn debug_call(
@@ -1246,6 +1251,7 @@ impl Lua {
         args: Values,
         name: Option<(&[u8], &'static str)>,
         retain_failure: bool,
+        caller: super::gc::Mark,
     ) -> Result<Values> {
         if self.test_heap.is_some()
             && matches!(f, Value::Function(_))
@@ -1256,7 +1262,7 @@ impl Lua {
         self.debug_state.push(f.clone());
         self.debug_state.set_lexical_name(name);
         // A native can enable return hooks during the call.
-        let result = self.dispatch_entry(f, args).and_then(|mut v| {
+        let result = self.dispatch_entry(f, args, caller).and_then(|mut v| {
             if !self.debug_state.native_yield && self.debug_state.hook_enabled {
                 self.roots.values(&v);
                 self.transfer_hook("return", &mut v)?;

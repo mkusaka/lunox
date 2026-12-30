@@ -1388,19 +1388,15 @@ def check(module, model, name):
                 strings.record(super::ByteKey::Shared(bytes.clone()));
             }
         }
-        for name in proto
-            .source
-            .iter()
-            .chain(proto.debug.upvalue_names.iter().flatten())
-            .chain(
-                proto
-                    .debug
-                    .locals
-                    .iter()
-                    .filter_map(|local| local.name.as_ref()),
-            )
-        {
-            strings.record(super::ByteKey::Shared(Rc::new(name.clone())));
+        let mut owners = origin.names.iter();
+        for name in crate::codegen::Origin::names(proto) {
+            if name.len() > crate::chunk::MAX_SHORT_STRING
+                && let Some(owner) = owners.next()
+            {
+                strings.record(super::ByteKey::Shared(owner.clone()));
+            } else {
+                strings.record(super::ByteKey::Shared(Rc::new(name.clone())));
+            }
         }
         todo.extend(proto.protos.iter().zip(origin.children.iter()));
     }
@@ -1413,12 +1409,49 @@ def check(module, model, name):
         bytevm = (ROOT / "src/bytevm.rs").read_text(encoding="utf8")
         for source, edge in (
             (codegen, "key: info.statements.clone(),"),
+            (codegen, """    pub(crate) fn names(proto: &Proto) -> impl Iterator<Item = &Vec<u8>> {
+        proto
+            .source
+            .iter()
+            .chain(proto.debug.upvalue_names.iter().flatten())
+            .chain(proto.debug.locals.iter().filter_map(|v| v.name.as_ref()))
+    }
+
+    pub(crate) fn decoded(proto: &Proto, owners: &crate::chunk::NameOwners) -> Self {
+        Self {
+            key: Default::default(),
+            names: if owners.is_empty() {
+                Vec::new()
+            } else {
+                Self::names(proto)
+                    .filter_map(|name| owners.get(&name.as_ptr()).cloned())
+                    .collect()
+            },"""),
+            (codegen, ".filter(|s| s.len() > crate::chunk::MAX_SHORT_STRING)"),
+            (dump, ".filter(|s| s.len() > crate::chunk::MAX_SHORT_STRING)"),
+            ((ROOT / "src/chunk.rs").read_text(), """    fn string(&mut self) -> Result<Option<Vec<u8>>> {
+        let track = self.owners.is_some();
+        let Some(entry) = self.wire_string()? else {
+            return Ok(None);
+        };
+        let bytes = entry.raw.to_vec();
+        if track && bytes.len() > MAX_SHORT_STRING {
+            let owner = entry
+                .shared
+                .get_or_insert_with(|| Rc::new(bytes.clone()))
+                .clone();
+            if let Some(owners) = &mut self.owners {
+                owners.insert(bytes.as_ptr(), owner);
+            }
+        }
+        Ok(Some(bytes))
+    }"""),
             (codegen, "children: std::rc::Rc::new(lowered.children),"),
-            (codegen, "children: std::rc::Rc::new(proto.protos.iter().map(Self::decoded).collect()),"),
+            (codegen, ".map(|child| Self::decoded(child, owners))"),
             (codegen, "self.proto.protos.push(lowered.proto);"),
             (dump, "key: self.lines.statements.clone(),"),
             (dump, "children: std::rc::Rc::new(lowered.children),"),
-            (bytevm, "origin: crate::codegen::Origin::decoded(&proto),"),
+            (bytevm, "origin: crate::codegen::Origin::decoded(&proto, names),"),
             (bytevm, "origin: f.origin.children[ins.bx()].clone(),"),
         ):
             if source.count(edge) != 1:
@@ -3563,7 +3596,31 @@ impl HostStrings {
                 or rust.count("let f = &state.stack[index];") != 1):
             raise ValueError("review lua_getinfo level selection")
     if name == "exposed_local":
-        access = """                let Some(index) = exposed_local(s.values.len(), b) else {
+        access = """        "dbgetlocal" | "dbsetlocal" => {
+            let write = op == "dbsetlocal";
+            let target = if a == 0 {
+                s.get(-1)
+            } else {
+                Int(level(vm, thread, a)?)
+            };
+            if a == 0 && !matches!(target, Function(_)) {
+                return Ok((0, out));
+            }
+            let failed = if target == Int(0) && b > 0 {
+                vm.threads
+                    .failed_lua(thread)
+                    .map(|frame| frame.host_local((b - 1) as usize).0)
+            } else {
+                None
+            };
+            if (thread == vm.threads.current
+                || vm.threads.visible_yield_slots(thread)
+                || failed.is_some())
+                && target == Int(0)
+                && s.status != "HOOK"
+            {
+                // Exposed top frames read and write the actual API stack.
+                let Some(index) = exposed_local(s.values.len(), b) else {
                     return Ok((0, out));
                 };
                 if write {
@@ -3574,6 +3631,8 @@ impl HostStrings {
                 } else {
                     s.values.push(s.values[index].clone());
                 }
+                return Ok((1, failed.unwrap_or_else(|| b"(C temporary)".to_vec())));
+            }
 """
         if rust.count(access) != 1:
             raise ValueError("review temporary slot access and consuming writes")
@@ -4076,14 +4135,14 @@ impl HostStrings {
                         bytes += strings.charge(super::ByteKey::Shared(text.clone()));
                     }
                 }
-                for name in proto
-                    .source
-                    .iter()
-                    .chain(proto.debug.upvalue_names.iter().flatten())
-                    .chain(proto.debug.locals.iter().filter_map(|v| v.name.as_ref()))
-                {
+                let mut owners = origin.names.iter();
+                for name in crate::codegen::Origin::names(proto) {
                     if name.len() > crate::chunk::MAX_SHORT_STRING {
-                        bytes += string_bytes(name.len(), true);
+                        if let Some(owner) = owners.next() {
+                            bytes += strings.charge(super::ByteKey::Shared(owner.clone()));
+                        } else {
+                            bytes += string_bytes(name.len(), true);
+                        }
                     } else if !fixed_host_string(name) {
                         bytes += strings.charge(super::ByteKey::Shared(Rc::new(name.clone())));
                     }
@@ -4326,7 +4385,7 @@ impl HostStrings {
         debug = (ROOT / "src/debug.rs").read_text(encoding="utf8")
         if debug.count("if result.is_err() && retain_failure {\n            return result;") != 1:
             raise ValueError("review failed handler retention")
-        if vm.count("vm.debug_call(f, args, name, retain_failure)") != 1:
+        if vm.count("vm.debug_call(f, args, name, retain_failure, retained)") != 1:
             raise ValueError("review handler call forwarding")
     if name == "slot" and module == "gc":
         locals_source = (ROOT / "src/locals.rs").read_text(encoding="utf8")
@@ -4433,7 +4492,7 @@ impl HostStrings {
         order = (
             "self.peer_entry(f, &mut args)?",
             'let exposed = self.transfer_values("call", &mut args)?;',
-            "self.dispatch(f, args, !exposed, redirects)",
+            "self.dispatch(f, args, !exposed, redirects, caller)",
         )
         if any(debug.count(step) != 1 for step in order) or sorted(order, key=debug.index) != list(order):
             raise ValueError("review callback resolution before transfer hooks")
@@ -5214,17 +5273,22 @@ let method = method?;
             return Ok(value);"""
         if (vm.count(".invoke_evaluated(") != 2 or vm.count(".eval_call(") != 2
                 or selected not in one or "self.roots.restore(" in entry
+                or vm.count("vm.eval_call(env, expr, caller)") != 2
+                or vm.count("let result = self.guarded(|vm| evaluate(vm, mark));") != 1
+                or vm.count("mark = caller;") != 2
+                or vm.count("self.roots.restore(mark);\n            match self.block_from(&mut env, &closure.body, 0)?") != 1
+                or vm.count("self.roots.restore(mark);\n                let stripped") != 1
                 or "self.roots.values(&values);\n        Ok(values)" not in evaluation
                 or any(fragment not in entry for fragment in (
                     "let f = self.one(env, target)?;",
                     "let index = self.one(env, index)?;",
                     "argv.extend(self.eval(env, &Expr::Vararg)?);",
-                    "self.invoke_evaluated(f, argv, call_symbol(env, expr))",
-                    "self.invoke_evaluated(f, args, call_symbol(env, expr))",
+                    "self.invoke_evaluated(f, argv, call_symbol(env, expr), caller)",
+                    "self.invoke_evaluated(f, args, call_symbol(env, expr), caller)",
                     "let call = (self.one(env, f)?, self.list(env, args)?);",
                     "let recv = self.one(env, base)?;",
                     "self.roots.value(&f);\n                let argv = self.argument_list(env, args, Some(recv))?;",
-                    "self.guarded(|vm| vm.debug_call(f, args, name, false))",
+                    "self.guarded(|vm| vm.debug_call(f, args, name, false, caller))",
                 ))):
             raise ValueError("review source call operand root coverage")
         rust = rust.replace("fn value(&mut self, value: &Value) {",

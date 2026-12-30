@@ -966,6 +966,14 @@ impl Lua {
                             }
                             self.transfer_hook(if tail { "tail call" } else { "call" }, &mut args)?;
                         }
+                        // The entry hook is finished. Transfer ownership
+                        // before suspension can publish a stale argument.
+                        if !tail
+                            && redirects == 0
+                            && let Some(Activation::Lua(caller)) = stack.last()
+                        {
+                            caller.release_arguments(self, &target, &args);
+                        }
                         let mut frame = Frame::new(f, args)?;
                         if let Value::Function(id) = target {
                             frame.owner = Some(id);
@@ -2743,6 +2751,18 @@ impl Lua {
             slots.push(detail);
         }
         if let Some(label) = loaded {
+            // pushglobalfuncname has already pushed the function and
+            // _LOADED when it checks six spare slots for findfield.
+            if !self.host_result_space(slots.len() + 2, 6)? {
+                slots.push(self.debug_state.stack.last().cloned().unwrap_or(Value::Nil));
+                slots.push(
+                    self.tables[self.registry]
+                        .get_name(b"_LOADED")
+                        .unwrap_or(Value::Nil),
+                );
+                return self
+                    .host_located_error(slots, b"stack overflow (not enough stack)".to_vec());
+            }
             // display_name strips _G. only after the lookup. findfield
             // first joins the actual module and field on the Lua stack.
             if let Some((lookup, full)) = self.host_loaded_slots() {
