@@ -51,13 +51,14 @@ jobs:
         run: |
           cargo install --locked kani-verifier --version 0.69.0
           cargo kani setup
-          # One solver for C alongside two Rust workers. Keep both exit
-          # statuses and print the complete C log even if Kani fails.
+          # Run independent size arithmetic alongside the pointer harnesses
+          # and two Rust workers. Collect every result even on failure.
           cbmc="${KANI_HOME:-$HOME/.kani}/kani-0.69.0/bin/cbmc"
           flags=(--unsigned-overflow-check --conversion-check --verbosity 5)
+          "$cbmc" verification/host_bounds.c "${flags[@]}" >"$RUNNER_TEMP/bounds.log" 2>&1 &
+          bounds_pid=$!
           (
             status=0
-            "$cbmc" verification/host_bounds.c "${flags[@]}" || status=1
             "$cbmc" verification/host_reply.c "${flags[@]}" || status=1
             "$cbmc" verification/host_readbox.c "${flags[@]}" || status=1
             "$cbmc" verification/host_child.c "${flags[@]}" --unwind 12 --unwinding-assertions || status=1
@@ -78,8 +79,9 @@ jobs:
           host_pid=$!
           status=0
           cargo kani --lib --no-default-features --jobs=2 --output-format=terse || status=1
+          wait "$bounds_pid" || status=1
           wait "$host_pid" || status=1
-          cat "$RUNNER_TEMP/host-proofs.log"
+          cat "$RUNNER_TEMP/bounds.log" "$RUNNER_TEMP/host-proofs.log"
           exit "$status"
       - if: startsWith(matrix.suite, 'operators-') || startsWith(matrix.suite, 'opcodes-')
         uses: taiki-e/install-action@4fead11d320dd82fe0017341561c0da863a5896b # v2.91.7
