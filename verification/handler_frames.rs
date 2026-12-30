@@ -1471,10 +1471,24 @@ verus! {
 //         || self.functions.get(*id).is_some_and(Option::is_some));
 // #[cfg(not(target_os = "linux"))]
 // let bridge = false;
-// let result = if bridge {
-//     self.native_protected("call", args, None)
+// // The prefix is the caller's only visible part of this request.
+// // Select the handler by its absolute slot, even if two slots
+// // initially hold the same function.
+// let call = |vm: &mut Self, slots: Option<&super::locals::Bindings>| {
+//     if bridge {
+//         return vm.native_protected("call", args, None, None);
+//     }
+//     let slot = handler_index.and_then(|i| slots?.get(i).map(|(_, slot)| slot.clone()));
+//     if slot.is_some() {
+//         vm.native_protected(f, args, None, slot)
+//     } else {
+//         vm.native(f, args)
+//     }
+// };
+// let result = if s.values.is_empty() {
+//     call(self, None)
 // } else {
-//     self.native(f, args)
+//     self.with_host_slot_view(s, call)
 // };
 // END require_bridge_dispatch
 

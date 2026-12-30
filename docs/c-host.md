@@ -814,6 +814,11 @@ and control flow through callbacks.
   `coroutine.resume` raise in the caller. An inactive target resets
   before the throw and keeps the final error from its close methods. A memory error inside the body
   instead returns the usual false and error object.
+  During synchronous `lua_call` and `lua_pcall`, the callee can edit
+  the calling C frame through the debug API. The caller retains these
+  changes on return or protected failure. A handler in the caller prefix
+  follows its absolute stack position, so replacing the selected slot
+  takes effect even if a second slot held the same function.
   When a direct C callback yields or fails, its stack slots are visible
   through the thread and debug APIs. An edited to-be-closed slot uses
   its replacement value on resume or reset. On that exposed frame,

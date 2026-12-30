@@ -9568,6 +9568,153 @@ static void check_gc_caller_slots(void) {
     }
 }
 
+static int edit_sync_call_caller(lua_State *L) {
+    lua_Debug caller;
+    assert(lua_getstack(L,2,&caller));
+    const char *name=lua_getlocal(L,&caller,1);
+    assert(name && !strcmp(name,"(C temporary)") && lua_tointeger(L,-1)==7);
+    lua_pop(L,1);
+    lua_pushinteger(L,8);
+    assert(lua_setlocal(L,&caller,1));
+    if (lua_toboolean(L,1)) {
+        lua_pushliteral(L,"sync call error");
+        return lua_error(L);
+    }
+    lua_pushinteger(L,99);
+    return 1;
+}
+
+static int sync_call_handler(lua_State *L) {
+    assert(!strcmp(lua_tostring(L,1),"sync call error"));
+    lua_pushliteral(L,"handled sync call error");
+    return 1;
+}
+
+static int sync_call_outer(lua_State *L) {
+    int mode=(int)lua_tointeger(L,1);
+    lua_settop(L,0);
+    lua_pushinteger(L,7);
+    int handler=0;
+    if (mode==3) {
+        lua_pushcfunction(L,sync_call_handler);
+        handler=2;
+    }
+    assert(luaL_loadstring(L,"local arg=...; local result=edit_sync_call_caller(arg); return result")
+           ==LUA_OK);
+    lua_pushboolean(L,mode>=2);
+    if (mode==0) lua_call(L,1,1);
+    else assert(lua_pcall(L,1,1,handler)==(mode>=2 ? LUA_ERRRUN : LUA_OK));
+    assert(lua_tointeger(L,1)==8 && lua_gettop(L)==(handler ? 3 : 2));
+    if (handler) assert(lua_tocfunction(L,2)==sync_call_handler);
+    if (mode>=2) {
+        assert(lua_type(L,-1)==LUA_TSTRING);
+        assert(!strcmp(lua_tostring(L,-1),handler ? "handled sync call error" : "sync call error"));
+    } else assert(lua_tointeger(L,-1)==99);
+    return 0;
+}
+
+static int inspect_empty_sync_prefix(lua_State *L) {
+    lua_Debug caller;
+    assert(lua_getstack(L,2,&caller));
+    if (lua_tointeger(L,1)==42) {
+        const char *name=lua_getlocal(L,&caller,1);
+        assert(name && !strcmp(name,"(C temporary)") && lua_isfunction(L,-1));
+        lua_pop(L,1);
+        name=lua_getlocal(L,&caller,2);
+        assert(name && !strcmp(name,"(C temporary)") && lua_tointeger(L,-1)==42);
+        lua_pop(L,1);
+        assert(!lua_getlocal(L,&caller,3));
+    } else {
+        assert(!lua_getlocal(L,&caller,1));
+    }
+    lua_pushinteger(L,99);
+    return 1;
+}
+
+static int empty_sync_call_outer(lua_State *L) {
+    int mode=(int)lua_tointeger(L,1);
+    lua_settop(L,0);
+    if (mode<2) {
+        assert(luaL_loadstring(L,"local value=inspect_empty_sync_prefix(...); return value")==LUA_OK);
+    } else {
+        assert(luaL_loadstring(L,
+            "return function(arg) local value=inspect_empty_sync_prefix(arg); return value end"
+        )==LUA_OK);
+        lua_call(L,0,1);
+    }
+    lua_pushinteger(L,mode<2 ? 42 : -42);
+    if (mode%2) assert(lua_pcall(L,1,1,0)==LUA_OK);
+    else lua_call(L,1,1);
+    assert(lua_gettop(L)==1 && lua_tointeger(L,1)==99);
+    return 0;
+}
+
+static void check_sync_call_slots(void) {
+    lua_State *L=luaL_newstate();
+    assert(L);
+    lua_pushcfunction(L,edit_sync_call_caller);
+    lua_setglobal(L,"edit_sync_call_caller");
+    for (int mode=0;mode<=3;++mode) {
+        lua_pushcfunction(L,sync_call_outer);
+        lua_pushinteger(L,mode);
+        lua_call(L,1,0);
+    }
+    lua_pushcfunction(L,inspect_empty_sync_prefix);
+    lua_setglobal(L,"inspect_empty_sync_prefix");
+    for (int mode=0;mode<=3;++mode) {
+        lua_pushcfunction(L,empty_sync_call_outer);
+        lua_pushinteger(L,mode);
+        lua_call(L,1,0);
+    }
+    lua_close(L);
+}
+
+static int replaced_sync_handler(lua_State *L) {
+    assert(!strcmp(lua_tostring(L,1),"sync call error"));
+    lua_pushliteral(L,"replacement handled the error");
+    return 1;
+}
+
+static int edit_sync_handler(lua_State *L) {
+    int index=(int)lua_tointeger(L,1);
+    lua_Debug caller;
+    assert(lua_getstack(L,2,&caller));
+    assert(lua_getlocal(L,&caller,index) && lua_tocfunction(L,-1)==sync_call_handler);
+    lua_pop(L,1);
+    lua_pushcfunction(L,replaced_sync_handler);
+    assert(lua_setlocal(L,&caller,index));
+    lua_pushliteral(L,"sync call error");
+    return lua_error(L);
+}
+
+static int sync_live_handler_outer(lua_State *L) {
+    int index=(int)lua_tointeger(L,1);
+    lua_settop(L,0);
+    lua_pushcfunction(L,sync_call_handler);
+    lua_pushvalue(L,1);
+    assert(luaL_loadstring(L,"local result=edit_sync_handler(...); return result")==LUA_OK);
+    lua_pushinteger(L,index);
+    int handler=index==1 ? 1 : -3;
+    assert(lua_pcall(L,1,1,handler)==LUA_ERRRUN && lua_gettop(L)==3);
+    assert(lua_type(L,3)==LUA_TSTRING && !strcmp(lua_tostring(L,3),"replacement handled the error"));
+    assert(lua_tocfunction(L,index)==replaced_sync_handler);
+    assert(lua_tocfunction(L,3-index)==sync_call_handler);
+    return 0;
+}
+
+static void check_sync_live_handler(void) {
+    lua_State *L=luaL_newstate();
+    assert(L);
+    lua_pushcfunction(L,edit_sync_handler);
+    lua_setglobal(L,"edit_sync_handler");
+    for (int index=1;index<=2;++index) {
+        lua_pushcfunction(L,sync_live_handler_outer);
+        lua_pushinteger(L,index);
+        lua_call(L,1,0);
+    }
+    lua_close(L);
+}
+
 static void guest_finalizer_reservation(void) {
     FinalLedger log={0};
     lua_State *L=lua_newstate(guest_final_alloc,&log,1);
@@ -9711,6 +9858,8 @@ static void alloc_test(void) {
     check_table_slots();
     check_close_slots();
     check_gc_caller_slots();
+    check_sync_call_slots();
+    check_sync_live_handler();
     for (int count=2;count<=3;++count)
         for (int converted=0;converted<=count;++converted)
             concat_failure_slots(count,converted);

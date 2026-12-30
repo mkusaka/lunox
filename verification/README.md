@@ -3244,6 +3244,22 @@ assumes a surviving frame still owns its original index and valid
 one-based close targets. Deferred self-close and the values copied
 by error detachment are outside the live-cell claim.
 
+A synchronous non-continuation C call separates the target, arguments
+and message handler from its prefix before publishing any shared cells.
+A nonempty eligible prefix uses the common caller slot scope, whose
+writeback precedes either the successful result append or the protected
+error append. A fixed result count truncates excess values and pads with
+nil, while a multireturn request appends all values. Only Lua builtin
+protection retains synthetic xpcall slots, uses a Lua handler slot or
+reads back a Lua success slot. The projection takes callback outcomes
+and callback slot edits as inputs and assumes a valid request packet.
+
+For non-continuation C protection, a supplied absolute error-handler
+ordinal binds its live prefix cell when that cell has a visible slot
+view. Equal initial function values in different slots remain distinct
+cells. Hook and absent-view paths use the copied handler. This C cell
+override does not enable the synthetic Lua builtin slots.
+
 This slice assumes ordinary byte-string operands, disjoint register cells,
 a representable total length and no intervening hook or collection effect.
 The proof uses vectors for strings and assumes successful reads and

@@ -1950,9 +1950,13 @@ int lua_dump(lua_State *L,lua_Writer write,void *ud,int strip) {
 }
 static int call_client(lua_State *L,int nargs,int results,int err,
                        lua_KContext ctx,lua_KFunction k,const char *op) {
+    int64_t errslot=err ? lua_absindex(L,err) : 0;
     if(err) lua_pushvalue(L,err); else lua_pushnil(L);
-    if (!k || !L->handler || !lua_isyieldable(L))
-        return R(op[0]=='c' ? "call" : "pcall",nargs,results);
+    if (!k || !L->handler || !lua_isyieldable(L)) {
+        const char *command=op[0]=='c' ? "call" : "pcall";
+        if (!errslot) return R(command,nargs,results);
+        return request(L,command,nargs,results,(const char *)&errslot,sizeof(errslot));
+    }
     int64_t handle=save_k(L,k,ctx);
     int status=(int)request(L,op,nargs,results,(const char *)&handle,8);
     if(status==LUA_YIELD) longjmp(*L->handler,3);

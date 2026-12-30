@@ -1148,6 +1148,99 @@ fn synchronous_close_suffix(slots: &mut Vec<usize>, start: usize, result: Result
     Ok(suffix)
 }
 
+spec fn call_prefix_length(packet: Seq<usize>, nargs: nat) -> int {
+    packet.len() - nargs - 2
+}
+
+// Packet order is prefix, target, arguments, handler. The optional
+// message handler becomes part of the private call, never its prefix.
+proof fn synchronous_call_partition(packet: Seq<usize>, nargs: nat, handler_present: bool)
+    requires nargs + 2 <= packet.len(),
+    ensures ({
+        let base = call_prefix_length(packet, nargs);
+        let prefix = packet.take(base);
+        let target = packet[base];
+        let args = packet.subrange(base + 1, packet.len() - 1);
+        let handler = packet.last();
+        let call = if handler_present {
+            seq![target, handler] + args
+        } else {
+            seq![target] + args
+        };
+        &&& prefix.len() == base
+        &&& args.len() == nargs
+        &&& call[0] == target
+        &&& handler_present ==> call[1] == handler
+        &&& prefix + seq![target] + args + seq![handler] =~= packet
+    }),
+{}
+
+spec fn synchronous_call_reply(
+    edited_prefix: Seq<usize>, returned: Seq<usize>, requested: Option<nat>, nil: usize,
+) -> Seq<usize> {
+    match requested {
+        None => edited_prefix + returned,
+        Some(count) => edited_prefix + Seq::new(count, |i: int|
+            if i < returned.len() { returned[i] } else { nil }),
+    }
+}
+
+proof fn synchronous_call_prefix_survives(
+    edited_prefix: Seq<usize>, returned: Seq<usize>, requested: Option<nat>, nil: usize,
+    error: usize,
+)
+    ensures ({
+        let reply = synchronous_call_reply(edited_prefix, returned, requested, nil);
+        let failed = edited_prefix.push(error);
+        &&& reply.take(edited_prefix.len() as int) =~= edited_prefix
+        &&& failed.drop_last() =~= edited_prefix
+        &&& failed.last() == error
+        &&& reply.len() == edited_prefix.len() + match requested {
+            None => returned.len(),
+            Some(count) => count,
+        }
+    }),
+{}
+
+// A C API protection has no synthetic Lua xpcall locals and does not
+// consume a separate Lua success slot. An active handler can still
+// exist in either case.
+fn protected_call_slot_policy(lua_builtin: bool, has_handler: bool, hooks: bool)
+    -> (out: (bool, bool, bool))
+    ensures
+        out.0 == (lua_builtin && has_handler),
+        out.1 == (lua_builtin && has_handler),
+        out.2 == (lua_builtin && !hooks),
+{
+    (lua_builtin && has_handler, lua_builtin && has_handler, lua_builtin && !hooks)
+}
+
+// The wire ordinal addresses a cell, even when two cells hold the
+// same function token. A copied argument or absent view cannot bind it.
+fn synchronous_handler_index(
+    ordinal: i64, prefix: usize, hook: bool, view: bool, supplied: bool,
+) -> (slot: Option<usize>)
+    ensures
+        slot.is_some() == (supplied && !hook && view && 1 <= ordinal <= prefix),
+        slot.is_some() ==> slot.unwrap() + 1 == ordinal,
+{
+    if supplied && !hook && view && ordinal > 0 && ordinal as u128 <= prefix as u128 {
+        Some((ordinal - 1) as usize)
+    } else {
+        None
+    }
+}
+
+proof fn aliased_handler_values_keep_distinct_cells(
+    cells: Seq<usize>, selected: int, other: int, replacement: usize,
+)
+    requires 0 <= selected < cells.len(), 0 <= other < cells.len(), selected != other,
+        cells[selected] == cells[other],
+    ensures
+        cells.update(selected, replacement)[selected] == replacement,
+        cells.update(selected, replacement)[other] == cells[other],
+{}
+
 // Unary arithmetic publishes both the original operand and its duplicate
 // before dispatch. Failure keeps both slots, including callback edits.
 fn duplicate_operator_operand(slots: &mut Vec<usize>)

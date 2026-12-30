@@ -2066,6 +2066,95 @@ void lua_rawseti(lua_State *L,int i,lua_Integer k) {
                 or close_vm.count("fn current(self) -> Value {\n        self.borrow().clone()") != 1
                 or close_vm.count("C::detach(remaining.as_mut_slice());") != 1):
             raise ValueError("review C close order and current shared target")
+        sync_call = """        let mut n = 0;
+        let handler = s.pop()?;
+        let index = s
+            .values
+            .len()
+            .checked_sub(count(a)? + 1)
+            .ok_or("missing function")?;
+        let mut args = s.values.split_off(index);
+        let handler_index = if data.is_empty() || s.status == "HOOK" {
+            None
+        } else {
+            let ordinal = i64::from_le_bytes(data.try_into().map_err(|_| "invalid handler index")?);
+            usize::try_from(ordinal)
+                .ok()
+                .and_then(|ordinal| ordinal.checked_sub(1))
+                .filter(|&slot| slot < index)
+        };
+        let f = if handler == Nil {
+            "pcall"
+        } else {
+            args.insert(1, handler);
+            "xpcall"
+        };
+        let outer = std::mem::take(&mut self.handler_exhausted);
+        #[cfg(target_os = "linux")]
+        let bridge = op == "call"
+            && f == "pcall"
+            && self.debug_state.require_base.is_some()
+            && self.debug_state.retry_depth == Some(self.native_depth)
+            && self.debug_state.failed.as_ref().is_some_and(Vec::is_empty)
+            && self.threads.peer_failure.as_ref().is_some_and(|frame| {
+                frame.id == self.threads.current
+                    && frame.unprotected == self.debug_state.stack.len()
+                    && frame.deferred.is_empty()
+            })
+            && matches!(args.first(), Some(Function(id)) if self.byte_functions.contains_key(id)
+                || self.functions.get(*id).is_some_and(Option::is_some));
+        #[cfg(not(target_os = "linux"))]
+        let bridge = false;
+        // The prefix is the caller's only visible part of this request.
+        // Select the handler by its absolute slot, even if two slots
+        // initially hold the same function.
+        let call = |vm: &mut Self, slots: Option<&super::locals::Bindings>| {
+            if bridge {
+                return vm.native_protected("call", args, None, None);
+            }
+            let slot = handler_index.and_then(|i| slots?.get(i).map(|(_, slot)| slot.clone()));
+            if slot.is_some() {
+                vm.native_protected(f, args, None, slot)
+            } else {
+                vm.native(f, args)
+            }
+        };
+        let result = if s.values.is_empty() {
+            call(self, None)
+        } else {
+            self.with_host_slot_view(s, call)
+        };
+        let exhausted = std::mem::replace(&mut self.handler_exhausted, outer);
+        let mut r = result?.into_iter();
+        if r.next() == Some(Bool(true)) {
+            if b == -1 {
+                s.values.extend(r)
+            } else {
+                let len = count(b)?;
+                s.values.extend(r.take(len));
+                s.values.resize(index + len, Nil)
+            }
+        } else {
+            let error = r.next().unwrap_or(Nil);
+            n = self.host_error_status(&error, f == "xpcall" && exhausted);
+            s.values.push(error)
+        }
+        Ok((n, vec![]))
+    }"""
+        call_vm = (ROOT / "src/vm.rs").read_text(encoding="utf8")
+        sync_call_client = """    int64_t errslot=err ? lua_absindex(L,err) : 0;
+    if(err) lua_pushvalue(L,err); else lua_pushnil(L);
+    if (!k || !L->handler || !lua_isyieldable(L)) {
+        const char *command=op[0]=='c' ? "call" : "pcall";
+        if (!errslot) return R(command,nargs,results);
+        return request(L,command,nargs,results,(const char *)&errslot,sizeof(errslot));
+    }"""
+        if (host.count(sync_call) != 1 or client.count(sync_call_client) != 1
+                or call_vm.count("if let Some(slot) = handler_slot {\n                active.slot = Some(slot);") != 1
+                or call_vm.count('if name == "xpcall" && caller.is_some() {\n            self.debug_state.retain_native(args.iter().take(2).cloned());') != 1
+                or call_vm.count("let mut active = self.active_handler(function, caller.is_some());") != 1
+                or call_vm.count("let success = if caller.is_some() && !self.debug_state.hook_enabled {\n                    self.debug_state.pop_success(name)") != 1):
+            raise ValueError("review synchronous C prefix and Lua protected call slots")
         tree = """            Expr::Concat(parts) => {
                 // Evaluate left to right before invoking any __concat
                 // handlers, then combine the values right to left.
@@ -4740,9 +4829,15 @@ impl HostStrings {
                 }
             }
             if n > 0 && level > 0 {
-                let label = match state.stack.iter().rev().nth(level) {
-                    Some(Value::Native(_)) => "(C temporary)",
-                    _ => "(temporary)",
+                let native = match state.stack.iter().rev().nth(level) {
+                    Some(Value::Native(_)) => true,
+                    Some(Value::Function(id)) => self.callbacks.contains_key(id),
+                    _ => false,
+                };
+                let label = if native {
+                    "(C temporary)"
+                } else {
+                    "(temporary)"
                 };
                 if let Some(function) = state.stack.iter().rev().nth(level - 1)
                     && let Some(child) = state.locals.iter_mut().rev().nth(level - 1)
@@ -5392,8 +5487,9 @@ fn charged_boundary(index: usize, base: Option<usize>) -> bool {
         name: &str,
         args: Values,
         caller: Option<&gc::Mark>,
+        handler_slot: Option<Slot>,
     ) -> Result<Values> {
-        self.with_dispatch_depth(|vm| vm.protected_entry(name, args, caller))
+        self.with_dispatch_depth(|vm| vm.protected_entry(name, args, caller, handler_slot))
     }"""
         direct_dispatch = """        let Some((event, kind @ ("metamethod" | "for iterator"))) = name else {
             return self.invoke_scoped(f, args, name.map(|(n, k)| (n.as_bytes(), k)), false);
@@ -7800,7 +7896,7 @@ fn publish_integer(cell: &Slot, value: i64) {
         # The source expression boundary retains the original operands.
         # Host calls and protected handlers still need invoke_scoped.
         vm = (ROOT / "src/vm.rs").read_text(encoding="utf8")
-        if (vm.count('"pcall" | "xpcall" => self.native_protected(name, args, caller),') != 1
+        if (vm.count('"pcall" | "xpcall" => self.native_protected(name, args, caller, None),') != 1
                 or vm.count("self.roots.restore(*caller);\n            let result = self.invoke_transferred(first, arguments);") != 1
                 or vm.count("self.debug_state.retain_native(args.iter().take(2).cloned());") != 1
                 or vm.count("self.source_native_tail(") != 2

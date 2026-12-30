@@ -4405,7 +4405,7 @@ impl Lua {
                 }
                 self.native_library(name, args)
             }
-            "pcall" | "xpcall" => self.native_protected(name, args, caller),
+            "pcall" | "xpcall" => self.native_protected(name, args, caller, None),
             _ => self.native_base(name, args),
         }
     }
@@ -4842,8 +4842,9 @@ impl Lua {
         name: &str,
         args: Values,
         caller: Option<&gc::Mark>,
+        handler_slot: Option<Slot>,
     ) -> Result<Values> {
-        self.with_dispatch_depth(|vm| vm.protected_entry(name, args, caller))
+        self.with_dispatch_depth(|vm| vm.protected_entry(name, args, caller, handler_slot))
     }
 
     // Protected calls can stay on the worker stack across a C callback.
@@ -4854,6 +4855,7 @@ impl Lua {
         name: &str,
         args: Values,
         caller: Option<&gc::Mark>,
+        handler_slot: Option<Slot>,
     ) -> Result<Values> {
         let first = at(&args, 0);
         if !Self::valid_protection(name, &args) {
@@ -4863,7 +4865,9 @@ impl Lua {
                 self.base_argument(name, args, 1, None)
             };
         }
-        if name == "xpcall" {
+        // C API protection uses the actual C caller's stack. Only
+        // Lua's xpcall builtin has a separate frame for these slots.
+        if name == "xpcall" && caller.is_some() {
             self.debug_state.retain_native(args.iter().take(2).cloned());
         }
         let mut arguments = args.into_iter().skip(1);
@@ -4884,7 +4888,13 @@ impl Lua {
             self.debug_state.retry_depth = Some(self.native_depth);
             self.debug_state.bridge_entry = Some(self.debug_state.stack.len());
         }
-        let active = handler.map(|function| self.active_handler(function, true));
+        let active = handler.map(|function| {
+            let mut active = self.active_handler(function, caller.is_some());
+            if let Some(slot) = handler_slot {
+                active.slot = Some(slot);
+            }
+            active
+        });
         // An inner pcall must mask an outer xpcall as well.
         let previous = std::mem::replace(&mut self.close_handler, active);
         // A protected Lua call consumes its arguments. xpcall's
@@ -4916,10 +4926,10 @@ impl Lua {
                 Ok(vec![Value::Bool(false), handled])
             }
             Ok(mut values) => {
-                let success = if self.debug_state.hook_enabled {
-                    Value::Bool(true)
-                } else {
+                let success = if caller.is_some() && !self.debug_state.hook_enabled {
                     self.debug_state.pop_success(name)
+                } else {
+                    Value::Bool(true)
                 };
                 values.insert(0, success);
                 Ok(values)

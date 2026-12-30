@@ -671,9 +671,15 @@ impl Lua {
                 }
             }
             if n > 0 && level > 0 {
-                let label = match state.stack.iter().rev().nth(level) {
-                    Some(Value::Native(_)) => "(C temporary)",
-                    _ => "(temporary)",
+                let native = match state.stack.iter().rev().nth(level) {
+                    Some(Value::Native(_)) => true,
+                    Some(Value::Function(id)) => self.callbacks.contains_key(id),
+                    _ => false,
+                };
+                let label = if native {
+                    "(C temporary)"
+                } else {
+                    "(temporary)"
                 };
                 if let Some(function) = state.stack.iter().rev().nth(level - 1)
                     && let Some(child) = state.locals.iter_mut().rev().nth(level - 1)
