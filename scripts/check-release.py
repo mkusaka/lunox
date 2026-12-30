@@ -56,6 +56,8 @@ def missing(report, sha):
         isinstance(rows.get(name), dict) and rows[name].get("passed") is True
         and isinstance(rows[name].get("evidence"), str)
         and rows[name]["evidence"].strip()
+        and (name not in {"in-process-abi", "vm-refinement", "matched-dynamic"}
+             or rows[name].get("revision") == sha)
         and (name not in {"in-process-abi", "vm-refinement"}
              or rows[name].get("open") == [])
         and (name != "matched-dynamic" or faster(rows[name].get("rounds")))

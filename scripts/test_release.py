@@ -14,6 +14,8 @@ class Qualification(unittest.TestCase):
         self.rows = {key: dict(passed=True, evidence=f"test-{key}") for key in required}
         self.report = dict(revision=revision, checks=self.rows)
 
+        for key in ("in-process-abi", "vm-refinement", "matched-dynamic"):
+            self.rows[key]["revision"] = revision
         for key in ("in-process-abi", "vm-refinement"):
             self.rows[key]["open"] = []
         self.rows["matched-dynamic"]["rounds"] = {
@@ -48,6 +50,12 @@ class Qualification(unittest.TestCase):
                     self.rows[key] = invalid
                     self.assertEqual(missing(self.report, revision), [key])
                 self.rows[key] = previous
+
+    def test_relabelled_report_cannot_reuse_previous_reviews(self):
+        other = "c" * 40
+        self.report["revision"] = other
+        self.assertEqual(missing(self.report, other),
+                         ["in-process-abi", "vm-refinement", "matched-dynamic"])
 
     def test_invalid_document(self):
         self.assertTrue(missing([], revision))

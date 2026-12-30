@@ -20,7 +20,7 @@ class Report(unittest.TestCase):
                        "checks": {k: {"passed": True, "evidence": k} for k in q.MANUAL}}
 
         for key in ("in-process-abi", "vm-refinement"):
-            self.review["checks"][key]["open"] = []
+            self.review["checks"][key].update(open=[], revision=self.sha)
         self.review["checks"]["matched-dynamic"].update(revision=self.sha, run_id=202, run_attempt=1)
         self.review["checks"]["matched-dynamic"]["rounds"] = {
             mode: [dict.fromkeys(("startup", "sum", "table", "calls", "strings"), 1.2)
@@ -68,6 +68,16 @@ class Report(unittest.TestCase):
             self.assertEqual(self.failures(), ["matched-dynamic"])
         del rows[1]["startup"]
         self.assertEqual(self.failures(), ["matched-dynamic"])
+
+    def test_stale_review_does_not_survive_green_rerun(self):
+        for key in ("in-process-abi", "vm-refinement", "matched-dynamic"):
+            decision = self.review["checks"][key]
+            del decision["revision"]
+            self.assertEqual(self.failures(), [key])
+            decision["revision"] = "a" * 40
+            self.assertEqual(self.failures(), [key])
+            decision["revision"] = self.sha
+        self.assertEqual(self.failures(), [])
 
     def test_duplicate_job_coordinates(self):
         # Different labels cannot point to the same evidence, even when

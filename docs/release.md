@@ -189,6 +189,10 @@ corresponding check. Do not commit private reviewer notes or raw job logs.
 | licenses | Lua notices, project license, shipped dependencies and retained attribution |
 | upstream-policy | Regression cases and decisions for every observed upstream discrepancy |
 
+Record the full reviewed commit SHA in the `revision` field of each
+`in-process-abi`, `vm-refinement` and `matched-dynamic` decision. Updating
+only the top-level revision leaves those reviews stale. Recheck each
+decision against the new implementation and its evidence.
 Both `open` arrays must be present and empty to qualify. Preserve open
 items when evidence is incomplete. Copy the complete JSON after `Matched dynamic evidence` in the upstream
 job into the `matched-dynamic` decision and add an `evidence` link.

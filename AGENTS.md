@@ -26,9 +26,11 @@
   theorem, harness count or finite test into a whole-VM proof.
 - After verification, compare the dynamically linked executables on the
   same runner with the unchanged five-case benchmark. Check source and
-  register results separately. Both geometric mean speedups must exceed
-  1.0. Record repeat runs and investigate reversals. Static results belong
-  in a separate comparison. Recheck correctness after each optimization.
+  register results separately. Use three matched rounds of 21 samples.
+  For each mode require the median of the three geometric means and
+  each of the five individual case medians to exceed 1.0. Keep every
+  failing mode and case open and investigate reversals. Keep static
+  results separate. Recheck correctness after each optimization.
 - Before reporting completion, check all of the above against the same
   revision along with the actual outcomes of CI and Extended checks.
   Preserve open work across handoffs and record external blockers precisely.
