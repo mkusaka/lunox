@@ -4157,6 +4157,7 @@ impl Lua {
         &mut self,
         reader: &Value,
         permitted: impl Fn(bool) -> bool,
+        mut decoded: Option<&mut Option<crate::chunk::Decoded>>,
     ) -> Result<std::ops::ControlFlow<Values, Vec<u8>>> {
         use std::ops::ControlFlow;
         let mut buffer = Vec::new();
@@ -4216,7 +4217,10 @@ impl Lua {
                 .map_err(|_| "reader allocation failed")?;
             buffer.extend_from_slice(next);
             if buffer[0] == 0x1b && buffer.len() >= threshold {
-                threshold = crate::chunk::binary_threshold(&buffer);
+                threshold = match decoded.take() {
+                    Some(output) => crate::chunk::probe_binary(&buffer, Some(output)),
+                    None => crate::chunk::binary_threshold(&buffer),
+                };
                 if threshold == 0 {
                     break;
                 }
@@ -4233,9 +4237,13 @@ impl Lua {
         env: Value,
         fixed: bool,
         allow_fixed: bool,
+        decoded: Option<crate::chunk::Decoded>,
     ) -> Result<Values> {
         let mut literals = Vec::new();
-        let decoded = crate::chunk::executable(data, fixed.then_some(&mut literals));
+        let decoded = match decoded {
+            Some(decoded) => Ok(decoded),
+            None => crate::chunk::executable(data, fixed.then_some(&mut literals)),
+        };
         let (proto, names) = match decoded.and_then(|(mut p, names)| {
             crate::validate::validate(&p)?;
             if fixed {
@@ -4279,6 +4287,7 @@ impl Lua {
             }
         };
         let buffer;
+        let mut decoded = None;
         let data = match args.first() {
             Some(Value::Bytes(data)) => data.as_slice(),
             Some(n @ (Value::Int(_) | Value::Float(_))) => {
@@ -4286,7 +4295,11 @@ impl Lua {
                 &buffer
             }
             Some(reader @ (Value::Function(_) | Value::Native(_))) => {
-                buffer = match self.read_load_input(reader, permitted)? {
+                buffer = match self.read_load_input(
+                    reader,
+                    permitted,
+                    (!fixed).then_some(&mut decoded),
+                )? {
                     std::ops::ControlFlow::Break(values) => return Ok(values),
                     std::ops::ControlFlow::Continue(input) => input,
                 };
@@ -4305,7 +4318,7 @@ impl Lua {
         }
         self.test_alloc(data.len())?;
         if binary_chunk {
-            self.load_binary_input(args, data, env, fixed, allow_fixed)
+            self.load_binary_input(args, data, env, fixed, allow_fixed, decoded)
         } else {
             let label = match args.get(1) {
                 Some(Value::Bytes(s)) => self.source_labels.intern(s),

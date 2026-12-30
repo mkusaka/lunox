@@ -587,18 +587,33 @@ pub(crate) fn fixed_needs_more(data: &[u8]) -> bool {
 // Binary readers have no EOF call. Stop on the first complete prototype
 // or malformed field. When a vector or string spans many small callbacks,
 // wait for its declared extent before probing the accumulated prefix again.
+pub(crate) type Decoded = (Proto, NameOwners);
+
 pub(crate) fn binary_threshold(data: &[u8]) -> usize {
+    probe_binary(data, None)
+}
+
+// For a contiguous first reader result, keep the successfully decoded
+// prototype. Split readers still use the cheap threshold-only probe.
+pub(crate) fn probe_binary(data: &[u8], output: Option<&mut Option<Decoded>>) -> usize {
     let mut needed = data.len().saturating_add(1);
+    let mut owners = output.as_ref().map(|_| NameOwners::new());
     match decode(
         data,
         false,
         BufferMode::Ordinary,
         None,
         Some(&mut needed),
-        None,
+        owners.as_mut(),
     ) {
         Err("truncated chunk" | "truncated vector") => needed.min(MAX_BYTES + 1),
-        _ => 0,
+        Ok(proto) => {
+            if let (Some(output), Some(owners)) = (output, owners) {
+                *output = Some((proto, owners));
+            }
+            0
+        }
+        Err(_) => 0,
     }
 }
 
@@ -1322,6 +1337,22 @@ mod tests {
         bytes.splice(first..first, [255; 16]);
         assert_eq!(load(&bytes).unwrap_err(), "varint overflow");
         assert_eq!(binary_threshold(&bytes), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn complete_reader_probe_retains_owned_prototype() -> Result<()> {
+        let mut proto = fixture();
+        proto.source = Some(vec![b'x'; 64]);
+        let bytes = dump(&proto, false)?;
+        let mut retained = None;
+        assert!(probe_binary(&bytes[..bytes.len() - 1], Some(&mut retained)) > 0);
+        assert!(retained.is_none());
+        assert_eq!(probe_binary(&bytes, Some(&mut retained)), 0);
+        let (decoded, names) = retained.expect("complete prototype");
+        assert_eq!(decoded, proto);
+        let source = decoded.source.as_ref().expect("prototype name");
+        assert_eq!(names[&source.as_ptr()].as_slice(), source);
         Ok(())
     }
 
