@@ -248,8 +248,9 @@ local function environment(stripped)
     inspect(function() return g() end,stripped and "upvalue '?'" or "upvalue 'g'")
     _ENV.test_environment=nil
 end
-environment(false)
-assert(load(string.dump(environment)))(false)
+local outer_stripped=debug.getinfo(1,"S").source=="=?"
+environment(outer_stripped)
+assert(load(string.dump(environment)))(outer_stripped)
 assert(load(string.dump(environment,true)))(true)
 
 local function operands()
@@ -297,7 +298,7 @@ local function arithmetic(stripped)
     raises(function() return "a"&2 end,"string value (constant 'a')")
     raises(function() return t["a\255b"]+2 end,"nil value (field 'a\255b')")
 end
-arithmetic(false)
-assert(load(string.dump(arithmetic)))(false)
+arithmetic(outer_stripped)
+assert(load(string.dump(arithmetic)))(outer_stripped)
 assert(load(string.dump(arithmetic,true)))(true)
 print('table sites ok')
