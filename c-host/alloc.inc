@@ -39,6 +39,18 @@ static void *client_resize(lua_State *L, void *ptr, size_t old, size_t size) {
     return L->alloc(L->alloc_ud, ptr, old, size);
 }
 
+/* Inline space keeps a fresh callback's worth of scalar pushes free of
+ * allocator calls. Only grow the catalog for a new, distinct handle.
+ * Keep all previously published indices valid after allocation failure. */
+static void *grow_catalog(lua_State *L, void *data, size_t n, size_t initial, size_t width) {
+    if (n > SIZE_MAX / width / 2 || n > INT64_MAX / 2) return NULL;
+    size_t bytes = n * width;
+    if (n > initial) return client_resize(L,data,bytes,2*bytes);
+    void *grown = client_resize(L,NULL,0,2*bytes);
+    if (grown) memcpy(grown,data,bytes);
+    return grown;
+}
+
 static int64_t request(lua_State *, const char *, int64_t, int64_t, const char *, size_t);
 static _Noreturn void client_oom(lua_State *L) {
     /* Avoid allocating another client buffer while reporting an error. */
@@ -125,15 +137,23 @@ lua_State *luaL_newstate(void) {
     return L;
 }
 
-/* The C caller owns all pointers. Rust reflects the opaque token only
- * during setup. No Lua callback or longjmp crosses a Rust frame. */
-extern void run_vm(void (*ready)(uintptr_t, int), uintptr_t token)
+/* The startup token expires after publication. The poll token remains
+ * live until pthread_join. Polling only observes lock-free atomics and
+ * cannot allocate, invoke Lua or unwind through a Rust frame. */
+static int hooks_pending(uintptr_t token) {
+    lua_State *main = (lua_State *)token;
+    return atomic_load(&main->pending_hooks) && atomic_exchange(&main->pending_hooks,0);
+}
+
+extern void run_vm(void (*ready)(uintptr_t, int), uintptr_t token,
+                   int (*pending)(uintptr_t), uintptr_t state)
     __asm__(LUNOX_ENTRY);
 typedef struct {
     pthread_mutex_t mutex;
     pthread_cond_t ready;
     int fd;
     int published;
+    lua_State *state;
 } Startup;
 
 static void publish_fd(uintptr_t token, int fd) {
@@ -146,12 +166,13 @@ static void publish_fd(uintptr_t token, int fd) {
 }
 
 static void *vm_entry(void *arg) {
-    run_vm(publish_fd,(uintptr_t)arg);
+    Startup *s = arg;
+    run_vm(publish_fd,(uintptr_t)arg,hooks_pending,(uintptr_t)s->state);
     return NULL;
 }
 
 static int start_vm(lua_State *L) {
-    Startup s={PTHREAD_MUTEX_INITIALIZER,PTHREAD_COND_INITIALIZER,-1,0};
+    Startup s={PTHREAD_MUTEX_INITIALIZER,PTHREAD_COND_INITIALIZER,-1,0,L};
     pthread_attr_t attr;
     int err=pthread_attr_init(&attr);
     if (!err) {
@@ -180,6 +201,12 @@ lua_State *lua_newstate(lua_Alloc f, void *ud, unsigned seed) {
     if (!box) return NULL;
     memset(box,0,sizeof(*box));
     lua_State *L = &box->thread.state;
+    init_hook_updates(L);
+    L->hooks = box->initial_hooks;
+    L->hook_capacity = INITIAL_HOOKS;
+    L->callbacks = box->initial_callbacks;
+    L->pointers = box->initial_pointers;
+    L->callback_capacity = L->pointer_capacity = INITIAL_HANDLES;
     L->main = L;
     L->strings = box->strings;
     L->copies = box->copies;

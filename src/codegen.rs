@@ -4,6 +4,9 @@ use crate::chunk::{Constant, Proto, Upvalue};
 use crate::compiler::{Block, Expr, FunctionLines, Stmt};
 use crate::opcode::Instruction;
 
+#[path = "lowering.rs"]
+mod lowering;
+
 // The two mutually exclusive vararg storage kinds in Lua 5.5's lobject.h.
 const PF_VAHID: u8 = 1;
 const PF_VATAB: u8 = 2;
@@ -12,6 +15,73 @@ type Result<T> = std::result::Result<T, String>;
 
 fn byte(n: usize) -> Result<u8> {
     n.try_into().map_err(|_| "bytecode operand overflow".into())
+}
+
+fn constructor_hints(hash: usize, array: usize, open: bool) -> Option<(usize, usize)> {
+    let bits = if hash == 0 {
+        0
+    } else {
+        (usize::BITS - (hash - 1).leading_zeros()) as usize + 1
+    };
+    if bits > 32 {
+        return None;
+    }
+    Some((bits, array.checked_sub(usize::from(open))?))
+}
+
+#[cfg(kani)]
+#[kani::proof]
+fn constructor_hints_round_trip_to_vm() {
+    let hash = kani::any::<u32>();
+    let array = kani::any::<u32>();
+    let open = kani::any::<bool>();
+    let dest = kani::any::<u8>();
+    let hints = constructor_hints(hash as usize, array as usize, open);
+    assert_eq!(hints.is_some(), hash <= 1 << 31 && (!open || array > 0));
+    if let Some((bits, fixed)) = hints {
+        let (word, suffix) =
+            Instruction::table_words(true, dest, bits as u8, fixed as u32).unwrap();
+        let suffix = suffix.unwrap();
+        assert_eq!(word.0 & 127, 19);
+        assert_eq!(suffix.0 & 127, 84);
+        assert_eq!(word.a(), dest as usize);
+        assert_eq!(word.k(), fixed >= 1024);
+        assert_eq!(
+            word.table_offset(suffix.ax()).unwrap() + usize::from(open),
+            array as usize
+        );
+        let slots = word.hash_slots().unwrap();
+        if hash == 0 {
+            assert_eq!(slots, 0);
+        } else {
+            assert!(slots.is_power_of_two());
+            assert!(slots / 2 < hash as usize && hash as usize <= slots);
+        }
+    }
+}
+
+#[cfg(kani)]
+#[kani::proof]
+fn setlist_words_preserve_batch_and_offset() {
+    let count = kani::any::<u8>();
+    let dest = kani::any::<u8>();
+    let offset = kani::any::<u32>();
+    let words = Instruction::table_words(false, dest, count, offset);
+    assert_eq!(words.is_some(), count < 64);
+    if let Some((word, suffix)) = words {
+        assert_eq!(word.0 & 127, 78);
+        assert_eq!(word.a(), dest as usize);
+        assert_eq!(word.vb(), count as usize);
+        assert_eq!(word.k(), offset >= 1024);
+        assert_eq!(suffix.is_some(), word.k());
+        if let Some(extra) = suffix {
+            assert_eq!(extra.0 & 127, 84);
+        }
+        assert_eq!(
+            word.table_offset(suffix.map_or(0, Instruction::ax)),
+            Some(offset as usize)
+        );
+    }
 }
 
 // A register index has eight bits but 255 is reserved. The high-water
@@ -1245,18 +1315,17 @@ impl Generator<'_> {
     // SETLIST offsets. NEWTABLE always consumes the following EXTRAARG.
     fn table_instruction(
         &mut self,
-        op: &str,
+        new: bool,
         dest: usize,
         count: usize,
         offset: usize,
     ) -> Result<()> {
         let offset = u32::try_from(offset).map_err(|_| "table too large")?;
-        let extra = offset >> 10;
-        let word = Instruction::abc(op, byte(dest)?, byte(count)?, 0, extra != 0)?;
-        self.proto.code.push(word.0 | ((offset & 1023) << 22));
-        if extra != 0 || op == "NEWTABLE" {
-            let word = Instruction::abc("EXTRAARG", 0, 0, 0, false)?;
-            self.proto.code.push(word.0 | (extra << 7));
+        let (word, suffix) = Instruction::table_words(new, byte(dest)?, byte(count)?, offset)
+            .ok_or("table count overflow")?;
+        self.proto.code.push(word.0);
+        if let Some(extra) = suffix {
+            self.proto.code.push(extra.0);
         }
         Ok(())
     }
@@ -1311,16 +1380,12 @@ impl Generator<'_> {
     fn constructor(&mut self, fields: &[(Option<Expr>, Expr)], dest: usize) -> Result<()> {
         let array = fields.iter().filter(|(key, _)| key.is_none()).count();
         let hash = fields.len() - array;
-        let hash_bits = if hash == 0 {
-            0
-        } else {
-            hash.next_power_of_two().ilog2() as usize + 1
-        };
         let open = matches!(
             fields.last(),
             Some((None, Expr::Call(..) | Expr::Method(..) | Expr::Vararg))
         );
-        self.table_instruction("NEWTABLE", dest, hash_bits, array - usize::from(open))?;
+        let (bits, fixed) = constructor_hints(hash, array, open).ok_or("table too large")?;
+        self.table_instruction(true, dest, bits, fixed)?;
         // Match maxtostore in Lua's lparser.c. Keep list values in
         // order across record fields and release registers per batch.
         let batch = match 255 - (dest + 1) {
@@ -1341,20 +1406,20 @@ impl Generator<'_> {
                     self.store_field("SETTABLE", dest, index, value, next)?;
                 }
             } else if i + 1 == fields.len() && self.multiple(value, next, 0)? {
-                self.table_instruction("SETLIST", dest, 0, stored)?;
+                self.table_instruction(false, dest, 0, stored)?;
                 pending = 0;
             } else {
                 self.expr(value, next)?;
                 pending += 1;
                 if pending == batch {
-                    self.table_instruction("SETLIST", dest, pending, stored)?;
+                    self.table_instruction(false, dest, pending, stored)?;
                     stored += pending;
                     pending = 0;
                 }
             }
         }
         if pending != 0 {
-            self.table_instruction("SETLIST", dest, pending, stored)?;
+            self.table_instruction(false, dest, pending, stored)?;
         }
         Ok(())
     }
@@ -1474,7 +1539,7 @@ impl Generator<'_> {
                     return Ok(());
                 }
                 if span.is_none()
-                    && let Some((opcode, event)) = Self::arithmetic(op)
+                    && let Some(event) = Self::arithmetic(op)
                 {
                     if self.constant_math(op, event, left, right, dest)? {
                         return Ok(());
@@ -1482,8 +1547,7 @@ impl Generator<'_> {
                     let mut next = dest;
                     let lhs = self.operand(left, &mut next)?;
                     let rhs = self.operand(right, &mut next)?;
-                    self.emit(opcode, dest, lhs, rhs)?;
-                    return self.emit("MMBIN", lhs, rhs, event);
+                    return self.register_math(event, dest, lhs, rhs);
                 }
                 if let Some((line, _)) = span {
                     self.flush_lines();
@@ -1588,20 +1652,33 @@ impl Generator<'_> {
         Ok(true)
     }
 
-    fn arithmetic(op: &str) -> Option<(&'static str, usize)> {
+    fn register_math(&mut self, event: usize, dest: usize, lhs: usize, rhs: usize) -> Result<()> {
+        if !lowering::emit_register(
+            &mut self.proto.code,
+            event,
+            byte(dest)?,
+            byte(lhs)?,
+            byte(rhs)?,
+        ) {
+            return Err("unknown arithmetic event".into());
+        }
+        Ok(())
+    }
+
+    fn arithmetic(op: &str) -> Option<usize> {
         Some(match op {
-            "+" => ("ADD", 6),
-            "-" => ("SUB", 7),
-            "*" => ("MUL", 8),
-            "%" => ("MOD", 9),
-            "^" => ("POW", 10),
-            "/" => ("DIV", 11),
-            "//" => ("IDIV", 12),
-            "&" => ("BAND", 13),
-            "|" => ("BOR", 14),
-            "~" => ("BXOR", 15),
-            "<<" => ("SHL", 16),
-            ">>" => ("SHR", 17),
+            "+" => 6,
+            "-" => 7,
+            "*" => 8,
+            "%" => 9,
+            "^" => 10,
+            "/" => 11,
+            "//" => 12,
+            "&" => 13,
+            "|" => 14,
+            "~" => 15,
+            "<<" => 16,
+            ">>" => 17,
             _ => return None,
         })
     }
@@ -1613,7 +1690,7 @@ impl Generator<'_> {
         let Expr::Binary(op, left, right, None) = expr else {
             return Ok(false);
         };
-        let Some((opcode, event)) = Self::arithmetic(op) else {
+        let Some(event) = Self::arithmetic(op) else {
             return Ok(false);
         };
         let Expr::Var(x) = left.as_ref() else {
@@ -1627,8 +1704,7 @@ impl Generator<'_> {
                 let Some(rhs) = self.local(y) else {
                     return Ok(false);
                 };
-                self.emit(opcode, dest, lhs, rhs)?;
-                self.emit("MMBIN", lhs, rhs, event)?;
+                self.register_math(event, dest, lhs, rhs)?;
             }
             Expr::Int(n) if *op == "+" => {
                 let Some((encoded, _)) = immediate_pair(*n, false) else {
@@ -1646,7 +1722,7 @@ impl Generator<'_> {
         if op == ".." {
             return self.emit("CONCAT", reg, 2, 0);
         }
-        let Some((opcode, event)) = Self::arithmetic(op) else {
+        let Some(event) = Self::arithmetic(op) else {
             let (name, left, right) = match op {
                 "==" | "~=" => ("EQ", lhs, rhs),
                 "<" => ("LT", lhs, rhs),
@@ -1661,8 +1737,7 @@ impl Generator<'_> {
             self.patch(yes)?;
             return self.emit("LOADTRUE", reg, 0, 0);
         };
-        self.emit(opcode, reg, lhs, rhs)?;
-        self.emit("MMBIN", lhs, rhs, event)
+        self.register_math(event, reg, lhs, rhs)
     }
 }
 

@@ -50,6 +50,33 @@ static int alloc_callback(lua_State *L) {
     return 1;
 }
 
+static int scalar_handles(lua_State *L) {
+    void *ud = NULL;
+    lua_getallocf(L, &ud);
+    Ledger *state = ud;
+    static char keys[5 * LUA_MINSTACK];
+    state->reject = 1;
+    lua_pushcfunction(L, alloc_callback);
+    assert(lua_tocfunction(L, 1) == alloc_callback);
+    const void *first = lua_topointer(L, 1);
+    assert(first);
+    for (size_t i = 0; i < sizeof(keys); ++i) {
+        if (i == LUA_MINSTACK) state->reject = 0;
+        lua_pushlightuserdata(L, keys+i);
+        assert(lua_touserdata(L, -1) == keys+i);
+        lua_pop(L, 1);
+    }
+    state->reject = 1;
+    for (size_t i = sizeof(keys); i > 0; --i) {
+        lua_pushlightuserdata(L, keys+i-1);
+        assert(lua_topointer(L, -1) == keys+i-1);
+        lua_pop(L, 1);
+    }
+    assert(lua_topointer(L, 1) == first);
+    state->reject = 0;
+    return 0;
+}
+
 static const char *aux_format(lua_State *L, const char *fmt, ...);
 
 static int tracked_writer(lua_State *L, const void *ptr, size_t len, void *ud) {
@@ -437,6 +464,8 @@ static void alloc_test(void) {
     void *raw = luaL_alloc(NULL, NULL, 0, 24);
     assert(raw && !luaL_alloc(NULL, raw, 24, 0));
 
+    lua_pushcfunction(L, scalar_handles);
+    assert(lua_pcall(L, 0, 0, 0) == LUA_OK);
     allocation_lifetimes(L, &state);
     thread_lifetimes(L, &state);
     unreachable_threads(L, &state);

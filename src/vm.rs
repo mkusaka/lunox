@@ -203,6 +203,32 @@ enum Flow {
     TailCall(Value, Values),
 }
 
+// Only the initial dispatch can reuse roots from the caller.
+fn need_dispatch_scan(already_rooted: &mut bool) -> bool {
+    !std::mem::take(already_rooted)
+}
+
+#[cfg(kani)]
+#[kani::proof]
+fn dispatch_preserves_root_membership_across_transfers_and_retries() {
+    // Membership of any object in the target/arguments before and after
+    // a transfer hook. Without exposure the two lists are unchanged.
+    let before = kani::any::<bool>();
+    let exposed = kani::any::<bool>();
+    let after = if exposed { kani::any() } else { before };
+    let mut reuse = !exposed;
+    let scan = need_dispatch_scan(&mut reuse);
+    assert_eq!(before || (scan && after), before || after);
+    assert!(!reuse);
+
+    // The loop restores its mark, retaining only the caller's roots.
+    // An arbitrary retry must rescan and maintain this invariant.
+    let retry = kani::any::<bool>();
+    let scan = need_dispatch_scan(&mut reuse);
+    assert_eq!(before || (scan && retry), before || retry);
+    assert!(!reuse);
+}
+
 fn at(values: &[Value], i: usize) -> Value {
     values.get(i).cloned().unwrap_or(Value::Nil)
 }
@@ -664,6 +690,10 @@ impl Lua {
 
     fn tick(&mut self) -> Result<()> {
         self.check_exit()?;
+        #[cfg(feature = "c-host")]
+        if self.peer.is_some() && !self.host_poll_hooks()? {
+            return Err("not enough memory".into());
+        }
         if self.command_diagnostics && crate::interrupt_pending() {
             return Err("interrupted!".into());
         }
@@ -1280,6 +1310,19 @@ impl Lua {
         args: Values,
         name: Option<(&str, &'static str)>,
     ) -> Result<Values> {
+        let values = self.invoke_named(f, args, name)?;
+        self.roots.values(&values);
+        Ok(values)
+    }
+
+    // The caller must install the returned values in a rooted location
+    // before another guest operation or collection checkpoint.
+    fn invoke_named(
+        &mut self,
+        f: Value,
+        args: Values,
+        name: Option<(&str, &'static str)>,
+    ) -> Result<Values> {
         self.check_exit()?;
         let mark = self.roots.mark();
         self.roots.value(&f);
@@ -1287,20 +1330,27 @@ impl Lua {
         let result = self.guarded(|vm| vm.debug_call(f, args, name));
         self.roots.restore(mark);
         self.check_exit()?;
-        if let Ok(values) = &result {
-            self.roots.values(values);
-        }
         result
     }
 
-    fn dispatch(&mut self, mut f: Value, mut args: Values) -> Result<Values> {
+    fn dispatch(
+        &mut self,
+        mut f: Value,
+        mut args: Values,
+        mut already_rooted: bool,
+    ) -> Result<Values> {
         let mut redirects = 0;
         let mut tail = false;
         let mark = self.roots.mark();
         loop {
             self.roots.restore(mark);
-            self.roots.value(&f);
-            self.roots.values(&args);
+            // invoke_named retains the original values for this entire call.
+            // A transfer hook can replace them. __call and tail calls must
+            // also root their own target and argument list on every retry.
+            if need_dispatch_scan(&mut already_rooted) {
+                self.roots.value(&f);
+                self.roots.values(&args);
+            }
             if let Some(locals) = self.debug_state.locals.last_mut() {
                 locals.redirects = redirects;
             }

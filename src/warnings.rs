@@ -8,7 +8,7 @@ pub(super) struct Warnings {
     store: bool,
     handler: Option<Handler>,
     #[cfg(feature = "c-host")]
-    pub(super) parts: Option<fn(&[u8], bool)>,
+    pub(super) forward: bool,
 }
 
 impl Lua {
@@ -23,17 +23,20 @@ impl Lua {
 
     pub(super) fn warn_finalizer(&mut self, error: &str) {
         #[cfg(feature = "c-host")]
-        if let Some(sink) = self.warnings.parts {
+        if self.warnings.forward {
             let detail = match &self.pending_error {
                 Some(Value::Bytes(text)) => text.as_slice(),
                 Some(_) => b"error object is not a string",
                 None => error.as_bytes(),
             };
-            sink(b"error in ", true);
-            sink(b"__gc", true);
-            sink(b" (", true);
-            sink(detail.split(|&b| b == 0).next().unwrap_or_default(), true);
-            sink(b")", false);
+            let parts = vec![
+                super::bytes("error in "),
+                super::bytes("__gc"),
+                super::bytes(" ("),
+                Value::bytes(detail.to_vec()),
+                super::bytes(")"),
+            ];
+            let _ = self.host_warning(parts);
             return;
         }
         if self.warnings.store || (self.warnings.enabled && self.warnings.handler.is_some()) {
@@ -69,21 +72,17 @@ impl Lua {
             return Err("bad argument #1 to 'warn' (string expected, got no value)".into());
         }
         #[cfg(feature = "c-host")]
-        if let Some(sink) = self.warnings.parts {
+        if self.warnings.forward {
             // Validate all arguments before emitting even the first part.
+            let mut parts = Vec::with_capacity(args.len());
             for (i, v) in args.iter().enumerate() {
-                if !matches!(v, Value::Bytes(_) | Value::Int(_) | Value::Float(_)) {
-                    return Err(self.bad_argument("warn", i + 1, "string", v));
-                }
+                parts.push(match v {
+                    Value::Bytes(_) => v.clone(),
+                    Value::Int(_) | Value::Float(_) => Value::bytes(render(v)),
+                    _ => return Err(self.bad_argument("warn", i + 1, "string", v)),
+                });
             }
-            for (i, v) in args.iter().enumerate() {
-                let more = i + 1 < args.len();
-                if let Value::Bytes(s) = v {
-                    sink(s.split(|&b| b == 0).next().unwrap_or_default(), more);
-                } else {
-                    sink(&render(v), more);
-                }
-            }
+            self.host_warning(parts)?;
             return Ok(vec![]);
         }
         let mut message = Vec::new();

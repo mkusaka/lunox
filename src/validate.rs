@@ -31,14 +31,13 @@ fn check_proto(p: &Proto, depth: usize) -> Result<()> {
     let mut open = None;
     while pc < p.code.len() {
         let word = Instruction(p.code[pc]);
-        let (input, output) = top_flow(word)?;
-        match (open, input) {
-            (None, None) => {}
-            (Some(base), Some(start)) if base >= start => {}
-            (Some(_), None) => return Err(format!("instruction {pc}: unused open results")),
-            _ => return Err(format!("instruction {pc}: missing open results")),
-        }
-        open = output;
+        open = advance_top(open, word).map_err(|err| {
+            if err == "invalid opcode" {
+                err.to_owned()
+            } else {
+                format!("instruction {pc}: {err}")
+            }
+        })?;
         let consumed = check_op(p, pc).map_err(|err| format!("instruction {pc}: {err}"))?;
         pc += consumed;
     }
@@ -83,17 +82,30 @@ fn top_flow(word: Instruction) -> Result<(Option<usize>, Option<usize>)> {
     let op = word.opcode()?;
     let input = match op {
         Opcode::Return if word.b() == 0 => Some(word.a()),
-        Opcode::Call | Opcode::Tailcall if word.b() == 0 => Some(word.a() + 1),
+        Opcode::Call | Opcode::Tailcall => (word.b() == 0).then_some(word.a() + 1),
         Opcode::Setlist if word.vb() == 0 => Some(word.a() + 1),
         _ => None,
     };
     let output = match op {
-        Opcode::Call | Opcode::Vararg if word.c() == 0 => Some(word.a()),
+        Opcode::Call | Opcode::Vararg => (word.c() == 0).then_some(word.a()),
         // Upstream emits a fallback RETURN after a tail call.
         Opcode::Tailcall => Some(word.a()),
         _ => None,
     };
     Ok((input, output))
+}
+
+pub(crate) fn advance_top(
+    previous: Option<usize>,
+    word: Instruction,
+) -> std::result::Result<Option<usize>, &'static str> {
+    let (input, output) = top_flow(word).map_err(|_| "invalid opcode")?;
+    match (previous, input) {
+        (None, None) => Ok(output),
+        (Some(base), Some(start)) if base >= start => Ok(output),
+        (Some(_), None) => Err("unused open results"),
+        _ => Err("missing open results"),
+    }
 }
 
 // Empty fixed result lists may start at the frame boundary. Neither
@@ -116,17 +128,24 @@ pub(crate) fn branch_target(next: usize, offset: i64, code_len: usize) -> Option
 
 fn target(p: &Proto, next: usize, offset: i64) -> Result<()> {
     let pc = branch_target(next, offset, p.code.len()).ok_or("invalid branch target")?;
-    let dest = at(p, pc)?;
-    if top_flow(dest)?.0.is_some() {
-        return Err("branch skips open result producer".into());
+    check_entry(at(p, pc)?).map_err(String::from)
+}
+
+pub(crate) fn check_entry(dest: Instruction) -> std::result::Result<(), &'static str> {
+    if top_flow(dest).map_err(|_| "invalid opcode")?.0.is_some() {
+        return Err("branch skips open result producer");
     }
-    match dest.name()? {
-        "EXTRAARG" | "MMBIN" | "MMBINK" | "MMBINI" | "TFORLOOP" => {
-            Err("branch into instruction pair".into())
+    match dest.opcode().map_err(|_| "invalid opcode")? {
+        Opcode::Extraarg | Opcode::Mmbin | Opcode::Mmbink | Opcode::Mmbini | Opcode::Tforloop => {
+            Err("branch into instruction pair")
         }
-        "VARARGPREP" => Err("branch into variadic prologue".into()),
+        Opcode::Varargprep => Err("branch into variadic prologue"),
         _ => Ok(()),
     }
+}
+
+pub(crate) fn loop_matches(prep: Instruction, tail: Instruction, generic: bool) -> bool {
+    prep.a() == tail.a() && prep.bx() + if generic { 2 } else { 1 } == tail.bx()
 }
 
 // Numeric loop tails jump to the first instruction after FORPREP.
@@ -134,13 +153,8 @@ fn target(p: &Proto, next: usize, offset: i64) -> Result<()> {
 // Check both directions so a second tail cannot borrow another loop's frame.
 fn loop_header(p: &Proto, pc: usize, tail: Instruction, generic: bool) -> Result<()> {
     let header = pc.checked_sub(tail.bx()).ok_or("invalid loop back edge")?;
-    let (kind, distance) = if generic {
-        ("TFORPREP", 2)
-    } else {
-        ("FORPREP", 1)
-    };
-    let prep = require(p, header, kind)?;
-    if prep.a() != tail.a() || prep.bx() + distance != tail.bx() {
+    let prep = require(p, header, if generic { "TFORPREP" } else { "FORPREP" })?;
+    if !loop_matches(prep, tail, generic) {
         return Err("inconsistent loop bounds".into());
     }
     if generic {
@@ -381,7 +395,7 @@ fn check_op(p: &Proto, pc: usize) -> Result<usize> {
         "FORPREP" => {
             span(a, 3)?;
             let tail = require(p, next + ins.bx(), "FORLOOP")?;
-            if tail.a() != a || tail.bx() != ins.bx() + 1 {
+            if !loop_matches(ins, tail, false) {
                 return Err("numeric loop uses different registers".into());
             }
             target(p, next, ins.bx() as i64 + 1)?;
@@ -390,7 +404,7 @@ fn check_op(p: &Proto, pc: usize) -> Result<usize> {
             span(a, 4)?;
             let call = require(p, next + ins.bx(), "TFORCALL")?;
             let tail = require(p, next + ins.bx() + 1, "TFORLOOP")?;
-            if call.a() != a || tail.bx() != ins.bx() + 2 {
+            if call.a() != a || !loop_matches(ins, tail, true) {
                 return Err("iterator loop uses different registers".into());
             }
         }

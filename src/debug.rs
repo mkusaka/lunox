@@ -439,14 +439,20 @@ impl Lua {
     // During call and return events Lua exposes the transferred values as
     // numbered stack slots. Changes made by debug.setlocal affect the call.
     pub(super) fn transfer_hook(&mut self, event: &str, values: &mut Values) -> Result<()> {
+        self.transfer_values(event, values).map(|_| ())
+    }
+
+    // Report exposure directly. A call hook may uninstall itself while
+    // replacing a parameter, so rechecking the mask afterwards is unsound.
+    fn transfer_values(&mut self, event: &str, values: &mut Values) -> Result<bool> {
         use std::{cell::RefCell, rc::Rc};
         let returning = event == "return";
         let flag = if returning { b'r' } else { b'c' };
         if self.debug_state.busy || !self.debug_state.mask.contains(&flag) {
-            return Ok(());
+            return Ok(false);
         }
         let Some(frame) = self.debug_state.locals.last_mut() else {
-            return Ok(());
+            return Ok(false);
         };
         let mut lua = false;
         let mut entry_line = None;
@@ -542,7 +548,7 @@ impl Lua {
             }
             frame.transfer = (0, 0);
         }
-        result
+        result.map(|_| true)
     }
 
     pub(super) fn debug_call(
@@ -560,8 +566,8 @@ impl Lua {
         self.debug_state.push(f.clone());
         self.debug_state.set_call_name(name);
         let result = self
-            .transfer_hook("call", &mut args)
-            .and_then(|()| {
+            .transfer_values("call", &mut args)
+            .and_then(|exposed| {
                 // The string arithmetic library leaves the original arguments
                 // below its result. UNM consumes only the second conversion.
                 if !self.debug_state.busy
@@ -580,7 +586,7 @@ impl Lua {
                         slots.push((Rc::from("(C temporary)"), Rc::new(RefCell::new(v))));
                     }
                 }
-                self.dispatch(f, args)
+                self.dispatch(f, args, !exposed)
             })
             .and_then(|mut v| {
                 if !self.debug_state.native_yield && self.debug_state.hook_enabled {

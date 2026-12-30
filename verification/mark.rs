@@ -273,3 +273,282 @@ verus! {
         assert(q =~= reach(h,n));
     }
 }
+
+// The pending map retains a vector per as-yet unexpanded key, including
+// repeated values. Its domain may contain empty buckets. Object identity
+// is represented by an integer injective across the VM's object variants.
+verus! {
+    type Pending = Map<int,Seq<int>>;
+
+    spec fn bucket(p:Pending,k:int) -> Seq<int> {
+        if p.dom().contains(k) { p[k] } else { Seq::empty() }
+    }
+
+    spec fn waiting(p:Pending,k:int,v:int) -> bool { bucket(p,k).contains(v) }
+
+    spec fn indexed(h:Heap,m:ISet<int>,p:Pending) -> bool {
+        forall |k:int,v:int| #[trigger] waiting(p,k,v) ==
+            (!m.contains(k) && exists |t:int| m.contains(t) && #[trigger] h.weak_keys.contains((t,k,v)))
+    }
+
+    spec fn append_all(p:Pending,list:Seq<(int,int)>) -> Pending
+        decreases list.len(),
+    {
+        if list.len()==0 { p }
+        else {
+            let before=append_all(p,list.drop_last());
+            let (key,val)=list.last();
+            before.insert(key,bucket(before,key).push(val))
+        }
+    }
+
+    proof fn push_membership<T>(xs:Seq<T>,x:T,y:T)
+        ensures xs.push(x).contains(y)==(xs.contains(y)||x==y),
+    {
+        if xs.contains(y) {
+            let i=choose |i:int| 0<=i<xs.len() && xs[i]==y;
+            assert(xs.push(x)[i]==y);
+        } else if x==y {
+            assert(xs.push(x)[xs.len() as int]==y);
+        } else if xs.push(x).contains(y) {
+            let i=choose |i:int| 0<=i<xs.push(x).len() && xs.push(x)[i]==y;
+            assert(i<xs.len());
+            assert(xs[i]==y);
+        }
+    }
+
+    proof fn append_lookup(p:Pending,list:Seq<(int,int)>,k:int,v:int)
+        ensures waiting(append_all(p,list),k,v)==(waiting(p,k,v)||list.contains((k,v))),
+        decreases list.len(),
+    {
+        if list.len()!=0 {
+            let rest=list.drop_last();
+            let before=append_all(p,rest);
+            let (key,val)=list.last();
+            append_lookup(p,rest,k,v);
+            assert(rest.push(list.last()) =~= list);
+            push_membership(rest,list.last(),(k,v));
+            if k==key {
+                push_membership(bucket(before,key),val,v);
+            }
+        }
+    }
+
+    // The supplied list is the projection of this object's entries onto
+    // Target::Wait, in arbitrary order, after marking u. The self-key case
+    // must be ready immediately and cannot be appended to the bucket.
+    spec fn enqueues(h:Heap,m:ISet<int>,u:int,list:Seq<(int,int)>) -> bool {
+        forall |k:int,v:int| #[trigger] list.contains((k,v)) ==
+            (h.weak_keys.contains((u,k,v)) && !m.contains(k) && k!=u)
+    }
+
+    spec fn consume(p:Pending,u:int,list:Seq<(int,int)>) -> Pending {
+        append_all(p.remove(u),list)
+    }
+
+    proof fn index_step(h:Heap,m:ISet<int>,u:int,p:Pending,list:Seq<(int,int)>)
+        requires indexed(h,m,p), !m.contains(u), enqueues(h,m,u,list),
+        ensures
+            indexed(h,m.insert(u),consume(p,u,list)),
+            forall |v:int| ! #[trigger] waiting(consume(p,u,list),u,v),
+    {
+        let next=consume(p,u,list);
+        assert forall |k:int,v:int| #[trigger] waiting(next,k,v) ==
+            (!m.insert(u).contains(k) && exists |t:int|
+                m.insert(u).contains(t) && #[trigger] h.weak_keys.contains((t,k,v))) by {
+            append_lookup(p.remove(u),list,k,v);
+            assert(waiting(p.remove(u),k,v)==(k!=u && waiting(p,k,v)));
+            if waiting(next,k,v) {
+                if list.contains((k,v)) {
+                    assert(h.weak_keys.contains((u,k,v)));
+                } else {
+                    let t=choose |t:int| m.contains(t) && h.weak_keys.contains((t,k,v));
+                    assert(m.insert(u).contains(t));
+                    assert(h.weak_keys.contains((t,k,v)));
+                }
+            } else if !m.insert(u).contains(k) && exists |t:int|
+                    m.insert(u).contains(t) && h.weak_keys.contains((t,k,v)) {
+                let t=choose |t:int| m.insert(u).contains(t) && h.weak_keys.contains((t,k,v));
+                if t==u { assert(list.contains((k,v))); }
+                else { assert(m.contains(t)); assert(waiting(p,k,v)); }
+            }
+        }
+    }
+
+    spec fn wake(h:Heap,m:ISet<int>,q:ISet<int>,p:Pending,u:int) -> ISet<int> {
+        ISet::new(|v:int| q.contains(v) || waiting(p,u,v) || h.edges.contains((u,v))
+            || exists |k:int| #[trigger] h.weak_keys.contains((u,k,v)) && m.insert(u).contains(k))
+    }
+
+    proof fn wake_equivalent(h:Heap,m:ISet<int>,q:ISet<int>,p:Pending,u:int)
+        requires indexed(h,m,p), !m.contains(u),
+        ensures wake(h,m,q,p,u)==expand(h,m,q,u),
+    {
+        assert(wake(h,m,q,p,u) =~= expand(h,m,q,u));
+    }
+
+    proof fn pending_step(h:Heap,m:ISet<int>,q:ISet<int>,p:Pending,u:int,
+                          list:Seq<(int,int)>,closed:ISet<int>)
+        requires
+            valid(h,m,q,closed), round(h,closed)==closed, q.contains(u),
+            indexed(h,m,p), !m.contains(u), enqueues(h,m,u,list),
+        ensures
+            valid(h,m.insert(u),wake(h,m,q,p,u),closed),
+            indexed(h,m.insert(u),consume(p,u,list)),
+            forall |v:int| #[trigger] waiting(p,u,v) ==> wake(h,m,q,p,u).contains(v),
+    {
+        queue_step(h,m,q,closed,u);
+        index_step(h,m,u,p,list);
+        wake_equivalent(h,m,q,p,u);
+    }
+}
+
+
+// Replay successful object expansions with the actual waiting lists.
+// A redundant pop cannot add edges or wake a key a second time.
+verus! {
+    type Work = (bool,ISet<int>,ISet<int>,Pending);
+    type Visits = Seq<(int,Seq<(int,int)>)>;
+
+    spec fn initial(h:Heap) -> Work {
+        (true,ISet::empty(),h.roots,Map::empty())
+    }
+
+    spec fn progress(h:Heap,init:Work,visits:Visits) -> Work
+        decreases visits.len(),
+    {
+        if visits.len()==0 { init }
+        else {
+            let (ok,m,q,p)=progress(h,init,visits.drop_last());
+            let (u,list)=visits.last();
+            if m.contains(u) { (ok,m,q,p) }
+            else {
+                (ok && q.contains(u) && enqueues(h,m,u,list),
+                    m.insert(u),wake(h,m,q,p,u),consume(p,u,list))
+            }
+        }
+    }
+
+    spec fn invariant_at(h:Heap,s:Work,closed:ISet<int>) -> bool {
+        valid(h,s.1,s.2,closed) && indexed(h,s.1,s.3)
+    }
+
+    proof fn run(h:Heap,init:Work,visits:Visits,closed:ISet<int>)
+        requires
+            round(h,closed)==closed, invariant_at(h,init,closed), progress(h,init,visits).0,
+        ensures invariant_at(h,progress(h,init,visits),closed),
+        decreases visits.len(),
+    {
+        if visits.len()>0 {
+            let (ok,m,q,p)=progress(h,init,visits.drop_last());
+            let (u,list)=visits.last();
+            run(h,init,visits.drop_last(),closed);
+            if !m.contains(u) {
+                pending_step(h,m,q,p,u,list,closed);
+            }
+        }
+    }
+
+    spec fn drained(s:Work) -> bool { s.0 && s.1==s.2 }
+
+    proof fn drained_is_least(h:Heap,s:Work,n:nat)
+        requires drained(s), invariant_at(h,s,reach(h,n)), reach(h,n+1)==reach(h,n),
+        ensures s.1==reach(h,n), round(h,s.1)==s.1, h.roots.subset_of(s.1),
+    {
+        let q=s.1;
+        assert forall |v:int| q.contains(v) implies round(h,q).contains(v) by {}
+        assert(q =~= round(h,q));
+        stable_is_least(h,n,q);
+        assert(q =~= reach(h,n));
+    }
+
+    spec fn resume(s:Work,extra:ISet<int>) -> Work {
+        (true,s.1,s.1.union(extra),s.3)
+    }
+
+    spec fn augmented(h:Heap,extra:ISet<int>) -> Heap {
+        Heap{roots:h.roots.union(extra),edges:h.edges,weak_keys:h.weak_keys}
+    }
+
+    // Retain the first marked set and pending map. Only the new roots
+    // need to be put on the physical queue. The discovered set also
+    // includes already popped objects.
+    proof fn restart(h:Heap,s:Work,extra:ISet<int>,closed:ISet<int>)
+        requires
+            drained(s), indexed(h,s.1,s.3), round(h,s.1)==s.1,
+            h.roots.subset_of(s.1), s.1.subset_of(closed), extra.subset_of(closed),
+        ensures invariant_at(augmented(h,extra),resume(s,extra),closed),
+    {
+        let h2=augmented(h,extra);
+        assert(round(h2,s.1) =~= round(h,s.1));
+        assert(h2.roots.subset_of(s.1.union(extra)));
+        assert(s.1.union(extra).subset_of(closed));
+        assert(indexed(h2,s.1,s.3));
+    }
+
+    spec fn batch(registered:ISet<int>,marked:ISet<int>) -> ISet<int> {
+        ISet::new(|v:int| registered.contains(v) && !marked.contains(v))
+    }
+
+    // The second pass computes exactly the same marks as a fresh mark
+    // from the ordinary roots and all pending finalizers at once.
+    proof fn atomic(h:Heap,registered:ISet<int>,first:Visits,second:Visits,n:nat,k:nat)
+        requires ({
+            let a=progress(h,initial(h),first);
+            let extra=batch(registered,a.1);
+            let h2=augmented(h,extra);
+            &&& drained(a)
+            &&& drained(progress(h2,resume(a,extra),second))
+            &&& reach(h,n+1)==reach(h,n)
+            &&& reach(h2,k+1)==reach(h2,k)
+        }),
+        ensures ({
+            let a=progress(h,initial(h),first);
+            let extra=batch(registered,a.1);
+            let h2=augmented(h,extra);
+            let b=progress(h2,resume(a,extra),second);
+            &&& a.1==reach(h,n)
+            &&& b.1==reach(h2,k)
+            &&& a.1.subset_of(b.1)
+            &&& registered.subset_of(b.1)
+            &&& indexed(h2,b.1,b.3)
+            &&& round(h2,b.1)==b.1
+        }),
+    {
+        let a=progress(h,initial(h),first);
+        let extra=batch(registered,a.1);
+        let h2=augmented(h,extra);
+        let b=progress(h2,resume(a,extra),second);
+        keeps_roots(h,n);
+        queue_initial(h,reach(h,n));
+        assert(indexed(h,ISet::empty(),Map::empty()));
+        run(h,initial(h),first,reach(h,n));
+        drained_is_least(h,a,n);
+        keeps_roots(h2,k);
+        assert(h.roots.subset_of(reach(h2,k)));
+        assert(extra.subset_of(reach(h2,k)));
+        assert(round(h,reach(h2,k)) =~= round(h2,reach(h2,k)));
+        bounded(h,n,reach(h2,k));
+        restart(h,a,extra,reach(h2,k));
+        run(h2,resume(a,extra),second,reach(h2,k));
+        drained_is_least(h2,b,k);
+        assert forall |v:int| registered.contains(v) implies b.1.contains(v) by {
+            if !a.1.contains(v) { assert(extra.contains(v)); }
+        }
+    }
+
+    proof fn resurrected_key(h:Heap,registered:ISet<int>,a:ISet<int>,b:ISet<int>,
+                             table:int,key:int,value:int)
+        requires
+            a.subset_of(b), registered.subset_of(b),
+            round(augmented(h,batch(registered,a)),b)==b,
+            registered.contains(key), !a.contains(key), a.contains(table),
+            h.weak_keys.contains((table,key,value)),
+        ensures
+            batch(registered,a).contains(key),
+            b.contains(key), b.contains(value),
+    {
+        assert(round(augmented(h,batch(registered,a)),b).contains(value));
+    }
+}
+

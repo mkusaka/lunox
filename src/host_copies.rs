@@ -24,6 +24,27 @@ pub(super) struct Copies {
     entries: HashMap<Identity, Export>,
 }
 
+fn shared_identity(length: usize) -> bool {
+    length <= 40
+}
+
+fn next_copy(last: i64) -> Option<i64> {
+    last.max(1).checked_add(1)
+}
+
+fn owner_alive(strong: usize) -> bool {
+    strong != 0
+}
+
+fn retain_copy(released: &mut Vec<i64>, id: i64, live: usize) -> bool {
+    if live == 0 {
+        released.push(id);
+        false
+    } else {
+        true
+    }
+}
+
 impl Copies {
     pub(super) fn expose(&mut self, bytes: &Rc<Vec<u8>>) -> super::Result<(i64, Vec<u8>)> {
         use std::collections::hash_map::Entry;
@@ -31,7 +52,7 @@ impl Copies {
             return Ok((1, vec![]));
         }
         let ptr = Rc::as_ptr(bytes);
-        let key = if bytes.len() <= 40 {
+        let key = if shared_identity(bytes.len()) {
             Identity::Short(bytes.as_ref().clone())
         } else {
             Identity::Long(ptr)
@@ -39,7 +60,7 @@ impl Copies {
         let (copy, payload) = match self.entries.entry(key) {
             Entry::Occupied(entry) => (entry.into_mut(), vec![]),
             Entry::Vacant(entry) => {
-                let next = self.last.max(1).checked_add(1);
+                let next = next_copy(self.last);
                 self.last = next.ok_or("string id overflow")?;
                 let copy = entry.insert(Export {
                     id: self.last,
@@ -59,13 +80,9 @@ impl Copies {
 
     pub(super) fn sweep(&mut self, released: &mut Vec<i64>) {
         self.entries.retain(|_, copy| {
-            copy.owners.retain(|_, bytes| bytes.strong_count() != 0);
-            if copy.owners.is_empty() {
-                released.push(copy.id);
-                false
-            } else {
-                true
-            }
+            copy.owners
+                .retain(|_, bytes| owner_alive(bytes.strong_count()));
+            retain_copy(released, copy.id, copy.owners.len())
         });
     }
 }

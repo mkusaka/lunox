@@ -18,6 +18,51 @@ pub(super) enum Target {
     Wait(Object, Object),
 }
 
+    pub(super) fn endpoint_live(object: Option<Object>, marked: impl FnOnce(Object) -> bool) -> (out: bool)
+        requires match object {
+            Some(id) => marked.requires((id,)),
+            None => true,
+        },
+        ensures match object {
+            Some(id) => marked.ensures((id,),out),
+            None => out,
+        },
+    {
+        // START RUST
+        match object {
+            Some(id) => marked(id),
+            None => true,
+        }
+        // END RUST
+    }
+
+// Weak values in a table reached before resurrection are tested against
+// the first mark. All remaining object endpoints then use the final mark.
+// A scalar endpoint is never removed by either lookup.
+fn survives(key:Option<Object>, value:Option<Object>, table_first:bool, weak_values:bool,
+            first_value:bool, later_key:bool, later_value:bool) -> (keep:bool)
+    ensures keep == (
+        (key.is_none() || later_key)
+        && (value.is_none() || (later_value && (!(table_first && weak_values) || first_value)))
+    ),
+{
+    if table_first && weak_values
+        && !endpoint_live(value,|_id:Object| -> (yes:bool) ensures yes==first_value {first_value}) {
+        return false;
+    }
+    endpoint_live(key,|_id:Object| -> (yes:bool) ensures yes==later_key {later_key})
+        && endpoint_live(value,|_id:Object| -> (yes:bool) ensures yes==later_value {later_value})
+}
+
+fn resurrection(table:Object,side_data:Object) -> (kept:(bool,bool))
+    ensures kept==(true,false),
+{
+    // A weak-key entry and a weak-value entry referencing the same
+    // finalizable table. The second pass has marked its side data.
+    (survives(Some(table),Some(side_data),true,false,false,true,true),
+     survives(None,Some(table),true,true,false,true,true))
+}
+
 // A weak-key lookup is needed only for a present strong value. Relate
 // the decision to the postcondition supplied by the marked-set lookup.
     pub(super) fn entry_edges(

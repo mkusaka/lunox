@@ -1,0 +1,555 @@
+//! Open-list flow and selected control transfers. The projected decoder
+//! groups opcodes with identical behavior here into Other. Failures use
+//! static strings. No properties of string allocation are claimed.
+use vstd::prelude::*;
+
+verus! {
+type Result<T> = core::result::Result<T, &'static str>;
+
+#[derive(Clone,Copy)]
+struct Instruction(u32);
+#[derive(Clone,Copy,PartialEq,Eq,Structural)]
+enum Opcode { Jmp, Call, Tailcall, Return, Setlist, Vararg, Extraarg, Mmbin, Mmbini, Mmbink, Tforloop, Varargprep, Other }
+
+spec fn tag(w:u32) -> u32 { w&127u32 }
+spec fn base(w:u32) -> int { ((w>>7)&255u32) as int }
+spec fn input(w:u32) -> Option<usize> {
+    if 68<=tag(w)<=70 && ((w>>16)&255u32)==0 {
+        if tag(w)==70 { Some(base(w) as usize) } else { Some((base(w)+1) as usize) }
+    } else if tag(w)==78 && ((w>>16)&63u32)==0 {
+        Some((base(w)+1) as usize)
+    } else { None }
+}
+spec fn output(w:u32) -> Option<usize> {
+    if tag(w)==69 || ((tag(w)==68 || tag(w)==80) && ((w>>24)&255u32)==0) {
+        Some(base(w) as usize)
+    } else { None }
+}
+
+spec fn bx_of(w:u32) -> int { ((w >> 15) & 131071u32) as int }
+spec fn delta(w:u32) -> int { (((w >> 7) & 33554431u32) as int) - 16777215 }
+
+impl Instruction {
+    fn opcode(self) -> (op:Result<Opcode>)
+        ensures op==match tag(self.0) {
+            56 => Ok(Opcode::Jmp),
+            46 => Ok(Opcode::Mmbin),
+            47 => Ok(Opcode::Mmbini),
+            48 => Ok(Opcode::Mmbink),
+            77 => Ok(Opcode::Tforloop),
+            83 => Ok(Opcode::Varargprep),
+            84 => Ok(Opcode::Extraarg),
+            68 => Ok(Opcode::Call),
+            69 => Ok(Opcode::Tailcall),
+            70 => Ok(Opcode::Return),
+            78 => Ok(Opcode::Setlist),
+            80 => Ok(Opcode::Vararg),
+            n if n<85 => Ok(Opcode::Other),
+            _ => Err("invalid opcode"),
+        },
+    {
+        match self.0 & 127 {
+            56 => Ok(Opcode::Jmp),
+            46 => Ok(Opcode::Mmbin),
+            47 => Ok(Opcode::Mmbini),
+            48 => Ok(Opcode::Mmbink),
+            77 => Ok(Opcode::Tforloop),
+            83 => Ok(Opcode::Varargprep),
+            84 => Ok(Opcode::Extraarg),
+            68 => Ok(Opcode::Call),
+            69 => Ok(Opcode::Tailcall),
+            70 => Ok(Opcode::Return),
+            78 => Ok(Opcode::Setlist),
+            80 => Ok(Opcode::Vararg),
+            n if n<85 => Ok(Opcode::Other),
+            _ => Err("invalid opcode"),
+        }
+    }
+
+    fn bx(self) -> (n:usize)
+        ensures n == bx_of(self.0),
+    {
+        ((self.0 >> 15) & 131071) as usize
+    }
+    fn ax(self) -> (n:usize)
+        ensures n == delta(self.0) + 16777215,
+    {
+        ((self.0 >> 7) & 33554431) as usize
+    }
+    fn sj(self) -> (n:i64)
+        ensures n == delta(self.0),
+    {
+        self.ax() as i64 - 16777215
+    }
+
+    fn a(self) -> (n:usize)
+        ensures n==base(self.0),
+    {
+        ((self.0 >> 7) & 255) as usize
+    }
+
+    fn b(self) -> (n:usize)
+        ensures n==((self.0>>16)&255u32) as int,
+    {
+        ((self.0 >> 16) & 255) as usize
+    }
+
+    fn c(self) -> (n:usize)
+        ensures n==((self.0>>24)&255u32) as int,
+    {
+        ((self.0 >> 24) & 255) as usize
+    }
+
+    fn vb(self) -> (n:usize)
+        ensures n==((self.0>>16)&63u32) as int,
+    {
+        ((self.0 >> 16) & 63) as usize
+    }
+}
+
+    fn top_flow(word: Instruction) -> (out: Result<(Option<usize>, Option<usize>)>)
+        ensures
+            out.is_ok()==(tag(word.0)<85),
+            out.is_ok() ==> out.unwrap()==(input(word.0),output(word.0)),
+    {
+        proof {
+            let w=word.0;
+            assert(((w>>7)&255u32)<=255u32) by(bit_vector);
+        }
+        // START RUST
+        let op = word.opcode()?;
+        let input = match op {
+            Opcode::Return if word.b() == 0 => Some(word.a()),
+            Opcode::Call | Opcode::Tailcall => (word.b() == 0).then_some(word.a() + 1),
+            Opcode::Setlist if word.vb() == 0 => Some(word.a() + 1),
+            _ => None,
+        };
+        let output = match op {
+            Opcode::Call | Opcode::Vararg => (word.c() == 0).then_some(word.a()),
+            // Upstream emits a fallback RETURN after a tail call.
+            Opcode::Tailcall => Some(word.a()),
+            _ => None,
+        };
+        Ok((input, output))
+        // END RUST
+    }
+
+    pub(crate) fn advance_top(
+        previous: Option<usize>,
+        word: Instruction,
+    ) -> (out: std::result::Result<Option<usize>, &'static str>)
+        ensures
+            out.is_ok()==(tag(word.0)<85 && previous.is_some()==input(word.0).is_some()
+                && (input(word.0).is_some() ==> previous.unwrap()>=input(word.0).unwrap())),
+            out.is_ok() ==> out.unwrap()==output(word.0),
+    {
+        // START RUST
+        let (input, output) = top_flow(word).map_err(|_| "invalid opcode")?;
+        match (previous, input) {
+            (None, None) => Ok(output),
+            (Some(base), Some(start)) if base >= start => Ok(output),
+            (Some(_), None) => Err("unused open results"),
+            _ => Err("missing open results"),
+        }
+        // END RUST
+    }
+
+spec fn entry(w:u32) -> bool {
+    tag(w)<85 && input(w).is_none() && !(46<=tag(w)<=48)
+        && tag(w)!=77 && tag(w)!=83 && tag(w)!=84
+}
+
+    pub(crate) fn check_entry(dest: Instruction) -> (out: std::result::Result<(), &'static str>)
+        ensures
+            out.is_ok()==entry(dest.0),
+    {
+        // START RUST
+        if top_flow(dest).map_err(|_| "invalid opcode")?.0.is_some() {
+            return Err("branch skips open result producer");
+        }
+        match dest.opcode().map_err(|_| "invalid opcode")? {
+            Opcode::Extraarg | Opcode::Mmbin | Opcode::Mmbink | Opcode::Mmbini | Opcode::Tforloop => {
+                Err("branch into instruction pair")
+            }
+            Opcode::Varargprep => Err("branch into variadic prologue"),
+            _ => Ok(()),
+        }
+        // END RUST
+    }
+
+spec fn prior(code:Seq<u32>,i:int) -> Option<usize> {
+    if i==0 { None } else { output(code[i-1]) }
+}
+
+spec fn linked(code:Seq<u32>,i:int) -> bool {
+    let incoming=prior(code,i);
+    let start=input(code[i]);
+    &&& tag(code[i])<85
+    &&& incoming.is_some()==start.is_some()
+    &&& start.is_some() ==> start.unwrap()<=incoming.unwrap()
+}
+
+spec fn admitted(code:Seq<u32>,count:int) -> bool {
+    forall |i:int| 0<=i<count ==> #[trigger] linked(code,i)
+}
+
+// The terminal TAILCALL producer may have no following consumer.
+fn scan(code:&Vec<u32>) -> (ok:bool)
+    ensures ok==admitted(code@,code.len() as int),
+{
+    let mut pc=0usize;
+    let mut pending=None;
+    while pc<code.len()
+        invariant
+            pc<=code.len(), admitted(code@,pc as int),
+            pending==prior(code@,pc as int),
+        decreases code.len()-pc,
+    {
+        let word=Instruction(code[pc]);
+        let Ok(output)=advance_top(pending,word) else {
+            assert(!linked(code@,pc as int));
+            return false;
+        };
+        assert(linked(code@,pc as int));
+        pending=output;
+        pc+=1;
+    }
+    true
+}
+
+// The structural pass consumes EXTRAARG or MMBIN* with the preceding
+// instruction. Suffixes have no top effect and every two-word
+// instruction (including open SETLIST) leaves no pending top.
+spec fn wide(w:u32) -> bool {
+    let op=tag(w);
+    op==4 || op==19 || 21<=op<=45 || (op==78 && (w&32768u32)!=0)
+}
+
+spec fn suffix(w:u32) -> bool {
+    tag(w)==84 || 46<=tag(w)<=48
+}
+
+spec fn paired(code:Seq<u32>,i:int) -> bool {
+    &&& suffix(code[i])==(i>0 && wide(code[i-1]))
+    &&& wide(code[i]) ==> i+1<code.len()
+}
+
+spec fn shaped(code:Seq<u32>) -> bool {
+    forall |i:int| 0<=i<code.len() ==> #[trigger] paired(code,i)
+}
+
+// widths contains the consumed count returned by the structural
+// validator at instruction starts. Its suffix entries are irrelevant.
+fn scan_raw(code:&Vec<u32>,widths:&Vec<usize>) -> (ok:bool)
+    requires
+        shaped(code@), widths.len()==code.len(),
+        forall |i:int| 0<=i<code.len() && !suffix(code@[i]) ==>
+            #[trigger] widths@[i]==if wide(code@[i]) { 2usize } else { 1usize },
+    ensures ok==admitted(code@,code.len() as int),
+{
+    let mut pc=0usize;
+    let mut pending=None;
+    while pc<code.len()
+        invariant
+            shaped(code@), widths.len()==code.len(),
+            forall |j:int| 0<=j<code.len() && !suffix(code@[j]) ==>
+                #[trigger] widths@[j]==if wide(code@[j]) { 2usize } else { 1usize },
+            pc<=code.len(), admitted(code@,pc as int),
+            pc>0 ==> !wide(code@[pc-1]),
+            pending==prior(code@,pc as int),
+        decreases code.len()-pc,
+    {
+        assert(paired(code@,pc as int));
+        assert(!suffix(code@[pc as int]));
+        let word=Instruction(code[pc]);
+        let Ok(next)=advance_top(pending,word) else {
+            assert(!linked(code@,pc as int));
+            return false;
+        };
+        assert(linked(code@,pc as int));
+        let width=widths[pc];
+        if width==2 {
+            assert(wide(word.0));
+            assert(next.is_none());
+            assert(paired(code@,pc+1));
+            assert(suffix(code@[pc+1]));
+            assert(linked(code@,pc+1));
+            assert(!wide(code@[pc+1]));
+        }
+        pending=next;
+        pc+=width;
+    }
+    true
+}
+
+// An open producer always establishes a top at or beyond the requested
+// input, even if it returns zero values. The fixed prefix is retained.
+proof fn consumer_range(code:Seq<u32>,i:int,n:nat)
+    requires
+        admitted(code,code.len() as int), 0<=i<code.len(), input(code[i]).is_some(),
+    ensures
+        i>0, output(code[i-1]).is_some(),
+        input(code[i]).unwrap()+n<=output(code[i-1]).unwrap()+n,
+{
+    assert(linked(code,i));
+}
+
+    fn result_end(top: &mut Option<usize>, start: usize, count: usize) -> (out: Option<usize>)
+        ensures
+            count == 0 ==> out == *old(top) && final(top).is_none(),
+            count != 0 ==> *final(top) == *old(top) && match out {
+                Some(end) => end == start + count - 1,
+                None => start + count - 1 > usize::MAX,
+            },
+    {
+        // START RUST
+        if count == 0 {
+            top.take()
+        } else {
+            start.checked_add(count - 1)
+        }
+        // END RUST
+    }
+
+    fn open_top(start: usize, results: usize) -> (out: Option<usize>)
+        ensures
+            out.is_some()==(start+results<=usize::MAX),
+            out.is_some() ==> out.unwrap()==start+results,
+    {
+        // START RUST
+        start.checked_add(results)
+        // END RUST
+    }
+
+// Each row is a raw PC and the actual number of
+// returned values. A row includes the resolution of any suspension
+// before its successor executes. Only successful stores are modeled.
+spec fn permitted(code:Seq<u32>,path:Seq<(usize,usize)>,i:int) -> bool {
+    let pc=path[i].0 as int;
+    let produces=output(code[pc]);
+    &&& pc<code.len()
+    &&& produces.is_some() ==> produces.unwrap()+path[i].1<=usize::MAX
+    &&& if i==0 {
+        pc==0
+    } else {
+        let before=path[i-1].0 as int;
+        let op=tag(code[before]);
+        // Overapproximate the choice of jump distance, but not its
+        // origin class or the checked destination restrictions.
+        let branch=op==6 || 56<=op<=67 || 73<=op<=75 || op==77;
+        pc==before+(if wide(code[before]) { 2int } else { 1int })
+            || (branch && entry(code[pc]))
+    }
+}
+
+// In the presence of arbitrary backwards branches, a consumer can
+// only receive the immediately preceding dynamic producer's results.
+// No assumption about the top at a consumer appears in permitted.
+fn run_tops(code:&Vec<u32>,path:&Vec<(usize,usize)>)
+    requires
+        shaped(code@), admitted(code@,code.len() as int),
+        forall |i:int| 0<=i<path.len() ==> #[trigger] permitted(code@,path@,i),
+{
+    let mut i=0usize;
+    let mut top:Option<usize>=None;
+    while i<path.len()
+        invariant
+            i<=path.len(),
+            shaped(code@), admitted(code@,code.len() as int),
+            forall |j:int| 0<=j<path.len() ==> #[trigger] permitted(code@,path@,j),
+            i==0 ==> top.is_none(),
+            i>0 ==> {
+                let previous=path@[i-1];
+                let produced=output(code@[previous.0 as int]);
+                &&& top.is_some()==produced.is_some()
+                &&& top.is_some() ==> top.unwrap()==produced.unwrap()+previous.1
+            },
+        decreases path.len()-i,
+    {
+        assert(permitted(code@,path@,i as int));
+        let (pc,results)=path[i];
+        assert(linked(code@,pc as int));
+        assert(paired(code@,pc as int));
+        proof {
+            if i>0 {
+                assert(permitted(code@,path@,i-1));
+                let before=path@[i-1].0 as int;
+                if wide(code@[before]) {
+                    assert(paired(code@,before+1));
+                    assert(suffix(code@[before+1]));
+                    assert(!wide(code@[before+1]));
+                }
+            }
+        }
+        assert(!suffix(code@[pc as int]));
+        let (consumer,producer)=top_flow(Instruction(code[pc])).unwrap();
+        if let Some(start)=consumer {
+            assert(i>0);
+            assert(permitted(code@,path@,i-1));
+            let ghost previous=path@[i-1];
+            assert(!wide(code@[pc-1]));
+            assert(!suffix(code@[pc-1]));
+            assert(pc==previous.0+1);
+            let ghost base=output(code@[previous.0 as int]).unwrap();
+            assert(start<=base);
+            let end=result_end(&mut top,start,0).unwrap();
+            assert(start<=end);
+            assert(end-start==base-start+previous.1);
+        }
+        assert(top.is_none());
+        if let Some(base)=producer {
+            top=Some(open_top(base,results).unwrap());
+        }
+        i+=1;
+    }
+}
+
+mod validate {
+    pub(crate) use crate::branch_target;
+}
+
+    pub(crate) fn branch_target(next: usize, offset: i64, code_len: usize) -> (out: Option<usize>)
+        ensures match out {
+            Some(pc) => pc == next + offset && pc < code_len,
+            None => next + offset < 0 || next + offset >= code_len,
+        },
+    {
+        // START RUST
+        let distance = usize::try_from(offset.abs_diff(0)).ok()?;
+        let pc = if offset < 0 {
+            next.checked_sub(distance)?
+        } else {
+            next.checked_add(distance)?
+        };
+        (pc < code_len).then_some(pc)
+        // END RUST
+    }
+
+    pub(crate) fn loop_matches(prep: Instruction, tail: Instruction, generic: bool) -> (out: bool)
+        ensures
+            out==(base(prep.0)==base(tail.0)
+                && bx_of(prep.0)+(if generic {2int} else {1int})==bx_of(tail.0)),
+    {
+        proof {
+            let w=prep.0;
+            assert(((w>>15)&131071u32)<=131071u32) by(bit_vector);
+        }
+        // START RUST
+        prep.a() == tail.a() && prep.bx() + if generic { 2 } else { 1 } == tail.bx()
+        // END RUST
+    }
+
+    fn fetch_word(code: &[u32], pc: &mut usize) -> (out: Option<Instruction>)
+        ensures
+            out.is_some()==(*old(pc)<code.len()),
+            out.is_some() ==> out.unwrap().0==code@[*old(pc) as int],
+            *final(pc)==*old(pc)+(if *old(pc)<code.len() {1int} else {0int}),
+    {
+        assert(code.len()<=usize::MAX);
+        // START RUST
+        let word = *code.get(*pc)?;
+        *pc += 1;
+        Some(Instruction(word))
+        // END RUST
+    }
+
+    fn fetch_extra(code: &[u32], pc: &mut usize) -> (out: Result<usize>)
+        ensures
+            out.is_ok()==(*old(pc)<code.len() && tag(code@[*old(pc) as int])==84),
+            out.is_ok() ==> out.unwrap()==delta(code@[*old(pc) as int])+16777215,
+            *final(pc)==*old(pc)+(if *old(pc)<code.len() {1int} else {0int}),
+    {
+        // START RUST
+        let word = fetch_word(code, pc).ok_or("missing instruction")?;
+        if word.opcode()? != Opcode::Extraarg {
+            return Err("expected EXTRAARG".into());
+        }
+        Ok(word.ax())
+        // END RUST
+    }
+
+    fn fetch_arithmetic(code: &[u32], pc: &mut usize) -> (out: Result<Instruction>)
+        ensures
+            out.is_ok()==(*old(pc)<code.len() && 46<=tag(code@[*old(pc) as int])<=48),
+            out.is_ok() ==> out.unwrap().0==code@[*old(pc) as int],
+            *final(pc)==*old(pc)+(if *old(pc)<code.len() {1int} else {0int}),
+    {
+        // START RUST
+        let helper = fetch_word(code, pc).ok_or("missing instruction")?;
+        if !matches!(
+            helper.opcode()?,
+            Opcode::Mmbin | Opcode::Mmbini | Opcode::Mmbink
+        ) {
+            return Err("arithmetic opcode missing metamethod instruction".into());
+        }
+        Ok(helper)
+        // END RUST
+    }
+
+    fn jump_pc(pc: &mut usize, len: usize, offset: i64) -> (out: Result<()>)
+        ensures
+            out.is_ok()==(0<=*old(pc)+offset<len),
+            out.is_ok() ==> *final(pc)==*old(pc)+offset,
+            out.is_err() ==> *final(pc)==*old(pc),
+    {
+        // START RUST
+        *pc = crate::validate::branch_target(*pc, offset, len).ok_or("invalid jump target")?;
+        Ok(())
+        // END RUST
+    }
+
+    fn paired_jump(code: &[u32], pc: &mut usize) -> (out: Result<()>)
+        ensures
+            out.is_ok()==(*old(pc)<code.len() && tag(code@[*old(pc) as int])==56
+                && 0<=*old(pc)+1+delta(code@[*old(pc) as int])<code.len()),
+            out.is_ok() ==> *final(pc)==*old(pc)+1+delta(code@[*old(pc) as int]),
+            out.is_err() ==> *final(pc)==*old(pc)+(if *old(pc)<code.len() {1int} else {0int}),
+    {
+        // START RUST
+        let branch = fetch_word(code, pc).ok_or("missing instruction")?;
+        if branch.opcode()? != Opcode::Jmp {
+            return Err("expected conditional jump".into());
+        }
+        jump_pc(pc, code.len(), branch.sj())
+        // END RUST
+    }
+
+// Execution of a comparison after the opcode fetch. The caller has
+// already selected the branch outcome, possibly after a suspension.
+// A successful return includes the validator's target check.
+fn conditional_edge(code:&[u32],pc:&mut usize,take:bool) -> (out:Result<()>)
+    requires *old(pc)<code.len(), tag(code@[*old(pc) as int])==56,
+    ensures
+        out.is_ok()=={
+            let next=*old(pc)+1+(if take { delta(code@[*old(pc) as int]) } else { 0int });
+            0<=next<code.len() && entry(code@[next])
+        },
+        out.is_ok() ==> *final(pc)==*old(pc)+1+
+            (if take { delta(code@[*old(pc) as int]) } else { 0int }),
+        out.is_ok() ==> input(code@[*final(pc) as int]).is_none(),
+{
+    if take {
+        paired_jump(code,pc)?;
+    } else {
+        jump_pc(pc,code.len(),1)?;
+    }
+    check_entry(Instruction(code[*pc]))
+}
+
+// Both directions use post-fetch PCs. The forward target of a generic
+// loop is the call preceding its tail, even for an empty loop body.
+fn loop_edges(prep:Instruction,tail:Instruction,generic:bool,header:usize,len:usize)
+    requires header+bx_of(tail.0)+1<len,
+{
+    if !loop_matches(prep,tail,generic) {
+        return;
+    }
+    let mut forward=header+1;
+    let mut backward=header+tail.bx()+1;
+    let extra=if generic { 0i64 } else { 1i64 };
+    jump_pc(&mut forward,len,prep.bx() as i64+extra).unwrap();
+    jump_pc(&mut backward,len,-(tail.bx() as i64)).unwrap();
+    assert(forward==header+bx_of(tail.0)+(if generic { -1int } else { 1int }));
+    assert(backward==header+1);
+}
+}

@@ -24,6 +24,19 @@ fn integer_next(count: u64, x: i64, delta: i64) -> Option<(u64, i64)> {
     Some((count - 1, x.wrapping_add(delta)))
 }
 
+// Model luaV_forlimit after converting the operand to binary64. A
+// nonrepresentable bound either excludes the entire loop or clips to
+// the endpoint in the direction of travel. NaN follows the low branch.
+fn float_limit(f: f64, ascending: bool) -> Option<i64> {
+    if f >= -(i64::MIN as f64) {
+        return ascending.then_some(i64::MAX);
+    }
+    if f < i64::MIN as f64 || f.is_nan() {
+        return (!ascending).then_some(i64::MIN);
+    }
+    Some(if ascending { f.floor() } else { f.ceil() } as i64)
+}
+
 impl Control {
     pub fn prepare(initial: Value, limit: Value, step: Value) -> Result<Option<Self>, String> {
         let (index, limit, step) = crate::ops::numeric_for(initial, limit, step)?;
@@ -31,13 +44,12 @@ impl Control {
             (Int(start), bound, Int(delta)) => {
                 let end = match bound {
                     Int(i) => i,
-                    Float(f) if f >= -(i64::MIN as f64) && *delta < 0 => return Ok(None),
-                    Float(f) if (f < i64::MIN as f64 || f.is_nan()) && *delta > 0 => {
-                        return Ok(None);
+                    Float(f) => {
+                        let Some(end) = float_limit(f, *delta > 0) else {
+                            return Ok(None);
+                        };
+                        end
                     }
-                    Float(f) if f.is_nan() => i64::MIN,
-                    Float(f) if *delta > 0 => f.floor() as i64,
-                    Float(f) => f.ceil() as i64,
                     _ => return Err("invalid numeric limit".into()),
                 };
                 let Some(remaining) = integer_remaining(*start, end, *delta) else {
@@ -179,4 +191,71 @@ fn integer_control_matches_widened_arithmetic() {
         }
     }
     assert!(Control::prepare(Int(0), Int(1), Int(0)).is_err());
+}
+
+#[cfg(any(test, kani))]
+fn check_limit(bits: u64, ascending: bool) {
+    let f = f64::from_bits(bits);
+    let limit = float_limit(f, ascending);
+    let sign = bits >> 63 != 0;
+    let magnitude = bits & (u64::MAX >> 1);
+    if magnitude > 0x7ff0_0000_0000_0000 || (sign && magnitude > 0x43e0_0000_0000_0000) {
+        assert_eq!(limit, (!ascending).then_some(i64::MIN));
+    } else if !sign && magnitude >= 0x43e0_0000_0000_0000 {
+        assert_eq!(limit, ascending.then_some(i64::MAX));
+    } else {
+        // Towards-zero conversion is exact on representable integers.
+        // For fractions it differs from the required endpoint by at most one.
+        let truncated = f as i64;
+        let fractional = f != truncated as f64;
+        let adjustment = if fractional && sign == ascending {
+            if sign { -1 } else { 1 }
+        } else {
+            0
+        };
+        assert_eq!(limit, Some(truncated + adjustment));
+    }
+}
+
+#[cfg(kani)]
+#[kani::proof]
+fn every_binary64_for_limit() {
+    check_limit(kani::any(), kani::any());
+}
+
+#[cfg(kani)]
+#[kani::proof]
+fn counter_survives_frame_transport_and_advance() {
+    let count = kani::any::<u64>();
+    let delta = kani::any::<i64>();
+    let index = kani::any::<i64>();
+    kani::assume(delta != 0);
+    let slots = [Int(count as i64), Int(delta), Int(index)];
+    let mut control = Control {
+        counter: slots[0].clone(),
+        step: slots[1].clone(),
+        index: slots[2].clone(),
+    };
+    assert_eq!(control.advance().unwrap(), count != 0);
+    assert_eq!(control.step, Int(delta));
+    assert_eq!(control.counter, Int(count.saturating_sub(1) as i64));
+    let expected = if count == 0 {
+        index
+    } else {
+        index.wrapping_add(delta)
+    };
+    assert_eq!(control.index, Int(expected));
+}
+
+#[test]
+fn limit_rounding_at_every_binary_exponent() {
+    for exponent in 0..=2047_u64 {
+        for mantissa in [0, 1, (1 << 51) - 1, 1 << 51, (1 << 52) - 1] {
+            for sign in [0, 1 << 63] {
+                let bits = sign | (exponent << 52) | mantissa;
+                check_limit(bits, false);
+                check_limit(bits, true);
+            }
+        }
+    }
 }

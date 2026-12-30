@@ -1,7 +1,7 @@
 lua_State *lua_newthread(lua_State *L) { return thread_state(L,R("newthread",0,0)); }
 lua_State *lua_tothread(lua_State *L,int idx) { return thread_state(L,R("tothread",idx,0)); }
 int lua_pushthread(lua_State *L) { return (int)R("pushthread",0,0); }
-int lua_status(lua_State *L) { return (int)R("status",0,0); }
+int lua_status(lua_State *L) { return L->hook_yielded ? LUA_YIELD : (int)R("status",0,0); }
 void lua_xmove(lua_State *from,lua_State *to,int n) {
     if (from==to || !n) return;
     if (owner(from)!=owner(to) || n<0) abort();
@@ -23,7 +23,16 @@ int lua_closethread(lua_State *L,lua_State *from) {
 }
 int lua_yieldk(lua_State *L,int n,lua_KContext ctx,lua_KFunction k) {
 
-    if(!L->handler || !lua_isyieldable(L)) return luaL_error(L,"attempt to yield outside a coroutine");
+    if(!L->handler || !lua_isyieldable(L))
+        return luaL_error(L, L->tid ? "attempt to yield across a C-call boundary"
+                                    : "attempt to yield from outside a coroutine");
+    /* A line or count hook returns to the interrupted instruction. It
+     * cannot supply results or install a continuation of its own. */
+    if (L->yieldable_hook) {
+        if (n || k) return luaL_error(L,"invalid hook yield");
+        L->hook_yielded=1;
+        return 0;
+    }
     L->yield_count=n;
     L->continuation=k ? save_k(L,k,ctx) : 0;
     longjmp(*L->handler,2);

@@ -38,7 +38,34 @@ static void aux_warning(void *ud, const char *msg, int more) {
     ++*n;
 }
 
+static void nested_warning(void *ud, const char *msg, int more) {
+    lua_State *L = ud;
+    if (!strcmp(msg, "raise")) {
+        lua_pushliteral(L, "warning error");
+        lua_error(L);
+    }
+    if (!strcmp(msg, "nested")) {
+        assert(!more && lua_gettop(L) == 1);
+        lua_pushinteger(L, 42);
+        lua_setglobal(L, "warning_result");
+        return;
+    }
+    assert(lua_gettop(L) == 2);
+    assert(lua_type(L, 2) == LUA_TSTRING);
+    if (more) {
+        assert(!strcmp(msg, "outer"));
+        assert(!luaL_dostring(L, "warn('nested')"));
+    } else {
+        assert(!strcmp(msg, "17"));
+    }
+}
+
 static void aux_controls(lua_State *L) {
+    lua_setwarnf(L, nested_warning, L);
+    assert(!luaL_dostring(L, "warn('outer', 17); assert(warning_result == 42); "
+        "warning_result=nil; local ok,err=pcall(warn,'raise'); "
+        "assert(not ok and err=='warning error')"));
+    assert(!lua_gettop(L));
     int warnings = 0;
     lua_setwarnf(L, aux_warning, &warnings);
     lua_warning(L, "one", 1);

@@ -84,7 +84,15 @@ fn paired_loop_edges_use_the_pc_after_fetch() {
     let generic = kani::any::<bool>();
     let header = kani::any::<usize>();
     let len = kani::any::<usize>();
-    kani::assume(tail.bx() == prep.bx() + if generic { 2 } else { 1 });
+    let matches = crate::validate::loop_matches(prep, tail, generic);
+    let reg = |word: u32| (word >> 7) & 255;
+    assert_eq!(
+        matches,
+        reg(prep.0) == reg(tail.0) && (prep.0 >> 15) + 1 + u32::from(generic) == tail.0 >> 15
+    );
+    if !matches {
+        return;
+    }
     kani::assume(header as u128 + (tail.bx() as u128) < len as u128);
     let after = header + tail.bx() + 1;
     let back = branch_target(after, -(tail.bx() as i64), len);
@@ -296,4 +304,137 @@ fn compressed_nil_prefix_preserves_every_visible_value() {
             assert!(i - visible < keep);
         }
     }
+}
+
+// [TEST or comparison, JMP, LOADKX, EXTRAARG, RETURN0]. Both the
+// comparison result and branch offset vary. A JMP is itself a legal
+// instruction start, but its destination must not enter the EXTRAARG.
+#[kani::proof]
+fn conditional_successors_never_dispatch_an_extraarg() {
+    use super::{fetch_extra, fetch_word, jump_pc, paired_jump};
+    let jump = (kani::any::<u32>() & !127) | 56;
+    let extra = (kani::any::<u32>() & !127) | 84;
+    let comparison = kani::any::<u32>();
+    kani::assume((57..=67).contains(&comparison));
+    let code = [comparison, jump, 4, extra, 71];
+    let offset = Instruction(jump).sj();
+    let Some(dest) = branch_target(2, offset, code.len()) else {
+        return;
+    };
+    let accepted = crate::validate::check_entry(Instruction(code[dest])).is_ok();
+    assert_eq!(accepted, dest != 3);
+    if !accepted {
+        return;
+    }
+    let mut pc = 0;
+    assert_eq!(fetch_word(&code, &mut pc).unwrap().0, comparison);
+    let take: bool = kani::any();
+    if take {
+        assert!(paired_jump(&code, &mut pc).is_ok());
+        assert_eq!(pc as i64, 2 + i64::from(jump >> 7) - 16_777_215);
+    } else {
+        assert!(jump_pc(&mut pc, code.len(), 1).is_ok());
+        assert_eq!(pc, 2);
+    }
+    assert!(matches!(pc, 0 | 1 | 2 | 4));
+    if pc == 2 {
+        assert_eq!(fetch_word(&code, &mut pc).unwrap().0, 4);
+        assert_eq!(fetch_extra(&code, &mut pc).unwrap(), (extra >> 7) as usize);
+        assert_eq!(pc, 4);
+    }
+    assert!(crate::validate::check_entry(Instruction(code[pc])).is_ok());
+}
+
+// A VARARG producer, a CALL consuming and producing an open list, and
+// any open consumer. The fixed prefix can be nonempty at both edges.
+// Count zero is a valid runtime result and not the missing-top sentinel.
+#[kani::proof]
+fn open_call_chain_passes_each_exact_top_once() {
+    use super::{fetch_word, open_top};
+    use crate::validate::advance_top;
+    let a = kani::any::<u8>();
+    let b = kani::any::<u8>();
+    let c = kani::any::<u8>();
+    let last = match kani::any::<u8>() {
+        0 => 68,
+        1 => 69,
+        2 => 70,
+        _ => 78,
+    };
+    let code = [
+        80 | (u32::from(a) << 7),
+        68 | (u32::from(b) << 7),
+        last | (u32::from(c) << 7),
+    ];
+    let mut pc = 0;
+    let producer = fetch_word(&code, &mut pc).unwrap();
+    let call = fetch_word(&code, &mut pc).unwrap();
+    let consumer = fetch_word(&code, &mut pc).unwrap();
+    let pending = advance_top(None, producer).unwrap();
+    let link = advance_top(pending, call);
+    assert_eq!(link.is_ok(), a > b);
+    let Ok(pending) = link else { return };
+    let end = advance_top(pending, consumer);
+    let start = usize::from(c) + usize::from(last != 70);
+    assert_eq!(end.is_ok(), usize::from(b) >= start);
+    if end.is_err() {
+        return;
+    }
+    let first: usize = kani::any();
+    let second: usize = kani::any();
+    let mut top = open_top(producer.a(), first);
+    let args = result_end(&mut top, call.a() + 1, call.b());
+    let expected = u128::from(a) + first as u128;
+    assert_eq!(args.is_some(), expected <= usize::MAX as u128);
+    assert!(top.is_none());
+    let Some(args) = args else { return };
+    assert_eq!(args as u128, expected);
+    assert_eq!(args - (call.a() + 1), first + (usize::from(a - b) - 1));
+
+    top = open_top(call.a(), second);
+    let (begin, count) = if last == 78 {
+        (consumer.a() + 1, consumer.vb())
+    } else {
+        (consumer.a() + usize::from(last != 70), consumer.b())
+    };
+    let actual = result_end(&mut top, begin, count);
+    let expected = u128::from(b) + second as u128;
+    assert_eq!(actual.is_some(), expected <= usize::MAX as u128);
+    if let Some(actual) = actual {
+        assert_eq!(actual as u128, expected);
+        assert_eq!(actual - begin, second + (usize::from(b) - start));
+    }
+    assert!(result_end(&mut top, begin, count).is_none());
+}
+
+// The hook and a possible subsequent metamethod call share the suspension
+// state. Hook results must never use the eventual arithmetic destination.
+#[kani::proof]
+fn arithmetic_resume_consumes_the_suffix_and_destination_once() {
+    use super::{Destination, Pause, Step, Suspension, fetch_arithmetic, fetch_word};
+    let ins = kani::any::<u32>();
+    let suffix = kani::any::<u32>();
+    kani::assume((21..=45).contains(&(ins & 127)));
+    kani::assume((46..=48).contains(&(suffix & 127)));
+    let code = [ins, suffix, 71];
+    let mut pc = 0;
+    let target = fetch_word(&code, &mut pc).unwrap().a();
+    let helper = fetch_arithmetic(&code, &mut pc).unwrap();
+    assert_eq!(pc, 2);
+    let mut state = Suspension::default();
+    let step = state.pause_hook(Pause::Arithmetic(helper, target));
+    assert!(matches!(step, Step::HookYield));
+    assert!(matches!(state.take_destination(), Ok(Destination::Discard)));
+    assert!(state.waiting.is_none());
+    let Some(Pause::Arithmetic(saved, slot)) = state.paused_hook.take() else {
+        panic!("lost arithmetic continuation");
+    };
+    assert_eq!(saved.0, suffix);
+    assert_eq!(slot, ((ins >> 7) & 255) as usize);
+    assert!(state.paused_hook.is_none());
+    state.waiting = Some(Destination::Register(slot));
+    assert!(matches!(state.take_destination(), Ok(Destination::Register(i)) if i == target));
+    assert!(state.waiting.is_none());
+    assert_eq!(fetch_word(&code, &mut pc).unwrap().0, 71);
+    assert_eq!(pc, code.len());
 }

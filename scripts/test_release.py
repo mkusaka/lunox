@@ -14,6 +14,13 @@ class Qualification(unittest.TestCase):
         self.rows = {key: dict(passed=True, evidence=f"test-{key}") for key in required}
         self.report = dict(revision=revision, checks=self.rows)
 
+        for key in ("in-process-abi", "vm-refinement"):
+            self.rows[key]["open"] = []
+        self.rows["matched-dynamic"]["rounds"] = {
+            mode: [dict.fromkeys(("startup", "sum", "table", "calls", "strings"), 1.2)
+                   for _ in range(3)] for mode in ("source", "registers")
+        }
+
     def test_revision(self):
         self.assertEqual(missing(self.report, revision), [])
         self.assertEqual(missing(self.report, "b" * 40), ["revision"])

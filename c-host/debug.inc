@@ -22,7 +22,8 @@ static int dbgint(lua_State *L, int t, const char *k) {
 }
 static const char *dbgstr(lua_State *L, int t, const char *k, size_t *len) {
     lua_getfield(L,t,k);
-    const char *value = lua_tolstring(L,-1,len);
+    const char *value = R("dbtext",-1,0) ? L->data : NULL;
+    if (len) *len = L->length;
     lua_pop(L,1);
     return value;
 }
@@ -114,7 +115,7 @@ static int dispatch_hook(lua_State *L, int64_t handle) {
     if (handle<=0 || (uint64_t)handle>owner(L)->nhooks) abort();
     lua_Hook hook=owner(L)->hooks[handle-1];
     lua_Debug ar;
-    const char *event=lua_tostring(L,1);
+    const char *event=lua_tostring(L,-2);
     if (!event || !lua_getstack(L,0,&ar)) return 0;
     if (!strcmp(event,"call")) ar.event=LUA_HOOKCALL;
     else if (!strcmp(event,"return")) ar.event=LUA_HOOKRET;
@@ -122,8 +123,9 @@ static int dispatch_hook(lua_State *L, int64_t handle) {
     else if (!strcmp(event,"line")) ar.event=LUA_HOOKLINE;
     else if (!strcmp(event,"count")) ar.event=LUA_HOOKCOUNT;
     else return 0;
-    ar.currentline=ar.event==LUA_HOOKLINE ? (int)lua_tointeger(L,2) : -1;
-    lua_settop(L,0);
+    ar.currentline=ar.event==LUA_HOOKLINE ? (int)lua_tointeger(L,-1) : -1;
+    lua_pop(L,2);
+    L->yieldable_hook = ar.event == LUA_HOOKLINE || ar.event == LUA_HOOKCOUNT;
     hook(L,&ar);
     return 0;
 }
@@ -141,20 +143,62 @@ static int64_t hook_handle(lua_State *L,lua_Hook hook) {
     size_t i=0;
     while (i<main->nhooks && main->hooks[i]!=hook) ++i;
     if (i==main->nhooks) {
-        if (i>=SIZE_MAX/sizeof(hook)) client_oom(L);
-        lua_Hook *hooks=client_resize(L,main->hooks,i*sizeof(hook),(i+1)*sizeof(hook));
-        if (!hooks) client_oom(L);
-        main->hooks=hooks;
+        if (i==main->hook_capacity) {
+            lua_Hook *hooks=grow_catalog(L,main->hooks,i,INITIAL_HOOKS,sizeof(hook));
+            if (!hooks) return INT64_MIN;
+            main->hooks=hooks;
+            main->hook_capacity=2*i;
+        }
         main->hooks[main->nhooks++]=hook;
     }
     return (int64_t)i+1;
 }
 
+/* May interrupt the caller while it waits in request(). Never allocate,
+ * acquire a lock or perform I/O here. A later setter supersedes an
+ * undelivered update on the same coroutine. */
 void lua_sethook(lua_State *L, lua_Hook hook, int mask, int count) {
-    if (!hook || !mask) { hook=NULL; mask=0; }
-    int64_t handle=hook_handle(L,hook);
-    request(L,"dbhook",(unsigned char)mask,count,(const char *)&handle,sizeof(handle));
+    for (int i=0; i<HOOK_SLOTS; ++i) {
+        HookSlot *slot=&L->updates[i];
+        int free_slot=0;
+        if (!atomic_compare_exchange_strong(&slot->busy,&free_slot,1)) continue;
+        slot->hook=mask ? hook : NULL;
+        slot->mask=hook ? (unsigned char)mask : 0;
+        slot->count=count;
+        int previous=atomic_exchange(&L->latest,i+1);
+        if (previous) atomic_store(&L->updates[previous-1].busy,0);
+        atomic_store(&L->main->pending_hooks,1);
+        return;
+    }
 }
+
+/* The caller is now outside the signal handler. Only this thread mutates
+ * the hook catalog. Close the batch even if the custom allocator refuses
+ * growth, so neither side can be left waiting in the nested exchange. */
+static void send_hook_updates(lua_State *L) {
+    int64_t failed=0;
+    for (lua_State *t=owner(L); t; t=t->next_thread) {
+        int index=atomic_exchange(&t->latest,0);
+        if (!index) continue;
+        HookSlot *slot=&t->updates[index-1];
+        int64_t handle=hook_handle(t,slot->hook);
+        int32_t args[2]={slot->mask,slot->count};
+        atomic_store(&slot->busy,0);
+        if (handle==INT64_MIN) {
+            failed=1;
+            continue;
+        }
+        unsigned char reply[40]="hookchange";
+        int64_t fields[3]={t->tid,handle,sizeof(args)};
+        memcpy(reply+16,fields,sizeof(fields));
+        if (!transfer(L->fd,reply,sizeof(reply),1) ||
+            !transfer(L->fd,args,sizeof(args),1)) abort();
+    }
+    unsigned char done[40]="hookdone";
+    memcpy(done+16,&failed,sizeof(failed));
+    if (!transfer(L->fd,done,sizeof(done),1)) abort();
+}
+
 lua_Hook lua_gethook(lua_State *L) {
     int64_t handle=R("dbgethook",0,0);
     if (handle==-1) return guest_hook;

@@ -1,0 +1,228 @@
+//! Scheduling and hook discipline during a finalizer snapshot. A report
+//! from a handler can request immediate termination, warn or complete.
+//! Callback effects other than those reports are not modeled here.
+use vstd::prelude::*;
+
+verus! {
+    fn pend_finalizer(id: usize, live: bool, pending: &mut Vec<usize>) -> (keep: bool)
+        requires old(pending).len()<usize::MAX,
+        ensures
+            keep==live,
+            final(pending)@==if live { old(pending)@ } else { old(pending)@.push(id) },
+    {
+        // START RUST
+        if !live {
+            pending.push(id);
+        }
+        live
+        // END RUST
+    }
+
+    fn begin_finalization(active: &mut bool, hooks: &mut bool) -> (prior: bool)
+        ensures *final(active), *final(hooks), prior==*old(hooks),
+    {
+        // START RUST
+        *active = true;
+        let prior = *hooks;
+        *hooks = true;
+        prior
+        // END RUST
+    }
+
+spec fn partition(ids:Seq<usize>,live:Seq<bool>,n:nat,keep:bool) -> Seq<usize>
+    decreases n,
+{
+    if n==0 { Seq::empty() }
+    else {
+        let prefix=partition(ids,live,(n-1) as nat,keep);
+        if live[n-1]==keep { prefix.push(ids[n-1]) } else { prefix }
+    }
+}
+
+fn schedule(ids:&Vec<usize>,live:&Vec<bool>) -> (out:(Vec<usize>,Vec<usize>))
+    requires ids.len()==live.len(),
+    ensures
+        out.0@==partition(ids@,live@,ids@.len(),true),
+        out.1@==partition(ids@,live@,ids@.len(),false),
+        out.0.len()+out.1.len()==ids.len(),
+{
+    let mut pending=Vec::new();
+    let mut retained=Vec::new();
+    let mut i=0usize;
+    while i<ids.len()
+        invariant
+            ids.len()==live.len(), i<=ids.len(),
+            retained.len()+pending.len()==i,
+            retained@==partition(ids@,live@,i as nat,true),
+            pending@==partition(ids@,live@,i as nat,false),
+        decreases ids.len()-i,
+    {
+        if pend_finalizer(ids[i],live[i],&mut pending) { retained.push(ids[i]); }
+        i+=1;
+    }
+    (retained,pending)
+}
+
+#[derive(Clone,Copy,PartialEq,Eq,Structural)]
+enum Report { Done, Failed, Exit(bool) }
+
+spec fn stop(r:Report) -> bool { r==Report::Exit(false) }
+
+struct Event {
+    id:usize,
+    suppressed:bool,
+    warning:bool,
+}
+
+spec fn ordered(ids:Seq<usize>,reports:Seq<Report>,trace:Seq<Event>) -> bool {
+    &&& trace.len()<=ids.len()
+    &&& forall |i:int| 0<=i<trace.len() ==> (
+        (#[trigger] trace[i]).id==ids[ids.len()-1-i] && trace[i].suppressed
+        && trace[i].warning==(reports[i]==Report::Failed))
+    &&& forall |i:int| 0<=i<trace.len()-1 ==> !stop(#[trigger] reports[i])
+}
+
+// Reports are supplied in invocation order. Even a failing finalizer
+// does not replace a suspended exception or prevent the next call.
+fn dispatch(ids:&Vec<usize>,reports:&Vec<Report>,active:&mut bool,
+            hooks:&mut bool,error:&mut Option<usize>) -> (trace:Vec<Event>)
+    requires ids.len()==reports.len(), !*old(active),
+    ensures
+        !*final(active), *final(hooks)==*old(hooks), *final(error)==*old(error),
+        ordered(ids@,reports@,trace@),
+        trace.len()<ids.len() ==> trace.len()>0 && stop(reports@[trace.len()-1]),
+{
+    let mut trace=Vec::new();
+    let original=error.take();
+    let prior=begin_finalization(active,hooks);
+    let mut next=ids.len();
+    let mut stopped=false;
+    while next>0 && !stopped
+        invariant
+            ids.len()==reports.len(), next+trace.len()==ids.len(),
+            *hooks, *active, error.is_none(),
+            ordered(ids@,reports@,trace@),
+            stopped ==> trace.len()>0 && stop(reports@[trace.len()-1]),
+            !stopped ==> (forall |i:int| 0<=i<trace.len() ==> !stop(#[trigger] reports@[i])),
+        decreases next,
+    {
+        let ghost before=trace@;
+        next-=1;
+        let response=reports[trace.len()];
+        if response==Report::Failed { *error=Some(ids[next]); }
+        trace.push(Event{id:ids[next],suppressed:*hooks && *active,warning:error.is_some()});
+        *error=None;
+        stopped=response==Report::Exit(false);
+        assert forall |j:int| 0<=j<trace.len() implies (
+            (#[trigger] trace@[j]).id==ids@[ids.len()-1-j] && trace@[j].suppressed
+            && trace@[j].warning==(reports@[j]==Report::Failed)) by {
+            if j<before.len() { assert(before[j].id==ids@[ids.len()-1-j]); }
+        }
+        assert(trace.len()<=ids.len());
+        assert forall |j:int| 0<=j<trace.len()-1 implies !stop(#[trigger] reports@[j]) by {
+            assert(j<before.len());
+        }
+        assert(ordered(ids@,reports@,trace@));
+    }
+    *hooks=prior;
+    *active=false;
+    *error=original;
+    trace
+}
+}
+
+verus! {
+type Value = u64;
+struct CloseStack {
+    registers:Vec<usize>,
+    values:Vec<Value>,
+}
+
+spec fn sorted(regs:Seq<usize>) -> bool {
+    forall |i:int,j:int| 0<=i<j<regs.len() ==> #[trigger] regs[i]<#[trigger] regs[j]
+}
+
+impl CloseStack {
+    fn pop_from(&mut self, reg: usize) -> (out: Option<Value>)
+        requires old(self).registers.len()==old(self).values.len(),
+        ensures ({
+            let regs=old(self).registers@;
+            let vals=old(self).values@;
+            if regs.len()>0 && regs.last()>=reg {
+                &&& out==Some(vals.last())
+                &&& final(self).registers@==regs.drop_last()
+                &&& final(self).values@==vals.drop_last()
+            } else {
+                &&& out.is_none()
+                &&& final(self).registers@==regs
+                &&& final(self).values@==vals
+            }
+        }),
+    {
+        // START RUST
+        if *self.registers.last()? < reg {
+            return None;
+        }
+        self.registers.pop();
+        self.values.pop()
+        // END RUST
+    }
+}
+
+spec fn drained(regs:Seq<usize>,vals:Seq<Value>,base:usize,calls:Seq<Value>) -> bool {
+    forall |i:int| 0<=i<calls.len() ==> #[trigger] calls[i]==vals[regs.len()-1-i]
+        && regs[regs.len()-1-i]>=base
+}
+
+// A CLOSE at base releases precisely the suffix at or above base, in
+// reverse order, leaving smaller registrations untouched for outer scopes.
+fn drain(stack:&mut CloseStack,base:usize) -> (calls:Vec<Value>)
+    requires
+        old(stack).registers.len()==old(stack).values.len(), sorted(old(stack).registers@),
+    ensures ({
+        let n=final(stack).registers.len();
+        let vals=old(stack).values@;
+        let regs=old(stack).registers@;
+        &&& calls.len()+n==regs.len()
+        &&& final(stack).values@==vals.take(n as int)
+        &&& final(stack).registers@==regs.take(n as int)
+        &&& forall |i:int| 0<=i<n ==> #[trigger] regs[i]<base
+        &&& drained(regs,vals,base,calls@)
+    }),
+{
+    let mut calls=Vec::new();
+    let ghost regs=old(stack).registers@;
+    let ghost vals=old(stack).values@;
+    while stack.registers.len()>0
+        invariant
+            regs==old(stack).registers@, vals==old(stack).values@,
+            sorted(regs), vals.len()==regs.len(),
+            stack.registers.len()+calls.len()==regs.len(),
+            stack.registers@==regs.take(stack.registers.len() as int),
+            stack.values@==vals.take(stack.registers.len() as int),
+            drained(regs,vals,base,calls@),
+        decreases stack.registers.len(),
+    {
+        let ghost n=stack.registers.len();
+        assert(stack.registers@.last()==regs[n-1]);
+        assert(stack.values@.last()==vals[n-1]);
+        let Some(value)=stack.pop_from(base) else {
+            assert forall |i:int| 0<=i<n implies #[trigger] regs[i]<base by {
+                if i<n-1 { assert(regs[i]<regs[n-1]); }
+            }
+            assert(stack.registers.len()==n);
+            return calls;
+        };
+        let ghost prefix=calls@;
+        calls.push(value);
+        assert forall |i:int| 0<=i<calls.len() implies #[trigger] calls@[i]==vals[regs.len()-1-i]
+                && regs[regs.len()-1-i]>=base by {
+            if i<prefix.len() { assert(prefix[i]==vals[regs.len()-1-i]); }
+        }
+        assert(stack.registers@ =~= regs.take(n-1));
+        assert(stack.values@ =~= vals.take(n-1));
+    }
+    calls
+}
+}
+

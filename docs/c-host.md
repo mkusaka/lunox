@@ -81,14 +81,25 @@ of child processes. UBSan instruments the C facade and consumers.
   the OS library exposes `os.exit`, which **terminates the embedding process**
   even under `lua_pcall`. A truthy second argument requests state closure
   first. The Rust embedding API handles exit requests separately.
-* Warning sinks must be non-reentrant. Yielding from debug hooks and
-  asynchronous hook installation are untested.
+* Warning callbacks can inspect the arguments of warn, reenter Lua and
+  raise a protected error. Line and count hooks may yield
+  zero results without a continuation. The hook must return after
+  requesting a yield. On Linux a signal handler may call lua_sethook to
+  interrupt a running script. The setter publishes the latest update for
+  that coroutine using lock-free atomics. The VM checks at instruction
+  and loop-batch boundaries. Only the caller runs hooks. Keep the target
+  rooted and the state open until the handler has been removed. Serialize
+  setters apart from a single signal interrupting ordinary execution.
+  This cannot interrupt a blocking native operation.
 * The custom Lua allocator covers C storage. Rust uses its own allocator
   and hash seed. The client owns userdata payloads and external strings.
   C-created tables and C closures with upvalues obtain stable addresses
   from the custom allocator at creation. Lua-created tables and closures
   acquire them on the first pointer query. Table capacity hints reserve
   storage in Rust, so a C allocator quota cannot bound that reservation.
+  The state has inline space for `LUA_MINSTACK` distinct C functions
+  and as many light userdata pointers. Further distinct addresses may
+  require catalog growth. Pushing a known address reuses its handle.
   Handles and copied bytes cross the channel. Returned strings retain
   stable storage while live. After sweep the next response frees discarded
   userdata, external strings and exported ordinary strings without remaining

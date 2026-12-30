@@ -280,6 +280,12 @@ pub(super) fn execute(
     body: &[Stmt],
     control: &Control,
 ) -> super::Result<bool> {
+    // This plan consumes a borrowed control without writing it back.
+    // An asynchronous hook must be able to resume the scalar loop.
+    #[cfg(feature = "c-host")]
+    if vm.peer.is_some() {
+        return Ok(false);
+    }
     let (Value::Int(mut x), Value::Int(step), Value::Int(count)) =
         (control.index.clone(), &control.step, &control.counter)
     else {

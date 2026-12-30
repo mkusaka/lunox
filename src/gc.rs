@@ -269,6 +269,23 @@ pub(super) struct Finalizers {
     busy: bool,
 }
 
+// Partition against the first mark, before any temporary roots are added.
+fn pend_finalizer(id: usize, live: bool, pending: &mut Vec<usize>) -> bool {
+    if !live {
+        pending.push(id);
+    }
+    live
+}
+
+// A collection can itself begin in a hook. Save the old flag before
+// any finalizer runs and restore it when the batch is complete.
+fn begin_finalization(active: &mut bool, hooks: &mut bool) -> bool {
+    *active = true;
+    let prior = *hooks;
+    *hooks = true;
+    prior
+}
+
 impl Lua {
     pub(super) fn install_metatable(&mut self, id: usize, mt: usize) {
         if let Some(obs) = &mut self.collector.observations {
@@ -296,10 +313,7 @@ impl Lua {
             return;
         }
         let original = self.pending_error.take();
-        self.finalizers.busy = true;
-        // Lua suspends debug hooks while running finalizers. A collection
-        // can itself begin in a hook, so restore the incoming busy flag.
-        let busy = std::mem::replace(&mut self.debug_state.busy, true);
+        let busy = begin_finalization(&mut self.finalizers.busy, &mut self.debug_state.busy);
         let mut exit = None;
         let mark = self.roots.mark();
         for id in pending.into_iter().rev() {
@@ -677,12 +691,7 @@ impl Lua {
             // Queue all unreachable finalizable objects together. A strong
             // link from one pending object to another cannot postpone it.
             self.finalizers.order.retain(|&id| {
-                if marked.contains(&Object::Table(id)) {
-                    true
-                } else {
-                    finalizing.push(id);
-                    false
-                }
+                pend_finalizer(id, marked.contains(&Object::Table(id)), &mut finalizing)
             });
             if finalizing.is_empty() {
                 break;
@@ -691,8 +700,9 @@ impl Lua {
             // until the next cycle so the finalizer can consult side data.
             for &(id, weak_values) in &weak_tables {
                 if weak_values {
-                    self.tables[id]
-                        .retain(|_, v| Object::from_value(v).is_none_or(|o| marked.contains(&o)));
+                    self.tables[id].retain(|_, v| {
+                        edges::endpoint_live(Object::from_value(v), |o| marked.contains(&o))
+                    });
                 }
             }
             queue.extend(finalizing.iter().copied().map(Object::Table));
@@ -708,8 +718,8 @@ impl Lua {
                 continue;
             }
             self.tables[id].retain(|key, value| {
-                Object::from_key(key).is_none_or(|k| marked.contains(&k))
-                    && Object::from_value(value).is_none_or(|v| marked.contains(&v))
+                edges::endpoint_live(Object::from_key(key), |k| marked.contains(&k))
+                    && edges::endpoint_live(Object::from_value(value), |v| marked.contains(&v))
             });
         }
         // Free slots are already reusable. Unreachable objects discovered now

@@ -34,12 +34,53 @@ separately.
 | Kani source | Inputs and assertions | Outside the check |
 | --- | --- | --- |
 | [opcode_proofs.rs](../src/opcode_proofs.rs) | All 32-bit words. Reconstruct fields, check signed biases, accept tags 0–84 and preserve the tag in the decoded enum | Opcode implementation and mapping of each tag to its Lua name |
-| [validate_proofs.rs](../src/validate_proofs.rs) | Target-width register ranges, signed 64-bit branch offsets, and encoded jump destinations with an in-bounds instruction pointer | A destination being a valid instruction boundary, paired instructions and open result flow |
+| [validate_proofs.rs](../src/validate_proofs.rs) | Target-width register ranges, signed 64-bit branch offsets, encoded jump destinations, branch-entry restrictions and open-list adjacency for arbitrary pending bases | Whole-prototype reachability and initialization of every operand |
 | [ops_proofs.rs](../src/ops_proofs.rs) | All signed 64-bit values and counts for the shift helper. Division of signed 8-bit pairs widened to 64 bits, including zero divisors. Every signed 64-bit dividend with divisor −1, including the wrapping minimum | Dispatch through metamethods. The separate Verus kernel covers full-width signed division |
 
 The [instruction model](instruction.rs) covers partitioning a word and
 reconstructing register field A. A separate proof connects decoded
 operands to register transitions for the fragment below.
+
+[flow.rs](flow.rs) verifies the Rust bodies of `top_flow`, `advance_top`
+and `check_entry` for every u32 word and every pending base.
+The model groups opcodes with the same default flow and branch behavior
+and erases the diagnostic text from the underlying opcode decoder. Kani
+independently checks the real decoder. A loop over the stream of
+instruction starts accepts exactly when each open consumer is preceded
+by an open producer at or above its first input and no earlier open
+output is skipped. This covers empty lists, simultaneous consumption
+and production and a terminal tail call. The scan assumes a separate
+structural check for instruction widths, jump target arithmetic and fallthrough.
+Branch admission rejects orphan open consumers, arithmetic and EXTRAARG
+suffixes, TFORLOOP and VARARGPREP.
+
+The source-checked `fetch_word`, `fetch_extra`, `fetch_arithmetic`,
+`jump_pc` and `paired_jump` bodies cover arbitrary PCs and slice lengths,
+including failed fetches, malformed suffixes and out-of-bounds jumps.
+Errors use static strings in this model. The conditional edge proof
+composes skip or paired jump with target admission. The loop proof
+derives both post-fetch destinations from `loop_matches` for a matched
+header and tail with an in-bounds exit, including an empty body.
+
+`scan_raw` proves that advancing by validated instruction widths while
+skipping suffixes produces the same open-list acceptance as scanning
+every raw word. It assumes widths and suffix positions from structural
+validation, including extended SETLIST and NEWTABLE. The proof checks
+that a skipped suffix cannot hide or produce a pending top.
+
+The same unit verifies `run_tops` for arbitrary finite traces of raw PCs.
+No visited PC can be an arithmetic or EXTRAARG suffix. Edges may fall
+through by one or two words or transfer from a skip, conditional, jump
+or loop to any target accepted by `check_entry`, including earlier PCs.
+At every open consumer the source-checked `result_end` consumes exactly
+the top from the previous dynamic producer's `open_top`. The range length
+is the fixed prefix plus the previous result count, including zero. This
+assumes representable stores, complete resumptions and the stated edge
+discipline. It does not prove that every dispatch path respects this
+discipline or that register contents match.
+
+The source checker also compares `register_span` in [frame.rs](frame.rs)
+against the validator.
 
 ## C ownership notifications
 
@@ -51,6 +92,25 @@ assume valid ownership counts. C allocation, Rust reference counting,
 callback behavior and the channel are outside these proofs. The C tests
 exercise equal external strings, resurrection, paused coroutines and
 nested close of an independent state.
+
+[copies.rs](copies.rs) covers ordinary strings exported by
+[host_copies.rs](../src/host_copies.rs). The four source-checked
+helpers decide the 40-byte sharing threshold, allocate monotonic IDs
+starting at 2, classify weak owners and release empty entries. Exhaustion
+at the largest i64 cannot wrap or reuse an ID. The map model compares
+nonempty short strings by bytes and long strings by allocation identity.
+It assumes a live allocation has immutable contents. For one export and
+every finite sequence of owner-count vectors, the model queues exactly
+one notification at the first sweep with no live owners and none before
+or after. Hash map iteration, reference counts, empty-string ID 1,
+transport and C deallocation are outside this model.
+
+[hook_mailbox.rs](hook_mailbox.rs) models one reader, a setter and an
+interrupting setter under sequential consistency. Reservation, publication,
+acquisition and release preserve exclusive ownership. A writer starting
+from idle has a free slot in the snapshot. When both notifiers are
+quiescent, an undrained update implies a pending flag. The model does
+not verify C compilation or refinement, signal delivery or fairness.
 
 ## Register transition simulation
 
@@ -395,8 +455,30 @@ ordinary successors, values waiting on this key, and entries whose key
 was already marked when their table was expanded. This includes a table
 used as its own key. When the sets of expanded and discovered objects
 coincide, the result equals the fixed point of the round-based model.
-The proof uses sets and permits redundant pops. It leaves concrete
-queue storage, iteration order, and finalization to other checks.
+The extended proof uses a finite map from keys to sequences of waiting
+values. Removing a key wakes precisely its bucket. Appending all
+unresolved entries preserves the pending invariant regardless of order
+and repeated values. A duplicate pop makes no change. For every drained
+expansion trace, the second pass reuses both the marked set and pending
+map and reaches the same closure as a fresh mark seeded with all ordinary
+roots and unreachable finalizable objects together. In particular a
+resurrected key in a previously marked ephemeron table keeps its value.
+This assumes complete, accurate edge enumeration for each expansion,
+a fixed graph of strong and ephemeron edges during the atomic pass and
+that all discovered objects have been expanded when the queue drains.
+The model does not prove the BTreeMap implementation or enumerate roots.
+
+[finalization.rs](finalization.rs) checks three runtime bodies. The
+snapshot partition preserves registration order in each subsequence.
+The finalizer model suppresses hooks, visits the pending IDs in reverse
+order and restores the incoming busy state and pending error. Failures
+emit warning events without shortening the batch. An exit without
+closing stops the model immediately after its own event. Reports are
+inputs and the model does not execute callbacks. For a strictly ordered
+stack of paired registers and values, the verified pop operation and
+drain loop remove exactly the suffix at or above the CLOSE threshold in
+reverse order, preserving lower slots. The model represents a value
+by an opaque token and assumes each pop completes.
 
 Two Kani harnesses in [`src/gc_edges.rs`](../src/gc_edges.rs) check the
 runtime's entry classifier on symbolic table IDs, both weakness flags,
@@ -410,14 +492,19 @@ then cleared through a shared upvalue. These checks do not establish
 completeness of root discovery in arbitrary programs.
 
 Run `verus --crate-type lib verification/bitmap.rs` to verify the executable
-`entry_edges`, `slot` and `object` helpers. The first checks key retention
+`entry_edges`, `endpoint_live`, `slot` and `object` helpers. The first checks key retention
 and value admission for each object variant against the weak flags and
 the supplied marked-set lookup contract. It leaves correctness of the
-lookup and subsequent queue processing to separate checks.
+lookup and subsequent queue processing to separate checks. The second
+checks weak endpoint retention against a lookup contract. A verified
+two-phase model removes unmarked weak values in previously discovered
+tables before resurrection. Later discoveries use the final mark for
+both keys and values. This distinguishes side data retained through a
+resurrected weak key from a weak value cleared by the first mark.
 For representable arena sizes and valid IDs,
 the helpers preserve each slot and non-thread object on a round trip.
 Tables precede functions, distinct objects never share a slot, and threads
-are excluded. The checker compares the Object and Target variants and all three
+are excluded. The checker compares the Object and Target variants and all four
 kernel bodies with the runtime. Arena bounds, bitmap allocation and the contents
 of the mark and free sets remain caller obligations.
 
@@ -486,6 +573,27 @@ copy-on-write storage, standard library byte routines, the timing of
 interrupts or revalidation after a finalizer.
 
 ## Compiler operands and frame sizes
+
+[Lowering](fragments/lowering.rs) compiles an arbitrary finite sequence
+of resolved local assignments before calling the register model's
+`execute`. The production [emitter](../src/lowering.rs) is checked
+verbatim. The checker also compares the operator-to-event table in
+`codegen.rs` with the arithmetic helper order and opcode numbers.
+For every pair of byte-sized register operands the proof recovers the
+fields, including the original MMBIN arguments, event and clear k bit.
+Invalid events leave the code vector unchanged.
+
+For addition, subtraction, multiplication, modulo, floor division and
+the five binary bitwise operations, `compile_and_run` proves equality
+with sequential assignment semantics, exact PC advance, preservation of
+constants and of every previous code word. Each assignment reads the
+current register values before the store, allowing both aliasing and
+dependencies across statements. The proof requires valid indices,
+integer operands, nonzero divisors and representable code length. It
+starts after name and register resolution. Parsing, operator selection,
+float results, metamethod execution and refinement of the surrounding
+production dispatch remain open.
+
 
 The four Kani harnesses in `src/codegen_proofs.rs` call production helpers
 from `src/compiler.rs` and `src/codegen.rs`. They are included by
@@ -627,7 +735,14 @@ the production scalar helpers.
   the borrowed tail contains the entire suffix. The tail length is
   assumed to be at most the full argument count.
 - Numeric and generic loop destinations use the post-fetch PC. The
-  harness assumes paired Bx fields and an in-bounds loop tail.
+  harness checks the validator's shared `loop_matches` predicate against
+  the encoded A and Bx fields and assumes an in-bounds loop tail.
+- `fetch_arithmetic` consumes each of the three arithmetic suffix kinds
+  before a possible hook yield. The `Suspension` harness checks that hook
+  results are discarded, the paused helper and result register survive,
+  and the next call's destination is consumed once. This models the
+  sequence of calls explicitly. Hook scheduling, helper effects and
+  reentrant frame execution remain outside the proof.
 - The add and subtract forms use arbitrary signed 64-bit operands.
   A separate multiplication harness checks MUL and MULK with an
   arbitrary signed 64-bit accumulator and a factor from 0 through 255.
@@ -660,7 +775,33 @@ outside these proofs.
 A separate [validator harness](../src/validate_proofs.rs) compares the
 consumer and producer offsets returned by `top_flow` to the wire bits of
 every instruction word. This includes calls with both lists open and
-the six-bit argument count used by SETLIST.
+the six-bit argument count used by SETLIST. The validator itself uses
+`advance_top` and `check_entry`. Kani checks the former against open-list
+adjacency for every pending base and the latter against the wire tags for
+suffixes, the variadic prologue, TFORLOOP and open consumers.
+
+The [register harnesses](../src/bytevm_proofs.rs) connect these predicates
+to the PC and top helpers used by dispatch.
+
+- For a test or comparison, JMP, LOADKX, EXTRAARG and RETURN0, both
+  comparison outcomes and all signed jump encodings are considered.
+  An admitted target cannot enter the suffix. The skipped branch advances
+  to LOADKX. Executing that load fetches the exact 25-bit operand and
+  advances to RETURN0. Branches into the JMP itself are legal.
+- For VARARG followed by an open CALL and any open consumer (including
+  SETLIST), arbitrary register bases and result counts exercise the two
+  successive `open_top` and `result_end` transitions. Each passes the
+  exact fixed prefix and producer result count once, including zero,
+  or rejects an unrepresentable top.
+- A separate membership check in [vm.rs](../src/vm.rs) treats a transferred
+  argument list as unchanged only if no hook saw it. Each dispatch retry
+  must scan again. This assumes caller roots are retained across dispatch.
+
+The short sequences check control projections. Register and constant
+availability, effects of invoking a callee, and execution of an arbitrary
+sequence of guest hooks are outside the harnesses. Runtime tests also
+validate and execute concrete prototypes for both branch outcomes and a
+variable list with a fixed prefix, including an empty returned list.
 
 These properties concern scalar positions, arithmetic and branch
 destinations. They leave copying, aliasing and the dispatch guards open.
@@ -686,33 +827,69 @@ Tests cover positive and negative positions, a count, an empty suffix and a rebo
 callee. The Kani and Verus checks do not prove tail storage, hook
 visibility, GC reachability or equivalence of this shortcut to a call.
 
+## Table layout and migration
+
+The [migration proof](migration.rs) preserves every lookup, the count
+of live entries and the filtered sparse order after any prefix of a
+resize. A hole cannot shadow an earlier live key. The executable
+routing and LP64 table storage helpers are compared with the runtime.
+The test in [storage.rs](../src/storage.rs) covers all 4,096 four-step
+histories of insertion and deletion on four keys. It injects failure
+after reserving the replacement array but before reserving the hash,
+checks the original entries and order, then performs the migration and
+compares every lookup and iteration with an independent ordered map.
+
+Kani checks the NEWTABLE hint calculation and emitted words through
+the same accessors used by the VM for arbitrary 32-bit counts, both
+fixed and open last expressions, and every destination. SETLIST checks
+six-bit batch limits, all 32-bit list offsets and EXTRAARG placement.
+These properties assume the compiler has correctly counted the fields.
+
+## Binary64 loop limits
+
+Kani checks every binary64 bit pattern and both directions of integer
+loops in [numeric_loop.rs](../src/numeric_loop.rs). The independent
+endpoint calculation classifies NaNs and clipping by magnitude bits,
+then adjusts truncation towards zero for signed fractional values.
+The harness for frame transport preserves every unsigned count through
+signed slot storage and one advance with arbitrary nonzero step. These
+checks use Kani's floating-point and cast semantics.
+
 ## Next checks against the runtime
 
 These are open obligations. Each item identifies an observable failure
 that the current arithmetic checks and abstract models can miss.
 
-1. **Table migration.** Exercise insertion and deletion across a resize
-   with a bounded set of integer and string keys. Compare lookup,
-   iteration and live counts with an independent map after each step.
-   Inject failure before migration and check that the old entries survive.
-   Check that constructor emission and decoding supply the expected
-   hints, including a final expression with a variable number of results.
-2. **GC and close ordering.** Extend the queue invariant to the concrete
-   pending map and the second mark pass. Prove the finalization and hook
-   ordering currently exercised by the resurrection, weak-key, suspended
-   upvalue and failed-finalizer tests.
-3. **Bytecode control flow.** For short validated instruction sequences,
-   check every successor against the actual dispatch step. Include
-   jumps around `EXTRAARG`, skipped comparisons, open calls and variable
-   result counts. Require the consumer to see the producer's stack top.
-4. **Machine arithmetic.** Connect numeric coercion and floating-limit
-   rounding to integer preparation and prove preservation of the count
-   bit pattern across all frame moves and conversions.
+1. **Table migration.** Connect the abstract drain sequence to the
+   concrete Rust allocation and hash index implementation. Track
+   physical capacity rounding separately from logical insertion hints.
+2. **GC and close ordering.** Connect the finite pending map and both
+   verified passes to the runtime's heap enumeration, including suspended
+   upvalues. Verify callback execution, table mutation during weak-value
+   removal, hook reentry
+   and error transformation across suspended close methods.
+3. **Bytecode control flow.** Derive the trace edge discipline directly
+   from dispatch, including loop entry, metamethod continuations and
+   resumed calls. Account for register initialization and live objects
+   across the entire path.
+4. **Machine arithmetic.** Connect parsing of numeric strings and host
+   conversion policies to the loop proofs. Account for arbitrary hook
+   mutations of the live frame before advancing a numeric loop.
 
 End-to-end equivalence between source execution and generated bytecode
 remains open, including side effects, error objects, yielded calls and
 multiple return values. Host callbacks and system libraries are outside
-these models. There is no Loom model for a shared threaded VM.
+these models.
+
+### Asynchronous C hook publication
+
+Run `ohm test --locked --manifest-path verification/loom/Cargo.toml`.
+Loom explores one consumer and two sequential publications, then two
+competing publishers with an existing update and a bound of two
+preemptions. The model checks non-atomic payload access, coalescing,
+duplicate delivery and slot reclamation after joining the writers.
+It models one coroutine and a final drain. It does not run C, establish
+signal safety on every platform or model concurrent access to the VM.
 
 ## Sparse unpack
 

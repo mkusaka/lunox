@@ -998,3 +998,6 @@ mod floor;
 
 #[path = "fragments/fallback.rs"]
 mod fallback;
+
+#[path = "fragments/lowering.rs"]
+mod lowering;

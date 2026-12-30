@@ -11,6 +11,13 @@ from textwrap import dedent, indent
 
 ROOT = Path(__file__).resolve().parents[1]
 KERNELS = [
+    ("lowering", "fragments/lowering", "emit_register"),
+    ("storage", "migration", "migration_slot"),
+    ("storage", "migration", "guest_storage"),
+    ("host_copies", "copies", "shared_identity"),
+    ("host_copies", "copies", "next_copy"),
+    ("host_copies", "copies", "owner_alive"),
+    ("host_copies", "copies", "retain_copy"),
     ("bytevm", "fragments/constructor", "list_key"),
     ("bytevm", "concat", "concat_pair"),
     ("vm", "selection", "select_offset"),
@@ -25,13 +32,30 @@ KERNELS = [
     ("bytevm", "open_results", "return_len"),
     ("bytevm", "open_results", "split_holes"),
     ("validate", "register", "branch_target"),
+    ("validate", "flow", "top_flow"),
+    ("validate", "flow", "advance_top"),
+    ("validate", "flow", "check_entry"),
+    ("bytevm", "flow", "open_top"),
+    ("bytevm", "flow", "result_end"),
+    ("validate", "flow", "branch_target"),
+    ("validate", "flow", "loop_matches"),
+    ("bytevm", "flow", "fetch_word"),
+    ("bytevm", "flow", "fetch_extra"),
+    ("bytevm", "flow", "fetch_arithmetic"),
+    ("bytevm", "flow", "jump_pc"),
+    ("bytevm", "flow", "paired_jump"),
+    ("validate", "frame", "register_span"),
     ("bytevm", "register", "primitive_integer"),
     ("ops", "register", "shift"),
     ("string_call", "string_batch", "transform_batch"),
     ("string_call", "string_batch", "transform_needed"),
     ("table", "unpack", "unpack_offset"),
     ("ops", "floor", "floor_pair"),
+    ("gc", "finalization", "pend_finalizer"),
+    ("gc", "finalization", "begin_finalization"),
+    ("bytevm", "finalization", "pop_from"),
     ("gc_edges", "bitmap", "entry_edges"),
+    ("gc_edges", "bitmap", "endpoint_live"),
     ("gc_edges", "bitmap", "slot"),
     ("gc_edges", "bitmap", "object"),
     ("register_loop", "batch", "batch"),
@@ -59,11 +83,14 @@ def check(module, model, name):
         definitions = re.findall(enum, rust, re.M | re.S)
         if len(definitions) != 1 or definitions != re.findall(enum, verus, re.M | re.S):
             raise ValueError("Update variants mismatch")
-        methods = re.findall(r"^    fn batch\(.*?^    \}$", rust, re.M | re.S)
+    if name in ("batch", "pop_from"):
+        methods = re.findall(rf"^    fn {name}\(.*?^    \}}$", rust, re.M | re.S)
         if len(methods) != 1:
-            raise ValueError("expected exactly one batch method")
+            raise ValueError(f"expected exactly one {name} method")
         rust = dedent(methods[0])
-    signatures = re.findall(rf"^((?:pub\((?:super|crate)\) )?fn {name}\(.*?\) -> )([^\n]+?) \{{\n(.*?)^\}}$", rust, re.M | re.S)
+    # The last return arrow on the signature line belongs to the kernel.
+    # A callback parameter such as FnOnce(Object) -> bool also has one.
+    signatures = re.findall(rf"^((?:pub\((?:super|crate)\) )?fn {name}\(.*?\) -> )((?:(?!\) -> )[^\n])+?) \{{\n(.*?)^\}}$", rust, re.M | re.S)
     if len(signatures) != 1:
         raise ValueError(f"{name} expected exactly one Rust function")
     head, ty, body = signatures[0]
@@ -116,6 +143,13 @@ def check_register_fragment():
         raise ValueError("expected one arithmetic helper")
     order = re.findall(r"let original = \[(.*?)\];", helpers[0], re.S)
     events = ["+", "-", "*", "%", "^", "/", "//", "&", "|", "~", "<<", ">>"]
+    codegen = (ROOT / "src/codegen.rs").read_text(encoding="utf8")
+    mapping = re.findall(r"^    fn arithmetic\(.*?^    \}", codegen, re.M | re.S)
+    expected = [f'            "{op}" => {event},' for event, op in enumerate(events, 6)]
+    if (len(mapping) != 1 or mapping[0].splitlines()[2:-3] != expected
+            or names[34:46] != ["Add", "Sub", "Mul", "Mod", "Pow", "Div",
+                                "Idiv", "Band", "Bor", "Bxor", "Shl", "Shr"]):
+        raise ValueError("compiler arithmetic event order changed")
     if (len(order) != 1 or re.findall(r'"([^"]+)"', order[0]) != events
             or helpers[0].count(".checked_sub(6)") != 1):
         raise ValueError("arithmetic fallback event order changed")
@@ -128,11 +162,22 @@ def check_register_fragment():
     for text in (ops, model):
         if text.count("    !matches!(v, Nil | Bool(false))\n") != 1:
             raise ValueError("register proof truth test mismatch")
+    flow = (ROOT / "verification/flow.rs").read_text(encoding="utf8")
+    projected = re.findall(r"^            (\d+) => Ok\(Opcode::(\w+)\),$", flow, re.M)
+    expected_flow = ("Jmp", "Mmbin", "Mmbini", "Mmbink", "Call", "Tailcall", "Return",
+                     "Tforloop", "Setlist", "Vararg", "Varargprep", "Extraarg")
+    if (sorted(name for _, name in projected) != sorted(expected_flow * 2)
+            or any(names[int(tag)] != name for tag, name in projected)):
+        raise ValueError("open-list proof wire projection changed")
     for field in ("a", "b", "c", "vb", "vc", "bx", "ax", "sbx", "sj", "sc", "sb", "k"):
         rust = re.findall(rf"^    pub const fn {field}\(self\) -> (\w+) \{{\n(.*?)^    \}}$", opcode, re.M | re.S)
         proof = re.findall(rf"^    fn {field}\(self\) -> \(\w+:(\w+)\)\n.*?^    \{{\n(.*?)^    \}}$", model, re.M | re.S)
         if len(rust) != 1 or rust != proof:
             raise ValueError(f"register proof: {field} mismatch")
+        if field in ("a", "b", "c", "vb", "bx", "ax", "sj"):
+            accessor = re.findall(rf"^    fn {field}\(self\) -> \(\w+:(\w+)\)\n.*?^    \{{\n(.*?)^    \}}$", flow, re.M | re.S)
+            if rust != accessor:
+                raise ValueError(f"flow proof: {field} mismatch")
 
     # Compare full selected match arms after removing common indentation.
     # The proof supplies simplified frame accessors, not the Rc/RefCell heap.

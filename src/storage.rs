@@ -57,6 +57,15 @@ fn dense_run_stops_at_capacity_or_count() {
     }
 }
 
+// Route live entries only after the destination reservation succeeds.
+#[inline]
+fn migration_slot(offset: Option<usize>, capacity: usize) -> Option<usize> {
+    match offset {
+        Some(i) if i < capacity => Some(i),
+        _ => None,
+    }
+}
+
 // Lua 5.5.1 LP64 luaH_size, concretesize and sizehash. The array
 // contains separate values and tags with one unsigned length hint.
 // A hash with eight or more nodes has a leading lastfree pointer.
@@ -220,9 +229,19 @@ impl Table {
                 .map_err(|_| "not enough memory")?;
             return Ok(());
         }
+        self.migrate(capacity, sparse, Self::reserve)
+    }
+
+    fn migrate(
+        &mut self,
+        capacity: usize,
+        sparse: usize,
+        reserve: impl FnOnce(&mut Self, usize, usize) -> Result<()>,
+    ) -> Result<()> {
         // Complete every reservation before moving any live entry.
         let mut fresh = Self::new();
-        fresh.reserve(capacity, sparse)?;
+        reserve(&mut fresh, capacity, sparse)?;
+        self.materialize();
         for (k, v) in self
             .array
             .drain(..)
@@ -233,8 +252,12 @@ impl Table {
             if v == Value::Nil {
                 continue;
             }
-            if let Some(i) = Self::offset(&k).filter(|&i| i < capacity) {
-                fresh.pad_array(i + 1);
+            if let Some(i) = migration_slot(Self::offset(&k), capacity) {
+                // All earlier entries routed to the hash are outside
+                // this window, so padding cannot shadow a live hash key.
+                if i >= fresh.array.len() {
+                    fresh.array.resize(i + 1, Value::Nil);
+                }
                 fresh.array[i] = v;
             } else {
                 fresh.index.insert(k.clone(), fresh.sparse.len());
@@ -478,15 +501,11 @@ impl Table {
                 return;
             }
         }
-        if let Some(&i) = self.index.get(&key) {
-            if self.sparse[i].1 == Value::Nil {
-                self.live += 1;
-                self.holes -= 1;
-            }
-            self.sparse[i].1 = value;
-            return;
-        }
-        if self.holes > 16 && self.holes >= self.sparse.len() / 2 {
+        // Compact only for a new key. Reviving a deleted slot must
+        // preserve its old iteration position. Outside this cold path
+        // a single probe both finds and inserts the index entry.
+        if self.holes > 16 && self.holes >= self.sparse.len() / 2 && !self.index.contains_key(&key)
+        {
             self.index.clear();
             self.sparse.retain(|(_, v)| *v != Value::Nil);
             self.index.extend(
@@ -497,9 +516,17 @@ impl Table {
             );
             self.holes = 0;
         }
-        self.index.insert(key.clone(), self.sparse.len());
-        self.sparse.push((key, value));
-        self.live += 1;
+        let i = *self.index.entry(key.clone()).or_insert(self.sparse.len());
+        if i == self.sparse.len() {
+            self.sparse.push((key, value));
+            self.live += 1;
+        } else {
+            if self.sparse[i].1 == Value::Nil {
+                self.live += 1;
+                self.holes -= 1;
+            }
+            self.sparse[i].1 = value;
+        }
     }
 
     pub(super) fn remove(&mut self, key: &Key) {
@@ -727,7 +754,24 @@ mod tests {
                     model.insert(key, value);
                 }
                 trace /= 8;
-                assert!(table.reserve(usize::MAX, 1).is_err());
+                let storage = table.storage_bytes();
+                let before = table
+                    .stored_entries()
+                    .map(|(k, v)| (k, v.clone()))
+                    .collect::<Vec<_>>();
+                let result = table.migrate(4, 8, |target, slots, _| {
+                    // Fail after reserving the new array, before the hash.
+                    target.reserve(slots, 0)?;
+                    Err("injected reservation failure".into())
+                });
+                assert_eq!(result.unwrap_err(), "injected reservation failure");
+                assert_eq!(table.storage_bytes(), storage);
+                assert!(
+                    table
+                        .stored_entries()
+                        .eq(before.iter().map(|(k, v)| (k.clone(), v)))
+                );
+                table.migrate(4, 8, Table::reserve)?;
                 assert_eq!(table.len(), model.len());
                 for key in &keys {
                     assert_eq!(table.get(key).as_ref(), model.get(key));

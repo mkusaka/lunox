@@ -281,6 +281,10 @@ pub(super) fn accelerate(vm: &mut Lua, r: &Frame, a: usize, len: usize) -> Resul
     };
     while count != 0 {
         vm.tick()?;
+        #[cfg(feature = "c-host")]
+        if vm.debug_state.hook_enabled {
+            break;
+        }
         let mut n = count.min(1024) as i64;
         match &plan {
             Plan::Write(dst, op, effect) => {

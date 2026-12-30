@@ -7,6 +7,15 @@ pub(super) enum Target {
     Wait(Object, Object),
 }
 
+// A missing endpoint is an inline primitive and cannot be collected.
+#[inline]
+pub(super) fn endpoint_live(object: Option<Object>, marked: impl FnOnce(Object) -> bool) -> bool {
+    match object {
+        Some(id) => marked(id),
+        None => true,
+    }
+}
+
 // Call the marked-set lookup only for a real weak key with a live value
 // edge. Primitive keys cannot be collected and never delay a value.
 #[inline]

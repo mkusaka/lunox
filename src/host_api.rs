@@ -62,11 +62,17 @@ mod host_copies;
 #[path = "host_debug.rs"]
 mod host_debug;
 const MAX: usize = 1_000_000;
-const BYTES: usize = isize::MAX as usize;
 
 #[cfg(target_os = "linux")]
 thread_local! {
+    static HOOK_POLL: std::cell::OnceCell<HookPoll> = const { std::cell::OnceCell::new() };
     static CHANNEL: std::cell::OnceCell<std::os::unix::net::UnixStream> = const { std::cell::OnceCell::new() };
+}
+
+#[cfg(target_os = "linux")]
+struct HookPoll {
+    pending: extern "C" fn(usize) -> i32,
+    token: usize,
 }
 
 #[cfg(target_os = "linux")]
@@ -75,7 +81,12 @@ impl Lua {
     /// selects the Rust symbol from the matching archive. No foreign address
     /// is dereferenced here. The caller owns the descriptor after publication.
     #[doc(hidden)]
-    pub extern "C" fn lunox_host_entry(ready: extern "C" fn(usize, i32), token: usize) {
+    pub extern "C" fn lunox_host_entry(
+        ready: extern "C" fn(usize, i32),
+        token: usize,
+        pending: extern "C" fn(usize) -> i32,
+        state: usize,
+    ) {
         use std::os::{fd::IntoRawFd, unix::net::UnixStream};
         let mut published = false;
         let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -83,6 +94,17 @@ impl Lua {
                 return;
             };
             if CHANNEL.with(|ch| ch.set(vm)).is_err() {
+                return;
+            }
+            if HOOK_POLL
+                .with(|cell| {
+                    cell.set(HookPoll {
+                        pending,
+                        token: state,
+                    })
+                })
+                .is_err()
+            {
                 return;
             }
             published = true;
@@ -397,6 +419,39 @@ impl Lua {
         s.values.extend(values);
         Ok((0, vec![]))
     }
+    // Poll only the C client's atomic latch at instruction boundaries.
+    // The call to the client for the actual updates is a cold path.
+    #[inline]
+    pub(super) fn host_poll_hooks(&mut self) -> Result<bool> {
+        #[cfg(target_os = "linux")]
+        if HOOK_POLL.with(|cell| cell.get().is_some_and(|p| (p.pending)(p.token) != 0)) {
+            return self.host_apply_hooks();
+        }
+        Ok(true)
+    }
+
+    #[cfg(target_os = "linux")]
+    #[cold]
+    fn host_apply_hooks(&mut self) -> Result<bool> {
+        send(115, 0, &[])?;
+        loop {
+            let (op, tid, handle, data) = receive().map_err(|e| e.to_string())?;
+            if op == "hookdone" {
+                return Ok(tid == 0);
+            }
+            if op != "hookchange" {
+                return Err("invalid hook update".into());
+            }
+            let tid = usize::try_from(tid).map_err(|_| "invalid thread")?;
+            let fields: [u8; 8] = data.try_into().map_err(|_| "invalid hook data")?;
+            let count = i32::from_le_bytes([fields[4], fields[5], fields[6], fields[7]]);
+            if self.threads.has_thread(tid) {
+                let state = self.threads.debug_for(tid, &mut self.debug_state);
+                state.set_host_hook(handle, fields[0], count);
+            }
+        }
+    }
+
     fn host_session(&mut self, s: &mut ApiStack) -> Result<Values> {
         self.host_run(s, vec![])
     }
@@ -406,6 +461,7 @@ impl Lua {
         // preceding lua_newthread or lua_tothread call from the host.
         let peer = self.peer.as_mut().ok_or("no host")?;
         peer.thread_handles.insert(self.threads.current);
+        let mut hook = host_debug::HookSlots::capture(self, s);
         let mut other = ApiStack::new(&[], vec![])?;
         loop {
             let (mut op, mut a, mut b, mut data) = receive().map_err(|e| e.to_string())?;
@@ -436,6 +492,13 @@ impl Lua {
                         return Err("yield across a closing slot".into());
                     }
                     let values = s.values.split_off(start);
+                    if s.status == "HOOK" {
+                        if !self.host_hook_yieldable() || handle.is_some() || !values.is_empty() {
+                            return Err("invalid hook yield".into());
+                        }
+                        self.debug_state.hook_yield = true;
+                        return Ok(values);
+                    }
                     let values = self.test_yield(values, &s.values)?;
                     if !self.debug_state.busy {
                         let slots = std::mem::replace(s, ApiStack::new(&[], vec![])?);
@@ -471,6 +534,7 @@ impl Lua {
             };
             let mut paused = None;
             let result = match op.as_str() {
+                _ if !self.host_poll_hooks()? => Err("not enough memory".into()),
                 "pcallk" | "callk"
                     if current
                         && self.threads.yield_depth == Some(self.depth)
@@ -511,6 +575,9 @@ impl Lua {
                 "dbhook" | "dbgethook" | "dbmask" | "dbcount" => {
                     self.host_hook_op(id, &op, a, b, data)
                 }
+                "dbstack" | "dbinfo" | "dbgetlocal" | "dbsetlocal" if !current => {
+                    host_debug::step(self, id, stack, &op, a, b, data)
+                }
                 "dbyield" if !current => {
                     let r = self.coroutine("coroutine.isyieldable", vec![Thread(id)])?;
                     Ok((i64::from(truth(&at(&r, 0))), vec![]))
@@ -525,6 +592,9 @@ impl Lua {
             if !current {
                 *self.host_slots(id) = std::mem::take(&mut other.values);
                 self.peer.as_mut().unwrap().closing.insert(id, markers);
+            }
+            if let Some(hook) = &mut hook {
+                hook.sync(s);
             }
             self.roots.restore(mark);
             // Deliver reclamation only at a request boundary. Finalizers
@@ -1038,7 +1108,7 @@ impl Lua {
                 Ok(Bytes(v)) => payload = (*v).clone(),
                 _ => n = 1,
             },
-            _ => return host_debug::step(self, s, op, a, b, data),
+            _ => return host_debug::step(self, self.threads.current, s, op, a, b, data),
         }
         Ok((n, payload))
     }

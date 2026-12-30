@@ -27,8 +27,8 @@ reference, process-limit or performance runs.
   resource use or callback behavior regress. Recompile cached chunks
   when changing the interpreter or target architecture.
 - Review raw measurements against deployment requirements. The report
-  checks job outcomes and evidence presence only. It enforces no latency,
-  memory, coverage or throughput threshold. Mutation testing targets
+  checks matched dynamic speedups and explicit outstanding obligations.
+  Check absolute latency, memory and coverage separately. Mutation testing targets
   `src/ops.rs` and `src/opcode.rs`. See the
   [proof scopes](../verification/README.md) for model assumptions.
 
@@ -144,8 +144,8 @@ The VM still runs its normal close path.
   and periodically exhausts and restores the execution budget. Its times
   include entering the VM and parsing the explicit collection command.
 - The VM is single-threaded and uses Rc. Coroutine tests exercise
-  cooperative scheduling. There is currently no shared-memory protocol
-  for Loom to explore.
+  cooperative scheduling. Run `ohm test --locked --manifest-path
+  verification/loom/Cargo.toml` for the separate C hook publication model.
 
 ## Historical measurements
 
@@ -177,6 +177,9 @@ corresponding check. Do not commit private reviewer notes or raw job logs.
 
 | Key | Inspect before recording a decision |
 | --- | --- |
+| in-process-abi | Compare unchanged embedders and plugins, failures, callbacks, pointer lifetimes and allocation behavior. Include an explicit `open` array of outstanding differences. |
+| vm-refinement | Link implementation behavior to Lua semantics, including effects, errors, suspension and memory. Include an explicit `open` array of outstanding obligations. |
+| matched-dynamic | Link the matched dynamic job and supply the three paired runs described below. |
 | language | Syntax, execution, suspension, closures, errors and hook comparisons across both execution paths |
 | stdlib | Capability policy, library inventory, file lifetimes, clocks, host callbacks and platform differences |
 | official-suite | Basic and unreduced portable outcomes, all skips, complete audit and reasons for non-applicability |
@@ -185,6 +188,16 @@ corresponding check. Do not commit private reviewer notes or raw job logs.
 | documentation | Runnable examples, configuration and known differences for this revision |
 | licenses | Lua notices, project license, shipped dependencies and retained attribution |
 | upstream-policy | Regression cases and decisions for every observed upstream discrepancy |
+
+Both `open` arrays must be present and empty to qualify. Preserve open
+items when evidence is incomplete. The `matched-dynamic` decision needs
+a `rounds` object with `source` and `registers` arrays. Each contains the
+three consecutive matched rounds in log order as objects mapping
+`startup`, `sum`, `table`, `calls` and `strings` to the reported numeric
+wall speedups (reference time divided by Lunox time). In each mode,
+the median of the three geometric means and each individual case median
+must exceed one. Do not substitute static measurements or path workloads.
+Manual evidence still needs review against the logs and proof sources.
 
 The join requires the expected jobs on main, one run and attempt per
 workflow, and exact repository, revision and job links. Cancelled, skipped,

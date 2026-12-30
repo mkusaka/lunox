@@ -66,3 +66,34 @@ fn open_result_flow_matches_wire_layout() {
         assert_eq!(output, produces.then_some(a));
     }
 }
+
+// A target may not consume a predecessor's open list or begin inside an
+// instruction suffix, a generic loop pair or the variadic prologue.
+#[kani::proof]
+fn every_branch_entry_checks_the_wire_obligations() {
+    let word: u32 = kani::any();
+    let tag = word & 127;
+    let count = (word >> 16) & 255;
+    let needs_top = (matches!(tag, 68..=70) && count == 0) || (tag == 78 && count & 63 == 0);
+    let forbidden = matches!(tag, 46..=48 | 77 | 83 | 84);
+    assert_eq!(
+        check_entry(Instruction(word)).is_ok(),
+        tag < 85 && !needs_top && !forbidden
+    );
+}
+
+#[kani::proof]
+fn open_adjacency_handles_all_pending_bases() {
+    let previous = kani::any::<bool>().then_some(kani::any::<usize>());
+    let word = Instruction(kani::any());
+    let result = advance_top(previous, word);
+    let Ok((input, output)) = top_flow(word) else {
+        assert!(result.is_err());
+        return;
+    };
+    let valid = previous.is_some() == input.is_some() && previous >= input;
+    assert_eq!(result.is_ok(), valid);
+    if let Ok(next) = result {
+        assert_eq!(next, output);
+    }
+}

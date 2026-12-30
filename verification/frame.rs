@@ -8,7 +8,9 @@ verus! {
     fn register_span(base: usize, len: usize, top: usize) -> (fits: bool)
         ensures fits == (base as int + len as int <= top as int),
     {
+        // START RUST
         base <= top && len <= top - base
+        // END RUST
     }
 
     fn range_member(base: usize, len: usize, top: usize, index: usize) -> (reg: usize)

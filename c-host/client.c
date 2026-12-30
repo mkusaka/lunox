@@ -5,6 +5,7 @@
 #include <setjmp.h>
 #include <pthread.h>
 #include <stdint.h>
+#include <stdatomic.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
@@ -41,6 +42,17 @@ typedef struct Continuation {
     lua_KFunction resume;
 } Continuation;
 
+/* A writer, a signal interrupting it, one pending update and a
+ * concurrent reader can each own a slot. Publication transfers exclusive
+ * access to the payload. The hook itself never leaves the C client. */
+_Static_assert(ATOMIC_INT_LOCK_FREE == 2, "signal-safe hook publication");
+enum { HOOK_SLOTS = 4, INITIAL_HOOKS = 8, INITIAL_HANDLES = LUA_MINSTACK };
+typedef struct {
+    atomic_int busy;
+    lua_Hook hook;
+    int mask, count;
+} HookSlot;
+
 struct lua_State {
     lua_State *main;
     lua_State *next_thread;
@@ -54,15 +66,19 @@ struct lua_State {
     pthread_t vm_thread;
     lua_CFunction panic;
     lua_Hook *hooks;
-    size_t nhooks;
+    size_t nhooks, hook_capacity;
+    HookSlot updates[HOOK_SLOTS];
+    atomic_int latest, pending_hooks;
     lua_WarnFunction warn_fn;
     void *warn_ud;
     int warn_forward, warn_enabled, warn_cont;
     lua_CFunction *callbacks;
     void **pointers;
+    size_t callback_capacity, pointer_capacity;
     size_t npointers;
     size_t count;
     int reading;
+    int yieldable_hook, hook_yielded;
     int64_t yield_count, resume_count;
     int64_t continuation, next_handle;
     Continuation *pending;
@@ -89,6 +105,9 @@ _Static_assert(offsetof(ThreadBox,state)==LUA_EXTRASPACE,"Lua extraspace alignme
 
 typedef struct {
     ThreadBox thread;
+    lua_Hook initial_hooks[INITIAL_HOOKS];
+    lua_CFunction initial_callbacks[INITIAL_HANDLES];
+    void *initial_pointers[INITIAL_HANDLES];
     Buffer *strings[256];
     Buffer *copies[256];
     Identity *identities[256];
@@ -97,7 +116,14 @@ typedef struct {
 
 static lua_State *owner(lua_State *L) { return L->main; }
 
+static void init_hook_updates(lua_State *L) {
+    atomic_init(&L->latest,0);
+    atomic_init(&L->pending_hooks,0);
+    for (int i=0; i<HOOK_SLOTS; ++i) atomic_init(&L->updates[i].busy,0);
+}
+
 static void init_default_warning(lua_State *L);
+static void send_hook_updates(lua_State *L);
 #define LUNOX_PAYLOAD_LIMIT ((size_t)PTRDIFF_MAX - sizeof(Buffer) - 1)
 #include "alloc.inc"
 
@@ -114,6 +140,7 @@ static lua_State *thread_state(lua_State *L, int64_t tid) {
     memset(box,0,sizeof(*box));
     memcpy(box->extra,lua_getextraspace(main),LUA_EXTRASPACE);
     lua_State *t = &box->state;
+    init_hook_updates(t);
     t->main = main;
     t->fd = main->fd;
     t->tid = tid;
@@ -247,9 +274,12 @@ static void release(lua_State *L) {
         client_resize(L,L->scratch,sizeof(Buffer)+L->scratch->len,0);
         L->scratch=next;
     }
-    client_resize(L,L->hooks,L->nhooks*sizeof(*L->hooks),0);
-    client_resize(L,L->callbacks,L->count*sizeof(*L->callbacks),0);
-    client_resize(L,L->pointers,L->npointers*sizeof(*L->pointers),0);
+    if (L->hook_capacity > INITIAL_HOOKS)
+        client_resize(L,L->hooks,L->hook_capacity*sizeof(*L->hooks),0);
+    if (L->callback_capacity > INITIAL_HANDLES)
+        client_resize(L,L->callbacks,L->callback_capacity*sizeof(*L->callbacks),0);
+    if (L->pointer_capacity > INITIAL_HANDLES)
+        client_resize(L,L->pointers,L->pointer_capacity*sizeof(*L->pointers),0);
     for(size_t i=0;i<L->nobjects;i++)
         client_resize(L,L->objects[i].data,L->objects[i].size,0);
     client_resize(L,L->objects,L->nobjects*sizeof(*L->objects),0);
@@ -270,6 +300,9 @@ static void invoke(lua_State *L, int64_t handle, int resuming) {
     jmp_buf *previous = L->handler;
     L->handler = &scope;
     int64_t checkpoint=owner(L)->next_handle;
+    int previous_hook = L->yieldable_hook;
+    int previous_yield = L->hook_yielded;
+    L->yieldable_hook = L->hook_yielded = 0;
     volatile int result = -1;
     switch (setjmp(scope)) {
         case 0:
@@ -284,6 +317,12 @@ static void invoke(lua_State *L, int64_t handle, int resuming) {
         case 3: result=-4; break;
     }
     L->handler = previous;
+    if (result == 0 && L->hook_yielded) {
+        result = -2;
+        L->yield_count = 0;
+    }
+    L->yieldable_hook = previous_hook;
+    L->hook_yielded = previous_yield;
     unsigned char header[40] = "finish";
     int64_t value = result;
     memcpy(header+16,&value,8);
@@ -294,6 +333,25 @@ static void invoke(lua_State *L, int64_t handle, int resuming) {
     }
     if (!transfer(L->fd,header,sizeof(header),1)) abort();
     if(result==-3 && !transfer(L->fd,&L->continuation,8,1)) abort();
+}
+
+/* Warning callbacks can call back into Lua. Finish the nested session
+ * before reading any more replies to the suspended outer request. */
+static void warning_reply(lua_State *L, const char *message, int more) {
+    jmp_buf scope;
+    jmp_buf *previous = L->handler;
+    int64_t checkpoint = owner(L)->next_handle;
+    unsigned char reply[40] = "finish";
+    L->handler = &scope;
+    if (setjmp(scope) == 0) {
+        if (message) lua_warning(L, message, more);
+    } else {
+        int64_t error = -1;
+        cancel_continuations(L, checkpoint);
+        memcpy(reply + 16, &error, sizeof(error));
+    }
+    L->handler = previous;
+    if (!transfer(L->fd, reply, sizeof(reply), 1)) abort();
 }
 
 static int64_t request(lua_State *L, const char *op, int64_t a, int64_t b,
@@ -340,6 +398,10 @@ static int64_t request(lua_State *L, const char *op, int64_t a, int64_t b,
             if (n!=8 || !transfer(L->fd,&L->resume_count,8,0)) abort();
             return value;
         }
+        if (status == 115 && !n) {
+            send_hook_updates(L);
+            continue;
+        }
         if (status == 114 && !n) {
             release_identity(L,identity_slot(L,value));
             continue;
@@ -357,7 +419,7 @@ static int64_t request(lua_State *L, const char *op, int64_t a, int64_t b,
             continue;
         }
         if (status == 103 && !n) {
-            lua_warning(L,"",(int)value);
+            warning_reply(L,"",(int)value);
             continue;
         }
         int ordinary = status == 0 && value > 1 && !strcmp(op,"tostring");
@@ -379,6 +441,7 @@ static int64_t request(lua_State *L, const char *op, int64_t a, int64_t b,
                     if (status == 101) fwrite(discard,1,part,stdout);
                     n -= part;
                 }
+                if (status == 103) warning_reply(L,NULL,0);
                 if (status == 101 || status == 103) continue;
                 if (ordinary) request(L,"forgetstring",value,0,NULL,0);
                 client_oom(L);
@@ -386,7 +449,7 @@ static int64_t request(lua_State *L, const char *op, int64_t a, int64_t b,
             if (!transfer(L->fd,buf->bytes,n,0)) abort();
             buf->bytes[n] = 0;
             if (status == 101 || status == 103) {
-                if (status == 103) lua_warning(L,buf->bytes,(int)value);
+                if (status == 103) warning_reply(L,buf->bytes,(int)value);
                 else fwrite(buf->bytes,1,n,stdout);
                 client_resize(L,buf,size,0);
                 continue;
@@ -548,13 +611,17 @@ void lua_pushcclosure(lua_State *L,lua_CFunction fn,int n) {
             if (fn==natives[j]) { R("native",j,0); return; }
         }
     }
+    lua_State *main=owner(L);
     size_t i=0;
-    while (i<owner(L)->count && owner(L)->callbacks[i]!=fn) ++i;
-    if (i==owner(L)->count) {
-        if (i>=SIZE_MAX/sizeof(fn)) abort();
-        lua_CFunction *p=client_resize(L,owner(L)->callbacks,i*sizeof(fn),(i+1)*sizeof(fn));
-        if (!p) client_oom(L);
-        owner(L)->callbacks=p; p[owner(L)->count++]=fn;
+    while (i<main->count && main->callbacks[i]!=fn) ++i;
+    if (i==main->count) {
+        if (i==main->callback_capacity) {
+            lua_CFunction *p=grow_catalog(L,main->callbacks,i,INITIAL_HANDLES,sizeof(fn));
+            if (!p) client_oom(L);
+            main->callbacks=p;
+            main->callback_capacity=2*i;
+        }
+        main->callbacks[main->count++]=fn;
     }
     int64_t id=R("closure",i+1,n);
     if (n) identity(L,id,LUA_TFUNCTION);
@@ -746,13 +813,17 @@ const char *luaL_checklstring(lua_State *L,int i,size_t *n) {
 
 /* Pointer identity stays in this address space. */
 void lua_pushlightuserdata(lua_State *L,void *p) {
+    lua_State *main=owner(L);
     size_t i=0;
-    while(i<owner(L)->npointers && owner(L)->pointers[i]!=p) ++i;
-    if(i==owner(L)->npointers) {
-        if(i>=SIZE_MAX/sizeof(p)) abort();
-        void **ptrs=client_resize(L,owner(L)->pointers,i*sizeof(p),(i+1)*sizeof(p));
-        if (!ptrs) client_oom(L);
-        owner(L)->pointers=ptrs; ptrs[owner(L)->npointers++]=p;
+    while (i<main->npointers && main->pointers[i]!=p) ++i;
+    if (i==main->npointers) {
+        if (i==main->pointer_capacity) {
+            void **ptrs=grow_catalog(L,main->pointers,i,INITIAL_HANDLES,sizeof(p));
+            if (!ptrs) client_oom(L);
+            main->pointers=ptrs;
+            main->pointer_capacity=2*i;
+        }
+        main->pointers[main->npointers++]=p;
     }
     R("push",2,i+1);
 }

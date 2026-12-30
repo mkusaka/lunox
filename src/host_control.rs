@@ -1,23 +1,28 @@
 //! C collector controls and warning events. Pointers stay in the client.
-use super::{BYTES, Lua, Result, Value, bytes, send};
+use super::{ApiStack, Lua, Result, Value, Values, bytes, send};
 use Value::{Bool, Bytes, Float, Int};
 
-fn warning_event(part: &[u8], more: bool) {
-    let mut tail = part;
-    while tail.len() > BYTES {
-        let (block, rest) = tail.split_at(BYTES);
-        if send(103, 1, block).is_err() {
-            return;
-        }
-        tail = rest;
-    }
-    let _ = send(103, i64::from(more), tail);
-}
-
 impl Lua {
+    // Each part is a synchronous callback. Keep the argument slots across
+    // parts so the callback can inspect the stack and call Lua recursively.
+    pub(in crate::vm) fn host_warning(&mut self, parts: Values) -> Result<()> {
+        let mut stack = ApiStack::new(&[], parts)?;
+        stack.registry = Value::Table(self.registry);
+        let count = stack.values.len();
+        for i in 0..count {
+            let Some(Bytes(part)) = stack.values.get(i) else {
+                return Err("invalid warning argument".into());
+            };
+            let message = part.split(|&b| b == 0).next().unwrap_or_default();
+            send(103, i64::from(i + 1 < count), message)?;
+            self.host_session(&mut stack)?;
+        }
+        Ok(())
+    }
+
     pub(super) fn host_control(&mut self, op: &str, a: i64, b: i64, _data: Vec<u8>) -> Result<i64> {
         if op == "setwarn" {
-            self.warnings.parts = if a == 0 { None } else { Some(warning_event) };
+            self.warnings.forward = a != 0;
             return Ok(0);
         }
         if self.finalizing() {

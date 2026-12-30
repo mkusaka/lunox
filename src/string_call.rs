@@ -149,6 +149,10 @@ impl<'a> Transform<'a> {
             }
             loop {
                 vm.tick()?;
+                #[cfg(feature = "c-host")]
+                if vm.debug_state.hook_enabled {
+                    return Ok(false);
+                }
                 let cost = bytes.len().saturating_add(24);
                 // ASCII case conversion is idempotent and reversal is its own
                 // inverse. Never cross a GC checkpoint or delay interrupt

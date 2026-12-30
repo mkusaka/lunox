@@ -80,16 +80,37 @@ enum Pause {
     Arithmetic(Instruction, usize),
 }
 
+// A hook runs before its instruction. A paired arithmetic helper has
+// already consumed its first opcode and must retain the result slot.
+// A hook yield first consumes the discarded call results, then resumes
+// the paused instruction without fetching its opcode again.
+#[derive(Default)]
+struct Suspension {
+    waiting: Option<Destination>,
+    paused_hook: Option<Pause>,
+}
+
+impl Suspension {
+    fn pause_hook(&mut self, point: Pause) -> Step {
+        self.paused_hook = Some(point);
+        self.waiting = Some(Destination::Discard);
+        Step::HookYield
+    }
+
+    fn take_destination(&mut self) -> Result<Destination> {
+        self.waiting
+            .take()
+            .ok_or_else(|| "no suspended call".into())
+    }
+}
+
 /// A frame owns every value needed to continue after a CALL, including
 /// open results, captured registers and pending scope-exit handlers.
 pub(super) struct Frame {
     function: Rc<ByteFn>,
     pub(super) owner: Option<usize>,
     varargs: super::locals::Extra,
-    waiting: Option<Destination>,
-    // A hook runs before its instruction. A paired arithmetic helper has
-    // already consumed its first opcode and must retain the result slot.
-    paused_hook: Option<Pause>,
+    suspension: Suspension,
     concat: Option<(usize, usize)>,
     closers: CloseStack,
     // A yielding __close may suspend either CLOSE or RETURN. The latter
@@ -224,6 +245,50 @@ fn split_range(end: usize, registers: usize) -> (usize, usize) {
     (end.min(registers), end.saturating_sub(registers))
 }
 
+// These transitions are shared with the control-flow harnesses. A jump's
+// offset is relative to the next word, including the JMP in a test pair.
+fn fetch_word(code: &[u32], pc: &mut usize) -> Option<Instruction> {
+    let word = *code.get(*pc)?;
+    *pc += 1;
+    Some(Instruction(word))
+}
+
+fn fetch_arithmetic(code: &[u32], pc: &mut usize) -> Result<Instruction> {
+    let helper = fetch_word(code, pc).ok_or("missing instruction")?;
+    if !matches!(
+        helper.opcode()?,
+        Opcode::Mmbin | Opcode::Mmbini | Opcode::Mmbink
+    ) {
+        return Err("arithmetic opcode missing metamethod instruction".into());
+    }
+    Ok(helper)
+}
+
+fn fetch_extra(code: &[u32], pc: &mut usize) -> Result<usize> {
+    let word = fetch_word(code, pc).ok_or("missing instruction")?;
+    if word.opcode()? != Opcode::Extraarg {
+        return Err("expected EXTRAARG".into());
+    }
+    Ok(word.ax())
+}
+
+fn jump_pc(pc: &mut usize, len: usize, offset: i64) -> Result<()> {
+    *pc = crate::validate::branch_target(*pc, offset, len).ok_or("invalid jump target")?;
+    Ok(())
+}
+
+fn paired_jump(code: &[u32], pc: &mut usize) -> Result<()> {
+    let branch = fetch_word(code, pc).ok_or("missing instruction")?;
+    if branch.opcode()? != Opcode::Jmp {
+        return Err("expected conditional jump".into());
+    }
+    jump_pc(pc, code.len(), branch.sj())
+}
+
+fn open_top(start: usize, results: usize) -> Option<usize> {
+    start.checked_add(results)
+}
+
 #[cfg(kani)]
 #[path = "bytevm_proofs.rs"]
 mod verification;
@@ -258,8 +323,7 @@ impl Frame {
             function,
             owner: None,
             varargs: Rc::new(RefCell::new(extra)),
-            waiting: None,
-            paused_hook: None,
+            suspension: Suspension::default(),
             concat: None,
             closers: CloseStack::default(),
             closing: None,
@@ -312,17 +376,11 @@ impl Frame {
     }
 
     pub(super) fn paused_hook(&self) -> bool {
-        self.paused_hook.is_some()
-    }
-
-    fn pause_hook(&mut self, point: Pause) -> Step {
-        self.paused_hook = Some(point);
-        self.waiting = Some(Destination::Discard);
-        Step::HookYield
+        self.suspension.paused_hook.is_some()
     }
 
     pub(super) fn accept(&mut self, results: Values) -> Result<()> {
-        match self.waiting.take().ok_or("no suspended call")? {
+        match self.suspension.take_destination()? {
             Destination::Results(start, count) => self.store_owned(start, count, results),
             dest => self.complete(dest, at(&results, 0)),
         }
@@ -345,7 +403,7 @@ impl Frame {
                 Ok(None)
             }
             Operation::Call(f, args, event) => {
-                self.waiting = Some(dest);
+                self.suspension.waiting = Some(dest);
                 Ok(Some(Step::Call(f, args, Some((event, "metamethod")))))
             }
         }
@@ -364,38 +422,22 @@ impl Frame {
     }
 
     fn fetch(&mut self) -> Result<Instruction> {
-        let word = self
-            .function
-            .proto
-            .code
-            .get(self.pc)
-            .ok_or("missing instruction")?;
-        self.pc += 1;
-        Ok(Instruction(*word))
+        fetch_word(&self.function.proto.code, &mut self.pc)
+            .ok_or_else(|| "missing instruction".into())
     }
 
     fn extra(&mut self) -> Result<usize> {
-        let word = self.fetch()?;
-        if word.opcode()? != Opcode::Extraarg {
-            return Err("expected EXTRAARG".into());
-        }
-        Ok(word.ax())
+        fetch_extra(&self.function.proto.code, &mut self.pc)
     }
 
     // Lua executes the jump paired with a test in the same dispatch,
     // including when resuming a comparison metamethod. It has no hook event.
     fn next_jump(&mut self) -> Result<()> {
-        let branch = self.fetch()?;
-        if branch.opcode()? != Opcode::Jmp {
-            return Err("expected conditional jump".into());
-        }
-        self.jump(branch.sj())
+        paired_jump(&self.function.proto.code, &mut self.pc)
     }
 
     fn jump(&mut self, offset: i64) -> Result<()> {
-        self.pc = crate::validate::branch_target(self.pc, offset, self.function.proto.code.len())
-            .ok_or("invalid jump target")?;
-        Ok(())
+        jump_pc(&mut self.pc, self.function.proto.code.len(), offset)
     }
 
     fn reg(&self, n: usize) -> Result<&Slot> {
@@ -506,9 +548,7 @@ impl Frame {
             && let Some(fixed) = adopt_prefix(start, vals.len(), self.regs.len(), old)
             && vals[fixed..].iter().all(scalar)
         {
-            let end = start
-                .checked_add(vals.len())
-                .ok_or("open result overflow")?;
+            let end = open_top(start, vals.len()).ok_or("open result overflow")?;
             for (cell, value) in self.regs[start..].iter().zip(&mut vals) {
                 cell.replace(std::mem::replace(value, Value::Nil));
             }
@@ -529,9 +569,7 @@ impl Frame {
             if start > self.regs.len() {
                 return Err("invalid result register".into());
             }
-            let end = start
-                .checked_add(vals.len())
-                .ok_or("open result overflow")?;
+            let end = open_top(start, vals.len()).ok_or("open result overflow")?;
             self.top = Some(end);
             if end > self.regs.len() {
                 let fixed = self.regs.len() - start;
@@ -676,7 +714,16 @@ impl Lua {
         loop {
             match self.step_frame(frame)? {
                 Step::Call(callee, args, name) => {
-                    frame.accept(self.call_named(callee, args, name)?)?
+                    // accept cannot call guest code or collect. The next
+                    // step refreshes all frame roots before its first poll.
+                    // Keep the ordinary result roots if a close handler
+                    // could run during an error while accepting results.
+                    let values = if frame.closers.values.is_empty() {
+                        self.invoke_named(callee, args, name)?
+                    } else {
+                        self.call_named(callee, args, name)?
+                    };
+                    frame.accept(values)?
                 }
                 Step::HookYield => return Err("attempt to yield across a C-call boundary".into()),
                 Step::End(exit) => return Ok(exit),
@@ -728,7 +775,7 @@ impl Lua {
         let fixed = usize::from(p.num_params);
         let varargs = r.varargs.clone();
         let up = |i: usize| f.upvalues.get(i).ok_or("invalid upvalue");
-        let mut skip_hook = match r.paused_hook.take() {
+        let mut skip_hook = match r.suspension.paused_hook.take() {
             Some(Pause::Arithmetic(helper, target)) => {
                 let op = self.arithmetic_helper(r, helper)?;
                 if let Some(step) = r.evaluate(op, Destination::Register(target))? {
@@ -762,7 +809,7 @@ impl Lua {
                         .metamethod(&value, "__close")
                         .ok_or("attempt to call a nil value (metamethod 'close')")?;
                     r.closing = Some((level, results));
-                    r.waiting = Some(Destination::Discard);
+                    r.suspension.waiting = Some(Destination::Discard);
                     return Ok(Step::Call(
                         handler,
                         vec![value],
@@ -803,7 +850,7 @@ impl Lua {
             } else if self.debug_state.hook_enabled {
                 self.line_hook(&f, r.pc)?;
                 if std::mem::take(&mut self.debug_state.hook_yield) {
-                    return Ok(r.pause_hook(Pause::Instruction));
+                    return Ok(r.suspension.pause_hook(Pause::Instruction));
                 }
             }
             let ins = r.fetch()?;
@@ -899,19 +946,8 @@ impl Lua {
                 }
                 Opcode::Newtable => {
                     let extra = r.extra()?;
-                    let hash = if ins.vb() == 0 {
-                        0
-                    } else {
-                        1usize
-                            .checked_shl(ins.vb() as u32 - 1)
-                            .ok_or("table overflow")?
-                    };
-                    let array = ins.vc()
-                        + if ins.k() {
-                            extra.checked_mul(1024).ok_or("table overflow")?
-                        } else {
-                            0
-                        };
+                    let hash = ins.hash_slots().ok_or("table overflow")?;
+                    let array = ins.table_offset(extra).ok_or("table overflow")?;
                     let id = self.guest_table()?;
                     self.test_alloc(array.saturating_mul(size_of::<Value>()))?;
                     self.test_alloc(hash.saturating_mul(size_of::<(Key, Value)>()))?;
@@ -920,12 +956,8 @@ impl Lua {
                 }
                 Opcode::Setlist => {
                     let id = table_id(r.read(a)?)?;
-                    let base = ins.vc() as i64
-                        + if ins.k() {
-                            (r.extra()? as i64) << 10
-                        } else {
-                            0
-                        };
+                    let extra = if ins.k() { r.extra()? } else { 0 };
+                    let base = ins.table_offset(extra).ok_or("table overflow")? as i64;
                     let end = if ins.vb() == 0 {
                         r.end(a + 1, 0)?
                     } else {
@@ -1042,14 +1074,14 @@ impl Lua {
                             && Instruction(word).a() == a
                             && Instruction(word).b() == 0
                         {
-                            r.waiting = Some(Destination::Results(a, 0));
+                            r.suspension.waiting = Some(Destination::Results(a, 0));
                             return Ok(Step::Call(callee, argv, None));
                         }
                         // Drop this frame before the shared dispatcher enters
                         // its successor. Captured registers retain their slots.
                         return Ok(Step::End(ByteExit::TailCall(callee, argv)));
                     }
-                    r.waiting = Some(Destination::Results(a, c));
+                    r.suspension.waiting = Some(Destination::Results(a, c));
                     return Ok(Step::Call(callee, argv, None));
                 }
                 Opcode::Return => {
@@ -1180,7 +1212,7 @@ impl Lua {
                         l.registers(&f, r.pc - 1, &r.regs, &varargs, a);
                     }
                     self.debug_state.byte_line(f.clone(), r.pc - 1);
-                    r.waiting = Some(Destination::Results(a + 3, c + 1));
+                    r.suspension.waiting = Some(Destination::Results(a + 3, c + 1));
                     return Ok(Step::Call(
                         r.read(a)?,
                         vec![r.read(a + 1)?, r.read(a + 3)?],
@@ -1212,13 +1244,7 @@ impl Lua {
                     } else {
                         r.read(c)?
                     };
-                    let helper = r.fetch()?;
-                    if !matches!(
-                        helper.opcode()?,
-                        Opcode::Mmbin | Opcode::Mmbini | Opcode::Mmbink
-                    ) {
-                        return Err("arithmetic opcode missing metamethod instruction".into());
-                    }
+                    let helper = fetch_arithmetic(&p.code, &mut r.pc)?;
                     if let Some(value) = primitive_math(name, &lhs, &rhs) {
                         r.write(a, value)?;
                         continue;
@@ -1234,7 +1260,7 @@ impl Lua {
                         }
                         self.line_hook(&f, r.pc - 1)?;
                         if std::mem::take(&mut self.debug_state.hook_yield) {
-                            return Ok(r.pause_hook(Pause::Arithmetic(helper, a)));
+                            return Ok(r.suspension.pause_hook(Pause::Arithmetic(helper, a)));
                         }
                     }
                     let value = if !primitive
@@ -1312,7 +1338,7 @@ mod tests {
         values[2] = Value::Bool(false);
         values[16383] = Value::Int(33);
         let original = values.as_ptr();
-        frame.waiting = Some(Destination::Results(1, 0));
+        frame.suspension.waiting = Some(Destination::Results(1, 0));
         frame.accept(values)?;
         assert_eq!(frame.spill.buffer.as_ptr(), original);
         assert_eq!(frame.spill.buffer[..2], [Value::Nil, Value::Nil]);
@@ -1445,6 +1471,71 @@ mod tests {
     }
 
     #[test]
+    fn paired_test_jumps_over_a_complete_extended_load() -> Result<()> {
+        for condition in [false, true] {
+            let mut p = Proto {
+                max_stack: 2,
+                constants: vec![Constant::Int(42)],
+                code: vec![
+                    abc(if condition { "LOADTRUE" } else { "LOADFALSE" }, 0, 0, 0)?,
+                    Instruction::abc("TEST", 0, 0, 0, true)?.0,
+                    abc("JMP", 0, 0, 0)? | ((16_777_215 + 2) << 7),
+                    abc("LOADKX", 1, 0, 0)?,
+                    abc("EXTRAARG", 0, 0, 0)?,
+                    abc("RETURN1", 1, 0, 0)?,
+                ],
+                ..Proto::default()
+            };
+            let result = Lua::new().run_bytecode(&dump(&p, true)?)?;
+            assert_eq!(
+                result,
+                [if condition {
+                    Value::Nil
+                } else {
+                    Value::Int(42)
+                }]
+            );
+            p.code[2] -= 1 << 7;
+            assert!(crate::validate::validate(&p).is_err());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn open_call_replaces_the_incoming_top_even_with_zero_results() -> Result<()> {
+        let p = Proto {
+            flags: 1,
+            max_stack: 3,
+            upvalues: vec![Upvalue::default()],
+            constants: vec![Constant::Bytes(b"relay".to_vec().into())],
+            code: vec![
+                abc("VARARGPREP", 0, 0, 0)?,
+                abc("GETTABUP", 0, 0, 0)?,
+                abc("LOADTRUE", 1, 0, 0)?,
+                abc("VARARG", 2, 0, 0)?,
+                abc("CALL", 0, 0, 0)?,
+                abc("RETURN", 0, 0, 1)?,
+            ],
+            ..Proto::default()
+        };
+        let chunk = dump(&p, true)?;
+        let mut vm = Lua::new();
+        vm.set_function("relay", |args| {
+            assert_eq!(args.first(), Some(&Value::Bool(true)));
+            Ok(args[1..].to_vec())
+        });
+        for count in [0, 1, 2, 513] {
+            let args: Vec<_> = (0..count).map(|i| vec![i as u8]).collect();
+            let output = vm.run_bytecode_with_args(&chunk, &args)?;
+            assert_eq!(
+                output,
+                args.into_iter().map(Value::bytes).collect::<Vec<_>>()
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
     fn close_registers_unwind_once_on_explicit_close_return_and_error() -> Result<()> {
         let mut vm = Lua::new();
         vm.run(
@@ -1532,6 +1623,37 @@ mod tests {
         let mut vm = Lua::new();
         vm.run_bytecode(&dump(&p, true)?)?;
         assert_eq!(vm.run(b"return saved()")?, [Value::Bool(true)]);
+        Ok(())
+    }
+
+    #[test]
+    fn call_roots_follow_transfer_hooks_and_open_results() -> Result<()> {
+        let source = br#"
+            local function receive(v)
+                collectgarbage()
+                return v.mark
+            end
+            debug.sethook(function()
+                if debug.getinfo(2,'f').func==receive then
+                    debug.setlocal(2,1,{mark=42})
+                    debug.sethook()
+                end
+            end,'c')
+            assert(receive({mark=0})==42)
+            local function producer()
+                return table.unpack({[1]={a=1},[513]={a=2}},1,513)
+            end
+            local function consume(first,...)
+                collectgarbage()
+                assert(select('#',...)==512)
+                assert(first.a==1 and select(-1,...).a==2)
+            end
+            local proxy=setmetatable({}, {__call=function(_,...) return consume(...) end})
+            proxy(producer())
+        "#;
+        Lua::new().run(source)?;
+        let proto = crate::codegen::compile_chunk(source, b"=call-roots")?;
+        Lua::new().run_bytecode(&dump(&proto, false)?)?;
         Ok(())
     }
 

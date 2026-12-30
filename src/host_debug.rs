@@ -13,25 +13,85 @@ fn named(values: Values, s: &mut ApiStack, push: bool) -> Result<(i64, Vec<u8>)>
     Ok((1, Rc::unwrap_or_clone(name)))
 }
 
-fn level(vm: &Lua, token: i64) -> Result<i64> {
+// A hook can write a register either through a stack index or through
+// lua_setlocal, including from a nested callback. Compare representation
+// rather than Lua equality so signed zero and external owners survive.
+fn unchanged(left: &Value, right: &Value) -> bool {
+    match (left, right) {
+        (Float(a), Float(b)) => a.to_bits() == b.to_bits(),
+        (Bytes(a), Bytes(b)) => Rc::ptr_eq(a, b),
+        _ => left == right,
+    }
+}
+
+pub(super) struct HookSlots(Vec<(super::super::Slot, Value)>);
+
+impl HookSlots {
+    pub(super) fn capture(vm: &Lua, stack: &ApiStack) -> Option<Self> {
+        if stack.status != "HOOK" || !vm.debug_state.yieldable_hook {
+            return None;
+        }
+        let frame = vm.debug_state.locals.last()?;
+        let slots = frame
+            .bindings
+            .iter()
+            .map(|(_, slot)| (slot.clone(), slot.borrow().clone()));
+        Some(Self(slots.collect()))
+    }
+
+    pub(super) fn sync(&mut self, stack: &mut ApiStack) {
+        for ((slot, before), value) in self.0.iter_mut().zip(&mut stack.values) {
+            if !unchanged(before, value) {
+                slot.replace(value.clone());
+                *before = value.clone();
+            } else if !unchanged(before, &slot.borrow()) {
+                *value = slot.borrow().clone();
+                *before = value.clone();
+            }
+        }
+    }
+}
+
+fn depth(vm: &Lua, thread: usize) -> usize {
+    if thread == vm.threads.current {
+        vm.debug_state.stack.len()
+    } else {
+        vm.threads
+            .saved_debug(thread)
+            .map_or(0, |state| state.stack.len())
+    }
+}
+
+fn level(vm: &Lua, thread: usize, token: i64) -> Result<i64> {
     let id = count(token)?;
     if id == 0 {
         return Err("invalid frame token".into());
     }
-    let level = vm
-        .debug_state
-        .stack
-        .len()
-        .checked_sub(id)
-        .ok_or("inactive frame")?;
+    let level = depth(vm, thread).checked_sub(id).ok_or("inactive frame")?;
     Ok(level as i64)
 }
 
 impl Lua {
+    pub(super) fn host_hook_yieldable(&self) -> bool {
+        // A C hook runs directly on the interrupted Lua frame. There is
+        // no extra call-depth increment for a native callback.
+        self.debug_state.busy
+            && self.debug_state.yieldable_hook
+            && self.threads.yield_depth == Some(self.depth + 1)
+    }
+
     // A native hook runs in the interrupted frame, with no call/return
     // events or debug-visible trampoline between it and the interrupted code.
     pub(in super::super) fn host_hook(&mut self, handle: i64, args: Values) -> Result<Values> {
-        let mut s = ApiStack::new(&[], args)?;
+        // The hook sees the interrupted frame rather than an extra
+        // two-argument C call. The client consumes the event suffix.
+        let mut values = vec![];
+        if let Some(frame) = self.debug_state.locals.last_mut() {
+            frame.materialize();
+            values.extend(frame.bindings.iter().map(|(_, slot)| slot.borrow().clone()));
+        }
+        values.extend(args);
+        let mut s = ApiStack::new(&[], values)?;
         s.status = "HOOK".into();
         s.registry = Table(self.registry);
         send(107, handle, &(self.threads.current as i64).to_le_bytes())?;
@@ -64,6 +124,7 @@ impl Lua {
 
 pub(super) fn step(
     vm: &mut Lua,
+    thread: usize,
     s: &mut ApiStack,
     op: &str,
     a: i64,
@@ -81,10 +142,18 @@ pub(super) fn step(
             }
             0
         }
+        // lua_getinfo hands pointers to the caller after the temporary
+        // info table has gone away. Use the client's debug-name storage.
+        "dbtext" => {
+            if let Bytes(bytes) = s.get(a) {
+                return Ok((1, Rc::unwrap_or_clone(bytes)));
+            }
+            0
+        }
         "dbstack" => {
             let Some(token) = usize::try_from(a)
                 .ok()
-                .and_then(|level| vm.debug_state.stack.len().checked_sub(level))
+                .and_then(|level| depth(vm, thread).checked_sub(level))
                 .filter(|&n| n > 0)
             else {
                 return Ok((0, out));
@@ -93,14 +162,21 @@ pub(super) fn step(
             1
         }
         "dbinfo" => {
-            let target = if a == 0 { s.pop()? } else { Int(level(vm, a)?) };
+            let target = if a == 0 {
+                s.pop()?
+            } else {
+                Int(level(vm, thread, a)?)
+            };
             let opts = data.strip_prefix(b">").unwrap_or(&data);
             let flags: Vec<u8> = b"flnSLrtu"
                 .iter()
                 .copied()
                 .filter(|k| opts.contains(k))
                 .collect();
-            let values = vm.debug_library("debug.getinfo", &[target, Value::bytes(flags)])?;
+            let values = vm.debug_library(
+                "debug.getinfo",
+                &[Thread(thread), target, Value::bytes(flags)],
+            )?;
             if let Some(v @ Table(_)) = values.into_iter().next() {
                 s.values.push(v);
                 1
@@ -113,12 +189,12 @@ pub(super) fn step(
             let target = if a == 0 {
                 s.get(-1)
             } else {
-                Int(level(vm, a)?)
+                Int(level(vm, thread, a)?)
             };
             if a == 0 && !matches!(target, Function(_)) {
                 return Ok((0, out));
             }
-            if target == Int(0) && s.status != "HOOK" {
+            if thread == vm.threads.current && target == Int(0) && s.status != "HOOK" {
                 // A native callback's actual parameters are its API stack.
                 if b <= 0 || !s.valid(b) {
                     return Ok((0, out));
@@ -134,7 +210,7 @@ pub(super) fn step(
                 return Ok((1, b"(C temporary)".to_vec()));
             }
             let args = [
-                Thread(vm.threads.current),
+                Thread(thread),
                 target,
                 Int(b),
                 if write { s.get(-1) } else { Nil },
@@ -203,6 +279,7 @@ pub(super) fn step(
             };
             vm.peer.as_mut().ok_or("no host")?.identity(object)?
         }
+        "dbyield" if s.status == "HOOK" => i64::from(vm.host_hook_yieldable()),
         "dbyield" => i64::from(truth(&at(
             &vm.coroutine("coroutine.isyieldable", vec![])?,
             0,

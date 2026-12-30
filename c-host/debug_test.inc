@@ -115,7 +115,139 @@ static int marked_slots(lua_State *L) {
     return 1;
 }
 
+static int pauses, resumed, mode;
+static void pause_hook(lua_State *L, lua_Debug *ar) {
+    assert(ar->event == mode && lua_isyieldable(L));
+    assert(lua_status(L) == LUA_OK && lua_gettop(L) >= 2);
+    if (++pauses == 1) {
+        assert(lua_yield(L, 0) == 0);
+        assert(lua_status(L) == LUA_YIELD);
+        resumed = 1; /* lua_yield returns to the hook before suspension */
+    }
+}
+
+static void hook_yields(lua_State *L) {
+    for (int test=0; test<2; ++test) {
+        lua_State *t = lua_newthread(L);
+        assert(!luaL_loadstring(t, "local a=1\na=a+1\nreturn a"));
+        pauses = resumed = 0;
+        mode = test ? LUA_HOOKLINE : LUA_HOOKCOUNT;
+        lua_sethook(t, pause_hook, 1<<mode, test ? 0 : 1);
+        int n = -1;
+        assert(lua_resume(t, L, 0, &n) == LUA_YIELD && n == 0);
+        assert(resumed && pauses == 1 && lua_status(t) == LUA_YIELD);
+        lua_gc(L, LUA_GCCOLLECT);
+        lua_pushinteger(t, 99);
+        assert(lua_resume(t, L, 1, &n) == LUA_OK && n == 1);
+        assert(lua_tointeger(t, -1) == 2);
+        assert(pauses > 1 && (!test || pauses == 3));
+        lua_pop(L, 1);
+    }
+}
+
+static void second_line(lua_State *L, lua_Debug *ar) {
+    if (ar->currentline == 2) lua_yield(L, 0);
+}
+
+static void suspended_debug(lua_State *L) {
+    lua_State *t = lua_newthread(L);
+    static const char source[] = "local x=1\nx=x+1\nreturn x";
+    assert(!luaL_loadbuffer(t, source, sizeof(source)-1, "@held.lua"));
+    lua_sethook(t, second_line, LUA_MASKLINE, 0);
+    int n = -1;
+    assert(lua_resume(t, L, 0, &n) == LUA_YIELD && !n);
+    lua_Debug ar;
+    assert(lua_getstack(t, 0, &ar));
+    assert(lua_getinfo(t, "Sl", &ar));
+    assert(ar.currentline == 2);
+    assert(!strcmp(lua_getlocal(t, &ar, 1), "x") && lua_tointeger(t, -1) == 1);
+    lua_pop(t, 1);
+    lua_pushinteger(t, 41);
+    assert(!strcmp(lua_setlocal(t, &ar, 1), "x"));
+    lua_gc(L, LUA_GCCOLLECT);
+    assert(!strcmp(ar.source, "@held.lua") && !strcmp(ar.what, "main"));
+    assert(lua_resume(t, L, 0, &n) == LUA_OK && n == 1);
+    assert(lua_tointeger(t, -1) == 42);
+    lua_pop(L, 1);
+}
+
+static void change_register(lua_State *L, lua_Debug *ar) {
+    if (ar->currentline != 2) return;
+    assert(lua_tointeger(L, 1) == 3);
+    lua_pushinteger(L, 39);
+    lua_replace(L, 1);
+    assert(!strcmp(lua_getlocal(L, ar, 1), "x") && lua_tointeger(L, -1) == 39);
+    lua_pop(L, 1);
+    lua_pushinteger(L, 41);
+    assert(!strcmp(lua_setlocal(L, ar, 1), "x") && lua_tointeger(L, 1) == 41);
+}
+
+static void hook_registers(lua_State *L) {
+    lua_State *t = lua_newthread(L);
+    assert(!luaL_loadstring(t, "local x=3\nx=x+1\nreturn x"));
+    lua_sethook(t, change_register, LUA_MASKLINE, 0);
+    int n = -1;
+    assert(lua_resume(t, L, 0, &n) == LUA_OK && n == 1);
+    assert(lua_tointeger(t, -1) == 42);
+    lua_pop(L, 1);
+}
+
+#include <signal.h>
+#include <stdatomic.h>
+#include <sys/time.h>
+
+static _Atomic(lua_State *) interrupted;
+static void interrupt_loop(lua_State *L, lua_Debug *ar) {
+    assert(ar->event == LUA_HOOKCOUNT);
+    lua_sethook(L, NULL, 0, 0);
+    lua_pushinteger(L, 73);
+    lua_error(L);
+}
+static void install_interrupt(int sig) {
+    (void)sig;
+    lua_sethook(atomic_load(&interrupted), interrupt_loop, LUA_MASKCOUNT, 1);
+}
+
+typedef struct { unsigned char chunk[2048]; size_t used; } LoopDump;
+static int save_loop(lua_State *L, const void *ptr, size_t size, void *ud) {
+    (void)L;
+    LoopDump *dump = ud;
+    assert(size <= sizeof(dump->chunk) - dump->used);
+    if (size) memcpy(dump->chunk + dump->used, ptr, size);
+    dump->used += size;
+    return 0;
+}
+
+static void asynchronous_hooks(lua_State *L) {
+    assert(atomic_is_lock_free(&interrupted));
+    atomic_store(&interrupted, L);
+    for (int binary=0; binary<2; ++binary) {
+        assert(!luaL_loadstring(L,
+            "local n=0 for i=1,0x7fffffffffffffff do n=n+i end return n"));
+        if (binary) {
+            LoopDump dump = {0};
+            assert(!lua_dump(L, save_loop, &dump, 0));
+            lua_pop(L, 1);
+            assert(!luaL_loadbuffer(L, (const char *)dump.chunk, dump.used, "@loop"));
+        }
+        void (*previous)(int) = signal(SIGALRM, install_interrupt);
+        assert(previous != SIG_ERR);
+        struct itimerval alarm = {.it_value.tv_usec=50000};
+        assert(!setitimer(ITIMER_REAL, &alarm, NULL));
+        int status = lua_pcall(L, 0, 1, 0);
+        assert(signal(SIGALRM, previous) != SIG_ERR);
+        assert(status == LUA_ERRRUN && lua_tointeger(L, -1) == 73);
+        assert(!lua_gethook(L));
+        lua_pop(L, 1);
+    }
+    atomic_store(&interrupted, NULL);
+}
+
 static void debug_test(lua_State *L) {
+    asynchronous_hooks(L);
+    hook_registers(L);
+    hook_yields(L);
+    suspended_debug(L);
     const int top=lua_gettop(L);
     lua_Debug ar;
     lua_pushcfunction(L,marked_slots);
