@@ -72,3 +72,17 @@ for _,width in ipairs{40,41,64,257} do
     local extra = measure(y) - measure(x)
     assert(extra == (width <= 40 and 0 or width + 33), extra)
 end
+
+-- debug.getinfo pushes the complete source by length. Keep both
+-- tables live while comparing string identities across calls.
+for _,width in ipairs{40,41,64,257} do
+    local label = string.rep("z", width)
+    local outer = assert(load("return function() end", label))
+    for _,fn in ipairs{outer, outer(), assert(load(dump(outer)))} do
+        local a = debug.getinfo(fn, "S")
+        local b = debug.getinfo(fn, "S")
+        assert(a.source == label and b.source == label)
+        local same = string.format("%p", a.source) == string.format("%p", b.source)
+        assert(same == (width <= 40))
+    end
+end

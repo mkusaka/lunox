@@ -324,11 +324,12 @@ impl Lua {
         Self::bootstrap(true)
     }
 
-    pub(super) fn install_command_defaults(&mut self) {
+    #[inline]
+    pub(super) fn install_command_defaults(&mut self, factories: &mut super::TableFactories) {
         // The command global and package.loaded factories both refer to this slot.
         // Keep the same table ID and insertion order as a later enable_os.
         let id = super::Builtin::Os.id();
-        self.tables[id] = super::TableSlot::new(os_table);
+        factories[id] = os_table;
         self.clock_origin = Some(Instant::now());
         self.enable_command_diagnostics();
     }
@@ -725,6 +726,95 @@ mod tests {
             assert(os.date("!%c",leap) == "Sat Feb 29 12:00:00 -2147483648")
             "#,
         )?;
+        Ok(())
+    }
+
+    #[test]
+    fn gregorian_months_and_iso_weeks_across_year_zero() -> Result<()> {
+        fn leap(year: i64) -> bool {
+            year % 4 == 0 && (year % 100 != 0 || year % 400 == 0)
+        }
+
+        // Week 1 contains January 4. Find the Monday on or before it
+        // directly from the Unix epoch's Thursday, independently of the
+        // formatter's Thursday rule and January day-count calculation.
+        fn week_one(jan1: i64) -> i64 {
+            let fourth = jan1 + 3;
+            fourth - (fourth + 3).rem_euclid(7)
+        }
+
+        // January 1 of year -200 is a Wednesday. Walk the months in
+        // order instead of computing the year back from each timestamp.
+        let mut epoch_day = -792_576_i64;
+        let mut weekday = 3;
+        let mut long_years = 0;
+        for year in -200..200 {
+            let jan1 = epoch_day;
+            let february = if leap(year) { 29 } else { 28 };
+            let months = [31, february, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
+            assert_eq!(january(year), jan1);
+            assert_eq!(month_lengths(year), months);
+            let next = jan1 + 365 + i64::from(leap(year));
+            let current = week_one(jan1);
+            let following = week_one(next);
+            assert!(matches!(following - current, 364 | 371));
+            long_years += i64::from(following - current == 371);
+            for (month, length) in months.into_iter().enumerate() {
+                for day in 1..=length {
+                    let d = Date::from_time(epoch_day * DAY)?;
+                    assert_eq!((d.year, d.month, d.day), (year, month as i64 + 1, day));
+                    assert_eq!((d.yday, d.weekday), (epoch_day - jan1 + 1, weekday % 7));
+                    let (iso_year, first) = if epoch_day < current {
+                        (year - 1, week_one(jan1 - 365 - i64::from(leap(year - 1))))
+                    } else if epoch_day >= following {
+                        (year + 1, following)
+                    } else {
+                        (year, current)
+                    };
+                    let week = 1 + (epoch_day - first) / 7;
+                    let expected = format!("{iso_year}-W{week:02}-{weekday}");
+                    let (actual, _) = d.format(b"%G-W%V-%u", true).unwrap();
+                    assert_eq!(
+                        actual,
+                        expected.as_bytes(),
+                        "{year} month {} day {day}",
+                        month + 1
+                    );
+                    epoch_day += 1;
+                    weekday = weekday % 7 + 1;
+                }
+            }
+            assert_eq!(epoch_day, next);
+        }
+        assert_eq!(epoch_day, -646_479);
+        assert_eq!(long_years, 71);
+        Ok(())
+    }
+
+    #[test]
+    fn month_rollovers_survive_large_gregorian_cycle_shifts() -> Result<()> {
+        // Shift the leap century 2000 close to both tm_year limits.
+        // Each 400-year shift is a whole number of weeks.
+        for cycles in [-5_368_709_i64, -5, 0, 5_368_702] {
+            let year = 2000 + 400 * cycles;
+            let jan1 = 10_957 + 146_097 * cycles;
+            for (offset, month, day) in [(0, 1, 1), (59, 2, 29), (60, 3, 1), (365, 12, 31)] {
+                let midnight = (jan1 + offset) * DAY;
+                let date = Date::from_time(midnight)?;
+                assert_eq!((date.year, date.month, date.day), (year, month, day));
+                assert_eq!(date.weekday, (6 + offset) % 7);
+                assert_eq!((date.hour, date.min, date.sec), (0, 0, 0));
+                let previous = Date::from_time(midnight - 1)?;
+                assert_eq!((previous.hour, previous.min, previous.sec), (23, 59, 59));
+                let expected = match offset {
+                    0 => (year - 1, 12, 31),
+                    59 => (year, 2, 28),
+                    60 => (year, 2, 29),
+                    _ => (year, 12, 30),
+                };
+                assert_eq!((previous.year, previous.month, previous.day), expected);
+            }
+        }
         Ok(())
     }
 

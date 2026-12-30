@@ -693,43 +693,49 @@ impl Parser<'_> {
             let line_index = self.lines.len();
             let first_token = self.position;
             self.lines.push(self.token_lines[self.position]);
-            if self.eat("::") {
-                self.label_run(&mut body, line_index)?;
-                labeled = true;
-                continue;
-            }
-            if self.eat("goto") {
-                let name = self.name()?;
-                self.pending.push((
-                    name.clone(),
-                    self.bindings.len(),
-                    self.token_lines[first_token],
-                ));
-                body.push(Stmt::Goto(name));
-                continue;
-            }
-            if self.eat("return") {
-                let values = if self.at_end() || self.peek() == &Token::Sym(";") {
-                    Vec::new()
-                } else {
-                    self.exprs()?
-                };
-                // A fixed RETURN encodes count+1 in an eight-bit operand.
-                // An open final call or vararg uses zero instead.
-                if values.len() > 255 {
-                    return Err(self.error("too many registers"));
+            match self.peek() {
+                Token::Sym("::") => {
+                    self.take();
+                    self.label_run(&mut body, line_index)?;
+                    labeled = true;
+                    continue;
                 }
-                if values.len() == 255
-                    && !matches!(
-                        values.last(),
-                        Some(Expr::Call(..) | Expr::Method(..) | Expr::Vararg)
-                    )
-                {
-                    return Err(self.error("too many returns"));
+                Token::Sym("goto") => {
+                    self.take();
+                    let name = self.name()?;
+                    self.pending.push((
+                        name.clone(),
+                        self.bindings.len(),
+                        self.token_lines[first_token],
+                    ));
+                    body.push(Stmt::Goto(name));
+                    continue;
                 }
-                body.push(Stmt::Return(values));
-                self.eat(";");
-                break;
+                Token::Sym("return") => {
+                    self.take();
+                    let values = if self.at_end() || self.peek() == &Token::Sym(";") {
+                        Vec::new()
+                    } else {
+                        self.exprs()?
+                    };
+                    // A fixed RETURN encodes count+1 in an eight-bit operand.
+                    // An open final call or vararg uses zero instead.
+                    if values.len() > 255 {
+                        return Err(self.error("too many registers"));
+                    }
+                    if values.len() == 255
+                        && !matches!(
+                            values.last(),
+                            Some(Expr::Call(..) | Expr::Method(..) | Expr::Vararg)
+                        )
+                    {
+                        return Err(self.error("too many returns"));
+                    }
+                    body.push(Stmt::Return(values));
+                    self.eat(";");
+                    break;
+                }
+                _ => {}
             }
             let stmt = self.statement()?;
             match &stmt {
@@ -1036,50 +1042,64 @@ impl Parser<'_> {
         Ok(body)
     }
 
+    // Classify the current token once. A name normally begins a
+    // call or assignment, except for Lua 5.5's contextual "global".
     fn statement(&mut self) -> Parsed<Stmt> {
         let line = self.token_lines[self.position];
-        if self.eat("break") {
-            if self.loops == 0 {
-                return Err(self.previous_error("break outside loop"));
+        match self.peek() {
+            Token::Sym("break") => {
+                self.take();
+                if self.loops == 0 {
+                    return Err(self.previous_error("break outside loop"));
+                }
+                Ok(Stmt::Break)
             }
-            return Ok(Stmt::Break);
+            Token::Sym("do") => {
+                self.take();
+                self.do_statement(line)
+            }
+            Token::Sym("if") => {
+                self.take();
+                self.if_statement(line)
+            }
+            Token::Sym("while") => {
+                self.take();
+                self.while_statement(line)
+            }
+            Token::Sym("repeat") => {
+                self.take();
+                self.repeat_statement(line)
+            }
+            Token::Sym("for") => {
+                self.take();
+                self.for_statement(line)
+            }
+            Token::Sym("local") => {
+                self.take();
+                self.local_statement()
+            }
+            Token::Sym("function") => {
+                self.take();
+                self.function_statement(line)
+            }
+            // The C test build reserves the keyword even without
+            // the declaration lookahead used for ordinary identifiers.
+            Token::Sym("global") => {
+                self.take();
+                self.global()
+            }
+            Token::Name(name)
+                if name == "global"
+                    && matches!(
+                        self.tokens.as_slice().get(1),
+                        Some(Token::Name(_) | Token::Sym("<" | "*" | "function"))
+                    ) =>
+            {
+                self.take();
+                self.global()
+            }
+            _ => self.assignment_or_call(),
         }
-        if self.eat("do") {
-            return self.do_statement(line);
-        }
-        if self.eat("if") {
-            return self.if_statement(line);
-        }
-        if self.eat("while") {
-            return self.while_statement(line);
-        }
-        if self.eat("repeat") {
-            return self.repeat_statement(line);
-        }
-        if self.eat("for") {
-            return self.for_statement(line);
-        }
-        // In standard Lua 5.5 "global" is contextual. Only declarations
-        // reserve it. The C test build can instead reserve it everywhere.
-        if self.eat("global") {
-            return self.global();
-        }
-        if matches!(self.peek(), Token::Name(name) if name == "global")
-            && matches!(
-                self.tokens.as_slice().get(1),
-                Some(Token::Name(_) | Token::Sym("<" | "*" | "function"))
-            )
-        {
-            self.take();
-            return self.global();
-        }
-        if self.eat("local") {
-            return self.local_statement();
-        }
-        if self.eat("function") {
-            return self.function_statement(line);
-        }
-        self.assignment_or_call()
     }
 
     fn assignment_or_call(&mut self) -> Parsed<Stmt> {
@@ -1116,6 +1136,7 @@ impl Parser<'_> {
         Ok(Stmt::Do(body))
     }
 
+    #[inline(never)]
     fn if_statement(&mut self, line: u32) -> Parsed<Stmt> {
         let mut branches = Vec::new();
         loop {
@@ -1141,6 +1162,7 @@ impl Parser<'_> {
         Ok(Stmt::While(cond, self.loop_body("while", line)?))
     }
 
+    #[inline(never)]
     fn repeat_statement(&mut self, line: u32) -> Parsed<Stmt> {
         let saved = self.bindings.len();
         self.loops += 1;
@@ -1177,6 +1199,7 @@ impl Parser<'_> {
         Ok(Stmt::ForIn(names, values, body))
     }
 
+    #[inline(never)]
     fn local_statement(&mut self) -> Parsed<Stmt> {
         if self.eat("function") {
             let name = self.name()?;
@@ -1243,6 +1266,7 @@ impl Parser<'_> {
         })
     }
 
+    #[inline(never)]
     fn function_statement(&mut self, line: u32) -> Parsed<Stmt> {
         let mut target = self.variable(true, true)?;
         let saved = self.nesting;
@@ -1919,6 +1943,23 @@ mod tests {
             end
             "#,
         )?;
+        Ok(())
+    }
+
+    #[test]
+    fn contextual_global_preserves_non_declaration_prefixes() -> Parsed<()> {
+        for code in [
+            "global(1)",
+            "global.x = 2",
+            "global[1] = 3",
+            "global:method()",
+            "global, x = 4, 5",
+            "(global)(1)",
+        ] {
+            compile(code.as_bytes())?;
+        }
+        assert!(parse_bounded(b"global(1)", None, false, true).is_err());
+        parse_bounded(b"global function f() end", None, false, true)?;
         Ok(())
     }
 

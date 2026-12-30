@@ -3619,8 +3619,20 @@ leaves the row unchanged on a hit. A miss moves the first slot into the
 second, installs the fresh owner and preserves all other rows.
 `label_eviction` proves a second-slot hit leaves the older owner next
 for eviction, and a dead first slot does not hide a live second slot.
-The proof takes the low address bits, visible content equality, sampled
-weak liveness and fresh owner identities as inputs. The source checker
-pins the weak upgrades, NUL-prefix call and replacement order.
+`probe_label` runs the verified NUL scan and selects the original
+or truncated short string without accessing the cache. For a long
+label it compares the exact visible prefix with each candidate using
+`label_equal`, then applies the same pair transition as `cache_label`.
+Each slot's comparison token describes equality for this lookup only.
+The proof takes the low address bits, sampled weak liveness, slot bytes
+and owner identities as inputs. The source checker pins the weak
+upgrades, NUL-prefix call and replacement order.
+For `debug.getinfo` the full source uses a fresh long string on each
+Lua publication. The temporary table used by C `lua_getinfo` borrows
+the source of an interpreted closure instead. The `short_src` field
+uses a stack buffer and the same two-slot cache as load labels for
+lengths over 40. Addresses and collisions are implementation-dependent,
+so reuse across call depths is not guaranteed. The regression compares
+the identities of retained full source strings at lengths 40 through 257.
 `prototype-count.lua` retains the original argument and both functions
 to distinguish the initial copy from a cache hit.

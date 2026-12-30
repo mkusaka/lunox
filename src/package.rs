@@ -299,8 +299,9 @@ impl Lua {
 }
 
 impl Lua {
-    pub(super) fn open_package(&mut self, command: bool) {
-        use super::{Builtin, Table, TableSlot};
+    #[inline]
+    pub(super) fn open_package(&mut self, factories: &mut super::TableFactories, command: bool) {
+        use super::{Builtin, Table};
         fn loaded(command: bool) -> Table {
             let mut cache = Table::new();
             cache.reserve_fields(9);
@@ -323,12 +324,12 @@ impl Lua {
             cache
         }
 
-        self.tables[Builtin::Searchers.id()] = TableSlot::new(|| {
+        factories[Builtin::Searchers.id()] = || {
             let mut table = Table::new();
             table.install_array([Value::Native("package.preloader")]);
             table
-        });
-        self.tables[Builtin::Package.id()] = TableSlot::new(|| {
+        };
+        factories[Builtin::Package.id()] = || {
             let mut table = Table::new();
             table.reserve_fields(7);
             for (name, slot) in [
@@ -345,11 +346,11 @@ impl Lua {
             table.install_field(b"path", bytes("./?.lua;./?/init.lua"));
 
             table
-        });
-        self.tables[Builtin::Loaded.id()] = if command {
-            TableSlot::new(|| loaded(true))
+        };
+        factories[Builtin::Loaded.id()] = if command {
+            || loaded(true)
         } else {
-            TableSlot::new(|| loaded(false))
+            || loaded(false)
         };
         self.modules = [
             Builtin::Package.id(),

@@ -150,7 +150,7 @@ verus! {
 
 // BEGIN init_string_metatable
 // let mt = Builtin::StringMeta.id();
-// self.tables[mt] = super::TableSlot::new(|| {
+// factories[mt] = || {
 // table.install_field(b"__index", Value::Table(Builtin::StringLib.id()));
 // table.install_field(event.as_bytes(), Value::Native(event));
 // END init_string_metatable
@@ -159,7 +159,7 @@ verus! {
 // let module = Builtin::Io.id();
 // let stdout = Builtin::Stdout.id();
 // let stderr = Builtin::Stderr.id();
-// self.tables[module] = super::TableSlot::new(|| {
+// factories[module] = || {
 // table.install_field(b"stderr", Value::Userdata(Builtin::Stderr.id()));
 // table.install_field(b"stdout", Value::Userdata(Builtin::Stdout.id()));
 // END open_io
@@ -176,18 +176,18 @@ verus! {
 // ("utf8", Builtin::Utf8),
 // cache.install_field(name.as_bytes(), Value::Table(slot.id()));
 // cache.install_field(b"os", Value::Table(Builtin::Os.id()));
-// self.tables[Builtin::Searchers.id()] = TableSlot::new(|| {
+// factories[Builtin::Searchers.id()] = || {
 // table.install_array([Value::Native("package.preloader")]);
-// self.tables[Builtin::Package.id()] = TableSlot::new(|| {
+// factories[Builtin::Package.id()] = || {
 // ("preload", Builtin::Preload),
 // ("loaded", Builtin::Loaded),
 // ("searchers", Builtin::Searchers),
 // table.install_field(name.as_bytes(), Value::Table(slot.id()));
 // table.install_field(b"loadlib", Value::Native("package.loadlib"));
 // table.install_field(b"config", Value::bytes(config.into_bytes()));
-// self.tables[Builtin::Loaded.id()] = if command {
-// TableSlot::new(|| loaded(true))
-// TableSlot::new(|| loaded(false))
+// factories[Builtin::Loaded.id()] = if command {
+// || loaded(true)
+// || loaded(false)
 // Builtin::Package.id(),
 // Builtin::Preload.id(),
 // Builtin::Loaded.id(),
@@ -195,7 +195,7 @@ verus! {
 
 // BEGIN open_registry
 // self.registry = Builtin::Registry.id();
-// self.tables[self.registry] = super::TableSlot::new(|| {
+// factories[self.registry] = || {
 // ("_PRELOAD", Value::Table(Builtin::Preload.id())),
 // ("_LOADED", Value::Table(Builtin::Loaded.id())),
 // ("_IO_output", Value::Userdata(Builtin::Stdout.id())),
@@ -205,8 +205,8 @@ verus! {
 // BEGIN create_file_metatable
 // let mt = super::Builtin::FileMeta.id();
 // let methods = super::Builtin::FileMethods.id();
-// self.tables[methods] = super::TableSlot::new(|| {
-// self.tables[mt] = super::TableSlot::new(|| {
+// factories[methods] = || {
+// factories[mt] = || {
 // table.install_field(b"__index", Value::Table(super::Builtin::FileMethods.id()));
 // table.install_field(b"__close", Value::Native("reader.finish"));
 // table.install_field(b"__tostring", Value::Native("reader.describe"));

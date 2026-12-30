@@ -620,10 +620,11 @@ impl DebugState {
 }
 
 impl Lua {
-    pub(super) fn open_registry(&mut self) {
+    #[inline]
+    pub(super) fn open_registry(&mut self, factories: &mut super::TableFactories) {
         use super::Builtin;
         self.registry = Builtin::Registry.id();
-        self.tables[self.registry] = super::TableSlot::new(|| {
+        factories[self.registry] = || {
             let mut table = super::Table::new();
             table.reserve_fields(3);
             for (key, value) in [
@@ -635,7 +636,7 @@ impl Lua {
             }
             table.install_array([Value::Bool(false), Value::Table(0), Value::Thread(0)]);
             table
-        });
+        };
     }
 
     pub(super) fn hook_function(&self, thread: usize) -> Value {
@@ -1456,7 +1457,7 @@ impl Lua {
         Some((crate::stdlib::option_name(name), kind))
     }
 
-    fn info(&mut self, thread: Option<usize>, args: &[Value]) -> Result<Value> {
+    fn info(&mut self, thread: Option<usize>, args: &[Value], publish: bool) -> Result<Value> {
         let offset = usize::from(thread.is_some());
         let function = "debug.getinfo";
         // luaL_optstring and the leading '>' check precede lua_getstack.
@@ -1557,11 +1558,21 @@ impl Lua {
         let id = self.guest_table()?;
         let mut what = "C";
         let mut source = bytes("=[C]");
+        // lua_getinfo borrows the function's source. The Lua library
+        // pushes it with lua_pushlstring, giving long labels a new owner
+        // for every table. A bytecode label below already gets copied.
+        let source_field = |label: std::rc::Rc<Vec<u8>>| {
+            if publish && label.len() > crate::chunk::MAX_SHORT_STRING && opts.contains(&b'S') {
+                Value::bytes((*label).clone())
+            } else {
+                Value::Bytes(label)
+            }
+        };
         let (mut first, mut last, mut nups, mut params, mut vararg) = (-1, -1, 0, 0, true);
         if f == Value::Nil {
             // Top-level executions have no guest function handle.
             what = "main";
-            source = root_source.map(Value::Bytes).unwrap_or_else(|| bytes("=?"));
+            source = root_source.map(source_field).unwrap_or_else(|| bytes("=?"));
             first = 0;
             last = 0;
             nups = 1;
@@ -1589,7 +1600,7 @@ impl Lua {
                     .lines
                     .source
                     .clone()
-                    .map(Value::Bytes)
+                    .map(source_field)
                     .unwrap_or_else(|| bytes("=?"));
                 if opts.contains(&b'u') {
                     nups = if first == 0 {
@@ -1616,11 +1627,13 @@ impl Lua {
         if opts.contains(&b'S')
             && let Value::Bytes(label) = &source
         {
-            self.set(
-                id,
-                Key::literal(b"short_src"),
-                Value::bytes(short_source(label)),
-            );
+            let text = short_source(label);
+            let short = if publish {
+                Value::Bytes(self.source_labels.short_src(text))
+            } else {
+                Value::bytes(text)
+            };
+            self.set(id, Key::literal(b"short_src"), short);
         }
         for (flag, key, value) in [
             (b'S', "what", bytes(what)),
@@ -1675,7 +1688,16 @@ impl Lua {
     }
 
     pub(super) fn debug_library(&mut self, name: &str, args: &[Value]) -> Result<Values> {
-        self.debug_entry(name, args).map_err(|message| {
+        self.debug_query(name, args, true)
+    }
+
+    pub(super) fn debug_query(
+        &mut self,
+        name: &str,
+        args: &[Value],
+        publish: bool,
+    ) -> Result<Values> {
+        self.debug_entry(name, args, publish).map_err(|message| {
             // luaL_argerror reports the library caller. Propagated
             // error objects and allocator failures retain their identity.
             if self.pending_error.is_some() || message == "not enough memory" {
@@ -1686,7 +1708,7 @@ impl Lua {
         })
     }
 
-    fn debug_entry(&mut self, name: &str, args: &[Value]) -> Result<Values> {
+    fn debug_entry(&mut self, name: &str, args: &[Value], publish: bool) -> Result<Values> {
         let first = at(args, 0);
         let result = match name {
             "debug.getlocal" | "debug.setlocal" => {
@@ -1713,8 +1735,8 @@ impl Lua {
                 first
             }
             "debug.getinfo" => match first {
-                Value::Thread(id) => self.info(Some(id), args)?,
-                _ => self.info(None, args)?,
+                Value::Thread(id) => self.info(Some(id), args, publish)?,
+                _ => self.info(None, args, publish)?,
             },
             "debug.upvalueid" => {
                 let Some(up) = self.debug_upvalue(name, args, 0)? else {

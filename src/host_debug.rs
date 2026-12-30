@@ -198,9 +198,10 @@ pub(super) fn step(
                 .copied()
                 .filter(|k| opts.contains(k))
                 .collect();
-            let values = vm.debug_library(
+            let values = vm.debug_query(
                 "debug.getinfo",
                 &[Thread(thread), target, Value::bytes(flags)],
+                false,
             )?;
             if let Some(v @ Table(_)) = values.into_iter().next() {
                 s.values.push(v);

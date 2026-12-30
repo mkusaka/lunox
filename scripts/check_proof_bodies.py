@@ -483,7 +483,12 @@ def check(module, model, name):
         model_slots, = re.findall(r"enum Builtin \{([^}]+)\}", verus)
         if ("=" in layout or not layout.strip().startswith("Global,")
                 or re.findall(r"\w+", layout) != re.findall(r"\w+", model_slots)
-                or "let slots = Builtin::Os.id() + usize::from(command);" not in vm):
+                or "let slots = Builtin::Os.id() + usize::from(command);" not in vm
+                or "factories[0] = self.initial_globals.factory();" not in vm
+                or "let mut factories: TableFactories = [Table::new; Builtin::Os.id() + 1];" not in vm
+                or "factories[..slots].iter().copied().map(TableSlot::new)" not in vm
+                or "lua.open_package(&mut factories, command);" not in vm
+                or "lua.install_command_defaults(&mut factories);" not in vm):
             raise ValueError("review reserved arena layout and command-only OS slot")
         storage = (ROOT / "src/storage.rs").read_text(encoding="utf8")
         fields, = re.findall(r"^const GLOBAL_FIELDS: .*?^\];", storage, re.S | re.M)
@@ -503,7 +508,8 @@ def check(module, model, name):
             source = (ROOT / f"src/{module_name}.rs").read_text(encoding="utf8")
             body, = re.findall(rf"^    pub\(super\) fn {method}\(.*?^    \}}", source, re.M | re.S)
             projection = [line.strip() for line in body.splitlines()
-                          if "Builtin::" in line or "Value::" in line or "TableSlot::" in line]
+                          if "Builtin::" in line or "Value::" in line or "TableSlot::" in line
+                          or "factories[" in line or "|| loaded(" in line]
             if method in ("set_raw_metatable", "metamethod"):
                 projection = [line.strip() for line in body.splitlines()]
             start = f"// BEGIN {method}\n"
@@ -2906,6 +2912,30 @@ impl HostStrings {
                 or package.count("let loaded = || frame.loaded.borrow().clone();") != 1):
             raise ValueError("review require's live slots and scoped buffer exchange")
     if name == "label_row":
+        debug = (ROOT / "src/debug.rs").read_text()
+        api = (ROOT / "src/host_debug.rs").read_text()
+        if (debug.count("self.debug_query(name, args, true)") != 1
+                or debug.count("""        let source_field = |label: std::rc::Rc<Vec<u8>>| {
+            if publish && label.len() > crate::chunk::MAX_SHORT_STRING && opts.contains(&b'S') {
+                Value::bytes((*label).clone())
+            } else {
+                Value::Bytes(label)
+            }
+        };""") != 1
+                or debug.count(".map(source_field)") != 2
+                or debug.count("""            let text = short_source(label);
+            let short = if publish {
+                Value::Bytes(self.source_labels.short_src(text))
+            } else {
+                Value::bytes(text)
+            };
+            self.set(id, Key::literal(b"short_src"), short);""") != 1
+                or api.count("""            let values = vm.debug_query(
+                "debug.getinfo",
+                &[Thread(thread), target, Value::bytes(flags)],
+                false,
+            )?;""") != 1):
+            raise ValueError("review full source publication and temporary C debug fields")
         cache = """impl Labels {
     pub(super) fn intern(&mut self, name: &Rc<Vec<u8>>) -> Rc<Vec<u8>> {
         let visible = crate::stdlib::option_name(name);
@@ -2917,10 +2947,27 @@ impl HostStrings {
                 Rc::new(visible.to_vec())
             };
         }
+        self.long(visible, name.as_ptr().addr() as u32)
+    }
+
+    // lua_pushstring sees a short_src buffer in the current lua_Debug.
+    // Only the low address bits select a row. They are implementation
+    // dependent, including across different call depths.
+    #[inline(never)]
+    pub(super) fn short_src(&mut self, text: Vec<u8>) -> Rc<Vec<u8>> {
+        if text.len() <= crate::chunk::MAX_SHORT_STRING {
+            return Rc::new(text);
+        }
+        let mut buffer = [0u8; 60];
+        buffer[..text.len()].copy_from_slice(&text);
+        self.long(&buffer[..text.len()], buffer.as_ptr().addr() as u32)
+    }
+
+    fn long(&mut self, visible: &[u8], address: u32) -> Rc<Vec<u8>> {
         let rows = self
             .0
             .get_or_insert_with(|| Box::new(std::array::from_fn(|_| Row::default())));
-        let row = &mut rows[label_row(name.as_ptr().addr() as u32)];
+        let row = &mut rows[label_row(address)];
         for entry in row.iter() {
             if let Some(cached) = entry.upgrade()
                 && cached.as_slice() == visible

@@ -88,7 +88,7 @@ fn check_proto(p: &Proto, depth: usize) -> Result<()> {
         p.code.len(),
     )?;
     if p.flags != 0 {
-        require(p, 0, Opcode::Varargprep)?;
+        require(p, 0, Opcode::Varargprep).map_err(|err| err.to_string())?;
     }
     let mut pc = 0;
     let mut open = None;
@@ -119,21 +119,38 @@ fn check_proto(p: &Proto, depth: usize) -> Result<()> {
     Ok(())
 }
 
-fn at(p: &Proto, pc: usize) -> Result<Instruction> {
-    p.code
-        .get(pc)
-        .copied()
-        .map(Instruction)
-        .ok_or_else(|| "missing instruction".into())
+// Keep allocating and formatting the instruction diagnostic out of
+// the per-operand checks. The scanner supplies its PC only on failure.
+enum OperandError {
+    Message(&'static str),
+    Range(Opcode),
+    Expected(Opcode, usize),
 }
 
-fn require(p: &Proto, pc: usize, kind: Opcode) -> Result<Instruction> {
-    let instruction = at(p, pc)?;
-    if instruction.opcode()? != kind {
-        return Err(format!(
-            "expected {} at {pc}",
-            crate::opcode::NAMES[kind as usize]
-        ));
+impl From<&'static str> for OperandError {
+    fn from(message: &'static str) -> Self {
+        Self::Message(message)
+    }
+}
+
+impl std::fmt::Display for OperandError {
+    #[cold]
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        use crate::opcode::NAMES;
+        match self {
+            Self::Message(text) => f.write_str(text),
+            Self::Range(op) => write!(f, "{}: register range exceeds frame", NAMES[*op as usize]),
+            Self::Expected(op, pc) => write!(f, "expected {} at {pc}", NAMES[*op as usize]),
+        }
+    }
+}
+
+type Checked<T> = std::result::Result<T, OperandError>;
+
+fn require(p: &Proto, pc: usize, kind: Opcode) -> Checked<Instruction> {
+    let instruction = Instruction(*p.code.get(pc).ok_or("missing instruction")?);
+    if instruction.opcode().map_err(|_| "invalid opcode")? != kind {
+        return Err(OperandError::Expected(kind, pc));
     }
     Ok(instruction)
 }
@@ -216,7 +233,7 @@ pub(crate) fn loop_matches(prep: Instruction, tail: Instruction, generic: bool) 
 // Numeric loop tails jump to the first instruction after FORPREP.
 // Generic loops have an additional TFORCALL before their back edge.
 // Check both directions so a second tail cannot borrow another loop's frame.
-fn loop_header(p: &Proto, pc: usize, tail: Instruction, generic: bool) -> Result<()> {
+fn loop_header(p: &Proto, pc: usize, tail: Instruction, generic: bool) -> Checked<()> {
     let header = pc.checked_sub(tail.bx()).ok_or("invalid loop back edge")?;
     let prep = require(
         p,
@@ -242,7 +259,7 @@ fn loop_header(p: &Proto, pc: usize, tail: Instruction, generic: bool) -> Result
 
 // lcode.c emits a fast numeric operation and a fallback metamethod.
 // x - n and x << n may use ADDI/SHRI with the opposite immediate.
-fn check_helper(name: Opcode, ins: Instruction, helper: Instruction) -> Result<()> {
+fn check_helper(name: Opcode, ins: Instruction, helper: Instruction) -> Checked<()> {
     use Opcode::*;
     let event = match name {
         Addi if helper.c() == 7 => 7,
@@ -318,43 +335,40 @@ fn verify_edges(code: &[u32], i: usize) -> std::result::Result<(), &'static str>
     Ok(())
 }
 
-fn check_op(p: &Proto, pc: usize) -> Result<()> {
+fn check_op(p: &Proto, pc: usize) -> Checked<()> {
     let ins = Instruction(p.code[pc]);
     use Opcode::*;
-    let name = ins.opcode()?;
+    let name = ins.opcode().map_err(|_| "invalid opcode")?;
     let (a, b, c) = (ins.a(), ins.b(), ins.c());
     let next = pc + 1;
     let top = usize::from(p.max_stack);
-    let span = |base: usize, len: usize| -> Result<()> {
+    let span = |base: usize, len: usize| -> Checked<()> {
         if !register_span(base, len, top) {
-            return Err(format!(
-                "{}: register range exceeds frame",
-                crate::opcode::NAMES[name as usize]
-            ));
+            return Err(OperandError::Range(name));
         }
         Ok(())
     };
     let reg = |i| span(i, 1);
-    let up = |i: usize| -> Result<()> {
+    let up = |i: usize| -> Checked<()> {
         if i >= p.upvalues.len() {
             return Err("invalid upvalue".into());
         }
         Ok(())
     };
     let constant = |i: usize| p.constants.get(i).ok_or("invalid constant index");
-    let string = |i| -> Result<()> {
+    let string = |i| -> Checked<()> {
         if !matches!(constant(i)?, Constant::Bytes(_)) {
             return Err("expected string constant".into());
         }
         Ok(())
     };
-    let field = |i| -> Result<()> {
+    let field = |i| -> Checked<()> {
         match constant(i)? {
             Constant::Bytes(key) if key.len() <= crate::chunk::MAX_SHORT_STRING => Ok(()),
             _ => Err("expected short string field name".into()),
         }
     };
-    let value_c = || -> Result<()> {
+    let value_c = || -> Checked<()> {
         if ins.k() {
             constant(c)?;
         } else {
@@ -858,6 +872,33 @@ mod tests {
             p.constants.push(Constant::Int(1));
             assert_eq!(validate(&p), Err(format!("instruction 0: {error}")));
         }
+        Ok(())
+    }
+
+    #[test]
+    fn operand_errors_keep_prologue_suffix_and_child_locations() -> Result<()> {
+        let ret = op("RETURN0", 0, 0, 0)?;
+        let mut p = prototype(vec![ret]);
+        p.flags = HIDDEN_ARGS;
+        assert_eq!(validate(&p).unwrap_err(), "expected VARARGPREP at 0");
+        let add = op("ADD", 0, 0, 0)?;
+        let mut child = prototype(vec![add]);
+        assert_eq!(
+            validate(&child).unwrap_err(),
+            "instruction 0: missing instruction"
+        );
+        child.code.push(127);
+        assert_eq!(
+            validate(&child).unwrap_err(),
+            "instruction 0: invalid opcode"
+        );
+        child.code[1] = ret;
+        let mut parent = prototype(vec![ret]);
+        parent.protos.push(child);
+        assert_eq!(
+            validate(&parent).unwrap_err(),
+            "prototype 0: instruction 0: expected MMBIN at 1"
+        );
         Ok(())
     }
 

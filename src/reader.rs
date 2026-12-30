@@ -1120,10 +1120,11 @@ impl Lua {
 
     // The registry keeps the canonical FILE* metatable alive even if
     // debug.setmetatable replaces it on every currently open stream.
-    pub(super) fn create_file_metatable(&mut self) {
+    #[inline]
+    pub(super) fn create_file_metatable(&mut self, factories: &mut super::TableFactories) {
         let mt = super::Builtin::FileMeta.id();
         let methods = super::Builtin::FileMethods.id();
-        self.tables[methods] = super::TableSlot::new(|| {
+        factories[methods] = || {
             let mut table = super::Table::new();
             table.reserve_fields(7);
             table.install_natives(
@@ -1139,8 +1140,8 @@ impl Lua {
                 ],
             );
             table
-        });
-        self.tables[mt] = super::TableSlot::new(|| {
+        };
+        factories[mt] = || {
             let mut table = super::Table::new();
             table.reserve_fields(5);
             table.install_field(b"__index", Value::Table(super::Builtin::FileMethods.id()));
@@ -1149,7 +1150,7 @@ impl Lua {
             table.install_field(b"__tostring", Value::Native("reader.describe"));
             table.install_field(b"__gc", Value::Native("reader.finish"));
             table
-        });
+        };
         self.readers.file_metatable = Some(mt);
     }
 

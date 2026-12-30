@@ -151,6 +151,7 @@ mod test_memory;
 use storage::Table;
 
 type TableSlot = std::cell::LazyCell<Table>;
+type TableFactories = [fn() -> Table; Builtin::Os.id() + 1];
 
 // The initial arena is reserved before the first guest allocation.
 // Names for the original allocation order let lazy initializers refer
@@ -825,12 +826,7 @@ impl Lua {
             },
             modules: [0; 3],
             registry: 0,
-            tables: {
-                let mut tables = Vec::with_capacity(32);
-                let slots = Builtin::Os.id() + usize::from(command);
-                tables.resize_with(slots, TableSlot::default);
-                tables
-            },
+            tables: Vec::with_capacity(32),
             metatables: std::cell::LazyCell::new(|| HashMap::from(STREAMS)),
             primitive_metatables: [None; 7],
             functions: Vec::new(),
@@ -880,19 +876,27 @@ impl Lua {
             command_diagnostics: false,
             final_script: false,
         };
-        lua.init();
-        lua.init_string_metatable();
-        lua.open_io();
-        lua.open_package(command);
-        lua.open_registry();
+        // Assemble the functions before writing the arena. A LazyCell
+        // contains space for a whole Table, and replacing one also needs
+        // to check whether the previous table requires a destructor.
+        let mut factories: TableFactories = [Table::new; Builtin::Os.id() + 1];
+        lua.init(&mut factories);
+        lua.init_string_metatable(&mut factories);
+        lua.open_io(&mut factories);
+        lua.open_package(&mut factories, command);
+        lua.open_registry(&mut factories);
         if command {
-            lua.install_command_defaults();
+            lua.install_command_defaults(&mut factories);
         }
+        let slots = Builtin::Os.id() + usize::from(command);
+        lua.tables
+            .extend(factories[..slots].iter().copied().map(TableSlot::new));
         lua
     }
 
-    fn init(&mut self) {
-        self.tables[0] = self.initial_globals.slot();
+    #[inline]
+    fn init(&self, factories: &mut TableFactories) {
+        factories[0] = self.initial_globals.factory();
         fn utf8_constants(table: &mut Table) {
             let pattern = b"[\0-\x7f\xc2-\xfd][\x80-\xbf]*";
             let key = Key::literal(b"charpattern");
@@ -910,13 +914,13 @@ impl Lua {
         macro_rules! library {
             ($slot:ident $(; $finish:ident)?) => {{
                 const LIBRARY: &Library = library(Builtin::$slot.id()).unwrap();
-                self.tables[Builtin::$slot.id()] = TableSlot::new(|| {
+                factories[Builtin::$slot.id()] = || {
                     let mut table = Table::new();
                     table.reserve_fields(LIBRARY.hint);
                     table.install_natives(LIBRARY.name.len() + 1, LIBRARY.fields);
                     $($finish(&mut table);)?
                     table
-                })
+                }
             }};
         }
         library!(Math; math_constants);
@@ -4725,6 +4729,20 @@ print(temps())
             assert!(TableSlot::get(&vm.tables[0]).is_some());
         }
         Ok(())
+    }
+
+    #[test]
+    fn bootstrap_factories_populate_only_the_reserved_prefix() {
+        for (vm, command) in [(Lua::new(), false), (Lua::new_command(), true)] {
+            assert_eq!(vm.tables.len(), Builtin::Os.id() + usize::from(command));
+            assert!(vm.tables.iter().all(|slot| TableSlot::get(slot).is_none()));
+            for (id, slot) in vm.tables.iter().enumerate() {
+                let empty = [Builtin::Stdout, Builtin::Stderr, Builtin::Preload]
+                    .iter()
+                    .any(|entry| entry.id() == id);
+                assert_eq!(TableSlot::force(slot).len() == 0, empty, "slot {id}");
+            }
+        }
     }
 
     #[test]

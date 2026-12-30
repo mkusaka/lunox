@@ -282,10 +282,14 @@ impl Globals {
     }
 
     pub(super) fn slot(self) -> super::TableSlot {
+        super::TableSlot::new(self.factory())
+    }
+
+    pub(super) fn factory(self) -> fn() -> Table {
         match self {
-            Self::Embedded => super::TableSlot::new(|| Self::Embedded.materialize()),
-            Self::Command => super::TableSlot::new(|| Self::Command.materialize()),
-            Self::Arguments => super::TableSlot::new(|| Self::Arguments.materialize()),
+            Self::Embedded => || Self::Embedded.materialize(),
+            Self::Command => || Self::Command.materialize(),
+            Self::Arguments => || Self::Arguments.materialize(),
         }
     }
 

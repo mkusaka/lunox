@@ -24,10 +24,27 @@ impl Labels {
                 Rc::new(visible.to_vec())
             };
         }
+        self.long(visible, name.as_ptr().addr() as u32)
+    }
+
+    // lua_pushstring sees a short_src buffer in the current lua_Debug.
+    // Only the low address bits select a row. They are implementation
+    // dependent, including across different call depths.
+    #[inline(never)]
+    pub(super) fn short_src(&mut self, text: Vec<u8>) -> Rc<Vec<u8>> {
+        if text.len() <= crate::chunk::MAX_SHORT_STRING {
+            return Rc::new(text);
+        }
+        let mut buffer = [0u8; 60];
+        buffer[..text.len()].copy_from_slice(&text);
+        self.long(&buffer[..text.len()], buffer.as_ptr().addr() as u32)
+    }
+
+    fn long(&mut self, visible: &[u8], address: u32) -> Rc<Vec<u8>> {
         let rows = self
             .0
             .get_or_insert_with(|| Box::new(std::array::from_fn(|_| Row::default())));
-        let row = &mut rows[label_row(name.as_ptr().addr() as u32)];
+        let row = &mut rows[label_row(address)];
         for entry in row.iter() {
             if let Some(cached) = entry.upgrade()
                 && cached.as_slice() == visible
@@ -60,6 +77,17 @@ mod tests {
         drop(first);
         assert!(weak.upgrade().is_none());
         assert_eq!(labels.intern(&long), long);
+    }
+
+    #[test]
+    fn debug_fields_preserve_content_and_skip_short_cache_entries() {
+        let mut labels = Labels::default();
+        for n in 0..=59 {
+            let bytes = vec![b'x'; n];
+            let value = labels.short_src(bytes.clone());
+            assert_eq!(*value, bytes);
+            assert_eq!(labels.0.is_none(), n <= 40);
+        }
     }
 
     #[test]

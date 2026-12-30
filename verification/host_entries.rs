@@ -1,6 +1,8 @@
 //! The C host reserves negative handles for static trampoline addresses.
 //! A closure's entry and its mutable upvalue cell are separate identities.
 use vstd::prelude::*;
+#[path = "loaded_name.rs"]
+mod loaded_name;
 
 verus! {
     // C's point2uint discards high bits before the remainder.
@@ -36,6 +38,22 @@ verus! {
         }
     }
 
+    fn pick_label(row:LabelPair,live:(bool,bool),key:u64,new_id:u64)
+        -> (out:(LabelPair,u64,bool))
+        ensures
+            out==label_access(row,live,key,new_id),
+            out.2 ==> out.0==row,
+            !out.2 ==> out.1==new_id && out.0.1==row.0,
+    {
+        if let Some((k,id))=row.0 {
+            if live.0 && k==key {return (row,id,true);}
+        }
+        if let Some((k,id))=row.1 {
+            if live.1 && k==key {return (row,id,true);}
+        }
+        ((Some((key,new_id)),row.0),new_id,false)
+    }
+
     fn cache_label(rows:&mut Vec<LabelPair>,address:u32,live:(bool,bool),key:u64,new_id:u64)
         -> (out:(u64,bool))
         requires old(rows).len()==53,
@@ -50,20 +68,77 @@ verus! {
     {
         let i=label_row(address);
         let row=rows[i];
-        if let Some((k,id))=row.0 {
-            if live.0 && k==key {
-                assert(rows@.update(i as int,row) =~= rows@);
-                return (id,true);
-            }
+        let (next,id,hit)=pick_label(row,live,key,new_id);
+        if hit {
+            assert(rows@.update(i as int,row) =~= rows@);
+        } else {
+            rows.set(i,next);
         }
-        if let Some((k,id))=row.1 {
-            if live.1 && k==key {
-                assert(rows@.update(i as int,row) =~= rows@);
-                return (id,true);
+        (id,hit)
+    }
+
+    fn label_equal(bytes:&[u8],n:usize,slot:&[u8]) -> (out:bool)
+        requires n<=bytes.len(),
+        ensures out==(bytes@.take(n as int)==slot@),
+    {
+        if n!=slot.len() {return false;}
+        let mut i=0usize;
+        while i<n
+            invariant
+                i<=n<=bytes.len(),n==slot.len(),
+                forall |j:int| 0<=j<i ==> #[trigger] bytes@[j]==slot@[j],
+            decreases n-i
+        {
+            if bytes[i]!=slot[i] {
+                assert(bytes@.take(n as int)[i as int]==bytes@[i as int]);
+                return false;
             }
+            i+=1;
         }
-        rows.set(i,(Some((key,new_id)),row.0));
-        (new_id,false)
+        assert(bytes@.take(n as int) =~= slot@);
+        true
+    }
+
+    // A lookup only observes equality with this one visible prefix.
+    // Encode it as one and every unequal slot as zero for this probe.
+    spec fn slot_view(visible:Seq<u8>,bytes:Seq<u8>,id:Option<u64>) -> LabelSlot {
+        match id {
+            Some(owner)=>Some((if visible==bytes {1u64} else {0u64},owner)),
+            None=>None,
+        }
+    }
+
+    fn label_slot(bytes:&[u8],n:usize,slot:&[u8],id:Option<u64>) -> (out:LabelSlot)
+        requires n<=bytes.len(),
+        ensures out==slot_view(bytes@.take(n as int),slot@,id),
+    {
+        if let Some(owner)=id {
+            Some((if label_equal(bytes,n,slot) {1u64} else {0u64},owner))
+        } else {None}
+    }
+
+    fn probe_label(bytes:&[u8],direct:u64,new_id:u64,first:&[u8],second:&[u8],
+                   ids:(Option<u64>,Option<u64>),live:(bool,bool))
+        -> (out:(usize,Option<LabelPair>,u64,bool))
+        ensures ({
+            let n=out.0 as int;
+            let prefix=bytes@.take(n);
+            let row=(slot_view(prefix,first@,ids.0),slot_view(prefix,second@,ids.1));
+            let next=label_access(row,live,1u64,new_id);
+            &&& loaded_name::c_length(bytes@,n)
+            &&& n<=40 ==> out.1.is_none() && !out.3
+                && out.2==(if n==bytes.len() {direct} else {new_id})
+            &&& n>40 ==> out.1==Some(next.0) && out.2==next.1 && out.3==next.2
+        }),
+    {
+        let n=loaded_name::visible_len(bytes);
+        if n<=40 {
+            return (n,None,if n==bytes.len() {direct} else {new_id},false);
+        }
+        let a=label_slot(bytes,n,first,ids.0);
+        let b=label_slot(bytes,n,second,ids.1);
+        let (row,id,hit)=pick_label((a,b),live,1u64,new_id);
+        (n,Some(row),id,hit)
     }
 
     // Two live owners share a row. Looking up the older one must

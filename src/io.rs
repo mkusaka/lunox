@@ -83,15 +83,16 @@ impl Lua {
         self.stderr = Some(Box::new(stream));
     }
 
-    pub(super) fn open_io(&mut self) {
+    #[inline]
+    pub(super) fn open_io(&mut self, factories: &mut super::TableFactories) {
         use super::Builtin;
         let module = Builtin::Io.id();
         let stdout = Builtin::Stdout.id();
         let stderr = Builtin::Stderr.id();
         self.stdout_id = stdout;
         self.readers.stderr_id = Some(stderr);
-        self.create_file_metatable();
-        self.tables[module] = super::TableSlot::new(|| {
+        self.create_file_metatable(factories);
+        factories[module] = || {
             let mut table = super::Table::new();
             table.reserve_fields(6);
             table.install_field(b"stderr", Value::Userdata(Builtin::Stderr.id()));
@@ -101,7 +102,7 @@ impl Lua {
                 &["io.write", "io.output", "io.flush", "io.type"],
             );
             table
-        });
+        };
     }
 
     fn plain_text<'a>(&self, value: &'a Value, digits: &'a mut [u8; 20]) -> Option<&'a [u8]> {
