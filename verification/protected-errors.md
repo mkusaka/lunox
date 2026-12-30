@@ -2,7 +2,7 @@
 
 [The protected error proof](fragments/protected.rs) runs as part of
 [finalization.rs](finalization.rs). The source checker compares the
-executable bodies of four helpers with [coroutine.rs](../src/coroutine.rs).
+executable bodies of the core helpers with [coroutine.rs](../src/coroutine.rs).
 
 - The reverse boundary search finds the innermost protected activation,
   retaining its debug base. If it fails, no protection is present.
@@ -191,3 +191,15 @@ The two recovery paths then agree on the per-method errors, when another
 handler is selected, and the final value. This removes the need to supply
 precomputed handler outputs to the composed theorem. It still needs
 sufficient callback replies for the allowed attempts and stable ownership.
+
+### Recovery with mutable resource cells
+
+`recover_live` combines the retry and close traces with the live-cell
+projection. Given sorted registered addresses, present live targets,
+per-step heap snapshots, method lookup results and callback reports,
+the j-th close sees the corresponding cell from the j-th snapshot.
+The theorem checks its method, transferred error, whether another
+handler is needed, exact resource consumption and the final value on
+both paths. The projected stack in `project` arranges these observations
+in registration order for the reverse-pop model. The VM reads the cells
+lazily. The snapshots and method lookup results remain external inputs.

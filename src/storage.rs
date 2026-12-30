@@ -930,6 +930,62 @@ mod tests {
     }
 
     #[test]
+    fn retain_preserves_borrowed_cursors_across_multiple_deletions() -> Result<()> {
+        let names: [&[u8]; 6] = [b"", b"a", b"a\0", b"a\xff", b"a\x01", b"\xff"];
+        for indexed in [false, true] {
+            for mask in 0u16..256 {
+                let mut t = Table::new();
+                t.reserve_fields(names.len());
+                for (i, name) in names.iter().enumerate() {
+                    t.install_field(name, Value::Int(i as i64 + 2));
+                }
+                t.prepare_with(Growth::List(2), |_, _| Ok(()))?;
+                t.insert(Key::Int(1), Value::Int(0));
+                t.insert(Key::Int(2), Value::Int(1));
+                if indexed {
+                    t.ensure_index();
+                }
+                t.remove(&Key::literal(names[2]));
+                let keep = |i: usize| i != 4 && mask & (1 << i) != 0;
+                for pass in 0..2 {
+                    let mut visited = 0;
+                    t.retain(|_, value| {
+                        let Value::Int(i) = *value else {
+                            panic!("unexpected value")
+                        };
+                        visited += 1;
+                        keep(i as usize)
+                    });
+                    let live = (0..8).filter(|&i| keep(i)).count();
+                    assert_eq!(visited, if pass == 0 { 7 } else { live });
+                    assert_eq!(t.len(), live);
+                    assert_eq!(t.holes, (2..8).filter(|&i| !keep(i)).count());
+                    assert_eq!(t.index.is_empty(), !indexed);
+                    for i in 0..2 {
+                        assert_eq!(
+                            t.get(&Key::Int(i as i64 + 1)),
+                            keep(i).then_some(Value::Int(i as i64))
+                        );
+                    }
+                    for (i, name) in names.iter().enumerate() {
+                        let dynamic = name.to_vec();
+                        assert_eq!(
+                            t.get_name(&dynamic),
+                            keep(i + 2).then_some(Value::Int(i as i64 + 2))
+                        );
+                        let next = t.next(Some(Key::bytes(dynamic)))?.map(|(_, v)| v);
+                        assert_eq!(
+                            next,
+                            (i + 3..8).find(|&j| keep(j)).map(|j| Value::Int(j as i64))
+                        );
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn mixed_keys_survive_padding_and_migration() -> Result<()> {
         let mut table = Table::new();
         table.reserve_fields(16);

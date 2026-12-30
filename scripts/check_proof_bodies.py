@@ -941,7 +941,12 @@ def check(module, model, name):
         if dedent(schema) != dedent(model[0]):
             raise ValueError("review deferred lookup and normalized key domains")
         meta = (ROOT / "src/meta.rs").read_text()
+        byte_key = (ROOT / "src/byte_key.rs").read_text()
         for label, source, pattern in (
+            ("BYTE VIEW", byte_key, r"^    (?:pub\(super\) )?fn as_slice\(.*?^    \}"),
+            ("BYTE EQUALITY", byte_key, r"^    (?:pub\(super\) )?fn eq\(.*?^    \}"),
+            ("BYTE HASH", byte_key, r"^    (?:pub\(super\) )?fn hash<H: Hasher>\(.*?^    \}"),
+            ("RETAIN", rust, r"^    (?:pub\(super\) )?fn retain\(.*?^    \}"),
             ("LOOKUP", meta, r"^    (?:pub\(super\) )?fn lookup_op\(.*?^    \}"),
             ("ASSIGN", meta, r"^    (?:pub\(super\) )?fn assign_op\(.*?^    \}"),
             ("RAW SET", meta, r"^    pub\(super\) fn raw_set\(.*?^    \}"),

@@ -1865,4 +1865,173 @@ verus! {
     {
         borrowed_read(t,name);
     }
+
+    // BEGIN BYTE VIEW
+    // pub(super) fn as_slice(&self) -> &[u8] {
+    //     match self {
+    //         Self::Borrowed(s) => s,
+    //         Self::Shared(s) => s.as_slice(),
+    //     }
+    // }
+    // END BYTE VIEW
+
+    // BEGIN BYTE EQUALITY
+    // fn eq(&self, other: &Self) -> bool {
+    //     self.as_slice() == other.as_slice()
+    // }
+    // END BYTE EQUALITY
+
+    // BEGIN BYTE HASH
+    // fn hash<H: Hasher>(&self, state: &mut H) {
+    //     self.as_slice().hash(state);
+    // }
+    // END BYTE HASH
+
+    // BEGIN RETAIN
+    // pub(super) fn retain(&mut self, mut keep: impl FnMut(&Key, &Value) -> bool) {
+    //     self.materialize();
+    //     for (i, value) in self.array.iter_mut().enumerate() {
+    //         if *value != Value::Nil && !keep(&Key::Int(growth::slot_key(i)), value) {
+    //             self.live -= 1;
+    //             *value = Value::Nil;
+    //         }
+    //     }
+    //     for (key, value) in &mut self.sparse {
+    //         if *value != Value::Nil && !keep(key, value) {
+    //             self.holes += 1;
+    //             self.live -= 1;
+    //             *value = Value::Nil;
+    //         }
+    //     }
+    // }
+    // END RETAIN
+
+    // Any fixed hash projection on normalized keys is permitted. The
+    // bucket probe still compares complete keys and must ignore unrelated
+    // entries in the same bucket. No distinct-hash premise is needed.
+    type Projection = spec_fn(Key) -> int;
+
+    spec fn probe(keys:Fields,q:Key,h:Projection) -> Option<int>
+        decreases keys.len(),
+    {
+        if keys.len()==0 { None }
+        else if h(keys.last())==h(q) && keys.last()==q { Some(keys.len()-1) }
+        else { probe(keys.drop_last(),q,h) }
+    }
+
+    proof fn probe_refines(keys:Fields,q:Key,h:Projection)
+        ensures probe(keys,q,h)==find(build(keys),q),
+        decreases keys.len(),
+    {
+        if keys.len()>0 { probe_refines(keys.drop_last(),q,h); }
+    }
+
+    // Record the decisions of retain's stateful predicate by physical
+    // position. Bits at pre-existing holes do not affect the result.
+    type Decisions = Seq<bool>;
+    spec fn mask(vs:Values,keep:Decisions) -> Values
+        recommends vs.len()==keep.len(),
+    {
+        Seq::new(vs.len(),|i:int| if keep[i] { vs[i] } else { None })
+    }
+
+    spec fn removed(vs:Values,keep:Decisions) -> int
+        recommends vs.len()==keep.len()
+        decreases vs.len(),
+    {
+        if vs.len()==0 { 0 } else {
+            removed(vs.drop_last(),keep.drop_last()) +
+                if keep.last() { 0 } else { present(vs.last()) }
+        }
+    }
+
+    proof fn count_mask(vs:Values,keep:Decisions)
+        requires vs.len()==keep.len(),
+        ensures
+            0<=removed(vs,keep)<=occupied(vs),
+            occupied(mask(vs,keep))+removed(vs,keep)==occupied(vs),
+        decreases vs.len(),
+    {
+        if vs.len()>0 {
+            count_mask(vs.drop_last(),keep.drop_last());
+            assert(mask(vs,keep).drop_last() =~= mask(vs.drop_last(),keep.drop_last()));
+            assert(mask(vs,keep).last()==if keep.last() { vs.last() } else { None });
+        }
+    }
+
+    spec fn retain_sparse(s:State,keep:Decisions) -> State {
+        State {values:mask(s.values,keep),..s}
+    }
+
+    spec fn kept(s:State,keep:Decisions,q:Key) -> bool {
+        match find(build(s.keys),q) {
+            None => false,
+            Some(i) => keep[i],
+        }
+    }
+
+    proof fn sparse_filter(s:State,keep:Decisions,q:Key)
+        requires valid(s),keep.len()==s.values.len(),
+        ensures
+            valid(retain_sparse(s,keep)),
+            observe(retain_sparse(s,keep),q)==if kept(s,keep,q) { observe(s,q) } else { None },
+    {
+        let next=retain_sparse(s,keep);
+        index_refines_scan(s.keys,q);
+        deferred_read(s,q);
+        deferred_read(next,q);
+        if let Some(i)=scan(s.keys,q) {
+            assert(next.values[i]==if keep[i] { s.values[i] } else { None });
+        }
+    }
+
+    spec fn retain(t:Mixed,d:Decisions,s:Decisions) -> Mixed {
+        Mixed {array:mask(t.array,d),sparse:retain_sparse(t.sparse,s)}
+    }
+
+    spec fn selected(t:Mixed,d:Decisions,s:Decisions,q:Key) -> bool {
+        if dense(t,q) { d[offset(q)] } else { kept(t.sparse,s,q) }
+    }
+
+    proof fn retain_refines(t:Mixed,d:Decisions,s:Decisions,q:Key)
+        requires coherent(t),d.len()==t.array.len(),s.len()==t.sparse.values.len(),
+        ensures ({
+            let next=retain(t,d,s);
+            coherent(next) &&
+            get(next,q)==(if selected(t,d,s,q) { get(t,q) } else { None }) &&
+            live(next)+removed(t.array,d)+removed(t.sparse.values,s)==live(t) &&
+            holes(next.sparse)==holes(t.sparse)+removed(t.sparse.values,s) &&
+            next.sparse.keys==t.sparse.keys && next.sparse.indexed==t.sparse.indexed
+        }),
+    {
+        let next=retain(t,d,s);
+        sparse_filter(t.sparse,s,q);
+        count_mask(t.array,d);
+        count_mask(t.sparse.values,s);
+        assert forall|k:Key| #[trigger] dense(next,k) implies observe(next.sparse,k).is_none() by {
+            assert(dense(t,k));
+            sparse_filter(t.sparse,s,k);
+        }
+    }
+
+    proof fn borrowed_after_filter(t:Cached,d:Decisions,s:Decisions,name:Seq<u8>,h:Projection)
+        requires safe_cache(t,name),d.len()==t.table.array.len(),s.len()==t.table.sparse.values.len(),
+        ensures ({
+            let next=retain(t.table,d,s);
+            let q=Key::Bytes(name);
+            let slot=probe(next.sparse.keys,q,h);
+            slot==name_slot(t.table,name) && slot==name_slot(next,name) &&
+            read(next.sparse.values,slot)==(if selected(t.table,d,s,q) {
+                get(t.table,q)
+            } else { None }) &&
+            safe_cache(Cached { table:next,..t },name)
+        }),
+    {
+        let q=Key::Bytes(name);
+        let next=retain(t.table,d,s);
+        retain_refines(t.table,d,s,q);
+        probe_refines(next.sparse.keys,q,h);
+        index_refines_scan(next.sparse.keys,q);
+        borrowed_read(next,name);
+    }
 }

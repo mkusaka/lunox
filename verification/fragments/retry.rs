@@ -232,3 +232,70 @@ fn recover(stack:&mut super::CloseStack,handler:Value,initial:&Fault,ms:&[Method
     super::ordinary::agree(stack,handler,recovery,thread,finalizing,error,&reports)
 }
 }
+
+verus! {
+proof fn at(ms:Seq<Method>,d:usize,exhausted:Value,j:int,n:nat)
+    requires 0<=j<n<=ms.len(),
+    ensures plan(ms,d,exhausted,n).len()==n, plan(ms,d,exhausted,n)[j]==report(ms[j],d,exhausted),
+    decreases n,
+{
+    if n>1 {
+        if j+1<n { at(ms,d,exhausted,j,(n-1) as nat); }
+        else { at(ms,d,exhausted,0,(n-1) as nat); }
+    } else {
+        assert(plan(ms,d,exhausted,0).len()==0);
+    }
+}
+
+// The stack now contains live cell identities, not pre-selected method
+// arguments. The j-th callback observes the heap at that same step.
+fn recover_live(stack:&mut super::CloseStack,current:&[crate::Slot],heaps:&[Vec<Value>],
+                handler:Value,initial:&Fault,ms:&[Method],entry:usize,recovery:usize,
+                thread:usize,finalizing:bool,overflow:Value,exhausted:Value)
+    -> (out:Option<(Vec<(bool,Value)>,Vec<super::Call>,Value)>)
+    requires
+        old(stack).registers.len()==old(stack).values.len()==ms.len()<usize::MAX,
+        ms.len()<=heaps.len(),
+        crate::sorted(old(stack).registers@),crate::live_close::ready(current@,heaps@),
+        forall |j:int| 0<=j<old(stack).registers.len() ==>
+            #[trigger] old(stack).registers@[j]<current.len(),
+        initial.replies.len()>=capacity(entry as int),
+        forall |j:int| 0<=j<ms.len() && (#[trigger] ms@[j]).fault.is_some() ==>
+            ms@[j].fault.unwrap().replies.len()>=capacity(recovery as int),
+    ensures
+        out.is_some(), final(stack).registers.len()==0, final(stack).values.len()==0,
+        ({
+            let initial=handled(*initial,entry,exhausted);
+            let reports=plan(ms@,recovery,exhausted,ms@.len());
+            let (events,calls,result)=out.unwrap();
+            &&& events.len()==ms.len()+1 && calls.len()==ms.len()
+            &&& events@.last().1==result && events@[0].0
+            &&& result==super::latest(initial,reports,reports.len()).handled
+            &&& forall |j:int| 0<=j<ms.len() ==> (
+                #[trigger] calls@[j].value==crate::live_close::sample(old(stack).registers@,current@,heaps@,j)
+                && calls@[j].method==super::target(ms@[j].target)
+                && calls@[j].error==super::latest(initial,reports,j as nat).handled
+                && events@[j].1==calls@[j].error
+                && events@[j+1].0==ms@[j].fault.is_some())
+        }),
+{
+    let mut live=crate::live_close::project(stack,current,heaps)?;
+    let ghost items=live.values@;
+    let (events,calls,result)=recover(&mut live,handler,initial,ms,entry,recovery,
+                                       thread,finalizing,overflow,exhausted)?;
+    let ghost reports=plan(ms@,recovery,exhausted,ms@.len());
+    let ghost start=handled(*initial,entry,exhausted);
+    assert forall |j:int| 0<=j<ms.len() implies (
+        #[trigger] calls@[j].value==crate::live_close::sample(old(stack).registers@,current@,heaps@,j)
+        && calls@[j].method==super::target(ms@[j].target)
+        && calls@[j].error==super::latest(start,reports,j as nat).handled
+        && events@[j].1==calls@[j].error
+        && events@[j+1].0==ms@[j].fault.is_some()) by {
+        at(ms@,recovery,exhausted,j,ms@.len());
+        assert(calls@[j].method==super::target(reports[j].method));
+        assert(events@[j].1==calls@[j].error);
+        assert(calls@[j].value==items[items.len()-1-j]);
+    }
+    Some((events,calls,result))
+}
+}

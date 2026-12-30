@@ -1265,7 +1265,10 @@ resume iteration from an integer slot, consistent with Lua's
 `findindex`. A second harness checks round trips for booleans, reference
 IDs, light userdata and two representative native names, and rejection
 of nil. Kani compares borrowed and shared byte names of independent
-lengths up to four, with arbitrary bytes. Verus proves the borrowed
+lengths up to four, with arbitrary bytes. A separate harness compares
+the entire sequence of hasher writes, including lengths and payloads,
+for a borrowed lookup and the owned key with the same bounded bytes.
+Verus proves the borrowed
 query uses an in-range slot and returns the ordinary table read for
 arbitrary byte sequences, assuming the map's byte equality contract.
 The model schema is checked against the runtime key enum.
@@ -1319,6 +1322,17 @@ a populated lower bound (or zero) and a missing upper bound without
 assuming monotonicity. The checker pins `Lua::len` and the borrowed
 byte-key query, and requires stored keys to have static lifetime.
 A border need not be unique for tables with holes.
+
+For every deterministic projection of normalized keys, filtering by
+hash before comparing keys preserves the reference lookup, even if
+all keys share one hash. The checker pins the byte view, equality,
+hashing, and `Table::retain`. Its model records the predicate's decisions
+by slot. Simultaneous deletion preserves every surviving value, the
+sparse cursor positions, and the soundness of cached absence. The live
+and sparse hole counts change exactly once per newly removed value.
+Runtime tests cover 256 masks before and after indexing, each applied
+twice with a pre-existing hole. This does not verify standard-library
+hash table internals.
 
 The [call redirect proof](redirect.rs) checks the four-bit redirect
 counter and the ordering of all receivers before the original arguments.

@@ -43,16 +43,16 @@ verus! {
 }
 
 verus! {
-spec fn covers(heap:Seq<Value>,slot:Slot) -> bool {
+pub(super) open spec fn covers(heap:Seq<Value>,slot:Slot) -> bool {
     slot is Token && slot->Token_0 < heap.len() && slot->Token_0 <= usize::MAX
 }
 
-spec fn ready(current:Seq<Slot>,heaps:Seq<Vec<Value>>) -> bool {
+pub(super) open spec fn ready(current:Seq<Slot>,heaps:Seq<Vec<Value>>) -> bool {
     forall |j:int,k:int| 0<=j<current.len() && 0<=k<heaps.len() ==>
         covers(#[trigger] heaps[k]@,#[trigger] current[j])
 }
 
-spec fn sample(regs:Seq<usize>,current:Seq<Slot>,heaps:Seq<Vec<Value>>,j:int) -> Value {
+pub(super) open spec fn sample(regs:Seq<usize>,current:Seq<Slot>,heaps:Seq<Vec<Value>>,j:int) -> Value {
     let reg=regs[regs.len()-1-j];
     let slot=current[reg as int];
     heaps[j]@[slot->Token_0 as int]
@@ -123,5 +123,46 @@ fn observe(stack:&mut CloseStack,base:usize,current:&[Slot],heaps:&[Vec<Value>])
     }
     assert(observed(regs,base,current@,heaps@,results@));
     Some(results)
+}
+}
+
+verus! {
+// Re-index the observations for a stack that pops from the end. This
+// is a projection used by the recovery proof, not a runtime allocation.
+pub(super) fn project(stack:&mut CloseStack,current:&[Slot],heaps:&[Vec<Value>])
+    -> (out:Option<CloseStack>)
+    requires
+        old(stack).registers.len()==old(stack).values.len()<=heaps.len(),
+        sorted(old(stack).registers@),ready(current@,heaps@),
+        forall |j:int| 0<=j<old(stack).registers.len() ==>
+            #[trigger] old(stack).registers@[j]<current.len(),
+    ensures
+        out.is_some(), final(stack).registers.len()==0, final(stack).values.len()==0,
+        out.unwrap().registers@==old(stack).registers@,
+        out.unwrap().values.len()==old(stack).registers.len(),
+        forall |j:int| 0<=j<old(stack).registers.len() ==>
+            #[trigger] out.unwrap().values@[j]==sample(old(stack).registers@,current@,heaps@,
+                old(stack).registers.len()-1-j),
+{
+    let registers=stack.registers.clone();
+    let mut order=observe(stack,0,current,heaps)?;
+    if stack.registers.len()!=0 {
+        assert(old(stack).registers@[0]<0);
+    }
+    let mut values=Vec::new();
+    while !order.is_empty()
+        invariant
+            values.len()+order.len()==registers.len(),
+            forall |j:int| 0<=j<order.len() ==>
+                #[trigger] order@[j]==sample(registers@,current@,heaps@,j),
+            forall |j:int| 0<=j<values.len() ==>
+                #[trigger] values@[j]==sample(registers@,current@,heaps@,registers.len()-1-j),
+        decreases order.len(),
+    {
+        let item=order.pop()?;
+        assert(item==sample(registers@,current@,heaps@,order.len() as int));
+        values.push(item);
+    }
+    Some(CloseStack{registers,values})
 }
 }

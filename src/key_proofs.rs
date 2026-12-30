@@ -95,3 +95,49 @@ fn borrowed_names_use_byte_equality() {
     assert!(view.as_slice() == &left[..n]);
     assert!(stored.as_slice() == &right[..m]);
 }
+
+// Record complete Hasher::write boundaries as well as payloads. Equality
+// of finish() alone could hide a different hash input.
+#[kani::proof]
+#[kani::unwind(10)]
+fn borrowed_hash_input_matches_owned() {
+    use super::{KeyRef, byte_key::ByteKey};
+    use std::hash::{Hash, Hasher};
+
+    #[derive(Default)]
+    struct Input {
+        stream: [u8; 32],
+        end: usize,
+    }
+
+    impl Hasher for Input {
+        fn write(&mut self, bytes: &[u8]) {
+            let start = self.end + 1;
+            let end = start + bytes.len();
+            assert!(end <= self.stream.len());
+            self.stream[self.end] = bytes.len() as u8;
+            self.stream[start..end].copy_from_slice(bytes);
+            self.end = end;
+        }
+
+        fn finish(&self) -> u64 {
+            self.end as u64
+        }
+    }
+
+    let name = kani::any::<[u8; 4]>();
+    let len = kani::any::<usize>();
+    kani::assume(len <= name.len());
+    let borrowed = KeyRef::Bytes(ByteKey::Borrowed(&name[..len]));
+    let shared = Key::bytes(name[..len].to_vec());
+    let mut probe = Input::default();
+    let mut stored = Input::default();
+    borrowed.hash(&mut probe);
+    shared.hash(&mut stored);
+    assert!(stored.end > len);
+    assert!(probe.end == stored.end);
+    let i = usize::from(kani::any::<u8>());
+    if i < stored.end {
+        assert!(probe.stream[i] == stored.stream[i]);
+    }
+}
