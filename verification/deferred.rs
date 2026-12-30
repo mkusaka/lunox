@@ -291,10 +291,12 @@ verus! {
     // }
     // let i = *self.index.entry(key.clone()).or_insert(self.sparse.len());
     // if i == self.sparse.len() {
+    //     self.newindex_unknown = true;
     //     self.sparse.push((key, value));
     //     self.live += 1;
     // } else {
     //     if self.sparse[i].1 == Value::Nil {
+    //         self.newindex_unknown = true;
     //         self.live += 1;
     //         self.holes -= 1;
     //     }
@@ -1376,7 +1378,19 @@ verus! {
     //                 let Value::Table(id) = base else {
     //                     return Err(index_error(&base));
     //                 };
-    //                 self.checked_set(id, slot?, value)?;
+    //                 let mut cached = true;
+    //                 if let Some(&mt) = self.metatables.get(&id) {
+    //                     cached = !self.tables[mt].newindex_unknown;
+    //                     self.tables[mt].newindex_unknown = false;
+    //                 }
+    //                 let key = slot?;
+    //                 // A slow assignment invalidates the target's own
+    //                 // cache. New sparse fields also invalidate in insert.
+    //                 let invalidate = !cached
+    //                     || (matches!(key, Key::Bytes(_)) && value != Value::Nil)
+    //                     || !self.tables[id].fast_vacancy(&key, value == Value::Nil);
+    //                 self.checked_set(id, key, value)?;
+    //                 self.tables[id].newindex_unknown |= invalidate;
     //                 return Ok(Operation::Ready(Value::Nil));
     //             }
     //             Some(f @ (Value::Function(_) | Value::Native(_))) => {
@@ -1393,7 +1407,10 @@ verus! {
     //             self.set(id, key, value);
     //             return Ok(Operation::Ready(Value::Nil));
     //         }
-    //         if self.metamethod(&Value::Table(id), "__newindex").is_none()
+    //         if self
+    //             .metatables
+    //             .get(&id)
+    //             .is_none_or(|&mt| !self.tables[mt].newindex_unknown)
     //             && self.tables[id].fast_vacancy(&key, value == Value::Nil)
     //         {
     //             self.checked_set(id, key, value)?;
@@ -1420,16 +1437,175 @@ verus! {
 
     // BEGIN FAST VACANCY
     // pub(super) fn fast_vacancy(&self, key: &Key, erase: bool) -> bool {
-    //     if let Some(i) = Self::offset(key) {
-    //         return i < self.array.capacity();
-    //     }
-    //     matches!(key, Key::Bytes(s) if s.as_slice().len() <= crate::chunk::MAX_SHORT_STRING)
-    //         && (erase
-    //             || (self.sparse.len() < self.sparse.capacity()
-    //                 && self.sparse.len() < self.index.capacity()
-    //                 && self.sparse_slot(key).is_none()))
+    //     let bytes = match key {
+    //         Key::Bytes(s) => Some(s.as_slice().len()),
+    //         _ => None,
+    //     };
+    //     fast_placement(
+    //         Self::offset(key),
+    //         bytes,
+    //         erase,
+    //         self.array.capacity(),
+    //         (
+    //             self.sparse.len(),
+    //             self.sparse.capacity(),
+    //             self.index.capacity(),
+    //         ),
+    //         !erase && bytes.is_some() && self.sparse_slot(key).is_none(),
+    //     )
     // }
     // END FAST VACANCY
+
+    mod chunk {
+        pub(crate) const MAX_SHORT_STRING: usize = 40;
+    }
+
+    fn fast_placement(
+        offset: Option<usize>,
+        bytes: Option<usize>,
+        erase: bool,
+        array: usize,
+        sparse: (usize, usize, usize),
+        vacant: bool,
+    ) -> (out: bool)
+        ensures out==match offset {
+            Some(i) => i<array,
+            None => match bytes {
+                Some(n) => n<=40 && (erase || (sparse.0<sparse.1 && sparse.0<sparse.2 && vacant)),
+                None => false,
+            },
+        },
+    {
+        // START RUST
+        if let Some(i) = offset {
+            return i < array;
+        }
+        let (len, entries, index) = sparse;
+        matches!(bytes, Some(n) if n <= crate::chunk::MAX_SHORT_STRING)
+            && (erase || (len < entries && len < index && vacant))
+        // END RUST
+    }
+
+    struct Capacity { array:nat, entries:nat, index:nat }
+
+    spec fn fits(t:Mixed,k:Key,v:Option<int>,c:Capacity) -> bool {
+        match k {
+            Key::Int(i) => 1<=i<=c.array,
+            Key::Bytes(bytes) => bytes.len()<=40 && (v.is_none() || (
+                t.sparse.keys.len()<c.entries && t.sparse.keys.len()<c.index &&
+                !build(t.sparse.keys).contains_key(k)
+            )),
+            _ => false,
+        }
+    }
+
+    // A fast write cannot require enlarging the array, entry vector or
+    // index. A tombstone may still be indexed, so count keys, not lives.
+    proof fn fits_without_growth(t:Mixed,k:Key,v:Option<int>,c:Capacity)
+        requires
+            coherent(t),t.array.len()<=c.array,c.array<=i64::MAX,
+            t.sparse.keys.len()<=c.entries,t.sparse.keys.len()<=c.index,
+            fits(t,k,v,c),
+        ensures ({
+            let after=advance(t,Update::Write(k,v,0,c.array,t.sparse.keys.len()==c.entries));
+            after.array.len()<=c.array && after.sparse.keys.len()<=c.entries &&
+                after.sparse.keys.len()<=c.index
+        }),
+    {
+        let full=t.sparse.keys.len()==c.entries;
+        let ready=prepare_write(t,k,v,c.array,full);
+        let after=modify(ready,k,v,0);
+        if v.is_none() {
+            assert(ready==t);
+            assert(after.sparse.keys==t.sparse.keys);
+        } else if k is Bytes {
+            assert(ready==t);
+            assert(!build(t.sparse.keys).contains_key(k));
+            assert(after.sparse.keys.len()==t.sparse.keys.len()+1);
+        } else {
+            assert(k is Int);
+            if offset(k)>=t.array.len() {
+                let n=(offset(k)+1-t.array.len()) as nat;
+                pad_prefix(t,n,k);
+                grow_keys(t,n);
+            }
+            assert(dense(ready,k));
+        }
+    }
+
+    proof fn grow_keys(t:Mixed,n:nat)
+        ensures grow(t,n).sparse.keys==t.sparse.keys,
+        decreases n,
+    {
+        if n>0 { grow_keys(t,(n-1) as nat); }
+    }
+
+    // The arguments passed by Table::fast_vacancy are projections of
+    // the actual key, the optional tombstone index and the reservations.
+    proof fn placement_refines(t:Mixed,k:Key,v:Option<int>,c:Capacity,
+                               i:Option<usize>,bytes:Option<usize>,vacant:bool)
+        requires
+            valid(t.sparse),
+            i==if 0<=offset(k)<=usize::MAX { Some(offset(k) as usize) } else { None },
+            bytes==match k {
+                Key::Bytes(s) => Some(s.len() as usize),
+                _ => None,
+            },
+            match k { Key::Bytes(s) => s.len()<=usize::MAX, _ => true },
+            c.array<=usize::MAX,
+            vacant==(!v.is_none() && bytes.is_some() && !build(t.sparse.keys).contains_key(k)),
+        ensures fits(t,k,v,c)==match i {
+            Some(n) => n<c.array,
+            None => match bytes {
+                Some(n) => n<=40 && (v.is_none() || (
+                    t.sparse.keys.len()<c.entries && t.sparse.keys.len()<c.index && vacant
+                )),
+                None => false,
+            },
+        },
+    {
+        match k { Key::Int(_)=>{},Key::Bytes(_)=>{},_=>{} }
+    }
+
+    // A metatable can answer a negative __newindex query without a
+    // handler probe only after construction or a known missing lookup.
+    // The bool carried by an event is the handler presence after it.
+    struct Cache { handler:bool, unknown:bool }
+    enum Event {
+        MissingLookup,
+        Invalidate(bool),
+        EraseHandler,
+        Unrelated,
+    }
+
+    spec fn transition(c:Cache,e:Event) -> Cache {
+        match e {
+            Event::MissingLookup => if c.handler { c } else { Cache {unknown:false,..c} },
+            Event::Invalidate(present) => Cache { handler:present, unknown:true },
+            Event::EraseHandler => Cache {handler:false,..c},
+            Event::Unrelated => c,
+        }
+    }
+
+    spec fn flags(events:Seq<Event>) -> Cache
+        decreases events.len(),
+    {
+        if events.len()==0 { Cache {handler:false,unknown:false} }
+        else { transition(flags(events.drop_last()),events.last()) }
+    }
+
+    proof fn cache_sound(events:Seq<Event>)
+        ensures !flags(events).unknown ==> !flags(events).handler,
+        decreases events.len(),
+    {
+        if events.len()>0 {
+            cache_sound(events.drop_last());
+            match events.last() {
+                Event::MissingLookup=>{},Event::Invalidate(_)=>{},
+                Event::EraseHandler=>{},Event::Unrelated=>{},
+            }
+        }
+    }
 
     // A target is a table or another value with its two raw handlers.
     // Method selection does not execute guest code. The original key
@@ -1439,7 +1615,8 @@ verus! {
         table:Option<Mixed>,
         index:Handler,
         newindex:Handler,
-        fast_vacancy:spec_fn(Key,Option<int>) -> bool,
+        capacity:Capacity,
+        cached_absent:bool,
     }
     type Targets = spec_fn(int) -> Target;
     enum Access { Read, Write(Option<int>) }
@@ -1498,14 +1675,14 @@ verus! {
     }
 
     // A redirect ends in a raw probe, even when no more handlers
-    // may be inspected. The physical fast-placement predicate is a
-    // parameter because the two allocators may have different space.
+    // may be inspected. An absent key requires both a known missing
+    // handler and an available fast placement in the current storage.
     spec fn final_probe(t:Target,id:int,q:Query) -> Reply {
         if raw(t,q).is_some() { direct(t,id,q) }
         else {
             match (t.table,t.newindex,q.slot,q.access) {
-                (Some(_),Handler::Missing,Some(k),Access::Write(v))
-                    if (t.fast_vacancy)(k,v) => Reply::Commit(id,k,v),
+                (Some(table),Handler::Missing,Some(k),Access::Write(v))
+                    if t.cached_absent && fits(table,k,v,t.capacity) => Reply::Commit(id,k,v),
                 _ => Reply::Limit,
             }
         }

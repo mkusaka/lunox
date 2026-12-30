@@ -59,6 +59,31 @@ static int float_cursor(lua_State *L) {
     return 0;
 }
 
+/* Raw integer writes preserve the negative handler cache. A generic
+ * raw assignment invalidates it even when its key is an integer. */
+static void redirect_cache(lua_State *L) {
+    assert(luaL_dostring(L,
+        "local m={} local sink=setmetatable(table.create(2,0),m) "
+        "local t=sink for i=1,2000 do t=setmetatable({}, {__newindex=t}) end "
+        "return m, function() t[1]=nil end, function() sink[2]=1 end")==LUA_OK);
+    lua_pushinteger(L,11);
+    lua_rawseti(L,1,1);
+    lua_pushvalue(L,2);
+    assert(lua_pcall(L,0,0,0)==LUA_OK);
+    lua_pushinteger(L,1);
+    lua_pushinteger(L,12);
+    lua_rawset(L,1);
+    lua_pushvalue(L,2);
+    assert(lua_pcall(L,0,0,0)==LUA_ERRRUN);
+    assert(strstr(lua_tostring(L,-1),"'__newindex' chain too long; possible loop"));
+    lua_pop(L,1);
+    lua_pushvalue(L,3);
+    lua_call(L,0,0);
+    lua_pushvalue(L,2);
+    assert(lua_pcall(L,0,0,0)==LUA_OK);
+    lua_pop(L,3);
+}
+
 static void check_cursors(lua_State *L) {
     const lua_Number invalid[] = {1.0, -0.0, NAN};
     for (size_t i = 0; i < sizeof invalid / sizeof *invalid; ++i) {
@@ -226,6 +251,7 @@ int main(int argc, char **argv) {
     raw_operations(L);
     assignment_keys(L);
     check_cursors(L);
+    redirect_cache(L);
     replacement_globals(L);
     signed_nan(L);
     assert(lua_gettop(L) == 0);

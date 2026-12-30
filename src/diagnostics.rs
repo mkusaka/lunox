@@ -119,6 +119,9 @@ impl Lua {
         #[cfg(feature = "c-host")]
         let mut exhausted = true;
         let mut result = super::bytes("error in error handling");
+        let mark = self.roots.mark();
+        let base = self.debug_state.stack.len();
+        self.roots.value(&handler);
         let mut current = initial;
         while let Some((depth, overflow)) = next_handler_depth(current) {
             current = depth;
@@ -126,7 +129,8 @@ impl Lua {
             if overflow {
                 error = super::bytes("C stack overflow");
             }
-            match self.call(handler.clone(), vec![error]) {
+            let before = self.debug_state.stack.len();
+            match self.invoke_scoped(handler.clone(), vec![error], None, true) {
                 Ok(results) => {
                     #[cfg(feature = "c-host")]
                     {
@@ -136,6 +140,14 @@ impl Lua {
                     break;
                 }
                 Err(msg) => {
+                    // Root the live cells, not the original argument. The
+                    // handler may have overwritten its parameter before failing.
+                    if self.debug_state.stack.len() > before
+                        && let Some(frame) = self.debug_state.locals.last_mut()
+                    {
+                        frame.materialize();
+                        frame.root_for_hook(&mut self.roots);
+                    }
                     error = self
                         .pending_error
                         .take()
@@ -147,6 +159,11 @@ impl Lua {
         {
             self.handler_exhausted = exhausted;
         }
+        while self.debug_state.stack.len() > base {
+            self.debug_state.pop();
+        }
+        self.roots.restore(mark);
+        self.roots.value(&result);
         self.native_depth = initial;
         self.threads.overflow_handler = previous;
         result
@@ -327,6 +344,45 @@ fn recursive_message_handlers_have_one_overflow_and_a_bounded_reserve() -> super
     "#;
     Lua::new().run(source)?;
     let p = crate::codegen::compile_chunk(source, b"=message-handler")?;
+    crate::validate::validate(&p)?;
+    Lua::new().run_bytecode(&crate::chunk::dump(&p, false)?)?;
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn recursive_handlers_retain_live_slots_until_recovery() -> super::Result<()> {
+    let source = br#"
+        local function run(clear)
+            local weak=setmetatable({},{__mode="v"})
+            local count=0
+            local function handler(v)
+                count=count+1
+                weak[count]=v
+                if clear then v=nil end
+                collectgarbage()
+                if count<8 then error({count+1},0) end
+                for i=clear and 2 or 1,7 do
+                    if clear then
+                        assert(weak[i]==nil)
+                    else
+                        assert(weak[i][1]==i)
+                    end
+                end
+                return {handled=true}
+            end
+            local ok,result=xpcall(function()error({1},0)end,handler)
+            assert(not ok and result.handled and count==8)
+            collectgarbage()
+            assert(next(weak)==nil)
+        end
+        run(false)
+        run(true)
+        coroutine.wrap(run)(false)
+        coroutine.wrap(run)(true)
+    "#;
+    Lua::new().run(source)?;
+    let p = crate::codegen::compile_chunk(source, b"=handler-roots")?;
     crate::validate::validate(&p)?;
     Lua::new().run_bytecode(&crate::chunk::dump(&p, false)?)?;
     Ok(())

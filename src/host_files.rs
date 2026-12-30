@@ -3,6 +3,47 @@
 use super::*;
 
 impl Lua {
+    fn read_box_reply(&mut self) -> Result<i64> {
+        let (op, raw, _, data) = receive().map_err(|e| e.to_string())?;
+        if op != "readbox" || !data.is_empty() {
+            return Err("invalid read buffer reply".into());
+        }
+        match raw {
+            -2 => Err("resulting string too large".into()),
+            // luaL_Buffer raises the interned memory-error message.
+            -1 | 0 => self.host_quota_error().map(|_| 0),
+            _ => Ok(raw),
+        }
+    }
+
+    pub(in crate::vm) fn host_read_box(&mut self, count: usize) -> Result<bool> {
+        // LUAL_BUFFERSIZE on the supported LP64 ABI.
+        if count <= 1024 {
+            return Ok(false);
+        }
+        let count = i64::try_from(count).map_err(|_| "resulting string too large")?;
+        send(203, count, &[])?;
+        if self.read_box_reply()? != 1 {
+            return Err("invalid read buffer acknowledgement".into());
+        }
+        Ok(true)
+    }
+
+    pub(in crate::vm) fn host_publish_read(&mut self, result: Option<&Value>) -> Result<()> {
+        let text = match result {
+            Some(Bytes(text)) => text.clone(),
+            _ => Rc::new(Vec::new()),
+        };
+        send(204, text.len() as i64, &text)?;
+        let handle = Handle::new(self.read_box_reply()?).ok_or("invalid read buffer owner")?;
+        self.peer
+            .as_mut()
+            .ok_or("no host")?
+            .external
+            .push((handle, Rc::downgrade(&text), true));
+        Ok(())
+    }
+
     pub(in super::super) fn host_file_description(&mut self, id: usize) -> Result<Option<Value>> {
         let Some(peer) = self.peer.as_ref() else {
             return Ok(None);

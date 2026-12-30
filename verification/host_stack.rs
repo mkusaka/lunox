@@ -82,3 +82,87 @@ verus! {
             0 < (target + 5) * 16 <= u32::MAX,
     {}
 }
+
+// The filtered census visits each override once. An entry for a dead
+// thread consumes no default. The main thread is always live.
+verus! {
+    type Entries=Seq<(usize,usize)>;
+
+    spec fn charged(xs:Entries,live:Set<usize>) -> nat
+        decreases xs.len(),
+    {
+        if xs.len()==0 { 0 }
+        else {
+            charged(xs.drop_last(),live)+if live.contains(xs.last().0) { xs.last().1 as nat } else { 0 }
+        }
+    }
+
+    spec fn remaining(xs:Entries,live:Set<usize>) -> Set<usize>
+        decreases xs.len(),
+    {
+        if xs.len()==0 { live }
+        else { remaining(xs.drop_last(),live).remove(xs.last().0) }
+    }
+
+    proof fn stays(xs:Entries,live:Set<usize>,id:usize)
+        requires forall |j:int| 0<=j<xs.len() ==> (#[trigger] xs[j]).0!=id,
+        ensures remaining(xs,live).contains(id)==live.contains(id),
+        decreases xs.len(),
+    {
+        if xs.len()>0 {
+            assert(xs[xs.len()-1].0!=id);
+            stays(xs.drop_last(),live,id);
+        }
+    }
+
+    fn census(children:usize,entries:&[(usize,usize)],present:&[bool],Ghost(live):Ghost<Set<usize>>)
+        -> (total:u128)
+        requires
+            live.contains(0), live.len()==children+1, children<=u64::MAX,
+            entries.len()==present.len(),
+            forall |j:int| 0<=j<entries.len() ==> (#[trigger] entries@[j]).1<=16000080,
+            forall |j:int| 0<=j<entries.len() ==> #[trigger] present@[j]==live.contains(entries@[j].0),
+            forall |i:int,j:int| 0<=i<j<entries.len() ==>
+                (#[trigger] entries@[i]).0!=(#[trigger] entries@[j]).0,
+        ensures
+            total==children*216 + remaining(entries@,live).len()*720 + charged(entries@,live),
+            total<=children*216+(children+1)*16000080,
+    {
+        let mut total=thread_baseline(children);
+        let mut i=0usize;
+        while i<entries.len()
+            invariant
+                i<=entries.len(),entries.len()==present.len(),
+                children<=u64::MAX,live.len()==children+1,
+                forall |j:int| 0<=j<entries.len() ==> (#[trigger] entries@[j]).1<=16000080,
+                forall |j:int| 0<=j<entries.len() ==> #[trigger] present@[j]==live.contains(entries@[j].0),
+                forall |a:int,b:int| 0<=a<b<entries.len() ==>
+                    (#[trigger] entries@[a]).0!=(#[trigger] entries@[b]).0,
+                remaining(entries@.take(i as int),live).len()<=children+1,
+                total==children*216+remaining(entries@.take(i as int),live).len()*720
+                    +charged(entries@.take(i as int),live),
+                charged(entries@.take(i as int),live)<=
+                    (children+1-remaining(entries@.take(i as int),live).len())*16000080,
+            decreases entries.len()-i,
+        {
+            let ghost prior=entries@.take(i as int);
+            let ghost next=entries@.take(i+1);
+            let (id,bytes)=entries[i];
+            proof {
+                assert(next.drop_last() =~= prior);
+                assert(next.last()==(id,bytes));
+                assert forall |j:int| 0<=j<prior.len() implies (#[trigger] prior[j]).0!=id by {
+                    assert(prior[j]==entries@[j]);
+                }
+                stays(prior,live,id);
+                assert(remaining(next,live)==remaining(prior,live).remove(id));
+            }
+            if present[i] {
+                total=replace_stack(total,bytes);
+            }
+            i+=1;
+        }
+        assert(entries@.take(i as int) =~= entries@);
+        total
+    }
+}

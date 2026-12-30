@@ -197,7 +197,7 @@ verus! {
 // Decimal integer path only. Decimal floats, radix conversion and
 // lexical trimming are separate from this signed recurrence.
 verus! {
-    pub(crate) open spec fn signed_prefix(s: Seq<u8>, n: nat, neg: bool) -> Option<int>
+    spec fn signed_prefix(s: Seq<u8>, n: nat, neg: bool) -> Option<int>
         recommends n <= s.len(),
         decreases n,
     {

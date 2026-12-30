@@ -147,3 +147,19 @@ It produces the same `Failure` type consumed by the protected-close proofs.
 The model takes callback results after first-result selection and nil
 normalization, pending error values and overflow text as inputs.
 It does not derive callback behavior or diagnostic source locations.
+
+### Failed handler roots
+
+A handler that raises another error keeps its live local cells and
+varargs until the surrounding recovery finishes. Materializing the
+bindings on failure allows a replacement parameter to take the place
+of the original argument. [The roots proof](fragments/handler_roots.rs)
+checks the production slot insertion and composes it with the frame
+mark and restore operations. At each retry the root sequence contains
+the prior prefix followed by the registered identities from each failed
+handler, even with aliases. Nested register frames preserve that prefix
+and final cleanup restores the original three root vectors. This assumes
+representable lengths and supplied live bindings. It does not establish
+minimal liveness of suspended registers. In particular, a suspended
+throwing activation can still retain the initial argument after a
+coroutine handler clears its own copy.

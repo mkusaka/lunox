@@ -190,6 +190,14 @@ and control flow through callbacks.
   buffers remain independent. The same checks apply to strings returned
   by `io.read`, `file:read` and line iterators. A failed allocation stops
   a multi-format read before it consumes the next field.
+  A count above the 1024-byte inline limit reserves the auxiliary box
+  and its data before advancing the cursor. The client shrinks the buffer
+  to the bytes read plus a terminator and transfers it to an external
+  string. The [read buffer harness](../verification/host_readbox.c)
+  checks the actual transfer and cleanup code for counts 1025 through
+  3072, arbitrary short reads, a full handle catalog and a refusal at
+  any allocation step. It assumes a reliable transport. Line and
+  read-all modes still assemble chunks in the VM.
   Substitutions charge for captures passed to a function or used as a
   table key and for a new result. An unchanged `string.gsub` result keeps
   its original string. `tostring` also preserves a string supplied by its

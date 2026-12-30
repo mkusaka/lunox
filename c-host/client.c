@@ -565,12 +565,14 @@ static int64_t publish_userdata(lua_State *L,HostObject *obj,size_t bytes,size_t
 }
 
 #include "virtual_file.inc"
+#include "read_box.inc"
 
 static void pointer_reply(lua_State *L,int64_t id,unsigned tag);
 
 static int64_t exchange(lua_State *L, const char *op, int64_t a, int64_t b,
                         const char *data, size_t len, const char *name, const char *mode) {
     PendingResize pending={0};
+    ReadBox *read_box=NULL;
     int retried=0;
     unsigned char header[40] = {0};
     size_t namesize=name ? (size_t)a : 0, modesize=mode ? (size_t)b : 0;
@@ -647,6 +649,15 @@ retry_request:
         }
         if (status == 126 && !n) {
             input_reply(L,value);
+            continue;
+        }
+        if (status == 203 || status == 204) {
+            unsigned char reply[40]="readbox";
+            if ((status==203 && n) || (status==204 && value!=n)) abort();
+            int64_t result=status==203 ? begin_read(L,&read_box,value)
+                                       : finish_read(L,&read_box,(size_t)n);
+            memcpy(reply+16,&result,8);
+            if (!transfer(L->fd,reply,sizeof(reply),1)) abort();
             continue;
         }
         if (status == 201 || status == 202) {
@@ -1113,7 +1124,7 @@ void lua_seti(lua_State *L,int i,lua_Integer k) {
     i=lua_absindex(L,i);lua_pushinteger(L,k);lua_insert(L,-2);lua_settable(L,i);
 }
 void lua_rawseti(lua_State *L,int i,lua_Integer k) {
-    i=lua_absindex(L,i);lua_pushinteger(L,k);lua_insert(L,-2);lua_rawset(L,i);
+    i=lua_absindex(L,i);lua_pushinteger(L,k);lua_insert(L,-2);R("rawset",i,1);
 }
 void lua_createtable(lua_State *L,int narr,int nrec) {
     if (narr<0) narr=0;

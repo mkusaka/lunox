@@ -258,6 +258,21 @@ impl Lua {
         Err("'__index' chain too long; possible loop".into())
     }
 
+    // Generic rawset invalidates the negative handler cache even on
+    // replacement. Raw integer APIs preserve it, including after resize.
+    pub(super) fn raw_set(
+        &mut self,
+        id: usize,
+        key: Key,
+        value: Value,
+        integer_api: bool,
+    ) -> Result<()> {
+        let old = self.tables[id].newindex_unknown;
+        self.checked_set(id, key, value)?;
+        self.tables[id].newindex_unknown = !integer_api || old;
+        Ok(())
+    }
+
     pub(super) fn assign(&mut self, id: usize, key: Key, value: Value) -> Result<()> {
         self.assign_value(Value::Table(id), key, value)
     }
@@ -296,7 +311,19 @@ impl Lua {
                     let Value::Table(id) = base else {
                         return Err(index_error(&base));
                     };
-                    self.checked_set(id, slot?, value)?;
+                    let mut cached = true;
+                    if let Some(&mt) = self.metatables.get(&id) {
+                        cached = !self.tables[mt].newindex_unknown;
+                        self.tables[mt].newindex_unknown = false;
+                    }
+                    let key = slot?;
+                    // A slow assignment invalidates the target's own
+                    // cache. New sparse fields also invalidate in insert.
+                    let invalidate = !cached
+                        || (matches!(key, Key::Bytes(_)) && value != Value::Nil)
+                        || !self.tables[id].fast_vacancy(&key, value == Value::Nil);
+                    self.checked_set(id, key, value)?;
+                    self.tables[id].newindex_unknown |= invalidate;
                     return Ok(Operation::Ready(Value::Nil));
                 }
                 Some(f @ (Value::Function(_) | Value::Native(_))) => {
@@ -313,7 +340,10 @@ impl Lua {
                 self.set(id, key, value);
                 return Ok(Operation::Ready(Value::Nil));
             }
-            if self.metamethod(&Value::Table(id), "__newindex").is_none()
+            if self
+                .metatables
+                .get(&id)
+                .is_none_or(|&mt| !self.tables[mt].newindex_unknown)
                 && self.tables[id].fast_vacancy(&key, value == Value::Nil)
             {
                 self.checked_set(id, key, value)?;

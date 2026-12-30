@@ -11,6 +11,8 @@ from textwrap import dedent, indent
 
 ROOT = Path(__file__).resolve().parents[1]
 KERNELS = [
+    ("gc", "fragments/handler_roots", "slot"),
+    ("storage", "deferred", "fast_placement"),
     ("diagnostics", "fragments/retry", "next_handler_depth"),
     ("bytevm", "fragments/live_close", "rebind_closers"),
     ("diagnostics", "redirect", "next_redirect"),
@@ -806,6 +808,9 @@ def check(module, model, name):
         #[cfg(feature = "c-host")]
         let mut exhausted = true;
         let mut result = super::bytes("error in error handling");
+        let mark = self.roots.mark();
+        let base = self.debug_state.stack.len();
+        self.roots.value(&handler);
         let mut current = initial;
         while let Some((depth, overflow)) = next_handler_depth(current) {
             current = depth;
@@ -813,7 +818,8 @@ def check(module, model, name):
             if overflow {
                 error = super::bytes("C stack overflow");
             }
-            match self.call(handler.clone(), vec![error]) {
+            let before = self.debug_state.stack.len();
+            match self.invoke_scoped(handler.clone(), vec![error], None, true) {
                 Ok(results) => {
                     #[cfg(feature = "c-host")]
                     {
@@ -823,6 +829,14 @@ def check(module, model, name):
                     break;
                 }
                 Err(msg) => {
+                    // Root the live cells, not the original argument. The
+                    // handler may have overwritten its parameter before failing.
+                    if self.debug_state.stack.len() > before
+                        && let Some(frame) = self.debug_state.locals.last_mut()
+                    {
+                        frame.materialize();
+                        frame.root_for_hook(&mut self.roots);
+                    }
                     error = self
                         .pending_error
                         .take()
@@ -834,11 +848,37 @@ def check(module, model, name):
         {
             self.handler_exhausted = exhausted;
         }
+        while self.debug_state.stack.len() > base {
+            self.debug_state.pop();
+        }
+        self.roots.restore(mark);
+        self.roots.value(&result);
         self.native_depth = initial;
         self.threads.overflow_handler = previous;
         result"""
         if rust.count(loop) != 1:
-            raise ValueError("review retry, first result and depth restoration")
+            raise ValueError("review retry, roots, first result and depth restoration")
+        debug = (ROOT / "src/debug.rs").read_text(encoding="utf8")
+        if debug.count("if result.is_err() && retain_failure {\n            return result;") != 1:
+            raise ValueError("review failed handler retention")
+        if vm.count("vm.debug_call(f, args, name, retain_failure)") != 1:
+            raise ValueError("review handler call forwarding")
+    if name == "slot" and module == "gc":
+        locals_source = (ROOT / "src/locals.rs").read_text(encoding="utf8")
+        bindings = """        for (_, slot) in self.bindings.iter() {
+            roots.slot(slot);
+        }
+        if let Some(values) = &self.extra {
+            roots.extra(values);
+        }"""
+        if locals_source.count(bindings) != 1:
+            raise ValueError("review retained local and vararg projections")
+        signature = "pub(super) fn slot(&mut self, slot: &Slot)"
+        rust = rust.replace(signature + " {", signature + " -> () {")
+        methods = re.findall(r"^    pub\(super\) fn slot\(.*?^    \}$", rust, re.M | re.S)
+        if len(methods) != 1:
+            raise ValueError("expected one GC root slot method")
+        rust = dedent(methods[0])
     if name == "next_redirect":
         blocks = re.findall(r"^    // BEGIN REDIRECT\n(.*?)^    // END REDIRECT$", verus, re.M | re.S)
         methods = re.findall(r"^    pub\(super\) fn call_redirect\(.*?^    \}", rust, re.M | re.S)
@@ -858,6 +898,12 @@ def check(module, model, name):
             )
             if path.count(indent(transfer, " " * 20)) != 1:
                 raise ValueError(f"review {file} receiver insertion and redirect order")
+    if name == "fast_placement":
+        constant = "pub(crate) const MAX_SHORT_STRING: usize = 40;"
+        if constant not in (ROOT / "src/chunk.rs").read_text() or constant not in verus:
+            raise ValueError("review short-string fast placement boundary")
+        if "fresh.newindex_unknown = self.newindex_unknown;" not in rust:
+            raise ValueError("rehash must preserve the negative newindex cache")
     if name == "field_candidate":
         vm = (ROOT / "src/vm.rs").read_text()
         if "type Key = KeyRef<'static>;" not in vm:

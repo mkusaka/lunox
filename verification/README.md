@@ -205,8 +205,11 @@ against the one-million-slot limit, including the private function
 position, 1.5× growth and byte accounting for five emergency slots.
 The production census starts with one default stack per live thread and
 one LP64 state block per child. Replacing a default cost with an approved
-capacity preserves the sum and its bound, including on shrink. This step
-assumes unique, live overrides, as supplied by the filtered map. This
+capacity preserves the sum and its bound, including on shrink. `census`
+proves the resulting total for any ordering of unique overrides, even
+when some thread IDs have died. Each live override replaces exactly one
+default. This assumes the live-ID snapshot and membership tests agree,
+and each committed size is at most (MAX + 5) × 16 bytes. This
 does not account for hidden Rust frames. The [C host checks](../docs/c-host.md)
 also cover the shared C growth and index arithmetic with CBMC in
 [host_bounds.c](host_bounds.c).
@@ -1323,10 +1326,15 @@ and reads after successful writes at the selected target. After 2,000
 forwards the final receiver still gets a raw probe but cannot dispatch
 another handler. Kani checks the actual assignment-key helpers for nil,
 arbitrary integers and every float bit pattern, including NaN payloads
-and negative zero. The model ends at callback dispatch. Fast placement
-of an absent key after the last redirect is a heap parameter. Matching
-Lua's hash layout, GC barrier state and cached absence flags in this
-case remains outside the proof. The checker pins the corresponding
+and negative zero. The model ends at callback dispatch. The fast placement
+kernel checks actual array capacity, the short string threshold,
+sparse and index limits and tombstones. A separate theorem proves
+that a fast write needs no larger container. A fresh metatable knows
+that `__newindex` is absent. A slow lookup can restore this knowledge
+after invalidation. Probes cover raw API differences and cached absence.
+The model assumes correct cache state at entry. It does not prove
+equivalence of Lua's GC colors or collision-dependent reuse of other
+deleted keys. The checker pins the corresponding
 runtime paths. `chain-limit.lua` exercises source and dumped code.
 
 The allocator and container implementations remain trust boundaries.

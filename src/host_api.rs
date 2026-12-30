@@ -1579,7 +1579,7 @@ impl Lua {
                 let table = if a == 0 { self.host_globals() } else { x };
                 if set {
                     if op == "rawset" {
-                        self.checked_set(table_id(table)?, Key::writable(key)?, value)?
+                        self.raw_set(table_id(table)?, Key::writable(key)?, value, b == 1)?
                     } else {
                         self.assign_op(table, key, value)?.finish(self)?;
                     }

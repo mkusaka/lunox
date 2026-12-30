@@ -365,24 +365,37 @@ impl Cursor {
 
     // Validate only the format being consumed. A failed allocation, EOF
     // or an I/O error stops the read before later formats are examined.
-    fn read_checked(
-        &mut self,
-        args: &[Value],
-        mut charge: impl FnMut(&Value) -> Result<()>,
-    ) -> Result<Values> {
+    fn read_checked(&mut self, args: &[Value], _host: Option<&mut Lua>) -> Result<Values> {
+        #[cfg(all(feature = "c-host", target_os = "linux"))]
+        let mut host = _host.filter(|vm| vm.peer.is_some());
         let mut values = Vec::new();
         for i in 0..args.len().max(1) {
             let format = args.get(i).map_or(Ok(Format::Line(false)), read_format)?;
-            let value = match self.read_one(format) {
-                Ok(value) => value,
-                Err(failure) => {
-                    for value in &failure {
-                        charge(value)?;
-                    }
-                    return Ok(failure);
-                }
+            #[cfg(all(feature = "c-host", target_os = "linux"))]
+            let boxed = if let (Some(vm), Format::Count(n)) = (host.as_deref_mut(), &format) {
+                vm.host_read_box(*n)?
+            } else {
+                false
             };
-            charge(&value)?;
+            let result = self.read_one(format);
+            #[cfg(all(feature = "c-host", target_os = "linux"))]
+            if let Some(vm) = host.as_deref_mut() {
+                if boxed {
+                    vm.host_publish_read(result.as_ref().ok())?;
+                }
+                match &result {
+                    Ok(value) => vm.host_string_result(value)?,
+                    Err(failure) => {
+                        for value in failure {
+                            vm.host_string_result(value)?;
+                        }
+                    }
+                }
+            }
+            let value = match result {
+                Ok(value) => value,
+                Err(failure) => return Ok(failure),
+            };
             let stop = value == Value::Nil;
             values.push(value);
             if stop {
@@ -932,7 +945,7 @@ impl Lua {
                 if !cursor.readable {
                     return Err("file not open for reading".into());
                 }
-                let values = cursor.read_checked(&formats, |_| Ok(()))?;
+                let values = cursor.read_checked(&formats, None)?;
                 if values.first() == Some(&Value::Nil) {
                     if auto {
                         *file = None;
@@ -1441,13 +1454,7 @@ impl Lua {
                 Ok(vec![Value::Bool(true)])
             }
             "reader.read" if !cursor.readable => Ok(failure("file not open for reading", 9)),
-            "reader.read" => cursor.read_checked(args, |_value| {
-                #[cfg(all(feature = "c-host", target_os = "linux"))]
-                if !_from_stdio {
-                    self.host_string_result(_value)?;
-                }
-                Ok(())
-            }),
+            "reader.read" => cursor.read_checked(args, (!_from_stdio).then_some(self)),
             "reader.seek" => cursor.seek(args),
             "reader.write" if !cursor.writable => Ok(failure("file not open for writing", 9)),
             "reader.write" if cursor.sink.is_some() => {

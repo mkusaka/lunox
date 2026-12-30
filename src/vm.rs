@@ -1499,11 +1499,21 @@ impl Lua {
         args: Values,
         name: Option<(&str, &'static str)>,
     ) -> Result<Values> {
+        self.invoke_scoped(f, args, name, false)
+    }
+
+    fn invoke_scoped(
+        &mut self,
+        f: Value,
+        args: Values,
+        name: Option<(&str, &'static str)>,
+        retain_failure: bool,
+    ) -> Result<Values> {
         self.check_exit()?;
         let mark = self.roots.mark();
         self.roots.value(&f);
         self.roots.values(&args);
-        let result = self.guarded(|vm| vm.debug_call(f, args, name));
+        let result = self.guarded(|vm| vm.debug_call(f, args, name, retain_failure));
         self.roots.restore(mark);
         self.check_exit()?;
         result
@@ -2620,7 +2630,7 @@ impl Lua {
             "rawset" => {
                 let id = table_id(first)?;
                 let key = Key::writable(at(&args, 1))?;
-                self.checked_set(id, key, at(&args, 2))?;
+                self.raw_set(id, key, at(&args, 2), false)?;
                 Value::Table(id)
             }
             _ if name.starts_with("table.") => return self.table_lib(name, args),

@@ -21,6 +21,9 @@ pub(super) struct Table {
     index: HashMap<Key, usize>,
     holes: usize,
     live: usize,
+    // The negative __newindex cache belongs to the metatable itself.
+    // Fresh tables have no handlers. Unknown requires a slow lookup.
+    pub(super) newindex_unknown: bool,
 }
 
 // len and capacity come from the same Vec<Value>. Its allocation fits
@@ -204,6 +207,24 @@ fn compact_sparse(holes: usize, len: usize) -> bool {
     holes > 16 && holes >= len / 2
 }
 
+// Physical limits of the last raw probe. A deleted hash key remains
+// a cursor and is not a free slot. Never grow either container here.
+fn fast_placement(
+    offset: Option<usize>,
+    bytes: Option<usize>,
+    erase: bool,
+    array: usize,
+    sparse: (usize, usize, usize),
+    vacant: bool,
+) -> bool {
+    if let Some(i) = offset {
+        return i < array;
+    }
+    let (len, entries, index) = sparse;
+    matches!(bytes, Some(n) if n <= crate::chunk::MAX_SHORT_STRING)
+        && (erase || (len < entries && len < index && vacant))
+}
+
 impl Table {
     // Keep allocation limits and the host memory API in real Rust bytes.
     pub(super) fn guest_storage_bytes(&self) -> u128 {
@@ -242,6 +263,7 @@ impl Table {
     // deletion paths are impossible here. Keep ordinary table storage so
     // the very first hook or callback can iterate, replace and delete names.
     pub(super) fn install_natives(&mut self, prefix: usize, names: &[&'static str]) {
+        self.newindex_unknown |= !names.is_empty();
         let start = self.sparse.len();
         self.sparse.extend(names.iter().map(|&name| {
             (
@@ -269,6 +291,7 @@ impl Table {
     // mutations. Static names remain unique across native and value
     // fields and follow the same insertion order as scalar writes.
     pub(super) fn install_field(&mut self, field: &'static [u8], value: Value) {
+        self.newindex_unknown = true;
         let key = Key::literal(field);
         debug_assert!(self.index.is_empty() && self.array.is_empty());
         debug_assert!(self.sparse_slot(&key).is_none());
@@ -442,6 +465,7 @@ impl Table {
         // Complete every reservation before moving any live entry.
         let mut fresh = Self::new();
         reserve(&mut fresh, capacity, sparse)?;
+        fresh.newindex_unknown = self.newindex_unknown;
         self.materialize();
         for (k, v) in self
             .array
@@ -571,14 +595,22 @@ impl Table {
     // redirect to a table without a new-index handler. Lua can set an array
     // cell or add a short string without entering another slow step.
     pub(super) fn fast_vacancy(&self, key: &Key, erase: bool) -> bool {
-        if let Some(i) = Self::offset(key) {
-            return i < self.array.capacity();
-        }
-        matches!(key, Key::Bytes(s) if s.as_slice().len() <= crate::chunk::MAX_SHORT_STRING)
-            && (erase
-                || (self.sparse.len() < self.sparse.capacity()
-                    && self.sparse.len() < self.index.capacity()
-                    && self.sparse_slot(key).is_none()))
+        let bytes = match key {
+            Key::Bytes(s) => Some(s.as_slice().len()),
+            _ => None,
+        };
+        fast_placement(
+            Self::offset(key),
+            bytes,
+            erase,
+            self.array.capacity(),
+            (
+                self.sparse.len(),
+                self.sparse.capacity(),
+                self.index.capacity(),
+            ),
+            !erase && bytes.is_some() && self.sparse_slot(key).is_none(),
+        )
     }
 
     pub(super) fn get_name(&self, name: &[u8]) -> Option<Value> {
@@ -748,10 +780,12 @@ impl Table {
         }
         let i = *self.index.entry(key.clone()).or_insert(self.sparse.len());
         if i == self.sparse.len() {
+            self.newindex_unknown = true;
             self.sparse.push((key, value));
             self.live += 1;
         } else {
             if self.sparse[i].1 == Value::Nil {
+                self.newindex_unknown = true;
                 self.live += 1;
                 self.holes -= 1;
             }

@@ -84,6 +84,8 @@ static void line_closures(lua_State *L) {
 }
 
 static void virtual_streams(lua_State *L) {
+    run(L,"local t=assert(io.tmpfile()); t:write('abc'); t:seek('set'); "
+          "assert(t:read(1025)=='abc' and t:read(2048)==nil); t:close()");
     run(L,"tmp=assert(io.tmpfile()); assert(tmp:write('abc')); assert(tmp:seek('set')==0)");
     lua_getglobal(L,"tmp");
     luaL_Stream *s=luaL_checkudata(L,-1,LUA_FILEHANDLE);
@@ -150,7 +152,7 @@ int main(void) {
         "local line=io.lines(); assert(line()=='via lines'); "
         "assert(io.read(1024)==string.rep('0',1024)); "
         "assert(io.read(2)=='01'); assert(io.read('a')=='a\\0b'); "
-        "assert(io.read(0)==nil and io.read('l')==nil and io.read('a')=='')");
+        "assert(io.read(2048)==nil and io.read(0)==nil and io.read('l')==nil and io.read('a')=='')");
     lua_close(L);
     puts(" streams ok");
     return 0;

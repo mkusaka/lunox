@@ -88,7 +88,9 @@ impl Lua {
             return None;
         }
         let text = primitive_text(value, digits)?;
-        self.metamethod(value, "__tostring").is_none().then_some(text)
+        self.metamethod(value, "__tostring")
+            .is_none()
+            .then_some(text)
     }
 
     pub(super) fn print_values(&mut self, args: &[Value]) -> Result<Values> {

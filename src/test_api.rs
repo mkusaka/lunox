@@ -956,7 +956,7 @@ impl Lua {
                     let raw = cmd.starts_with("raw");
                     if set {
                         if raw {
-                            self.checked_set(table_id(base)?, Key::writable(key)?, v)?
+                            self.raw_set(table_id(base)?, Key::writable(key)?, v, cmd == "rawseti")?
                         } else {
                             self.assign_op(base, key, v)?.finish(self)?;
                         }

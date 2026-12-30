@@ -214,3 +214,6 @@ fn replace_and_return(roots:&mut Roots,a:&[Slot],b:&[Slot],c:&[Slot],d:&[Slot])
 }
 }
 }
+
+#[path = "fragments/handler_roots.rs"]
+mod handler_roots;

@@ -332,6 +332,45 @@ static void open_quotas(lua_State *L,Ledger *ledger) {
                           "f:close(); assert(os.remove(path)); assert(data=='preserved')"));
 }
 
+static void read_buffer_quotas(lua_State *L,Ledger *ledger) {
+    char data[2*LUAL_BUFFERSIZE];
+    for (size_t i=0;i<sizeof(data);++i) data[i]=(char)(i%127);
+    lua_pushlstring(L,data,sizeof(data));
+    lua_setglobal(L,"block");
+    assert(!luaL_dostring(L,"input=first.tmpfile(); input:write(block); block=nil"));
+    assert(!luaL_loadstring(L,"return input:read(...)"));
+    for (int mode=0;mode<4;mode++) {
+        assert(!luaL_dostring(L,"assert(input:seek('set')==0)"));
+        lua_pushvalue(L,1);
+        lua_pushinteger(L,sizeof(data));
+        if (mode==0) ledger->reject_tag=LUA_TUSERDATA;
+        if (mode==1) ledger->deny_part=sizeof(data)+1;
+        if (mode==2) ledger->reject_tag=LUA_TSTRING;
+        int status=lua_pcall(L,1,1,0);
+        ledger->deny_part=ledger->reject_tag=0;
+        assert(status==(mode==3 ? LUA_OK : LUA_ERRMEM));
+        assert(!luaL_dostring(L,"return input:seek()"));
+        assert(lua_tointeger(L,-1)==(mode<2 ? 0 : (lua_Integer)sizeof(data)));
+        lua_pop(L,1);
+        if (mode==3) {
+            assert(ledger->buffers==1);
+            ledger->reject=1;
+            size_t size;
+            const char *bytes=lua_tolstring(L,2,&size);
+            assert(bytes && size==sizeof(data) && !memcmp(bytes,data,size));
+            ledger->reject=0;
+            lua_gc(L,LUA_GCCOLLECT);
+            assert(lua_tostring(L,2)==bytes && ledger->buffers==1);
+        }
+        lua_pop(L,1);
+        lua_gc(L,LUA_GCCOLLECT);
+        lua_gc(L,LUA_GCCOLLECT);
+        assert(!ledger->buffers);
+    }
+    lua_pop(L,1);
+    assert(!luaL_dostring(L,"assert(input:close())"));
+}
+
 /* Iterators expose the same callable C closure even on output streams.
  * A later invalid format is reached only after a successful read. */
 static void line_closures(lua_State *L, Ledger *ledger, FILE *file) {
@@ -418,6 +457,7 @@ static void io_quotas(void) {
     standard_descriptors(L);
     read_quotas(L,&ledger);
     open_quotas(L,&ledger);
+    read_buffer_quotas(L,&ledger);
     lua_getglobal(L,"first");
     lua_getfield(L,1,"tmpfile");
     ledger.reject_tag=LUA_TUSERDATA;

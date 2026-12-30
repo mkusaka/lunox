@@ -656,6 +656,7 @@ impl Lua {
         f: Value,
         args: Values,
         name: Option<(&str, &'static str)>,
+        retain_failure: bool,
     ) -> Result<Values> {
         if self.test_heap.is_some()
             && matches!(f, Value::Function(_))
@@ -673,6 +674,11 @@ impl Lua {
             }
             Ok(v)
         });
+        // A recursive message handler runs before the failed handler's
+        // frame is discarded. Its caller owns cleanup of these frames.
+        if result.is_err() && retain_failure {
+            return result;
+        }
         if result.is_err() && self.debug_state.failed.is_some() {
             self.record_failed_call();
         }
