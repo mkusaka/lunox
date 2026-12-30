@@ -892,7 +892,15 @@ def check(module, model, name):
                 };
                 let operation = self
                     .prepare_binary("..", lhs, r.read(right)?)
-                    .map_err(|err| self.register_error(r, bad, err))?;
+                    .map_err(|err| {
+                        // Allocation failures carry the original error object.
+                        // Only operand errors need a register name and location.
+                        if err.starts_with("attempt to concatenate ") {
+                            self.register_error(r, bad, err)
+                        } else {
+                            err
+                        }
+                    })?;
                 // Temporary strings must advance incremental GC even if
                 // this loop creates no tables or closures.
                 if let Operation::Ready(Value::Bytes(data)) = &operation {
