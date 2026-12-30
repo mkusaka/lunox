@@ -57,7 +57,9 @@ static int64_t grow_read(lua_State *L,ReadBox **slot,int64_t used) {
 
 static int64_t publish_box(lua_State *L,ReadBox **slot,size_t len,int preserve) {
     ReadBox *box=*slot;
-    if (!box || len>=box->buffer.bytes) abort();
+    /* A formatter can fill the payload exactly. In that case the
+     * final resize grows it by one byte for the terminator. */
+    if (!box || len>box->buffer.bytes || (!preserve && len==box->buffer.bytes)) abort();
     *slot=NULL;
     if (len && !transfer(L->fd,box->buffer.data,len,0)) abort();
     Capacity *buffer=&box->buffer;

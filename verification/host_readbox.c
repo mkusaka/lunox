@@ -68,7 +68,7 @@ static void *client_resize(lua_State *L,void *p,size_t old,size_t bytes) {
 
 static int transfer(int fd,void *p,size_t len,int writing) {
     (void)fd;
-    assert(!writing && p==data && len<live && !transferred);
+    assert(!writing && p==data && len<=live && !transferred);
     transferred=len;
     return 1;
 }
@@ -91,7 +91,8 @@ int main(void) {
     __CPROVER_havoc_object(&capture);
     __CPROVER_havoc_object(&preserve);
     __CPROVER_assume(count>1024 && count<=3072);
-    __CPROVER_assume(chunks ? len>=1024 && len<4096 : len<=count);
+    __CPROVER_assume(chunks ? len>=1024 && len<4096 :
+        len<=count || (preserve && capture && count==1025 && len==1536));
     lua_State state={.alloc=7,.next_external=full ? INT64_MAX : 0};
     data[len]=1;  /* require an explicit terminator at publication */
     ReadBox *pending=NULL;
@@ -120,7 +121,8 @@ int main(void) {
         if (status>0 && capture) capture_box(pending);
     }
     if (status>0) {
-        assert(pending==&box && boxed && live>len);
+        assert(pending==&box && boxed && live>=len);
+        if (live==len) assert(preserve && capture && len==1536);
         size_t prior=live;
         unsigned shrink=attempts+1;
         status=preserve ? publish_box(&state,&pending,len,1)

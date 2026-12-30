@@ -323,11 +323,11 @@ pub(crate) fn apply_with(
     args: &[Value],
     mut stringify: impl FnMut(&Value) -> Result<Vec<u8>, String>,
 ) -> Result<Vec<u8>, String> {
-    apply_converting(template, args, |kind, value, _, _| match kind {
-        b'p' => Ok(opaque_pointer(value)),
-        _ => stringify(value),
+    apply_converting(template, args, |step| match step {
+        FormatStep::Reserve(_) => Ok(Vec::new()),
+        FormatStep::Convert(b'p', value, _, _) => Ok(opaque_pointer(value)),
+        FormatStep::Convert(_, value, _, _) => stringify(value),
     })
-    .map(|(bytes, _)| bytes)
     .map_err(|failure| match failure {
         FormatError::Syntax(raw) => String::from_utf8_lossy(&raw).into_owned(),
         FormatError::Argument(_, reason) | FormatError::Nested(reason) => reason,
@@ -394,13 +394,30 @@ fn invalid_spec(
     FormatError::Syntax(text)
 }
 
+pub(crate) enum FormatStep<'a> {
+    Reserve(usize),
+    Convert(u8, &'a Value, bool, Option<usize>),
+}
+
+fn prepare_format(
+    size: usize,
+    capacity: &mut usize,
+    convert: &mut impl FnMut(FormatStep<'_>) -> Result<Vec<u8>, String>,
+) -> Result<(), FormatError> {
+    if size > *capacity {
+        convert(FormatStep::Reserve(size)).map_err(FormatError::Nested)?;
+        *capacity = (*capacity + *capacity / 2).max(size + 1);
+    }
+    Ok(())
+}
+
 pub(crate) fn apply_converting(
     mut template: &[u8],
     args: &[Value],
-    mut convert: impl FnMut(u8, &Value, bool, Option<usize>) -> Result<Vec<u8>, String>,
-) -> Result<(Vec<u8>, usize), FormatError> {
+    mut convert: impl FnMut(FormatStep<'_>) -> Result<Vec<u8>, String>,
+) -> Result<Vec<u8>, FormatError> {
     let mut out = Vec::new();
-    let mut minimum = 0;
+    let mut capacity = 1024;
     let mut values = args.iter();
     while let Some((&b, rest)) = template.split_first() {
         template = rest;
@@ -410,6 +427,9 @@ pub(crate) fn apply_converting(
             template = tail;
             out.push(b'%');
         } else {
+            // str_format prepares MAX_ITEM before validating the
+            // argument or examining even an invalid conversion.
+            prepare_format(out.len() + 120, &mut capacity, &mut convert)?;
             let position = args.len() - values.len() + 2;
             let arg = values
                 .next()
@@ -417,21 +437,23 @@ pub(crate) fn apply_converting(
             let original = template;
             let spec = Spec::parse(&mut template).map_err(|_| {
                 invalid_spec(original, position, arg, &mut |kind, value, malformed| {
-                    convert(kind, value, malformed, None)
+                    convert(FormatStep::Convert(kind, value, malformed, None))
                 })
             })?;
             // Lua prepares 120 bytes for every item, or 110 plus
             // DBL_MAX_10_EXP for %f. Only an untruncated string can
             // outgrow that space in luaL_addvalue.
-            let item = if spec.kind == b'f' { 418 } else { 120 };
-            minimum = minimum.max(out.len() + item);
-            let inline = (minimum <= 1024 && spec.precision.is_none()).then_some(out.len());
+            if spec.kind == b'f' {
+                prepare_format(out.len() + 418, &mut capacity, &mut convert)?;
+            }
+            let room = spec.precision.is_none().then_some(capacity - out.len());
             // An error thrown by __tostring belongs to that call, even if
             // its text coincides with a formatter diagnostic.
             let mut nested = false;
             let value = spec
                 .value(arg, &mut |kind, input| {
-                    convert(kind, input, false, inline).inspect_err(|_| nested = true)
+                    convert(FormatStep::Convert(kind, input, false, room))
+                        .inspect_err(|_| nested = true)
                 })
                 .map_err(|reason| {
                     if nested {
@@ -445,11 +467,12 @@ pub(crate) fn apply_converting(
             }
             out.extend(value);
         }
+        prepare_format(out.len(), &mut capacity, &mut convert)?;
         if out.len() > OUTPUT_LIMIT {
             return Err(FormatError::Syntax(b"formatted string too large".to_vec()));
         }
     }
-    Ok((out, minimum))
+    Ok(out)
 }
 
 #[cfg(test)]

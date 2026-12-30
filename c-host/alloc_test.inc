@@ -6252,7 +6252,93 @@ static void sequence_reservation_slots(void) {
     }
 }
 
+static int preformat_calls,preformat_mode;
+
+static int preformat_tostring(lua_State *L) {
+    ++preformat_calls;
+    if (preformat_mode==3) {lua_pushinteger(L,73);return lua_error(L);}
+    if (preformat_mode==7) {
+        lua_gc(L,LUA_GCCOLLECT);
+        lua_getglobal(L,"string");lua_getfield(L,-1,"format");lua_remove(L,-2);
+        char fill[1025];memset(fill,'Z',sizeof(fill));
+        lua_pushlstring(L,fill,sizeof(fill));lua_call(L,1,1);
+    } else lua_pushliteral(L,"Z");
+    return 1;
+}
+
+static void preformat_slots(void) {
+    for (int mode=0;mode<8;++mode) {
+        for (int fail=0;fail<4;++fail) {
+            if (fail==3 && mode!=2 && mode!=5 && mode!=6) continue;
+            Ledger state={0};
+            lua_State *L=lua_newstate(diagnostic_alloc,&state,1);
+            assert(L);
+            luaL_openselectedlibs(L,LUA_GLIBK|LUA_STRLIBK,0);
+            lua_State *t=lua_newthread(L);
+            lua_getglobal(t,"string");lua_getfield(t,-1,"format");lua_remove(t,-2);
+            char fill[1537];memset(fill,'X',sizeof(fill));
+            if (mode!=5 && mode!=6) {
+                fill[905]='%';fill[906]=mode==1 ? 'Z' : mode==4 ? 'd' : 's';
+            }
+            lua_pushlstring(t,fill,mode==5 ? 1536 : mode==6 ? 1537 : 907);
+            if (mode) {
+                lua_newtable(t);lua_newtable(t);lua_pushcfunction(t,preformat_tostring);
+                lua_setfield(t,-2,"__tostring");lua_setmetatable(t,-2);
+            }
+            preformat_calls=0;preformat_mode=mode;
+            state.reject_tag=fail==1 ? LUA_TUSERDATA : 0;
+            state.deny_part=fail==2 ? 1536 : 0;
+            state.watch_stack=1536;
+            state.refuse_shrink=fail==3;
+            state.limit=fail==3 ? 1536 : 0;
+            int n,top=mode ? 2 : 1;
+            int status=lua_resume(t,L,top,&n);
+            state.reject_tag=state.deny_part=state.refuse_shrink=state.limit=0;
+            int calls=(mode==2 || mode==3 || mode==7) && fail!=1 && fail!=2;
+            assert(preformat_calls==calls);
+            if (fail) {
+                assert(status==LUA_ERRMEM && n==top+(fail==1 ? 1 : 3));
+                if (fail!=1) assert(lua_type(t,top+1)==LUA_TUSERDATA && lua_rawequal(t,n-1,n));
+                assert(!strcmp(lua_tostring(t,n),"not enough memory"));
+            } else if (mode==0 || mode==1 || mode==4) {
+                assert(status==LUA_ERRRUN && n==(mode==4 ? 7 : 5));
+                assert(lua_type(t,top+1)==LUA_TUSERDATA && lua_rawequal(t,n-1,n));
+                assert(strstr(lua_tostring(t,n),mode==0 ? "no value" :
+                    mode==1 ? "invalid conversion" : "number expected"));
+            } else if (mode==3) {
+                assert(status==LUA_ERRRUN && lua_tointeger(t,n)==73);
+            } else {
+                assert(status==LUA_OK && n==1);
+                size_t len=mode==2 ? 906 : mode==7 ? 1930 : mode==5 ? 1536 : 1537;
+                assert(lua_rawlen(t,1)==len);
+                if (mode==5) assert(state.resized==1537);
+                if (mode==6) assert(state.resized==2304);
+            }
+            assert(lua_closethread(t,L)==status);
+            lua_close(L);
+            assert(!state.live);
+        }
+    }
+    /* A Lua callback runs inside the same exchange. Recover from an
+     * inner invalid conversion and use both active boxes again. */
+    Ledger state={0};
+    lua_State *L=lua_newstate(diagnostic_alloc,&state,1);
+    assert(L);
+    luaL_openselectedlibs(L,LUA_GLIBK|LUA_STRLIBK,0);
+    assert(!luaL_dostring(L,
+        "local p=string.rep('x',905);local f=p..'%s';"
+        "local t=setmetatable({},{__tostring=function() "
+        "collectgarbage(); assert(not pcall(string.format,p..'%Z',1)); "
+        "return string.format(f,'y') end});"
+        "assert(string.format(f,t)==p..p..'y');"
+        "assert(not pcall(string.format,p..'%d',false));"
+        "assert(string.format(f,'z')==p..'z')"));
+    lua_close(L);
+    assert(!state.live);
+}
+
 static void format_buffer_slots(void) {
+    preformat_slots();
     static const struct {size_t prefix;const char *item;size_t output;int box,operand;} cases[]={
         {904,"%d",1,0,0},{905,"%d",1,1,0},
         {606,"%f",8,0,0},{607,"%f",8,1,0},

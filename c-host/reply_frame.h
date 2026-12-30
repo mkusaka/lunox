@@ -57,6 +57,8 @@ static inline int reply_frame_fits(int64_t status, int64_t value, int64_t n,
     case LX_DONE: case LX_OUTPUT:
         return 1;
     case LX_SCRATCH_RESULT: return n==value && value>LUNOX_FILE_BLOCK && (uint64_t)value<limit;
+    case LX_END_FORMAT: return value>0 && (!n || n>40);
+    case LX_OPEN_FORMAT: case LX_GROW_FORMAT:
     case LX_BEGIN_RESULT: return n==8 && value>LUNOX_FILE_BLOCK && (uint64_t)value<limit;
     case LX_LINE_STACK: return value>=21 && value<=1000000 && n==8;
     case LX_SEARCH: case LX_SEARCH_PATH: case LX_RESET_STACK:

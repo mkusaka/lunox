@@ -23,6 +23,17 @@ mod host_files;
 
 const WRAP_ENTRY: &str = "coroutine.wrap closure";
 
+// The adapter echoes the requested identity on success and zero
+// on refusal. A different nonzero identity is a protocol error.
+#[cfg(target_os = "linux")]
+fn object_reply(wire: i64, accepted: i64, ready: bool, empty: bool) -> Option<bool> {
+    if !ready || !empty || (accepted != 0 && accepted != wire) {
+        None
+    } else {
+        Some(accepted != 0)
+    }
+}
+
 // An approved resize has exactly one outstanding positive identity.
 // Echo it on commit and negate it on rollback.
 #[cfg(target_os = "linux")]
@@ -1149,10 +1160,8 @@ impl Lua {
     fn host_reserve(status: Reply, wire: i64, payload: &[u8]) -> Result<bool> {
         send(status, wire, payload)?;
         let (op, accepted, _, data) = receive().map_err(|e| e.to_string())?;
-        if op != "objectready" || !data.is_empty() || (accepted != 0 && accepted != wire) {
-            return Err("invalid object reply".into());
-        }
-        Ok(accepted != 0)
+        object_reply(wire, accepted, op == "objectready", data.is_empty())
+            .ok_or_else(|| "invalid object reply".into())
     }
 
     #[cfg(target_os = "linux")]
@@ -2449,5 +2458,32 @@ impl Lua {
             _ => return host_debug::step(self, self.threads.current, s, op, a, b, data),
         }
         Ok((n, payload))
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn allocation_reply_round_trip() {
+    for id in [1i64, 5, 1 << 32, i64::MAX] {
+        let mut ack = [0u8; 40];
+        ack[..11].copy_from_slice(b"objectready");
+        for code in [0, id, -id, i64::MIN] {
+            ack[16..24].copy_from_slice(&code.to_le_bytes());
+            let (op, accepted, _, data) = read_request(&ack[..]).unwrap();
+            let result = object_reply(id, accepted, op == "objectready", data.is_empty());
+            assert_eq!(result, (code >= 0).then_some(code == id));
+        }
+        assert_eq!(object_reply(id, id, false, true), None);
+        assert_eq!(object_reply(id, id, true, false), None);
+        for committed in [true, false] {
+            let token = resize_token(id, committed);
+            let mut frame = Vec::new();
+            write_reply(&mut frame, Reply::EndResize as i64, token, &[]).unwrap();
+            let signed = if committed { id } else { -id };
+            assert_eq!(frame.len(), 24);
+            assert_eq!(frame[..8], 120i64.to_le_bytes());
+            assert_eq!(frame[8..16], signed.to_le_bytes());
+            assert_eq!(frame[16..], [0; 8]);
+        }
     }
 }

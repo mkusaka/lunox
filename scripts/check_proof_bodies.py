@@ -16,6 +16,7 @@ KERNELS = [
     ("debug", "info_options", "info_extent"),
     ("debug", "frame_lookup", "frame_index"),
     ("host_debug", "frame_lookup", "frame_level"),
+    ("host_debug", "frame_lookup", "exposed_local"),
     ("traceback", "frame_lookup", "trace_row"),
     ("debug", "debug_indices", "upvalue_replacement"),
     ("bytevm", "fragments/debug_join", "direct_captures"),
@@ -149,6 +150,7 @@ KERNELS = [
     ("coroutine", "host_threads", "resume_count"),
     ("chunk", "fragments/constants", "string_budget"),
     ("chunk", "fragments/constants", "string_field"),
+    ("host_api", "host_entries", "object_reply"),
     ("host_api", "host_entries", "resize_token"),
     ("host_api", "host_entries", "native_handle"),
     ("host_libraries", "host_entries", "search_thread"),
@@ -582,6 +584,11 @@ def check(module, model, name):
         send_error = "Err(e) => send(Reply::Error, error_status, e.as_bytes())?,"
         client = (ROOT / "c-host/client.c").read_text(encoding="utf8")
         diagnostic = """        if (status==LX_ERROR) {
+            while (format_depth) {
+                ReadBox *box=active_format(L,format_ids,format_depth,format_ids[format_depth-1]);
+                --format_depth;
+                drop_read(L,box);
+            }
             /* The VM already put the error object on the Lua stack.
              * Drain the diagnostic without allocating. Roll back handles
              * the VM did not accept before unwinding to the caller. */
@@ -1533,7 +1540,7 @@ def check(module, model, name):
                 visit(value);
                 active = 1;
             }
-            Some(State::Suspended(stack)) if self.visible_callback(id) => {
+            Some(State::Suspended(stack)) if self.visible_yield_slots(id) => {
                 if let Some(debug) = self.debug.get(&id) {
                     // Each nested host call parks its caller immediately
                     // before a protection boundary tagged by debug depth.
@@ -1576,6 +1583,21 @@ def check(module, model, name):
         resume_row = """    pub(super) fn host_prefix(&self, id: usize) -> &[Value] {
         self.peer_prefix.get(&id).map_or(&[], Vec::as_slice)
     }"""
+        yield_slots = """    // coroutine.yield exposes its results without an API continuation.
+    // They can be read or replaced through the debugger, but they own
+    // no saved callback close markers.
+    #[cfg(feature = "c-host")]
+    pub(super) fn visible_yield_slots(&self, id: usize) -> bool {
+        self.visible_callback(id)
+            || (matches!(self.states.get(&id), Some(State::Suspended(_)))
+                && self.peer_prefix.contains_key(&id)
+                && matches!(
+                    self.debug.get(&id).and_then(|debug| debug.stack.last()),
+                    Some(Value::Native("coroutine.yield"))
+                ))
+    }"""
+        if coroutine.count(yield_slots) != 1:
+            raise ValueError("review native yield slot visibility")
         visible_row = """    pub(super) fn visible_callback(&self, id: usize) -> bool {
         let stack = match self.states.get(&id) {
             Some(State::Suspended(stack)) if self.peer_prefix.contains_key(&id) => stack,
@@ -1591,7 +1613,6 @@ def check(module, model, name):
     objects: BTreeMap<*const Vec<u8>, std::rc::Weak<Vec<u8>>>,
 }
 
-#[cfg(feature = "c-host")]
 fn fixed_host_string(bytes: &[u8]) -> bool {
     static FIXED: std::sync::OnceLock<BTreeSet<&'static [u8]>> = std::sync::OnceLock::new();
     if bytes.len() > 40 {
@@ -2595,6 +2616,13 @@ impl HostStrings {
                 or package.count("let data = self.require_slot(at(&found, 1));") != 1
                 or package.count("let loaded = || frame.loaded.borrow().clone();") != 1):
             raise ValueError("review require's live slots and scoped buffer exchange")
+    if name == "object_reply":
+        client = (ROOT / "c-host/client.c").read_text()
+        if (rust.count('object_reply(wire, accepted, op == "objectready", data.is_empty())') != 1
+                or client.count("int64_t id=accepted ? value : 0;") != 1
+                or client.count('unsigned char reply[40]="objectready";') != 2
+                or client.count("memcpy(reply+16,&id,sizeof(id));") < 1):
+            raise ValueError("review object allocation replies")
     if name == "resize_token":
         checked = (ROOT / "c-host/reply_frame.h").read_text()
         client = (ROOT / "c-host/client.c").read_text()
@@ -3243,7 +3271,9 @@ impl HostStrings {
         for marker in &markers {
             self.roots.slot(marker);
         }
-        loop {
+        // Visit every boundary, including zero after the last pop.
+        // A pending require buffer may need closing on an empty stack.
+        for _ in 0..=stack.len() {
             #[cfg(all(feature = "c-host", target_os = "linux"))]
             if !markers.is_empty() && stack.len() == boundary {
                 // Capture encounters nested buffers innermost first,
@@ -3471,6 +3501,21 @@ impl HostStrings {
         if (rust.count("let Some(index) = frame_index(state.stack.len(), level) else {") != 1
                 or rust.count("let f = &state.stack[index];") != 1):
             raise ValueError("review lua_getinfo level selection")
+    if name == "exposed_local":
+        access = """                let Some(index) = exposed_local(s.values.len(), b) else {
+                    return Ok((0, out));
+                };
+                if write {
+                    let replacement = s.pop()?;
+                    if index < s.values.len() {
+                        s.values[index] = replacement;
+                    }
+                } else {
+                    s.values.push(s.values[index].clone());
+                }
+"""
+        if rust.count(access) != 1:
+            raise ValueError("review temporary slot access and consuming writes")
     if name == "frame_level":
         blocks = re.findall(r"^// BEGIN HookSlots\n(.*?)^// END HookSlots$", verus, re.M | re.S)
         if len(blocks) != 1:
@@ -3929,14 +3974,15 @@ impl HostStrings {
             raise ValueError("review thread inventory and override filtering")
     if name == "prototype_bytes":
         chunk = (ROOT / "src/chunk.rs").read_text(encoding="utf8")
-        walk = """    fn host_prototype_bytes(&self, strings: &mut StringCensus) -> u128 {
+        walk = """    fn guest_prototype_bytes(&self, strings: &mut StringCensus) -> u128 {
         let mut seen = BTreeSet::<ProtoKey>::new();
         let mut bytes = 0;
         // Keep lowered literal owners alive throughout the census. A
         // temporary address must never be reused as a long string ID.
         let mut lowered = Vec::new();
         let mut sources = BTreeSet::new();
-        for closure in self.functions.iter().flatten() {
+        let root = self.debug_state.root_chunk.iter().map(Rc::as_ref);
+        for closure in root.chain(self.functions.iter().flatten().map(Rc::as_ref)) {
             if sources.insert(Rc::as_ptr(&closure.lines.statements))
                 && let Ok(frame) = closure.compile_frame()
             {
@@ -4004,7 +4050,8 @@ impl HostStrings {
                         strings.external.insert(ptr);
                         bytes += super::host_lifetime::external_bytes(owned);
                     }
-                    bytes += self.host_prototype_bytes(&mut strings);"""
+                }
+                bytes += self.guest_prototype_bytes(&mut strings);"""
         if gc.count(exports) != 1:
             raise ValueError("review export and external string census order")
     if name == "cell_cost":

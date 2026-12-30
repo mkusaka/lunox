@@ -4427,12 +4427,13 @@ fn sweep_after_drain(
                 mt:None,mode:Vec::new(),range:false,entries}
     }
 
-    // Presence of the resume prefix is separate from its length. Only
-    // a suspended direct API callback exposes the saved debug function.
+    // Presence of the resume prefix is separate from its length. Yield
+    // denotes the native coroutine.yield frame, with no captured cells.
     #[derive(Clone,Copy)]
     enum SavedThread {
         New((Value,usize)),
         Suspended(bool,bool,Option<(Value,usize)>),
+        Yield(bool),
         Other,
     }
 
@@ -4440,6 +4441,7 @@ fn sweep_after_drain(
         match state {
             SavedThread::New(cell) if !(cell.0 is Nil)=>seq![cell],
             SavedThread::Suspended(true,true,Some(cell))=>seq![cell],
+            SavedThread::Yield(true)=>seq![(Value::Native,0usize)],
             _=>Seq::empty(),
         }
     }
@@ -4453,6 +4455,7 @@ fn sweep_after_drain(
         match state {
             SavedThread::New(cell) if !matches!(cell.0,Value::Nil)=>Some(cell),
             SavedThread::Suspended(present,direct,body) if present && direct=>body,
+            SavedThread::Yield(true)=>Some((Value::Native,0usize)),
             _=>None,
         }
     }
@@ -4477,6 +4480,7 @@ fn sweep_after_drain(
     spec fn has_suspended_parent(state:SavedThread) -> bool {
         match state {
             SavedThread::Suspended(true,true,Some(_))=>true,
+            SavedThread::Yield(true)=>true,
             _=>false,
         }
     }
@@ -4495,6 +4499,52 @@ fn sweep_after_drain(
             } else if n<=frames.len() {
                 (prior.0,host_local_values(hidden_row(base,functions[n-1],frames[n-1]),frames[n-1]))
             } else {(prior.0,base)}
+        }
+    }
+
+    // C protection depths count functions from one. In a well-formed
+    // snapshot the cursor partitions the saved rows at every depth.
+    spec fn ordered_parents(parents:Seq<(usize,Vec<Value>)>,limit:int) -> bool {
+        &&& forall |i:int| 0<=i<parents.len() ==> 1<=(#[trigger] parents[i]).0<=limit
+        &&& forall |i:int,j:int| #![trigger parents[i],parents[j]]
+            0<=i<j<parents.len() ==> parents[i].0 < parents[j].0
+    }
+
+    proof fn parent_cursor(functions:Seq<Value>,frames:Seq<HostLocals>,
+                           parents:Seq<(usize,Vec<Value>)>,n:int)
+        requires 0<=n<=functions.len(),ordered_parents(parents,functions.len() as int),
+        ensures ({
+            let cursor=suspended_slots(functions,frames,parents,n).0;
+            &&& 0<=cursor<=parents.len()
+            &&& forall |i:int| 0<=i<parents.len() ==>
+                ((i<cursor) == ((#[trigger] parents[i]).0<=n))
+            &&& n==functions.len() ==> cursor==parents.len()
+        }),
+        decreases n
+    {
+        let cursor=suspended_slots(functions,frames,parents,n).0;
+        if n==0 {
+            assert(cursor==0);
+        } else {
+            parent_cursor(functions,frames,parents,n-1);
+            let prior=suspended_slots(functions,frames,parents,n-1).0;
+            if prior<parents.len() && parents[prior].0==n {
+                assert(cursor==prior+1);
+            } else {
+                assert(cursor==prior);
+            }
+            assert forall |i:int| 0<=i<parents.len() implies
+                ((i<cursor) == ((#[trigger] parents[i]).0<=n)) by {
+                assert((i<prior)==(parents[i].0<=n-1));
+                if prior<i {
+                    assert(parents[prior].0>=n);
+                    assert(parents[i].0>parents[prior].0);
+                }
+            }
+        }
+        if cursor<parents.len() {
+            assert(parents[cursor].0>n);
+            assert(parents[cursor].0<=functions.len());
         }
     }
 

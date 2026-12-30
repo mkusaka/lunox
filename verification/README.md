@@ -1575,11 +1575,12 @@ and public API slots. Each caller contributes its function followed by
 its slots in stack order. A matching nested host protection boundary
 selects the parked C arguments. Other callers use `visit_host_slots`. The innermost callback contributes its
 function and the editable API row, so its arguments occur once.
-A dormant body or the saved function of a directly yielded C callback
-occupies that slot. After a dormant body moves to the public stack, a
+The slot holds a dormant body, the saved function of a directly yielded
+C callback, or the native `coroutine.yield` function. After a dormant body moves to the public stack, a
 nil placeholder contributes nothing. `saved_body` distinguishes an
 empty but present pre-resume prefix from an absent one and requires
-both a direct callback and its saved function for a suspended slot.
+either the direct callback's saved function or a standard yield frame
+for a suspended slot. The latter adds one slot without a closure edge.
 The checker pins the visibility test. `host_thread_charge` takes the
 prefix length, caller and function width, and public API length separately.
 The combined charge is two units plus the resulting length. Both callbacks and
@@ -1589,8 +1590,11 @@ projection uses `suspended_callers` to flatten the saved functions below
 the callback, append hidden varargs and readable caller locals, and pair
 each slot with its supplied capture width. At a matching one-based depth
 the proof consumes one saved C row instead of the lexical bindings.
-It assumes the debug snapshot and capture widths are complete, the
-supplied protection boundaries are in stack order and projected tokens fit.
+For strictly increasing protection depths in the caller range,
+`parent_cursor` proves after every frame that the consumed rows are
+exactly those at or below that depth. All are consumed by the end.
+The projection assumes complete debug and capture snapshots, ordered
+protection depths and representable tokens.
 
 `host_transcript` replays a sequence of table snapshots. The next ID
 must match the top of the pending stack. The initial graph must drain
@@ -1610,7 +1614,7 @@ charges entry to atomic, or completes the plan. `propagate_charges`
 proves the terminal unit is charged exactly once, including when that
 consumes the last unit of a request.
 
-For the separate LP64 host byte census, `prototype_bytes` proves a
+For the shared LP64 prototype census in both guest configurations, `prototype_bytes` proves a
 128-byte header plus 8 bytes per child pointer and 16 per constant,
 debug local and upvalue descriptor. A non-fixed prototype also owns
 4 bytes per instruction, one per line delta and 8 per absolute line.
@@ -2893,6 +2897,13 @@ not establish identical instruction selection across the two compilers.
 
 ## Two-part capacity replacement
 
+`object_reply` checks the decoded tag, empty payload and echoed identity
+for any signed reply. `resize_exchange` composes this with the commit
+token. Refusal yields no completion message. Approval yields a matching
+identity with sign determined by the local reservation result.
+This composition models the decoded exchange, assuming the C sender
+and Rust receiver agree on byte order and no transport error intervenes.
+
 For a positive outstanding identity, `resize_token` in
 [host_entries.rs](host_entries.rs) verifies the Rust reply including
 the largest signed identity. `resize_pair` proves the C comparison
@@ -3020,6 +3031,14 @@ position, source metadata and collected stack
 contents are inputs. The proof does not establish frame identity after
 a return and subsequent stack reuse. Lua fixtures exercise both sides
 of the 22-row threshold on suspended threads.
+
+For the exposed top frame, `exposed_local` converts only positive
+in-range local ordinals to zero-based positions. `access_exposed`
+proves that failed lookups preserve the whole row, reads push exactly
+the selected representation, and successful writes consume the top
+replacement while leaving every other surviving slot unchanged.
+The checker compares the index helper and pins the host access branch.
+Selection of the exposed frame and capacity for a push are inputs.
 
 The host hook model in the same file proves synchronization after
 an API request for independent frame slots. Changed API values take priority,

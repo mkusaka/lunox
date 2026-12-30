@@ -109,7 +109,6 @@ impl CloseStack {
 
 #[derive(Clone)]
 pub(super) struct ByteFn {
-    #[cfg(feature = "c-host")]
     pub(super) origin: crate::codegen::Origin,
     pub(super) proto: Proto,
     pub(super) upvalues: Vec<Slot>,
@@ -144,7 +143,6 @@ impl ByteFn {
             .map(|i| slot(if i == 0 { env.clone() } else { Value::Nil }))
             .collect();
         Self {
-            #[cfg(feature = "c-host")]
             origin: crate::codegen::Origin::decoded(&proto),
             proto,
             upvalues,
@@ -1736,7 +1734,6 @@ impl Lua {
                         self.host_new_closure(id, upvalues.len())?;
                     }
                     let child = ByteFn {
-                        #[cfg(feature = "c-host")]
                         origin: f.origin.children[ins.bx()].clone(),
                         proto,
                         upvalues,

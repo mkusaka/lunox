@@ -432,14 +432,6 @@ impl Lua {
         substitution: Option<&mut [Value]>,
     ) -> Result<()> {
         let count = i64::try_from(size).map_err(|_| "resulting string too large")?;
-        let tid = i64::try_from(self.threads.current).map_err(|_| "invalid result thread")?;
-        let mut stack = ApiStack::new(&[], args.to_vec())?;
-        stack.registry = Table(self.registry);
-        let mut reply = FileReply {
-            marker: false,
-            name: "readbox",
-            received: None,
-        };
         // No replacement changed the subject, so every discarded byte
         // is the matching byte of its original prefix. Validate this
         // before reserving a box or entering any nested host operation.
@@ -451,12 +443,7 @@ impl Lua {
         } else {
             None
         };
-        send(Reply::BeginResult, count, &tid.to_le_bytes())?;
-        self.host_run(&mut stack, vec![], Some(&mut reply))?;
-        let status = match reply.received {
-            Some((code, 0, data)) if data.is_empty() => code,
-            _ => return Err("invalid result buffer reply".into()),
-        };
+        let (mut stack, status) = self.begin_host_buffer(Reply::BeginResult, count, args)?;
         let promoted = matches!(status, 1 | -1);
         // Before newbox succeeds the operand follows the arguments.
         // Once the box moves into its slot the operand sits above it.
@@ -498,6 +485,126 @@ impl Lua {
         } else {
             status
         };
+        self.host_buffer_failure(stack.values, args.len(), promoted, status)
+    }
+
+    fn begin_host_buffer(
+        &mut self,
+        request: Reply,
+        count: i64,
+        args: &[Value],
+    ) -> Result<(ApiStack, i64)> {
+        let tid = i64::try_from(self.threads.current).map_err(|_| "invalid result thread")?;
+        let mut stack = ApiStack::new(&[], args.to_vec())?;
+        stack.registry = Table(self.registry);
+        let mut reply = FileReply {
+            marker: false,
+            name: "readbox",
+            received: None,
+        };
+        send(request, count, &tid.to_le_bytes())?;
+        self.host_run(&mut stack, vec![], Some(&mut reply))?;
+        let status = match reply.received {
+            Some((code, 0, data)) if data.is_empty() => code,
+            _ => return Err("invalid result buffer reply".into()),
+        };
+        Ok((stack, status))
+    }
+
+    // Keep each registered box rooted across conversions, including a
+    // reentrant __tostring. The client validates the innermost handle.
+    pub(in crate::vm) fn host_format_reserve(
+        &mut self,
+        active: &mut Option<(Value, i64)>,
+        args: &[Value],
+        size: usize,
+        operand: Option<Value>,
+    ) -> Result<()> {
+        let count = i64::try_from(size).map_err(|_| "format too large")?;
+        let (mut slots, status) = if let Some((boxed, id)) = active.as_ref() {
+            send(Reply::GrowFormat, count, &id.to_le_bytes())?;
+            let status = Self::read_box_status()?;
+            if status > count {
+                return Ok(());
+            }
+            let mut slots = args.to_vec();
+            slots.push(boxed.clone());
+            *active = None;
+            (slots, status)
+        } else {
+            let (stack, status) = self.begin_host_buffer(Reply::OpenFormat, count, args)?;
+            if status > count {
+                let Some(boxed @ Userdata(id)) = stack.values.get(args.len()) else {
+                    return Err("missing format slot".into());
+                };
+                let raw = self
+                    .peer
+                    .as_ref()
+                    .and_then(|p| p.objects.get(id))
+                    .ok_or("missing format handle")?
+                    .0
+                    .wire(Kind::Userdata);
+                self.roots.value(boxed);
+                *active = Some((boxed.clone(), raw));
+                return Ok(());
+            }
+            (stack.values, status)
+        };
+        if let Some(text) = operand {
+            let index = args.len() + usize::from(status == -1);
+            if index > slots.len() {
+                return Err("missing format slot".into());
+            }
+            slots.insert(index, text);
+        }
+        self.host_buffer_failure(slots, args.len(), status == -1, status)
+    }
+
+    pub(in crate::vm) fn host_format_publish(
+        &mut self,
+        id: i64,
+        value: &Value,
+        slots: Values,
+        top: usize,
+    ) -> Result<()> {
+        let Bytes(text) = value else {
+            return Err("missing formatted text".into());
+        };
+        send(Reply::EndFormat, id, text)?;
+        let status = Self::read_box_status()?;
+        if status > 0 {
+            self.own_buffer(text, status)?;
+            self.roots.value(value);
+            let boxed = slots.get(top).ok_or("missing format slot")?.clone();
+            return self.unwind(vec![boxed], Ok(()));
+        }
+        self.host_buffer_failure(slots, top, true, status)
+    }
+
+    pub(in crate::vm) fn host_format_cancel(
+        &mut self,
+        (boxed, id): (Value, i64),
+        top: usize,
+        outcome: Result<Values>,
+    ) -> Result<Values> {
+        send(Reply::EndFormat, id, &[])?;
+        if Self::read_box_status()? != 1 {
+            return Err("invalid format cancellation".into());
+        }
+        if self.host_format_marker(top, &boxed) {
+            outcome
+        } else {
+            self.unwind(vec![boxed], outcome)
+        }
+    }
+
+    fn host_buffer_failure(
+        &mut self,
+        mut slots: Values,
+        top: usize,
+        promoted: bool,
+        status: i64,
+    ) -> Result<()> {
         if !matches!(status, -1 | 0) {
             return Err("invalid result buffer status".into());
         }
@@ -507,17 +614,17 @@ impl Lua {
         if status == -1
             && let Some(error) = self.pending_error.as_ref()
         {
-            stack.values.push(error.clone());
+            slots.push(error.clone());
         }
-        if promoted && let Some(boxed @ Userdata(_)) = stack.values.get(args.len()).cloned() {
+        if promoted && let Some(boxed @ Userdata(_)) = slots.get(top).cloned() {
             // lua_toclose precedes the first payload allocation. A
             // protected call closes now; an unprotected failed thread
             // keeps the editable slot and its payload until reset.
-            if !self.host_error_with_marker(Some(args.len() + 1), || stack.values)? {
+            if !self.host_error_with_marker(Some(top + 1), || slots)? {
                 return self.unwind(vec![boxed], outcome);
             }
         } else {
-            self.host_error_frame(|| stack.values)?;
+            self.host_error_frame(|| slots)?;
         }
         outcome
     }

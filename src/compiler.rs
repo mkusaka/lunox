@@ -1376,11 +1376,7 @@ impl Parser<'_> {
     fn expr(&mut self, limit: u8) -> Parsed<Expr> {
         let saved = self.nesting;
         self.enter()?;
-        let start = self
-            .token_lines
-            .get(self.position)
-            .copied()
-            .unwrap_or_default();
+        let first = self.position;
         let mut lhs = self.primary()?;
         while let Token::Sym(op) = *self.peek() {
             let Some((left, right)) = binding_power(op) else {
@@ -1391,53 +1387,43 @@ impl Parser<'_> {
             }
             let operator = self.token_lines[self.position];
             self.take();
-            if op == ".." {
-                // A concat chain is one Lua CONCAT instruction. Parse each
-                // operand at higher precedence without recursing per link.
-                let next = self.expr(left)?;
-                self.enter()?;
-                if self.eat("..") {
-                    let mut parts = vec![lhs, next];
-                    loop {
-                        if parts.len() >= 199 {
-                            return Err(self.error("too many concatenation operands"));
-                        }
-                        parts.push(self.expr(left)?);
-                        if !self.eat("..") {
-                            break;
-                        }
+            // A concat chain is one Lua CONCAT instruction. Read each
+            // operand at higher precedence without recursing per link.
+            let concat = op == "..";
+            let next = self.expr(if concat { left } else { right })?;
+            self.enter()?;
+            if concat && self.eat("..") {
+                let mut parts = vec![lhs, next];
+                loop {
+                    if parts.len() >= 199 {
+                        return Err(self.error("too many concatenation operands"));
                     }
-                    lhs = Expr::Concat(parts);
+                    parts.push(self.expr(left)?);
+                    if !self.eat("..") {
+                        break;
+                    }
+                }
+                lhs = Expr::Concat(parts);
+                continue;
+            }
+            // A primary without an infix operator needs no line lookup.
+            let start = self.token_lines[first];
+            let end = self.token_lines[self.position - 1];
+            if start == end && left == right && self.nesting > saved + 3 {
+                if let Expr::Chain(_, steps) = &mut lhs {
+                    steps.push((op, next));
+                    self.nesting -= 1;
                 } else {
-                    let end = self.token_lines[self.position - 1];
-                    lhs = Expr::Binary(
-                        op,
-                        Box::new(lhs),
-                        Box::new(next),
-                        (start != end || self.lines.last() != Some(&operator))
-                            .then_some((operator, end)),
-                    );
+                    lhs = Expr::Chain(Box::new(lhs), vec![(op, next)]);
                 }
             } else {
-                let next = self.expr(right)?;
-                self.enter()?;
-                let end = self.token_lines[self.position - 1];
-                if start == end && left == right && self.nesting > saved + 3 {
-                    if let Expr::Chain(_, steps) = &mut lhs {
-                        steps.push((op, next));
-                        self.nesting -= 1;
-                    } else {
-                        lhs = Expr::Chain(Box::new(lhs), vec![(op, next)]);
-                    }
-                } else {
-                    lhs = Expr::Binary(
-                        op,
-                        Box::new(lhs),
-                        Box::new(next),
-                        (start != end || self.lines.last() != Some(&operator))
-                            .then_some((operator, end)),
-                    );
-                }
+                lhs = Expr::Binary(
+                    op,
+                    Box::new(lhs),
+                    Box::new(next),
+                    (start != end || self.lines.last() != Some(&operator))
+                        .then_some((operator, end)),
+                );
             }
         }
         self.nesting = saved;
@@ -1653,6 +1639,27 @@ mod tests {
             panic!("missing repeated literal");
         };
         assert!(Rc::ptr_eq(first, last));
+        Ok(())
+    }
+
+    #[test]
+    fn multiline_binary_concat_retains_lines_and_chain_limit() -> Parsed<()> {
+        let body = compile(b"return a\n .. b\n + c")?;
+        let [Stmt::Return(values)] = body.as_slice() else {
+            panic!("missing return");
+        };
+        let [Expr::Binary("..", _, right, Some((2, 3)))] = values.as_slice() else {
+            panic!("missing concat lines");
+        };
+        assert!(matches!(**right, Expr::Binary("+", _, _, Some((3, 3)))));
+        let source = format!("return {}x", "x..".repeat(198));
+        let _ = compile(source.as_bytes())?;
+        let longer = format!("{source}..x");
+        assert!(
+            compile(longer.as_bytes())
+                .unwrap_err()
+                .contains("too many concatenation operands")
+        );
         Ok(())
     }
 

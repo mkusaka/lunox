@@ -151,7 +151,6 @@ impl Closure {
         Ok(ByteFn {
             proto,
             upvalues,
-            #[cfg(feature = "c-host")]
             origin: crate::codegen::Origin {
                 key: self.lines.statements.clone(),
                 children: std::rc::Rc::new(lowered.children),

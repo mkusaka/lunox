@@ -448,7 +448,8 @@ impl Lua {
             } else {
                 None
             };
-            let slots = if level == 0 && (self.threads.visible_callback(id) || failed.is_some()) {
+            let slots = if level == 0 && (self.threads.visible_yield_slots(id) || failed.is_some())
+            {
                 Some(self.host_slots(id))
             } else {
                 self.threads

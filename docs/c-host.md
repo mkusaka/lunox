@@ -493,15 +493,18 @@ and control flow through callbacks.
   error or delegate to the original method in either case. The closer
   can edit both pending results for an unchanged substitution. For a
   changed substitution only the new string is present until close ends.
-  `table.concat`, `utf8.char`, `string.dump`, `string.format`, `string.gsub`
-  and `string.pack` use one reservation
-  based on the final byte count and any larger formatting requirement.
-  `os.date` requests 250 bytes at each conversion. `string.format`
-  requests 120 bytes per item and 418 for `%f`. If this request already
-  promoted the buffer, a failed reservation shows no `%s` operand.
-  Publication shrinks the buffer to the bytes actually written plus
-  a terminator. Lua can grow its buffer in several
-  stages, so the size and timing of allocator calls can differ. The
+  `table.concat`, `utf8.char`, `string.dump`, `string.gsub` and
+  `string.pack` use one reservation based on the final byte count.
+  `os.date` also accounts for its last 250-byte conversion window.
+  Lua can grow these buffers in several stages, so the size and timing
+  of allocator calls can differ.
+  `string.format` reserves 120 bytes before checking each conversion
+  and 418 before formatting a `%f`. The worker roots the box across
+  callbacks. The client keeps the active handles in call order outside
+  the payload and verifies the innermost handle on growth and release.
+  Conversion errors leave registered bytes for the closer. Publication
+  resizes to the actual length plus a terminator, including a one-byte
+  growth when the result filled the buffer exactly. The
   dump writer records the first index of each distinct saved string
   in its scratch table. If publication fails, the table is visible
   below the buffer on the failed thread.

@@ -329,14 +329,14 @@ functions. Source closures retain only those cells at evaluation time.
 A query can count the live cells without compiling the function. This
 also lets weak tables release objects referenced only by unused locals. A probe creates three closures with four references to two cells
 (208 bytes) and then adds another reference in a fourth closure (40 bytes).
-The C host additionally accounts for each distinct loaded prototype
+Both standalone and hosted counts include each distinct loaded prototype
 using the LP64 Lua 5.5.1 layout. A 128-byte header precedes the charges
 for child pointers, constants, debug locals, upvalue descriptors and,
 unless fixed, code and line records. Repeated closures over one
 prototype share the charge. Independent loads do not. Source estimates
 depend on successful lowering and can differ when instruction selection
-or debug metadata differs. Standalone counts still omit prototype
-storage. These figures do not set host limits.
+or debug metadata differs. The active source chunk contributes its nested prototypes before
+any of their closures are instantiated. These figures do not set host limits.
 
 ### Strings held by tables
 
@@ -345,5 +345,5 @@ ordinary long strings once per backing allocation. The reference probe
 checks a repeated 40-byte value and two distinct 41-byte strings, one
 of which has a second reference. The increase is 213 bytes. This table census
 does not include string-table resizing or strings reachable only from
-frames. The C host also visits prototype names and constants. Copied
+frames. Both paths visit prototype names and constants. Copied
 long debug names can overcount shared storage.

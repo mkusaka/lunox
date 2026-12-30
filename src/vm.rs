@@ -1466,26 +1466,26 @@ impl Lua {
             Expr::Bytes(v) => Some(Value::Bytes(v.clone())),
             Expr::Var(name) => {
                 self.tick()?;
-                if let Some(slot) = env.locals.get(name) {
-                    if self.depth >= 64 {
-                        return Err("C stack overflow".into());
+                if self.depth >= 64 {
+                    return Err("C stack overflow".into());
+                }
+                let value = if let Some(slot) = env.locals.get(name) {
+                    env.resolve(self, name, slot).borrow().clone()
+                } else {
+                    // The raw probes and redirects only read the VM. Only
+                    // a guest __index call needs its own depth and roots.
+                    match self.lookup_identifier(env.globals(self), name)? {
+                        meta::Operation::Ready(value) => value,
+                        call @ meta::Operation::Call(..) => {
+                            let mark = self.roots.mark();
+                            let result = self.guarded(|vm| call.finish(vm));
+                            self.roots.restore(mark);
+                            result?
+                        }
                     }
-                    let value = env.resolve(self, name, slot).borrow().clone();
-                    self.roots.value(&value);
-                    return Ok(value);
-                }
-                // The environment can delegate lookup to guest code.
-                // Keep eval's depth and root boundaries around that call.
-                let mark = self.roots.mark();
-                let result = self.guarded(|vm| {
-                    let globals = env.globals(vm);
-                    vm.lookup_identifier(globals, name)?.finish(vm)
-                });
-                self.roots.restore(mark);
-                if let Ok(value) = &result {
-                    self.roots.value(value);
-                }
-                return result;
+                };
+                self.roots.value(&value);
+                return Ok(value);
             }
             _ => None,
         };
@@ -3365,15 +3365,24 @@ impl Lua {
         Ok(results)
     }
 
-    // Output sinks can complete a call without entering the library
-    // dispatcher or cloning its first operand. The caller still owns the
-    // debug frame, including any replacements from call hooks.
+    // Route by the resolved native identity, never its alias in the
+    // caller. Loaders, sinks and module functions can use the original
+    // argument vector without the base library's first-operand clone.
     fn native_inner(&mut self, name: &str, args: Values) -> Result<Values> {
         match name {
             "print" => self.print_values(&args),
             "warn" => self.warn(&args),
             name if name.starts_with("io.") => self.io_library(name, &args),
-            _ => self.native_library(name, args),
+            "load" => self.native_load(args),
+            "loadfile" | "dofile" => self.load_file(name, args),
+            "string.dump" => self.string_dump(args),
+            "require" => self.require_module(&args),
+            "collectgarbage" => self.native_gc(args),
+            "assert" if args.first().is_some_and(truth) => Ok(args),
+            name if name.starts_with("__") || name.as_bytes().contains(&b'.') => {
+                self.native_library(name, args)
+            }
+            _ => self.native_base(name, args),
         }
     }
 
@@ -3776,13 +3785,9 @@ impl Lua {
     }
 
     #[inline(never)]
-    fn native_library(&mut self, name: &str, mut args: Values) -> Result<Values> {
+    fn native_base(&mut self, name: &str, mut args: Values) -> Result<Values> {
         let first = at(&args, 0);
         let v = match name {
-            name if name.starts_with("T.") => {
-                let dispatch = self.test_dispatch.ok_or("test API disabled")?;
-                return (dispatch.native)(self, name, args);
-            }
             "command message handler" => self.command_message(first)?,
             "type" | "tonumber" | "tostring" | "assert" | "pairs" | "ipairs" | "getmetatable"
                 if args.is_empty() =>
@@ -3854,12 +3859,7 @@ impl Lua {
                 };
                 return self.raise_base_error(first, level as i32);
             }
-            "load" => return self.native_load(args),
-            "collectgarbage" => return self.native_gc(args),
             "assert" => {
-                if truth(&first) {
-                    return Ok(args);
-                }
                 // luaB_assert pushes the default even with an explicit
                 // second argument, then truncates to the first message.
                 #[cfg(all(feature = "c-host", target_os = "linux"))]
@@ -4020,8 +4020,19 @@ impl Lua {
                 }
                 Value::Table(id)
             }
+            _ => return crate::stdlib::call(name, args),
+        };
+        Ok(vec![v])
+    }
+
+    #[inline(never)]
+    fn native_library(&mut self, name: &str, mut args: Values) -> Result<Values> {
+        let v = match name {
+            name if name.starts_with("T.") => {
+                let dispatch = self.test_dispatch.ok_or("test API disabled")?;
+                return (dispatch.native)(self, name, args);
+            }
             _ if name.starts_with("table.") => return self.table_lib(name, args),
-            "loadfile" | "dofile" => return self.load_file(name, args),
             "package.loadlib" => return self.load_library(args),
             "package.searchpath" => return self.search_path(args),
             "package.lua_searcher" | "package.native_searcher" | "package.root_searcher" => {
@@ -4036,7 +4047,6 @@ impl Lua {
             name if name.starts_with("reader.") => return self.read_io(name, &args),
             "debug.debug" => return self.debug_console(),
             name if name.starts_with("debug.") => return self.debug_library(name, &args),
-            "require" => return self.require_module(&args),
             "package.preloader" => {
                 return self.preload_searcher(self.module_name(name, args.first())?);
             }
@@ -4111,7 +4121,6 @@ impl Lua {
                 return self.pattern_library(name, args);
             }
             name if name.starts_with("coroutine.") => return self.coroutine(name, args),
-            "string.dump" => return self.string_dump(args),
             name if name.starts_with("__") => self.string_arithmetic(name, &args)?,
             "math.min" | "math.max" => return self.math_extreme(name, args),
             "math.random" | "math.randomseed" => {
@@ -4792,6 +4801,17 @@ print(temps())
     }
 
     #[test]
+    fn native_aliases_preserve_inputs_results_and_errors() -> Result<()> {
+        let source = include_bytes!("../tests/lua/native-alias.lua");
+        Lua::new().run(source)?;
+        let proto = crate::codegen::compile_chunk(source, b"=native-alias")?;
+        for strip in [false, true] {
+            Lua::new().run_bytecode(&crate::chunk::dump(&proto, strip)?)?;
+        }
+        Ok(())
+    }
+
+    #[test]
     fn module_aliases_do_not_require_all_native_fields() -> Result<()> {
         let script = br#"
             assert(prinx == nil and string.missing == nil and math.pi > 3)
@@ -5124,6 +5144,30 @@ print(temps())
             local values = object:method(1, d, pair())
             check(values.n == 4 and values[2] == "d" and values[3] == 8)
             check(object:method().n == 0 and count == 5)
+            "#,
+        )?;
+        vm.run(
+            br#"
+            local hits, key = 0, {}
+            local proxy = setmetatable({direct = false}, {
+              __index = function(_, k)
+                hits = hits + 1
+                collectgarbage()
+                if k == "fail" then error(key) end
+                if k == "f" then return function(a, b) return a.tag, b end end
+                if k == "obj" then return {tag=43} end
+                return 13
+              end
+            })
+            local env = setmetatable({}, {__index=proxy})
+            local read = assert(load("return f(obj, n), direct", "=lookup", "t", env))
+            local k, flag = read()
+            assert(k == 43 and flag == false and hits == 3)
+            env.f = function(a,b) return b end
+            assert(read() == 13 and hits == 5)
+            local fail = assert(load("return fail()", "=fail", "t", env))
+            local ok, err = pcall(fail)
+            assert(not ok and err == key and hits == 6)
             "#,
         )?;
         Ok(())

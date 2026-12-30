@@ -1140,7 +1140,43 @@ static void suspended_c_collector_steps(void) {
     }
 }
 
+static void standard_yield_slots(void) {
+    /* coroutine.yield leaves its results in editable C temporaries
+     * above the suspended Lua caller without creating a continuation. */
+    lua_State *L=luaL_newstate();
+    assert(L);
+    lua_gc(L,LUA_GCINC);
+    lua_gc(L,LUA_GCSTOP);
+    lua_gc(L,LUA_GCPARAM,LUA_GCPSTEPMUL,100);
+    lua_State *T=lua_newthread(L);
+    luaL_requiref(L,LUA_COLIBNAME,luaopen_coroutine,1);
+    lua_pop(L,1);
+    const char *s="local x=coroutine.yield(...) return x+1";
+    assert(!luaL_loadbuffer(T,s,strlen(s),"=test"));
+    lua_pushinteger(T,33);
+    lua_pushinteger(T,33);
+    int n=0;
+    assert(lua_resume(T,L,2,&n)==LUA_YIELD && n==2);
+    lua_gc(L,LUA_GCPARAM,LUA_GCPSTEPSIZE,8);
+    lua_gc(L,LUA_GCCOLLECT);
+    assert(forced_cycle(L)==19);
+    lua_Debug ar;
+    assert(lua_getstack(T,0,&ar));
+    const char *name=lua_getlocal(T,&ar,1);
+    assert(name && !strcmp(name,"(C temporary)") && lua_tointeger(T,-1)==33);
+    lua_pop(T,1);
+    lua_pushinteger(T,77);
+    name=lua_setlocal(T,&ar,2);
+    assert(name && !strcmp(name,"(C temporary)") && lua_gettop(T)==2);
+    assert(lua_tointeger(T,2)==77);
+    lua_settop(T,0);
+    lua_pushinteger(T,9);
+    assert(lua_resume(T,L,1,&n)==LUA_OK && n==1 && lua_tointeger(T,-1)==10);
+    lua_close(L);
+}
+
 static void collector_steps(void) {
+    standard_yield_slots();
     suspended_c_collector_steps();
     suspended_lua_collector_steps();
     suspended_collector_steps();

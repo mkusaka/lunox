@@ -755,6 +755,21 @@ static int64_t begin_result(lua_State *L,ReadBox **slot,int64_t count) {
     return 1;
 }
 
+/* Keep nesting metadata outside guest-visible userdata and mutable
+ * bytes. A format box belongs to its exchange until the matching end.
+ * Nested C callbacks have a separate exchange and Lua callbacks can
+ * start further formats in the same exchange. */
+enum { FORMAT_DEPTH=220 };  /* native call limit plus error recovery */
+
+static ReadBox *active_format(lua_State *L,const int64_t *ids,size_t depth,int64_t id) {
+    if (!depth || depth>FORMAT_DEPTH || ids[depth-1]!=id) abort();
+    HostObject *obj=*object_slot(L,id);
+    if (obj->bytes!=sizeof(ReadBox) || obj->offset!=sizeof(HostObject)) abort();
+    ReadBox *box=(ReadBox *)obj;
+    if (!box->buffer.data || box->buffer.bytes<=LUAL_BUFFERSIZE) abort();
+    return box;
+}
+
 static void pointer_reply(lua_State *L,int64_t id,unsigned tag);
 
 typedef struct { char *bytes; size_t size; } TextTarget;
@@ -870,6 +885,8 @@ static int64_t exchange_scope(lua_State *L, const char *op, int64_t a, int64_t b
                              const FixedInput *fixed_input, const TextTarget *target,
                              luaL_Buffer *search) {
     PendingResize pending={0};
+    int64_t format_ids[FORMAT_DEPTH];
+    size_t format_depth=0;
     ReadBox *read_box=NULL;
     int result_box=0;
     size_t read_used=0;
@@ -895,7 +912,13 @@ retry_request:
             finish_resize(L,&pending,value>0);
             continue;
         }
+        if (status==LX_DONE && format_depth) abort();
         if (status==LX_ERROR) {
+            while (format_depth) {
+                ReadBox *box=active_format(L,format_ids,format_depth,format_ids[format_depth-1]);
+                --format_depth;
+                drop_read(L,box);
+            }
             /* The VM already put the error object on the Lua stack.
              * Drain the diagnostic without allocating. Roll back handles
              * the VM did not accept before unwinding to the caller. */
@@ -1007,6 +1030,53 @@ retry_request:
             if (n!=8 || value<0 || !transfer(L->fd,&length,8,0) || length<=40) abort();
             int64_t handle=fixed_literal(L,fixed_input,(size_t)value,(size_t)length);
             memcpy(reply+16,&handle,8);
+            if (!transfer(L->fd,reply,sizeof(reply),1)) abort();
+            continue;
+        }
+        if (status==LX_OPEN_FORMAT || status==LX_GROW_FORMAT || status==LX_END_FORMAT) {
+            unsigned char reply[40]="readbox";
+            int64_t result=0;
+            if (status==LX_END_FORMAT) {
+                ReadBox *box=active_format(L,format_ids,format_depth,value);
+                --format_depth;
+                if (n) result=publish_box(L,&box,(size_t)n,1);
+                else {
+                    /* Conversion failed. Ordinary closing or thread reset
+                     * now owns the still-allocated mutable bytes. */
+                    box->header.offset=0;
+                    result=1;
+                }
+            } else {
+                int64_t id;
+                if (!transfer(L->fd,&id,8,0)) abort();
+                if (status==LX_OPEN_FORMAT) {
+                    if (id<0) abort();
+                    lua_State *active=try_thread_state(L,id);
+                    ReadBox *box=NULL;
+                    if (active && format_depth<FORMAT_DEPTH)
+                        result=begin_result(active,&box,value);
+                    if (result==1) {
+                        format_ids[format_depth++]=box->header.id;
+                        result=(int64_t)box->buffer.bytes;
+                    }
+                } else {
+                    ReadBox *box=active_format(L,format_ids,format_depth,id);
+                    Capacity old=box->buffer;
+                    if ((uint64_t)value<=old.bytes) abort();
+                    size_t size=aux_capacity(0,(size_t)value,old.bytes,INT64_MAX);
+                    if (!size) abort();
+                    void *data=client_resize(L,old.data,old.bytes,size);
+                    if (data) {
+                        box->buffer=(Capacity){data,size};
+                        result=(int64_t)size;
+                    } else {
+                        --format_depth;
+                        box->header.offset=0;
+                        result=-1;
+                    }
+                }
+            }
+            memcpy(reply+16,&result,8);
             if (!transfer(L->fd,reply,sizeof(reply),1)) abort();
             continue;
         }

@@ -87,4 +87,10 @@ pub(crate) enum Reply {
     ScratchResult = 221,
     RetainFrame = 222,
     ReleaseFrame = 223,
+    #[cfg(target_os = "linux")]
+    OpenFormat = 224,
+    #[cfg(target_os = "linux")]
+    GrowFormat = 225,
+    #[cfg(target_os = "linux")]
+    EndFormat = 226,
 }

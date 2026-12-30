@@ -290,6 +290,17 @@ static void reject_read_box(lua_State *L) {
 }
 
 int main(void) {
+    assert(reply_frame_fits(LX_OPEN_FORMAT,1025,8,0,LUNOX_PAYLOAD_LIMIT));
+    assert(!reply_frame_fits(LX_OPEN_FORMAT,1024,8,0,LUNOX_PAYLOAD_LIMIT));
+    assert(!reply_frame_fits(LX_OPEN_FORMAT,1025,7,0,LUNOX_PAYLOAD_LIMIT));
+    assert(reply_frame_fits(LX_GROW_FORMAT,1537,8,0,LUNOX_PAYLOAD_LIMIT));
+    assert(!reply_frame_fits(LX_GROW_FORMAT,INT64_MAX,8,0,LUNOX_PAYLOAD_LIMIT));
+    assert(!reply_frame_fits(LX_GROW_FORMAT,1537,0,0,LUNOX_PAYLOAD_LIMIT));
+    assert(reply_frame_fits(LX_END_FORMAT,1,0,0,LUNOX_PAYLOAD_LIMIT));
+    assert(reply_frame_fits(LX_END_FORMAT,1,1536,0,LUNOX_PAYLOAD_LIMIT));
+    assert(!reply_frame_fits(LX_END_FORMAT,0,1536,0,LUNOX_PAYLOAD_LIMIT));
+    assert(!reply_frame_fits(LX_END_FORMAT,1,40,0,LUNOX_PAYLOAD_LIMIT));
+    assert(!reply_frame_fits(LX_END_FORMAT,1,1536,1,LUNOX_PAYLOAD_LIMIT));
     assert(reply_frame_fits(LX_RETAIN_FRAME,0,0,0,LUNOX_PAYLOAD_LIMIT));
     assert(reply_frame_fits(LX_RELEASE_FRAME,1,0,0,LUNOX_PAYLOAD_LIMIT));
     assert(!reply_frame_fits(LX_RETAIN_FRAME,-1,0,0,LUNOX_PAYLOAD_LIMIT));

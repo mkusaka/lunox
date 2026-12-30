@@ -27,7 +27,6 @@ fn closure_bytes(c_function: bool, slots: usize) -> u128 {
 // Lua 5.5.1 LP64 luaF_protosize. The caller owns three vector payloads
 // for fixed binary chunks. Debug locals and upvalue descriptors still
 // belong to the VM, as do the child pointers and constants.
-#[cfg(feature = "c-host")]
 fn prototype_bytes(counts: [usize; 7], fixed: bool) -> u128 {
     let children = counts[0];
     let constants = counts[1];
@@ -45,16 +44,16 @@ fn prototype_bytes(counts: [usize; 7], fixed: bool) -> u128 {
     }
 }
 
-#[cfg(feature = "c-host")]
 impl Lua {
-    fn host_prototype_bytes(&self, strings: &mut StringCensus) -> u128 {
+    fn guest_prototype_bytes(&self, strings: &mut StringCensus) -> u128 {
         let mut seen = BTreeSet::<ProtoKey>::new();
         let mut bytes = 0;
         // Keep lowered literal owners alive throughout the census. A
         // temporary address must never be reused as a long string ID.
         let mut lowered = Vec::new();
         let mut sources = BTreeSet::new();
-        for closure in self.functions.iter().flatten() {
+        let root = self.debug_state.root_chunk.iter().map(Rc::as_ref);
+        for closure in root.chain(self.functions.iter().flatten().map(Rc::as_ref)) {
             if sources.insert(Rc::as_ptr(&closure.lines.statements))
                 && let Ok(frame) = closure.compile_frame()
             {
@@ -578,7 +577,6 @@ enum HostGray {
     Prototype(usize, Vec<ProtoKey>),
 }
 
-#[cfg(feature = "c-host")]
 type ProtoKey = *const Vec<u32>;
 
 #[cfg(feature = "c-host")]
@@ -672,7 +670,6 @@ struct HostStrings {
     objects: BTreeMap<*const Vec<u8>, std::rc::Weak<Vec<u8>>>,
 }
 
-#[cfg(feature = "c-host")]
 fn fixed_host_string(bytes: &[u8]) -> bool {
     static FIXED: std::sync::OnceLock<BTreeSet<&'static [u8]>> = std::sync::OnceLock::new();
     if bytes.len() > 40 {
@@ -1268,8 +1265,8 @@ impl Lua {
             _ => return Err("collectgarbage expects a string".into()),
         };
         match action {
-            // Use the guest ABI layout for tables. Other objects remain
-            // estimates, excluding shared code.
+            // Include live prototypes once per lexical definition or
+            // independent load, even without a C host.
             b"count" => {
                 let mut bytes = (self.tables.len() - self.free_tables.len()) as u128 * 48;
                 // UpVals are shared by every closure over the same
@@ -1317,8 +1314,8 @@ impl Lua {
                         strings.external.insert(ptr);
                         bytes += super::host_lifetime::external_bytes(owned);
                     }
-                    bytes += self.host_prototype_bytes(&mut strings);
                 }
+                bytes += self.guest_prototype_bytes(&mut strings);
                 for (id, table) in self.tables.iter().enumerate() {
                     // Private library templates belong to the adapter.
                     // Sweeping a slot clears its flag before arena reuse.
@@ -2244,6 +2241,17 @@ impl Lua {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn repeated_loads_charge_independent_prototypes() -> super::super::Result<()> {
+        let source = include_bytes!("../tests/lua/prototype-count.lua");
+        Lua::new().run(source)?;
+        let proto = crate::codegen::compile_chunk(source, b"=prototype-count")?;
+        for strip in [false, true] {
+            Lua::new().run_bytecode(&crate::chunk::dump(&proto, strip)?)?;
+        }
+        Ok(())
+    }
 
     #[cfg(feature = "c-host")]
     #[test]

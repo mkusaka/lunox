@@ -72,6 +72,16 @@ fn frame_level(depth: usize, token: usize) -> Option<usize> {
     }
 }
 
+// Exposed temporaries use positive ordinals. Relative indices and
+// registry pseudo-indices have no meaning in lua_getlocal.
+fn exposed_local(top: usize, ordinal: i64) -> Option<usize> {
+    if ordinal <= 0 || ordinal as u64 > top as u64 {
+        None
+    } else {
+        Some(ordinal as usize - 1)
+    }
+}
+
 fn level(vm: &Lua, thread: usize, token: i64) -> Result<i64> {
     let id = count(token)?;
     if id == 0 {
@@ -217,22 +227,22 @@ pub(super) fn step(
                 None
             };
             if (thread == vm.threads.current
-                || vm.threads.visible_callback(thread)
+                || vm.threads.visible_yield_slots(thread)
                 || failed.is_some())
                 && target == Int(0)
                 && s.status != "HOOK"
             {
                 // Exposed top frames read and write the actual API stack.
-                if b <= 0 || !s.valid(b) {
+                let Some(index) = exposed_local(s.values.len(), b) else {
                     return Ok((0, out));
-                }
+                };
                 if write {
                     let replacement = s.pop()?;
-                    if s.valid(b) {
-                        s.put(b, replacement)?
+                    if index < s.values.len() {
+                        s.values[index] = replacement;
                     }
                 } else {
-                    s.values.push(s.get(b));
+                    s.values.push(s.values[index].clone());
                 }
                 return Ok((1, failed.unwrap_or_else(|| b"(C temporary)".to_vec())));
             }

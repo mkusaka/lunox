@@ -1,6 +1,6 @@
 //! String formatting that can call the VM's __tostring metamethod.
 use super::{Lua, Result, Value, Values};
-use crate::stdlib::format::{FormatError, apply_converting, opaque_pointer};
+use crate::stdlib::format::{FormatError, FormatStep, apply_converting, opaque_pointer};
 
 impl Lua {
     pub(super) fn native_pack(&mut self, name: &str, mut args: Values) -> Result<Values> {
@@ -125,6 +125,15 @@ impl Lua {
         }
     }
 
+    #[cold]
+    fn format_syntax(&mut self, _args: Values, body: Vec<u8>) -> Result<Values> {
+        #[cfg(all(feature = "c-host", target_os = "linux"))]
+        if self.peer.is_some() {
+            return self.host_located_error(_args, body);
+        }
+        Err(self.caller_location(self.debug_state.argument_text(body)))
+    }
+
     pub(super) fn string_format(&mut self, mut args: Values) -> Result<Values> {
         const NAME: &str = "string.format";
         if self.argument_string(&mut args, 0)?.is_none() {
@@ -141,7 +150,35 @@ impl Lua {
         let mut temporary = None;
         #[cfg(all(feature = "c-host", target_os = "linux"))]
         let mut promoting = None;
-        let output = apply_converting(template, &args[1..top], |kind, v, malformed, _inline| {
+        #[cfg(all(feature = "c-host", target_os = "linux"))]
+        let mut active = None;
+        #[cfg(all(feature = "c-host", target_os = "linux"))]
+        let mut promoted_args: Option<Values> = None;
+        #[cfg(not(all(feature = "c-host", target_os = "linux")))]
+        let promoted_args: Option<Values> = None;
+        let output = apply_converting(template, &args[1..top], |step| {
+            let (kind, v, malformed, _room) = match step {
+                FormatStep::Reserve(_size) => {
+                    #[cfg(all(feature = "c-host", target_os = "linux"))]
+                    if self.peer.is_some() {
+                        self.host_format_reserve(
+                            &mut active,
+                            &args[..top],
+                            _size,
+                            promoting.take(),
+                        )?;
+                        if promoted_args.is_none()
+                            && let Some((boxed, _)) = &active
+                        {
+                            let mut slots = args.clone();
+                            slots[top] = boxed.clone();
+                            promoted_args = Some(slots);
+                        }
+                    }
+                    return Ok(Vec::new());
+                }
+                FormatStep::Convert(kind, value, bad, room) => (kind, value, bad, room),
+            };
             if kind == b'p' {
                 #[cfg(all(feature = "c-host", target_os = "linux"))]
                 if self.peer.is_some()
@@ -151,11 +188,12 @@ impl Lua {
                 }
                 return Ok(opaque_pointer(v));
             }
-            let Value::Bytes(text) = self.tostring_result(v.clone(), Some(&args))? else {
+            let slots = promoted_args.as_ref().unwrap_or(&args);
+            let Value::Bytes(text) = self.tostring_result(v.clone(), Some(slots))? else {
                 unreachable!()
             };
             #[cfg(all(feature = "c-host", target_os = "linux"))]
-            if self.peer.is_some() && _inline.is_some_and(|offset| text.len() > 1024 - offset) {
+            if self.peer.is_some() && _room.is_some_and(|room| text.len() > room) {
                 let operand = Value::Bytes(text.clone());
                 self.roots.value(&operand);
                 promoting = Some(operand);
@@ -167,18 +205,26 @@ impl Lua {
             }
             Ok(std::rc::Rc::unwrap_or_clone(text))
         });
-        let (value, _minimum) = match output {
-            Ok((bytes, minimum)) => (Value::bytes(bytes), minimum),
-            Err(FormatError::Nested(message)) => return Err(message),
+        if let Some(slots) = promoted_args {
+            args = slots;
+        }
+        let result = match output {
+            Ok(bytes) => {
+                let value = Value::bytes(bytes);
+                #[cfg(all(feature = "c-host", target_os = "linux"))]
+                if let Some((_, id)) = active.take() {
+                    self.host_format_publish(id, &value, args, top)?;
+                } else {
+                    self.host_buffer_string(&value, &args[..top], None)?;
+                }
+                return Ok(vec![value]);
+            }
+            Err(FormatError::Nested(message)) => Err(message),
             Err(FormatError::Syntax(body)) => {
                 if let Some((text, true)) = temporary {
                     args.push(text);
                 }
-                #[cfg(all(feature = "c-host", target_os = "linux"))]
-                if self.peer.is_some() {
-                    return self.host_located_error(args, body);
-                }
-                return Err(self.caller_location(self.debug_state.argument_text(body)));
+                self.format_syntax(args, body)
             }
             Err(FormatError::Argument(index, reason)) => {
                 if reason == "string contains zeros"
@@ -188,15 +234,14 @@ impl Lua {
                 }
                 let expected = matches!(reason.as_str(), "integer expected" | "number expected")
                     .then_some("number");
-                return self.base_failure(NAME, args, index, expected, &reason);
+                self.base_failure(NAME, args, index, expected, &reason)
             }
         };
         #[cfg(all(feature = "c-host", target_os = "linux"))]
-        {
-            args.truncate(top);
-            self.host_reserved_buffer(&value, &args, promoting, _minimum)?;
+        if let Some(boxed) = active {
+            return self.host_format_cancel(boxed, top, result);
         }
-        Ok(vec![value])
+        result
     }
 }
 

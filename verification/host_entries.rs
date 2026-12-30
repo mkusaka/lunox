@@ -3,6 +3,35 @@
 use vstd::prelude::*;
 
 verus! {
+    fn object_reply(wire: i64, accepted: i64, ready: bool, empty: bool) -> (out: Option<bool>)
+        ensures
+            (out == Some(true)) == (ready && empty && accepted == wire && wire != 0),
+            (out == Some(false)) == (ready && empty && accepted == 0),
+            out.is_some() == (ready && empty && (accepted == 0 || accepted == wire)),
+    {
+        // START RUST
+        if !ready || !empty || (accepted != 0 && accepted != wire) {
+            None
+        } else {
+            Some(accepted != 0)
+        }
+        // END RUST
+    }
+
+    // Compose both replies for a well-formed C approval or refusal.
+    fn resize_exchange(wire:i64, approved:bool, reserved:bool) -> (out:Option<i64>)
+        requires wire>0,
+        ensures
+            out.is_some()==approved,
+            approved ==> (out.unwrap()>0)==reserved,
+            approved ==> (out.unwrap()==wire || out.unwrap()== -wire),
+    {
+        let echo=if approved {wire} else {0i64};
+        if let Some(true)=object_reply(wire,echo,true,true) {
+            Some(resize_token(wire,reserved))
+        } else {None}
+    }
+
     fn resize_token(wire: i64, committed: bool) -> (value: i64)
         requires wire > 0,
         ensures

@@ -39,6 +39,52 @@ verus! {
         // END RUST
     }
 
+    fn exposed_local(top: usize, ordinal: i64) -> (out: Option<usize>)
+        ensures
+            out.is_some() == (0<ordinal<=top),
+            match out {
+                Some(i)=>i<top && i+1==ordinal,
+                None=>true,
+            },
+    {
+        // START RUST
+        if ordinal <= 0 || ordinal as u64 > top as u64 {
+            None
+        } else {
+            Some(ordinal as usize - 1)
+        }
+        // END RUST
+    }
+
+    // Representation identities include nil. Reads copy the selected
+    // slot; a successful write pops its replacement even when the
+    // selected slot was the replacement itself.
+    fn access_exposed(slots:&mut Vec<u64>,ordinal:i64,write:bool) -> (ok:bool)
+        requires !write ==> old(slots).len()<usize::MAX,
+        ensures ({
+            let before=old(slots)@;
+            let after=final(slots)@;
+            &&& ok==(0<ordinal<=before.len())
+            &&& !ok ==> after==before
+            &&& ok && !write ==> after==before.push(before[ordinal-1])
+            &&& ok && write ==> after.len()+1==before.len()
+            &&& ok && write ==> forall |j:int| 0<=j<after.len() ==>
+                (#[trigger] after[j])==if j+1==ordinal {before.last()} else {before[j]}
+        }),
+    {
+        let Some(index)=exposed_local(slots.len(),ordinal) else {return false;};
+        if write {
+            let replacement=slots.pop().unwrap();
+            if index<slots.len() {
+                slots.set(index,replacement);
+            }
+        } else {
+            let value=slots[index];
+            slots.push(value);
+        }
+        true
+    }
+
     // The same activation can be inspected from a deeper callback.
     fn rebound(depth:usize,level:i64,now:usize) -> (out:Option<usize>)
         requires 0<=level<depth, now<=i32::MAX,

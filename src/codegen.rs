@@ -376,14 +376,12 @@ fn same_literal(left: &Constant, right: &Constant) -> bool {
 // The public Proto is a serializable value. Keep the host collector's
 // per-load identities outside it, in exactly the same child index order.
 // Source clones retain the lexical statement vector, even for empty bodies.
-#[cfg(feature = "c-host")]
 #[derive(Clone)]
 pub(crate) struct Origin {
     pub key: std::rc::Rc<Vec<u32>>,
     pub children: std::rc::Rc<Vec<Origin>>,
 }
 
-#[cfg(feature = "c-host")]
 impl Origin {
     pub(crate) fn decoded(proto: &Proto) -> Self {
         Self {
@@ -395,12 +393,10 @@ impl Origin {
 
 pub(crate) struct Lowered {
     pub proto: Proto,
-    #[cfg(feature = "c-host")]
     pub children: Vec<Origin>,
 }
 
 struct Generator<'a> {
-    #[cfg(feature = "c-host")]
     children: Vec<Origin>,
     literals: std::collections::HashMap<Literal, usize>,
     debug_slots: Vec<usize>,
@@ -505,7 +501,6 @@ impl Generator<'_> {
             .collect();
         Lowered {
             proto: self.proto,
-            #[cfg(feature = "c-host")]
             children: self.children,
         }
     }
@@ -584,7 +579,6 @@ impl Generator<'_> {
             },
         )?;
         let index = self.proto.protos.len();
-        #[cfg(feature = "c-host")]
         self.children.push(Origin {
             key: info.statements.clone(),
             children: std::rc::Rc::new(lowered.children),
@@ -607,7 +601,6 @@ impl Generator<'_> {
     ) -> Result<Lowered> {
         let indexed = variadic.filter(|n| crate::vararg::indexed_only(n, body));
         let mut child = Generator {
-            #[cfg(feature = "c-host")]
             children: Vec::new(),
             literals: Default::default(),
             debug_slots: Vec::new(),
@@ -2039,7 +2032,6 @@ pub fn compile_chunk(source: &[u8], name: &[u8]) -> Result<Proto> {
 
 fn main_generator(lines: Option<&[u32]>, source: Option<Vec<u8>>) -> Generator<'_> {
     Generator {
-        #[cfg(feature = "c-host")]
         children: Vec::new(),
         literals: Default::default(),
         debug_slots: Vec::new(),

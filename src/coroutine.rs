@@ -217,6 +217,20 @@ impl Threads {
         matches!(stack.last(), Some(Activation::Api(frame)) if frame.direct)
     }
 
+    // coroutine.yield exposes its results without an API continuation.
+    // They can be read or replaced through the debugger, but they own
+    // no saved callback close markers.
+    #[cfg(feature = "c-host")]
+    pub(super) fn visible_yield_slots(&self, id: usize) -> bool {
+        self.visible_callback(id)
+            || (matches!(self.states.get(&id), Some(State::Suspended(_)))
+                && self.peer_prefix.contains_key(&id)
+                && matches!(
+                    self.debug.get(&id).and_then(|debug| debug.stack.last()),
+                    Some(Value::Native("coroutine.yield"))
+                ))
+    }
+
     #[cfg(feature = "c-host")]
     pub(super) fn host_parent_slots(
         &mut self,
@@ -402,7 +416,7 @@ impl Threads {
                 visit(value);
                 active = 1;
             }
-            Some(State::Suspended(stack)) if self.visible_callback(id) => {
+            Some(State::Suspended(stack)) if self.visible_yield_slots(id) => {
                 if let Some(debug) = self.debug.get(&id) {
                     // Each nested host call parks its caller immediately
                     // before a protection boundary tagged by debug depth.
@@ -1469,7 +1483,9 @@ impl Lua {
         for marker in &markers {
             self.roots.slot(marker);
         }
-        loop {
+        // Visit every boundary, including zero after the last pop.
+        // A pending require buffer may need closing on an empty stack.
+        for _ in 0..=stack.len() {
             #[cfg(all(feature = "c-host", target_os = "linux"))]
             if !markers.is_empty() && stack.len() == boundary {
                 // Capture encounters nested buffers innermost first,
@@ -2656,6 +2672,22 @@ impl Lua {
             return Ok(true);
         }
         Ok(false)
+    }
+
+    // Conversion diagnostics already copied the visible stack. Mark
+    // the registered format slot only when this activation owns it.
+    #[cfg(target_os = "linux")]
+    pub(super) fn host_format_marker(&mut self, top: usize, boxed: &Value) -> bool {
+        if let Some(failure) = &mut self.threads.peer_failure
+            && failure.id == self.threads.current
+            && failure.base_error_depth == Some(self.depth)
+            && let Some(frame) = failure.deferred.first_mut()
+            && frame.peer_values().get(top) == Some(boxed)
+        {
+            frame.restore_peer_closing(vec![top + 1]);
+            return true;
+        }
+        false
     }
 
     // Mirror the loaded-name search while retaining the table identities
