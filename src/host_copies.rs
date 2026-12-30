@@ -197,7 +197,18 @@ impl Copies {
             }
             if let Some(vm) = vm {
                 super::host_strings::trace(vm, &mut visit);
-                for table in vm.tables.iter().filter_map(TableSlot::get) {
+                // Internal library templates are not guest roots. A name
+                // such as "print" only belongs to the guest after opening
+                // or copying it into a visible table.
+                for (id, slot) in vm.tables.iter().enumerate() {
+                    if let Some(peer) = &vm.peer
+                        && peer.templates.get(id) == Some(&true)
+                    {
+                        continue;
+                    }
+                    let Some(table) = TableSlot::get(slot) else {
+                        continue;
+                    };
                     for (key, value) in table.stored_entries() {
                         match key {
                             Key::Bytes(ByteKey::Shared(text)) => {

@@ -1976,6 +1976,7 @@ proof fn reuse_during_sweep(t:usize,f:usize,a:Seq<usize>,b:Seq<usize>,work:Seq<O
         let nf=if functions { next } else { f };
         let na=if functions { a } else { rest };
         let nb=if functions { rest } else { b };
+        &&& t<=nt && f<=nf
         &&& valid(nt,nf,obj) && !live.contains(label(obj)) && !work.contains(obj)
         &&& !listed(na,false,obj) && !listed(nb,true,obj)
         &&& free_ok(nt,false,protected,na) && free_ok(nf,true,protected,nb)
@@ -2019,6 +2020,118 @@ proof fn reuse_during_sweep(t:usize,f:usize,a:Seq<usize>,b:Seq<usize>,work:Seq<O
             }
             assert(valid(t,f,o));
         }
+    }
+}
+
+// The finite mark proof gives a live subset of the closed arena. An
+// in-range snapshot of that arena rules out live identities beyond either
+// high-water mark, including the next index used by a growing allocation.
+spec fn arena_bound(t:usize,f:usize,live:ISet<int>) -> bool {
+    forall |o:Object| #[trigger] live.contains(label(o)) ==> valid(t,f,o)
+}
+
+proof fn bounded_marks(t:usize,f:usize,arena:Seq<Object>,live:ISet<int>,seen:Set<Object>,
+                       marks:Seq<Object>)
+    requires
+        in_range(t,f,arena), live.subset_of(mark_ids(arena)),
+        gc_graph::marked_exact(object_code(),seen,live),
+        forall |o:Object| #[trigger] marks.contains(o)==seen.contains(o),
+    ensures arena_bound(t,f,live), in_range(t,f,marks),
+{
+    assert forall |o:Object| #[trigger] live.contains(label(o)) implies valid(t,f,o) by {
+        decode_identity(o);
+        assert(mark_ids(arena).contains(label(o)));
+        assert(arena.contains(o));
+        let i=choose |i:int| 0<=i<arena.len() && arena[i]==o;
+        assert(valid(t,f,arena[i]));
+    }
+    assert forall |i:int| 0<=i<marks.len() implies valid(t,f,#[trigger] marks[i]) by {
+        assert(marks.contains(marks[i]));
+        assert(seen.contains(marks[i]));
+        assert(live.contains(label(marks[i])));
+    }
+}
+
+proof fn preserve_bound(t:usize,f:usize,nt:usize,nf:usize,live:ISet<int>,obj:Object)
+    requires arena_bound(t,f,live), t<=nt, f<=nf, valid(nt,nf,obj),
+    ensures arena_bound(nt,nf,live.insert(label(obj))),
+{
+    let next=live.insert(label(obj));
+    assert forall |o:Object| #[trigger] next.contains(label(o)) implies valid(nt,nf,o) by {
+        distinct_labels(o,obj);
+        if o!=obj {
+            assert(live.contains(label(o)));
+            assert(valid(t,f,o));
+            match o {
+                Object::Table(_) => {}
+                Object::Function(_) => {}
+                Object::Thread(_) => {}
+            }
+        }
+    }
+}
+
+// The postconditions supply the same invariants for the next allocation
+// or sweep slice. The pending sequence is shared, never rewritten.
+fn allocate_between_slices(
+    t:usize,f:usize,tables:&mut Vec<usize>,functions:&mut Vec<usize>,function:bool,
+    Ghost(live):Ghost<ISet<int>>,Ghost(work):Ghost<Seq<Object>>,
+) -> (out:(Object,usize,usize))
+    requires
+        arena_bound(t,f,live),
+        work_partition(t,f,live,work,old(tables)@,old(functions)@),
+        free_ok(t,false,live,old(tables)@),free_ok(f,true,live,old(functions)@),
+        function ==> old(functions).len()>0 || f<usize::MAX,
+        !function ==> old(tables).len()>0 || t<usize::MAX,
+    ensures ({
+        let (obj,nt,nf)=out;
+        let next=live.insert(label(obj));
+        &&& (obj is Function)==function && !(obj is Thread)
+        &&& t<=nt && f<=nf && valid(nt,nf,obj)
+        &&& !live.contains(label(obj)) && !work.contains(obj)
+        &&& arena_bound(nt,nf,next)
+        &&& free_ok(nt,false,next,final(tables)@)
+        &&& free_ok(nf,true,next,final(functions)@)
+        &&& work_partition(nt,nf,next,work,final(tables)@,final(functions)@)
+    }),
+{
+    let ghost a=tables@;
+    let ghost b=functions@;
+    if function {
+        let (id,next)=allocate_id(f,functions);
+        let obj=Object::Function(id);
+        proof {
+            assert(!live.contains(label(Object::Function(f))));
+            reuse_during_sweep(t,f,a,b,work,live,true,id,next,functions@);
+            assert(f<=next);
+            preserve_bound(t,f,t,next,live,obj);
+        }
+        (obj,t,next)
+    } else {
+        let (id,next)=allocate_id(t,tables);
+        let obj=Object::Table(id);
+        proof {
+            assert(!live.contains(label(Object::Table(t))));
+            reuse_during_sweep(t,f,a,b,work,live,false,id,next,tables@);
+            assert(t<=next);
+            preserve_bound(t,f,next,f,live,obj);
+        }
+        (obj,next,f)
+    }
+}
+
+// An initial free list disjoint from the arena remains disjoint from
+// any reachable subset, even if unreachable objects await sweeping.
+proof fn narrow_free(limit:usize,functions:bool,xs:Seq<usize>,heap:ISet<int>,live:ISet<int>)
+    requires free_ok(limit,functions,heap,xs), live.subset_of(heap),
+    ensures free_ok(limit,functions,live,xs),
+{
+    assert forall |i:int| 0<=i<xs.len() implies ({
+        let k=#[trigger] xs[i];
+        k<limit && !live.contains(label(arena_id(functions,k)))
+    }) by {
+        let obj=arena_id(functions,xs[i]);
+        assert(!heap.contains(label(obj)));
     }
 }
 }

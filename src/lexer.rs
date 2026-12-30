@@ -572,6 +572,68 @@ fn binary_exponent(text: &str) -> Option<i64> {
     Some(if text.starts_with('-') { -n } else { n })
 }
 
+fn hex_integer_step(value: i64, byte: u8) -> Option<i64> {
+    Some(value.wrapping_mul(16).wrapping_add(i64::from(digit(byte)?)))
+}
+
+// Retain 61..64 significant bits. A discarded nonzero tail distinguishes
+// a halfway case from a value just above it during the final rounding.
+#[inline]
+fn hex_mantissa_step(
+    value: u64,
+    scale: i64,
+    sticky: bool,
+    point: bool,
+    byte: u8,
+) -> Option<(u64, i64, bool)> {
+    let n = u64::from(digit(byte)?);
+    let scale = if point {
+        scale.saturating_sub(4)
+    } else {
+        scale
+    };
+    if value >> 60 == 0 {
+        Some(((value << 4) | n, scale, sticky))
+    } else {
+        Some((value, scale.saturating_add(4), sticky || n != 0))
+    }
+}
+
+#[cfg(kani)]
+#[kani::proof]
+fn hexadecimal_digit_paths_match_widened_accumulation() {
+    let value = kani::any::<u64>();
+    let byte = kani::any::<u8>();
+    let scale = kani::any::<i64>();
+    let point = kani::any::<bool>();
+    let sticky = kani::any::<bool>() && value >> 60 != 0;
+    let mantissa = hex_mantissa_step(value, scale, sticky, point, byte);
+    let integer = hex_integer_step(value as i64, byte);
+    let digit = match byte {
+        b'0'..=b'9' => byte - b'0',
+        b'A'..=b'F' => byte - b'A' + 10,
+        b'a'..=b'f' => byte - b'a' + 10,
+        _ => {
+            assert!(mantissa.is_none() && integer.is_none());
+            return;
+        }
+    };
+    let wide = u128::from(value) * 16 + u128::from(digit);
+    assert_eq!(integer, Some(wide as i64));
+    let clipped = wide > u128::from(u64::MAX);
+    let retained = if clipped { wide / 16 } else { wide };
+    let discarded = clipped && wide & 15 != 0;
+    let adjusted = i128::from(scale) - if point { 4 } else { 0 };
+    let restored = adjusted.max(i128::from(i64::MIN)) + if clipped { 4 } else { 0 };
+    let expected_scale = restored.min(i128::from(i64::MAX)) as i64;
+    assert_eq!(
+        mantissa,
+        Some((retained as u64, expected_scale, sticky || discarded))
+    );
+    let (retained, _, lost) = mantissa.unwrap();
+    assert!(!lost || retained >> 60 != 0);
+}
+
 // The caller consumes the 0x prefix. Require the entire remainder,
 // including any binary exponent, to be a single valid numeral.
 pub(crate) fn hex_number(raw: &str) -> Option<Token> {
@@ -579,9 +641,7 @@ pub(crate) fn hex_number(raw: &str) -> Option<Token> {
         return None;
     }
     if !raw.contains(['.', 'p', 'P']) {
-        let n = raw.bytes().try_fold(0_i64, |n, b| {
-            Some(n.wrapping_mul(16).wrapping_add(i64::from(digit(b)?)))
-        })?;
+        let n = raw.bytes().try_fold(0_i64, hex_integer_step)?;
         return Some(Token::Int(n));
     }
     let (mantissa, mut scale) = match raw.split_once(['p', 'P']) {
@@ -597,19 +657,8 @@ pub(crate) fn hex_number(raw: &str) -> Option<Token> {
             point = true;
             continue;
         }
-        let n = u64::from(digit(byte)?);
+        (significand, scale, sticky) = hex_mantissa_step(significand, scale, sticky, point, byte)?;
         seen = true;
-        if point {
-            scale = scale.saturating_sub(4);
-        }
-        // Keep the first 61..64 significant bits. The discarded tail
-        // distinguishes an exact halfway case from a value just above it.
-        if significand >> 60 == 0 {
-            significand = (significand << 4) | n;
-        } else {
-            sticky |= n != 0;
-            scale = scale.saturating_add(4);
-        }
     }
     seen.then(|| Token::Float(hex_float(significand, scale, sticky)))
 }
@@ -636,6 +685,79 @@ fn hex_float(significand: u64, scale: i64, sticky: bool) -> f64 {
     let round_up = bits & half != 0 && (sticky || bits & (half - 1) != 0 || keep & 1 != 0);
     let biased = (exponent + 1022).max(0) as u64;
     f64::from_bits((biased << 52) + keep + u64::from(round_up))
+}
+
+// Work in units of the spacing at the input exponent. Compare the
+// integer distances to both neighbors before encoding the selected one.
+// This avoids normalizing the significand and testing guard bits.
+#[cfg(any(test, kani))]
+fn nearest_hex_bits(significand: u64, scale: i64, sticky: bool) -> u64 {
+    if significand == 0 {
+        return 0;
+    }
+    let top = 63 - significand.leading_zeros();
+    assert_eq!(significand >> top, 1);
+    let exponent = i128::from(scale) + i128::from(top);
+    if exponent < -1075 {
+        return 0;
+    }
+    if exponent > 1023 {
+        return f64::INFINITY.to_bits();
+    }
+    let spacing = (exponent - 52).max(-1074);
+    let shift = spacing - i128::from(scale);
+    assert!((-52..=64).contains(&shift));
+    let n = u128::from(significand);
+    let units = if shift <= 0 {
+        n << (-shift as u32)
+    } else {
+        let shift = shift as u32;
+        let lower = n >> shift;
+        let down = n - (lower << shift);
+        let up = (1_u128 << shift) - down;
+        let increment = down > up || (down == up && (sticky || lower % 2 == 1));
+        lower + u128::from(increment)
+    };
+    if exponent < -1022 {
+        return units as u64;
+    }
+    let field = ((exponent + 1023) as u128) << 52;
+    (field + (units - (1_u128 << 52))) as u64
+}
+
+#[cfg(kani)]
+#[kani::proof]
+fn hexadecimal_rounding_selects_the_nearest_binary64() {
+    let significand = kani::any::<u64>();
+    let scale = kani::any::<i64>();
+    // A discarded nonzero tail is possible only after 61 bits have
+    // accumulated. Its magnitude is less than one retained unit.
+    let sticky = kani::any::<bool>() && significand >> 60 != 0;
+    assert_eq!(
+        hex_float(significand, scale, sticky).to_bits(),
+        nearest_hex_bits(significand, scale, sticky)
+    );
+}
+
+#[test]
+fn hexadecimal_rounding_crosses_each_binade_and_extreme_scale() {
+    for top in 0..64 {
+        let high = 1_u64 << top;
+        for significand in [high - 1, high, high + 1, high | (high - 1)] {
+            for scale in (-1140..=1025).chain([i64::MIN, i64::MAX]) {
+                for sticky in [false, true] {
+                    if sticky && significand >> 60 == 0 {
+                        continue;
+                    }
+                    assert_eq!(
+                        hex_float(significand, scale, sticky).to_bits(),
+                        nearest_hex_bits(significand, scale, sticky),
+                        "{significand:x} * 2^{scale}, sticky={sticky}"
+                    );
+                }
+            }
+        }
+    }
 }
 
 #[cfg(test)]

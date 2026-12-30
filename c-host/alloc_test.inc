@@ -1774,6 +1774,19 @@ static void startup_quota(void) {
     }
     state.reject=0;
     lua_settop(L,0);
+    /* No library has been opened yet. The adapter's private templates
+     * must not turn a transient name into a permanent guest string. */
+    static const char *const transient[]={"print","string","__tostring","FILE*","package"};
+    for (size_t j=0;j<sizeof(transient)/sizeof(*transient);++j) {
+        size_t before=reported_bytes(L);
+        size_t live=state.strings;
+        const char *word=transient[j];
+        assert(!strcmp(lua_pushlstring(L,word,strlen(word)),word));
+        assert(state.strings==live+1);
+        lua_pop(L,1);
+        lua_gc(L,LUA_GCCOLLECT);
+        assert(state.strings==live && reported_bytes(L)==before);
+    }
     for (int retry=0; retry<=1; ++retry) {
         lua_pushcfunction(L,first_registry_ref);
         state.denied=0;

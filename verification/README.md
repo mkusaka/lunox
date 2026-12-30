@@ -817,10 +817,15 @@ closure metadata cleanup and peer disposal.
 function allocators. `reuse_during_sweep` proves that a successful pop
 or growth cannot select an unswept or live identity. Adding the new
 identity to the protected set leaves the pending worklist unchanged
-and preserves the partition and both free lists. Growth requires room
-for a slot and a new index outside the protected set. The source checker
-compares both allocator branches. The model concerns identity selection,
-not payload replacement or allocation failure.
+and preserves the partition and both free lists. `bounded_marks` derives
+the arena bounds for the protected identities and mark iterator from a
+live subset of an in-range arena snapshot. `narrow_free` carries the
+free-list invariants from that arena to the live subset. The executable
+model `allocate_between_slices` uses these bounds to show that growth
+selects an unprotected index. It returns the same invariants for another
+allocation or sweep slice. Growth assumes room for one more slot.
+The source checker compares both allocator branches. The proof covers
+identity selection and excludes payload replacement and allocation failure.
 
 `finite_atomic` combines scheduling and both traversals on a finite,
 closed arena. It derives both stabilization indices and the
