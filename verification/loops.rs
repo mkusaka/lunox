@@ -216,6 +216,51 @@ verus! {
         }
     }
 
+    // Compute in unbounded integers, with no per-digit range checks.
+    spec fn magnitude(s:Seq<u8>, n:nat) -> int
+        recommends n<=s.len(),
+        decreases n,
+    {
+        if n==0 { 0 } else { 10*magnitude(s,(n-1) as nat)+(s[n-1] as int-48) }
+    }
+
+    spec fn ascii_digits(s:Seq<u8>, n:nat) -> bool {
+        forall |i:int| 0<=i<n ==> 48<=#[trigger] s[i]<=57
+    }
+
+    proof fn decimal_range(s:Seq<u8>, n:nat, neg:bool)
+        requires n<=s.len(),
+        ensures ({
+            let v=magnitude(s,n);
+            let x=if neg { -v } else { v };
+            &&& ascii_digits(s,n) ==> v>=0
+            &&& signed_prefix(s,n,neg)==
+                (if ascii_digits(s,n) && i64::MIN<=x<=i64::MAX { Some(x) } else { None })
+        }),
+        decreases n,
+    {
+        if n==0 { return; }
+        let k=(n-1) as nat;
+        decimal_range(s,k,neg);
+        let d=s[n-1] as int-48;
+        let p=magnitude(s,k);
+        assert(magnitude(s,n)==10*p+d);
+        if ascii_digits(s,n) {
+            assert(ascii_digits(s,k));
+            assert(0<=d<=9);
+            assert(0<=p<=magnitude(s,n));
+        }
+        if ascii_digits(s,k) && 0<=d<=9 {
+            assert forall |i:int| 0<=i<n implies 48<=#[trigger] s[i]<=57 by {
+                if i<k { assert(48<=s[i]<=57); }
+                else { assert(i==n-1); }
+            }
+        }
+        if signed_prefix(s,k,neg).is_some() {
+            assert(signed_prefix(s,k,neg).unwrap()==if neg { -p } else { p });
+        }
+    }
+
     proof fn invalid_stays_invalid(s: Seq<u8>, n: nat, end: nat, neg: bool)
         requires n <= end <= s.len(), signed_prefix(s,n,neg).is_none(),
         ensures signed_prefix(s,end,neg).is_none(),
@@ -324,13 +369,37 @@ verus! {
         0<=start<=lo<=hi<=s.len()
             && (forall |i:int| 0<=i<start ==> space(#[trigger] s[i]))
             && (forall |i:int| hi<=i<s.len() ==> space(#[trigger] s[i]))
-            && (start<hi ==> !space(s[start]) && !space(s[hi-1]))
+            && (start<s.len() ==> !space(s[start]))
+            && (start<hi ==> !space(s[hi-1]))
             && neg==(start<hi && s[start]==45)
             && lo==(if start<hi && (s[start]==45 || s[start]==43) { start+1 } else { start })
     }
 
     spec fn trimmed(s:Seq<u8>, lo:int, hi:int, neg:bool) -> bool {
         exists |a:int| #[trigger] trimmed_at(s,a,lo,hi,neg)
+    }
+
+    // Without the maximal leading run, an all-space input would admit
+    // every empty subrange. The first non-space byte determines both the
+    // optional sign and the lower bound of the trailing scan.
+    proof fn unique_span(s:Seq<u8>, lo:int, hi:int, neg:bool,
+                         other_lo:int, other_hi:int, other_neg:bool)
+        requires trimmed(s,lo,hi,neg), trimmed(s,other_lo,other_hi,other_neg),
+        ensures lo==other_lo, hi==other_hi, neg==other_neg,
+    {
+        let a=choose |a:int| #[trigger] trimmed_at(s,a,lo,hi,neg);
+        let b=choose |b:int| #[trigger] trimmed_at(s,b,other_lo,other_hi,other_neg);
+        if a<b { assert(space(s[a])); assert(!space(s[a])); }
+        if b<a { assert(space(s[b])); assert(!space(s[b])); }
+        assert(a==b);
+        if hi<other_hi {
+            assert(space(s[other_hi-1]));
+            assert(!space(s[other_hi-1]));
+        }
+        if other_hi<hi {
+            assert(space(s[hi-1]));
+            assert(!space(s[hi-1]));
+        }
     }
 
     fn numeric_span(bytes: &[u8]) -> (out: (usize, usize, bool))

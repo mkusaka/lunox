@@ -2445,8 +2445,17 @@ digit of the minimum signed integer. `decimal_limit` feeds a successful
 bound to the integer loop counter, assuming an integer initial value
 and nonzero integer step. Kani compares a single transition against a
 wider signed sum. The source checker covers the two production bodies
-and routing sites. Lexical token boundaries, trimming, floating-point
-fallback and the dispatch of FORPREP are separate obligations.
+and routing sites.
+
+`decimal_range` compares the checked recurrence with a separate
+unbounded decimal magnitude and a single final signed range test.
+Its empty prefix denotes zero. The executable parser still requires
+at least one digit. `unique_span` specifies the maximal leading and
+trailing whitespace runs, so even an all-space input has a unique
+empty slice at the end. `text_limit` composes trimming and sign
+selection with the integer counter. The UTF-8 conversion is a library
+boundary. Lexical token boundaries, floating-point fallback and the
+dispatch of FORPREP remain separate obligations.
 
 ## Binary64 loop limits
 
